@@ -1,9 +1,10 @@
 import { readdirSync, readFileSync } from "node:fs";
 import { resolve } from "node:path";
 
-import { expect, test } from "@rstest/core";
+import { expect, rs, test } from "@rstest/core";
 
 import {
+  fetchExtensionCatalog,
   parseRegistry,
   extensionCatalog,
   extensionDirectory,
@@ -316,4 +317,28 @@ test("registry discovery validates links, localizes metadata and merges by publi
     expect(result.at(-1)?.icon).toBeUndefined();
   }
   expect(() => parseRegistry({ schema_version: 2, entries: [] })).toThrow();
+});
+
+test("disabled registry skips fetch and mirrors receive no credentials or referrer", async () => {
+  const request = rs
+    .spyOn(globalThis, "fetch")
+    .mockResolvedValue(Response.json({ schema_version: 1, entries: [] }));
+  try {
+    const { signal } = new AbortController();
+    for (const disabled of [undefined, ""]) {
+      expect(await fetchExtensionCatalog(disabled, signal)).toEqual([]);
+    }
+    expect(request).not.toHaveBeenCalled();
+    const mirror = "/mirror/catalog.json";
+    await fetchExtensionCatalog(mirror, signal);
+    expect(request).toHaveBeenCalledWith(
+      mirror,
+      expect.objectContaining({
+        credentials: "omit",
+        referrerPolicy: "no-referrer",
+      }),
+    );
+  } finally {
+    request.mockRestore();
+  }
 });

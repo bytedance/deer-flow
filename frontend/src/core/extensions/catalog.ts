@@ -57,6 +57,20 @@ export function parseRegistry(data: unknown) {
   });
 }
 
+export async function fetchExtensionCatalog(
+  url: string | undefined,
+  signal: AbortSignal,
+) {
+  if (!url) return [];
+  const response = await fetch(url, {
+    credentials: "omit",
+    referrerPolicy: "no-referrer",
+    signal: AbortSignal.any([signal, AbortSignal.timeout(8000)]),
+  });
+  if (!response.ok) throw new Error("Extension registry unavailable");
+  return parseRegistry(await response.json());
+}
+
 export function extensionDirectory(
   loaded: LoadedContribution[],
   copy: Translations["extensions"]["catalog"],

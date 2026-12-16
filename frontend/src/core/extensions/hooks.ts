@@ -3,27 +3,20 @@ import { useQuery } from "@tanstack/react-query";
 import { toast } from "sonner";
 
 import { useAuth } from "@/core/auth/AuthProvider";
+import { env } from "@/env";
 
 import { fetchFrontendExtensions, frontendExtensionsQueryKey } from "./api";
-import { parseRegistry } from "./catalog";
+import { fetchExtensionCatalog } from "./catalog";
 import { loadFrontendExtensions } from "./registry";
 import { conversationText, latestVisibleAnswer } from "./services";
 
 export function useExtensionCatalog() {
+  const url = env.NEXT_PUBLIC_EXTENSION_REGISTRY_URL;
   return useQuery({
-    queryKey: ["extension-registry"],
-    queryFn: async ({ signal }) => {
-      const response = await fetch(
-        "https://deer-flow.github.io/deer-flow-registry/catalog.json",
-        {
-          credentials: "omit",
-          referrerPolicy: "no-referrer",
-          signal: AbortSignal.any([signal, AbortSignal.timeout(8000)]),
-        },
-      );
-      if (!response.ok) throw new Error("Extension registry unavailable");
-      return parseRegistry(await response.json());
-    },
+    queryKey: ["extension-registry", url],
+    enabled: !!url,
+    initialData: url ? undefined : [],
+    queryFn: ({ signal }) => fetchExtensionCatalog(url, signal),
     staleTime: 15 * 60 * 1000,
     retry: false,
   });
