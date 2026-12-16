@@ -105,11 +105,12 @@ for model usage and cost, and `skip_count / call_count` for the cache reuse rate
 
 Compaction filters rendered todo reminder snapshots (`is_todo_reminder_message`:
 the provenance-stamped current format or a recognized pre-stamp rendering,
-including the pre-#2907 inside-block layout written without `hide_from_ui`) after
-the trigger check and before selecting the retained tail. A caller-supplied
-message that merely reuses `todo_reminder` in its name or hidden flag remains
-conversation history, including hidden human-input replies carrying a valid
-`human_input_response`. Rendered reminders enter neither summary
+including the pre-#2907 truncated inside-block layout when `hide_from_ui` is
+absent) after the trigger check and before selecting the retained tail. A
+caller-supplied message that merely reuses `todo_reminder` in its name or hidden
+flag remains conversation history, including hidden human-input replies carrying
+a valid `human_input_response` and visible messages that explicitly set
+`hide_from_ui` to `false`. Rendered reminders enter neither summary
 generation/pre-compaction hooks nor retained messages, while `state["todos"]`
 remains unchanged. Only a successful compaction commits the removal; no-op and
 failure paths keep the original state. The following `TodoMiddleware.before_model`

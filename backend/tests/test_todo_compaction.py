@@ -175,7 +175,7 @@ async def test_compaction_excludes_pre_2907_reminder_without_hidden_flag(asynchr
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("asynchronous", [False, True])
-@pytest.mark.parametrize("caller_shape", ["visible", "hidden-wrapper", "hidden-untrusted-legacy", "human-input-response"])
+@pytest.mark.parametrize("caller_shape", ["visible", "hidden-wrapper", "hidden-untrusted-legacy", "human-input-response", "visible-legacy-false"])
 async def test_compaction_preserves_caller_text_named_todo_reminder(asynchronous, caller_shape):
     middleware = _middleware(trigger=4)
     if caller_shape == "visible":
@@ -201,6 +201,8 @@ async def test_compaction_preserves_caller_text_named_todo_reminder(asynchronous
                 }
             },
         )
+    elif caller_shape == "visible-legacy-false":
+        caller = _legacy_reminder("caller-request", additional_kwargs={"hide_from_ui": False})
     else:
         caller = _legacy_reminder("caller-request", additional_kwargs={UNTRUSTED_INPUT_KEY: True})
     messages = [

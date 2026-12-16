@@ -30,6 +30,7 @@ from deerflow.agents.middlewares.safety_finish_reason_middleware import SafetyFi
 from deerflow.agents.middlewares.todo_middleware import (
     TODO_REMINDER_MESSAGE_NAME,
     TodoMiddleware,
+    _build_todo_cleared_notice,
     _build_todo_reminder,
     _format_completion_reminder,
     _format_todos,
@@ -586,6 +587,35 @@ class TestBeforeModelLegacyAndCleared:
         assert len(msgs) == 1
         assert msgs[0].id != "human-answer"
         assert "Set up project" in msgs[0].content
+
+    def test_explicit_false_hide_flag_is_not_pre_2907_reminder(self):
+        caller_msg = _legacy_reminder_msg("- [pending] Old task", message_id="visible-caller")
+        caller_msg = caller_msg.model_copy(update={"additional_kwargs": {"hide_from_ui": False}})
+        assert is_todo_reminder_message(caller_msg) is False
+        for todos in ([], [{"content": "Set up project", "status": "pending"}]):
+            mw = TodoMiddleware()
+            state = {"messages": [HumanMessage(content="hi"), caller_msg], "todos": todos}
+            result = mw.before_model(state, _make_runtime())
+            if not todos:
+                assert result is None
+            else:
+                assert result is not None
+                msgs = result["messages"]
+                assert len(msgs) == 1
+                assert msgs[0].id != "visible-caller"
+                assert "Set up project" in msgs[0].content
+
+    def test_cleared_notice_content_without_hide_flag_is_not_pre_2907_reminder(self):
+        cleared = _build_todo_cleared_notice().content.strip()
+        caller_msg = HumanMessage(
+            id="cleared-lookalike",
+            name=TODO_REMINDER_MESSAGE_NAME,
+            content=cleared,
+        )
+        assert is_todo_reminder_message(caller_msg) is False
+        mw = TodoMiddleware()
+        state = {"messages": [HumanMessage(content="hi"), caller_msg], "todos": []}
+        assert mw.before_model(state, _make_runtime()) is None
 
     def test_injects_clear_notice_when_plan_cleared_and_write_still_visible(self):
         # Codex P2 on #8171 (follow-up): clearing the plan while the last

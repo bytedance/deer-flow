@@ -226,10 +226,10 @@ def _find_legacy_todo_reminder(messages: list[Any]) -> HumanMessage | None:
     The exact rendering is what separates a genuine legacy reminder from a
     caller-supplied message that merely reuses the name: plain caller text is
     never treated as a reminder, and the stamp check for stamped reminders is
-    unchanged. Pre-#2907 snapshots used the inside-block rendering without
-    `hide_from_ui`, so that exact layout is recognized without the flag.
-    Valid human-input replies remain user answers even when they reuse the
-    name, hidden flag and template content.
+    unchanged. Pre-#2907 snapshots used the truncated-list inside-block
+    rendering and omitted `hide_from_ui`; that exact layout is recognized only
+    when the key is absent. Valid human-input replies remain user answers even
+    when they reuse the name, hidden flag and template content.
     """
     for msg in messages:
         if not isinstance(msg, HumanMessage):
@@ -238,18 +238,24 @@ def _find_legacy_todo_reminder(messages: list[Any]) -> HumanMessage | None:
             continue
         if read_provenance(msg) is not None:
             continue
-        if read_human_input_response(msg.additional_kwargs) is not None:
+        additional_kwargs = msg.additional_kwargs or {}
+        if read_human_input_response(additional_kwargs) is not None:
             continue
         content = msg.content
         if not isinstance(content, str):
             continue
-        if not (msg.additional_kwargs or {}).get("hide_from_ui") and not _looks_like_pre_2907_todo_reminder(content):
+        if "hide_from_ui" not in additional_kwargs:
+            if not _looks_like_pre_2907_todo_reminder(content):
+                continue
+        elif not additional_kwargs.get("hide_from_ui"):
+            # An explicit false marks a visible caller message; pre-#2907
+            # snapshots omitted hide_from_ui instead of setting it false.
             continue
         # The Gateway marks a hidden caller message untrusted_input: such a
         # message only looks like a reminder because its sender reused the
         # name and the hidden flag, and reusing its id would replace the
         # caller's own request with a hidden reminder.
-        if (msg.additional_kwargs or {}).get(UNTRUSTED_INPUT_KEY):
+        if additional_kwargs.get(UNTRUSTED_INPUT_KEY):
             continue
         if _looks_like_todo_reminder(content):
             return msg
@@ -367,14 +373,15 @@ def _strip_user_input_frame(section: str) -> str:
     return section
 
 
-def _legacy_inside_block_todo_section(content: str) -> str | None:
+def _legacy_inside_block_todo_section(content: str, *, intro: str | None = None) -> str | None:
     """Return the section for the pre-stamp inside-block reminder layout."""
     if not content.startswith("<system_reminder>\n") or not content.endswith("\n</system_reminder>"):
         return None
     text = content[len("<system_reminder>\n") : -len("\n</system_reminder>")]
-    for intro in _TODO_REMINDER_INTROS:
-        if text.startswith(intro + "\n\n"):
-            text = text[len(intro) + 2 :]
+    intros = (intro,) if intro is not None else _TODO_REMINDER_INTROS
+    for candidate_intro in intros:
+        if text.startswith(candidate_intro + "\n\n"):
+            text = text[len(candidate_intro) + 2 :]
             break
     else:
         return None
@@ -384,8 +391,8 @@ def _legacy_inside_block_todo_section(content: str) -> str | None:
 
 
 def _looks_like_pre_2907_todo_reminder(content: str) -> bool:
-    """Return True when *content* uses the inside-block rendering written before #2907."""
-    return _legacy_inside_block_todo_section(content) is not None
+    """Return True when *content* is the historical truncated inside-block rendering written before #2907."""
+    return _legacy_inside_block_todo_section(content, intro=_TODO_REMINDER_INTRO_TRUNCATED) is not None
 
 
 def _rendered_todo_section(content: str) -> str:
