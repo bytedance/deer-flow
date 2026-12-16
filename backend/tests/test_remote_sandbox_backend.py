@@ -179,7 +179,7 @@ def test_list_running_delegates_to_provisioner_list(monkeypatch):
     assert backend.list_running() == [sandbox_info]
 
 
-def test_provisioner_list_returns_sandbox_infos_and_filters_invalid_entries(monkeypatch):
+def test_provisioner_list_returns_sandbox_infos(monkeypatch):
     backend = RemoteSandboxBackend("http://provisioner:8002")
 
     def mock_get(url: str, timeout: int, headers=None):
@@ -190,8 +190,6 @@ def test_provisioner_list_returns_sandbox_infos_and_filters_invalid_entries(monk
             payload={
                 "sandboxes": [
                     {"sandbox_id": "abc123", "sandbox_url": "http://k3s:31001"},
-                    {"sandbox_id": "missing-url"},
-                    {"sandbox_url": "http://k3s:31002"},
                 ]
             }
         )
@@ -533,19 +531,31 @@ def test_provisioner_list_raises_when_json_body_is_invalid(monkeypatch):
         backend._provisioner_list()
 
 
-def test_provisioner_list_raises_when_no_entry_is_usable(monkeypatch):
+def test_provisioner_list_raises_when_an_entry_is_unusable(monkeypatch):
+    """One malformed sibling must not let a partial list read as complete.
+
+    The usable entry would keep reconciliation going, and the malformed one
+    would silently lose its grace timer as if its container had disappeared.
+    """
     backend = RemoteSandboxBackend("http://provisioner:8002")
 
     def mock_get(url: str, timeout: int, headers=None):
-        return _StubResponse(payload={"sandboxes": ["bad-entry", 123, None, {"sandbox_id": "abc"}]})
+        return _StubResponse(
+            payload={
+                "sandboxes": [
+                    {"sandbox_id": "abc123", "sandbox_url": "http://k3s:31001"},
+                    {"sandbox_id": "missing-url"},
+                ]
+            }
+        )
 
     monkeypatch.setattr(requests, "get", mock_get)
 
-    with pytest.raises(RuntimeError, match="unusable sandbox entries"):
+    with pytest.raises(RuntimeError, match="missing a usable sandbox_id or sandbox_url"):
         backend._provisioner_list()
 
 
-def test_provisioner_list_skips_non_dict_sandbox_entries(monkeypatch):
+def test_provisioner_list_raises_on_non_dict_sandbox_entry(monkeypatch):
     backend = RemoteSandboxBackend("http://provisioner:8002")
 
     def mock_get(url: str, timeout: int, headers=None):
@@ -554,18 +564,14 @@ def test_provisioner_list_skips_non_dict_sandbox_entries(monkeypatch):
                 "sandboxes": [
                     {"sandbox_id": "abc123", "sandbox_url": "http://k3s:31001"},
                     "bad-entry",
-                    123,
-                    None,
                 ]
             }
         )
 
     monkeypatch.setattr(requests, "get", mock_get)
 
-    infos = backend._provisioner_list()
-    assert len(infos) == 1
-    assert infos[0].sandbox_id == "abc123"
-    assert infos[0].sandbox_url == "http://k3s:31001"
+    with pytest.raises(RuntimeError, match="entry 1 is not an object"):
+        backend._provisioner_list()
 
 
 @pytest.mark.parametrize(

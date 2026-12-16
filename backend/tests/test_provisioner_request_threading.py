@@ -1123,7 +1123,7 @@ def test_capacity_read_failure_does_not_authorize_creation(monkeypatch, provisio
     assert "sandbox-existing" in core.service_sandboxes
 
 
-def test_list_sandboxes_skips_invalid_capacity_metadata(
+def test_list_sandboxes_raises_on_invalid_capacity_metadata(
     monkeypatch: pytest.MonkeyPatch,
     provisioner_module,
 ) -> None:
@@ -1139,9 +1139,11 @@ def test_list_sandboxes_skips_invalid_capacity_metadata(
         invalid_capacity,
     )
 
-    response = provisioner_module.list_sandboxes()
+    with pytest.raises(provisioner_module.HTTPException) as exc_info:
+        provisioner_module.list_sandboxes()
 
-    assert response == {"sandboxes": [], "count": 0}
+    assert exc_info.value.status_code == 500
+    assert "invalid capacity" in exc_info.value.detail
 
 
 @pytest.mark.asyncio

@@ -135,6 +135,11 @@ Destroy a sandbox Pod + Service.
 ### `GET /api/sandboxes`
 List all sandboxes currently managed.
 
+A Pod that cannot be read or whose capacity metadata is invalid fails the whole
+listing with HTTP 500 instead of being dropped, so the Gateway never reads a
+partial enumeration as a complete one. Fix or delete the offending sandbox. A
+404 for the Pod is skipped because its Service can outlive it.
+
 **Response**:
 ```json
 {

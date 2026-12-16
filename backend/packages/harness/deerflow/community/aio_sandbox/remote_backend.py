@@ -488,9 +488,10 @@ class RemoteSandboxBackend(SandboxBackend):
 
         Returns an empty list only when the provisioner answered with an empty
         sandbox list. A transport failure, an unparseable body, an untrustworthy
-        top-level shape, or a non-empty list with no usable entry raises
-        ``RuntimeError``; callers must not read those as an empty fleet.
-        Individual entries that cannot be identified are logged and skipped.
+        top-level shape, or any unusable entry raises ``RuntimeError``; callers
+        must not read those as an empty fleet. A partial list is not a complete
+        enumeration either: an entry that dropped out here would lose its
+        reconciliation grace timer while its sibling kept the tick alive.
         """
         try:
             resp = requests.get(f"{self._provisioner_url}/api/sandboxes", headers=self._auth_headers(), timeout=10)
@@ -506,20 +507,15 @@ class RemoteSandboxBackend(SandboxBackend):
                 raise RuntimeError(f"Provisioner list_running returned non-list sandboxes: {type(sandboxes).__name__}")
 
             infos: list[SandboxInfo] = []
-            for sandbox in sandboxes:
+            for index, sandbox in enumerate(sandboxes):
                 if not isinstance(sandbox, dict):
-                    logger.warning("Provisioner list_running entry is not a dict: %r", type(sandbox))
-                    continue
+                    raise RuntimeError(f"Provisioner list_running entry {index} is not an object: {type(sandbox).__name__}")
 
                 sandbox_id = sandbox.get("sandbox_id")
                 sandbox_url = sandbox.get("sandbox_url")
-                if isinstance(sandbox_id, str) and sandbox_id and isinstance(sandbox_url, str) and sandbox_url:
-                    infos.append(self._sandbox_info(sandbox, sandbox_id))
-                else:
-                    logger.warning("Provisioner list_running entry is missing a usable sandbox_id or sandbox_url")
-
-            if sandboxes and not infos:
-                raise RuntimeError(f"Provisioner list_running returned {len(sandboxes)} unusable sandbox entries")
+                if not (isinstance(sandbox_id, str) and sandbox_id and isinstance(sandbox_url, str) and sandbox_url):
+                    raise RuntimeError(f"Provisioner list_running entry {index} is missing a usable sandbox_id or sandbox_url")
+                infos.append(self._sandbox_info(sandbox, sandbox_id))
 
             logger.info("Provisioner list_running: %d sandbox(es) found", len(infos))
             return infos

@@ -2152,18 +2152,24 @@ def list_sandboxes():
     for svc in services.items:
         sid = (svc.metadata.labels or {}).get("sandbox-id")
         if not sid:
-            continue
+            name = getattr(svc.metadata, "name", "<unknown>")
+            logger.warning("Sandbox Service %s has no sandbox-id label", name)
+            raise HTTPException(status_code=500, detail=f"Sandbox Service {name} has no sandbox-id label")
         sandbox_url = _url_from_service(svc, sid)
         if not sandbox_url:
-            continue
+            logger.warning("Sandbox Service for %s has no usable endpoint", sid)
+            raise HTTPException(status_code=500, detail=f"Sandbox Service for {sid} has no usable endpoint")
         try:
             response = _sandbox_response(sid, sandbox_url)
-        except (ApiException, RuntimeError) as exc:
-            if isinstance(exc, ApiException) and exc.status == 404:
+        except ApiException as exc:
+            if exc.status == 404:
+                # The Service outlived its Pod: that Pod is confirmed absent.
                 continue
-            reason = getattr(exc, "reason", str(exc))
-            logger.warning("Skipping sandbox %s while inspecting shell capacity: %s", sid, reason)
-            continue
+            logger.warning("Failed to inspect sandbox %s: %s", sid, exc.reason)
+            raise HTTPException(status_code=500, detail=f"Failed to inspect sandbox {sid}: {exc.reason}") from exc
+        except RuntimeError as exc:
+            logger.warning("Failed to inspect sandbox %s: %s", sid, exc)
+            raise HTTPException(status_code=500, detail=f"Failed to inspect sandbox {sid}: {exc}") from exc
         sandboxes.append(response)
 
     return {"sandboxes": sandboxes, "count": len(sandboxes)}

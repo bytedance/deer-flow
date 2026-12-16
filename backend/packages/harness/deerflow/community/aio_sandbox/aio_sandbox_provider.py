@@ -793,8 +793,12 @@ class AioSandboxProvider(WarmPoolLifecycleMixin[SandboxInfo], SandboxProvider):
         try:
             current_owner = self._ownership.owner(sandbox_id)
         except OwnershipBackendError as e:
-            # Unknown, not free: fail closed, same as _claim_ownership.
+            # Unknown, not free: fail closed, same as _claim_ownership. The
+            # interval this tick could not observe must not count toward the
+            # grace either, or a store outage can spend a timer that started
+            # while the container was truly unowned.
             logger.warning("Could not read sandbox ownership for %s during reconciliation (deferring adoption): %s", sandbox_id, e)
+            self._unowned_since[sandbox_id] = now
             return False
 
         if current_owner is not None:
@@ -806,6 +810,39 @@ class AioSandboxProvider(WarmPoolLifecycleMixin[SandboxInfo], SandboxProvider):
 
         first_seen = self._unowned_since.setdefault(sandbox_id, now)
         return now - first_seen >= compute_lease_ttl(self._ownership_config)
+
+    def _refresh_grace_after_failed_enumeration(self) -> None:
+        """Recheck grace timers before a failed enumeration tick returns.
+
+        A failed enumeration is not evidence that any container disappeared.
+        Leaving the timers untouched could let one survive while a live peer
+        holds the lease: once that peer's lease lapses, the stale timer would be
+        already spent and this instance would adopt a container the peer is
+        still serving (#4206). An unreadable ownership store is equally no
+        evidence, so its unobserved interval must not count toward the grace.
+        """
+        if not self._ownership.supports_cross_process:
+            return
+
+        now = time.time()
+        for sandbox_id in list(self._unowned_since):
+            try:
+                current_owner = self._ownership.owner(sandbox_id)
+            except Exception as e:
+                # The tick already failed; a store error here must not escape
+                # the handler. Unknown is not free, and the interval was not
+                # observed, so restart the grace.
+                logger.warning(
+                    "Could not read sandbox ownership for %s after a failed enumeration (restarting its grace): %s",
+                    sandbox_id,
+                    e,
+                )
+                self._unowned_since[sandbox_id] = now
+                continue
+            if current_owner is not None:
+                # Owned — by a peer, or already by us. The grace must restart
+                # rather than expire over a lease the owner is still holding.
+                self._unowned_since.pop(sandbox_id, None)
 
     def _replace_incompatible_sandbox(self, info: SandboxInfo, now: float) -> bool:
         """Destroy an incompatible sandbox only after both ownership fences.
@@ -864,6 +901,7 @@ class AioSandboxProvider(WarmPoolLifecycleMixin[SandboxInfo], SandboxProvider):
             running = self._backend.list_running()
         except Exception as e:
             logger.warning(f"Failed to enumerate running containers during reconciliation: {e}")
+            self._refresh_grace_after_failed_enumeration()
             return
 
         # Forget grace timers for containers that no longer exist, so a

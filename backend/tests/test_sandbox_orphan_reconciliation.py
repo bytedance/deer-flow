@@ -23,7 +23,7 @@ from deerflow.community.aio_sandbox.aio_sandbox_provider import (
     SandboxBeingDestroyedError,
     SandboxPolicyReplacementDeferredError,
 )
-from deerflow.community.aio_sandbox.ownership import compute_lease_ttl
+from deerflow.community.aio_sandbox.ownership import OwnershipBackendError, compute_lease_ttl
 from deerflow.community.aio_sandbox.sandbox_info import SandboxInfo
 
 # ── SandboxBackend.list_running() default ────────────────────────────────────
@@ -612,6 +612,136 @@ def test_reconcile_preserves_grace_when_enumeration_fails(monkeypatch):
 
     assert provider._unowned_since == {"ghost": first_seen}
     assert provider._warm_pool == {}
+
+
+def test_failed_enumeration_clears_grace_for_a_live_peers_lease():
+    """A failed tick must not leave a spent grace timer over a live peer's lease.
+
+    The timer starts while the container looks unowned, a peer republishes the
+    lease, and the next enumeration fails. Without the ownership recheck that
+    timer survives; when the store later loses the key, it is already spent and
+    this instance adopts a container the peer is still serving (#4206).
+    """
+    aio_mod = importlib.import_module("deerflow.community.aio_sandbox.aio_sandbox_provider")
+    shared = _make_shared_ownership_store()
+    worker_a = _make_provider_for_reconciliation(worker_id="worker-a", store=shared)
+    worker_b = _make_provider_for_reconciliation(worker_id="worker-b", store=shared)
+    info = SandboxInfo(
+        sandbox_id="live02",
+        sandbox_url="http://localhost:8080",
+        container_name="deer-flow-sandbox-live02",
+        created_at=time.time(),
+    )
+    worker_b._backend.list_running.return_value = [info]
+
+    now = time.time()
+    with patch.object(aio_mod.time, "time", return_value=now):
+        worker_b._reconcile_orphans()
+    assert "live02" in worker_b._unowned_since
+
+    worker_a._publish_ownership("live02")
+    worker_b._backend.list_running.side_effect = RuntimeError("daemon down")
+    with patch.object(aio_mod.time, "time", return_value=now + 60):
+        worker_b._reconcile_orphans()
+
+    assert "live02" not in worker_b._unowned_since, "a failed tick kept a grace timer over a live peer's lease"
+
+    # The store now loses every key. A timer left over from before the failed
+    # tick would already be spent and B would adopt A's live container here.
+    shared._leases.clear()
+    worker_b._backend.list_running.side_effect = None
+    worker_b._backend.list_running.return_value = [info]
+    ttl = compute_lease_ttl(worker_b._ownership_config)
+    with patch.object(aio_mod.time, "time", return_value=now + ttl + 1):
+        worker_b._reconcile_orphans()
+
+    assert "live02" not in worker_b._warm_pool, "a stale timer adopted a container whose lease the store had lost"
+
+
+def test_failed_enumeration_keeps_a_live_peers_replacement_deferred():
+    """The replacement path reads the same timer and must stay fenced too.
+
+    A stale timer would let this instance destroy a peer's live Pod on a policy
+    mismatch, which is the destructive half of the same #4206 window.
+    """
+    aio_mod = importlib.import_module("deerflow.community.aio_sandbox.aio_sandbox_provider")
+    shared = _make_shared_ownership_store()
+    worker_a = _make_provider_for_reconciliation(worker_id="worker-a", store=shared)
+    worker_b = _make_provider_for_reconciliation(worker_id="worker-b", store=shared)
+    info = SandboxInfo(
+        sandbox_id="live03",
+        sandbox_url="http://localhost:8080",
+        container_name="deer-flow-sandbox-live03",
+        created_at=time.time(),
+        requires_replacement=True,
+    )
+    worker_b._backend.list_running.return_value = [info]
+
+    now = time.time()
+    with patch.object(aio_mod.time, "time", return_value=now):
+        worker_b._reconcile_orphans()
+    assert "live03" in worker_b._unowned_since
+    worker_b._backend.destroy.assert_not_called()
+
+    worker_a._publish_ownership("live03")
+    worker_b._backend.list_running.side_effect = RuntimeError("daemon down")
+    with patch.object(aio_mod.time, "time", return_value=now + 60):
+        worker_b._reconcile_orphans()
+
+    shared._leases.clear()
+    worker_b._backend.list_running.side_effect = None
+    worker_b._backend.list_running.return_value = [info]
+    ttl = compute_lease_ttl(worker_b._ownership_config)
+    with patch.object(aio_mod.time, "time", return_value=now + ttl + 1):
+        worker_b._reconcile_orphans()
+
+    worker_b._backend.destroy.assert_not_called()
+    assert "live03" not in worker_b._warm_pool
+
+
+def test_failed_enumeration_restarts_grace_when_ownership_is_unreadable():
+    """Time this instance could not observe must not count toward the grace."""
+    aio_mod = importlib.import_module("deerflow.community.aio_sandbox.aio_sandbox_provider")
+    provider = _make_provider_for_reconciliation(worker_id="worker-a", store=_make_shared_ownership_store())
+    provider._backend.list_running.side_effect = RuntimeError("daemon down")
+    first_seen = time.time() - 100
+    provider._unowned_since["ghost"] = first_seen
+    provider._ownership.owner = MagicMock(side_effect=OwnershipBackendError("ownership store down"))
+
+    now = time.time()
+    with patch.object(aio_mod.time, "time", return_value=now):
+        provider._reconcile_orphans()
+
+    assert provider._unowned_since == {"ghost": now}
+    assert provider._unowned_since["ghost"] > first_seen
+
+
+def test_successful_enumeration_restarts_grace_when_ownership_is_unreadable():
+    """A readable enumeration still observes nothing if the store cannot answer.
+
+    Without this, a store outage can spend a timer that started while the
+    container was truly unowned. When the store recovers empty, the next tick
+    sees a spent timer and adopts a container whose live owner could not renew.
+    """
+    aio_mod = importlib.import_module("deerflow.community.aio_sandbox.aio_sandbox_provider")
+    provider = _make_provider_for_reconciliation(worker_id="worker-a", store=_make_shared_ownership_store())
+    info = SandboxInfo(
+        sandbox_id="unknown3",
+        sandbox_url="http://localhost:8080",
+        container_name="deer-flow-sandbox-unknown3",
+        created_at=time.time(),
+    )
+    provider._backend.list_running.return_value = [info]
+    first_seen = time.time() - 100
+    provider._unowned_since[info.sandbox_id] = first_seen
+    provider._ownership.owner = MagicMock(side_effect=OwnershipBackendError("ownership store down"))
+
+    now = time.time()
+    with patch.object(aio_mod.time, "time", return_value=now):
+        provider._reconcile_orphans()
+
+    assert provider._unowned_since == {info.sandbox_id: now}
+    assert provider._unowned_since[info.sandbox_id] > first_seen
 
 
 def test_reconcile_no_running_containers(tmp_path):
@@ -1550,6 +1680,15 @@ def test_adoption_grace_restarts_when_a_live_owner_republishes():
 
     # A republishes mid-grace (its renewal tick re-establishing a lapsed lease).
     worker_a._publish_ownership("live01")
+
+    # A failed enumeration during that lease must also clear B's timer: the
+    # tick observed no containers, but it proves nothing about this one.
+    worker_b._backend.list_running.side_effect = RuntimeError("daemon down")
+    with patch.object(aio_mod.time, "time", return_value=now + 30):
+        worker_b._reconcile_orphans()
+    assert "live01" not in worker_b._unowned_since, "a failed tick kept the pre-republish grace timer"
+    worker_b._backend.list_running.side_effect = None
+    worker_b._backend.list_running.return_value = [info]
 
     with patch.object(aio_mod.time, "time", return_value=now + ttl + 1):
         worker_b._reconcile_orphans()
