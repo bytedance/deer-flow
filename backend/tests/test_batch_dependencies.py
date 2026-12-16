@@ -343,3 +343,31 @@ async def test_paused_batch_propagates_capped_result_without_another_poll(repo, 
         assert rows[3]["status"] == "pending"
     followups = await repo.claim_continuations(now=datetime.now(UTC), lease_owner="lead", lease_seconds=120)
     assert [entry["id"] for entry in followups] == ([] if independent else ["batch"])
+
+
+@pytest.mark.asyncio
+async def test_capped_result_fails_descendants_but_outage_pause_holds_followup_until_resume(repo):
+    items = [{"key": "a", "prompt": "Read A"}, {"key": "b", "prompt": "Use A", "depends_on": ["a"]}, {"key": "d", "prompt": "Use B", "depends_on": ["b"]}]
+    items.extend({"key": key, "prompt": key} for key in ("x", "y", "z"))
+    await create(repo, items, max_live_items=4, max_running_items=4, continuation={"prompt": "Summarize"})
+    now = datetime.now(UTC)
+    running = {item["item_key"]: item for item in await claim(repo, now=now, limit=4)}
+    # Three independent attempts exhaust their budgets while A is still running.
+    for key in ("x", "y", "z"):
+        assert await repo.requeue_item_after_provider_outage(running[key]["id"], lease_owner="worker", error="Unavailable", now=now, refund_attempt=False)
+    paused = await repo.get_batch("batch", user_id="owner")
+    assert paused["status"] == "paused" and paused["pause_reason"]
+
+    assert await finish(repo, running["a"], stop_reason="turn_capped")
+    batch = await repo.get_batch("batch", user_id="owner")
+    rows = await repo.list_items("batch", user_id="owner")
+    assert {row["item_key"] for row in rows if row["status"] == "failed"} == {"b", "d", "x", "y", "z"}
+    assert batch["counts"]["succeeded"] == 1
+    assert batch["status"] == "paused" and batch["completed_at"] is None
+    assert batch["pause_reason"] == paused["pause_reason"]
+    assert await repo.claim_continuations(now=datetime.now(UTC), lease_owner="lead", lease_seconds=120) == []
+
+    resumed = await repo.resume_batch("batch", user_id="owner")
+    assert resumed["status"] == "completed" and resumed["completed_at"] is not None
+    (followup,) = await repo.claim_continuations(now=datetime.now(UTC), lease_owner="lead", lease_seconds=120)
+    assert followup["id"] == "batch"
