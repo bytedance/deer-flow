@@ -41,6 +41,7 @@ from test_hitl_approval_api import (  # noqa: F401
 from deerflow.agents.lead_agent.agent import _insert_hitl_approval_middleware
 from deerflow.approvals.middleware import ToolApprovalMiddleware
 from deerflow.approvals.policy import action_fingerprint, effective_outcome, resolve_mode, tool_descriptor
+from deerflow.approvals.protocol import legacy_rejection
 from deerflow.approvals.reviewer import review_operation
 from deerflow.approvals.runtime import ApprovalRuntime
 from deerflow.approvals.store import ApprovalConflict, ApprovalStore
@@ -363,6 +364,30 @@ async def test_changed_async_implementation_requires_fresh_grant():
     result = await graph(new).ainvoke({"messages": [("user", "write original")]}, config, context=context)
     assert result.get("__interrupt__") and calls == ["old"]
     await bridge.close()
+
+
+@pytest.mark.asyncio
+async def test_legacy_rejection_is_bound_to_the_exact_waiting_pause():
+    action = {"request_id": "request", "tool_name": "write_file", "tool_call_id": None, "args_summary": {"path": "original"}}
+    payload = {"kind": "hitl_approval", "version": 1, "request_id": "request", "pending_tool_call_ids": [None], "actions": [action]}
+    original = legacy_rejection(payload)
+    assert original is not None
+    for version in (True, 1.0, 2, None):
+        assert legacy_rejection({**payload, "version": version}) is None
+    assert legacy_rejection({**payload, "actions": []}) is None
+    assert legacy_rejection({**payload, "actions": [{**action, "tool_call_id": "different"}]}) is None
+
+    store = MemoryRunStore()
+    manager = RunManager(store=store)
+    changed = {**payload, "actions": [{**action, "args_summary": {"path": "different"}}]}
+    paused = await manager.create_or_reject("thread", metadata={"hitl_approval": changed})
+    await manager.set_status(paused.run_id, RunStatus.waiting_for_input)
+    assert await manager.mark_approval_answered("thread", expected_request_ids=original) is None
+    assert (await store.get(paused.run_id))["metadata"]["hitl_approval"] == changed
+    current = legacy_rejection(changed)
+    assert current is not None
+    assert await manager.mark_approval_answered("thread", expected_request_ids=current)
+    assert await manager.mark_approval_answered("thread", expected_request_ids=current) is None
 
 
 @pytest.mark.anyio

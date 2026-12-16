@@ -1542,6 +1542,10 @@ def _assemble_lead_agent(
         authorization_provider=_authz_provider,
     )
     _insert_hitl_approval_middleware(middlewares, final_tools, resolved_app_config, supports_resume=not (config.get("context") or {}).get("_hitl_disabled_resume_escape", False), model_name=model_name)
+    if (config.get("context") or {}).get("_legacy_approval_rejection"):
+        from deerflow.approvals.middleware import HitlApprovalMiddleware
+
+        middlewares.append(HitlApprovalMiddleware())
     system_prompt = apply_prompt_template(
         subagent_enabled=subagent_enabled,
         max_concurrent_subagents=max_concurrent_subagents,

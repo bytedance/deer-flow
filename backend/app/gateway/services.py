@@ -59,6 +59,7 @@ from deerflow.agents.middlewares.tool_output_budget_middleware import TOOL_OUTPU
 from deerflow.agents.middlewares.tool_receipt import TOOL_RECEIPT_KEY, TOOL_RECEIPT_LEDGER_KEY
 from deerflow.agents.middlewares.tool_transform_meta import TOOL_TRANSFORMS_KEY
 from deerflow.agents.middlewares.view_image_middleware import _IMAGE_CONTEXT_MESSAGE_MARKER_KEY
+from deerflow.approvals.protocol import ApprovalIdentity, LegacyRejection
 from deerflow.computer.middleware import COMPUTER_OBSERVATION_MARKER_KEY, COMPUTER_OBSERVATION_SNAPSHOT_ID_KEY
 from deerflow.config.agents_config import load_agent_config
 from deerflow.config.app_config import AppConfig, get_app_config
@@ -2728,7 +2729,7 @@ async def start_run_reporting_reuse(
     admission_run_id: str | None = None
     producer_lease_started = False
     producer_lease_handed_off = False
-    validated_approval_request_ids: dict[str, str] | None = None
+    validated_approval_request_ids: ApprovalIdentity | None = None
 
     disconnect = DisconnectMode.cancel if body.on_disconnect == "cancel" else DisconnectMode.continue_
 
@@ -2841,6 +2842,8 @@ async def start_run_reporting_reuse(
                     enabled=app_config.hitl_approval.enabled,
                     body=body,
                 )
+                if isinstance(validated_approval_request_ids, LegacyRejection):
+                    run_ctx = replace(run_ctx, legacy_approval_rejection=True)
                 resume_map = getattr(validated_approval_request_ids, "resume_map", None)
                 if isinstance(resume_map, dict):
                     graph_input = Command(resume=resume_map)
@@ -3484,7 +3487,7 @@ async def start_run_reporting_reuse(
                 answered_approval = None
                 try:
                     if command and command.get("resume") is not None:
-                        from app.gateway.hitl_approval import _all_reject, _responses_of, current_approval_request_ids, mark_approval_answered
+                        from app.gateway.hitl_approval import _all_reject, _responses_of, current_approval_request_ids, has_waiting_for_input_run, mark_approval_answered
 
                         responses = _responses_of(command)
                         answered_approval = await mark_approval_answered(
@@ -3493,7 +3496,8 @@ async def start_run_reporting_reuse(
                             expected_request_ids=(validated_approval_request_ids if responses is not None else None),
                         )
                         if answered_approval is None and responses is not None:
-                            if not _all_reject(responses):
+                            # A different waiting row is a lost compare-and-swap, even if the old checkpoint is still visible.
+                            if not _all_reject(responses) or (isinstance(validated_approval_request_ids, LegacyRejection) and await has_waiting_for_input_run(request, thread_id)):
                                 # Competing or stale approvals fail closed.
                                 raise HTTPException(status_code=409, detail={"code": "no_pending_approval", "message": "No resumable pause exists for this thread"})
                             # A crashed attempt may have consumed the run row while

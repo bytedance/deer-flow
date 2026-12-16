@@ -699,6 +699,7 @@ _SERVER_OWNED_RUNTIME_CONTEXT_KEYS: Final[frozenset[str]] = (
             "__run_input_control",
             "__tool_approval_runtime",
             "_hitl_disabled_resume_escape",
+            "_legacy_approval_rejection",
             THREAD_INCARNATION_CONTEXT_KEY,
             THREAD_INCARNATION_METADATA_GUARD_KEY,
             "is_subagent",
@@ -835,6 +836,7 @@ class RunContext:
     scheduled_task_runtime: Mapping[str, Any] | None = field(default=None)
     # Host-only preflight under durable run ownership; failures reject execution.
     verify_artifacts: Any | None = field(default=None)
+    legacy_approval_rejection: bool = False
 
 
 def _install_runtime_context(config: dict, runtime_context: dict[str, Any]) -> None:
@@ -1521,12 +1523,12 @@ async def run_agent(
         # manually here because we drive the graph through ``agent.astream(config=...)``
         # without passing the official ``context=`` parameter.
         hitl_app_config = ctx.app_config
-        all_reject_hitl_resume = _is_all_reject_hitl_resume(graph_input)
+        all_reject_hitl_resume = ctx.legacy_approval_rejection or _is_all_reject_hitl_resume(graph_input)
         if hitl_app_config is None and all_reject_hitl_resume:
             hitl_app_config = get_app_config()
         hitl_config = getattr(hitl_app_config, "hitl_approval", None)
         hitl_resume_escape = hitl_config is not None and not hitl_config.enabled and all_reject_hitl_resume
-        hitl_resume_actions = await _pending_hitl_resume_actions(checkpointer, checkpoint_config, graph_input)
+        hitl_resume_actions = [] if ctx.legacy_approval_rejection else await _pending_hitl_resume_actions(checkpointer, checkpoint_config, graph_input)
         hitl_resume_calls = _hitl_action_calls(hitl_resume_actions)
         if journal is not None and hitl_resume_calls:
             journal.adopt_resumed_tool_calls(hitl_resume_calls)
@@ -1551,6 +1553,8 @@ async def run_agent(
         # A disabled all-reject escape still needs the HITL hook to consume the
         # pending interrupt. The assembly marker makes that hook deny rather
         # than pause again; all other runs cannot inject this internal mode.
+        if ctx.legacy_approval_rejection:
+            runtime_ctx["_legacy_approval_rejection"] = True
         runtime_ctx.pop("_hitl_disabled_resume_escape", None)
         if hitl_resume_escape:
             runtime_ctx["_hitl_disabled_resume_escape"] = True

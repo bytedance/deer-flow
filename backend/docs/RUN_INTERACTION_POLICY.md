@@ -74,10 +74,26 @@ rejection note instead of pausing, so the tool is never executed and the thread
 stays usable. The same uniqueness rule applies when a call is denied by result:
 answering a denial `ToolMessage` also answers any other call that shares its id,
 so a shared id is stripped rather than answered, and the next request cannot
-carry the id twice. A pause stored by an older release with a null or duplicated
-id is **not** cleared by this: every resume, including all-reject, is still
-rejected, so continue the work in a new thread. In-place recovery is tracked in
-[#8071](https://github.com/bytedance/deer-flow/issues/8071).
+carry the id twice.
+
+Recovery for a stored version 1 `hitl_approval` with a null or duplicated
+`tool_call_id` is API-only. The web approval card cannot address these calls.
+As the thread owner, use the authenticated Gateway API to reject the whole turn.
+
+1. Read `GET /api/threads/{thread_id}` and find the single pending approval in
+   `interrupts[task_id][0].value`. Use each entry in `actions` in its original
+   order. Copy both `request_id` and `tool_call_id` exactly, including nulls
+   and repeated IDs.
+2. Send `POST /api/threads/{thread_id}/runs` with one `reject` per action.
+   Omit checkpoint selectors. For a single null ID, the body looks like this.
+
+   ```json
+   {"command":{"resume":{"responses":[{"request_id":"<action request_id>","tool_call_id":null,"option_id":"reject"}]}}}
+   ```
+
+3. Wait for the run to succeed before continuing in the same thread. Recovery
+   discards all tool calls from the paused assistant message without executing
+   them, even if approvals have since been disabled.
 
 `waiting_for_input` is not terminal success or failure. Goals, delivery checks,
 batch continuation and edit-replay rollback must preserve a native pause. New runs

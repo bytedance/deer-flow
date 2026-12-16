@@ -18,6 +18,7 @@ from typing import TYPE_CHECKING, Any
 
 from sqlalchemy.exc import IntegrityError as SAIntegrityError
 
+from deerflow.approvals.protocol import ApprovalIdentity, legacy_rejection
 from deerflow.runtime.events.terminal import RecoveryTerminalPublisher
 from deerflow.runtime.keyed_lock import AsyncKeyedLockTable
 from deerflow.runtime.run_origin import origin_kind_of
@@ -250,10 +251,12 @@ class TerminalCommitProof:
     goal_verdict: dict[str, Any] | None
 
 
-def _approval_request_ids(metadata: Mapping[str, Any]) -> dict[str, str] | None:
+def _approval_request_ids(metadata: Mapping[str, Any]) -> ApprovalIdentity | None:
     payload = metadata.get("hitl_approval")
     if not isinstance(payload, Mapping) or not isinstance(payload.get("actions"), list):
         return None
+    if legacy := legacy_rejection(payload):
+        return legacy
     request_ids: dict[str, str] = {}
     for action in payload["actions"]:
         if not isinstance(action, Mapping):
@@ -1647,7 +1650,7 @@ class RunManager:
             )
         return persisted
 
-    async def mark_approval_answered(self, thread_id: str, *, expected_request_ids: dict[str, str] | None = None) -> ApprovalAnswerHandle | None:
+    async def mark_approval_answered(self, thread_id: str, *, expected_request_ids: ApprovalIdentity | None = None) -> ApprovalAnswerHandle | None:
         """Atomically answer the validated pause; return ``None`` for a stale response or another winner."""
         records = await self.list_by_thread(thread_id, limit=5)
         record = next((item for item in records if item.status == RunStatus.waiting_for_input), None)

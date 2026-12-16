@@ -1,6 +1,42 @@
 """Shared approval batching and resume normalization, including legacy pauses."""
 
 from collections.abc import Mapping
+from dataclasses import dataclass
+
+from deerflow.approvals.policy import digest
+
+
+@dataclass(frozen=True)
+class LegacyRejection:
+    """Bind a reject-only recovery to the entire pause when no ID map exists."""
+
+    fingerprint: str
+
+
+ApprovalIdentity = dict[str, str] | LegacyRejection
+
+
+def legacy_rejection(payload: Mapping) -> LegacyRejection | None:
+    if payload.get("kind") != "hitl_approval" or type(payload.get("version")) is not int or payload["version"] != 1:
+        return None
+    ids, actions = payload.get("pending_tool_call_ids"), payload.get("actions")
+    if not isinstance(ids, list) or not ids or not isinstance(actions, list) or len(ids) != len(actions):
+        return None
+    if any(key is not None and not isinstance(key, str) for key in ids):
+        return None
+    if None not in ids and len(set(ids)) == len(ids):
+        return None
+    if not isinstance(payload.get("request_id"), str) or not payload["request_id"]:
+        return None
+    for key, action in zip(ids, actions, strict=True):
+        if not isinstance(action, Mapping) or "tool_call_id" not in action or action["tool_call_id"] != key:
+            return None
+        if not all(isinstance(action.get(field), str) and action[field] for field in ("request_id", "tool_name")):
+            return None
+    try:
+        return LegacyRejection(digest(payload))
+    except (TypeError, ValueError, RecursionError):
+        return None
 
 
 def approval_responses(resume):
