@@ -173,20 +173,32 @@ function detailRequests() {
 // Keep the component, query hooks, report renderer and citation dialogs real.
 // Only the HTTP boundary and unrelated worker capability are replaced.
 describe("stored batch result review", () => {
-  for (const [locale, report, checks, counts] of [
+  for (const [locale, report, checks, counts, noChecks] of [
     [
       "en-US",
       "Subagent report",
       "Acceptance checks",
       "1 passed · 1 failed · 1 unverified",
+      "No checks recorded",
     ],
     [
       "zh-CN",
       "子智能体报告",
       "验收检查",
       "通过 1 项 · 未通过 1 项 · 未验证 1 项",
+      "未记录验收条件",
     ],
   ] as const) {
+    it(`shows only what was recorded when both check fields are null in ${locale}`, async () => {
+      compactItem = {
+        ...item,
+        acceptance_criteria: null,
+        acceptance_verdict: null,
+      };
+      await openItems(locale);
+      expect(screen.getByText(noChecks)).toBeDefined();
+    });
+
     it(`separates run status, report and checks in the ${locale} list without fetching details`, async () => {
       compactItem = {
         ...item,
@@ -240,7 +252,7 @@ describe("stored batch result review", () => {
 
   it.each([
     [{}, "Check data unavailable"],
-    [{ acceptance_criteria: null }, "No checks specified"],
+    [{ acceptance_criteria: null }, "No checks recorded"],
     [
       { acceptance_criteria: ["saved"], acceptance_verdict: null },
       "0 passed · 0 failed · 1 unverified",

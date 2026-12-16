@@ -1226,7 +1226,7 @@ export const enUS: Translations = {
     subagentReport: "Subagent report",
     acceptanceChecks: "Acceptance checks",
     checksHint: "Checks cover execution, not the accuracy of the report.",
-    noChecks: "No checks specified",
+    noChecks: "No checks recorded",
     checksUnavailable: "Check data unavailable",
     checkCounts: (passed, failed, unverified) =>
       `${passed} passed · ${failed} failed · ${unverified} unverified`,

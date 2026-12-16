@@ -1140,7 +1140,7 @@ export const zhCN: Translations = {
     subagentReport: "子智能体报告",
     acceptanceChecks: "验收检查",
     checksHint: "检查只反映执行情况，不代表报告内容准确。",
-    noChecks: "未指定验收条件",
+    noChecks: "未记录验收条件",
     checksUnavailable: "暂无验收数据",
     checkCounts: (passed, failed, unverified) =>
       `通过 ${passed} 项 · 未通过 ${failed} 项 · 未验证 ${unverified} 项`,
