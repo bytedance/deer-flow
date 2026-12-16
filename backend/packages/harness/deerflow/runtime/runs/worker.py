@@ -99,7 +99,7 @@ from deerflow.runtime.goal import (
     wake_goal_after_external_wait,
     write_thread_goal,
 )
-from deerflow.runtime.goal_progress import observe_goal_operations
+from deerflow.runtime.goal_progress import observe_goal_operations, starts_goal_turn
 from deerflow.runtime.keyed_lock import AsyncKeyedLockTable
 from deerflow.runtime.run_origin import origin_kind_of
 from deerflow.runtime.runs.schemas import GOAL_RUN_HARD_STOP_REASONS
@@ -1365,6 +1365,7 @@ async def run_agent(
                 run_id=run_id,
                 thread_id=thread_id,
                 event_store=event_store,
+                admitted_messages=_graph_input_messages(graph_input),
                 track_token_usage=getattr(run_events_config, "track_token_usage", True),
                 user_id=record.user_id,
                 progress_reporter=lambda snapshot: run_manager.update_run_progress(run_id, **snapshot),
@@ -1759,7 +1760,7 @@ async def run_agent(
                 raise
 
         if scheduled_goal is None:
-            await _clear_stale_scheduled_goal(record=record, run_manager=run_manager, bridge=bridge, checkpointer=checkpointer)
+            await _clear_stale_scheduled_goal(record=record, run_manager=run_manager, bridge=bridge, checkpointer=checkpointer, accessor=accessor)
 
         # Full-mode replay keeps its historical message fork, but the owner's
         # current goal and budget must win. Read after scheduled-goal preflight
@@ -2387,6 +2388,19 @@ async def run_agent(
                 # crash window where a terminal run could otherwise outlive its receipt.
                 # A fenced worker leaves receipt recovery to the peer that claimed it.
                 if not record.ownership_lost and journal is not None:
+                    if journal.has_unrecorded_prompt:
+                        try:
+                            paused = record.status == RunStatus.waiting_for_input
+                            # Static breakpoints can finish with success and no
+                            # interrupt payload. Check this invocation's pinned
+                            # checkpoint without changing the run's outcome.
+                            if record.status == RunStatus.success and (interrupt_before or interrupt_after) and accessor is not None and record.final_checkpoint_id:
+                                snapshot = await accessor.aget({"configurable": {"thread_id": thread_id, "checkpoint_ns": "", "checkpoint_id": record.final_checkpoint_id}})
+                                paused = bool(snapshot.next)
+                            if paused and not record.ownership_lost:
+                                journal.record_initial_prompt(_graph_input_messages(graph_input))
+                        except Exception:
+                            logger.warning("Failed to journal the paused prompt for run %s", run_id, exc_info=True)
                     if record.status == RunStatus.interrupted and partial_assistant_response is not None:
                         journal.record_interrupted_ai_responses(partial_assistant_response.messages())
                     try:
@@ -2445,7 +2459,7 @@ async def run_agent(
                     # active through cleanup so a peer's next user turn cannot
                     # inherit this goal. Ordinary goals retain terminal-first cleanup.
                     cleanup_task = asyncio.create_task(
-                        _clear_scheduled_goal(goal=scheduled_goal, record=record, run_manager=run_manager, bridge=bridge, checkpointer=checkpointer, owned_admission=True, invocation_id=invocation_id),
+                        _clear_scheduled_goal(goal=scheduled_goal, record=record, run_manager=run_manager, bridge=bridge, checkpointer=checkpointer, owned_admission=True, invocation_id=invocation_id, accessor=accessor),
                         name=f"scheduled-goal-cleanup-{run_id}",
                     )
                     try:
@@ -2848,7 +2862,17 @@ async def _install_scheduled_goal(*, checkpointer: Any, accessor: CheckpointStat
         await write_thread_goal(checkpointer, thread_id, goal, as_node="scheduled_goal", create_if_missing=True, expected_checkpoint_id=_checkpoint_id(checkpoint))
 
 
-async def _clear_scheduled_goal(*, goal: GoalState, record: RunRecord, run_manager: RunManager, bridge: StreamBridge | None, checkpointer: Any, owned_admission: bool = False, invocation_id: str | None = None) -> None:
+async def _clear_scheduled_goal(
+    *,
+    goal: GoalState,
+    record: RunRecord,
+    run_manager: RunManager,
+    bridge: StreamBridge | None,
+    checkpointer: Any,
+    owned_admission: bool = False,
+    invocation_id: str | None = None,
+    accessor: CheckpointStateAccessor | None = None,
+) -> None:
     """Release only this occurrence's goal under a real run/checkpoint slot."""
     try:
         reservation = _checkpoint_thread_lock(record.thread_id) if owned_admission else run_manager.reserve_thread_operation(record.thread_id, kind=ThreadOperationKind.checkpoint_write, user_id=record.user_id)
@@ -2861,7 +2885,9 @@ async def _clear_scheduled_goal(*, goal: GoalState, record: RunRecord, run_manag
             values = await write_thread_goal(checkpointer, record.thread_id, None, as_node="scheduled_goal", expected_checkpoint_id=_checkpoint_id(checkpoint))
             await _pin_run_checkpoint(record, checkpointer, invocation_id)
             if bridge is not None:
-                await bridge.publish(record.run_id, "values", serialize(values, mode="values"))
+                published_values = await _materialized_goal_checkpoint_values(accessor=accessor, thread_id=record.thread_id, fallback_values=values)
+                if published_values is not None:
+                    await bridge.publish(record.run_id, "values", serialize(published_values, mode="values"))
     except (GoalWriteConflict, ConflictError):
         return
 
@@ -2888,7 +2914,7 @@ async def clear_recovered_scheduled_goal(record: RunRecord, *, run_manager: RunM
         logger.warning("Unable to remove recovered scheduled goal for run %s; preserving it for guarded worker preflight", record.run_id, exc_info=True)
 
 
-async def _clear_stale_scheduled_goal(*, record: RunRecord, run_manager: RunManager, bridge: StreamBridge, checkpointer: Any) -> None:
+async def _clear_stale_scheduled_goal(*, record: RunRecord, run_manager: RunManager, bridge: StreamBridge, checkpointer: Any, accessor: CheckpointStateAccessor | None = None) -> None:
     """Before a new turn, remove a provably terminal predecessor's goal only."""
     if checkpointer is None or not record.user_id:
         return
@@ -2915,7 +2941,9 @@ async def _clear_stale_scheduled_goal(*, record: RunRecord, run_manager: RunMana
             return
         try:
             values = await write_thread_goal(checkpointer, record.thread_id, None, as_node="scheduled_goal_recovery", expected_checkpoint_id=_checkpoint_id(checkpoint))
-            await bridge.publish(record.run_id, "values", serialize(values, mode="values"))
+            published_values = await _materialized_goal_checkpoint_values(accessor=accessor, thread_id=record.thread_id, fallback_values=values)
+            if published_values is not None:
+                await bridge.publish(record.run_id, "values", serialize(published_values, mode="values"))
         except GoalWriteConflict:
             return
 
@@ -2977,7 +3005,9 @@ async def _clear_completed_goal(
                 outcome=build_goal_outcome(candidate.goal, candidate.evaluation, reply_message_id=latest_visible_assistant_message_id(messages)),
             )
             await _pin_run_checkpoint(record, checkpointer, invocation_id)
-            await bridge.publish(record.run_id, "values", serialize(values, mode="values"))
+            published_values = await _materialized_goal_checkpoint_values(accessor=accessor, thread_id=record.thread_id, fallback_values=values)
+            if published_values is not None:
+                await bridge.publish(record.run_id, "values", serialize(published_values, mode="values"))
     except GoalWriteConflict:
         logger.debug("Skipping goal completion for run %s: checkpoint changed before the goal write", record.run_id)
         return
@@ -3050,13 +3080,13 @@ def _has_durable_goal_turn_receipt(checkpoint_tuple: Any, messages: list[Any]) -
         return False
     if getattr(checkpoint_tuple, "pending_writes", None):
         return False
-    visible_messages = []
-    for message in messages:
+    for message in reversed(messages):
+        # Hidden continuations and non-text input also begin a new turn.
+        if starts_goal_turn(message):
+            return False
         if _is_visible_message(message) and message_to_text(message).strip():
-            visible_messages.append(message)
-    if not visible_messages:
-        return False
-    return _message_type(visible_messages[-1]) == "ai"
+            return _message_type(message) == "ai"
+    return False
 
 
 def _ends_on_human_input_request(messages: list[Any]) -> bool:
@@ -3104,6 +3134,7 @@ async def _persist_goal_evaluation(
     stand_down_reason: str | None = None,
     evidence_signature: str = "",
     operation_progress: dict[str, Any] | None = None,
+    accessor: CheckpointStateAccessor | None = None,
 ) -> GoalState | None:
     try:
         async with goal_thread_lock(thread_id):
@@ -3142,7 +3173,9 @@ async def _persist_goal_evaluation(
                 as_node="goal_evaluator",
                 expected_checkpoint_id=expected_checkpoint_id,
             )
-        await bridge.publish(run_id, "values", serialize(values, mode="values"))
+            published_values = await _materialized_goal_checkpoint_values(accessor=accessor, thread_id=thread_id, fallback_values=values)
+        if published_values is not None:
+            await bridge.publish(run_id, "values", serialize(published_values, mode="values"))
         return updated_goal
     except GoalWriteConflict:
         return None
@@ -3244,6 +3277,7 @@ async def _prepare_goal_continuation_input(
             stand_down_reason=stand_down_reason,
             evidence_signature=evidence_signature,
             operation_progress=operation_progress,
+            accessor=accessor,
         )
         if updated is not None and verdict_callback is not None:
             verdict_callback(updated, evaluation, stand_down_reason)
@@ -3461,6 +3495,23 @@ def _is_edit_replay_run(record: RunRecord) -> bool:
 async def _ensure_finalizing_before_edit_failure(run_manager: RunManager, record: RunRecord) -> None:
     if _is_edit_replay_run(record) and not record.finalizing:
         await run_manager.set_finalizing(record.run_id, True)
+
+
+async def _materialized_goal_checkpoint_values(
+    *,
+    accessor: CheckpointStateAccessor | None,
+    thread_id: str,
+    fallback_values: dict[str, Any],
+) -> dict[str, Any] | None:
+    if accessor is None:
+        return fallback_values
+    try:
+        snapshot = await accessor.aget({"configurable": {"thread_id": thread_id, "checkpoint_ns": ""}})
+    except Exception:
+        logger.warning("Could not materialize goal checkpoint values for thread %s; skipping values frame", thread_id, exc_info=True)
+        return None
+    snapshot_values = getattr(snapshot, "values", None)
+    return snapshot_values if isinstance(snapshot_values, dict) else None
 
 
 async def _publish_restored_checkpoint_values(

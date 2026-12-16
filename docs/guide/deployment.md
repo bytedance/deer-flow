@@ -311,7 +311,9 @@ See [CONTRIBUTING.md](../../CONTRIBUTING.md) for detailed Docker development gui
 Keep `config.yaml`, `.env`, and `extensions_config.json`. Stop the services you
 currently use, run `git pull --ff-only`, then start the same mode again. Do not run
 `make config` or `make docker-init` again for a routine source upgrade. If the new
-version requires configuration changes, run `make config-upgrade` before restarting.
+version requires configuration changes, run `make config-upgrade` before restarting
+(on a Docker-only checkout without `backend/.venv`, run `cd backend && uv sync --locked`
+first because `make config-upgrade` uses the host backend environment).
 See [Operations and Troubleshooting](../../frontend/src/content/en/application/operations-and-troubleshooting.mdx#upgrading-an-existing-checkout)
 for the commands for each mode.
 

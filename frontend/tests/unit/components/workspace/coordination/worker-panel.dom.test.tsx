@@ -41,6 +41,11 @@ import {
   ThreadWorkersTrigger,
 } from "@/components/workspace/coordination/session-relations-card";
 import { WorkerThreadPanel } from "@/components/workspace/coordination/worker-thread-panel";
+import { InputBox } from "@/components/workspace/input-box";
+import {
+  readReferenceEditor,
+  referenceToken,
+} from "@/components/workspace/mentions/inline-references";
 import { MessageList as RealMessageList } from "@/components/workspace/messages/message-list";
 import { ArtifactDraftsProvider } from "@/core/artifacts/draft-context";
 import {
@@ -118,6 +123,7 @@ rs.mock("@/core/auth/AuthProvider", () => ({
 rs.mock("@/core/threads/hooks", () => ({
   threadHistoryQueryKey: (id: string) => ["thread-messages", id],
   useThreadMetadata: () => ({ isLoading: false }),
+  useInfiniteThreads: () => ({ isPending: false }),
   useThreadStream: (options: unknown) => {
     mocks.stream(options);
     return {
@@ -143,6 +149,12 @@ rs.mock("@/components/workspace/messages", () => ({
       <div>Worker messages</div>
     );
   },
+}));
+rs.mock("@/core/models/hooks", () => ({
+  useModels: () => ({ models: [], isLoading: false, isFetching: false }),
+}));
+rs.mock("@/core/skills/hooks", () => ({
+  useSkills: () => ({ skills: [], isLoading: false, isFetching: false }),
 }));
 rs.mock("@/core/api/fetcher", () => ({
   fetch: async (url: string, init: RequestInit) => {
@@ -1096,6 +1108,155 @@ it("switches between the worker and sidecar in ChatBox's mobile sheet", async ()
   expect(await screen.findByRole("heading", { name: "Sidecar" })).toBeDefined();
 });
 
+function MainComposer({ initialValue }: { initialValue?: string }) {
+  return (
+    <div data-testid="main-composer">
+      <PromptInputProvider>
+        <InputBox
+          threadId="parent"
+          initialValue={initialValue}
+          status="ready"
+          context={{ mode: "flash" } as never}
+        />
+      </PromptInputProvider>
+    </div>
+  );
+}
+
+it("references from the relation row without opening the panel and inserts only once", () => {
+  const task = worker("Review", "succeeded");
+  const onOpen = rs.fn();
+  render(
+    <Providers>
+      <WorkerPanelProvider tasks={[task]} onOpen={onOpen}>
+        <SessionRelationsCard />
+        <MainComposer initialValue="Check this" />
+      </WorkerPanelProvider>
+    </Providers>,
+  );
+  const quick = screen.getByRole("button", {
+    name: "Reference Review in main chat",
+  });
+  expect(quick.closest("button button")).toBeNull();
+  fireEvent.click(quick);
+  fireEvent.click(quick);
+  const editor = screen.getByRole("textbox");
+  expect(document.activeElement).toBe(editor);
+  expect(readReferenceEditor(editor)).toBe(
+    `Check this ${referenceToken("worker", "Review", "Review")} `,
+  );
+  expect(screen.getAllByTestId("worker-reference-chip")).toHaveLength(1);
+  expect(onOpen).not.toHaveBeenCalled();
+});
+
+it("disables the relation reference shortcut when the chat is a managed worker", () => {
+  const task = worker("Review", "succeeded");
+  const tree = (allowWorkerReferences: boolean) => (
+    <Providers>
+      <ChatBox
+        threadId="coord-worker-meeting"
+        workerTasks={[task]}
+        allowWorkerReferences={allowWorkerReferences}
+      >
+        <MainComposer />
+      </ChatBox>
+    </Providers>
+  );
+  const view = render(tree(true));
+  expect(
+    screen.getByRole("button", { name: "Reference Review in main chat" }),
+  ).toBeTruthy();
+  view.rerender(tree(false));
+  expect(
+    screen.queryByRole("button", { name: "Reference Review in main chat" }),
+  ).toBeNull();
+});
+
+it("references at the last caret while keeping the worker follow-up draft separate", () => {
+  const task = worker("Review", "succeeded");
+  render(
+    <Providers>
+      <WorkerPanelProvider tasks={[task]} onOpen={() => undefined}>
+        <ThreadWorkersTrigger />
+        <Selection />
+        <MainComposer />
+        <WorkerThreadPanel />
+      </WorkerPanelProvider>
+    </Providers>,
+  );
+  const main = screen.getByTestId("main-composer");
+  const textarea = main.querySelector("textarea")!;
+  textarea.focus();
+  fireEvent.change(textarea, {
+    target: { value: "See next", selectionStart: 4, selectionEnd: 4 },
+  });
+  fireEvent.click(screen.getByRole("button", { name: "Session relations" }));
+  fireEvent.click(screen.getByRole("button", { name: "Continue this worker" }));
+  const workerInput = screen.getByRole<HTMLTextAreaElement>("textbox", {
+    name: "Message this worker",
+  });
+  workerInput.focus();
+  fireEvent.change(workerInput, { target: { value: "Worker-only draft" } });
+  const reference = screen.getByRole("button", {
+    name: "Reference in main chat",
+  });
+  fireEvent.click(reference);
+  fireEvent.click(reference);
+  const editor = main.querySelector<HTMLElement>('[role="textbox"]')!;
+  expect(readReferenceEditor(editor)).toBe(
+    `See ${referenceToken("worker", "Review", "Review")} next`,
+  );
+  expect(document.activeElement).toBe(editor);
+  expect(workerInput.value).toBe("Worker-only draft");
+  expect(screen.getByRole("status").textContent).toBe("Review");
+});
+
+it.each(["insert", "duplicate", "full"] as const)(
+  "closes the mobile worker sheet and restores composer focus after %s",
+  async (scenario) => {
+    setViewportWidth(500);
+    const token = referenceToken("worker", "Review", "Review");
+    const existing =
+      scenario === "duplicate"
+        ? `${token} `
+        : scenario === "full"
+          ? Array.from({ length: 8 }, (_, i) =>
+              referenceToken("worker", `id-${i}`, `Worker ${i}`),
+            ).join(" ")
+          : "";
+    render(
+      <Providers>
+        <ChatBox
+          threadId="parent"
+          workerTasks={[worker("Review", "succeeded")]}
+        >
+          <ThreadWorkersTrigger />
+          <MainComposer initialValue={existing} />
+        </ChatBox>
+      </Providers>,
+    );
+    const trigger = screen.getByRole("button", { name: "Session relations" });
+    trigger.focus();
+    fireEvent.click(trigger);
+    const reference = await screen.findByRole("button", {
+      name: "Reference in main chat",
+    });
+    const dialog = screen.getByRole("dialog");
+    const autoFocus = rs.fn();
+    dialog.addEventListener("focusScope.autoFocusOnUnmount", autoFocus);
+    fireEvent.click(reference);
+    expect(screen.queryByRole("dialog")).toBeNull();
+    trigger.focus();
+    await waitFor(() => expect(autoFocus).toHaveBeenCalledOnce());
+    expect((autoFocus.mock.calls[0]?.[0] as Event).defaultPrevented).toBe(true);
+    const editor = screen.getByRole("textbox");
+    await waitFor(() => expect(document.activeElement).toBe(editor));
+    expect(readReferenceEditor(editor)).toBe(
+      scenario === "insert" ? `${token} ` : existing,
+    );
+  },
+);
+
 it("shows the worker's failure reason above its messages", () => {
   const task = worker("Review", "failed");
   task.execution!.error = "Stopped: model_length_capped";
@@ -1212,11 +1373,12 @@ it.each(["durable", "live"] as const)(
   },
 );
 
-it("opens an inherited worker receipt in a branch", async () => {
+it("opens an inherited worker receipt in a branch without offering a reference", async () => {
   mocks.getTask.mockResolvedValue(worker("Historical", "succeeded"));
   render(
     <Providers>
       <WorkerPanelProvider tasks={[]} onOpen={() => undefined}>
+        <MainComposer />
         <BackgroundTaskReceiptCard
           receipt={{
             taskId: "Historical",
@@ -1233,6 +1395,9 @@ it("opens an inherited worker receipt in a branch", async () => {
   );
   const panel = await screen.findByRole("region", { name: "Historical" });
   expect(panel.textContent).toContain("Worker messages");
+  expect(
+    screen.queryByRole("button", { name: "Reference in main chat" }),
+  ).toBeNull();
 });
 
 it("keeps streaming worker writes and tool clicks out of the parent Files panel", async () => {

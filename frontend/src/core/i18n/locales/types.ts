@@ -533,6 +533,14 @@ export interface Translations {
     mentionSearch: string;
     mentionSkills: string;
     mentionFiles: string;
+    mentionWorkers: string;
+    mentionWorkersLimit: string;
+    referencedWorkers: string;
+    reselectEditedWorkers: string;
+    removeEditedWorker: (name: string) => string;
+    addEditedWorker: (name: string) => string;
+    addEditedWorkerAt: (name: string, occurrence: number) => string;
+    keepWorkerMentionsAsText: string;
     mentionExtensions: string;
     mentionExtensionsLimit: string;
     mentionConversations: string;
@@ -564,6 +572,7 @@ export interface Translations {
     inputPolishing: string;
     inputPolishNoChanges: string;
     inputPolishFailed: string;
+    inputPolishReferenceMismatch: string;
     inputPolishUndo: string;
     inputPolishCancel: string;
     voiceInputStartLabel: string;
@@ -715,10 +724,29 @@ export interface Translations {
     demoChats: string;
     agents: string;
     scheduledTasks: string;
-    agentsDisabledTooltip: string;
+    featureDisabledTooltip: string;
     channels: string;
+    more: string;
+    customize: string;
+    customizeDescription: string;
+    menuGroup: string;
+    moreGroup: string;
+    dragToReorder: (name: string) => string;
+    moveToMore: (name: string) => string;
+    moveToMenu: (name: string) => string;
+    pinnedHint: string;
+    emptyMoreGroup: string;
+    dragInstructions: string;
+    dragRoleDescription: string;
+    dragAnnounceStart: (name: string) => string;
+    dragAnnounceOver: (name: string, target: string | null) => string;
+    dragAnnounceEnd: (name: string, group: string | null) => string;
+    dragAnnounceEndInPlace: (name: string) => string;
+    dragAnnounceCancel: (name: string) => string;
   };
   coordinationTasks: {
+    referenceInChat: string;
+    referenceWorker: (title: string) => string;
     relations: string;
     previous: string;
     waiting: string;
@@ -1932,6 +1960,32 @@ export interface Translations {
     label: string;
     title: string;
     badgeAriaLabel: (percentage: string) => string;
+    breakdownTitle: string;
+    ringAriaLabel: (percentage: string) => string;
+    ringAriaLabelNoWindow: (tokens: string) => string;
+    ringAriaLabelEmpty: string;
+    usedOfWindow: (used: string, total: string) => string;
+    usedOnly: (used: string) => string;
+    remaining: (remaining: string) => string;
+    shareOfWindow: string;
+    shareOfUsed: string;
+    empty: string;
+    categories: {
+      systemPrompt: string;
+      tools: string;
+      skills: string;
+      memoryContext: string;
+      conversation: string;
+    };
+    subcategories: {
+      builtinTools: string;
+      mcpTools: string;
+      memory: string;
+      taskState: string;
+      otherInjection: string;
+      conversationMessages: string;
+      toolResults: string;
+    };
   };
 
   // Shortcuts

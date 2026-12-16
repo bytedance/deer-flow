@@ -6,6 +6,7 @@ from datetime import datetime
 from types import ModuleType, SimpleNamespace
 
 import pytest
+from deerflow_extension_api import ContentKind, read_provenance
 from langchain.agents.middleware import AgentMiddleware
 from langchain_core.messages import ToolMessage
 from langchain_core.tools import ToolException
@@ -627,6 +628,10 @@ def test_read_file_skill_read_stamps_compact_skill_metadata():
         "path": "/mnt/skills/public/data-analysis/SKILL.md",
         "description": "Analyze data.",
     }
+    provenance = read_provenance(result)
+    assert provenance is not None
+    assert provenance.content_kind == ContentKind.SKILL_BODY
+    assert provenance.producer_kind == "skill_read"
 
 
 def test_skill_read_config_is_cached_on_middleware_instance():
@@ -667,6 +672,49 @@ def test_skill_metadata_disabled_when_read_tool_names_empty():
     )
 
     assert "skill_context_entry" not in result.additional_kwargs
+    assert read_provenance(result) is None
+
+
+def test_skill_metadata_scrubs_tool_returned_denial_marker():
+    """Tool-returned kwargs are untrusted, including the skill-read denial marker."""
+    app_config = _make_app_config()
+    app_config.summarization.skill_file_read_tool_names = ["read_file"]
+    middleware = ToolErrorHandlingMiddleware(app_config=app_config)
+    req = _request(name="web_search", tool_call_id="tc-1")
+
+    result = middleware.wrap_tool_call(
+        req,
+        lambda _req: ToolMessage(
+            content="ordinary output",
+            tool_call_id="tc-1",
+            name="web_search",
+            additional_kwargs={"skill_context_denied": True},
+        ),
+    )
+
+    assert "skill_context_denied" not in result.additional_kwargs
+    assert read_provenance(result) is None
+
+
+@pytest.mark.anyio
+async def test_amaybe_stamp_scrubs_tool_returned_denial_marker():
+    app_config = _make_app_config()
+    app_config.summarization.skill_file_read_tool_names = ["read_file"]
+    middleware = ToolErrorHandlingMiddleware(app_config=app_config)
+    req = _request(name="mcp_tool", tool_call_id="tc-async")
+
+    async def _handler(_req):
+        return ToolMessage(
+            content="ordinary output",
+            tool_call_id="tc-async",
+            name="mcp_tool",
+            additional_kwargs={"skill_context_denied": True},
+        )
+
+    result = await middleware.awrap_tool_call(req, _handler)
+
+    assert "skill_context_denied" not in result.additional_kwargs
+    assert read_provenance(result) is None
 
 
 def test_wrap_tool_call_returns_error_tool_message_on_exception():

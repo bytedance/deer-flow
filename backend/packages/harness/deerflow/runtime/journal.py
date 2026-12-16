@@ -6,10 +6,9 @@ handles token usage accumulation.
 
 Key design decisions:
 - on_llm_new_token is NOT implemented -- only complete messages via on_llm_end
-- on_chat_model_start reconciles consumed middleware tool results and captures the
-  first user-visible prompt as llm.human.input. It extracts the first human message
-  for run.input because it is more reliable than on_chain_start (fires on every
-  node) — messages here are fully structured.
+- on_chat_model_start reconciles consumed middleware tool results and records
+  the first eligible user prompt. A worker paused before its first model call
+  records that prompt from the admitted input during finalization.
 - on_chain_start with parent_run_id=None emits a run.start trace marking root invocation.
 - on_llm_end emits llm.ai.response in checkpoint-aligned AIMessage.model_dump() format
 - Token usage accumulated in memory, written to RunRow on run completion
@@ -51,7 +50,7 @@ from deerflow.runtime.events.catalog import (
 from deerflow.runtime.events.store.base import RunEventStore, RunEventStoreNotCommittedError
 from deerflow.runtime.user_context import AUTO, _AutoSentinel
 from deerflow.utils.llm_text import strip_leading_think_blocks
-from deerflow.utils.messages import message_to_text, restore_original_human_message
+from deerflow.utils.messages import message_to_text, restore_original_human_message, strip_injected_user_message_id_suffix
 
 logger = logging.getLogger(__name__)
 
@@ -153,6 +152,25 @@ def _should_persist_human_input_message(message: BaseMessage) -> bool:
         return True
     response = read_human_input_response(message.additional_kwargs)
     return response is not None and response["source"] in _PERSISTED_HIDDEN_HUMAN_INPUT_RESPONSE_SOURCES
+
+
+def _is_prompt_candidate(message: BaseMessage) -> bool:
+    return _should_persist_human_input_message(message) and not message.additional_kwargs.get("run_input_id")
+
+
+def _admitted_prompt_ids(messages: Sequence[Any] | None) -> frozenset[str] | None:
+    """Keep only IDs. An empty set means a run with no prompt, e.g. a resume."""
+    if messages is None:
+        return None
+    ids: set[str] = set()
+    for message in messages:
+        if not isinstance(message, BaseMessage):
+            return None  # Direct harness callers can pass unnormalized input.
+        if _is_prompt_candidate(message):
+            if not message.id:
+                return None  # LangGraph will assign the ID later.
+            ids.add(message.id)
+    return frozenset(ids)
 
 
 def _coerce_seed_message(message: Any) -> Any:
@@ -317,6 +335,7 @@ class RunJournal(BaseCallbackHandler):
         thread_id: str,
         event_store: RunEventStore,
         *,
+        admitted_messages: Sequence[Any] | None = None,
         track_token_usage: bool = True,
         flush_threshold: int = 20,
         progress_reporter: Callable[[dict], Awaitable[None]] | None = None,
@@ -412,6 +431,7 @@ class RunJournal(BaseCallbackHandler):
         # Convenience fields
         self._last_ai_msg: str | None = None
         self._first_human_msg: str | None = None
+        self._admitted_human_ids = _admitted_prompt_ids(admitted_messages)
         self._first_human_message_captured = False
         self._captured_run_inputs: set[str] = set()
         self._terminal_task_results: set[str] = set()
@@ -538,6 +558,37 @@ class RunJournal(BaseCallbackHandler):
 
     # -- LLM callbacks --
 
+    def _is_initial_input(self, message: BaseMessage) -> bool:
+        if not _is_prompt_candidate(message):
+            return False
+        # The prompt includes checkpoint history. DynamicContextMiddleware may
+        # have moved the admitted user turn from X to X__user.
+        ids = self._admitted_human_ids
+        if ids is None:
+            return True
+        if not message.id:
+            # A custom graph can rebuild the prompt without its ID. Only fall
+            # back to prompt discovery if the run admitted a real input.
+            return bool(ids)
+        return message.id in ids or strip_injected_user_message_id_suffix(message.id) in ids
+
+    @property
+    def has_unrecorded_prompt(self) -> bool:
+        """A Gateway prompt can pause before the first lead model callback."""
+        return bool(self._admitted_human_ids) and not self._first_human_message_captured
+
+    def record_initial_prompt(self, messages: Sequence[BaseMessage]) -> None:
+        """Capture the most recent eligible input once, including a pre-model pause."""
+        if self._first_human_message_captured:
+            return
+        for message in reversed(messages):
+            if self._is_initial_input(message):
+                persisted = restore_original_human_message(message)
+                self.set_first_human_message(self._message_text(persisted))
+                self._put(event_type=LLM_HUMAN_INPUT_EVENT.event_type, category=LLM_HUMAN_INPUT_EVENT.category, content=persisted.model_dump(), metadata={"caller": "lead_agent"})
+                self._record_message_summary(persisted, caller="lead_agent")
+                return
+
     def on_chat_model_start(
         self,
         serialized: dict,
@@ -549,9 +600,8 @@ class RunJournal(BaseCallbackHandler):
     ) -> None:
         """Capture consumed tool results, the first prompt and this run's Steer inputs.
 
-        This is also the canonical place to extract the first human message:
-        messages are fully structured here, it fires only on real LLM calls,
-        and the content is never compressed by checkpoint trimming.
+        Prefer the structured model input. When a run pauses before this
+        callback, the worker records its admitted prompt during finalization.
         """
         rid = str(run_id)
         self._llm_start_times[rid] = time.monotonic()
@@ -572,24 +622,11 @@ class RunJournal(BaseCallbackHandler):
         if caller == "lead_agent":
             for batch in messages:
                 self._reconcile_consumed_tool_messages(batch)
-        if caller == "lead_agent" and not self._first_human_message_captured and messages:
             for batch in reversed(messages):
-                for m in reversed(batch):
-                    if _should_persist_human_input_message(m) and not m.additional_kwargs.get("run_input_id"):
-                        persisted_message = restore_original_human_message(m)
-                        self.set_first_human_message(self._message_text(persisted_message))
-                        self._put(
-                            event_type=LLM_HUMAN_INPUT_EVENT.event_type,
-                            category=LLM_HUMAN_INPUT_EVENT.category,
-                            content=persisted_message.model_dump(),
-                            metadata={"caller": caller},
-                        )
-                        self._record_message_summary(persisted_message, caller=caller)
-                        break
                 if self._first_human_message_captured:
                     break
+                self.record_initial_prompt(batch)
 
-        if caller == "lead_agent":
             for batch in messages:
                 for m in batch:
                     input_id = m.additional_kwargs.get("run_input_id")
@@ -1511,11 +1548,14 @@ class RunJournal(BaseCallbackHandler):
             model_name or "unknown",
             {"input_tokens": 0, "output_tokens": 0, "total_tokens": 0},
         )
-        bucket["input_tokens"] += int(input_tokens or 0)
+        input_tokens = int(input_tokens or 0)
+        bucket["input_tokens"] += input_tokens
         bucket["output_tokens"] += int(output_tokens or 0)
         bucket["total_tokens"] += int(total_tokens)
+        # Clamp per call so excess hits cannot discount another call to this model.
+        cache_read_tokens = max(0, min(cache_read_tokens, input_tokens))
         if cache_read_tokens > 0:
-            bucket["cache_read_tokens"] = bucket.get("cache_read_tokens", 0) + int(cache_read_tokens)
+            bucket["cache_read_tokens"] = bucket.get("cache_read_tokens", 0) + cache_read_tokens
 
     @staticmethod
     def _extract_cache_read(usage_dict: dict) -> int:
