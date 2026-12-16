@@ -6,12 +6,19 @@ import os
 import subprocess
 import sys
 from pathlib import Path
+from unittest.mock import patch
 
 import pytest
 
-from scripts.benchmark.multi_step_artifact import DRAFT, FINAL, OUTPUT, STEPS, grade
+from scripts.benchmark.multi_step_artifact import DRAFT, FINAL, OUTPUT, STEPS, _git_revision, grade
 
 pytestmark = pytest.mark.benchmark
+
+
+@pytest.mark.parametrize("error", [subprocess.CalledProcessError(128, "git"), FileNotFoundError(), subprocess.TimeoutExpired("git", 5)])
+def test_git_revision_is_optional(error: Exception) -> None:
+    with patch.object(subprocess, "check_output", side_effect=error):
+        assert _git_revision() is None
 
 
 @pytest.mark.parametrize("shutdown_failure", [False, True])

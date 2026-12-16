@@ -6,7 +6,7 @@ sandbox. It writes a synthetic workshop notice, reads the draft, changes the
 day with `str_replace`, then calls `present_files`. No server, provider, or
 downloaded dataset is needed. It checks the runtime, not model quality.
 
-From `backend/` in a Git checkout:
+From `backend/`:
 
 ```sh
 uv run --locked python -m scripts.benchmark.multi_step_artifact --output /tmp/artifact-report.json
@@ -26,5 +26,6 @@ report separates five checks:
 - **Cleanup:** the Gateway completed sandbox-provider shutdown successfully.
 
 The command exits 0 only when all checks pass. The report includes the Git
-revision and hashes of the runner, config, fixture, prompt and download.
+revision (`source_revision` is `null` if unavailable) and hashes of the runner,
+config, fixture, prompt and download.
 The temporary Gateway state and files are discarded.

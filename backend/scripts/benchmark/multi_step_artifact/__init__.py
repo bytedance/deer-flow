@@ -113,6 +113,13 @@ def _observe(client: Client) -> dict:
     )
 
 
+def _git_revision() -> str | None:
+    try:
+        return subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=Path(__file__).resolve().parent, stderr=subprocess.DEVNULL, text=True, timeout=5).strip()
+    except (OSError, subprocess.SubprocessError):
+        return None
+
+
 def run_case() -> dict:
     """Run once per process so no Gateway singleton can outlive its storage."""
     config = json.dumps(_config(), sort_keys=True).encode()
@@ -155,7 +162,7 @@ def run_case() -> dict:
 
     return {
         "case_id": "synthetic-workshop-v1",
-        "source_revision": subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=Path(__file__).resolve().parent, text=True).strip(),
+        "source_revision": _git_revision(),
         "runner_sha256": hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
         "config_sha256": hashlib.sha256(config).hexdigest(),
         "fixture_sha256": hashlib.sha256(json.dumps(STEPS, sort_keys=True).encode()).hexdigest(),
