@@ -171,11 +171,8 @@ try:
     SANDBOX_CONTAINER_PORT = int(SANDBOX_CONTAINER_PORT_RAW)
 except ValueError as exc:
     raise RuntimeError(f"Invalid SANDBOX_CONTAINER_PORT={SANDBOX_CONTAINER_PORT_RAW!r}; expected an integer TCP port") from exc
-if not (1024 <= SANDBOX_CONTAINER_PORT <= 65535):
-    raise RuntimeError(
-        f"Invalid SANDBOX_CONTAINER_PORT={SANDBOX_CONTAINER_PORT}; expected a value in [1024, 65535] "
-        "because the sandbox container drops NET_BIND_SERVICE"
-    )
+if not (1 <= SANDBOX_CONTAINER_PORT <= 65535):
+    raise RuntimeError(f"Invalid SANDBOX_CONTAINER_PORT={SANDBOX_CONTAINER_PORT}; expected a value in [1, 65535]")
 if SANDBOX_SERVICE_TYPE not in {"NodePort", "ClusterIP"}:
     raise RuntimeError(f"Invalid SANDBOX_SERVICE_TYPE={SANDBOX_SERVICE_TYPE!r}; expected 'NodePort' or 'ClusterIP'")
 SAFE_THREAD_ID_PATTERN = r"^[A-Za-z0-9_-]{1,64}$"
@@ -1396,6 +1393,27 @@ def _pod_environment_value(value: str) -> str:
     return value.replace("$", "$$")
 
 
+def _sandbox_pod_security_context() -> k8s_client.V1PodSecurityContext | None:
+    """Lower the unprivileged port floor when the configured port is below 1024.
+
+    The sandbox container drops NET_BIND_SERVICE, so a low port binds only when
+    the Pod network namespace allows unprivileged low ports. Gating on the
+    configured port keeps the default configuration free of the sysctl, which
+    some clusters reject.
+    """
+    if SANDBOX_CONTAINER_PORT >= 1024:
+        return None
+    return k8s_client.V1PodSecurityContext(
+        sysctls=[
+            k8s_client.V1Sysctl(
+                name="net.ipv4.ip_unprivileged_port_start",
+                # Match Docker's container default rather than the configured port.
+                value="0",
+            )
+        ]
+    )
+
+
 def _build_pod(
     sandbox_id: str,
     thread_id: str,
@@ -1454,6 +1472,7 @@ def _build_pod(
             # through sandbox_env.
             automount_service_account_token=False,
             enable_service_links=False,
+            security_context=_sandbox_pod_security_context(),
             containers=[
                 k8s_client.V1Container(
                     name="sandbox",

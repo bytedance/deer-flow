@@ -207,19 +207,42 @@ def test_sandbox_container_drops_capabilities_and_blocks_privilege_escalation(pr
     assert set(capabilities["add"]) == {"CHOWN", "FOWNER", "SETUID", "SETGID", "DAC_OVERRIDE"}
 
 
-@pytest.mark.parametrize("port", ["80", "1023"])
-def test_privileged_sandbox_container_port_fails_at_startup(monkeypatch, request, port):
-    """The sandbox container drops NET_BIND_SERVICE, so a port below 1024 can never bind."""
+@pytest.mark.parametrize("port", ["1", "80", "1023"])
+def test_low_sandbox_container_port_propagates_and_lowers_the_port_floor(monkeypatch, request, port):
+    """A low port reaches every consumer, and the Pod can bind it without NET_BIND_SERVICE."""
+    monkeypatch.setenv("SANDBOX_CONTAINER_PORT", port)
+    sandbox_port = int(port)
+    module = request.getfixturevalue("provisioner_module")
+    assert module.SANDBOX_CONTAINER_PORT == sandbox_port
+
+    spec = module.k8s_client.ApiClient().sanitize_for_serialization(module._build_pod("sandbox-1", "thread-1"))["spec"]
+    assert spec["securityContext"]["sysctls"] == [{"name": "net.ipv4.ip_unprivileged_port_start", "value": "0"}]
+    sandbox = next(container for container in spec["containers"] if container["name"] == "sandbox")
+    assert sandbox["ports"] == [{"name": "http", "containerPort": sandbox_port, "protocol": "TCP"}]
+    assert sandbox["readinessProbe"]["httpGet"]["port"] == sandbox_port
+    assert sandbox["livenessProbe"]["httpGet"]["port"] == sandbox_port
+    assert "NET_BIND_SERVICE" not in sandbox["securityContext"]["capabilities"]["add"]
+
+    service_port = module.k8s_client.ApiClient().sanitize_for_serialization(module._build_service("sandbox-1"))["spec"]["ports"][0]
+    assert service_port["port"] == sandbox_port
+    assert service_port["targetPort"] == sandbox_port
+
+
+@pytest.mark.parametrize("port", ["1024", "8080", "65535"])
+def test_unprivileged_sandbox_container_port_needs_no_sysctl(monkeypatch, request, port):
+    """A port at or above 1024 binds without the capability or a sysctl override."""
+    monkeypatch.setenv("SANDBOX_CONTAINER_PORT", port)
+    module = request.getfixturevalue("provisioner_module")
+    spec = module.k8s_client.ApiClient().sanitize_for_serialization(module._build_pod("sandbox-1", "thread-1"))["spec"]
+    assert "sysctls" not in spec.get("securityContext", {})
+
+
+@pytest.mark.parametrize("port", ["0", "65536", "not-a-port"])
+def test_out_of_range_sandbox_container_port_fails_at_startup(monkeypatch, request, port):
+    """Outside 1..65535 or non-integer input fails at startup."""
     monkeypatch.setenv("SANDBOX_CONTAINER_PORT", port)
     with pytest.raises(RuntimeError, match="SANDBOX_CONTAINER_PORT"):
         request.getfixturevalue("provisioner_module")
-
-
-def test_sandbox_container_port_accepts_first_unprivileged_port(monkeypatch, request):
-    """1024 is the first unprivileged port and remains valid."""
-    monkeypatch.setenv("SANDBOX_CONTAINER_PORT", "1024")
-    module = request.getfixturevalue("provisioner_module")
-    assert module.SANDBOX_CONTAINER_PORT == 1024
 
 
 @pytest.mark.parametrize(

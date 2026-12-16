@@ -515,20 +515,20 @@ Every chart-rendered container sets:
 - `capabilities.drop: ["ALL"]`
 - `seccompProfile: { type: RuntimeDefault }`
 
-All listening ports are >1024 (8001 / 3000 / 2026 / 8002 / 5432), so no
-`NET_BIND_SERVICE` capability is required.
+All chart-rendered container ports are >1024 (8001 / 3000 / 2026 / 8002 / 5432),
+so no `NET_BIND_SERVICE` capability is required.
 
 Sandbox Pods are created at runtime by the provisioner, not by this chart. The
 Pod sets `automountServiceAccountToken: false` and `enableServiceLinks: false`;
 its sandbox container still starts as root because the AIO image's entrypoint
 creates the runtime user, but that container's `securityContext` sets
 `allowPrivilegeEscalation: false` and drops all capabilities except a
-five-capability compatibility set. No `seccompProfile` is set. With the
-kubelet's `seccompDefault` disabled, the kubelet passes no profile and the CRI
-runtime default applies: containerd normally runs it unconfined, while a runtime
-or daemon configured with a filtering default may prevent the AIO Chromium
-browser from starting. With `seccompDefault: true`, the kubelet requests
-`RuntimeDefault`, which may also prevent the browser from starting.
+five-capability compatibility set. A `provisioner.sandboxPort` below 1024 adds the
+safe `net.ipv4.ip_unprivileged_port_start=0` Pod sysctl, which the cluster must
+allow (kubelet safe list since Kubernetes 1.22; kernel 4.11+). It sets no
+`seccompProfile`, so when neither the Pod nor the container specifies a profile
+the kubelet requests `Unconfined`; with `seccompDefault` enabled it requests
+`RuntimeDefault`, which may prevent the AIO Chromium browser from starting.
 A `restricted` Pod Security Admission namespace rejects this Pod. See the
 [provisioner security
 considerations](../../../docker/provisioner/README.md#security-considerations).
