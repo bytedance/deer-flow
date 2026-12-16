@@ -41,6 +41,7 @@ import os
 import posixpath
 import re
 import secrets
+import string
 import time
 from contextlib import asynccontextmanager
 from decimal import Decimal, DecimalException, localcontext
@@ -121,7 +122,49 @@ DEER_FLOW_HOST_BASE_DIR = os.environ.get("DEER_FLOW_HOST_BASE_DIR", "/.deer-flow
 SKILLS_PVC_NAME = os.environ.get("SKILLS_PVC_NAME", "")
 USERDATA_PVC_NAME = os.environ.get("USERDATA_PVC_NAME", "")
 USERDATA_VOLUME_NAME = "user-data"
-SKILLS_PVC_SUBPATH_TEMPLATE = os.environ.get("SKILLS_PVC_SUBPATH_TEMPLATE", "")
+_ALLOWED_SKILLS_PVC_SUBPATH_FIELDS = frozenset({"user_id", "thread_id"})
+
+
+def _validate_skills_pvc_subpath_template(raw: str) -> str:
+    """Validate the optional skills-PVC subPath template at startup.
+
+    Only the ``{user_id}`` and ``{thread_id}`` placeholders may be used, and the
+    rendered subPath must stay a relative path without ``..`` segments.
+    """
+    if not raw:
+        return raw
+    try:
+        parsed = list(string.Formatter().parse(raw))
+    except ValueError as exc:
+        raise RuntimeError(
+            f"Invalid SKILLS_PVC_SUBPATH_TEMPLATE={raw!r}; expected only {{user_id}} and {{thread_id}} placeholders: {exc}"
+        ) from exc
+    for _literal, field_name, format_spec, conversion in parsed:
+        if field_name is None:
+            continue
+        if field_name not in _ALLOWED_SKILLS_PVC_SUBPATH_FIELDS:
+            raise RuntimeError(
+                f"Invalid SKILLS_PVC_SUBPATH_TEMPLATE={raw!r}; field {field_name!r} is not supported "
+                "(expected only {user_id} and {thread_id})"
+            )
+        if conversion or format_spec:
+            raise RuntimeError(
+                f"Invalid SKILLS_PVC_SUBPATH_TEMPLATE={raw!r}; field {field_name!r} "
+                "must not use a conversion or format spec"
+            )
+    rendered = raw.format(user_id="user", thread_id="thread")
+    if "{" in rendered or "}" in rendered:
+        raise RuntimeError(
+            f"Invalid SKILLS_PVC_SUBPATH_TEMPLATE={raw!r}; rendered subPath must not contain literal braces"
+        )
+    if rendered.startswith("/") or ".." in rendered.split("/"):
+        raise RuntimeError(
+            f"Invalid SKILLS_PVC_SUBPATH_TEMPLATE={raw!r}; rendered subPath must be relative and must not contain a '..' path segment"
+        )
+    return raw
+
+
+SKILLS_PVC_SUBPATH_TEMPLATE = _validate_skills_pvc_subpath_template(os.environ.get("SKILLS_PVC_SUBPATH_TEMPLATE", ""))
 SANDBOX_CONTAINER_PORT_RAW = os.environ.get("SANDBOX_CONTAINER_PORT", "8080")
 SANDBOX_SERVICE_TYPE = os.environ.get("SANDBOX_SERVICE_TYPE", "NodePort")
 try:
@@ -1401,6 +1444,13 @@ def _build_pod(
             },
         ),
         spec=k8s_client.V1PodSpec(
+            # Sandbox code never calls the Kubernetes API and must not receive
+            # the namespace's default ServiceAccount token. Service-link
+            # environment variables would also expose other Services in the
+            # namespace; sandbox code receives any needed endpoint explicitly
+            # through sandbox_env.
+            automount_service_account_token=False,
+            enable_service_links=False,
             containers=[
                 k8s_client.V1Container(
                     name="sandbox",

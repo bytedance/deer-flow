@@ -1,0 +1,82 @@
+---
+title: Find and Use Extensions
+description: Browse published extensions, check compatibility and install a package. Configure sectioned writing, generate a report and remove the extension.
+---
+
+import { Callout } from "nextra/components";
+
+# Find and Use Extensions
+
+Open the [DeerFlow Marketplace](https://deer-flow.github.io/deer-flow-registry/), select **Extensions** and search by feature or package name. Open a card for usage notes, the install command, source and issue tracker. Switch between English and Chinese in the header.
+
+## Choose a version
+
+Match the package version to your DeerFlow deployment. A check mark identifies a verified host version. Open **CI result** in the details to inspect the run. A `-dev` result covers only the snapshot tested in that job. For a stable deployment, look for a result on your release or verify the package in staging first.
+
+“Hosted by deer-flow” identifies the repository owner. “DeerFlow community maintained” indicates a community support commitment. Check the extension documentation for external services, credentials, permissions and storage requirements.
+
+## Write a report in sections
+
+<Callout type="warning">
+  Extensions run with Gateway privileges. Have an operator review the source and version before installing the package in your deployment.
+</Callout>
+
+This example uses a local DeerFlow 2.2.0 checkout and [Sectioned long-form writing 0.1.1](https://deer-flow.github.io/deer-flow-registry/?entry=deer-flow/deerflow-extension-report-sections). Run these commands from the DeerFlow repository root. Confirm the installation when prompted, then check the list.
+
+```bash
+make extension-install SOURCE="deerflow-extension-report-sections==0.1.1"
+make extension-list
+```
+
+Find the record created under `plugins:` in `config.yaml`. Edit its `config` block in place, keeping the other fields. Replace the example path with a file in a persistent directory writable by the Gateway.
+
+```yaml
+config:
+  enabled: true
+  storage_path: /var/lib/deerflow/report-sections.sqlite
+```
+
+The outer `enabled` flag loads the package. The nested `config.enabled` turns on the writing tool. Restart the Gateway and try this prompt in one conversation.
+
+> Use the sectioned writing tool to write an onboarding guide. Save an outline, save two chapters called “Environment setup” and “First commit”, then assemble them into a downloadable Markdown file.
+
+Open the report in the conversation artifacts and check for both chapters. If the package is enabled but no file appears, check both flags, write access to the directory and the Gateway startup logs. See the [package README](https://github.com/deer-flow/deerflow-extension-report-sections#readme) and [Troubleshooting](/docs/harness/extensions/troubleshooting).
+
+## Pause or uninstall
+
+Choose one command. Disable keeps the settings, enable restores loading and remove uninstalls the package. Restart the Gateway after the change.
+
+```bash
+make extension-disable NAME=report-sections
+make extension-enable NAME=report-sections
+make extension-remove NAME=report-sections
+```
+
+For upgrades, Docker and Helm, see [Operating Extensions](/docs/harness/extensions/operations).
+
+## Published extensions
+
+This snapshot of the [Registry catalog](https://deer-flow.github.io/deer-flow-registry/catalog.json) was checked on December 15, 2026. Follow an extension name to its repository or a version to PyPI. Check the Marketplace for current releases and compatibility.
+
+| Extension | PyPI | Use case |
+| --- | --- | --- |
+| [agent-teams](https://github.com/deer-flow/deerflow-extension-agent-teams) | [0.1.0](https://pypi.org/project/deerflow-extension-agent-teams/0.1.0/) | Bring Agents together around a shared goal, share progress and hand off tasks. |
+| [jev-classify](https://github.com/deer-flow/deerflow-extension-jev-classify) | [0.1.0](https://pypi.org/project/deerflow-extension-jev-classify/0.1.0/) | Label a list of texts with supplied categories using the deployment-configured classification service. |
+| [jev-context](https://github.com/deer-flow/deerflow-extension-jev-context) | [0.1.0](https://pypi.org/project/deerflow-extension-jev-context/0.1.0/) | Shorten older read-only tool results while preserving recent messages and native summaries. |
+| [jev-screening](https://github.com/deer-flow/deerflow-extension-jev-screening) | [0.1.0](https://pypi.org/project/deerflow-extension-jev-screening/0.1.0/) | Screen fetched content and add advisory warnings to suspicious tool results without blocking tools. |
+| [knowledge](https://github.com/deer-flow/deerflow-extension-knowledge) | [0.1.0](https://pypi.org/project/deerflow-extension-knowledge/0.1.0/) | Search sample documents within selected knowledge bases or files and inspect source citations. |
+| [knowledge-center](https://github.com/deer-flow/deerflow-extension-knowledge-center) | [0.1.0](https://pypi.org/project/deerflow-extension-knowledge-center/0.1.0/) | Browse knowledge spaces, import content and inspect document processing on a dedicated page. |
+| [knowledge-management](https://github.com/deer-flow/deerflow-extension-knowledge-management) | [0.1.0](https://pypi.org/project/deerflow-extension-knowledge-management/0.1.0/) | Import files, URLs and text, then inspect and manage document processing. |
+| [knowledge-platform](https://github.com/deer-flow/deerflow-extension-knowledge-platform) | [0.1.0](https://pypi.org/project/deerflow-extension-knowledge-platform/0.1.0/) | Organize knowledge spaces, connections and membership for authorized access. |
+| [knowledge-suite](https://github.com/deer-flow/deerflow-extension-knowledge-suite) | [0.1.0](https://pypi.org/project/deerflow-extension-knowledge-suite/0.1.0/) | Browse WeKnora in Knowledge Center and choose the scope of chat retrieval. Authorized administrators can manage documents, models, and retrieval settings. |
+| [lightrag](https://github.com/deer-flow/deerflow-extension-lightrag) | [0.1.0](https://pypi.org/project/deerflow-extension-lightrag/0.1.0/) | Retrieve documents and entity relations from LightRAG with shared source citations. |
+| [office-preview](https://github.com/deer-flow/deerflow-extension-office-preview) | [0.1.0](https://pypi.org/project/deerflow-extension-office-preview/0.1.0/) | Preview Excel, Word and PowerPoint files in the side panel. |
+| [report-sections](https://github.com/deer-flow/deerflow-extension-report-sections) | [0.1.1](https://pypi.org/project/deerflow-extension-report-sections/0.1.1/) | Write long reports section by section and assemble them into a downloadable Markdown document. |
+| [retrieval](https://github.com/deer-flow/deerflow-extension-retrieval) | [0.1.0](https://pypi.org/project/deerflow-extension-retrieval/0.1.0/) | Demonstrate read-only retrieval and structured tool results using fixed sample documents, without an external knowledge service. |
+| [run-postmortem](https://github.com/deer-flow/deerflow-extension-run-postmortem) | [0.1.0](https://pypi.org/project/deerflow-extension-run-postmortem/0.1.0/) | Explain one sealed run from its own evidence on a workspace page: verdict, anomalies and a timeline, with a downloadable Markdown report. |
+| [skill-evolution](https://github.com/deer-flow/deerflow-extension-skill-evolution) | [0.1.0](https://pypi.org/project/deerflow-extension-skill-evolution/0.1.0/) | Propose skill edits only after a regression case and host checks pass, compare old and new results, and roll back to a known-good revision. |
+| [weknora](https://github.com/deer-flow/deerflow-extension-weknora) | [0.1.1](https://pypi.org/project/deerflow-extension-weknora/0.1.1/) | Search WeKnora knowledge bases and selected documents with source citations. |
+| [workflows](https://github.com/deer-flow/deerflow-extension-workflows) | [0.4.0](https://pypi.org/project/deerflow-extension-workflows/0.4.0/) | Run inspectable Agent workflows, track steps and review retained output versions. |
+| [workspace-search](https://github.com/deer-flow/deerflow-extension-workspace-search) | [0.1.0](https://pypi.org/project/deerflow-extension-workspace-search/0.1.0/) | Search historical message text and jump to the matching conversation turn. |
+
+To list your own package, see [Contribute and Publish Extensions](/docs/harness/extensions/contributing).

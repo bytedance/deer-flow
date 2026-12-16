@@ -100,4 +100,4 @@ chmod 600 config.yaml  # Run from the repository root
 ## See Also
 
 - [Configuration Guide](CONFIGURATION.md) - Detailed configuration options
-- [Architecture Overview](../CLAUDE.md) - System architecture
+- [Architecture Overview](ARCHITECTURE.md) - System architecture

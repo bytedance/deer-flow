@@ -41,7 +41,7 @@ on:
       - ".github/workflows/replay-e2e.yml"
 
 concurrency:
-  group: replay-e2e-${{ github.event.pull_request.number || github.ref }}
+  group: replay-e2e-${{ github.event.pull_request.number || github.ref }}${{ github.event.pull_request.draft && '-draft' || '' }}
   cancel-in-progress: true
 
 permissions:

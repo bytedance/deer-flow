@@ -15,6 +15,7 @@ import yaml
 
 import deerflow.skills.storage as storage_mod
 from deerflow.community.aio_sandbox import remote_backend as remote_backend_mod
+from deerflow.community.aio_sandbox.backend import SandboxCreationError
 from deerflow.community.aio_sandbox.remote_backend import RemoteSandboxBackend
 from deerflow.community.aio_sandbox.sandbox_info import SandboxInfo
 from deerflow.config.app_config import AppConfig
@@ -22,18 +23,22 @@ from deerflow.config.paths import SkillSandboxScope
 from deerflow.config.sandbox_config import SandboxConfig
 from deerflow.skills.types import SkillCategory
 
+_PAYLOAD_UNSET = object()
+
 
 class _StubResponse:
     def __init__(
         self,
         *,
         status_code: int = 200,
-        payload: object | None = None,
+        payload: object = _PAYLOAD_UNSET,
         json_exc: Exception | None = None,
         headers: dict | None = None,
     ):
         self.status_code = status_code
-        self._payload = {} if payload is None else payload
+        # An explicit payload=None models a JSON null body; only an omitted
+        # payload defaults to an empty object.
+        self._payload = {} if payload is _PAYLOAD_UNSET else payload
         self._json_exc = json_exc
         self.headers = headers or {}
         self.ok = 200 <= status_code < 400
@@ -602,6 +607,159 @@ def test_provisioner_create_returns_sandbox_info(monkeypatch):
     info = backend._provisioner_create("thread-1", "abc123")
     assert info.sandbox_id == "abc123"
     assert info.sandbox_url == "http://k3s:31001"
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        ["raw-provisioner-body"],
+        "raw-provisioner-body",
+        None,
+        {"sandbox_id": "abc123", "token": "raw-provisioner-body"},
+        {"sandbox_url": "", "token": "raw-provisioner-body"},
+        {"sandbox_url": "   ", "token": "raw-provisioner-body"},
+        {"sandbox_url": "  http://k3s:31001  ", "token": "raw-provisioner-body"},
+        {"sandbox_url": 123, "token": "raw-provisioner-body"},
+    ],
+)
+def test_provisioner_create_rejects_unusable_success_payload(monkeypatch, payload):
+    """A 200 with an unusable body may mean the Pod exists: preserve it for ownership-fenced rollback."""
+    backend = RemoteSandboxBackend("http://provisioner:8002")
+    monkeypatch.setattr(remote_backend_mod, "user_should_see_legacy_skills", lambda _user_id: False)
+    monkeypatch.setattr(requests, "post", lambda *_args, **_kwargs: _StubResponse(payload=payload))
+
+    with pytest.raises(SandboxCreationError) as excinfo:
+        backend._provisioner_create("thread-1", "abc123")
+
+    assert excinfo.value.info.sandbox_id == "abc123"
+    assert excinfo.value.info.sandbox_url == ""
+    # The diagnostic names the defect, never the raw payload.
+    message = str(excinfo.value)
+    assert "abc123" in message
+    assert "raw-provisioner-body" not in message
+
+
+def test_provisioner_create_rejects_unparseable_success_body(monkeypatch):
+    """A real HTML 200 body fails through requests' own JSON decoder.
+
+    JSONDecodeError is also a RequestException, so the inner handler must claim
+    it before the outer RequestException handler turns a possibly-created
+    sandbox into an ordinary RuntimeError.
+    """
+    backend = RemoteSandboxBackend("http://provisioner:8002")
+    monkeypatch.setattr(remote_backend_mod, "user_should_see_legacy_skills", lambda _user_id: False)
+    response = requests.Response()
+    response.status_code = 200
+    response._content = b"<html>gateway error</html>"
+    with pytest.raises(requests.exceptions.JSONDecodeError) as decode_error:
+        response.json()
+    assert isinstance(decode_error.value, requests.RequestException)
+    assert isinstance(decode_error.value, ValueError)
+    monkeypatch.setattr(requests, "post", lambda *_args, **_kwargs: response)
+
+    with pytest.raises(SandboxCreationError) as excinfo:
+        backend._provisioner_create("thread-1", "abc123")
+
+    assert excinfo.value.info.sandbox_id == "abc123"
+    assert excinfo.value.info.sandbox_url == ""
+    assert "invalid JSON" in str(excinfo.value)
+    assert "gateway error" not in str(excinfo.value)
+
+
+@pytest.mark.parametrize(
+    ("payload", "json_exc"),
+    [
+        ([], None),
+        ({"sandbox_url": ""}, None),
+        (None, requests.exceptions.JSONDecodeError("Expecting value", "<html>gateway error</html>", 0)),
+    ],
+    ids=["non-object", "unusable-url", "invalid-json"],
+)
+def test_provisioner_create_reports_the_success_status_code(monkeypatch, payload, json_exc):
+    """The diagnostic names the actual 2xx status on every rejection branch."""
+    backend = RemoteSandboxBackend("http://provisioner:8002")
+    monkeypatch.setattr(remote_backend_mod, "user_should_see_legacy_skills", lambda _user_id: False)
+    stub = _StubResponse(status_code=202, payload=payload, json_exc=json_exc)
+    monkeypatch.setattr(requests, "post", lambda *_args, **_kwargs: stub)
+
+    with pytest.raises(SandboxCreationError) as excinfo:
+        backend._provisioner_create("thread-1", "abc123")
+
+    assert "HTTP 202" in str(excinfo.value)
+
+
+@pytest.mark.parametrize(
+    "sandbox_url",
+    [
+        "http://k3s:not-a-port",
+        "http://k3s:99999",
+        "http://k3s:0",
+        "http:///missing-host",
+        "ftp://k3s:31001",
+        "k3s:31001",
+        "http://host name:31001",
+        "http://k3s:31001/v1\nsandbox",
+        "http://999.1.1.1:31001",
+        "http://xn--a:31001",
+        "http://\U0001f600:31001",
+        "http://k3s:31001/\ud800",
+        "http://%zz:31001",
+        "http://.host:31001",
+        "http://k3s..:31001",
+        "http://a..b:31001",
+        "http://" + "a" * 64 + ":31001",
+        "http://a%2e%2eb:31001",
+    ],
+)
+def test_provisioner_create_rejects_invalid_sandbox_url(monkeypatch, sandbox_url):
+    """An invalid base URL would raise in the readiness probe outside the rollback contract."""
+    backend = RemoteSandboxBackend("http://provisioner:8002")
+    monkeypatch.setattr(remote_backend_mod, "user_should_see_legacy_skills", lambda _user_id: False)
+    monkeypatch.setattr(requests, "post", lambda *_args, **_kwargs: _StubResponse(payload={"sandbox_url": sandbox_url, "token": "raw-provisioner-body"}))
+
+    with pytest.raises(SandboxCreationError) as excinfo:
+        backend._provisioner_create("thread-1", "abc123")
+
+    assert excinfo.value.info.sandbox_id == "abc123"
+    assert excinfo.value.info.sandbox_url == ""
+    assert "invalid sandbox_url" in str(excinfo.value)
+    assert "raw-provisioner-body" not in str(excinfo.value)
+
+
+@pytest.mark.parametrize(
+    "sandbox_url",
+    [
+        "http://sandbox",
+        "https://sandbox.example:443",
+        "http://[::1]:31001",
+        "http://k3s.:31001",
+        "HTTP://K3S:31001",
+        "http://user:pass@k3s:31001",
+        "http://host_name:31001",
+    ],
+)
+def test_provisioner_create_accepts_usable_sandbox_url(monkeypatch, sandbox_url):
+    """The stricter host checks must not reject URLs both readiness clients accept."""
+    backend = RemoteSandboxBackend("http://provisioner:8002")
+    monkeypatch.setattr(remote_backend_mod, "user_should_see_legacy_skills", lambda _user_id: False)
+    monkeypatch.setattr(requests, "post", lambda *_args, **_kwargs: _StubResponse(payload={"sandbox_url": sandbox_url}))
+
+    info = backend._provisioner_create("thread-1", "abc123")
+
+    assert info.sandbox_url == sandbox_url
+
+
+@pytest.mark.parametrize("status_code", [302, 304])
+def test_provisioner_create_rejects_unconfirmed_status(monkeypatch, status_code):
+    """raise_for_status() accepts 3xx; only a confirmed 2xx may trigger rollback."""
+    backend = RemoteSandboxBackend("http://provisioner:8002")
+    monkeypatch.setattr(remote_backend_mod, "user_should_see_legacy_skills", lambda _user_id: False)
+    monkeypatch.setattr(requests, "post", lambda *_args, **_kwargs: _StubResponse(status_code=status_code, payload={"sandbox_url": "http://k3s:31001"}))
+
+    with pytest.raises(RuntimeError, match=f"HTTP {status_code}") as excinfo:
+        backend._provisioner_create("thread-1", "abc123")
+
+    assert not isinstance(excinfo.value, SandboxCreationError)
 
 
 @pytest.mark.parametrize("reported", [None, False, True])

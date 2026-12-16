@@ -14,8 +14,12 @@ zero-filled daily details; runs with zero reported tokens still show details.
 Reporting requires `runs:read` permission and a SQLite or PostgreSQL database;
 it is unavailable in the static demo. Counts reflect persisted provider usage,
 may be incomplete during active runs or when providers omit usage, and are not
-a provider bill. Cache hits are included in input tokens. Daily buckets use the
-browser's current UTC offset and attribute a run to its creation date.
+a provider bill. Cache hits count toward input tokens. Before adding calls to
+each model's totals, DeerFlow caps each call's cache hits at its input count.
+The reporting window and daily totals follow your browser's time zone,
+including daylight saving changes. Each run counts toward the local date it
+started. If the browser's time zone is missing or unrecognized, the dashboard
+uses the current UTC offset for the entire period.
 The page reuses the existing `/api/console` APIs; their optional cost and currency
 fields and server-side pricing configuration remain supported.
 See [dashboard behavior and design](../../frontend/docs/token-usage-dashboard.md).
@@ -41,6 +45,10 @@ If a chat cannot reconnect to a running task's live output, it keeps checking
 the task's status. When the task ends, the chat stops showing it as running and
 loads its final messages without a page reload.
 
+When follow-up suggestions are enabled, they can appear after a successful
+reply even if the settings finish loading later. Stopped or failed replies
+do not trigger suggestions. Switching chats discards pending suggestions.
+
 Fill in selected template fields before sending, appending a follow-up, or
 using **Send update**. You can send bracketed text you type yourself, including
 a replacement of an entire field with the same spelling. An edit that covers
@@ -55,6 +63,84 @@ redo restore the corresponding send check, including after pasting into a draft
 with references. A draft restored by undo survives an older send of identical
 text. Polishing preserves the field or keeps the original draft if the rewrite
 cannot identify it. Choosing a new template cancels the current polish request.
+
+### Run status in the sidebar
+
+Set the top-level `sidebar_run_status` key to `true` in `config.yaml` and
+refresh the workspace to show these markers. It is off by default. Turning it
+off preserves the original unread indicators and does not affect scheduling.
+
+Recent chats and chats grouped under projects have one status slot on the right.
+Hover over a marker for its label; screen readers can read the label too.
+
+| Marker | Meaning |
+| --- | --- |
+| Thin rotating ring | A chat run is queued or a run is in progress. Hover to distinguish the two; with reduced motion enabled the ring stays still. |
+| Small gray clock | A scheduled task is waiting to run. |
+| Amber question bubble | Waiting for your answer or approval. Open the chat to respond. |
+| Solid blue dot | Completed. |
+| Solid red dot | Failed or timed out. |
+| Solid amber dot | The scheduled goal was not met or could not be checked. Hover to distinguish them. |
+
+Chat-created schedules appear on their chat's row. Schedules without a chat
+stay on the Scheduled Tasks page. A chat's origin clock stays visible regardless
+of its run status. Once the open chat displays a result, its result dot clears in
+this browser even with the sidebar closed. The original unread dot is controlled
+separately by the server. Once a result is viewed, a recurring task with a next
+run in the same chat returns to the waiting clock on the right unless the
+original unread dot is shown. A manual pause has no run marker. An automatic
+pause after three missed goals preserves the last amber outcome. A browser shows
+new results from when it first uses the feature, including runs it saw in progress,
+without reviving historical results. Runs stopped
+from the composer have no status marker.
+
+Only structured requests show the reply marker. Older runs recorded as
+successful before this feature are not backfilled.
+
+### Background workers
+
+The background worker panel shows progress and artifacts and lets you review
+tool approvals. In the panel or the full worker conversation, answer the
+current clarification card or use
+**Reply to worker** when the worker pauses for a text answer. Each question
+has its own reply draft. Your unfinished follow-up returns after the pause.
+Use **Continue this worker** in the panel to write a follow-up. Sending a
+follow-up to a completed or failed worker reopens it. In the full worker
+conversation, use **Queue** to send a text update while it is running.
+
+If a background worker’s authorization expires, select **Renew authorization**
+in its panel or full conversation to resume sending messages and replying to
+requests.
+
+## Customize the sidebar menu
+
+Open the **More** entry in the sidebar and choose **Customize menu**. Drag the
+handle beside an entry to reorder it within its group, or drag it between the
+menu and **More**. While a dragged entry is over the other group, a line marks
+where it will land. Releasing the pointer outside both groups cancels the drag.
+The arrow button on each row moves an entry between the two
+groups without dragging, and the dialog saves every change immediately.
+
+**New chat** sits above the main menu and cannot be moved; **Search** and
+**Chats** are ordinary entries in the shipped order, Search first. Entries the
+current user cannot see, such as
+**Token usage** without `runs:read`, are not offered in the dialog. An entry
+whose feature is switched off, such as **Agents** when the agents API is
+disabled, stays visible and can be rearranged, but remains inert and is greyed
+out with a "feature not enabled" reason in the menu, in **More**, and in the
+customization dialog. A server state that still leaves the page usable does not
+grey the entry: while the scheduler is paused, **Scheduled tasks** stays a
+normal link and the page explains that automatic runs are off. Moving an entry
+into **More** changes only the sidebar, not the page's route or its permissions.
+**Search** can be collapsed into **More**, and **⌘K / Ctrl+K** continues to
+open search.
+
+The layout is saved in this browser, not on the account: accounts signed in to
+the same browser share it, and another browser or device keeps its own menu.
+Cleared storage or an unreadable layout falls back to the shipped order, and
+entries added in a newer version are inserted at the position their default
+order implies even when an older saved layout does not mention them. A saved
+entry whose visible neighbors are all hidden stays at the end of its group.
 
 ## Search conversations and messages
 

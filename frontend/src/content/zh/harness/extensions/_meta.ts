@@ -1,8 +1,14 @@
 import type { MetaRecord } from "nextra";
 
 const meta: MetaRecord = {
+  marketplace: {
+    title: "查找与使用扩展",
+  },
   "quick-start": {
     title: "快速上手",
+  },
+  contributing: {
+    title: "贡献与发布扩展",
   },
   runtime: {
     title: "运行时模型",

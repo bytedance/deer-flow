@@ -21,12 +21,12 @@ from collections.abc import Awaitable, Callable
 from pathlib import Path
 from typing import Any
 
-from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Request
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query, Request
 from langgraph.types import Overwrite
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 from sqlalchemy.exc import IntegrityError
 
-from app.gateway.authz import _is_internal_caller, authorize_model_use, require_permission
+from app.gateway.authz import _is_internal_caller, authorize_model_use, require_cancel_permission_if, require_permission
 from app.gateway.checkpoint_lineage import (
     CheckpointLineageError,
     CheckpointLineageTimeoutError,
@@ -68,6 +68,7 @@ from deerflow.capabilities.thread_scope import CHECKPOINT_SCOPE_METADATA_KEY, TH
 from deerflow.config.app_config import AppConfig
 from deerflow.config.paths import Paths, get_paths
 from deerflow.config.summarization_config import ContextSize
+from deerflow.persistence.coordination.model import TaskStatus
 from deerflow.persistence.thread_meta import PROJECT_FILTER_UNSET, THREAD_ARCHIVED_METADATA_KEY, THREAD_PINNED_METADATA_KEY, THREAD_PROJECT_METADATA_KEY, ThreadMetaStore, ThreadOwnershipConflictError
 from deerflow.runtime import ThreadOperationKind, serialize_channel_values_for_api
 from deerflow.runtime.checkpoint_state import graph_reducer_channels, graph_state_schema, graph_writable_channels, validate_state_mutation_node
@@ -102,6 +103,7 @@ from deerflow.runtime.goal_synthesis import (
 from deerflow.runtime.journal import build_branch_history_seed_events
 from deerflow.runtime.run_origin import DEERFLOW_ORIGIN_KEY, admit_origin
 from deerflow.runtime.runs.manager import ConflictError, RunRecord
+from deerflow.runtime.runs.schemas import LatestRunStatus, ThreadExecutionStatus
 from deerflow.runtime.runs.worker import RUN_MESSAGE_IDS_METADATA_KEY, valid_duration_entry, valid_run_message_id_entry
 from deerflow.runtime.secret_context import redact_metadata_secrets
 from deerflow.runtime.serialization import serialize_lc_object
@@ -493,6 +495,9 @@ class ThreadResponse(_MetadataRedactingResponse):
     capability_scope: ThreadCapabilityScope = Field(default_factory=ThreadCapabilityScope)
     values: dict[str, Any] = Field(default_factory=dict, description="Current state channel values")
     interrupts: dict[str, Any] = Field(default_factory=dict, description="Pending interrupts")
+    execution_status: ThreadExecutionStatus | None = Field(default=None, description="Latest owned agent run; null when unknown or never run")
+    execution_created_at: str | None = Field(default=None, description="UTC admission time of the same run as execution_status")
+    execution_run_id: str | None = Field(default=None, description="Thread detail only: owned run whose result may be acknowledged")
     unread: bool | None = Field(default=None, description="Thread search only: a server-originated run of the caller changed since the caller last opened the thread; null when unknown")
 
     @field_validator("metadata", mode="before")
@@ -839,6 +844,10 @@ async def delete_thread_data(thread_id: str, request: Request) -> ThreadDeleteRe
     and removes the thread_meta row from the configured ThreadMetaStore
     (sqlite or memory).
     """
+    from app.gateway.coordination_workers import managed_task
+
+    if await managed_task(request, thread_id) is not None:
+        raise HTTPException(409, "Managed worker threads cannot be deleted directly")
     run_manager = get_run_manager(request)
     try:
         async with goal_thread_lock(thread_id):
@@ -882,6 +891,16 @@ async def _delete_thread_data_with_reservation(thread_id: str, request: Request)
     # same owner, so they must not resolve their scope independently.
     user_id = get_effective_user_id()
     run_manager = get_run_manager(request)
+    workers = getattr(request.app.state, "coordination_workers", None)
+    if workers is not None:
+        from deerflow.persistence.coordination.sql import TaskCancelPermissionRequired
+
+        auth = getattr(request.state, "auth", None)
+        allow_cancel = auth is None or auth.has_permission("runs", "cancel")
+        try:
+            await await_drained(workers.delete_parent_thread(user_id, thread_id, allow_cancel=allow_cancel))
+        except TaskCancelPermissionRequired:
+            require_cancel_permission_if(request, True)
     batch_repo = getattr(request.app.state, "subagent_batch_repo", None)
     approval_store = getattr(request.app.state, "approval_store", None)
     # First, so a failure leaves the thread intact and the deletion retryable.
@@ -1543,12 +1562,15 @@ async def search_threads(body: ThreadSearchRequest, request: Request) -> list[Th
             status=body.status,
             **({"archived": body.archived} if body.archived is not None else {}),
             project_id=project_filter,
+            exclude_managed_workers=True,
             limit=body.limit,
             offset=body.offset,
         )
     except InvalidMetadataFilterError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
-    unread_ids = await _unread_thread_ids(request, [r["thread_id"] for r in rows])
+    thread_ids = [r["thread_id"] for r in rows]
+    unread_ids = await _unread_thread_ids(request, thread_ids)
+    latest = await _latest_run_statuses(request, thread_ids)
     return [
         ThreadResponse(
             thread_id=r["thread_id"],
@@ -1562,10 +1584,26 @@ async def search_threads(body: ThreadSearchRequest, request: Request) -> list[Th
             capability_scope=ThreadCapabilityScope.from_thread_metadata(r.get("metadata") or {}),
             values={"title": r["display_name"]} if r.get("display_name") else {},
             interrupts={},
+            execution_status=run.execution_status() if (run := latest.get(r["thread_id"])) else None,
+            execution_created_at=run.execution_created_at if run else None,
             unread=(r["thread_id"] in unread_ids) if unread_ids is not None else None,
         )
         for r in rows
     ]
+
+
+async def _latest_run_statuses(request: Request, thread_ids: list[str]) -> dict[str, LatestRunStatus]:
+    """Load latest owned runs in one batch when the optional sidebar markers are on."""
+    store = getattr(request.app.state, "run_store", None)
+    if not thread_ids or store is None:
+        return {}
+    try:
+        if not (await asyncio.to_thread(get_config)).sidebar_run_status:
+            return {}
+        return await store.latest_statuses(thread_ids, user_id=str(get_effective_user_id()))
+    except Exception:
+        logger.warning("Could not load thread execution statuses", exc_info=True)
+        return {}
 
 
 async def _unread_thread_ids(request: Request, thread_ids: list[str]) -> set[str] | None:
@@ -1644,8 +1682,11 @@ class ThreadMoveRequest(BaseModel):
 async def move_thread(thread_id: ThreadId, body: ThreadMoveRequest, request: Request) -> ThreadResponse:
     """Move a thread between projects (or out). Organizational only: history,
     run state, and per-thread files are untouched (RFC v2 §6)."""
+    from app.gateway.coordination_workers import managed_task
     from app.gateway.deps import get_thread_store
 
+    if await managed_task(request, thread_id) is not None:
+        raise HTTPException(409, "Managed worker threads cannot be moved directly")
     thread_store = get_thread_store(request)
     moved = await thread_store.set_project(thread_id, body.project_id)
     if not moved:
@@ -1676,6 +1717,9 @@ async def get_thread(thread_id: ThreadId, request: Request) -> ThreadResponse:
     except _CHECKPOINT_MODE_ERRORS as exc:
         raise _checkpoint_mode_http_error(exc, thread_id) from exc
 
+    # Read the execution marker before the snapshot so a newly finished run
+    # cannot be acknowledged against a snapshot taken before it finished.
+    run = (await _latest_run_statuses(request, [thread_id])).get(thread_id)
     try:
         snapshot = await accessor.aget(config)
         checkpoint_id = (snapshot.config or {}).get("configurable", {}).get("checkpoint_id")
@@ -1711,7 +1755,27 @@ async def get_thread(thread_id: ThreadId, request: Request) -> ThreadResponse:
         capability_scope=capability_scope,
         values=serialize_channel_values_for_api(snapshot.values),
         interrupts={task_id: [serialize_lc_object(interrupt) for interrupt in interrupts] for task_id, interrupts in (await find_pending_interrupts(request, thread_id, accessor=accessor, read_config=config, snapshot=snapshot)).items()},
+        execution_status=run.execution_status() if run else None,
+        execution_created_at=run.execution_created_at if run else None,
+        execution_run_id=run.run_id if run else None,
     )
+
+
+@router.get("/{thread_id}/coordination-tasks")
+@require_permission("runs", "read", owner_check=True)
+async def list_worker_tasks(
+    thread_id: ThreadId,
+    request: Request,
+    status: TaskStatus | None = None,
+    limit: int = Query(50, ge=1, le=100),
+    offset: int = Query(0, ge=0),
+):
+    """List the owner's coordination tasks started by this conversation."""
+    from app.gateway.coordination_workers import worker_context
+
+    service, owner, _runs = worker_context(request)
+    tasks, total = await service.list_tasks(owner, parent_thread_id=thread_id, status=status, limit=limit, offset=offset)
+    return {"tasks": tasks, "total": total, "limit": limit, "offset": offset}
 
 
 @router.get("/{thread_id}/goal", response_model=ThreadGoalResponse)
