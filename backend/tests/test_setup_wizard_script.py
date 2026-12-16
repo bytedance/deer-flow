@@ -163,6 +163,41 @@ def test_native_gemini_default_omits_unsupported_parameters(wizard_checkout, mon
     assert {"candidateCount", "temperature"}.isdisjoint(payload.get("generationConfig", {}))
 
 
+@pytest.mark.parametrize("bind_tools", [True, False], ids=["bound-tools", "request-tools"])
+@pytest.mark.parametrize("model_input", ["", "  gemini-2.5-flash  "], ids=["default-model", "custom-model"])
+def test_native_gemini_serializes_str_replace_argument_contract(wizard_checkout, monkeypatch, model_input, bind_tools):
+    from jsonschema import Draft202012Validator
+    from langchain_core.utils.function_calling import convert_to_openai_tool
+
+    from deerflow.sandbox.tools import read_file_tool, str_replace_tool
+
+    client = _native_gemini_client(wizard_checkout, monkeypatch, model_input)
+    requests = _capture_gemini_requests(monkeypatch, [{"text": "Done"}])
+    if bind_tools:
+        client.bind_tools([read_file_tool, str_replace_tool], tool_choice="str_replace").invoke("Edit the file")
+    else:
+        client.invoke("Edit the file", tools=[convert_to_openai_tool(read_file_tool), str_replace_tool], tool_choice="str_replace")
+
+    [payload] = requests
+    declarations = {decl["name"]: decl for tool in payload["tools"] for decl in tool["functionDeclarations"]}
+    replacement = declarations["str_replace"]
+    # The locked Gemini Developer SDK serializes this nested field using its proto name.
+    schema = replacement.get("parametersJsonSchema", replacement.get("parameters_json_schema"))
+    assert schema == str_replace_tool.tool_call_schema.model_json_schema()
+    assert "parameters" not in replacement
+    assert declarations["read_file"]["parameters"]["required"] == ["path"]
+    assert payload["toolConfig"]["functionCallingConfig"]["allowedFunctionNames"] == ["str_replace"]
+
+    validator = Draft202012Validator(schema)
+    path = "/mnt/user-data/workspace/note.txt"
+    edit = {"old_str": "before", "new_str": ""}
+    assert validator.is_valid({"path": path, **edit, "replace_all": True})
+    assert validator.is_valid({"path": path, "edits": [edit]})
+    assert not validator.is_valid({"path": path})
+    assert not validator.is_valid({"path": path, "edits": [edit], **edit})
+    assert not validator.is_valid({"path": path, **edit, "replace_all": None})
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("stream", [False, True], ids=["invoke", "astream"])
 async def test_native_gemini_default_round_trips_tool_call_ids(wizard_checkout, monkeypatch, stream):
