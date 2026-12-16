@@ -279,13 +279,15 @@ port; when the configured port is below 1024 the provisioner sets the safe
 it without the capability, matching Docker's default. A cluster that does not
 allow that safe sysctl rejects the Pod; it is in the kubelet's safe list since
 Kubernetes 1.22 and needs a kernel that provides it (Linux 4.11+ or a vendor
-backport). Ports at or above 1024 add no sysctl, so an image that also listens on
-a lower port cannot bind it. These Pods set no `seccompProfile`. When neither the
-Pod nor the container specifies a profile, the kubelet requests `Unconfined`;
-with `seccompDefault` enabled, it requests `RuntimeDefault`. `RuntimeDefault` may
-prevent the AIO Chromium browser from starting. Pod Security Admission does not
-choose a profile, but a `restricted` namespace rejects this Pod because it starts
-as root, adds capabilities, and sets no `seccompProfile`.
+backport). Ports at or above 1024 add no sysctl, so a secondary low port may fail
+if it falls below the runtime's effective `ip_unprivileged_port_start`:
+containerd 2.0 defaults that floor to 0 for CRI Pods, while older or differently
+configured runtimes may leave it at 1024. These Pods set no `seccompProfile`.
+When neither the Pod nor the container specifies a profile, the kubelet requests
+`Unconfined`; with `seccompDefault` enabled, it requests `RuntimeDefault`.
+`RuntimeDefault` may prevent the AIO Chromium browser from starting. Pod Security
+Admission does not choose a profile, but a `restricted` namespace rejects this Pod
+because it starts as root, adds capabilities, and sets no `seccompProfile`.
 This applies to newly created Pods only, and only after the provisioner is
 upgraded, so upgrade the provisioner and recreate an existing sandbox to pick up
 the change.
@@ -297,7 +299,7 @@ nodes in its existing mount namespace, or gain privileges through setuid helpers
 such as `sudo`. Where unprivileged user namespaces are enabled, a nested user
 namespace can still grant namespace-local capabilities: `unshare -Urn` enables
 raw sockets in the new network namespace, and `unshare -Ur -m` lets the new mount
-namespace create device nodes and call `chroot`.
+namespace call `chroot`.
 
 ## Redis Cluster for shared sandbox ownership
 
