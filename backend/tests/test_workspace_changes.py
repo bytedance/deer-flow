@@ -922,6 +922,100 @@ async def test_record_workspace_changes_reloads_text_for_late_changes(tmp_path, 
 
 
 @pytest.mark.anyio
+@pytest.mark.parametrize("kind", ["deleted", "binary", "large", "sensitive", "symlink"])
+async def test_record_workspace_changes_does_not_retry_for_changes_without_text(tmp_path, monkeypatch, kind):
+    from deerflow.config import paths as paths_module
+
+    monkeypatch.setattr(paths_module, "_paths", Paths(tmp_path))
+    user_id = get_effective_user_id()
+    paths_module.get_paths().ensure_thread_dirs("thread-1", user_id=user_id)
+    workspace = paths_module.get_paths().sandbox_work_dir("thread-1", user_id=user_id)
+    (workspace / "edit.txt").write_text("old\n", encoding="utf-8")
+    late_path = workspace / (".env" if kind == "sensitive" else "late.txt")
+    late_path.write_text("before\n", encoding="utf-8")
+    outside = tmp_path / "outside.txt"
+    outside.write_text("outside\n", encoding="utf-8")
+    before = await capture_workspace_snapshot("thread-1", user_id=user_id)
+    (workspace / "edit.txt").write_text("new\n", encoding="utf-8")
+
+    real_scan = recorder.scan_workspace_roots
+    text_scan_count = 0
+
+    def _change_without_text_during_first_scan(*args, **kwargs):
+        nonlocal text_scan_count
+        if kwargs.get("include_text"):
+            text_scan_count += 1
+            if text_scan_count == 1:
+                if kind == "deleted":
+                    late_path.unlink()
+                elif kind == "binary":
+                    late_path.write_bytes(b"\x00\x01binary\n")
+                elif kind == "large":
+                    late_path.write_text("this is larger than the test limit\n", encoding="utf-8")
+                elif kind == "sensitive":
+                    late_path.write_text("new synthetic value\n", encoding="utf-8")
+                else:
+                    late_path.unlink()
+                    try:
+                        late_path.symlink_to(outside)
+                    except (OSError, NotImplementedError):
+                        pytest.skip("symlink creation is not permitted on this platform/user")
+        return real_scan(*args, **kwargs)
+
+    monkeypatch.setattr(recorder, "scan_workspace_roots", _change_without_text_during_first_scan)
+    store = MemoryRunEventStore()
+    limits = WorkspaceChangeLimits(max_file_bytes_for_diff=8) if kind == "large" else None
+    await record_workspace_changes(store, "thread-1", "run-1", before, user_id=user_id, limits=limits)
+
+    assert text_scan_count == 1
+
+
+@pytest.mark.anyio
+async def test_record_workspace_changes_fallback_loads_only_changed_text(tmp_path, monkeypatch):
+    from deerflow.config import paths as paths_module
+
+    monkeypatch.setattr(paths_module, "_paths", Paths(tmp_path))
+    user_id = get_effective_user_id()
+    paths_module.get_paths().ensure_thread_dirs("thread-1", user_id=user_id)
+    workspace = paths_module.get_paths().sandbox_work_dir("thread-1", user_id=user_id)
+    (workspace / "unchanged.txt").write_text("keep\n", encoding="utf-8")
+    before = await capture_workspace_snapshot("thread-1", user_id=user_id)
+
+    real_scan = recorder.scan_workspace_roots
+    text_scan_count = 0
+    selections = []
+    snapshots = []
+
+    def _write_a_new_path_between_text_scans(*args, **kwargs):
+        nonlocal text_scan_count
+        if kwargs.get("include_text"):
+            text_scan_count += 1
+            if text_scan_count == 1:
+                (workspace / "first.txt").write_text("one\n", encoding="utf-8")
+            elif text_scan_count == 2:
+                (workspace / "second.txt").write_text("two\n", encoding="utf-8")
+            selections.append(kwargs.get("text_paths"))
+        result = real_scan(*args, **kwargs)
+        if kwargs.get("include_text"):
+            snapshots.append(result)
+        return result
+
+    monkeypatch.setattr(recorder, "scan_workspace_roots", _write_a_new_path_between_text_scans)
+    store = MemoryRunEventStore()
+    await record_workspace_changes(store, "thread-1", "run-1", before, user_id=user_id)
+
+    assert text_scan_count == 3
+    assert selections[-1] == {
+        "/mnt/user-data/workspace/first.txt",
+        "/mnt/user-data/workspace/second.txt",
+    }
+    assert snapshots[-1].files["/mnt/user-data/workspace/unchanged.txt"].text is None
+    events = await store.list_events("thread-1", "run-1", event_types=["workspace_changes"])
+    payload = events[0]["metadata"]["workspace_changes"]
+    assert {file["path"] for file in payload["files"]} == selections[-1]
+
+
+@pytest.mark.anyio
 async def test_record_workspace_changes_diffs_in_a_worker_thread(tmp_path, monkeypatch):
     """difflib over every changed file is CPU work that must not stall the loop.
 

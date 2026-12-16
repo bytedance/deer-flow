@@ -232,8 +232,8 @@ async def record_workspace_changes(
         )
         changed_paths = get_changed_paths(before, after_metadata)
         # An edit between scans can add a path that was not selected for text.
-        # Retry with the expanded selection, then bound continuous writers with
-        # one full-text scan instead of selecting text forever.
+        # Retry only paths that still need after-text, then bound continuous
+        # writers with one scan limited to the changed paths.
         for _ in range(2):
             after = await asyncio.to_thread(
                 scan_workspace_roots,
@@ -244,15 +244,21 @@ async def record_workspace_changes(
                 extra_excluded_dir_names=extra_excluded_dir_names,
             )
             current_paths = get_changed_paths(before, after)
-            if current_paths <= changed_paths:
+            missing_text_paths = set()
+            for path in current_paths:
+                snapshot_file = after.files.get(path)
+                if snapshot_file is not None and snapshot_file.text is None and snapshot_file.text_path is None and snapshot_file.content_unavailable_reason is None:
+                    missing_text_paths.add(path)
+            if not missing_text_paths:
                 break
-            changed_paths = current_paths
+            changed_paths |= missing_text_paths
         else:
             after = await asyncio.to_thread(
                 scan_workspace_roots,
                 roots,
                 limits=limits,
                 include_text=True,
+                text_paths=current_paths,
                 extra_excluded_dir_names=extra_excluded_dir_names,
             )
         # The diff reads cached baseline texts and runs difflib over every
