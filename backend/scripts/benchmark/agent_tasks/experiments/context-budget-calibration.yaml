@@ -1,0 +1,20 @@
+# Calibration for context-budget-boundary: the same two arms and turns with a
+# window too large to trim, so the observer records the request's token split
+# untouched. Run it offline before the boundary experiment; its control trial
+# gives hidden/calibration.json of the three level tasks.
+name: context-budget-calibration
+description: Offline calibration run of the PR 9191 budget tasks; measures, decides nothing.
+subject:
+  harness:
+    revision: 3ee9d0e0945d736749dbbb97a450abeea0d9bd43
+intervention:
+  type: source_patch
+  control: {patch: null}
+  treatment: {patch: patches/9191.patch}
+model:
+  name: scripted
+  display_name: Scripted
+  use: scripts.benchmark.agent_tasks.scripted_model:ScriptedChatModel
+  model: scripted
+trials: 1
+tasks: [budget-calibrate]
