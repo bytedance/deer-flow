@@ -230,6 +230,9 @@ class SandboxMiddleware(AgentMiddleware[SandboxMiddlewareState]):
     def _clear_sandbox_binding(state: SandboxMiddlewareState, runtime: Runtime) -> dict | None:
         if isinstance(runtime.context, MutableMapping):
             runtime.context.pop("sandbox_id", None)
+        elif isinstance(runtime.context, Mapping) and runtime.context.get("sandbox_id") is not None:
+            # Cleanup falls back to the context ID when the state has no sandbox.
+            raise SandboxRuntimeError("Clearing a stale sandbox binding requires a mutable run context")
         if state.get("sandbox") is not None:
             return {"sandbox": Overwrite(None)}
         return None

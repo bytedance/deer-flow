@@ -11,7 +11,7 @@ import shlex
 import threading
 from collections import UserDict
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, nullcontext
 from contextvars import ContextVar
 from pathlib import Path
 from types import MappingProxyType, SimpleNamespace
@@ -298,8 +298,8 @@ def test_unrestricted_aio_thread_refreshes_existing_view_after_flag_disabled(laz
 
 @pytest.mark.anyio
 @pytest.mark.parametrize("async_init", [False, True], ids=["sync", "async"])
-@pytest.mark.parametrize("context_type", [dict, UserDict], ids=["dict", "mutable-mapping"])
-async def test_unrestricted_pvc_chat_can_continue_after_sandbox_denial(lazy_aio_env, monkeypatch, async_init, context_type):
+@pytest.mark.parametrize("context_type", [dict, UserDict, MappingProxyType], ids=["dict", "mutable-mapping", "read-only"])
+async def test_unrestricted_pvc_sandbox_denial_discards_stale_binding(lazy_aio_env, monkeypatch, async_init, context_type):
     config = aio_mod.get_app_config()
     config.sandbox.thread_skill_views = True
     calls = []
@@ -315,13 +315,22 @@ async def test_unrestricted_pvc_chat_can_continue_after_sandbox_denial(lazy_aio_
     monkeypatch.setattr("deerflow.sandbox.middleware.authorize_sandbox_execution_async", deny_async)
     monkeypatch.setattr("deerflow.sandbox.tools.authorize_sandbox_execution", deny)
     monkeypatch.setattr("deerflow.sandbox.tools.authorize_sandbox_execution_async", deny_async)
-    context = context_type(thread_id="pvc-denied", user_id="alice", sandbox_id="old-sandbox")
+    context = context_type({"thread_id": "pvc-denied", "user_id": "alice", "sandbox_id": "old-sandbox"})
     state = {"messages": [HumanMessage(content="Hello")], "sandbox": {"sandbox_id": "old-sandbox"}}
     middleware = SandboxMiddleware(lazy_init=True, app_config=config)
     runtime = Runtime(context=context)
-    update = await middleware.abefore_agent(state, runtime) if async_init else middleware.before_agent(state, runtime)
+    read_only = context_type is MappingProxyType
+    expected = pytest.raises(SandboxRuntimeError, match="Clearing a stale sandbox binding requires a mutable run context") if read_only else nullcontext()
+    with expected:
+        update = await middleware.abefore_agent(state, runtime) if async_init else middleware.before_agent(state, runtime)
 
     assert calls == ["denied"]
+    if read_only:
+        assert context["sandbox_id"] == "old-sandbox"
+        assert lazy_aio_env.backend.created == []
+        assert lazy_aio_env.backend.discovered == []
+        return
+
     assert update == {"sandbox": Overwrite(None)}
     assert "sandbox_id" not in context
 

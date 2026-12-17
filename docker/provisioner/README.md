@@ -292,7 +292,11 @@ The Gateway projects the requesting user's enabled public, custom, legacy and
 integration skills before sandbox acquisition. The provisioner mounts the four
 read-only directories from `deer-flow/users/{user_id}/threads/{thread_id}/skills_view/{category}`
 on the user-data claim. The Gateway stores a copy per thread and refreshes it at
-the start of a run when the catalog has changed.
+the start of a run when the catalog has changed. With this setting enabled,
+each run walks and hashes the full effective skill catalog and the existing
+thread view to check for changes. This happens before lazy sandbox acquisition,
+including on runs that never use a sandbox tool or that reuse a warm sandbox.
+Large catalogs on NFS-backed user-data claims can add latency to each run.
 
 By default an unrestricted thread without a thread view uses the configured
 `SKILLS_PVC_NAME` fallback. `SKILLS_PVC_SUBPATH_TEMPLATE` optionally selects an
