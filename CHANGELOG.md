@@ -1859,9 +1859,10 @@ This section accumulates work toward the **2.3.0** milestone
   falls on the other side of the compaction cutoff from the call it answers,
   including when that id is reused, so the summary does not mark a completed
   call interrupted while its output waits in the retained tail. State and checkpoints still keep the raw messages; the repair
-  shapes the summary input only. The request path and the summary projection apply
-  the same id-reuse, tool-name and absent-id rules; the summary projection lives in
-  `tool_call_pairing`. ([#9104])
+  shapes the summary input only. The request path keeps an inline copy of the
+  shared pairing primitives in `DanglingToolCallMiddleware`, while the summary
+  projection lives in `tool_call_pairing`; changes to the tool-name or absent-id
+  rules have to be mirrored in both files. ([#9104])
 
 - **agents:** A skipped or failed compaction no longer leaves a long thread
   unable to call the model. Before a model request,
