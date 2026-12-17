@@ -1733,8 +1733,10 @@ def test_internal_make_lead_agent_applies_the_required_thinking_contract(monkeyp
     assert config["metadata"]["reasoning_effort"] == "low"
 
 
-def test_lead_agent_publishes_the_factory_finalized_effort(monkeypatch):
+@pytest.mark.parametrize("is_bootstrap", [False, True])
+def test_lead_agent_publishes_the_factory_finalized_effort(monkeypatch, is_bootstrap):
     import deerflow.tools as tools_module
+    from deerflow.runtime.assembly_evidence import capture_assembly
 
     profile = ModelConfig(
         name="legacy",
@@ -1750,8 +1752,12 @@ def test_lead_agent_publishes_the_factory_finalized_effort(monkeypatch):
     monkeypatch.setattr(lead_agent_module, "build_middlewares", lambda *args, **kwargs: [])
     monkeypatch.setattr(lead_agent_module, "create_agent", lambda **kwargs: kwargs)
 
-    config = {"configurable": {"model_name": "legacy", "thinking_enabled": True, "reasoning_effort": "high"}}
-    graph = lead_agent_module._make_lead_agent(config, app_config=app_config)
+    config = {"configurable": {"model_name": "legacy", "thinking_enabled": True, "reasoning_effort": "high", "is_bootstrap": is_bootstrap}}
+    with capture_assembly():
+        assembly = lead_agent_module._assemble_lead_agent(config, app_config=app_config)
 
-    assert graph["model"].reasoning_effort == "medium"
-    assert config["metadata"]["reasoning_effort"] == "medium"
+    effective_effort = assembly.graph["model"].reasoning_effort
+    assert effective_effort == "medium"
+    assert config["metadata"]["reasoning_effort"] == effective_effort
+    assert assembly.descriptor is not None
+    assert assembly.descriptor.reasoning_effort == effective_effort

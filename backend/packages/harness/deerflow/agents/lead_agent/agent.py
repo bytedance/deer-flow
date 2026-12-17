@@ -1334,7 +1334,8 @@ def _assemble_lead_agent(
             skill_authorization=skill_authorization,
         )
         chat_model = create_chat_model(name=model_name, thinking_enabled=thinking_enabled, app_config=resolved_app_config, attach_tracing=False)
-        config["metadata"]["reasoning_effort"] = get_effective_reasoning_effort(chat_model, None)
+        reasoning_effort = get_effective_reasoning_effort(chat_model, None)
+        config["metadata"]["reasoning_effort"] = reasoning_effort
         raw_tools = get_available_tools(model_name=model_name, subagent_enabled=subagent_enabled, app_config=resolved_app_config, chat_model=chat_model, mcp_user_id=resolved_user_id, **batch_options) + [setup_agent]
         configured_tools = restrict_batch_continuation(raw_tools, available=batch_continuation_available)
         configured_tools = [tool for tool in configured_tools if tool.name not in interaction_policy.disabled_tool_names]
@@ -1436,7 +1437,7 @@ def _assemble_lead_agent(
             effective_model=model_name,
             model_config=model_config,
             thinking_enabled=thinking_enabled,
-            reasoning_effort=None,
+            reasoning_effort=reasoning_effort,
             rendered_base_prompt=system_prompt,
             tools=final_tools,
             middlewares=middlewares,
