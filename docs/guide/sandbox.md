@@ -362,9 +362,12 @@ On sandboxes without an attested broker mode, lark-cli
 commands fail with an explicit unverified-mode error instead of running
 against an unauthenticated profile.
 
-Host-externalized tool outputs use the Gateway's normal file-creation permissions.
-Restoring those outputs from shared blob storage applies the recovering Gateway's
-creation policy too, including its umask and any inherited default ACL.
+On POSIX, the Gateway requests owner-only permissions (`0600`) when it saves
+tool outputs on the host or restores them from shared blob storage. A stricter
+umask can remove owner permissions. Existing files reused without a rewrite
+keep their current permissions. For a mounted sandbox, map the reader's UID
+to the file owner on the shared mount. Group access alone no longer suffices.
+Windows uses the filesystem ACL.
 Host and sandbox outputs use deterministic filenames hashed from the raw tool
 call ID and output content. Missing, colliding, or oversized IDs cannot overwrite
 different output or make the filename too long; identical output can reuse its path.
@@ -380,8 +383,7 @@ Superseded `write_file` payload elision is opt-in because enabling it rewrites
 earlier model-request prefixes when later file actions supersede a write.
 MindIE renders JSON tool results as escaped text, with configured tool exemptions
 preserved. Enabled PII redaction scans nested JSON keys and values before rendering.
-Mounted sandboxes running under another UID need read access through the shared
-storage permissions. An unclean shutdown can leave `.tool-output-*.tmp` files in
+An unclean shutdown can leave `.tool-output-*.tmp` files in
 `tool_output.storage_subdir` (default `.tool-results`) under thread outputs.
 Remove leftovers during thread-data maintenance with all Gateway writers stopped,
 or when deleting the corresponding inactive thread's data.
