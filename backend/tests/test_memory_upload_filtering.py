@@ -7,7 +7,9 @@ persisting in long-term memory:
   - _strip_upload_mentions_from_memory  (updater)
 """
 
+import pytest
 from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
+from support.scaling import LINEAR_LIMIT, growth
 
 from deerflow.agents.memory.backends.deermem.deermem.core.message_processing import detect_correction, detect_reinforcement, filter_messages_for_memory
 from deerflow.agents.memory.backends.deermem.deermem.core.updater import _strip_upload_mentions_from_memory
@@ -34,6 +36,21 @@ def _ai(text: str, tool_calls=None) -> AIMessage:
     if tool_calls:
         msg.tool_calls = tool_calls
     return msg
+
+
+# Each pair pins what the former ``re.sub`` left of a user turn. A block ends at
+# the first closing tag after its opening, even inside another block, and the
+# newlines after that tag go with it. The last two cases keep an opening that is
+# never closed, which is where the lazy regex took quadratic time.
+_UPLOAD_STRIP_CASES = [
+    ("<current_uploads>\na.pdf\n</current_uploads>\n\nfirst <current_uploads>b</current_uploads>second", "first second"),
+    ("<CURRENT_UPLOADS>a</Current_Uploads>\nquestion", "question"),
+    ("before <current_uploads>a</current_uploads>\n\nafter", "before after"),
+    ("q<current_uploads>open <current_uploads>x</current_uploads>tail", "qtail"),
+    ("<current_uploads><current_uploads>a</current_uploads></current_uploads> after", "</current_uploads> after"),
+    ("<current_uploads>a</current_uploads>\nask <current_uploads>tail", "ask <current_uploads>tail"),
+    ("keep <current_uploads>never closed", "keep <current_uploads>never closed"),
+]
 
 
 # ===========================================================================
@@ -255,6 +272,16 @@ class TestFilterMessagesForMemory:
         result = filter_messages_for_memory(msgs)
         assert len(result) == 2
         assert result[0].content == "Visible message"
+
+    @pytest.mark.parametrize(("text", "kept"), _UPLOAD_STRIP_CASES)
+    def test_upload_blocks_are_stripped_like_the_former_regex(self, text, kept):
+        (result,) = filter_messages_for_memory([_human(text)])
+        assert result.content == kept
+
+    @pytest.mark.parametrize("make", [lambda n: "<current_uploads>" * n, lambda n: "question " + "<current_uploads>a" * n])
+    def test_upload_strip_is_linear_in_unclosed_openings(self, make):
+        # This runs on the event loop after every turn, over the whole history.
+        assert growth(lambda n: filter_messages_for_memory([_human(make(n))]), 200) < LINEAR_LIMIT
 
 
 # ===========================================================================

@@ -15,7 +15,16 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import Any
 
+from deerflow.runtime.runs.schemas import LatestRunStatus
 from deerflow.utils.time import coerce_iso
+
+SETTLED_TOKEN_RUN_STATUSES: tuple[str, ...] = (
+    "success",
+    "error",
+    "interrupted",
+    "timeout",
+    "waiting_for_input",
+)
 
 
 @dataclass(frozen=True)
@@ -42,6 +51,30 @@ class StatusFinalization:
 
     finalized: bool
     cancel_action: str | None = None
+
+
+@dataclass(frozen=True)
+class RunRecovery:
+    """Identity and status to match when retrying a missing run's completion."""
+
+    thread_id: str
+    user_id: str | None
+    owner_worker_id: str | None
+    created_at: str
+    status: str
+    # A staged outcome has no confirmed timestamp yet.
+    updated_at: str | None
+
+    @classmethod
+    def from_snapshot(cls, snapshot: dict[str, Any], updated_at: str | None) -> RunRecovery:
+        return cls(
+            thread_id=snapshot["thread_id"],
+            user_id=snapshot.get("user_id"),
+            owner_worker_id=snapshot.get("owner_worker_id"),
+            created_at=snapshot["created_at"],
+            status=snapshot["status"],
+            updated_at=updated_at,
+        )
 
 
 class RunIdempotencyConflict(RuntimeError):
@@ -83,6 +116,14 @@ def format_run_cursor_created_at(value: str) -> str:
     else:
         dt = dt.astimezone(UTC)
     return dt.isoformat().replace("+00:00", "Z")
+
+
+def execution_created_at(value: object) -> str | None:
+    """UTC admission time for comparing the latest run with a schedule change."""
+    try:
+        return format_run_cursor_created_at(coerce_iso(value))
+    except (ValueError, OverflowError):
+        return None
 
 
 def parse_run_created_at(value: object) -> datetime:
@@ -135,6 +176,10 @@ class RunStore(abc.ABC):
         preserve receipts that alias the same directory on some volumes.
         """
         raise NotImplementedError("Run inputs are unavailable in this store")
+
+    async def latest_statuses(self, thread_ids: list[str], *, user_id: str) -> dict[str, LatestRunStatus]:
+        """Latest agent run per visible thread; optional for third-party stores."""
+        return {}
 
     async def active_input_run(self, thread_id, *, user_id=None):
         raise NotImplementedError("Run inputs are unavailable in this store")
@@ -297,9 +342,13 @@ class RunStore(abc.ABC):
     async def start_run(self, run_id: str) -> bool:
         """Atomically transition a pending run to running.
 
-        Returns ``False`` when the row is missing or no longer pending.
+        Returns ``False`` when the row is missing, no longer pending or retired.
         """
         pass
+
+    async def start_run_with_outcome(self, run_id: str, *, owner_worker_id: str | None) -> str | None:
+        """Return the status committed by this start, or None if another writer won."""
+        return "running" if await self.start_run(run_id) else None
 
     @abc.abstractmethod
     async def delete(self, run_id: str) -> None:
@@ -352,6 +401,9 @@ class RunStore(abc.ABC):
         outcome. With ``require_terminal``, require the exact requested terminal
         status and owner atomically: metadata must not transition active rows or
         change error/goal_verdict. Unsupported strict calls must fail closed.
+
+        In both modes, filling in statistics for the same terminal status
+        preserves ``updated_at`` so retries cannot extend the run duration.
         """
         pass
 
@@ -385,7 +437,12 @@ class RunStore(abc.ABC):
 
     @abc.abstractmethod
     async def aggregate_tokens_by_thread(self, thread_id: str, *, include_active: bool = False, user_id: str | None = None) -> dict[str, Any]:
-        """Aggregate token usage for completed runs in a thread.
+        """Aggregate token usage for settled runs in a thread.
+
+        Settled statuses (``success``, ``error``, ``interrupted``, ``timeout``,
+        ``waiting_for_input``) are always included; ``include_active=True``
+        additionally includes ``running`` progress snapshots (``pending`` runs
+        are excluded).
 
         Returns a dict with keys: total_tokens, total_input_tokens,
         total_output_tokens, total_runs, by_model (model_name → {tokens, runs}),
