@@ -112,7 +112,7 @@ RUNNER_OWNED: dict[tuple[str, ...], str] = {
     ("deployment",): "the run lifecycle the trial drives over HTTP",
     ("auth",): "the trial registers and logs in a user",
     ("sandbox",): "the isolation of the trial's files",
-    ("skills", "path"): "an empty skills tree in the trial home, so no host skill reaches the prompt",
+    ("skills", "path"): "a runner-managed skills tree in the trial home, isolated from host skills",
     ("memory",): "a background model built outside models:, and a tokenizer download at start-up",
     ("title",): "a background model call whose timing differs between trials",
     ("plugins",): "extensions import code with Gateway privileges",
@@ -201,15 +201,15 @@ def baseline_config(model: Mapping[str, Any], home: Path) -> dict[str, Any]:
         {
             "models": [dict(model)],
             "database": {"backend": "sqlite", "sqlite_dir": str(home / "db")},
-            # An empty tree, so no host skill reaches the prompt.
+            # Initially empty. Only verified plan materials can populate this tree.
             "skills": {"path": str(home / "skills")},
         },
     )
 
 
 def trial_config(spec: ExperimentSpec, task: TaskSpec, arm: ArmSpec, home: Path) -> dict[str, Any]:
-    if spec.intervention and (arm.config or arm.context):
-        raise ValueError("source comparisons cannot override arm settings")
+    if spec.intervention is not None and (arm.config or arm.context):
+        raise ValueError("material comparisons cannot override arm settings")
     baseline = baseline_config(spec.model, home)
     merged = deep_merge(deep_merge(baseline, task.config), arm.config)
     check_owned(merged, baseline)

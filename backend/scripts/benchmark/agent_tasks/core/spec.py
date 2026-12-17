@@ -3,8 +3,8 @@
 A task is the exam question: the prompt, the seed files, the checks and the
 scenario it needs. It does not know which variants will be compared.
 
-An experiment is one controlled comparison: the lever it declares, one config
-patch per arm, the tasks it runs and how often. A trial is one
+An experiment compares two sets of configuration or context overrides, or
+two implementations of the same pinned Harness or public skill. A trial is one
 ``(task, arm, repetition)``.
 """
 
@@ -285,8 +285,11 @@ def trial_order(tasks: list[str], trials: int) -> list[tuple[str, str, int]]:
     return [(task, arm, rep) for rep in range(1, trials + 1) for task in tasks for arm in (("control", "treatment") if rep % 2 else ("treatment", "control"))]
 
 
-class HarnessRevision(_Model):
+class GitRevision(_Model):
     revision: str = Field(pattern=r"^[a-f0-9]{40}$")
+
+
+HarnessRevision = GitRevision
 
 
 class Subject(_Model):
@@ -304,15 +307,36 @@ class Patch(_Model):
         return value
 
 
-class Intervention(_Model):
+# The explicit YAML declaration. Execution policies live in core.interventions.
+class SourcePatchSpec(_Model):
     type: Literal["source_patch"]
     control: Patch
     treatment: Patch
 
+    def labels(self) -> tuple[str, str, str]:
+        return "Harness patch", self.control.patch or "baseline", self.treatment.patch or "baseline"
+
+
+SkillName = Annotated[str, Field(pattern=r"^[a-z0-9][a-z0-9-]{0,63}$")]
+
+
+class SkillContentSpec(_Model):
+    type: Literal["skill_content"]
+    skill: SkillName
+    target: Literal["SKILL.md"] = "SKILL.md"
+    control: GitRevision
+    treatment: GitRevision
+
+    def labels(self) -> tuple[str, str, str]:
+        return f"{self.skill}/{self.target}", self.control.revision[:12], self.treatment.revision[:12]
+
+
+InterventionKind = Literal["config", "source_patch", "skill_content"]
+
 
 class Comparison(_Model):
     version: Literal[1] = 1
-    kind: Literal["config", "source_patch"] = "config"
+    kind: InterventionKind = "config"
     differences: list[str] = Field(min_length=1)
     order: list[tuple[str, str, int]] = Field(min_length=2)
 
@@ -327,19 +351,19 @@ class ArmSpec(_Model):
 class ExperimentSpec(_Model):
     name: str = Field(min_length=1, pattern=r"^[a-z0-9][a-z0-9-]*$")
     description: str = ""
-    # The one thing this experiment changes, as a config path or a context key.
-    # ``plan`` compares it with the difference between the assembled arms.
+    # A config path, context key or the kind of material being compared.
     declared_lever: str = Field(min_length=1)
     evidence: EvidenceRequests | None = Field(default=None, exclude_if=lambda v: v is None)
     subject: Subject | None = Field(default=None, exclude_if=lambda v: v is None)
-    intervention: Intervention | None = Field(default=None, exclude_if=lambda v: v is None)
+    intervention: Annotated[SourcePatchSpec | SkillContentSpec, Field(discriminator="type")] | None = Field(default=None, exclude_if=lambda v: v is None)
     _materials: Path | None = PrivateAttr(default=None)
 
     @model_validator(mode="before")
     @classmethod
-    def source_defaults(cls, data: Any) -> Any:
-        if isinstance(data, dict) and data.get("intervention") is not None:
-            return {"declared_lever": "source_patch", "arms": {"control": {}, "treatment": {}}, **data}
+    def intervention_defaults(cls, data: Any) -> Any:
+        if isinstance(data, dict) and (change := data.get("intervention")) is not None:
+            kind = change.get("type") if isinstance(change, dict) else getattr(change, "type", None)
+            return {"declared_lever": kind, "arms": {"control": {}, "treatment": {}}, **data}
         return data
 
     # One entry of ``models:`` in ``config.yaml``. Credentials are environment
@@ -352,12 +376,22 @@ class ExperimentSpec(_Model):
     # Replaces each task's budget for both arms.
     budget: Budget | None = None
 
+    @property
+    def intervention_kind(self) -> InterventionKind:
+        return self.intervention.type if self.intervention is not None else "config"
+
+    def validate_intervention_settings(self) -> None:
+        if (self.subject is not None) != isinstance(self.intervention, SourcePatchSpec):
+            raise ValueError("only a source intervention requires a pinned subject")
+        if self.intervention is not None:
+            if self.declared_lever != self.intervention_kind or any(arm.config or arm.context for arm in self.arms.values()):
+                raise ValueError("material comparisons require identical settings and empty arms")
+            if isinstance(self.intervention, SkillContentSpec) and self.intervention.control == self.intervention.treatment:
+                raise ValueError("skill revisions must differ")
+
     @model_validator(mode="after")
     def _exactly_control_and_treatment(self) -> ExperimentSpec:
-        if (self.subject is None) != (self.intervention is None):
-            raise ValueError("a source intervention requires a pinned subject")
-        if self.intervention and (self.declared_lever != "source_patch" or any(arm.config or arm.context for arm in self.arms.values())):
-            raise ValueError("source comparisons require identical settings and empty arms")
+        self.validate_intervention_settings()
         if set(self.arms) != {"control", "treatment"}:
             raise ValueError("an experiment has exactly the arms 'control' and 'treatment'")
         if "name" not in self.model:
@@ -560,7 +594,7 @@ def load_experiment(path: Path) -> ExperimentSpec:
     data = _read_yaml(path)
     data.setdefault("name", path.stem)
     spec = ExperimentSpec.model_validate(data)
-    if spec.intervention:
+    if spec.intervention is not None:
         spec._materials = path.absolute().parent
     return spec
 

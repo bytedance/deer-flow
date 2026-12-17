@@ -48,9 +48,9 @@ from ..core.bundle import (
 )
 from ..core.config import KILL_GRACE_SECONDS, env_references, isolated_env, observer_config, observer_environment, prepare_home, redact, redact_text, redact_tree, redaction_values, trial_budget, trial_config, trial_context, trial_model_name
 from ..core.evidence import MANIFEST_PATH, OBSERVATIONS_DIR, EvidencePlan, TrialIdentity, restamp_manifest, verify_manifest
+from ..core.materials.harness import SUBJECT_FILE, Receipt, validate_receipt
 from ..core.progress import Phase, ProgressCallback, emit
 from ..core.spec import ExperimentSpec, TaskSpec
-from ..core.subject import SUBJECT_FILE, Receipt, source_root, validate_receipt
 from ..core.turns import schedule, verify_turns
 from . import collector, worker
 from .scripted_model import SCRIPT_ENV
@@ -148,12 +148,14 @@ def run_trial(
     directory.mkdir(parents=True, exist_ok=True)
     home = directory / HOME_DIR
     evidence = experiment.evidence_plan or EvidencePlan()
-    config = observer_config(trial_config(spec, task, spec.arms[arm], home), evidence)
+    prepared = experiment.prepared_arms(out, spec)[arm]
+    config = observer_config(trial_config(spec, task, prepared.settings, home), evidence)
     paths = prepare_home(home, config)
+    source = prepared.install(home)
     references = env_references(config)
     names = sorted(references | set(redact_names or ()))
     values = redaction_values(names)
-    context = trial_context(task, spec.arms[arm])
+    context = trial_context(task, prepared.settings)
     model_name = trial_model_name(config, context) or spec.model["name"]
     budget = trial_budget(spec, task)
     started_at = now_utc()
@@ -161,7 +163,7 @@ def run_trial(
     write_json(
         directory / INPUT_FILE,
         {
-            **({"source": str(source_root(out, arm)), "identity": experiment.subjects[arm].model_dump(mode="json")} if experiment.subjects else {}),
+            **({"source": str(source[0]), "identity": source[1].model_dump(mode="json")} if source else {}),
             **({"evidence_plan": evidence.model_dump(mode="json")} if evidence.observers else {}),
             "experiment": spec.name,
             "execution_id": experiment.execution_id,
@@ -184,8 +186,8 @@ def run_trial(
         },
     )
     env = isolated_env(paths, references=references, extra={**({SCRIPT_ENV: str(script)} if script else {}), **(extra_env or {})})
-    if experiment.subjects:
-        worker.launch_subject(env, source_root(out, arm), experiment.subjects[arm])
+    if source:
+        worker.launch_subject(env, *source)
     observer_environment(env, evidence)
     if script:
         env["AGENT_TASKS_SCRIPT_LEDGER"] = str(directory / SCRIPT_PROGRESS_FILE)

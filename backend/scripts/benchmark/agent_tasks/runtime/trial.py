@@ -33,8 +33,8 @@ from ..core.bundle import (
 )
 from ..core.config import BACKEND_DIR, redact, redaction_values
 from ..core.evidence import TrialIdentity, evidence_plan_from
+from ..core.materials.harness import SUBJECT_FILE, Identity
 from ..core.spec import Budget
-from ..core.subject import SUBJECT_FILE, Identity
 from ..core.turns import TurnPlan, verify_turns
 from . import collector, worker
 from .assembly import Captured, MountedObservers, assemble_main, assembly_fingerprint, assembly_verdict, capture_descriptors, check_pins, descriptor_dict, write_assembly

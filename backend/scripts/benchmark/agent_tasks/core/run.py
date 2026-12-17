@@ -66,8 +66,8 @@ def _execute_plan(spec: ExperimentSpec, tasks: list[TaskSpec], *, out: Path, kil
     records = []
     trials = schedule(spec, tasks)
     for order, (task, arm, rep) in enumerate(trials):
-        if (experiment.subjects or experiment.batch) and (spec.model_dump(mode="json") != experiment.spec or read_experiment(out) != experiment):
-            raise ValueError("source comparison definition or plan drift")
+        if (experiment.bindings or experiment.batch) and (spec.model_dump(mode="json") != experiment.spec or read_experiment(out) != experiment):
+            raise ValueError("experiment definition or plan drift")
         try:
             staged = load_staged_task(out, task.id, experiment)
         except ValueError as error:

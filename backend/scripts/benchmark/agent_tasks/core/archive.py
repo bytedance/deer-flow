@@ -12,9 +12,10 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-from . import grade, plan, report, run, subject
+from . import grade, plan, report, run
 from .bundle import EXPERIMENT_FILE, file_sha256, iter_trials, new_execution_id, read_experiment, read_json, write_json, write_text_atomic
 from .checks import validate_task
+from .materials.git import tree
 from .spec import ROOT, load_experiment, load_tasks, resolve_experiment, stage_task
 from .summary import summarize_run
 
@@ -242,7 +243,7 @@ class Archive:
                     raise Refusal("linked grader outside task")
                 stage_task(task, target / "grader")
             tasks_dir = target / "grader"
-        event["grader_code"] = plan._sha256_json(subject.tree(ROOT / "core"))
+        event["grader_code"] = plan._sha256_json(tree(ROOT / "core"))
         _, summary = grade.grade_with_summary(directory, tasks_dir=tasks_dir, destination=target)
         _require_same(directory, digest)
         if not summary.found:
@@ -258,7 +259,7 @@ class Archive:
         _require_same(source, graded["sha256"])
         target = self.root / "reports" / event["id"]
         target.mkdir()
-        event["report_code"] = plan._sha256_json(subject.tree(ROOT / "core"))
+        event["report_code"] = plan._sha256_json(tree(ROOT / "core"))
         reference = {"report": event["id"], "grade": grade_id, "grade_sha256": graded["sha256"], "execution_id": event["execution_id"], "evidence_sha256": digest, "batch": event["batch"]}
         result = report.build_report(directory, grade_dir=source, destination=target, archive_ref=reference)
         _require_same(directory, digest)

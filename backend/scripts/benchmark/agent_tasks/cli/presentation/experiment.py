@@ -10,7 +10,12 @@ from ...core.spec import ExperimentSpec, TaskSpec
 
 def setting(spec: ExperimentSpec) -> str:
     """Show simple arm overrides, never expand a model, headers or other config trees."""
-    from ...core.plan import changed_paths, format_path
+    from ...core.comparison import format_path
+    from ...core.interventions.config import changed_paths
+
+    if spec.intervention:
+        label, control, treatment = spec.intervention.labels()
+        return f"{label}   control={control}  treatment={treatment}"
 
     paths = changed_paths(spec)
     if len(paths) != 1:
@@ -45,6 +50,9 @@ def model_info(spec: ExperimentSpec, tasks: list[TaskSpec]) -> tuple[str, str]:
 
 
 def agent_diff(record: ExperimentRecord) -> str:
+    if record.comparison and record.subjects:
+        assembly = preview(record.descriptor_diff) or "unchanged"
+        return f"Harness files {preview(record.comparison.differences)}  |  Assembly {assembly}"
     diff = preview(record.descriptor_diff) or "No changed paths reported"
     if record.descriptor_diff == ["effective_policies.deferred_tools"]:
         diff += " (tool list unchanged)"

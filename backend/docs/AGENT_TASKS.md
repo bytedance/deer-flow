@@ -16,6 +16,90 @@ overwrite, read the file and submit the final revision. Compare the
 `deerflow_write_block` receipts in the tool messages separately from delivery
 and final bytes. Successful recovery can leave identical correct files.
 
+## How Plan prepares the two arms
+
+[Planning strategies](../scripts/benchmark/agent_tasks/core/interventions/__init__.py)
+share a [four-operation contract](../scripts/benchmark/agent_tasks/core/interventions/base.py).
+Plan validates the declaration, prepares both arms once and describes the
+actual difference before preview. A separate Run verifies the frozen
+design without applying the intervention again.
+
+Each [prepared arm](../scripts/benchmark/agent_tasks/core/materials/prepared.py)
+carries the checked settings and materials to install before Gateway startup.
+Preview and execution share this installation step. FrozenMaterials maps the
+existing `subjects`, `previews` and `materials` archive fields back to these
+bindings. Workers load the contracts and material handlers only.
+[Versioned comparison rules](../scripts/benchmark/agent_tasks/core/comparison.py)
+govern permitted descriptor differences, archive validation and pairing.
+Offline grading verifies evidence without importing the planning strategies.
+
+- `ConfigIntervention` uses the declared config and context overrides.
+  Plan and Run both merge the same overrides after the task settings.
+  A frozen plan must still list the same paths and distinct assembly
+  fingerprints for every task. Only Plan can compare resolved values.
+- `SourcePatchIntervention` stages both Harness snapshots from one baseline.
+  The comparison lists modules whose resulting bytes differ. A separate Run
+  rechecks both staged snapshots and the original local patches without
+  applying them again.
+- `SkillContentIntervention` freezes one public skill per arm and verifies
+  the file manifest before installation and again during grading.
+
+These checks establish which change was prepared. Runtime receipts establish
+what loaded. A claim about which branch ran or how it affected the task
+needs evidence from the trial and an appropriate check.
+
+## Compare the body of a public Skill
+
+The [data dictionary example](../scripts/benchmark/agent_tasks/experiments/data-dictionary-guidance.yaml)
+uses the two commits on either side of [#9194](https://github.com/bytedance/deer-flow/pull/9194).
+Both Git objects must already be available locally. Plan reads trusted blobs
+directly without a checkout, network fetch or working-tree fallback.
+
+```yaml
+intervention:
+  type: skill_content
+  skill: data-analysis
+  target: SKILL.md
+  control:
+    revision: 56c5587d97642e2adecab7acf131454703cdf5c1
+  treatment:
+    revision: 460ff9870b84d72bc22dcb0e7c239617b27a6444
+```
+
+Keep a shared model, task list and trial count. Omit `subject` and arm overrides.
+Plan freezes the complete directory under
+`staged/materials/<arm>/skills/public/<skill>/` and records each file's SHA-256,
+the full revision and the activation text digest in `experiment.json`.
+Both arms must have identical front matter and supporting files, including
+scripts. The body must differ. Links, missing files and a second changed
+file invalidate the comparison. Plan scans all staged files for referenced
+secret values before invoking either preview.
+
+Preview and Run install verified copies into separate, initially empty skills
+directories. Each preview must expose exactly the selected skill. Only
+`effective_policies.skill_catalog_hash` may differ in the descriptors.
+Run compares the actual assembly fingerprint with its preview. Grade checks
+the frozen bytes and any recorded activation against the expected name,
+category and content digest. A mismatch excludes the trial from pairing.
+Availability alone does not show that a skill was invoked.
+
+Run this offline example from `backend/` with a fresh archive directory.
+
+```sh
+PYTHONPATH=. uv run python -m scripts.benchmark.agent_tasks pipeline data-dictionary-guidance --batch smoke --archive "$ARCHIVE"
+```
+
+The [revenue task](../scripts/benchmark/agent_tasks/tasks/revenue-definition/task.yaml)
+explicitly invokes `/data-analysis`. Both arms receive the same synthetic orders
+and business dictionary. The script fixes the tool calls. Grade checks delivery,
+per-order amounts (192 and 144 yuan), the 336 yuan total and a constrained SQL
+template. For a smoke acceptance, also inspect `events.jsonl` for the matching
+`middleware:skill_activation` and a successful dictionary read before the
+first SQL write. Match the read by tool call ID, including its result.
+These checks exercise isolation and evidence collection. The example grants
+no shell access, executes no SQL and cannot measure how the guidance changes
+a model's decisions.
+
 ## Trusted local source comparisons
 
 Keep the usual model, tasks and trials. Replace the lever and arms with a

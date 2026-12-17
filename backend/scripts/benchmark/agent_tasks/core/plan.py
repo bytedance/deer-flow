@@ -17,8 +17,8 @@ the network. ``plan`` refuses when:
   scripted model cannot be played, or the value of a referenced variable
   occurs in a staged file;
 - the arms' patches differ outside the declared lever, or not at it;
-- the two arms assemble to the same agent, so nothing shows that the lever
-  took effect.
+- a configuration comparison assembles the same agent twice, or a source
+  comparison prepares identical Harness implementations.
 
 ``plan`` gives the execution an id and stages every task (``spec.stage_task``)
 and every script once. With ``--out`` the copies go to ``staged/`` in the
@@ -50,11 +50,9 @@ from itertools import product
 from pathlib import Path
 from typing import Any, Literal
 
-from . import config, subject
+from . import config
 from .bundle import ARM_FILE, EXPERIMENT_FILE, STAGED_DIR, ArmRecord, ExperimentRecord, TaskDigests, arm_dir, file_sha256, new_execution_id, staged_scripts_dir, staged_tasks_dir, write_json
-from .comparison import PlanRefused, check_lever, format_path, pair_reason
-from .comparison import changed_paths as changed_paths
-from .comparison import patch_difference as patch_difference
+from .comparison import PlanRefused, format_path, pair_reason, policy_for
 from .config import (
     BACKEND_DIR,
     check_redactable,
@@ -74,8 +72,13 @@ from .config import (
     values_in_files,
 )
 from .evidence import EvidencePlan, EvidenceRequirement, native_providers, resolve_evidence
+from .interventions import check_lever, resolve_intervention
+from .interventions.config import changed_paths as changed_paths
+from .interventions.config import patch_difference as patch_difference
+from .materials import FrozenMaterials, harness
+from .materials.git import tree
 from .progress import ProgressCallback, emit
-from .spec import SCRIPTS_DIR, Comparison, ExperimentSpec, TaskSpec, require_unique_tasks, script_path, seed_name_problems, stage_task, task_grader_digest, task_input_digest, trial_order
+from .spec import SCRIPTS_DIR, ExperimentSpec, TaskSpec, require_unique_tasks, script_path, seed_name_problems, stage_task, task_grader_digest, task_input_digest
 from .turns import schedule
 
 # Words in a key name that mark a credential. A string under such a key, or
@@ -454,7 +457,7 @@ def prepare_plan(
     return plan_claimed(spec, tasks, out=out, scripts_dir=scripts_dir, progress=progress)
 
 
-def stage_inputs(spec: ExperimentSpec, tasks: list[TaskSpec], root: Path, scripts_dir: Path, values: Mapping[str, str]) -> tuple[list[TaskSpec], dict[str, str]]:
+def stage_inputs(spec: ExperimentSpec, tasks: list[TaskSpec], root: Path, scripts_dir: Path) -> tuple[list[TaskSpec], dict[str, str]]:
     """Stage every task and every script below ``root``; return the staged tasks and the scripts' SHA-256 by task id.
 
     Each staged script is loaded, because it is what a trial plays. A value
@@ -470,6 +473,11 @@ def stage_inputs(spec: ExperimentSpec, tasks: list[TaskSpec], root: Path, script
         shutil.copyfile(script_path(task, scripts_dir), target)
         _validate_script(target)
         scripts[task.id] = file_sha256(target)
+    return staged, scripts
+
+
+def _check_staged_values(root: Path, values: Mapping[str, str]) -> None:
+    """Scan all inputs, including Git material, before preview or saving the plan."""
     found = values_in_files(root / STAGED_DIR, values, relative_to=root)
     if found:
         raise PlanRefused(
@@ -477,7 +485,6 @@ def stage_inputs(spec: ExperimentSpec, tasks: list[TaskSpec], root: Path, script
             "leaves and never rewrites staged/, so a trial would play a file that is not the planned one or keep the value in the output directory. "
             "Change the file, or give the variable a value that does not occur in it"
         )
-    return staged, scripts
 
 
 def plan_evidence(spec: ExperimentSpec, tasks: list[TaskSpec]) -> EvidencePlan:
@@ -513,37 +520,38 @@ def plan_claimed(spec: ExperimentSpec, tasks: list[TaskSpec], *, out: Path | Non
         root = out if out is not None else Path(scratch) / "plan"
         emit(progress, "staging")
         try:
-            staged, scripts = stage_inputs(spec, tasks, root, scripts_dir, values)
+            staged, scripts = stage_inputs(spec, tasks, root, scripts_dir)
+            intervention = resolve_intervention(spec)
+            prepared = intervention.apply(root)
+            comparison = intervention.describe(prepared, [task.id for task in staged])
+            _check_staged_values(root, values)
         except BaseException:
             # A refused copy can hold the value it was refused for.
             shutil.rmtree(root / STAGED_DIR, ignore_errors=True)
             raise
         # Read while the copies exist: without ``out`` they go with the scratch directory.
         digests = {task.id: TaskDigests(input=task_input_digest(task), grader=task_grader_digest(task)) for task in staged}
-        subjects = subject.prepare(spec, root) if spec.intervention else {}
-        previews = {arm: {} for arm in subjects}
         total = len(staged) * len(assemblies)
         for index, (task, arm) in enumerate(product(staged, assemblies), start=1):
             emit(progress, "assembling", current=index, total=total, arm=arm, task_id=task.id)
             work = Path(scratch) / "assembly" / task.id / arm
             home = work / "home"
+            settings = prepared[arm].settings
             assemblies[arm][task.id] = assembly.assemble_in_subprocess(
                 work,
-                config.observer_config(trial_config(spec, task, spec.arms[arm], home), evidence),
-                trial_context(task, spec.arms[arm]),
+                config.observer_config(trial_config(spec, task, settings, home), evidence),
+                trial_context(task, settings),
                 text=task.turn_texts[0],
                 redact_names=sorted(references),
                 recursion_limit=trial_budget(spec, task).max_steps,
                 salt=salt,
                 **({"evidence": evidence} if evidence.observers else {}),
-                **({"source": (subject.source_root(root, arm), subjects[arm])} if subjects else {}),
+                prepared=prepared[arm],
             )
-            if subjects:
-                previews[arm][task.id] = assemblies[arm][task.id]["subject"]
+        bindings = FrozenMaterials.capture(prepared, assemblies)
 
     emit(progress, "comparing")
     diff: list[str] = []
-    comparison = Comparison(kind="source_patch" if subjects else "config", differences=sorted(subjects["control"].targets) if subjects else patch_difference(spec), order=trial_order(list(digests), spec.trials))
     identical = []
     aliased = []
     for task in staged:
@@ -553,7 +561,12 @@ def plan_claimed(spec: ExperimentSpec, tasks: list[TaskSpec], *, out: Path | Non
             identical.append(task.id)
         elif reason == "aliased_assembly":
             aliased.append(task.id)
-        diff += [path for path in descriptor_diff(control["descriptor"], treatment["descriptor"]) if path not in diff]
+        paths = descriptor_diff(control["descriptor"], treatment["descriptor"])
+        try:
+            policy_for(comparison).check_diff(paths)
+        except ValueError as error:
+            raise PlanRefused(f"{task.id}: {error}") from error
+        diff += [path for path in paths if path not in diff]
     if identical:
         fingerprint = assemblies["control"][identical[0]]["fingerprint"][:12]
         raise PlanRefused(
@@ -575,9 +588,10 @@ def plan_claimed(spec: ExperimentSpec, tasks: list[TaskSpec], *, out: Path | Non
         tasks=digests,
         turn_plans={task.id: steps for task in staged if (steps := schedule(task))},
         comparison=comparison,
-        subjects=subjects,
+        subjects=bindings.subjects,
+        materials=bindings.materials,
         evidence_plan=evidence if evidence.entries else None,
-        previews=previews,
+        previews=bindings.previews,
         scripts=scripts,
         fingerprints={arm: {task_id: item["fingerprint"] for task_id, item in by_task.items()} for arm, by_task in assemblies.items()},
         trials=spec.trials,
@@ -592,13 +606,13 @@ def plan_claimed(spec: ExperimentSpec, tasks: list[TaskSpec], *, out: Path | Non
         write_json(out / EXPERIMENT_FILE, record)
         first = staged[0].id
         for arm, by_task in assemblies.items():
-            arm_spec = spec.arms[arm]
+            arm_spec = prepared[arm].settings
             write_json(
                 arm_dir(out, arm) / ARM_FILE,
                 ArmRecord(arm=arm, config_patch=arm_spec.config, context=arm_spec.context, fingerprint=by_task[first]["fingerprint"], descriptor=by_task[first]["descriptor"]),
             )
         # The descriptors were redacted where they were built; this covers what
-        # else was written. ``staged/`` holds no value (``stage_inputs``) and is
+        # else was written. ``staged/`` holds no value (``_check_staged_values``) and is
         # never rewritten.
         redact_tree(out, values, skip=[out / STAGED_DIR])
     return record
@@ -607,9 +621,9 @@ def plan_claimed(spec: ExperimentSpec, tasks: list[TaskSpec], *, out: Path | Non
 def execution_code() -> dict[str, str]:
     """Content and dependency pins for a separately confirmed execution."""
     return {
-        "host": subject.host_identity(),
-        "harness": _sha256_json(subject.tree(BACKEND_DIR / "packages/harness/deerflow")),
-        "dependencies": subject.dependencies(),
+        "host": harness.host_identity(),
+        "harness": _sha256_json(tree(BACKEND_DIR / "packages/harness/deerflow")),
+        "dependencies": harness.dependencies(),
     }
 
 
@@ -629,10 +643,4 @@ def check_frozen_plan(out: Path, record: ExperimentRecord, spec: ExperimentSpec,
             raise PlanRefused("task or evaluator drift")
         if task.id in record.scripts and file_sha256(script_path(task, SCRIPTS_DIR)) != record.scripts[task.id]:
             raise PlanRefused("script drift")
-    for arm, identity in record.subjects.items():
-        subject.verify_materials(subject.source_root(out, arm), identity)
-        patch = getattr(spec.intervention, arm).patch
-        if patch:
-            path = spec._materials / patch
-            if path.is_symlink() or not path.resolve().is_relative_to(spec._materials.resolve()) or file_sha256(path) != identity.patch:
-                raise PlanRefused("patch drift")
+    resolve_intervention(spec).verify(record, out)

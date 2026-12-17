@@ -2,12 +2,9 @@
 
 from __future__ import annotations
 
-import hashlib
 import json
-import os
 import re
 import shutil
-import subprocess
 import sys
 from importlib import metadata
 from pathlib import Path
@@ -15,7 +12,8 @@ from typing import Literal
 
 from pydantic import BaseModel, ConfigDict
 
-from .spec import ROOT, ExperimentSpec
+from ..spec import ROOT
+from .git import digest, export_tree, run_git, tree
 
 BACKEND = ROOT.parents[2]
 PACKAGE = "backend/packages/harness/deerflow"
@@ -45,30 +43,8 @@ class Receipt(BaseModel):
     unloaded: list[str]
 
 
-def digest(data: bytes) -> str:
-    return hashlib.sha256(data).hexdigest()
-
-
 def _hash(value: object) -> str:
     return digest(json.dumps(value, sort_keys=True, separators=(",", ":")).encode())
-
-
-def tree(root: Path, *, snapshot: bool = False) -> dict[str, str]:
-    if root.is_symlink() or not root.is_dir():
-        raise ValueError("missing or linked source root")
-    files = {}
-    for path in sorted(root.rglob("*")):
-        rel = path.relative_to(root)
-        if not snapshot and ("__pycache__" in rel.parts or path.suffix == ".pyc"):
-            continue
-        if path.is_symlink():
-            raise ValueError("linked source member")
-        if path.is_dir():
-            continue
-        if not path.is_file() or path.suffix == ".pyc":
-            raise ValueError("unexpected source member")
-        files[rel.as_posix()] = digest(path.read_bytes())
-    return files
 
 
 def host_identity() -> str:
@@ -85,95 +61,61 @@ def source_root(out: Path, arm: str) -> Path:
     return out / "staged" / "subjects" / arm
 
 
-def _git(cwd: Path, *args: str, data: bytes | None = None) -> bytes:
-    env = {**os.environ, "GIT_NO_LAZY_FETCH": "1", "GIT_NO_REPLACE_OBJECTS": "1"}
-    if args[0] == "apply":
-        env["GIT_CEILING_DIRECTORIES"] = str(cwd.parent.resolve())
-    result = subprocess.run(["git", *args], cwd=cwd, input=data, env=env, capture_output=True)
-    if result.returncode:
-        raise ValueError("source patch cannot apply" if args[0] == "apply" else "missing local Harness revision")
-    return result.stdout
-
-
-def _baseline(revision: str, root: Path) -> dict[str, str]:
-    # Read blobs directly. No checkout, filters, export substitutions or links.
-    repo = BACKEND.parent
-    if _git(repo, "cat-file", "-t", revision).strip() != b"commit":
-        raise ValueError("expected a local commit")
-    paths = {}
-    for row in _git(repo, "ls-tree", "-rz", revision, "--", PACKAGE + "/").split(b"\0"):
-        if not row:
-            continue
-        attrs, name = row.split(b"\t", 1)
-        mode, kind, oid = attrs.split()
-        if mode not in (b"100644", b"100755") or kind != b"blob":
-            raise ValueError("non-regular Harness source")
-        paths[name.decode().removeprefix(PACKAGE + "/")] = oid
-    if "__init__.py" not in paths:
-        raise ValueError("missing Harness package")
-    blobs = _git(repo, "cat-file", "--batch", data=b"\n".join(paths.values()) + b"\n")
-    offset = 0
-    for name, oid in paths.items():
-        end = blobs.index(b"\n", offset)
-        found, kind, size = blobs[offset:end].split()
-        if found != oid or kind != b"blob":
-            raise ValueError("unavailable Harness object")
-        path = root / name
-        path.parent.mkdir(parents=True, exist_ok=True)
-        offset = end + 1 + int(size)
-        path.write_bytes(blobs[end + 1 : offset])
-        offset += 1
-    return tree(root, snapshot=True)
-
-
-def _apply(spec: ExperimentSpec, name: str, root: Path, baseline: dict[str, str]) -> str:
-    path = spec._materials
-    if path is None:
+def read_patch(materials: Path | None, name: str) -> bytes:
+    """Use the same local material and link checks at plan time and before replay."""
+    if materials is None:
         raise ValueError("load the source experiment from its local YAML file")
+    path = materials
     for part in name.split("/"):
         path = path / part
         if path.is_symlink():
             raise ValueError("linked source patch")
     if not path.is_file():
         raise ValueError("missing source patch")
-    patch = path.read_bytes()
+    if not path.resolve().is_relative_to(materials.resolve()):
+        raise ValueError("source patch outside experiment")
+    return path.read_bytes()
+
+
+def _apply(patch: bytes, root: Path, baseline: dict[str, str]) -> str:
     if not patch.strip():
         raise ValueError("empty source patch")
     # Reject metadata changes up front. Also inspect Git's parsed paths and
     # check the resulting tree, independently of the textual diff headers.
     if re.search(rb"^(?:old mode|new mode|new file mode|deleted file mode|rename |copy |GIT binary patch)", patch, re.M):
         raise ValueError("only edits of existing Python files are supported")
-    rows = _git(root, "apply", "--no-index", "--numstat", "-z", "-", data=patch).split(b"\0")
+    rows = run_git(root, "apply", "--no-index", "--numstat", "-z", "-", data=patch).split(b"\0")
     for row in filter(None, rows):
         name = row.split(b"\t", 2)[-1].decode()
         relative = name.removeprefix(PACKAGE + "/")
         if relative == name or relative not in baseline or not re.fullmatch(r"(?:\w+/)*\w+\.py", relative):
             raise ValueError("patch outside approved Harness Python modules")
-    _git(root, "apply", "--no-index", "-p4", "--whitespace=nowarn", "-", data=patch)
+    run_git(root, "apply", "--no-index", "-p4", "--whitespace=nowarn", "-", data=patch)
     (root / "change.patch").write_bytes(patch)
     return digest(patch)
 
 
-def prepare(spec: ExperimentSpec, out: Path) -> dict[str, Identity]:
-    assert spec.subject and spec.intervention
-    revision = spec.subject.harness.revision
+def prepare(out: Path, revision: str, patches: dict[str, bytes | None]) -> dict[str, Identity]:
+    """Bind reviewed patch bytes to the matching local Harness tree for each arm."""
     left = source_root(out, "control") / "deerflow"
-    base = _baseline(revision, left)
+    base = export_tree(revision, left, PACKAGE)
+    if "__init__.py" not in base:
+        raise ValueError("missing Harness package")
     if base != tree(BACKEND / "packages/harness/deerflow"):
         raise ValueError("working Harness differs from pinned baseline")
     shutil.copytree(left, source_root(out, "treatment") / "deerflow")
     host, deps = host_identity(), dependencies()
-    patches = {}
+    patch_hashes = {}
     trees = {}
     for arm in ARMS:
         root = source_root(out, arm)
-        name = getattr(spec.intervention, arm).patch
-        patches[arm] = _apply(spec, name, root, base) if name else None
+        patch = patches[arm]
+        patch_hashes[arm] = _apply(patch, root, base) if patch is not None else None
         current = tree(root / "deerflow", snapshot=True)
         if current.keys() != base.keys():
             raise ValueError("source patch changed file set")
         changed = {key for key in base if current[key] != base[key]}
-        if name and not changed:
+        if patch is not None and not changed:
             raise ValueError("source patch made no change")
         for key in changed:
             if not key.endswith(".py"):
@@ -186,7 +128,7 @@ def prepare(spec: ExperimentSpec, out: Path) -> dict[str, Identity]:
     diff = sorted(key for key in base if trees["control"][key] != trees["treatment"][key])
     if not diff:
         raise ValueError("identical Harness implementations")
-    return {arm: Identity(revision=revision, baseline=_hash(base), host=host, dependencies=deps, patch=patches[arm], tree=_hash(trees[arm]), targets={k: trees[arm][k] for k in diff}) for arm in ARMS}
+    return {arm: Identity(revision=revision, baseline=_hash(base), host=host, dependencies=deps, patch=patch_hashes[arm], tree=_hash(trees[arm]), targets={k: trees[arm][k] for k in diff}) for arm in ARMS}
 
 
 def verify_materials(root: Path, identity: Identity) -> None:

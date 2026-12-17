@@ -54,6 +54,7 @@ from scripts.benchmark.agent_tasks.core.bundle import (
 )
 from scripts.benchmark.agent_tasks.core.config import BACKEND_DIR, INHERITED_ENV, PINS, SCRIPTED_MODEL_USE, deep_merge, env_references, isolated_env, prepare_home, trial_budget, trial_config, trial_context, trial_model_name
 from scripts.benchmark.agent_tasks.core.grade import grade_output
+from scripts.benchmark.agent_tasks.core.interventions import resolve_intervention
 from scripts.benchmark.agent_tasks.core.plan import PlanRefused, check_lever, check_supported, descriptor_diff, git_provenance, literal_secrets, plan_experiment
 from scripts.benchmark.agent_tasks.core.report import build_report
 from scripts.benchmark.agent_tasks.core.run import run_experiment, schedule
@@ -814,6 +815,34 @@ def _fake_assembly(monkeypatch: pytest.MonkeyPatch) -> None:
         return {"fingerprint": Path(directory).name, "descriptor": {}, "resolved": Path(directory).name}
 
     monkeypatch.setattr(assembly_module, "assemble_in_subprocess", assemble)
+
+
+@pytest.mark.parametrize(
+    ("spec", "difference"),
+    [
+        (_spec(), "tool_search.enabled"),
+        (_spec(declared_lever="subagent_enabled", arms={"control": {}, "treatment": {"context": {"subagent_enabled": True}}}), "context.subagent_enabled"),
+    ],
+)
+def test_frozen_config_verifies_the_declared_difference_without_reassembly(tmp_path: Path, monkeypatch, spec, difference):
+    _fake_assembly(monkeypatch)
+    tasks = load_tasks(["deliver-csv-summary"])
+    plan_experiment(spec, tasks, out=tmp_path)
+    plan = read_experiment(tmp_path)
+    plan.batch = "pilot"
+    assert plan.comparison.kind == "config"
+    assert plan.comparison.differences == [difference]
+    assert not {"subjects", "previews"} & plan.model_dump().keys()
+    assert "intervention" not in plan.spec
+    monkeypatch.setattr(assembly_module, "assemble_in_subprocess", lambda *a, **k: pytest.fail("unexpected assembly"))
+    plan_module.check_frozen_plan(tmp_path, plan, spec, tasks, live=False)
+    plan.comparison.differences = ["unrelated.enabled"]
+    with pytest.raises(PlanRefused, match="intervention drift"):
+        plan_module.check_frozen_plan(tmp_path, plan, spec, tasks, live=False)
+    plan.comparison.differences = [difference]
+    plan.fingerprints["treatment"] = plan.fingerprints["control"].copy()
+    with pytest.raises(PlanRefused, match="identical frozen assemblies"):
+        plan_module.check_frozen_plan(tmp_path, plan, spec, tasks, live=False)
 
 
 def test_plan_cli_previews_the_run_and_reports_each_assembly_before_it_starts(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]):
@@ -2620,6 +2649,147 @@ def test_read_before_write_pair_keeps_recovery_separate_from_delivery(tmp_path: 
         ExperimentRecord.model_validate(data)
 
 
+def _skill_spec(root: Path, monkeypatch, mutation=None):
+    """Local objects keep the contract tests independent of upstream refs and clone depth."""
+    from scripts.benchmark.agent_tasks.core.materials import git as git_material
+
+    repo = root / "repo"
+    directory = repo / "skills/public/data-analysis"
+    (directory / "scripts").mkdir(parents=True)
+
+    def git(*args):
+        return subprocess.check_output(["git", "-c", "user.name=Test", "-c", "user.email=test@example.invalid", "-c", "core.autocrlf=false", *args], cwd=repo, text=True).strip()
+
+    git("init", "-q", "--object-format=sha1")
+    monkeypatch.setattr(git_material, "BACKEND", repo / "backend")
+    spec = load_experiment(resolve_experiment("data-dictionary-guidance"))
+    spec.trials = 1
+    header = "---\nname: data-analysis\ndescription: Synthetic analyst\n---\n"
+    for arm in ("control", "treatment"):
+        body = "Control instructions.\n"
+        script = "# shared\n"
+        if arm == "treatment":
+            if mutation != "identical":
+                body = "Consult the synthetic dictionary.\n"
+            if mutation == "metadata":
+                header = header.replace("Synthetic", "New")
+            if mutation == "script":
+                script = "# different\n"
+        (directory / "SKILL.md").write_text(header + body, encoding="utf-8")
+        (directory / "scripts/analyze.py").write_text(script, encoding="utf-8")
+        git("add", "skills")
+        getattr(spec.intervention, arm).revision = git("commit-tree", git("write-tree"), "-m", arm)
+    return spec
+
+
+def test_skill_content_frozen_activation_and_offline_grading(tmp_path: Path, monkeypatch):
+    from scripts.benchmark.agent_tasks.core.materials import skill
+
+    spec = _skill_spec(tmp_path, monkeypatch)
+    tasks = load_tasks(spec.tasks)
+    out = tmp_path / "out"
+    records = run_experiment(spec, tasks, out=out)
+    assert [r.status for r in records] == ["completed", "completed"]
+    plan = read_experiment(out)
+    assert not plan.subjects and not plan.previews
+    assert plan.comparison.differences == ["skills/public/data-analysis/SKILL.md"]
+    assert plan.descriptor_diff == ["effective_policies.skill_catalog_hash"]
+    for field, value in (("materials", {}), ("descriptor_diff", ["tools"]), ("subjects", {"control": {}})):
+        with pytest.raises(ValueError):
+            ExperimentRecord.model_validate(plan.model_dump() | {field: value})
+    aliased = plan.model_dump()
+    aliased["fingerprints"]["treatment"] = aliased["fingerprints"]["control"]
+    with pytest.raises(ValueError, match="identical planned assemblies"):
+        ExperimentRecord.model_validate(aliased)
+    left, right = (plan.materials[arm][0] for arm in ("control", "treatment"))
+    assert left.files["scripts/analyze.py"] == right.files["scripts/analyze.py"]
+    assert left.content_sha256 != right.content_sha256
+    for bundle in iter_trials(out):
+        arm = bundle.record.arm
+        material = plan.materials[arm][0]
+        assert verify_seal(out, bundle.directory, plan) is None
+        assert bundle.record.assembly_fingerprint == plan.fingerprints[arm][tasks[0].id]
+        activations = [e["content"]["changes"] for e in bundle.events if e["event_type"] == "middleware:skill_activation"]
+        assert [item["content_hash"] for item in activations] == [material.content_sha256]
+    assert [g.passed for g in grade_output(out)] == [True, True]
+    assert build_report(out)["paired"]["pairs"] == 1
+
+    monkeypatch.setattr(skill, "export_tree", lambda *a, **k: pytest.fail("unexpected export"))
+    plan.batch = "smoke"
+    plan_module.check_frozen_plan(out, plan, spec, tasks, live=False)
+    control = trial_dir(out, tasks[0].id, "control", 1)
+    events = TrialBundle(control).events
+    activation = next(e for e in events if e["event_type"] == "middleware:skill_activation")
+    activation["content"]["changes"]["content_hash"] = right.content_sha256
+    (control / EVENTS_FILE).write_text("".join(json.dumps(e) + "\n" for e in events), encoding="utf-8")
+    seal_trial(out, control)
+    assert [g.arm for g in grade_output(out) if "material_mismatch" in g.flags] == ["control"]
+    assert build_report(out)["paired"]["pairs"] == 0
+    snapshot = right.snapshot(out, "treatment")
+    (snapshot / "scripts/analyze.py").write_text("# drift\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="skill material drift"):
+        plan_module.check_frozen_plan(out, plan, spec, tasks, live=False)
+    assert all("material_mismatch" in g.flags for g in grade_output(out))
+
+
+@pytest.mark.parametrize(("mutation", "reason"), [("metadata", "front matter"), ("script", "only the SKILL.md"), ("identical", "only the SKILL.md")])
+def test_skill_content_refuses_uncontrolled_changes(tmp_path: Path, monkeypatch, mutation, reason):
+    spec = _skill_spec(tmp_path, monkeypatch, mutation)
+    monkeypatch.setattr(assembly_module, "assemble_in_subprocess", lambda *a, **k: pytest.fail("unexpected assembly"))
+    with pytest.raises(ValueError, match=reason):
+        plan_experiment(spec, load_tasks(spec.tasks), out=tmp_path / "out")
+
+
+def test_skill_content_rejects_catalog_drift_and_linked_material(tmp_path: Path, monkeypatch):
+    spec = _skill_spec(tmp_path, monkeypatch)
+    prepared = resolve_intervention(spec).apply(tmp_path)["treatment"]
+    with pytest.raises(ValueError, match="planned skill catalog"):
+        prepared.check_descriptor({"enabled_skills": ["data-analysis", "host-skill"]})
+    _fake_assembly(monkeypatch)
+    with pytest.raises(PlanRefused, match="expected descriptor differences"):
+        plan_experiment(spec, load_tasks(spec.tasks), out=tmp_path / "bad-preview")
+    material = prepared.trees[0]
+    path = material.snapshot(tmp_path, "treatment")
+    original = path.parent.rename(tmp_path / "original")
+    symlink_or_skip(path.parent, original, target_is_directory=True)
+    with pytest.raises(ValueError, match="linked material"):
+        prepared.install(tmp_path / "home")
+    assert not (tmp_path / "home").exists()
+
+
+def test_skill_content_scans_staged_material_before_preview(tmp_path: Path, monkeypatch):
+    spec = _skill_spec(tmp_path, monkeypatch)
+    monkeypatch.setenv("AGENT_TASKS_CANARY_KEY", "Control instructions")
+    spec.model["api_key"] = "$AGENT_TASKS_CANARY_KEY"
+    monkeypatch.setattr(assembly_module, "assemble_in_subprocess", lambda *a, **k: pytest.fail("unexpected assembly"))
+    out = tmp_path / "out"
+    with pytest.raises(PlanRefused, match="AGENT_TASKS_CANARY_KEY in staged/materials/control") as refused:
+        plan_experiment(spec, load_tasks(spec.tasks), out=out)
+    assert "Control instructions" not in str(refused.value)
+    assert not (out / "staged").exists()
+
+
+def test_skill_content_rejects_paths_mixed_arms_and_aliased_revisions():
+    spec = load_experiment(resolve_experiment("data-dictionary-guidance"))
+    for change in ({"skill": "../escape"}, {"target": "scripts/analyze.py"}, {"control": {"revision": "HEAD"}}, {"control": spec.intervention.treatment}):
+        data = spec.model_dump()
+        data["intervention"].update(change)
+        with pytest.raises(ValueError):
+            ExperimentSpec.model_validate(data)
+    spec.arms["control"].context["subagent_enabled"] = False
+    with pytest.raises(PlanRefused, match="identical settings"):
+        check_lever(spec)
+
+
+def test_prepared_arms_never_replace_checked_settings(tmp_path: Path, monkeypatch):
+    _fake_assembly(monkeypatch)
+    spec = _spec()
+    plan = plan_experiment(spec, load_tasks(["deliver-csv-summary"]), out=tmp_path)
+    plan.spec["arms"]["treatment"]["config"]["models"] = [{"name": "unreviewed"}]
+    with pytest.raises(ValueError, match="planned settings"):
+        plan.prepared_arms(tmp_path, spec)
+
+
 def _source_spec(root: Path, *, trials=1, patch=None):
     revision = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=BACKEND_DIR, text=True).strip()
     if patch is None:
@@ -2660,7 +2830,7 @@ def test_source_pair_pins_actual_imports_in_both_orders(tmp_path: Path):
         assert verify_seal(out, bundle.directory, plan) is None
     assert [g.passed for g in grade_output(out)] == [True] * 4
     assert build_report(out)["paired"]["pairs"] == 2
-    from scripts.benchmark.agent_tasks.core.subject import validate_receipt
+    from scripts.benchmark.agent_tasks.core.materials.harness import validate_receipt
 
     preview = plan.previews["control"][spec.tasks[0]]
     drifted = preview.model_copy(update={"settings_sha256": "0" * 64})
@@ -2677,23 +2847,66 @@ def test_source_pair_pins_actual_imports_in_both_orders(tmp_path: Path):
     assert build_report(damaged)["paired"]["pairs"] == 1
 
 
-def test_source_snapshot_drift_and_wrong_editable_import(tmp_path: Path, monkeypatch):
-    from scripts.benchmark.agent_tasks.core import subject
+def test_frozen_source_checks_original_patch_without_reapplying_it(tmp_path: Path, monkeypatch):
+    from scripts.benchmark.agent_tasks.core.materials import harness
+
+    _source_spec(tmp_path)
+    path = tmp_path / "source.yaml"
+    archive = tmp_path / "archive"
+    assert cli_main(["plan", str(path), "--archive", str(archive), "--batch", "smoke"]) == 0
+    out = next((archive / "designs").iterdir())
+    spec = load_experiment(path)
+    tasks = load_tasks(spec.tasks)
+    plan = read_experiment(out)
+    assert plan.comparison.kind == "source_patch"
+    assert plan.comparison.differences == ["__init__.py", "tui/__init__.py"]
+    damaged = plan.model_dump(mode="json")
+    damaged["subjects"] = {arm: damaged["subjects"][arm] for arm in ("treatment", "control")}
+    del damaged["previews"]["control"]
+    with pytest.raises(ValueError, match="missing source preview"):
+        ExperimentRecord.model_validate(damaged)
+    monkeypatch.setattr(harness, "prepare", lambda *a, **k: pytest.fail("unexpected preparation"))
+    monkeypatch.setattr(assembly_module, "assemble_in_subprocess", lambda *a, **k: pytest.fail("unexpected assembly"))
+    plan_module.check_frozen_plan(out, plan, spec, tasks, live=False)
+    original = tmp_path / "change.patch"
+    before = original.read_bytes()
+    original.write_bytes(before + b"\n")
+    with pytest.raises(PlanRefused, match="patch drift"):
+        plan_module.check_frozen_plan(out, plan, spec, tasks, live=False)
+    assert cli_main(["run", str(path), "--from-plan", str(out)]) == 2
+    assert not (archive / "runs" / out.name).exists()
+    assert (harness.source_root(out, "treatment") / "change.patch").read_bytes() == before
+
+
+def test_source_patch_rejects_linked_parent_even_within_materials(tmp_path: Path):
+    from scripts.benchmark.agent_tasks.core.materials import harness
 
     spec = _source_spec(tmp_path)
-    identities = subject.prepare(spec, tmp_path)
-    root = subject.source_root(tmp_path, "treatment")
-    identity = identities["treatment"]
-    subject.verify_materials(root, identity)
+    materials = tmp_path / "materials"
+    materials.mkdir()
+    (tmp_path / "change.patch").rename(materials / "change.patch")
+    symlink_or_skip(tmp_path / "linked", materials, target_is_directory=True)
+    with pytest.raises(ValueError, match="linked source patch"):
+        harness.read_patch(spec._materials, "linked/change.patch")
+
+
+def test_source_snapshot_drift_and_wrong_editable_import(tmp_path: Path, monkeypatch):
+    from scripts.benchmark.agent_tasks.core.materials import harness
+
+    spec = _source_spec(tmp_path)
+    prepared = resolve_intervention(spec).apply(tmp_path)
+    root = harness.source_root(tmp_path, "treatment")
+    identity = prepared["treatment"].source
+    harness.verify_materials(root, identity)
     with pytest.raises(ValueError, match="outside snapshot"):
         worker.subject_receipt(root, identity, tmp_path)
     with monkeypatch.context() as scoped:
-        scoped.setattr(subject, "dependencies", lambda: "wrong")
+        scoped.setattr(harness, "dependencies", lambda: "wrong")
         with pytest.raises(ValueError, match="dependency drift"):
-            subject.verify_materials(root, identity)
+            harness.verify_materials(root, identity)
     (root / "deerflow/__init__.py").write_bytes(b"")
     with pytest.raises(ValueError, match="snapshot drift"):
-        subject.verify_materials(root, identity)
+        harness.verify_materials(root, identity)
 
 
 @pytest.mark.parametrize("target", ["backend/app/gateway/app.py", "backend/scripts/benchmark/agent_tasks/core/grade.py", "backend/uv.lock", "backend/packages/harness/deerflow/../../escape.py"])
@@ -2706,7 +2919,6 @@ def test_source_patch_scope_fails_before_assembly(tmp_path: Path, target):
 
 
 def test_source_rejects_identical_materials_and_mixed_arms(tmp_path: Path):
-    from scripts.benchmark.agent_tasks.core import subject
 
     spec = _source_spec(tmp_path)
     raw = spec.model_dump()
@@ -2715,32 +2927,32 @@ def test_source_rejects_identical_materials_and_mixed_arms(tmp_path: Path):
         ExperimentSpec.model_validate(raw)
     spec.intervention.control.patch = "change.patch"
     with pytest.raises(ValueError, match="identical Harness"):
-        subject.prepare(spec, tmp_path / "same")
+        resolve_intervention(spec).apply(tmp_path / "same")
     spec.intervention.control.patch = None
     (tmp_path / "change.patch").write_bytes(b"")
     with pytest.raises(ValueError, match="empty source patch"):
-        subject.prepare(spec, tmp_path / "empty")
+        resolve_intervention(spec).apply(tmp_path / "empty")
     with pytest.raises(ValueError, match="relative patch path"):
         ExperimentSpec.model_validate(spec.model_dump() | {"intervention": spec.intervention.model_dump() | {"treatment": {"patch": "../foreign.patch"}}})
 
 
 def test_source_working_tree_drift_and_link_escape(tmp_path: Path, monkeypatch):
-    from scripts.benchmark.agent_tasks.core import subject
+    from scripts.benchmark.agent_tasks.core.materials import harness
 
     spec = _source_spec(tmp_path)
-    identity = subject.prepare(spec, tmp_path)["control"]
-    root = subject.source_root(tmp_path, "control")
+    identity = resolve_intervention(spec).apply(tmp_path)["control"].source
+    root = harness.source_root(tmp_path, "control")
     with monkeypatch.context() as scoped:
         checkout = tmp_path / "checkout"
         package = checkout / "packages/harness/deerflow"
         package.mkdir(parents=True)
         (package / "__init__.py").write_bytes(b"# changed\n")
-        scoped.setattr(subject, "BACKEND", checkout)
+        scoped.setattr(harness, "BACKEND", checkout)
         with pytest.raises(ValueError, match="working Harness drift"):
-            subject.verify_materials(root, identity)
+            harness.verify_materials(root, identity)
     symlink_or_skip(root / "deerflow" / "escape.py", tmp_path / "change.patch")
     with pytest.raises(ValueError, match="linked source"):
-        subject.verify_materials(root, identity)
+        harness.verify_materials(root, identity)
 
 
 def test_source_trial_import_failure_is_sealed_and_excluded(tmp_path: Path):

@@ -45,7 +45,6 @@ from .grade_summary import PLANNED_ARMS, GradeSummary, summarize_grades
 from .metrics import extract_metrics_from_data, valid_cache_read
 from .progress import ProgressCallback, emit
 from .spec import TASKS_DIR, TaskSpec, is_task_id, load_task, stage_task, task_grader_digest, task_input_digest
-from .subject import SUBJECT_FILE, Receipt, validate_receipt
 from .triage import check_blocked, triage_trial
 
 
@@ -519,7 +518,7 @@ def _source_changed(out: Path, tasks_dir: Path | None, experiment: ExperimentRec
         return True
 
 
-def _verified_record(bundle: TrialBundle, experiment: ExperimentRecord | None) -> TrialRecord | GradeRecord:
+def _verified_record(out: Path, bundle: TrialBundle, experiment: ExperimentRecord | None) -> TrialRecord | GradeRecord:
     """Return the record only after identity checks, or the grade explaining their failure."""
     name = experiment.name if experiment else ""
     task, arm, rep = _directory_key(bundle.directory)
@@ -534,11 +533,10 @@ def _verified_record(bundle: TrialBundle, experiment: ExperimentRecord | None) -
     mismatch = _check_trial_identity(record, dir_task=task, dir_arm=arm, dir_rep=rep, experiment=experiment)
     if mismatch:
         return _error_grade(bundle, f"evidence mismatch: {mismatch}", "evidence_mismatch", *flags, experiment=name, record=record)
-    if experiment and experiment.subjects and record.status != "harness_error":
-        try:
-            validate_receipt(Receipt.model_validate(read_json(bundle.directory / SUBJECT_FILE)), arm, experiment.subjects[arm], experiment.previews[arm][task])
-        except (ValueError, OSError, KeyError):
-            return _error_grade(bundle, "missing or incorrect source receipt", "subject_mismatch", *flags, record=record)
+    if experiment and record.status != "harness_error":
+        problem = experiment.bindings.trial_problem(out, arm, task, bundle.directory, lambda: bundle.events)
+        if problem:
+            return _error_grade(bundle, *problem, *flags, record=record)
     if experiment and record.status == "completed":
         planned = experiment.fingerprints.get(arm, {}).get(task)
         if planned is not None and record.assembly_fingerprint != planned:
@@ -610,7 +608,7 @@ def grade_with_summary(
                 if reason:
                     grade = _error_grade(bundle, reason, "observations_broken" if "observations/" in reason else "seal_broken", experiment=name)
                 else:
-                    result = _verified_record(bundle, experiment)
+                    result = _verified_record(out, bundle, experiment)
                     if isinstance(result, GradeRecord):
                         grade = result
                     else:

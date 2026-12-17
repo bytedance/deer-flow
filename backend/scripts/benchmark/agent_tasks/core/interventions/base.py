@@ -1,0 +1,34 @@
+"""Plan-time policies. Verification of a frozen plan never prepares new inputs."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Protocol
+
+from ..bundle import ExperimentRecord
+from ..comparison import PlanRefused
+from ..materials import PreparedArm
+from ..spec import Comparison, ExperimentSpec
+
+PreparedArms = dict[str, PreparedArm]
+
+
+class Intervention(Protocol):
+    """Prepare once at plan time. Verify a frozen design without preparing it again."""
+
+    def validate(self) -> None: ...
+    def apply(self, root: Path) -> PreparedArms: ...
+    def describe(self, prepared: PreparedArms, tasks: list[str]) -> Comparison: ...
+    def verify(self, record: ExperimentRecord, root: Path) -> None: ...
+
+
+@dataclass(frozen=True)
+class MaterialIntervention:
+    spec: ExperimentSpec
+
+    def validate(self) -> None:
+        try:
+            self.spec.validate_intervention_settings()
+        except ValueError as error:
+            raise PlanRefused(str(error)) from error

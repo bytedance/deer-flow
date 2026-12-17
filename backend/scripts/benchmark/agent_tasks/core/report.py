@@ -698,6 +698,14 @@ def render_markdown(report: dict[str, Any]) -> str:
     lines.append(f"# Agent Task Eval Report: {name}")
     lines.append("")
     lines.append(f"- **Declared lever**: `{lever}`")
+    comparison = exp.get("comparison") or {}
+    if comparison and (exp.get("subjects") or exp.get("materials")):
+        lines.append("- **Changed files** " + ", ".join(f"`{path}`" for path in comparison["differences"]))
+    if materials := exp.get("materials"):
+        for index, item in enumerate(materials["control"]):
+            label = item["kind"].capitalize()
+            revisions = (f"{arm} `{materials[arm][index]['revision']}`" for arm in PLANNED_ARMS)
+            lines.append(f"- **{label} revisions** " + ", ".join(revisions))
     lines.append(f"- **Planned repetitions**: {exp.get('trials', 'n/a')}")
     lines.append(f"- **Tasks**: {len(tasks)}")
     lines.append("")

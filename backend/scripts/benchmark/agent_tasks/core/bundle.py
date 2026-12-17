@@ -56,9 +56,11 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
 
+from .comparison import validate_design
 from .evidence import MANIFEST_PATH, OBSERVATIONS_DIR, EvidencePlan, EvidenceReader, TrialIdentity, verify_manifest
+from .materials import FrozenMaterials, PreparedArm, SkillTree
+from .materials.harness import SUBJECT_FILE, Identity, Receipt
 from .spec import Budget, Comparison, ExperimentSpec, TaskSpec, load_task, task_grader_digest, task_input_digest, trial_order
-from .subject import SUBJECT_FILE, Identity, Receipt, validate_receipt
 from .turns import TURN_FILE, TurnPlan, verify_turns
 
 SCHEMA_VERSION = 2
@@ -222,41 +224,30 @@ class ExperimentRecord(_Record):
 
     batch: Literal["smoke", "pilot", "formal"] | None = Field(default=None, exclude_if=lambda value: value is None)
     evidence_plan: EvidencePlan | None = Field(default=None, exclude_if=lambda v: v is None)
+    materials: dict[str, tuple[SkillTree, ...]] = Field(default_factory=dict, exclude_if=lambda v: not v)
     subjects: dict[str, Identity] = Field(default_factory=dict, exclude_if=lambda v: not v)
     previews: dict[str, dict[str, Receipt]] = Field(default_factory=dict, exclude_if=lambda v: not v)
     comparison: Comparison | None = Field(default=None, exclude_if=lambda value: value is None)
 
+    @property
+    def bindings(self) -> FrozenMaterials:
+        return FrozenMaterials(self.subjects, self.previews, self.materials)
+
+    def prepared_arms(self, root: Path, spec: ExperimentSpec) -> dict[str, PreparedArm]:
+        """Rehydrate the same bindings used for preview, including legacy source plans."""
+        if self.comparison and self.spec != spec.model_dump(mode="json"):
+            raise ValueError("planned settings differ from the checked experiment")
+        return self.bindings.restore(root, spec.arms)
+
     @model_validator(mode="after")
     def complete_design(self) -> ExperimentRecord:
-        if self.comparison and self.comparison.kind == "source_patch":
-            if set(self.subjects) != {"control", "treatment"}:
-                raise ValueError("missing source subjects")
-            left, right = self.subjects["control"], self.subjects["treatment"]
-            if (left.revision, left.baseline, left.host, left.dependencies) != (right.revision, right.baseline, right.host, right.dependencies):
-                raise ValueError("different source baselines or hosts")
-            if left.tree == right.tree or left.targets.keys() != right.targets.keys() or sorted(left.targets) != self.comparison.differences or any(left.targets[k] == right.targets[k] for k in left.targets):
-                raise ValueError("invalid source difference list")
-            definition = ExperimentSpec.model_validate(self.spec)
-            if not definition.subject or not definition.intervention or definition.subject.harness.revision != left.revision:
-                raise ValueError("source baseline mismatch")
-            for arm, subject in self.subjects.items():
-                if (getattr(definition.intervention, arm).patch is None) != (subject.patch is None) or (subject.patch is None) != (subject.tree == subject.baseline):
-                    raise ValueError("inconsistent source patch identity")
-                for task in self.tasks:
-                    preview = self.previews.get(arm, {}).get(task)
-                    if preview is None:
-                        raise ValueError("missing source preview")
-                    validate_receipt(preview, arm, subject)
-                    if preview.settings_sha256 != self.previews["control"][task].settings_sha256:
-                        raise ValueError("source comparisons require the same merged settings")
-        elif self.subjects or self.previews or self.spec.get("intervention"):
-            raise ValueError("source materials without source rule")
         if self.comparison is not None:
             if self.comparison.order != trial_order(list(self.tasks), self.trials):
                 raise ValueError("the paired order does not match the tasks and repetitions")
             for arm in ("control", "treatment"):
                 if any(not self.fingerprints.get(arm, {}).get(task) for task in self.tasks):
                     raise ValueError("missing planned assembly fingerprint")
+        validate_design(self.comparison, self.spec, self.bindings, list(self.tasks), self.descriptor_diff, self.fingerprints)
         return self
 
 

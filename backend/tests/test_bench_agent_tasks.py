@@ -84,7 +84,9 @@ def test_imports_follow_the_execution_layers_even_inside_functions():
     package = "scripts.benchmark.agent_tasks"
     # The declared-evidence modules are contracts too: plan resolves them, the
     # worker's collector writes them and grade reads them.
-    contracts = {"core.turns", "core.spec", "core.subject", "core.config", "core.bundle", "core.progress"} | {f"core.evidence.{name}" for name in ("contract", "records", "resolve", "manifest", "reader")} | {"core.evidence"}
+    contracts = {"core.turns", "core.spec", "core.comparison", "core.materials", "core.config", "core.bundle", "core.progress"}
+    contracts |= {f"core.materials.{name}" for name in ("prepared", "git", "harness", "skill")}
+    contracts |= {f"core.evidence.{name}" for name in ("contract", "records", "resolve", "manifest", "reader")} | {"core.evidence"}
     forwarders = {
         "bundle": {"core.bundle"},
         "checks": {"core.checks", "core.grade"},
@@ -124,6 +126,8 @@ def test_imports_follow_the_execution_layers_even_inside_functions():
                 assert dep in contracts, (name, dep)
             elif name.startswith("runtime"):
                 assert dep.startswith("runtime") or dep in contracts, (name, dep)
+            elif name.startswith("core.interventions"):
+                assert dep.startswith("core.interventions") or dep in contracts, (name, dep)
             elif name.startswith("core"):
                 assert dep.startswith("core") or (name in {"core.run", "core.plan"} and dep.startswith("runtime.")), (name, dep)
             else:
@@ -158,7 +162,7 @@ else:
         assert exc.code == 0
     else:
         raise AssertionError("worker did not handle --help")
-    for module in ("plan", "run", "grade", "report", "summary"):
+    for module in ("plan", "run", "grade", "report", "summary", "interventions"):
         assert package + "core." + module not in sys.modules
 assert not any(name.startswith((package + "cli", "app.gateway")) for name in sys.modules)
 """

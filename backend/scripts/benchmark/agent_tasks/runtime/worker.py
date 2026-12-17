@@ -11,7 +11,8 @@ from pathlib import Path
 
 import yaml
 
-from ..core.subject import BACKEND, Identity, Receipt, digest, expected_origins, validate_receipt, verify_materials
+from ..core.materials.git import digest
+from ..core.materials.harness import BACKEND, Identity, Receipt, expected_origins, validate_receipt, verify_materials
 
 INPUT_FILE = "trial-input.json"
 PROGRESS_FILE = "progress.json"

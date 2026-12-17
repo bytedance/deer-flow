@@ -19,8 +19,9 @@ from ..core.bundle import (
 )
 from ..core.config import env_references, isolated_env, observer_environment, prepare_home, redact, redact_text, redaction_values
 from ..core.evidence import EvidencePlan
+from ..core.materials import PreparedArm
+from ..core.materials.harness import Identity, Receipt, validate_receipt
 from ..core.spec import MAX_STEPS
-from ..core.subject import Identity, Receipt, validate_receipt
 from . import collector, worker
 from .gateway import Gateway, wait_terminal
 from .worker import HOME_DIR, INPUT_FILE
@@ -252,7 +253,7 @@ def assemble_in_subprocess(
     redact_names: list[str] | None = None,
     recursion_limit: int = MAX_STEPS,
     salt: str | None = None,
-    source: tuple[Path, Identity] | None = None,
+    prepared: PreparedArm | None = None,
     evidence: EvidencePlan | None = None,
 ) -> dict[str, Any]:
     """Assemble one arm in a fresh process whose home is ``directory/home``.
@@ -265,6 +266,7 @@ def assemble_in_subprocess(
     directory = Path(directory).absolute()
     directory.mkdir(parents=True, exist_ok=True)
     paths = prepare_home(directory / HOME_DIR, config)
+    source = prepared.install(directory / HOME_DIR) if prepared else None
     names = sorted(env_references(config) | set(redact_names or ()))
     env = isolated_env(paths, references=env_references(config), extra={COMPARE_SALT_ENV: salt} if salt else None)
     inputs = {"context": context, "text": text, "timeout": timeout, "redact_names": names, "recursion_limit": recursion_limit}
@@ -290,6 +292,8 @@ def assemble_in_subprocess(
         tail = "\n".join((result.stdout + result.stderr).strip().splitlines()[-30:])
         raise RuntimeError(redact_text(f"assembling the agent failed with exit code {result.returncode}:\n{tail}", redaction_values(names)))
     data = read_json(directory / ASSEMBLY_FILE)
+    if prepared:
+        prepared.check_descriptor(data["descriptor"])
     if source:
         validate_receipt(Receipt.model_validate(data["subject"]), source[0].name, source[1])
     return data

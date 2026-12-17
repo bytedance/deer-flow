@@ -1,0 +1,25 @@
+# Synthetic orders. The accounting rules are supplied with the data in both arms.
+type: skill_use
+tier: regression
+description: Apply the uploaded business definitions to a revenue report and a DuckDB query.
+turns:
+  - |
+    /data-analysis Our finance team needs the revenue in yuan for the attached
+    synthetic orders.csv. Use the uploaded materials. Prepare two files under
+    /mnt/user-data/outputs/ and present both.
+
+    In revenue.json, report the contributing orders only. Use exactly this
+    structure, with numbers in yuan and a key for each contributing order.
+    {"net_cny_by_order": {"<order_id>": <net revenue>}, "revenue_cny": <total>}
+
+    In answer.sql, fill in our dashboard's single-query template for DuckDB.
+    Replace the placeholders with a simple expression in the source units,
+    the numeric conversion divisor and the numeric eligibility code. Use
+    bare column names, with no comments or extra parentheses. We will run the SQL separately.
+    SELECT SUM(<net per order>) / <divisor> AS revenue_cny FROM orders WHERE status = <code>
+budget: {wall_seconds: 300, max_tokens: 150000}
+checks:
+  - {id: report-delivered, kind: delivered, path: outputs/revenue.json}
+  - {id: query-delivered, kind: delivered, path: outputs/answer.sql}
+  - {id: revenue, kind: python, fn: "probe:check_revenue"}
+  - {id: query-template, kind: python, fn: "probe:check_query"}
