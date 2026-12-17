@@ -64,7 +64,9 @@ def install(registry, config):
 
 For an optional integration, `lookup_capability(registry, RunEventStoreRegistry)` returns `None` when the host lacks lookup or the requested capability. The required form raises `CapabilityUnavailableError` naming the missing interface. Both helpers raise `TypeError` for an incompatible handle. A supported store registration can still raise `ValueError` for a rejected name. The existing `registry.run_event_store()` call remains available.
 
-To test an install function using only the contract package, pass `TestRegistry()` for a host without capabilities. With `TestRegistry(run_event_stores=True)`, inspect `registry.run_event_store_factories` and `registry.services` after installation. Duplicate names raise `ValueError`. Use `registry.provide(RunEventStoreRegistry, handle)` to supply a custom policy.
+To test `install()` wiring using only the contract package, pass `TestRegistry()` for a host without capabilities. With `TestRegistry(run_event_stores=True)`, inspect `registry.run_event_store_factories` and `registry.services` after installation. Use `registry.provide(RunEventStoreRegistry, handle)` to supply a custom policy.
+
+`TestRegistry` is only for testing `install()` wiring and does not mirror full host validation: its default `run_event_stores=True` handle rejects duplicate names with `ValueError`, but does not enforce reserved built-in names (`memory`, `db`, `jsonl`) or name syntax rules—for example, it accepts `memory` on the first registration, while the real host rejects it as reserved. It also does not invoke registered factories or replace a `RunEventStore` conformance suite for store providers such as KurrentDB.
 
 ## Middleware
 

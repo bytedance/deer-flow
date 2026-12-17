@@ -20,11 +20,15 @@ class _RecordingStores:
 
 
 class TestRegistry(ExtensionRegistry, CapabilityLookup):
-    """Record services and opt into only the capabilities an install test needs.
+    """Install-time test double for testing ``install()`` wiring.
 
-    Set run_event_stores=True to record factories and reject duplicate names.
-    Use provide() for a custom registration policy. Other legacy methods keep
-    the public protocol defaults.
+    Set ``run_event_stores=True`` to record factories and reject duplicate
+    names. The default recording handle does not mirror full host validation
+    (for example, it accepts reserved built-in names such as ``memory`` on the
+    first registration and does not check name syntax), and ``TestRegistry``
+    does not invoke factories or replace a ``RunEventStore`` conformance suite
+    for store providers. Use ``provide()`` for a custom registration policy.
+    Other legacy methods keep the public protocol defaults.
     """
 
     __test__ = False  # pytest should not collect this helper when imported.
