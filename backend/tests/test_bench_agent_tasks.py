@@ -896,3 +896,106 @@ def test_a_summary_table_keeps_labels_left_and_figures_right():
         "  a      10  blocked",
         "  bcd     2  no trial",
     ]
+
+
+def test_frozen_v2_plan_and_seal_are_read_without_rewriting(tmp_path: Path):
+    """Synthetic bytes frozen at 3ee9d0e09, independent of today's serializers."""
+    directory = tmp_path / "trials/deliver-csv-summary/control/1"
+    directory.mkdir(parents=True)
+    files = {
+        "experiment.json": """{
+  "schema_version": 2,
+  "name": "synthetic",
+  "execution_id": "c07b459ae7804d559b77ff95464bbaac",
+  "declared_lever": "tool_search.enabled",
+  "spec": {
+    "name": "synthetic",
+    "declared_lever": "tool_search.enabled",
+    "trials": 1,
+    "tasks": [
+      "deliver-csv-summary"
+    ]
+  },
+  "spec_sha256": "d3cc603a03829afbbfc1d393d6bf2d19e9fedaea34e34b03005ed651e4b87aac",
+  "tasks": {
+    "deliver-csv-summary": {
+      "input": "a37ade3a21a66297904a034257b5c4a39a12976a51913751e9900f1dbecb9183",
+      "grader": "6cb3e7ea0dfc3ea63425126de7bc2ea7924b5a616400082b743107db632f19ac"
+    }
+  },
+  "scripts": {},
+  "fingerprints": {
+    "control": {
+      "deliver-csv-summary": "0fcd568a5cb9bdb4677b69354b11ee415af8f784519cff3da49a26f84eaee7f2"
+    },
+    "treatment": {
+      "deliver-csv-summary": "60c411b2baec2ab58d4494dd7a1efcec94ed33e8737a24a920ab58a59284208d"
+    }
+  },
+  "trials": 1,
+  "model": {
+    "name": "synthetic-model"
+  },
+  "git_head": null,
+  "git_diff_sha256": null,
+  "descriptor_diff": [
+    "tool_search.enabled"
+  ],
+  "started_at": "2026-01-01T00:00:00+00:00"
+}
+""",
+        "trials/deliver-csv-summary/control/1/events.jsonl": "",
+        "trials/deliver-csv-summary/control/1/gateway.log": "",
+        "trials/deliver-csv-summary/control/1/runs.json": "[]\n",
+        "trials/deliver-csv-summary/control/1/seal.json": """{
+  "schema_version": 2,
+  "execution_id": "c07b459ae7804d559b77ff95464bbaac",
+  "experiment_sha256": "289c3a72ce88089edfe1508919f4e2b0faf140c3c15b347293ba10ce4067ac51",
+  "task_id": "deliver-csv-summary",
+  "arm": "control",
+  "rep": 1,
+  "files": {
+    "trial.json": "68a157735b2f5c415c2198eb0e0b5d0940f2c5287026a020d268b3d1c3e34df3",
+    "runs.json": "37517e5f3dc66819f61f5a7bb8ace1921282415f10551d2defa5c3eb0985b570",
+    "events.jsonl": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    "user-data.manifest.json": "6ac91cab38eae269a4e6457275b3b956f615a7df03de4b1ce88f44b8110efc30",
+    "gateway.log": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+  }
+}
+""",
+        "trials/deliver-csv-summary/control/1/trial.json": """{
+  "schema_version": 2,
+  "experiment": "synthetic",
+  "execution_id": "c07b459ae7804d559b77ff95464bbaac",
+  "task_id": "deliver-csv-summary",
+  "arm": "control",
+  "rep": 1,
+  "order": 0,
+  "status": "completed",
+  "error": null,
+  "exit_code": 0,
+  "thread_id": null,
+  "run_ids": [],
+  "interaction": "interactive",
+  "model_name": "synthetic-model",
+  "assembly_fingerprint": "0fcd568a5cb9bdb4677b69354b11ee415af8f784519cff3da49a26f84eaee7f2",
+  "budget": {
+    "wall_seconds": 600,
+    "max_tokens": null,
+    "max_steps": 1000
+  },
+  "redacted_files": [],
+  "started_at": "2026-01-01T00:00:00+00:00",
+  "finished_at": "2026-01-01T00:00:00+00:00",
+  "wall_seconds": 12.5
+}
+""",
+        "trials/deliver-csv-summary/control/1/user-data.manifest.json": '{\n  "files": []\n}\n',
+    }
+    for name, content in files.items():
+        (tmp_path / name).write_bytes(content.encode())
+    plan = read_experiment(tmp_path)
+    assert plan is not None and plan.execution_id == "c07b459ae7804d559b77ff95464bbaac"
+    assert verify_seal(tmp_path, directory, plan) is None
+    assert next(iter_trials(tmp_path)).record.execution_id == plan.execution_id
+    assert all((tmp_path / name).read_bytes() == content.encode() for name, content in files.items())
