@@ -1244,6 +1244,31 @@ class SubagentExecutor:
             attach_tracing=False,
         )
 
+        # Resolve the subagent model's fallback chain with the same principal and
+        # provider the tool authorization layer used. Building fallback models
+        # can read local credentials too, so keep it off the event loop. The
+        # import stays lazy so hosts that stub the models package for tests do
+        # not need this module just to build an agent.
+        model_fallbacks: tuple[object, ...] = ()
+        if model_config is not None and model_config.fallbacks:
+            from deerflow.models.fallbacks import resolve_model_fallbacks
+
+            model_fallbacks = await run_assembly(
+                resolve_model_fallbacks,
+                self.model_name,
+                app_config=app_config,
+                context=getattr(self, "_authz_context", None) or self._skill_authz_context(),
+                authorization_provider=getattr(self, "_authz_provider", None),
+                thinking_enabled=self.thinking_enabled,
+                reasoning_effort=self.reasoning_effort,
+            )
+            if model_fallbacks:
+                logger.info(
+                    "Subagent model '%s' has fallback chain: %s",
+                    self.model_name,
+                    ", ".join(fallback.name for fallback in model_fallbacks),
+                )
+
         from deerflow.agents.middlewares.tool_error_handling_middleware import build_subagent_runtime_middlewares
 
         # Reuse shared middleware composition with lead agent. ``agent_name``
@@ -1282,6 +1307,8 @@ class SubagentExecutor:
         skill_authorization = self._resolve_skill_authorization()
         if skill_authorization is not None:
             middleware_kwargs["skill_authorization"] = skill_authorization
+        if model_fallbacks:
+            middleware_kwargs["model_fallbacks"] = model_fallbacks
         # Standalone executors have no parent view; durable batch workers pass
         # the submitting lead's view while they hold a pin on its revision.
         # A restricted view can share the parent sandbox only when both
