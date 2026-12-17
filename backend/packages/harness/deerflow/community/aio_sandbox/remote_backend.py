@@ -18,6 +18,7 @@ Architecture:
 from __future__ import annotations
 
 import ipaddress
+import json
 import logging
 import posixpath
 import re
@@ -29,7 +30,7 @@ from urllib.parse import unquote, urlsplit
 import httpx
 import requests
 
-from deerflow.community.provider_credentials import REDACTION_MARKER, redact_secret
+from deerflow.community.provider_credentials import REDACTION_MARKER
 from deerflow.config.paths import sandbox_data_thread_id
 from deerflow.constants import DEFAULT_SKILLS_CONTAINER_PATH
 from deerflow.integrations.lark_cli import (
@@ -309,13 +310,34 @@ class RemoteSandboxBackend(SandboxBackend):
 
         Transport refusals quote the offending header value, and these
         messages reach the error log and the model-visible tool result. The
-        quoted value is repr-escaped, so a key with interior control characters
-        appears in escaped form; scrub both spellings.
+        key can appear raw, repr-escaped, or JSON-escaped (a quote inside a
+        quoted string), so scrub every spelling in one pass; sequential
+        replacements would rewrite the marker itself when the key is a
+        substring of it.
         """
-        text = redact_secret(exc, self._api_key)
-        if self._api_key:
-            text = text.replace(repr(self._api_key)[1:-1], REDACTION_MARKER)
-        return text
+        return self._redact_secrets(str(exc))
+
+    def _redact_secrets(self, text: str, *, extra_variants: tuple[str, ...] = ()) -> str:
+        """Replace every spelling of the configured key with the marker in one pass."""
+        if not self._api_key:
+            return text
+        key = self._api_key
+        variants = {
+            key,
+            repr(key)[1:-1],
+            json.dumps(key)[1:-1],
+            json.dumps(key, ensure_ascii=False)[1:-1],
+            *extra_variants,
+        }
+        variants.discard("")
+        pattern = re.compile("|".join(re.escape(variant) for variant in sorted(variants, key=len, reverse=True)))
+        return pattern.sub(REDACTION_MARKER, text)
+
+    @staticmethod
+    def _normalize_error_body(text: str) -> str:
+        """Printable single-line form: non-printable characters become spaces."""
+        printable = "".join(ch if ch.isprintable() else " " for ch in text)
+        return " ".join(printable.split())
 
     def _error_body_snippet(self, exc: BaseException) -> str:
         """Bounded, redacted response body carried by an HTTP error.
@@ -324,11 +346,14 @@ class RemoteSandboxBackend(SandboxBackend):
         whose text keeps only the status line; the JSON ``detail`` naming the
         offending sandbox is dropped before the Gateway sees it. Fold a short
         body snippet back in so the reconciliation warning names the sandbox
-        to fix. Redact before truncating: cutting inside the configured key
-        would leave a prefix that exact-match redaction no longer recognizes.
-        Redact again after whitespace collapse, because the collapse can join
-        a key that the body reflowed across lines into the exact configured
-        value the first pass could not match.
+        to fix.
+
+        The body is untrusted text on its way to a log line: non-printable
+        bytes (ANSI escapes, NULs) become spaces and whitespace collapses.
+        Redaction runs after that normalization, because the body may have
+        reflowed the key's interior whitespace, and before truncating, because
+        cutting inside the key would leave a prefix that exact-match redaction
+        no longer recognizes.
         """
         response = getattr(exc, "response", None)
         if response is None:
@@ -339,8 +364,13 @@ class RemoteSandboxBackend(SandboxBackend):
             return ""
         if not isinstance(text, str) or not text:
             return ""
-        text = " ".join(self._safe_error_text(text).split())
-        text = self._safe_error_text(text)
+        normalized = self._normalize_error_body(text)
+        if not normalized:
+            return ""
+        # The body may echo the key with its whitespace reflowed; looking for
+        # the normalized key catches that spelling too.
+        normalized_key = self._normalize_error_body(self._api_key)
+        text = self._redact_secrets(normalized, extra_variants=(normalized_key,) if normalized_key else ())
         if len(text) > _ERROR_BODY_SNIPPET_CHARS:
             text = text[:_ERROR_BODY_SNIPPET_CHARS].rstrip() + "..."
         return text
