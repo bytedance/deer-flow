@@ -28,14 +28,19 @@ class BwrapSandboxProvider(LocalSandboxProvider):
     def __init__(self, max_cached_threads: int = DEFAULT_MAX_CACHED_THREAD_SANDBOXES):
         super().__init__(max_cached_threads=max_cached_threads)
         self._bwrap_config = self._load_bwrap_config()
+        self._require_runtime()
 
     def _load_bwrap_config(self) -> BwrapSandboxConfig:
         try:
             config = get_app_config()
-            bwrap = getattr(config.sandbox, "bwrap", None)
-            return bwrap if isinstance(bwrap, BwrapSandboxConfig) else BwrapSandboxConfig()
-        except Exception:
+        except Exception as exc:
+            raise SandboxRuntimeError("Failed to load sandbox.bwrap configuration") from exc
+        bwrap = getattr(config.sandbox, "bwrap", None)
+        if bwrap is None:
             return BwrapSandboxConfig()
+        if not isinstance(bwrap, BwrapSandboxConfig):
+            raise SandboxRuntimeError("sandbox.bwrap must be a BwrapSandboxConfig mapping")
+        return bwrap
 
     @staticmethod
     def _require_runtime() -> str:

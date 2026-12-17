@@ -2,7 +2,11 @@ from __future__ import annotations
 
 import shutil
 import sys
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -92,7 +96,10 @@ def test_bwrap_command_binds_mapped_paths_and_isolates_network(tmp_path, monkeyp
     assert any(args[index : index + 3] == ["--ro-bind", str(tmp_path / "skills"), "/mnt/skills"] for index in range(len(args) - 2))
     assert "--chdir" in args
     assert args[args.index("--chdir") + 1] == "/mnt/user-data/workspace"
-    assert args[-4:] == ["--", "/bin/sh", "-c", "echo hi"]
+    assert args[-4:] == ["--", sandbox._bash_path, "-c", "echo hi"]
+    assert "/etc" not in args
+    assert "/etc/shadow" not in args
+    assert "/etc/resolv.conf" in args
     assert captured["env"]["HOME"] == "/mnt/user-data/workspace"
     assert captured["env"]["TMPDIR"] == "/tmp"
 
@@ -125,20 +132,23 @@ def test_bwrap_cgroup_limits_use_systemd_run(tmp_path, monkeypatch) -> None:
         ),
         bwrap_path="/usr/bin/bwrap",
         systemd_run_path="/usr/bin/systemd-run",
+        validate_cgroup=False,
     )
 
     sandbox.execute_command("echo hi")
 
     args = captured["args"]
-    assert args[:4] == [
+    assert args[:5] == [
         "/usr/bin/systemd-run",
         "--user",
         "--scope",
         "--quiet",
+        "--collect",
     ]
     assert "MemoryMax=2G" in args
     assert "TasksMax=128" in args
     assert "CPUQuota=200%" in args
+    assert "CPUQuotaPeriodSec=100ms" in args
     assert args[args.index("--") + 1] == "/usr/bin/bwrap"
 
 
@@ -149,6 +159,7 @@ def test_bwrap_cgroup_requires_systemd_run(tmp_path, monkeypatch) -> None:
         path_mappings=_workspace_mapping(tmp_path),
         bwrap_config=BwrapSandboxConfig(cgroup=BwrapCgroupConfig(memory_max="2G")),
         bwrap_path="/usr/bin/bwrap",
+        validate_cgroup=False,
     )
 
     with pytest.raises(SandboxRuntimeError, match="systemd-run"):
@@ -168,11 +179,213 @@ def test_bwrap_file_operations_delegate_to_local_sandbox(tmp_path) -> None:
     assert sandbox.list_dir("/mnt/user-data/workspace") == ["/mnt/user-data/workspace/hello.txt"]
 
 
+def test_bwrap_file_tools_reject_unmapped_paths(tmp_path) -> None:
+    sandbox = BwrapSandbox(
+        "bwrap:user:thread",
+        path_mappings=_workspace_mapping(tmp_path),
+        bwrap_path="/usr/bin/bwrap",
+    )
+
+    with pytest.raises(PermissionError):
+        sandbox.read_file("/etc/passwd")
+    with pytest.raises(PermissionError):
+        sandbox.write_file("/tmp/evil", "x")
+    with pytest.raises(PermissionError):
+        sandbox.list_dir("/etc")
+    with pytest.raises(PermissionError):
+        sandbox.glob("/etc", "**/*")
+    with pytest.raises(PermissionError):
+        sandbox.grep("/etc", "root")
+
+
+def test_bwrap_file_tools_enforce_readonly_and_acp(tmp_path) -> None:
+    acp = tmp_path / "acp"
+    acp.mkdir()
+    mappings = _workspace_mapping(tmp_path) + [
+        PathMapping(
+            container_path="/mnt/acp-workspace",
+            local_path=str(acp),
+            read_only=False,
+        )
+    ]
+    sandbox = BwrapSandbox(
+        "bwrap:user:thread",
+        path_mappings=mappings,
+        bwrap_path="/usr/bin/bwrap",
+    )
+
+    with pytest.raises(PermissionError):
+        sandbox.write_file("/mnt/skills/x.txt", "x")
+    with pytest.raises(PermissionError):
+        sandbox.write_file("/mnt/acp-workspace/x.txt", "x")
+    with pytest.raises(PermissionError):
+        sandbox.update_file("/mnt/acp-workspace/x.txt", b"x")
+    (acp / "ok.txt").write_text("ok", encoding="utf-8")
+    assert sandbox.read_file("/mnt/acp-workspace/ok.txt") == "ok"
+
+
+def test_bwrap_virtual_parent_listing_does_not_read_host_directory(tmp_path, monkeypatch) -> None:
+    child = tmp_path / "child"
+    child.mkdir()
+    sandbox = BwrapSandbox(
+        "bwrap:user:thread",
+        path_mappings=[
+            PathMapping(
+                container_path="/virtual-parent/child",
+                local_path=str(child),
+                read_only=False,
+            )
+        ],
+        bwrap_path="/usr/bin/bwrap",
+    )
+
+    def _must_not_list(*args, **kwargs):
+        raise AssertionError("virtual parent listing must not fall back to host I/O")
+
+    monkeypatch.setattr(sandbox._delegate, "list_dir", _must_not_list)
+    assert sandbox.list_dir("/virtual-parent") == ["/virtual-parent/child/"]
+
+
+def test_bwrap_preserves_virtual_paths_in_written_content(tmp_path) -> None:
+    sandbox = BwrapSandbox(
+        "bwrap:user:thread",
+        path_mappings=_workspace_mapping(tmp_path),
+        bwrap_path="/usr/bin/bwrap",
+    )
+
+    sandbox.write_file(
+        "/mnt/user-data/workspace/run.sh",
+        "cd /mnt/user-data/workspace\n",
+    )
+
+    assert (tmp_path / "workspace" / "run.sh").read_text(encoding="utf-8") == "cd /mnt/user-data/workspace\n"
+    assert sandbox.read_file("/mnt/user-data/workspace/run.sh") == "cd /mnt/user-data/workspace\n"
+
+
+def test_bwrap_marks_read_failures_for_error_prefixed_content(tmp_path) -> None:
+    sandbox = BwrapSandbox(
+        "bwrap:user:thread",
+        path_mappings=_workspace_mapping(tmp_path),
+        bwrap_path="/usr/bin/bwrap",
+    )
+    sandbox.write_file("/mnt/user-data/workspace/error.txt", "Error: old\n")
+
+    assert sandbox.marks_read_failures is True
+    assert sandbox.read_file("/mnt/user-data/workspace/error.txt") == "Error: old\n"
+
+
+def test_bwrap_missing_writable_bind_fails_closed(tmp_path) -> None:
+    sandbox = BwrapSandbox(
+        "bwrap:user:thread",
+        path_mappings=[
+            PathMapping(
+                container_path="/mnt/user-data/workspace",
+                local_path=str(tmp_path / "missing"),
+                read_only=False,
+            )
+        ],
+        bwrap_path="/usr/bin/bwrap",
+    )
+
+    with pytest.raises(SandboxRuntimeError, match="bind source is missing"):
+        sandbox.execute_command("echo hi")
+
+
+def test_bwrap_cgroup_preserves_cpu_period(tmp_path, monkeypatch) -> None:
+    captured = _capture_exec(monkeypatch)
+    sandbox = BwrapSandbox(
+        "bwrap:user:thread",
+        path_mappings=_workspace_mapping(tmp_path),
+        bwrap_config=BwrapSandboxConfig(cgroup=BwrapCgroupConfig(cpu_max="10000 20000")),
+        bwrap_path="/usr/bin/bwrap",
+        systemd_run_path="/usr/bin/systemd-run",
+        validate_cgroup=False,
+    )
+
+    sandbox.execute_command("echo hi")
+
+    assert "CPUQuota=50%" in captured["args"]
+    assert "CPUQuotaPeriodSec=20ms" in captured["args"]
+
+
+def test_bwrap_cgroup_max_only_skips_systemd_run(tmp_path, monkeypatch) -> None:
+    captured = _capture_exec(monkeypatch)
+    sandbox = BwrapSandbox(
+        "bwrap:user:thread",
+        path_mappings=_workspace_mapping(tmp_path),
+        bwrap_config=BwrapSandboxConfig(cgroup=BwrapCgroupConfig(cpu_max="max")),
+        bwrap_path="/usr/bin/bwrap",
+        systemd_run_path="/usr/bin/systemd-run",
+        validate_cgroup=False,
+    )
+
+    sandbox.execute_command("echo hi")
+
+    assert captured["args"][0] == "/usr/bin/bwrap"
+
+
+def test_bwrap_cgroup_serializes_concurrent_commands(tmp_path, monkeypatch) -> None:
+    active = 0
+    max_active = 0
+    active_lock = threading.Lock()
+
+    def fake_run(args, timeout, env=None):
+        nonlocal active, max_active
+        with active_lock:
+            active += 1
+            max_active = max(max_active, active)
+        time.sleep(0.05)
+        with active_lock:
+            active -= 1
+        return "ok", "", 0, False
+
+    monkeypatch.setattr(LocalSandbox, "_run_posix_command", staticmethod(fake_run))
+    sandbox = BwrapSandbox(
+        "bwrap:user:thread",
+        path_mappings=_workspace_mapping(tmp_path),
+        bwrap_config=BwrapSandboxConfig(cgroup=BwrapCgroupConfig(memory_max="2G")),
+        bwrap_path="/usr/bin/bwrap",
+        systemd_run_path="/usr/bin/systemd-run",
+        validate_cgroup=False,
+    )
+
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        list(executor.map(lambda _: sandbox.execute_command("echo hi"), range(2)))
+
+    assert max_active == 1
+
+
+def test_bwrap_cgroup_validation_fails_closed(monkeypatch) -> None:
+    import deerflow.sandbox.bwrap.bwrap_sandbox as module
+
+    monkeypatch.setattr(
+        module.subprocess,
+        "run",
+        lambda *args, **kwargs: SimpleNamespace(returncode=1, stderr="not delegated"),
+    )
+
+    with pytest.raises(SandboxRuntimeError, match="cgroup validation failed"):
+        BwrapSandbox(
+            "bwrap:test",
+            bwrap_config=BwrapSandboxConfig(cgroup=BwrapCgroupConfig(memory_max="2G")),
+            bwrap_path="/usr/bin/bwrap",
+            systemd_run_path="/usr/bin/systemd-run",
+        )
+
+
+def test_bwrap_timeout_notice_describes_process_lifetime() -> None:
+    assert "PID namespace" in BwrapSandbox._timeout_notice(10)
+
+
 def test_bwrap_cgroup_config_rejects_invalid_values() -> None:
     with pytest.raises(ValueError):
         BwrapCgroupConfig(cpu_max="not-a-limit")
     with pytest.raises(ValueError):
         BwrapCgroupConfig(pids_max=0)
+    with pytest.raises(ValueError):
+        BwrapCgroupConfig(cpu_max="10000 500")
+    with pytest.raises(ValueError):
+        BwrapCgroupConfig(cpu_max="10000 2000000")
 
 
 def test_provider_acquires_bwrap_sandbox(monkeypatch) -> None:
@@ -180,10 +393,26 @@ def test_provider_acquires_bwrap_sandbox(monkeypatch) -> None:
     monkeypatch.setattr(BwrapSandboxProvider, "_setup_path_mappings", lambda self: [])
     monkeypatch.setattr(BwrapSandboxProvider, "_load_sandbox_environment", lambda self: {})
     monkeypatch.setattr(BwrapSandboxProvider, "_ensure_skills_projection", staticmethod(lambda *args, **kwargs: None))
+    monkeypatch.setattr(BwrapSandboxProvider, "_load_bwrap_config", lambda self: BwrapSandboxConfig())
 
     provider = BwrapSandboxProvider()
     assert provider.acquire() == "bwrap"
     assert isinstance(provider.get("bwrap"), BwrapSandbox)
+
+
+def test_provider_propagates_bwrap_config_read_error(monkeypatch) -> None:
+    import deerflow.sandbox.bwrap.bwrap_sandbox_provider as module
+
+    monkeypatch.setattr(
+        module,
+        "get_app_config",
+        lambda: (_ for _ in ()).throw(RuntimeError("config unreadable")),
+    )
+    monkeypatch.setattr(BwrapSandboxProvider, "_setup_path_mappings", lambda self: [])
+    monkeypatch.setattr(BwrapSandboxProvider, "_load_sandbox_environment", lambda self: {})
+
+    with pytest.raises(SandboxRuntimeError, match="Failed to load sandbox.bwrap configuration"):
+        BwrapSandboxProvider()
 
 
 @pytest.mark.skipif(sys.platform != "linux" or shutil.which("bwrap") is None, reason="bwrap requires Linux and the bubblewrap binary")

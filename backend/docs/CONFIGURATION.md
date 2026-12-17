@@ -1708,7 +1708,10 @@ cgroup limits are configured without a usable `systemd-run --user --scope`
 session. Bubblewrap is not a virtual machine; kernel isolation still depends on
 the host's namespace and capability support. This initial provider uses
 bubblewrap namespaces and drops all capabilities; a custom seccomp profile is
-not exposed yet.
+not exposed yet. Each command runs in its own PID namespace with a fresh `/tmp`
+tmpfs, so background processes do not survive the command. When cgroup limits
+are enabled, commands on one sandbox are serialized so the limits bound the
+sandbox's aggregate usage.
 
 **Docker Execution** (runs sandbox code in isolated Docker containers):
 ```yaml

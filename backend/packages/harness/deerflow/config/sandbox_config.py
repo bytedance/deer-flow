@@ -269,6 +269,9 @@ class BwrapCgroupConfig(BaseModel):
             return normalized
         parts = normalized.split()
         if len(parts) == 2 and all(part.isdigit() for part in parts) and int(parts[0]) > 0 and int(parts[1]) > 0:
+            period = int(parts[1])
+            if not 1000 <= period <= 1_000_000:
+                raise ValueError("sandbox.bwrap.cgroup.cpu_max period must be between 1ms and 1s (1000-1000000 microseconds)")
             return normalized
         raise ValueError("sandbox.bwrap.cgroup.cpu_max must be '<quota> <period>', a percentage, or 'max'")
 
