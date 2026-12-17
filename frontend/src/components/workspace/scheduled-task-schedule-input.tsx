@@ -13,6 +13,8 @@ import {
 } from "@/components/ui/select";
 import { useI18n } from "@/core/i18n/hooks";
 import {
+  DEFAULT_CRON,
+  DEFAULT_HOUR,
   describeSchedule,
   clampIntervalAmount,
   intervalToSeconds,
@@ -111,7 +113,7 @@ export function ScheduledTaskScheduleInput({
   );
   const initialCron =
     initial.schedule_spec.cron ??
-    (initial.schedule_type === "cron" ? "" : "0 9 * * *");
+    (initial.schedule_type === "cron" ? "" : DEFAULT_CRON);
   const [preset, setPreset] = useState<CronPreset>(
     () => parseCron(initialCron).preset,
   );
@@ -344,7 +346,7 @@ export function ScheduledTaskScheduleInput({
             preset === "monthly") && (
             <Input
               type="time"
-              value={`${pad2(parts.hour ?? 9)}:${pad2(parts.minute ?? 0)}`}
+              value={`${pad2(parts.hour ?? DEFAULT_HOUR)}:${pad2(parts.minute ?? 0)}`}
               onChange={(e) => {
                 const [h, m] = e.target.value.split(":").map(Number);
                 updateParts({ hour: h, minute: m });
