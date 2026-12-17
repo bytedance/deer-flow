@@ -236,9 +236,13 @@ def test_lead_mcp_assembly_distinguishes_storage_fallback(monkeypatch, owner_cat
 
 
 @pytest.mark.no_auto_user
-@pytest.mark.parametrize("server_owner", [None, "default", "alice"])
-def test_standalone_task_authorizes_the_execution_owner(monkeypatch, standalone_mcp_config, owner_catalog, real_subagents, agent_mcp_transport, server_owner):
+@pytest.mark.parametrize(
+    ("server_owner", "ambient", "caller", "expected"),
+    [(None, None, {}, None), ("default", None, {"user_id": "other"}, "default"), ("alice", None, {"user_id": "other"}, "alice"), (None, "alice", {}, "alice"), (None, "alice", {"user_id": None}, None)],
+)
+def test_standalone_task_authorizes_the_execution_owner(monkeypatch, standalone_mcp_config, owner_catalog, real_subagents, agent_mcp_transport, server_owner, ambient, caller, expected):
     from importlib import import_module
+    from types import SimpleNamespace
 
     from _agent_e2e_helpers import build_single_tool_call_model
     from langchain_core.messages import ToolMessage
@@ -246,6 +250,7 @@ def test_standalone_task_authorizes_the_execution_owner(monkeypatch, standalone_
     from deerflow.authz.provider import AuthzDecision
     from deerflow.config.app_config import reset_app_config, set_app_config
     from deerflow.config.authorization_config import AuthorizationConfig, AuthorizationProviderConfig
+    from deerflow.runtime.user_context import reset_current_user, set_current_user
 
     observed = []
 
@@ -276,17 +281,18 @@ def test_standalone_task_authorizes_the_execution_owner(monkeypatch, standalone_
     monkeypatch.setattr(real_subagents, "create_chat_model", lambda **kwargs: build_single_tool_call_model(tool_name="work_search", tool_args={}))
     monkeypatch.setattr(import_module("deerflow.tools.builtins.task_tool"), "_SUBAGENT_POLL_INTERVAL_SECONDS", 0.01)
     context = {"app_config": app, "subagent_enabled": True, "thread_id": "standalone", "thread_incarnation": "one"}
-    if server_owner:
-        context["user_id"] = "other"
+    context.update(caller)
     config = {"configurable": {"thread_id": "standalone", "user_id": "default", "langgraph_auth_user_id": server_owner}, "context": context}
     set_app_config(app)
+    token = set_current_user(SimpleNamespace(id=ambient) if ambient else None)
     try:
         graph = lead_agent_module.make_lead_agent(config)
         result = graph.invoke({"messages": [HumanMessage(content="lookup")]}, config=config, context=context)
         assert [msg.additional_kwargs["subagent_status"] for msg in result["messages"] if isinstance(msg, ToolMessage)] == ["completed"]
-        assert agent_mcp_transport.calls == [("search", users.get(server_owner, static))]
-        assert set(observed) == {(name, server_owner) for name in ("safe-model", "child", "catalog", "task", "work_search")}
+        assert agent_mcp_transport.calls == [("search", users.get(expected, static))]
+        assert set(observed) == {(name, expected) for name in ("safe-model", "child", "catalog", "task", "work_search")}
     finally:
+        reset_current_user(token)
         reset_app_config()
 
 

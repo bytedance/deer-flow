@@ -244,13 +244,9 @@ def resolve_runtime_owner(runtime: object | None) -> str | None:
 
     Use ``resolve_runtime_user_id`` for storage (custom agents, memory, uploads).
     """
-    return resolve_server_user_id(runtime) or _context_owner(getattr(runtime, "context", None))
-
-
-def resolve_server_user_id(runtime: object | None) -> str | None:
-    """Prefer Agent Server authentication over caller-supplied run context."""
     server_info = getattr(runtime, "server_info", None)
-    return _user_id_from_auth_user(getattr(server_info, "user", None)) or _user_id_from_langgraph_auth()
+    server_user_id = _user_id_from_auth_user(getattr(server_info, "user", None))
+    return server_user_id or resolve_context_owner(getattr(runtime, "context", None))
 
 
 def resolve_context_owner(context: object | None) -> str | None:
