@@ -1607,6 +1607,10 @@ DEER_FLOW_RUN_LIVE_TESTS=1 uv run pytest tests/test_deepseek_search_live.py -q
 - `str_replace` - String replacement in files
 - `bash` - Execute bash commands
 
+In the local sandbox, a UTF-8 encoding error during `str_replace` or a
+`write_file` overwrite leaves the original file intact. Windows writes in
+place, so a disk failure during the write can still leave a partial file.
+
 #### Delegated Fetch Backend Isolation
 
 Browserless, Crawl4AI, Firecrawl, and fastCRW perform navigation, redirects,

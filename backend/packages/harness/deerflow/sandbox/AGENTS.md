@@ -77,8 +77,9 @@ Windows. The portable string assertions do not replace it.
   argument is a progress label and may be empty.
 - Preserve subprocess working directory handling for direct `LocalSandbox`
   calls that use the `cmd.exe` fallback.
-- Local writes publish a new file revision atomically and keep symlink targets and
-  file metadata. Check write access without truncating the file.
+- Local overwrites on Linux and macOS publish a new file revision atomically
+  and keep symlink targets and file metadata. Check write access without
+  truncating the file. Other hosts encode to UTF-8 before overwriting in place.
 - Line endings are data. Full reads return the stored endings, and `str_replace`
   matches the endings of the file. Remote providers split with `split_file_lines`,
   because `splitlines()` also splits on other Unicode separators.
