@@ -85,7 +85,10 @@ As the thread owner, use the authenticated Gateway API to reject the whole turn.
    order. Copy both `request_id` and `tool_call_id` exactly, including nulls
    and repeated IDs.
 2. Send `POST /api/threads/{thread_id}/runs` with one `reject` per action.
-   Omit checkpoint selectors. For a single null ID, the body looks like this.
+   Omit checkpoint selectors. For a custom agent, include the original
+   `assistant_id` or `context.agent_name` in the request. If you omit both,
+   the Gateway uses `lead_agent`. This example uses the default agent and
+   a single null ID.
 
    ```json
    {"command":{"resume":{"responses":[{"request_id":"<action request_id>","tool_call_id":null,"option_id":"reject"}]}}}
@@ -93,7 +96,8 @@ As the thread owner, use the authenticated Gateway API to reject the whole turn.
 
 3. Wait for the run to succeed before continuing in the same thread. Recovery
    discards all tool calls from the paused assistant message without executing
-   them, even if approvals have since been disabled.
+   them, even if approvals have since been disabled. New tool calls follow
+   the current approval policy.
 
 `waiting_for_input` is not terminal success or failure. Goals, delivery checks,
 batch continuation and edit-replay rollback must preserve a native pause. New runs

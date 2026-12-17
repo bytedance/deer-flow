@@ -17,6 +17,7 @@ from langgraph.func import task
 from langgraph.types import interrupt
 
 from deerflow.agents.interaction_policy import resolve_run_interaction_policy
+from deerflow.agents.middlewares.tool_call_args import without_response_chain_id
 from deerflow.agents.middlewares.tool_call_metadata import clone_ai_message_with_tool_calls
 from deerflow.approvals.policy import action_fingerprint, canonical_json, digest, effective_outcome, is_routine_tool, permits_thread_grant, resolve_mode, tool_descriptor
 from deerflow.approvals.reviewer import REVIEW_POLICY_VERSION, review_operation
@@ -59,7 +60,9 @@ def denial(request, reason: str) -> ToolMessage:
 
 def _discard_tool_calls(last: AIMessage, note: str):
     content = [*last.content, {"type": "text", "text": note}] if isinstance(last.content, list) else f"{last.content}\n\n{note}" if last.content else note
-    return {"messages": [clone_ai_message_with_tool_calls(last, [], content=content)]}
+    cleaned = clone_ai_message_with_tool_calls(last, [], content=content)
+    # Replay the rejection instead of chaining to the provider's unanswered calls.
+    return {"messages": [without_response_chain_id(cleaned)]}
 
 
 class HitlApprovalMiddleware(AgentMiddleware):

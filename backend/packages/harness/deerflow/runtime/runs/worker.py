@@ -1523,11 +1523,13 @@ async def run_agent(
         # manually here because we drive the graph through ``agent.astream(config=...)``
         # without passing the official ``context=`` parameter.
         hitl_app_config = ctx.app_config
-        all_reject_hitl_resume = ctx.legacy_approval_rejection or _is_all_reject_hitl_resume(graph_input)
-        if hitl_app_config is None and all_reject_hitl_resume:
+        # The v1 node consumes its own pause. Enabling the v2 hook here would
+        # also deny new tool calls during goal continuation.
+        v2_reject_resume = not ctx.legacy_approval_rejection and _is_all_reject_hitl_resume(graph_input)
+        if hitl_app_config is None and v2_reject_resume:
             hitl_app_config = get_app_config()
         hitl_config = getattr(hitl_app_config, "hitl_approval", None)
-        hitl_resume_escape = hitl_config is not None and not hitl_config.enabled and all_reject_hitl_resume
+        hitl_resume_escape = hitl_config is not None and not hitl_config.enabled and v2_reject_resume
         hitl_resume_actions = [] if ctx.legacy_approval_rejection else await _pending_hitl_resume_actions(checkpointer, checkpoint_config, graph_input)
         hitl_resume_calls = _hitl_action_calls(hitl_resume_actions)
         if journal is not None and hitl_resume_calls:

@@ -62,20 +62,24 @@ async def has_any_pending_interrupt(accessor: Any, read_config: dict[str, Any]) 
     return False
 
 
+def _interrupts_from_writes(writes: list[Any]) -> dict[str, list[Any]] | None:
+    """Return None only if this checkpoint has neither a pause nor a resume."""
+    grouped: dict[str, list[Any]] = {}
+    for write in writes:
+        if len(write) >= 2 and write[1] == "__resume__":
+            return {}
+        if len(write) >= 3 and write[1] == "__interrupt__":
+            interrupts = write[2] if isinstance(write[2], (list, tuple)) else (write[2],)
+            grouped.setdefault(str(write[0]), []).extend(interrupts)
+    return grouped or None
+
+
 async def _pending_interrupts_from_checkpoint_history(checkpointer: Any, read_config: dict[str, Any]) -> dict[str, list[Any]]:
     """Read pending interrupts without materializing a graph state snapshot."""
     async for checkpoint in recent_checkpoint_history(checkpointer, read_config):
-        writes = list(getattr(checkpoint, "pending_writes", ()) or ())
-        if any(len(write) >= 2 and write[1] == "__resume__" for write in writes):
-            return {}
-        interrupt_writes = [write for write in writes if len(write) >= 3 and write[1] == "__interrupt__"]
-        if not interrupt_writes:
-            continue
-        grouped: dict[str, list[Any]] = {}
-        for write in interrupt_writes:
-            interrupts = write[2] if isinstance(write[2], (list, tuple)) else (write[2],)
-            grouped.setdefault(str(write[0]), []).extend(interrupts)
-        return grouped
+        grouped = _interrupts_from_writes(getattr(checkpoint, "pending_writes", None) or [])
+        if grouped is not None:
+            return grouped
     return {}
 
 
@@ -142,6 +146,7 @@ async def find_pending_interrupts(
     accessor: Any = None,
     read_config: dict[str, Any] | None = None,
     snapshot: Any = None,
+    pending_writes: list[Any] | None = None,
     for_resume: bool = False,
 ) -> dict[str, list[Any]]:
     """Find pending interrupts from an existing snapshot or raw checkpoints.
@@ -170,9 +175,10 @@ async def find_pending_interrupts(
         runs = []
     else:
         runs = await run_store.list_by_thread(thread_id, limit=10)
-    # A current loop snapshot is authoritative for ordinary polling.
-    # Resume also needs the original writes when a retired node is absent
-    # from the snapshot and a previous attempt already answered the run row.
+    checkpointer = getattr(accessor, "checkpointer", None)
+    # A retired v1 task can disappear from the snapshot before its interrupt
+    # is consumed. After the run row is answered, check only this loop head
+    # so polling cannot resurrect an older pause.
     if (
         not for_resume
         and snapshot is not None
@@ -181,9 +187,15 @@ async def find_pending_interrupts(
         and not (read_config or {}).get("configurable", {}).get("checkpoint_id")
         and not any(run.get("status") == "waiting_for_input" for run in runs)
     ):
-        return {}
+        if pending_writes is None:
+            messages = (getattr(snapshot, "values", None) or {}).get("messages") or []
+            if checkpointer is None or not messages or not getattr(messages[-1], "tool_calls", None):
+                return {}
+            checkpoint = await checkpointer.aget_tuple(snapshot.config)
+            pending_writes = getattr(checkpoint, "pending_writes", None) or []
+        grouped = _interrupts_from_writes(pending_writes) or {}
+        return grouped if _legacy_pause(grouped, hitl_approval_payloads(grouped)) else {}
 
-    checkpointer = getattr(accessor, "checkpointer", None)
     if checkpointer is None:
         try:
             checkpointer = get_checkpointer(request)
@@ -288,8 +300,10 @@ async def validate_resume_request(*, request: Any, thread_id: str, accessor: Any
         for reply, action in zip(responses, actions, strict=True):
             if "tool_call_id" not in reply or reply["tool_call_id"] != action["tool_call_id"] or reply.get("request_id") != action["request_id"]:
                 raise _error(422, "invalid_approval_response", "Response does not match the pending legacy action")
-        configurable = (getattr(body, "config", None) or {}).get("configurable")
-        pinned = isinstance(configurable, Mapping) and any(configurable.get(key) for key in ("checkpoint_id", "checkpoint_ns", "checkpoint_map"))
+        # LangGraph also promotes extra top-level config keys into configurable.
+        config = getattr(body, "config", None) or {}
+        selectors = ("checkpoint_id", "checkpoint_ns", "checkpoint_map")
+        pinned = any(section.get(key) for section in (config, config.get("configurable") or {}) for key in selectors)
         if pinned or getattr(body, "checkpoint_id", None) or getattr(body, "checkpoint", None):
             raise _error(422, "checkpoint_not_head", "Legacy recovery must use the current thread head")
         return legacy

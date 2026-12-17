@@ -1701,6 +1701,7 @@ async def get_thread(thread_id: ThreadId, request: Request) -> ThreadResponse:
         }
     stored_status = record.get("status", "idle")
     status = _derive_thread_status(snapshot, pending_writes, fallback_status=stored_status) if checkpoint_id else stored_status
+    pending_interrupts = await find_pending_interrupts(request, thread_id, accessor=accessor, read_config=config, snapshot=snapshot, pending_writes=pending_writes)
 
     return ThreadResponse(
         thread_id=thread_id,
@@ -1709,7 +1710,7 @@ async def get_thread(thread_id: ThreadId, request: Request) -> ThreadResponse:
         updated_at=coerce_iso(record.get("updated_at", "")),
         metadata=record.get("metadata", {}),
         values=serialize_channel_values_for_api(snapshot.values),
-        interrupts={task_id: [serialize_lc_object(interrupt) for interrupt in interrupts] for task_id, interrupts in (await find_pending_interrupts(request, thread_id, accessor=accessor, read_config=config, snapshot=snapshot)).items()},
+        interrupts={task_id: [serialize_lc_object(interrupt) for interrupt in interrupts] for task_id, interrupts in pending_interrupts.items()},
         execution_status=run.execution_status() if run else None,
         execution_created_at=run.execution_created_at if run else None,
         execution_run_id=run.run_id if run else None,
