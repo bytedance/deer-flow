@@ -484,6 +484,59 @@ def test_offline_runtime_readonly_directories_survive_rollback_and_retry(monkeyp
     assert not list(live.parent.glob(".replacing-*"))
 
 
+@pytest.mark.skipif(os.name != "posix" or os.geteuid() == 0, reason="requires non-root POSIX directory permissions")
+def test_offline_runtime_mode_restore_failure_rolls_back_and_retries(monkeypatch, tmp_path):
+    _patch_paths(monkeypatch, tmp_path / "home")
+    config = _config(tmp_path / "skills")
+    config.sandbox = SimpleNamespace(use="deerflow.community.aio_sandbox:AioSandboxProvider")
+    source = tmp_path / "offline"
+    _write_offline_runtime(source)
+    monkeypatch.setenv(lark_cli.LARK_CLI_SANDBOX_RUNTIME_SOURCE_ENV, str(source))
+    monkeypatch.setattr(lark_cli, "probe_lark_cli", lambda: lark_cli.LarkCliProbe(available=False))
+    live = lark_cli.lark_cli_managed_sandbox_dir()
+    pack = lark_cli.lark_integration_root()
+
+    def install(version):
+        return lark_cli.install_lark_integration("alice", config, source_archive=_make_lark_cli_source_zip(tmp_path, version=version))
+
+    def versions():
+        return lark_cli._read_manifest(pack)["version"], json.loads((live / lark_cli.LARK_CLI_RUNTIME_MANIFEST_FILE).read_text())["version"]
+
+    assert install("1.0.65").success
+    (live / "bin").chmod(0o555)
+    (source / "bin/lark-cli").write_bytes(b"#!/bin/sh\n# new\n")
+    installed = (live / "bin").stat()
+    fchmod = os.fchmod
+    failed = []
+
+    def fail_live_restore(fd, mode):
+        # Fail only the restore of the installed bin/ inode, once.
+        if not failed and mode == 0o555 and os.path.samestat(os.fstat(fd), installed):
+            failed.append(fd)
+            raise OSError(5, "injected restore failure")
+        return fchmod(fd, mode)
+
+    with monkeypatch.context() as m:
+        m.setattr(os, "fchmod", fail_live_restore)
+        with pytest.raises(OSError, match="injected restore failure"):
+            install("1.0.101")
+    assert failed
+    # The failed restore happens before commit, so both releases roll back.
+    assert versions() == ("v1.0.65", "v1.0.65")
+    assert (live / "bin/lark-cli").read_bytes() == b"#!/bin/sh\n"
+    assert stat.S_IMODE((live / "bin").stat().st_mode) == 0o555
+    assert not list(live.parent.glob(".installing-*"))
+    assert not list(live.parent.glob(".replacing-*"))
+
+    # The runtime version still differs, so a retry takes the full path.
+    assert install("1.0.101").success
+    assert versions() == ("v1.0.101", "v1.0.101")
+    assert (live / "bin/lark-cli").read_bytes() == b"#!/bin/sh\n# new\n"
+    assert stat.S_IMODE((live / "bin").stat().st_mode) == 0o555
+    assert not list(live.parent.glob(".installing-*"))
+    assert not list(live.parent.glob(".replacing-*"))
+
+
 def test_managed_sandbox_runtime_rejects_any_symlink_in_prestaged_tree(monkeypatch, tmp_path) -> None:
     _patch_paths(monkeypatch, tmp_path / "home")
     source = tmp_path / "pre-staged"

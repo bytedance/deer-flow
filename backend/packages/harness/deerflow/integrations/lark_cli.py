@@ -1475,20 +1475,64 @@ def _require_current_lark_device_code_locked(user_id: str, device_code: str) -> 
         raise ValueError("This device_code is no longer the current Lark authorization code. Restart the authorization flow.")
 
 
-def _allow_runtime_writes(root: Path, restore: ExitStack) -> None:
-    """Keep managed directories writable through publication, rollback and cleanup."""
-    if os.name != "posix":
-        return
-    for _, _, _, fd in os.fwalk(root, follow_symlinks=False):
-        mode = stat.S_IMODE(os.fstat(fd).st_mode)
-        if mode & stat.S_IWUSR:
-            continue
-        # A directory can move between staging, the mount and the backup.
-        # Restore the same inode, even when its original name has been reused.
-        pinned = os.dup(fd)
-        restore.callback(os.close, pinned)
-        os.fchmod(pinned, mode | stat.S_IWUSR)
-        restore.callback(os.fchmod, pinned, mode)
+class _RuntimeModes:
+    """Keep managed directories writable through publication, rollback and cleanup.
+
+    A directory can move between staging, the mount and a backup, so each one
+    is pinned by inode and restored even when its original name was reused.
+    """
+
+    def __init__(self) -> None:
+        self._pinned: dict[tuple[int, int], tuple[int, int]] = {}
+
+    def allow_writes(self, root: Path) -> None:
+        if os.name != "posix":
+            return
+        for _, _, _, fd in os.fwalk(root, follow_symlinks=False):
+            info = os.fstat(fd)
+            key = (info.st_dev, info.st_ino)
+            mode = stat.S_IMODE(info.st_mode)
+            if key in self._pinned or mode & stat.S_IWUSR:
+                continue
+            pinned = os.dup(fd)
+            try:
+                os.fchmod(pinned, mode | stat.S_IWUSR)
+            except BaseException:
+                os.close(pinned)
+                raise
+            self._pinned[key] = (pinned, mode)
+
+    def reopen(self) -> None:
+        """Make every pinned directory writable again before unwinding."""
+        for pinned, mode in self._pinned.values():
+            with suppress(OSError):
+                os.fchmod(pinned, mode | stat.S_IWUSR)
+
+    def restore(self, root: Path) -> None:
+        """Restore directories that are live under ``root``.
+
+        Directories left in staging or a backup stay writable until cleanup
+        removes them. Every restore is attempted before the first error is raised.
+        """
+        if os.name != "posix" or not self._pinned:
+            return
+        live = {(info.st_dev, info.st_ino) for info in (os.fstat(fd) for _, _, _, fd in os.fwalk(root, follow_symlinks=False))}
+        failure: OSError | None = None
+        for key, (pinned, mode) in self._pinned.items():
+            if key not in live:
+                continue
+            try:
+                os.fchmod(pinned, mode)
+            except OSError as exc:
+                failure = failure or exc
+        if failure is not None:
+            raise failure
+
+    def close(self) -> None:
+        for pinned, _ in self._pinned.values():
+            with suppress(OSError):
+                os.close(pinned)
+        self._pinned.clear()
 
 
 def _remove_empty_runtime_backup(backup: Path) -> None:
@@ -1548,8 +1592,9 @@ class _LarkUpdate:
     def __init__(self, cleanup: ExitStack) -> None:
         self.cleanup = cleanup
         self.staged: dict[Path, Path] = {}
-        # Registered before stage cleanup, so disposal can still remove files.
-        self.runtime_modes = cleanup.enter_context(ExitStack())
+        # Registered before stage cleanup, so its descriptors outlive disposal.
+        self.runtime_modes = _RuntimeModes()
+        cleanup.callback(self.runtime_modes.close)
         self.runtime_root_mode = 0o700
 
     def stage(self, target: Path) -> Path:
@@ -1565,26 +1610,44 @@ class _LarkUpdate:
         # Leave any unrecoverable backup intact if restoring it also fails.
         backups = []
         skills = lark_integration_root()
-        with ExitStack() as rollback:
-            for target in sorted(self.staged, key=lambda path: path == skills):
-                candidate = self.staged[target]
-                backup = target.with_name(f".replacing-{target.name}-{uuid4().hex}")
-                if target == lark_cli_managed_sandbox_dir():
-                    # A sandbox can pin this directory even during first install.
-                    # Roll back the files, but keep the mount point for a retry.
-                    target.mkdir(mode=self.runtime_root_mode, exist_ok=True)
-                    _validate_runtime_tree(target)
-                    _allow_runtime_writes(target, self.runtime_modes)
-                    _publish_runtime_tree(candidate, target, backup, rollback)
-                    backups.append(backup)
-                    continue
-                if target.exists():
-                    backups.append(backup)
-                    target.rename(backup)
-                    rollback.callback(backup.rename, target)
-                candidate.rename(target)
-                rollback.callback(target.rename, candidate)
-            rollback.pop_all()
+        runtime = lark_cli_managed_sandbox_dir()
+        try:
+            with ExitStack() as rollback:
+                try:
+                    for target in sorted(self.staged, key=lambda path: path == skills):
+                        candidate = self.staged[target]
+                        backup = target.with_name(f".replacing-{target.name}-{uuid4().hex}")
+                        if target == runtime:
+                            # A sandbox can pin this directory even during first install.
+                            # Roll back the files, but keep the mount point for a retry.
+                            target.mkdir(mode=self.runtime_root_mode, exist_ok=True)
+                            _validate_runtime_tree(target)
+                            self.runtime_modes.allow_writes(target)
+                            _publish_runtime_tree(candidate, target, backup, rollback)
+                            backups.append(backup)
+                            continue
+                        if target.exists():
+                            backups.append(backup)
+                            target.rename(backup)
+                            rollback.callback(backup.rename, target)
+                        candidate.rename(target)
+                        rollback.callback(target.rename, candidate)
+                    # Restore live modes while every move can still be undone.
+                    if runtime in self.staged:
+                        self.runtime_modes.restore(runtime)
+                except BaseException:
+                    # A partial restore can leave directories read-only again.
+                    self.runtime_modes.reopen()
+                    raise
+                rollback.pop_all()
+        except BaseException as exc:
+            if runtime in self.staged:
+                # Rollback reopened the previous release; restore its modes again.
+                try:
+                    self.runtime_modes.restore(runtime)
+                except OSError as restore_error:
+                    exc.add_note(f"Restoring Lark CLI runtime directory modes after rollback also failed: {restore_error}")
+            raise
         for backup in backups:
             shutil.rmtree(backup, ignore_errors=True)
 
@@ -1624,7 +1687,7 @@ def _ensure_managed_sandbox_lark_cli(version: str, update: _LarkUpdate) -> Path:
             shutil.copytree(source, staging, dirs_exist_ok=True, symlinks=False)
         finally:
             # copytree preserves directory permissions, even on a partial copy.
-            _allow_runtime_writes(staging, update.runtime_modes)
+            update.runtime_modes.allow_writes(staging)
     else:
         checksums = _release_checksums(_download_lark_release_asset(tag, "checksums.txt", max_bytes=1024 * 1024))
         for arch in LARK_CLI_LINUX_ARCHES:
