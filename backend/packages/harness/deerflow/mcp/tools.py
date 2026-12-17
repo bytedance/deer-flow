@@ -21,6 +21,7 @@ from deerflow.config.extensions_config import ExtensionsConfig, McpServerConfig,
 from deerflow.config.paths import VIRTUAL_PATH_PREFIX, Paths, get_paths
 from deerflow.constants import DEFAULT_MCP_SESSION_INIT_TIMEOUT, MCP_TMP_SUBDIR
 from deerflow.mcp.client import build_server_params, build_servers_config, stdio_binding_fingerprint, without_env_var
+from deerflow.mcp.credential_store import McpCredentialStoreUnavailable
 from deerflow.mcp.headers import apply_header_overrides
 from deerflow.mcp.interceptors import build_mcp_tool_interceptors, compose_tool_interceptors
 from deerflow.mcp.oauth import OAuthTokenManager, build_oauth_tool_interceptor, get_initial_oauth_headers
@@ -39,7 +40,7 @@ from deerflow.mcp.tasks.runtime import (
     get_mcp_task_submitter,
     validate_mcp_task_config_snapshot,
 )
-from deerflow.mcp.user_scoped_auth import resolve_stdio_user_connection
+from deerflow.mcp.user_scoped_auth import resolve_stdio_user_connection, resolve_user_credential
 from deerflow.mcp_scope import mcp_session_scope_key, runtime_thread_incarnation
 from deerflow.reflection import resolve_variable
 from deerflow.runtime.user_context import resolve_runtime_user_id
@@ -1499,7 +1500,13 @@ def _prepare_server_discovery(
         user_auth = server_config.user_auth
         if connection.get("transport", "stdio") != "stdio" or not server_config.uses_user_scoped_stdio_auth:
             continue
-        credential = user_auth.users.get(stdio_user_id, "") if stdio_user_id is not None else ""
+        try:
+            resolved = resolve_user_credential(server_name, stdio_user_id, user_auth) if stdio_user_id is not None else None
+        except McpCredentialStoreUnavailable:
+            logger.warning("Skipping MCP server '%s' during discovery because credential storage is unavailable", server_name)
+            del connections[server_name]
+            continue
+        credential = resolved.value if resolved else ""
         if not user_auth.env_var or not credential:
             logger.info("Skipping MCP server '%s': no caller credential for discovery", server_name)
             del connections[server_name]
@@ -1744,7 +1751,8 @@ async def get_mcp_tools_by_server(
         return {}
 
     extensions_config = await _resolve_discovery_config(extensions_config, personal_user_id)
-    prepared = _prepare_server_discovery(
+    prepared = await asyncio.to_thread(
+        _prepare_server_discovery,
         extensions_config,
         server_names=server_names,
         personal_user_id=personal_user_id,
@@ -1768,14 +1776,27 @@ async def get_user_scoped_stdio_mcp_tools(
         if discovery_status is not None:
             discovery_status["complete"] = True
         return []
-    expected_names = [name for name in server_names if extensions_config.mcp_servers[name].user_auth.users.get(user_id, "")]
+
+    def expected_servers():
+        expected = []
+        storage_unavailable = False
+        for name in server_names:
+            try:
+                if resolve_user_credential(name, user_id, extensions_config.mcp_servers[name].user_auth):
+                    expected.append(name)
+            except McpCredentialStoreUnavailable:
+                storage_unavailable = True
+                logger.warning("Skipping MCP server '%s' because credential storage is unavailable", name)
+        return expected, storage_unavailable
+
+    expected_names, storage_unavailable = await asyncio.to_thread(expected_servers)
     groups = await get_mcp_tools_by_server(
         extensions_config,
         server_names=expected_names,
         stdio_user_id=user_id,
     )
     if discovery_status is not None:
-        discovery_status["complete"] = set(groups) == set(expected_names)
+        discovery_status["complete"] = not storage_unavailable and set(groups) == set(expected_names)
     return _flatten_server_tool_groups(server_names, groups)
 
 
@@ -1815,7 +1836,8 @@ async def get_mcp_tools(
         return []
 
     extensions_config = await _resolve_discovery_config(extensions_config, personal_user_id)
-    prepared = _prepare_server_discovery(
+    prepared = await asyncio.to_thread(
+        _prepare_server_discovery,
         extensions_config,
         server_names=None,
         personal_user_id=personal_user_id,

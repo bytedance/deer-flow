@@ -327,6 +327,7 @@ class McpUserScopedAuthConfigResponse(BaseModel):
     """Per-user credential injection configuration for an MCP server."""
 
     enabled: bool = Field(default=True, description="Whether user-scoped credential injection is enabled")
+    credential_source: Literal["config", "database"] = "config"
     header: str = Field(default="Authorization", description="HTTP header to set with the resolved user credential")
     env_var: str | None = Field(default=None, description="Environment variable receiving the user's credential for a stdio MCP server")
     users: dict[str, str] = Field(default_factory=dict, description="Map of DeerFlow user id to credential header value")
@@ -350,6 +351,12 @@ class McpUserScopedAuthConfigResponse(BaseModel):
     @classmethod
     def _validate_env_var(cls, value: str | None) -> str | None:
         return validate_mcp_credential_env_var(value)
+
+    @model_validator(mode="after")
+    def _validate_credential_source(self) -> "McpUserScopedAuthConfigResponse":
+        if self.credential_source == "database" and (self.users or self.on_missing != "deny"):
+            raise ValueError("database user_auth requires an empty users map and on_missing='deny'")
+        return self
 
 
 class McpContextHeadersConfigResponse(BaseModel):
@@ -988,15 +995,20 @@ def _merge_preserving_secrets(
             # inherits omitted sub-fields under the legacy bulk PUT contract.
             effective: dict[str, Any] = {}
             if base is not None:
-                effective.update({name: getattr(base, name) for name in ("enabled", "header", "env_var", "users", "on_missing")})
+                effective.update({name: getattr(base, name) for name in ("enabled", "credential_source", "header", "env_var", "users", "on_missing")})
                 effective.update(base_extra)
-            for name in ("enabled", "header", "env_var", "on_missing"):
+            for name in ("enabled", "credential_source", "header", "env_var", "on_missing"):
                 if name in set_fields:
                     effective[name] = getattr(incoming_ua, name)
             effective.update(merged_extra)
             if "users" in set_fields:
                 effective["users"] = merged_users
-            merged_user_auth = McpUserScopedAuthConfigResponse(**effective)
+            try:
+                merged_user_auth = McpUserScopedAuthConfigResponse(**effective)
+            except ValidationError as exc:
+                _raise_invalid_mcp_configuration(
+                    f"user_auth: {_validation_error_summary(exc)}",
+                )
         else:
             # Targeted PUT is a complete replacement. Start from the incoming
             # block so omitted ordinary sub-fields reset and omitted extras or

@@ -223,6 +223,7 @@ class McpUserScopedAuthConfig(BaseModel):
     """
 
     enabled: bool = Field(default=True, description="Whether user-scoped credential injection is enabled")
+    credential_source: Literal["config", "database"] = Field(default="config", description="Read credentials from the users map or encrypted SQL storage")
     header: str = Field(default="Authorization", description="HTTP header to set with the resolved user credential")
     env_var: str | None = Field(default=None, description="Environment variable receiving the user's credential for a stdio MCP server")
     users: dict[str, str] = Field(
@@ -246,6 +247,12 @@ class McpUserScopedAuthConfig(BaseModel):
     @classmethod
     def _validate_env_var(cls, value: str | None) -> str | None:
         return validate_mcp_credential_env_var(value)
+
+    @model_validator(mode="after")
+    def _validate_credential_source(self) -> "McpUserScopedAuthConfig":
+        if self.credential_source == "database" and (self.users or self.on_missing != "deny"):
+            raise ValueError("database user_auth requires an empty users map and on_missing='deny'")
+        return self
 
 
 class McpContextHeadersConfig(BaseModel):
@@ -424,6 +431,8 @@ class McpServerConfig(BaseModel):
 
     @model_validator(mode="after")
     def _validate_agent_credentials(self) -> "McpServerConfig":
+        if self.type == "stdio" and self.user_auth is not None and self.user_auth.enabled and self.user_auth.credential_source == "database" and not self.user_auth.env_var:
+            raise ValueError("database stdio user_auth requires env_var")
         if self.uses_user_scoped_stdio_auth and self.user_auth.on_missing != "deny":
             raise ValueError("stdio user_auth requires on_missing='deny'")
         if self.uses_user_scoped_stdio_auth and self.task_toolsets:

@@ -1115,6 +1115,28 @@ write, the Gateway resolves environment variables in a copy and validates the
 same expanded document the runtime will load while persisting the original raw
 placeholders.
 
+#### Per-user MCP Credentials
+
+Interactive sessions manage only their own credentials for enabled deployment
+servers using `user_auth.credential_source: "database"`. PATs and internal tokens
+are rejected. These endpoints never return a secret or accept an owner ID.
+
+```http
+GET    /api/mcp/user-credentials
+PUT    /api/mcp/user-credentials/{server_key}
+DELETE /api/mcp/user-credentials/{server_key}
+```
+
+`GET` returns `{"credentials":[{"server_key":"remote","configured":true}]}`.
+`PUT` accepts `{"credential":"Bearer your-token"}` and replaces the current
+user's value. `DELETE` revokes it. Both mutations return 204. Responses use
+`Cache-Control: no-store`. Values are literal and limited to 16,384 characters.
+Invalid values produce a fixed 422 response without echoing the secret.
+Missing server configuration produces 404 and unavailable storage produces 503.
+An existing credential remains deletable after its server is removed or disabled.
+See [database credential storage](MCP_SERVER.md#database-storage-for-per-user-credentials)
+for setup, migration and multi-instance requirements.
+
 #### Runtime MCP Agent Grants
 
 Owners and approved definition digests of `mcp_agent_auth` bindings declared

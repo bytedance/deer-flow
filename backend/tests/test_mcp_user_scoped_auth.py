@@ -15,6 +15,7 @@ from deerflow.config.extensions_config import (
     McpServerConfig,
     McpUserScopedAuthConfig,
 )
+from deerflow.mcp import credential_store
 from deerflow.mcp.interceptors import build_mcp_tool_interceptors
 from deerflow.mcp.lifecycle import _stdio_fingerprints
 from deerflow.mcp.session_pool import MCPSessionPool, normalized_connection_fingerprint
@@ -568,6 +569,56 @@ def test_stdio_discovery_skips_only_servers_without_the_callers_credential():
     assert prepared.connections["shared"]["env"]["SERVICE_TOKEN"] == "alice-secret"
 
 
+@pytest.mark.asyncio
+async def test_credential_store_outage_skips_only_affected_stdio_server(monkeypatch):
+    from deerflow.mcp import tools as mcp_tools
+
+    config = ExtensionsConfig(
+        mcp_servers={
+            "unavailable": McpServerConfig(
+                type="stdio",
+                command="python",
+                user_auth=McpUserScopedAuthConfig(credential_source="database", env_var="UNAVAILABLE_TOKEN"),
+            ),
+            "healthy": McpServerConfig(
+                type="stdio",
+                command="python",
+                user_auth=McpUserScopedAuthConfig(env_var="HEALTHY_TOKEN", users={"alice": "healthy-secret"}),
+            ),
+        },
+        skills={},
+    )
+
+    class BrokenStore:
+        def load(self, user_id, server_name):
+            assert (user_id, server_name) == ("alice", "unavailable")
+            raise credential_store.McpCredentialStoreUnavailable("database offline")
+
+    monkeypatch.setattr("deerflow.mcp.user_scoped_auth.get_mcp_user_credential_store", lambda: BrokenStore())
+    prepared = _prepare_server_discovery(
+        config,
+        server_names=None,
+        personal_user_id=None,
+        stdio_user_id="alice",
+        session_pool=MCPSessionPool(),
+    )
+    assert prepared is not None
+    assert prepared.server_names == ("healthy",)
+    assert set(prepared.connections) == {"healthy"}
+
+    discovered = {}
+
+    async def record_discovery(_config, *, server_names, **_kwargs):
+        discovered["server_names"] = server_names
+        return {"healthy": mcp_tools.ServerDiscoveryResult(tools=())}
+
+    monkeypatch.setattr(mcp_tools, "get_mcp_tools_by_server", record_discovery)
+    status = {"complete": True}
+    assert await mcp_tools.get_user_scoped_stdio_mcp_tools(config, "alice", discovery_status=status) == []
+    assert discovered["server_names"] == ["healthy"]
+    assert status["complete"] is False
+
+
 def test_stdio_user_auth_requires_explicit_environment_opt_in_and_fail_closed_policy():
     legacy = McpServerConfig(type="stdio", command="python", user_auth=McpUserScopedAuthConfig(users={"alice": "secret"}))
     ordinary = McpServerConfig(type="http", url="https://mcp.example.com/mcp", enabled=True)
@@ -746,7 +797,8 @@ async def test_stdio_discovery_ignores_unselected_and_disabled_servers(monkeypat
 
 
 @pytest.mark.asyncio
-async def test_stdio_discovery_and_calls_isolate_real_user_processes(monkeypatch, tmp_path):
+@pytest.mark.parametrize("credential_source", ["config", "database"])
+async def test_stdio_discovery_and_calls_isolate_real_user_processes(monkeypatch, tmp_path, credential_source):
     import sys
 
     from deerflow.config.paths import Paths
@@ -767,6 +819,24 @@ async def test_stdio_discovery_and_calls_isolate_real_user_processes(monkeypatch
         newline="\n",
     )
     config = _stdio_config({"alice": "alice-secret", "bob": "bob-secret"})
+    engine = None
+    store = None
+    if credential_source == "database":
+        import sqlalchemy as sa
+        from cryptography.fernet import Fernet
+        from sqlalchemy.orm import sessionmaker
+
+        from deerflow.config.credentials_key import CredentialsCipher
+        from deerflow.mcp import credential_store
+        from deerflow.persistence.mcp_user_credentials import McpUserCredentialRow, SqlMcpUserCredentialRepository
+
+        engine = sa.create_engine(f"sqlite:///{(tmp_path / 'credentials.db').as_posix()}")
+        McpUserCredentialRow.__table__.create(engine)
+        store = credential_store.McpUserCredentialStore(SqlMcpUserCredentialRepository(sessionmaker(engine)), cipher=CredentialsCipher.from_keys([Fernet.generate_key()]))
+        for owner, value in config.mcp_servers["shared"].user_auth.users.items():
+            await asyncio.to_thread(store.save, owner, "shared", value)
+        config.mcp_servers["shared"].user_auth = config.mcp_servers["shared"].user_auth.model_copy(update={"credential_source": "database", "users": {}})
+        monkeypatch.setattr(credential_store, "_store", store)
     config.mcp_servers["shared"].command = sys.executable
     config.mcp_servers["shared"].args = [str(script)]
     monkeypatch.setattr(ExtensionsConfig, "from_file", classmethod(lambda cls, config_path=None: config))
@@ -789,10 +859,16 @@ async def test_stdio_discovery_and_calls_isolate_real_user_processes(monkeypatch
             await alice_tool.coroutine(deerflow_runtime=runtime("bob"))
 
         first_keys = set(pool._entries)
-        config.mcp_servers["shared"].user_auth.users["alice"] = "rotated-secret"
+        if store is not None:
+            await asyncio.to_thread(store.save, "alice", "shared", "rotated-secret")
+        else:
+            config.mcp_servers["shared"].user_auth.users["alice"] = "rotated-secret"
         await alice_tool.coroutine(deerflow_runtime=runtime("alice"))
         assert len(set(pool._entries) - first_keys) == 1
-        config.mcp_servers["shared"].user_auth.users.pop("alice")
+        if store is not None:
+            await asyncio.to_thread(store.revoke, "alice", "shared")
+        else:
+            config.mcp_servers["shared"].user_auth.users.pop("alice")
         with pytest.raises(ToolException, match="No credential"):
             await alice_tool.coroutine(deerflow_runtime=runtime("alice"))
 
@@ -801,6 +877,8 @@ async def test_stdio_discovery_and_calls_isolate_real_user_processes(monkeypatch
         assert all(mcp_scope_belongs_to_thread(key[1], user_id="bob", thread_id="thread") for key in pool._entries)
     finally:
         await pool.close_all()
+        if engine is not None:
+            await asyncio.to_thread(engine.dispose)
 
 
 @pytest.mark.asyncio

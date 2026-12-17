@@ -1011,6 +1011,12 @@ Every IM channel except GitHub connects outbound to its platform (Telegram long 
 
 ### Credentials encryption key (`DEER_FLOW_CREDENTIALS_KEY`)
 
+Deployment MCP servers using `user_auth.credential_source: "database"` also use
+this key to encrypt values in `mcp_user_credentials`. Enabling this source
+registers a credentials-key consumer, including the multi-instance startup
+requirement for a shared environment key. See
+[per-user credential storage](MCP_SERVER.md#database-storage-for-per-user-credentials).
+
 DeerFlow encrypts credentials it stores at rest (today: per-connection IM channel credentials in the `channel_credentials` table, the IM bot credentials an admin enters in the web UI, in `channel_runtime_configs`, and the rotating tokens of MCP servers using the OAuth `refresh_token` grant, in `mcp_oauth_tokens` — see [MCP_SERVER.md](MCP_SERVER.md#refresh-token-rotation-across-restarts-and-replicas)) with a deployment key read **only** from the environment — there is no `config.yaml` key, and it is never derived from `AUTH_JWT_SECRET`.
 
 ```bash

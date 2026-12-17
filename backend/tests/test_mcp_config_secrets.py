@@ -10,6 +10,7 @@ preservation, transport aliases, authorization, and command validation.
 from __future__ import annotations
 
 import json
+import logging
 from types import SimpleNamespace
 
 import pytest
@@ -1353,6 +1354,57 @@ async def test_bulk_update_rejects_masked_secret_for_new_server_without_writing(
         )
 
     assert exc_info.value.status_code == 400
+    assert json.loads(config_path.read_text(encoding="utf-8")) == original
+
+
+@pytest.mark.asyncio
+async def test_bulk_update_sanitizes_credential_source_merge_validation(monkeypatch, tmp_path, caplog):
+    inline_credential = "stored-inline-credential-do-not-log"
+    extra_secret = "stored-client-secret-do-not-log"
+    config_path = tmp_path / "extensions_config.json"
+    original = {
+        "mcpServers": {
+            "remote": {
+                "type": "http",
+                "url": "https://mcp.example/mcp",
+                "user_auth": {
+                    "credential_source": "config",
+                    "users": {"alice": inline_credential},
+                    "client_secret": extra_secret,
+                },
+            }
+        },
+        "skills": {},
+    }
+    config_path.write_text(json.dumps(original), encoding="utf-8")
+
+    monkeypatch.setattr(mcp_router.ExtensionsConfig, "resolve_config_path", lambda: config_path)
+    monkeypatch.setattr(mcp_router, "get_extensions_config", lambda: SimpleNamespace(skills={}))
+    monkeypatch.setattr(mcp_router, "reload_extensions_config", lambda: None)
+    caplog.set_level(logging.ERROR, logger="app.gateway.routers.mcp")
+
+    with pytest.raises(HTTPException) as exc_info:
+        await update_mcp_configuration(
+            _request_with_role("admin"),
+            McpConfigUpdateRequest(
+                mcp_servers={
+                    "remote": McpServerConfigResponse.model_validate(
+                        {
+                            "type": "http",
+                            "url": "https://mcp.example/mcp",
+                            "user_auth": {"credential_source": "database"},
+                        }
+                    )
+                }
+            ),
+        )
+
+    assert exc_info.value.status_code == 400
+    assert "Invalid MCP configuration" in exc_info.value.detail
+    assert inline_credential not in exc_info.value.detail
+    assert extra_secret not in exc_info.value.detail
+    assert inline_credential not in caplog.text
+    assert extra_secret not in caplog.text
     assert json.loads(config_path.read_text(encoding="utf-8")) == original
 
 

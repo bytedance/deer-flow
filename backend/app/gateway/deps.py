@@ -345,6 +345,8 @@ def credentials_key_consumers(config: AppConfig) -> list[str]:
     if extensions is not None:
         # deerflow.mcp.oauth_store keeps rotating refresh tokens in the database.
         for name, server in extensions.get_enabled_mcp_servers().items():
+            if server.user_auth is not None and server.user_auth.enabled and server.user_auth.credential_source == "database":
+                consumers.append(f"mcpServers.{name}.user_auth.enabled=true")
             if server.uses_browser_oauth:
                 consumers.append(f"mcpServers.{name}.user_oauth.enabled=true")
             oauth = server.oauth
