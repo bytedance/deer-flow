@@ -1549,14 +1549,17 @@ class _LarkUpdate:
         with ExitStack() as rollback:
             for target in sorted(self.staged, key=lambda path: path == skills):
                 candidate = self.staged[target]
-                if target.exists():
-                    backup = target.with_name(f".replacing-{target.name}-{uuid4().hex}")
+                backup = target.with_name(f".replacing-{target.name}-{uuid4().hex}")
+                if target == lark_cli_managed_sandbox_dir():
+                    # A sandbox can pin this directory even during first install.
+                    # Roll back the files, but keep the mount point for a retry.
+                    target.mkdir(mode=candidate.stat().st_mode & 0o777, exist_ok=True)
+                    _validate_runtime_tree(target)
+                    _publish_runtime_tree(candidate, target, backup, rollback)
                     backups.append(backup)
-                    if target == lark_cli_managed_sandbox_dir():
-                        # Existing containers pin the directory, even after rename.
-                        _validate_runtime_tree(target)
-                        _publish_runtime_tree(candidate, target, backup, rollback)
-                        continue
+                    continue
+                if target.exists():
+                    backups.append(backup)
                     target.rename(backup)
                     rollback.callback(backup.rename, target)
                 candidate.rename(target)

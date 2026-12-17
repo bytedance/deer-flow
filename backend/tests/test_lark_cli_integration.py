@@ -15,6 +15,7 @@ import threading
 import time
 import zipfile
 from concurrent.futures import ThreadPoolExecutor
+from functools import cache
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock
@@ -1710,13 +1711,17 @@ def test_lark_upgrade_keeps_matching_components_on_failure(monkeypatch, tmp_path
         names = ("lark-shared",) if target != "1.0.65" and failure == "archive" else ("lark-shared", "lark-doc")
         return _make_lark_cli_source_zip(tmp_path, version=version[1:], names=names)
 
+    @cache
+    def runtime_assets(version):
+        # A release serves the same gzip bytes even when requests cross a second.
+        archives = {lark_cli._lark_cli_release_asset_name(version, arch): _make_lark_cli_binary_tar(b"\x7fELF" + version.encode()) for arch in lark_cli.LARK_CLI_LINUX_ARCHES}
+        checksums = "".join(f"{hashlib.sha256(data).hexdigest()}  {key}\n" for key, data in archives.items()).encode()
+        return {"checksums.txt": checksums, **archives}
+
     def runtime(version, name, **kwargs):
         if version != "v1.0.65" and failure == "runtime":
             raise ValueError("runtime download failed")
-        assets = {lark_cli._lark_cli_release_asset_name(version, arch): _make_lark_cli_binary_tar(b"\x7fELF" + version.encode()) for arch in lark_cli.LARK_CLI_LINUX_ARCHES}
-        if name == "checksums.txt":
-            return "".join(f"{hashlib.sha256(data).hexdigest()}  {key}\n" for key, data in assets.items()).encode()
-        return assets[name]
+        return runtime_assets(version)[name]
 
     monkeypatch.setattr(lark_cli, "_resolve_latest_lark_cli_version", lambda: f"v{target}")
     monkeypatch.setattr(lark_cli.shutil, "which", lambda name: "npm" if name == "npm" else None)
@@ -1734,9 +1739,14 @@ def test_lark_upgrade_keeps_matching_components_on_failure(monkeypatch, tmp_path
         mounted = sandbox.stat()
     target = "1.0.101"
     rename = Path.rename
+    mounted_during_publish = None
 
     def fail_last_publish(path, dest):
+        nonlocal mounted_during_publish
         if dest == pack and (path / lark_cli.LARK_CLI_MANIFEST_FILE).is_file() and lark_cli._read_manifest(path)["version"] == "v1.0.101":
+            # A sandbox created here pins this directory before rollback starts.
+            assert (sandbox / "linux-arm64/lark-cli").read_bytes() == b"\x7fELFv1.0.101"
+            mounted_during_publish = sandbox.stat()
             raise OSError("publication failed")
         return rename(path, dest)
 
@@ -1762,8 +1772,18 @@ def test_lark_upgrade_keeps_matching_components_on_failure(monkeypatch, tmp_path
             monkeypatch.setattr(Path, "rename", fail_last_publish)
         with pytest.raises((ValueError, OSError), match="missing required skills|runtime download failed|publication failed"):
             lark_cli.install_lark_integration("alice", config)
+        if failure in ("publish", "first-publish"):
+            assert mounted_during_publish is not None
+            assert os.path.samestat(mounted_during_publish, sandbox.stat())
         if failure == "first-publish":
-            assert not (pack.exists() or sandbox.exists() or lark_cli.lark_cli_managed_gateway_dir().exists())
+            assert not (pack.exists() or lark_cli.lark_cli_managed_gateway_dir().exists())
+            assert not any(sandbox.iterdir())
+            assert not lark_cli.get_lark_integration_status("alice", config).sandbox_runtime_ready
+            monkeypatch.setattr(Path, "rename", rename)
+            retry = lark_cli.install_lark_integration("alice", config)
+            assert retry.status.sandbox_runtime_ready
+            assert versions() == (target, f"v{target}", f"v{target}")
+            assert os.path.samestat(mounted_during_publish, sandbox.stat())
         else:
             assert versions() == ("1.0.65", "v1.0.65", "v1.0.65")
     if failure != "first-publish":

@@ -461,12 +461,12 @@ host, every archive member passes structural safety guards, and a content hash
 of the effective installed skill tree (including DeerFlow's injected shared
 guidance) is recorded so content changes are auditable across reinstalls.
 
-The Gateway serializes installs across workers. It prepares the managed CLI,
-skill pack and any required local AIO runtime in temporary directories before
-publishing the skill manifest last. If preparation fails, the old installation
-stays in place. If a directory switch fails, the installer rolls back earlier
-moves. These separate renames do not protect against a process or machine crash.
-An offline skill archive leaves the Gateway CLI under operator control.
+The Gateway serializes installs across workers. It stages the managed CLI,
+skill pack and any required local AIO runtime before publishing the skill
+manifest last. If preparation fails, the old installation stays in place.
+If publication fails, the installer rolls back earlier changes. Separate
+renames do not protect against a process or machine crash. An offline skill
+archive leaves the Gateway CLI under operator control.
 
 When `sandbox.use` selects the local AIO provider, the same install also downloads the
 official Linux amd64 and arm64 CLI release archives, verifies their published
@@ -483,10 +483,15 @@ in place and replaces each executable atomically. A running CLI process can
 finish on its original binary. The files switch individually, so concurrent
 commands can see different versions during an upgrade.
 
-If an earlier upgrade left the runtime mount empty, wait for running tasks
-to finish and restart the affected Docker container to refresh its mount.
-Containers created before the first CLI installation need a new sandbox
-to pick up the mount.
+If the first install fails during publication, the installer can leave an
+empty mount point. The runtime reports that it is unavailable until a retry
+succeeds. Sandboxes that mounted the directory during the failed install
+pick up the CLI on retry.
+
+If an older Gateway version left a sandbox with an empty mount after a
+successful upgrade, wait for active tasks to finish and restart that Docker
+container. Recreate sandboxes that started before the runtime directory
+existed so they can mount it.
 
 > **Sandbox trust boundary:** the browser never receives the Lark app secret, but
 > agent conversations run `lark-cli` inside the sandbox, so the per-user
