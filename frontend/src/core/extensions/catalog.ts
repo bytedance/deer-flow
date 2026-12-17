@@ -49,7 +49,8 @@ const registryItem = documentationSchema.omit({ schema_version: true }).extend({
 });
 
 const plainRegistryItem = registryItem.extend({
-  locales: z.undefined().optional(),
+  // Discard malformed translations only after the localized branch failed.
+  locales: z.undefined().optional().catch(undefined),
   name: z.string().trim().min(1).max(4000),
   summary: z.string().trim().min(1).max(4000),
   docs_url: documentationSchema.shape.docs_url.unwrap(),

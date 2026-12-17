@@ -311,7 +311,18 @@ export function ExtensionGallery({ query = "" }: { query?: string }) {
   const matchesQuery = (entry: ExtensionCatalogEntry) => {
     if (!isSearching) return true;
     const categoryLabel = dir.categories[entry.category];
-    return `${entry.title} ${entry.description} ${entry.package ?? ""} ${entry.id} ${categoryLabel} ${entry.loaded?.title ?? ""} ${entry.loaded?.description ?? ""}`
+    return [
+      entry.title,
+      entry.description,
+      entry.package,
+      entry.id,
+      categoryLabel,
+      entry.loaded?.title,
+      entry.loaded?.description,
+      entry.registryMatch?.package,
+      entry.registryMatch?.title,
+    ]
+      .join(" ")
       .toLowerCase()
       .includes(trimmedQuery);
   };

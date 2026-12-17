@@ -135,7 +135,7 @@ export const zhCN: Translations = {
     noResults: "没有匹配的扩展。",
     catalogEntry: "可选扩展",
     catalogHint:
-      "此条目来自仓库扩展目录；实际安装和启用状态请由部署管理员确认。",
+      "目录收录不代表已安装。请联系部署管理员确认此扩展是否已安装并启用。",
     installationGuide: "查看安装说明",
     detail: {
       guide: "阅读使用说明",
@@ -171,7 +171,8 @@ export const zhCN: Translations = {
         "当前部署暂未安装任何扩展插件。可浏览下方目录了解可用扩展，或联系管理员按需配置。",
       installedFilteredEmpty: "当前筛选条件下没有已安装的扩展。",
       catalogTitle: "可选扩展目录",
-      catalogHint: "按使用场景整理的仓库扩展，可联系部署管理员按需安装启用。",
+      catalogHint:
+        "按使用场景浏览本地示例和 Registry 收录的扩展，可联系部署管理员按需安装启用。",
       examplesTitle: "开发与演示示例",
       examplesHint: "面向开发者的接口参考与虚构数据演示，不连接真实业务数据。",
       openAction: "打开",

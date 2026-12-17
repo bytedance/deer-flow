@@ -33,11 +33,14 @@ package loader. Operators install Python extensions separately.
 
 By default, the **Extensions** tab reads public PyPI extension descriptions from the
 [Registry catalog](https://deer-flow.github.io/deer-flow-registry/catalog.json).
-The browser sends no credentials or referrer. The catalog provides localized
-guides only. Entries without a manifest use the listing name, summary and HTTPS documentation link.
+The browser sends no credentials or referrer. The catalog supplies display metadata
+and guide links. When translations are missing or invalid, the directory uses
+the listing’s name, summary and HTTPS documentation link if all three are valid.
 The Gateway supplies installed extension details, status and runtime modules.
 A matching namespace alone cannot confirm package identity, so the detail page
-labels the matching Registry listing separately.
+labels the matching Registry listing separately. Searching by the listing’s PyPI
+package name or localized title also finds the installed extension under its
+Gateway identity.
 When the registry is unreachable, local examples and Gateway results remain
 available. See the [independent repositories](../examples/README.md#published-extensions)
 for package-specific setup and tests.

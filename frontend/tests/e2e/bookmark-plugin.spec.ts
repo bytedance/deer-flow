@@ -541,7 +541,7 @@ test("extension detail fits a narrow viewport with its tab in view", async ({
   const noteBox = await note.boundingBox();
   const textBox = await note
     .getByText(
-      "This entry comes from the repository extension catalog. Ask your deployment administrator to confirm its installation and activation status.",
+      "A catalog listing alone does not confirm installation. Ask your administrator whether this extension is installed and enabled.",
       { exact: true },
     )
     .boundingBox();

@@ -339,7 +339,7 @@ test("plain registry listings require name, summary and a safe guide", () => {
       { ...entry, summary: " " },
       { ...entry, docs_url: "javascript:alert(1)" },
       { ...entry, repository_url: "http://example.org" },
-      { ...entry, locales: {} },
+      { ...entry, locales: {}, summary: "" },
       { ...entry, docs_url: undefined },
     ],
   });
@@ -350,6 +350,38 @@ test("plain registry listings require name, summary and a safe guide", () => {
     title: entry.name,
     description: entry.summary,
     guide: entry.docs_url,
+  });
+});
+
+test("invalid translations fall back only to complete, safe plain listings", () => {
+  const item = {
+    id: "org/demo",
+    kind: "extension",
+    repository_url: "https://github.com/org/demo",
+    distribution: { type: "pypi", package: "demo" },
+    name: "Plain title",
+    summary: "Plain description",
+    docs_url: "https://example.org/guide",
+    locales: {
+      en: { title: "Localized", description: "Description", usage: [] },
+    },
+  };
+  const data = parseRegistry({
+    schema_version: 1,
+    entries: [
+      item,
+      { ...item, docs_url: "javascript:alert(1)" },
+      { ...item, summary: undefined },
+      { ...item, repository_url: "http://example.org" },
+    ],
+  });
+  expect(data).toHaveLength(1);
+  expect(
+    extensionDirectory([], enUS.extensions.catalog, "en", data).at(-1),
+  ).toMatchObject({
+    title: item.name,
+    description: item.summary,
+    guide: item.docs_url,
   });
 });
 

@@ -140,7 +140,7 @@ export const enUS: Translations = {
     noResults: "No matching extensions.",
     catalogEntry: "Catalog extension",
     catalogHint:
-      "This entry comes from the repository extension catalog. Ask your deployment administrator to confirm its installation and activation status.",
+      "A catalog listing alone does not confirm installation. Ask your administrator whether this extension is installed and enabled.",
     installationGuide: "Installation guide",
     detail: {
       guide: "Read the guide",
@@ -184,7 +184,7 @@ export const enUS: Translations = {
       installedFilteredEmpty: "No installed extensions match this filter.",
       catalogTitle: "Available catalog",
       catalogHint:
-        "Repository extensions grouped by scenario. Ask your administrator to install and enable them.",
+        "Local examples and Registry listings grouped by use case. Ask your administrator to install and enable extensions.",
       examplesTitle: "Developer & demo examples",
       examplesHint:
         "Reference packages and synthetic demos for extension authors, not connected to production data.",

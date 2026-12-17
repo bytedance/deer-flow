@@ -287,6 +287,24 @@ describe("extension detail", () => {
 });
 
 describe("extension directory", () => {
+  it.each(["deerflow-extension-agent-teams", "Agent teams"])(
+    "finds the installed plugin by Registry metadata %s without relabeling it",
+    (query) => {
+      galleryMock.search = "tab=extensions";
+      galleryMock.loaded = [
+        contribution({
+          namespace: "community.agent-teams",
+          title: "Team Expenses",
+        }),
+      ];
+      render(<ExtensionGallery query={query} />);
+      const cards = screen.getAllByRole("article");
+      expect(cards).toHaveLength(1);
+      expect(cards[0]!.textContent).toContain("Team Expenses");
+      expect(cards[0]!.textContent).not.toContain("Agent teams");
+    },
+  );
+
   it("groups catalog entries by scenario and collapses developer examples by default", () => {
     galleryMock.search = "tab=extensions";
     render(<ExtensionGallery />);
