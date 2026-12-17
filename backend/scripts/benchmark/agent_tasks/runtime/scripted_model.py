@@ -28,6 +28,16 @@ response carries the id ``scripted:<turn>:<step>``; the next call continues
 after the newest such id in its input. A step past the end of the script, a
 missing script, or a call from a caller other than the lead agent raises.
 
+A script may set ``position: ledger``. The model then keeps its own record
+of the steps it answered instead of reading ``scripted:`` ids from the
+conversation, because a middleware under test may drop earlier messages from
+the request. A call whose input (roles, contents and tool calls, without
+message ids) is the input of the last answered call is a retry of that step
+and gets the same step again; any other call gets the step after it. A step
+that raised is not answered, so the next call plays it again. Each call is
+appended to ``$AGENT_TASKS_SCRIPT_LEDGER`` when that is set, so a grader can
+see which step answered which call and which calls were retries.
+
 Usage metadata is estimated from the characters of the input, the bound tool
 schemas and the output (four characters per token), so an arm that shrinks the
 prompt or the tool list shows lower token counts.
@@ -36,6 +46,7 @@ prompt or the tool list shows lower token counts.
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import math
 import os
@@ -50,6 +61,8 @@ from langchain_core.utils.function_calling import convert_to_openai_tool
 from pydantic import PrivateAttr
 
 SCRIPT_ENV = "AGENT_TASKS_SCRIPT"
+LEDGER_ENV = "AGENT_TASKS_SCRIPT_LEDGER"
+POSITIONS = ("history", "ledger")
 ID_PREFIX = "scripted:"
 CHARS_PER_TOKEN = 4
 _FOREIGN_CALLER_PREFIXES = ("middleware:", "subagent:")
@@ -89,6 +102,8 @@ _TRANSPORT_ERRORS: dict[str, type[Exception]] = {"timeout": TimeoutError, "conne
 # How often each ``(turn, step)`` has failed in this process. A trial process
 # plays one script, and the Gateway may build the model more than once.
 _FAILED_CALLS: dict[tuple[int, int], int] = {}
+# ``position: ledger``: every call this process answered or failed, in order.
+_LEDGER: list[dict[str, Any]] = []
 
 
 def _is_int(value: Any) -> bool:
@@ -103,6 +118,16 @@ def _is_tool_call(call: Any) -> bool:
 
 
 def load_script(path: Path) -> list[list[dict[str, Any]]]:
+    """The turns of a script; see ``load_script_position`` for how its position is read."""
+    return _load(path)[0]
+
+
+def load_script_position(path: Path) -> str:
+    """``history`` (the default) or ``ledger``."""
+    return _load(path)[1]
+
+
+def _load(path: Path) -> tuple[list[list[dict[str, Any]]], str]:
     """Read a script, or raise ``ScriptFault`` for one that cannot be played as written.
 
     ``plan`` loads every script before a trial runs. A script that fails only
@@ -114,6 +139,9 @@ def load_script(path: Path) -> list[list[dict[str, Any]]]:
     except (OSError, UnicodeDecodeError, yaml.YAMLError) as error:
         raise ScriptFault(f"{path}: the script cannot be read: {type(error).__name__}: {error}") from error
     turns = data.get("turns") if isinstance(data, dict) else None
+    position = data.get("position", "history") if isinstance(data, dict) else "history"
+    if position not in POSITIONS:
+        raise ScriptFault(f"{path}: 'position' is one of {', '.join(POSITIONS)}; got {position!r}")
     if not isinstance(turns, list) or not turns or not all(isinstance(turn, list) and turn for turn in turns):
         raise ScriptFault(f"{path}: a script needs 'turns', a non-empty list of non-empty step lists")
     for turn in turns:
@@ -130,7 +158,7 @@ def load_script(path: Path) -> list[list[dict[str, Any]]]:
                 raise ScriptFault(f"{path}: a raise mapping needs an integer 'status' or 'error' in {sorted(_TRANSPORT_ERRORS)}: {step!r}")
             if isinstance(failure, dict) and "times" in failure and not (_is_int(failure["times"]) and failure["times"] >= 1 and {"text", "tool_calls"} & set(step)):
                 raise ScriptFault(f"{path}: 'times' is a positive integer on a step that also has text or tool_calls: {step!r}")
-    return turns
+    return turns, position
 
 
 def _tokens(text: str) -> int:
@@ -155,8 +183,74 @@ def next_position(messages: list[BaseMessage], script: list[list[dict[str, Any]]
     return 0, 0
 
 
+def input_digest(messages: list[BaseMessage]) -> str:
+    """SHA-256 of what a call was asked: roles, contents and tool calls, never message ids."""
+    shape = [[message.type, _message_text(message), getattr(message, "tool_call_id", None)] for message in messages]
+    return hashlib.sha256(json.dumps(shape, ensure_ascii=False, default=str).encode("utf-8", "surrogatepass")).hexdigest()
+
+
+def ledger_position(messages: list[BaseMessage], script: list[list[dict[str, Any]]], ledger: list[dict[str, Any]]) -> tuple[int, int, int]:
+    """The ``(turn, step, attempt)`` that answers ``messages`` under ``position: ledger``.
+
+    The last answered call is the anchor. The same input again is a retry of
+    its step; any other input is the next step. ``attempt`` counts the calls
+    this step has had so far, this one included.
+    """
+    digest = input_digest(messages)
+    answered = next((entry for entry in reversed(ledger) if entry["outcome"] == "answered"), None)
+    if answered is None:
+        turn, step = 0, 0
+    elif answered["input_sha256"] == digest:
+        turn, step = answered["turn"], answered["step"]
+    elif answered["step"] + 1 < len(script[answered["turn"]]):
+        turn, step = answered["turn"], answered["step"] + 1
+    else:
+        turn, step = answered["turn"] + 1, 0
+    attempt = 1 + sum(1 for entry in ledger if (entry["turn"], entry["step"]) == (turn, step))
+    return turn, step, attempt
+
+
+def request_tokens(messages: list[BaseMessage]) -> dict[str, int]:
+    """How the request that reached the model splits, by the approximation the context guard uses.
+
+    ``system`` is the leading system messages, ``protected`` runs from the last
+    user message to the end (what trimming always keeps), ``history`` is the
+    rest. A calibration reads these from a ledger; they are counts the model
+    side saw, not the guard's own figures.
+    """
+    from langchain_core.messages.utils import count_tokens_approximately
+
+    head = 0
+    while head < len(messages) and messages[head].type == "system":
+        head += 1
+    tail = next((index for index in range(len(messages) - 1, head - 1, -1) if messages[index].type == "human"), len(messages))
+    parts = {"system": messages[:head], "history": messages[head:tail], "protected": messages[tail:]}
+    counts = {name: count_tokens_approximately(part) if part else 0 for name, part in parts.items()}
+    return {**counts, "total": count_tokens_approximately(messages) if messages else 0}
+
+
+def _will_fail(turn: int, step: int, spec: dict[str, Any]) -> bool:
+    """Whether ``_respond`` raises for this call; the same test it applies."""
+    failure = spec.get("raise")
+    if failure is None:
+        return False
+    if not isinstance(failure, dict) or "times" not in failure:
+        return True
+    return _FAILED_CALLS.get((turn, step), 0) < failure["times"]
+
+
+def _append_ledger(entry: dict[str, Any]) -> None:
+    entry = {"call": len(_LEDGER) + 1, **entry}
+    _LEDGER.append(entry)
+    path = os.environ.get(LEDGER_ENV)
+    if path:
+        with open(path, "a", encoding="utf-8", newline="\n") as handle:
+            handle.write(json.dumps(entry, ensure_ascii=False) + "\n")
+
+
 class ScriptedChatModel(BaseChatModel):
     _script: list[list[dict[str, Any]]] | None = PrivateAttr(default=None)
+    _position: str = PrivateAttr(default="history")
     _tool_chars: int = PrivateAttr(default=0)
 
     def __init__(self, **kwargs: Any) -> None:
@@ -171,6 +265,7 @@ class ScriptedChatModel(BaseChatModel):
     def bind_tools(self, tools: Any, **kwargs: Any) -> ScriptedChatModel:  # type: ignore[override]
         bound = ScriptedChatModel(callbacks=self.callbacks)
         bound._script = self._script
+        bound._position = self._position
         bound._tool_chars = sum(len(json.dumps(convert_to_openai_tool(tool), ensure_ascii=False, default=str)) for tool in tools)
         return bound
 
@@ -181,7 +276,7 @@ class ScriptedChatModel(BaseChatModel):
                 raise ScriptFault(f"ScriptedChatModel needs ${SCRIPT_ENV}; the trial process sets it to the task's script")
             if not Path(path).is_file():
                 raise ScriptFault(f"no script at {path}")
-            self._script = load_script(Path(path))
+            self._script, self._position = _load(Path(path))
         return self._script
 
     def _step(self, messages: list[BaseMessage], run_manager: Any) -> tuple[int, int, dict[str, Any]]:
@@ -189,9 +284,16 @@ class ScriptedChatModel(BaseChatModel):
         if caller is not None:
             raise ScriptFault(f"the scripted model plays the lead agent only; {caller} called it")
         script = self._load()
-        turn, step = next_position(messages, script)
+        if self._position == "ledger":
+            turn, step, attempt = ledger_position(messages, script, _LEDGER)
+        else:
+            (turn, step), attempt = next_position(messages, script), None
         if turn >= len(script):
             raise ScriptFault(f"the script has {len(script)} turns; a call asked for turn {turn + 1}")
+        if attempt is not None:
+            spec = script[turn][step]
+            outcome = "blocked" if spec.get("block") else ("raised" if _will_fail(turn, step, spec) else "answered")
+            _append_ledger({"turn": turn, "step": step, "attempt": attempt, "input_sha256": input_digest(messages), "messages": len(messages), "tokens": request_tokens(messages), "outcome": outcome})
         return turn, step, script[turn][step]
 
     def _respond(self, messages: list[BaseMessage], turn: int, step: int, spec: dict[str, Any]) -> ChatResult:

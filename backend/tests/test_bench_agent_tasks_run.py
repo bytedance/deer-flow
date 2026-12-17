@@ -1969,6 +1969,50 @@ def test_scripted_model_fails_loudly_and_plays_every_raise_form(tmp_path: Path, 
     assert (answer.content, answer.id) == ("Recovered.", f"{ID_PREFIX}0:0")
 
 
+def test_scripted_ledger_position_survives_trimmed_history_and_tells_retries_from_new_steps(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
+
+    monkeypatch.setattr(scripted_model, "_FAILED_CALLS", {})
+    monkeypatch.setattr(scripted_model, "_LEDGER", [])
+    ledger_file = tmp_path / "script-progress.jsonl"
+    monkeypatch.setenv(scripted_model.LEDGER_ENV, str(ledger_file))
+    script = {
+        "position": "ledger",
+        "turns": [
+            [{"tool_calls": [{"name": "read_file", "args": {"path": "/mnt/user-data/uploads/a.txt"}}]}, {"raise": {"status": 503, "times": 1}, "text": "Read it."}],
+            [{"text": "Second turn."}],
+        ],
+    }
+    path = _script_file(tmp_path, "ledger", script)
+    assert scripted_model.load_script_position(path) == "ledger" and scripted_model.load_script_position(_script_file(tmp_path, "plain", {"turns": [[{"text": "x"}]]})) == "history"
+    model = _scripted(monkeypatch, path)
+    first = [HumanMessage("go")]
+    assert model.invoke(first).id == f"{ID_PREFIX}0:0"
+    # The same input again is a retry of the same step.
+    assert model.invoke(first).id == f"{ID_PREFIX}0:0"
+    # A middleware under test dropped the AI message that carried the scripted id.
+    trimmed = [HumanMessage("go"), ToolMessage("contents", tool_call_id="call_0_0_0")]
+    assert scripted_model.next_position(trimmed, scripted_model.load_script(path)) == (0, 0)
+    with pytest.raises(ScriptedProviderError):
+        model.invoke(trimmed)
+    assert model.invoke(trimmed).id == f"{ID_PREFIX}0:1"
+    assert model.invoke([HumanMessage("go"), AIMessage("Read it."), HumanMessage("again")]).content == "Second turn."
+
+    rows = [json.loads(line) for line in ledger_file.read_text(encoding="utf-8").splitlines()]
+    assert rows == scripted_model._LEDGER
+    assert [(row["call"], row["turn"], row["step"], row["attempt"], row["outcome"]) for row in rows] == [
+        (1, 0, 0, 1, "answered"),
+        (2, 0, 0, 2, "answered"),
+        (3, 0, 1, 1, "raised"),
+        (4, 0, 1, 2, "answered"),
+        (5, 1, 0, 1, "answered"),
+    ]
+    assert rows[0]["input_sha256"] == rows[1]["input_sha256"] == scripted_model.input_digest(first)
+    # The token split of the request the model saw: the trimmed call has no history left.
+    assert rows[3]["tokens"]["history"] == 0 and rows[4]["tokens"]["history"] > 0
+    assert all(row["tokens"]["total"] >= row["tokens"]["protected"] > 0 for row in rows)
+
+
 @pytest.mark.parametrize(
     ("data", "refusal"),
     [
@@ -1982,6 +2026,7 @@ def test_scripted_model_fails_loudly_and_plays_every_raise_form(tmp_path: Path, 
         ({"turns": [[{"raise": {"status": 503, "times": 1}}]]}, "'times' is a positive integer"),
         ({"turns": [[{"raise": {"status": 503, "times": 0}, "text": "x"}]]}, "'times' is a positive integer"),
         ({"turns": [[{"raise": {"status": 503, "times": True}, "text": "x"}]]}, "'times' is a positive integer"),
+        ({"position": "transcript", "turns": [[{"text": "x"}]]}, "'position' is one of history, ledger"),
     ],
 )
 def test_load_script_refuses_malformed_scripts(tmp_path: Path, data: object, refusal: str):
