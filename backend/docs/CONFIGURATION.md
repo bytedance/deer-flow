@@ -2972,16 +2972,19 @@ See [Computer Use](../../docs/guide/computer-use.md) for setup, backends, takeov
 
 ### "Config file not found"
 
-To see which configuration file the backend resolves, run this from the
-repository root:
+Check `DEER_FLOW_CONFIG_PATH` first. If it points to a missing file, DeerFlow
+raises `FileNotFoundError` even when the project root contains `config.yaml`.
+Correct the path or unset the variable to restore automatic discovery.
+
+From the repository root, print the absolute path of the selected file:
 
 ```bash
-uv run --no-sync --project backend python -c "from deerflow.config.app_config import AppConfig; print(AppConfig.resolve_config_path())"
+uv run --no-sync --project backend python -c "from deerflow.config.app_config import AppConfig; print(AppConfig.resolve_config_path().resolve())"
 ```
 
 - Ensure `config.yaml` exists in the **project root** directory (`deer-flow/config.yaml`)
 - If the runtime starts outside the project root, set `DEER_FLOW_PROJECT_ROOT`
-- Alternatively, set `DEER_FLOW_CONFIG_PATH` environment variable to custom location
+- After correcting the path, [verify the local configuration](#verify-the-local-configuration).
 
 ### "Invalid API key"
 - Verify environment variables are set correctly
