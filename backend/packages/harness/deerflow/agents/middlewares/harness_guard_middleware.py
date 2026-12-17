@@ -220,6 +220,12 @@ class HarnessGuardMiddleware(AgentMiddleware):
         # Bounded LRU history: _ScopeKey -> deque of _ToolRecord
         self._history: BoundedDict[_ScopeKey, deque[_ToolRecord]] = BoundedDict(maxsize=self.config.max_tracked_scopes)
 
+    def release_policy_parameters(self) -> dict[str, object]:
+        return {
+            "config": self.config.model_dump(mode="python"),
+            "single_str_replace_syntax_check": {"source": "locked_snapshot", "on_source_recursion_error": "allow_edit"},
+        }
+
     def _get_history(self, scope_key: _ScopeKey) -> deque[_ToolRecord]:
         with self._lock:
             if scope_key not in self._history:
@@ -288,7 +294,7 @@ class HarnessGuardMiddleware(AgentMiddleware):
         if path is None:
             yield locked
             return
-        check = partial(self._check_spliced_syntax, request, path, reject_empty_json="edits" in request.tool_call["args"])
+        check = partial(self._check_spliced_syntax, request, path, batch="edits" in request.tool_call["args"])
         token = _STR_REPLACE_SYNTAX_CHECK.set((request.tool_call.get("id"), path, check))
         try:
             yield locked
@@ -313,10 +319,17 @@ class HarnessGuardMiddleware(AgentMiddleware):
                 pass
         return None
 
-    def _check_spliced_syntax(self, request: ToolCallRequest, file_path: str, current: str, spliced: str, *, reject_empty_json: bool = False) -> ToolMessage | None:
-        if verify_content_syntax(file_path, current) is not None:
+    def _check_spliced_syntax(self, request: ToolCallRequest, file_path: str, current: str, spliced: str, *, batch: bool = False) -> ToolMessage | None:
+        try:
+            current_error = verify_content_syntax(file_path, current)
+        except RecursionError:
+            if batch:
+                raise
+            # A single edit can repair Python source that exceeds the AST parser's depth.
             return None
-        if reject_empty_json and not spliced and file_path.endswith(".json"):
+        if current_error is not None:
+            return None
+        if batch and not spliced and file_path.endswith(".json"):
             err = "Invalid JSON format: empty document"
         else:
             err = verify_content_syntax(file_path, spliced)

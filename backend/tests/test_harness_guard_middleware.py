@@ -1,5 +1,6 @@
 """Unit tests for HarnessGuardMiddleware."""
 
+import ast
 import json
 from unittest.mock import MagicMock, patch
 
@@ -849,6 +850,35 @@ def test_batch_syntax_guard_checks_only_the_complete_edit(batch_file, monkeypatc
 )
 def test_single_syntax_guard_checks_the_written_candidate(batch_file, suffix, source, old, new, expected):
     _check_guarded_edit(batch_file, suffix, source, {"old_str": old, "new_str": new}, expected)
+
+
+def test_single_edit_repairs_python_source_beyond_parser_depth(batch_file):
+    from _agent_e2e_helpers import build_single_tool_call_model
+
+    from deerflow.agents.middlewares.read_before_write_middleware import ReadBeforeWriteMiddleware
+
+    target, reads, writes, state = batch_file
+    target = target.with_suffix(".py")
+    path = f"{WORKSPACE}/{target.name}"
+    source = "value = " + " + ".join(["1"] * 10_000)
+    with pytest.raises(RecursionError):
+        ast.parse(source)
+    target.write_bytes(f"{source}\r\n".encode())
+
+    gate = ReadBeforeWriteMiddleware()
+    guard = HarnessGuardMiddleware(HarnessGuardConfig(write_verify_syntax=True, block_on_syntax_error=True))
+    context = {"thread_id": "guard-test"}
+    reader = build_single_tool_call_model(tool_name="read_file", tool_args={"path": path})
+    read_state = edit_agent(reader, gate, guard).invoke(state, context=context)
+    reads.reset_mock()
+
+    editor = build_single_tool_call_model(tool_name="str_replace", tool_args={"path": path, "old_str": source, "new_str": "value = 1"})
+    result = edit_agent(editor, gate, guard).invoke(read_state, context=context)
+
+    assert _last_tool_message(result).content == "OK"
+    assert target.read_bytes() == b"value = 1\r\n"
+    reads.assert_called_once()
+    writes.assert_called_once()
 
 
 @pytest.mark.parametrize("edit_mode", ["empty-batch", "valid-batch", "empty-single"])

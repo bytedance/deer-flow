@@ -504,7 +504,9 @@ The read-before-write gate ties each read mark to that `read_file` call's result
 
 `write_file` and `str_replace` reject a standalone elision placeholder as new content. The built-in `str_replace` rejects a placeholder in `new_str` before reading the target file. To remove a placeholder already saved in a file, read the file and use the stored text as `str_replace`'s `old_str`.
 
-For a single `str_replace` edit, use `read_file` on the current version first when read-before-write is enabled. After validating the arguments and path, the built-in tool takes the file lock, reads the file once, checks the read mark, and computes the replacement. When HarnessGuard syntax blocking is enabled, it checks the complete candidate for Python and JSON before the tool writes it. If the read mark is missing or stale, read the current version before retrying, even if the old text still matches. The lock serializes writes that share the same sandbox and resolved path in one process. Shell commands, external writers and other processes can still change the file concurrently.
+For a single `str_replace` edit, use `read_file` on the current version first when read-before-write is enabled. After validating the arguments and path, the built-in tool takes the file lock, reads the file once, checks the read mark, and computes the replacement. If the read mark is missing or stale, read the current version before retrying, even if the old text still matches. The lock serializes writes that share the same sandbox and resolved path in one process. Shell commands, external writers and other processes can still change the file concurrently.
+
+With HarnessGuard syntax blocking enabled, a single edit to a valid Python or JSON file is checked against the complete candidate before writing. Single edits can repair files with existing syntax errors, including Python files that exceed the parser's recursion depth, and can clear a JSON file.
 
 Use one `str_replace` call with `edits` to make several changes to an existing file.
 

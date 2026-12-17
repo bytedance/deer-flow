@@ -236,6 +236,7 @@ class ReadBeforeWriteMiddleware(AgentMiddleware):
             "config": self._config.model_dump(mode="python"),
             # Behavior changed with the fail-closed unreadable-file policy.
             "unreadable_file_policy": "block",
+            "single_str_replace_version_check": "preflight" if self._has_content_reader_override else "locked_snapshot",
         }
 
     @override
