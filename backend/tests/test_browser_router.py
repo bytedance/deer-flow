@@ -11,13 +11,14 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from starlette.websockets import WebSocketDisconnect
 
+from app.gateway import stream_auth
 from app.gateway.auth.models import User
+from app.gateway.authz import Permissions
 from app.gateway.routers import browser as browser_router
 from app.gateway.routers.browser import (
     _negotiate_browser_frame_format,
     _send_browser_frame,
     _should_apply_browser_seed,
-    _ws_origin_allowed,
 )
 from deerflow.config.authorization_config import AuthorizationConfig
 
@@ -55,21 +56,80 @@ def _expect_ws_close(app: FastAPI, code: int, *, headers: dict[str, str] | None 
     assert exc_info.value.code == code
 
 
-def test_browser_stream_closes_4401_when_unauthenticated():
-    app = _browser_ws_app()
-    with patch.object(browser_router, "_authenticate_ws", AsyncMock(return_value=None)):
-        _expect_ws_close(app, 4401)
+@pytest.mark.parametrize(
+    "headers",
+    [{}, {"origin": "https://evil.example.com"}],
+    ids=["missing-session", "missing-session-and-cross-origin"],
+)
+def test_browser_stream_closes_4401_when_unauthenticated(headers):
+    store = SimpleNamespace(get=AsyncMock())
+    app = _browser_ws_app(store)
+    with (
+        patch.object(stream_auth, "_authenticate_ws", AsyncMock(return_value=None)),
+        patch("deerflow.community.browser_automation.get_browser_session_manager") as manager,
+    ):
+        _expect_ws_close(app, 4401, headers=headers)
+    store.get.assert_not_awaited()
+    manager.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("permission", "allowed"),
+    [(Permissions.THREADS_READ, True), (Permissions.THREADS_WRITE, False)],
+)
+async def test_owned_thread_stream_checks_the_permission_declared_by_the_route(permission, allowed):
+    user = _user()
+    store = SimpleNamespace(get=AsyncMock(return_value={"user_id": user.id}))
+    websocket = SimpleNamespace(headers={}, app=_browser_ws_app(store), accept=AsyncMock(), close=AsyncMock())
+    with (
+        patch.object(stream_auth, "_authenticate_ws", AsyncMock(return_value=user)),
+        patch.object(
+            stream_auth,
+            "resolve_route_permissions",
+            AsyncMock(return_value=[Permissions.THREADS_READ]),
+        ),
+    ):
+        result = await stream_auth.authorize_owned_thread_stream(websocket, "thread-1", required_permission=permission)
+
+    websocket.accept.assert_not_awaited()
+    if allowed:
+        assert result is user
+        websocket.close.assert_not_awaited()
+        store.get.assert_awaited_once_with("thread-1", user_id=user.id)
+    else:
+        assert result is None
+        websocket.close.assert_awaited_once_with(code=4403)
+        store.get.assert_not_awaited()
+
+
+def test_browser_stream_propagates_owner_lookup_errors_before_acquiring_a_session():
+    error = RuntimeError("thread store unavailable")
+    store = SimpleNamespace(get=AsyncMock(side_effect=error))
+    app = _browser_ws_app(store)
+    with (
+        patch.object(stream_auth, "_authenticate_ws", AsyncMock(return_value=_user())),
+        patch("deerflow.community.browser_automation.get_browser_session_manager") as manager,
+        TestClient(app) as client,
+        pytest.raises(RuntimeError) as exc_info,
+        client.websocket_connect("/api/threads/thread-1/browser/stream"),
+    ):
+        pytest.fail("The connection was accepted before ownership was verified")
+
+    assert exc_info.value is error
+    store.get.assert_awaited_once_with("thread-1", user_id="browser-user")
+    manager.assert_not_called()
 
 
 def test_browser_stream_closes_4403_for_cross_origin_upgrade():
     app = _browser_ws_app()
-    with patch.object(browser_router, "_authenticate_ws", AsyncMock(return_value=_user())):
+    with patch.object(stream_auth, "_authenticate_ws", AsyncMock(return_value=_user())):
         _expect_ws_close(app, 4403, headers={"origin": "https://evil.example.com"})
 
 
 def test_browser_stream_closes_4404_when_thread_store_missing():
     app = _browser_ws_app()
-    with patch.object(browser_router, "_authenticate_ws", AsyncMock(return_value=_user())):
+    with patch.object(stream_auth, "_authenticate_ws", AsyncMock(return_value=_user())):
         _expect_ws_close(app, 4404)
 
 
@@ -80,11 +140,12 @@ def test_browser_stream_rejects_missing_or_unowned_thread(record):
     store.get = AsyncMock(return_value=record)
     app = _browser_ws_app(store)
     with (
-        patch.object(browser_router, "_authenticate_ws", AsyncMock(return_value=_user())),
-        patch.object(browser_router, "_browser_tools_enabled", return_value=False),
+        patch.object(stream_auth, "_authenticate_ws", AsyncMock(return_value=_user())),
+        patch.object(browser_router, "_browser_tools_enabled", return_value=False) as tools_enabled,
     ):
         _expect_ws_close(app, 4404)
     store.get.assert_awaited_once_with("thread-1", user_id="browser-user")
+    tools_enabled.assert_not_called()
 
 
 def test_browser_stream_closes_4404_when_tools_disabled_for_owned_thread():
@@ -93,7 +154,7 @@ def test_browser_stream_closes_4404_when_tools_disabled_for_owned_thread():
     store.get = AsyncMock(return_value={"thread_id": "thread-1", "user_id": "browser-user"})
     app = _browser_ws_app(store)
     with (
-        patch.object(browser_router, "_authenticate_ws", AsyncMock(return_value=_user())),
+        patch.object(stream_auth, "_authenticate_ws", AsyncMock(return_value=_user())),
         patch.object(browser_router, "_browser_tools_enabled", return_value=False),
     ):
         _expect_ws_close(app, 4404)
@@ -112,7 +173,7 @@ def test_browser_stream_closes_4501_when_browser_runtime_unavailable():
         return real_import(name, globals, locals, fromlist, level)
 
     with (
-        patch.object(browser_router, "_authenticate_ws", AsyncMock(return_value=_user())),
+        patch.object(stream_auth, "_authenticate_ws", AsyncMock(return_value=_user())),
         patch.object(browser_router, "_browser_tools_enabled", return_value=True),
         patch("builtins.__import__", side_effect=fail_browser_runtime_import),
     ):
@@ -213,14 +274,14 @@ def test_browser_stream_seed_ignores_hash_and_trailing_slash_for_same_page():
 
 def test_ws_origin_allowed_without_origin_header():
     # Native ws clients / tests do not send Origin — allow them.
-    assert _ws_origin_allowed(_FakeWebSocket({"host": "app.example.com"})) is True
+    assert stream_auth._ws_origin_allowed(_FakeWebSocket({"host": "app.example.com"})) is True
 
 
 def test_ws_origin_allowed_same_origin_host():
     # Browser page scheme (https) differs from the ws scheme, so same-origin
     # compares host[:port] against the upgrade target Host.
     ws = _FakeWebSocket({"origin": "https://app.example.com", "host": "app.example.com"})
-    assert _ws_origin_allowed(ws) is True
+    assert stream_auth._ws_origin_allowed(ws) is True
 
 
 @pytest.mark.asyncio
@@ -283,18 +344,18 @@ async def test_browser_frame_format_accepts_legacy_and_binary(value, expected):
 
 def test_ws_origin_allowed_rejects_cross_origin():
     ws = _FakeWebSocket({"origin": "https://evil.example.com", "host": "app.example.com"})
-    assert _ws_origin_allowed(ws) is False
+    assert stream_auth._ws_origin_allowed(ws) is False
 
 
 def test_ws_origin_allowed_rejects_malformed_origin():
     ws = _FakeWebSocket({"origin": "not-a-url", "host": "app.example.com"})
-    assert _ws_origin_allowed(ws) is False
+    assert stream_auth._ws_origin_allowed(ws) is False
 
 
 def test_ws_origin_allowed_honors_configured_cors_origin(monkeypatch):
     monkeypatch.setenv("GATEWAY_CORS_ORIGINS", "https://console.example.com")
     ws = _FakeWebSocket({"origin": "https://console.example.com", "host": "gateway.internal"})
-    assert _ws_origin_allowed(ws) is True
+    assert stream_auth._ws_origin_allowed(ws) is True
 
 
 def test_ws_origin_allowed_honors_forwarded_host():
@@ -306,7 +367,7 @@ def test_ws_origin_allowed_honors_forwarded_host():
             "x-forwarded-host": "app.example.com",
         },
     )
-    assert _ws_origin_allowed(ws) is True
+    assert stream_auth._ws_origin_allowed(ws) is True
 
 
 def test_browser_frames_dirname_shared_between_tools_and_scanner():
@@ -372,7 +433,7 @@ def test_browser_stream_resolves_seed_and_navigate_urls_off_the_loop():
     from deerflow.community.browser_automation import tools as browser_tools
 
     with (
-        patch.object(browser_router, "_authenticate_ws", AsyncMock(return_value=_user())),
+        patch.object(stream_auth, "_authenticate_ws", AsyncMock(return_value=_user())),
         patch.object(browser_router, "_browser_tools_enabled", return_value=True),
         patch("deerflow.config.get_app_config", return_value=SimpleNamespace(get_tool_config=lambda _name: None)),
         patch("deerflow.community.browser_automation.get_browser_session_manager", return_value=manager),
@@ -409,7 +470,7 @@ def test_browser_stream_acquires_the_session_with_pinned_egress():
     from deerflow.community.browser_automation import resolve_browser_egress
 
     with (
-        patch.object(browser_router, "_authenticate_ws", AsyncMock(return_value=_user())),
+        patch.object(stream_auth, "_authenticate_ws", AsyncMock(return_value=_user())),
         patch.object(browser_router, "_browser_tools_enabled", return_value=True),
         patch("deerflow.config.get_app_config", return_value=SimpleNamespace(get_tool_config=lambda _name: None)),
         patch("deerflow.community.browser_automation.get_browser_session_manager", return_value=manager),

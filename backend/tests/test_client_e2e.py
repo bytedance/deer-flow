@@ -18,12 +18,13 @@ import os
 import uuid
 import zipfile
 from pathlib import Path
+from unittest.mock import MagicMock
 
 import pytest
 from dotenv import load_dotenv
 from test_mcp_cache_reconciliation import reconciler  # noqa: F401 - fixture re-export
 
-from deerflow.client import DeerFlowClient, StreamEvent
+from deerflow.client import DeerFlowClient, StreamEvent, _CachedAgent
 from deerflow.config.app_config import AppConfig
 
 # Load .env from project root (for OPENAI_API_KEY etc.)
@@ -356,12 +357,12 @@ class TestLifecycleAndConfig:
     def test_agent_recreation_on_config_change(self, client):
         """Changing thinking_enabled triggers agent recreation (different config key)."""
         list(client.stream("hi"))
-        key1 = client._agent_config_key
+        key1 = client._agent_cache.key
 
         # Stream with a different config override
         client.reset_agent()
         list(client.stream("hi", thinking_enabled=True))
-        key2 = client._agent_config_key
+        key2 = client._agent_cache.key
 
         # thinking_enabled changed: False → True → keys differ
         assert key1 != key2
@@ -370,11 +371,10 @@ class TestLifecycleAndConfig:
         """reset_agent() sets the internal agent to None."""
         c = DeerFlowClient(checkpointer=None, thinking_enabled=False)
         # Before any call, agent is None
-        assert c._agent is None
+        assert c._agent_cache is None
 
         c.reset_agent()
-        assert c._agent is None
-        assert c._agent_config_key is None
+        assert c._agent_cache is None
 
     def test_plan_mode_config_key(self, e2e_env):
         """plan_mode is part of the config key tuple."""
@@ -558,7 +558,10 @@ class TestSkillInstallation:
 
     @pytest.fixture(autouse=True)
     def _isolate_skills_dir(self, tmp_path, monkeypatch):
-        """Redirect skill installation to a temp directory."""
+        """Keep both the archive contents and the shared reset in the test directory."""
+        self._extensions = tmp_path / "extensions_config.json"
+        self._extensions.write_text("{}", encoding="utf-8")
+        monkeypatch.setenv("DEER_FLOW_EXTENSIONS_CONFIG_PATH", str(self._extensions))
         skills_root = tmp_path / "skills"
         (skills_root / "public").mkdir(parents=True)
         (skills_root / "custom").mkdir(parents=True)
@@ -569,10 +572,8 @@ class TestSkillInstallation:
             "deerflow.skills.storage._default_skill_storage",
             local_storage,
         )
-        monkeypatch.setattr(
-            "deerflow.client.get_or_new_user_skill_storage",
-            lambda user_id, **kwargs: local_storage,
-        )
+        for module in ("deerflow.client", "deerflow.agents.lead_agent.prompt"):
+            monkeypatch.setattr(f"{module}.get_or_new_user_skill_storage", lambda user_id, **kwargs: local_storage)
         self._skills_root = skills_root
 
     @staticmethod
@@ -597,14 +598,59 @@ class TestSkillInstallation:
         assert result["skill_name"] == "test-e2e-skill"
         assert (self._skills_root / "custom" / "test-e2e-skill" / "SKILL.md").exists()
 
-    def test_install_skill_duplicate_rejected(self, e2e_env, tmp_path):
-        """Installing the same skill twice raises ValueError."""
-        archive = self._make_skill_zip(tmp_path)
-        c = DeerFlowClient(checkpointer=None, thinking_enabled=False)
+    def test_install_skill_duplicate_rejected(self, client, tmp_path):
+        """Only the successful install should notify peers about this user."""
+        from deerflow.agents.lead_agent.prompt import SKILLS_CACHE_RESET_MARKER
+        from deerflow.config.shared_reset_marker import SharedResetMarkerTracker
+        from deerflow.runtime.user_context import get_effective_user_id
 
-        c.install_skill(archive)
+        archive = self._make_skill_zip(tmp_path)
+        peer = SharedResetMarkerTracker(SKILLS_CACHE_RESET_MARKER, poll_interval_seconds=0)
+        assert peer.poll() is None
+
+        client.install_skill(archive)
+        change = peer.poll()
+        assert change is not None and change.user_ids == {get_effective_user_id()}
+
         with pytest.raises(ValueError, match="already exists"):
-            c.install_skill(archive)
+            client.install_skill(archive)
+        assert peer.poll() is None
+
+    def test_install_skill_notifies_peers_despite_local_cache_failure(self, client, tmp_path, monkeypatch, caplog):
+        from collections import OrderedDict
+
+        from deerflow.agents.lead_agent import prompt
+        from deerflow.config.shared_reset_marker import SharedResetMarkerTracker
+        from deerflow.runtime.user_context import get_effective_user_id
+
+        user_id = get_effective_user_id()
+        tracker = SharedResetMarkerTracker(prompt.SKILLS_CACHE_RESET_MARKER, poll_interval_seconds=0)
+        monkeypatch.setattr(prompt, "_skills_cache_reset_tracker", tracker)
+        monkeypatch.setattr(prompt, "_enabled_skills_by_config_cache", OrderedDict())
+        assert prompt.get_enabled_skills_for_config(client._app_config, user_id=user_id) == []
+
+        failure = RuntimeError("local cache unavailable")
+        with monkeypatch.context() as patch:
+            patch.setattr(prompt, "invalidate_user_skill_cache", MagicMock(side_effect=failure))
+            result = client.install_skill(self._make_skill_zip(tmp_path))
+
+        assert result["success"] and result["skill_name"] == "test-e2e-skill"
+        assert any(record.exc_info and record.exc_info[1] is failure for record in caplog.records)
+        marker, _ = prompt.SKILLS_CACHE_RESET_MARKER.read(self._extensions)
+        assert marker is not None and marker.user_id == user_id
+        skills = prompt.get_enabled_skills_for_config(client._app_config, user_id=user_id)
+        assert [skill.name for skill in skills] == [result["skill_name"]]
+
+    def test_install_skill_preserves_success_when_marker_cannot_be_written(self, client, tmp_path, caplog):
+        from deerflow.agents.lead_agent.prompt import SKILLS_CACHE_RESET_MARKER, SkillCacheResetPublishError
+
+        # A directory at the marker path prevents the atomic file replacement.
+        SKILLS_CACHE_RESET_MARKER.path_for(self._extensions).mkdir()
+        result = client.install_skill(self._make_skill_zip(tmp_path))
+
+        assert result["success"] and result["skill_name"] == "test-e2e-skill"
+        assert (self._skills_root / "custom" / result["skill_name"] / "SKILL.md").is_file()
+        assert any(record.exc_info and isinstance(record.exc_info[1], SkillCacheResetPublishError) for record in caplog.records)
 
     def test_install_skill_invalid_extension(self, e2e_env, tmp_path):
         """A file without .skill extension is rejected."""
@@ -713,15 +759,13 @@ class TestConfigManagement:
 
         c = DeerFlowClient(checkpointer=None, thinking_enabled=False)
         # Simulate a cached agent
-        c._agent = "fake-agent-placeholder"
-        c._agent_config_key = ("a", "b", "c", "d")
+        c._agent_cache = _CachedAgent(("a", "b", "c", "d"), MagicMock(), None)
 
         result = c.update_mcp_config({"test-server": {"enabled": True, "type": "stdio", "command": "echo"}})
         assert "mcp_servers" in result
 
         # Agent should be invalidated
-        assert c._agent is None
-        assert c._agent_config_key is None
+        assert c._agent_cache is None
 
         # File should be written
         written = json.loads(config_file.read_text())
@@ -739,8 +783,7 @@ class TestConfigManagement:
         reload_extensions_config()
 
         c = DeerFlowClient(checkpointer=None, thinking_enabled=False)
-        c._agent = "fake-agent-placeholder"
-        c._agent_config_key = ("a", "b", "c", "d")
+        c._agent_cache = _CachedAgent(("a", "b", "c", "d"), MagicMock(), None)
 
         # Use a real skill name from the public skills directory
         skills = c.list_skills()
@@ -755,8 +798,7 @@ class TestConfigManagement:
         assert written["middlewares"] == ["pkg:Middleware"]
 
         # Agent should be invalidated
-        assert c._agent is None
-        assert c._agent_config_key is None
+        assert c._agent_cache is None
 
     def test_update_skill_nonexistent_raises(self, e2e_env, tmp_path, monkeypatch):
         """update_skill() raises ValueError for nonexistent skill."""

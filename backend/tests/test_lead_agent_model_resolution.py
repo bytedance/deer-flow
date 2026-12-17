@@ -196,7 +196,12 @@ def test_make_lead_agent_uses_server_auth_identity_for_all_user_scoped_inputs(mo
     monkeypatch.setattr(lead_agent_module, "create_chat_model", lambda **kwargs: object())
     monkeypatch.setattr(lead_agent_module, "create_agent", lambda **kwargs: kwargs)
     monkeypatch.setattr(lead_agent_module, "build_tracing_callbacks", lambda: [])
-    monkeypatch.setattr(tools_module, "get_available_tools", lambda **kwargs: [])
+
+    def assemble_tools(**kwargs):
+        captured["tools_user_id"] = kwargs.get("mcp_user_id")
+        return []
+
+    monkeypatch.setattr(tools_module, "get_available_tools", assemble_tools)
 
     lead_agent_module._make_lead_agent(
         {
@@ -213,6 +218,7 @@ def test_make_lead_agent_uses_server_auth_identity_for_all_user_scoped_inputs(mo
     )
 
     assert captured == {
+        "tools_user_id": "authenticated-user",
         "agent_config_user_id": "authenticated-user",
         "skills_user_id": "authenticated-user",
         "middleware_user_id": "authenticated-user",
@@ -732,7 +738,17 @@ def test_make_lead_agent_reads_runtime_options_from_context(monkeypatch):
         "reasoning_effort": "high",
         "app_config": app_config,
     }
-    get_available_tools.assert_called_once_with(model_name="context-model", groups=None, subagent_enabled=True, mcp_plugins=None, include_conversation_reader=False, app_config=app_config, chat_model=result["model"])
+    get_available_tools.assert_called_once_with(
+        mcp_user_id=ANY,
+        model_name="context-model",
+        groups=None,
+        subagent_enabled=True,
+        mcp_plugins=None,
+        include_conversation_reader=False,
+        include_computer_tools=True,
+        app_config=app_config,
+        chat_model=result["model"],
+    )
     assert result["model"] is not None
 
 
@@ -1481,6 +1497,61 @@ def test_resolve_runtime_option_precedence():
     assert lead_agent_module._resolve_runtime_option({}, "thinking_enabled", None, False) is False
 
 
+@pytest.mark.parametrize("explicit_effort", [False, True])
+def test_ultra_mode_defaults_respect_the_custom_lead(explicit_effort):
+    from app.gateway.services import merge_run_context_overrides
+
+    config = {}
+    fields = ["thinking_enabled"] if explicit_effort else ["thinking_enabled", "reasoning_effort"]
+    merge_run_context_overrides(config, {"mode": "ultra", "mode_default_fields": fields, "thinking_enabled": True, "reasoning_effort": "high", "is_plan_mode": True, "subagent_enabled": True})
+    cfg = lead_agent_module._get_runtime_config(config)
+    resolve = lead_agent_module._resolve_runtime_option
+    assert cfg["subagent_enabled"] is cfg["is_plan_mode"] is True
+    assert resolve(cfg, "thinking_enabled", False, True) is False
+    assert resolve(cfg, "reasoning_effort", "low", None) == ("high" if explicit_effort else "low")
+    assert resolve(cfg, "thinking_enabled", None, False) is True
+    assert resolve(cfg, "reasoning_effort", None, None) == "high"
+    merge_run_context_overrides(config, {"thinking_enabled": False, "reasoning_effort": "high"})
+    explicit = lead_agent_module._get_runtime_config(config)
+    assert resolve(explicit, "thinking_enabled", True, True) is False
+    assert resolve(explicit, "reasoning_effort", "low", None) == "high"
+
+
+def test_web_mode_defaults_cannot_downgrade_an_explicit_configurable_value():
+    from app.gateway.services import merge_run_context_overrides
+
+    config = {"configurable": {"thinking_enabled": False}}
+    merge_run_context_overrides(config, {"mode_default_fields": ["thinking_enabled"], "thinking_enabled": True})
+    assert lead_agent_module._resolve_runtime_option(lead_agent_module._get_runtime_config(config), "thinking_enabled", True, True) is False
+
+
+def test_switching_to_required_thinking_only_rejects_explicit_off(model_control_assembly, monkeypatch):
+    from app.gateway.services import merge_run_context_overrides
+    from deerflow.models.reasoning import ReasoningPolicyError
+
+    _, _, _, model_factory = model_control_assembly
+    optional = _make_model("optional", supports_thinking=True)
+    required = ModelConfig(name="required", model="required", use="langchain_openai:ChatOpenAI", reasoning={"thinking": "required", "on_disable_request": "reject"})
+    app_config = _make_app_config([optional, required])
+    agent = AgentConfig(name="dispatcher", model="optional", thinking_enabled=False)
+    monkeypatch.setattr(lead_agent_module, "load_agent_config", lambda *args, **kwargs: agent)
+
+    def assemble(name, **reasoning):
+        config = {}
+        merge_run_context_overrides(config, {"agent_name": "dispatcher", "mode": "ultra", "subagent_enabled": True, "model_name": name, "model_selection_requested": name, **reasoning})
+        lead_agent_module._make_lead_agent(config, app_config=app_config)
+        return config["metadata"]["thinking_enabled"]
+
+    preset = {"thinking_enabled": True, "mode_default_fields": ["thinking_enabled"]}
+    assert assemble("optional", **preset) is False
+    assert assemble("required", **preset) is True
+    assert model_factory.call_args.kwargs["thinking_enabled"] is True
+    model_factory.reset_mock()
+    with pytest.raises(ReasoningPolicyError):
+        assemble("required", thinking_enabled=False)
+    model_factory.assert_not_called()
+
+
 def _make_agent_config(**kwargs):
     from deerflow.config.agents_config import AgentConfig
 
@@ -1552,10 +1623,11 @@ def test_request_thinking_overrides_agent_default(monkeypatch):
 
 
 @pytest.mark.parametrize("mcp_plugins", [None, [], ["installed-plugin"]])
-def test_empty_allowed_subagents_disables_requested_delegation(monkeypatch, mcp_plugins):
+@pytest.mark.parametrize("allowed, enabled", [([], False), (["planner"], True)])
+def test_scheduled_delegation_respects_agent_allowlist(monkeypatch, mcp_plugins, allowed, enabled):
     """A request switch cannot widen an explicit Custom Agent hard deny."""
     app_config = _make_app_config([_make_model("agent-model", supports_thinking=False)])
-    agent_config = _make_agent_config(model="agent-model", allowed_subagents=[])
+    agent_config = _make_agent_config(model="agent-model", allowed_subagents=allowed)
     agent_config.mcp_plugins = mcp_plugins
 
     import deerflow.tools as tools_module
@@ -1571,22 +1643,26 @@ def test_empty_allowed_subagents_disables_requested_delegation(monkeypatch, mcp_
         "context": {
             "agent_name": "researcher",
             "subagent_enabled": True,
+            "non_interactive": True,
+            "user_id": "owner",
         }
     }
     lead_agent_module._make_lead_agent(config, app_config=app_config)
 
     get_available_tools.assert_called_once_with(
+        mcp_user_id="owner",
         model_name="agent-model",
         groups=None,
         mcp_plugins=mcp_plugins,
-        subagent_enabled=False,
+        subagent_enabled=enabled,
         include_conversation_reader=False,
+        include_computer_tools=False,
         app_config=app_config,
         chat_model=ANY,
     )
-    assert config["context"]["subagent_enabled"] is False
-    assert config["configurable"]["subagent_enabled"] is False
-    assert config["metadata"]["allowed_subagents"] == []
+    assert config["context"]["subagent_enabled"] is enabled
+    assert config["configurable"]["subagent_enabled"] is enabled
+    assert config["metadata"]["allowed_subagents"] == allowed
     assert config["metadata"]["mcp_plugins"] == mcp_plugins
 
 

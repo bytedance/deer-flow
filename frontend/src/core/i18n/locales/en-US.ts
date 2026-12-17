@@ -80,7 +80,7 @@ export const enUS: Translations = {
     models: "Usage by model",
     noUsage: "No usage recorded in this period.",
     unknown: "Unknown",
-    timezoneNote: "Daily buckets use your browser's current UTC offset.",
+    timezoneNote: "Daily totals use your browser’s local time zone.",
     date: "Date",
     model: "Model",
     noModels: "No model usage recorded in this period.",
@@ -92,6 +92,7 @@ export const enUS: Translations = {
     allStatuses: "All statuses",
     pending: "Queued",
     running: "Running",
+    waitingForInput: "Waiting for input",
     success: "Completed",
     error: "Failed",
     timeout: "Timed out",
@@ -163,19 +164,53 @@ export const enUS: Translations = {
       guideHint:
         "Read the guide to explore what this extension adds to DeerFlow and how to use it.",
       technicalDetails: "Technical details",
+      category: "Category",
       package: "Package",
       namespace: "Extension ID",
       refresh: "Refresh extensions",
       refreshHint:
         "Refresh the page after your administrator updates an extension.",
     },
+    directory: {
+      allCategories: "All categories",
+      installed: "Installed",
+      installedTitle: "Installed in this workspace",
+      installedHint:
+        "Installed in this deployment by your administrator, including enabled, disabled and failed extensions.",
+      installedEmpty:
+        "No extensions are installed in this deployment yet. Browse the catalog below or ask your administrator to configure one.",
+      installedFilteredEmpty: "No installed extensions match this filter.",
+      catalogTitle: "Available catalog",
+      catalogHint:
+        "Repository extensions grouped by scenario. Ask your administrator to install and enable them.",
+      examplesTitle: "Developer & demo examples",
+      examplesHint:
+        "Reference packages and synthetic demos for extension authors, not connected to production data.",
+      openAction: "Open",
+      categories: {
+        orchestration: "Orchestration",
+        knowledge: "Knowledge & retrieval",
+        workspace: "Workspace & content",
+        governance: "Runtime & governance",
+        examples: "Examples",
+        other: "Other",
+      },
+      hints: {
+        orchestration: "Multi-agent collaboration and inspectable workflows",
+        knowledge: "External knowledge bases, spaces and document ingestion",
+        workspace:
+          "File previews, conversation search, bookmarks, writing and labeling tools",
+        governance:
+          "Run postmortems, context pruning, content screening and skill governance",
+        other: "Extensions without a declared category",
+      },
+    },
     catalog: {
       officePreview: bundledCopy("deerflow-extension-office-preview", "en-US"),
-      workspaceSearch: {
-        title: "Conversation search",
-        description:
-          "Search historical message text and jump to the matching conversation turn.",
-      },
+      workspaceSearch: bundledCopy(
+        "deerflow-extension-workspace-search",
+        "en-US",
+      ),
       agentTeams: bundledCopy("deerflow-extension-agent-teams", "en-US"),
       bookmarks: bundledCopy("deerflow-extension-bookmarks", "en-US"),
       context: bundledCopy("deerflow-extension-jev-context", "en-US"),
@@ -582,9 +617,20 @@ export const enUS: Translations = {
   // Input Box
   inputBox: {
     mentionPicker: "Add a reference",
-    mentionSearch: "Search skills, project files, conversations and plugins",
+    mentionSearch:
+      "Search skills, workers, project files, conversations and plugins",
     mentionSkills: "Skills",
     mentionFiles: "Project files",
+    mentionWorkers: "Background workers",
+    mentionWorkersLimit: "Select up to 8 worker references.",
+    referencedWorkers: "Referenced workers",
+    reselectEditedWorkers:
+      "Choose which workers the remaining mentions refer to.",
+    removeEditedWorker: (name) => `Remove reference to ${name}`,
+    addEditedWorker: (name) => `Reference ${name}`,
+    addEditedWorkerAt: (name, occurrence) =>
+      `Reference ${name} at mention ${occurrence}`,
+    keepWorkerMentionsAsText: "Keep unassigned mentions as text",
     mentionExtensions: "Plugins",
     mentionExtensionsLimit: "Select up to 16 plugin references.",
     mentionConversations: "Conversations",
@@ -620,6 +666,8 @@ export const enUS: Translations = {
     inputPolishing: "Polishing input...",
     inputPolishNoChanges: "This input is already clear.",
     inputPolishFailed: "Failed to polish input.",
+    inputPolishReferenceMismatch:
+      "Input Polish could not match the selected references to the rewrite.",
     inputPolishUndo: "Undo polish",
     inputPolishCancel: "Cancel polishing",
     voiceInputStartLabel: "Dictate with voice",
@@ -804,6 +852,7 @@ export const enUS: Translations = {
       },
     ],
     pleaseWaitStreaming: "Please wait for the current response to finish.",
+    send: "Send",
     runInputMode: "Send while working",
     queueMode: "Queue",
     steerMode: "Steer",
@@ -811,7 +860,9 @@ export const enUS: Translations = {
     steerModeHelp: "Adjust the current task at the next available point",
     runInputSend: "Send update",
     runInputTextOnly:
-      "Send plain text while a task is running. Attachments and slash commands can be sent when it finishes.",
+      "Use plain text to steer. Choose Queue to send attachments.",
+    runInputUnsupported:
+      "Send references and slash commands after the current task finishes.",
     runInputUnavailable:
       "The message was not confirmed. Check the task status and try again; your draft is kept.",
     stopRun: "Stop current task",
@@ -837,7 +888,34 @@ export const enUS: Translations = {
     demoChats: "Demo chats",
     agents: "Agents",
     scheduledTasks: "Scheduled tasks",
-    agentsDisabledTooltip: "Feature not enabled",
+    featureDisabledTooltip: "Feature not enabled",
+    more: "More",
+    customize: "Customize menu",
+    customizeDescription:
+      "Drag entries to reorder them, or move an entry between the main menu and More.",
+    menuGroup: "Main menu",
+    moreGroup: "More",
+    dragToReorder: (name) => `Reorder ${name}`,
+    moveToMore: (name) => `Move ${name} to More`,
+    moveToMenu: (name) => `Move ${name} to the main menu`,
+    pinnedHint:
+      "New chat is pinned to the top of the main menu and cannot be moved.",
+    emptyMoreGroup: "Drag entries here to hide them under More.",
+    dragInstructions:
+      "To pick up an entry, press the space bar. Use the arrow keys to move it, then press the space bar to drop it, or press escape to cancel.",
+    dragRoleDescription: "sortable",
+    dragAnnounceStart: (name) => `Picked up ${name}.`,
+    dragAnnounceOver: (name, target) =>
+      target
+        ? `Moved ${name} over ${target}.`
+        : `Moved ${name} outside the menu groups.`,
+    dragAnnounceEnd: (name, group) =>
+      group
+        ? `Dropped ${name} in the ${group} group.`
+        : `Dropped ${name} outside the menu groups; the order is unchanged.`,
+    dragAnnounceEndInPlace: (name) =>
+      `Dropped ${name} in its original position.`,
+    dragAnnounceCancel: (name) => `Dragging ${name} was cancelled.`,
   },
 
   // Knowledge scope for custom-agent chat
@@ -875,6 +953,41 @@ export const enUS: Translations = {
         documents > 0
           ? `Knowledge: ${datasets} ${datasets === 1 ? "base" : "bases"}, ${documents} ${documents === 1 ? "file" : "files"}`
           : `Knowledge: ${datasets} ${datasets === 1 ? "base" : "bases"}`,
+    },
+  },
+  coordinationTasks: {
+    referenceInChat: "Reference in main chat",
+    referenceWorker: (title: string) => `Reference ${title} in main chat`,
+    relations: "Session relations",
+    previous: "Previous agents",
+    waiting: "Waiting for input",
+    view: "View",
+    cancel: "Cancel worker",
+    expand: "Open full conversation",
+    back: "Back to parent conversation",
+    switchWorker: "Switch worker",
+    artifacts: "Artifacts",
+    needsApproval: "Review the tool approval above to continue.",
+    authorizationRequired: "Authorization expired",
+    authorizationExpired: "This worker’s authorization has expired.",
+    renewAuthorization: "Renew authorization",
+    followUp: "Message this worker",
+    replyToWorker: "Reply to worker",
+    replyPlaceholder: "Type your reply…",
+    continueWorker: "Continue this worker",
+    sendingReopensWorker: "Sending will reopen this worker",
+    textOnly:
+      "Workers accept text only. Remove attachments and references to send.",
+    loadFailed: "Could not load this worker.",
+    actionFailed: "Could not update this worker.",
+    retry: "Retry",
+    status: {
+      queued: "Queued",
+      running: "Running",
+      succeeded: "Completed",
+      failed: "Failed",
+      cancelling: "Cancelling",
+      cancelled: "Cancelled",
     },
   },
   // Sidebar projects section
@@ -921,6 +1034,13 @@ export const enUS: Translations = {
       `Instructions are over the ${max}-byte limit. Shorten them to save.`,
     instructionsSaved: "Saved",
     instructionsSaveFailed: "Failed to save instructions",
+    instructionsConflict:
+      "Instructions changed since you started editing. Review the saved version below and merge the changes you want to keep into your draft.",
+    instructionsReloadRequired:
+      "Instructions changed since you started editing. Reload the saved version to continue.",
+    instructionsReload: "Reload saved instructions",
+    instructionsEmpty: "The saved instructions are empty.",
+    instructionsReviewed: "I've reviewed the saved instructions",
     documentsShelf: "Shelf",
     documentsShelfHint: "Drop files here to add them to the shelf",
     uploadDocuments: "Upload",
@@ -969,6 +1089,36 @@ export const enUS: Translations = {
     memoryLoadFailed: "Couldn’t load project memory.",
     memoryActionFailed:
       "Couldn’t update project memory. Refresh and try again.",
+    ruleTracking: {
+      track: "Track as rule",
+      tracked: "Tracking this rule",
+      history: "Tracked rules",
+      pending: "Changes to review",
+      pendingHint: "The current rule still applies until you confirm a change.",
+      current: "Current rule",
+      quote: "Conversation excerpt",
+      effectiveDate: "Effective date",
+      retirementDate: "Withdrawal date",
+      replacement: "Replacement text",
+      replacementHint:
+        "Use up to 300 characters from the quote above to replace this rule.",
+      replace: "Replace rule",
+      withdraw: "Withdraw only",
+      ignore: "Ignore suggestion",
+      more: "Load more rules and changes",
+      unavailable: "Source text is no longer available.",
+      active: "Active",
+      superseded: "Replaced",
+      withdrawn: "Withdrawn",
+      delete: "Delete tracked rule",
+      deleteLabel: (content) =>
+        content
+          ? `Delete tracked rule: ${content}`
+          : "Delete tracked rule with unavailable source",
+      deleteTitle: "Delete this tracked rule?",
+      deleteDescription:
+        "This removes this rule version from project memory and its history. You can’t undo this.",
+    },
   },
 
   trash: {
@@ -1082,7 +1232,7 @@ export const enUS: Translations = {
     viewItems: "View items",
     hideItems: "Hide items",
     itemsFailed: "Couldn't load batch items",
-    progress: (completed, total) => `${completed} of ${total} terminal`,
+    progress: (completed, total) => `${completed} of ${total} finished`,
     limits: (live, running) => `Live ${live} · running ${running}`,
     status: {
       queued: "Queued",
@@ -1726,6 +1876,8 @@ export const enUS: Translations = {
     branchFailed: "Failed to branch conversation.",
     streamReplayGap:
       "Some live updates expired. The conversation was restored from saved state.",
+    sandboxBusy:
+      "Sandboxes are temporarily unavailable. Please try again shortly.",
     streamServerError: (status) =>
       `The service is temporarily unavailable (HTTP ${status}). Please try again.`,
     outlineLabel: "Conversation outline",
@@ -1734,6 +1886,14 @@ export const enUS: Translations = {
 
   // Chats
   chats: {
+    runStatus: {
+      scheduled: "Scheduled",
+      queued: "Queued",
+      running: "Running",
+      waiting: "Waiting for your reply",
+      completed: "Completed",
+      failed: "Run failed",
+    },
     deleteChat: "Delete chat",
     deleteConfirm: (title) =>
       `Delete “${title}”? This will delete the conversation and its files. This action cannot be undone.`,
@@ -1821,7 +1981,19 @@ export const enUS: Translations = {
     connect: "Connect",
     modify: "Modify",
     reconnect: "Reconnect",
-    disconnect: "Disconnect",
+    addConnection: "Add connection",
+    reconnectForNotifications: "Reconnect for notifications",
+    unlinkMyAccount: "Unlink my account",
+    accountUnlinked: "Account unlinked",
+    channelAdministration: "Channel administration",
+    disableChannel: "Disable channel",
+    disableTitle: (name: string) => `Disable the ${name} channel?`,
+    disableDescription: (name: string) =>
+      `This stops the ${name} bot, removes its runtime configuration, and unlinks all accounts connected to it on this server.`,
+    adminSetupRequired: "Ask an administrator to configure this channel.",
+    providerListUnavailable: "Could not load the list of channels.",
+    connectionListUnavailable: "Could not load your connected accounts.",
+    runtimeSaved: "Channel settings saved",
     connected: "Connected",
     notConnected: "Not connected",
     pending: "Pending",
@@ -1906,6 +2078,8 @@ export const enUS: Translations = {
       copyFailed: "Could not copy. Select and copy the command above.",
       expiresAt: (time: string) => `Expires at ${time}`,
       waiting: (provider: string) => `Waiting for your message in ${provider}…`,
+      checkConnections:
+        "After sending the command, check your connections in Settings.",
       connected: (provider: string) => `${provider} is connected`,
       done: "Done",
       expired: "This binding code has expired.",
@@ -1930,7 +2104,6 @@ export const enUS: Translations = {
       wechat: "WeChat iLink messages through your DeerFlow bot.",
       wecom: "WeCom messages through your DeerFlow AI bot.",
     },
-    connectedAs: (name: string) => `Connected as ${name}.`,
     scheduledUpdates: {
       supported:
         "Scheduled task updates: supported; manage in Notification settings",
@@ -2141,6 +2314,35 @@ export const enUS: Translations = {
     title: "Context window",
     badgeAriaLabel: (percentage: string) =>
       `Context window ${percentage}% full`,
+    breakdownTitle: "Context composition",
+    ringAriaLabel: (percentage: string) =>
+      `Context composition, ${percentage}% of the window used`,
+    ringAriaLabelNoWindow: (tokens: string) =>
+      `Context composition, ${tokens} ${tokens === "1" ? "token" : "tokens"} used`,
+    ringAriaLabelEmpty: "Context composition, no data yet",
+    usedOfWindow: (used: string, total: string) => `${used} of ${total} used`,
+    usedOnly: (used: string) =>
+      `${used} ${used === "1" ? "token" : "tokens"} used`,
+    remaining: (remaining: string) => `${remaining} remaining`,
+    shareOfWindow: "Share of the context window",
+    shareOfUsed: "Share of the tokens used",
+    empty: "No composition data yet. Send a message and it will be captured.",
+    categories: {
+      systemPrompt: "System prompt",
+      tools: "Tools",
+      skills: "Skills",
+      memoryContext: "Memory & context",
+      conversation: "Conversation",
+    },
+    subcategories: {
+      builtinTools: "Built-in",
+      mcpTools: "MCP",
+      memory: "Memory",
+      taskState: "Task state",
+      otherInjection: "System extras",
+      conversationMessages: "Messages",
+      toolResults: "Tool results",
+    },
   },
 
   // Shortcuts

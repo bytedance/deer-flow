@@ -3,6 +3,7 @@ import logging
 
 from langchain.tools import tool
 
+from deerflow.community.fetch_signals import coerce_max_chars, truncate_markdown
 from deerflow.community.provider_credentials import resolve_api_key
 from deerflow.community.url_safety import validate_delegated_backend_url, validate_public_http_url
 from deerflow.config import get_app_config
@@ -43,6 +44,14 @@ def _coerce_timeout(value: object, default: int) -> float:
         except ValueError:
             logger.warning("Crawl4AI web_fetch: invalid timeout %r in config; using %ss", value, default)
     return float(default)
+
+
+def _coerce_max_chars(value: object) -> int:
+    return coerce_max_chars(value, provider_name="Crawl4AI", log=logger)
+
+
+def _truncate(markdown: str, max_chars: int) -> str:
+    return truncate_markdown(markdown, max_chars)
 
 
 def _coerce_bool(value: object, default: bool) -> bool:
@@ -135,7 +144,7 @@ async def web_fetch_tool(url: str) -> str:
         if markdown.startswith("Error:"):
             return markdown
 
-        return markdown[:4096]
+        return _truncate(markdown, _coerce_max_chars(cfg.get("max_chars") if cfg is not None else None))
 
     except Exception as e:
         logger.error(f"Error in web_fetch_tool: {e}")

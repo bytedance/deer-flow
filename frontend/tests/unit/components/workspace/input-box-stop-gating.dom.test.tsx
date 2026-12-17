@@ -8,6 +8,7 @@ import {
   waitFor,
 } from "@testing-library/react";
 import type { ReactNode } from "react";
+import { toast } from "sonner";
 
 import { PromptInputProvider } from "@/components/ai-elements/prompt-input";
 import { InputBox } from "@/components/workspace/input-box";
@@ -15,6 +16,10 @@ import { ThreadContext } from "@/components/workspace/messages/context";
 import { AuthProvider } from "@/core/auth/AuthProvider";
 import { DEFAULT_LOCALE } from "@/core/i18n";
 import { I18nProvider } from "@/core/i18n/context";
+import {
+  buildComposerDraftKey,
+  writeComposerDraft,
+} from "@/core/threads/composer-draft";
 
 rs.mock("next/navigation", () => ({
   useRouter: () => ({ push: rs.fn(), replace: rs.fn(), refresh: rs.fn() }),
@@ -28,6 +33,16 @@ rs.mock("@/core/models/hooks", () => ({
   useModels: () => ({
     models: [],
     tokenUsageEnabled: false,
+    isLoading: false,
+    isFetching: false,
+    error: null,
+    refetch: rs.fn(),
+  }),
+}));
+
+rs.mock("@/core/skills/hooks", () => ({
+  useSkills: () => ({
+    skills: [],
     isLoading: false,
     isFetching: false,
     error: null,
@@ -51,7 +66,11 @@ function renderComposer({
 }: {
   canStopStreaming?: boolean;
   onStop: () => void;
-  onBusySubmit?: (text: string, mode: "queue" | "steer") => Promise<unknown>;
+  onBusySubmit?: (
+    text: string,
+    mode: "queue" | "steer",
+    files: File[],
+  ) => Promise<unknown>;
   canCreateRuns?: boolean;
 }) {
   const queryClient = new QueryClient({
@@ -94,9 +113,82 @@ function renderComposer({
 afterEach(() => {
   rs.restoreAllMocks();
   cleanup();
+  window.sessionStorage.clear();
 });
 
 describe("InputBox stop gating (runs:cancel)", () => {
+  it("blocks a saved unfinished template from being queued during a run", async () => {
+    const text = "Research [topic]";
+    writeComposerDraft(
+      window.sessionStorage,
+      buildComposerDraftKey({ userId: "user-1", threadId: "thread-1" }),
+      {
+        text,
+        skillName: null,
+        suggestionPlaceholder: { start: 9, end: 16, text: "[topic]" },
+      },
+    );
+    const warn = rs.spyOn(toast, "warning");
+    const onBusySubmit = rs.fn().mockResolvedValue({});
+    renderComposer({ onStop: rs.fn(), onBusySubmit });
+    const input = screen.getByRole<HTMLTextAreaElement>("textbox");
+    const send = screen.getByRole("button", { name: "Send update" });
+    await waitFor(() => expect(input.value).toBe(text));
+
+    fireEvent.click(send);
+    await waitFor(() =>
+      expect(warn).toHaveBeenCalledWith(
+        "Replace the suggestion placeholder before sending.",
+      ),
+    );
+    expect(onBusySubmit).not.toHaveBeenCalled();
+    expect(input.value).toBe(text);
+
+    const manualText = "Keep [topic] as a literal field.";
+    fireEvent.change(input, { target: { value: manualText } });
+    fireEvent.click(send);
+    await waitFor(() =>
+      expect(onBusySubmit).toHaveBeenCalledWith(manualText, "queue", []),
+    );
+  });
+
+  it("queues a file-only draft and keeps the file if the send fails", async () => {
+    rs.spyOn(URL, "createObjectURL").mockReturnValue("blob:attachment");
+    rs.spyOn(URL, "revokeObjectURL").mockImplementation(() => undefined);
+    const onBusySubmit = rs
+      .fn()
+      .mockRejectedValueOnce(new Error("offline"))
+      .mockResolvedValueOnce({});
+    const { container } = renderComposer({ onStop: rs.fn(), onBusySubmit });
+    const file = new File(["test"], "screenshot.png", { type: "image/png" });
+    fireEvent.change(container.querySelector('input[type="file"]')!, {
+      target: { files: [file] },
+    });
+
+    const send = screen.getByRole("button", { name: "Send update" });
+    expect(send).toHaveProperty("disabled", false);
+    fireEvent.click(send);
+    await waitFor(() =>
+      expect(onBusySubmit).toHaveBeenNthCalledWith(1, "", "queue", [file]),
+    );
+    await waitFor(() => expect(send).toHaveProperty("disabled", false));
+    expect(
+      screen.getByRole("button", { name: "Remove attachment: screenshot.png" }),
+    ).toBeTruthy();
+
+    fireEvent.click(send);
+    await waitFor(() =>
+      expect(onBusySubmit).toHaveBeenNthCalledWith(2, "", "queue", [file]),
+    );
+    await waitFor(() =>
+      expect(
+        screen.queryByRole("button", {
+          name: "Remove attachment: screenshot.png",
+        }),
+      ).toBeNull(),
+    );
+  });
+
   it("keeps update sending separate from Stop and preserves a rejected draft", async () => {
     const onStop = rs.fn();
     const onBusySubmit = rs
@@ -108,7 +200,7 @@ describe("InputBox stop gating (runs:cancel)", () => {
     fireEvent.change(input, { target: { value: "Include 2025" } });
     fireEvent.click(screen.getByRole("button", { name: "Send update" }));
     await waitFor(() =>
-      expect(onBusySubmit).toHaveBeenCalledWith("Include 2025", "queue"),
+      expect(onBusySubmit).toHaveBeenCalledWith("Include 2025", "queue", []),
     );
     await waitFor(() =>
       expect(
@@ -160,27 +252,14 @@ describe("InputBox stop gating (runs:cancel)", () => {
 
   it("keeps stop enabled for an unresolved permission list (default)", () => {
     const onStop = rs.fn();
-    const { container } = renderComposer({ onStop });
+    renderComposer({ onStop });
 
-    const submit = getSubmitButton(container);
-    expect(submit.disabled).toBe(false);
+    const stop = screen.getByRole<HTMLButtonElement>("button", {
+      name: "Stop current task",
+    });
+    expect(stop.disabled).toBe(false);
 
-    fireEvent.click(submit);
+    fireEvent.click(stop);
     expect(onStop).toHaveBeenCalledTimes(1);
-  });
-
-  it("keeps the base Submit accessible name when stop is not denied", () => {
-    // Regression: passing an explicitly-undefined aria-label clobbered
-    // PromptInputSubmit's default aria-label="Submit" via JSX spread,
-    // stripping the submit control's accessible name in every
-    // non-denied state (e2e locates the button by that name). Query by
-    // role + name so the assertion resolves the accessible name the
-    // same way e2e and assistive tech do, not via the raw attribute.
-    renderComposer({ onStop: rs.fn() });
-
-    // getByRole throws when no button exposes the "Submit" accessible
-    // name, which is exactly the regression being guarded.
-    const submit = screen.getByRole("button", { name: "Submit" });
-    expect(submit.tagName).toBe("BUTTON");
   });
 });

@@ -64,3 +64,13 @@ test.each([
     conversationLink({ assistant_id: assistantId, thread_id: "thread/a #?%" }),
   ).toBe(expected);
 });
+
+test.each([
+  ["waiting_for_input", "Waiting for input"],
+  ["unrecognized", enUS.usage.unknownStatus],
+])("shows the correct label for run status %s", (status, label) => {
+  render(
+    <UsageRuns runs={[{ ...run, status }]} locale="en-US" text={enUS.usage} />,
+  );
+  expect(screen.getByText(label)).toBeTruthy();
+});

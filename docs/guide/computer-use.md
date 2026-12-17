@@ -1,0 +1,168 @@
+# Computer Use
+
+DeerFlow includes an optional, per-thread Computer Use sidecar (`computer_use`) that lets the lead agent observe and operate desktop applications through either an external isolated desktop runtime or a local bounded driver. It is disabled by default and installs nothing until an operator opts in.
+
+## Enabling Computer Use
+
+Computer Use requires three deployment prerequisites before any desktop action or session tool is registered:
+
+1. Enable `computer_use.enabled: true` in `config.yaml` and configure a backend (`remote_cua` or `local_cua_driver`).
+2. Enable `hitl_approval.enabled: true` and list `computer_session_start` in `hitl_approval.always_ask_tools` (and `computer_install` as well when `computer_use.local_driver.allow_agent_install: true`).
+3. Run a single Gateway process (`GATEWAY_WORKERS=1`, `WEB_CONCURRENCY` unset or `1`, and `deployment.multi_instance: false`). Desktop sessions and consent leases are process-local.
+
+To avoid an approval prompt on every observation or input step while still requiring explicit human consent to start a session, add the non-consent tools to `hitl_approval.allow_tools`:
+
+```yaml
+hitl_approval:
+  enabled: true
+  always_ask_tools:
+    - computer_session_start
+    # Add computer_install too when local_driver.allow_agent_install is true.
+  allow_tools:
+    - computer_setup_status
+    - computer_observe
+    - computer_click
+    - computer_type
+    - computer_key
+    - computer_scroll
+    - computer_drag
+    - computer_request_takeover
+    - computer_session_close
+
+computer_use:
+  enabled: true
+  backend: remote_cua
+  idle_timeout_seconds: 900
+  lease:
+    default_ttl_minutes: 15
+    max_ttl_minutes: 60
+  remote:
+    base_url: https://desktop.internal:3211
+    token: $CUA_ENV_TOKEN
+```
+
+A tool name cannot appear in both `allow_tools` and `always_ask_tools`. When `computer_use.enabled: true` but a prerequisite is missing, DeerFlow registers only the read-only `computer_setup_status` tool so the agent can report what needs to be configured.
+
+Custom agents with an explicit `tool_groups` allowlist must include `computer` to receive Computer Use tools. Subagents, bootstrap runs, embedded `DeerFlowClient` runs, and HITL-disabled resume escape runs never receive Computer Use tools.
+
+## Backends
+
+### Remote desktop runtime (`remote_cua`)
+
+`remote_cua` connects over HTTP(S) to an operator-supplied isolated desktop runtime such as `cua-spacesd`.
+
+- **Call surface**: DeerFlow calls only `GET /health` and `POST`/`DELETE /mcp` using driver-level tools (`list_windows`, `get_window_state`, `get_desktop_state`, `click`, `type_text`, `press_key`, `scroll`, `drag`).
+- **Runtime scope**: `cua-spacesd` itself also exposes `Process` and `Filesystem` services on the same port and bearer token. The shell-less property comes from DeerFlow's call surface rather than the runtime disabling those services; keep the bearer token (`computer_use.remote.token`) strictly on the Gateway and never expose it to users or sandbox code.
+- **Single-conversation capacity**: One `remote.base_url` endpoint serves at most one active conversation at a time. A second conversation trying to start a session on the same endpoint receives `CAPACITY_EXHAUSTED`.
+- **Shared-desktop state warning**: In multi-user deployments, any login session or application state left inside a remote desktop remains visible to the next conversation that acquires that endpoint unless the operator resets the desktop between sessions. Operators should decide whether to dedicate or reset remote desktops before enabling `remote_cua` for multiple users.
+- **Transport security**: Non-loopback plain `http://` URLs are blocked unless `computer_use.remote.allow_insecure_http: true` is explicitly set for a trusted private network.
+
+### Local host driver (`local_cua_driver`)
+
+`local_cua_driver` drives applications on the Gateway host through the pinned MIT `cua-driver` runtime and is strictly fail-closed:
+
+- **Single-user local mode only**: Refused in production (`DEER_FLOW_ENV`/`ENVIRONMENT` set to `prod` or `production`), refused whenever authentication is enabled (`DEER_FLOW_AUTH_DISABLED=1` is required), and refused in multi-worker / multi-instance deployments. Caller identity or admin role never relaxes this gate.
+- **Installation paths**: Install the pinned `cua-driver` wheel either through the capabilities installation API (`POST /api/capabilities/installations` with `plugin_id: "computer-use"`) or by approving `computer_install` when `local_driver.allow_agent_install: true`.
+- **Offline / air-gapped installation**: Set `DEER_FLOW_CUA_DRIVER_WHEEL_PATH` to an absolute path to the pinned wheel file. Offline installation performs no network requests and still verifies the pinned byte size and SHA-256 digest before extracting.
+- **Bounded application allowlist**: Every local session generates a per-session capability manifest (`version: 3`, `launch: false`, `desktop.display: false`) restricted to the `bundle_id` or absolute `executable` entries in `computer_use.local_driver.apps`, launched with `EmbeddedPermissionMode.BOUNDED` (equivalent to `CUA_DRIVER_PERMISSION_MODE=bounded`).
+- **Telemetry**: The embedded driver child process is started with `CUA_DRIVER_RS_TELEMETRY_ENABLED=false`.
+- **macOS permissions**: On macOS, grant **Accessibility** and **Screen Recording** permissions to the DeerFlow host process. `computer_setup_status` reports both permission states when the driver is installed.
+- **No remote live stream**: `local_cua_driver` does not expose `/api/threads/{thread_id}/computer/stream`; human takeover uses the host desktop directly.
+
+Do not expose raw `cua-driver mcp` as an MCP server in multi-user deployments: doing so bypasses DeerFlow's consent leases, controller arbitration, and screenshot isolation. Gateway logs a warning when raw `cua-driver` MCP entries are detected outside single-user local mode.
+
+## Deployment Modes and Example Workflow
+
+### Remote Mode vs. Local Mode
+
+- **Remote mode (`remote_cua`)**: Intended for hosted or Docker Compose deployments where the Gateway controls an operator-provisioned remote desktop runtime over HTTPS. Because one endpoint serves one active conversation at a time and retains application/login state inside the desktop environment, operators should isolate desktops per user or reset desktop state between sessions/users.
+- **Local mode (`local_cua_driver`)**: Restricted to single-user, native, unauthenticated deployments (`DEER_FLOW_AUTH_DISABLED=1`, non-production, single Gateway worker) controlling allowlisted applications directly on the Gateway host desktop.
+
+### Example Operational Flow
+
+1. **Start and approve a session**: Ask the agent to edit a document on the remote desktop. The agent calls `computer_session_start`, pausing for explicit human approval of the requested scope (`full`) and TTL lease.
+2. **Inspect and act**: Once approved, the agent calls `computer_observe` and targeted `computer_click` / `computer_type` / `computer_key` tools while the user monitors the live stream (`/api/threads/{thread_id}/computer/stream`).
+3. **Manual takeover and hand-back**: When the workflow hits a login prompt or MFA challenge, the agent calls `computer_request_takeover`, pausing the run. The user sends `takeover` over the live stream to take desktop control, completes the manual step, sends `release` (returning the controller to `idle`), and replies in chat so the agent re-observes and continues.
+4. **End the session**: When editing finishes—or immediately if the user wants to halt automation—the agent calls `computer_session_close` or the user revokes the lease via `DELETE /api/threads/{thread_id}/computer/session`, terminating the stream (`4410`) and stopping all desktop input.
+
+## Tools, Leases, and Takeover
+
+Issue one `computer_*` tool call at a time; concurrent calls in the same turn receive `CONTROLLER_BUSY`.
+
+| Tool | Risk tier | Purpose |
+| --- | --- | --- |
+| `computer_setup_status` | Read-only | Inspect configuration, blockers, driver installation, macOS permissions, and active session status |
+| `computer_session_start` | Consent (`always_ask_tools`) | Request a human-approved time-bounded lease (`full` or `observe_only`) |
+| `computer_install` | Consent (`always_ask_tools`, optional) | Install the pinned local `cua-driver` wheel in single-user local mode |
+| `computer_observe` | Read / transient capture | List on-screen windows or inspect one window's accessibility tree and optional screenshot |
+| `computer_click` | Act (`full` lease) | Click an element by `element_index` or pixel coordinates `(x, y)` |
+| `computer_type` | Act (`full` lease) | Type text into an element or focused window (never passwords or secrets) |
+| `computer_key` | Act (`full` lease) | Send a key press with optional `cmd`/`ctrl`/`alt`/`shift` modifiers |
+| `computer_scroll` | Act (`full` lease) | Scroll a window, element, or coordinate |
+| `computer_drag` | Act (`full` lease) | Drag between pixel coordinates (requires a screenshot snapshot) |
+| `computer_request_takeover` | Handoff | Pause the run and ask the user to complete a manual step (such as login, MFA, or CAPTCHA) |
+| `computer_session_close` | Lifecycle | Close the active desktop session immediately (idempotent) |
+
+### Consent leases and revocation
+
+Every lease defaults to `computer_use.lease.default_ttl_minutes` (15 minutes) and is hard-capped at `computer_use.lease.max_ttl_minutes` (60 minutes), including edits made on the approval card. A session ends through five paths:
+
+1. Lease TTL or idle timeout (`idle_timeout_seconds`) expires.
+2. The agent calls `computer_session_close`.
+3. The user revokes the session via `DELETE /api/threads/{thread_id}/computer/session`.
+4. The thread is deleted (`DELETE /api/threads/{thread_id}`).
+5. Gateway shuts down.
+
+### Controller arbitration and human takeover
+
+Each session tracks a single controller (`idle`, `agent`, or `human`) and a monotonic snapshot `epoch`:
+
+- `agent` control is held only during a single `computer_*` tool call, so the desktop returns to `idle` while waiting for HITL approval or model reasoning.
+- While `human` holds control via `/computer/stream`, any agent observation or action fails with `CONTROLLER_BUSY`.
+- Calling `computer_request_takeover` pauses the run via `human_input_request` (`goto=END`), records the takeover request, and bumps `epoch` so prior snapshots become stale (`STALE_SNAPSHOT`). The takeover request clears when the user replies to start the next turn, takes control over WebSocket, or closes the session.
+- Releasing human control (or disconnecting the WebSocket) returns the controller to `idle` (never directly to `agent`) and bumps `epoch`, requiring a fresh `computer_observe` before the next action.
+- If a desktop write action (`computer_click`, `computer_type`, `computer_key`, `computer_scroll`, or `computer_drag`) times out or loses contact with the backend, the session bumps `epoch` to invalidate the snapshot and returns `outcome_unknown: true`, requiring a fresh `computer_observe` before deciding whether to retry.
+
+In Phase 1, `computer_request_takeover` pauses the run by emitting a structured `human_input_request` (`source: "computer_takeover"`). WebSocket `takeover` and `release` only hand over and return desktop control state; after completing the manual step, the user still chooses `Done` or sends the next chat reply to trigger the subsequent agent run. If a client does not render a specialized card for that source, the turn still ends with `Waiting for the user to take control of the desktop.` and any normal user reply starts the next turn and clears `takeover_reason`. A dedicated takeover UI card and embedded live desktop viewer panel are planned for Phase 2.
+
+## Data Handling and Isolation
+
+- Accessibility text, window titles, application names, raw screenshot bytes, and upstream snapshot IDs stay strictly in process-local session memory. They are never returned in `ToolMessage` content or artifacts, never written to checkpoints, run journals, outputs, or share snapshots.
+- `ComputerObservationMiddleware` injects only the current turn's observation text and up to `observation.max_frames` (1 or 2) transient PNG screenshots as a hidden (`hide_from_ui: true`) `HumanMessage` inside the model request.
+- Tracing never records that injected message. The LangSmith and Langfuse callbacks drop it from model inputs. Monocle records `message.content` inside the model client, so DeerFlow records no Monocle span for a model call that carries an observation; other model calls are still traced. If the installed `monocle_apptrace` version cannot be guarded, Monocle setup fails while `computer_use.enabled` is true.
+- Models without `supports_vision: true` and Codex Responses models (`_llm_type == "codex-responses"`) never capture or receive image blocks; `computer_observe` reports `screenshot: "unavailable_model"`.
+- Because `computer_type` arguments are recorded in the tool call (and therefore in checkpoints and approval cards), never type passwords, passkeys, or secrets with `computer_type`; call `computer_request_takeover` instead.
+
+## Live Stream Protocol (`/api/threads/{thread_id}/computer/stream`)
+
+Available for `remote_cua` sessions when `computer_use.stream.enabled: true`. At most one viewer may attach to a session at a time (a second viewer receives close code `4409`). Frames are delivered as raw binary PNG bytes without transcoding.
+
+| Direction | Message | Notes |
+| --- | --- | --- |
+| Server → Client | `{"type": "hello", "backend", "controller", "human_input", "lease_expires_in_seconds", "takeover_requested", "takeover_reason"}` | First message after accept |
+| Server → Client | `{"type": "frame_format", "mime": "image/png"}` | Sent before the first frame and if the MIME type changes |
+| Server → Client | Binary frame | Raw PNG image bytes from the backend |
+| Server → Client | `{"type": "control", "controller": "idle"\|"agent"\|"human", "you": bool}` | Sent on controller state or owner change |
+| Server → Client | `{"type": "takeover_requested", "reason": str}` / `{"type": "takeover_cleared"}` | Deduplicated edge-triggered takeover notifications |
+| Server → Client | `{"type": "input_rejected", "reason": "CONTROLLER_BUSY"\|"NOT_CONTROLLER"\|"NO_FRAME"\|"INVALID"\|"BACKEND_ERROR"\|"UNSUPPORTED"}` | Rejected takeover or input event |
+| Server → Client | `{"type": "closed", "reason": "SESSION_ENDED"}` | Followed by WebSocket close code `4410` |
+| Client → Server | `{"type": "takeover"}` / `{"type": "release"}` | Acquire or release human control |
+| Client → Server | `{"type": "click", "nx": 0..1, "ny": 0..1, "button": "left"\|"right"\|"middle", "count": 1..3}` | Normalized against the latest frame dimensions |
+| Client → Server | `{"type": "scroll", "nx": 0..1, "ny": 0..1, "direction": "up"\|"down"\|"left"\|"right", "amount": 1..20}` | Normalized against the latest frame dimensions |
+| Client → Server | `{"type": "key", "key": "<1..32 chars>", "modifiers": ["cmd"\|"ctrl"\|"alt"\|"shift", ...]}` | Sent while holding human control |
+| Client → Server | `{"type": "text", "text": "<1..2000 chars>"}` | Sent while holding human control; never logged or persisted |
+
+Session status and immediate user revocation are also exposed over HTTP:
+
+- `GET /api/threads/{thread_id}/computer/session` — returns active session metadata without exposing screen content or runtime credentials.
+- `DELETE /api/threads/{thread_id}/computer/session` — immediately closes any active desktop session for that thread.
+
+## Licences and Packaging Policy
+
+| Component | Licence | DeerFlow policy |
+| --- | --- | --- |
+| `cua-driver` (Rust binary and Python SDK) | MIT | Optional. Downloaded on demand from PyPI at a pinned version with a pinned SHA-256; never bundled into DeerFlow packages or images. |
+| `cua-spacesd`, `cua-relay`, `cua-spaces*`, `cua-media-*`, the Spaces viewer | FSL-1.1-MIT (source-available, not open source) | Never vendored, installed or redistributed by DeerFlow. An operator may supply it as an external runtime; DeerFlow only speaks HTTP to it. |
+| `cua-perception` model assets (OmniParser, AGPL-3.0-only), `libs/python/som` / `cua-som` (AGPL-3.0-or-later) | AGPL-3.0 | Excluded. DeerFlow never calls `install_extension` or `parse_visual_regions`, and no such package is in the lockfile or images. |
+
+`cua-sandbox` is not used (it pins `grpcio==1.78.0`, which conflicts with the `1.81.1` version locked in this repository), so the `remote_cua` backend communicates directly over `httpx`.

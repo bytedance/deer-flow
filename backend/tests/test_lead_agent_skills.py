@@ -271,6 +271,7 @@ def test_make_lead_agent_empty_skills_passed_correctly(monkeypatch):
 
     class MockModelConfig:
         supports_thinking = False
+        fallbacks: list[str] = []
 
     mock_app_config = MagicMock()
     # make_lead_agent freezes the delta snapshot frequency from the app config;
@@ -321,7 +322,7 @@ def test_make_lead_agent_custom_skill_allowlist_does_not_activate_tool_policy(mo
     # make_lead_agent freezes the delta snapshot frequency from the app config;
     # a bare MagicMock attribute cannot survive the freeze's positivity check.
     mock_app_config.database.checkpoint_delta.snapshot_frequency = 10
-    mock_app_config.get_model_config.return_value = SimpleNamespace(supports_thinking=False, supports_vision=False)
+    mock_app_config.get_model_config.return_value = SimpleNamespace(supports_thinking=False, supports_vision=False, fallbacks=[])
     mock_app_config.tool_search.enabled = True
     mock_app_config.skills.container_path = "/mnt/skills"
     mock_app_config.skills.deferred_discovery = True  # describe_skill will be added
@@ -355,7 +356,7 @@ def test_make_lead_agent_all_legacy_skills_preserve_all_tools(monkeypatch):
     # make_lead_agent freezes the delta snapshot frequency from the app config;
     # a bare MagicMock attribute cannot survive the freeze's positivity check.
     mock_app_config.database.checkpoint_delta.snapshot_frequency = 10
-    mock_app_config.get_model_config.return_value = SimpleNamespace(supports_thinking=False, supports_vision=False)
+    mock_app_config.get_model_config.return_value = SimpleNamespace(supports_thinking=False, supports_vision=False, fallbacks=[])
     monkeypatch.setattr(lead_agent_module, "get_app_config", lambda: mock_app_config)
 
     agent_kwargs = lead_agent_module.make_lead_agent({"configurable": {"agent_name": "test"}})
@@ -411,7 +412,7 @@ def test_make_lead_agent_passive_empty_skill_policy_preserves_mcp_and_other_tool
     # make_lead_agent freezes the delta snapshot frequency from the app config;
     # a bare MagicMock attribute cannot survive the freeze's positivity check.
     mock_app_config.database.checkpoint_delta.snapshot_frequency = 10
-    mock_app_config.get_model_config.return_value = SimpleNamespace(supports_thinking=False, supports_vision=False)
+    mock_app_config.get_model_config.return_value = SimpleNamespace(supports_thinking=False, supports_vision=False, fallbacks=[])
     mock_app_config.tool_search.enabled = True
     mock_app_config.tool_search.auto_promote_top_k = 3
     mock_storage = SimpleNamespace(load_skills=lambda *, enabled_only: [_make_skill("example-safe-skill", [])])
@@ -460,7 +461,7 @@ def test_default_lead_agent_does_not_apply_installed_skill_allowlists(monkeypatc
     # make_lead_agent freezes the delta snapshot frequency from the app config;
     # a bare MagicMock attribute cannot survive the freeze's positivity check.
     mock_app_config.database.checkpoint_delta.snapshot_frequency = 10
-    mock_app_config.get_model_config.return_value = SimpleNamespace(supports_thinking=False, supports_vision=False)
+    mock_app_config.get_model_config.return_value = SimpleNamespace(supports_thinking=False, supports_vision=False, fallbacks=[])
     mock_app_config.tool_search.enabled = True
     mock_app_config.skills.container_path = "/mnt/skills"
     mock_app_config.skills.deferred_discovery = True
@@ -492,7 +493,7 @@ def test_make_lead_agent_fails_closed_when_skill_policy_load_fails(monkeypatch):
     # make_lead_agent freezes the delta snapshot frequency from the app config;
     # a bare MagicMock attribute cannot survive the freeze's positivity check.
     mock_app_config.database.checkpoint_delta.snapshot_frequency = 10
-    mock_app_config.get_model_config.return_value = SimpleNamespace(supports_thinking=False, supports_vision=False)
+    mock_app_config.get_model_config.return_value = SimpleNamespace(supports_thinking=False, supports_vision=False, fallbacks=[])
 
     def fail_storage(*args, **kwargs):
         raise RuntimeError("skill storage unavailable")
@@ -540,7 +541,7 @@ def test_make_lead_agent_drops_update_agent_on_github_channel(monkeypatch):
     # make_lead_agent freezes the delta snapshot frequency from the app config;
     # a bare MagicMock attribute cannot survive the freeze's positivity check.
     mock_app_config.database.checkpoint_delta.snapshot_frequency = 10
-    mock_app_config.get_model_config.return_value = SimpleNamespace(supports_thinking=False, supports_vision=False)
+    mock_app_config.get_model_config.return_value = SimpleNamespace(supports_thinking=False, supports_vision=False, fallbacks=[])
     monkeypatch.setattr(lead_agent_module, "get_app_config", lambda: mock_app_config)
 
     # ``channel_name`` is plumbed onto run_context by ChannelManager and
@@ -579,7 +580,7 @@ def test_make_lead_agent_keeps_update_agent_on_non_webhook_channels(monkeypatch)
     # make_lead_agent freezes the delta snapshot frequency from the app config;
     # a bare MagicMock attribute cannot survive the freeze's positivity check.
     mock_app_config.database.checkpoint_delta.snapshot_frequency = 10
-    mock_app_config.get_model_config.return_value = SimpleNamespace(supports_thinking=False, supports_vision=False)
+    mock_app_config.get_model_config.return_value = SimpleNamespace(supports_thinking=False, supports_vision=False, fallbacks=[])
     monkeypatch.setattr(lead_agent_module, "get_app_config", lambda: mock_app_config)
 
     # No channel set — equivalent to a chat-UI or direct invocation.
@@ -589,3 +590,68 @@ def test_make_lead_agent_keeps_update_agent_on_non_webhook_channels(monkeypatch)
     # Explicit non-webhook channel — telegram is interactive/trusted-by-operator.
     kwargs_tg = lead_agent_module.make_lead_agent({"configurable": {"agent_name": "test"}, "context": {"channel_name": "telegram"}})
     assert "update_agent" in [t.name for t in kwargs_tg["tools"]]
+
+
+def test_make_lead_agent_keeps_lead_skill_policy_empty_when_delegating(monkeypatch):
+    from unittest.mock import MagicMock
+
+    from deerflow.agents.lead_agent import agent as lead_agent_module
+    from deerflow.config.app_config import LlmCallConfig
+    from deerflow.sandbox.middleware import SandboxMiddleware
+
+    monkeypatch.setattr(lead_agent_module, "_resolve_model_name", lambda x=None, **kwargs: "default-model")
+    monkeypatch.setattr(lead_agent_module, "create_chat_model", lambda **kwargs: "model")
+    monkeypatch.setattr(lead_agent_module, "create_agent", lambda **kwargs: kwargs)
+    monkeypatch.setattr(
+        lead_agent_module,
+        "load_agent_config",
+        lambda x, *, user_id=None: AgentConfig(
+            name="orchestrator",
+            skills=[],
+            allowed_subagents=["specialist"],
+        ),
+    )
+    monkeypatch.setattr("deerflow.tools.get_available_tools", lambda **kwargs: [NamedTool("task"), NamedTool("bash")])
+
+    mock_app_config = MagicMock()
+    mock_app_config.llm_call = LlmCallConfig()
+    mock_app_config.database.checkpoint_delta.snapshot_frequency = 10
+    mock_app_config.database.checkpoint_channel_mode = "full"
+    mock_app_config.get_model_config.return_value = SimpleNamespace(supports_thinking=False, supports_vision=False, fallbacks=[])
+    mock_app_config.authorization.enabled = False
+    mock_app_config.pii_redaction.enabled = False
+    mock_app_config.verification.receipts_enabled = False
+    mock_app_config.verification.receipts_render_mode = "delegation_only"
+    mock_app_config.tool_artifacts.enabled = False
+    mock_app_config.guardrails.enabled = False
+    mock_app_config.read_before_write.enabled = False
+    mock_app_config.harness_guard.enabled = False
+    mock_app_config.tool_progress.enabled = False
+    mock_app_config.token_usage.enabled = False
+    mock_app_config.token_budget.enabled = False
+    mock_app_config.loop_detection.enabled = False
+    mock_app_config.safety_finish_reason.enabled = False
+    mock_app_config.memory.enabled = False
+    mock_app_config.memory.mode = "auto"
+    mock_app_config.summarization.enabled = False
+    mock_app_config.tool_search.enabled = False
+    mock_app_config.skills.container_path = "/mnt/skills"
+    mock_app_config.skills.deferred_discovery = True
+    monkeypatch.setattr(lead_agent_module, "get_app_config", lambda: mock_app_config)
+    monkeypatch.setattr(lead_agent_module, "_load_enabled_available_skills", lambda available_skills, **kwargs: [])
+
+    captured_prompt_skills = []
+
+    def mock_apply_prompt_template(**kwargs):
+        captured_prompt_skills.append((kwargs.get("available_skills"), kwargs.get("skill_names")))
+        return "lean_orchestrator_prompt"
+
+    monkeypatch.setattr(lead_agent_module, "apply_prompt_template", mock_apply_prompt_template)
+
+    agent_kwargs = lead_agent_module.make_lead_agent({"configurable": {"agent_name": "orchestrator", "subagent_enabled": True}})
+
+    assert captured_prompt_skills == [(set(), None)]
+    assert "describe_skill" not in [tool.name for tool in agent_kwargs["tools"]]
+    sandbox_mw = next(m for m in agent_kwargs["middleware"] if isinstance(m, SandboxMiddleware))
+    assert sandbox_mw._available_skills == set()
+    assert "task" in [tool.name for tool in agent_kwargs["tools"]]

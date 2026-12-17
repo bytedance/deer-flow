@@ -44,7 +44,8 @@ JS_TOKEN = re.compile(
     r"(?P<comment>//[^\n]*|/\*.*?\*/)"
     r"|(?P<string>'(?:\\.|[^'\\])*'|\"(?:\\.|[^\"\\])*\")"
     r"|(?P<template>`(?:\\.|[^`\\])*`)"
-    r"|(?P<regex>/(?:\\.|\[(?:\\.|[^\]\\])*\]|[^/\\\n])+/[a-z]*)"
+    # Reserve unescaped '[' for character classes so backtracking cannot reinterpret them as plain text.
+    r"|(?P<regex>/(?:\\.|\[(?:\\.|[^\]\\])*\]|[^\[/\\\n])+/[a-z]*)"
     r"|(?P<word>[$A-Za-z_][$\w]*)"
     r"|(?P<symbol>\.\.\.|===|!==|=>|==|!=|\S)",
     re.DOTALL,

@@ -2,11 +2,19 @@
 
 from __future__ import annotations
 
+import asyncio
+import os
+from pathlib import Path
 from unittest.mock import AsyncMock
+from uuid import uuid4
 
 import pytest
+from deerflow_extension_api import ExtensionRuntimeDeps
 from langgraph.store.memory import InMemoryStore
+from sqlalchemy import text
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+from support.postgres import asyncpg_test_url
+from support.scaling import LINEAR_LIMIT, growth
 
 from deerflow.persistence.thread_meta.memory import MemoryThreadMetaStore
 from deerflow.persistence.thread_meta.model import ThreadMetaRow
@@ -39,6 +47,26 @@ async def test_title_query_is_literal_unicode_and_precedes_pagination(threads):
 
 
 @pytest.mark.anyio
+async def test_search_routes_legacy_tui_threads_to_the_default_agent(threads):
+    from app.gateway.search_corpus import GatewaySearchCorpus
+
+    for thread_id, metadata in [
+        ("legacy", {"source": "tui"}),
+        ("custom", {}),
+        ("explicit-custom", {"source": "tui", "agent_name": "lead-agent"}),
+    ]:
+        await threads.create(thread_id, user_id="default", assistant_id="lead-agent", metadata=metadata)
+    await threads.create("other-owner", user_id="alice", assistant_id="lead-agent", metadata={"source": "tui"})
+
+    async def routes(owner):
+        corpus = GatewaySearchCorpus(threads, None, None, owner)
+        return {thread.thread_id: thread.agent_name for thread in await corpus.threads()}
+
+    assert await routes("default") == {"legacy": None, "custom": "lead-agent", "explicit-custom": "lead-agent"}
+    assert await routes("alice") == {"other-owner": "lead-agent"}
+
+
+@pytest.mark.anyio
 async def test_search_corpus_hides_internal_and_superseded_text_and_normalizes_ids(threads):
     from app.gateway.search_corpus import GatewaySearchCorpus
 
@@ -65,6 +93,21 @@ async def test_search_corpus_hides_internal_and_superseded_text_and_normalizes_i
 
 
 @pytest.mark.anyio
+async def test_search_corpus_excludes_coordination_threads_and_keeps_ordinary_prefixed_ids(threads):
+    from app.gateway.search_corpus import GatewaySearchCorpus
+
+    metadata = {"deerflow_origin": {"kind": "extension", "namespace": "native-coordination"}}
+    await threads.create("coord-worker-managed", user_id="alice", metadata=metadata)
+    await threads.create("coord-worker-chosen", user_id="alice")
+    corpus = GatewaySearchCorpus(threads, MemoryRunEventStore(), AsyncMock(), "alice")
+    assert [thread.thread_id for thread in await corpus.threads()] == ["coord-worker-chosen"]
+    managed = await corpus.thread("coord-worker-managed")
+    assert managed is not None and not await corpus.owns(managed)
+    assert await corpus.thread("coord-worker-chosen") is not None
+    assert await threads.get("coord-worker-managed", user_id="alice") is not None
+
+
+@pytest.mark.anyio
 async def test_message_window_finds_unloaded_history_and_rejects_hidden_target(threads):
     from app.gateway.search_corpus import GatewaySearchCorpus
 
@@ -85,16 +128,16 @@ async def test_message_window_finds_unloaded_history_and_rejects_hidden_target(t
     assert await GatewaySearchCorpus(threads, events, manager, "bob").around("t", "m-4", limit=3) is None
 
 
-@pytest.fixture
-async def index(tmp_path, monkeypatch):
-    from pathlib import Path
-
-    from deerflow_extension_api import ExtensionRuntimeDeps
-
+def make_index(monkeypatch, **options):
     monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "examples/deerflow-extension-workspace-search"))
     from deerflow_workspace_search.index import WorkspaceSearchIndex
 
-    instance = WorkspaceSearchIndex(path=str(tmp_path / "search.db"), wait_seconds=10)
+    return WorkspaceSearchIndex(**options)
+
+
+@pytest.fixture
+async def index(tmp_path, monkeypatch):
+    instance = make_index(monkeypatch, path=str(tmp_path / "search.db"), wait_seconds=10)
     await instance.start(ExtensionRuntimeDeps())
     yield instance
     await instance.stop()
@@ -109,6 +152,75 @@ def manager():
 
 async def put(events, thread_id, message_id, body, *, run_id="r", extra=None):
     return await events.put(thread_id=thread_id, run_id=run_id, event_type="llm.ai.response", category="message", content={"id": message_id, "type": "ai", "content": body, "additional_kwargs": extra or {}})
+
+
+@pytest.fixture
+async def postgres_workspace(monkeypatch):
+    from app.gateway.search_corpus import GatewaySearchCorpus
+
+    uri = os.environ.get("TEST_POSTGRES_URI")
+    if not uri:
+        pytest.skip("requires TEST_POSTGRES_URI")
+    schema = "workspace_search_" + uuid4().hex
+    engine = create_async_engine(asyncpg_test_url(uri), connect_args={"server_settings": {"search_path": f"{schema},public"}}, execution_options={"schema_translate_map": {None: schema}})
+    async with engine.begin() as conn:
+        await conn.execute(text(f'CREATE SCHEMA "{schema}"'))
+    index = make_index(monkeypatch, wait_seconds=30)
+    try:
+        await index.start(ExtensionRuntimeDeps(session_factory=async_sessionmaker(engine)))
+        threads = MemoryThreadMetaStore(InMemoryStore())
+        events = MemoryRunEventStore()
+        await threads.create("t", user_id="alice")
+        await put(events, "t", "only", "needle")
+        yield index, GatewaySearchCorpus(threads, events, manager(), "alice")
+    finally:
+        await index.stop()
+        async with engine.begin() as conn:
+            await conn.execute(text(f'DROP SCHEMA "{schema}" CASCADE'))
+        await engine.dispose()
+
+
+@pytest.mark.anyio
+async def test_postgres_concurrent_first_refresh_returns_one_hit(postgres_workspace):
+    from deerflow_workspace_search.index import WorkspaceSearchIndex
+
+    peer, corpus = postgres_workspace
+    scope = await corpus.threads()
+    writer = WorkspaceSearchIndex(wait_seconds=30)
+    sessions = async_sessionmaker(peer._engine, join_transaction_mode="create_savepoint")
+    await writer.start(ExtensionRuntimeDeps(session_factory=sessions))
+    try:
+        async with peer._engine.connect() as conn, asyncio.TaskGroup() as group:
+            sessions.configure(bind=conn)
+            async with conn.begin():
+                first = await writer.search(corpus, query="needle", threads=scope, limit=2)
+                assert [m.message_id for m in first.items] == ["only"]
+                concurrent = group.create_task(peer.search(corpus, query="needle", threads=scope, limit=2))
+                # Release the first commit only after PostgreSQL sees the peer waiting for it.
+                waiting = text("SELECT EXISTS (SELECT FROM pg_locks WHERE transactionid = pg_current_xact_id()::xid AND NOT granted)")
+                async with asyncio.timeout(10):
+                    while not await conn.scalar(waiting):
+                        await asyncio.sleep(0.01)
+        assert [m.message_id for m in concurrent.result().items] == ["only"]
+        cached = await peer.search(corpus, query="needle", threads=scope, limit=1)
+        assert [m.message_id for m in cached.items] == ["only"]
+        assert cached.cursor is None
+    finally:
+        await writer.stop()
+
+
+@pytest.mark.anyio
+async def test_postgres_repairs_duplicate_hits_at_unchanged_legacy_revision(postgres_workspace):
+    index, corpus = postgres_workspace
+    (thread,) = await corpus.threads()
+    (message,) = (await corpus.messages(thread, before_seq=None)).items
+    # Seed the two rows and raw host revision previously committed by racing gateways.
+    await index._replace(corpus.user_id, thread, await corpus.revision(thread), [message, message])
+    corpus.messages = AsyncMock(wraps=corpus.messages)
+    for _ in range(2):
+        page = await index.search(corpus, query="needle", threads=(thread,), limit=2)
+        assert [m.message_id for m in page.items] == ["only"]
+    corpus.messages.assert_awaited_once_with(thread, before_seq=None)
 
 
 @pytest.mark.anyio
@@ -270,11 +382,12 @@ def test_snippet_preserves_unicode_expansions_and_never_returns_markup():
 @pytest.mark.anyio
 async def test_search_projection_matches_chat_control_message_exclusions(index):
     from app.gateway.search_corpus import GatewaySearchCorpus
+    from deerflow.utils.messages import SYNTHETIC_HINT_MESSAGE_NAMES
 
     threads = MemoryThreadMetaStore(InMemoryStore())
     events = MemoryRunEventStore()
     await threads.create("t", user_id="alice")
-    for name in ("summary", "loop_warning", "todo_reminder", "todo_completion_reminder"):
+    for name in ("summary", "todo_reminder", "todo_completion_reminder", *sorted(SYNTHETIC_HINT_MESSAGE_NAMES)):
         await events.put(thread_id="t", run_id="r", event_type="llm.ai.response", category="message", content={"type": "ai", "id": name, "name": name, "content": "hidden marker"})
     await events.put(thread_id="t", run_id="r", event_type="llm.human.input", category="message", content={"type": "human", "id": "activation", "content": "<slash_skill_activation>hidden marker</slash_skill_activation>"})
     await events.put(thread_id="t", run_id="r", event_type="llm.human.input", category="message", content={"type": "human", "id": "upload", "content": "user text<current_uploads>hidden marker</current_uploads>"})
@@ -282,6 +395,41 @@ async def test_search_projection_matches_chat_control_message_exclusions(index):
     scope = await corpus.threads()
     assert not (await index.search(corpus, query="hidden marker", threads=scope, limit=20)).items
     assert (await index.search(corpus, query="user text", threads=scope, limit=20)).items[0].text == "user text"
+
+
+def _user_row(text: str) -> dict:
+    return {"event_type": "llm.human.input", "category": "message", "content": {"type": "human", "id": "u", "content": text}}
+
+
+# Each pair pins what the former ``re.sub`` with a ``</\1>`` backreference left.
+# A block ends only at the closing tag of its own name, and an opening whose
+# closing never comes stays in the text.
+@pytest.mark.parametrize(
+    ("text", "kept"),
+    [
+        ("<uploaded_files>a<current_uploads>b</uploaded_files>c</current_uploads>d", "c</current_uploads>d"),
+        ("<current_uploads>open <slash_skill_activation>s</slash_skill_activation>text", "<current_uploads>open text"),
+        ("x<uploaded_files>never<current_uploads>u</current_uploads>y", "x<uploaded_files>nevery"),
+        ("a<current_uploads>u</current_uploads>b<current_uploads>open", "ab<current_uploads>open"),
+    ],
+)
+def test_search_text_strips_hidden_blocks_like_the_former_regex(text, kept):
+    from app.gateway.search_corpus import visible_search_text
+
+    assert visible_search_text(_user_row(text), thread_id="t") == ("user", kept)
+
+
+@pytest.mark.parametrize(
+    "make",
+    [
+        lambda n: "text " + "<current_uploads>" * n,
+        lambda n: "text " + "<uploaded_files><slash_skill_activation>" * n + "<current_uploads>u</current_uploads>",
+    ],
+)
+def test_search_text_strip_is_linear_in_unclosed_openings(make):
+    from app.gateway.search_corpus import visible_search_text
+
+    assert growth(lambda n: visible_search_text(_user_row(make(n)), thread_id="t"), 100) < LINEAR_LIMIT
 
 
 @pytest.mark.anyio

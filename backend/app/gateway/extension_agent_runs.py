@@ -60,6 +60,10 @@ class GatewayAgentRunsHost:
         self.active = False
 
     def bind(self, request: Request):
+        # A background task's synthetic authorization must not be re-minted
+        # as a general-purpose session handle for the agent it starts.
+        if getattr(request.state, "coordination_grant_id", None) is not None:
+            return None
         user = getattr(request.state, "user", None)
         auth = getattr(request.state, "auth", None)
         if user is None or auth is None or not auth.is_authenticated:
@@ -79,6 +83,14 @@ class GatewayAgentRunsHost:
             raise AgentRunError(403, "Batch follow-up requires its originating Agent run authority")
         return {"token_version": runs._token_version, "source": runs._source, "permissions": sorted(runs._permissions)}
 
+    def capture_coordination_authority(self, runs, *, user_id: str) -> dict:
+        if not isinstance(runs, _BoundAgentRuns) or runs._host is not self or runs._user_id != user_id:
+            raise AgentRunError(403, "Background tasks require the parent run authority")
+        authority = runs.capture_authority()
+        if authority is None:
+            raise AgentRunError(403, "Background tasks require a user session")
+        return authority
+
     async def restore_batch_authority(self, *, user_id: str, grant: dict):
         """Restore a persisted native batch grant with its original permission ceiling."""
         source, version, permissions = grant.get("source"), grant.get("token_version"), grant.get("permissions")
@@ -89,6 +101,30 @@ class GatewayAgentRunsHost:
             raise AgentRunError(403, "Batch follow-up authorization revoked")
         return _BoundAgentRuns(self, user_id, version, source, frozenset(permissions), origin=make_origin("subagent_batch"))
 
+    async def delegated_user_policy(self, user_id, source, *, resolve_permissions=True):
+        if source not in (AUTH_SOURCE_SESSION, AUTH_SOURCE_AUTH_DISABLED):
+            raise AgentRunError(403, "Invalid delegated authority")
+        user = get_auth_disabled_user() if source == AUTH_SOURCE_AUTH_DISABLED and is_auth_disabled() else await self.load_user(user_id) if source == AUTH_SOURCE_SESSION and self.load_user is not None else None
+        if user is None or str(user.id) != user_id or user.needs_setup or getattr(user, "disabled", False):
+            raise AgentRunError(403, "Delegated authorization revoked")
+        return user, frozenset(await resolve_route_permissions(user, is_internal=False)) if resolve_permissions else frozenset()
+
+    @staticmethod
+    def _delegated_grant_fields(grant):
+        version, permissions = grant.get("token_version"), grant.get("permissions")
+        if type(version) is not int or not isinstance(permissions, list) or any(not isinstance(value, str) for value in permissions):
+            raise AgentRunError(403, "Invalid delegated authority")
+        return version, frozenset(permissions)
+
+    @staticmethod
+    def check_delegated_grant(grant, user, current_permissions, required_permissions):
+        version, granted_permissions = GatewayAgentRunsHost._delegated_grant_fields(grant)
+        if user.token_version != version:
+            raise AgentRunError(403, "Delegated authorization revoked")
+        if not required_permissions.issubset(granted_permissions.intersection(current_permissions)):
+            raise AgentRunError(403, "Delegated authorization lacks required permissions")
+        return granted_permissions
+
     async def restore_delegated_authority(
         self,
         *,
@@ -96,6 +132,7 @@ class GatewayAgentRunsHost:
         grant: dict,
         validator: Callable[[], Awaitable[None]] | None = None,
         plugin_namespace: str | None = None,
+        required_permissions: frozenset[str] = frozenset(),
     ):
         """Restore a persisted delegated grant (e.g. workflow recovery) with its ceiling.
 
@@ -105,19 +142,22 @@ class GatewayAgentRunsHost:
         this handle performs. Restoring re-loads the user row and fails closed
         on a changed token_version, needs_setup or a disabled account, exactly
         like ``restore_batch_authority``; it never creates fresh authority.
+        Callers can preflight required permissions against the grant and current
+        policy. Host operations still revalidate permissions at use.
         """
-        source, version, permissions = grant.get("source"), grant.get("token_version"), grant.get("permissions")
-        if source not in (AUTH_SOURCE_SESSION, AUTH_SOURCE_AUTH_DISABLED) or type(version) is not int or not isinstance(permissions, list) or any(not isinstance(value, str) for value in permissions):
-            raise AgentRunError(403, "Invalid delegated authority")
-        user = get_auth_disabled_user() if source == AUTH_SOURCE_AUTH_DISABLED and is_auth_disabled() else await self.load_user(user_id) if source == AUTH_SOURCE_SESSION and self.load_user is not None else None
-        if user is None or str(user.id) != user_id or user.token_version != version or user.needs_setup or getattr(user, "disabled", False):
+        source = grant.get("source")
+        version, granted_permissions = self._delegated_grant_fields(grant)
+        user, current_permissions = await self.delegated_user_policy(user_id, source, resolve_permissions=bool(required_permissions))
+        if user.token_version != version:
             raise AgentRunError(403, "Delegated authorization revoked")
+        if not required_permissions.issubset(granted_permissions.intersection(current_permissions)):
+            raise AgentRunError(403, "Delegated authorization lacks required permissions")
         return _BoundAgentRuns(
             self,
             user_id,
-            version,
+            user.token_version,
             source,
-            frozenset(permissions),
+            granted_permissions,
             plugin_namespace=plugin_namespace,
             origin=make_origin("extension", namespace=plugin_namespace),
             delegation_validator=validator,
@@ -350,49 +390,91 @@ class _BoundAgentRuns:
     async def start(self, *, thread_id, input, context=None, idempotency_key=None, execution_fence=None, artifact_imports=None) -> AgentRun:
         return await self._start(thread_id=thread_id, input=input, context=context, idempotency_key=idempotency_key, execution_fence=execution_fence, artifact_imports=artifact_imports)
 
-    async def start_coordination_worker(self, *, task_id, execution_id):
+    async def start_coordination_worker(self, *, task_id, execution_id, grant_id):
+        from app.gateway.coordination_workers import WORKER_CONTEXT_KEYS
         from app.gateway.run_models import RunCreateRequest
         from app.gateway.services import start_run
+        from deerflow.knowledge_scope import KNOWLEDGE_SCOPE_KEY
         from deerflow.persistence.coordination.sql import TaskConflict, TaskNotFound
         from deerflow.persistence.coordination.workers import RUN_KEY_PREFIX
         from deerflow.persistence.thread_meta.base import THREAD_PROJECT_METADATA_KEY
 
         async with self._request("runs:create") as request:
             try:
-                worker, frozen, project_id = await request.app.state.coordination_workers.repo.admission(self._user_id, task_id, execution_id)
+                worker, frozen, project_id, saved_settings, channel_origin = await request.app.state.coordination_workers.repo.admission(self._user_id, task_id, execution_id)
             except TaskNotFound as exc:
                 raise AgentRunError(404, "Worker task unavailable") from exc
             except TaskConflict as exc:
                 raise AgentRunError(409, str(exc)) from exc
         thread_id = worker["thread_id"]
+        frozen = dict(frozen)
+        planner_input_key = frozen.pop("planner_input_key", None)
         async with self._request("runs:create", thread_id) as request:
             record = await request.app.state.thread_store.get(thread_id, user_id=self._user_id)
             if record is None or record.get("assistant_id") != worker["assistant_id"] or (record.get("metadata") or {}).get(THREAD_PROJECT_METADATA_KEY) != project_id:
                 raise AgentRunError(409, "Worker thread binding changed")
+            settings = saved_settings or {}
+            scope = settings.get("knowledge_scope")
+            if scope is not None and (messages := list(frozen.get("messages", []))):
+                # Run admission accepts scope on the latest human message only.
+                for index in range(len(messages) - 1, -1, -1):
+                    message = messages[index]
+                    if message.get("role") in ("human", "user") or message.get("type") == "human":
+                        messages[index] = {**message, "additional_kwargs": {**(message.get("additional_kwargs") or {}), KNOWLEDGE_SCOPE_KEY: scope}}
+                        break
+                frozen["messages"] = messages
+            context = {key: settings[key] for key in WORKER_CONTEXT_KEYS if key in settings}
+            context["subagent_enabled"] = True
             body = RunCreateRequest(
                 assistant_id=worker["assistant_id"],
-                input=None if "command" in frozen else frozen,
+                input=frozen if "messages" in frozen else None,
                 command=frozen.get("command"),
-                context={"subagent_enabled": True},
+                checkpoint_id=frozen.get("checkpoint_id"),
+                config={"recursion_limit": settings["recursion_limit"]} if "recursion_limit" in settings else None,
+                context=context,
                 on_disconnect="continue",
             )
+            if channel_origin is not None:
+                request.state.run_origin = make_origin("im_channel", provider=channel_origin["provider"])
             request.state.coordination_execution_id = execution_id
-            record = await start_run(body, thread_id, request, require_existing_thread=True, idempotency_key=RUN_KEY_PREFIX + execution_id)
+            request.state.coordination_grant_id = grant_id
+            coordinator_factory = None
+            if "expected_revision" in frozen:
+                from app.gateway.authz import authorize_model_use
+                from app.gateway.coordinator_agent import build_coordinator_factory
+
+                async def check_model_access(app_config):
+                    async with self._request("runs:create", thread_id) as model_request:
+                        await asyncio.to_thread(authorize_model_use, model_request.state.user, None, is_internal=False, app_config=app_config)
+
+                workers = request.app.state.coordination_workers
+                coordinator_factory = build_coordinator_factory(workers, self._user_id, task_id, execution_id, grant_id, worker["assistant_id"], check_model_access)
+            record = await start_run(
+                body,
+                thread_id,
+                request,
+                require_existing_thread=True,
+                idempotency_key=RUN_KEY_PREFIX + execution_id,
+                agent_factory_override=coordinator_factory,
+                input_message_idempotency_key=planner_input_key,
+            )
             return _view(record)
 
     async def wait_coordination_worker(self, *, thread_id, run_id, timeout=60):
         """Observe the committed terminal status, written after the delivery receipt."""
-        from app.gateway.deps import get_run_store
+        from app.gateway.deps import get_run_event_store, get_run_store
+        from deerflow.extensions.run_evidence import StoreRunEvidenceReader
 
         async with asyncio.timeout(timeout):
             delay = 0.25
             while True:
                 async with self._request("runs:read", thread_id) as request:
-                    row = await get_run_store(request).get(run_id, user_id=self._user_id)
-                    if row is None or row["thread_id"] != thread_id:
+                    evidence = StoreRunEvidenceReader(get_run_store(request), get_run_event_store(request), user_id=self._user_id)
+                    row = await evidence.get_run_status(thread_id=thread_id, run_id=run_id)
+                    if row is None:
                         raise AgentRunError(404, "Worker run unavailable")
-                    if row["status"] not in ("pending", "running"):
-                        return AgentRun(thread_id, run_id, row["status"], row.get("assistant_id"), row.get("stop_reason"))
+                    if row.status not in ("pending", "running"):
+                        return row
                 await asyncio.sleep(delay)
                 delay = min(delay * 2, 4)
 
@@ -401,6 +483,110 @@ class _BoundAgentRuns:
 
         async with self._request("runs:cancel", thread_id) as request:
             await get_subagent_batch_service(request).cancel_batch(batch_id=batch_id, user_id=self._user_id, continuation_authority=self)
+
+    async def coordination_awaiting_reply(self, *, thread_id, run_id):
+        from app.gateway.run_inputs import thread_awaiting_reply
+
+        async with self._request("threads:read", thread_id) as request:
+            return await thread_awaiting_reply(request, thread_id, worker_run_id=run_id)
+
+    async def coordination_result_text(self, *, thread_id, run_id):
+        from app.gateway.conversation_access import _visible_text
+        from app.gateway.deps import get_run_event_store
+
+        async with self._request("runs:read", thread_id) as request:
+            rows = await get_run_event_store(request).list_messages_by_run(thread_id, run_id, user_id=self._user_id, limit=12)
+        for row in reversed(rows):
+            if row.get("event_type") in ("llm.ai.response", "ai_message"):
+                visible = _visible_text(row, thread_id=thread_id)
+                if visible is not None and visible[0] == "assistant":
+                    return visible[1][:4000]
+        return None
+
+    async def coordination_turn_output(self, *, thread_id, run_id):
+        from deerflow.agents.human_input import extract_unanswered_human_input_request
+
+        result_text = await self.coordination_result_text(thread_id=thread_id, run_id=run_id)
+        try:
+            state = await self.get_state(thread_id=thread_id)
+        except AgentRunError as exc:
+            if exc.status_code != 404:
+                raise
+            return result_text, None
+        pending = extract_unanswered_human_input_request(state.get("values", {}).get("messages"), include_details=True)
+        return result_text, pending if pending and pending["source"] == "ask_clarification" else None
+
+    async def coordination_pending_input(self, *, thread_id):
+        from app.gateway.checkpoint_lineage import is_hitl_approval_payload
+        from deerflow.agents.human_input import extract_unanswered_human_input_request
+        from deerflow.approvals.protocol import combine_approval_payloads
+
+        try:
+            state = await self.get_state(thread_id=thread_id)
+        except AgentRunError as exc:
+            if exc.status_code != 404:
+                raise
+            return None
+        interrupts = [interrupt for task in state.get("tasks", []) for interrupt in task.get("interrupts", []) if isinstance(interrupt, dict)]
+        approvals = [interrupt for interrupt in interrupts if is_hitl_approval_payload(interrupt.get("value"))]
+        if approvals:
+            interrupt_id = approvals[0].get("id")
+            return {
+                "kind": "hitl_approval",
+                "resumable_inline": False,
+                "request": combine_approval_payloads([approval["value"] for approval in approvals]),
+                **({"interrupt_id": interrupt_id} if interrupt_id else {}),
+            }
+        if interrupts:
+            value = interrupts[0].get("value")
+            interrupt_id = interrupts[0].get("id")
+            prompt = value if isinstance(value, str) else next((value[key] for key in ("prompt", "question", "message") if isinstance(value.get(key), str)), None) if isinstance(value, dict) else None
+            serialized = json.dumps(value, ensure_ascii=False)
+            return {
+                "kind": "interrupt",
+                "resumable_inline": True,
+                "prompt": prompt[:2000] if prompt else None,
+                "raw_value": serialized[:2000] if len(serialized) > 2000 else value,
+                **({"interrupt_id": interrupt_id} if interrupt_id else {}),
+            }
+        pending = extract_unanswered_human_input_request(state.get("values", {}).get("messages"), include_details=True)
+        if pending is not None:
+            return {"kind": "clarification", "resumable_inline": pending.get("input_mode") != "form", "request": pending}
+        return None
+
+    async def validate_coordination_resume(self, *, thread_id, value):
+        from types import SimpleNamespace
+
+        from app.gateway.deps import get_run_context
+        from app.gateway.hitl_approval import validate_resume_request
+        from app.gateway.services import build_thread_checkpoint_state_accessor
+
+        async with self._request("runs:create", thread_id) as request:
+            accessor, config = await build_thread_checkpoint_state_accessor(request, thread_id=thread_id)
+            run_context = await asyncio.to_thread(get_run_context, request)
+            await validate_resume_request(
+                request=request,
+                thread_id=thread_id,
+                accessor=accessor,
+                read_config=config,
+                enabled=run_context.app_config.hitl_approval.enabled,
+                body=SimpleNamespace(command={"resume": value}),
+            )
+
+    async def coordination_recovery_checkpoint(self, *, thread_id, run_id):
+        from app.gateway.deps import get_run_store
+
+        async with self._request("runs:read", thread_id) as request:
+            row = await get_run_store(request).get(run_id, user_id=self._user_id)
+            if row is None or row["thread_id"] != thread_id or row.get("cancel_requested_at"):
+                return None
+        try:
+            return await self.get_state(thread_id=thread_id)
+        except AgentRunError as exc:
+            if exc.status_code != 404:
+                raise
+            # A stopped Run can have no readable checkpoint after restart.
+            return None
 
     async def coordination_artifacts(self, *, thread_id, run_id):
         from app.gateway.artifact_archive import MAX_FILE_BYTES, MAX_FILES, MAX_TOTAL_BYTES
@@ -436,6 +622,35 @@ class _BoundAgentRuns:
             except ConflictError as exc:
                 raise AgentRunError(503, "Worker artifacts are temporarily busy") from exc
         return artifacts
+
+    async def start_coordination_wakeup(self, *, thread_id, thread_incarnation, task_id, event_key, attempt, input, context, config):
+        from app.gateway.run_models import RunCreateRequest
+        from app.gateway.services import resolve_thread_assistant_id, start_run
+        from deerflow.agents.human_input import extract_unanswered_human_input_request
+        from deerflow.persistence.coordination.workers import wakeup_run_key
+
+        if self._plugin_namespace != "native-coordination" or self._delegation_validator is None:
+            raise AgentRunError(403, "Invalid background task authorization")
+        async with self._request("runs:create", thread_id) as request:
+            app = request.app
+            parent = await app.state.thread_store.get(thread_id, user_id=self._user_id)
+            if parent is None or parent.get("incarnation") != thread_incarnation:
+                raise AgentRunError(404, "Parent conversation changed")
+            recent = await app.state.run_manager.list_by_thread(thread_id, user_id=self._user_id, limit=1)
+            if recent and recent[0].status in ("pending", "running"):
+                raise AgentRunError(409, "Parent conversation is busy")
+            state = await self.get_state(thread_id=thread_id)
+            if extract_unanswered_human_input_request(state.get("values", {}).get("messages")) is not None or any(task.get("interrupts") for task in state.get("tasks", [])):
+                raise AgentRunError(409, "Parent conversation is waiting for a reply")
+            request.state.run_origin = make_origin("coordination_wakeup")
+            request.state.coordination_parent_run_id = recent[0].run_id if recent else None
+            assistant_id = await resolve_thread_assistant_id(request, thread_id, fail_closed=True)
+            wakeup_context = _json_object(context) or {}
+            wakeup_context["subagent_enabled"] = False
+            wakeup_context.pop("subagent_model_name", None)
+            body = RunCreateRequest(assistant_id=assistant_id, input=_json_object(input), context=wakeup_context, config=_json_object(config), on_disconnect="continue")
+            record = await start_run(body, thread_id, request, idempotency_key=wakeup_run_key(task_id, event_key, attempt), require_existing_thread=True)
+            return _view(record)
 
     async def start_batch_followup(self, *, thread_id, batch_id, input, context, config, execution_fence, goal_wakeup=None):
         """Native single follow-up; the existing SQL admission fences cancellation."""
@@ -477,13 +692,12 @@ class _BoundAgentRuns:
             return (await get_thread_state(thread_id, request)).model_dump(mode="json")
 
     async def send_input(self, *, thread_id, run_id, text, mode, request_id, context=None):
-        from app.gateway.routers.thread_runs import create_run_input
-        from app.gateway.run_inputs import RunInputRequest
+        from app.gateway.run_inputs import RunInputRequest, submit_run_input
 
         async with self._request("runs:create", thread_id) as request:
             body = RunInputRequest(request_id=request_id, text=text, mode=mode, context=_json_object(context) or {})
             body = body.model_copy(update={"request_id": hashlib.sha256(f"{self._plugin_namespace or 'host'}:{body.request_id}".encode()).hexdigest()})
-            return await create_run_input(thread_id, run_id, body, request)
+            return await submit_run_input(thread_id, run_id, body, request)
 
     async def dispatch_input(self, *, thread_id, run_id, input_id):
         from app.gateway.run_inputs import dispatch_one_input

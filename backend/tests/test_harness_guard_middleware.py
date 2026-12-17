@@ -4,8 +4,12 @@ import json
 from unittest.mock import MagicMock, patch
 
 import pytest
+from hypothesis import given, settings
+from hypothesis import strategies as st
 from langchain_core.messages import ToolMessage
 from langgraph.prebuilt.tool_node import ToolCallRequest
+from support.str_replace import WORKSPACE, edit_agent
+from support.str_replace import batch_file as batch_file
 
 from deerflow.agents.middlewares.harness_guard_middleware import (
     HARNESS_GUARD_KEY,
@@ -282,6 +286,90 @@ class TestHarnessGuardMiddleware:
         assert isinstance(res, ToolMessage)
         assert res.status == "error"
         assert "WRITE BLOCKED" in res.content
+
+    def test_str_replace_across_mixed_endings_is_verified(self):
+        """A ranged-read old_str spanning CRLF and LF lines is spliced and checked too."""
+        middleware = HarnessGuardMiddleware(HarnessGuardConfig(write_verify_syntax=True, block_on_syntax_error=True))
+        mixed_file = "def foo():\r\n    x = 1\n    return x\r\n"
+        req = _make_request(
+            "str_replace",
+            {"path": "module.py", "old_str": "def foo():\n    x = 1\n    return x", "new_str": "def foo(:\n    return 1"},
+        )
+
+        def dummy_handler(r):
+            return ToolMessage(content="Replaced", tool_call_id=r.tool_call["id"], name="str_replace")
+
+        with patch(
+            "deerflow.agents.middlewares.harness_guard_middleware.read_current_file_content",
+            return_value=mixed_file,
+        ):
+            res = middleware.wrap_tool_call(req, dummy_handler)
+
+        assert isinstance(res, ToolMessage)
+        assert res.status == "error"
+        assert "WRITE BLOCKED" in res.content
+
+    def test_an_empty_old_str_is_not_checked_as_an_insertion(self):
+        """str_replace makes no change for an empty old_str, so nothing is spliced in front of the file."""
+        middleware = HarnessGuardMiddleware(HarnessGuardConfig(write_verify_syntax=True, block_on_syntax_error=True))
+        req = _make_request("str_replace", {"path": "module.py", "old_str": "", "new_str": "def broken(:"})
+
+        def dummy_handler(r):
+            return ToolMessage(content="OK", tool_call_id=r.tool_call["id"], name="str_replace")
+
+        with patch(
+            "deerflow.agents.middlewares.harness_guard_middleware.read_current_file_content",
+            return_value="x = 1\r\n",
+        ):
+            res = middleware.wrap_tool_call(req, dummy_handler)
+
+        assert res.content == "OK"
+
+    @settings(max_examples=200, deadline=None)
+    @given(
+        content=st.lists(st.sampled_from(["x = 1", "y", "\r\n", "\n", "\r"]), max_size=12).map("".join),
+        data=st.data(),
+        new_str=st.lists(st.sampled_from(["z", "\n", "\r\n"]), max_size=3).map("".join),
+        replace_all=st.booleans(),
+    )
+    def test_str_replace_check_sees_the_bytes_str_replace_writes(self, tmp_path_factory, content, data, new_str, replace_all):
+        """The syntax check runs on the same splice that str_replace writes, for any mix of endings."""
+        from deerflow.sandbox.local.local_sandbox import LocalSandbox
+        from deerflow.sandbox.tools import str_replace_tool
+
+        start = data.draw(st.integers(0, len(content)))
+        # A snippet as stored, or as a ranged read shows it (CRLF read as LF).
+        old_str = data.draw(st.sampled_from([content, content.replace("\r\n", "\n")]))[start : data.draw(st.integers(start, len(content)))]
+        root = tmp_path_factory.mktemp("guard")
+        (root / "outputs").mkdir()
+        target = root / "outputs" / "module.py"
+        target.write_bytes(content.encode())
+        runtime = MagicMock()
+        runtime.context = {"thread_id": "t-1"}
+        runtime.state = {"sandbox": {"sandbox_id": "local:t-1"}, "thread_data": {"workspace_path": str(root), "uploads_path": str(root), "outputs_path": str(root / "outputs")}}
+        args = {"path": "/mnt/user-data/outputs/module.py", "old_str": old_str, "new_str": new_str, "replace_all": replace_all}
+        request = ToolCallRequest(tool_call={"name": "str_replace", "args": args, "id": "call-1"}, tool=None, state={"messages": []}, runtime=runtime)
+        checked: list[str] = []
+
+        def record(path, text):
+            checked.append(text)
+            return None
+
+        def handler(req):
+            return ToolMessage(content=str_replace_tool.func(runtime=runtime, description="d", **req.tool_call["args"]), tool_call_id="call-1", name="str_replace")
+
+        with (
+            patch("deerflow.sandbox.tools.ensure_sandbox_initialized", lambda _runtime: LocalSandbox("t-1")),
+            patch("deerflow.sandbox.tools.ensure_thread_directories_exist", lambda _runtime: None),
+            patch("deerflow.agents.middlewares.harness_guard_middleware.verify_content_syntax", record),
+        ):
+            result = HarnessGuardMiddleware(HarnessGuardConfig(write_verify_syntax=True, block_on_syntax_error=True)).wrap_tool_call(request, handler)
+
+        if result.content == "OK" and old_str:
+            # checked[0] is the file as read, checked[1] the splice.
+            assert checked == [content, target.read_bytes().decode()]
+        else:
+            assert target.read_bytes() == content.encode()
 
     def test_file_backed_progressive_repair_python(self, tmp_path):
         """Start with two Python syntax errors (missing colons).
@@ -701,6 +789,66 @@ def _alternating_loop_graph(final_query_succeeds: bool):
 
 def _last_tool_message(state):
     return [message for message in state["messages"] if isinstance(message, ToolMessage)][-1]
+
+
+def _check_guarded_edit(batch_file, suffix, source, args, expected, *, blocking=True):
+    from _agent_e2e_helpers import build_single_tool_call_model
+
+    target, _, writes, state = batch_file
+    target = target.with_suffix(suffix)
+    target.write_bytes(source)
+    path = f"{WORKSPACE}/{target.name}"
+    model = build_single_tool_call_model(tool_name="str_replace", tool_args={"path": path, **args})
+    guard = HarnessGuardMiddleware(HarnessGuardConfig(write_verify_syntax=True, block_on_syntax_error=blocking))
+    result = edit_agent(model, guard).invoke(state, context={"thread_id": "guard-test"})
+    message = _last_tool_message(result)
+    # Every accepted example changes the file, including the single edit to empty JSON.
+    if expected == source:
+        assert message.status == "error"
+        assert message.additional_kwargs[HARNESS_GUARD_KEY]["reason"] == "syntax_error"
+        writes.assert_not_called()
+    else:
+        assert message.content == "OK"
+        writes.assert_called_once()
+    assert target.read_bytes() == expected
+
+
+@pytest.mark.parametrize(
+    ("source", "closing_replacement", "blocking", "expected"),
+    [
+        (b"value = (1)\n", "]", True, b"value = [1]\n"),
+        (b"value = (1)\n", "}", True, b"value = (1)\n"),
+        (b"value = (1)\n", "}", False, b"value = [1}\n"),
+        (b"value := (1)\n", "}", True, b"value := [1}\n"),
+    ],
+)
+def test_batch_syntax_guard_checks_only_the_complete_edit(batch_file, monkeypatch, source, closing_replacement, blocking, expected):
+    from deerflow.agents.middlewares import harness_guard_middleware as guard
+
+    syntax = MagicMock(wraps=guard.verify_content_syntax)
+    monkeypatch.setattr(guard, "verify_content_syntax", syntax)
+    edits = [{"old_str": "(", "new_str": "["}, {"old_str": ")", "new_str": closing_replacement}]
+    _check_guarded_edit(batch_file, ".py", source, {"edits": edits}, expected, blocking=blocking)
+    checks = [source.decode()] if blocking else []
+    if blocking and source == b"value = (1)\n":
+        checks.append(f"value = [1{closing_replacement}\n")
+    assert [call.args for call in syntax.call_args_list] == [(f"{WORKSPACE}/test.py", text) for text in checks]
+
+
+@pytest.mark.parametrize("edit_mode", ["empty-batch", "valid-batch", "empty-single"])
+def test_str_replace_syntax_guard_checks_empty_json_only_for_batches(batch_file, edit_mode):
+    first, second = '{\r\n  "first": 1,\r\n', '  "second": 2\r\n}\r\n'
+    source = first + second
+    if edit_mode == "empty-single":
+        args = {"old_str": source, "new_str": "", "replace_all": True}
+        expected = b""
+    elif edit_mode == "empty-batch":
+        args = {"edits": [{"old_str": first, "new_str": ""}, {"old_str": second, "new_str": ""}]}
+        expected = source.encode()
+    else:
+        args = {"edits": [{"old_str": '"first": 1', "new_str": '"first": 3'}, {"old_str": '"second": 2', "new_str": '"second": 4'}]}
+        expected = b'{\r\n  "first": 3,\r\n  "second": 4\r\n}\r\n'
+    _check_guarded_edit(batch_file, ".json", source.encode(), args, expected)
 
 
 class TestAlternatingLoopGraph:

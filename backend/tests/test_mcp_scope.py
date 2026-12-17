@@ -17,6 +17,15 @@ def test_versioned_scope_is_prefixed_json_tuple():
     assert scope == 'v2:["u1","t1","inc-1"]'
 
 
+@pytest.mark.parametrize("incarnation", [None, "inc-1"])
+def test_credential_generations_retain_thread_ownership(incarnation):
+    keys = [mcp_session_scope_key(user_id="a:b", thread_id="thread", thread_incarnation=incarnation, credential_generation=generation) for generation in ("first", "rotated")]
+    assert keys[0] != keys[1]
+    for key in keys:
+        assert mcp_scope_belongs_to_thread(key, user_id="a:b", thread_id="thread")
+        assert not mcp_scope_belongs_to_thread(key, user_id="a", thread_id="b:thread")
+
+
 def test_versioned_scope_disambiguates_ids_containing_the_legacy_delimiter():
     """The v2 encoding must stay unambiguous when an id contains ``:``."""
     left = mcp_session_scope_key(user_id="a:b", thread_id="c", thread_incarnation="inc")
