@@ -87,11 +87,27 @@ design:
 
 **实现边界**
 
-- [interventions/](../core/interventions/) 包含计划期的四个操作。由单一入口选择配置、源码或 Skill 策略。策略校验声明、准备两组、描述实际差异、验证冻结计划。读取旧归档和离线判分不运行这些操作。
+- [interventions/](../core/interventions/) 按干预类别分目录。每个目录的 `rules.py` 声明版本化策略并校验归档，`intervention.py` 实现声明检查、两组准备、差异描述和执行前复核。只有 Plan 和执行前复核需要加载执行实现。
 - [materials/](../core/materials/) 提供运行材料。预装配和正式运行都通过 `PreparedArm` 安装。归档中保留原有的 `subjects`、`previews` 和 `materials` 字段，`FrozenMaterials` 负责还原绑定和核对试验回执。Git 导出和树摘要在两种文件材料间复用。
-- [comparison.py](../core/comparison.py) 集中维护第一版比较规则。组间指纹能否相同、装配差异范围、离线材料差异检查都由冻结的比较类别决定。Runtime 只依赖数据契约和材料，不导入干预执行策略。
+- [comparison.py](../core/comparison.py) 负责生成比较记录、校验共同约束和判断能否配对。[注册表](../core/interventions/registry.py) 把每种干预的实现与支持的规则版本关联起来。离线读档只依赖纯规则和材料契约。
 
-接入同类实验时优先新增实验定义、任务和评分样例。新增干预类别需要在 [spec.py](../core/spec.py) 定义声明，在 `interventions/` 提供策略并选择实现，在 `comparison.py` 声明比较规则及回归反例。只有出现新的材料格式、安装时机或回执时才扩展材料层。以 [#9194 的实验](../experiments/data-dictionary-guidance.yaml) 为例，Skill 装载和激活与读取业务字典的行为分别核验。
+**Plan 冻结的比较规则**
+
+新 Plan 的 `experiment.json` 使用 `comparison.version = 2`。以 [#9194](../experiments/data-dictionary-guidance.yaml) 为例，`comparison.policy` 包含以下字段。
+
+```json
+{
+  "policy_version": 1,
+  "distinct_assembly": true,
+  "descriptor_paths": ["effective_policies.skill_catalog_hash"]
+}
+```
+
+`policy_version` 标识该干预的规则版本。读档按类别和版本匹配本地可信校验函数，并逐字段比对策略。未知版本、字段缺失或擅自放宽条件都会被拒绝。归档不能指定可执行代码。两个装配指纹是否必须不同由 `distinct_assembly` 决定。`descriptor_paths` 是每个任务要求的完整差异列表，`null` 表示不限制，空列表表示要求零差异。实际变化的文件或设置仍记录在 `comparison.differences`。
+
+早期无 `comparison` 的配置记录沿用原配对语义。第一版比较记录按原类别读取策略 1，旧配置记录仍在配对时排除同指纹。读取和复评不补写旧文件，不重算封印。历史数据可复评，执行旧 Plan 仍受代码和材料摘要约束。增加策略版本时保留原声明与原校验逻辑，按版本递增注册，新计划采用最后一版。
+
+复用既有材料和证据接入新干预时，在 [spec.py](../core/spec.py) 增加输入声明，在该类别目录实现两份文件，在注册表登记一次并补全回归用例。公共比较、读档、评分和报告流程保持不变。新增材料格式、安装时机或回执时再扩展材料层。
 
 **材料准备。** 初期只支持可信的本地源和固定依赖。在隔离目录中解析提交及补丁，验证路径、变更内容、应用结果和完整树摘要。限制在批准的 Harness 代码范围，不允许补丁更改 Gateway、评测器、评分、依赖、配置文件或逃出快照。拒绝空变化、越界路径、链接逃逸与缺失材料。启动前校验必要模块可解析，避免只记录 Git HEAD。
 

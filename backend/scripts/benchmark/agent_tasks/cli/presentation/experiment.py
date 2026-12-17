@@ -3,15 +3,13 @@
 import json
 
 from ...core.bundle import ExperimentRecord
-from ...core.config import leaf_paths
 from ...core.config import model_info as model_details
 from ...core.spec import ExperimentSpec, TaskSpec
 
 
 def setting(spec: ExperimentSpec) -> str:
     """Show simple arm overrides, never expand a model, headers or other config trees."""
-    from ...core.comparison import format_path
-    from ...core.interventions.config import changed_paths
+    from ...core.interventions.config.rules import changed_paths, format_path, leaf_paths
 
     if spec.intervention:
         label, control, treatment = spec.intervention.labels()

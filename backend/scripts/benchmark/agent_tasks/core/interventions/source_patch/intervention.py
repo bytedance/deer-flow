@@ -4,12 +4,12 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from ..bundle import ExperimentRecord
-from ..comparison import PlanRefused
-from ..materials import PreparedArm, harness
-from ..materials.git import digest
-from ..spec import Comparison, SourcePatchSpec, trial_order
-from .base import MaterialIntervention, PreparedArms
+from ...bundle import ExperimentRecord
+from ...comparison import PlanRefused, describe_comparison, matches_description
+from ...materials import PreparedArm, harness
+from ...materials.git import digest
+from ...spec import Comparison, SourcePatchSpec
+from ..base import MaterialIntervention, PreparedArms
 
 
 class SourcePatchIntervention(MaterialIntervention):
@@ -31,11 +31,11 @@ class SourcePatchIntervention(MaterialIntervention):
         control = prepared["control"].source
         if control is None:
             raise PlanRefused("missing Harness binding")
-        return Comparison(kind="source_patch", differences=sorted(control.targets), order=trial_order(tasks, self.spec.trials))
+        return describe_comparison(self.spec, tasks, sorted(control.targets))
 
     def verify(self, record: ExperimentRecord, root: Path) -> None:
         frozen = record.prepared_arms(root, self.spec)
-        if set(record.subjects) != set(self.spec.arms) or record.comparison != self.describe(frozen, list(record.tasks)):
+        if set(record.subjects) != set(self.spec.arms) or not matches_description(record.comparison, self.describe(frozen, list(record.tasks))):
             raise PlanRefused("source intervention drift")
         for arm, identity in record.subjects.items():
             harness.verify_materials(harness.source_root(root, arm), identity)

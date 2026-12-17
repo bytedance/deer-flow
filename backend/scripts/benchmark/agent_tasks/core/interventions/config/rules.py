@@ -1,16 +1,37 @@
-"""Vary a single config path or context key after the task's own settings."""
+"""Single-lever paths and their representation in a frozen plan."""
 
 import json
-from dataclasses import dataclass
-from pathlib import Path
+from collections.abc import Mapping
 from typing import Any
 
-from ..bundle import ExperimentRecord
-from ..comparison import PlanRefused, format_path, pair_reason
-from ..config import leaf_paths
-from ..materials import PreparedArm
-from ..spec import ArmSpec, Comparison, ExperimentSpec, trial_order
-from .base import PreparedArms
+from ...materials import FrozenMaterials
+from ...spec import ArmSpec, Comparison, ComparisonPolicy, ExperimentSpec, PlanRefused
+from .. import Rules
+
+
+def format_path(path: tuple[str, ...], prefix: str = "") -> str:
+    """``a.b`` for a nested path; a key that holds a dot is shown as ``["a.b"]``."""
+    shown = prefix
+    for key in path:
+        shown += f'["{key}"]' if "." in key else (f".{key}" if shown else key)
+    return shown
+
+
+def leaf_paths(value: Any, prefix: tuple[str, ...] = ()) -> dict[tuple[str, ...], Any]:
+    """The leaves of a patch, keyed by their path as a tuple of keys.
+
+    A key is never split: ``{"a.b": 1}`` is the one-key path ``("a.b",)`` and
+    ``{"a": {"b": 1}}`` is ``("a", "b")``, so the two never stand for each
+    other. Lists, scalars and empty mappings below the top are leaves.
+    """
+    if isinstance(value, Mapping):
+        if not value:
+            return {prefix: value} if prefix else {}
+        leaves: dict[tuple[str, ...], Any] = {}
+        for key, item in value.items():
+            leaves.update(leaf_paths(item, (*prefix, str(key))))
+        return leaves
+    return {prefix: value}
 
 
 def changed_paths(spec: ExperimentSpec) -> list[tuple[str, tuple[str, ...]]]:
@@ -91,24 +112,17 @@ def check_config_lever(spec: ExperimentSpec) -> None:
         raise PlanRefused(f"the declared lever {lever!r} differs in both config and run context: {', '.join(_shown(section, path) for section, path in differing)}; change it in one place")
 
 
-@dataclass(frozen=True)
-class ConfigIntervention:
-    spec: ExperimentSpec
+def check_bindings(spec: dict[str, Any], frozen: FrozenMaterials) -> None:
+    if frozen or spec.get("intervention") is not None or spec.get("subject") is not None:
+        raise ValueError("material bindings without a matching comparison")
 
-    def validate(self) -> None:
-        check_config_lever(self.spec)
 
-    def apply(self, root: Path) -> PreparedArms:
-        # The task patch precedes these overrides, so merging waits for each task.
-        return {arm: PreparedArm(root, arm, settings) for arm, settings in self.spec.arms.items()}
+def validate_design(spec: dict[str, Any], rule: Comparison, frozen: FrozenMaterials, tasks: list[str]) -> None:
+    check_bindings(spec, frozen)
+    definition = ExperimentSpec.model_validate(spec)
+    check_config_lever(definition)
+    if rule.differences != patch_difference(definition):
+        raise ValueError("unexpected config differences")
 
-    def describe(self, prepared: PreparedArms, tasks: list[str]) -> Comparison:
-        return Comparison(kind="config", differences=arm_differences({arm: item.settings for arm, item in prepared.items()}), order=trial_order(tasks, self.spec.trials))
 
-    def verify(self, record: ExperimentRecord, root: Path) -> None:
-        expected = self.describe(record.prepared_arms(root, self.spec), list(record.tasks))
-        if record.bindings or record.comparison != expected:
-            raise PlanRefused("configuration intervention drift")
-        for task in record.tasks:
-            if pair_reason(expected, record.fingerprints["control"][task], record.fingerprints["treatment"][task]):
-                raise PlanRefused(f"identical frozen assemblies for {task}")
+V1 = Rules(ComparisonPolicy(policy_version=1, distinct_assembly=True, descriptor_paths=None), validate_design)

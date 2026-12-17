@@ -52,14 +52,13 @@ from typing import Any, Literal
 
 from . import config
 from .bundle import ARM_FILE, EXPERIMENT_FILE, STAGED_DIR, ArmRecord, ExperimentRecord, TaskDigests, arm_dir, file_sha256, new_execution_id, staged_scripts_dir, staged_tasks_dir, write_json
-from .comparison import PlanRefused, format_path, pair_reason, policy_for
+from .comparison import PlanRefused, pair_reason, policy_for
 from .config import (
     BACKEND_DIR,
     check_redactable,
     env_references,
     foreign_uses,
     is_scripted,
-    leaf_paths,
     merged_models,
     model_identity,
     owned_reason,
@@ -72,9 +71,10 @@ from .config import (
     values_in_files,
 )
 from .evidence import EvidencePlan, EvidenceRequirement, native_providers, resolve_evidence
-from .interventions import check_lever, resolve_intervention
-from .interventions.config import changed_paths as changed_paths
-from .interventions.config import patch_difference as patch_difference
+from .interventions.base import check_lever, resolve_intervention
+from .interventions.config.rules import changed_paths as changed_paths
+from .interventions.config.rules import format_path, leaf_paths
+from .interventions.config.rules import patch_difference as patch_difference
 from .materials import FrozenMaterials, harness
 from .materials.git import tree
 from .progress import ProgressCallback, emit

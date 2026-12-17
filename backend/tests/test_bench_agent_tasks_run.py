@@ -54,7 +54,7 @@ from scripts.benchmark.agent_tasks.core.bundle import (
 )
 from scripts.benchmark.agent_tasks.core.config import BACKEND_DIR, INHERITED_ENV, PINS, SCRIPTED_MODEL_USE, deep_merge, env_references, isolated_env, prepare_home, trial_budget, trial_config, trial_context, trial_model_name
 from scripts.benchmark.agent_tasks.core.grade import grade_output
-from scripts.benchmark.agent_tasks.core.interventions import resolve_intervention
+from scripts.benchmark.agent_tasks.core.interventions.base import resolve_intervention
 from scripts.benchmark.agent_tasks.core.plan import PlanRefused, check_lever, check_supported, descriptor_diff, git_provenance, literal_secrets, plan_experiment
 from scripts.benchmark.agent_tasks.core.report import build_report
 from scripts.benchmark.agent_tasks.core.run import run_experiment, schedule
@@ -836,13 +836,68 @@ def test_frozen_config_verifies_the_declared_difference_without_reassembly(tmp_p
     assert "intervention" not in plan.spec
     monkeypatch.setattr(assembly_module, "assemble_in_subprocess", lambda *a, **k: pytest.fail("unexpected assembly"))
     plan_module.check_frozen_plan(tmp_path, plan, spec, tasks, live=False)
-    plan.comparison.differences = ["unrelated.enabled"]
+    plan.comparison.differences[:] = ["unrelated.enabled"]
     with pytest.raises(PlanRefused, match="intervention drift"):
         plan_module.check_frozen_plan(tmp_path, plan, spec, tasks, live=False)
-    plan.comparison.differences = [difference]
+    plan.comparison.differences[:] = [difference]
     plan.fingerprints["treatment"] = plan.fingerprints["control"].copy()
     with pytest.raises(PlanRefused, match="identical frozen assemblies"):
         plan_module.check_frozen_plan(tmp_path, plan, spec, tasks, live=False)
+
+
+def test_frozen_policy_is_required_and_cannot_relax_the_registered_rules(tmp_path: Path, monkeypatch):
+    _fake_assembly(monkeypatch)
+    plan = plan_experiment(_spec(), load_tasks(["deliver-csv-summary"]), out=tmp_path)
+    data = read_json(tmp_path / EXPERIMENT_FILE)
+    rule = data["comparison"]
+    policy = {"policy_version": 1, "distinct_assembly": True, "descriptor_paths": None}
+    assert rule["version"] == 2 and rule["policy"] == policy
+    assert data == plan.model_dump(mode="json")
+    for change in ({"version": 1}, {"version": 3}, {"policy": None}, {"differences": ["unrelated"]}, {"kind": "skill_content"}):
+        with pytest.raises(ValueError):
+            ExperimentRecord.model_validate(data | {"comparison": rule | change})
+    for key in ("version", "kind", "policy"):
+        with pytest.raises(ValueError):
+            ExperimentRecord.model_validate(data | {"comparison": {k: v for k, v in rule.items() if k != key}})
+    for change in ({"policy_version": 2}, {"policy_version": True}, {"distinct_assembly": False}, {"distinct_assembly": 1}, {"descriptor_paths": []}, {"validator": "untrusted"}):
+        with pytest.raises(ValueError):
+            ExperimentRecord.model_validate(data | {"comparison": rule | {"policy": policy | change}})
+    for key in policy:
+        with pytest.raises(ValueError):
+            ExperimentRecord.model_validate(data | {"comparison": rule | {"policy": {k: v for k, v in policy.items() if k != key}}})
+
+
+def test_new_default_keeps_prior_policy_and_legacy_pairing(tmp_path: Path, monkeypatch):
+    from scripts.benchmark.agent_tasks.core.comparison import pair_reason
+    from scripts.benchmark.agent_tasks.core.interventions import Rules, registry
+    from scripts.benchmark.agent_tasks.core.spec import ComparisonPolicy
+
+    _fake_assembly(monkeypatch)
+    spec = _spec()
+    tasks = load_tasks(["deliver-csv-summary"])
+    plan = plan_experiment(spec, tasks, out=tmp_path / "prior")
+    original = registry.builtin("config")
+    with pytest.raises(ValueError, match="increasing order"):
+        registry.Builtin(original.planner, (original.current, original.current))
+    # A synthetic successor changes pairing. Earlier records must still use v1.
+    changed = Rules(ComparisonPolicy(policy_version=2, distinct_assembly=False, descriptor_paths=None), original.current.validate)
+    monkeypatch.setitem(registry._BUILTINS, "config", registry.Builtin(original.planner, (*original.versions, changed)))
+    current = plan_experiment(spec, tasks, out=tmp_path / "current")
+    assert current.comparison.policy == changed.policy
+    assert pair_reason(current.comparison, "same", "same") is None
+    assert pair_reason(None, "same", "same") == "identical_assembly"
+    prior = read_experiment(tmp_path / "prior")
+    assert prior == plan
+    legacy = prior.model_dump(mode="json")
+    legacy["comparison"].pop("policy")
+    legacy["comparison"]["version"] = 1
+    for record in (prior, ExperimentRecord.model_validate(legacy)):
+        assert pair_reason(record.comparison, "same", "same") == "identical_assembly"
+        record.batch = "smoke"
+        plan_module.check_frozen_plan(tmp_path / "prior", record, spec, tasks, live=False)
+        record.fingerprints["treatment"] = record.fingerprints["control"].copy()
+        with pytest.raises(PlanRefused, match="identical frozen assemblies"):
+            plan_module.check_frozen_plan(tmp_path / "prior", record, spec, tasks, live=False)
 
 
 def test_plan_cli_previews_the_run_and_reports_each_assembly_before_it_starts(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]):
@@ -2633,7 +2688,7 @@ def test_read_before_write_pair_keeps_recovery_separate_from_delivery(tmp_path: 
     assert [grade.passed for grade in grade_output(out)] == [True, True]
     assert build_report(out)["paired"]["concordant"]["both_passed"] == 1
     data = read_json(out / EXPERIMENT_FILE)
-    assert data["comparison"]["version"] == 1
+    assert data["comparison"]["version"] == 2
     assert data["comparison"]["differences"] == ["read_before_write.enabled"]
     assert data["comparison"]["order"] == [["edit", "control", 1], ["edit", "treatment", 1]]
     displaced = tmp_path / "displaced"
@@ -2693,6 +2748,11 @@ def test_skill_content_frozen_activation_and_offline_grading(tmp_path: Path, mon
     plan = read_experiment(out)
     assert not plan.subjects and not plan.previews
     assert plan.comparison.differences == ["skills/public/data-analysis/SKILL.md"]
+    assert plan.comparison.policy.model_dump(mode="json") == {"policy_version": 1, "distinct_assembly": True, "descriptor_paths": ["effective_policies.skill_catalog_hash"]}
+    weakened = plan.model_dump(mode="json")
+    weakened["comparison"]["policy"]["descriptor_paths"] = None
+    with pytest.raises(ValueError, match="policy disagrees"):
+        ExperimentRecord.model_validate(weakened)
     assert plan.descriptor_diff == ["effective_policies.skill_catalog_hash"]
     for field, value in (("materials", {}), ("descriptor_diff", ["tools"]), ("subjects", {"control": {}})):
         with pytest.raises(ValueError):
@@ -2717,6 +2777,12 @@ def test_skill_content_frozen_activation_and_offline_grading(tmp_path: Path, mon
     monkeypatch.setattr(skill, "export_tree", lambda *a, **k: pytest.fail("unexpected export"))
     plan.batch = "smoke"
     plan_module.check_frozen_plan(out, plan, spec, tasks, live=False)
+    old = plan.model_dump(mode="json")
+    old["comparison"].pop("policy")
+    old["comparison"]["version"] = 1
+    legacy = ExperimentRecord.model_validate(old)
+    assert legacy.model_dump(mode="json") == old
+    plan_module.check_frozen_plan(out, legacy, spec, tasks, live=False)
     control = trial_dir(out, tasks[0].id, "control", 1)
     events = TrialBundle(control).events
     activation = next(e for e in events if e["event_type"] == "middleware:skill_activation")
@@ -2859,6 +2925,7 @@ def test_frozen_source_checks_original_patch_without_reapplying_it(tmp_path: Pat
     tasks = load_tasks(spec.tasks)
     plan = read_experiment(out)
     assert plan.comparison.kind == "source_patch"
+    assert plan.comparison.policy.model_dump(mode="json") == {"policy_version": 1, "distinct_assembly": False, "descriptor_paths": None}
     assert plan.comparison.differences == ["__init__.py", "tui/__init__.py"]
     damaged = plan.model_dump(mode="json")
     damaged["subjects"] = {arm: damaged["subjects"][arm] for arm in ("treatment", "control")}
@@ -2868,6 +2935,12 @@ def test_frozen_source_checks_original_patch_without_reapplying_it(tmp_path: Pat
     monkeypatch.setattr(harness, "prepare", lambda *a, **k: pytest.fail("unexpected preparation"))
     monkeypatch.setattr(assembly_module, "assemble_in_subprocess", lambda *a, **k: pytest.fail("unexpected assembly"))
     plan_module.check_frozen_plan(out, plan, spec, tasks, live=False)
+    old = plan.model_dump(mode="json")
+    old["comparison"].pop("policy")
+    old["comparison"]["version"] = 1
+    legacy = ExperimentRecord.model_validate(old)
+    assert legacy.model_dump(mode="json") == old
+    plan_module.check_frozen_plan(out, legacy, spec, tasks, live=False)
     original = tmp_path / "change.patch"
     before = original.read_bytes()
     original.write_bytes(before + b"\n")

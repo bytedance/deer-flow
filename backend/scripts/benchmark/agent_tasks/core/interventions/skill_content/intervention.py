@@ -4,12 +4,13 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from ..bundle import ExperimentRecord
-from ..comparison import PlanRefused, check_skill_pair
-from ..materials import PreparedArm
-from ..materials.skill import stage_skill
-from ..spec import Comparison, SkillContentSpec, trial_order
-from .base import MaterialIntervention, PreparedArms
+from ...bundle import ExperimentRecord
+from ...comparison import PlanRefused, describe_comparison, matches_description
+from ...materials import PreparedArm
+from ...materials.skill import stage_skill
+from ...spec import Comparison, SkillContentSpec
+from ..base import MaterialIntervention, PreparedArms
+from .rules import check_skill_pair
 
 
 class SkillContentIntervention(MaterialIntervention):
@@ -33,11 +34,11 @@ class SkillContentIntervention(MaterialIntervention):
 
     def describe(self, prepared: PreparedArms, tasks: list[str]) -> Comparison:
         target = check_skill_pair(self.change, {arm: item.trees[0] for arm, item in prepared.items()})
-        return Comparison(kind="skill_content", differences=[target], order=trial_order(tasks, self.spec.trials))
+        return describe_comparison(self.spec, tasks, [target])
 
     def verify(self, record: ExperimentRecord, root: Path) -> None:
         prepared = record.prepared_arms(root, self.spec)
-        if record.comparison != self.describe(prepared, list(record.tasks)):
+        if not matches_description(record.comparison, self.describe(prepared, list(record.tasks))):
             raise PlanRefused("skill intervention drift")
         for arm, item in prepared.items():
             for tree in item.trees:

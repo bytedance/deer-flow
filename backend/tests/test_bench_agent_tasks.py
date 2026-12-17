@@ -87,6 +87,9 @@ def test_imports_follow_the_execution_layers_even_inside_functions():
     contracts = {"core.turns", "core.spec", "core.comparison", "core.materials", "core.config", "core.bundle", "core.progress"}
     contracts |= {f"core.materials.{name}" for name in ("prepared", "git", "harness", "skill")}
     contracts |= {f"core.evidence.{name}" for name in ("contract", "records", "resolve", "manifest", "reader")} | {"core.evidence"}
+    # Only pure per-kind packages and rules belong to the archive contract.
+    contracts |= {"core.interventions", "core.interventions.registry"}
+    contracts |= {name for path in (root / "core/interventions").glob("*/rules.py") for name in (f"core.interventions.{path.parent.name}", f"core.interventions.{path.parent.name}.rules")}
     forwarders = {
         "bundle": {"core.bundle"},
         "checks": {"core.checks", "core.grade"},
@@ -137,7 +140,7 @@ def test_imports_follow_the_execution_layers_even_inside_functions():
     TopologicalSorter(graph).prepare()
 
 
-@pytest.mark.parametrize("entry", ["core", "worker"])
+@pytest.mark.parametrize("entry", ["core", "worker", "offline"])
 def test_entry_points_load_only_their_own_dependencies(tmp_path: Path, entry: str):
     from scripts.benchmark.agent_tasks.runtime import worker
 
@@ -154,6 +157,17 @@ if sys.argv[2] == "core":
         getattr(core, name)
     assert core.load_experiment(core.resolve_experiment("smoke")).trials == 1
     assert all(name.startswith(package + "core") for name in sys.modules if name.startswith(package))
+elif sys.argv[2] == "offline":
+    from scripts.benchmark.agent_tasks.core import grade, report
+    from scripts.benchmark.agent_tasks.core.comparison import policy_for
+    from scripts.benchmark.agent_tasks.core.spec import Comparison, InterventionKind
+    from typing import get_args
+    for kind in get_args(InterventionKind):
+        rule = Comparison(version=1, kind=kind, differences=["x"], order=[("a", "control", 1), ("a", "treatment", 1)])
+        assert policy_for(rule).policy_version == 1
+    assert package + "core.interventions.base" not in sys.modules
+    assert not any(name.startswith(package + "core.interventions.") and name.endswith(".intervention") for name in sys.modules)
+    assert not any(name.startswith((package + "core.plan", package + "runtime")) for name in sys.modules)
 else:
     sys.argv = sys.argv[2:]
     try:
@@ -167,11 +181,11 @@ else:
 assert not any(name.startswith((package + "cli", "app.gateway")) for name in sys.modules)
 """
     command = worker.module_command("--help")
-    args = ["core"] if entry == "core" else command[command.index("-m") + 1 :]
+    args = [entry] if entry != "worker" else command[command.index("-m") + 1 :]
     result = subprocess.run([sys.executable, "-I", "-B", "-c", code, str(backend), *args], capture_output=True, cwd=tmp_path, text=True, timeout=30)
     assert result.returncode == 0, result.stderr
     assert result.stderr == ""
-    if entry == "core":
+    if entry != "worker":
         assert result.stdout == ""
     else:
         assert "trial" in result.stdout and "assemble" in result.stdout
@@ -902,6 +916,44 @@ def test_a_summary_table_keeps_labels_left_and_figures_right():
         "  a      10  blocked",
         "  bcd     2  no trial",
     ]
+
+
+def test_comparison_v1_round_trips_without_inventing_a_policy(tmp_path: Path):
+    # This payload is independent of today's plan writer, including field order.
+    data = {
+        "schema_version": 2,
+        "name": "demo",
+        "execution_id": "0" * 32,
+        "declared_lever": "tool_search.enabled",
+        "spec": EXPERIMENT,
+        "spec_sha256": "0" * 64,
+        "tasks": {"t": {"input": "a", "grader": "b"}},
+        "scripts": {},
+        "fingerprints": {"control": {"t": "left"}, "treatment": {"t": "right"}},
+        "trials": 1,
+        "model": {"name": "scripted"},
+        "git_head": None,
+        "git_diff_sha256": None,
+        "descriptor_diff": ["effective_policies.deferred_tools"],
+        "started_at": "2026-01-01T00:00:00Z",
+        "comparison": {"version": 1, "kind": "config", "differences": ["tool_search.enabled"], "order": [["t", "control", 1], ["t", "treatment", 1]]},
+    }
+    original = (json.dumps(data, indent=2) + "\n").encode()
+    path = tmp_path / EXPERIMENT_FILE
+    path.write_bytes(original)
+    record = read_experiment(tmp_path)
+    assert record.model_dump(mode="json") == data
+    assert record.comparison.policy is None
+    write_json(tmp_path / "copy.json", record)
+    assert (tmp_path / "copy.json").read_bytes() == path.read_bytes() == original
+    # Some diagnostic records were readable even though the report rejected the pair.
+    from scripts.benchmark.agent_tasks.core.comparison import pair_reason
+
+    same = ExperimentRecord.model_validate(data | {"fingerprints": {arm: {"t": "same"} for arm in ("control", "treatment")}})
+    assert pair_reason(same.comparison, "same", "same") == "identical_assembly"
+    for bad in ({"version": True}, {"policy": None}, {"policy": {}}, {"version": 2}, {"version": 99}):
+        with pytest.raises(ValueError):
+            ExperimentRecord.model_validate(data | {"comparison": data["comparison"] | bad})
 
 
 def test_frozen_v2_plan_and_seal_are_read_without_rewriting(tmp_path: Path):

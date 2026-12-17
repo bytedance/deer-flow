@@ -4,7 +4,7 @@ Run the [benchmark commands](../scripts/benchmark/agent_tasks/README.md) from ba
 The [offline coverage matrix](../scripts/benchmark/agent_tasks/docs/regression.zh-CN.md) links the behaviors to the owning tests.
 
 Configuration experiments still use `declared_lever` and two `arms`.
-The plan records comparison version 1, the changed paths and the exact sequence of
+The plan records comparison version 2, the changed paths and the exact sequence of
 task, arm and repetition. Odd repetitions start with control. Even ones start
 with treatment. A plan needs the assembly fingerprint for each arm of each task.
 Two references resolving to the same setting invalidate a configuration
@@ -18,7 +18,7 @@ and final bytes. Successful recovery can leave identical correct files.
 
 ## How Plan prepares the two arms
 
-[Planning strategies](../scripts/benchmark/agent_tasks/core/interventions/__init__.py)
+[Planning strategies](../scripts/benchmark/agent_tasks/core/interventions/registry.py)
 share a [four-operation contract](../scripts/benchmark/agent_tasks/core/interventions/base.py).
 Plan validates the declaration, prepares both arms once and describes the
 actual difference before preview. A separate Run verifies the frozen
@@ -29,9 +29,26 @@ carries the checked settings and materials to install before Gateway startup.
 Preview and execution share this installation step. FrozenMaterials maps the
 existing `subjects`, `previews` and `materials` archive fields back to these
 bindings. Workers load the contracts and material handlers only.
-[Versioned comparison rules](../scripts/benchmark/agent_tasks/core/comparison.py)
-govern permitted descriptor differences, archive validation and pairing.
-Offline grading verifies evidence without importing the planning strategies.
+The [common comparison code](../scripts/benchmark/agent_tasks/core/comparison.py)
+uses each intervention's `rules.py` for archive validation and pairing. Only
+planning and pre-run verification load `intervention.py`. Offline grading
+never imports the planning strategies.
+
+Each new `experiment.json` records `comparison.policy` in the frozen design.
+`policy_version` identifies a trusted local validator for that intervention.
+`distinct_assembly` states whether equal fingerprints invalidate the pair.
+`descriptor_paths` lists the exact required descriptor differences.
+A null value leaves these paths unrestricted. An empty list requires no
+differences. Each preview is checked separately before the plan is saved.
+The reader rejects unknown versions, missing fields and any difference
+from the registered policy. The archive supplies data only.
+
+The outer experiment and archive formats are unchanged. Comparison v1
+has no policy field and uses the original policy version 1 for its kind.
+Reading or regrading old runs leaves their plans and seals intact. Retain
+older validators when adding a policy version. A new default applies to
+new plans only. Running an earlier plan still requires its pinned code
+and materials.
 
 - `ConfigIntervention` uses the declared config and context overrides.
   Plan and Run both merge the same overrides after the task settings.

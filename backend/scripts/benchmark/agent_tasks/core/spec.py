@@ -53,6 +53,10 @@ def is_task_id(value: Any) -> bool:
     return isinstance(value, str) and _TASK_ID.fullmatch(value) is not None
 
 
+class PlanRefused(ValueError):
+    """The experiment cannot run as written. The message says why."""
+
+
 class _Model(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -334,11 +338,34 @@ class SkillContentSpec(_Model):
 InterventionKind = Literal["config", "source_patch", "skill_content"]
 
 
+class ComparisonPolicy(_Model):
+    """Serializable rules only. Readers match all fields against a trusted local version."""
+
+    model_config = ConfigDict(frozen=True)
+    policy_version: int = Field(strict=True, ge=1)
+    distinct_assembly: bool = Field(strict=True)
+    descriptor_paths: tuple[str, ...] | None
+
+    def check_diff(self, paths: list[str]) -> None:
+        if self.descriptor_paths is not None and tuple(paths) != self.descriptor_paths:
+            raise PlanRefused(f"expected descriptor differences {list(self.descriptor_paths)}, got {paths}")
+
+
 class Comparison(_Model):
-    version: Literal[1] = 1
-    kind: InterventionKind = "config"
+    model_config = ConfigDict(frozen=True)
+    version: int = Field(strict=True, ge=1, le=2)
+    kind: InterventionKind
     differences: list[str] = Field(min_length=1)
     order: list[tuple[str, str, int]] = Field(min_length=2)
+    policy: ComparisonPolicy | None = Field(default=None, exclude_if=lambda v: v is None)
+
+    @model_validator(mode="after")
+    def policy_matches_format(self) -> Comparison:
+        if self.version == 1 and "policy" in self.model_fields_set:
+            raise ValueError("comparison v1 has no policy field")
+        if self.version == 2 and self.policy is None:
+            raise ValueError("comparison v2 requires a policy")
+        return self
 
 
 class ArmSpec(_Model):

@@ -220,23 +220,6 @@ Path_ = tuple[str, ...]
 _ABSENT = object()
 
 
-def leaf_paths(value: Any, prefix: Path_ = ()) -> dict[Path_, Any]:
-    """The leaves of a patch, keyed by their path as a tuple of keys.
-
-    A key is never split: ``{"a.b": 1}`` is the one-key path ``("a.b",)`` and
-    ``{"a": {"b": 1}}`` is ``("a", "b")``, so the two never stand for each
-    other. Lists, scalars and empty mappings below the top are leaves.
-    """
-    if isinstance(value, Mapping):
-        if not value:
-            return {prefix: value} if prefix else {}
-        leaves: dict[Path_, Any] = {}
-        for key, item in value.items():
-            leaves.update(leaf_paths(item, (*prefix, str(key))))
-        return leaves
-    return {prefix: value}
-
-
 def owned_reason(path: Path_) -> tuple[Path_, str] | None:
     """The runner-owned setting a patch path reaches, if any.
 

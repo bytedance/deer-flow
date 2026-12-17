@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from importlib import import_module
 from pathlib import Path
 from typing import Protocol
 
@@ -10,6 +11,7 @@ from ..bundle import ExperimentRecord
 from ..comparison import PlanRefused
 from ..materials import PreparedArm
 from ..spec import Comparison, ExperimentSpec
+from .registry import builtin
 
 PreparedArms = dict[str, PreparedArm]
 
@@ -32,3 +34,13 @@ class MaterialIntervention:
             self.spec.validate_intervention_settings()
         except ValueError as error:
             raise PlanRefused(str(error)) from error
+
+
+def resolve_intervention(spec: ExperimentSpec) -> Intervention:
+    # Both names come from the local registry. A plan cannot specify an import path.
+    module, name = builtin(spec.intervention_kind).planner.split(":")
+    return getattr(import_module(module, __package__), name)(spec)
+
+
+def check_lever(spec: ExperimentSpec) -> None:
+    resolve_intervention(spec).validate()
