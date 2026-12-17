@@ -14,11 +14,14 @@ class LeadTurnLimitExceeded(GraphRecursionError):
 
 
 class LeadTurnBudgetMiddleware(AgentMiddleware):
-    """Count model turns across all invocations of this run's lead graph."""
+    """Share a turn counter across graph entries in one Gateway run.
+
+    Construct a fresh middleware for each run, including on the same thread.
+    """
 
     def __init__(self, max_turns: int) -> None:
         self._max_turns = max_turns
-        self._turns_started = 0
+        self._remaining_turns = max_turns
 
     def release_policy_parameters(self) -> dict[str, int]:
         return {"max_turns": self._max_turns}
@@ -29,12 +32,12 @@ class LeadTurnBudgetMiddleware(AgentMiddleware):
 
     @property
     def remaining_turns(self) -> int:
-        return self._max_turns - self._turns_started
+        return self._remaining_turns
 
     def _start_turn(self) -> None:
-        if self._turns_started >= self._max_turns:
+        if self._remaining_turns <= 0:
             raise LeadTurnLimitExceeded(self._max_turns)
-        self._turns_started += 1
+        self._remaining_turns -= 1
 
     def wrap_model_call(self, request: ModelRequest, handler: Callable[[ModelRequest], ModelResponse]) -> ModelCallResult:
         self._start_turn()

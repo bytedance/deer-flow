@@ -396,6 +396,15 @@ class TestLeadAgentAssembly:
         assert assembly.turn_budget.max_turns == max_turns
         assert assembly.turn_budget.remaining_turns == 0
 
+        # A continuation re-enters this graph. A new run on the same thread
+        # gets its own assembly and must not inherit the exhausted counter.
+        with pytest.raises(GraphRecursionError, match="model-turn limit"):
+            await assembly.graph.ainvoke(inputs, config=config)
+        assert tool_calls == ["ping"]
+        next_run = lead_agent_module.assemble_lead_agent({"configurable": {"thread_id": "turn-budget", "max_turns": max_turns}}, app_config=app_config)
+        assert next_run.turn_budget.remaining_turns == max_turns
+        assert assembly.turn_budget.remaining_turns == 0
+
     def test_assemble_lead_agent_max_turns_precedence(self, monkeypatch):
         from deerflow.agents.lead_agent import agent as lead_agent_module
         from deerflow.agents.lead_agent.agent import assemble_lead_agent

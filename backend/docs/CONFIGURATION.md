@@ -180,6 +180,11 @@ jump between graph nodes, including Plan Mode completion reminders, can make
 the step limit stop a run earlier. These settings apply to the next request
 without a Gateway restart.
 
+The counter belongs to one Gateway run. Goal continuations on the same graph
+share its remaining turns. A new run on the same thread gets a fresh counter.
+A native batch follow-up starts a new run with the original turn limit, even
+if the first run used some of its turns.
+
 A run that reaches its limit ends with status `error` and
 `stop_reason: recursion_capped`. Its error message lists up to five outputs it
 created but did not present and asks the user to send a message to continue.
