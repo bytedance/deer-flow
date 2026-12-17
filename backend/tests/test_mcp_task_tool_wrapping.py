@@ -248,12 +248,15 @@ async def test_durable_submit_requires_owner_only_for_user_scoped_http(transport
         set_mcp_task_config_snapshot(config)
         drivers = McpTaskDriverRegistry()
         drivers.register(ORDINARY_MCP_TASK_DRIVER, OrdinaryMcpTaskDriver(McpTaskToolCaller(config)))
-        service = McpTaskService(repository=repo, drivers=drivers, poll_interval_seconds=1, lease_seconds=120, max_concurrent_polls=2)
+        service = McpTaskService(repository=repo, drivers=drivers, poll_interval_seconds=1, lease_seconds=120, max_concurrent_polls=3)
         set_mcp_task_submitter(service)
         graph = tool_graph(await get_mcp_tools(config))
         expected_rows = {}
         expected_calls = []
-        for index, owner in enumerate((None, "default", "alice", None)):
+        owners = [None, "default", "alice", None]
+        if requires_owner and missing == "passthrough":
+            owners.append("unmapped")
+        for index, owner in enumerate(owners):
             thread_id = f"thread-{index}"
             thread = await threads.create(thread_id, user_id=owner or "default")
             context = {"user_id": owner, "thread_id": thread_id, "thread_incarnation": thread["incarnation"]}
@@ -269,7 +272,7 @@ async def test_durable_submit_requires_owner_only_for_user_scoped_http(transport
                 result = await invocation
                 handle = json.loads(result["messages"][-1].content)
                 assert handle["status"] == "submitted"
-                header = users[owner] if requires_owner else (None if transport == "stdio" else static)
+                header = users.get(owner, static) if requires_owner else (None if transport == "stdio" else static)
                 expected_calls.append(("submit_job", header))
                 expected_rows[handle["task_id"]] = (owner or "default", thread_id, thread["incarnation"], call_id, f"remote-{len(expected_calls)}")
 
@@ -282,7 +285,7 @@ async def test_durable_submit_requires_owner_only_for_user_scoped_http(transport
         if requires_owner:
             # Poll outside the originating graph. Only the stored owners remain.
             await service.run_once(now=datetime.now(UTC) + timedelta(seconds=2))
-            assert sorted(agent_mcp_transport.polls) == [("remote-1", users["default"]), ("remote-2", users["alice"])]
+            assert sorted(agent_mcp_transport.polls) == sorted((remote, users.get(owner, static)) for owner, _, _, _, remote in expected_rows.values())
             for task_id, (owner, thread_id, incarnation, _, _) in expected_rows.items():
                 saved = await repo.get(task_id, user_id=owner, thread_id=thread_id, thread_incarnation=incarnation)
                 assert saved["status"] == "working"

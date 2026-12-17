@@ -1557,6 +1557,69 @@ class TestClientMcpSelection:
 
         assert agent_mcp_transport.calls == [("search", users.get(owner, "Bearer discovery-secret")) for owner in owners]
 
+    @pytest.mark.no_auto_user
+    @pytest.mark.parametrize("target", ["model", "lead", "child"])
+    def test_default_only_policy_does_not_authorize_anonymous_turns(self, offline_client, real_subagents, monkeypatch, target):
+        from importlib import import_module
+
+        from _agent_e2e_helpers import build_single_tool_call_model
+
+        from deerflow.authz.provider import AuthzDecision
+        from deerflow.config.tool_config import ToolConfig
+
+        client, path = offline_client
+        path.write_text("{}", encoding="utf-8", newline="\n")
+        decisions, calls = [], []
+
+        class Policy:
+            name = "default-only"
+
+            def filter_resources(self, principal, resource_type, candidates):
+                if resource_type == "model" and target == "model" and principal.user_id != "default":
+                    return []
+                if resource_type == "tool" and "local_lookup" in candidates:
+                    decisions.append(("catalog", principal.user_id))
+                return candidates
+
+            def authorize(self, request):
+                protected = request.resource == "model" if target == "model" else request.target == "local_lookup"
+                if protected:
+                    decisions.append((request.resource, request.principal.user_id))
+                return AuthzDecision(allow=not protected or request.principal.user_id == "default")
+
+            async def aauthorize(self, request):
+                return self.authorize(request)
+
+        def lookup():
+            calls.append("lookup")
+            return "ok"
+
+        monkeypatch.setattr(__name__ + ".TurnPolicy", Policy, raising=False)
+        monkeypatch.setattr(__name__ + ".local_lookup", StructuredTool.from_function(lookup, name="local_lookup", description="Local lookup"), raising=False)
+        client._app_config.authorization = AuthorizationConfig(enabled=True, provider=AuthorizationProviderConfig(use=f"{__name__}:TurnPolicy"))
+        client._app_config.tools.append(ToolConfig(name="local_lookup", group="local", use=f"{__name__}:local_lookup"))
+
+        def model(**kwargs):
+            return build_single_tool_call_model(tool_name="local_lookup", tool_args={})
+
+        def delegate(**kwargs):
+            return build_single_tool_call_model(tool_name="task", tool_args={"prompt": "lookup", "subagent_type": "general-purpose"})
+
+        monkeypatch.setattr("deerflow.client.create_chat_model", delegate if target == "child" else model)
+        monkeypatch.setattr(real_subagents, "create_chat_model", model)
+        monkeypatch.setattr(import_module("deerflow.tools.builtins.task_tool"), "_SUBAGENT_POLL_INTERVAL_SECONDS", 0.01)
+        for owner in (None, "default", None):
+            decisions.clear()
+            calls.clear()
+            if target == "model" and owner is None:
+                with pytest.raises(ValueError):
+                    client.chat("lookup")
+                assert set(decisions) == {("model", None)}
+            else:
+                client.chat("lookup", user_id=owner)
+                assert set(decisions) == {("catalog", owner), ("model" if target == "model" else "tool", owner)}
+            assert calls == (["lookup"] if owner else [])
+
     @pytest.mark.parametrize("options", [{}, {"user_id": None}, {"user_id": "default"}, {"user_id": "bob"}])
     def test_stream_keeps_ambient_workspace_aligned_with_runtime(self, offline_client, monkeypatch, options):
         from _agent_e2e_helpers import build_single_tool_call_model

@@ -112,6 +112,10 @@ thread history and storage when serving unrelated callers.
 An omitted caller can inherit the current request identity. An explicit
 `user_id=None` in run context keeps the turn anonymous even on a reused
 worker. Authenticated Agent Server identity still takes precedence.
+Embedded clients and direct Tasks also pass `None` to authorization providers
+for anonymous callers, both when filtering tools and when checking calls.
+If your policy relied on the storage fallback, review its anonymous rules.
+Pass `user_id="default"` only for the named user.
 During an embedded turn, storage helpers such as the ACP workspace resolver
 use the same storage bucket as the sandbox. The SDK restores the host's
 user context between stream events and when the stream closes.
