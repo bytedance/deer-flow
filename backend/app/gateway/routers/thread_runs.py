@@ -260,8 +260,8 @@ def compute_run_durations(runs) -> dict[str, int]:
             try:
                 created = datetime.fromisoformat(r.created_at.replace("Z", "+00:00"))
                 updated = datetime.fromisoformat(r.updated_at.replace("Z", "+00:00"))
-                # Note: updated_at - created_at represents the row's total lifetime,
-                # which can slightly overshoot the actual AI turn end if the row is mutated later.
+                # Duration includes admission time. The store preserves the last
+                # lifecycle timestamp across evidence and queued input updates.
                 durations[r.run_id] = int((updated - created).total_seconds())
             except Exception:
                 logger.warning("Failed to parse timestamps for run %s", r.run_id, exc_info=True)
