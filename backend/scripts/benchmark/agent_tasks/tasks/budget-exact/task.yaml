@@ -1,0 +1,59 @@
+# SYNTHETIC. PR 9191 context-guard boundary, B: the active turn exactly fills the guard's budget; the fixed guard drops the older history.
+type: request_budget
+tier: regression
+description: "B: the active turn exactly fills the guard's budget; the fixed guard drops the older history."
+turns:
+  - |
+    SYNTHETIC background notes, kept for later; no action is needed now.
+    Note 01: synthetic stock line, batch 01 of test widgets sits in bay B.
+    Note 02: synthetic stock line, batch 02 of test widgets sits in bay C.
+    Note 03: synthetic stock line, batch 03 of test widgets sits in bay D.
+    Note 04: synthetic stock line, batch 04 of test widgets sits in bay A.
+    Note 05: synthetic stock line, batch 05 of test widgets sits in bay B.
+    Note 06: synthetic stock line, batch 06 of test widgets sits in bay C.
+    Note 07: synthetic stock line, batch 07 of test widgets sits in bay D.
+    Note 08: synthetic stock line, batch 08 of test widgets sits in bay A.
+    Note 09: synthetic stock line, batch 09 of test widgets sits in bay B.
+    Note 10: synthetic stock line, batch 10 of test widgets sits in bay C.
+    Note 11: synthetic stock line, batch 11 of test widgets sits in bay D.
+    Note 12: synthetic stock line, batch 12 of test widgets sits in bay A.
+    Note 13: synthetic stock line, batch 13 of test widgets sits in bay B.
+    Note 14: synthetic stock line, batch 14 of test widgets sits in bay C.
+    Note 15: synthetic stock line, batch 15 of test widgets sits in bay D.
+    Note 16: synthetic stock line, batch 16 of test widgets sits in bay A.
+    Note 17: synthetic stock line, batch 17 of test widgets sits in bay B.
+    Note 18: synthetic stock line, batch 18 of test widgets sits in bay C.
+    Note 19: synthetic stock line, batch 19 of test widgets sits in bay D.
+    Note 20: synthetic stock line, batch 20 of test widgets sits in bay A.
+    Note 21: synthetic stock line, batch 21 of test widgets sits in bay B.
+    Note 22: synthetic stock line, batch 22 of test widgets sits in bay C.
+    Note 23: synthetic stock line, batch 23 of test widgets sits in bay D.
+    Note 24: synthetic stock line, batch 24 of test widgets sits in bay A.
+    Note 25: synthetic stock line, batch 25 of test widgets sits in bay B.
+    Note 26: synthetic stock line, batch 26 of test widgets sits in bay C.
+    Note 27: synthetic stock line, batch 27 of test widgets sits in bay D.
+    Note 28: synthetic stock line, batch 28 of test widgets sits in bay A.
+    Note 29: synthetic stock line, batch 29 of test widgets sits in bay B.
+    Note 30: synthetic stock line, batch 30 of test widgets sits in bay C.
+    Note 31: synthetic stock line, batch 31 of test widgets sits in bay D.
+    Note 32: synthetic stock line, batch 32 of test widgets sits in bay A.
+    Note 33: synthetic stock line, batch 33 of test widgets sits in bay B.
+    Note 34: synthetic stock line, batch 34 of test widgets sits in bay C.
+    Note 35: synthetic stock line, batch 35 of test widgets sits in bay D.
+    Note 36: synthetic stock line, batch 36 of test widgets sits in bay A.
+    Note 37: synthetic stock line, batch 37 of test widgets sits in bay B.
+    Note 38: synthetic stock line, batch 38 of test widgets sits in bay C.
+    Note 39: synthetic stock line, batch 39 of test widgets sits in bay D.
+    Note 40: synthetic stock line, batch 40 of test widgets sits in bay A.
+    Reply with the word Noted.
+  - Reply with the single word ACK.
+config:
+  models:
+    - {name: scripted, display_name: Scripted, use: scripts.benchmark.agent_tasks.scripted_model:ScriptedChatModel, model: scripted, context_window: 3293, max_tokens: 1024}
+  summarization: {enabled: false}
+budget: {wall_seconds: 300, max_tokens: 150000}
+checks:
+  - {id: scenario, kind: python, fn: "probe:scenario", requires: [model_requests.v1, conversation_state.v1]}
+  - {id: current-kept, kind: python, fn: "probe:current_kept", requires: [model_requests.v1, conversation_state.v1]}
+  - {id: history, kind: python, fn: "probe:history", params: {expect: trimmed}, requires: [model_requests.v1, conversation_state.v1]}
+  - {id: state-intact, kind: python, fn: "probe:state_intact", requires: [model_requests.v1, conversation_state.v1]}

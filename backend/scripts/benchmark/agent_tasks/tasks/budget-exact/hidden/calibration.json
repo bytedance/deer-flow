@@ -1,0 +1,19 @@
+{
+  "history_tokens": 760,
+  "level": "exact",
+  "protected_tokens": 27,
+  "reserve": 1024,
+  "source": {
+    "arm": "control",
+    "execution_id": "423d1e6325094ca0ac8c43c3d1f53d3d",
+    "grader_digest": "76ca9dafc78d70984ae20da8d3bf95cfbcd37d25fb038ef9fc1a40c5c090aef2",
+    "seal_sha256": "2344650f68719f093bf99a212c02989bedbba15155bb79ecbb8badd47b60eb25"
+  },
+  "system_tokens": 2242,
+  "turn": 2,
+  "turn_markers": [
+    "SYNTHETIC background notes",
+    "Reply with the single word ACK."
+  ],
+  "window": 3293
+}
