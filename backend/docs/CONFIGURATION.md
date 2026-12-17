@@ -2708,6 +2708,18 @@ DeerFlow searches for configuration in this order:
 3. `config.yaml` under `DEER_FLOW_PROJECT_ROOT`, or under the current working directory when `DEER_FLOW_PROJECT_ROOT` is unset
 4. Legacy backend/repository-root locations for monorepo compatibility
 
+### Verify the local configuration
+
+After installing the backend dependencies and any extras required by your
+configuration, run this command from the repository root:
+
+```bash
+uv run --no-sync --project backend python -c "from deerflow.config import get_app_config; get_app_config(); print('Configuration loaded')"
+```
+
+`--project backend` selects the installed backend environment while preserving
+the working directory for relative paths. `--no-sync` retains installed extras.
+
 ## Security Notes
 ### Sandbox Isolation and the Docker Socket (DooD)
 
@@ -2959,9 +2971,20 @@ See [Computer Use](../../docs/guide/computer-use.md) for setup, backends, takeov
 ## Troubleshooting
 
 ### "Config file not found"
+
+Check `DEER_FLOW_CONFIG_PATH` first. If it points to a missing file, DeerFlow
+raises `FileNotFoundError` even when the project root contains `config.yaml`.
+Correct the path or unset the variable to restore automatic discovery.
+
+From the repository root, print the absolute path of the selected file:
+
+```bash
+uv run --no-sync --project backend python -c "from deerflow.config.app_config import AppConfig; print(AppConfig.resolve_config_path().resolve())"
+```
+
 - Ensure `config.yaml` exists in the **project root** directory (`deer-flow/config.yaml`)
 - If the runtime starts outside the project root, set `DEER_FLOW_PROJECT_ROOT`
-- Alternatively, set `DEER_FLOW_CONFIG_PATH` environment variable to custom location
+- After correcting the path, [verify the local configuration](#verify-the-local-configuration).
 
 ### "Invalid API key"
 - Verify environment variables are set correctly
