@@ -1292,14 +1292,18 @@ def _runtime_artifact_is_executable(relative: Path, candidate: Path) -> bool:
     return is_executable_binary_prefix(prefix)
 
 
-def _validate_lark_cli_sandbox_runtime(root: Path) -> None:
-    if root.is_symlink() or not root.is_dir():
-        raise ValueError("Managed Lark CLI sandbox runtime root must be a regular directory, not a symlink.")
+def _validate_runtime_tree(root: Path) -> None:
+    if root.is_symlink() or root.is_junction() or not root.is_dir():
+        raise ValueError("Managed Lark CLI sandbox runtime root must be a regular directory without a symlink or junction.")
     for path in root.rglob("*"):
-        if path.is_symlink():
-            raise ValueError(f"Managed Lark CLI sandbox runtime must not contain a symlink: {path}")
+        if path.is_symlink() or path.is_junction():
+            raise ValueError(f"Managed Lark CLI sandbox runtime must not contain a symlink or junction: {path}")
         if not (path.is_dir() or path.is_file()):
             raise ValueError(f"Managed Lark CLI sandbox runtime contains an unsupported file type: {path}")
+
+
+def _validate_lark_cli_sandbox_runtime(root: Path) -> None:
+    _validate_runtime_tree(root)
     for relative in (Path("bin/lark-cli"), *(Path(f"linux-{arch}/lark-cli") for arch in LARK_CLI_LINUX_ARCHES)):
         candidate = root / relative
         if not candidate.is_file():
@@ -1471,6 +1475,57 @@ def _require_current_lark_device_code_locked(user_id: str, device_code: str) -> 
         raise ValueError("This device_code is no longer the current Lark authorization code. Restart the authorization flow.")
 
 
+def _remove_empty_runtime_backup(backup: Path) -> None:
+    # Preserve the original error and any files that failed to roll back.
+    with suppress(OSError):
+        backup.rmdir()
+
+
+def _replace_runtime_file(source: Path, target: Path, saved: Path) -> None:
+    # Keep the executable reachable while preparing its rollback copy.
+    try:
+        try:
+            os.link(target, saved)
+        except OSError:
+            shutil.copy2(target, saved)
+        os.replace(source, target)
+    except BaseException:
+        cleanup_failed_atomic_write(saved)
+        raise
+
+
+def _publish_runtime_tree(staged: Path, live: Path, backup: Path, rollback: ExitStack) -> None:
+    """Keep the Docker bind mount and shared directories in place."""
+    marker = staged / LARK_CLI_RUNTIME_MANIFEST_FILE
+    retired: list[tuple[Path, Path]] = []
+
+    def publish(source: Path, target: Path, saved: Path) -> None:
+        if source.is_dir() and target.is_dir():
+            saved.mkdir(mode=0o700)
+            rollback.callback(_remove_empty_runtime_backup, saved)
+            retired.extend((p, saved / p.name) for p in target.iterdir() if not (source / p.name).exists())
+            for child in sorted(source.iterdir(), key=lambda p: (p.name in ("bin", "lark-cli"), p.name)):
+                if child != marker:
+                    publish(child, target / child.name, saved / child.name)
+        elif source.is_file() and target.is_file():
+            _replace_runtime_file(source, target, saved)
+            rollback.callback(os.replace, saved, target)
+        else:
+            if target.exists():
+                target.rename(saved)
+                rollback.callback(saved.rename, target)
+            source.rename(target)
+            rollback.callback(target.rename, source)
+
+    # An offline launcher can rely on helpers in other directories. Retire
+    # them only after the new launcher is in place, before the version marker.
+    publish(staged, live, backup)
+    for target, saved in retired:
+        target.rename(saved)
+        rollback.callback(saved.rename, target)
+    publish(marker, live / marker.name, backup / marker.name)
+
+
 class _LarkUpdate:
     """Keep all candidates private until the whole install has been validated."""
 
@@ -1496,9 +1551,14 @@ class _LarkUpdate:
                 candidate = self.staged[target]
                 if target.exists():
                     backup = target.with_name(f".replacing-{target.name}-{uuid4().hex}")
+                    backups.append(backup)
+                    if target == lark_cli_managed_sandbox_dir():
+                        # Existing containers pin the directory, even after rename.
+                        _validate_runtime_tree(target)
+                        _publish_runtime_tree(candidate, target, backup, rollback)
+                        continue
                     target.rename(backup)
                     rollback.callback(backup.rename, target)
-                    backups.append(backup)
                 candidate.rename(target)
                 rollback.callback(target.rename, candidate)
             rollback.pop_all()

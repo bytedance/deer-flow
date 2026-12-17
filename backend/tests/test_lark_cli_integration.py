@@ -24,6 +24,7 @@ import pytest
 from _router_auth_helpers import make_authed_test_app
 from _windows_acl_helpers import _windows_acl_owner_sid, _windows_acl_protected, _windows_acl_sids
 from fastapi.testclient import TestClient
+from support.symlinks import symlink_or_skip
 
 from app.gateway.auth.models import User
 from app.gateway.deps import get_config
@@ -383,6 +384,35 @@ def test_managed_sandbox_runtime_accepts_prestaged_airgapped_tree(monkeypatch, t
     assert (runtime / "linux-amd64" / "lark-cli").read_bytes() == b"\x7fELFamd64-binary"
     assert (runtime / "linux-arm64" / "lark-cli").read_bytes() == b"\x7fELFarm64-binary"
 
+    # Both launchers need their respective helpers at the instant of cutover.
+    mounted = runtime.stat()
+    old_helper, new_helper = runtime / "lib/old", runtime / "lib/new"
+    old_helper.parent.mkdir()
+    old_helper.write_bytes(b"old")
+    (source / "lib").mkdir()
+    (source / "lib/new").write_bytes(b"new")
+    launcher.write_bytes(b"#!/bin/sh\n# updated\n")
+    replace = os.replace
+    switched = False
+
+    def observe_switch(src, dest):
+        nonlocal switched
+        if dest == runtime / "bin/lark-cli":
+            assert old_helper.read_bytes() == b"old"
+            assert new_helper.read_bytes() == b"new"
+            switched = True
+        return replace(src, dest)
+
+    no_links = MagicMock(side_effect=OSError("hard links unavailable"))
+    monkeypatch.setattr(os, "link", no_links)
+    monkeypatch.setattr(os, "replace", observe_switch)
+    _install_sandbox_runtime("v1.0.101")
+    assert no_links.called and switched
+    assert os.path.samestat(mounted, runtime.stat())
+    assert (runtime / "bin/lark-cli").read_bytes() == launcher.read_bytes()
+    assert not old_helper.exists()
+    assert not list(runtime.parent.glob(".replacing-*"))
+
 
 def test_managed_sandbox_runtime_rejects_any_symlink_in_prestaged_tree(monkeypatch, tmp_path) -> None:
     _patch_paths(monkeypatch, tmp_path / "home")
@@ -398,16 +428,21 @@ def test_managed_sandbox_runtime_rejects_any_symlink_in_prestaged_tree(monkeypat
     launcher.chmod(0o755)
     outside = tmp_path / "outside-secret"
     outside.write_text("must-not-be-copied", encoding="utf-8")
-    try:
-        (source / "extra-link").symlink_to(outside)
-    except OSError as exc:
-        pytest.skip(f"symlinks are not available: {exc}")
+    symlink_or_skip(source / "extra-link", outside)
     monkeypatch.setenv(lark_cli.LARK_CLI_SANDBOX_RUNTIME_SOURCE_ENV, str(source))
 
     with pytest.raises(ValueError, match="symlink"):
         _install_sandbox_runtime("v1.0.65")
 
     assert not lark_cli.lark_cli_managed_sandbox_dir().exists()
+
+    (source / "extra-link").unlink()
+    runtime = _install_sandbox_runtime("v1.0.65")
+    (runtime / "bin").rename(runtime / "old-bin")
+    symlink_or_skip(runtime / "bin", source / "bin", target_is_directory=True)
+    with pytest.raises(ValueError, match="symlink"):
+        _install_sandbox_runtime("v1.0.101")
+    assert (runtime / "bin").is_symlink()
 
 
 @pytest.mark.parametrize(
@@ -1646,7 +1681,7 @@ def test_install_lark_integration_installs_managed_gateway_cli_before_skill_pack
     reset_skill_storage()
 
 
-@pytest.mark.parametrize("failure", ["archive", "runtime", "publish", "first-publish", "npm", "none"])
+@pytest.mark.parametrize("failure", ["archive", "runtime", "runtime-switch", "publish", "first-publish", "npm", "none"])
 def test_lark_upgrade_keeps_matching_components_on_failure(monkeypatch, tmp_path, failure):
     _patch_paths(monkeypatch, tmp_path / "home")
     config = _config(tmp_path / "skills")
@@ -1696,6 +1731,7 @@ def test_lark_upgrade_keeps_matching_components_on_failure(monkeypatch, tmp_path
     if failure != "first-publish":
         lark_cli.install_lark_integration("alice", config)
         assert versions() == ("1.0.65", "v1.0.65", "v1.0.65")
+        mounted = sandbox.stat()
     target = "1.0.101"
     rename = Path.rename
 
@@ -1703,6 +1739,18 @@ def test_lark_upgrade_keeps_matching_components_on_failure(monkeypatch, tmp_path
         if dest == pack and (path / lark_cli.LARK_CLI_MANIFEST_FILE).is_file() and lark_cli._read_manifest(path)["version"] == "v1.0.101":
             raise OSError("publication failed")
         return rename(path, dest)
+
+    if failure == "runtime-switch":
+        replace = os.replace
+
+        def fail_second_binary(src, dest):
+            if dest == sandbox / "linux-arm64" / "lark-cli":
+                assert (sandbox / "linux-amd64" / "lark-cli").read_bytes() == b"\x7fELFv1.0.101"
+                assert Path(dest).read_bytes() == b"\x7fELFv1.0.65"
+                raise OSError("runtime publication failed")
+            return replace(src, dest)
+
+        monkeypatch.setattr(os, "replace", fail_second_binary)
 
     if failure in ("none", "npm"):
         result = lark_cli.install_lark_integration("alice", config)
@@ -1718,6 +1766,12 @@ def test_lark_upgrade_keeps_matching_components_on_failure(monkeypatch, tmp_path
             assert not (pack.exists() or sandbox.exists() or lark_cli.lark_cli_managed_gateway_dir().exists())
         else:
             assert versions() == ("1.0.65", "v1.0.65", "v1.0.65")
+    if failure != "first-publish":
+        # A bind mount keeps the original directory even if its name is reused.
+        assert os.path.samestat(mounted, sandbox.stat())
+        binary_version = b"v1.0.101" if failure == "none" else b"v1.0.65"
+        for arch in lark_cli.LARK_CLI_LINUX_ARCHES:
+            assert (sandbox / f"linux-{arch}" / "lark-cli").read_bytes() == b"\x7fELF" + binary_version
     for parent in (pack.parent, sandbox.parent):
         assert not list(parent.glob(".installing-*"))
         assert not list(parent.glob(".replacing-*"))

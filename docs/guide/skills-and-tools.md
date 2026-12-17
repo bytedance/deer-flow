@@ -477,6 +477,17 @@ sandbox `PATH`. Air-gapped AIO deployments can pre-stage a symlink-free runtime
 tree containing `bin/lark-cli` plus both `linux-{amd64,arm64}/lark-cli` files and
 set `DEER_FLOW_LARK_CLI_SANDBOX_RUNTIME_DIR` to that directory.
 
+Local AIO sandboxes that already mount the runtime can use an upgraded or
+downgraded CLI without restarting. The installer keeps the mounted directory
+in place and replaces each executable atomically. A running CLI process can
+finish on its original binary. The files switch individually, so concurrent
+commands can see different versions during an upgrade.
+
+If an earlier upgrade left the runtime mount empty, wait for running tasks
+to finish and restart the affected Docker container to refresh its mount.
+Containers created before the first CLI installation need a new sandbox
+to pick up the mount.
+
 > **Sandbox trust boundary:** the browser never receives the Lark app secret, but
 > agent conversations run `lark-cli` inside the sandbox, so the per-user
 > credential directories are mounted into it: `config` (holding the long-lived
