@@ -1662,8 +1662,26 @@ Use enabled Skill names from `GET /api/skills` and enabled MCP installation IDs
 from `GET /api/capabilities/installations/mcp?scope=all`. Each field can be
 updated independently. Omit a field in a patch to keep its current selection,
 send `null` to inherit the Agent's defaults, or send `[]` to disable that
-category for the thread. The defaults also apply to threads created before
-this setting was available. The API returns `422` for unavailable selections.
+category for the thread. The API returns `422` for unavailable selections.
+
+Threads created before this setting inherit the Agent's defaults when they have
+no stored selection. If a legacy thread already has valid values under
+`deerflow_thread_skills` or `deerflow_thread_mcp_servers`, the API reads those
+values as its saved selection. To reset both categories to the Agent's defaults,
+send this body to `PATCH /api/threads/{thread_id}`.
+
+```json
+{
+  "capability_scope": {
+    "skills": null,
+    "mcp_servers": null
+  }
+}
+```
+
+Editing only `capability_scope` leaves `updated_at` unchanged, so the edit does
+not count as conversation activity for thread lists or sync. A patch that also
+includes ordinary thread metadata follows the usual metadata recency rules.
 
 A new run applies the saved selection within the Agent's configuration, the
 currently enabled catalog, and the user's permissions. Built-in tools follow
