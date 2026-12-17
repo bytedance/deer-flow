@@ -16,7 +16,9 @@ read-only, isolates networking by default (`share_network: true` opts out), and
 can apply cgroup v2 limits through `systemd-run --user --scope`. It fails closed
 on non-Linux hosts or when `bwrap`/`systemd-run` is unavailable; see the
 [configuration guide](../../backend/docs/CONFIGURATION.md#sandbox) for the
-configuration block.
+configuration block. Each command has its own PID namespace and `/tmp` tmpfs;
+background processes do not survive, and cgroup-limited sandboxes serialize
+commands so the limits bound aggregate usage.
 
 When a provider returns a structured exit code, Bash tool status follows that
 code, including timeout failures. Providers that return plain text, including
