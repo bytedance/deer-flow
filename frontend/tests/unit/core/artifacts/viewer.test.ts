@@ -21,15 +21,20 @@ function viewerParams(url: string) {
 }
 
 describe("resolveArtifactOpenURL", () => {
-  test("routes markdown artifacts to the standalone viewer", () => {
-    const filepath = "/mnt/user-data/outputs/report.md";
+  test.each(["md", "html", "HTM", "svg", "SVG"])(
+    "routes .%s artifacts to the standalone viewer",
+    (extension) => {
+      const filepath = `/mnt/user-data/outputs/report.${extension}`;
 
-    const params = viewerParams(resolveArtifactOpenURL({ filepath, threadId }));
+      const params = viewerParams(
+        resolveArtifactOpenURL({ filepath, threadId }),
+      );
 
-    expect(params.get("path")).toBe(filepath);
-    expect(params.get("thread_id")).toBe(threadId);
-    expect(params.get("mock")).toBe(null);
-  });
+      expect(params.get("path")).toBe(filepath);
+      expect(params.get("thread_id")).toBe(threadId);
+      expect(params.get("mock")).toBe(null);
+    },
+  );
 
   test("routes skill archives to the viewer because they render as markdown", () => {
     const filepath = "/mnt/user-data/outputs/my-helper.skill";
@@ -39,8 +44,8 @@ describe("resolveArtifactOpenURL", () => {
     expect(params.get("path")).toBe(filepath);
   });
 
-  test("keeps html artifacts on the raw gateway URL so they stay downloads", () => {
-    const filepath = "/mnt/user-data/outputs/page.html";
+  test("keeps other XML documents on the raw gateway URL", () => {
+    const filepath = "/mnt/user-data/outputs/report.xml";
 
     expect(resolveArtifactOpenURL({ filepath, threadId })).toBe(
       urlOfArtifact({ filepath, threadId }),
@@ -58,6 +63,18 @@ describe("resolveArtifactOpenURL", () => {
   test("keeps binary artifacts on the raw gateway URL", () => {
     const filepath = "/mnt/user-data/outputs/diagram.png";
 
+    expect(resolveArtifactOpenURL({ filepath, threadId })).toBe(
+      urlOfArtifact({ filepath, threadId }),
+    );
+  });
+
+  test("opens an installed binary preview in the authenticated reader", () => {
+    const filepath = "/mnt/user-data/outputs/quarterly-report.xlsx";
+    const params = viewerParams(
+      resolveArtifactOpenURL({ filepath, threadId, hasPluginPreview: true }),
+    );
+    expect(params.get("path")).toBe(filepath);
+    expect(params.get("thread_id")).toBe(threadId);
     expect(resolveArtifactOpenURL({ filepath, threadId })).toBe(
       urlOfArtifact({ filepath, threadId }),
     );

@@ -15,6 +15,7 @@ import pytest_asyncio
 from app.channels.base import ChannelUnavailable
 from app.channels.message_bus import MessageBus
 from app.channels.wechat import WechatChannel
+from deerflow.persistence.channel_connections.sql import BindingConfirmation
 
 
 def _binding(**overrides):
@@ -241,11 +242,10 @@ async def test_notification_does_not_accept_empty_or_invalid_response_body(chann
 @pytest.mark.asyncio
 async def test_bind_saves_private_context_outside_public_metadata(channel):
     repo = channel._connection_repo
-    repo.consume_oauth_state = AsyncMock(return_value={"owner_user_id": "owner-1"})
-    repo.upsert_connection = AsyncMock(return_value=_binding())
+    repo.confirm_binding = AsyncMock(return_value=BindingConfirmation("owner-1", "binding-1"))
     channel._send_connection_reply = AsyncMock()
-    await channel._bind_connection_from_connect_code(chat_id="wx-user", context_token="new-private-context", code="fixture-code")
-    assert "context_token" not in repo.upsert_connection.call_args.kwargs.get("metadata", {})
+    await channel._bind_connection_from_connect_code(chat_id="wx-user", context_token="new-private-context", message_id="wx-message", code="fixture-code")
+    assert "context_token" not in repo.confirm_binding.call_args.kwargs.get("metadata", {})
     context = repo.store_connection_context.call_args.kwargs["extra"]["wechat_notification_context"]
     assert context["context_token"] == "new-private-context"
     assert context["chat_id"] == "wx-user"

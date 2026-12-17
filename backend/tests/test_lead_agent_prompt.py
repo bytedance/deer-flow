@@ -9,6 +9,7 @@ import pytest
 from deerflow.agents.interaction_policy import RunInteractionMode, RunInteractionPolicy
 from deerflow.agents.lead_agent import prompt as prompt_module
 from deerflow.config.app_config import AppConfig
+from deerflow.config.shared_reset_marker import SharedResetMarkerTracker
 from deerflow.config.subagents_config import CustomSubagentConfig, SubagentsAppConfig
 from deerflow.skills.types import Skill, SkillCategory
 
@@ -104,6 +105,8 @@ def test_apply_prompt_template_includes_relative_path_guidance(monkeypatch):
 
     assert "Treat `/mnt/user-data/workspace` as your default current working directory" in prompt
     assert "`hello.txt`, `../uploads/data.csv`, and `../outputs/report.md`" in prompt
+    assert "PowerPoint (.pptx)" in prompt
+    assert "PPT, Excel" not in prompt
 
 
 def test_apply_prompt_template_uses_non_interactive_clarification_guidance(monkeypatch):
@@ -148,11 +151,13 @@ def test_apply_prompt_template_preserves_interactive_clarification_guidance(monk
 
     prompt = prompt_module.apply_prompt_template(app_config=config)
 
-    assert "**WORKFLOW PRIORITY: CLARIFY → PLAN → ACT**" in prompt
-    assert "DO NOT call any other tool in the same turn as ask_clarification" in prompt
-    assert "❌ DO NOT make assumptions when information is missing - ALWAYS ask" in prompt
-    assert '**Example:**\nUser: "Deploy the application"' in prompt
-    assert 'User: "staging"\nYou: "Deploying to staging..." [proceed]' in prompt
+    assert "continue independent work where possible" in prompt
+    assert "reasonable, reversible assumptions" in prompt
+    assert "when essential information is missing" in prompt
+    assert "authorization is" in prompt
+    assert "sibling tool\ncalls in that turn are dropped" in prompt
+    assert "CLARIFY → PLAN → ACT" not in prompt
+    assert "ALWAYS ask" not in prompt
 
 
 def test_apply_prompt_template_includes_memory_tool_guidance_only_in_tool_mode(monkeypatch):
@@ -199,7 +204,7 @@ def test_apply_prompt_template_threads_explicit_app_config_without_global_config
         skill_evolution=SimpleNamespace(enabled=False),
         tool_search=SimpleNamespace(enabled=False),
         memory=SimpleNamespace(enabled=False, injection_enabled=True, max_injection_tokens=2000),
-        acp_agents={},
+        acp_agents={"codex": object()},
     )
 
     def fail_get_app_config():
@@ -218,6 +223,8 @@ def test_apply_prompt_template_threads_explicit_app_config_without_global_config
 
     assert "`/home/user/shared`" in prompt
     assert "Custom Mounted Directories" in prompt
+    assert "invoke_acp_agent" in prompt
+    assert "/mnt/acp-workspace/" in prompt
 
 
 def test_apply_prompt_template_threads_explicit_app_config_to_subagents_without_global_config(monkeypatch):
@@ -431,18 +438,14 @@ def test_apply_prompt_template_single_subagent_limit_matches_middleware(monkeypa
     assert "Multi-batch example" not in prompt
 
 
-def test_build_acp_section_uses_explicit_app_config_without_global_config(monkeypatch):
-    explicit_config = SimpleNamespace(acp_agents={"codex": object()})
+def test_apply_prompt_template_uses_current_acp_agents(monkeypatch):
+    config = _make_minimal_app_config()
+    config.acp_agents = {"codex": object()}
+    monkeypatch.setattr("deerflow.config.get_app_config", lambda: config)
 
-    def fail_get_acp_agents():
-        raise AssertionError("ambient get_acp_agents() must not be used when app_config is explicit")
+    prompt = prompt_module.apply_prompt_template(agent_soul="", skill_names=frozenset())
 
-    monkeypatch.setattr("deerflow.config.acp_config.get_acp_agents", fail_get_acp_agents)
-
-    section = prompt_module._build_acp_section(app_config=explicit_config)
-
-    assert "ACP Agent Tasks" in section
-    assert "/mnt/acp-workspace/" in section
+    assert "invoke_acp_agent" in prompt
 
 
 def test_get_memory_context_uses_explicit_app_config_without_global_config(monkeypatch):
@@ -643,6 +646,9 @@ def test_explicit_config_enabled_skills_are_cached_by_config_identity(monkeypatc
 
 
 def test_clear_cache_does_not_spawn_parallel_refresh_workers(monkeypatch, tmp_path):
+    # Only the two local invalidations below should trigger a refresh.
+    tracker = SharedResetMarkerTracker(prompt_module.SKILLS_CACHE_RESET_MARKER, resolve_config_path=lambda: None)
+    monkeypatch.setattr(prompt_module, "_skills_cache_reset_tracker", tracker)
     started = threading.Event()
     release = threading.Event()
     active_loads = 0
@@ -822,3 +828,30 @@ def test_apply_prompt_template_deferred_path_mentions_describe_skill(monkeypatch
     assert "describe_skill(name)" in prompt
     # Must NOT contain the legacy wording
     assert "Always load the relevant skill" not in prompt
+
+
+def test_skills_prompt_states_readonly_runtime_rule(monkeypatch):
+    config = _make_minimal_app_config()
+    config.skills = SimpleNamespace(container_path="/custom/skills")
+    skill = SimpleNamespace(
+        name="demo-skill",
+        description="Demo",
+        category="public",
+        enabled=True,
+        get_container_file_path=lambda base: f"{base}/public/demo-skill/SKILL.md",
+    )
+    monkeypatch.setattr("deerflow.config.get_app_config", lambda: config)
+    monkeypatch.setattr(prompt_module, "get_or_new_skill_storage", lambda app_config=None: SimpleNamespace(load_skills=lambda enabled_only=True: [skill]))
+    monkeypatch.setattr(prompt_module, "get_enabled_skills_for_config", lambda *args, **kwargs: [skill])
+    monkeypatch.setattr(prompt_module, "get_agent_soul", lambda agent_name=None, **kwargs: "")
+
+    legacy_prompt = prompt_module.apply_prompt_template(app_config=config)
+    deferred_prompt = prompt_module.apply_prompt_template(app_config=config, skill_names=frozenset({"demo-skill"}))
+
+    for rendered in (legacy_prompt, deferred_prompt):
+        assert "/custom/skills" in rendered
+        assert "read-only runtime assets" in rendered
+        assert "write_file" in rendered
+        assert "str_replace" in rendered
+        assert "bash" in rendered
+        assert "skill_manage" in rendered

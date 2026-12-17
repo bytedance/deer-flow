@@ -1,7 +1,6 @@
 """Regression tests for provisioner three-way skills + PVC volume support."""
 
 import pytest
-from _host_path_helpers import posix_path
 
 
 def _thread_skill_mounts(
@@ -142,7 +141,7 @@ class TestBuildVolumes:
         pub = volumes[0]
         assert pub.name == "skills-public"
         assert pub.host_path is not None
-        assert posix_path(pub.host_path.path).endswith("/skills_view/public")
+        assert pub.host_path.path == "/.deer-flow/skills_view/public"
         assert pub.host_path.type == "Directory"
         assert pub.persistent_volume_claim is None
 
@@ -153,23 +152,20 @@ class TestBuildVolumes:
         custom = volumes[1]
         assert custom.name == "skills-custom"
         assert custom.host_path is not None
-        assert "users/user-7/skills_view/custom" in posix_path(custom.host_path.path)
+        assert custom.host_path.path == "/.deer-flow/users/user-7/skills_view/custom"
         assert custom.host_path.type == "Directory"
 
     def test_hostpath_skills_legacy_volume(self, provisioner_module):
         """Legacy projection is per-user and stable regardless of visibility."""
         provisioner_module.SKILLS_PVC_NAME = ""
-        volumes = provisioner_module._build_volumes(
-            "thread-1",
-            include_legacy_skills=True,
-        )
+        volumes = provisioner_module._build_volumes("thread-1")
         legacy = volumes[2]
         assert legacy.name == "skills-legacy"
         assert legacy.host_path is not None
-        assert "users/default/skills_view/legacy" in posix_path(legacy.host_path.path)
+        assert legacy.host_path.path == "/.deer-flow/users/default/skills_view/legacy"
         assert legacy.host_path.type == "Directory"
 
-    def test_hostpath_without_legacy_flag_still_has_empty_capable_mount(self, provisioner_module):
+    def test_hostpath_skills_projection_volumes_are_stable(self, provisioner_module):
         """Visibility changes update contents without recreating the Pod."""
         provisioner_module.SKILLS_PVC_NAME = ""
         volumes = provisioner_module._build_volumes("thread-1")
@@ -185,9 +181,8 @@ class TestBuildVolumes:
         provisioner_module.USERDATA_PVC_NAME = ""
         volumes = provisioner_module._build_volumes("my-thread-42")
         userdata_vol = volumes[-1]
-        path = posix_path(userdata_vol.host_path.path)
-        assert "my-thread-42" in path
-        assert path.endswith("user-data")
+        path = userdata_vol.host_path.path
+        assert path == "/.deer-flow/threads/my-thread-42/user-data"
         assert userdata_vol.host_path.type == "DirectoryOrCreate"
 
     # ── PVC mode (single-volume fallback) ──────────────────────────────
@@ -252,7 +247,7 @@ class TestBuildVolumes:
         assert len(volumes) == 5
         extra_vol = volumes[-1]
         assert extra_vol.name == "extra-0"
-        assert posix_path(extra_vol.host_path.path) == "/state/users/alice/integrations/lark-cli/config"
+        assert extra_vol.host_path.path == "/state/users/alice/integrations/lark-cli/config"
         assert extra_vol.host_path.type == "DirectoryOrCreate"
 
     def test_extra_mount_uses_userdata_pvc_when_configured(self, provisioner_module):
@@ -394,15 +389,12 @@ class TestBuildVolumeMounts:
     def test_hostpath_skills_legacy_mount(self, provisioner_module):
         """Legacy skills mount at /mnt/skills/legacy, read-only."""
         provisioner_module.SKILLS_PVC_NAME = ""
-        mounts = provisioner_module._build_volume_mounts(
-            "thread-1",
-            include_legacy_skills=True,
-        )
+        mounts = provisioner_module._build_volume_mounts("thread-1")
         assert mounts[2].name == "skills-legacy"
         assert mounts[2].mount_path == "/mnt/skills/legacy"
         assert mounts[2].read_only is True
 
-    def test_hostpath_without_legacy_flag_still_has_legacy_mount(self, provisioner_module):
+    def test_hostpath_skills_projection_mounts_are_stable(self, provisioner_module):
         """Hidden legacy content is represented by an empty mounted view."""
         provisioner_module.SKILLS_PVC_NAME = ""
         mounts = provisioner_module._build_volume_mounts("thread-1")
@@ -645,6 +637,92 @@ class TestBuildVolumeMounts:
         assert exc_info.value.status_code == 400
 
 
+# ── Skills PVC subPath template validation ─────────────────────────────
+
+
+@pytest.mark.parametrize(
+    "template",
+    [
+        "",
+        "skills",
+        "{user_id}",
+        "{user_id:}",
+        "deer-flow/users/{user_id}/threads/{thread_id}/skills",
+        "users/{user_id}/skills/{user_id}",
+    ],
+)
+def test_skills_subpath_template_accepts_supported_templates(provisioner_module, template):
+    """Supported placeholders and literals keep working unchanged."""
+    assert provisioner_module._validate_skills_pvc_subpath_template(template) == template
+
+
+@pytest.mark.parametrize(
+    "template",
+    [
+        "deer-flow/users/{tenant_id}/skills",
+        "deer-flow/users/{}/skills",
+        "deer-flow/users/{0}/skills",
+        "deer-flow/users/{user_id!r}/skills",
+        "deer-flow/users/{user_id!s}/skills",
+        "deer-flow/users/{user_id:>10}/skills",
+        "deer-flow/users/{user_id.__class__}/skills",
+        "deer-flow/users/{user_id[0]}/skills",
+        "deer-flow/users/{user_id.foo}/skills",
+        "deer-flow/users/{{user_id}}/skills",
+        "deer-flow/users/{user_id/skills",
+        "deer-flow/users/user_id}/skills",
+        "/deer-flow/users/{user_id}/skills",
+        "../users/{user_id}/skills",
+        "deer-flow/users/{user_id}/../../skills",
+    ],
+)
+def test_skills_subpath_template_rejects_invalid_templates(provisioner_module, template):
+    """Unsupported syntax and unsafe rendered paths fail with the variable name."""
+    with pytest.raises(RuntimeError, match="SKILLS_PVC_SUBPATH_TEMPLATE"):
+        provisioner_module._validate_skills_pvc_subpath_template(template)
+
+
+@pytest.mark.parametrize(
+    "template,error_fragment",
+    [
+        ("deer-flow/users/{tenant_id}/skills", "field 'tenant_id' is not supported"),
+        ("deer-flow/users/{user_id!r}/skills", "must not use a conversion or format spec"),
+        ("deer-flow/users/{{user_id}}/skills", "must not contain literal braces"),
+        ("/deer-flow/users/{user_id}/skills", "must be relative"),
+        ("../users/{user_id}/skills", "must not contain a '..' path segment"),
+    ],
+)
+def test_skills_subpath_template_errors_name_the_problem(provisioner_module, template, error_fragment):
+    """Each rejection path keeps its own diagnostic instead of a generic failure."""
+    with pytest.raises(RuntimeError, match=error_fragment):
+        provisioner_module._validate_skills_pvc_subpath_template(template)
+
+
+@pytest.mark.parametrize(
+    "template",
+    [
+        "{tenant_id}",
+        "{}",
+        "{user_id",
+        "/deer-flow/{user_id}",
+        "../{user_id}",
+    ],
+)
+def test_invalid_skills_subpath_template_fails_at_startup(monkeypatch, request, template):
+    """A bad template stops the provisioner at import time, not on the first create."""
+    monkeypatch.setenv("SKILLS_PVC_SUBPATH_TEMPLATE", template)
+    with pytest.raises(RuntimeError, match="SKILLS_PVC_SUBPATH_TEMPLATE"):
+        request.getfixturevalue("provisioner_module")
+
+
+def test_skills_subpath_template_is_validated_without_pvc_name(monkeypatch, request):
+    """Validation runs even when SKILLS_PVC_NAME is empty, so stale config fails fast."""
+    monkeypatch.setenv("SKILLS_PVC_NAME", "")
+    monkeypatch.setenv("SKILLS_PVC_SUBPATH_TEMPLATE", "{tenant_id}")
+    with pytest.raises(RuntimeError, match="SKILLS_PVC_SUBPATH_TEMPLATE"):
+        request.getfixturevalue("provisioner_module")
+
+
 # ── _build_pod integration ─────────────────────────────────────────────
 
 
@@ -663,28 +741,6 @@ class TestBuildPodVolumes:
         provisioner_module.SKILLS_PVC_NAME = ""
         provisioner_module.USERDATA_PVC_NAME = ""
         pod = provisioner_module._build_pod("sandbox-1", "thread-1")
-        assert len(pod.spec.containers[0].volume_mounts) == 4
-
-    def test_pod_hostpath_with_legacy_has_four_volumes(self, provisioner_module):
-        """Legacy volume should be present when the backend requests it."""
-        provisioner_module.SKILLS_PVC_NAME = ""
-        provisioner_module.USERDATA_PVC_NAME = ""
-        pod = provisioner_module._build_pod(
-            "sandbox-1",
-            "thread-1",
-            include_legacy_skills=True,
-        )
-        assert len(pod.spec.volumes) == 4
-
-    def test_pod_hostpath_with_legacy_has_four_mounts(self, provisioner_module):
-        """Legacy mount should be present when the backend requests it."""
-        provisioner_module.SKILLS_PVC_NAME = ""
-        provisioner_module.USERDATA_PVC_NAME = ""
-        pod = provisioner_module._build_pod(
-            "sandbox-1",
-            "thread-1",
-            include_legacy_skills=True,
-        )
         assert len(pod.spec.containers[0].volume_mounts) == 4
 
     def test_pod_pvc_has_two_volumes(self, provisioner_module):
@@ -746,11 +802,7 @@ class TestBuildPodVolumes:
         """Ensure public/custom/legacy mount paths are correct."""
         provisioner_module.SKILLS_PVC_NAME = ""
         provisioner_module.USERDATA_PVC_NAME = ""
-        pod = provisioner_module._build_pod(
-            "sandbox-1",
-            "thread-1",
-            include_legacy_skills=True,
-        )
+        pod = provisioner_module._build_pod("sandbox-1", "thread-1")
         mount_paths = {m.name: m.mount_path for m in pod.spec.containers[0].volume_mounts}
         assert mount_paths["skills-public"] == "/mnt/skills/public"
         assert mount_paths["skills-custom"] == "/mnt/skills/custom"
@@ -1054,3 +1106,74 @@ class TestLarkCliBrokerSidecar:
         sidecar = next(c for c in pod.spec.containers if c.name == "lark-cli-broker")
         env = {e.name for e in (sidecar.env or [])}
         assert "DEERFLOW_LARK_BROKER_DENY_SUBCOMMANDS" not in env
+
+
+# ── host-path style contract ────────────────────────────────────────────
+
+
+class TestHostPathStyle:
+    """join_host_path and friends keep POSIX bases POSIX on any host OS.
+
+    CI runs on Linux, where the old native-path code already behaved; these
+    pins guard the Windows-host failure mode hostPath assertions could not
+    see when they normalized with posix_path().
+    """
+
+    def test_join_host_path_keeps_posix_base_posix(self, provisioner_module):
+        assert provisioner_module.join_host_path("/state", "users", "x") == "/state/users/x"
+        assert provisioner_module.join_host_path("/state/", "users") == "/state/users"
+        assert provisioner_module.join_host_path("/state") == "/state"
+
+    def test_join_host_path_keeps_windows_base_windows(self, provisioner_module):
+        assert provisioner_module.join_host_path(r"C:\state", "users") == r"C:\state\users"
+        assert provisioner_module.join_host_path(r"\\server\share", "users") == r"\\server\share\users"
+
+    def test_norm_host_path_collapses_posix_segments(self, provisioner_module):
+        assert provisioner_module._norm_host_path("/state/./users") == "/state/users"
+        assert provisioner_module._norm_host_path("/state/users/../x") == "/state/x"
+
+    def test_is_abs_host_path_judges_each_style_by_its_own_rules(self, provisioner_module):
+        assert provisioner_module._is_abs_host_path("/state/users")
+        assert not provisioner_module._is_abs_host_path("state/users")
+        assert provisioner_module._is_abs_host_path(r"C:\state")
+
+    def test_is_path_under_base_posix(self, provisioner_module):
+        assert provisioner_module._is_path_under_base("/state/users/a", "/state")
+        assert not provisioner_module._is_path_under_base("/stateevil/a", "/state")
+        assert not provisioner_module._is_path_under_base("/state/users/a", "")
+
+    def test_host_base_dir_from_threads_path(self, provisioner_module):
+        provisioner_module.DEER_FLOW_HOST_BASE_DIR = ""
+        provisioner_module.THREADS_HOST_PATH = "/state/threads"
+        assert provisioner_module._host_base_dir_for_extra_mounts() == "/state"
+
+
+class TestWindowsHostSimulation:
+    """Simulate a Windows host by swapping the module's os.path to ntpath.
+
+    The POSIX branches never touch os.path, so pod-spec hostPath values stay
+    forward-slashed even when the provisioner process runs on Windows;
+    before the native-path fix, os.path.normpath re-spelled /state/... with
+    backslashes exactly here.
+    """
+
+    @pytest.fixture()
+    def windows_host(self, monkeypatch, provisioner_module):
+        import ntpath
+
+        monkeypatch.setattr(provisioner_module.os, "path", ntpath)
+        provisioner_module.DEER_FLOW_HOST_BASE_DIR = "/state"
+        return provisioner_module
+
+    def test_join_host_path_ignores_host_os(self, windows_host):
+        assert windows_host.join_host_path("/state", "users", "x") == "/state/users/x"
+
+    def test_host_base_dir_ignores_host_os(self, windows_host):
+        assert windows_host._host_base_dir_for_extra_mounts() == "/state"
+
+    def test_extra_mount_validation_ignores_host_os(self, windows_host):
+        mounts = windows_host._validated_extra_mounts(
+            [windows_host.ExtraMount(host_path="/state/users/alice/config", container_path="/mnt/integrations/lark-cli/config", read_only=True)],
+            skills_container_path="/mnt/skills",
+        )
+        assert mounts[0].host_path == "/state/users/alice/config"

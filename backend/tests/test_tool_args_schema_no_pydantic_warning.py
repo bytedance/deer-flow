@@ -15,12 +15,16 @@ from __future__ import annotations
 
 import inspect
 import warnings
-from unittest.mock import AsyncMock
+from unittest.mock import ANY, AsyncMock
 
 import pytest
+from jsonschema import Draft202012Validator
 from langchain.tools import ToolRuntime
 from langchain_core.utils.function_calling import convert_to_openai_tool
+from pydantic import ValidationError
 
+from deerflow.approvals.policy import tool_descriptor
+from deerflow.constants import READ_BEFORE_WRITE_ELISION_PLACEHOLDER_TEMPLATE, WRITE_ELISION_PLACEHOLDER_TEMPLATE
 from deerflow.sandbox.tools import (
     bash_tool,
     glob_tool,
@@ -59,6 +63,7 @@ _TOOL_CASES = [
     (read_file_tool, {"description": "read", "path": "/tmp/x"}),
     (write_file_tool, {"description": "write", "path": "/tmp/x", "content": "hi"}),
     (str_replace_tool, {"description": "replace", "path": "/tmp/x", "old_str": "a", "new_str": "b"}),
+    (str_replace_tool, {"path": "/tmp/x", "edits": [{"old_str": "a", "new_str": ""}]}),
     (list_uploaded_files, {"include_outline": False, "max_results": 20}),
     (present_file_tool, {"filepaths": ["/tmp/x"], "tool_call_id": "call-1"}),
     (view_image_tool, {"image_path": "/tmp/img.png", "tool_call_id": "call-1"}),
@@ -87,7 +92,7 @@ _SANDBOX_TOOL_CASES = [
         read_file_tool,
         {"path": "/tmp/x"},
         ("path",),
-        ("path", "description", "start_line", "end_line"),
+        ("path", "description", "start_line", "end_line", "start_column"),
     ),
     (
         write_file_tool,
@@ -98,8 +103,8 @@ _SANDBOX_TOOL_CASES = [
     (
         str_replace_tool,
         {"path": "/tmp/x", "old_str": "a", "new_str": "b"},
-        ("path", "old_str", "new_str"),
-        ("path", "old_str", "new_str", "description", "replace_all"),
+        ("path",),
+        ("path", "old_str", "new_str", "description", "replace_all", "edits"),
     ),
 ]
 
@@ -126,8 +131,8 @@ _SANDBOX_TOOL_FORWARDING_CASES = [
     ),
     (
         read_file_tool,
-        {"path": "/path", "description": "description", "start_line": 2, "end_line": 3},
-        ("/path", "description", 2, 3),
+        {"path": "/path", "description": "description", "start_line": 2, "end_line": 2, "start_column": 3},
+        ("/path", "description", 2, 2, 3),
     ),
     (
         write_file_tool,
@@ -143,7 +148,12 @@ _SANDBOX_TOOL_FORWARDING_CASES = [
             "description": "description",
             "replace_all": True,
         },
-        ("/path", "old", "new", "description", True),
+        ("/path", "old", "new", "description", True, None),
+    ),
+    (
+        str_replace_tool,
+        {"path": "/path", "edits": [{"old_str": "old", "new_str": ""}]},
+        ("/path", None, None, "", None, [{"old_str": "old", "new_str": ""}]),
     ),
 ]
 
@@ -222,16 +232,62 @@ async def test_sandbox_tool_sync_async_signatures_and_forwarding_stay_aligned(
     run_sync_tool = AsyncMock(return_value="forwarded")
     monkeypatch.setattr("deerflow.sandbox.tools._run_sync_tool_after_async_sandbox_init", run_sync_tool)
     runtime = object()
+    # read_file supplies a private callback to format sandbox initialization errors.
+    forwarded_kwargs = {"_error_result": ANY} if tool_obj is read_file_tool else {}
 
     assert await tool_obj.coroutine(runtime=runtime, **call_args) == "forwarded"
-    run_sync_tool.assert_awaited_once_with(tool_obj.func, runtime, *forwarded_args)
+    run_sync_tool.assert_awaited_once_with(tool_obj.func, runtime, *forwarded_args, **forwarded_kwargs)
 
     run_sync_tool.reset_mock()
     call_args_without_description = {key: value for key, value in call_args.items() if key != "description"}
     forwarded_without_description = tuple("" if value == "description" else value for value in forwarded_args)
 
     assert await tool_obj.coroutine(runtime=runtime, **call_args_without_description) == "forwarded"
-    run_sync_tool.assert_awaited_once_with(tool_obj.func, runtime, *forwarded_without_description)
+    run_sync_tool.assert_awaited_once_with(tool_obj.func, runtime, *forwarded_without_description, **forwarded_kwargs)
+
+
+@pytest.mark.parametrize(
+    ("args", "valid"),
+    [
+        ({"old_str": "a", "new_str": ""}, True),
+        ({"old_str": "", "new_str": "b", "replace_all": False}, True),
+        ({"old_str": "a", "new_str": "b", "replace_all": True}, True),
+        ({"edits": [{"old_str": "a", "new_str": ""}]}, True),
+        ({"edits": [{"old_str": "a", "new_str": "Note: " + WRITE_ELISION_PLACEHOLDER_TEMPLATE.format(chars=12)}]}, True),
+        ({}, False),
+        ({"edits": None}, False),
+        ({"edits": []}, False),
+        ({"edits": {"old_str": "a", "new_str": "b"}}, False),
+        ({"edits": [{"old_str": "a"}]}, False),
+        ({"edits": [{"old_str": "", "new_str": "b"}]}, False),
+        ({"edits": [{"old_str": "a", "new_str": 1}]}, False),
+        ({"edits": [{"old_str": "a", "new_str": "b", "replace_all": True}]}, False),
+        ({"edits": [{"old_str": "a", "new_str": "b"}], "old_str": "a"}, False),
+        ({"edits": [{"old_str": "a", "new_str": "b"}], "new_str": "b"}, False),
+        ({"edits": [{"old_str": "a", "new_str": "b"}], "replace_all": False}, False),
+        ({"old_str": "a"}, False),
+        ({"old_str": None, "new_str": "b"}, False),
+        ({"old_str": "a", "new_str": None}, False),
+        ({"old_str": "a", "new_str": "b", "replace_all": None}, False),
+        ({"old_str": "a", "new_str": "b", "replace_all": "true"}, False),
+        ({"old_str": "a", "new_str": "b", "unknown": True}, False),
+        ({"old_str": "a", "new_str": WRITE_ELISION_PLACEHOLDER_TEMPLATE.format(chars=12)}, False),
+        ({"edits": [{"old_str": "a", "new_str": "\t" + READ_BEFORE_WRITE_ELISION_PLACEHOLDER_TEMPLATE.format(chars=12, tool_name="str_replace") + "\n"}]}, False),
+    ],
+)
+def test_str_replace_argument_contract_matches_model_approval_and_execution(args, valid):
+    payload = {"path": "/tmp/x", **args}
+    model_schema = convert_to_openai_tool(str_replace_tool)["function"]["parameters"]
+    approval_schema = tool_descriptor(str_replace_tool)["schema"]
+    assert Draft202012Validator(model_schema).is_valid(payload) is valid
+    assert Draft202012Validator(approval_schema).is_valid(payload) is valid
+
+    execution_payload = {**payload, "runtime": _make_runtime({"thread_id": "test"})}
+    if valid:
+        assert str_replace_tool.args_schema.model_validate(execution_payload).model_dump(exclude_unset=True, exclude={"runtime"}) == payload
+    else:
+        with pytest.raises(ValidationError):
+            str_replace_tool.args_schema.model_validate(execution_payload)
 
 
 def test_task_tool_description_is_optional_but_discoverable() -> None:

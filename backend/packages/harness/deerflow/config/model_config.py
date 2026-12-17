@@ -1,7 +1,7 @@
 import re
 from typing import Annotated, Literal
 
-from pydantic import BaseModel, BeforeValidator, ConfigDict, Field, ValidationInfo, field_validator, model_validator
+from pydantic import BaseModel, BeforeValidator, ConfigDict, Field, PrivateAttr, ValidationInfo, field_validator, model_validator
 
 from deerflow.config._boolean_guards import reject_boolean
 
@@ -134,10 +134,24 @@ class ReasoningCapabilities(BaseModel):
 class ModelConfig(BaseModel):
     """Config section for a model"""
 
+    _managed_provider: str | None = PrivateAttr(default=None)
+
     name: str = Field(..., description="Unique name for the model")
     request_admission: RequestAdmissionConfig | None = Field(default=None, description="Opt-in process-local RPM pacing. Changing an active group's policy requires a process restart.")
     display_name: str | None = Field(..., default_factory=lambda: None, description="Display name for the model")
     aliases: list[str] = Field(default_factory=list, max_length=16, description="Optional names users can use when selecting this configured model")
+    fallbacks: list[str] = Field(
+        default_factory=list,
+        max_length=8,
+        description=(
+            "Ordered configured model names a run may switch to when this model's provider stays "
+            "unavailable after the retry budget is exhausted or the circuit breaker opens. The "
+            "fallback is a provider-level availability measure, not a quality or cost ranking: it "
+            "inherits the run's thinking setting and never applies this entry's sampling overrides. "
+            "Each name is resolved and authorized for the caller at agent assembly; unknown or "
+            "unauthorized entries are skipped with a warning. Empty (the default) disables fallback."
+        ),
+    )
     description: str | None = Field(..., default_factory=lambda: None, description="Description for the model")
     use: str = Field(
         ...,
@@ -202,6 +216,31 @@ class ModelConfig(BaseModel):
     @classmethod
     def _reject_boolean_numeric_settings(cls, value: object, info: ValidationInfo) -> object:
         return reject_boolean(value, info, kind="a number")
+
+    @field_validator("fallbacks")
+    @classmethod
+    def _fallbacks_are_distinct_configured_names(cls, fallbacks: list[str]) -> list[str]:
+        """Reject entries the resolver could only skip, so the failure is visible in config.
+
+        Whether a name exists is checked against the full ``models:`` list at
+        assembly time (a model entry cannot see its siblings here), and
+        authorization is a per-caller decision, so both stay out of this
+        validator. Self-reference and duplicates are local mistakes.
+        """
+        cleaned: list[str] = []
+        for name in fallbacks:
+            if not isinstance(name, str) or not name.strip():
+                raise ValueError("fallback model names must be non-empty strings")
+            cleaned.append(name.strip())
+        if len(set(cleaned)) != len(cleaned):
+            raise ValueError("fallback model names must be unique")
+        return cleaned
+
+    @model_validator(mode="after")
+    def _fallbacks_exclude_self(self) -> "ModelConfig":
+        if self.name in self.fallbacks:
+            raise ValueError("fallbacks must not include the model itself")
+        return self
 
     thinking: dict | None = Field(
         default_factory=lambda: None,

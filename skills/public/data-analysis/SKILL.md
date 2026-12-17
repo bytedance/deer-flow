@@ -17,7 +17,24 @@ Prepare the Python environment before running analyses. Install the required pac
 python -m pip install duckdb openpyxl
 ```
 
-If either package is missing, the script exits with a setup instruction; it does not invoke an installer or modify the environment. DuckDB's existing spatial-extension setup for loading files is unchanged.
+If either package is missing, the script exits with a setup instruction; it does not invoke an installer or modify the environment. DuckDB's spatial extension is initialized only for `.xlsx` input. CSV and legacy `.xls` analysis do not install or load it, so they can run offline with an empty extension cache.
+
+Legacy Excel 97–2003 (`.xls`) workbooks additionally require:
+
+```bash
+python -m pip install pandas xlrd
+```
+
+These optional packages are loaded only for `.xls` input. A missing package produces
+an explicit setup instruction. Legacy workbooks are read sheet by sheet with pandas'
+xlrd engine, preserving cell values (including literal `NA` strings and leading
+zeros in text identifiers) and treating empty cells as nulls. Columns with
+incompatible cell types, such as a date and a number, are stored as text with
+nulls preserved. Compatible numeric types still produce numeric columns.
+Completely empty sheets are skipped. The `.xlsx` reader
+continues to use openpyxl and DuckDB's spatial extension. A legacy workbook that
+cannot be opened is reported and skipped so remaining inputs can still be
+analyzed. The command fails if no input produces a table.
 
 ## Core Capabilities
 
@@ -37,6 +54,7 @@ When a user uploads data files and requests analysis, identify:
 - **File location**: Path(s) to uploaded Excel/CSV files under `/mnt/user-data/uploads/`
 - **Analysis goal**: What insights the user wants (summary, filtering, aggregation, comparison, etc.)
 - **Output format**: How results should be presented (table, CSV export, JSON, etc.)
+- **Data documentation**: A data dictionary or notes the user provided with the data, as a separate file or as a notes sheet in a workbook
 - You don't need to check the folder under `/mnt/user-data`
 
 ### Step 2: Inspect File Structure
@@ -55,7 +73,26 @@ This returns:
 - Row count per sheet/file
 - Sample data (first 5 rows)
 
-### Step 3: Perform Analysis
+### Step 3: Read the User's Data Documentation
+
+If the user provided a data dictionary or notes with the data, read them before writing SQL. They define codes, units and business rules, such as what counts as a valid order, that `inspect` cannot show.
+
+- **Separate file** (for example `data_dictionary.md`): read it with `read_file`.
+- **Notes sheet in a workbook**: `inspect` shows only its first 5 rows. Query only the rows and columns the question needs, for example `--action query --sql "SELECT Field1, Field2 FROM Notes WHERE Field1 IN ('status', 'revenue')"`. Use the column names `inspect` printed: a sheet that holds only text may list them as `Field1`, `Field2`, with its header row as the first data row.
+
+Query output on the console cuts each cell at 40 characters, so two notes that differ only after that point print the same. When a description fills that width, export the same query to JSON, which keeps the full text, and read the file with `read_file`:
+
+```bash
+python /mnt/skills/public/data-analysis/scripts/analyze.py \
+  --files /mnt/user-data/uploads/data.xlsx \
+  --action query \
+  --sql "SELECT Field1, Field2 FROM Notes WHERE Field1 IN ('status', 'revenue')" \
+  --output-file /mnt/user-data/outputs/notes.json
+```
+
+Then check the tables and columns the question needs against the names `inspect` printed, and apply the documented definitions in your SQL. A shared dictionary may describe tables the user did not upload: ignore those entries. If an entry your query depends on does not match the data, such as a column that is missing or a code that never appears, tell the user what differs and which interpretation you used.
+
+### Step 4: Perform Analysis
 
 Based on the schema, construct SQL queries to answer the user's questions.
 
@@ -67,6 +104,8 @@ python /mnt/skills/public/data-analysis/scripts/analyze.py \
   --action query \
   --sql "SELECT category, COUNT(*) as count, AVG(amount) as avg_amount FROM Sheet1 GROUP BY category ORDER BY count DESC"
 ```
+
+The console cuts each cell at 40 characters. To read longer text values in full, export the query with `--output-file` (see Export Results).
 
 #### Generate Statistical Summary
 
@@ -96,9 +135,12 @@ Supported output formats (auto-detected from extension):
 - `.md` — Markdown table
 
 Relative output paths are resolved from the current working directory. A bare
-filename such as `report.csv` writes there directly; missing parent directories
-in paths such as `reports/report.csv` are created automatically.
-An existing file at the target path is overwritten without warning.
+filename such as `report.csv` writes there directly. The exporter creates
+missing parent directories after the query succeeds.
+An existing result file at the target path is overwritten without warning.
+The CLI checks whether the output refers to any input file, including through
+symbolic and hard links, before loading data and again after preparing the
+export directory. Choose a separate path to preserve sources.
 
 JSON result column names must be unique. Use explicit SQL aliases for repeated
 names, for example `SELECT a.id AS left_id, b.id AS right_id FROM ...`.
@@ -111,11 +153,33 @@ including values inside lists or structs, before opening the output file. Filter
 or replace them in SQL, for example `CASE WHEN isfinite(ratio) THEN ratio ELSE
 NULL END AS ratio`. Finite numbers, nulls, and text such as `'NaN'` remain valid.
 
+DECIMAL results, such as `qty * 1.1` or `CAST(price AS DECIMAL(10,2))`, are
+written as JSON numbers when the shortest float text equals the value. Otherwise
+an integer that a double holds exactly, such as `-9223372036854775808`, is
+written as a JSON integer. A DECIMAL value that a double-precision number cannot
+hold exactly (typically more than 15 significant digits) stops the export before
+the output file is opened. CAST it to `DOUBLE` to accept rounding, or to
+`VARCHAR` to keep every digit as text.
+
+JSON exports write DATE, TIME and TIMESTAMP values as ISO 8601 text and BLOB
+values as hex text, also inside lists, structs and maps. JSON object keys are
+text, so a MAP key that is a date, timestamp, decimal, or blob is written as its
+text form, for example `{"2024-01-02": 1}`.
+
+A result column whose MAP keys have a UNION or TIMESTAMP_NS type, at any depth,
+stops the JSON export before the output file is opened. The DuckDB Python client
+can merge keys that DuckDB keeps apart, such as a DECIMAL key `1.50` and a DOUBLE
+key `1.5` in one UNION, or timestamps a nanosecond apart, and the merged entry
+would be lost without an error. Use `map_entries(<column>)` to export the
+key-value pairs as a list, or CAST the keys to one plain type, such as
+`VARCHAR`. Two keys that would be written as the same JSON text also stop the
+export.
+
 ### Parameters
 
 | Parameter | Required | Description |
 |-----------|----------|-------------|
-| `--files` | Yes | Space-separated paths to Excel/CSV files |
+| `--files` | Yes | Space-separated paths to Excel/CSV files. Quote CSV paths such as `'orders[1].csv'` so the shell passes the literal name. |
 | `--action` | Yes | One of: `inspect`, `query`, `summary` |
 | `--sql` | For `query` | SQL query to execute |
 | `--table` | For `summary` | Table/sheet name to summarize |
@@ -260,10 +324,18 @@ After analysis:
 
 The script automatically caches loaded data to avoid re-parsing files on every call:
 
-- On first load, files are parsed and stored in a persistent DuckDB database under the system temporary directory (`.data-analysis-cache/`)
-- The cache key hashes the ordered input basenames and a separate SHA256 digest of each file. Renaming, reordering, or changing inputs creates a new cache; moving unchanged, identically named inputs to another directory preserves reuse. The updated key namespace ignores older cached table maps, which are rebuilt on first use
-- Subsequent calls with the same files will use the cached database directly (near-instant startup)
+- On first load, files are parsed into a private DuckDB generation under the system temporary directory (.data-analysis-cache/generations-v1/). Its writer closes before a complete generation and table map become visible together through an atomic manifest replacement
+- The cache key hashes the ordered input basenames and a separate SHA256 digest of each file. Renaming, reordering, or changing inputs creates a new cache; moving unchanged, identically named inputs to another directory preserves reuse. Older flat caches are ignored and rebuilt from source without deleting the old files
+- Missing input paths, unsupported file formats, and CSV import errors stop the command before it exports results or publishes a cache. Earlier caches that may omit an input are rebuilt on demand.
+- Subsequent calls open a complete generation read-only. Overlapping readers can reuse it while another analysis is still running; invalid manifests or damaged databases rebuild from source
 - Cache is transparent — no extra parameters needed
+
+Concurrent cold calls may build separate complete generations. Failed private
+builds are removed, while complete generations are retained so active readers
+remain valid. Stop analyses before manually clearing `.data-analysis-cache/`;
+automatic cache garbage collection is not implemented. These are rebuildable
+local caches, not snapshots of changing input files or a power-loss guarantee.
+Analysis connections are read-only; export query results with `--output-file`.
 
 This is especially useful when running multiple queries against the same data files (inspect → query → summary).
 
@@ -273,3 +345,4 @@ This is especially useful when running multiple queries against the same data fi
 - Excel date columns are automatically parsed; use DuckDB date functions (`DATE_TRUNC`, `EXTRACT`, etc.)
 - For very large files (100MB+), DuckDB handles them efficiently without loading everything into memory
 - Column names with spaces are accessible using double quotes: `"Column Name"`
+- CSV files must be UTF-8, with or without a BOM. If the script reports that a CSV is not valid UTF-8, ask the user to re-save it as "CSV UTF-8" or convert it to UTF-8; do not guess its encoding

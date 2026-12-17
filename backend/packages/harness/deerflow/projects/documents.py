@@ -211,7 +211,10 @@ def _place_staging(staging_path: Path, final_path: Path) -> None:
 
 
 def _remove_staging(staging_path: Path) -> None:
-    staging_path.unlink(missing_ok=True)
+    # Conversion already has an outcome (including cancellation). A busy or
+    # inaccessible temporary must not replace it; the retention sweep can
+    # retry the leftover after its existing age guard.
+    cleanup_failed_atomic_write(staging_path)
 
 
 def _remove_namespace(paths: Paths, *, user_id: str, relpath: str) -> None:
@@ -240,8 +243,7 @@ async def add_staged_document(
     A failure removes this document's namespace only when the row PROVABLY
     does not exist: a post-commit failure (e.g. the insert's trailing
     refresh) leaves the live row serving its placed bytes and is reported as
-    success, and an indeterminate liveness check leaves the namespace for
-    the reference-aware sweep (§8.3).
+    success, and an indeterminate liveness check preserves the namespace (§8.3).
     """
     document_id = uuid.uuid4().hex
     relpath = shelf_relpath(project_id, staged.sha256, document_id)
@@ -271,9 +273,7 @@ async def add_staged_document(
         # is removed only when the row PROVABLY does not exist. When the row
         # is live the insert effectively succeeded — the shelf already serves
         # these bytes — so return it instead of raising; when liveness cannot
-        # be determined, leave the namespace for the reference-aware
-        # retention sweep (§8.3), which only collects unreferenced files and
-        # protects any row's namespace. The probe includes TRASHED rows: a
+        # be determined, preserve the namespace. The probe includes TRASHED rows: a
         # row raced into trash (or a trashing project deletion) before the
         # re-check still owns the placed bytes — trash is recoverable, so
         # deleting the namespace would destroy a recoverable document.
@@ -285,7 +285,7 @@ async def add_staged_document(
             committed = None
             row_provably_absent = False
             logger.warning(
-                "Shelf insert of %s failed and the liveness re-check failed too; leaving the namespace for the retention sweep",
+                "Shelf insert of %s failed and the liveness re-check failed too; preserving its namespace",
                 document_id,
                 exc_info=True,
             )
@@ -450,7 +450,9 @@ async def _convert_and_publish(repo: ProjectDocumentRepository, paths: Paths, *,
         # ``content_missing``, not ``binary``.
         locked = await repo.publish_under_live_lock(row["id"], project_id=row["project_id"], publish=_publish, user_id=user_id)
     finally:
-        await run_file_io(_remove_staging, staging_path)
+        # Keep single-flight ownership until cleanup's worker has settled,
+        # even if the reader is cancelled repeatedly while it is unlinking.
+        await await_drained(run_file_io(_remove_staging, staging_path))
     if locked is None:
         # Purged/trashed (or foreign) before the locked revalidation: the
         # staged output was discarded, nothing published (§6.3).

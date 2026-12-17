@@ -128,6 +128,44 @@ function setup(history = false) {
 }
 
 describe("SubtaskCard message synchronization", () => {
+  // The collapsed header explains the subagent's latest tool call from the
+  // live `task_running` message. Its args are the subagent model's output, so
+  // a non-string description must fall back instead of reaching JSX.
+  it("explains the running tool call only from string args", () => {
+    const view = setup();
+    const running = (name: string, args: Record<string, unknown>) =>
+      act(() => {
+        view.publish({
+          id: "task-1",
+          status: "in_progress",
+          latestMessage: {
+            type: "ai",
+            id: `child-${name}-${JSON.stringify(args)}`,
+            content: "",
+            tool_calls: [{ id: "call-1", name, args }],
+          },
+        });
+      });
+
+    for (const description of [
+      { text: "Roadmap" },
+      [{ type: "text", text: { content: "Roadmap" } }],
+      42,
+    ]) {
+      running("notion_create_database", { description });
+      expect(
+        screen.getByText('Use "notion_create_database" tool'),
+      ).toBeTruthy();
+      expect(screen.queryByText(/Roadmap|42/)).toBeNull();
+    }
+
+    running("web_search", { query: { text: "Roadmap" } });
+    expect(screen.getByText('Use "web_search" tool')).toBeTruthy();
+
+    running("notion_create_database", { description: "Create the roadmap" });
+    expect(screen.getByText("Create the roadmap")).toBeTruthy();
+  });
+
   it.each([false, true])(
     "renders forwarded evidence on completion/replay (replay=%s)",
     async (replay) => {
@@ -268,6 +306,48 @@ describe("SubtaskCard message synchronization", () => {
     expect(view.container.textContent).toContain(
       "Find and compare reliable sources",
     );
+  });
+
+  it("keeps full live steps when a delayed backfill contains truncated copies", async () => {
+    let finishBackfill!: (steps: NonNullable<Subtask["steps"]>) => void;
+    rs.mocked(fetchSubtaskSteps).mockImplementation(
+      () =>
+        new Promise((resolve) => {
+          finishBackfill = resolve;
+        }),
+    );
+    const view = setup(true);
+    fireEvent.click(screen.getByRole("button"));
+    expect(fetchSubtaskSteps).toHaveBeenCalledWith(
+      "thread-1",
+      "run-1",
+      "task-1",
+    );
+    const historical = {
+      kind: "tool" as const,
+      message_index: 1,
+      text: "history",
+      tool_name: "read_file",
+    };
+    const live = {
+      kind: "ai" as const,
+      message_index: 2,
+      text: `${"x".repeat(8192)} live reasoning tail`,
+      tool_calls: [{ name: "web_search", args: { query: "sources" } }],
+    };
+    await act(async () => view.publish({ id: "task-1", steps: [live] }));
+    expect(view.container.textContent).toContain("live reasoning tail");
+
+    // Persisted steps are bounded; a late response must only fill missing indices.
+    await act(async () =>
+      finishBackfill([
+        historical,
+        { ...live, text: live.text.slice(0, 8192), truncated: true },
+      ]),
+    );
+    expect(view.read().steps).toEqual([historical, live]);
+    expect(screen.getAllByText("read_file")).toHaveLength(1);
+    expect(view.container.textContent).toContain("live reasoning tail");
   });
 
   it("updates the folded title when final arguments and task_started arrive together", async () => {

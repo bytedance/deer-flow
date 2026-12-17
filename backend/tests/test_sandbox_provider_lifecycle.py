@@ -17,8 +17,32 @@ from unittest.mock import Mock
 import pytest
 
 import deerflow.sandbox.sandbox_provider as sandbox_provider
+from deerflow.community.boxd_sandbox import BoxdSandboxProvider
+from deerflow.community.boxlite import BoxliteProvider
+from deerflow.community.e2b_sandbox import E2BSandboxProvider
+from deerflow.community.opensandbox import OpenSandboxProvider
+from deerflow.community.tenki import TenkiSandboxProvider
+from deerflow.community.vefaas_sandbox import VeFaaSSandboxProvider
+from deerflow.sandbox.local import LocalSandboxProvider
+from deerflow.sandbox.recovery import SandboxFailureEvidence, SandboxInstanceRef, supports_instance_recovery
 from deerflow.sandbox.sandbox import Sandbox
 from deerflow.sandbox.sandbox_provider import SandboxProvider
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("provider_type", [LocalSandboxProvider, BoxdSandboxProvider, BoxliteProvider, E2BSandboxProvider, OpenSandboxProvider, TenkiSandboxProvider, VeFaaSSandboxProvider])
+async def test_legacy_provider_explicitly_rejects_instance_api(provider_type):
+    provider = provider_type.__new__(provider_type)
+    ref = SandboxInstanceRef("sandbox", Mock(spec=Sandbox))
+    assert not supports_instance_recovery(provider)
+    with pytest.raises(NotImplementedError):
+        provider.acquire_instance("thread", user_id="user")
+    with pytest.raises(NotImplementedError):
+        await provider.acquire_instance_async("thread", user_id="user")
+    with pytest.raises(NotImplementedError):
+        provider.report_failure(ref, SandboxFailureEvidence.SUSPECT)
+    with pytest.raises(NotImplementedError):
+        provider.release_instance(ref)
 
 
 class SlowSandboxProvider(SandboxProvider):
@@ -333,3 +357,15 @@ def test_failed_shutdown_does_not_replace_a_concurrently_installed_provider():
     finally:
         sandbox_provider.reset_sandbox_provider()
         discard_sandbox_lease_manager(old)
+
+
+def test_sandbox_shutdown_ownership_nests_and_is_released_on_error():
+    """Overlapping hosts keep ownership until the last one exits, even on failure."""
+    assert sandbox_provider.host_owns_sandbox_shutdown() is False
+    with sandbox_provider.hold_sandbox_shutdown_ownership():
+        with pytest.raises(RuntimeError, match="startup failed"):
+            with sandbox_provider.hold_sandbox_shutdown_ownership():
+                assert sandbox_provider.host_owns_sandbox_shutdown() is True
+                raise RuntimeError("startup failed")
+        assert sandbox_provider.host_owns_sandbox_shutdown() is True
+    assert sandbox_provider.host_owns_sandbox_shutdown() is False

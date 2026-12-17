@@ -2,6 +2,18 @@ import { fetch } from "@/core/api/fetcher";
 import { getBackendBaseURL } from "@/core/config";
 
 export interface FeaturesResponse {
+  voice_input?: {
+    enabled: boolean;
+    max_audio_bytes: number;
+    max_duration_seconds: number;
+  };
+  run_inputs?: boolean;
+  sidebar_run_status?: boolean;
+  tool_approval?: {
+    enabled: boolean;
+    default_mode: "ask" | "auto" | "full";
+    allowed_modes: ("ask" | "auto" | "full")[];
+  };
   agents_api: { enabled: boolean };
   browser_control?: { enabled: boolean };
   mcp_tasks?: { enabled: boolean };
@@ -62,11 +74,14 @@ export interface ThreadActivityFeature {
    * When false the sidebar does not poll and chats are never marked read.
    */
   available: boolean;
+  /** Optional sidebar run markers, independent of the activity feed. */
+  sidebarRunStatus: boolean;
 }
 
 /** Assumed while loading, on error, and when an older backend sends no block. */
 export const DEFAULT_THREAD_ACTIVITY_FEATURE: ThreadActivityFeature = {
   available: false,
+  sidebarRunStatus: false,
 };
 
 export interface ConversationReferencesCapability {
@@ -80,8 +95,10 @@ export interface SubagentBatchesCapability {
   maxRunning: number;
 }
 
-export async function fetchFeatures(): Promise<FeaturesResponse> {
-  const res = await fetch(`${getBackendBaseURL()}/api/features`);
+export async function fetchFeatures(
+  signal?: AbortSignal,
+): Promise<FeaturesResponse> {
+  const res = await fetch(`${getBackendBaseURL()}/api/features`, { signal });
   if (!res.ok) {
     throw new Error(`Failed to load features: ${res.statusText}`);
   }
@@ -162,8 +179,9 @@ export async function fetchScheduledTasksFeature(): Promise<ScheduledTasksFeatur
 }
 
 export async function fetchThreadActivityFeature(): Promise<ThreadActivityFeature> {
-  const feature = (await fetchFeatures()).thread_activity;
+  const features = await fetchFeatures();
   return {
-    available: feature?.available === true,
+    available: features.thread_activity?.available === true,
+    sidebarRunStatus: features.sidebar_run_status === true,
   };
 }

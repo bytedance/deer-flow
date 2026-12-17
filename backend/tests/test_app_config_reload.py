@@ -10,7 +10,6 @@ from pydantic import ValidationError
 
 import deerflow.config.app_config as app_config_module
 import deerflow.config.extensions_config as extensions_config_module
-from deerflow.config.acp_config import load_acp_config_from_dict
 from deerflow.config.agents_api_config import get_agents_api_config, load_agents_api_config_from_dict
 from deerflow.config.app_config import AppConfig, get_app_config, peek_loaded_app_config, reset_app_config
 from deerflow.config.checkpointer_config import get_checkpointer_config, load_checkpointer_config_from_dict
@@ -45,7 +44,6 @@ def _reset_config_singletons() -> None:
     load_guardrails_config_from_dict({})
     load_checkpointer_config_from_dict(None)
     load_stream_bridge_config_from_dict(None)
-    load_acp_config_from_dict({})
     reset_checkpointer()
     reset_store()
     reset_app_config()
@@ -637,6 +635,7 @@ def test_get_app_config_resets_singleton_configs_when_sections_removed(tmp_path,
     _write_config_with_sections(
         config_path,
         {
+            "acp_agents": {"codex": {"command": "codex-acp", "description": "Codex CLI"}},
             "title": {"enabled": False, "max_words": 3},
             "summarization": {"enabled": True},
             "memory": {"enabled": False, "max_facts": 50},
@@ -653,7 +652,8 @@ def test_get_app_config_resets_singleton_configs_when_sections_removed(tmp_path,
     reset_app_config()
 
     try:
-        get_app_config()
+        previous = get_app_config()
+        assert set(previous.acp_agents) == {"codex"}
         assert get_title_config().enabled is False
         assert get_summarization_config().enabled is True
         assert get_memory_config().enabled is False
@@ -667,7 +667,8 @@ def test_get_app_config_resets_singleton_configs_when_sections_removed(tmp_path,
         next_mtime = config_path.stat().st_mtime + 5
         os.utime(config_path, (next_mtime, next_mtime))
 
-        get_app_config()
+        assert get_app_config().acp_agents == {}
+        assert set(previous.acp_agents) == {"codex"}
         assert get_title_config().enabled is True
         assert get_summarization_config().enabled is False
         assert get_memory_config().enabled is True
@@ -1105,5 +1106,29 @@ def test_get_app_config_keeps_config_yaml_extension_override_after_extensions_re
         _peer_writes_extensions(extensions_path, middlewares=["pkg.second:SecondMiddleware"])
 
         assert get_app_config().extensions.middlewares == ["pkg.from_yaml:YamlMiddleware"]
+    finally:
+        _reset_config_singletons()
+
+
+def test_middleware_scope_reloads_from_extensions_and_yaml_override(tmp_path, monkeypatch):
+    entry = {"class": "example:Observer", "kwargs": {"label": "observer"}, "apply_to": "lead"}
+    extensions_path = _stage_singleton_configs(tmp_path, monkeypatch, middlewares=[entry])
+    try:
+        assert get_app_config().extensions.middlewares[0].apply_to == "lead"
+        _peer_writes_extensions(extensions_path, middlewares=[{**entry, "apply_to": "subagent"}])
+        assert get_app_config().extensions.middlewares[0].apply_to == "subagent"
+
+        config_path = tmp_path / "config.yaml"
+        raw = yaml.safe_load(config_path.read_text(encoding="utf-8"))
+        raw["extensions"] = {"middlewares": [{**entry, "apply_to": "both"}]}
+        config_path.write_text(yaml.safe_dump(raw), encoding="utf-8")
+        assert get_app_config().extensions.middlewares[0].apply_to == "both"
+
+        _peer_writes_extensions(extensions_path, middlewares=[entry])
+        assert get_app_config().extensions.middlewares[0].apply_to == "both"
+        raw["extensions"]["middlewares"][0]["apply_to"] = "invalid"
+        config_path.write_text(yaml.safe_dump(raw), encoding="utf-8")
+        with pytest.raises(ValidationError, match="apply_to"):
+            AppConfig.from_file(str(config_path))
     finally:
         _reset_config_singletons()

@@ -124,6 +124,11 @@ class AcquireSerializer[KeyT: Hashable]:
         """
         return self._executor
 
+    def has_pending(self, key: KeyT) -> bool:
+        """Report a holder or waiter for this key without taking its scope lock."""
+        with self._table_lock:
+            return key in self._table
+
     async def run_on_executor[**P, T](self, func: Callable[P, T], /, *args: P.args, **kwargs: P.kwargs) -> T:
         """Run a blocking callable on the serializer's dedicated executor.
 
@@ -145,6 +150,26 @@ class AcquireSerializer[KeyT: Hashable]:
         entry.lock.acquire()
         try:
             yield
+        finally:
+            entry.lock.release()
+            self._checkin(key, entry)
+
+    @contextmanager
+    def try_hold(self, key: KeyT) -> Iterator[bool]:
+        """Hold the key's lock if it is free, else yield ``False`` at once.
+
+        The non-blocking counterpart of ``hold`` for a caller that must not
+        queue behind a long critical section, such as a cold acquire parked in
+        the capacity wait: it reports the busy key and lets the caller choose
+        a path that does not occupy the caller's own worker.
+        """
+        entry = self._checkout(key)
+        if not entry.lock.acquire(blocking=False):
+            self._checkin(key, entry)
+            yield False
+            return
+        try:
+            yield True
         finally:
             entry.lock.release()
             self._checkin(key, entry)

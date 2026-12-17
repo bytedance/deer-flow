@@ -32,7 +32,8 @@ def _kind(message: Any) -> str | None:
     return {"user": "human", "assistant": "ai"}.get(kind, kind)
 
 
-def _starts_goal_turn(message: Any) -> bool:
+def starts_goal_turn(message: Any) -> bool:
+    """Recognize user input and automatic continuations that begin a goal turn."""
     if _kind(message) != "human":
         return False
     kwargs = _field(message, "additional_kwargs", {}) or {}
@@ -71,7 +72,7 @@ def _successful_operation_key(call: dict[str, Any], message: Any) -> str | None:
         return None
     # Reuse the established classification for old messages without structured
     # status. Work on a copy: observing a checkpoint must never rewrite it.
-    status_message = normalize_tool_message(ToolMessage(content=_field(message, "content", ""), tool_call_id=str(call["id"]), name=name, additional_kwargs=dict(kwargs)))
+    status_message = normalize_tool_message(ToolMessage(content=_field(message, "content", ""), tool_call_id=str(call["id"]), name=name, additional_kwargs=dict(kwargs), artifact=_field(message, "artifact")))
     meta = status_message.additional_kwargs.get(TOOL_META_KEY)
     if not isinstance(meta, Mapping) or meta.get("status") != "success":
         return None
@@ -119,7 +120,7 @@ def observe_goal_operations(goal: Mapping[str, Any], messages: list[Any]) -> dic
     seen = set(previous["seen_keys"]) if previous is not None else set()
     start = 0
     for index in range(len(messages) - 1, -1, -1):
-        if _starts_goal_turn(messages[index]):
+        if starts_goal_turn(messages[index]):
             start = index + 1
             break
     calls: dict[str, dict[str, Any]] = {}

@@ -575,6 +575,24 @@ class TestDelete:
         assert await store.delete_by_run("t1", "nope") == 0
 
     @pytest.mark.anyio
+    @pytest.mark.parametrize("run_id,removed", [("missing", 0), ("r1", 2)])
+    async def test_missing_or_only_run_deletion_does_not_scan_history(self, store, run_id, removed):
+        class NoScan(list):
+            def __iter__(self):
+                raise AssertionError("deletion scanned the thread event history")
+
+        message = await store.put(thread_id="t1", run_id="r1", event_type="human_message", category="message")
+        await store.put(thread_id="t1", run_id="r1", event_type="llm_end", category="trace")
+        store._events["t1"] = NoScan(store._events["t1"])
+
+        assert await store.delete_by_run("t1", run_id) == removed
+        assert await store.list_messages("t1") == ([] if removed else [message])
+        assert [row["seq"] for row in await store.list_events("t1", "r1")] == ([] if removed else [1, 2])
+
+        later = await store.put(thread_id="t1", run_id="r2", event_type="human_message", category="message")
+        assert later["seq"] == 3
+
+    @pytest.mark.anyio
     async def test_delete_nonexistent_thread_for_run_returns_zero(self, store):
         assert await store.delete_by_run("nope", "r1") == 0
 
@@ -1257,7 +1275,9 @@ class TestDbRunEventStoreWriteLock:
         await close_engine()
 
     @pytest.mark.anyio
-    async def test_delete_by_thread_evicts_orphaned_write_lock(self, tmp_path):
+    async def test_idle_thread_keeps_no_write_lock(self, tmp_path):
+        import gc
+
         from deerflow.persistence.engine import close_engine, get_session_factory, init_engine
         from deerflow.runtime.events.store.db import DbRunEventStore
 
@@ -1265,19 +1285,29 @@ class TestDbRunEventStoreWriteLock:
         await init_engine("sqlite", url=url, sqlite_dir=str(tmp_path))
         s = DbRunEventStore(get_session_factory())
 
-        # A write materializes the per-thread lock in the registry.
+        # Once every writer drains, a thread keeps no lock, so the registry
+        # does not grow with every thread the singleton store ever wrote.
         await s.put_batch([{"thread_id": "t1", "run_id": "r1", "event_type": "trace", "category": "trace"}])
-        assert "t1" in s._write_locks
-
-        # Deleting the thread must evict the now-orphaned lock so the registry
-        # does not grow unbounded across the singleton store's lifetime.
-        await s.delete_by_thread("t1", user_id=None)
+        await s.put_batch([{"thread_id": "t2", "run_id": "r1", "event_type": "trace", "category": "trace"}])
+        gc.collect()
         assert "t1" not in s._write_locks
+        assert "t2" not in s._write_locks
 
-        # A subsequent write recreates a fresh lock and seq restarts from 1.
+        # While a caller still references a generation, every caller resolves it.
+        held = s._get_write_lock("t1")
+        await s.put_batch([{"thread_id": "t1", "run_id": "r1", "event_type": "trace", "category": "trace"}])
+        assert s._get_write_lock("t1") is held
+
+        # Deleting the thread leaves no entry once its users drain, and a later
+        # write starts a fresh lock with seq restarting from 1.
+        del held
+        await s.delete_by_thread("t1", user_id=None)
+        gc.collect()
+        assert "t1" not in s._write_locks
         result = await s.put_batch([{"thread_id": "t1", "run_id": "r2", "event_type": "trace", "category": "trace"}])
-        assert "t1" in s._write_locks
         assert result[0]["seq"] == 1
+        gc.collect()
+        assert "t1" not in s._write_locks
 
         await close_engine()
 
@@ -1389,12 +1419,141 @@ class TestMakeRunEventStore:
     async def test_unknown_backend_raises(self):
         from unittest.mock import MagicMock
 
+        from deerflow.extensions import EMPTY_EXTENSIONS
         from deerflow.runtime.events.store import make_run_event_store
 
         config = MagicMock()
         config.backend = "redis"
         with pytest.raises(ValueError, match="Unknown"):
-            make_run_event_store(config)
+            make_run_event_store(config, extensions=EMPTY_EXTENSIONS)
+
+
+def _snapshot_with_store(name, factory, source="ext:install"):
+    from deerflow.extensions.registry import ExtensionRegistry
+
+    registry = ExtensionRegistry()
+    with registry.attributed_to(source):
+        assert registry.run_event_store(name, factory) is True
+    return registry.build()
+
+
+class TestRunEventsConfigBackend:
+    """``run_events.backend`` is a syntax-checked name; resolution happens at startup."""
+
+    @pytest.mark.parametrize("name", ["memory", "db", "jsonl", "custom", "my_store-2", "a" * 64])
+    def test_backend_accepts_extension_name_syntax(self, name):
+        from deerflow.config.run_events_config import RunEventsConfig
+
+        assert RunEventsConfig(backend=name).backend == name
+
+    @pytest.mark.parametrize("name", ["", "Custom", "2store", "-store", "my store", "a.b", "a" * 65, "custom\n"])
+    def test_backend_rejects_bad_syntax(self, name):
+        from pydantic import ValidationError
+
+        from deerflow.config.run_events_config import RunEventsConfig
+
+        with pytest.raises(ValidationError):
+            RunEventsConfig(backend=name)
+
+
+class TestMakeRunEventStoreExtensions:
+    """Extension-provided backends resolve against an explicit snapshot."""
+
+    def test_factory_resolves_extension_store(self):
+        from deerflow.config.run_events_config import RunEventsConfig
+        from deerflow.runtime.events.store import make_run_event_store
+
+        seen = []
+        built = MemoryRunEventStore()
+
+        def factory(cfg):
+            seen.append(cfg)
+            return built
+
+        config = RunEventsConfig(backend="custom")
+        store = make_run_event_store(config, extensions=_snapshot_with_store("custom", factory))
+        assert store is built
+        assert [cfg.model_dump() for cfg in seen] == [config.model_dump()]
+
+    def test_factory_cannot_change_gateway_config(self):
+        """The Gateway keeps the config it passed in, so the factory must get a copy it cannot write to."""
+        from pydantic import ValidationError
+
+        from deerflow.config.run_events_config import RunEventsConfig
+        from deerflow.runtime.events.store import make_run_event_store
+
+        seen = []
+
+        def factory(cfg):
+            seen.append(cfg)
+            with pytest.raises(ValidationError):
+                cfg.track_token_usage = False
+            return MemoryRunEventStore()
+
+        config = RunEventsConfig(backend="custom", max_trace_content=4096)
+        make_run_event_store(config, extensions=_snapshot_with_store("custom", factory))
+
+        assert seen[0] is not config
+        assert isinstance(seen[0], RunEventsConfig)
+        assert seen[0].model_dump() == config.model_dump()
+        assert config.track_token_usage is True
+
+    def test_factory_unknown_name_lists_registered(self):
+        from deerflow.config.run_events_config import RunEventsConfig
+        from deerflow.runtime.events.store import make_run_event_store
+
+        snapshot = _snapshot_with_store("other", lambda cfg: MemoryRunEventStore(), source="other_ext:install")
+        with pytest.raises(ValueError) as exc_info:
+            make_run_event_store(RunEventsConfig(backend="custom"), extensions=snapshot)
+        message = str(exc_info.value)
+        assert "'custom'" in message
+        for name in ("memory", "db", "jsonl", "other"):
+            assert name in message
+        assert "other_ext:install" in message
+
+    def test_factory_extension_name_without_snapshot_raises(self):
+        from deerflow.config.run_events_config import RunEventsConfig
+        from deerflow.runtime.events.store import make_run_event_store
+
+        with pytest.raises(ValueError, match=r"run_events\.backend 'custom' is provided by an extension; pass the loaded extensions"):
+            make_run_event_store(RunEventsConfig(backend="custom"))
+
+    def test_factory_rejects_non_store_result(self):
+        from deerflow.config.run_events_config import RunEventsConfig
+        from deerflow.runtime.events.store import make_run_event_store
+
+        snapshot = _snapshot_with_store("custom", lambda cfg: object())
+        with pytest.raises(TypeError, match="custom"):
+            make_run_event_store(RunEventsConfig(backend="custom"), extensions=snapshot)
+
+    def test_factory_failure_names_the_extension(self):
+        from deerflow.config.run_events_config import RunEventsConfig
+        from deerflow.runtime.events.store import make_run_event_store
+
+        def factory(cfg):
+            raise ConnectionError("node unreachable")
+
+        snapshot = _snapshot_with_store("custom", factory, source="custom_ext:install")
+        with pytest.raises(RuntimeError, match=r"run_events\.backend 'custom' factory from extension custom_ext:install failed: node unreachable") as exc_info:
+            make_run_event_store(RunEventsConfig(backend="custom"), extensions=snapshot)
+        assert isinstance(exc_info.value.__cause__, ConnectionError)
+
+    def test_two_snapshots_resolve_independently(self):
+        from deerflow.config.run_events_config import RunEventsConfig
+        from deerflow.extensions import EMPTY_EXTENSIONS
+        from deerflow.runtime.events.store import make_run_event_store
+
+        store_a, store_b = MemoryRunEventStore(), MemoryRunEventStore()
+        snapshot_a = _snapshot_with_store("custom", lambda cfg: store_a, source="a:install")
+        snapshot_b = _snapshot_with_store("custom", lambda cfg: store_b, source="b:install")
+        config = RunEventsConfig(backend="custom")
+
+        assert make_run_event_store(config, extensions=snapshot_a) is store_a
+        assert make_run_event_store(config, extensions=snapshot_b) is store_b
+        with pytest.raises(ValueError, match="Unknown"):
+            make_run_event_store(config, extensions=EMPTY_EXTENSIONS)
+        # Built-ins never consult the snapshot.
+        assert type(make_run_event_store(RunEventsConfig(backend="memory"), extensions=snapshot_a)) is MemoryRunEventStore
 
 
 # -- JSONL-specific tests --
@@ -1568,7 +1727,7 @@ class TestGetMessageSeqs:
         assert await store.get_message_seqs("t1", ["message:u1"]) == {"message:u1": 1}
 
     @pytest.mark.anyio
-    async def test_a_tool_message_is_identified_by_its_tool_call_id(self, store):
+    async def test_a_tool_message_is_identified_by_its_message_id(self, store):
         await store.put(
             thread_id="t1",
             run_id="r1",
@@ -1577,7 +1736,7 @@ class TestGetMessageSeqs:
             content={"type": "tool", "id": "lc-abc", "tool_call_id": "call_1", "content": "OK"},
         )
 
-        assert await store.get_message_seqs("t1", ["tool:call_1"]) == {"tool:call_1": 1}
+        assert await store.get_message_seqs("t1", ["message:lc-abc"]) == {"message:lc-abc": 1}
 
     @pytest.mark.anyio
     async def test_the_injected_user_suffix_collapses_to_one_identity(self, store):
@@ -1698,12 +1857,12 @@ class TestGetMessageSeqs:
             run_id="r1",
             event_type="llm.tool.result",
             category="message",
-            content={"type": "tool", "tool_call_id": "call_1", "content": "OK"},
+            content={"type": "tool", "id": "result-1", "tool_call_id": "call_1", "content": "OK"},
         )
 
-        assert await s.get_message_seqs("t1", ["message:u1", "tool:call_1"]) == {
+        assert await s.get_message_seqs("t1", ["message:u1", "message:result-1"]) == {
             "message:u1": 1,
-            "tool:call_1": 2,
+            "message:result-1": 2,
         }
 
     @pytest.mark.anyio
@@ -1727,7 +1886,7 @@ class TestGetMessageSeqs:
                 run_id="r1",
                 event_type="llm.tool.result",
                 category="message",
-                content={"type": "tool", "tool_call_id": "call_1", "content": "OK"},
+                content={"type": "tool", "id": "result-1", "tool_call_id": "call_1", "content": "OK"},
             )
             await s.put(
                 thread_id="t1",
@@ -1737,9 +1896,9 @@ class TestGetMessageSeqs:
                 content={"type": "human", "id": "ignored"},
             )
 
-            assert await s.get_message_seqs("t1", ["message:u1", "tool:call_1", "message:ignored"]) == {
+            assert await s.get_message_seqs("t1", ["message:u1", "message:result-1", "message:ignored"]) == {
                 "message:u1": 1,
-                "tool:call_1": 2,
+                "message:result-1": 2,
             }
         finally:
             await close_engine()

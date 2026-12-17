@@ -4,8 +4,10 @@ from pathlib import Path
 
 import yaml
 
+from deerflow.utils.host_paths import extended_length_path
+
 from .diagnostics import SkillLoadDiagnostic, yaml_load_diagnostic
-from .frontmatter import _FRONTMATTER_RE
+from .frontmatter import _FRONTMATTER_RE, load_skill_frontmatter
 from .types import SKILL_MD_FILE, SecretRequirement, Skill, SkillCategory
 
 logger = logging.getLogger(__name__)
@@ -145,6 +147,12 @@ def parse_required_secrets(raw: object, skill_file: Path) -> tuple[SecretRequire
     environment-variable name are dropped with a warning, so one malformed
     declaration does not invalidate the whole skill. Raises ValueError only when
     the field is present but is not a list.
+
+    Duplicate names collapse into the first entry of that name, but a name is
+    required when *any* declaration of it is required: without that merge an
+    earlier ``optional: true`` entry hides a later required one and the skill
+    silently runs without the secret. This is the same fail-closed direction as
+    the malformed-``optional`` handling below (issue #5738).
     """
     if raw is None:
         return ()
@@ -152,7 +160,7 @@ def parse_required_secrets(raw: object, skill_file: Path) -> tuple[SecretRequire
         raise ValueError(f"required-secrets in {skill_file} must be a list")
 
     secrets: list[SecretRequirement] = []
-    seen: set[str] = set()
+    positions: dict[str, int] = {}
     for item in raw:
         if isinstance(item, str):
             name, optional = item.strip(), False
@@ -176,9 +184,12 @@ def parse_required_secrets(raw: object, skill_file: Path) -> tuple[SecretRequire
         if not _ENV_VAR_NAME_RE.match(name):
             logger.warning("Ignoring required-secrets entry with invalid env var name in %s: %r", skill_file, name)
             continue
-        if name in seen:
+        position = positions.get(name)
+        if position is not None:
+            if not optional and secrets[position].optional:
+                secrets[position] = SecretRequirement(name=name, optional=False)
             continue
-        seen.add(name)
+        positions[name] = len(secrets)
         secrets.append(SecretRequirement(name=name, optional=optional))
     return tuple(secrets)
 
@@ -213,11 +224,12 @@ def parse_skill_file(skill_file: Path, category: SkillCategory, relative_path: P
     Returns:
         Skill object if parsing succeeds, None otherwise.
     """
-    if not skill_file.exists() or skill_file.name != SKILL_MD_FILE:
+    io_skill_file = extended_length_path(skill_file)
+    if not io_skill_file.exists() or skill_file.name != SKILL_MD_FILE:
         return None
 
     try:
-        content = skill_file.read_text(encoding="utf-8")
+        content = io_skill_file.read_text(encoding="utf-8")
 
         # Keep parser diagnostics richer than the pure helper's host-path-free
         # error string; tests and authoring UX depend on the line-specific hint.
@@ -226,7 +238,7 @@ def parse_skill_file(skill_file: Path, category: SkillCategory, relative_path: P
             return None
         front_matter_text = front_matter_match.group(1)
         try:
-            metadata = yaml.safe_load(front_matter_text)
+            metadata = load_skill_frontmatter(front_matter_text)
         except yaml.YAMLError as exc:
             if diagnostics is not None:
                 diagnostics.append(yaml_load_diagnostic((relative_path or Path(skill_file.parent.name)).as_posix(), exc, front_matter_text, content.count("\n", 0, front_matter_match.start(1))))

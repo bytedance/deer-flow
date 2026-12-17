@@ -18,8 +18,8 @@ from deerflow.persistence.scheduled_tasks import ActiveScheduledTaskMutationConf
 _PERMISSIONS = ("threads:read", "threads:write", "runs:create")
 
 
-def _user(*, user_id="alice", token_version=0, role="user"):
-    return SimpleNamespace(id=user_id, token_version=token_version, system_role=role, needs_setup=False)
+def _user(*, user_id="alice", token_version=0, role="user", disabled=False):
+    return SimpleNamespace(id=user_id, token_version=token_version, system_role=role, needs_setup=False, disabled=disabled)
 
 
 _FUTURE = (datetime.now(UTC) + timedelta(days=1)).replace(microsecond=0).isoformat()
@@ -64,7 +64,7 @@ def _setup(monkeypatch, *, source=AUTH_SOURCE_SESSION, permissions=_PERMISSIONS,
         automatic_runs_used_for=AsyncMock(return_value={}),
     )
 
-    async def update(task_id, *, user_id, updates, require_mutable=False):
+    async def update(task_id, *, user_id, updates, require_mutable=False, expected_schedule=None):
         return {**(await repo.get(task_id, user_id=user_id)), **updates}
 
     repo.update = AsyncMock(side_effect=update)
@@ -155,6 +155,21 @@ async def test_deleted_changed_or_revoked_owner_cannot_use_an_existing_grant(mon
     result = await capability.manage(action="list", request={})
     assert result["status_code"] == 401
     repo.list_manageable_from_thread.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_suspended_owner_loses_existing_schedule_write_authority(monkeypatch):
+    prepare, repo, _, _, _, provider, resolve, _ = _setup(monkeypatch)
+    capability = await prepare()
+    provider.get_user.return_value = _user(disabled=True)
+    resolve.reset_mock()
+
+    result = await capability.manage(action="create", request={})
+
+    assert result["status_code"] == 401
+    repo.create.assert_not_awaited()
+    resolve.assert_not_awaited()
+    assert await prepare() is None
 
 
 @pytest.mark.asyncio
@@ -346,20 +361,15 @@ async def test_note_keeps_the_users_exact_text_and_repository_guard(monkeypatch)
 
 
 @pytest.mark.asyncio
-async def test_trial_requires_a_current_user_turn_and_uses_manual_dispatch(monkeypatch):
+async def test_trial_without_current_text_requires_user_button(monkeypatch):
     prepare, _, _, service, *_ = _setup(monkeypatch, original_text="")
     capability = await prepare()
     result = await capability.manage(action="trial", request={"task_id": "task-1"})
-    assert result["status_code"] == 403
+    assert result["action"] == "trial"
+    assert result["requires_user_action"] == "run_once_now"
+    assert "trial" not in result
+    assert result["task"]["id"] == "task-1"
     service.dispatch_task.assert_not_awaited()
-    prepare, _, _, service, *_ = _setup(monkeypatch, original_text="Yes, run it now.")
-    capability = await prepare()
-    result = await capability.manage(action="trial", request={"task_id": "task-1"})
-    assert result["trial"]["outcome"] == "launched"
-    assert service.dispatch_task.await_args.kwargs["trigger"] == "manual"
-    service.dispatch_task.return_value = {"outcome": "failed", "error": "cannot launch"}
-    result = await capability.manage(action="trial", request={"task_id": "task-1"})
-    assert result["status_code"] == 502
 
 
 @pytest.mark.asyncio
@@ -392,22 +402,28 @@ async def test_trial_requires_a_current_user_turn_and_uses_manual_dispatch(monke
         "先跑一次，但不要真的执行",
     ],
 )
-async def test_trial_rejects_unrelated_negative_quoted_or_ambiguous_turns(monkeypatch, user_text):
+async def test_trial_ambiguous_turns_never_dispatch(monkeypatch, user_text):
     prepare, _, _, service, *_ = _setup(monkeypatch, original_text=user_text, task=_task(title="Report"))
     capability = await prepare()
     result = await capability.manage(action="trial", request={"task_id": "task-1"})
-    assert result["status_code"] == 403
+    assert result["action"] == "trial"
+    assert result["requires_user_action"] == "run_once_now"
+    assert "trial" not in result
+    assert result["task"]["id"] == "task-1"
     service.dispatch_task.assert_not_awaited()
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("user_text", ["Run it now", "Yes, run it now.", "Please run this task once", "Run task-1 now", "先跑一次", "请先试跑一次。", "可以，先跑一次", "先试跑task-1", "现在运行task-1一次"])
-async def test_trial_accepts_direct_requests_in_the_current_user_turn(monkeypatch, user_text):
+async def test_trial_direct_requests_still_require_user_button(monkeypatch, user_text):
     prepare, _, _, service, *_ = _setup(monkeypatch, original_text=user_text, task=_task(title="Report"))
     capability = await prepare()
     result = await capability.manage(action="trial", request={"task_id": "task-1"})
-    assert result["trial"]["outcome"] == "launched"
-    assert service.dispatch_task.await_args.kwargs["trigger"] == "manual"
+    assert result["action"] == "trial"
+    assert result["requires_user_action"] == "run_once_now"
+    assert "trial" not in result
+    assert result["task"]["id"] == "task-1"
+    service.dispatch_task.assert_not_awaited()
 
 
 @pytest.mark.asyncio
@@ -418,7 +434,10 @@ async def test_trial_never_uses_task_title_as_authorization_text(monkeypatch, ti
     prepare, _, _, service, *_ = _setup(monkeypatch, original_text=user_text, task=_task(title=title))
     capability = await prepare()
     result = await capability.manage(action="trial", request={"task_id": "task-1"})
-    assert result["status_code"] == 403
+    assert result["action"] == "trial"
+    assert result["requires_user_action"] == "run_once_now"
+    assert "trial" not in result
+    assert result["task"]["id"] == "task-1"
     service.dispatch_task.assert_not_awaited()
 
 
@@ -681,6 +700,42 @@ async def _seed_runs(sf, *rows):
     async with sf() as session:
         session.add_all(list(rows))
         await session.commit()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("action", "fields"),
+    [
+        ("update", {"timezone": "Asia/Shanghai"}),
+        ("update", {"end_at": "2099-01-01T00:00:00Z"}),
+        ("update", {"clear_fields": ["max_runs"]}),
+        ("resume", {}),
+    ],
+)
+async def test_chat_rejects_timing_validated_before_another_schedule_edit(monkeypatch, tmp_path, action, fields):
+    from deerflow.persistence.engine import close_engine
+
+    prepare, _, repo, *_ = await _real_repos(monkeypatch, tmp_path)
+    try:
+        await _seed_task(repo, max_runs=2)
+        if action == "resume":
+            await repo.update("task-1", user_id="alice", updates={"status": "paused"})
+        capability = await prepare()
+        update = repo.update
+        cron = {"cron": "0 9 * * *"}
+        next_cron = (datetime.now(UTC) + timedelta(days=1)).replace(hour=9, minute=0, second=0, microsecond=0)
+
+        async def commit_peer_edit_first(*args, **kwargs):
+            await update("task-1", user_id="alice", updates={"schedule_type": "cron", "schedule_spec": cron, "next_run_at": next_cron})
+            return await update(*args, **kwargs)
+
+        monkeypatch.setattr(repo, "update", commit_peer_edit_first)
+        result = await capability.manage(action=action, request={"task_id": "task-1", **fields})
+        assert (result["status_code"], result["code"]) == (409, "task_changed")
+        task = await repo.get("task-1", user_id="alice")
+        assert (task["schedule_spec"], task["timezone"], task["next_run_at"], task["max_runs"]) == (cron, "UTC", next_cron.isoformat(), 2)
+    finally:
+        await close_engine()
 
 
 @pytest.mark.asyncio
@@ -1027,22 +1082,28 @@ async def test_clear_fields_are_bounded_per_action(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_trial_existing_queued_is_reported(monkeypatch):
+async def test_trial_does_not_read_or_reuse_dispatch_outcomes(monkeypatch):
     prepare, _, _, service, *_ = _setup(monkeypatch, original_text="Run it now")
     service.dispatch_task.return_value = {"outcome": "queued", "existing": True, "thread_id": "queued-thread", "run_id": None}
     capability = await prepare()
     result = await capability.manage(action="trial", request={"task_id": "task-1"})
-    assert result["trial"] == {"outcome": "queued", "existing": True, "thread_id": "queued-thread"}
+    assert result["action"] == "trial"
+    assert result["requires_user_action"] == "run_once_now"
+    assert "trial" not in result
+    assert result["task"]["id"] == "task-1"
+    service.dispatch_task.assert_not_awaited()
 
 
 @pytest.mark.asyncio
-async def test_trial_result_has_thread_id(monkeypatch):
-    prepare, *_ = _setup(monkeypatch, original_text="先跑一次")
+async def test_trial_card_does_not_claim_a_launched_thread(monkeypatch):
+    prepare, _, _, service, *_ = _setup(monkeypatch, original_text="先跑一次")
     capability = await prepare()
     result = await capability.manage(action="trial", request={"task_id": "task-1"})
     assert result["action"] == "trial"
-    assert result["trial"] == {"outcome": "launched", "existing": False, "thread_id": "trial-thread"}
+    assert result["requires_user_action"] == "run_once_now"
+    assert "trial" not in result
     assert result["task"]["id"] == "task-1"
+    service.dispatch_task.assert_not_awaited()
 
 
 @pytest.mark.asyncio
@@ -1064,12 +1125,15 @@ async def test_trial_result_has_thread_id(monkeypatch):
         "立即试运行",
     ],
 )
-async def test_trial_accepts_natural_direct_requests(monkeypatch, user_text):
+async def test_trial_natural_requests_still_require_user_button(monkeypatch, user_text):
     prepare, _, _, service, *_ = _setup(monkeypatch, original_text=user_text)
     capability = await prepare()
     result = await capability.manage(action="trial", request={"task_id": "task-1"})
-    assert result["trial"]["outcome"] == "launched"
-    assert service.dispatch_task.await_args.kwargs["trigger"] == "manual"
+    assert result["action"] == "trial"
+    assert result["requires_user_action"] == "run_once_now"
+    assert "trial" not in result
+    assert result["task"]["id"] == "task-1"
+    service.dispatch_task.assert_not_awaited()
 
 
 @pytest.mark.asyncio
@@ -1168,3 +1232,16 @@ def test_host_run_errors_reach_the_agent_as_short_keys():
     assert _reason_code({"status": "unmet", "error": "blocked:external_wait"}) == "blocked:external_wait"
     assert _reason_code({"status": "failed", "error": "boom: Traceback ...", "run_id": None}) == "launch_failed"
     assert _reason_code({"status": "success"}) is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("user_text", ["Run it now", "不要试跑", "请立即执行一遍这个任务", "quoted: run it now", ""])
+async def test_trial_presents_authenticated_user_action_without_dispatch(monkeypatch, user_text):
+    prepare, _, _, service, *_ = _setup(monkeypatch, original_text=user_text)
+    capability = await prepare()
+    result = await capability.manage(action="trial", request={"task_id": "task-1"})
+    assert result["action"] == "trial"
+    assert result["requires_user_action"] == "run_once_now"
+    assert result["task"]["id"] == "task-1"
+    assert "trial" not in result
+    service.dispatch_task.assert_not_awaited()

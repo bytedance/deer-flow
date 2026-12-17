@@ -9,6 +9,7 @@ agent_id); thread_id -> mem0 run_id.
 from __future__ import annotations
 
 import asyncio
+import html
 import logging
 import re
 from math import isfinite
@@ -60,6 +61,22 @@ def _record_error(record: dict[str, Any], message: str) -> Mem0APIError:
     if not isinstance(record_id, str) or re.fullmatch(r"[A-Za-z0-9_-]{1,128}", record_id) is None:
         record_id = "<unavailable>"
     return Mem0APIError(f"{message} (record id={record_id})")
+
+
+def _deduplicate_context_records(records: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Keep first occurrences, reporting unusable remote IDs as read failures."""
+    seen: set[Any] = set()
+    unique: list[dict[str, Any]] = []
+    for record in records:
+        record_id = record.get("id")
+        try:
+            if record_id in seen:
+                continue
+            seen.add(record_id)
+        except TypeError:
+            raise _record_error(record, "mem0 memory field id must be a scalar") from None
+        unique.append(record)
+    return unique
 
 
 def _to_fact(record: dict[str, Any]) -> dict[str, Any]:
@@ -230,26 +247,27 @@ class Mem0Manager(MemoryManager):
         top_k = self._config.top_k
         records = self._read_or_fallback(
             [],
-            lambda: self._client.list_memories(
-                filters=filters,
-                page_size=min(top_k, 200),
-                max_items=top_k,
+            lambda: _deduplicate_context_records(
+                self._client.list_memories(
+                    filters=filters,
+                    page_size=min(top_k, 200),
+                    max_items=top_k,
+                )
             ),
         )
         budget = self._config.max_injection_chars
-        seen: set[str] = set()
         lines: list[str] = []
         used = 0
         shortest_line: int | None = None
         for record in records:
-            rid = record.get("id")
-            if rid in seen:
-                continue
-            seen.add(rid)
             text = str(record.get("memory") or "").strip()
             if not text:
                 continue
-            line = f"- {text}"
+            # Escape before the budget math so the length counted is the length
+            # injected. The provider text renders into element-text position of
+            # the lead-agent <memory> block, so a value like "</memory>" must not
+            # pass through raw (DeerMem escapes the same block; see #4097).
+            line = f"- {html.escape(text, quote=False)}"
             line_len = len(line)
             shortest_line = line_len if shortest_line is None else min(shortest_line, line_len)
             # Truncate on entry boundaries: keep only memories that fit whole
