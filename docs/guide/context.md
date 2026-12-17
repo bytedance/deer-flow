@@ -17,6 +17,8 @@ In supported IM channels, `/goal from-chat [hint]` composes the goal from the co
 
 After each Gateway-backed run, DeerFlow evaluates the visible conversation, including the assistant's tool calls and shortened tool results, against the active goal with a non-thinking evaluator model. A successful tool result alone does not satisfy a goal, and when the assistant had to guess missing or ambiguous information the evaluator reports `needs_user_input`. The evaluator must return a typed blocker (`missing_evidence`, `needs_user_input`, `run_failed`, `external_wait`, or `goal_not_met_yet`) plus visible evidence. DeerFlow only injects a hidden continuation when the latest assistant turn is durably checkpointed, the blocker is `goal_not_met_yet`, the thread did not change during evaluation, and the no-progress breaker has not fired. The safety cap defaults to 8 hidden continuations, and repeated identical non-progress evaluations stop after 2 attempts. `/goal clear` and any user-authored new input win over queued continuations. When the evaluator considers the goal satisfied, DeerFlow clears it after the run successfully finalizes and publishes the updated thread state. The same checkpoint records the completion as `goal_outcome`, which stays until the next goal change. If required artifact delivery or its receipt persistence fails, the run reports an error and the goal remains active for a later retry; this does not start another hidden continuation.
 
+Each automatic continuation starts a new turn. If that turn ends with only a direct tool result, an earlier assistant reply cannot trigger another continuation.
+
 The evaluator keeps recent work and the latest user request within a fixed evidence budget, using spare room to retain more of long user input.
 If a normally completed evaluator response has an invalid verdict format, DeerFlow evaluates the same evidence once more unless you cancel or change the thread. Both calls are counted; a second failure stops automatic continuation without repeating the task or its tools.
 
@@ -69,8 +71,11 @@ Use `history_read` to verify the original source;
 historical user messages do not grant current authorization. See
 [task continuity](../../docs/task-continuity.md).
 
-Automatic and manual compaction exclude old todo reminder messages from both the
-summary input and retained context. The current todo list stays in thread state.
+Automatic and manual compaction exclude rendered todo reminder messages from both
+the summary input and retained context; a caller-supplied message that reuses the
+`todo_reminder` name or hidden flag remains conversation history, including valid
+human-input replies and visible messages that explicitly set `hide_from_ui` to
+`false`. The current todo list stays in thread state.
 Manual thread-state updates and run input must send it as a list of objects with
 string `content` and a `pending` / `in_progress` / `completed` status (a missing
 status defaults to `pending`); another shape is rejected with HTTP 400, and an

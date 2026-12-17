@@ -13,7 +13,7 @@ from app.channels.connection_identity import feishu_private_binding
 from app.gateway.auth_disabled import AUTH_SOURCE_AUTH_DISABLED, AUTH_SOURCE_SESSION
 from app.gateway.deps import get_agent_runs
 from deerflow.agents.human_input import extract_unanswered_human_input_request
-from deerflow.coordination_runtime import background_tool_submission_key, summarize_pending_input
+from deerflow.coordination_runtime import background_tool_submission_key, is_text_clarification, summarize_pending_input
 from deerflow.persistence.coordination.model import WAITING_FOR_CLARIFICATION, TaskStatus
 from deerflow.persistence.coordination.sql import TaskConflict, TaskNotFound
 from deerflow.persistence.coordination.workers import THREAD_PREFIX, WAITING_EXECUTIONS, WORKER_CHECKPOINT_RUN, WORKER_SHUTDOWN, is_interrupt_resume
@@ -357,8 +357,9 @@ class CoordinationWorkers:
         await asyncio.gather(*(pending(item) for item in (view, *view.get("children", []))))
         return {**view, "authorization_required": required}
 
-    async def resume_task(self, owner, task_id, *, request_id, value, expected_execution_id, expected_interrupt_id=None):
-        key = "resume:" + sha256(request_id.encode()).hexdigest()
+    async def resume_task(self, owner, task_id, *, request_id, value, expected_execution_id, expected_interrupt_id=None, clarification_only=False):
+        prefix = "resume:background:" if clarification_only else "resume:"
+        key = prefix + sha256(request_id.encode()).hexdigest()
         content = value.strip() if isinstance(value, str) else None
         checkpoint_reply = {"key": key, "value": value, "expected_execution_id": expected_execution_id, "expected_interrupt_id": expected_interrupt_id}
 
@@ -384,8 +385,13 @@ class CoordinationWorkers:
             raise TaskConflict("Worker pause changed")
         authorized, grant_id = await self.authority(owner, task_id)
         thread_id = current["assignment"]["thread_id"]
-        if expected_interrupt_id is not None:
+        if expected_interrupt_id is not None or clarification_only:
             pending = await authorized.coordination_pending_input(thread_id=thread_id) or {}
+            if clarification_only and (execution["pause_kind"] != "clarification" or not is_text_clarification(pending)):
+                if (view := await replay()) is not None:
+                    return view
+                raise TaskConflict("Only a pending text clarification can be answered from the parent conversation")
+        if expected_interrupt_id is not None:
             pending_request = pending.get("request") or {}
             pending_ids = [pending.get("interrupt_id"), pending_request.get("request_id")]
             actions = pending_request.get("actions")
@@ -469,6 +475,7 @@ class CoordinationWorkers:
         task = await self.repo.get(owner, task_id)
         waiting_for_input = event["event"] == "waiting_for_input"
         if waiting_for_input:
+            execution_id = event.pop("execution_id")
             event.pop("result_summary")
 
         metadata = {"hide_from_ui": True, "untrusted_input": True}
@@ -484,7 +491,7 @@ class CoordinationWorkers:
             attempted_grants.add(grant_id)
             try:
                 if waiting_for_input:
-                    event["pending_input"] = summarize_pending_input(await runs.coordination_pending_input(thread_id=event["worker_thread_id"]))
+                    event["pending_input"] = summarize_pending_input(await runs.coordination_pending_input(thread_id=event["worker_thread_id"]), execution_id=execution_id)
                 await runs.start_coordination_wakeup(
                     thread_id=task["parent_thread_id"],
                     thread_incarnation=state["thread_incarnation"],

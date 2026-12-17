@@ -42,10 +42,11 @@ sys.modules["deerflow.subagents.executor"] = _executor_mock
 
 @pytest.fixture
 def run_lease_clock(monkeypatch):
-    """Control run lease timestamps without changing SQLite or PostgreSQL server time."""
+    """Control run and lease timestamps without changing SQLite or PostgreSQL server time."""
     import asyncio
     from datetime import UTC, datetime, timedelta
 
+    from deerflow.persistence.run import model as run_model
     from deerflow.persistence.run import sql as run_sql
     from deerflow.runtime.runs import manager as run_manager
     from deerflow.runtime.runs.store import memory
@@ -81,7 +82,7 @@ def run_lease_clock(monkeypatch):
             asyncio.get_running_loop().call_later(0, elapsed.set)
             await elapsed.wait()
 
-    for module in (run_manager, memory, run_sql, runtime_time):
+    for module in (run_manager, memory, run_model, run_sql, runtime_time):
         monkeypatch.setattr(module, "datetime", Clock)
     return Clock
 

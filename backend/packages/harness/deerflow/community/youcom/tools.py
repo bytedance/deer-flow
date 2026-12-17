@@ -29,14 +29,13 @@ You.com can attribute integration traffic; it is sent only to You.com hosts.
 The tool is a coroutine and sends its request through ``httpx.AsyncClient``. A
 sync client would run the whole tool on the default executor and hold one of
 that pool's threads for the network round-trip, so several providers queried in
-parallel queued behind each other. Two things in this module read from disk,
-and both are resolved off the event loop: the tool config (which stats the
-config file) always runs on an executor thread, and the ``User-Agent`` (which
-reads the installed package metadata) does so on its first, cold call only.
+parallel queued behind each other. Config reads and optional domain matching
+run off the event loop. The ``User-Agent`` reads installed package metadata
+on an executor thread on its first, cold call only.
 Later calls hit the in-memory cache and are read directly, so the hot path
 does not pay an executor round-trip for a string it already has.
 ``backend/tests/blocking_io/test_youcom_search_async.py`` pins the result — the
-request is awaited on the loop thread, and neither disk read runs there.
+request is awaited on the loop thread, and disk reads run off it.
 """
 
 import asyncio
@@ -50,6 +49,7 @@ import httpx
 from langchain.tools import tool
 
 from deerflow.community.provider_credentials import resolve_api_key
+from deerflow.community.search_filters import domain_list, matches_domain_scope
 from deerflow.community.search_max_results import coerce_max_results
 from deerflow.community.url_safety import safe_public_result_url
 from deerflow.config import get_app_config
@@ -83,24 +83,21 @@ def _user_agent() -> str:
     return f"deerflow-harness/{harness_version} youdotcom-integration/bytedance-deer-flow"
 
 
-def _resolve_tool_settings(tool_name: str) -> tuple[str | None, object]:
-    """Resolve the API key and the configured `max_results` in one config read.
+class _DomainFilterError(ValueError):
+    """Only the shared filter validator's diagnostics are safe to return."""
 
-    Config resolution stats the config file, so callers must run this off the
-    agent event loop. Reading the key and the result count from a single
-    resolution keeps the tool from touching the config file twice per call.
 
-    The key is None when neither the config nor the environment sets one,
-    which is not an error here: the caller falls back to the keyless endpoint.
-    """
+def _resolve_tool_settings(tool_name: str) -> tuple[str | None, object, list[str], list[str]]:
+    """Read the config once and keep the first IDNA table load off the loop."""
     config = get_app_config().get_tool_config(tool_name)
-    max_results = None
-    api_key = None
-    if config is not None:
-        extra = config.model_extra or {}
-        max_results = extra.get("max_results")
-        api_key = resolve_api_key(extra.get("api_key"))
-    return api_key or resolve_api_key(os.getenv("YDC_API_KEY")), max_results
+    extra = (config.model_extra or {}) if config is not None else {}
+    api_key = resolve_api_key(extra.get("api_key")) or resolve_api_key(os.getenv("YDC_API_KEY"))
+    try:
+        include = domain_list(extra, "include_domains")
+        exclude = domain_list(extra, "exclude_domains")
+    except ValueError as exc:
+        raise _DomainFilterError(str(exc)) from exc
+    return api_key, extra.get("max_results"), include, exclude
 
 
 async def _resolve_user_agent() -> str:
@@ -144,6 +141,11 @@ async def _search(api_key: str | None, query: str, count: int) -> dict:
     return response.json()
 
 
+def _filter_results(results: list[dict], include: list[str], exclude: list[str]) -> list[dict]:
+    """Matching an internationalized host can load the Punycode codec from disk."""
+    return [r for r in results if matches_domain_scope(r.get("url"), include, exclude)]
+
+
 def _snippet(result: dict) -> str:
     """Prefer the extracted snippets; fall back to the meta description.
 
@@ -169,8 +171,12 @@ async def web_search_tool(query: str, max_results: int | None = None) -> str:
         query: Search keywords describing what you want to find. Be specific for better results.
         max_results: Maximum number of search results to return. If omitted, uses the configured value (default 5). Clamped to 1-100.
     """
-    # Config resolution can read files; keep it off the event loop.
-    api_key, configured_max_results = await asyncio.to_thread(_resolve_tool_settings, "web_search")
+    try:
+        api_key, configured_max_results, include, exclude = await asyncio.to_thread(_resolve_tool_settings, "web_search")
+    except _DomainFilterError as exc:
+        logger.error("Invalid You.com domain filters: %s", exc)
+        return json.dumps({"error": str(exc), "query": query}, ensure_ascii=False)
+
     # Honor the caller-supplied max_results; fall back to config only when omitted.
     if max_results is None:
         max_results = configured_max_results
@@ -203,8 +209,12 @@ async def web_search_tool(query: str, max_results: int | None = None) -> str:
     # `count` applies per section, so web + news together can exceed it. Web
     # results lead; the merged list is trimmed back to what the caller asked for.
     results = [r for section in ("web", "news") for r in (sections.get(section) or []) if isinstance(r, dict)]
-    if not results:
+    if not results and not (include or exclude):
         return json.dumps({"error": "No results found", "query": query}, ensure_ascii=False)
+
+    # Filter before the combined limit so matching news can replace excluded web hits.
+    if results and (include or exclude):
+        results = await asyncio.to_thread(_filter_results, results, include, exclude)
 
     normalized_results = [
         {

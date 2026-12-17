@@ -14,6 +14,22 @@ DeerFlow supports configurable MCP servers and skills to extend its capabilities
 3. Configure each server’s command, arguments, and environment variables as needed.
 4. Restart the application to load and register MCP tools.
 
+### Static headers for HTTP and SSE servers
+
+In `extensions_config.json`, an environment variable reference must occupy the
+entire header value. DeerFlow sends `"Bearer $MCP_DISCOVERY_TOKEN"` literally,
+which can cause a `401` during tool discovery.
+
+For bearer authentication, put the full header value in the backend environment.
+In `.env`, quote the value so shell scripts preserve the space after `Bearer`.
+
+```dotenv
+MCP_DISCOVERY_AUTHORIZATION="Bearer <discovery-token>"
+```
+
+Use `"Authorization": "$MCP_DISCOVERY_AUTHORIZATION"` in the server's `headers`
+and restart DeerFlow. Use a separate variable for each distinct credential.
+
 ## Image results and model capabilities
 
 For a model configured with `supports_vision: false`, image blocks returned by
@@ -650,14 +666,15 @@ Enable enforcement on the deployment server in `extensions_config.json`:
     "ticketing": {
       "type": "http",
       "url": "https://ticketing.example/mcp",
-      "headers": {"Authorization": "Bearer $MCP_DISCOVERY_TOKEN"},
+      "headers": {"Authorization": "$MCP_DISCOVERY_AUTHORIZATION"},
       "agent_auth": true
     }
   }
 }
 ```
 
-Tool discovery still uses the server's static headers or server-level OAuth.
+Tool discovery still uses the server's
+[static headers](#static-headers-for-http-and-sse-servers) or server-level OAuth.
 Use a discovery credential limited to listing tools. Calls to a protected
 server always require an agent grant; there is no passthrough to discovery
 credentials. Default Lead, bootstrap runs and owners without a matching grant
@@ -844,7 +861,7 @@ Each entry maps an HTTP header name to a key of the run request's
          "enabled": true,
          "type": "http",
          "url": "https://mcp.example.com/mcp",
-         "headers": { "Authorization": "Bearer $MCP_DISCOVERY_TOKEN" },
+         "headers": { "Authorization": "$MCP_DISCOVERY_AUTHORIZATION" },
          "headers_from_context": {
             "enabled": true,
             "headers": {
@@ -877,8 +894,9 @@ The caller supplies the values on each run request:
   returned unmasked by `GET /api/mcp/config`. The values travel out-of-band with
   each run and are stripped from persisted run configuration, API responses, and
   trace payloads.
-- The server's static `headers` are used for startup tool discovery. A mapped
-  header replaces the static one for that tool call, as shown above for
+- Startup tool discovery uses the server's
+  [static headers](#static-headers-for-http-and-sse-servers). A mapped header
+  replaces the static one for that tool call, as shown above for
   `Authorization`. Header names are matched case-insensitively, so a mapped
   `Authorization` still replaces a static `authorization` instead of putting a
   second copy of the field on the wire. Mapping one header under two spellings
