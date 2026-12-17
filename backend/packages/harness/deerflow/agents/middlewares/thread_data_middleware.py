@@ -1,6 +1,6 @@
 import logging
 from datetime import UTC, datetime
-from typing import NotRequired, override
+from typing import override
 
 from langchain.agents import AgentState
 from langchain.agents.middleware import AgentMiddleware
@@ -8,7 +8,7 @@ from langchain_core.messages import HumanMessage
 from langgraph.config import get_config
 from langgraph.runtime import Runtime
 
-from deerflow.agents.thread_state import ThreadDataState
+from deerflow.agents.thread_state import ThreadDataStateField
 from deerflow.config.paths import Paths, get_paths
 from deerflow.runtime.user_context import resolve_runtime_user_id
 
@@ -18,16 +18,13 @@ logger = logging.getLogger(__name__)
 class ThreadDataMiddlewareState(AgentState):
     """Compatible with the `ThreadState` schema."""
 
-    thread_data: NotRequired[ThreadDataState | None]
+    thread_data: ThreadDataStateField
 
 
 class ThreadDataMiddleware(AgentMiddleware[ThreadDataMiddlewareState]):
     """Create thread data directories for each thread execution.
 
-    Creates the following directory structure:
-    - {base_dir}/threads/{thread_id}/user-data/workspace
-    - {base_dir}/threads/{thread_id}/user-data/uploads
-    - {base_dir}/threads/{thread_id}/user-data/outputs
+    Creates workspace, uploads and outputs under the user-scoped thread directory.
 
     Lifecycle Management:
     - With lazy_init=True (default): Only compute paths, directories created on-demand
@@ -103,11 +100,15 @@ class ThreadDataMiddleware(AgentMiddleware[ThreadDataMiddlewareState]):
         last_message = messages[-1] if messages else None
 
         if last_message and isinstance(last_message, HumanMessage):
-            messages[-1] = HumanMessage(
-                content=last_message.content,
-                id=last_message.id,
-                name=last_message.name or "user-input",
-                additional_kwargs={**last_message.additional_kwargs, "run_id": context.get("run_id"), "timestamp": datetime.now(UTC).isoformat()},
+            messages[-1] = last_message.model_copy(
+                update={
+                    "name": last_message.name or "user-input",
+                    "additional_kwargs": {
+                        **last_message.additional_kwargs,
+                        "run_id": context.get("run_id"),
+                        "timestamp": datetime.now(UTC).isoformat(),
+                    },
+                },
             )
 
         return {

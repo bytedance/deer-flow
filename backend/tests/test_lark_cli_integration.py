@@ -17,10 +17,12 @@ import zipfile
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import MagicMock
 from uuid import uuid4
 
 import pytest
 from _router_auth_helpers import make_authed_test_app
+from _windows_acl_helpers import _windows_acl_owner_sid, _windows_acl_protected, _windows_acl_sids
 from fastapi.testclient import TestClient
 
 from app.gateway.auth.models import User
@@ -29,6 +31,7 @@ from app.gateway.routers import integrations as integrations_router
 from deerflow.config import paths as paths_module
 from deerflow.config.paths import Paths
 from deerflow.integrations import lark_cli
+from deerflow.sandbox.sandbox import Sandbox
 from deerflow.sandbox.tools import _lark_cli_env_from_runtime
 from deerflow.skills.storage import reset_skill_storage
 from deerflow.skills.storage.user_scoped_skill_storage import UserScopedSkillStorage
@@ -39,15 +42,13 @@ def _skill_content(name: str) -> str:
     return f"---\nname: {name}\ndescription: {name} integration skill\n---\n\n# {name}\n"
 
 
-def _make_lark_cli_source_zip(tmp_path: Path, *, omit_skill: str | None = None, renamed_skill: str | None = None) -> Path:
+def _make_lark_cli_source_zip(tmp_path: Path, *, names: tuple[str, ...] = ("lark-shared", "lark-doc", "lark-im"), renamed_skill: str | None = None, version: str = "1.0.65") -> Path:
     archive = tmp_path / "lark-cli.zip"
     with zipfile.ZipFile(archive, "w") as zf:
-        for skill_name in lark_cli.LARK_SKILL_NAMES:
-            if skill_name == omit_skill:
-                continue
+        for skill_name in names:
             declared_name = f"{skill_name}-renamed" if skill_name == renamed_skill else skill_name
-            zf.writestr(f"cli-1.0.65/skills/{skill_name}/SKILL.md", _skill_content(declared_name))
-            zf.writestr(f"cli-1.0.65/skills/{skill_name}/references/readme.md", f"# {skill_name}\n")
+            zf.writestr(f"cli-{version}/skills/{skill_name}/SKILL.md", _skill_content(declared_name))
+            zf.writestr(f"cli-{version}/skills/{skill_name}/references/readme.md", f"# {skill_name}\n")
     return archive
 
 
@@ -90,63 +91,6 @@ def _bootstrap_credential_dirs(monkeypatch, tmp_path, *, config: bool = True, da
     if data:
         data_dir.mkdir(parents=True)
     return config_dir, data_dir
-
-
-def _windows_acl_env() -> dict[str, str]:
-    """Return a PowerShell environment with a clean, ordered ``PSModulePath``.
-
-    The Codex runtime prepends a bundled PowerShell module path that shadows the
-    stock ``Microsoft.PowerShell.Security`` module, which makes ``Get-Acl`` fail
-    to autoload under ``-NoProfile``. Use the stock Windows PowerShell module path
-    so ACL inspection is reliable on any host.
-    """
-    system_root = os.environ.get("SystemRoot", r"C:\Windows")
-    program_files = os.environ.get("ProgramFiles", r"C:\Program Files")
-    modules = f"{system_root}\\system32\\WindowsPowerShell\\v1.0\\Modules;{program_files}\\WindowsPowerShell\\Modules"
-    return {**os.environ, "PSModulePath": modules}
-
-
-def _windows_acl_sids(path: Path) -> set[str]:
-    """Return the SIDs granted on *path* (Windows-only, PowerShell resolver).
-
-    ``icacls`` displays localized account names rather than raw SIDs, so we
-    translate each ACE IdentityReference back to a SID before asserting.
-    """
-    cmd = "(Get-Acl -LiteralPath '" + str(path) + "').Access | ForEach-Object { $_.IdentityReference.Translate([System.Security.Principal.SecurityIdentifier]).Value }"
-    out = subprocess.run(
-        ["powershell", "-NoProfile", "-Command", cmd],
-        capture_output=True,
-        text=True,
-        check=True,
-        env=_windows_acl_env(),
-    )
-    return {line.strip() for line in out.stdout.splitlines() if line.strip()}
-
-
-def _windows_acl_protected(path: Path) -> bool:
-    """Return whether *path*'s DACL is protected from inheritance (Windows-only)."""
-    cmd = "(Get-Acl -LiteralPath '" + str(path) + "').AreAccessRulesProtected"
-    out = subprocess.run(
-        ["powershell", "-NoProfile", "-Command", cmd],
-        capture_output=True,
-        text=True,
-        check=True,
-        env=_windows_acl_env(),
-    )
-    return out.stdout.strip() == "True"
-
-
-def _windows_acl_owner_sid(path: Path) -> str:
-    """Return *path*'s object owner as a raw SID (Windows-only)."""
-    cmd = "$acl = Get-Acl -LiteralPath $env:DEER_FLOW_TEST_ACL_PATH; $acl.GetOwner([System.Security.Principal.SecurityIdentifier]).Value"
-    out = subprocess.run(
-        ["powershell", "-NoProfile", "-Command", cmd],
-        capture_output=True,
-        text=True,
-        check=True,
-        env={**_windows_acl_env(), "DEER_FLOW_TEST_ACL_PATH": str(path)},
-    )
-    return out.stdout.strip()
 
 
 class _FakeWindowsHandle:
@@ -214,6 +158,13 @@ class _FakeWindowsHandle:
         return False
 
 
+def _force_windows_runtime_branch(monkeypatch) -> None:
+    """Expose an ``os.name == "nt"`` view only through lark_cli."""
+    members = {name: getattr(os, name) for name in dir(os) if not name.startswith("__")}
+    members["name"] = "nt"
+    monkeypatch.setattr(lark_cli, "os", SimpleNamespace(**members))
+
+
 def _windows_os_stub() -> SimpleNamespace:
     """Minimal ``os`` stub that forces the Windows code path in unit tests.
 
@@ -269,6 +220,30 @@ def _advance_lark_flow(user_id: str = "alice") -> str:
         return lark_cli._advance_lark_flow_generation_locked(user_id)
 
 
+class _InstantLoginProcess:
+    """Popen-shaped double whose device-login CLI exits immediately."""
+
+    pid = None  # Markers treat a missing CLI pid as owned by this process.
+
+    def __init__(self, *, stdout: str = "{}", stderr: str = "", returncode: int = 0) -> None:
+        self._result = (stdout, stderr)
+        self._returncode = returncode
+        self.killed = False
+
+    def communicate(self, timeout=None):
+        return self._result
+
+    @property
+    def returncode(self) -> int:
+        return self._returncode
+
+    def kill(self) -> None:
+        self.killed = True
+
+    def poll(self):
+        return self._returncode
+
+
 def test_sandbox_lark_cli_env_prepends_managed_linux_runtime() -> None:
     overlay = lark_cli.lark_cli_env_overlay("alice", sandbox_paths=True)
 
@@ -295,8 +270,8 @@ def test_managed_sandbox_runtime_verifies_and_installs_linux_archives(monkeypatc
     assert hasattr(lark_cli, "_ensure_managed_sandbox_lark_cli"), "managed sandbox runtime installer is missing"
     _patch_paths(monkeypatch, tmp_path / "home")
     archives = {
-        "lark-cli-1.0.65-linux-amd64.tar.gz": _make_lark_cli_binary_tar(b"amd64-binary"),
-        "lark-cli-1.0.65-linux-arm64.tar.gz": _make_lark_cli_binary_tar(b"arm64-binary"),
+        "lark-cli-1.0.65-linux-amd64.tar.gz": _make_lark_cli_binary_tar(b"\x7fELF-amd64-payload"),
+        "lark-cli-1.0.65-linux-arm64.tar.gz": _make_lark_cli_binary_tar(b"\x7fELF-arm64-payload"),
     }
     checksums = "".join(f"{hashlib.sha256(payload).hexdigest()}  {name}\n" for name, payload in archives.items()).encode()
     assets = {"checksums.txt": checksums, **archives}
@@ -305,12 +280,44 @@ def test_managed_sandbox_runtime_verifies_and_installs_linux_archives(monkeypatc
 
     runtime = lark_cli._ensure_managed_sandbox_lark_cli("v1.0.65")
 
-    assert (runtime / "linux-amd64" / "lark-cli").read_bytes() == b"amd64-binary"
-    assert (runtime / "linux-arm64" / "lark-cli").read_bytes() == b"arm64-binary"
-    assert stat.S_IMODE((runtime / "linux-amd64" / "lark-cli").stat().st_mode) == 0o755
+    assert (runtime / "linux-amd64" / "lark-cli").read_bytes() == b"\x7fELF-amd64-payload"
+    assert (runtime / "linux-arm64" / "lark-cli").read_bytes() == b"\x7fELF-arm64-payload"
+    installed_mode = stat.S_IMODE((runtime / "linux-amd64" / "lark-cli").stat().st_mode)
+    if os.name == "nt":
+        # NTFS cannot represent the exec bit; writability is the strongest
+        # host-side contract the extractor can establish for the artifact.
+        assert installed_mode & 0o222
+    else:
+        assert installed_mode == 0o755
     launcher = (runtime / "bin" / "lark-cli").read_text(encoding="utf-8")
     assert "uname -m" in launcher
     assert "x86_64" in launcher and "aarch64" in launcher
+
+
+@pytest.mark.parametrize(
+    ("filler", "magic"),
+    [
+        (b"\n", b"\x7fELF"),
+        (b"\xef\xbb\xbf", b"\x7fELF"),
+        (b" " * 63, b"\xbf\xba\xfe\xca"),
+    ],
+    ids=["newline-elf", "bom-elf", "max-offset-macho-fat64-le"],
+)
+def test_managed_sandbox_runtime_download_accepts_filler_prefixed_binaries_on_windows(monkeypatch, tmp_path, filler, magic) -> None:
+    _patch_paths(monkeypatch, tmp_path / "home")
+    archives = {
+        "lark-cli-1.0.65-linux-amd64.tar.gz": _make_lark_cli_binary_tar(filler + magic + b"-amd64-payload"),
+        "lark-cli-1.0.65-linux-arm64.tar.gz": _make_lark_cli_binary_tar(filler + magic + b"-arm64-payload"),
+    }
+    checksums = "".join(f"{hashlib.sha256(payload).hexdigest()}  {name}\n" for name, payload in archives.items()).encode()
+    assets = {"checksums.txt": checksums, **archives}
+    monkeypatch.setattr(lark_cli, "_download_lark_release_asset", lambda _version, name, **_kwargs: assets[name])
+    _force_windows_runtime_branch(monkeypatch)
+
+    runtime = lark_cli._ensure_managed_sandbox_lark_cli("v1.0.65")
+
+    assert (runtime / "linux-amd64" / "lark-cli").read_bytes() == filler + magic + b"-amd64-payload"
+    assert (runtime / "linux-arm64" / "lark-cli").read_bytes() == filler + magic + b"-arm64-payload"
 
 
 def test_managed_sandbox_runtime_rejects_checksum_mismatch(monkeypatch, tmp_path) -> None:
@@ -353,7 +360,7 @@ def test_managed_sandbox_runtime_accepts_prestaged_airgapped_tree(monkeypatch, t
     for arch in ("amd64", "arm64"):
         binary = source / f"linux-{arch}" / "lark-cli"
         binary.parent.mkdir(parents=True)
-        binary.write_bytes(f"{arch}-binary".encode())
+        binary.write_bytes(b"\x7fELF" + f"{arch}-binary".encode())
         binary.chmod(0o755)
     launcher = source / "bin" / "lark-cli"
     launcher.parent.mkdir(parents=True)
@@ -368,8 +375,8 @@ def test_managed_sandbox_runtime_accepts_prestaged_airgapped_tree(monkeypatch, t
 
     runtime = lark_cli._ensure_managed_sandbox_lark_cli("v1.0.65")
 
-    assert (runtime / "linux-amd64" / "lark-cli").read_bytes() == b"amd64-binary"
-    assert (runtime / "linux-arm64" / "lark-cli").read_bytes() == b"arm64-binary"
+    assert (runtime / "linux-amd64" / "lark-cli").read_bytes() == b"\x7fELFamd64-binary"
+    assert (runtime / "linux-arm64" / "lark-cli").read_bytes() == b"\x7fELFarm64-binary"
 
 
 def test_managed_sandbox_runtime_rejects_any_symlink_in_prestaged_tree(monkeypatch, tmp_path) -> None:
@@ -398,9 +405,41 @@ def test_managed_sandbox_runtime_rejects_any_symlink_in_prestaged_tree(monkeypat
     assert not lark_cli.lark_cli_managed_sandbox_dir().exists()
 
 
+@pytest.mark.parametrize(
+    ("filler", "magic"),
+    [
+        (b"\n", b"\x7fELF"),
+        (b"\xef\xbb\xbf", b"\x7fELF"),
+        (b" " * 63, b"\xbf\xba\xfe\xca"),
+    ],
+    ids=["newline-elf", "bom-elf", "max-offset-macho-fat64-le"],
+)
+def test_managed_sandbox_runtime_accepts_filler_prefixed_binaries_on_windows(monkeypatch, tmp_path, filler, magic) -> None:
+    _patch_paths(monkeypatch, tmp_path / "home")
+    source = tmp_path / "pre-staged"
+    for arch in ("amd64", "arm64"):
+        binary = source / f"linux-{arch}" / "lark-cli"
+        binary.parent.mkdir(parents=True)
+        binary.write_bytes(filler + magic + f"-{arch}-binary".encode())
+        binary.chmod(0o755)
+    launcher = source / "bin" / "lark-cli"
+    launcher.parent.mkdir(parents=True)
+    launcher.write_text("#!/bin/sh\n", encoding="utf-8")
+    launcher.chmod(0o755)
+    monkeypatch.setenv(lark_cli.LARK_CLI_SANDBOX_RUNTIME_SOURCE_ENV, str(source))
+    _force_windows_runtime_branch(monkeypatch)
+
+    runtime = lark_cli._ensure_managed_sandbox_lark_cli("v1.0.65")
+
+    assert (runtime / "linux-amd64" / "lark-cli").read_bytes().startswith(filler + magic)
+    assert (runtime / "linux-arm64" / "lark-cli").read_bytes().startswith(filler + magic)
+
+
 def test_managed_sandbox_runtime_rejects_non_executable_prestaged_binary(monkeypatch, tmp_path) -> None:
     _patch_paths(monkeypatch, tmp_path / "home")
     source = tmp_path / "pre-staged"
+    # On Windows chmod() cannot clear the exec bit, so rejection there comes
+    # from the non-magic payload content rather than the 0o644 mode below.
     for arch in ("amd64", "arm64"):
         binary = source / f"linux-{arch}" / "lark-cli"
         binary.parent.mkdir(parents=True)
@@ -419,13 +458,48 @@ def test_managed_sandbox_runtime_rejects_non_executable_prestaged_binary(monkeyp
     assert not lark_cli.lark_cli_managed_sandbox_dir().exists()
 
 
+def test_managed_sandbox_runtime_rejects_launcher_without_shebang_on_windows(monkeypatch, tmp_path) -> None:
+    """The Windows content gate must reject a launcher without a shebang.
+
+    ``test_managed_sandbox_runtime_rejects_non_executable_prestaged_binary``
+    stages a launcher WITH a shebang, so on Windows its rejection always comes
+    from the per-arch binary content and this branch is only exercised
+    positively. Monkeypatching ``lark_cli.os`` with the Windows stub runs the
+    Windows branch on POSIX CI too; ``candidate.open()`` is a pathlib method,
+    so the stub is safe here.
+    """
+    _patch_paths(monkeypatch, tmp_path / "home")
+    source = tmp_path / "pre-staged"
+    for arch in ("amd64", "arm64"):
+        binary = source / f"linux-{arch}" / "lark-cli"
+        binary.parent.mkdir(parents=True)
+        binary.write_bytes(b"\x7fELF" + f"{arch}-binary".encode())
+        binary.chmod(0o755)
+    launcher = source / "bin" / "lark-cli"
+    launcher.parent.mkdir(parents=True)
+    launcher.write_text("echo not-a-launcher\n", encoding="utf-8")
+    launcher.chmod(0o755)
+    monkeypatch.setenv(lark_cli.LARK_CLI_SANDBOX_RUNTIME_SOURCE_ENV, str(source))
+    windows_os = _windows_os_stub()
+    # The installer also touches a few host-neutral os helpers; only os.name
+    # must read "nt" to drive the validation branch under test.
+    windows_os.getenv = os.getenv
+    windows_os.getpid = os.getpid
+    monkeypatch.setattr(lark_cli, "os", windows_os)
+
+    with pytest.raises(ValueError, match="executable"):
+        lark_cli._ensure_managed_sandbox_lark_cli("v1.0.65")
+
+    assert not lark_cli.lark_cli_managed_sandbox_dir().exists()
+
+
 def test_concurrent_managed_sandbox_runtime_installs_serialize_replacement(monkeypatch, tmp_path) -> None:
     _patch_paths(monkeypatch, tmp_path / "home")
     source = tmp_path / "pre-staged"
     for arch in ("amd64", "arm64"):
         binary = source / f"linux-{arch}" / "lark-cli"
         binary.parent.mkdir(parents=True)
-        binary.write_bytes(f"{arch}-binary".encode())
+        binary.write_bytes(b"\x7fELF" + f"{arch}-binary".encode())
         binary.chmod(0o755)
     launcher = source / "bin" / "lark-cli"
     launcher.parent.mkdir(parents=True)
@@ -487,7 +561,8 @@ def test_install_lark_integration_installs_one_readonly_pack_for_all_users(monke
     assert (root / "lark-doc" / "SKILL.md").is_file()
     assert (root / lark_cli.LARK_CLI_MANIFEST_FILE).is_file()
     shared_content = (root / "lark-shared" / "SKILL.md").read_text(encoding="utf-8")
-    assert "?settings=integrations" in shared_content
+    assert "/workspace/capabilities?tab=plugins&plugin=lark" in shared_content
+    assert "?settings=integrations" not in shared_content
     assert "不要要求用户在终端执行" in shared_content
     assert "Exact OAuth scope" in shared_content
 
@@ -565,10 +640,11 @@ def test_remote_provisioner_install_skips_gateway_sandbox_runtime(monkeypatch, t
 def test_status_runtime_mode_none_for_non_aio(monkeypatch, tmp_path) -> None:
     config = _config(tmp_path / "skills")
     config.sandbox = SimpleNamespace(use="deerflow.sandbox.local:LocalSandboxProvider")
-    mode, ready, detail = lark_cli._resolve_sandbox_runtime_readiness(config, probe=True)
+    mode, ready, detail, probed = lark_cli._resolve_sandbox_runtime_readiness(config, probe=True)
     assert mode == "none"
     assert ready is False
     assert detail
+    assert probed is True
 
 
 def test_status_runtime_mode_gateway_download_ready(monkeypatch, tmp_path) -> None:
@@ -587,20 +663,22 @@ def test_status_runtime_mode_gateway_download_ready(monkeypatch, tmp_path) -> No
         target.write_bytes(b"\x7fELF")
         target.chmod(0o755)
 
-    mode, ready, detail = lark_cli._resolve_sandbox_runtime_readiness(config, probe=True)
+    mode, ready, detail, probed = lark_cli._resolve_sandbox_runtime_readiness(config, probe=True)
     assert mode == "gateway-download"
     assert ready is True
     assert detail is None
+    assert probed is True
 
 
 def test_status_runtime_mode_gateway_download_not_ready(monkeypatch, tmp_path) -> None:
     _patch_paths(monkeypatch, tmp_path / "home")
     config = _config(tmp_path / "skills")
     config.sandbox = SimpleNamespace(use="deerflow.community.aio_sandbox:AioSandboxProvider")
-    mode, ready, detail = lark_cli._resolve_sandbox_runtime_readiness(config, probe=True)
+    mode, ready, detail, probed = lark_cli._resolve_sandbox_runtime_readiness(config, probe=True)
     assert mode == "gateway-download"
     assert ready is False
     assert detail
+    assert probed is True
 
 
 def test_status_runtime_mode_init_container_ready(monkeypatch, tmp_path) -> None:
@@ -610,10 +688,11 @@ def test_status_runtime_mode_init_container_ready(monkeypatch, tmp_path) -> None
         provisioner_url="http://provisioner:8002",
     )
     monkeypatch.setattr(lark_cli, "_probe_provisioner_capabilities", lambda _config: {"lark_cli_init_image": True, "lark_cli_broker_image": False})
-    mode, ready, detail = lark_cli._resolve_sandbox_runtime_readiness(config, probe=True)
+    mode, ready, detail, probed = lark_cli._resolve_sandbox_runtime_readiness(config, probe=True)
     assert mode == "init-container"
     assert ready is True
     assert detail is None
+    assert probed is True
 
 
 def test_status_runtime_mode_broker_supersedes_init_container(monkeypatch, tmp_path) -> None:
@@ -624,10 +703,11 @@ def test_status_runtime_mode_broker_supersedes_init_container(monkeypatch, tmp_p
     )
     # Broker (Pattern B) wins even when the init image is also configured.
     monkeypatch.setattr(lark_cli, "_probe_provisioner_capabilities", lambda _config: {"lark_cli_init_image": True, "lark_cli_broker_image": True})
-    mode, ready, detail = lark_cli._resolve_sandbox_runtime_readiness(config, probe=True)
+    mode, ready, detail, probed = lark_cli._resolve_sandbox_runtime_readiness(config, probe=True)
     assert mode == "broker"
     assert ready is True
     assert detail is None
+    assert probed is True
 
 
 def test_status_runtime_mode_init_container_not_configured(monkeypatch, tmp_path) -> None:
@@ -637,10 +717,11 @@ def test_status_runtime_mode_init_container_not_configured(monkeypatch, tmp_path
         provisioner_url="http://provisioner:8002",
     )
     monkeypatch.setattr(lark_cli, "_probe_provisioner_capabilities", lambda _config: {"lark_cli_init_image": False, "lark_cli_broker_image": False})
-    mode, ready, detail = lark_cli._resolve_sandbox_runtime_readiness(config, probe=True)
+    mode, ready, detail, probed = lark_cli._resolve_sandbox_runtime_readiness(config, probe=True)
     assert mode == "init-container"
     assert ready is False
     assert detail
+    assert probed is True
 
 
 def test_status_runtime_mode_init_container_unreachable(monkeypatch, tmp_path) -> None:
@@ -650,10 +731,11 @@ def test_status_runtime_mode_init_container_unreachable(monkeypatch, tmp_path) -
         provisioner_url="http://provisioner:8002",
     )
     monkeypatch.setattr(lark_cli, "_probe_provisioner_capabilities", lambda _config: None)
-    mode, ready, detail = lark_cli._resolve_sandbox_runtime_readiness(config, probe=True)
+    mode, ready, detail, probed = lark_cli._resolve_sandbox_runtime_readiness(config, probe=True)
     assert mode == "init-container"
     assert ready is False
     assert detail
+    assert probed is True
 
 
 def test_status_runtime_probe_skipped_when_not_requested(monkeypatch, tmp_path) -> None:
@@ -667,15 +749,38 @@ def test_status_runtime_probe_skipped_when_not_requested(monkeypatch, tmp_path) 
         raise AssertionError("provisioner should not be probed when probe=False")
 
     monkeypatch.setattr(lark_cli, "_probe_provisioner_capabilities", _fail)
-    mode, ready, detail = lark_cli._resolve_sandbox_runtime_readiness(config, probe=False)
+    mode, ready, detail, probed = lark_cli._resolve_sandbox_runtime_readiness(config, probe=False)
     assert mode == "init-container"
     assert ready is False
     assert detail is None
+    assert probed is False
+
+
+def test_status_explicitly_reports_remote_runtime_probe_state(monkeypatch, tmp_path) -> None:
+    _patch_paths(monkeypatch, tmp_path / "home")
+    config = _config(tmp_path / "skills")
+    config.sandbox = SimpleNamespace(
+        use="deerflow.community.aio_sandbox:AioSandboxProvider",
+        provisioner_url="http://provisioner:8002",
+    )
+    monkeypatch.setattr(
+        lark_cli,
+        "_probe_provisioner_capabilities",
+        lambda _config: {"lark_cli_init_image": True, "lark_cli_broker_image": False},
+    )
+
+    unprobed = lark_cli.get_lark_integration_status("alice", config, check_runtime=False)
+    probed = lark_cli.get_lark_integration_status("alice", config, check_runtime=True)
+
+    assert unprobed.sandbox_runtime_probed is False
+    assert probed.sandbox_runtime_probed is True
+    assert probed.sandbox_runtime_ready is True
 
 
 def _reset_broker_mode_cache() -> None:
     if hasattr(lark_cli.sandbox_lark_broker_active, "_cache"):
         del lark_cli.sandbox_lark_broker_active._cache
+    lark_cli._LARK_BROKER_MODE_PROBES.clear()
 
 
 def test_sandbox_lark_broker_active_uses_tight_hot_path_timeout(monkeypatch, tmp_path) -> None:
@@ -740,6 +845,314 @@ def test_sandbox_lark_broker_active_false_without_remote_provisioner(monkeypatch
         assert lark_cli.sandbox_lark_broker_active(config) is False
     finally:
         _reset_broker_mode_cache()
+
+
+def test_sandbox_lark_broker_active_recovers_after_failed_probe(monkeypatch, tmp_path) -> None:
+    """A recovered provisioner must be usable before the disabled-mode TTL ends."""
+    _reset_broker_mode_cache()
+    config = _config(tmp_path / "skills")
+    config.sandbox = SimpleNamespace(
+        use="deerflow.community.aio_sandbox:AioSandboxProvider",
+        provisioner_url="http://provisioner:8002",
+    )
+    clock = SimpleNamespace(now=100.0)
+    monkeypatch.setattr(lark_cli, "time", SimpleNamespace(monotonic=lambda: clock.now))
+    response = MagicMock()
+    response.__enter__.return_value = response
+    response.read.return_value = json.dumps({"lark_cli_init_image": True, "lark_cli_broker_image": True}).encode("utf-8")
+    urlopen = MagicMock(side_effect=[TimeoutError("capability response timed out"), response])
+    monkeypatch.setattr(lark_cli.urllib.request, "urlopen", urlopen)
+
+    try:
+        # Cold-start unknown may be reported as unavailable or raised; neither
+        # outcome may suppress the later successful capability response.
+        try:
+            lark_cli.sandbox_lark_broker_active(config)
+        except RuntimeError:
+            pass
+        assert urlopen.call_count == 1
+
+        clock.now += lark_cli.LARK_BROKER_MODE_NEGATIVE_TTL_SECONDS - 1
+        recovered = lark_cli.sandbox_lark_broker_active(config)
+
+        assert recovered is True, "a failed probe must not hide a recovered broker behind the disabled-mode TTL"
+        assert urlopen.call_count == 2
+    finally:
+        _reset_broker_mode_cache()
+
+
+def test_sandbox_lark_broker_active_preserves_confirmed_mode_through_probe_failure(monkeypatch, tmp_path) -> None:
+    """Refresh failure must not downgrade broker mode or prevent its recovery."""
+    _reset_broker_mode_cache()
+    config = _config(tmp_path / "skills")
+    config.sandbox = SimpleNamespace(
+        use="deerflow.community.aio_sandbox:AioSandboxProvider",
+        provisioner_url="http://provisioner:8002",
+    )
+    clock = SimpleNamespace(now=100.0)
+    monkeypatch.setattr(lark_cli, "time", SimpleNamespace(monotonic=lambda: clock.now))
+    response = MagicMock()
+    response.__enter__.return_value = response
+    response.read.return_value = json.dumps({"lark_cli_init_image": True, "lark_cli_broker_image": True}).encode("utf-8")
+    urlopen = MagicMock(side_effect=[response, TimeoutError("capability response timed out"), response])
+    monkeypatch.setattr(lark_cli.urllib.request, "urlopen", urlopen)
+
+    try:
+        assert lark_cli.sandbox_lark_broker_active(config) is True
+        clock.now += lark_cli.LARK_BROKER_MODE_TTL_SECONDS + 1
+        during_failure = lark_cli.sandbox_lark_broker_active(config)
+        assert urlopen.call_count == 2
+
+        clock.now += lark_cli.LARK_BROKER_MODE_NEGATIVE_TTL_SECONDS - 1
+        after_recovery = lark_cli.sandbox_lark_broker_active(config)
+
+        assert (during_failure, after_recovery) == (True, True), "a transient failure must not change the credential isolation mode"
+        assert urlopen.call_count == 3
+    finally:
+        _reset_broker_mode_cache()
+
+
+@pytest.mark.parametrize("payload", [None, {}, {"lark_cli_broker_image": "false"}])
+def test_unknown_broker_capability_cannot_authorize_credential_mounts(monkeypatch, tmp_path, payload):
+    _reset_broker_mode_cache()
+    config = _config(tmp_path / "skills")
+    config.sandbox = SimpleNamespace(use="deerflow.community.aio_sandbox:AioSandboxProvider", provisioner_url="http://provisioner:8002")
+    monkeypatch.setattr(lark_cli, "_probe_provisioner_capabilities", lambda *_args, **_kwargs: payload)
+    try:
+        with pytest.raises(RuntimeError, match="capabilit"):
+            lark_cli.sandbox_lark_broker_active(config)
+    finally:
+        _reset_broker_mode_cache()
+
+
+def test_broker_capability_cache_is_scoped_to_provisioner(monkeypatch, tmp_path):
+    _reset_broker_mode_cache()
+    config = _config(tmp_path / "skills")
+    config.sandbox = SimpleNamespace(use="deerflow.community.aio_sandbox:AioSandboxProvider", provisioner_url="http://old-provisioner:8002")
+    probe = MagicMock(side_effect=[{"lark_cli_broker_image": False}, {"lark_cli_broker_image": True}])
+    monkeypatch.setattr(lark_cli, "_probe_provisioner_capabilities", probe)
+    try:
+        assert lark_cli.sandbox_lark_broker_active(config) is False
+        config.sandbox.provisioner_url = "http://new-provisioner:8002"
+        assert lark_cli.sandbox_lark_broker_active(config) is True
+        assert probe.call_count == 2
+    finally:
+        _reset_broker_mode_cache()
+
+
+@pytest.mark.parametrize("confirmed", [False, True])
+def test_broker_capability_refreshes_a_conflicting_observation(monkeypatch, confirmed):
+    config = SimpleNamespace(sandbox=SimpleNamespace(use="aio_sandbox", provisioner_url="http://provisioner:8002"))
+    monkeypatch.setattr(lark_cli.sandbox_lark_broker_active, "_cache", {}, raising=False)
+    probe = MagicMock(side_effect=[{"lark_cli_broker_image": confirmed}, {"lark_cli_broker_image": not confirmed}])
+    monkeypatch.setattr(lark_cli, "_probe_provisioner_capabilities", probe)
+
+    assert lark_cli.sandbox_lark_broker_active(config) is confirmed
+    assert lark_cli.sandbox_lark_broker_active(config, observed_mode=not confirmed) is not confirmed
+    assert probe.call_count == 2
+
+
+def test_failed_broker_refresh_backs_off_without_extending_confirmation(monkeypatch):
+    config = SimpleNamespace(sandbox=SimpleNamespace(use="aio_sandbox", provisioner_url="http://provisioner:8002"))
+    monkeypatch.setattr(lark_cli.sandbox_lark_broker_active, "_cache", {}, raising=False)
+    clock = SimpleNamespace(now=100.0)
+    monkeypatch.setattr(lark_cli, "time", SimpleNamespace(monotonic=lambda: clock.now))
+    probe = MagicMock(side_effect=[{"lark_cli_broker_image": True}, None, {"lark_cli_broker_image": False}])
+    monkeypatch.setattr(lark_cli, "_probe_provisioner_capabilities", probe)
+
+    assert lark_cli.sandbox_lark_broker_active(config) is True
+    clock.now += lark_cli.LARK_BROKER_MODE_TTL_SECONDS + 1
+    assert lark_cli.sandbox_lark_broker_active(config) is True
+    assert lark_cli.sandbox_lark_broker_active(config) is True
+    assert probe.call_count == 2
+    clock.now += lark_cli.LARK_BROKER_MODE_PROBE_RETRY_SECONDS + 1
+    assert lark_cli.sandbox_lark_broker_active(config) is False
+    assert probe.call_count == 3
+
+
+def test_failed_conflicting_probe_cannot_reuse_a_cached_negative(monkeypatch):
+    config = SimpleNamespace(sandbox=SimpleNamespace(use="aio_sandbox", provisioner_url="http://provisioner:8002"))
+    monkeypatch.setattr(lark_cli.sandbox_lark_broker_active, "_cache", {}, raising=False)
+    clock = SimpleNamespace(now=100.0)
+    monkeypatch.setattr(lark_cli, "time", SimpleNamespace(monotonic=lambda: clock.now))
+    probe = MagicMock(side_effect=[{"lark_cli_broker_image": False}, None, {"lark_cli_broker_image": True}])
+    monkeypatch.setattr(lark_cli, "_probe_provisioner_capabilities", probe)
+
+    assert lark_cli.sandbox_lark_broker_active(config) is False
+    with pytest.raises(RuntimeError, match="unknown"):
+        lark_cli.sandbox_lark_broker_active(config, observed_mode=True)
+    with pytest.raises(RuntimeError, match="unknown"):
+        lark_cli.sandbox_lark_broker_active(config)
+    assert probe.call_count == 2
+    clock.now += lark_cli.LARK_BROKER_MODE_PROBE_RETRY_SECONDS + 1
+    assert lark_cli.sandbox_lark_broker_active(config) is True
+
+
+@pytest.mark.parametrize("previous_broker", [None, True])
+def test_concurrent_failed_broker_probes_share_one_observation(monkeypatch, previous_broker):
+    config = SimpleNamespace(sandbox=SimpleNamespace(use="aio_sandbox", provisioner_url="http://provisioner:8002"))
+    monkeypatch.setattr(lark_cli.sandbox_lark_broker_active, "_cache", {}, raising=False)
+    clock = SimpleNamespace(now=100.0)
+    monkeypatch.setattr(lark_cli, "time", SimpleNamespace(monotonic=lambda: clock.now))
+    if previous_broker:
+        monkeypatch.setattr(lark_cli, "_probe_provisioner_capabilities", lambda *_args, **_kwargs: {"lark_cli_broker_image": True})
+        assert lark_cli.sandbox_lark_broker_active(config) is True
+        clock.now += lark_cli.LARK_BROKER_MODE_TTL_SECONDS + 1
+    entered = threading.Event()
+    release = threading.Event()
+    waiter_looked_up = threading.Event()
+    worker = threading.local()
+    lock = threading.Lock()
+
+    class ObservedLock:
+        def __enter__(self):
+            lock.acquire()
+
+        def __exit__(self, *_args):
+            lock.release()
+            if getattr(worker, "waiter", False):
+                waiter_looked_up.set()
+
+    def probe(*_args, **_kwargs):
+        entered.set()
+        assert release.wait(5)
+        return None
+
+    def invoke(*, waiter=False):
+        worker.waiter = waiter
+        try:
+            return lark_cli.sandbox_lark_broker_active(config)
+        except RuntimeError as exc:
+            assert "unknown" in str(exc)
+            return None
+
+    monkeypatch.setattr(lark_cli, "_LARK_BROKER_MODE_CACHE_LOCK", ObservedLock())
+    probe_mock = MagicMock(side_effect=probe)
+    monkeypatch.setattr(lark_cli, "_probe_provisioner_capabilities", probe_mock)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        first = pool.submit(invoke)
+        try:
+            assert entered.wait(3)
+            second = pool.submit(invoke, waiter=True)
+            assert waiter_looked_up.wait(3), "network I/O blocked the cache lookup"
+        finally:
+            release.set()
+        assert first.result(timeout=3) is previous_broker
+        assert second.result(timeout=3) is previous_broker
+    assert probe_mock.call_count == 1
+
+
+def test_slow_broker_probe_does_not_block_another_endpoint_cache(monkeypatch):
+    config = SimpleNamespace(sandbox=SimpleNamespace(use="aio_sandbox", provisioner_url="http://slow-provisioner:8002"))
+    other = SimpleNamespace(sandbox=SimpleNamespace(use="aio_sandbox", provisioner_url="http://other-provisioner:8002"))
+    monkeypatch.setattr(lark_cli.sandbox_lark_broker_active, "_cache", {}, raising=False)
+    clock = SimpleNamespace(now=100.0)
+    monkeypatch.setattr(lark_cli, "time", SimpleNamespace(monotonic=lambda: clock.now))
+    monkeypatch.setattr(lark_cli, "_probe_provisioner_capabilities", MagicMock(side_effect=[{"lark_cli_broker_image": True}, {"lark_cli_broker_image": False}]))
+    assert lark_cli.sandbox_lark_broker_active(config) is True
+    assert lark_cli.sandbox_lark_broker_active(other) is False
+    clock.now += lark_cli.LARK_BROKER_MODE_TTL_SECONDS + 1
+    entered = threading.Event()
+    release = threading.Event()
+
+    def probe(*_args, **_kwargs):
+        entered.set()
+        assert release.wait(5)
+        return None
+
+    monkeypatch.setattr(lark_cli, "_probe_provisioner_capabilities", probe)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        pending = pool.submit(lark_cli.sandbox_lark_broker_active, config)
+        try:
+            assert entered.wait(3)
+            cached = pool.submit(lark_cli.sandbox_lark_broker_active, other)
+            assert cached.result(timeout=3) is False
+        finally:
+            release.set()
+        assert pending.result(timeout=3) is True
+
+
+def test_lark_cli_env_from_runtime_refuses_unverified_broker_mode():
+    runtime = SimpleNamespace(context={"user_id": "alice"})
+    sandbox = SimpleNamespace(lark_cli_broker=None)
+
+    with pytest.raises(RuntimeError, match="unverified"):
+        _lark_cli_env_from_runtime(runtime, "lark-cli auth status", sandbox_paths=True, sandbox=sandbox)
+
+
+def test_aio_constructor_without_attestation_refuses_lark_commands(monkeypatch):
+    from deerflow.community.aio_sandbox import aio_sandbox
+
+    monkeypatch.setattr(aio_sandbox, "AioSandboxClient", MagicMock())
+    sandbox = aio_sandbox.AioSandbox("unattested", "https://sandbox.example.test")
+    overlay = MagicMock(return_value={"LARKSUITE_CLI_CONFIG_DIR": "/mnt/config"})
+    monkeypatch.setattr(lark_cli, "lark_cli_env_overlay", overlay)
+    try:
+        with pytest.raises(RuntimeError, match="unverified"):
+            _lark_cli_env_from_runtime(SimpleNamespace(context={"user_id": "alice"}), "lark-cli auth status", sandbox_paths=True, sandbox=sandbox)
+        overlay.assert_not_called()
+    finally:
+        sandbox.close()
+
+
+@pytest.mark.parametrize("broker", [False, True])
+def test_lark_command_overlay_uses_actual_sandbox_mode(monkeypatch, broker):
+    runtime = SimpleNamespace(context={"user_id": "alice"})
+    sandbox = SimpleNamespace(lark_cli_broker=broker)
+    probe = MagicMock(side_effect=AssertionError("execution must use the sandbox's mode"))
+    monkeypatch.setattr(lark_cli, "sandbox_lark_broker_active", probe)
+
+    env = _lark_cli_env_from_runtime(runtime, "lark-cli auth status", sandbox_paths=True, sandbox=sandbox)
+
+    assert ("DEERFLOW_LARK_BROKER_URL" in env) is broker
+    assert ("LARKSUITE_CLI_CONFIG_DIR" in env) is not broker
+    probe.assert_not_called()
+
+
+def test_brokerless_sandbox_provider_keeps_non_broker_overlay(monkeypatch):
+    """Providers without a broker sidecar keep the pre-attestation behavior.
+
+    E2B, OpenSandbox, Tenki, and Boxlite subclass ``Sandbox`` without their
+    own ``lark_cli_broker`` attestation; the base-class ``False`` declares
+    the only mode that exists for them, so the fail-closed raise stays
+    scoped to AioSandbox's deliberate ``None`` default (#6436 review).
+    """
+
+    class _BrokerlessSandbox(Sandbox):
+        def execute_command(self, command, env=None, timeout=None):
+            raise NotImplementedError
+
+        def read_file(self, path, start_line=None, end_line=None):
+            raise NotImplementedError
+
+        def download_file(self, path):
+            raise NotImplementedError
+
+        def list_dir(self, path, max_depth=2):
+            raise NotImplementedError
+
+        def write_file(self, path, content, append=False):
+            raise NotImplementedError
+
+        def glob(self, path, pattern, *, include_dirs=False, max_results=200):
+            raise NotImplementedError
+
+        def grep(self, path, pattern, *, glob=None, literal=False, case_sensitive=False, max_results=100):
+            raise NotImplementedError
+
+        def update_file(self, path, content):
+            raise NotImplementedError
+
+    runtime = SimpleNamespace(context={"user_id": "alice"})
+    sandbox = _BrokerlessSandbox("foreign-provider")
+    probe = MagicMock(side_effect=AssertionError("execution must use the sandbox's mode"))
+    monkeypatch.setattr(lark_cli, "sandbox_lark_broker_active", probe)
+
+    env = _lark_cli_env_from_runtime(runtime, "lark-cli auth status", sandbox_paths=True, sandbox=sandbox)
+
+    assert "DEERFLOW_LARK_BROKER_URL" not in env
+    assert "LARKSUITE_CLI_CONFIG_DIR" in env
+    probe.assert_not_called()
 
 
 def test_install_lark_integration_is_idempotent_across_reinstalls(monkeypatch, tmp_path):
@@ -950,6 +1363,60 @@ def test_install_lark_integration_reports_content_change_on_reinstall(monkeypatc
     reset_skill_storage()
 
 
+def test_install_lark_integration_snapshots_credentials_under_lock(monkeypatch, tmp_path) -> None:
+    reset_skill_storage()
+    _patch_paths(monkeypatch, tmp_path / "home")
+    skills_root = tmp_path / "skills"
+    (skills_root / "public").mkdir(parents=True)
+    (skills_root / "custom").mkdir()
+    config = _config(skills_root)
+    archive = _make_lark_cli_source_zip(tmp_path)
+
+    lock_state = {"active": False}
+    snapshot_lock_states: list[bool] = []
+    status_lock_states: list[bool] = []
+
+    class _CredentialLock:
+        def __enter__(self):
+            assert lock_state["active"] is False
+            lock_state["active"] = True
+            return self
+
+        def __exit__(self, *_args):
+            lock_state["active"] = False
+
+    monkeypatch.setattr(lark_cli, "_lark_credential_lock", lambda _user_id: _CredentialLock())
+    monkeypatch.setattr(lark_cli, "probe_lark_cli", lambda: lark_cli.LarkCliProbe(available=True, path="/usr/bin/lark-cli", version="v1.0.65"))
+
+    def _credential_snapshot(_user_id, *, verify_auth):
+        snapshot_lock_states.append(lock_state["active"])
+        return lark_cli._LarkCredentialSnapshot(
+            app_config={"configured": True, "app_id": "cli_test", "brand": "feishu"},
+            auth=lark_cli.LarkAuthProbe(status="authenticated", user="Alice", verified=False),
+        )
+
+    monkeypatch.setattr(lark_cli, "_read_lark_credential_snapshot", _credential_snapshot)
+
+    real_status = lark_cli.get_lark_integration_status
+
+    def _status(_user_id, _config, **kwargs):
+        status_lock_states.append(lock_state["active"])
+        assert kwargs.get("check_runtime") is True
+        assert kwargs.get("credential_snapshot") is not None
+        return real_status(_user_id, _config, **kwargs)
+
+    monkeypatch.setattr(lark_cli, "get_lark_integration_status", _status)
+
+    result = lark_cli.install_lark_integration("alice", config, source_archive=archive)
+
+    assert result.success is True
+    assert result.status.app_id == "cli_test"
+    assert result.status.auth.status == "authenticated"
+    assert snapshot_lock_states == [True]
+    assert status_lock_states == [False]
+    reset_skill_storage()
+
+
 def test_install_lark_integration_rejects_zip_slip_member(monkeypatch, tmp_path):
     _patch_paths(monkeypatch, tmp_path / "home")
     config = _config(tmp_path / "skills")
@@ -983,7 +1450,7 @@ def test_install_lark_integration_rejects_executable_binary_member(monkeypatch, 
     config = _config(tmp_path / "skills")
     archive = _make_lark_cli_source_zip(tmp_path)
     with zipfile.ZipFile(archive, "a") as zf:
-        zf.writestr("cli-1.0.65/skills/lark-doc/bin/tool", b"\x7fELFbinary")
+        zf.writestr("cli-1.0.65/skills/lark-doc/bin/tool", b"\n\x7fELFbinary")
 
     with pytest.raises(ValueError, match="executable binary member"):
         lark_cli.install_lark_integration("alice", config, source_archive=archive)
@@ -1006,12 +1473,67 @@ def test_install_lark_integration_rejects_oversized_extraction(monkeypatch, tmp_
 def test_install_lark_integration_rejects_missing_required_skill(monkeypatch, tmp_path):
     _patch_paths(monkeypatch, tmp_path / "home")
     config = _config(tmp_path / "skills")
-    archive = _make_lark_cli_source_zip(tmp_path, omit_skill="lark-doc")
+    archive = _make_lark_cli_source_zip(tmp_path, names=("lark-shared",))
+    with zipfile.ZipFile(archive, "a") as zf:
+        zf.writestr("cli-1.0.65/skills/lark-note/SKILL.md", "---\nname: lark-note\ndescription: Compatibility entry\nmetadata: {requires: {skills: [lark-meeting]}}\n---\n")
 
-    with pytest.raises(ValueError, match="missing required skills: lark-doc"):
+    with pytest.raises(ValueError, match="missing required skills: lark-meeting"):
         lark_cli.install_lark_integration("alice", config, source_archive=archive)
 
     _assert_lark_root_missing("alice")
+
+
+def test_lark_pack_rejects_missing_shared_skill(monkeypatch, tmp_path):
+    _patch_paths(monkeypatch, tmp_path / "home")
+    archive = _make_lark_cli_source_zip(tmp_path, names=("lark-doc",))
+    with pytest.raises(ValueError, match="missing required skills: lark-shared"):
+        lark_cli.install_lark_integration("alice", _config(tmp_path / "skills"), source_archive=archive)
+    _assert_lark_root_missing("alice")
+
+
+def test_offline_lark_pack_follows_archive_and_keeps_user_choices(monkeypatch, tmp_path):
+    _patch_paths(monkeypatch, tmp_path / "home")
+    config = _config(tmp_path / "skills")
+    monkeypatch.setattr(lark_cli, "probe_lark_cli", lambda: lark_cli.LarkCliProbe(available=False))
+    monkeypatch.setattr(lark_cli, "_resolve_latest_lark_cli_version", lambda: pytest.fail("offline install contacted GitHub"))
+    alice = UserScopedSkillStorage("alice", host_path=str(config.skills.get_skills_path()), app_config=config)
+    alice.set_skill_enabled_state("lark-doc", False)
+    for names in (("lark-shared", "lark-doc", "lark-vc", "lark-meeting"), ("lark-doc", "lark-meeting", "lark-shared")):
+        archive = _make_lark_cli_source_zip(tmp_path, names=names)
+        with zipfile.ZipFile(archive, "a") as zf:
+            zf.writestr("cli-1.0.65/tests/skills/lark-fixture/SKILL.md", _skill_content("lark-fixture"))
+        result = lark_cli.install_lark_integration("alice", config, source_archive=archive)
+        assert set(result.installed_skills) == set(names)
+        assert result.status.skills_expected == result.status.skills_installed == len(names)
+        assert set(result.status.enabled_skills) == set(names) - {"lark-doc"}
+        assert "lark-doc" in lark_cli.get_lark_integration_status("bob", config).enabled_skills
+    root = lark_cli.lark_integration_root()
+    assert not (root / "lark-vc").exists()
+    (root / "lark-meeting" / "SKILL.md").unlink()
+    status = lark_cli.get_lark_integration_status("alice", config)
+    assert (status.skills_installed, status.skills_expected) == (2, 3)
+
+
+@pytest.mark.parametrize("names", [("lark-doc",), ("lark-shared",), ("lark-shared", "lark-doc", "lark-extra"), ("lark-shared", "lark-doc", "lark-doc"), ("lark-shared", "../bad")])
+def test_lark_discovery_rejects_invalid_or_mismatched_inventory(monkeypatch, tmp_path, names):
+    _patch_paths(monkeypatch, tmp_path / "home")
+    config = _config(tmp_path / "skills")
+    archive = _make_lark_cli_source_zip(tmp_path, names=("lark-shared", "lark-doc"))
+    monkeypatch.setattr(lark_cli, "_ensure_managed_gateway_lark_cli", lambda: lark_cli.LarkCliProbe(available=True, path="/mock/cli", version="1.0.65"))
+    monkeypatch.setattr(lark_cli, "_download_lark_archive", lambda _: archive)
+    listing = {"ok": True, "count": len(names), "skills": [{"name": name} for name in names]}
+    monkeypatch.setattr(lark_cli.subprocess, "run", lambda *a, **kw: subprocess.CompletedProcess(a, 0, json.dumps(listing), ""))
+    with pytest.raises(ValueError, match="skill"):
+        lark_cli.install_lark_integration("alice", config)
+    _assert_lark_root_missing("alice")
+
+
+@pytest.mark.parametrize("output", ["bad json", '{"ok":true,"count":2,"skills":[{"name":"lark-shared"}]}', '{"ok":false,"skills":[]}'])
+def test_lark_inventory_errors_do_not_fall_back_to_archive(monkeypatch, output):
+    cli = lark_cli.LarkCliProbe(available=True, path="/mock/cli", version="1.0.65")
+    monkeypatch.setattr(lark_cli.subprocess, "run", lambda *a, **kw: subprocess.CompletedProcess(a, 0, output, ""))
+    with pytest.raises(ValueError, match="skill list"):
+        lark_cli._list_lark_skills(cli)
 
 
 def test_install_lark_integration_rejects_renamed_skill_metadata(monkeypatch, tmp_path):
@@ -1084,7 +1606,19 @@ def test_install_lark_integration_installs_managed_gateway_cli_before_skill_pack
     (skills_root / "public").mkdir(parents=True)
     (skills_root / "custom").mkdir()
     config = _config(skills_root)
-    archive = _make_lark_cli_source_zip(tmp_path)
+    names = ("lark-shared", "lark-meeting", "lark-future")
+    archive = _make_lark_cli_source_zip(tmp_path, names=names, version="9.9.9")
+
+    monkeypatch.setenv("LARKSUITE_CLI_CONFIG_DIR", "private")
+    monkeypatch.setenv("LARK_APP_SECRET", "test-only")
+
+    def list_skills(cmd, **kwargs):
+        assert kwargs["env"]["LARKSUITE_CLI_CONFIG_DIR"] != "private"
+        assert "LARK_APP_SECRET" not in kwargs["env"]
+        assert cmd == ["/managed/bin/lark-cli", "skills", "list"]
+        return subprocess.CompletedProcess(cmd, 0, json.dumps({"ok": True, "count": len(names), "skills": [{"name": name} for name in names]}), "")
+
+    monkeypatch.setattr(lark_cli.subprocess, "run", list_skills)
     downloaded_versions: list[str] = []
 
     monkeypatch.setattr(lark_cli, "probe_lark_auth", lambda _user_id, **_kwargs: lark_cli.LarkAuthProbe(status="not_configured", message="not configured"))
@@ -1100,6 +1634,8 @@ def test_install_lark_integration_installs_managed_gateway_cli_before_skill_pack
 
     assert downloaded_versions == ["v9.9.9"]
     assert result.status.manifest_version == "v9.9.9"
+    assert result.status.skills_expected == result.status.skills_installed == len(names)
+    assert set(result.installed_skills) == set(names)
     reset_skill_storage()
 
 
@@ -1155,7 +1691,7 @@ def test_start_lark_auth_returns_browser_url(monkeypatch, tmp_path):
     assert result.verification_url == "https://open.feishu.cn/auth/mock"
     assert result.device_code == "device-code"
     assert result.generation
-    assert json.loads(lark_cli._lark_flow_state_path("alice").read_text(encoding="utf-8")) == {"generation": result.generation}
+    assert json.loads(lark_cli._lark_flow_state_path("alice").read_text(encoding="utf-8")) == {"generation": result.generation, "device_code_digest": lark_cli._lark_login_code_digest("device-code")}
     assert captured["args"] == [
         "/usr/bin/lark-cli",
         "auth",
@@ -1215,7 +1751,7 @@ def test_start_lark_auth_reuses_parent_flow_generation(monkeypatch, tmp_path):
     result = lark_cli.start_lark_auth("alice", generation=generation)
 
     assert result.generation == generation
-    assert json.loads(lark_cli._lark_flow_state_path("alice").read_text(encoding="utf-8")) == {"generation": generation}
+    assert json.loads(lark_cli._lark_flow_state_path("alice").read_text(encoding="utf-8")) == {"generation": generation, "device_code_digest": lark_cli._lark_login_code_digest("device-code")}
 
 
 def test_lark_cli_env_from_runtime_exposes_settings_auth_to_lark_commands(monkeypatch, tmp_path):
@@ -2108,8 +2644,9 @@ def test_lark_cli_json_rehardens_auth_files_written_by_cli(monkeypatch, tmp_path
 
 def test_lark_cli_env_from_runtime_uses_container_paths_for_sandbox_lark_commands():
     runtime = SimpleNamespace(context={"user_id": "alice"})
+    sandbox = SimpleNamespace(lark_cli_broker=False)
 
-    env = _lark_cli_env_from_runtime(runtime, "/usr/bin/lark-cli auth status", sandbox_paths=True)
+    env = _lark_cli_env_from_runtime(runtime, "/usr/bin/lark-cli auth status", sandbox_paths=True, sandbox=sandbox)
 
     assert env is not None
     assert env["LARKSUITE_CLI_CONFIG_DIR"] == lark_cli.LARK_CLI_SANDBOX_CONFIG_DIR
@@ -2176,13 +2713,13 @@ def test_complete_lark_auth_polls_device_code_and_returns_status(monkeypatch, tm
     config = _config(skills_root)
     captured: dict[str, object] = {}
 
-    def _run_lark_cli_json(args, **kwargs):
+    def _spawn_lark_login_process(args, *, user_id):
         captured["args"] = args
-        captured["kwargs"] = kwargs
-        return {}
+        captured["user_id"] = user_id
+        return _InstantLoginProcess()
 
     monkeypatch.setattr(lark_cli, "_resolve_lark_cli_path", lambda: "/usr/bin/lark-cli")
-    monkeypatch.setattr(lark_cli, "_run_lark_cli_json", _run_lark_cli_json)
+    monkeypatch.setattr(lark_cli, "_spawn_lark_login_process", _spawn_lark_login_process)
     monkeypatch.setattr(
         lark_cli,
         "get_lark_integration_status",
@@ -2217,25 +2754,350 @@ def test_complete_lark_auth_polls_device_code_and_returns_status(monkeypatch, tm
         "device-code",
         "--json",
     ]
-    assert captured["kwargs"] == {
-        "user_id": "alice",
-        "timeout": 45,
-        "allow_empty_success": True,
+    assert captured["user_id"] == "alice"
+
+
+def test_complete_lark_auth_captures_status_under_lock_and_probes_runtime_after(monkeypatch, tmp_path) -> None:
+    _patch_paths(monkeypatch, tmp_path / "home")
+    config = _config(tmp_path / "skills")
+    lock_state = {"active": False}
+    credential_state = {
+        "app_id": "previous-app",
+        "auth": lark_cli.LarkAuthProbe(status="not_authorized", user=None),
     }
+    snapshot_lock_states: list[bool] = []
+    status_lock_states: list[bool] = []
+    spawn_lock_states: list[bool] = []
+    first_unlock = threading.Event()
+    lock_exits = {"count": 0}
+    credential_mutex = threading.Lock()
+
+    class _CredentialLock:
+        def __enter__(self):
+            credential_mutex.acquire()
+            assert lock_state["active"] is False
+            lock_state["active"] = True
+
+        def __exit__(self, *_args):
+            lock_state["active"] = False
+            if threading.current_thread() is threading.main_thread():
+                lock_exits["count"] += 1
+                first_unlock.set()
+                if lock_exits["count"] == 2:
+                    # Model another tab switching credentials after the
+                    # request captures its post-completion snapshot.
+                    credential_state["app_id"] = "next-app"
+                    credential_state["auth"] = lark_cli.LarkAuthProbe(status="not_authorized", user=None)
+            credential_mutex.release()
+
+    class _LoginProcess:
+        pid = None  # Markers treat a missing CLI pid as owned by this process.
+
+        def communicate(self, timeout=None):
+            # The login runs outside the credential lock: it starts once the
+            # spawn lock is released, and its credential write lands before the
+            # completion snapshot re-acquires the lock.
+            assert first_unlock.wait(timeout=5)
+            credential_state["app_id"] = "completed-app"
+            credential_state["auth"] = lark_cli.LarkAuthProbe(status="authenticated", user="Alice", verified=True)
+            return "{}", ""
+
+        @property
+        def returncode(self) -> int:
+            return 0
+
+        def kill(self) -> None:
+            raise AssertionError("the shared login run must never be killed")
+
+        def poll(self):
+            return 0
+
+    def _spawn_lark_login_process(_args, *, user_id):
+        spawn_lock_states.append(lock_state["active"])
+        return _LoginProcess()
+
+    monkeypatch.setattr(lark_cli, "_lark_credential_lock", lambda _user_id: _CredentialLock())
+    monkeypatch.setattr(lark_cli, "_require_lark_flow_generation_locked", lambda _user_id, generation: generation)
+    monkeypatch.setattr(lark_cli, "_require_lark_cli_path", lambda: "/usr/bin/lark-cli")
+    monkeypatch.setattr(lark_cli, "_spawn_lark_login_process", _spawn_lark_login_process)
+    monkeypatch.setattr(lark_cli, "ensure_lark_cli_credential_tree", lambda *_args, **_kwargs: None)
+
+    def _credential_snapshot(_user_id, *, verify_auth):
+        snapshot_lock_states.append(lock_state["active"])
+        assert verify_auth is True
+        return lark_cli._LarkCredentialSnapshot(
+            app_config={"configured": True, "app_id": credential_state["app_id"], "brand": "feishu"},
+            auth=credential_state["auth"],
+        )
+
+    monkeypatch.setattr(lark_cli, "_read_lark_credential_snapshot", _credential_snapshot)
+
+    def _status(_user_id, _config, **kwargs):
+        status_lock_states.append(lock_state["active"])
+        assert kwargs.get("check_runtime") is True
+        credential_snapshot = kwargs["credential_snapshot"]
+        return lark_cli.LarkIntegrationStatus(
+            installed=True,
+            version="v1.0.65",
+            manifest_version="v1.0.65",
+            latest_available_version=None,
+            runtime_version_mismatch=False,
+            app_configured=True,
+            app_id=credential_snapshot.app_config["app_id"],
+            app_brand="feishu",
+            skills_expected=27,
+            skills_installed=27,
+            installed_skills=("lark-doc",),
+            enabled_skills=("lark-doc",),
+            install_path="/tmp/lark",
+            cli=lark_cli.LarkCliProbe(available=True),
+            auth=credential_snapshot.auth,
+            sandbox_runtime_mode="init-container",
+            sandbox_runtime_probed=True,
+            sandbox_runtime_ready=True,
+        )
+
+    monkeypatch.setattr(lark_cli, "get_lark_integration_status", _status)
+
+    result = lark_cli.complete_lark_auth(
+        "alice",
+        config,
+        device_code="device-code",
+        generation="auth-generation",
+    )
+
+    assert result.success is True
+    assert result.status.app_id == "completed-app"
+    assert result.status.auth.status == "authenticated"
+    assert result.status.sandbox_runtime_ready is True
+    assert spawn_lock_states == [True]
+    assert snapshot_lock_states == [True]
+    assert status_lock_states == [False]
+
+
+def test_complete_lark_auth_status_ignores_credential_changes_during_runtime_probe(monkeypatch, tmp_path) -> None:
+    """End-to-end with the real status builder: a credential change landing while
+    the unlocked runtime probe runs must not turn the completed login into
+    success=false or mix newer credential state into the response."""
+    _patch_paths(monkeypatch, tmp_path / "home")
+    skills_root = tmp_path / "skills"
+    (skills_root / "public").mkdir(parents=True)
+    (skills_root / "custom").mkdir()
+    config = _config(skills_root)
+
+    credential_state = {
+        "app": {"configured": True, "app_id": "completed-app", "brand": "feishu"},
+        "auth": lark_cli.LarkAuthProbe(status="authenticated", user="Alice", verified=True),
+    }
+    monkeypatch.setattr(lark_cli, "read_lark_app_config", lambda _user_id: dict(credential_state["app"]))
+    monkeypatch.setattr(lark_cli, "probe_lark_auth", lambda _user_id, *, verify=False: credential_state["auth"])
+    monkeypatch.setattr(lark_cli, "probe_lark_cli", lambda: lark_cli.LarkCliProbe(available=True, version="1.0.65"))
+    monkeypatch.setattr(lark_cli, "_require_lark_cli_path", lambda: "/usr/bin/lark-cli")
+    monkeypatch.setattr(lark_cli, "_spawn_lark_login_process", lambda _args, *, user_id: _InstantLoginProcess())
+
+    runtime_probes: list[bool] = []
+
+    def _runtime_probe(_config, *, probe):
+        # A concurrent app switch clears these tokens while the runtime probe runs.
+        credential_state["app"] = {"configured": True, "app_id": "racer-app", "brand": "feishu"}
+        credential_state["auth"] = lark_cli.LarkAuthProbe(status="not_authorized", message="tokens cleared")
+        runtime_probes.append(probe)
+        return "init-container", True, None, True
+
+    monkeypatch.setattr(lark_cli, "_resolve_sandbox_runtime_readiness", _runtime_probe)
+
+    generation = _advance_lark_flow()
+    result = lark_cli.complete_lark_auth("alice", config, device_code="device-code", generation=generation)
+
+    assert runtime_probes == [True]
+    assert result.success is True
+    assert result.status.app_id == "completed-app"
+    assert result.status.auth.status == "authenticated"
+    assert result.status.sandbox_runtime_probed is True
+    assert result.status.sandbox_runtime_ready is True
+
+
+def test_complete_lark_config_captures_status_under_lock_and_probes_runtime_after(monkeypatch, tmp_path) -> None:
+    config = _config(tmp_path / "skills")
+    lock_state = {"active": False}
+    credential_state = {
+        "app_id": "previous-app",
+        "auth": lark_cli.LarkAuthProbe(status="not_authorized", user=None),
+    }
+    snapshot_lock_states: list[bool] = []
+    status_lock_states: list[bool] = []
+
+    class _CredentialLock:
+        def __enter__(self):
+            assert lock_state["active"] is False
+            lock_state["active"] = True
+
+        def __exit__(self, *_args):
+            lock_state["active"] = False
+            # Model another tab switching credentials as soon as this operation unlocks.
+            credential_state["app_id"] = "next-app"
+            credential_state["auth"] = lark_cli.LarkAuthProbe(status="not_authorized", user=None)
+
+    monkeypatch.setattr(lark_cli, "_lark_credential_lock", lambda _user_id: _CredentialLock())
+    monkeypatch.setattr(lark_cli, "_require_lark_flow_generation_locked", lambda _user_id, generation: generation)
+    monkeypatch.setattr(
+        lark_cli,
+        "_poll_lark_app_registration",
+        lambda **_kwargs: {"client_id": "cli_registered", "client_secret": "registered-secret"},
+    )
+
+    def _replace(_user_id, *, app_id, app_secret, brand):
+        assert lock_state["active"] is True
+        credential_state["app_id"] = app_id
+        credential_state["auth"] = lark_cli.LarkAuthProbe(status="not_authorized", message="authorize the new app")
+
+    monkeypatch.setattr(lark_cli, "_replace_lark_app_credentials_locked", _replace)
+
+    def _credential_snapshot(_user_id, *, verify_auth):
+        snapshot_lock_states.append(lock_state["active"])
+        assert verify_auth is False
+        return lark_cli._LarkCredentialSnapshot(
+            app_config={"configured": True, "app_id": credential_state["app_id"], "brand": "feishu"},
+            auth=credential_state["auth"],
+        )
+
+    monkeypatch.setattr(lark_cli, "_read_lark_credential_snapshot", _credential_snapshot)
+
+    def _status(_user_id, _config, **kwargs):
+        status_lock_states.append(lock_state["active"])
+        assert kwargs.get("check_runtime") is True
+        credential_snapshot = kwargs["credential_snapshot"]
+        return lark_cli.LarkIntegrationStatus(
+            installed=True,
+            version="v1.0.65",
+            manifest_version="v1.0.65",
+            latest_available_version=None,
+            runtime_version_mismatch=False,
+            app_configured=True,
+            app_id=credential_snapshot.app_config["app_id"],
+            app_brand="feishu",
+            skills_expected=27,
+            skills_installed=27,
+            installed_skills=("lark-doc",),
+            enabled_skills=("lark-doc",),
+            install_path="/tmp/lark",
+            cli=lark_cli.LarkCliProbe(available=True),
+            auth=credential_snapshot.auth,
+            sandbox_runtime_mode="init-container",
+            sandbox_runtime_probed=True,
+            sandbox_runtime_ready=True,
+        )
+
+    monkeypatch.setattr(lark_cli, "get_lark_integration_status", _status)
+
+    result = lark_cli.complete_lark_config(
+        "alice",
+        config,
+        device_code="device-code",
+        generation="config-generation",
+    )
+
+    assert result.success is True
+    assert result.status.app_id == "cli_registered"
+    assert result.status.sandbox_runtime_ready is True
+    assert snapshot_lock_states == [True]
+    assert status_lock_states == [False]
+
+
+def test_set_lark_app_credentials_captures_status_under_lock_and_probes_runtime_after(monkeypatch, tmp_path) -> None:
+    config = _config(tmp_path / "skills")
+    lock_state = {"active": False}
+    credential_state = {
+        "app_id": "previous-app",
+        "auth": lark_cli.LarkAuthProbe(status="authenticated", user="Alice"),
+    }
+    snapshot_lock_states: list[bool] = []
+    status_lock_states: list[bool] = []
+
+    class _CredentialLock:
+        def __enter__(self):
+            assert lock_state["active"] is False
+            lock_state["active"] = True
+
+        def __exit__(self, *_args):
+            lock_state["active"] = False
+            # Model another tab switching credentials as soon as this operation unlocks.
+            credential_state["app_id"] = "racer-app"
+            credential_state["auth"] = lark_cli.LarkAuthProbe(status="authenticated", user="Racer")
+
+    monkeypatch.setattr(lark_cli, "_lark_credential_lock", lambda _user_id: _CredentialLock())
+    monkeypatch.setattr(lark_cli, "_validate_lark_app_credentials_with_cli", lambda **kwargs: None)
+    monkeypatch.setattr(lark_cli, "_advance_lark_flow_generation_locked", lambda _user_id: "switch-generation")
+
+    def _replace(_user_id, *, app_id, app_secret, brand):
+        assert lock_state["active"] is True
+        credential_state["app_id"] = app_id
+        credential_state["auth"] = lark_cli.LarkAuthProbe(status="not_authorized", message="prior token revoked")
+
+    monkeypatch.setattr(lark_cli, "_replace_lark_app_credentials_locked", _replace)
+
+    def _credential_snapshot(_user_id, *, verify_auth):
+        snapshot_lock_states.append(lock_state["active"])
+        assert verify_auth is False
+        return lark_cli._LarkCredentialSnapshot(
+            app_config={"configured": True, "app_id": credential_state["app_id"], "brand": "feishu"},
+            auth=credential_state["auth"],
+        )
+
+    monkeypatch.setattr(lark_cli, "_read_lark_credential_snapshot", _credential_snapshot)
+
+    def _status(_user_id, _config, **kwargs):
+        status_lock_states.append(lock_state["active"])
+        assert kwargs.get("check_runtime") is True
+        credential_snapshot = kwargs["credential_snapshot"]
+        return lark_cli.LarkIntegrationStatus(
+            installed=True,
+            version="v1.0.65",
+            manifest_version="v1.0.65",
+            latest_available_version=None,
+            runtime_version_mismatch=False,
+            app_configured=True,
+            app_id=credential_snapshot.app_config["app_id"],
+            app_brand="feishu",
+            skills_expected=27,
+            skills_installed=27,
+            installed_skills=("lark-doc",),
+            enabled_skills=("lark-doc",),
+            install_path="/tmp/lark",
+            cli=lark_cli.LarkCliProbe(available=True),
+            auth=credential_snapshot.auth,
+            sandbox_runtime_mode="init-container",
+            sandbox_runtime_probed=True,
+            sandbox_runtime_ready=True,
+        )
+
+    monkeypatch.setattr(lark_cli, "get_lark_integration_status", _status)
+
+    result = lark_cli.set_lark_app_credentials("alice", config, app_id="cli_new", app_secret="new-secret")
+
+    assert result.success is True
+    assert result.generation == "switch-generation"
+    assert result.status.app_id == "cli_new"
+    assert result.status.auth.status == "not_authorized"
+    assert result.status.sandbox_runtime_ready is True
+    assert snapshot_lock_states == [True]
+    assert status_lock_states == [False]
 
 
 def test_complete_lark_auth_accepts_short_automatic_poll_timeout(monkeypatch, tmp_path) -> None:
     assert "wait_timeout_seconds" in inspect.signature(lark_cli.complete_lark_auth).parameters
     _patch_paths(monkeypatch, tmp_path / "home")
     config = _config(tmp_path / "skills")
-    captured: dict[str, object] = {}
+
+    spawned: list[_InstantLoginProcess] = []
+
+    def _spawn_lark_login_process(_args, *, user_id):
+        process = _InstantLoginProcess()
+        spawned.append(process)
+        return process
 
     monkeypatch.setattr(lark_cli, "_require_lark_cli_path", lambda: "/usr/bin/lark-cli")
-    monkeypatch.setattr(
-        lark_cli,
-        "_run_lark_cli_json",
-        lambda _args, **kwargs: captured.update(kwargs) or {},
-    )
+    monkeypatch.setattr(lark_cli, "_spawn_lark_login_process", _spawn_lark_login_process)
     monkeypatch.setattr(
         lark_cli,
         "get_lark_integration_status",
@@ -2268,7 +3130,10 @@ def test_complete_lark_auth_accepts_short_automatic_poll_timeout(monkeypatch, tm
     )
 
     assert result.success is True
-    assert captured["timeout"] == 8
+    # The short poll budget only bounds the caller's wait: the shared login
+    # process is spawned once and is never terminated by the wait.
+    assert len(spawned) == 1
+    assert spawned[0].killed is False
 
 
 def test_complete_lark_auth_rejects_superseded_generation_before_token_write(monkeypatch, tmp_path) -> None:
@@ -2278,7 +3143,7 @@ def test_complete_lark_auth_rejects_superseded_generation_before_token_write(mon
     current_generation = _advance_lark_flow()
     monkeypatch.setattr(
         lark_cli,
-        "_run_lark_cli_json",
+        "_spawn_lark_login_process",
         lambda *_args, **_kwargs: (_ for _ in ()).throw(AssertionError("stale auth must not write tokens")),
     )
 
@@ -2588,6 +3453,7 @@ def test_lark_status_is_available_to_authenticated_users(monkeypatch, tmp_path):
             install_path="/tmp/lark-cli",
             cli=lark_cli.LarkCliProbe(available=False, error="missing"),
             auth=lark_cli.LarkAuthProbe(status="unavailable", message="missing"),
+            sandbox_runtime_probed=True,
         ),
     )
 
@@ -2596,6 +3462,7 @@ def test_lark_status_is_available_to_authenticated_users(monkeypatch, tmp_path):
 
     assert response.status_code == 200
     assert response.json()["installed"] is False
+    assert response.json()["sandbox_runtime_probed"] is True
 
 
 def _status_with_host_paths() -> lark_cli.LarkIntegrationStatus:

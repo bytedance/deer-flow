@@ -3,11 +3,12 @@
 from __future__ import annotations
 
 import sys
+from dataclasses import replace
 from types import ModuleType, SimpleNamespace
 from unittest.mock import MagicMock
 
 import pytest
-from deerflow_extension_api import EXTENSION_TASK_STORE_KEY, ExtensionData, TaskInfo, TaskOutcome
+from deerflow_extension_api import EXTENSION_TASK_STORE_KEY, ExtensionData, TaskInfo, TaskOutcome, TaskStopDetail
 from langchain_core.messages import AIMessage
 
 from deerflow.extensions import reset_loaded_extensions, set_loaded_extensions
@@ -133,6 +134,15 @@ async def _noop_initial_state(self, task):
     return ({}, [], None)
 
 
+def _create_agent_stub(seen: dict | None = None):
+    """Async stand-in for SubagentExecutor._create_agent (the real one is async)."""
+
+    async def _create(self, tools, **kwargs):
+        return _CompletingAgent(seen)
+
+    return _create
+
+
 @pytest.mark.asyncio
 async def test_subagent_success_emits_shaped_start_and_completed_stop(monkeypatch, env):
     recorder = _Recorder()
@@ -140,11 +150,7 @@ async def test_subagent_success_emits_shaped_start_and_completed_stop(monkeypatc
     executor = _executor(env)
     seen: dict = {}
     monkeypatch.setattr(env.SubagentExecutor, "_build_initial_state", _noop_initial_state)
-    monkeypatch.setattr(
-        env.SubagentExecutor,
-        "_create_agent",
-        lambda self, tools, **kwargs: _CompletingAgent(seen),
-    )
+    monkeypatch.setattr(env.SubagentExecutor, "_create_agent", _create_agent_stub(seen))
 
     result = await executor._aexecute("do the thing")
 
@@ -158,7 +164,8 @@ async def test_subagent_success_emits_shaped_start_and_completed_stop(monkeypatc
         parent_task_id="run-1",
         agent_name="researcher",
     )
-    assert recorder.stops == [(info, TaskOutcome.COMPLETED)]
+    assert info.stop is None
+    assert recorder.stops == [(replace(info, stop=TaskStopDetail(status="completed")), TaskOutcome.COMPLETED)]
     assert recorder.stores[0] is recorder.stores[1]
     assert seen["context"][EXTENSION_TASK_STORE_KEY] is recorder.stores[0]
 
@@ -176,13 +183,10 @@ async def test_subagent_failure_and_cancellation_map_to_distinct_outcomes(monkey
     failed = await executor._aexecute("fail")
     assert failed.status is env.SubagentStatus.FAILED
     assert recorder.stops[-1][1] is TaskOutcome.FAILED
+    assert recorder.stops[-1][0].stop == TaskStopDetail(status="failed", error="build failed")
 
     monkeypatch.setattr(env.SubagentExecutor, "_build_initial_state", _noop_initial_state)
-    monkeypatch.setattr(
-        env.SubagentExecutor,
-        "_create_agent",
-        lambda self, tools, **kwargs: _CompletingAgent(),
-    )
+    monkeypatch.setattr(env.SubagentExecutor, "_create_agent", _create_agent_stub())
     holder = env.SubagentResult(
         task_id="cancel-me",
         trace_id="trace",
@@ -193,6 +197,7 @@ async def test_subagent_failure_and_cancellation_map_to_distinct_outcomes(monkey
     assert cancelled.status is env.SubagentStatus.CANCELLED
     assert recorder.stops[-1][1] is TaskOutcome.ABORTED
     assert recorder.stops[-1][0].task_id == "cancel-me"
+    assert recorder.stops[-1][0].stop.status == "cancelled"
 
 
 @pytest.mark.asyncio
@@ -218,11 +223,7 @@ async def test_subagent_without_parent_run_skips_lifecycle_but_keeps_task_store(
     executor = _executor(env, run_id=None)
     seen: dict = {}
     monkeypatch.setattr(env.SubagentExecutor, "_build_initial_state", _noop_initial_state)
-    monkeypatch.setattr(
-        env.SubagentExecutor,
-        "_create_agent",
-        lambda self, tools, **kwargs: _CompletingAgent(seen),
-    )
+    monkeypatch.setattr(env.SubagentExecutor, "_create_agent", _create_agent_stub(seen))
 
     result = await executor._aexecute("direct")
 
@@ -244,7 +245,7 @@ async def test_subagent_keeps_one_snapshot_across_build_context_and_hooks(monkey
         set_loaded_extensions(_loaded(second))
         return ({}, [], None)
 
-    def _capture_agent(self, tools, *, deferred_setup=None, extensions=None):
+    async def _capture_agent(self, tools, *, deferred_setup=None, extensions=None):
         seen["extensions"] = extensions
         return _CompletingAgent(seen)
 

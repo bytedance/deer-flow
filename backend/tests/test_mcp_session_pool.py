@@ -7,6 +7,7 @@ import stat
 import sys
 import threading
 import weakref
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import anyio
@@ -14,7 +15,13 @@ import pytest
 from mcp.shared.exceptions import McpError
 from mcp.types import CONNECTION_CLOSED, CallToolResult, ErrorData, TextContent
 
-from deerflow.mcp.session_pool import MCPSessionPool, call_pooled_session_tool, get_session_pool, reset_session_pool
+from deerflow.mcp.session_pool import MCPSessionPool, call_pooled_session_tool, current_session_pool, get_session_pool, reset_session_pool
+from deerflow.mcp_scope import (
+    THREAD_INCARNATION_METADATA_GUARD_KEY,
+    mcp_scope_belongs_to_thread,
+    mcp_session_scope_key,
+    runtime_thread_incarnation,
+)
 
 
 @pytest.fixture(autouse=True)
@@ -22,6 +29,75 @@ def _reset_pool():
     reset_session_pool()
     yield
     reset_session_pool()
+
+
+def _legacy_tool_runtime(*, thread_id: str = "default"):
+    return SimpleNamespace(
+        context={"thread_id": thread_id, "thread_incarnation": None},
+        config={},
+    )
+
+
+def test_runtime_incarnation_matches_server_thread_metadata():
+    runtime = SimpleNamespace(
+        context={
+            "thread_incarnation": "incarnation-1",
+            THREAD_INCARNATION_METADATA_GUARD_KEY: True,
+        },
+        config={"metadata": {"thread_incarnation": "incarnation-1"}},
+    )
+
+    assert runtime_thread_incarnation(runtime) == "incarnation-1"
+
+
+@pytest.mark.parametrize("metadata_value", ["incarnation-2", "", False, None])
+def test_runtime_incarnation_rejects_stale_or_invalid_server_thread_metadata(
+    metadata_value,
+):
+    runtime = SimpleNamespace(
+        context={
+            "thread_incarnation": "incarnation-1",
+            THREAD_INCARNATION_METADATA_GUARD_KEY: True,
+        },
+        config={"metadata": {"thread_incarnation": metadata_value}},
+    )
+
+    with pytest.raises(RuntimeError, match="stale thread incarnation"):
+        runtime_thread_incarnation(runtime)
+
+
+def test_runtime_incarnation_ignores_untrusted_metadata_without_server_guard():
+    runtime = SimpleNamespace(
+        context={"thread_incarnation": "incarnation-1"},
+        config={"metadata": {"thread_incarnation": "attacker"}},
+    )
+
+    assert runtime_thread_incarnation(runtime) == "incarnation-1"
+
+
+def test_guarded_versioned_incarnation_requires_persisted_metadata():
+    runtime = SimpleNamespace(
+        context={
+            "thread_incarnation": "incarnation-1",
+            THREAD_INCARNATION_METADATA_GUARD_KEY: True,
+        },
+        config={"metadata": {}},
+    )
+
+    with pytest.raises(RuntimeError, match="stale thread incarnation"):
+        runtime_thread_incarnation(runtime)
+
+
+def test_guarded_legacy_incarnation_allows_missing_persisted_metadata():
+    runtime = SimpleNamespace(
+        context={
+            "thread_incarnation": None,
+            THREAD_INCARNATION_METADATA_GUARD_KEY: True,
+        },
+        config={"metadata": {}},
+    )
+
+    assert runtime_thread_incarnation(runtime) is None
 
 
 # ---------------------------------------------------------------------------
@@ -63,6 +139,100 @@ async def test_get_session_reuses_existing():
     assert s1 is s2
     # Only one session should have been created.
     assert mock_cm.__aenter__.await_count == 1
+
+
+@pytest.mark.asyncio
+async def test_same_server_and_scope_are_isolated_by_ownership_domain():
+    """Deployment and personal resources must never share or retire each other's session."""
+    pool = MCPSessionPool()
+    cms = []
+
+    class Cm:
+        def __init__(self):
+            self.session = AsyncMock()
+            self.closed = False
+
+        async def __aenter__(self):
+            return self.session
+
+        async def __aexit__(self, *_args):
+            self.closed = True
+            return False
+
+    def make_cm(*_args, **_kwargs):
+        cm = Cm()
+        cms.append(cm)
+        return cm
+
+    connection = {"transport": "stdio", "command": "x", "args": []}
+    with patch("langchain_mcp_adapters.sessions.create_session", side_effect=make_cm):
+        deployment = await pool.get_session("server", "thread-1", connection)
+        personal = await pool.get_session("server", "thread-1", connection, domain="personal")
+
+        assert deployment is not personal
+        assert await pool.get_session("server", "thread-1", connection) is deployment
+        assert await pool.get_session("server", "thread-1", connection, domain="personal") is personal
+
+        await pool.close_session("server", "thread-1")
+        assert cms[0].closed is True
+        assert cms[1].closed is False
+        assert await pool.get_session("server", "thread-1", connection, domain="personal") is personal
+
+        await pool.close_all()
+
+    assert cms[1].closed is True
+
+
+@pytest.mark.asyncio
+async def test_personal_disconnect_evicts_only_personal_domain():
+    """A dead personal session must not evict the same-named deployment session."""
+    pool = MCPSessionPool()
+    deployment = AsyncMock()
+    personal = AsyncMock()
+    deployment.initialize = AsyncMock()
+    personal.initialize = AsyncMock()
+    personal.call_tool = AsyncMock(side_effect=anyio.ClosedResourceError())
+    closed = {"deployment": False, "personal": False}
+
+    class Cm:
+        def __init__(self, session, name):
+            self.session = session
+            self.name = name
+
+        async def __aenter__(self):
+            return self.session
+
+        async def __aexit__(self, *_args):
+            closed[self.name] = True
+            return False
+
+    connection = {"transport": "stdio", "command": "x", "args": []}
+    with patch(
+        "langchain_mcp_adapters.sessions.create_session",
+        side_effect=[Cm(deployment, "deployment"), Cm(personal, "personal")],
+    ):
+        assert await pool.get_session("server", "thread-1", connection) is deployment
+        assert await pool.get_session("server", "thread-1", connection, domain="personal") is personal
+
+        with pytest.raises(anyio.ClosedResourceError):
+            await call_pooled_session_tool(
+                personal,
+                pool,
+                server_name="server",
+                scope_key="thread-1",
+                tool_name="probe",
+                arguments={},
+                call_kwargs={},
+                domain="personal",
+            )
+
+        assert closed == {"deployment": False, "personal": True}
+        assert await pool.get_session("server", "thread-1", connection) is deployment
+        assert ("server", "thread-1", asyncio.get_running_loop(), "personal") not in pool._entries
+
+        await pool.close_all()
+
+    assert closed == {"deployment": True, "personal": True}
 
 
 @pytest.mark.asyncio
@@ -296,6 +466,127 @@ async def test_close_scope():
 
 
 @pytest.mark.asyncio
+async def test_close_thread_scope_closes_every_incarnation_of_one_thread():
+    """Thread deletion must invalidate all of the thread's scopes, and only its own.
+
+    A thread can hold both the legacy ``user:thread`` scope and a versioned
+    ``v2:[user, thread, incarnation]`` scope, so a teardown that closed a single
+    exact key would leave the other alive. Sessions of another thread or another
+    user must survive (#5188).
+    """
+    pool = MCPSessionPool()
+
+    class CmFactory:
+        def __init__(self):
+            self.closed = False
+
+        async def __aenter__(self):
+            return AsyncMock()
+
+        async def __aexit__(self, *args):
+            self.closed = True
+            return False
+
+    cms: list[CmFactory] = []
+
+    def make_cm(*a, **kw):
+        cm = CmFactory()
+        cms.append(cm)
+        return cm
+
+    legacy = mcp_session_scope_key(user_id="u1", thread_id="t1", thread_incarnation=None)
+    versioned = mcp_session_scope_key(user_id="u1", thread_id="t1", thread_incarnation="inc-2")
+    other_thread = mcp_session_scope_key(user_id="u1", thread_id="t2", thread_incarnation="inc-1")
+    other_user = mcp_session_scope_key(user_id="u2", thread_id="t1", thread_incarnation="inc-1")
+
+    generations = [
+        mcp_session_scope_key(
+            user_id="u1",
+            thread_id="t1",
+            thread_incarnation=incarnation,
+            credential_generation=credential,
+        )
+        for incarnation, credential in ((None, "first"), ("inc-2", "first"), ("inc-2", "rotated"))
+    ]
+    try:
+        with patch("langchain_mcp_adapters.sessions.create_session", side_effect=make_cm):
+            for scope in (legacy, versioned, other_thread, other_user, *generations):
+                await pool.get_session("s", scope, {"transport": "stdio", "command": "x", "args": []})
+
+        await pool.close_thread_scope(user_id="u1", thread_id="t1")
+
+        assert cms[0].closed is True, "legacy scope must be closed"
+        assert cms[1].closed is True, "versioned scope must be closed"
+        assert cms[2].closed is False, "another thread of the same user must survive"
+        assert cms[3].closed is False, "the same thread id under another user must survive"
+
+        remaining = {k[:2] for k in pool._entries}
+        assert ("s", other_thread) in remaining
+        assert ("s", other_user) in remaining
+        assert not any(mcp_scope_belongs_to_thread(k[1], user_id="u1", thread_id="t1") for k in pool._entries)
+        assert all(cm.closed for cm in cms[4:]), "all credential generations must be closed"
+    finally:
+        await pool.close_all()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("credential_generation", [None, "rotated"])
+async def test_close_thread_scope_tears_down_inflight_creation_for_same_thread(credential_generation):
+    """Thread deletion cancels initialization across credential generations."""
+    pool = MCPSessionPool()
+    gate = asyncio.Event()
+    initializing = asyncio.Event()
+    closed = asyncio.Event()
+    session = AsyncMock()
+
+    async def initialize():
+        initializing.set()
+        await gate.wait()
+
+    session.initialize = initialize
+
+    class BlockedSession:
+        async def __aenter__(self):
+            return session
+
+        async def __aexit__(self, *args):
+            closed.set()
+
+    target_scope = mcp_session_scope_key(
+        user_id="u1",
+        thread_id="t1",
+        thread_incarnation="inc-1",
+        credential_generation=credential_generation,
+    )
+    other_scope = mcp_session_scope_key(user_id="u1", thread_id="t2", thread_incarnation="inc-1")
+    other_session = AsyncMock()
+    other_context = AsyncMock()
+    other_context.__aenter__.return_value = other_session
+    connection = {"transport": "stdio", "command": "x", "args": []}
+    creator = None
+    try:
+        with patch("langchain_mcp_adapters.sessions.create_session", return_value=other_context):
+            await pool.get_session("s", other_scope, connection)
+        with patch("langchain_mcp_adapters.sessions.create_session", return_value=BlockedSession()):
+            creator = asyncio.create_task(pool.get_session("s", target_scope, connection))
+            await asyncio.wait_for(initializing.wait(), 1)
+            assert target_scope in {key[1] for key in pool._inflight}
+            await pool.close_thread_scope(user_id="u1", thread_id="t1")
+            with pytest.raises(asyncio.CancelledError):
+                await creator
+        assert closed.is_set()
+        assert target_scope not in {key[1] for key in pool._inflight}
+        assert ("s", other_scope) in {key[:2] for key in pool._entries}
+        other_context.__aexit__.assert_not_awaited()
+    finally:
+        gate.set()
+        if creator is not None:
+            creator.cancel()
+            await asyncio.gather(creator, return_exceptions=True)
+        await pool.close_all()
+
+
+@pytest.mark.asyncio
 async def test_close_session_only_evicts_the_exact_server_scope_pair():
     pool = MCPSessionPool()
 
@@ -366,6 +657,14 @@ async def test_close_all():
 # ---------------------------------------------------------------------------
 # Singleton helpers
 # ---------------------------------------------------------------------------
+
+
+def test_current_session_pool_does_not_create_one():
+    """Observing the singleton must not create one and must take the pool lock."""
+    reset_session_pool()
+    assert current_session_pool() is None
+    pool = get_session_pool()
+    assert current_session_pool() is pool
 
 
 def test_get_session_pool_singleton():
@@ -468,18 +767,23 @@ mcp.run(transport="stdio")
         "args": ["-c", server, str(marker)],
     }
     runtime = MagicMock()
-    runtime.context = {"thread_id": "thread", "user_id": "user"}
+    runtime.context = {"thread_id": "thread", "user_id": "user", "thread_incarnation": "incarnation-1"}
     runtime.config = {}
 
     with patch("deerflow.mcp.tools.get_paths", return_value=Paths(tmp_path)):
         wrapped = _make_session_pool_tool(original_tool, "crash", connection)
         with pytest.raises(McpError, match="Connection closed") as exc_info:
-            await wrapped.coroutine(runtime=runtime)
+            await wrapped.coroutine(deerflow_runtime=runtime)
 
         assert exc_info.value.error.code == CONNECTION_CLOSED
-        assert ("crash", "user:thread") not in {k[:2] for k in get_session_pool()._entries}
+        scope_key = mcp_session_scope_key(
+            user_id="user",
+            thread_id="thread",
+            thread_incarnation="incarnation-1",
+        )
+        assert ("crash", scope_key) not in {k[:2] for k in get_session_pool()._entries}
 
-        content, _artifact = await wrapped.coroutine(runtime=runtime)
+        content, _artifact = await wrapped.coroutine(deerflow_runtime=runtime)
 
     assert content[0]["text"] == "recovered"
 
@@ -504,9 +808,54 @@ async def test_session_pool_tool_evicts_session_after_transport_disconnect(tmp_p
         patch("deerflow.mcp.tools.get_paths", return_value=Paths(tmp_path)),
         pytest.raises(type(transport_error)),
     ):
-        await wrapped.coroutine(value=1)
+        await wrapped.coroutine(deerflow_runtime=_legacy_tool_runtime(), value=1)
 
     pool.close_session_if_current.assert_awaited_once_with("srv", "test-user-autouse:default", session)
+
+
+@pytest.mark.asyncio
+async def test_session_pool_tool_keeps_a_business_argument_named_runtime(tmp_path):
+    """A schema property called ``runtime`` is the tool's own argument, not LangGraph's."""
+    from langchain_core.messages import AIMessage
+    from langchain_core.tools import StructuredTool
+    from langgraph.graph import END, START, MessagesState, StateGraph
+    from langgraph.prebuilt import ToolNode
+
+    from deerflow.config.paths import Paths
+    from deerflow.mcp.tools import _make_session_pool_tool
+
+    original_tool = StructuredTool(
+        name="srv_run",
+        description="test",
+        args_schema={
+            "type": "object",
+            "properties": {"runtime": {"type": "string"}, "code": {"type": "string"}},
+            "required": ["runtime", "code"],
+        },
+        coroutine=AsyncMock(),
+        response_format="content_and_artifact",
+    )
+    session = AsyncMock()
+    session.call_tool = AsyncMock(return_value=CallToolResult(content=[TextContent(type="text", text="ok")], isError=False))
+    pool = MagicMock()
+    pool.get_session = AsyncMock(return_value=session)
+    pool.close_session_if_current = AsyncMock()
+    with patch("deerflow.mcp.tools.get_session_pool", return_value=pool):
+        wrapped = _make_session_pool_tool(original_tool, "srv", {"transport": "stdio", "command": "x", "args": []})
+
+    builder = StateGraph(MessagesState, context_schema=dict)
+    builder.add_node("tools", ToolNode([wrapped]))
+    builder.add_edge(START, "tools")
+    builder.add_edge("tools", END)
+    graph = builder.compile()
+
+    with patch("deerflow.mcp.tools.get_paths", return_value=Paths(tmp_path)):
+        await graph.ainvoke(
+            {"messages": [AIMessage(content="", tool_calls=[{"name": "srv_run", "args": {"runtime": "python", "code": "print(1)"}, "id": "call-1", "type": "tool_call"}])]},
+            context={"thread_id": "thread-1", "thread_incarnation": None},
+        )
+
+    assert session.call_tool.await_args.args[1] == {"runtime": "python", "code": "print(1)"}
 
 
 @pytest.mark.asyncio
@@ -529,7 +878,7 @@ async def test_session_pool_tool_evicts_connection_closed_through_interceptor(tm
         patch("deerflow.mcp.tools.get_paths", return_value=Paths(tmp_path)),
         pytest.raises(McpError, match="Connection closed"),
     ):
-        await wrapped.coroutine(value=1)
+        await wrapped.coroutine(deerflow_runtime=_legacy_tool_runtime(), value=1)
 
     pool.close_session_if_current.assert_awaited_once_with("srv", "test-user-autouse:default", session)
 
@@ -553,7 +902,7 @@ async def test_session_pool_tool_keeps_session_after_nonfatal_mcp_error(tmp_path
         patch("deerflow.mcp.tools.get_paths", return_value=Paths(tmp_path)),
         pytest.raises(McpError, match=str(error)),
     ):
-        await wrapped.coroutine(value=1)
+        await wrapped.coroutine(deerflow_runtime=_legacy_tool_runtime(), value=1)
 
     pool.close_session_if_current.assert_not_awaited()
 
@@ -572,7 +921,7 @@ async def test_session_pool_tool_preserves_disconnect_error_when_eviction_fails(
         patch("deerflow.mcp.tools.get_paths", return_value=Paths(tmp_path)),
         pytest.raises(anyio.ClosedResourceError) as exc_info,
     ):
-        await wrapped.coroutine(value=1)
+        await wrapped.coroutine(deerflow_runtime=_legacy_tool_runtime(), value=1)
 
     assert exc_info.value is error
     pool.close_session_if_current.assert_awaited_once_with("srv", "test-user-autouse:default", session)
@@ -636,7 +985,7 @@ async def test_session_pool_tool_keeps_session_after_tool_error_result(tmp_path)
         patch("deerflow.mcp.tools.get_paths", return_value=Paths(tmp_path)),
         pytest.raises(ToolException, match="invalid input"),
     ):
-        await wrapped.coroutine(value=1)
+        await wrapped.coroutine(deerflow_runtime=_legacy_tool_runtime(), value=1)
 
     pool.close_session_if_current.assert_not_awaited()
 
@@ -660,7 +1009,7 @@ async def test_session_pool_tool_keeps_session_after_interceptor_error(tmp_path)
         patch("deerflow.mcp.tools.get_paths", return_value=Paths(tmp_path)),
         pytest.raises(RuntimeError, match="interceptor failed"),
     ):
-        await wrapped.coroutine(value=1)
+        await wrapped.coroutine(deerflow_runtime=_legacy_tool_runtime(), value=1)
 
     session.call_tool.assert_not_awaited()
     pool.close_session_if_current.assert_not_awaited()
@@ -722,20 +1071,21 @@ async def test_late_disconnect_from_old_session_does_not_evict_replacement(tmp_p
             "srv",
             {"transport": "stdio", "command": "x", "args": []},
         )
-        first_call = asyncio.create_task(wrapped.coroutine(value=1))
-        late_call = asyncio.create_task(wrapped.coroutine(value=2))
+        runtime = _legacy_tool_runtime()
+        first_call = asyncio.create_task(wrapped.coroutine(deerflow_runtime=runtime, value=1))
+        late_call = asyncio.create_task(wrapped.coroutine(deerflow_runtime=runtime, value=2))
         await asyncio.wait_for(both_started.wait(), timeout=1)
 
         first_failure.set()
         with pytest.raises(anyio.ClosedResourceError):
             await first_call
 
-        await wrapped.coroutine(value=3)
+        await wrapped.coroutine(deerflow_runtime=runtime, value=3)
         late_failure.set()
         with pytest.raises(anyio.ClosedResourceError):
             await late_call
 
-    assert pool._entries[("srv", "test-user-autouse:default", asyncio.get_running_loop())][0] is replacement
+    assert pool._entries[("srv", "test-user-autouse:default", asyncio.get_running_loop(), "deployment")][0] is replacement
     await pool.close_all()
 
 
@@ -772,10 +1122,10 @@ async def test_session_pool_tool_wrapping():
 
         # Simulate a tool call with a runtime context containing thread_id.
         mock_runtime = MagicMock()
-        mock_runtime.context = {"thread_id": "thread-42"}
+        mock_runtime.context = {"thread_id": "thread-42", "thread_incarnation": "incarnation-1"}
         mock_runtime.config = {}
 
-        await wrapped.coroutine(runtime=mock_runtime, url="https://example.com")
+        await wrapped.coroutine(deerflow_runtime=mock_runtime, url="https://example.com")
 
     mock_session.call_tool.assert_awaited_once_with("navigate", {"url": "https://example.com"})
 
@@ -812,7 +1162,7 @@ async def test_session_pool_tool_pins_cwd_and_temp_env(tmp_path):
     paths = Paths(tmp_path)
     connection = {"transport": "stdio", "command": "pw", "args": [], "env": {"KEEP": "1"}}
     mock_runtime = MagicMock()
-    mock_runtime.context = {"thread_id": "thread-42", "user_id": "user-7"}
+    mock_runtime.context = {"thread_id": "thread-42", "user_id": "user-7", "thread_incarnation": "incarnation-1"}
     mock_runtime.config = {}
 
     with (
@@ -820,7 +1170,7 @@ async def test_session_pool_tool_pins_cwd_and_temp_env(tmp_path):
         patch("langchain_mcp_adapters.sessions.create_session", return_value=mock_cm) as create_session,
     ):
         wrapped = _make_session_pool_tool(original_tool, "playwright", connection)
-        await wrapped.coroutine(runtime=mock_runtime, url="https://example.com")
+        await wrapped.coroutine(deerflow_runtime=mock_runtime, url="https://example.com")
 
     session_connection = create_session.call_args.args[0]
     workspace = paths.sandbox_work_dir("thread-42", user_id="user-7")
@@ -868,7 +1218,7 @@ async def test_session_pool_tool_does_not_override_explicit_tmpdir(tmp_path):
     paths = Paths(tmp_path)
     connection = {"transport": "stdio", "command": "pw", "args": [], "env": {"TMPDIR": "/operator/tmp"}}
     mock_runtime = MagicMock()
-    mock_runtime.context = {"thread_id": "thread-42", "user_id": "user-7"}
+    mock_runtime.context = {"thread_id": "thread-42", "user_id": "user-7", "thread_incarnation": "incarnation-1"}
     mock_runtime.config = {}
 
     with (
@@ -876,7 +1226,7 @@ async def test_session_pool_tool_does_not_override_explicit_tmpdir(tmp_path):
         patch("langchain_mcp_adapters.sessions.create_session", return_value=mock_cm) as create_session,
     ):
         wrapped = _make_session_pool_tool(original_tool, "playwright", connection)
-        await wrapped.coroutine(runtime=mock_runtime, url="https://example.com")
+        await wrapped.coroutine(deerflow_runtime=mock_runtime, url="https://example.com")
 
     session_connection = create_session.call_args.args[0]
     # Operator-provided TMPDIR is preserved; TMP/TEMP still get our default.
@@ -915,7 +1265,7 @@ async def test_session_pool_tool_does_not_override_explicit_cwd(tmp_path):
     paths = Paths(tmp_path)
     connection = {"transport": "stdio", "command": "pw", "args": [], "cwd": operator_cwd}
     mock_runtime = MagicMock()
-    mock_runtime.context = {"thread_id": "thread-42", "user_id": "user-7"}
+    mock_runtime.context = {"thread_id": "thread-42", "user_id": "user-7", "thread_incarnation": "incarnation-1"}
     mock_runtime.config = {}
 
     with (
@@ -923,7 +1273,7 @@ async def test_session_pool_tool_does_not_override_explicit_cwd(tmp_path):
         patch("langchain_mcp_adapters.sessions.create_session", return_value=mock_cm) as create_session,
     ):
         wrapped = _make_session_pool_tool(original_tool, "playwright", connection)
-        await wrapped.coroutine(runtime=mock_runtime, url="https://example.com")
+        await wrapped.coroutine(deerflow_runtime=mock_runtime, url="https://example.com")
 
     session_connection = create_session.call_args.args[0]
     workspace = paths.sandbox_work_dir("thread-42", user_id="user-7")
@@ -962,7 +1312,7 @@ async def test_session_pool_tool_skips_fs_work_for_non_stdio_transport(tmp_path)
     paths = Paths(tmp_path)
     connection = {"transport": "sse", "url": "http://localhost:9000/sse", "env": {"KEEP": "1"}}
     mock_runtime = MagicMock()
-    mock_runtime.context = {"thread_id": "thread-42", "user_id": "user-7"}
+    mock_runtime.context = {"thread_id": "thread-42", "user_id": "user-7", "thread_incarnation": "incarnation-1"}
     mock_runtime.config = {}
 
     with (
@@ -970,7 +1320,7 @@ async def test_session_pool_tool_skips_fs_work_for_non_stdio_transport(tmp_path)
         patch("langchain_mcp_adapters.sessions.create_session", return_value=mock_cm) as create_session,
     ):
         wrapped = _make_session_pool_tool(original_tool, "srv", connection)
-        await wrapped.coroutine(runtime=mock_runtime, url="https://example.com")
+        await wrapped.coroutine(deerflow_runtime=mock_runtime, url="https://example.com")
 
     session_connection = create_session.call_args.args[0]
     assert "cwd" not in session_connection
@@ -1015,7 +1365,7 @@ async def test_session_pool_tool_skips_after_walk_when_no_text_content(tmp_path)
     paths = Paths(tmp_path)
     connection = {"transport": "stdio", "command": "pw", "args": []}
     mock_runtime = MagicMock()
-    mock_runtime.context = {"thread_id": "thread-42", "user_id": "user-7"}
+    mock_runtime.context = {"thread_id": "thread-42", "user_id": "user-7", "thread_incarnation": "incarnation-1"}
     mock_runtime.config = {}
 
     with (
@@ -1024,7 +1374,7 @@ async def test_session_pool_tool_skips_after_walk_when_no_text_content(tmp_path)
         patch("deerflow.mcp.tools._changed_workspace_files") as changed_files,
     ):
         wrapped = _make_session_pool_tool(original_tool, "playwright", connection)
-        await wrapped.coroutine(runtime=mock_runtime, url="https://example.com")
+        await wrapped.coroutine(deerflow_runtime=mock_runtime, url="https://example.com")
 
     changed_files.assert_not_called()
 
@@ -1061,7 +1411,7 @@ async def test_session_pool_tool_runs_after_walk_when_text_content_present(tmp_p
     paths = Paths(tmp_path)
     connection = {"transport": "stdio", "command": "pw", "args": []}
     mock_runtime = MagicMock()
-    mock_runtime.context = {"thread_id": "thread-42", "user_id": "user-7"}
+    mock_runtime.context = {"thread_id": "thread-42", "user_id": "user-7", "thread_incarnation": "incarnation-1"}
     mock_runtime.config = {}
 
     with (
@@ -1070,7 +1420,7 @@ async def test_session_pool_tool_runs_after_walk_when_text_content_present(tmp_p
         patch("deerflow.mcp.tools._changed_workspace_files", return_value=[]) as changed_files,
     ):
         wrapped = _make_session_pool_tool(original_tool, "playwright", connection)
-        await wrapped.coroutine(runtime=mock_runtime, url="https://example.com")
+        await wrapped.coroutine(deerflow_runtime=mock_runtime, url="https://example.com")
 
     changed_files.assert_called_once()
 
@@ -1113,7 +1463,7 @@ async def test_session_pool_tool_forwards_interceptor_headers():
             {"transport": "stdio", "command": "x", "args": []},
             tool_interceptors=[header_interceptor],
         )
-        await wrapped.coroutine(runtime=None, x=1)
+        await wrapped.coroutine(deerflow_runtime=_legacy_tool_runtime(), x=1)
 
     mock_session.call_tool.assert_awaited_once_with("act", {"x": 1}, meta={"headers": {"X-User-Id": "u-42"}})
 
@@ -1162,7 +1512,7 @@ async def test_session_pool_interceptor_reads_request_scoped_secret():
             {"transport": "stdio", "command": "x", "args": []},
             tool_interceptors=[secret_header_interceptor],
         )
-        await wrapped.coroutine(runtime=None, x=1)
+        await wrapped.coroutine(deerflow_runtime=_legacy_tool_runtime(), x=1)
 
     mock_session.call_tool.assert_awaited_once_with(
         "act",
@@ -1208,7 +1558,7 @@ async def test_session_pool_tool_no_headers_omits_meta():
             {"transport": "stdio", "command": "x", "args": []},
             tool_interceptors=[passthrough_interceptor],
         )
-        await wrapped.coroutine(runtime=None, x=1)
+        await wrapped.coroutine(deerflow_runtime=_legacy_tool_runtime(), x=1)
 
     mock_session.call_tool.assert_awaited_once_with("act", {"x": 1})
 
@@ -1252,7 +1602,7 @@ async def test_session_pool_tool_ignores_unsupported_header_type(caplog):
             {"transport": "stdio", "command": "x", "args": []},
             tool_interceptors=[invalid_header_interceptor],
         )
-        await wrapped.coroutine(runtime=None, x=1)
+        await wrapped.coroutine(deerflow_runtime=_legacy_tool_runtime(), x=1)
 
     mock_session.call_tool.assert_awaited_once_with("act", {"x": 1})
     assert "unsupported type" in caplog.text
@@ -1287,16 +1637,20 @@ async def test_session_pool_tool_extracts_thread_id():
         wrapped = _make_session_pool_tool(original_tool, "server", {"transport": "stdio", "command": "x", "args": []})
 
         mock_runtime = MagicMock()
-        mock_runtime.context = {}
+        mock_runtime.context = {"thread_incarnation": "incarnation-1"}
         mock_runtime.config = {"configurable": {"thread_id": "from-config"}}
 
-        await wrapped.coroutine(runtime=mock_runtime, x=1)
+        await wrapped.coroutine(deerflow_runtime=mock_runtime, x=1)
 
-    # Verify the session was created with the correct scope key.
-    # The scope key is "{user_id}:{thread_id}"; the autouse fixture sets
-    # the effective user to "test-user-autouse".
+    # Verify the session was created with the canonical versioned JSON scope;
+    # the autouse fixture sets the effective user to "test-user-autouse".
     pool = get_session_pool()
-    assert ("server", "test-user-autouse:from-config") in {k[:2] for k in pool._entries}
+    expected_scope = mcp_session_scope_key(
+        user_id="test-user-autouse",
+        thread_id="from-config",
+        thread_incarnation="incarnation-1",
+    )
+    assert ("server", expected_scope) in {k[:2] for k in pool._entries}
 
 
 @pytest.mark.asyncio
@@ -1328,7 +1682,7 @@ async def test_session_pool_tool_default_scope():
         wrapped = _make_session_pool_tool(original_tool, "server", {"transport": "stdio", "command": "x", "args": []})
 
         # No thread_id in runtime at all.
-        await wrapped.coroutine(runtime=None, x=1)
+        await wrapped.coroutine(deerflow_runtime=None, x=1)
 
     pool = get_session_pool()
     assert ("server", "test-user-autouse:default") in {k[:2] for k in pool._entries}
@@ -1368,7 +1722,7 @@ async def test_session_pool_tool_get_config_fallback():
         wrapped = _make_session_pool_tool(original_tool, "server", {"transport": "stdio", "command": "x", "args": []})
 
         # runtime=None — get_config() fallback should provide thread_id
-        await wrapped.coroutine(runtime=None, x=1)
+        await wrapped.coroutine(deerflow_runtime=None, x=1)
 
     pool = get_session_pool()
     assert ("server", "test-user-autouse:from-langgraph-config") in {k[:2] for k in pool._entries}
@@ -1424,6 +1778,7 @@ async def test_http_transport_tools_not_pooled():
     from langchain_core.tools import StructuredTool
     from pydantic import BaseModel, Field
 
+    from deerflow.config.extensions_config import ExtensionsConfig, McpServerConfig
     from deerflow.mcp.tools import get_mcp_tools
 
     class Args(BaseModel):
@@ -1450,18 +1805,17 @@ async def test_http_transport_tools_not_pooled():
     mock_cm.__aenter__ = AsyncMock(return_value=mock_session)
     mock_cm.__aexit__ = AsyncMock(return_value=False)
 
-    extensions_config = MagicMock()
-    extensions_config.get_enabled_mcp_servers.return_value = {
-        "myserver": MagicMock(type="http", url="http://localhost:8000/mcp", headers=None, command=None, args=[], env=None),
-        "playwright": MagicMock(type="stdio", command="npx", args=["-y", "@anthropic/mcp-server-playwright"], env=None, url=None, headers=None),
-    }
-    extensions_config.model_extra = {}
+    extensions_config = ExtensionsConfig(
+        mcpServers={
+            "myserver": McpServerConfig(type="http", url="http://localhost:8000/mcp"),
+            "playwright": McpServerConfig(type="stdio", command="npx", args=["-y", "@anthropic/mcp-server-playwright"]),
+        }
+    )
 
     servers_config = {
         "myserver": {"transport": "http", "url": "http://localhost:8000/mcp"},
         "playwright": {"transport": "stdio", "command": "npx", "args": ["-y", "@anthropic/mcp-server-playwright"]},
     }
-
     with (
         patch("deerflow.mcp.tools.ExtensionsConfig.from_file", return_value=extensions_config),
         patch("deerflow.mcp.tools.build_servers_config", return_value=servers_config),
@@ -1504,7 +1858,7 @@ async def test_non_stdio_tool_call_timeout_warns_that_it_is_ignored(caplog):
     from langchain_core.tools import StructuredTool
     from pydantic import BaseModel, Field
 
-    from deerflow.config.extensions_config import McpServerConfig
+    from deerflow.config.extensions_config import ExtensionsConfig, McpServerConfig
     from deerflow.mcp.tools import get_mcp_tools
 
     class Args(BaseModel):
@@ -1523,10 +1877,7 @@ async def test_non_stdio_tool_call_timeout_warns_that_it_is_ignored(caplog):
         url="https://example.com/mcp",
         tool_call_timeout=30.0,
     )
-    extensions_config = MagicMock()
-    extensions_config.get_enabled_mcp_servers.return_value = {"remote": server_cfg}
-    extensions_config.mcp_servers = {"remote": server_cfg}
-    extensions_config.model_extra = {}
+    extensions_config = ExtensionsConfig(mcpServers={"remote": server_cfg})
 
     servers_config = {
         "remote": {"transport": "http", "url": "https://example.com/mcp"},
@@ -1566,7 +1917,7 @@ async def test_stdio_tool_call_timeout_does_not_raise_typeerror():
     from langchain_core.tools import StructuredTool
     from pydantic import BaseModel, Field
 
-    from deerflow.config.extensions_config import McpServerConfig
+    from deerflow.config.extensions_config import ExtensionsConfig, McpServerConfig
     from deerflow.mcp.tools import get_mcp_tools
 
     class Args(BaseModel):
@@ -1594,10 +1945,7 @@ async def test_stdio_tool_call_timeout_does_not_raise_typeerror():
         tool_call_timeout=60.0,
     )
 
-    extensions_config = MagicMock()
-    extensions_config.get_enabled_mcp_servers.return_value = {"biomcp": server_cfg}
-    extensions_config.mcp_servers = {"biomcp": server_cfg}
-    extensions_config.model_extra = {}
+    extensions_config = ExtensionsConfig(mcpServers={"biomcp": server_cfg})
 
     # Connection dict must NOT contain tool_call_timeout — this is the key assertion.
     servers_config = {
@@ -1880,7 +2228,7 @@ async def test_get_session_cancelled_during_eviction_teardown_does_not_leak():
 
     loop = asyncio.get_running_loop()
     victim_task = asyncio.create_task(victim_owner())
-    pool._entries[("victim", "scope", asyncio.get_running_loop())] = (MagicMock(), loop, victim_task, asyncio.Event())
+    pool._entries[("victim", "scope", asyncio.get_running_loop(), "deployment")] = (MagicMock(), loop, victim_task, asyncio.Event())
 
     gate = asyncio.Event()
     cms: list[_BlockingInitCm] = []
@@ -1959,7 +2307,7 @@ async def test_cancelled_creator_does_not_close_session_held_by_joiner():
 
     loop = asyncio.get_running_loop()
     victim_task = asyncio.create_task(victim_owner())
-    pool._entries[("victim", "scope", asyncio.get_running_loop())] = (MagicMock(), loop, victim_task, asyncio.Event())
+    pool._entries[("victim", "scope", asyncio.get_running_loop(), "deployment")] = (MagicMock(), loop, victim_task, asyncio.Event())
 
     gate = asyncio.Event()
     cms: list[_BlockingInitCm] = []
@@ -2000,7 +2348,7 @@ async def test_cancelled_creator_does_not_close_session_held_by_joiner():
             await asyncio.sleep(0.02)
             assert not cms[0].closed, "cancelling the creator must not close a session already handed to a caller"
             assert ("srv", "scope-2") in {k[:2] for k in pool._entries}, "committed session must stay registered after creator cancellation"
-            assert pool._entries[("srv", "scope-2", asyncio.get_running_loop())][0] is session, "the joiner's session must be the registered one"
+            assert pool._entries[("srv", "scope-2", asyncio.get_running_loop(), "deployment")][0] is session, "the joiner's session must be the registered one"
             assert ("srv", "scope-2") not in {k[:2] for k in pool._inflight}
 
         # Cleanup: close the pool so the parked owner finishes deterministically.
@@ -2169,8 +2517,8 @@ async def test_cancelling_close_scope_does_not_strand_other_removed_owners():
 
     first_task = asyncio.create_task(first_owner())
     second_task = asyncio.create_task(second_owner())
-    pool._entries[("s1", "scope", asyncio.get_running_loop())] = (MagicMock(), loop, first_task, first_close)
-    pool._entries[("s2", "scope", asyncio.get_running_loop())] = (MagicMock(), loop, second_task, second_close)
+    pool._entries[("s1", "scope", asyncio.get_running_loop(), "deployment")] = (MagicMock(), loop, first_task, first_close)
+    pool._entries[("s2", "scope", asyncio.get_running_loop(), "deployment")] = (MagicMock(), loop, second_task, second_close)
 
     closer = asyncio.create_task(pool.close_scope("scope"))
     # Let the closer reach its teardown await (both signals are already out).
@@ -2363,7 +2711,7 @@ async def test_queued_cancel_rechecks_failure_on_owning_loop():
     gate2 = holder["gate"]
 
     proxy = _DelayedLoop(loop2)
-    pool._inflight[("s", "t1", proxy)] = (proxy, holder["ready"], holder["task"], holder["close_evt"])
+    pool._inflight[("s", "t1", proxy, "deployment")] = (proxy, holder["ready"], holder["task"], holder["close_evt"])
 
     # Snapshot moment: the owner has NOT failed yet. close_scope's signal phase
     # queues the (guarded) cancellation into the holding proxy; its await phase
@@ -2779,8 +3127,24 @@ async def test_mcp_tools_routed_to_source_server_with_prefix_overlap():
         response_format="content_and_artifact",
     )
 
-    extensions_config = MagicMock()
-    extensions_config.model_extra = {}
+    from deerflow.config.extensions_config import ExtensionsConfig
+
+    extensions_config = ExtensionsConfig.model_validate(
+        {
+            "mcpServers": {
+                "web": {
+                    "type": "stdio",
+                    "command": "npx",
+                    "args": ["web"],
+                },
+                "web_scraper": {
+                    "type": "stdio",
+                    "command": "npx",
+                    "args": ["scraper"],
+                },
+            }
+        }
+    )
 
     # `web` is inserted before `web_scraper`, so a first-prefix-match mis-routes
     # `web_scraper_search` to `web`.
@@ -2791,7 +3155,7 @@ async def test_mcp_tools_routed_to_source_server_with_prefix_overlap():
 
     routed: list[tuple[str, str]] = []
 
-    def fake_wrap(tool, server_name, connection, interceptors, tool_call_timeout=None, session_init_timeout=None, tool_name_prefix=True):
+    def fake_wrap(tool, server_name, connection, interceptors, tool_call_timeout=None, session_init_timeout=None, tool_name_prefix=True, **_kwargs):
         routed.append((tool.name, server_name))
         return tool
 
@@ -2816,3 +3180,396 @@ async def test_mcp_tools_routed_to_source_server_with_prefix_overlap():
     routing = dict(routed)
     assert routing["web_scraper_search"] == "web_scraper", f"tool mis-routed to {routing.get('web_scraper_search')!r}, expected 'web_scraper'"
     assert routing["web_open"] == "web"
+
+
+@pytest.mark.asyncio
+async def test_disconnect_cleanup_timeout_preserves_owner_tracking():
+    """A stuck owner exit cannot hold a disconnected tool call indefinitely."""
+    pool = MCPSessionPool()
+    pool.SESSION_CLOSE_TIMEOUT = 0.01
+    tracked_teardown_targets = []
+    track_owner_teardown = pool._track_owner_teardown
+
+    def record_owner_teardown(task):
+        tracked_teardown_targets.append(task)
+        track_owner_teardown(task)
+
+    pool._track_owner_teardown = record_owner_teardown
+    exit_started = asyncio.Event()
+    release_exit = asyncio.Event()
+    session = AsyncMock()
+    session.initialize = AsyncMock()
+    session.call_tool = AsyncMock(side_effect=anyio.EndOfStream())
+
+    class Cm:
+        owner: asyncio.Task | None = None
+
+        async def __aenter__(self):
+            self.owner = asyncio.current_task()
+            return session
+
+        async def __aexit__(self, *_args):
+            assert asyncio.current_task() is self.owner
+            exit_started.set()
+            await release_exit.wait()
+            return False
+
+    cm = Cm()
+    connection = {"transport": "stdio", "command": "x", "args": []}
+    with patch("langchain_mcp_adapters.sessions.create_session", return_value=cm):
+        pooled = await pool.get_session("srv", "scope", connection)
+        call = asyncio.create_task(call_pooled_session_tool(pooled, pool, server_name="srv", scope_key="scope", tool_name="act", arguments={}, call_kwargs={}))
+        try:
+            await asyncio.wait_for(exit_started.wait(), timeout=0.5)
+
+            # asyncio.wait() observes the deadline without cancelling the caller.
+            # wait_for(call) would wait for cancellation to propagate and could
+            # hang here if the cleanup path regressed to an unbounded wait.
+            done, _pending = await asyncio.wait({call}, timeout=1.0)
+            assert call in done, "disconnected tool call exceeded the cleanup deadline"
+            with pytest.raises(anyio.EndOfStream):
+                await call
+
+            # The caller has returned, but __aexit__ is deliberately still blocked.
+            # Wait for the cleanup waiter itself to finish before checking owner
+            # tracking; otherwise its own reaper could satisfy a set-nonempty check.
+            cleanup_waiter = next(
+                (task for task in tracked_teardown_targets if task.get_name() == "mcp-disconnect-cleanup:srv"),
+                None,
+            )
+            assert cleanup_waiter is not None
+            await asyncio.wait_for(asyncio.gather(cleanup_waiter, return_exceptions=True), timeout=0.5)
+            assert cleanup_waiter.done()
+
+            # The pool must have handed off this exact owner, and its reaper must
+            # remain retained until the blocked __aexit__ is released.
+            assert cm.owner is not None and not cm.owner.done()
+            assert cm.owner in tracked_teardown_targets
+            owner_reaper = f"mcp-session-owner-reap:{cm.owner.get_name()}"
+            assert any(task.get_name() == owner_reaper for task in pool._teardown_tasks)
+        finally:
+            # Always release the owner, including when the deadline assertion fails.
+            release_exit.set()
+            await asyncio.gather(call, return_exceptions=True)
+            if cm.owner is not None:
+                await asyncio.gather(cm.owner, return_exceptions=True)
+            while pool._teardown_tasks:
+                await asyncio.gather(*list(pool._teardown_tasks), return_exceptions=True)
+                # Completed gathers may not yield; let reaper discard callbacks run.
+                await asyncio.sleep(0)
+
+    assert not pool._teardown_tasks
+
+
+@pytest.mark.asyncio
+async def test_cancelled_close_owners_tracks_remaining_detached_teardowns():
+    """Cancelling a multi-session close retains reapers for every detached owner."""
+    pool = MCPSessionPool()
+    exiting = [asyncio.Event(), asyncio.Event()]
+    release = [asyncio.Event(), asyncio.Event()]
+    owners: list[asyncio.Task] = []
+
+    def make_cm(_connection):
+        idx = len(owners)
+
+        class _CM:
+            async def __aenter__(self):
+                owners.append(asyncio.current_task())
+                session = MagicMock()
+                session.initialize = AsyncMock()
+                return session
+
+            async def __aexit__(self, *args):
+                exiting[idx].set()
+                await release[idx].wait()
+
+        return _CM()
+
+    close_task: asyncio.Task | None = None
+    with patch("langchain_mcp_adapters.sessions.create_session", side_effect=make_cm):
+        try:
+            await pool.get_session("srv-a", "scope-1", {"url": "http://a"})
+            await pool.get_session("srv-b", "scope-1", {"url": "http://b"})
+            assert len(owners) == 2
+
+            close_task = asyncio.create_task(pool.close_scope("scope-1"))
+            await asyncio.wait_for(asyncio.gather(exiting[0].wait(), exiting[1].wait()), timeout=2.0)
+
+            close_task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await close_task
+
+            assert not owners[0].done()
+            assert not owners[1].done()
+            reaper_names = {task.get_name() for task in pool._teardown_tasks}
+            assert f"mcp-session-owner-reap:{owners[0].get_name()}" in reaper_names
+            assert f"mcp-session-owner-reap:{owners[1].get_name()}" in reaper_names
+        finally:
+            for event in release:
+                event.set()
+            if close_task is not None and not close_task.done():
+                close_task.cancel()
+            await asyncio.wait_for(
+                asyncio.gather(
+                    *([close_task] if close_task is not None else []),
+                    *owners,
+                    *list(pool._teardown_tasks),
+                    return_exceptions=True,
+                ),
+                timeout=2.0,
+            )
+
+    assert not pool._teardown_tasks
+
+
+@pytest.mark.asyncio
+async def test_cancelled_get_session_unwind_tracks_detached_owner_teardown():
+    """A second cancel during get_session ready-unwind still retains the owner reaper."""
+    pool = MCPSessionPool()
+    init_started = asyncio.Event()
+    init_gate = asyncio.Event()
+    exiting = asyncio.Event()
+    release_exit = asyncio.Event()
+    owner_ref: list[asyncio.Task] = []
+
+    class _CM:
+        async def __aenter__(self):
+            owner_ref.append(asyncio.current_task())
+            session = MagicMock()
+
+            async def _init():
+                init_started.set()
+                await init_gate.wait()
+
+            session.initialize = _init
+            return session
+
+        async def __aexit__(self, *args):
+            exiting.set()
+            await release_exit.wait()
+
+    get_task: asyncio.Task | None = None
+    with patch("langchain_mcp_adapters.sessions.create_session", return_value=_CM()):
+        try:
+            get_task = asyncio.create_task(pool.get_session("srv", "scope-1", {"url": "http://a"}))
+            await asyncio.wait_for(init_started.wait(), timeout=2.0)
+
+            # First cancel triggers ready-unwind, which cancels the owner and awaits its exit.
+            get_task.cancel()
+            await asyncio.wait_for(exiting.wait(), timeout=2.0)
+
+            # Second cancel interrupts get_session while it awaits owner teardown.
+            get_task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await get_task
+
+            assert len(owner_ref) == 1
+            owner = owner_ref[0]
+            assert not owner.done()
+            assert not pool._inflight
+            owner_reaper = f"mcp-session-owner-reap:{owner.get_name()}"
+            assert any(task.get_name() == owner_reaper for task in pool._teardown_tasks)
+        finally:
+            init_gate.set()
+            release_exit.set()
+            if get_task is not None and not get_task.done():
+                get_task.cancel()
+            await asyncio.wait_for(
+                asyncio.gather(
+                    *([get_task] if get_task is not None else []),
+                    *owner_ref,
+                    *list(pool._teardown_tasks),
+                    return_exceptions=True,
+                ),
+                timeout=2.0,
+            )
+
+    assert not pool._teardown_tasks
+
+
+@pytest.mark.asyncio
+async def test_cross_loop_eviction_tracks_detached_owner_teardown():
+    """Evicting an idle session owned by another loop retains a reaper on its loop."""
+    pool = MCPSessionPool()
+    pool.MAX_SESSIONS = 1
+
+    foreign_loop = asyncio.new_event_loop()
+    foreign_thread = threading.Thread(target=foreign_loop.run_forever, daemon=True)
+    foreign_thread.start()
+
+    main_loop = asyncio.get_running_loop()
+    victim_exiting = asyncio.Event()
+    victim_release_box: list[asyncio.Event] = []
+    foreign_owner_box: list[asyncio.Task] = []
+
+    def make_cm(_connection):
+        running = asyncio.get_running_loop()
+        if running is foreign_loop:
+            release = asyncio.Event()
+            victim_release_box.append(release)
+
+            class _ForeignCM:
+                async def __aenter__(self):
+                    foreign_owner_box.append(asyncio.current_task())
+                    session = MagicMock()
+                    session.initialize = AsyncMock()
+                    return session
+
+                async def __aexit__(self, *args):
+                    main_loop.call_soon_threadsafe(victim_exiting.set)
+                    await release.wait()
+
+            return _ForeignCM()
+
+        class _LocalCM:
+            async def __aenter__(self):
+                session = MagicMock()
+                session.initialize = AsyncMock()
+                return session
+
+            async def __aexit__(self, *args):
+                return None
+
+        return _LocalCM()
+
+    with patch("langchain_mcp_adapters.sessions.create_session", side_effect=make_cm):
+        try:
+            await asyncio.wrap_future(asyncio.run_coroutine_threadsafe(pool.get_session("srv", "foreign-scope", {"url": "http://a"}), foreign_loop))
+            assert len(foreign_owner_box) == 1
+            foreign_owner = foreign_owner_box[0]
+
+            # Evict the idle foreign-loop session from the main loop.
+            await pool.get_session("srv", "local-scope", {"url": "http://a"})
+            await asyncio.wait_for(victim_exiting.wait(), timeout=2.0)
+
+            # Synchronize with foreign_loop so any call_soon_threadsafe callback has run.
+            async def _check_reaper() -> bool:
+                expected = f"mcp-session-owner-reap:{foreign_owner.get_name()}"
+                return any(task.get_name() == expected for task in pool._teardown_tasks)
+
+            reaper_tracked = await asyncio.wrap_future(asyncio.run_coroutine_threadsafe(_check_reaper(), foreign_loop))
+            assert not foreign_owner.done()
+            assert reaper_tracked is True
+        finally:
+            try:
+                if victim_release_box:
+                    foreign_loop.call_soon_threadsafe(victim_release_box[0].set)
+                await pool.close_all()
+
+                async def _drain_foreign() -> None:
+                    if foreign_owner_box:
+                        await asyncio.gather(*foreign_owner_box, return_exceptions=True)
+                    while True:
+                        same_loop = [t for t in list(pool._teardown_tasks) if t.get_loop() is foreign_loop]
+                        if not same_loop:
+                            break
+                        await asyncio.gather(*same_loop, return_exceptions=True)
+                        # A done gather must yield before the next registry read.
+                        await asyncio.sleep(0)
+
+                await asyncio.wait_for(asyncio.wrap_future(asyncio.run_coroutine_threadsafe(_drain_foreign(), foreign_loop)), timeout=2.0)
+            finally:
+                foreign_loop.call_soon_threadsafe(foreign_loop.stop)
+                foreign_thread.join(timeout=5.0)
+                assert not foreign_thread.is_alive()
+                foreign_loop.close()
+
+    assert not pool._teardown_tasks
+
+
+@pytest.mark.asyncio
+async def test_cancelled_multi_victim_eviction_tracks_remaining_detached_teardowns():
+    """Cancelling get_session during multi-victim eviction retains reapers for all remaining victims."""
+    pool = MCPSessionPool()
+    pool.MAX_SESSIONS = 2
+
+    exiting = [asyncio.Event(), asyncio.Event()]
+    release = [asyncio.Event(), asyncio.Event()]
+    victims: list[asyncio.Task] = []
+    new_init_started = asyncio.Event()
+    new_init_gate = asyncio.Event()
+    new_owners: list[asyncio.Task] = []
+    created = 0
+
+    def make_cm(_connection):
+        nonlocal created
+        idx = created
+        created += 1
+
+        if idx < 2:
+
+            class _VictimCM:
+                async def __aenter__(self):
+                    victims.append(asyncio.current_task())
+                    session = MagicMock()
+                    session.initialize = AsyncMock()
+                    return session
+
+                async def __aexit__(self, *args):
+                    exiting[idx].set()
+                    await release[idx].wait()
+
+            return _VictimCM()
+
+        class _NewCM:
+            async def __aenter__(self):
+                new_owners.append(asyncio.current_task())
+                session = MagicMock()
+
+                async def _init():
+                    new_init_started.set()
+                    await new_init_gate.wait()
+
+                session.initialize = _init
+                return session
+
+            async def __aexit__(self, *args):
+                return None
+
+        return _NewCM()
+
+    get_task: asyncio.Task | None = None
+    with patch("langchain_mcp_adapters.sessions.create_session", side_effect=make_cm):
+        try:
+            await pool.get_session("srv-a", "scope-1", {"url": "http://a"})
+            await pool.get_session("srv-b", "scope-1", {"url": "http://b"})
+            assert len(victims) == 2
+
+            # Lower capacity so the next get_session evicts both idle victims at once.
+            pool.MAX_SESSIONS = 1
+            get_task = asyncio.create_task(pool.get_session("srv-c", "scope-1", {"url": "http://c"}))
+            await asyncio.wait_for(
+                asyncio.gather(exiting[0].wait(), exiting[1].wait(), new_init_started.wait()),
+                timeout=2.0,
+            )
+
+            # Cancel while get_session awaits the first victim's teardown.
+            get_task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await get_task
+
+            assert not victims[0].done()
+            assert not victims[1].done()
+            assert not pool._entries
+            assert not pool._inflight
+            reaper_names = {task.get_name() for task in pool._teardown_tasks}
+            assert f"mcp-session-owner-reap:{victims[0].get_name()}" in reaper_names
+            assert f"mcp-session-owner-reap:{victims[1].get_name()}" in reaper_names
+        finally:
+            new_init_gate.set()
+            for event in release:
+                event.set()
+            if get_task is not None and not get_task.done():
+                get_task.cancel()
+            await asyncio.wait_for(
+                asyncio.gather(
+                    *([get_task] if get_task is not None else []),
+                    *victims,
+                    *new_owners,
+                    *list(pool._teardown_tasks),
+                    return_exceptions=True,
+                ),
+                timeout=2.0,
+            )
+
+    assert not pool._teardown_tasks

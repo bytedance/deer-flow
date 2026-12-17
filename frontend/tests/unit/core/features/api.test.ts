@@ -4,7 +4,12 @@ rs.mock("@/core/api/fetcher", () => ({ fetch: rs.fn() }));
 rs.mock("@/core/config", () => ({ getBackendBaseURL: () => "" }));
 
 import { fetch } from "@/core/api/fetcher";
-import { fetchSubagentBatchesCapability } from "@/core/features/api";
+import {
+  fetchConversationReferencesCapability,
+  fetchScheduledTasksFeature,
+  fetchSubagentBatchesCapability,
+  fetchThreadActivityFeature,
+} from "@/core/features/api";
 
 const mockedFetch = rs.mocked(fetch);
 
@@ -52,6 +57,126 @@ describe("subagent batch feature capability", () => {
       repositoryAvailable: true,
       workerRunning: true,
       maxRunning: 4,
+    });
+  });
+});
+
+describe("conversation references feature capability", () => {
+  it("reports the flag and the per-run cap", async () => {
+    mockedFetch.mockResolvedValueOnce(
+      jsonResponse({
+        agents_api: { enabled: true },
+        conversation_references: { enabled: true, max_references: 3 },
+      }),
+    );
+
+    await expect(fetchConversationReferencesCapability()).resolves.toEqual({
+      enabled: true,
+      maxReferences: 3,
+    });
+  });
+
+  it("treats a backend without the field as disabled", async () => {
+    mockedFetch.mockResolvedValueOnce(
+      jsonResponse({ agents_api: { enabled: true } }),
+    );
+
+    await expect(fetchConversationReferencesCapability()).resolves.toEqual({
+      enabled: false,
+      maxReferences: 0,
+    });
+  });
+
+  it("never reports a cap below zero or a non-numeric one", async () => {
+    mockedFetch.mockResolvedValueOnce(
+      jsonResponse({
+        agents_api: { enabled: true },
+        conversation_references: { enabled: true, max_references: "3" },
+      }),
+    );
+
+    await expect(fetchConversationReferencesCapability()).resolves.toEqual({
+      enabled: true,
+      maxReferences: 0,
+    });
+  });
+});
+
+it.each([
+  ["missing", undefined, false],
+  ["disabled", false, false],
+  ["malformed", "true", false],
+  ["enabled", true, true],
+] as const)(
+  "reports sidebar run status independently of thread activity: %s",
+  async (_case, sidebar_run_status, enabled) => {
+    mockedFetch.mockResolvedValueOnce(
+      jsonResponse({
+        agents_api: { enabled: true },
+        thread_activity: { available: false },
+        sidebar_run_status,
+      }),
+    );
+    await expect(fetchThreadActivityFeature()).resolves.toEqual({
+      available: false,
+      sidebarRunStatus: enabled,
+    });
+  },
+);
+
+describe("scheduled tasks feature", () => {
+  it("reads the scheduled_tasks block", async () => {
+    mockedFetch.mockResolvedValueOnce(
+      jsonResponse({
+        agents_api: { enabled: true },
+        scheduled_tasks: {
+          available: true,
+          running: false,
+          tool_enabled: false,
+          group_notifications: true,
+          min_interval_seconds: 30,
+        },
+      }),
+    );
+    await expect(fetchScheduledTasksFeature()).resolves.toEqual({
+      available: true,
+      running: false,
+      toolEnabled: false,
+      groupNotifications: true,
+      minIntervalSeconds: 30,
+    });
+  });
+
+  it("assumes a working page without the chat tool when the block is missing", async () => {
+    mockedFetch.mockResolvedValueOnce(
+      jsonResponse({ agents_api: { enabled: true } }),
+    );
+    await expect(fetchScheduledTasksFeature()).resolves.toEqual({
+      available: true,
+      running: true,
+      toolEnabled: false,
+      groupNotifications: false,
+      minIntervalSeconds: 60,
+    });
+  });
+
+  it("fills missing or malformed fields with the defaults", async () => {
+    mockedFetch.mockResolvedValueOnce(
+      jsonResponse({
+        agents_api: { enabled: true },
+        scheduled_tasks: {
+          available: false,
+          min_interval_seconds: "10",
+          group_notifications: "true",
+        },
+      }),
+    );
+    await expect(fetchScheduledTasksFeature()).resolves.toEqual({
+      available: false,
+      running: true,
+      toolEnabled: false,
+      groupNotifications: false,
+      minIntervalSeconds: 60,
     });
   });
 });

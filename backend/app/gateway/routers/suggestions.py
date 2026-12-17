@@ -1,12 +1,12 @@
-import json
+import asyncio
 import logging
 
 from fastapi import APIRouter, Depends, Request
 from pydantic import BaseModel, Field
 
 import deerflow.utils.llm_text as llm_text
-from app.gateway.authz import require_permission
-from app.gateway.deps import get_config
+from app.gateway.authz import _is_internal_caller, authorize_model_use, require_permission
+from app.gateway.deps import get_config, get_current_user_from_request
 from deerflow.config.app_config import AppConfig
 from deerflow.config.suggestions_config import DEFAULT_MAX_SUGGESTIONS, MAX_SUGGESTIONS_LIMIT
 from deerflow.utils.oneshot_llm import run_oneshot_llm
@@ -38,19 +38,12 @@ class SuggestionsConfigResponse(BaseModel):
 
 
 _strip_markdown_code_fence = llm_text.strip_markdown_code_fence
-_strip_think_blocks = llm_text.strip_think_blocks
+_strip_think_blocks_outside_json_strings = llm_text.strip_think_blocks_outside_json_strings
 
 
 def _parse_json_string_list(text: str) -> list[str] | None:
-    candidate = _strip_think_blocks(text)
-    candidate = _strip_markdown_code_fence(candidate)
-    start = candidate.find("[")
-    end = candidate.rfind("]")
-    if start == -1 or end == -1 or end <= start:
-        return None
-    candidate = candidate[start : end + 1]
     try:
-        data = json.loads(candidate)
+        data = llm_text.decode_json_payload(text)
     except Exception:
         return None
     if not isinstance(data, list):
@@ -66,16 +59,33 @@ def _parse_json_string_list(text: str) -> list[str] | None:
     return out
 
 
+# Follow-up questions need the gist of each message, not a whole research
+# report resent on every turn (title generation clips the same way).
+_MAX_MESSAGE_CHARS = 1000
+# Bound the total prompt too: only the most recent messages are used (the web
+# UI sends six). Older ones are dropped rather than rejected, so API clients
+# that send a longer history keep working.
+_MAX_MESSAGES = 20
+
+
+def _clip_message(content: str) -> str:
+    text = content.strip()
+    if len(text) > _MAX_MESSAGE_CHARS:
+        return text[:_MAX_MESSAGE_CHARS] + " …"
+    return text
+
+
 def _format_conversation(messages: list[SuggestionMessage]) -> str:
     parts: list[str] = []
-    for m in messages:
+    for m in messages[-_MAX_MESSAGES:]:
         role = m.role.strip().lower()
+        text = _clip_message(m.content)
         if role in ("user", "human"):
-            parts.append(f"User: {m.content.strip()}")
+            parts.append(f"User: {text}")
         elif role in ("assistant", "ai"):
-            parts.append(f"Assistant: {m.content.strip()}")
+            parts.append(f"Assistant: {text}")
         else:
-            parts.append(f"{m.role}: {m.content.strip()}")
+            parts.append(f"{m.role}: {text}")
     return "\n".join(parts).strip()
 
 
@@ -117,6 +127,12 @@ async def generate_suggestions(
     conversation = _format_conversation(body.messages)
     if not conversation:
         return SuggestionsResponse(suggestions=[])
+
+    # Check the same effective model the factory will use, including its
+    # default when the caller omits model_name. Keep permission failures out
+    # of the best-effort LLM error handler below so a denial remains a 403.
+    user = await get_current_user_from_request(request)
+    await asyncio.to_thread(authorize_model_use, user, body.model_name, is_internal=_is_internal_caller(request, user), app_config=config)
 
     system_instruction = (
         "You are generating follow-up questions to help the user continue the conversation.\n"

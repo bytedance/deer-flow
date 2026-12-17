@@ -99,7 +99,7 @@ def rewrite_messages_tool_call_args(messages: list[Any], replacement_for: Replac
         updated.append(patched)
     if not changed:
         return None
-    return [_without_response_chain_id(message) for message in updated]
+    return [without_response_chain_id(message) for message in updated]
 
 
 def _duplicated_call_ids(tool_calls: Sequence[Any]) -> set[str]:
@@ -143,11 +143,14 @@ def pair_tool_call_results(messages: Sequence[Any]) -> list[ToolCallOccurrence]:
 
     Walks ``messages`` in document order. Each AIMessage opens its own calls,
     and a ToolMessage answers the still-open call with its id from the *most
-    recent preceding* AIMessage only — the rule ``DanglingToolCallMiddleware``
-    applies: a result never answers a call from an earlier turn. So ids that
-    repeat across turns pair per occurrence, an interrupted call whose id a
-    later turn reused stays unanswered instead of inheriting that turn's result
-    (review on #5374), and stray or duplicate results are ignored. ``index`` is
+    recent preceding* AIMessage only: a result never answers a call from an
+    earlier turn. So ids that repeat across turns pair per occurrence, an
+    interrupted call whose id a later turn reused stays unanswered instead of
+    inheriting that turn's result (review on #5374), and stray or duplicate
+    results are ignored. ``DanglingToolCallMiddleware`` gives a reused id to the
+    latest turn the same way, but on the model request it also pairs a result
+    delayed past a later turn that did not reuse its id, and a result stored
+    before its call. Here both stay unanswered. ``index`` is
     the AIMessage's position in ``messages``, so callers can order events
     across turns; the calls of one AIMessage share an index because they ran
     concurrently, in no fixed order.
@@ -174,7 +177,7 @@ def pair_tool_call_results(messages: Sequence[Any]) -> list[ToolCallOccurrence]:
     return occurrences
 
 
-def _without_response_chain_id(message: Any) -> Any:
+def without_response_chain_id(message: Any) -> Any:
     """Drop an OpenAI ``resp_`` response id so the adapter replays history instead of chaining to it."""
     if not isinstance(message, AIMessage):
         return message

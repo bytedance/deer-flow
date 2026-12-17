@@ -1,27 +1,64 @@
 import type { Message } from "@langchain/langgraph-sdk";
 import { describe, expect, test } from "@rstest/core";
 
+import { getToolCalls } from "@/core/messages/tool-calls";
 import {
   areStreamMetadataSnapshotsEqual,
   extractContentFromMessage,
   extractTextFromMessage,
   extractReasoningContentFromMessage,
+  findToolCallResult,
   getBranchableAssistantGroupIds,
   getLatestEditableTurn,
   getMessageCopyData,
+  getMessageEditText,
   getAssistantTurnCopyData,
   getAssistantTurnUsageMessages,
   getMessageGroups,
   getStreamMetadataSnapshot,
   getStreamingMessageLookup,
   hasContent,
+  hasPresentFiles,
+  hasToolCalls,
   hasReasoning,
+  hasVisibleProcessingSteps,
   isAssistantMessageGroupStreaming,
   isHiddenFromUIMessage,
   parseUploadedFiles,
+  SCHEDULED_ORIGIN_KEY,
+  scheduledOriginOf,
   stripInternalMarkers,
   stripUploadedFilesTag,
 } from "@/core/messages/utils";
+
+import {
+  loadScheduledThread,
+  SCHEDULED_GOAL_NOTES_CONTRACT,
+  withOrdinaryHumanTurn,
+} from "../../helpers/scheduled-fixtures";
+
+test.each(["current_uploads", "uploaded_files"])(
+  "the edit draft removes confirmed %s context and excludes legacy document text",
+  (tag) => {
+    const message = {
+      type: "human",
+      content: [
+        { type: "text", text: `<${tag}>report.txt</${tag}>\n\n` },
+        { type: "input_text", text: " caption " },
+        { type: "text-plain", text: "document text" },
+        { type: "text", text: "<uploaded_files>example</uploaded_files>\n" },
+      ],
+      additional_kwargs: {
+        original_user_content:
+          " caption \ndocument text\n<uploaded_files>example</uploaded_files>\n",
+      },
+    } as unknown as Message;
+
+    expect(getMessageEditText(message)).toBe(
+      " caption \n<uploaded_files>example</uploaded_files>\n",
+    );
+  },
+);
 
 function aiMessage(content: string): Message {
   return {
@@ -30,6 +67,82 @@ function aiMessage(content: string): Message {
     content,
   } as Message;
 }
+
+test.each(["OK", "Error: failed"])(
+  "selected unique calls resolve a leading result: %s",
+  (content) => {
+    const messages = [
+      { id: "result", type: "tool", tool_call_id: "call_0", content },
+      {
+        id: "owner",
+        type: "ai",
+        content: "",
+        tool_calls: [{ id: "call_0", name: "write_file", args: {} }],
+      },
+    ] as Message[];
+    expect(findToolCallResult("call_0", messages, "owner")).toBe(content);
+    expect(findToolCallResult("call_0", messages, "missing")).toBeUndefined();
+    expect(
+      findToolCallResult("call_0", messages.slice(1), "owner"),
+    ).toBeUndefined();
+    const nextTurn = [
+      messages[0]!,
+      { type: "human", content: "next" } as Message,
+      messages[1]!,
+    ];
+    expect(findToolCallResult("call_0", nextTurn, "owner")).toBeUndefined();
+  },
+);
+
+test("tool result lookup stays within the selected assistant occurrence", () => {
+  const assistant = (id: string): Message => ({
+    id,
+    type: "ai",
+    content: "",
+    tool_calls: [{ id: "call_0", name: "write_file", args: {} }],
+  });
+  const messages = [
+    assistant("a1"),
+    { id: "t1", type: "tool", tool_call_id: "call_0", content: "OK" },
+    assistant("a2"),
+    {
+      id: "t2",
+      type: "tool",
+      tool_call_id: "call_0",
+      content: "Error: failed",
+    },
+    assistant("a3"),
+  ] as Message[];
+  expect(findToolCallResult("call_0", messages, "a1")).toBe("OK");
+  expect(findToolCallResult("call_0", messages, "a2")).toBe("Error: failed");
+  expect(findToolCallResult("call_0", messages, "a3")).toBeUndefined();
+  expect(findToolCallResult("call_0", messages, "unloaded")).toBeUndefined();
+});
+
+test.each([false, true])(
+  "an unrelated assistant fences result lookup (leading=%s)",
+  (leading) => {
+    const owner = {
+      id: "owner",
+      type: "ai",
+      content: "",
+      tool_calls: [{ id: "call_0", name: "write_file", args: {} }],
+    } as Message;
+    const other = {
+      id: "other",
+      type: "ai",
+      content: "An unrelated answer",
+    } as Message;
+    const result = {
+      type: "tool",
+      tool_call_id: "call_0",
+      content: "OK",
+    } as Message;
+    const messages = leading ? [result, other, owner] : [owner, other, result];
+    expect(findToolCallResult("call_0", messages, "owner")).toBeUndefined();
+    expect(findToolCallResult("call_0", messages, "other")).toBeUndefined();
+  },
+);
 
 test("aggregates token usage messages once per assistant turn", () => {
   const messages = [
@@ -287,6 +400,146 @@ test("keeps unresolved streaming text in the processing group when tool calls ar
   );
 });
 
+test("keeps streaming reasoning and answer text out of the processing group", () => {
+  const messages = [
+    { id: "human-1", type: "human", content: "Explain the result" },
+    {
+      id: "ai-1",
+      type: "ai",
+      content: "The final answer is ready.",
+      additional_kwargs: {
+        reasoning_content: "I checked the available evidence.",
+      },
+    },
+  ] as Message[];
+
+  const groups = getMessageGroups(messages, { isCurrentTurnLoading: true });
+
+  expect(groups.map((group) => group.type)).toEqual(["human", "assistant"]);
+});
+
+test("moves a reasoning-bearing message into processing when it gains tool calls", () => {
+  const messages = [
+    { id: "human-1", type: "human", content: "Explain the result" },
+    {
+      id: "ai-1",
+      type: "ai",
+      content: "I will verify that with a source.",
+      additional_kwargs: {
+        reasoning_content: "I should verify the answer before replying.",
+      },
+    },
+  ] as Message[];
+
+  expect(
+    getMessageGroups(messages, { isCurrentTurnLoading: true }).map(
+      (group) => group.type,
+    ),
+  ).toEqual(["human", "assistant"]);
+
+  messages[1] = {
+    ...messages[1],
+    tool_calls: [{ id: "call-1", name: "web_search", args: {} }],
+  } as Message;
+
+  const groups = getMessageGroups(messages, { isCurrentTurnLoading: true });
+
+  expect(groups.map((group) => group.type)).toEqual([
+    "human",
+    "assistant:processing",
+  ]);
+  expect(groups[1]?.messages.map((message) => message.id)).toEqual(["ai-1"]);
+});
+
+test("keeps content with empty reasoning metadata in the processing group while streaming", () => {
+  const messages = [
+    { id: "human-1", type: "human", content: "Explain the result" },
+    {
+      id: "ai-1",
+      type: "ai",
+      content: "I will check the result first.",
+      additional_kwargs: { reasoning_content: "" },
+    },
+  ] as Message[];
+
+  const groups = getMessageGroups(messages, { isCurrentTurnLoading: true });
+
+  expect(groups.map((group) => group.type)).toEqual([
+    "human",
+    "assistant:processing",
+  ]);
+});
+
+test("keeps streaming reasoning-only messages in the processing group", () => {
+  const messages = [
+    { id: "human-1", type: "human", content: "Explain the result" },
+    {
+      id: "ai-1",
+      type: "ai",
+      content: "",
+      additional_kwargs: {
+        reasoning_content: "I am still checking the available evidence.",
+      },
+    },
+  ] as Message[];
+
+  const groups = getMessageGroups(messages, { isCurrentTurnLoading: true });
+
+  expect(groups.map((group) => group.type)).toEqual([
+    "human",
+    "assistant:processing",
+  ]);
+  expect(groups[1]?.messages.map((message) => message.id)).toEqual(["ai-1"]);
+});
+
+test.each([
+  { answerBlocks: [] },
+  { answerBlocks: [{ type: "text", text: "   " }] },
+])(
+  "keeps Anthropic thinking blocks in processing until answer text arrives: %j",
+  ({ answerBlocks }) => {
+    const messages = [
+      { id: "human-1", type: "human", content: "Explain the result" },
+      {
+        id: "ai-1",
+        type: "ai",
+        content: [
+          { type: "thinking", thinking: "Still checking." },
+          ...answerBlocks,
+        ],
+      },
+    ] as Message[];
+
+    const groups = getMessageGroups(messages, { isCurrentTurnLoading: true });
+
+    expect(groups.map((group) => group.type)).toEqual([
+      "human",
+      "assistant:processing",
+    ]);
+    expect(groups[1]?.messages.map((message) => message.id)).toEqual(["ai-1"]);
+
+    messages[1] = {
+      id: "ai-1",
+      type: "ai",
+      content: [
+        { type: "thinking", thinking: "Still checking." },
+        { type: "text", text: "The answer is ready." },
+      ],
+    } as Message;
+
+    const answeredGroups = getMessageGroups(messages, {
+      isCurrentTurnLoading: true,
+    });
+    expect(answeredGroups.map((group) => group.type)).toEqual([
+      "human",
+      "assistant",
+    ]);
+    expect(answeredGroups[1]?.messages.map((message) => message.id)).toEqual([
+      "ai-1",
+    ]);
+  },
+);
+
 test("keeps post-tool streaming text in the processing group until the turn settles", () => {
   const messages = [
     { id: "human-1", type: "human", content: "Inspect and summarize" },
@@ -376,6 +629,290 @@ test("keeps tool-call reasoning in the processing group while the final answer's
 });
 
 describe("inline <think> tag splitting", () => {
+  test.each([
+    "- ```sh\n  echo hi\n  ```",
+    "+ ~~~xml\n  <think>literal</think>\n  ~~~",
+    "* ```xml\n  <think>literal</think>\n  ```",
+    "1. ```xml\n   <think>literal</think>\n   ```",
+    "10) ```xml\n    <think>literal</think>\n    ```",
+    "- - ```xml\n    <think>literal</think>\n    ```",
+    "  - ```xml\n    <think>literal</think>\n    ```",
+    "-\t```xml\n\t<think>literal</think>\n\t```",
+    "- ````xml\n  ```\n  <think>literal</think>\n  `````",
+    "- ~~~xml\n  ```\n  <think>literal</think>\n  ~~~",
+    "- ```xml\r\n  <think>literal</think>\r\n  ```",
+  ])("extracts reasoning after a list-contained fence: %j", (code) => {
+    const prefix = `${code}\n\n`;
+    const message = aiMessage(`${prefix}<think>real</think>Answer.`);
+    const expected = `${prefix}Answer.`.trim();
+    expect(extractContentFromMessage(message)).toBe(expected);
+    expect(extractReasoningContentFromMessage(message)).toBe("real");
+    expect(getMessageCopyData(message)).toBe(expected);
+    expect(getAssistantTurnCopyData([message])).toBe(expected);
+  });
+
+  test.each([
+    "- ~~~xml\n  <think>literal",
+    "10. ```xml\n    <think>literal",
+    "- ```xml\n  first\n\n  <think>literal",
+  ])("preserves an unfinished list fence while streaming: %j", (code) => {
+    const message = aiMessage(code);
+    expect(extractContentFromMessage(message)).toBe(code);
+    expect(extractReasoningContentFromMessage(message)).toBeNull();
+    expect(getMessageCopyData(message)).toBe(code);
+    expect(getAssistantTurnCopyData([message])).toBe(code);
+  });
+
+  test("ends an unclosed list fence when its list item ends", () => {
+    const prefix = "- ~~~xml\n  <think>literal</think>\n\n";
+    const message = aiMessage(`${prefix}<think>real</think>Answer.`);
+    expect(extractContentFromMessage(message)).toBe(`${prefix}Answer.`);
+    expect(extractReasoningContentFromMessage(message)).toBe("real");
+    expect(getMessageCopyData(message)).toBe(`${prefix}Answer.`);
+    expect(getAssistantTurnCopyData([message])).toBe(`${prefix}Answer.`);
+  });
+
+  test("does not turn a list-contained inline span into a fence", () => {
+    const code = "- ```prefix <think>literal</think>```";
+    const message = aiMessage(`${code}\n\n<think>real</think>Answer.`);
+    expect(extractContentFromMessage(message)).toBe(`${code}\n\nAnswer.`);
+    expect(extractReasoningContentFromMessage(message)).toBe("real");
+  });
+
+  test.each([
+    [
+      "fenced pair",
+      "Example:\n```xml\n<think>sample</think>\n```\nExplanation.",
+    ],
+    ["fenced opener", "Example:\n```xml\n<think>\n```\nExplanation."],
+    ["tilde fence", "~~~xml\n<think>sample</think>\n~~~"],
+    ["unfinished fence", "```xml\n<think>sample"],
+    ["longer fence", "````xml\n```\n<think>sample</think>\n````"],
+    ["different fence marker", "~~~xml\n```\n<think>sample</think>\n~~~"],
+    ["indented code", "    <think>sample</think>"],
+    ["inline prefix", "Use `prefix <think>sample</think>` literally."],
+    ["multiple backticks", "Use ``prefix ` <think>sample</think>`` literally."],
+    ["unfinished inline code", "Use `prefix <think>sample"],
+  ])("preserves literal tags in %s", (_name, content) => {
+    const message = aiMessage(content);
+    expect(extractContentFromMessage(message)).toBe(content.trim());
+    expect(extractReasoningContentFromMessage(message)).toBeNull();
+    expect(getMessageCopyData(message)).toBe(content.trim());
+    expect(getAssistantTurnCopyData([message])).toBe(content.trim());
+  });
+
+  test.each(["    ", "\t"])(
+    "closes multiline inline code on an indented continuation: %j",
+    (indent) => {
+      const code = `Use \`first line\n${indent}second line\` literally.`;
+      const message = aiMessage(
+        `${code}\n<think>real reasoning</think>Answer.`,
+      );
+      expect(extractContentFromMessage(message)).toBe(`${code}\nAnswer.`);
+      expect(extractReasoningContentFromMessage(message)).toBe(
+        "real reasoning",
+      );
+      expect(getMessageCopyData(message)).toBe(`${code}\nAnswer.`);
+      expect(getAssistantTurnCopyData([message])).toBe(`${code}\nAnswer.`);
+    },
+  );
+
+  test.each(["\n\n", "\n  \n", "\r\n\t\r\n"])(
+    "ends an unfinished inline span at a paragraph boundary: %j",
+    (separator) => {
+      const prefix = `Run \`this command${separator}`;
+      const message = aiMessage(
+        `${prefix}<think>real reasoning</think>Answer.`,
+      );
+      expect(extractContentFromMessage(message)).toBe(`${prefix}Answer.`);
+      expect(extractReasoningContentFromMessage(message)).toBe(
+        "real reasoning",
+      );
+      expect(getMessageCopyData(message)).toBe(`${prefix}Answer.`);
+    },
+  );
+
+  test.each(["    ", "\t"])(
+    "extracts reasoning on an indented paragraph continuation: %j",
+    (indent) => {
+      const prefix = `Note this:\n${indent}`;
+      const message = aiMessage(
+        `${prefix}<think>real reasoning</think>\nAnswer.`,
+      );
+      expect(extractContentFromMessage(message)).toBe(`${prefix}\nAnswer.`);
+      expect(extractReasoningContentFromMessage(message)).toBe(
+        "real reasoning",
+      );
+      expect(getMessageCopyData(message)).toBe(`${prefix}\nAnswer.`);
+    },
+  );
+
+  test.each([
+    "# Result\n",
+    "   ###### Result\n",
+    "- Result\n",
+    "+ Result\n",
+    "* Result\n",
+    "1. Result\n",
+    "1) Result\n",
+    "---\n",
+    "===\n",
+    "- \n",
+    "* * *\n",
+    "___\n",
+    "```sh\necho hi\n```\n",
+    "~~~sh\necho hi\n~~~\n",
+  ])("ends an unfinished inline span at a block boundary: %j", (block) => {
+    const prefix = `Run \`this command\n${block}`;
+    const message = aiMessage(`${prefix}<think>real reasoning</think>Answer.`);
+    expect(extractContentFromMessage(message)).toBe(`${prefix}Answer.`);
+    expect(extractReasoningContentFromMessage(message)).toBe("real reasoning");
+    expect(getMessageCopyData(message)).toBe(`${prefix}Answer.`);
+    expect(getAssistantTurnCopyData([message])).toBe(`${prefix}Answer.`);
+  });
+
+  test.each(["*", "_", "-"])(
+    "handles a long thematic-break near-match without backtracking: %s",
+    (marker) => {
+      const prefix = `${marker.repeat(3)}${" ".repeat(40_000)}x\n`;
+      const message = aiMessage(`${prefix}<think>real</think>Answer.`);
+      // Time the first extraction, not a content-cache hit. The old overlapping
+      // whitespace repetitions take seconds; leave ample headroom for slow CI.
+      const start = performance.now();
+      const answer = extractContentFromMessage(message);
+      const elapsed = performance.now() - start;
+      expect(answer).toBe(`${prefix}Answer.`);
+      expect(extractReasoningContentFromMessage(message)).toBe("real");
+      expect(elapsed).toBeLessThan(500);
+    },
+  );
+
+  test.each(["* * *", "_ _ _", "- - -", "---", "==="])(
+    "keeps trailing spaces and tabs valid on a block boundary: %s",
+    (line) => {
+      const prefix = `Run \`unfinished\n${line}${" \t".repeat(100)}\r\n`;
+      const message = aiMessage(`${prefix}<think>real</think>Answer.`);
+      expect(extractContentFromMessage(message)).toBe(`${prefix}Answer.`);
+      expect(extractReasoningContentFromMessage(message)).toBe("real");
+    },
+  );
+
+  test.each([
+    "#not-a-heading",
+    "####### Not a heading",
+    "2. Cannot interrupt a paragraph",
+    "+ ",
+    "ordinary continuation",
+  ])("keeps an inline span across a non-boundary: %j", (line) => {
+    const code = `Use \`first line\n${line}\n<think>sample</think>\` literally.`;
+    const message = aiMessage(`${code} <think>real</think>Answer.`);
+    expect(extractContentFromMessage(message)).toBe(`${code} Answer.`);
+    expect(extractReasoningContentFromMessage(message)).toBe("real");
+    expect(getMessageCopyData(message)).toBe(`${code} Answer.`);
+  });
+
+  test.each(["# Heading `unfinished", "# Heading `closed`"])(
+    "does not carry a heading's inline state into the following paragraph: %s",
+    (heading) => {
+      const message = aiMessage(`${heading}\n<think>real</think>Answer.`);
+      expect(extractContentFromMessage(message)).toBe(`${heading}\nAnswer.`);
+      expect(extractReasoningContentFromMessage(message)).toBe("real");
+    },
+  );
+
+  test.each([
+    "Run `unfinished\n```xml\n# Heading\n- List\n<think>sample</think>\n```",
+    "Run `unfinished\n# Use `<think>sample</think>` literally",
+    "Run `unfinished\n- Use `<think>sample</think>` literally",
+  ])("preserves literal tags in the new block: %s", (code) => {
+    const message = aiMessage(`${code}\n<think>real</think>Answer.`);
+    expect(extractContentFromMessage(message)).toBe(`${code}\nAnswer.`);
+    expect(extractReasoningContentFromMessage(message)).toBe("real");
+    expect(getMessageCopyData(message)).toBe(`${code}\nAnswer.`);
+  });
+
+  test.each([
+    "Use \\``<think>sample</think>` literally.",
+    "Use \\```<think>sample</think>`` literally.",
+    "Use \\\\``<think>sample</think>`` literally.",
+    "Use `<think>sample</think>\\` literally.",
+  ])("escapes only one backtick outside an inline span: %s", (code) => {
+    const message = aiMessage(`${code} <think>real</think>Answer.`);
+    expect(extractContentFromMessage(message)).toBe(`${code} Answer.`);
+    expect(extractReasoningContentFromMessage(message)).toBe("real");
+    expect(getMessageCopyData(message)).toBe(`${code} Answer.`);
+    expect(getAssistantTurnCopyData([message])).toBe(`${code} Answer.`);
+  });
+
+  test.each([
+    "    first line\n    <think>sample</think>",
+    "Intro.\n\n    first line\n\n    <think>sample</think>",
+    "```\nfirst line\n\n<think>sample</think>\n```",
+  ])("preserves code blocks across lines and blank lines: %s", (code) => {
+    const message = aiMessage(
+      `${code}\n\n<think>real reasoning</think>Answer.`,
+    );
+    expect(extractContentFromMessage(message)).toBe(
+      `${code}\n\nAnswer.`.trim(),
+    );
+    expect(extractReasoningContentFromMessage(message)).toBe("real reasoning");
+    expect(getMessageCopyData(message)).toBe(`${code}\n\nAnswer.`.trim());
+  });
+
+  test("finds real streaming reasoning after a literal inline opener", () => {
+    const message = aiMessage("Use `<think>` literally. <think>real reasoning");
+    expect(extractContentFromMessage(message)).toBe("Use `<think>` literally.");
+    expect(extractReasoningContentFromMessage(message)).toBe("real reasoning");
+  });
+
+  test("keeps code between real closed and streaming reasoning blocks", () => {
+    const code = "```xml\n<think>sample</think>\n```";
+    const message = aiMessage(`<think>first</think>\n${code}\n<think>second`);
+    expect(extractContentFromMessage(message)).toBe(code);
+    expect(extractReasoningContentFromMessage(message)).toBe("first\n\nsecond");
+  });
+
+  test("does not let an unfinished code fence inside reasoning hide the answer", () => {
+    const message = aiMessage(
+      "<think>Consider:\n```python\nprint(1)</think>Answer.",
+    );
+    expect(extractContentFromMessage(message)).toBe("Answer.");
+    expect(extractReasoningContentFromMessage(message)).toBe(
+      "Consider:\n```python\nprint(1)",
+    );
+  });
+
+  test("does not close a fence on a marker followed by non-whitespace", () => {
+    const message = aiMessage(
+      "```xml\n```not-a-close\n<think>sample</think>\n```\n<think>real</think>Answer.",
+    );
+    expect(extractContentFromMessage(message)).toBe(
+      "```xml\n```not-a-close\n<think>sample</think>\n```\nAnswer.",
+    );
+    expect(extractReasoningContentFromMessage(message)).toBe("real");
+  });
+
+  test("escaped backticks do not turn real reasoning into literal code", () => {
+    const message = aiMessage("Escaped \\` marker. <think>real</think>Answer.");
+    expect(extractContentFromMessage(message)).toBe(
+      "Escaped \\` marker. Answer.",
+    );
+    expect(extractReasoningContentFromMessage(message)).toBe("real");
+  });
+
+  test.each([
+    "```prefix <think>sample</think>```",
+    // A bare triple-backtick run at line start would begin a fenced block.
+    "Use ```prefix\n<think>sample</think>\ntail ```",
+  ])(
+    "recognizes multi-backtick inline code before real reasoning: %s",
+    (code) => {
+      const message = aiMessage(`${code} <think>real</think>Answer.`);
+      expect(extractContentFromMessage(message)).toBe(`${code} Answer.`);
+      expect(extractReasoningContentFromMessage(message)).toBe("real");
+    },
+  );
+
   test("strips a fully closed <think> block from AI content", () => {
     const message = aiMessage("<think>internal reasoning</think>final answer");
     expect(extractContentFromMessage(message)).toBe("final answer");
@@ -660,6 +1197,80 @@ describe("human message internal context stripping", () => {
   test("stripInternalMarkers removes current_uploads blocks on export", () => {
     const content =
       "<current_uploads>\n- paper.docx (177.6 KB)\n  Path: /mnt/user-data/uploads/paper.docx\n</current_uploads>\n\nExport me";
+
+    expect(stripInternalMarkers(content)).toBe("Export me");
+  });
+
+  test("stripInternalMarkers removes attributed project context blocks on export", () => {
+    const content =
+      '<project name="Roadmap">\nsecret instructions\n</project>\n\nExport me';
+
+    expect(stripInternalMarkers(content)).toBe("Export me");
+  });
+
+  test("stripInternalMarkers removes documents blocks on export", () => {
+    const content =
+      '<documents count="2" shown="2">\n- id=abc | q3.pdf (2.1 MB, modified 2026-09-10)\n</documents>\n\nExport me';
+
+    expect(stripInternalMarkers(content)).toBe("Export me");
+  });
+
+  test("stripInternalMarkers preserves fenced code that uses marker tag names", () => {
+    const content = [
+      "Here is my pom:",
+      "```xml",
+      "<project>",
+      "  <artifactId>demo</artifactId>",
+      "</project>",
+      "```",
+      "Export me",
+    ].join("\n");
+
+    expect(stripInternalMarkers(content)).toBe(content);
+  });
+
+  test("stripInternalMarkers preserves tilde-fenced and indented code spans", () => {
+    const tilde = ["~~~", '<documents count="1">', "</documents>", "~~~"].join(
+      "\n",
+    );
+    expect(stripInternalMarkers(tilde)).toBe(tilde);
+
+    // The leading text keeps ``trim()`` from eating the code's indentation.
+    const indented = [
+      "Pasted snippet:",
+      "",
+      "    <project>",
+      "    </project>",
+    ].join("\n");
+    expect(stripInternalMarkers(indented)).toBe(indented);
+  });
+
+  test("stripInternalMarkers keeps a fence open across a line with an info string", () => {
+    // CommonMark: a closing fence cannot carry an info string, so "```python"
+    // is content of the outer fence. Treating it as the closer exposes the
+    // following block and the export silently deletes real user content.
+    const content = [
+      "Fence tutorial:",
+      "```",
+      "```python",
+      '<project name="x">keep me</project>',
+      "```",
+      "```",
+      "Export me",
+    ].join("\n");
+
+    expect(stripInternalMarkers(content)).toBe(content);
+  });
+
+  test("stripInternalMarkers still removes an injected block whose content contains a fence", () => {
+    const content = [
+      "<memory>",
+      "```",
+      "not a real fence owner",
+      "```",
+      "</memory>",
+      "Export me",
+    ].join("\n");
 
     expect(stripInternalMarkers(content)).toBe("Export me");
   });
@@ -1424,5 +2035,632 @@ describe("orphan tool messages", () => {
     const t1b = allMessages.find((m) => m.id === "t-1b");
     expect(t1b).toBeDefined();
     expect(t1b?.type).toBe("tool");
+  });
+});
+
+describe("clarification run boundaries", () => {
+  const beforeReply = [
+    { id: "human", type: "human", content: "Plan the deployment" },
+    { id: "plan", type: "ai", content: "The completed deployment plan." },
+    {
+      id: "ask",
+      type: "ai",
+      content: "",
+      tool_calls: [{ id: "call", name: "ask_clarification", args: {} }],
+    },
+    {
+      id: "request",
+      type: "tool",
+      name: "ask_clarification",
+      tool_call_id: "call",
+      content: "Which environment?",
+    },
+  ] as Message[];
+
+  test("keeps completed text outside processing when the request arrives and during hidden-reply continuation", () => {
+    const reply = {
+      id: "reply",
+      type: "human",
+      content: "staging",
+      additional_kwargs: { hide_from_ui: true },
+    } as Message;
+    const continuation = {
+      id: "next",
+      type: "ai",
+      content: "Deploying now.",
+    } as Message;
+    for (const messages of [
+      beforeReply,
+      [...beforeReply, reply, continuation],
+    ]) {
+      const groups = getMessageGroups(messages, { isCurrentTurnLoading: true });
+      expect(groups.find((group) => group.id === "plan")?.type).toBe(
+        "assistant",
+      );
+      expect(groups.filter((group) => group.type === "human")).toHaveLength(1);
+    }
+    const groups = getMessageGroups([...beforeReply, reply, continuation], {
+      isCurrentTurnLoading: true,
+    });
+    expect(groups.find((group) => group.id === "next")?.type).toBe(
+      "assistant:processing",
+    );
+    expect(
+      getMessageGroups([...beforeReply, reply, continuation]).find(
+        (group) => group.id === "next",
+      )?.type,
+    ).toBe("assistant");
+  });
+
+  test("recognizes a clarification boundary without a loaded visible human message", () => {
+    const groups = getMessageGroups(beforeReply.slice(1), {
+      isCurrentTurnLoading: true,
+    });
+    expect(groups[0]?.type).toBe("assistant");
+  });
+});
+
+describe("scheduled task cards and run prompts", () => {
+  const taskView = (id: string, title = "Release checklist") => ({
+    id,
+    title,
+    status: "enabled",
+    schedule_type: "cron",
+    schedule_spec: { cron: "0 9 * * 1-5" },
+    timezone: "Asia/Shanghai",
+  });
+  const call = (id: string, args: Record<string, unknown>) =>
+    ({
+      id: `ai-${id}`,
+      type: "ai",
+      content: "",
+      tool_calls: [{ id, name: "schedule_task", args }],
+    }) as Message;
+  const result = (id: string, payload: unknown) =>
+    ({
+      id: `tool-${id}`,
+      type: "tool",
+      name: "schedule_task",
+      tool_call_id: id,
+      content: typeof payload === "string" ? payload : JSON.stringify(payload),
+    }) as Message;
+  const human = { id: "human", type: "human", content: "Every weekday at 9" };
+  const reply = { id: "reply", type: "ai", content: "Done." };
+
+  test.each(["create", "update", "trial"])(
+    "a %s result yields a card group after its processing group",
+    (action) => {
+      const groups = getMessageGroups([
+        human,
+        call("c1", { action }),
+        result("c1", { action, display: "card", task: taskView("task-1") }),
+        reply,
+      ] as Message[]);
+      expect(groups.map((group) => group.type)).toEqual([
+        "human",
+        "assistant:processing",
+        "assistant:scheduled-task",
+        "assistant",
+      ]);
+      // The step stays in its processing group for the tool label.
+      expect(groups[1]?.messages.map((message) => message.id)).toContain(
+        "tool-c1",
+      );
+      const card = groups[2];
+      expect(
+        card?.type === "assistant:scheduled-task" &&
+          card.scheduleResult.task.id,
+      ).toBe("task-1");
+    },
+  );
+
+  test.each([
+    ["a list", { action: "list", display: "card", tasks: [] }],
+    [
+      "an error",
+      {
+        error: "Ask the user which timezone to use.",
+        code: "timezone_required",
+      },
+    ],
+    ["unparsable text", "Scheduled task task-1 created"],
+  ])("%s yields no card", (_name, payload) => {
+    const groups = getMessageGroups([
+      human,
+      call("c1", { action: "list" }),
+      result("c1", payload),
+      reply,
+    ] as Message[]);
+    expect(groups.map((group) => group.type)).not.toContain(
+      "assistant:scheduled-task",
+    );
+  });
+
+  test("two results for the same task in one turn keep only the last card", () => {
+    const groups = getMessageGroups([
+      human,
+      call("c1", { action: "create" }),
+      result("c1", {
+        action: "create",
+        display: "card",
+        task: taskView("task-1", "First"),
+      }),
+      call("c2", { action: "update" }),
+      result("c2", {
+        action: "update",
+        display: "card",
+        task: taskView("task-1", "Renamed"),
+      }),
+      call("c3", { action: "create" }),
+      result("c3", {
+        action: "create",
+        display: "card",
+        task: taskView("task-2", "Other"),
+      }),
+      reply,
+    ] as Message[]);
+    const cards = groups.flatMap((group) =>
+      group.type === "assistant:scheduled-task" ? [group.scheduleResult] : [],
+    );
+    expect(cards.map((card) => [card.task.id, card.task.title])).toEqual([
+      ["task-1", "Renamed"],
+      ["task-2", "Other"],
+    ]);
+  });
+
+  test("cards in different turns are kept", () => {
+    const groups = getMessageGroups([
+      human,
+      call("c1", { action: "create" }),
+      result("c1", { action: "create", display: "card", task: taskView("t") }),
+      reply,
+      { id: "human-2", type: "human", content: "Run it now" },
+      call("c2", { action: "trial" }),
+      result("c2", { action: "trial", display: "card", task: taskView("t") }),
+      { id: "reply-2", type: "ai", content: "Started." },
+    ] as Message[]);
+    expect(
+      groups.filter((group) => group.type === "assistant:scheduled-task"),
+    ).toHaveLength(2);
+  });
+
+  test("a sibling tool result after a card joins the processing group", () => {
+    const groups = getMessageGroups([
+      human,
+      {
+        id: "ai-both",
+        type: "ai",
+        content: "",
+        tool_calls: [
+          { id: "c1", name: "schedule_task", args: { action: "create" } },
+          { id: "c2", name: "web_search", args: { query: "x" } },
+        ],
+      },
+      result("c1", { action: "create", display: "card", task: taskView("t") }),
+      {
+        id: "tool-c2",
+        type: "tool",
+        name: "web_search",
+        tool_call_id: "c2",
+        content: "[]",
+      },
+      reply,
+    ] as Message[]);
+    expect(groups[1]?.messages.map((message) => message.id)).toEqual([
+      "ai-both",
+      "tool-c1",
+      "tool-c2",
+    ]);
+    expect(groups[2]?.messages.map((message) => message.id)).toEqual([
+      "tool-c1",
+    ]);
+  });
+
+  test("a scheduled launch stays a human group with its origin and is not editable", () => {
+    const fixture = loadScheduledThread("minute-run");
+    const groups = getMessageGroups(fixture.messages);
+    const humans = groups.filter((group) => group.type === "human");
+    expect(humans).toHaveLength(1);
+    const origin = humans[0]?.type === "human" && humans[0].scheduledOrigin;
+    expect(origin).toMatchObject({
+      task_title: "发布清单未完成项提醒",
+      run_number: 2,
+      trigger: "scheduled",
+      stop_condition: "清单中所有条目都已完成（没有未勾选项）",
+    });
+    expect(getLatestEditableTurn(groups, false)).toBeNull();
+    // The same thread with an ordinary user message is editable.
+    expect(
+      getLatestEditableTurn(
+        getMessageGroups(withOrdinaryHumanTurn(fixture.messages)),
+        false,
+      )?.humanMessage.id,
+    ).toBe(humans[0]?.id);
+  });
+
+  test("scheduledOriginOf ignores ordinary and malformed messages", () => {
+    expect(scheduledOriginOf(human as Message)).toBeNull();
+    expect(
+      scheduledOriginOf({
+        ...human,
+        additional_kwargs: { [SCHEDULED_ORIGIN_KEY]: "task-1" },
+      } as Message),
+    ).toBeNull();
+    expect(
+      scheduledOriginOf({
+        ...reply,
+        additional_kwargs: { [SCHEDULED_ORIGIN_KEY]: { task_id: "t" } },
+      } as Message),
+    ).toBeNull();
+    expect(
+      scheduledOriginOf({
+        ...human,
+        additional_kwargs: {
+          [SCHEDULED_ORIGIN_KEY]: { task_id: "t", standing_notes: ["a", 1] },
+        },
+      } as Message),
+    ).toMatchObject({
+      task_id: "t",
+      trigger: "scheduled",
+      run_number: null,
+      stop_condition: null,
+      standing_notes: ["a"],
+    });
+  });
+
+  test("SCHEDULED_ORIGIN_KEY matches the backend contract", () => {
+    expect(SCHEDULED_ORIGIN_KEY).toBe(
+      SCHEDULED_GOAL_NOTES_CONTRACT.scheduled_origin_key,
+    );
+  });
+
+  test("a run thread's turn usage and branching match an ordinary turn", () => {
+    const fixture = loadScheduledThread("minute-run");
+    const scheduled = getMessageGroups(fixture.messages);
+    const ordinary = getMessageGroups(withOrdinaryHumanTurn(fixture.messages));
+    expect(scheduled.map((group) => group.type)).toEqual(
+      ordinary.map((group) => group.type),
+    );
+    const usageIds = (groups: typeof scheduled) =>
+      getAssistantTurnUsageMessages(groups).map((messages) =>
+        messages?.map((message) => message.id),
+      );
+    expect(usageIds(scheduled)).toEqual(usageIds(ordinary));
+    expect([...getBranchableAssistantGroupIds(scheduled, false)]).toEqual([
+      ...getBranchableAssistantGroupIds(ordinary, false),
+    ]);
+  });
+
+  test("a card group does not split the turn's usage or hide its final answer", () => {
+    // Live: create (after a read_file), trial, edit, pause and resume.
+    const fixture = loadScheduledThread("weekday-chat");
+    const groups = getMessageGroups(fixture.messages);
+    const turn = [
+      "human",
+      "assistant:processing",
+      "assistant:scheduled-task",
+      "assistant",
+    ];
+    expect(groups.map((group) => group.type)).toEqual(
+      Array.from({ length: 5 }, () => turn).flat(),
+    );
+    const usage = getAssistantTurnUsageMessages(groups);
+    expect(usage[2]).toBeNull();
+    // The create turn: the read_file call, the schedule_task call, the reply.
+    expect(usage[3]?.map((message) => message.id)).toEqual([
+      "lc_run--01a11061-400e-7982-8069-f72fa84b8751",
+      "lc_run--01a11061-4b2d-7c70-9d7a-22394f32b6c9",
+      "lc_run--01a11062-4f24-70a3-a118-57c8024d40bd",
+    ]);
+    // Every turn's final answer stays branchable, one per turn.
+    const replies = fixture.messages
+      .filter(
+        (message) =>
+          message.type === "ai" &&
+          !(message as { tool_calls?: unknown[] }).tool_calls?.length,
+      )
+      .map((message) => message.id);
+    expect(replies).toHaveLength(5);
+    expect([...getBranchableAssistantGroupIds(groups, false)]).toEqual(replies);
+    expect(getLatestEditableTurn(groups, false)?.humanMessage.id).toBe(
+      "local-human-5735ca25-a414-4b81-b042-4bf61c8eeaa8",
+    );
+  });
+});
+
+describe("serialized tool calls", () => {
+  test.each([
+    { tool_calls: [{ id: "read-call" }], complete: false },
+    { tool_calls: "invalid JSON", complete: false },
+    { tool_calls: "[]", complete: true },
+  ])("gates Branch and Edit for $tool_calls", ({ tool_calls, complete }) => {
+    const human: Message = { id: "user", type: "human", content: "Read it" };
+    const reply = {
+      id: "reply",
+      type: "ai",
+      content: "Reading the file",
+      tool_calls,
+    } as unknown as Message;
+    const groups = getMessageGroups([human, reply]);
+    expect(getToolCalls(reply)).toEqual([]);
+    expect(getBranchableAssistantGroupIds(groups, false).has("reply")).toBe(
+      complete,
+    );
+    expect(getLatestEditableTurn(groups, false)?.humanMessage).toBe(
+      complete ? human : undefined,
+    );
+  });
+
+  test("classifies serialized present_files and retains the matching result", () => {
+    const message = {
+      type: "ai",
+      id: "owner",
+      content: "Here are the files.",
+      tool_calls: JSON.stringify([
+        {
+          id: "call-1",
+          name: "present_files",
+          args: { filepaths: ["/mnt/user-data/outputs/report.md"] },
+        },
+      ]),
+    } as unknown as Message;
+    expect(hasToolCalls(message)).toBe(true);
+    expect(hasPresentFiles(message)).toBe(true);
+    const result: Message = {
+      type: "tool",
+      tool_call_id: "call-1",
+      content: "OK",
+    };
+    expect(findToolCallResult("call-1", [message, result], "owner")).toBe("OK");
+  });
+});
+
+describe("getToolCalls", () => {
+  const args = {
+    command: 'echo "hello"',
+    description: "执行压缩",
+    nested: { keep: true },
+  };
+  const call = { id: "call-1", name: "bash", type: "tool_call" as const, args };
+
+  test("preserves the original SDK array and extra fields on valid calls", () => {
+    const calls = [{ ...call, index: 0 }];
+    expect(getToolCalls({ type: "ai", tool_calls: calls })).toBe(calls);
+  });
+
+  test.each(["array", "string", "string args", "both strings"])(
+    "accepts %s without mutating the source",
+    (shape) => {
+      const calls = [
+        {
+          ...call,
+          args:
+            shape.includes("args") || shape === "both strings"
+              ? JSON.stringify(args)
+              : args,
+        },
+      ];
+      const message = {
+        type: "ai",
+        tool_calls:
+          shape === "string" || shape === "both strings"
+            ? JSON.stringify(calls)
+            : calls,
+      };
+      const before = JSON.stringify(message);
+      expect(getToolCalls(message)).toEqual([call]);
+      expect(JSON.stringify(message)).toBe(before);
+    },
+  );
+
+  test.each([
+    undefined,
+    null,
+    false,
+    1,
+    {},
+    "",
+    "not JSON",
+    '[{"name":"bash"',
+    '"text"',
+    "null",
+    "{}",
+  ])("ignores a non-list or malformed tool_calls value: %j", (tool_calls) =>
+    expect(getToolCalls({ type: "ai", tool_calls })).toEqual([]),
+  );
+
+  test.each(["human", "tool", "system", undefined])(
+    "ignores tool calls on a %s message",
+    (type) => expect(getToolCalls({ type, tool_calls: [call] })).toEqual([]),
+  );
+
+  test("filters malformed entries while retaining calls without optional IDs", () => {
+    expect(
+      getToolCalls({
+        type: "ai",
+        tool_calls: [
+          null,
+          42,
+          "x",
+          [],
+          {},
+          { name: 42 },
+          { name: " " },
+          { ...call, id: {} },
+          call,
+          { name: "bash", args },
+        ],
+      }),
+    ).toEqual([call, { name: "bash", args }]);
+  });
+
+  test.each([
+    undefined,
+    null,
+    [],
+    false,
+    42,
+    "not JSON",
+    "null",
+    "[]",
+    '"command"',
+    '{"command":"echo "hello""}',
+  ])(
+    "keeps call identity and its result when args are unavailable: %j",
+    (args) => {
+      const message = {
+        type: "ai",
+        id: "owner",
+        content: "",
+        tool_calls: [{ ...call, args }],
+      } as unknown as Message;
+      expect(getToolCalls(message)).toEqual([{ ...call, args: {} }]);
+      expect(
+        findToolCallResult(
+          "call-1",
+          [
+            message,
+            { type: "tool", tool_call_id: "call-1", content: "normal output" },
+          ],
+          "owner",
+        ),
+      ).toBe("normal output");
+    },
+  );
+
+  test("a nameless duplicate prevents guessing the owner of a leading result", () => {
+    const leading: Message = {
+      type: "tool",
+      tool_call_id: call.id,
+      content: "leading result",
+    };
+    const owner: Message = {
+      type: "ai",
+      id: "owner",
+      content: "",
+      tool_calls: [call],
+    };
+    const other = {
+      type: "ai",
+      content: "",
+      tool_calls: JSON.stringify([{ id: call.id }]),
+    } as unknown as Message;
+    expect(getToolCalls(other)).toEqual([]);
+    expect(
+      findToolCallResult(call.id, [leading, owner, other], "owner"),
+    ).toBeUndefined();
+    expect(findToolCallResult(call.id, [owner, leading, other], "owner")).toBe(
+      "leading result",
+    );
+  });
+
+  test("pairs serialized calls by occurrence when IDs repeat", () => {
+    const owner = (id: string): Message =>
+      ({
+        type: "ai",
+        id,
+        content: "",
+        tool_calls: JSON.stringify([call]),
+      }) as unknown as Message;
+    const messages: Message[] = [
+      owner("first"),
+      { type: "tool", tool_call_id: "call-1", content: "first result" },
+      owner("second"),
+      { type: "tool", tool_call_id: "call-1", content: "second result" },
+    ];
+    expect(findToolCallResult("call-1", messages, "first")).toBe(
+      "first result",
+    );
+    expect(findToolCallResult("call-1", messages, "second")).toBe(
+      "second result",
+    );
+  });
+});
+
+describe("background task receipt groups", () => {
+  const receiptMessage = (
+    id: string,
+    toolCallId: string,
+    taskId: string,
+    title: string,
+  ): Message =>
+    ({
+      id,
+      type: "tool",
+      name: "start_background_task",
+      tool_call_id: toolCallId,
+      content: JSON.stringify({ task_id: taskId }),
+      additional_kwargs: {
+        background_task_id: taskId,
+        background_task_title: title,
+        background_task_status: "running",
+      },
+    }) as Message;
+
+  test("coalesces consecutive background-task receipts into one group", () => {
+    const groups = getMessageGroups([
+      { id: "h1", type: "human", content: "Run both" },
+      {
+        id: "ai-1",
+        type: "ai",
+        content: "",
+        tool_calls: [
+          { id: "c1", name: "start_background_task", args: {} },
+          { id: "c2", name: "start_background_task", args: {} },
+        ],
+      },
+      receiptMessage("t1", "c1", "task-1", "Worker A"),
+      receiptMessage("t2", "c2", "task-2", "Worker B"),
+      { id: "ai-2", type: "ai", content: "Started both workers." },
+    ] as Message[]);
+
+    expect(groups.map((group) => group.type)).toEqual([
+      "human",
+      "assistant:processing",
+      "assistant:background-task",
+      "assistant",
+    ]);
+    const receiptGroup = groups[2];
+    expect(receiptGroup?.type).toBe("assistant:background-task");
+    if (receiptGroup?.type === "assistant:background-task") {
+      expect(receiptGroup.receipts.map((item) => item.taskId)).toEqual([
+        "task-1",
+        "task-2",
+      ]);
+    }
+    expect(groups[1]?.messages.map((message) => message.id)).toEqual([
+      "ai-1",
+      "t1",
+      "t2",
+    ]);
+  });
+
+  test("hasVisibleProcessingSteps detects when all calls are promoted receipts", () => {
+    const aiCall: Message = {
+      id: "ai-1",
+      type: "ai",
+      content: "",
+      tool_calls: [
+        { id: "c1", name: "start_background_task", args: {} },
+        { id: "c2", name: "start_background_task", args: {} },
+      ],
+    } as Message;
+    const t1 = receiptMessage("t1", "c1", "task-1", "Worker A");
+    const t2 = receiptMessage("t2", "c2", "task-2", "Worker B");
+
+    // Still running (no receipt result yet) -> visible step.
+    expect(hasVisibleProcessingSteps([aiCall])).toBe(true);
+    // One receipt returned, one still pending -> visible step.
+    expect(hasVisibleProcessingSteps([aiCall, t1])).toBe(true);
+    // All calls promoted to receipts with no text or reasoning -> nothing to show.
+    expect(hasVisibleProcessingSteps([aiCall, t1, t2])).toBe(false);
+    // Accompanying narration text keeps the processing group visible.
+    expect(
+      hasVisibleProcessingSteps([
+        { ...aiCall, content: "Starting..." },
+        t1,
+        t2,
+      ]),
+    ).toBe(true);
   });
 });

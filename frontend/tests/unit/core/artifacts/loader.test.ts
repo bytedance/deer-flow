@@ -3,6 +3,7 @@ import { afterEach, describe, expect, it, rs } from "@rstest/core";
 import {
   ARTIFACT_PREVIEW_MAX_BYTES,
   loadArtifactContent,
+  loadArtifactContentFromToolCall,
 } from "@/core/artifacts/loader";
 
 describe("loadArtifactContent", () => {
@@ -97,6 +98,39 @@ describe("loadArtifactContent", () => {
     });
   });
 
+  it.each(["le", "be"])(
+    "preserves a UTF-16%s SVG across partial and complete reads",
+    async (order) => {
+      const xml =
+        '<?xml version="1.0" encoding="UTF-16"?><svg xmlns="http://www.w3.org/2000/svg"><text>图</text></svg>';
+      const bytes = Buffer.from(`\uFEFF${xml}`, "utf16le");
+      if (order === "be") bytes.swap16();
+      // The first range ends in the middle of the fourth XML code unit.
+      const partial = bytes.subarray(0, 9);
+      const fetch = rs.spyOn(globalThis, "fetch");
+      fetch.mockResolvedValueOnce(
+        new Response(partial, {
+          status: 206,
+          headers: { "Content-Range": `bytes 0-8/${bytes.length}` },
+        }),
+      );
+      fetch.mockResolvedValueOnce(new Response(bytes));
+      const target = {
+        filepath: "/mnt/user-data/outputs/chart.SVG",
+        threadId: "thread-1",
+      };
+      const prefix = await loadArtifactContent(target);
+      expect(prefix.truncated).toBe(true);
+      expect(prefix.content).toBe(xml.slice(0, 3));
+      expect(prefix.svgImageUrl).toBeUndefined();
+
+      const full = await loadArtifactContent({ ...target, full: true });
+      expect(full.svgImageUrl).toBe(
+        `data:image/svg+xml;base64,${bytes.toString("base64")}`,
+      );
+    },
+  );
+
   it("does not render a replacement character for a split UTF-8 code point", async () => {
     const emojiBytes = new TextEncoder().encode("abc😀");
     const partial = emojiBytes.slice(0, -2);
@@ -188,5 +222,48 @@ describe("loadArtifactContent", () => {
     // is not a 64-hex digest the UI treats it as non-editable (no 422 on save).
     expect(typeof loaded.sha256).toBe("string");
     expect(loaded.sha256).toHaveLength(8);
+  });
+});
+
+describe("loadArtifactContentFromToolCall", () => {
+  type ToolCallThread = Parameters<
+    typeof loadArtifactContentFromToolCall
+  >[0]["thread"];
+
+  const thread = {
+    messages: [
+      {
+        type: "ai",
+        id: "ai-1",
+        tool_calls: [
+          {
+            id: "call-1",
+            name: "str_replace",
+            args: {
+              path: "/mnt/user-data/outputs/report.md",
+              content: "patched",
+            },
+          },
+        ],
+      },
+    ],
+  } as unknown as ToolCallThread;
+
+  it("returns undefined instead of throwing for a malformed write-file URL", () => {
+    expect(
+      loadArtifactContentFromToolCall({ url: "write-file://[", thread }),
+    ).toBeUndefined();
+    expect(
+      loadArtifactContentFromToolCall({ url: "write-file:%E0%A4%A", thread }),
+    ).toBeUndefined();
+  });
+
+  it("reads non-write_file tool output through the parsed coordinates", () => {
+    expect(
+      loadArtifactContentFromToolCall({
+        url: "write-file:/mnt/user-data/outputs/report.md?message_id=ai-1&tool_call_id=call-1",
+        thread,
+      }),
+    ).toBe("patched");
   });
 });

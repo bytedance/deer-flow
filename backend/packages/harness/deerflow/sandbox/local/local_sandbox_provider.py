@@ -3,7 +3,9 @@ import threading
 from collections import OrderedDict
 from pathlib import Path
 
+from deerflow.config.paths import SkillSandboxScope
 from deerflow.constants import DEFAULT_SKILLS_CONTAINER_PATH
+from deerflow.sandbox.exceptions import SandboxRuntimeError
 from deerflow.sandbox.local.local_sandbox import LocalSandbox, PathMapping
 from deerflow.sandbox.sandbox import Sandbox
 from deerflow.sandbox.sandbox_provider import SandboxProvider
@@ -63,11 +65,9 @@ class LocalSandboxProvider(SandboxProvider):
     sandbox (losing only its ``_agent_written_paths`` reverse-resolve hint,
     which gracefully degrades read_file output).
 
-    The managed ``/mnt/skills`` projection is a logical boundary, not a host
-    filesystem security boundary. When host bash is enabled, a subprocess can
-    address canonical host paths without going through ``PathMapping``. The
-    provider therefore advertises Agent skill isolation only while host bash
-    remains disabled.
+    Agents access the managed ``/mnt/skills`` projection through the virtual
+    file tools. The provider advertises the managed view only for local
+    workspace configurations.
     """
 
     uses_thread_data_mounts = True
@@ -97,6 +97,27 @@ class LocalSandboxProvider(SandboxProvider):
         self._thread_sandboxes: OrderedDict[tuple[str, str], LocalSandbox] = OrderedDict()
         self._max_cached_threads = max_cached_threads
         self._lock = threading.Lock()
+        self._environment = self._load_sandbox_environment()
+
+    def _load_sandbox_environment(self) -> dict[str, str]:
+        """Load operator-configured ``sandbox.environment`` for local sandboxes.
+
+        The file-backed AppConfig loader has already substituted every ``$VAR``
+        reference in field values before the parsed config reaches here, so the
+        values are consumed verbatim — re-resolving would corrupt a credential
+        that legitimately starts with ``$`` (e.g. host ``APP_PASSWORD='$s3cret'``
+        would be re-expanded into a different variable or the empty string).
+        Missing/unloadable config yields an empty mapping (nothing injected;
+        scrubbing alone applies).
+        """
+        try:
+            from deerflow.config import get_app_config
+
+            sandbox_config = get_app_config().sandbox
+        except Exception:
+            return {}
+        env_config = getattr(sandbox_config, "environment", None) or {}
+        return dict(env_config)
 
     def _setup_path_mappings(self) -> list[PathMapping]:
         """
@@ -455,7 +476,7 @@ class LocalSandboxProvider(SandboxProvider):
                 if self._generic_sandbox is None:
                     mappings = list(self._path_mappings)
                     self._append_public_skill_mapping(mappings, skill_projection)
-                    self._generic_sandbox = LocalSandbox("local", path_mappings=mappings)
+                    self._generic_sandbox = LocalSandbox("local", path_mappings=mappings, environment=self._environment)
                     _singleton = self._generic_sandbox
                 return self._generic_sandbox.id
 
@@ -466,9 +487,14 @@ class LocalSandboxProvider(SandboxProvider):
         # triggers a full rebuild (~400 ms measured locally) under the
         # cross-process projection lock, serializing concurrent acquires and
         # mutations for that user. Acceptable for an editing-frequency event.
+        #
+        # A thread view exists only to enforce an Agent skill allowlist, and
+        # SandboxMiddleware keeps it fresh only while this provider can enforce
+        # one. Use the shared projection if support cannot be established to
+        # avoid pinning a stale restricted view.
         skill_projection = self._ensure_skills_projection(
             effective_user_id,
-            thread_id=thread_id,
+            thread_id=thread_id if self.supports_agent_skill_isolation else None,
         )
         key = self._thread_key(thread_id, effective_user_id)
 
@@ -484,6 +510,8 @@ class LocalSandboxProvider(SandboxProvider):
                 user_id=effective_user_id,
             )
         )
+        if isinstance(thread_id, SkillSandboxScope) and not policy_scoped:
+            raise SandboxRuntimeError("The isolated sandbox skill projection is unavailable")
         new_mappings = self._without_managed_skill_mappings(
             list(self._path_mappings),
             policy_scoped=policy_scoped,
@@ -500,6 +528,7 @@ class LocalSandboxProvider(SandboxProvider):
                 replacement = LocalSandbox(
                     self._sandbox_id_for_thread(thread_id, effective_user_id),
                     path_mappings=new_mappings,
+                    environment=self._environment,
                 )
                 if cached is not None:
                     replacement._agent_written_paths.update(cached._agent_written_paths)

@@ -34,6 +34,7 @@ if TYPE_CHECKING:
     from langgraph.graph.state import CompiledStateGraph
 
     from deerflow.config.memory_config import MemoryConfig
+    from deerflow.config.pii_redaction_config import PiiRedactionConfig
     from deerflow.subagents.runtime import SubagentRuntime
 
 logger = logging.getLogger(__name__)
@@ -43,17 +44,23 @@ logger = logging.getLogger(__name__)
 # TodoMiddleware prompts (minimal SDK version)
 # ---------------------------------------------------------------------------
 
-_TODO_SYSTEM_PROMPT = """
+_TODO_SYSTEM_PROMPT = (
+    """
 <todo_list_system>
 You have access to the `write_todos` tool to help you manage and track complex multi-step objectives.
 
 **CRITICAL RULES:**
-- Mark todos as completed IMMEDIATELY after finishing each step - do NOT batch completions
-- Keep EXACTLY ONE task as `in_progress` at any time (unless tasks can run in parallel)
-- Update the todo list in REAL-TIME as you work - this gives users visibility into your progress
+- Update todos at meaningful milestones and group related changes when practical
+- Mark `completed` only after a task is fully finished and verified
+- Use `in_progress` only while actively working; use `blocked` or `waiting` when work cannot continue in this run
 - DO NOT use this tool for simple tasks (< 3 steps) - just complete them directly
-</todo_list_system>
+
 """
+    "Task states: `pending` (not started), `in_progress` (active), `blocked` (blocked by a dependency or error), "
+    "`waiting` (waiting for the user or an external resource), and `completed` (fully finished and verified). "
+    "Keep `completed` truthful; blocked or waiting tasks may remain when the run ends.\n"
+    "</todo_list_system>\n"
+)
 
 _TODO_TOOL_DESCRIPTION = "Use this tool to create and manage a structured task list for complex work sessions.  Only use for complex tasks (3+ steps)."
 
@@ -78,6 +85,7 @@ def create_deerflow_agent(
     checkpointer: BaseCheckpointSaver | None = None,
     name: str = "default",
     subagent_runtime: SubagentRuntime | None = None,
+    pii_redaction_config: PiiRedactionConfig | None = None,
 ) -> CompiledStateGraph:
     """Create a DeerFlow agent from plain Python arguments.
 
@@ -124,6 +132,11 @@ def create_deerflow_agent(
         only when the caller needs non-default native-subagent capacity or a
         caller-managed durable batch worker without Gateway/DeerFlowClient
         startup. Requires ``features.subagent`` to be enabled.
+    pii_redaction_config:
+        Optional PII redaction policy (#3190). ``None`` leaves redaction off;
+        when enabled, memory-queue and durable-context redaction apply to the
+        assembled middlewares. A ``middleware=`` takeover bypasses the
+        assembly that would apply it.
 
     Raises
     ------
@@ -164,6 +177,7 @@ def create_deerflow_agent(
             plan_mode=plan_mode,
             extra_middleware=extra_middleware or [],
             subagent_runtime=subagent_runtime,
+            pii_redaction_config=pii_redaction_config,
         )
         # Deduplicate by tool name — user-provided tools take priority.
         existing_names = {t.name for t in effective_tools}
@@ -201,15 +215,18 @@ def _assemble_from_features(
     plan_mode: bool = False,
     extra_middleware: list[AgentMiddleware] | None = None,
     subagent_runtime: SubagentRuntime | None = None,
+    pii_redaction_config: PiiRedactionConfig | None = None,
 ) -> tuple[list[AgentMiddleware], list[BaseTool]]:
     """Build an ordered middleware chain + extra tools from *feat*.
 
-    Middleware order matches ``make_lead_agent`` (14 middlewares):
+    Middleware order matches ``make_lead_agent`` (18 middlewares):
 
       0-2. Sandbox infrastructure (ThreadData → Uploads → Sandbox)
       3.   DanglingToolCallMiddleware (always)
       4.   GuardrailMiddleware (guardrail feature)
       5.   ToolErrorHandlingMiddleware (always)
+      5a.  DurableContextMiddleware (always)
+      5b.  SystemMessageCoalescingMiddleware (always)
       6.   SummarizationMiddleware (summarization feature)
       7.   TodoMiddleware (plan_mode parameter)
       8.   TitleMiddleware (auto_title feature)
@@ -217,7 +234,9 @@ def _assemble_from_features(
       10.  ViewImageMiddleware (vision feature)
       11.  SubagentLimitMiddleware (subagent feature)
       12.  LoopDetectionMiddleware (loop_detection feature)
-      13.  ClarificationMiddleware (always last)
+      13.  TokenBudgetMiddleware (token_budget feature)
+      13a. ModelContentCompatibilityMiddleware (always)
+      14.  ClarificationMiddleware (always last)
 
     Two-phase ordering:
       1. Built-in chain — fixed sequential append.
@@ -257,6 +276,25 @@ def _assemble_from_features(
 
     # --- [5] ToolErrorHandling (always) ---
     chain.append(ToolErrorHandlingMiddleware())
+
+    # --- [5a] DurableContext (always) ---
+    # Summarization moves compacted history into ``summary_text``, and
+    # SubagentLimitMiddleware counts the run's delegations from the
+    # ``delegations`` ledger. This middleware writes that ledger and projects
+    # both into model requests. It sits ahead of summarization, as in
+    # make_lead_agent, so delegations are captured before they are compacted.
+    from deerflow.agents.middlewares.durable_context_middleware import DurableContextMiddleware
+    from deerflow.agents.middlewares.system_message_coalescing_middleware import SystemMessageCoalescingMiddleware
+
+    if pii_redaction_config is not None and pii_redaction_config.enabled:
+        from deerflow.agents.middlewares.pii_redaction_middleware import PiiRedactionMiddleware
+
+        chain.append(PiiRedactionMiddleware(pii_redaction_config))
+
+    chain.append(DurableContextMiddleware(pii_redaction_config=pii_redaction_config))
+    # DurableContext adds its authority contract as a second SystemMessage; strict backends
+    # (vLLM, SGLang, Qwen, Anthropic) reject that, so merge them into one leading message.
+    chain.append(SystemMessageCoalescingMiddleware())
 
     # --- [6] Summarization ---
     if feat.summarization is not False:
@@ -302,13 +340,25 @@ def _assemble_from_features(
                 if backend_requires_passive_writes_in_tool_mode(memory_cfg.manager_class):
                     from deerflow.agents.middlewares.memory_middleware import MemoryMiddleware
 
-                    chain.append(MemoryMiddleware(agent_name=name, memory_config=memory_cfg))
+                    chain.append(
+                        MemoryMiddleware(
+                            agent_name=name,
+                            memory_config=memory_cfg,
+                            pii_redaction_config=pii_redaction_config,
+                        )
+                    )
             else:
                 if memory_cfg.mode == "tool" and not memory_cfg.enabled:
                     logger.warning("memory.mode is 'tool' but memory.enabled is false; memory tools will not be registered.")
                 from deerflow.agents.middlewares.memory_middleware import MemoryMiddleware
 
-                chain.append(MemoryMiddleware(agent_name=name, memory_config=memory_cfg))
+                chain.append(
+                    MemoryMiddleware(
+                        agent_name=name,
+                        memory_config=memory_cfg,
+                        pii_redaction_config=pii_redaction_config,
+                    )
+                )
 
     # --- [10] Vision ---
     if feat.vision is not False:
@@ -368,9 +418,9 @@ def _assemble_from_features(
             from deerflow.subagents.batch_runtime import is_subagent_batch_runtime_available
 
             if is_subagent_batch_runtime_available():
-                from deerflow.tools.builtins import batch_status, batch_task, cancel_batch
+                from deerflow.tools.builtins import batch_status, batch_task, cancel_batch, read_batch_result
 
-                extra_tools.extend((batch_task, batch_status, cancel_batch))
+                extra_tools.extend((batch_task, batch_status, cancel_batch, read_batch_result))
 
     # --- [12] LoopDetection ---
     if feat.loop_detection is not False:
@@ -390,7 +440,24 @@ def _assemble_from_features(
             from deerflow.agents.middlewares.token_budget_middleware import TokenBudgetMiddleware
             from deerflow.config.token_budget_config import TokenBudgetConfig
 
-            chain.append(TokenBudgetMiddleware.from_config(TokenBudgetConfig()))
+            # ``enabled`` defaults to False for config.yaml; ``token_budget=True`` is the opt-in.
+            chain.append(TokenBudgetMiddleware.from_config(TokenBudgetConfig(enabled=True)))
+
+    # --- [13a] ModelContentCompatibility (always) ---
+    # Read-time sanitizer: rewrites URL-sourced file/image blocks in list-form
+    # message content into text placeholders in the request view only, so
+    # threads poisoned before the conversion-layer fix heal on the next model
+    # call. Placement contract: after every built-in content transform so it
+    # sees the near-final request, and before the custom/extension injection
+    # point (_insert_extra) and the terminal tail — in the lead chain it is
+    # followed by configured extensions, terminal-response and finish-reason
+    # middlewares, and the always-last ClarificationMiddleware.
+    from deerflow.agents.middlewares.model_content_compatibility_middleware import ModelContentCompatibilityMiddleware
+
+    # The factory has no model capability profile. The vision feature already
+    # sends images to the model in a user message, so it declares a model that
+    # accepts them; without it the capability is unknown.
+    chain.append(ModelContentCompatibilityMiddleware(supports_vision=True if feat.vision is not False else None))
 
     # --- [14] Clarification (always last among built-ins) ---
     chain.append(ClarificationMiddleware())
@@ -487,3 +554,18 @@ def _insert_extra(chain: list[AgentMiddleware], extras: list[AgentMiddleware]) -
                 raise ValueError(f"Circular dependency among extra middlewares: {', '.join(t.__name__ for t in circular)}")
             raise ValueError(f"Cannot resolve positions for {', '.join(names)} — anchors {', '.join(a.__name__ for _, _, a in remaining)} not found in chain")
         pending = remaining
+
+
+def coordination_task_tools(*, subagent_enabled: bool, context, thread_id) -> tuple:
+    """The lead graph pins this capability before authorizing its tool set."""
+    from deerflow_extension_api.agent_runs import AGENT_RUNS_CONTEXT_KEY
+
+    from deerflow.coordination_runtime import is_coordination_task_runtime_available, is_coordination_worker_context
+
+    if not subagent_enabled or not context or context.get(AGENT_RUNS_CONTEXT_KEY) is None or context.get("is_subagent"):
+        return ()
+    if not isinstance(thread_id, str) or is_coordination_worker_context(context) or not is_coordination_task_runtime_available():
+        return ()
+    from deerflow.tools.builtins.background_task_tool import COORDINATION_TASK_TOOLS
+
+    return COORDINATION_TASK_TOOLS

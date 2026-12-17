@@ -1,9 +1,11 @@
 """Patched ChatOpenAI adapter for MiniMax reasoning output.
 
 MiniMax's OpenAI-compatible chat completions API can return structured
-``reasoning_details`` when ``extra_body.reasoning_split=true`` is enabled.
-``langchain_openai.ChatOpenAI`` currently ignores that field, so DeerFlow's
-frontend never receives reasoning content in the shape it expects.
+``reasoning_details`` when ``extra_body.reasoning_split=true`` is enabled, or
+the official ``reasoning_content`` string in its response and stream delta.
+``langchain_openai.ChatOpenAI`` currently ignores those provider-specific
+fields, so DeerFlow's frontend never receives reasoning content in the shape
+it expects.
 
 This adapter preserves ``reasoning_split`` in the request payload and maps the
 provider-specific reasoning field into ``additional_kwargs.reasoning_content``,
@@ -19,47 +21,56 @@ from typing import Any
 from langchain_core.language_models import LanguageModelInput
 from langchain_core.messages import AIMessage, AIMessageChunk
 from langchain_core.outputs import ChatGeneration, ChatGenerationChunk, ChatResult
-from langchain_openai import ChatOpenAI
 from langchain_openai.chat_models.base import (
     _convert_delta_to_message_chunk,
     _create_usage_metadata,
 )
 
-_THINK_TAG_RE = re.compile(r"<think>\s*(.*?)\s*</think>", re.DOTALL)
+from deerflow.models.assistant_payload_replay import (
+    restore_assistant_payloads,
+    restore_reasoning_content,
+)
+from deerflow.models.openai_response import GuardedChatOpenAI
+
+_LEADING_THINK_TAG_RE = re.compile(r"^\s*<think>\s*(.*?)\s*</think>", re.DOTALL)
 
 
 def _extract_reasoning_text(
-    reasoning_details: Any,
+    reasoning: Any,
     *,
     strip_parts: bool = True,
 ) -> str | None:
-    if not isinstance(reasoning_details, list):
+    if isinstance(reasoning, str):
+        if strip_parts:
+            value = reasoning.strip()
+            return value if value else None
+        return reasoning if reasoning else None
+
+    if not isinstance(reasoning, list):
         return None
 
     parts: list[str] = []
-    for item in reasoning_details:
+    for item in reasoning:
         if not isinstance(item, Mapping):
             continue
         text = item.get("text")
         if isinstance(text, str):
-            normalized = text.strip() if strip_parts else text
-            if normalized.strip():
-                parts.append(normalized)
+            if strip_parts:
+                normalized = text.strip()
+                if normalized:
+                    parts.append(normalized)
+            elif text != "":
+                parts.append(text)
 
     return "\n\n".join(parts) if parts else None
 
 
 def _strip_inline_think_tags(content: str) -> tuple[str, str | None]:
-    reasoning_parts: list[str] = []
-
-    def _replace(match: re.Match[str]) -> str:
-        reasoning = match.group(1).strip()
-        if reasoning:
-            reasoning_parts.append(reasoning)
-        return ""
-
-    cleaned = _THINK_TAG_RE.sub(_replace, content).strip()
-    reasoning = "\n\n".join(reasoning_parts) if reasoning_parts else None
+    match = _LEADING_THINK_TAG_RE.match(content)
+    if match is None:
+        return content, None
+    reasoning = match.group(1).strip() or None
+    cleaned = content[match.end() :].strip()
     return cleaned, reasoning
 
 
@@ -95,7 +106,7 @@ def _with_reasoning_content(
     return message.model_copy(update={"additional_kwargs": additional_kwargs})
 
 
-class PatchedChatMiniMax(ChatOpenAI):
+class PatchedChatMiniMax(GuardedChatOpenAI):
     """ChatOpenAI adapter that preserves MiniMax reasoning output."""
 
     def _get_request_payload(
@@ -105,7 +116,13 @@ class PatchedChatMiniMax(ChatOpenAI):
         stop: list[str] | None = None,
         **kwargs: Any,
     ) -> dict:
+        original_messages = self._convert_input(input_).to_messages()
         payload = super()._get_request_payload(input_, stop=stop, **kwargs)
+        # MiniMax's documented OpenAI-compatible API takes max_tokens. Stock
+        # ChatOpenAI renames it to OpenAI's newer max_completion_tokens, which
+        # would lose the output bound on both probes and ordinary chat calls.
+        if "max_completion_tokens" in payload:
+            payload["max_tokens"] = payload.pop("max_completion_tokens")
         extra_body = payload.get("extra_body")
         if isinstance(extra_body, dict):
             payload["extra_body"] = {
@@ -115,6 +132,11 @@ class PatchedChatMiniMax(ChatOpenAI):
         else:
             payload["extra_body"] = {"reasoning_split": True}
         self._strip_user_message_names(payload)
+        restore_assistant_payloads(
+            payload.get("messages", []),
+            original_messages,
+            restore_reasoning_content,
+        )
         return payload
 
     @staticmethod
@@ -179,14 +201,21 @@ class PatchedChatMiniMax(ChatOpenAI):
         if logprobs:
             generation_info["logprobs"] = logprobs
 
-        reasoning = _extract_reasoning_text(
+        reasoning_details = _extract_reasoning_text(
             delta.get("reasoning_details"),
             strip_parts=False,
         )
+        reasoning_content = _extract_reasoning_text(
+            delta.get("reasoning_content"),
+            strip_parts=False,
+        )
+        reasoning = reasoning_details
+        if reasoning is None or (isinstance(delta.get("reasoning_details"), list) and not reasoning.strip() and reasoning_content is not None):
+            reasoning = reasoning_content
         if isinstance(message_chunk, AIMessageChunk):
             if usage_metadata:
                 message_chunk.usage_metadata = usage_metadata
-            if reasoning:
+            if reasoning is not None:
                 message_chunk = _with_reasoning_content(
                     message_chunk,
                     reasoning,
@@ -213,15 +242,23 @@ class PatchedChatMiniMax(ChatOpenAI):
             choice = choices[index] if index < len(choices) else {}
             message = generation.message
             if isinstance(message, AIMessage):
+                choice_message = choice.get("message", {}) if isinstance(choice, Mapping) else {}
+                split_reasoning = _extract_reasoning_text(choice_message.get("reasoning_details"))
+                direct_reasoning = _extract_reasoning_text(choice_message.get("reasoning_content"))
+                existing_reasoning = _extract_reasoning_text(message.additional_kwargs.get("reasoning_content"))
+                has_split_reasoning = bool(split_reasoning or direct_reasoning or existing_reasoning)
+
                 content = message.content if isinstance(message.content, str) else None
                 cleaned_content = content
                 inline_reasoning = None
-                if isinstance(content, str):
+                if isinstance(content, str) and not has_split_reasoning:
                     cleaned_content, inline_reasoning = _strip_inline_think_tags(content)
 
-                choice_message = choice.get("message", {}) if isinstance(choice, Mapping) else {}
-                split_reasoning = _extract_reasoning_text(choice_message.get("reasoning_details"))
-                merged_reasoning = _merge_reasoning(split_reasoning, inline_reasoning)
+                merged_reasoning = _merge_reasoning(
+                    split_reasoning,
+                    direct_reasoning,
+                    inline_reasoning,
+                )
 
                 updated_message = message
                 if cleaned_content is not None and cleaned_content != message.content:

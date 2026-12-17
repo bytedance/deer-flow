@@ -8,7 +8,7 @@ access from a model argument or an ambient HTTP request.
 from __future__ import annotations
 
 import logging
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
@@ -26,6 +26,7 @@ async def read_visible_message_page(
     user_id: str | None,
     limit: int,
     before_seq: int | None = None,
+    after_seq: int | None = None,
     message_filter: Callable[[dict[str, Any]], bool] | None = None,
     batch_size: int = 201,
 ) -> tuple[list[dict[str, Any]], bool]:
@@ -34,6 +35,8 @@ async def read_visible_message_page(
     ``message_filter`` may narrow the HTTP-visible transcript (for example to
     user/assistant text), but cannot admit rows excluded by the shared history rules. The caller
     can continue before the first returned row's ``seq`` when ``has_more`` is true.
+    ``after_seq`` bounds the scan from below, so one known row can be read
+    without walking older history.
     No feedback, duration, or other UI-only enrichment is performed here.
     """
     hidden_run_ids = await default_history_hidden_run_ids(run_manager, thread_id, user_id=user_id)
@@ -41,7 +44,7 @@ async def read_visible_message_page(
         thread_id,
         limit=limit,
         before_seq=before_seq,
-        after_seq=None,
+        after_seq=after_seq,
         event_store=event_store,
         user_id=user_id,
         hidden_run_ids=hidden_run_ids,
@@ -67,8 +70,19 @@ def _message_type(message: Any) -> str | None:
     return str(value) if value else None
 
 
-def _is_thread_history_hidden_message_row(row: dict[str, Any]) -> bool:
-    caller = str((row.get("metadata") or {}).get("caller", ""))
+def _is_thread_history_hidden_message_row(row: dict[str, Any], *, thread_id: str | None = None) -> bool:
+    metadata = row.get("metadata")
+    if metadata is None:
+        metadata = {}
+    elif not isinstance(metadata, Mapping):
+        logger.warning(
+            "Ignoring malformed conversation metadata for thread %s at row seq %s: expected a mapping, got %s",
+            thread_id or "<unknown>",
+            row.get("seq", "<unknown>"),
+            type(metadata).__name__,
+        )
+        metadata = {}
+    caller = str(metadata.get("caller", ""))
     return caller.startswith("middleware:") or (caller.startswith("subagent:") and _message_type(row.get("content")) == "ai")
 
 
@@ -107,7 +121,7 @@ async def scan_visible_thread_messages(
                 if before_seq is not None and row["seq"] >= before_seq:
                     reached_before_bound = True
                     break
-                if (not include_middleware and _is_thread_history_hidden_message_row(row)) or row.get("run_id") in hidden_run_ids or (message_filter is not None and not message_filter(row)):
+                if (not include_middleware and _is_thread_history_hidden_message_row(row, thread_id=thread_id)) or row.get("run_id") in hidden_run_ids or (message_filter is not None and not message_filter(row)):
                     continue
                 visible.append(row)
                 if len(visible) == needed:
@@ -134,7 +148,7 @@ async def scan_visible_thread_messages(
             break
         _validate_message_scan_rows(raw, thread_id=thread_id, scan_before=scan_before, scan_after=None)
         for row in reversed(raw):
-            if (not include_middleware and _is_thread_history_hidden_message_row(row)) or row.get("run_id") in hidden_run_ids or (message_filter is not None and not message_filter(row)):
+            if (not include_middleware and _is_thread_history_hidden_message_row(row, thread_id=thread_id)) or row.get("run_id") in hidden_run_ids or (message_filter is not None and not message_filter(row)):
                 continue
             visible_desc.append(row)
             if len(visible_desc) == needed:

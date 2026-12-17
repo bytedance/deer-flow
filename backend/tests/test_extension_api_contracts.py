@@ -10,23 +10,36 @@ from __future__ import annotations
 
 import asyncio
 import dataclasses
+import dis
 import importlib.resources
 import inspect
+from collections.abc import Sequence
+from typing import Any, Protocol
 
 import pytest
 from deerflow_extension_api import (
     API_VERSION,
     AgentBuildContext,
     AgentScope,
+    CapabilityLookup,
+    CapabilityUnavailableError,
     ExtensionData,
     ExtensionInstall,
     ExtensionRegistry,
     ExtensionRuntimeDeps,
     ExtensionService,
+    HostCapabilityError,
     HostPolicySnapshot,
+    InvalidRunEvidenceCursor,
     MiddlewareContributor,
     MiddlewarePlacement,
     Placement,
+    RunEventPage,
+    RunEventStoreRegistry,
+    RunEventView,
+    RunEvidenceReader,
+    RunPage,
+    RunStatusView,
     SystemModelCallObserver,
     SystemModelRequest,
     SystemModelResult,
@@ -34,7 +47,10 @@ from deerflow_extension_api import (
     TaskInfo,
     TaskLifecycleContributor,
     TaskOutcome,
+    TestRegistry,
     extension,
+    lookup_capability,
+    require_capability,
 )
 from deerflow_extension_api.runtime_bridge import (
     EXTENSION_TASK_STORE_KEY,
@@ -71,6 +87,10 @@ def test_middleware_placement_defaults():
         SystemModelRequest,
         SystemModelResult,
         MiddlewarePlacement,
+        RunEventPage,
+        RunEventView,
+        RunPage,
+        RunStatusView,
     ],
 )
 def test_every_dataclass_is_frozen(cls):
@@ -113,30 +133,131 @@ def test_agent_build_context_optional_fields_keep_their_defaults():
     assert isinstance(ctx.policy, HostPolicySnapshot)
 
 
-@pytest.mark.parametrize(
-    "protocol",
-    [
-        ExtensionRegistry,
-        ExtensionService,
-        MiddlewareContributor,
-        TaskLifecycleContributor,
-        SystemModelCallObserver,
-    ],
-)
-def test_every_protocol_method_has_a_default_implementation(protocol):
-    """Adding a method to a Protocol is only additive when it has a default.
+def _dummy_args_for_protocol_method(func):
+    sig = inspect.signature(func)
+    kwargs = {}
+    positional = []
+    sample_by_name = {
+        "app_store": ExtensionData("app"),
+        "task_store": ExtensionData("task-1"),
+        "ctx": AgentBuildContext(scope=AgentScope.LEAD),
+        "info": TaskInfo(task_id="t", run_id="r", thread_id="th", kind="lead"),
+        "outcome": TaskOutcome.COMPLETED,
+        "kind": SystemOperationKind.GOAL,
+        "request": SystemModelRequest(messages=("prompt",)),
+        "result": SystemModelResult(response="ok", duration_ms=1.0),
+        "deps": ExtensionRuntimeDeps(),
+        "cursor": None,
+        "limit": 10,
+        "thread_id": "th",
+        "run_id": "r",
+        "after_seq": None,
+        "name": "demo",
+        "routers": (),
+    }
+    for idx, (pname, param) in enumerate(sig.parameters.items()):
+        if idx == 0:
+            continue  # self
+        val = sample_by_name.get(pname, object())
+        if param.kind == inspect.Parameter.KEYWORD_ONLY:
+            kwargs[pname] = val
+        elif param.kind in (
+            inspect.Parameter.POSITIONAL_ONLY,
+            inspect.Parameter.POSITIONAL_OR_KEYWORD,
+        ):
+            positional.append(val)
+    return positional, kwargs
 
-    Without this, shipping a new contract method breaks every already-released
-    extension that does not implement it.
-    """
+
+def _assert_protocol_has_defaults(protocol: type, *, expects_not_implemented: bool = False) -> None:
+    """Invoke every public Protocol method on a bare instance and verify its documented default."""
+
+    class _Bare:
+        pass
+
+    bare = _Bare()
     checked = 0
     for name, member in vars(protocol).items():
         if name.startswith("_") or not inspect.isfunction(member):
             continue
         checked += 1
-        body = inspect.getsource(member).split("\n", 1)[1]
-        assert "return" in body, f"{protocol.__name__}.{name} has no default implementation. Adding a contract method is only additive when it returns a default; otherwise every already-released extension breaks on upgrade."
+        sig = inspect.signature(member)
+        ret_ann = sig.return_annotation
+        pos_args, kw_args = _dummy_args_for_protocol_method(member)
+
+        if expects_not_implemented:
+            with pytest.raises(NotImplementedError):
+                if inspect.iscoroutinefunction(member):
+                    asyncio.run(member(bare, *pos_args, **kw_args))
+                else:
+                    member(bare, *pos_args, **kw_args)
+            continue
+
+        result = asyncio.run(member(bare, *pos_args, **kw_args)) if inspect.iscoroutinefunction(member) else member(bare, *pos_args, **kw_args)
+
+        if ret_ann in ("bool", bool):
+            assert result is False, f"{protocol.__name__}.{name} must default to False (got {result!r}); an unimplemented `...` stub implicitly returns None"
+        elif (isinstance(ret_ann, str) and ret_ann.startswith("Sequence[")) or ret_ann is Sequence:
+            assert isinstance(result, Sequence) and not isinstance(result, str | bytes) and tuple(result) == (), f"{protocol.__name__}.{name} must default to an empty sequence (got {result!r})"
+        elif ret_ann in ("None", None) or (isinstance(ret_ann, str) and ret_ann.endswith(" | None")):
+            assert result is None, f"{protocol.__name__}.{name} must return None (got {result!r})"
+            ret_spans = [(ins.positions.end_col_offset or 0) - (ins.positions.col_offset or 0) for ins in dis.get_instructions(member) if ins.opname in ("RETURN_VALUE", "RETURN_CONST") and ins.positions is not None]
+            assert ret_spans and all(span not in (0, 3) for span in ret_spans), f"{protocol.__name__}.{name} uses an unimplemented `...` stub instead of an explicit `return None` default"
+        else:
+            raise AssertionError(f"Unhandled return annotation {ret_ann!r} on {protocol.__name__}.{name}; assert its contract-specific default explicitly")
+
     assert checked > 0, f"{protocol.__name__} declared no methods to check"
+
+
+@pytest.mark.parametrize(
+    "protocol",
+    [
+        CapabilityLookup,
+        ExtensionRegistry,
+        ExtensionService,
+        MiddlewareContributor,
+        RunEventStoreRegistry,
+        RunEvidenceReader,
+        TaskLifecycleContributor,
+        SystemModelCallObserver,
+    ],
+)
+def test_every_protocol_method_has_a_default_implementation(protocol):
+    """Adding a method to a Protocol is only additive when it carries a concrete default."""
+    _assert_protocol_has_defaults(protocol, expects_not_implemented=(protocol is RunEvidenceReader))
+
+
+def test_protocol_default_guard_rejects_unimplemented_ellipsis_stubs():
+    """Verify the default-implementation guard catches `...` stubs across bool, sequence, void, and reader contracts."""
+
+    class _StubBoolProtocol(Protocol):
+        def knowledge_provider(self, name: str, provider: Any) -> bool: ...
+
+    class _StubSequenceProtocol(Protocol):
+        def contribute_middlewares(self) -> Sequence[Any]: ...
+
+    class _StubInlineVoidProtocol(Protocol):
+        def on_event(self) -> None: ...
+
+    class _StubMultilineVoidProtocol(Protocol):
+        async def start(self) -> None:
+            """Unimplemented async hook stub."""
+            ...
+
+    class _StubReaderProtocol(Protocol):
+        def get_run(self, run_id: str) -> Any: ...
+
+    for broken_proto in (
+        _StubBoolProtocol,
+        _StubSequenceProtocol,
+        _StubInlineVoidProtocol,
+        _StubMultilineVoidProtocol,
+    ):
+        with pytest.raises(AssertionError):
+            _assert_protocol_has_defaults(broken_proto)
+
+    with pytest.raises(pytest.fail.Exception):
+        _assert_protocol_has_defaults(_StubReaderProtocol, expects_not_implemented=True)
 
 
 def test_contributor_defaults_return_empty():
@@ -203,14 +324,44 @@ def test_gateway_contribution_points_are_part_of_the_public_surface():
     import deerflow_extension_api
 
     for name in (
+        "CapabilityLookup",
+        "CapabilityUnavailableError",
+        "RunEventStoreRegistry",
+        "TestRegistry",
+        "lookup_capability",
+        "require_capability",
         "ExtensionRuntimeDeps",
         "ExtensionService",
+        "InvalidRunEvidenceCursor",
+        "RunEvidenceReader",
+        "RunEventPage",
+        "RunPage",
     ):
         assert name in deerflow_extension_api.__all__
         assert hasattr(deerflow_extension_api, name)
     assert callable(ExtensionRegistry.service)
     assert callable(ExtensionRegistry.routers)
     assert not hasattr(deerflow_extension_api, "RouterContributor")
+
+
+def test_run_evidence_pages_are_immutable_and_empty_by_default():
+    assert issubclass(InvalidRunEvidenceCursor, ValueError)
+    assert RunPage().items == ()
+    assert RunPage().next_cursor is None
+    assert RunPage().has_more is False
+    assert RunEventPage().items == ()
+    assert RunEventPage().next_after_seq is None
+
+
+def test_bare_run_evidence_reader_fails_explicitly_instead_of_looking_caught_up():
+    class _Bare:
+        pass
+
+    async def invoke():
+        with pytest.raises(NotImplementedError):
+            await RunEvidenceReader.list_changed_runs(_Bare(), cursor=None, limit=10)
+
+    asyncio.run(invoke())
 
 
 def test_task_store_from_runtime_reads_the_host_key():
@@ -304,8 +455,128 @@ def test_runtime_api_version_matches_the_installed_contract_package():
     """Every additive contract slice bumps both gates together."""
     from importlib.metadata import version
 
-    assert API_VERSION == "0.2.0"
+    assert API_VERSION == "0.2.15"
     assert API_VERSION == version("deerflow-extension-api")
+
+
+def test_registry_protocol_run_event_store_defaults_to_false():
+    from deerflow_extension_api import ExtensionRegistry, RunEventStoreFactory
+
+    class _Minimal(ExtensionRegistry):
+        pass
+
+    factory: RunEventStoreFactory = lambda config: object()  # noqa: E731
+    assert _Minimal().run_event_store("custom", factory) is False
+
+
+def test_standalone_registry_gets_no_run_event_store_default():
+    """The default reaches only subclasses: a structural registry written against an earlier contract stops matching."""
+    from deerflow_extension_api import ExtensionRegistry
+
+    earlier_methods = {name: (lambda self, *args: None) for name in vars(ExtensionRegistry) if not name.startswith("_") and name != "run_event_store"}
+    standalone = type("Standalone", (), earlier_methods)()
+
+    assert not isinstance(standalone, ExtensionRegistry)
+    assert not hasattr(standalone, "run_event_store")
+
+    current = type("Current", (), {**earlier_methods, "run_event_store": lambda self, name, factory: False})()
+    assert isinstance(current, ExtensionRegistry)
+
+
+def test_lookup_preserves_structural_registries_without_inferring_support_from_legacy_hooks():
+    # Freeze the 0.2.14 surface independently of future changes to the protocol.
+    methods = (
+        "plugin",
+        "knowledge_provider",
+        "workspace_search",
+        "run_event_store",
+        "middlewares",
+        "task_lifecycle",
+        "system_model_observer",
+        "agent_assembly_observer",
+        "context_compaction_observer",
+        "service",
+        "routers",
+    )
+    legacy = type("Legacy", (), {name: lambda self, *args: None for name in methods})()
+    assert isinstance(legacy, ExtensionRegistry)
+    assert isinstance(legacy, RunEventStoreRegistry)
+    assert not isinstance(legacy, CapabilityLookup)
+    assert lookup_capability(legacy, RunEventStoreRegistry) is None
+    with pytest.raises(CapabilityUnavailableError, match="RunEventStoreRegistry"):
+        require_capability(legacy, RunEventStoreRegistry)
+
+
+def test_lookup_ignores_an_unrelated_data_attribute():
+    class Legacy:
+        capability = "storage"
+
+    assert lookup_capability(Legacy(), RunEventStoreRegistry) is None
+
+
+def test_lookup_rejects_a_mismatched_handle_instead_of_reporting_absence():
+    class BrokenHost:
+        def capability(self, capability_type):
+            return object()
+
+    with pytest.raises(TypeError, match="object.*RunEventStoreRegistry"):
+        require_capability(BrokenHost(), RunEventStoreRegistry)
+
+
+def test_registry_double_offers_no_capabilities_by_default():
+    registry = TestRegistry()
+    assert isinstance(registry, ExtensionRegistry)
+    assert isinstance(registry, CapabilityLookup)
+    assert registry.run_event_store("demo", str) is False
+    assert lookup_capability(registry, RunEventStoreRegistry) is None
+    with pytest.raises(CapabilityUnavailableError, match="RunEventStoreRegistry") as exc:
+        require_capability(registry, RunEventStoreRegistry)
+    assert isinstance(exc.value, HostCapabilityError)
+    assert exc.value.code == "CAPABILITY_UNAVAILABLE"
+
+
+def test_registry_double_records_services_and_shares_store_registrations_with_the_legacy_hook():
+    class Recovery(ExtensionService):
+        pass
+
+    registry = TestRegistry(run_event_stores=True)
+    service = Recovery()
+    registry.service(service)
+    stores = require_capability(registry, RunEventStoreRegistry)
+    assert stores.run_event_store("demo", str) is True
+    with pytest.raises(ValueError, match="Duplicate.*demo"):
+        registry.run_event_store("demo", int)
+    assert registry.services == [service]
+    assert registry.run_event_store_factories == {"demo": str}
+
+
+def test_registry_double_can_supply_a_custom_capability():
+    class RejectingStores:
+        def run_event_store(self, name, factory):
+            raise ValueError(f"Reserved name: {name}")
+
+    registry = TestRegistry()
+    registry.provide(RunEventStoreRegistry, RejectingStores())
+    stores = require_capability(registry, RunEventStoreRegistry)
+    with pytest.raises(ValueError, match="Reserved name: demo"):
+        stores.run_event_store("demo", str)
+    assert registry.run_event_store_factories == {}
+
+
+def test_registry_double_works_with_only_the_contract_package_and_stdlib():
+    import subprocess
+    import sys
+    from pathlib import Path
+
+    package = Path(__file__).parent.parent / "packages" / "extension-api"
+    script = """
+import sys
+sys.path.insert(0, sys.argv[1])
+from deerflow_extension_api import RunEventStoreRegistry, TestRegistry, require_capability
+stores = require_capability(TestRegistry(run_event_stores=True), RunEventStoreRegistry)
+stores.run_event_store("demo", str)
+"""
+    subprocess.run([sys.executable, "-I", "-S", "-c", script, str(package)], check=True)
 
 
 def test_extension_service_contract_is_public_and_defaults_to_noop():
@@ -316,5 +587,6 @@ def test_extension_service_contract_is_public_and_defaults_to_noop():
 
     assert deps.app_store is None
     assert deps.session_factory is None
+    assert deps.run_evidence_reader is None
     assert asyncio.run(ExtensionService.start(_Bare(), deps)) is None
     assert asyncio.run(ExtensionService.stop(_Bare())) is None

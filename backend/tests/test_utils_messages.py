@@ -10,6 +10,7 @@ from __future__ import annotations
 
 from types import SimpleNamespace
 
+import pytest
 from langchain_core.messages import HumanMessage
 
 from deerflow.utils.messages import ORIGINAL_USER_CONTENT_KEY, message_content_to_text, message_to_text, restore_original_human_message
@@ -74,6 +75,19 @@ def test_message_content_to_text_still_joins_with_newline():
     assert message_content_to_text(["a", {"text": "b"}]) == "a\nb"
 
 
+def test_message_content_to_text_none_content_is_empty_not_literal_none():
+    # Content-less messages (tool-call-only turns, ``model_copy(update={"content": None})``
+    # rewrites) must yield empty text: ``str(None)`` is the truthy literal ``"None"``, which
+    # survives the ``text if text else ...`` fallbacks in the subagent executor and archive.
+    assert message_content_to_text(None) == ""
+    assert message_content_to_text(None) == message_to_text(SimpleNamespace(content=None))
+
+
+@pytest.mark.parametrize("content, expected", [("None", "None"), (0, "0"), (False, "False")])
+def test_message_content_to_text_preserves_non_none_values(content, expected):
+    assert message_content_to_text(content) == expected
+
+
 # ---------- restore_original_human_message ----------
 
 
@@ -101,10 +115,12 @@ def test_restore_original_human_message_restores_string_without_mutating_model_c
 def test_restore_original_human_message_preserves_mixed_non_text_blocks_in_order():
     image = {"type": "image_url", "image_url": {"url": "data:image/png;base64,abc"}}
     file_block = {"type": "file", "file_id": "file-1"}
+    document = {"type": "text-plain", "mime_type": "text/plain", "text": "document body"}
     wrapped = HumanMessage(
         content=[
             image,
-            {"type": "text", "text": "--- BEGIN USER INPUT ---\ncompare\n--- END USER INPUT ---"},
+            document,
+            {"type": "input_text", "text": "--- BEGIN USER INPUT ---\ncompare\n--- END USER INPUT ---"},
             file_block,
         ],
         additional_kwargs={ORIGINAL_USER_CONTENT_KEY: "compare", "metadata": {"source": "user"}},
@@ -112,9 +128,9 @@ def test_restore_original_human_message_preserves_mixed_non_text_blocks_in_order
 
     restored = restore_original_human_message(wrapped)
 
-    assert restored.content == [image, {"type": "text", "text": "compare"}, file_block]
+    assert restored.content == [image, document, {"type": "text", "text": "compare"}, file_block]
     assert restored.additional_kwargs == {"metadata": {"source": "user"}}
-    assert wrapped.content[1]["text"].startswith("--- BEGIN USER INPUT ---")
+    assert wrapped.content[2]["text"].startswith("--- BEGIN USER INPUT ---")
 
     assert restored.content[0] is not wrapped.content[0]
     assert restored.content[0]["image_url"] is not wrapped.content[0]["image_url"]
@@ -125,6 +141,29 @@ def test_restore_original_human_message_preserves_mixed_non_text_blocks_in_order
 
     assert wrapped.content[0]["image_url"]["url"] == "data:image/png;base64,abc"
     assert wrapped.additional_kwargs["metadata"]["source"] == "user"
+
+
+@pytest.mark.parametrize("preamble", ["current_uploads", "uploaded_files"])
+def test_restore_legacy_upload_history_keeps_only_captions_editable(preamble):
+    image = {"type": "image_url", "image_url": {"url": "data:image/png;base64,abc"}}
+    document = {"type": "text-plain", "text": "document body"}
+    wrapped = HumanMessage(
+        content=[
+            {"type": "text", "text": f"<{preamble}>report.txt</{preamble}>\n\n"},
+            {"type": "input_text", "text": " caption A"},
+            image,
+            document,
+            {"type": "text", "text": "caption B\n"},
+        ],
+        additional_kwargs={ORIGINAL_USER_CONTENT_KEY: " caption A\ndocument body\ncaption B\n"},
+    )
+
+    assert restore_original_human_message(wrapped).content == [
+        {"type": "text", "text": " caption A"},
+        image,
+        document,
+        {"type": "text", "text": "caption B\n"},
+    ]
 
 
 def test_restore_original_human_message_without_original_metadata_is_unchanged():

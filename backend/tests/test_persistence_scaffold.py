@@ -115,6 +115,21 @@ class TestDatabaseConfig:
         assert "deerflow" not in url.replace("/db", "")
         assert url.startswith("postgresql+asyncpg://")
 
+    def test_sync_postgres_url_uses_configured_schema(self):
+        c = DatabaseConfig(backend="postgres", postgres_url="postgresql://u:p@h:5432/db", postgres_schema="deerflow")
+        url = c.app_sync_sqlalchemy_url
+        assert url.startswith("postgresql+psycopg://")
+        assert "options=-c%20search_path%3Ddeerflow" in url
+
+    def test_sync_postgres_url_preserves_existing_libpq_options(self):
+        c = DatabaseConfig(
+            backend="postgres",
+            postgres_url="postgresql://u:p@h:5432/db?options=-c%20statement_timeout%3D5000",
+            postgres_schema="deerflow",
+        )
+        url = c.app_sync_sqlalchemy_url
+        assert "options=-c%20statement_timeout%3D5000%20-c%20search_path%3Ddeerflow" in url
+
 
 # -- MemoryRunStore --
 
@@ -266,19 +281,24 @@ class TestMemoryRunStore:
 
     @pytest.mark.anyio
     async def test_aggregate_tokens_by_thread_matches_full_scan_reference(self, store):
+        from deerflow.runtime.runs.store.base import SETTLED_TOKEN_RUN_STATUSES
+
         plan = [
             ("r0", "t1", "success", "m-a", 10),
             ("r1", "t1", "error", "m-b", 20),
-            ("r2", "t1", "running", "m-a", 7),
-            ("r3", "t2", "success", "m-a", 999),
-            ("r4", "t1", "pending", "m-a", 3),
+            ("r2", "t1", "interrupted", "m-a", 12),
+            ("r3", "t1", "timeout", "m-c", 8),
+            ("r4", "t1", "waiting_for_input", "m-b", 5),
+            ("r5", "t1", "running", "m-a", 7),
+            ("r6", "t2", "success", "m-a", 999),
+            ("r7", "t1", "pending", "m-a", 3),
         ]
         for run_id, thread_id, status, model, tokens in plan:
             await store.put(run_id, thread_id=thread_id)
             await store.update_run_completion(run_id, status=status, model_name=model, total_tokens=tokens)
 
         def _reference(thread_id, include_active):
-            statuses = ("success", "error", "running") if include_active else ("success", "error")
+            statuses = (*SETTLED_TOKEN_RUN_STATUSES, "running") if include_active else SETTLED_TOKEN_RUN_STATUSES
             completed = [r for r in store._runs.values() if r["thread_id"] == thread_id and r.get("status") in statuses]
             return len(completed), sum(r.get("total_tokens", 0) for r in completed)
 

@@ -1,7 +1,6 @@
 import type { Message } from "@langchain/langgraph-sdk";
 import {
   CheckIcon,
-  FileIcon,
   Loader2Icon,
   PencilIcon,
   ThumbsDownIcon,
@@ -11,6 +10,7 @@ import {
 import {
   memo,
   useCallback,
+  useId,
   useMemo,
   useState,
   type ImgHTMLAttributes,
@@ -22,11 +22,6 @@ import {
   MessageContent as AIElementMessageContent,
   MessageToolbar,
 } from "@/components/ai-elements/message";
-import {
-  Reasoning,
-  ReasoningTrigger,
-} from "@/components/ai-elements/reasoning";
-import { Shimmer } from "@/components/ai-elements/shimmer";
 import { Task, TaskTrigger } from "@/components/ai-elements/task";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -40,12 +35,32 @@ import {
   resolveArtifactURL,
   resolveMessageImageURL,
 } from "@/core/artifacts/utils";
-import { extractCitationSources } from "@/core/citations/sources";
+import {
+  type RetrievalSource,
+  extractCitationSources,
+} from "@/core/citations/sources";
+import { readConversationReferences } from "@/core/conversation-references";
+import {
+  buildWorkerReferenceMetadata,
+  keepEditedWorkerMentionsAsText,
+  readWorkerReferences,
+  removeEditedWorkerReference,
+  selectableWorkerReferences,
+  selectEditedWorkerReference,
+  shiftWorkerReferenceSpans,
+  type WorkerReference,
+  startWorkerReferenceEdit,
+  updateWorkerReferenceEdit,
+  workerIdLabel,
+  type WorkerReferenceEdit,
+  type WorkerReferencePayload,
+} from "@/core/coordination/references";
 import { useI18n } from "@/core/i18n/hooks";
 import {
   extractContentFromMessage,
   extractReasoningContentFromMessage,
   getMessageCopyData,
+  getMessageEditText,
   parseUploadedFiles,
   stripUploadedFilesTag,
   type FileInMessage,
@@ -56,18 +71,30 @@ import {
   resolveSlashSkillDisplay,
 } from "@/core/skills";
 import { useSkills } from "@/core/skills/hooks";
-import { SafeReasoningContent } from "@/core/streamdown/components";
+import { pathOfThread } from "@/core/threads/utils";
+import { isIMEComposing } from "@/lib/ime";
 import { cn } from "@/lib/utils";
 
+import { useArtifacts } from "../artifacts/context";
 import { WorkspaceChangeBadge } from "../changes";
 import { CitationSourcesPanel } from "../citations/citation-sources-panel";
+import { KnowledgeSourcesPanel } from "../citations/knowledge-source";
+import { ConversationReferenceChip } from "../conversation-references/conversation-reference-chip";
+import { WorkerReferenceChip } from "../coordination/worker-reference-chip";
 import { CopyButton } from "../copy-button";
+import { FileName } from "../file-name";
+import { FileTypeIcon } from "../file-type-icon";
 import { ReferenceAttachmentSummary } from "../sidecar/reference-attachments";
 import { SlashSkillChip } from "../slash-skill-chip";
 import { Tooltip } from "../tooltip";
 
+import { KnowledgeScopeSummary } from "./knowledge-scope-summary";
 import { MarkdownContent } from "./markdown-content";
-import { createMarkdownLinkComponent } from "./markdown-link";
+import {
+  createMarkdownLinkComponent,
+  MessageArtifactPathsContext,
+} from "./markdown-link";
+import { MessageReasoning } from "./message-reasoning";
 
 function FeedbackButtons({
   threadId,
@@ -136,6 +163,104 @@ function FeedbackButtons({
   );
 }
 
+function EditWorkerReferences({
+  edit,
+  originalWorkers,
+  disabled,
+  onChange,
+}: {
+  edit: WorkerReferenceEdit;
+  originalWorkers: WorkerReference[];
+  disabled: boolean;
+  onChange: (edit: WorkerReferenceEdit) => void;
+}) {
+  const { t } = useI18n();
+  const options = selectableWorkerReferences(edit, originalWorkers);
+  const label = (ref: WorkerReference) => {
+    const title = ref.title || t.pages.untitled;
+    const sameTitle = originalWorkers.filter(
+      (other) => other.taskId !== ref.taskId && other.title === ref.title,
+    );
+    if (!sameTitle.length) return title;
+    const id = workerIdLabel(
+      ref.taskId,
+      sameTitle.map((other) => other.taskId),
+    );
+    return `${title} (${id})`;
+  };
+  return (
+    <>
+      {edit.references.length > 0 && (
+        <div
+          aria-label={t.inputBox.referencedWorkers}
+          role="group"
+          className="flex flex-wrap gap-1"
+        >
+          {edit.references.map((ref) => (
+            <Button
+              key={ref.taskId}
+              type="button"
+              size="sm"
+              variant="secondary"
+              disabled={disabled}
+              aria-label={t.inputBox.removeEditedWorker(label(ref))}
+              onClick={() =>
+                onChange(removeEditedWorkerReference(edit, ref.taskId))
+              }
+            >
+              {label(ref)}
+              <XIcon className="size-3" />
+            </Button>
+          ))}
+        </div>
+      )}
+      {edit.ambiguous.length > 0 && (
+        <p role="alert" className="text-sm">
+          {t.inputBox.reselectEditedWorkers}
+        </p>
+      )}
+      {(options.length > 0 || edit.ambiguous.length > 0) && (
+        <div className="flex flex-wrap gap-1">
+          {options.map(({ reference, span, occurrence }) => (
+            <Button
+              key={`${reference.taskId}:${span?.start ?? "detached"}:${span?.end ?? ""}`}
+              type="button"
+              size="sm"
+              variant="outline"
+              disabled={disabled}
+              onClick={() =>
+                onChange(
+                  selectEditedWorkerReference(
+                    edit,
+                    reference,
+                    span,
+                    originalWorkers,
+                  ),
+                )
+              }
+            >
+              {occurrence === undefined
+                ? t.inputBox.addEditedWorker(label(reference))
+                : t.inputBox.addEditedWorkerAt(label(reference), occurrence)}
+            </Button>
+          ))}
+          {edit.ambiguous.length > 0 && (
+            <Button
+              type="button"
+              size="sm"
+              variant="ghost"
+              disabled={disabled}
+              onClick={() => onChange(keepEditedWorkerMentionsAsText(edit))}
+            >
+              {t.inputBox.keepWorkerMentionsAsText}
+            </Button>
+          )}
+        </div>
+      )}
+    </>
+  );
+}
+
 export function MessageListItem({
   className,
   message,
@@ -144,9 +269,12 @@ export function MessageListItem({
   runId,
   threadId,
   artifactPaths = [],
+  knowledgeSources = [],
   showCopyButton = true,
   showWorkspaceChanges = false,
+  durationSeconds,
   canEdit = false,
+  editLockedByGoal = false,
   isEditPending = false,
   onEditAndRegenerate,
 }: {
@@ -155,62 +283,79 @@ export function MessageListItem({
   isLoading?: boolean;
   threadId: string;
   artifactPaths?: readonly string[];
+  knowledgeSources?: readonly RetrievalSource[];
   feedback?: FeedbackData | null;
   runId?: string;
   showCopyButton?: boolean;
   showWorkspaceChanges?: boolean;
+  durationSeconds?: number;
   canEdit?: boolean;
+  /** Edit would be allowed but for an active goal: show the pencil locked. */
+  editLockedByGoal?: boolean;
   isEditPending?: boolean;
-  onEditAndRegenerate?: (replacementText: string) => void | Promise<boolean>;
+  onEditAndRegenerate?: (
+    replacementText: string,
+    workerReferences?: WorkerReferencePayload[],
+  ) => void | Promise<boolean>;
 }) {
   const { t } = useI18n();
+  const editLockedId = useId();
   const isHuman = message.type === "human";
-  // One derivation serves both editing and the toolbar, and only runs when
-  // either consumer can use it: assistant rows never render this toolbar
-  // (the sole call site passes showCopyButton only for non-assistant rows)
-  // and the toolbar stays unrendered while loading — matching the guard the
-  // pre-memo call sat behind instead of deriving for every settled row.
   const copyData = useMemo(
-    () =>
-      isHuman || (!isLoading && showCopyButton)
-        ? (getMessageCopyData(message) ?? "")
-        : "",
-    [isHuman, isLoading, showCopyButton, message],
+    () => (!isLoading && showCopyButton ? getMessageCopyData(message) : ""),
+    [isLoading, showCopyButton, message],
   );
-  const editableText = isHuman ? copyData : "";
-  const [isEditing, setIsEditing] = useState(false);
-  const [draft, setDraft] = useState("");
+  const editableText = useMemo(
+    () => (isHuman ? getMessageEditText(message) : ""),
+    [isHuman, message],
+  );
+  const originalWorkers = useMemo(
+    () => readWorkerReferences(message.additional_kwargs, editableText),
+    [message.additional_kwargs, editableText],
+  );
+  const [edit, setEdit] = useState<{
+    draft: string;
+    workers: WorkerReferenceEdit;
+  } | null>(null);
   const [isSubmittingEdit, setIsSubmittingEdit] = useState(false);
-  const trimmedDraft = draft.trim();
+  const trimmedDraft = edit?.workers.text ?? "";
+  const editDisabled = isEditPending || isSubmittingEdit;
   const editSubmitDisabled =
-    isEditPending ||
-    isSubmittingEdit ||
-    trimmedDraft.length === 0 ||
-    trimmedDraft === editableText.trim();
+    editDisabled || !trimmedDraft || Boolean(edit?.workers.ambiguous.length);
 
   const startEditing = useCallback(() => {
-    setDraft(editableText);
-    setIsEditing(true);
-  }, [editableText]);
-  const cancelEditing = useCallback(() => {
-    setIsEditing(false);
-    setDraft("");
-  }, []);
+    const text = editableText.trim();
+    const leading = editableText.length - editableText.trimStart().length;
+    setEdit({
+      draft: editableText,
+      workers: startWorkerReferenceEdit(
+        text,
+        shiftWorkerReferenceSpans(originalWorkers, text, -leading),
+      ),
+    });
+  }, [editableText, originalWorkers]);
+  const cancelEditing = useCallback(() => setEdit(null), []);
   const submitEdit = useCallback(async () => {
-    if (editSubmitDisabled || !onEditAndRegenerate) {
-      return;
-    }
+    if (editSubmitDisabled || !edit || !onEditAndRegenerate) return;
     setIsSubmittingEdit(true);
     try {
-      const result = await onEditAndRegenerate(trimmedDraft);
-      if (result !== false) {
-        setIsEditing(false);
-        setDraft("");
-      }
+      const result = originalWorkers.length
+        ? await onEditAndRegenerate(
+            trimmedDraft,
+            buildWorkerReferenceMetadata(edit.workers.references),
+          )
+        : await onEditAndRegenerate(trimmedDraft);
+      if (result !== false) setEdit(null);
     } finally {
       setIsSubmittingEdit(false);
     }
-  }, [editSubmitDisabled, onEditAndRegenerate, trimmedDraft]);
+  }, [
+    edit,
+    editSubmitDisabled,
+    onEditAndRegenerate,
+    originalWorkers.length,
+    trimmedDraft,
+  ]);
 
   return (
     <AIElementMessage
@@ -220,19 +365,43 @@ export function MessageListItem({
       <MessageContent
         className={isHuman ? "w-fit" : "w-full"}
         message={message}
+        workerReferences={originalWorkers}
         isLoading={isLoading}
         threadId={threadId}
         artifactPaths={artifactPaths}
+        knowledgeSources={knowledgeSources}
         runId={runId}
         showWorkspaceChanges={showWorkspaceChanges}
+        durationSeconds={durationSeconds}
         editState={
-          isHuman && isEditing
+          isHuman && edit
             ? {
-                draft,
-                disabled: isEditPending || isSubmittingEdit,
+                draft: edit.draft,
+                disabled: editDisabled,
                 submitDisabled: editSubmitDisabled,
                 onCancel: cancelEditing,
-                onDraftChange: setDraft,
+                onDraftChange: (draft) =>
+                  setEdit(
+                    (current) =>
+                      current && {
+                        draft,
+                        workers: updateWorkerReferenceEdit(
+                          current.workers,
+                          draft.trim(),
+                          originalWorkers,
+                        ),
+                      },
+                  ),
+                workerChoices: originalWorkers.length ? (
+                  <EditWorkerReferences
+                    edit={edit.workers}
+                    originalWorkers={originalWorkers}
+                    disabled={editDisabled}
+                    onChange={(workers) =>
+                      setEdit((current) => current && { ...current, workers })
+                    }
+                  />
+                ) : null,
                 onSubmit: submitEdit,
               }
             : undefined
@@ -244,12 +413,14 @@ export function MessageListItem({
             isHuman
               ? "absolute right-0 -bottom-9 left-0 justify-end"
               : "absolute right-0 bottom-0 left-0",
-            "z-20 opacity-0 transition-opacity delay-200 duration-300 group-hover/conversation-message:opacity-100",
+            // focus-within: a keyboard user tabbing to a button sees it.
+            "z-20 opacity-0 transition-opacity delay-200 duration-300 group-hover/conversation-message:opacity-100 focus-within:opacity-100",
           )}
+          data-testid="message-toolbar"
         >
           <div className="pointer-events-auto flex gap-1">
             <CopyButton clipboardData={copyData} />
-            {canEdit && isHuman && onEditAndRegenerate && !isEditing && (
+            {canEdit && isHuman && onEditAndRegenerate && !edit && (
               <Tooltip content={t.common.editAndRerun}>
                 <Button
                   aria-label={t.common.editAndRerun}
@@ -259,10 +430,36 @@ export function MessageListItem({
                   disabled={isEditPending || isSubmittingEdit}
                   onClick={startEditing}
                 >
-                  <PencilIcon className="size-3" />
+                  <PencilIcon className="size-4" />
                 </Button>
               </Tooltip>
             )}
+            {!canEdit &&
+              editLockedByGoal &&
+              isHuman &&
+              onEditAndRegenerate &&
+              !edit && (
+                <>
+                  <Tooltip content={t.inputBox.goalBar.editLocked}>
+                    <Button
+                      aria-label={t.common.editAndRerun}
+                      aria-disabled="true"
+                      aria-describedby={editLockedId}
+                      className="aria-disabled:cursor-not-allowed"
+                      size="icon-sm"
+                      type="button"
+                      variant="ghost"
+                      data-testid="message-edit-locked"
+                    >
+                      {/* Dim only the icon so the focus ring stays at full strength. */}
+                      <PencilIcon className="size-4 opacity-50" />
+                    </Button>
+                  </Tooltip>
+                  <span id={editLockedId} className="sr-only">
+                    {t.inputBox.goalBar.editLocked}
+                  </span>
+                </>
+              )}
             {feedback !== undefined && runId && threadId && (
               <FeedbackButtons
                 threadId={threadId}
@@ -370,40 +567,38 @@ function HumanSlashSkillText({ content }: { content: string }) {
 function MessageContent_({
   className,
   message,
+  workerReferences,
   isLoading = false,
   threadId,
   artifactPaths,
+  knowledgeSources = [],
   runId,
   showWorkspaceChanges = false,
+  durationSeconds,
   editState,
 }: {
   className?: string;
   message: Message;
+  workerReferences: WorkerReference[];
   isLoading?: boolean;
   threadId: string;
   artifactPaths: readonly string[];
+  knowledgeSources?: readonly RetrievalSource[];
   runId?: string;
   showWorkspaceChanges?: boolean;
+  durationSeconds?: number;
   editState?: {
     draft: string;
     disabled: boolean;
     submitDisabled: boolean;
     onCancel: () => void;
     onDraftChange: (value: string) => void;
+    workerChoices: React.ReactNode;
     onSubmit: () => void | Promise<void>;
   };
 }) {
   const { t } = useI18n();
   const isHuman = message.type === "human";
-  const getReasoningMessage = useCallback(
-    (isStreaming: boolean) =>
-      isStreaming ? (
-        <Shimmer duration={1}>{t.runDuration.reasoning}</Shimmer>
-      ) : (
-        t.runDuration.reasoning
-      ),
-    [t.runDuration.reasoning],
-  );
   const components = useMemo(
     () => ({
       img: (props: ImgHTMLAttributes<HTMLImageElement>) => (
@@ -414,9 +609,9 @@ function MessageContent_({
           maxWidth="90%"
         />
       ),
-      a: createMarkdownLinkComponent(threadId),
+      a: createMarkdownLinkComponent(threadId, knowledgeSources),
     }),
-    [artifactPaths, threadId],
+    [artifactPaths, threadId, knowledgeSources],
   );
 
   const rawContent = extractContentFromMessage(message);
@@ -451,6 +646,10 @@ function MessageContent_({
       ),
     [message.additional_kwargs],
   );
+  const conversationReferences = useMemo(
+    () => readConversationReferences(message.additional_kwargs),
+    [message.additional_kwargs],
+  );
 
   const contentToDisplay = useMemo(() => {
     if (isHuman) {
@@ -459,8 +658,9 @@ function MessageContent_({
     return rawContent ?? "";
   }, [rawContent, isHuman]);
   const citationSources = useMemo(
-    () => (isHuman ? [] : extractCitationSources(contentToDisplay)),
-    [contentToDisplay, isHuman],
+    () =>
+      isHuman ? [] : extractCitationSources(contentToDisplay, knowledgeSources),
+    [contentToDisplay, isHuman, knowledgeSources],
   );
 
   const filesList =
@@ -488,10 +688,12 @@ function MessageContent_({
   if (!isHuman && reasoningContent && !rawContent) {
     return (
       <AIElementMessageContent className={className}>
-        <Reasoning isStreaming={isLoading}>
-          <ReasoningTrigger getThinkingMessage={getReasoningMessage} />
-          <SafeReasoningContent>{reasoningContent}</SafeReasoningContent>
-        </Reasoning>
+        <MessageReasoning
+          isLoading={isLoading}
+          durationSeconds={durationSeconds}
+        >
+          {reasoningContent}
+        </MessageReasoning>
       </AIElementMessageContent>
     );
   }
@@ -515,9 +717,43 @@ function MessageContent_({
             testId="message-reference-attachment"
           />
         )}
+        {conversationReferences.length > 0 && (
+          <div
+            aria-label={t.inputBox.referencedConversations}
+            className="flex max-w-full flex-wrap justify-end gap-1"
+            data-testid="message-conversation-references"
+            role="group"
+          >
+            {conversationReferences.map((reference) => (
+              <ConversationReferenceChip
+                href={pathOfThread(reference.threadId, {
+                  agent_name: reference.agentName,
+                })}
+                key={reference.threadId}
+                title={reference.title || t.pages.untitled}
+              />
+            ))}
+          </div>
+        )}
+        {!editState && workerReferences.length > 0 && (
+          <div
+            aria-label={t.inputBox.referencedWorkers}
+            className="flex max-w-full flex-wrap justify-end gap-1"
+            data-testid="message-worker-references"
+            role="group"
+          >
+            {workerReferences.map((reference) => (
+              <WorkerReferenceChip
+                key={reference.taskId}
+                reference={reference}
+              />
+            ))}
+          </div>
+        )}
         {filesList}
         {editState ? (
           <div className="bg-background border-border flex w-full min-w-0 flex-col gap-2 rounded-lg border p-2 shadow-sm">
+            {editState.workerChoices}
             <Textarea
               autoFocus
               className="min-h-24 resize-y"
@@ -527,6 +763,7 @@ function MessageContent_({
                 editState.onDraftChange(event.currentTarget.value)
               }
               onKeyDown={(event) => {
+                if (isIMEComposing(event)) return;
                 if (event.key === "Escape") {
                   event.preventDefault();
                   editState.onCancel();
@@ -567,6 +804,11 @@ function MessageContent_({
             <HumanMessageText content={contentToDisplay} />
           </AIElementMessageContent>
         ) : null}
+        <KnowledgeScopeSummary
+          additionalKwargs={
+            message.additional_kwargs as Record<string, unknown> | undefined
+          }
+        />
       </div>
     );
   }
@@ -575,18 +817,23 @@ function MessageContent_({
     <AIElementMessageContent className={className}>
       {filesList}
       {reasoningContent && (
-        <Reasoning isStreaming={isLoading}>
-          <ReasoningTrigger getThinkingMessage={getReasoningMessage} />
-          <SafeReasoningContent>{reasoningContent}</SafeReasoningContent>
-        </Reasoning>
+        <MessageReasoning
+          isLoading={isLoading}
+          durationSeconds={durationSeconds}
+        >
+          {reasoningContent}
+        </MessageReasoning>
       )}
-      <MarkdownContent
-        content={contentToDisplay}
-        isLoading={isLoading}
-        className="my-3"
-        components={components}
-      />
+      <MessageArtifactPathsContext.Provider value={artifactPaths}>
+        <MarkdownContent
+          content={contentToDisplay}
+          isLoading={isLoading}
+          className="my-3"
+          components={components}
+        />
+      </MessageArtifactPathsContext.Provider>
       <CitationSourcesPanel sources={citationSources} />
+      <KnowledgeSourcesPanel content={contentToDisplay} />
       {message.type === "ai" && showWorkspaceChanges && (
         <WorkspaceChangeBadge
           threadId={threadId}
@@ -686,6 +933,7 @@ function RichFileCard({
   threadId: string;
 }) {
   const { t } = useI18n();
+  const { select, setOpen } = useArtifacts();
   const isUploading = file.status === "uploading";
   const isImage = isImageFile(file.filename);
 
@@ -694,12 +942,10 @@ function RichFileCard({
       <div className="bg-background border-border/40 flex max-w-50 min-w-30 flex-col gap-1 rounded-lg border p-3 opacity-60 shadow-sm">
         <div className="flex items-start gap-2">
           <Loader2Icon className="text-muted-foreground mt-0.5 size-4 shrink-0 animate-spin" />
-          <span
-            className="text-foreground truncate text-sm font-medium"
-            title={file.filename}
-          >
-            {file.filename}
-          </span>
+          <FileName
+            filename={file.filename}
+            className="text-foreground text-sm font-medium"
+          />
         </div>
         <div className="flex items-center justify-between gap-2">
           <Badge
@@ -740,28 +986,26 @@ function RichFileCard({
   }
 
   return (
-    <div className="bg-background border-border/40 flex max-w-50 min-w-30 flex-col gap-1 rounded-lg border p-3 shadow-sm">
-      <div className="flex items-start gap-2">
-        <FileIcon className="text-muted-foreground mt-0.5 size-4 shrink-0" />
-        <span
-          className="text-foreground truncate text-sm font-medium"
-          title={file.filename}
-        >
-          {file.filename}
+    <button
+      type="button"
+      aria-label={`${file.filename} ${getFileTypeLabel(file.filename)} · ${formatBytes(file.size)}`}
+      onClick={() => {
+        select(file.path!);
+        setOpen(true);
+      }}
+      className="bg-background border-border hover:bg-accent focus-visible:ring-ring flex max-w-64 min-w-40 items-center gap-3 rounded-xl border p-3 text-left transition-colors outline-none focus-visible:ring-2"
+    >
+      <FileTypeIcon filename={file.filename} />
+      <span className="min-w-0">
+        <FileName
+          filename={file.filename}
+          className="text-foreground text-sm font-medium"
+        />
+        <span className="text-muted-foreground mt-1 block text-xs">
+          {getFileTypeLabel(file.filename)} · {formatBytes(file.size)}
         </span>
-      </div>
-      <div className="flex items-center justify-between gap-2">
-        <Badge
-          variant="secondary"
-          className="rounded px-1.5 py-0.5 text-[10px] font-normal"
-        >
-          {getFileTypeLabel(file.filename)}
-        </Badge>
-        <span className="text-muted-foreground text-[10px]">
-          {formatBytes(file.size)}
-        </span>
-      </div>
-    </div>
+      </span>
+    </button>
   );
 }
 

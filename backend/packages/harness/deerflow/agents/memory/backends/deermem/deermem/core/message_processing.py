@@ -13,7 +13,30 @@ import yaml
 
 logger = logging.getLogger(__name__)
 
-_UPLOAD_BLOCK_RE = re.compile(r"<current_uploads>[\s\S]*?</current_uploads>\n*", re.IGNORECASE)
+_UPLOAD_OPENING_RE = re.compile(r"<current_uploads>", re.IGNORECASE)
+_UPLOAD_CLOSING_RE = re.compile(r"</current_uploads>\n*", re.IGNORECASE)
+
+
+def remove_tag_blocks(text: str, opening: re.Pattern[str], closing: re.Pattern[str]) -> str:
+    r"""Remove each block from ``opening`` to the first ``closing`` after it.
+
+    The result is what ``re.sub(opening + r"[\s\S]*?" + closing, "", text)``
+    returns, in linear time. That lazy pattern scans to the end of the text from
+    every opening that is never closed, so many unclosed openings take quadratic
+    time. When one opening has no closing after it, no later opening has one
+    either, so the scan stops there.
+    """
+    parts: list[str] = []
+    kept_from = 0
+    while (start := opening.search(text, kept_from)) is not None:
+        end = closing.search(text, start.end())
+        if end is None:
+            break
+        parts.append(text[kept_from : start.start()])
+        kept_from = end.end()
+    parts.append(text[kept_from:])
+    return "".join(parts)
+
 
 _PATTERN_CACHE: dict[tuple[str, str | None], list[re.Pattern[str]]] = {}
 
@@ -21,7 +44,7 @@ _PATTERN_CACHE: dict[tuple[str, str | None], list[re.Pattern[str]]] = {}
 def load_patterns(name: str, *, patterns_dir: str | None = None) -> list[re.Pattern[str]]:
     """Load and compile signal patterns from a YAML file.
 
-    ``name`` is ``"correction"`` or ``"reinforcement"``. ``patterns_dir``
+    ``name`` is a signal name. ``patterns_dir``
     overrides the bundled ``core/message_patterns/`` directory; ``None`` (the
     default) loads the bundled defaults, which mirror the pre-externalization
     hardcoded patterns so zero-config behavior is unchanged. Compiled patterns
@@ -97,6 +120,13 @@ def load_patterns(name: str, *, patterns_dir: str | None = None) -> list[re.Patt
 def extract_message_text(message: Any) -> str:
     """Extract plain text from message content for filtering and signal detection."""
     content = getattr(message, "content", "")
+    if content is None:
+        # ``str(None)`` is the truthy literal ``"None"``, so a content-less
+        # message would survive every downstream ``text if text else ...``
+        # fallback and be reported as real user text. Keep this in step with
+        # ``deerflow/utils/messages.py:message_content_to_text`` and the mem0
+        # copy of this helper, which both return "" here.
+        return ""
     if isinstance(content, list):
         text_parts: list[str] = []
         for part in content:
@@ -187,7 +217,7 @@ def filter_messages_for_memory(messages: list[Any], *, should_keep_hidden_messag
                     continue
             content_str = extract_message_text(msg)
             if "<current_uploads>" in content_str.lower():
-                stripped = _UPLOAD_BLOCK_RE.sub("", content_str).strip()
+                stripped = remove_tag_blocks(content_str, _UPLOAD_OPENING_RE, _UPLOAD_CLOSING_RE).strip()
                 if not stripped:
                     skip_next_ai = True
                     continue
@@ -199,12 +229,14 @@ def filter_messages_for_memory(messages: list[Any], *, should_keep_hidden_messag
                 filtered.append(msg)
                 skip_next_ai = False
         elif msg_type == "ai":
-            tool_calls = getattr(msg, "tool_calls", None)
-            if not tool_calls:
-                if skip_next_ai:
-                    skip_next_ai = False
-                    continue
-                filtered.append(msg)
+            # Invalid/provider-raw calls are still tool turns, not final replies.
+            additional_kwargs = getattr(msg, "additional_kwargs", {}) or {}
+            if getattr(msg, "tool_calls", None) or getattr(msg, "invalid_tool_calls", None) or additional_kwargs.get("tool_calls") or additional_kwargs.get("function_call"):
+                continue
+            if skip_next_ai:
+                skip_next_ai = False
+                continue
+            filtered.append(msg)
 
     return filtered
 
@@ -262,20 +294,32 @@ SIGNAL_NAMES: tuple[str, ...] = (
     "decision",
 )
 
+#: Trailing messages :func:`detect_signals` scans by default. This is the "recent
+#: turns" window the extraction diagnostics use; a caller
+#: with a different question -- the pre-screen's L3 veto, which has to answer for a
+#: whole batch -- passes ``window=None``.
+_SIGNAL_WINDOW = 6
+
 
 def detect_signals(
     messages: list[Any],
     *,
     patterns_dir: str | None = None,
+    window: int | None = _SIGNAL_WINDOW,
 ) -> set[str]:
     """Detect signal classes in the recent conversation turns.
 
-    Returns the set of signal names whose patterns match a human message among
-    the last 6 filtered messages. This generalizes :func:`detect_correction` /
-    :func:`detect_reinforcement` (which remain for backward compatibility) to
-    the full signal set. The window stays ``messages[-6:]``.
+    Returns the set of signal names whose patterns match a human message among the
+    last ``window`` messages (the default 6, the "recent turns" window the
+    extraction diagnostics use). ``window=None`` scans
+    every message instead: the pre-screen's L3 veto needs that, because a skip
+    consumes the whole post-watermark batch, so an explicit signal anywhere in that
+    batch must keep it out of judging -- not only one inside the trailing window.
+    This generalizes :func:`detect_correction` / :func:`detect_reinforcement` (which
+    remain for backward compatibility) to the full signal set.
     """
-    recent_user_msgs = [msg for msg in messages[-6:] if getattr(msg, "type", None) == "human"]
+    candidates = messages if window is None else messages[-window:]
+    recent_user_msgs = [msg for msg in candidates if getattr(msg, "type", None) == "human"]
     if not recent_user_msgs:
         return set()
 
@@ -290,51 +334,3 @@ def detect_signals(
                 hits.add(name)
                 break
     return hits
-
-
-# Trailing characters stripped before a whole-message trivial match: a pure
-# acknowledgment with trailing punctuation ("ok.", "好的！") is still trivial.
-_TRIVIAL_TRAIL = " \t\n\r.。,，!！?？;；"
-
-
-def filter_trivial(
-    messages: list[Any],
-    *,
-    patterns: list[re.Pattern[str]] | None = None,
-    patterns_dir: str | None = None,
-) -> list[Any]:
-    """Drop pure-acknowledgment human turns and their AI replies.
-
-    A human turn is "trivial" when its whole (stripped) text matches a trivial
-    pattern (e.g. "嗯", "ok", "好的", "谢谢") -- matched via ``fullmatch`` so a
-    substantive turn containing "ok" is never dropped. The matched human turn
-    and its following assistant reply are both removed (reusing the
-    ``skip_next_ai`` discipline from :func:`filter_messages_for_memory`). When
-    every turn is trivial, the result is empty, which the caller treats as "do
-    not enqueue" (saving an extraction LLM call).
-    """
-    if patterns is None:
-        patterns = load_patterns("trivial", patterns_dir=patterns_dir)
-    if not patterns:
-        return list(messages)
-
-    result: list[Any] = []
-    skip_next_ai = False
-    for msg in messages:
-        msg_type = getattr(msg, "type", None)
-        if msg_type == "human":
-            content = extract_message_text(msg).strip().rstrip(_TRIVIAL_TRAIL)
-            is_trivial = bool(content) and any(pattern.fullmatch(content) for pattern in patterns)
-            if is_trivial:
-                skip_next_ai = True
-                continue
-            result.append(msg)
-            skip_next_ai = False
-        elif msg_type == "ai":
-            tool_calls = getattr(msg, "tool_calls", None)
-            if not tool_calls:
-                if skip_next_ai:
-                    skip_next_ai = False
-                    continue
-                result.append(msg)
-    return result

@@ -120,6 +120,13 @@ class TestParseFactDatetime:
         assert result is not None
         assert result.year == 2025
 
+    def test_non_utc_offset_normalized_to_utc(self):
+        result = _parse_fact_datetime("2026-01-15T12:00:00+08:00")
+        assert result is not None
+        assert result.tzinfo == UTC
+        assert result.hour == 4
+        assert result.isoformat().removesuffix("+00:00") + "Z" == "2026-01-15T04:00:00Z"
+
     def test_empty_string(self):
         assert _parse_fact_datetime("") is None
 
@@ -924,6 +931,29 @@ class TestApplyUpdatesStaleFactsExtend:
         assert "f_high" in ids  # survived cap but must NOT be extended
         f_high = next(f for f in result["facts"] if f["id"] == "f_high")
         assert "expected_valid_days" not in f_high
+
+    def test_extension_anchors_on_last_confirmed_at_when_present(self):
+        updater = _make_updater(_memory_config(max_facts=100, staleness_age_days=90, staleness_max_extension_days=3650))
+        confirmed_ts = (datetime.now(UTC) - timedelta(days=100)).isoformat().replace("+00:00", "Z")
+        reinforced = {**_make_fact("fact_reinforced", days_ago=400), "lastConfirmedAt": confirmed_ts}
+        bad_created = {**_make_fact("fact_bad_created", days_ago=400), "createdAt": "invalid", "lastConfirmedAt": confirmed_ts}
+        current_memory = _make_memory([reinforced, bad_created])
+        update_data = {
+            "user": {},
+            "history": {},
+            "newFacts": [],
+            "factsToRemove": [],
+            "staleFactsToRemove": [],
+            "staleFactsToExtend": [
+                {"id": "fact_reinforced", "extend_by_days": 30},
+                {"id": "fact_bad_created", "extend_by_days": 30},
+            ],
+        }
+
+        result = updater._apply_updates(current_memory, update_data)
+        by_id = {f["id"]: f for f in result["facts"]}
+        assert abs(by_id["fact_reinforced"]["expected_valid_days"] - 130) <= 1
+        assert abs(by_id["fact_bad_created"]["expected_valid_days"] - 130) <= 1
 
 
 # ── expected_valid_days on new facts (creation-time cap) ──────────────────
