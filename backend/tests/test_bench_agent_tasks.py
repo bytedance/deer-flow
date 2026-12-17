@@ -82,7 +82,9 @@ EXPERIMENT = {
 def test_imports_follow_the_execution_layers_even_inside_functions():
     root = Path(core.__file__).parents[1]
     package = "scripts.benchmark.agent_tasks"
-    contracts = {"core.spec", "core.config", "core.bundle", "core.progress"}
+    # The declared-evidence modules are contracts too: plan resolves them, the
+    # worker's collector writes them and grade reads them.
+    contracts = {"core.spec", "core.config", "core.bundle", "core.progress"} | {f"core.evidence.{name}" for name in ("contract", "records", "resolve", "manifest", "reader")} | {"core.evidence"}
     forwarders = {
         "bundle": {"core.bundle"},
         "checks": {"core.checks", "core.grade"},

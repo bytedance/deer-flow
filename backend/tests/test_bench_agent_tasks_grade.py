@@ -1,4 +1,4 @@
-"""Offline tests for grading, triage, metrics, task validation, and reporting."""
+"""Offline tests for grading, triage, metrics, task validation, reporting, and declared evidence."""
 
 from __future__ import annotations
 
@@ -8,19 +8,22 @@ import py_compile
 import re
 import shutil
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 from uuid import uuid4
 
 import pytest
-from langchain_core.messages import AIMessage
+from deerflow_extension_api import Placement as _ExtensionPlacement
+from langchain_core.messages import AIMessage, HumanMessage, SystemMessage, ToolMessage
 from langchain_core.outputs import ChatGeneration, LLMResult
+from support import agent_tasks_observer as observer_fixture
 from support.symlinks import symlink_or_skip
 
 from deerflow.runtime.journal import RunJournal
 from deerflow.subagents.token_collector import SubagentTokenCollector
 from scripts.benchmark.agent_tasks import cli
+from scripts.benchmark.agent_tasks.core import evidence, grade_experiment, synthetic
 from scripts.benchmark.agent_tasks.core import grade as grade_module
-from scripts.benchmark.agent_tasks.core import grade_experiment, synthetic
 from scripts.benchmark.agent_tasks.core.bundle import (
     EVENTS_FILE,
     EXPERIMENT_FILE,
@@ -47,10 +50,13 @@ from scripts.benchmark.agent_tasks.core.bundle import (
     write_jsonl,
 )
 from scripts.benchmark.agent_tasks.core.checks import run_check, validate_check_spec, validate_task
+from scripts.benchmark.agent_tasks.core.evidence import manifest as evidence_manifest
+from scripts.benchmark.agent_tasks.core.evidence.contract import ObserverPlacement
 from scripts.benchmark.agent_tasks.core.grade import grade_output, grade_trial
 from scripts.benchmark.agent_tasks.core.metrics import extract_metrics, extract_metrics_from_data
 from scripts.benchmark.agent_tasks.core.report import build_report
 from scripts.benchmark.agent_tasks.core.spec import Budget, CheckSpec, TaskSpec, load_task, load_tasks, task_grader_digest, task_input_digest
+from scripts.benchmark.agent_tasks.runtime import collector as collector_module
 
 pytestmark = pytest.mark.benchmark
 
@@ -4077,3 +4083,384 @@ def test_report_exit_codes_tell_a_wrong_input_from_a_failed_read(tmp_path: Path,
     assert (code, stdout) == (1, "") and stderr.splitlines()[-1].startswith("error: report failed: ") and not (out / REPORT_JSON_FILE).exists()
     help_text = cli.build_parser()._subparsers._group_actions[0].choices["report"].format_help()
     assert "1    failed while reading or writing, a permission error" in help_text and "2    wrong input:" in help_text
+
+
+# --- Declared evidence: resolution, collection, manifest and offline reading ---------------------
+
+_TRIAL = evidence.TrialIdentity(execution_id="e" * 32, task_id="edit", arm="control", rep=1)
+
+
+def _need(item: str, by: str = "check-a", **kwargs: Any) -> evidence.EvidenceRequirement:
+    return evidence.EvidenceRequirement(evidence=item, requested_by=by, **kwargs)
+
+
+def _observer(name: str = observer_fixture.OBSERVER_NAME, **kwargs: Any) -> evidence.ProviderDescriptor:
+    fields = {"version": "1", "kind": "observer", "provides": ("model_requests.v1",), "digest": "0" * 64, "placement": "model_physical", "approved": True}
+    return evidence.ProviderDescriptor(name=name, **{**fields, **kwargs})
+
+
+def _catalog(*observers: evidence.ProviderDescriptor) -> list[evidence.ProviderDescriptor]:
+    return [*evidence.native_providers(), *observers]
+
+
+def _model_requests_plan(**kwargs: Any) -> evidence.EvidencePlan:
+    return evidence.resolve_evidence([_need("model_requests.v1"), _need("run_events.v1")], _catalog(observer_fixture.descriptor(**kwargs)))
+
+
+def test_evidence_resolution_uses_native_evidence_and_loads_a_shared_observer_once():
+    native_only = evidence.resolve_evidence([_need("run_events.v1"), _need("artifacts.v1", by="check-b")], _catalog(_observer()))
+    assert native_only.observers == () and native_only.observed() == []
+    assert [(item.evidence, item.provider_kind) for item in native_only.entries] == [("artifacts.v1", "native"), ("run_events.v1", "native")]
+
+    plan = evidence.resolve_evidence([_need("model_requests.v1", by="check-b"), _need("model_requests.v1", by="check-a", required=False), _need("run_events.v1")], _catalog(_observer()))
+    entry = plan.entry("model_requests.v1")
+    assert entry is not None and (entry.required, entry.requested_by, entry.provider) == (True, ("check-a", "check-b"), observer_fixture.OBSERVER_NAME)
+    assert [item["name"] for item in plan.observers] == [observer_fixture.OBSERVER_NAME]
+
+    # Requester order does not change the plan; any identity field of an observer does.
+    reordered = evidence.resolve_evidence([_need("run_events.v1"), _need("model_requests.v1", by="check-a", required=False), _need("model_requests.v1", by="check-b")], _catalog(_observer()))
+    assert reordered.digest == plan.digest
+    assert evidence.resolve_evidence([_need("model_requests.v1")], _catalog(_observer(params={"markers": {"x": "y"}}))).digest != evidence.resolve_evidence([_need("model_requests.v1")], _catalog(_observer())).digest
+    # A plan written before declared evidence reads as one that observes nothing.
+    assert evidence.evidence_plan_from(None) == evidence.EvidencePlan() and evidence.evidence_plan_from(plan.model_dump(mode="json")) == plan
+
+
+@pytest.mark.parametrize(
+    ("requirements", "observers", "code"),
+    [
+        ([_need("context_budget.v1")], [_observer()], "no_provider"),
+        ([_need("model_requests.v1")], [_observer(provides=("model_requests.v2",))], "version_incompatible"),
+        ([_need("model_requests.v1")], [_observer(approved=False)], "not_approved"),
+        ([_need("model_requests.v1", scope=("lead", "subagent"))], [_observer()], "scope_not_covered"),
+        ([_need("model_requests.v1")], [_observer(), _observer("fixture:other")], "ambiguous_provider"),
+        ([_need("model_requests.v1", provider="fixture:other"), _need("model_requests.v1", by="b", provider="fixture:third")], [_observer(), _observer("fixture:other")], "conflicting_request"),
+        ([_need("model_requests.v1", provider="fixture:absent")], [_observer()], "no_provider"),
+    ],
+)
+def test_evidence_resolution_refuses_required_gaps_before_assembly(requirements, observers, code):
+    with pytest.raises(evidence.EvidenceResolutionError) as caught:
+        evidence.resolve_evidence([*requirements, _need("run_events.v1")], _catalog(*observers))
+    assert [problem.code for problem in caught.value.problems] == [code]
+    # The same gap on optional evidence is recorded with its reason and the plan stands.
+    optional = [item.model_copy(update={"required": False}) for item in requirements]
+    plan = evidence.resolve_evidence(optional, _catalog(*observers))
+    assert {entry.reason for entry in plan.entries} == {code} and plan.observers == ()
+
+
+def test_evidence_resolution_reports_every_required_gap_at_once_and_disambiguates_by_name():
+    with pytest.raises(evidence.EvidenceResolutionError) as caught:
+        evidence.resolve_evidence([_need("context_budget.v1"), _need("model_requests.v1")], _catalog(_observer(approved=False)))
+    assert [(problem.evidence, problem.code) for problem in caught.value.problems] == [("context_budget.v1", "no_provider"), ("model_requests.v1", "not_approved")]
+    chosen = evidence.resolve_evidence([_need("model_requests.v1", provider="fixture:other")], _catalog(_observer(), _observer("fixture:other")))
+    assert [item["name"] for item in chosen.observers] == ["fixture:other"]
+    with pytest.raises(ValueError, match="evidence id"):
+        _need("model_requests")
+
+
+def test_evidence_contract_placements_are_the_extension_api_placements():
+    assert set(ObserverPlacement.__args__) == {item.value for item in _ExtensionPlacement} - {"standard"}
+
+
+def test_loaded_observers_must_match_the_plan_exactly():
+    plan = _model_requests_plan()
+    identity = plan.observers[0]
+    assert evidence.check_loaded_observers(plan, [evidence.LoadedObserver(identity=identity, assemblies=2)]) == []
+    assert evidence.check_loaded_observers(plan, []) == [f"observer {observer_fixture.OBSERVER_NAME} is planned and was not loaded"]
+    assert "mounted 2 times in one assembly" in evidence.check_loaded_observers(plan, [evidence.LoadedObserver(identity=identity, assemblies=1, max_mounts=2)])[0]
+    assert "another params" in evidence.check_loaded_observers(plan, [evidence.LoadedObserver(identity={**identity, "params": {"markers": {"x": "y"}}}, assemblies=1)])[0]
+    stranger = evidence.LoadedObserver(identity={**identity, "name": "fixture:stranger"}, assemblies=1)
+    assert "is not in the evidence plan" in evidence.check_loaded_observers(plan, [evidence.LoadedObserver(identity=identity, assemblies=1), stranger])[0]
+
+
+def test_model_request_facts_hold_digests_and_ignore_generated_ids():
+    secret = "the uploaded quarterly numbers"
+    first = evidence.model_request_facts([HumanMessage(content=secret)], system=["Agent run 1b4e28ba-2fa1-11d2-883f-0016d3cca427 started.", "Rules."], tools=[{"name": "read_file"}], markers={"durable": "<durable_context>"})
+    second = evidence.model_request_facts([HumanMessage(content=secret)], system=["Agent run 6fa459ea-ee8a-3ca4-894e-db77e160355e started.", "Rules."], tools=[{"name": "read_file"}], markers={"durable": "<durable_context>"})
+    assert first == second and first.system_blocks == 2 and first.markers == {"durable": 0}
+    assert secret not in json.dumps(first.model_dump(mode="json"))
+    # Block order is part of the digest.
+    swapped = evidence.model_request_facts([HumanMessage(content=secret)], system=["Rules.", "Agent run 1b4e28ba-2fa1-11d2-883f-0016d3cca427 started."])
+    assert swapped.system_sha256 != first.system_sha256
+    with_tool = evidence.model_request_facts(
+        [AIMessage(content="", tool_calls=[{"name": "read_file", "args": {}, "id": "call_0"}]), ToolMessage(content="<durable_context>x", tool_call_id="call_0")], markers={"durable": "<durable_context>"}
+    )
+    assert [item.tool_call_ids for item in with_tool.messages] == [("call_0",), ("call_0",)] and with_tool.markers == {"durable": 1}
+
+
+def _collect(tmp_path: Path, plan: evidence.EvidencePlan, calls: list[tuple[str, int]], *, register: bool = True, mounts: int = 1) -> Path:
+    """Record one request per ``(caller, logical_call_opened)`` item through a real collector."""
+    directory = tmp_path / "trial"
+    collector = collector_module.ObservationCollector(directory, _TRIAL, plan)
+    if register:
+        collector.register(plan.observers[0], mounts=mounts)
+    collector.note_run("run-01")
+    for caller, opens in calls:
+        if opens:
+            collector.begin_logical_call(caller)
+        logical, attempt, _ = collector.next_attempt(caller)
+        facts = evidence.model_request_facts([HumanMessage(content="hi")])
+        collector.record("model_requests.v1", observer_fixture.OBSERVER_NAME, evidence.CallIdentity(run_id="run-01", caller=caller, logical_call=logical, attempt=attempt, placement="model_physical"), facts.model_dump(mode="json"))
+    collector.close(["run-01"])
+    return directory
+
+
+def test_collector_numbers_logical_calls_and_attempts_and_reads_back_offline(tmp_path: Path):
+    plan = _model_requests_plan()
+    directory = _collect(tmp_path, plan, [("lead", 1), ("lead", 0), ("lead", 1), ("subagent:general", 1)])
+    reader = evidence.open_evidence(directory, _TRIAL, plan, ["model_requests.v1"])
+    view = reader.get("model_requests.v1")
+    assert view.status == "available" and view.complete
+    assert [(r.call.caller, r.call.logical_call, r.call.attempt, r.call.turn, r.seq) for r in view.records] == [
+        ("lead", 1, 1, 1, 1),
+        ("lead", 1, 2, 1, 2),
+        ("lead", 2, 1, 1, 3),
+        ("subagent:general", 1, 1, 1, 4),
+    ]
+    with pytest.raises(evidence.EvidenceAccessError):
+        reader.get("context_budget.v1")
+    with pytest.raises(evidence.EvidenceAccessError):
+        evidence.open_evidence(directory, _TRIAL, plan, ["run_events.v1"]).get("run_events.v1")
+
+
+def test_collector_without_a_logical_boundary_marks_the_attempt_numbers_unseparated(tmp_path: Path):
+    plan = _model_requests_plan()
+    directory = tmp_path / "trial"
+    collector = collector_module.ObservationCollector(directory, _TRIAL, plan)
+    collector.register(plan.observers[0])
+    numbers = [collector.next_attempt("lead")[:2] for _ in range(2)]
+    collector.note_gap("model_requests.v1", collector_module.NO_LOGICAL_BOUNDARY)
+    collector.close([])
+    assert numbers == [(1, 1), (2, 1)]
+    view = evidence.open_evidence(directory, _TRIAL, plan, ["model_requests.v1"]).get("model_requests.v1")
+    assert (view.status, view.complete, view.reason) == ("available", False, collector_module.NO_LOGICAL_BOUNDARY)
+
+
+def test_unobserved_and_unrequested_evidence_never_read_as_empty(tmp_path: Path):
+    # Observer mounted, no call reached it: available with zero records.
+    plan = _model_requests_plan()
+    quiet = evidence.open_evidence(_collect(tmp_path / "quiet", plan, []), _TRIAL, plan, ["model_requests.v1"]).get("model_requests.v1")
+    assert (quiet.status, quiet.records, quiet.complete) == ("available", (), True)
+    # Observer never mounted: unobserved, with the reason; ``require`` refuses to give a list.
+    absent = evidence.open_evidence(_collect(tmp_path / "absent", plan, [], register=False), _TRIAL, plan, ["model_requests.v1"]).get("model_requests.v1")
+    assert (absent.status, absent.reason) == ("unobserved", collector_module.NOT_LOADED)
+    with pytest.raises(evidence.EvidenceIntegrityError):
+        absent.require()
+    # Optional evidence the plan could not provide.
+    optional = evidence.resolve_evidence([_need("context_budget.v1", required=False)], _catalog())
+    view = evidence.open_evidence(tmp_path / "none", _TRIAL, optional, ["context_budget.v1"]).get("context_budget.v1")
+    assert view.status == "unobserved" and view.reason.startswith("no_provider")
+    # A plan that never asked.
+    asked = evidence.open_evidence(tmp_path / "none", _TRIAL, optional, ["model_requests.v1"]).get("model_requests.v1")
+    assert asked.status == "not_requested"
+
+
+def test_collector_refuses_records_outside_the_plan(tmp_path: Path):
+    plan = _model_requests_plan()
+    collector = collector_module.ObservationCollector(tmp_path / "trial", _TRIAL, plan)
+    call = evidence.CallIdentity(caller="lead", logical_call=1, attempt=1, placement="model_physical")
+    with pytest.raises(ValueError, match="not observed"):
+        collector.record("context_budget.v1", observer_fixture.OBSERVER_NAME, call, {})
+    with pytest.raises(ValueError, match="planned from"):
+        collector.record("model_requests.v1", "fixture:other", call, evidence.model_request_facts([]).model_dump(mode="json"))
+    with pytest.raises(ValueError):
+        evidence.CallIdentity(caller="middleware:summary", logical_call=1, attempt=1, placement="model_physical")
+    with collector_module.activate(collector):
+        assert collector_module.active() is collector
+        with pytest.raises(RuntimeError), collector_module.activate(collector):
+            pass
+    assert collector_module.active() is None
+
+
+def _rewrite_line(path: Path, update: dict[str, Any]) -> None:
+    rows = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
+    rows[0] = {**rows[0], **update}
+    path.write_text("".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8", newline="\n")
+
+
+@pytest.mark.parametrize(
+    ("tamper", "reason"),
+    [
+        (lambda d: (d / "model_requests.v1.jsonl").unlink(), "was recorded and is missing"),
+        (lambda d: (d / "model_requests.v1.jsonl").write_text("", encoding="utf-8"), "was changed after the collector closed"),
+        (lambda d: (d / "extra.jsonl").write_text("{}\n", encoding="utf-8"), "was added"),
+        (lambda d: (d / "manifest.json").unlink(), "manifest.json is missing"),
+        (lambda d: (d / "manifest.json").write_text("{", encoding="utf-8"), "cannot be read"),
+    ],
+)
+def test_manifest_verification_refuses_lost_replaced_and_added_members(tmp_path: Path, tamper, reason):
+    plan = _model_requests_plan()
+    directory = _collect(tmp_path, plan, [("lead", 1)])
+    assert evidence.verify_manifest(directory, _TRIAL, plan) is None
+    tamper(evidence_manifest.observations_dir(directory))
+    found = evidence.verify_manifest(directory, _TRIAL, plan)
+    assert found is not None and reason in found
+    with pytest.raises(evidence.EvidenceIntegrityError):
+        evidence.open_evidence(directory, _TRIAL, plan, ["model_requests.v1"])
+
+
+def test_manifest_verification_ties_records_to_the_trial_the_plan_and_the_observer(tmp_path: Path):
+    plan = _model_requests_plan()
+    directory = _collect(tmp_path, plan, [("lead", 1), ("lead", 1)])
+    assert "names trial" in evidence.verify_manifest(directory, _TRIAL.model_copy(update={"arm": "treatment"}), plan)
+    assert "another evidence plan" in evidence.verify_manifest(directory, _TRIAL, _model_requests_plan(markers={"x": "y"}))
+    observed = evidence.resolve_evidence([_need("run_events.v1")], _catalog())
+    assert "observes nothing" in evidence.verify_manifest(directory, _TRIAL, observed)
+    # A record moved in from another trial, then re-stamped so its digest matches.
+    records = evidence_manifest.observations_dir(directory) / "model_requests.v1.jsonl"
+    row = json.loads(records.read_text(encoding="utf-8").splitlines()[0])
+    _rewrite_line(records, {"trial": {**row["trial"], "rep": 2}})
+    assert evidence.restamp_manifest(directory) == ["observations/model_requests.v1.jsonl"]
+    assert "names another trial" in evidence.verify_manifest(directory, _TRIAL, plan)
+    # A doubly mounted observer recorded every call twice; that never verifies.
+    assert "mounted 2 times" in evidence.verify_manifest(_collect(tmp_path / "twice", plan, [("lead", 1)], mounts=2), _TRIAL, plan)
+    # A trial directory without observations does not verify under a plan that observes.
+    assert "is missing" in evidence.verify_manifest(tmp_path / "empty", _TRIAL, plan)
+
+
+def test_restamp_after_redaction_keeps_counts_and_a_salvaged_trial_reads_as_partial(tmp_path: Path):
+    plan = _model_requests_plan()
+    directory = _collect(tmp_path, plan, [("lead", 1)])
+    records = evidence_manifest.observations_dir(directory) / "model_requests.v1.jsonl"
+    records.write_text(records.read_text(encoding="utf-8").replace("run-01", "$RUN_ID"), encoding="utf-8", newline="\n")
+    assert evidence.restamp_manifest(directory) == ["observations/model_requests.v1.jsonl"]
+    assert evidence.verify_manifest(directory, _TRIAL, plan) is None and evidence.read_manifest(directory).entries[0].records == 1
+    assert evidence.restamp_manifest(directory) == []
+
+    # The process died after two records and before close; a torn third line is dropped.
+    crashed = tmp_path / "crashed"
+    collector = collector_module.ObservationCollector(crashed, _TRIAL, plan)
+    for _ in range(2):
+        collector.begin_logical_call("lead")
+        logical, attempt, _ = collector.next_attempt("lead")
+        collector.record("model_requests.v1", observer_fixture.OBSERVER_NAME, evidence.CallIdentity(caller="lead", logical_call=logical, attempt=attempt, placement="model_physical"), evidence.model_request_facts([]).model_dump(mode="json"))
+    with (evidence_manifest.observations_dir(crashed) / "model_requests.v1.jsonl").open("a", encoding="utf-8") as handle:
+        handle.write('{"evidence": "model_req')
+    manifest = collector_module.salvage_manifest(crashed, _TRIAL, plan)
+    assert manifest is not None and (manifest.entries[0].status, manifest.entries[0].records) == ("partial", 2)
+    view = evidence.open_evidence(crashed, _TRIAL, plan, ["model_requests.v1"]).get("model_requests.v1")
+    assert (view.status, view.complete, len(view.records), view.reason) == ("available", False, 2, collector_module.NOT_CLOSED)
+
+
+def _unwrapped(middleware):
+    from deerflow.extensions.isolation import IsolatedMiddleware
+
+    return middleware.inner if isinstance(middleware, IsolatedMiddleware) else middleware
+
+
+def _stack_from(extensions):
+    from deerflow.agents.lead_agent.agent import build_middlewares
+    from deerflow.config.app_config import AppConfig
+    from deerflow.config.sandbox_config import SandboxConfig
+
+    return build_middlewares(config={"configurable": {}}, model_name="gpt-4o", app_config=AppConfig(sandbox=SandboxConfig(use="deerflow.sandbox.local:LocalSandboxProvider")), extensions=extensions)
+
+
+def _lead_stack_with_observer(provider: evidence.ProviderDescriptor):
+    from deerflow.agents.lead_agent.agent import build_middlewares
+    from deerflow.config.app_config import AppConfig
+    from deerflow.config.sandbox_config import SandboxConfig
+    from deerflow.extensions.registry import ExtensionRegistry
+
+    contributor = observer_fixture.ObserverContributor(provider)
+    registry = ExtensionRegistry()
+    with registry.attributed_to("fixture:install"):
+        registry.middlewares(contributor)
+    stack = build_middlewares(
+        config={"configurable": {}},
+        model_name="gpt-4o",
+        app_config=AppConfig(sandbox=SandboxConfig(use="deerflow.sandbox.local:LocalSandboxProvider")),
+        extensions=registry.build(),
+    )
+    return stack, contributor
+
+
+def test_fixture_observer_mounts_through_the_extension_api_and_records_each_retry(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    from langchain.agents.middleware.types import ModelRequest, ModelResponse
+
+    from deerflow.agents.middlewares.llm_error_handling_middleware import LLMErrorHandlingMiddleware
+    from deerflow.extensions.isolation import IsolatedMiddleware
+    from deerflow.extensions.stack import middleware_implements
+    from scripts.benchmark.agent_tasks.runtime.scripted_model import ScriptedChatModel, ScriptedProviderError
+
+    plan = _model_requests_plan(markers={"durable": "<durable_context>"})
+    collector = collector_module.ObservationCollector(tmp_path / "trial", _TRIAL, plan)
+    with collector_module.activate(collector):
+        stack, contributor = _lead_stack_with_observer(observer_fixture.descriptor(markers={"durable": "<durable_context>"}))
+    inner = [middleware.inner if isinstance(middleware, IsolatedMiddleware) else middleware for middleware in stack]
+    logical = next(i for i, m in enumerate(inner) if isinstance(m, observer_fixture.LogicalBoundary))
+    retry = next(i for i, m in enumerate(inner) if isinstance(m, LLMErrorHandlingMiddleware))
+    physical = next(i for i, m in enumerate(inner) if isinstance(m, observer_fixture.PhysicalObserver))
+    assert logical < retry < physical and contributor.contributions == 1
+    assert [type(m).__name__ for m in inner[physical + 1 :] if middleware_implements(m, "wrap_model_call")] == []
+
+    # Drive the real retry middleware between the two placements; only the provider call and the clock are replaced.
+    error_handling = stack[retry]
+    monkeypatch.setattr(error_handling, "_build_retry_delay_ms", lambda *args, **kwargs: 0)
+    sent: list[Any] = []
+    failures = iter([ScriptedProviderError("busy", status_code=503)])
+
+    def provider(request):
+        sent.append(request)
+        failure = next(failures, None)
+        if failure is not None:
+            raise failure
+        return ModelResponse(result=[AIMessage(content="done")])
+
+    def chain(request):
+        return stack[logical].wrap_model_call(request, lambda r: error_handling.wrap_model_call(r, lambda q: stack[physical].wrap_model_call(q, provider)))
+
+    messages = [HumanMessage(content="edit the file"), ToolMessage(content="<durable_context>ok", tool_call_id="call_0")]
+    request = ModelRequest(model=ScriptedChatModel(), messages=list(messages), system_message=SystemMessage(content="System."), tools=[], runtime=SimpleNamespace(context={"run_id": "run-01"}))
+    with collector_module.activate(collector):
+        collector.note_run("run-01")
+        chain(request)
+        chain(request)
+    collector.close()
+
+    # The observer passed the same request on, unchanged, on every attempt.
+    assert len(sent) == 3 and all(item.messages == messages for item in sent)
+    records = evidence.open_evidence(tmp_path / "trial", _TRIAL, plan, ["model_requests.v1"]).get("model_requests.v1").require()
+    assert [(r.call.logical_call, r.call.attempt, r.call.turn, r.call.run_id) for r in records] == [(1, 1, 1, "run-01"), (1, 2, 1, "run-01"), (2, 1, 1, "run-01")]
+    assert {r.facts["markers"]["durable"] for r in records} == {1} and len({r.facts["system_sha256"] for r in records}) == 1
+    # The token split is counted the way the context guard counts it.
+    from langchain_core.messages.utils import count_tokens_approximately
+
+    assert records[0].facts["tokens"] == {
+        "system": count_tokens_approximately([SystemMessage(content="System.")]),
+        "history": 0,
+        "protected": count_tokens_approximately(messages),
+        "total": count_tokens_approximately([SystemMessage(content="System."), *messages]),
+    }
+    assert evidence.model_request_facts(messages).tokens is None
+
+
+def test_fixture_observer_installs_as_a_plugin_and_the_preflight_stops_a_wrong_mount(tmp_path: Path):
+    from deerflow.extensions.loader import ExtensionSpec, load_extensions
+
+    plan = _model_requests_plan(markers={"durable": "<durable_context>"})
+    spec = ExtensionSpec(name="fixture-model-requests", use="support.agent_tasks_observer:install", required=True, config={"identity": plan.observers[0]})
+    loaded, diagnostics = load_extensions([spec])
+    assert not [item for item in diagnostics if item.level == "error"]
+    collector = collector_module.ObservationCollector(tmp_path / "trial", _TRIAL, plan)
+    with collector_module.activate(collector):
+        assert collector.loaded() == () and collector.preflight() == [f"observer {observer_fixture.OBSERVER_NAME} is planned and was not loaded"]
+        with pytest.raises(collector_module.ObserverPreflightError):
+            collector.require_planned_observers()
+        stack = _stack_from(loaded)
+        assert sum(isinstance(_unwrapped(m), observer_fixture.PhysicalObserver) for m in stack) == 1
+        assert [item.identity for item in collector.loaded()] == [plan.observers[0]]
+        collector.require_planned_observers()
+    # The same plugin with other parameters is another identity; the preflight refuses it.
+    other, _ = load_extensions([spec.model_copy(update={"config": {"identity": {**plan.observers[0], "params": {"markers": {}}}}})])
+    # A preview registers and checks, and writes nothing.
+    preview = collector_module.ObservationCollector(None, _TRIAL, plan, persist=False)
+    with collector_module.activate(preview):
+        _stack_from(other)
+        assert "another params" in preview.preflight()[0]
+        with pytest.raises(RuntimeError, match="preview"):
+            preview.record("model_requests.v1", observer_fixture.OBSERVER_NAME, evidence.CallIdentity(caller="lead", logical_call=1, attempt=1, placement="model_physical"), {})
+    assert preview.close() is None and not (tmp_path / "trial" / "observations" / "manifest.json").exists()
+    from deerflow.extensions.loader import ExtensionLoadError
+
+    with pytest.raises(ExtensionLoadError, match="failed to install"):
+        load_extensions([spec.model_copy(update={"config": {"identity": {**plan.observers[0], "name": "fixture:other"}}})])
