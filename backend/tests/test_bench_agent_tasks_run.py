@@ -2808,7 +2808,7 @@ def test_missing_required_evidence_precedes_assembly_and_optional_is_explicit(tm
 
 
 def test_observer_two_turns_retries_and_grade_use_the_sealed_manifest(tmp_path: Path, monkeypatch):
-    from scripts.benchmark.agent_tasks.core.evidence import read_manifest
+    from scripts.benchmark.agent_tasks.core.evidence import read_manifest, restamp_manifest
 
     provider = _approve_fixture(monkeypatch)
     request = "model_requests.v1"
@@ -2853,6 +2853,18 @@ def test_observer_two_turns_retries_and_grade_use_the_sealed_manifest(tmp_path: 
     assert "observations_broken" in grade_output(damaged)[0].flags
     assert build_report(damaged)["paired"]["pairs"] == 0
 
+    displaced = tmp_path / "wrong-turn"
+    shutil.copytree(out, displaced, ignore=shutil.ignore_patterns("grades.jsonl", "report.*"))
+    directory = trial_dir(displaced, "observe", "control", 1)
+    member = directory / "observations/model_requests.v1.jsonl"
+    rows = [json.loads(line) for line in member.read_text(encoding="utf-8").splitlines()]
+    rows[0]["call"]["turn"] = 2
+    member.write_bytes(b"".join(json.dumps(row).encode() + b"\n" for row in rows))
+    restamp_manifest(directory)
+    seal_trial(displaced, directory)
+    assert "run and turn" in verify_seal(displaced, directory, plan)
+    assert grade_output(displaced)[0].passed is None
+
 
 def test_validate_request_budget_examples_use_declared_views(tmp_path: Path):
     from scripts.benchmark.agent_tasks.core.checks import validate_task
@@ -2885,3 +2897,36 @@ def test_validate_request_budget_examples_use_declared_views(tmp_path: Path):
     assert validate_task(task) == []
     (root / "reference" / "evidence.json").write_bytes(b"{}")
     assert any("evidence.json" in issue for issue in validate_task(task))
+
+
+def test_physical_observation_preserves_model_inputs_tool_arguments_and_delivery(tmp_path: Path, monkeypatch):
+    task = load_task(_write_task(tmp_path / "tasks", "equivalence", checks=[{"id": "file", "kind": "delivered", "path": "outputs/result.txt"}]))
+    path = "/mnt/user-data/outputs/result.txt"
+    calls = [
+        {"name": "write_file", "args": {"path": path, "description": "Deliver", "content": "consistent"}},
+        {"name": "present_files", "args": {"filepaths": [path]}},
+    ]
+    script = _write_script(tmp_path / "scripts", task.id, [[*({"tool_calls": [call]} for call in calls), {"text": "Done."}]])
+    script.write_bytes(b"position: ledger\n" + script.read_bytes())
+    spec = _spec(evidence={"optional": ["model_requests.v1"]})
+    inputs = {}
+    for enabled in (False, True):
+        if enabled:
+            _approve_fixture(monkeypatch)
+        out = tmp_path / str(enabled)
+        records = run_experiment(spec, [task], out=out, scripts_dir=script.parent)
+        assert [r.status for r in records] == ["completed", "completed"]
+        assert [g.passed for g in grade_output(out)] == [True, True]
+        coverage = build_report(out)["observations"]
+        assert len(coverage) == 2
+        assert {(r["status"], r["records"]) for r in coverage} == ({("observed", 3)} if enabled else {("unobserved", None)})
+        for trial in iter_trials(out):
+            messages = trial.state["values"]["messages"]
+            actual = [{"name": call["name"], "args": call["args"]} for m in messages for call in m.get("tool_calls", [])]
+            assert actual == calls
+            assert (trial.user_data / "outputs/result.txt").read_bytes().strip() == b"consistent"
+            ledger = (trial.directory / "script-progress.jsonl").read_text(encoding="utf-8").splitlines()
+            assert len(ledger) == 3
+            inputs[enabled, trial.record.arm] = [json.loads(line)["input_sha256"] for line in ledger]
+    for arm in spec.arms:
+        assert inputs[True, arm] == inputs[False, arm]

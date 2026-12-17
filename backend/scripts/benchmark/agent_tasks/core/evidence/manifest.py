@@ -127,7 +127,7 @@ def _is_plain_name(name: str) -> bool:
     return bool(name) and "/" not in name and "\\" not in name and name not in (".", "..") and not name.startswith(".")
 
 
-def verify_manifest(trial_directory: Path, trial: TrialIdentity, plan: EvidencePlan) -> str | None:
+def verify_manifest(trial_directory: Path, trial: TrialIdentity, plan: EvidencePlan, *, run_ids: tuple[str, ...] | None = None) -> str | None:
     """Why the trial's observations are not what its collector recorded under ``plan``, or ``None``.
 
     ``trial`` comes from the trial's place in the output directory and the
@@ -152,6 +152,8 @@ def verify_manifest(trial_directory: Path, trial: TrialIdentity, plan: EvidenceP
         manifest = read_manifest(trial_directory)
     except (OSError, ValueError, ValidationError):
         return f"{MANIFEST_PATH} cannot be read"
+    if run_ids is not None and (manifest.run_ids != run_ids or len(set(run_ids)) != len(run_ids)):
+        return f"{MANIFEST_PATH} run order disagrees with the completed trial"
     if manifest.trial != trial:
         return f"{MANIFEST_PATH} names trial {manifest.trial.task_id}/{manifest.trial.arm}/{manifest.trial.rep} of execution {manifest.trial.execution_id[:12]}"
     if manifest.evidence_plan_sha256 != plan.digest:
@@ -181,7 +183,7 @@ def verify_manifest(trial_directory: Path, trial: TrialIdentity, plan: EvidenceP
         if entry.file != record_file_name(evidence) or not _is_plain_name(entry.file):
             return f"{evidence} names a record file outside its place: {entry.file!r}"
         named.add(entry.file)
-        reason = _verify_records(directory / entry.file, entry, trial)
+        reason = _verify_records(directory / entry.file, entry, trial, run_ids if entry.status == "complete" else None)
         if reason:
             return reason
     present = {path.name for path in directory.iterdir()}
@@ -196,7 +198,7 @@ def verify_manifest(trial_directory: Path, trial: TrialIdentity, plan: EvidenceP
     return None
 
 
-def _verify_records(path: Path, entry: ManifestEntry, trial: TrialIdentity) -> str | None:
+def _verify_records(path: Path, entry: ManifestEntry, trial: TrialIdentity, run_ids: tuple[str, ...] | None) -> str | None:
     name = f"{OBSERVATIONS_DIR}/{entry.file}"
     if path.is_symlink() or not path.is_file():
         return f"{name} was recorded and is missing"
@@ -214,6 +216,10 @@ def _verify_records(path: Path, entry: ManifestEntry, trial: TrialIdentity) -> s
         count += 1
         if record.trial != trial or record.evidence != entry.evidence or record.provider != entry.provider:
             return f"{name} line {number} names another trial, evidence or provider"
+        if run_ids is not None and entry.evidence == "model_requests.v1":
+            turn = record.call.turn
+            if not turn or turn > len(run_ids) or record.call.run_id != run_ids[turn - 1]:
+                return f"{name} line {number} does not identify its run and turn"
         if record.seq != count:
             return f"{name} line {number} has seq {record.seq}; records are numbered from 1 without gaps"
     if count != entry.records:

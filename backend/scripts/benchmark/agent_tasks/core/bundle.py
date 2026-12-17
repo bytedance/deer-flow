@@ -615,7 +615,16 @@ def verify_seal(out: Path, directory: Path, experiment: ExperimentRecord | None)
             return f"{name} was changed after the trial was sealed"
     if experiment.evidence_plan is not None or (directory / OBSERVATIONS_DIR).exists():
         trial = TrialIdentity(execution_id=experiment.execution_id, task_id=here[0], arm=here[1], rep=here[2])
-        reason = verify_manifest(directory, trial, experiment.evidence_plan or EvidencePlan())
+        plan = experiment.evidence_plan or EvidencePlan()
+        run_ids = None
+        if plan.observed():
+            try:
+                record = TrialRecord.model_validate(read_json(directory / TRIAL_FILE))
+            except (ValueError, OSError, RecursionError):
+                return f"{TRIAL_FILE} cannot identify the observed runs"
+            if record.status == "completed":
+                run_ids = tuple(record.run_ids)
+        reason = verify_manifest(directory, trial, plan, run_ids=run_ids)
         if reason:
             return f"observations/ failed verification: {reason}"
     links = _links_below(directory / USER_DATA_DIR)
