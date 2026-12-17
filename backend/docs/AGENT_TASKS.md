@@ -91,3 +91,26 @@ PYTHONPATH=. uv run python -m scripts.benchmark.agent_tasks report "$NEW_DIR/run
 
 Set `EXPERIMENT` to the experiment name and use a fresh private directory
 for `NEW_DIR`. The preview has a different execution ID from Run.
+
+### Context budget boundary
+
+Run `context-budget-calibration` before `context-budget-boundary` with
+the offline test adapter. Both use synthetic input and a local patch limited
+to `agents/middlewares/context_window.py` from Git commit `5d3b3de8e`.
+The control uses the pinned Harness. Its target file matches `192f741ff`.
+The treatment applies the patch once.
+
+The calibration's second request must contain both turns. Subtract the
+output reserve (1024) and the outer system count (2242) once from the
+window. The protected request used 27 estimated tokens and the history
+used 760. The frozen cases use windows 3292, 3293 and 3294. If the observed
+split differs, check the scenario before drawing a conclusion. Preserve
+the previous calibration and record a new input version for a new split.
+
+At 26 available tokens both arms should keep the original request. At 27
+the treatment should remove history while the control still sends it. At
+28 both arms should drop history. Check the active request and system
+digests against calibration, the two human turns in the stored state,
+and the observed counts against the scripted ledger. The ledger estimates
+are useful for checking the request shape. They cannot establish real
+provider billing.

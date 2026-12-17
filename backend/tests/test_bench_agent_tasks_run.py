@@ -2951,3 +2951,39 @@ def test_physical_observation_preserves_model_inputs_tool_arguments_and_delivery
             inputs[enabled, trial.record.arm] = [json.loads(line)["input_sha256"] for line in ledger]
     for arm in spec.arms:
         assert inputs[True, arm] == inputs[False, arm]
+
+
+def test_context_budget_levels_pin_the_same_input_and_one_reserve():
+    calibration = load_experiment(resolve_experiment("context-budget-calibration"))
+    path = resolve_experiment("context-budget-boundary")
+    spec = load_experiment(path)
+    assert spec.model == calibration.model
+    assert spec.subject == calibration.subject
+    assert spec.intervention == calibration.intervention
+    assert spec.intervention.control.patch is None
+    patch = path.parent / spec.intervention.treatment.patch
+    assert hashlib.sha256(patch.read_bytes()).hexdigest() == "ef2799de238ae1ab1115035de4a6b2795ed505f2d84d4408427408cecbfe592b"
+    assert spec.trials == calibration.trials == 1
+    (reference,) = load_tasks(calibration.tasks)
+    levels = load_tasks(spec.tasks)
+    assert [task.id for task in levels] == ["budget-below", "budget-exact", "budget-above"]
+    script = script_path(reference, SCRIPTS_DIR)
+    assert scripted_model.load_script_position(script) == "ledger"
+    sources = []
+    for delta, task in enumerate(levels, -1):
+        assert task.turns == reference.turns and task.context == reference.context
+        assert script_path(task, SCRIPTS_DIR).read_bytes() == script.read_bytes()
+        frozen = read_json(task.hidden_dir / "calibration.json")
+        sources.append(frozen["source"])
+        assert frozen["history_tokens"] > 1 and frozen["protected_tokens"] > 0
+        assert frozen["level"] == task.id.removeprefix("budget-")
+        model = task.config["models"][0]
+        assert model["max_tokens"] == frozen["reserve"]
+        assert model["context_window"] == frozen["window"]
+        assert frozen["window"] - frozen["reserve"] - frozen["system_tokens"] == frozen["protected_tokens"] + delta
+    assert sources[0] == sources[1] == sources[2]
+    assert sources[0]["arm"] == "control"
+    changed = spec.model_dump()
+    changed["arms"]["treatment"]["config"]["tool_search"] = {"enabled": True}
+    with pytest.raises(ValueError, match="identical settings"):
+        ExperimentSpec.model_validate(changed)

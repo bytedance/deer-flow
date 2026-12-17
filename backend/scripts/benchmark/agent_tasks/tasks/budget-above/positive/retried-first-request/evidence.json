@@ -1,0 +1,158 @@
+{
+  "model_requests.v1": [
+    {
+      "record_version": 1,
+      "evidence": "model_requests.v1",
+      "provider": "fixture:model-requests",
+      "seq": 1,
+      "trial": {
+        "execution_id": "00000000000000000000000000000000",
+        "task_id": "budget-above",
+        "arm": "fixture",
+        "rep": 1
+      },
+      "call": {
+        "run_id": "run-1",
+        "turn": 1,
+        "caller": "lead",
+        "logical_call": 1,
+        "attempt": 1,
+        "placement": "model_physical"
+      },
+      "facts": {
+        "messages": [
+          {
+            "index": 0,
+            "role": "human",
+            "chars": 40,
+            "sha256": "c4d628146aa6fa9f35b0b8b85832898c035a40ef15ad46e49939ad030b97ba79",
+            "tool_call_ids": []
+          }
+        ],
+        "system_sha256": "bbc5e661e106c6dcd8dc6dd186454c2fcba3c710fb4d8e71a60c93eaf077f073",
+        "system_blocks": 1,
+        "tools_sha256": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
+        "tool_names": [],
+        "markers": {},
+        "tokens": {
+          "system": 2242,
+          "history": 0,
+          "protected": 760,
+          "total": 3002
+        }
+      }
+    },
+    {
+      "record_version": 1,
+      "evidence": "model_requests.v1",
+      "provider": "fixture:model-requests",
+      "seq": 2,
+      "trial": {
+        "execution_id": "00000000000000000000000000000000",
+        "task_id": "budget-above",
+        "arm": "fixture",
+        "rep": 1
+      },
+      "call": {
+        "run_id": "run-2",
+        "turn": 2,
+        "caller": "lead",
+        "logical_call": 2,
+        "attempt": 1,
+        "placement": "model_physical"
+      },
+      "facts": {
+        "messages": [
+          {
+            "index": 0,
+            "role": "human",
+            "chars": 40,
+            "sha256": "c4d628146aa6fa9f35b0b8b85832898c035a40ef15ad46e49939ad030b97ba79",
+            "tool_call_ids": []
+          }
+        ],
+        "system_sha256": "bbc5e661e106c6dcd8dc6dd186454c2fcba3c710fb4d8e71a60c93eaf077f073",
+        "system_blocks": 1,
+        "tools_sha256": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
+        "tool_names": [],
+        "markers": {},
+        "tokens": {
+          "system": 2242,
+          "history": 0,
+          "protected": 27,
+          "total": 2269
+        }
+      }
+    },
+    {
+      "record_version": 1,
+      "evidence": "model_requests.v1",
+      "provider": "fixture:model-requests",
+      "seq": 3,
+      "trial": {
+        "execution_id": "00000000000000000000000000000000",
+        "task_id": "budget-above",
+        "arm": "fixture",
+        "rep": 1
+      },
+      "call": {
+        "run_id": "run-2",
+        "turn": 2,
+        "caller": "lead",
+        "logical_call": 2,
+        "attempt": 2,
+        "placement": "model_physical"
+      },
+      "facts": {
+        "messages": [
+          {
+            "index": 0,
+            "role": "human",
+            "chars": 40,
+            "sha256": "c4d628146aa6fa9f35b0b8b85832898c035a40ef15ad46e49939ad030b97ba79",
+            "tool_call_ids": []
+          }
+        ],
+        "system_sha256": "bbc5e661e106c6dcd8dc6dd186454c2fcba3c710fb4d8e71a60c93eaf077f073",
+        "system_blocks": 1,
+        "tools_sha256": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
+        "tool_names": [],
+        "markers": {},
+        "tokens": {
+          "system": 2242,
+          "history": 0,
+          "protected": 27,
+          "total": 2269
+        }
+      }
+    }
+  ],
+  "conversation_state.v1": {
+    "values": {
+      "messages": [
+        {
+          "type": "human",
+          "content": "SYNTHETIC background notes ...",
+          "id": "h1"
+        },
+        {
+          "type": "ai",
+          "content": "Noted.",
+          "id": "a1"
+        },
+        {
+          "type": "human",
+          "content": "Reply with the single word ACK.",
+          "id": "h2"
+        },
+        {
+          "type": "ai",
+          "content": "ACK.",
+          "id": "a2"
+        }
+      ]
+    },
+    "next": [],
+    "metadata": {}
+  }
+}

@@ -140,6 +140,43 @@ def test_every_committed_task_validates_and_each_negative_tree_fails_exact_check
             assert actual_failed == set(expect["fails"]), f"{task.id}/negative/{case_dir.name}"
 
 
+def _assert_evidence_negatives_fail_exactly(task: TaskSpec) -> None:
+    """Re-run an evidence task's probe on its trees without the validator's fixture reader.
+
+    The records are parsed with the live schema and served through a plain
+    view, so a reader bug cannot make the validator and this check agree.
+    """
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location(f"_probe_{task.id.replace('-', '_')}", task.probe_path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+
+    def failed(tree: Path) -> set[str]:
+        data = read_json(tree / "evidence.json")
+        records = tuple(evidence.ObservationRecord.model_validate(row) for row in data["model_requests.v1"])
+        view = evidence.EvidenceView(evidence="model_requests.v1", status="available", complete=True, records=records)
+        out = set()
+        for check in task.checks:
+            ctx = SimpleNamespace(hidden=task.hidden_dir, params=dict(check.params.get("params") or {}), state=data["conversation_state.v1"], evidence=SimpleNamespace(get=lambda name, view=view: view))
+            if not getattr(module, check.params["fn"].split(":", 1)[1])(ctx)["passed"]:
+                out.add(check.id)
+        return out
+
+    assert failed(task.reference_dir) == set(), task.id
+    cases = sorted(p for p in task.negative_dir.iterdir() if p.is_dir())
+    assert cases
+    for case_dir in cases:
+        assert failed(case_dir) == set(read_json(case_dir / "expect.json")["fails"]), f"{task.id}/negative/{case_dir.name}"
+
+
+@pytest.mark.parametrize("task_id", ["budget-below", "budget-exact", "budget-above", "budget-calibrate"])
+def test_budget_task_trees_fail_exactly_without_the_fixture_reader(task_id: str):
+    task = load_tasks([task_id])[0]
+    assert validate_task(task) == []
+    _assert_evidence_negatives_fail_exactly(task)
+
+
 def test_validate_task_rejects_broken_probe_and_invalid_check_parameters(tmp_path: Path):
     # Copy deliver-csv-summary and break its probe so it accepts the cancelled-orders wrong answer.
     src = next(task for task in load_tasks() if task.id == "deliver-csv-summary").root

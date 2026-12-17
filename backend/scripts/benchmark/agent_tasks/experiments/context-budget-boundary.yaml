@@ -1,0 +1,23 @@
+# #9191 as a source comparison: the control arm runs the baseline harness, the
+# treatment arm the same harness with the upstream fix to the context guard's
+# exact-fit boundary. Each task fixes one calibrated budget level; the three
+# levels are three pairs, not three variables. The scripted model calls no
+# provider, so this measures what the guard sends, never a model's answer.
+name: context-budget-boundary
+description: >-
+  Offline source comparison of PR 9191 (context_window.py, protected messages
+  may use the whole input budget) at the budget levels B-1, B and B+1.
+subject:
+  harness:
+    revision: 3ee9d0e0945d736749dbbb97a450abeea0d9bd43
+intervention:
+  type: source_patch
+  control: {patch: null}
+  treatment: {patch: patches/9191.patch}
+model:
+  name: scripted
+  display_name: Scripted
+  use: scripts.benchmark.agent_tasks.scripted_model:ScriptedChatModel
+  model: scripted
+trials: 1
+tasks: [budget-below, budget-exact, budget-above]
