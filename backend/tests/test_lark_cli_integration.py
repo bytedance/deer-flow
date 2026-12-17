@@ -361,9 +361,7 @@ def test_managed_sandbox_runtime_rejects_unsafe_tar_member(monkeypatch, tmp_path
         _install_sandbox_runtime("v1.0.65")
 
 
-def test_managed_sandbox_runtime_accepts_prestaged_airgapped_tree(monkeypatch, tmp_path) -> None:
-    _patch_paths(monkeypatch, tmp_path / "home")
-    source = tmp_path / "pre-staged"
+def _write_offline_runtime(source: Path) -> None:
     for arch in ("amd64", "arm64"):
         binary = source / f"linux-{arch}" / "lark-cli"
         binary.parent.mkdir(parents=True)
@@ -373,6 +371,13 @@ def test_managed_sandbox_runtime_accepts_prestaged_airgapped_tree(monkeypatch, t
     launcher.parent.mkdir(parents=True)
     launcher.write_text("#!/bin/sh\n", encoding="utf-8")
     launcher.chmod(0o755)
+
+
+def test_managed_sandbox_runtime_accepts_prestaged_airgapped_tree(monkeypatch, tmp_path) -> None:
+    _patch_paths(monkeypatch, tmp_path / "home")
+    source = tmp_path / "pre-staged"
+    _write_offline_runtime(source)
+    launcher = source / "bin/lark-cli"
     monkeypatch.setenv(lark_cli.LARK_CLI_SANDBOX_RUNTIME_SOURCE_ENV, str(source))
     monkeypatch.setattr(
         lark_cli,
@@ -413,6 +418,70 @@ def test_managed_sandbox_runtime_accepts_prestaged_airgapped_tree(monkeypatch, t
     assert (runtime / "bin/lark-cli").read_bytes() == launcher.read_bytes()
     assert not old_helper.exists()
     assert not list(runtime.parent.glob(".replacing-*"))
+
+
+@pytest.mark.skipif(os.name != "posix" or os.geteuid() == 0, reason="requires non-root POSIX directory permissions")
+@pytest.mark.parametrize("readonly", ["incoming", "installed", "both"])
+def test_offline_runtime_readonly_directories_survive_rollback_and_retry(monkeypatch, tmp_path, readonly):
+    _patch_paths(monkeypatch, tmp_path / "home")
+    config = _config(tmp_path / "skills")
+    config.sandbox = SimpleNamespace(use="deerflow.community.aio_sandbox:AioSandboxProvider")
+    source = tmp_path / "offline"
+    _write_offline_runtime(source)
+    monkeypatch.setenv(lark_cli.LARK_CLI_SANDBOX_RUNTIME_SOURCE_ENV, str(source))
+    monkeypatch.setattr(lark_cli, "probe_lark_cli", lambda: lark_cli.LarkCliProbe(available=False))
+    live = lark_cli.lark_cli_managed_sandbox_dir()
+    pack = lark_cli.lark_integration_root()
+
+    def install(version):
+        return lark_cli.install_lark_integration("alice", config, source_archive=_make_lark_cli_source_zip(tmp_path, version=version))
+
+    def modes():
+        return {p: stat.S_IMODE(p.stat().st_mode) for root in (source, live) for p in (root, *root.iterdir()) if p.is_dir()}
+
+    if readonly == "both":
+        (source / "bin").chmod(0o555)
+    assert install("1.0.65").success
+    if readonly == "both":
+        assert modes()[live / "bin"] == 0o555
+    (source / "bin/lark-cli").write_bytes(b"#!/bin/sh\n# new\n")
+    (live / "obsolete").mkdir()
+    (live / "obsolete/helper").write_bytes(b"old")
+    marker = source / lark_cli.LARK_CLI_RUNTIME_MANIFEST_FILE
+    if readonly == "both":
+        # A repackaged runtime may include a read-only marker from a prior install.
+        marker.write_bytes(b"{}")
+        marker.chmod(0o444)
+    directories = {"incoming": [source / "bin"], "installed": [live / "bin"], "both": modes()}
+    for directory in directories[readonly]:
+        directory.chmod(0o555)
+    original = modes()
+    rename = Path.rename
+
+    def fail_pack(path, dest):
+        if dest == pack and path.name.startswith(".installing-"):
+            assert (live / "bin/lark-cli").read_bytes() == (source / "bin/lark-cli").read_bytes()
+            raise OSError("late publication failure")
+        return rename(path, dest)
+
+    with monkeypatch.context() as m:
+        m.setattr(Path, "rename", fail_pack)
+        with pytest.raises(OSError, match="late publication failure"):
+            install("1.0.101")
+    assert modes() == original
+    assert (live / "bin/lark-cli").read_bytes() == b"#!/bin/sh\n"
+    assert (live / "obsolete/helper").read_bytes() == b"old"
+    assert not list(live.parent.glob(".installing-*"))
+    assert not list(live.parent.glob(".replacing-*"))
+
+    assert install("1.0.101").success
+    assert (live / "bin/lark-cli").read_bytes() == (source / "bin/lark-cli").read_bytes()
+    assert not (live / "obsolete").exists()
+    assert modes() == {path: mode for path, mode in original.items() if path != live / "obsolete"}
+    if readonly == "both":
+        assert marker.read_bytes() == b"{}" and stat.S_IMODE(marker.stat().st_mode) == 0o444
+    assert not list(live.parent.glob(".installing-*"))
+    assert not list(live.parent.glob(".replacing-*"))
 
 
 def test_managed_sandbox_runtime_rejects_any_symlink_in_prestaged_tree(monkeypatch, tmp_path) -> None:

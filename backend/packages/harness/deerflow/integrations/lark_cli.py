@@ -1475,6 +1475,22 @@ def _require_current_lark_device_code_locked(user_id: str, device_code: str) -> 
         raise ValueError("This device_code is no longer the current Lark authorization code. Restart the authorization flow.")
 
 
+def _allow_runtime_writes(root: Path, restore: ExitStack) -> None:
+    """Keep managed directories writable through publication, rollback and cleanup."""
+    if os.name != "posix":
+        return
+    for _, _, _, fd in os.fwalk(root, follow_symlinks=False):
+        mode = stat.S_IMODE(os.fstat(fd).st_mode)
+        if mode & stat.S_IWUSR:
+            continue
+        # A directory can move between staging, the mount and the backup.
+        # Restore the same inode, even when its original name has been reused.
+        pinned = os.dup(fd)
+        restore.callback(os.close, pinned)
+        os.fchmod(pinned, mode | stat.S_IWUSR)
+        restore.callback(os.fchmod, pinned, mode)
+
+
 def _remove_empty_runtime_backup(backup: Path) -> None:
     # Preserve the original error and any files that failed to roll back.
     with suppress(OSError):
@@ -1532,6 +1548,9 @@ class _LarkUpdate:
     def __init__(self, cleanup: ExitStack) -> None:
         self.cleanup = cleanup
         self.staged: dict[Path, Path] = {}
+        # Registered before stage cleanup, so disposal can still remove files.
+        self.runtime_modes = cleanup.enter_context(ExitStack())
+        self.runtime_root_mode = 0o700
 
     def stage(self, target: Path) -> Path:
         target.parent.mkdir(parents=True, exist_ok=True)
@@ -1553,8 +1572,9 @@ class _LarkUpdate:
                 if target == lark_cli_managed_sandbox_dir():
                     # A sandbox can pin this directory even during first install.
                     # Roll back the files, but keep the mount point for a retry.
-                    target.mkdir(mode=candidate.stat().st_mode & 0o777, exist_ok=True)
+                    target.mkdir(mode=self.runtime_root_mode, exist_ok=True)
                     _validate_runtime_tree(target)
+                    _allow_runtime_writes(target, self.runtime_modes)
                     _publish_runtime_tree(candidate, target, backup, rollback)
                     backups.append(backup)
                     continue
@@ -1599,7 +1619,12 @@ def _ensure_managed_sandbox_lark_cli(version: str, update: _LarkUpdate) -> Path:
     if source_override:
         source = Path(source_override)
         _validate_lark_cli_sandbox_runtime(source)
-        shutil.copytree(source, staging, dirs_exist_ok=True, symlinks=False)
+        update.runtime_root_mode = source.stat().st_mode & 0o777
+        try:
+            shutil.copytree(source, staging, dirs_exist_ok=True, symlinks=False)
+        finally:
+            # copytree preserves directory permissions, even on a partial copy.
+            _allow_runtime_writes(staging, update.runtime_modes)
     else:
         checksums = _release_checksums(_download_lark_release_asset(tag, "checksums.txt", max_bytes=1024 * 1024))
         for arch in LARK_CLI_LINUX_ARCHES:
@@ -1613,10 +1638,9 @@ def _ensure_managed_sandbox_lark_cli(version: str, update: _LarkUpdate) -> Path:
         _write_lark_cli_sandbox_launcher(staging)
 
     _validate_lark_cli_sandbox_runtime(staging)
-    (staging / LARK_CLI_RUNTIME_MANIFEST_FILE).write_text(
-        json.dumps({"version": tag}, indent=2) + "\n",
-        encoding="utf-8",
-    )
+    marker = staging / LARK_CLI_RUNTIME_MANIFEST_FILE
+    marker.unlink(missing_ok=True)
+    marker.write_text(json.dumps({"version": tag}, indent=2) + "\n", encoding="utf-8")
     return target
 
 

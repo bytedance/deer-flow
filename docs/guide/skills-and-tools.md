@@ -475,7 +475,11 @@ the resulting runtime read-only at `/mnt/integrations/lark-cli/runtime`. An
 architecture-selecting launcher in that mount makes `lark-cli` available in the
 sandbox `PATH`. Air-gapped AIO deployments can pre-stage a symlink-free runtime
 tree containing `bin/lark-cli` plus both `linux-{amd64,arm64}/lark-cli` files and
-set `DEER_FLOW_LARK_CLI_SANDBOX_RUNTIME_DIR` to that directory.
+set `DEER_FLOW_LARK_CLI_SANDBOX_RUNTIME_DIR` to that directory. The source
+can be read-only. On POSIX the Gateway temporarily grants owner write access
+to its managed directories during the update and restores their permissions
+after success or rollback. The source tree and the sandbox's read-only
+mount remain unchanged.
 
 Local AIO sandboxes that already mount the runtime can use an upgraded or
 downgraded CLI without restarting. The installer keeps the mounted directory
