@@ -77,6 +77,14 @@ def test_same_legacy_profile_keeps_effective_provider_effort():
     assert request.reasoning_effort == "xhigh"
 
 
+@pytest.mark.parametrize("aliases", [{}, {"high": "deep", "medium": "deep"}])
+def test_queued_effort_does_not_guess_missing_or_ambiguous_aliases(aliases):
+    parent = profile("parent", values=["lite", "deep"], aliases={"high": "deep"})
+    child = profile(values=["low", "high"])
+    request = resolve(child=child, parent_model_config=parent, parent_reasoning_effort="deep", parent_effort_aliases=aliases)
+    assert request.reasoning_effort is None
+
+
 def test_legacy_parent_does_not_forward_an_unsupported_effort_request():
     parent = ModelConfig(name="parent", model="parent", use="langchain_openai:ChatOpenAI", supports_thinking=True)
     request = resolve(child=profile(values=["low", "high"], default="low"), parent_model_config=parent, parent_reasoning_effort="high")
