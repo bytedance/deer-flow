@@ -1,0 +1,171 @@
+{
+  "model_requests.v1": [
+    {
+      "record_version": 1,
+      "evidence": "model_requests.v1",
+      "provider": "fixture:model-requests",
+      "seq": 1,
+      "trial": {
+        "execution_id": "00000000000000000000000000000000",
+        "task_id": "system-stable-first-durable",
+        "arm": "fixture",
+        "rep": 1
+      },
+      "call": {
+        "run_id": "run-1",
+        "turn": 1,
+        "caller": "lead",
+        "logical_call": 1,
+        "attempt": 1,
+        "placement": "model_physical"
+      },
+      "facts": {
+        "messages": [
+          {
+            "index": 0,
+            "role": "human",
+            "chars": 20,
+            "sha256": "c4d628146aa6fa9f35b0b8b85832898c035a40ef15ad46e49939ad030b97ba79",
+            "tool_call_ids": []
+          }
+        ],
+        "system_sha256": "15769549155de0149df8e709b2959901125939043d355332906e852820882727",
+        "system_blocks": 1,
+        "tools_sha256": "1fa7ef79d634ebc845047ccd4de1fdd50103afc6fce078658846baa6f63d5c5a",
+        "tool_names": [
+          "ls",
+          "present_files",
+          "read_file"
+        ],
+        "markers": {
+          "artifact_handles": 0,
+          "durable_authority_contract": 0,
+          "durable_context_data": 0,
+          "tool_result_contract": 0,
+          "tool_result_envelope": 0
+        },
+        "tokens": null
+      }
+    },
+    {
+      "record_version": 1,
+      "evidence": "model_requests.v1",
+      "provider": "fixture:model-requests",
+      "seq": 2,
+      "trial": {
+        "execution_id": "00000000000000000000000000000000",
+        "task_id": "system-stable-first-durable",
+        "arm": "fixture",
+        "rep": 1
+      },
+      "call": {
+        "run_id": "run-1",
+        "turn": 1,
+        "caller": "lead",
+        "logical_call": 2,
+        "attempt": 1,
+        "placement": "model_physical"
+      },
+      "facts": {
+        "messages": [
+          {
+            "index": 0,
+            "role": "human",
+            "chars": 20,
+            "sha256": "c4d628146aa6fa9f35b0b8b85832898c035a40ef15ad46e49939ad030b97ba79",
+            "tool_call_ids": []
+          },
+          {
+            "index": 1,
+            "role": "ai",
+            "chars": 21,
+            "sha256": "1611453890e465b13f4287b499366af70a10770cc238602fddd582b55ea9fd3c",
+            "tool_call_ids": [
+              "call_0_0_0"
+            ]
+          },
+          {
+            "index": 2,
+            "role": "tool",
+            "chars": 22,
+            "sha256": "175ad3e3ead144c1f19d1cef5f99c193f1b3ea01802960881c54b258c12ef9a1",
+            "tool_call_ids": [
+              "call_0_0_0"
+            ]
+          },
+          {
+            "index": 3,
+            "role": "human",
+            "chars": 23,
+            "sha256": "c782d3dfd5a98b420460b8a668ee14509c89755036a1071fe4f7e9a6a88d98be",
+            "tool_call_ids": []
+          }
+        ],
+        "system_sha256": "f5e9b854f2ae828a196ebfa7fca9c7b2b06aae572424487e2a1ddcbbd77f7942",
+        "system_blocks": 1,
+        "tools_sha256": "1fa7ef79d634ebc845047ccd4de1fdd50103afc6fce078658846baa6f63d5c5a",
+        "tool_names": [
+          "ls",
+          "present_files",
+          "read_file"
+        ],
+        "markers": {
+          "artifact_handles": 1,
+          "durable_authority_contract": 1,
+          "durable_context_data": 1,
+          "tool_result_contract": 1,
+          "tool_result_envelope": 1
+        },
+        "tokens": null
+      }
+    }
+  ],
+  "conversation_state.v1": {
+    "values": {
+      "messages": [
+        {
+          "type": "human",
+          "content": "SYNTHETIC: list the uploads, then reply Done.",
+          "id": "h1"
+        },
+        {
+          "type": "ai",
+          "content": "",
+          "id": "a1",
+          "tool_calls": [
+            {
+              "name": "ls",
+              "args": {},
+              "id": "call_0_0_0",
+              "type": "tool_call"
+            }
+          ]
+        },
+        {
+          "type": "tool",
+          "name": "ls",
+          "content": "/mnt/user-data/uploads/note.txt",
+          "tool_call_id": "call_0_0_0",
+          "status": "success",
+          "id": "t1"
+        },
+        {
+          "type": "ai",
+          "content": "Done.",
+          "id": "a2"
+        }
+      ],
+      "tool_artifacts": [
+        {
+          "handle": "art_00000001",
+          "tool_name": "ls",
+          "real_ref": "/mnt/user-data/uploads/note.txt",
+          "artifact_type": "file",
+          "display_name": "note.txt"
+        }
+      ]
+    },
+    "next": [],
+    "metadata": {}
+  }
+}

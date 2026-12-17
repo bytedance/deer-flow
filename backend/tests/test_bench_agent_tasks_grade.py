@@ -177,6 +177,51 @@ def test_budget_task_trees_fail_exactly_without_the_fixture_reader(task_id: str)
     _assert_evidence_negatives_fail_exactly(task)
 
 
+@pytest.mark.parametrize("task_id", ["system-stable-tool-result", "system-stable-first-durable"])
+def test_stability_task_trees_fail_exactly_without_the_fixture_reader(task_id: str):
+    task = load_tasks([task_id])[0]
+    assert validate_task(task) == []
+    _assert_evidence_negatives_fail_exactly(task)
+
+
+def test_offline_observer_markers_match_the_harness_text_they_count():
+    """Each fixed marker occurs in the harness text it stands for, and only there.
+
+    A marker that drifts from its text counts zero everywhere; the stability
+    checks then read a missing contract, not a stable prompt.
+    """
+    from support.agent_tasks_offline import MARKERS
+
+    from deerflow.agents.middlewares import durable_context_middleware as durable
+    from deerflow.agents.middlewares import tool_error_handling_middleware as tool_errors
+    from deerflow.tools.artifact_registry import render_artifact_registry
+
+    authority = durable._AUTHORITY_CONTRACT
+    assert authority.count(MARKERS["durable_authority_contract"]) == 1
+    assert MARKERS["durable_context_data"] not in authority, "the contract names the tag; only a data block closes it"
+    assert durable._DATA_BLOCK_CLOSE == MARKERS["durable_context_data"]
+    assert tool_errors._TOOL_RESULT_CONTRACT.count(MARKERS["tool_result_contract"]) == 1
+    assert MARKERS["tool_result_envelope"] not in tool_errors._TOOL_RESULT_CONTRACT
+    entry = {"handle": "art_00000001", "artifact_type": "file", "display_name": "note.txt", "tool_name": "ls", "real_ref": "/mnt/user-data/uploads/note.txt"}
+    assert render_artifact_registry([entry]).count(MARKERS["artifact_handles"]) == 1
+    assert MARKERS["artifact_handles"] not in authority + tool_errors._TOOL_RESULT_CONTRACT
+
+
+def test_system_prompt_stability_reverse_patch_touches_only_the_two_pr_9171_files():
+    from scripts.benchmark.agent_tasks.core.spec import load_experiment, resolve_experiment
+
+    path = resolve_experiment("system-prompt-stability")
+    spec = load_experiment(path)
+    assert spec.intervention.treatment.patch is None
+    patch = (path.parent / spec.intervention.control.patch).read_text(encoding="utf-8")
+    touched = sorted(set(re.findall(r"^diff --git a/(\S+) b/\1$", patch, flags=re.M)))
+    middlewares = "backend/packages/harness/deerflow/agents/middlewares/"
+    assert touched == [middlewares + "durable_context_middleware.py", middlewares + "tool_error_handling_middleware.py"]
+    # The reverse restores the pre-fix conditions: no contract on tool-only requests.
+    assert "-        if request.tools or projected_anchor is not None" in patch
+    assert "+        if all(projected is original for projected, original in zip(messages, request.messages, strict=True)):" in patch
+
+
 def test_validate_task_rejects_broken_probe_and_invalid_check_parameters(tmp_path: Path):
     # Copy deliver-csv-summary and break its probe so it accepts the cancelled-orders wrong answer.
     src = next(task for task in load_tasks() if task.id == "deliver-csv-summary").root

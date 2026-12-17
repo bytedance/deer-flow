@@ -1,0 +1,12 @@
+# SYNTHETIC. PR 9171: the first tool result names an upload, which creates the thread's first durable field.
+type: request_stability
+tier: regression
+description: "The first durable field appears mid-turn: the system prompt, with both contracts, is the same before and after it."
+turns:
+  - "SYNTHETIC: list the uploads, then reply Done."
+budget: {wall_seconds: 300, max_tokens: 150000}
+checks:
+  - {id: tool-result-seen, kind: python, fn: "probe:tool_result_seen", params: {tool: ls}, requires: [model_requests.v1, conversation_state.v1]}
+  - {id: durable-first-appears, kind: python, fn: "probe:durable_first_appears", params: {tool: ls, ref: /mnt/user-data/uploads/note.txt}, requires: [model_requests.v1, conversation_state.v1]}
+  - {id: system-stable, kind: python, fn: "probe:system_stable", params: {present: [tool_result_contract, durable_authority_contract]}, requires: [model_requests.v1, conversation_state.v1]}
+  - {id: no-duplicate-contract, kind: python, fn: "probe:no_duplicate_contract", requires: [model_requests.v1, conversation_state.v1]}

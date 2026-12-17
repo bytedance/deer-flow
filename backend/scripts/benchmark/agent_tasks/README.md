@@ -575,6 +575,19 @@ records from the fixture do not show that one exists.
 A scripted task whose middleware under test can drop earlier messages sets
 `position: ledger` in its script; see `runtime/scripted_model.py`.
 
+The fixture observer counts a fixed set of protocol markers, `MARKERS` in
+`tests/support/agent_tasks_offline.py`, in every request; an experiment cannot
+choose them. `system-prompt-stability` uses them for PR 9171: the control arm
+applies the reverse of `71d6e30ca` and the treatment runs the fixed harness.
+`system-stable-tool-result` covers an ordinary tool result and a retried call,
+and `system-stable-first-durable` covers a tool result that creates the
+thread's first durable field. Each check needs a non-empty system digest and
+every contract counted once before it compares digests, and a scenario check
+reports a run that missed its case. The lead always binds tools, so requests
+without tools are left to the component tests of PR 9171. An offline pass
+shows that the prompt stayed the same, not that a provider accepted a
+thinking signature.
+
 ## Limits of this version
 
 - The sandbox is the local one, so tasks have file tools and no shell. Tasks

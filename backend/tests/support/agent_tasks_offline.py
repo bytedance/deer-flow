@@ -10,8 +10,20 @@ from scripts.benchmark.agent_tasks import cli
 from scripts.benchmark.agent_tasks.core import config
 from support import agent_tasks_observer
 
+# Protocol markers the fixture observer counts in every request it sees. They
+# are fixed here, never chosen per experiment, so one approved identity serves
+# every offline run. Counts only: a task reads how often each literal occurs.
+MARKERS: dict[str, str] = {
+    "artifact_handles": "## Available artifact handles",
+    "durable_authority_contract": "## Durable context authority contract",
+    # The closing tag: the authority contract names the opening tag itself.
+    "durable_context_data": "</durable_context_data>",
+    "tool_result_contract": "Tool-result JSON envelopes separate reported execution metadata",
+    "tool_result_envelope": '"deerflow_tool_meta":',
+}
 
-def binding(*, markers: dict[str, str] | None = None) -> config.ObserverBinding:
+
+def binding(*, markers: dict[str, str] | None = MARKERS) -> config.ObserverBinding:
     source = Path(agent_tasks_observer.__file__)
     descriptor = agent_tasks_observer.descriptor(markers=markers).model_copy(update={"digest": hashlib.sha256(source.read_bytes()).hexdigest()})
     return config.ObserverBinding(descriptor, "support.agent_tasks_observer:install", source.parents[1], ("LogicalBoundary", "PhysicalObserver"))

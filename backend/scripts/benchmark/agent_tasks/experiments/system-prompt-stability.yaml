@@ -1,0 +1,22 @@
+# PR 9171: the system prompt of a tool-using turn stays identical from its first
+# model call. The fix is already in the pinned harness, so the treatment arm
+# runs it unchanged and the control arm applies the verified reverse of
+# 71d6e30ca to tool_error_handling_middleware.py and
+# durable_context_middleware.py. Offline and scripted; the request observer is
+# the runner's approved one, with its fixed protocol markers.
+name: system-prompt-stability
+description: PR 9171, system prompt identical across the model calls of a tool-using turn.
+subject:
+  harness:
+    revision: f26c857bbfe47d0c47d0f011ab0dadbcfd2692db
+intervention:
+  type: source_patch
+  control: {patch: patches/9171-revert.patch}
+  treatment: {patch: null}
+model:
+  name: scripted
+  display_name: Scripted
+  use: scripts.benchmark.agent_tasks.scripted_model:ScriptedChatModel
+  model: scripted
+trials: 1
+tasks: [system-stable-tool-result, system-stable-first-durable]
