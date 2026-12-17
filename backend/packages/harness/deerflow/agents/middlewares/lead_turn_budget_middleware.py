@@ -23,6 +23,14 @@ class LeadTurnBudgetMiddleware(AgentMiddleware):
     def release_policy_parameters(self) -> dict[str, int]:
         return {"max_turns": self._max_turns}
 
+    @property
+    def max_turns(self) -> int:
+        return self._max_turns
+
+    @property
+    def remaining_turns(self) -> int:
+        return self._max_turns - self._turns_started
+
     def _start_turn(self) -> None:
         if self._turns_started >= self._max_turns:
             raise LeadTurnLimitExceeded(self._max_turns)

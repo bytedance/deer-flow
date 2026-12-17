@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import pytest
+from deerflow_extension_api import CapabilityLookup, RunEventStoreRegistry, lookup_capability, require_capability
 
 from deerflow.extensions.registry import EMPTY_EXTENSIONS, ExtensionRegistry
 
@@ -119,6 +120,7 @@ def test_rollback_restores_all_registration_buckets_positionally():
         registry.system_model_observer(_Contributor("drop-observer"))
         registry.service(_Contributor("drop-service"))
         registry.routers((_Contributor("drop-router"),))
+        registry.run_event_store("drop-store", lambda cfg: object())
 
     registry.rollback_to(mark)
     loaded = registry.build()
@@ -128,6 +130,7 @@ def test_rollback_restores_all_registration_buckets_positionally():
     assert loaded.system_model_observers == ()
     assert loaded.services == ()
     assert loaded.routers == ()
+    assert loaded.run_event_store_factories == ()
 
 
 def test_registration_order_is_preserved():
@@ -154,6 +157,7 @@ def test_discard_removes_every_entry_of_one_source():
         registry.system_model_observer(drop)
         registry.service(drop)
         registry.routers((drop,))
+        registry.run_event_store("drop-store", lambda cfg: object())
     registry.discard("bad:install")
     loaded = registry.build()
     assert loaded.middleware_contributors == (("good:install", keep),)
@@ -161,6 +165,7 @@ def test_discard_removes_every_entry_of_one_source():
     assert loaded.system_model_observers == ()
     assert loaded.services == ()
     assert loaded.routers == ()
+    assert loaded.run_event_store_factories == ()
 
 
 def test_registering_outside_attributed_to_raises():
@@ -181,3 +186,74 @@ def test_app_store_is_created_at_build_time():
     loaded = ExtensionRegistry().build()
     assert loaded.app_store is not None
     assert loaded.app_store.scope_id == "app"
+
+
+def _factory(cfg):
+    return object()
+
+
+def test_run_event_store_handle_is_scoped_and_uses_the_active_install():
+    registry = ExtensionRegistry()
+    assert isinstance(registry, CapabilityLookup)
+    assert lookup_capability(registry, CapabilityLookup) is None
+    stores = lookup_capability(registry, RunEventStoreRegistry)
+    assert stores is not None
+    assert {name for name in dir(stores) if not name.startswith("_")} == {"run_event_store"}
+    with pytest.raises(RuntimeError, match="attributed_to"):
+        stores.run_event_store("outside", _factory)
+
+    with registry.attributed_to("ext-a"):
+        assert stores.run_event_store("first", _factory) is True
+    mark = registry.mark()
+    with registry.attributed_to("ext-a"):
+        stores.run_event_store("second", _factory)
+    registry.rollback_to(mark)
+    with registry.attributed_to("ext-b"):
+        stores.run_event_store("second", _factory)
+    loaded = registry.build()
+    assert loaded.run_event_store_factories == (("ext-a", ("first", _factory)), ("ext-b", ("second", _factory)))
+    registry.discard("ext-a")
+    assert registry.build().run_event_store_factories == (("ext-b", ("second", _factory)),)
+
+
+@pytest.mark.parametrize("name", ["memory", "bad name"])
+def test_run_event_store_handle_explains_rejected_names(name):
+    registry = ExtensionRegistry()
+    stores = require_capability(registry, RunEventStoreRegistry)
+    with registry.attributed_to("ext-a"), pytest.raises(ValueError, match=f"Invalid or reserved.*{name}"):
+        stores.run_event_store(name, _factory)
+    assert registry.build().run_event_store_factories == ()
+
+
+def test_run_event_store_registration_collected():
+    registry = ExtensionRegistry()
+    with registry.attributed_to("ext-a"):
+        assert registry.run_event_store("custom", _factory) is True
+    built = registry.build()
+    assert built.run_event_store_factories == (("ext-a", ("custom", _factory)),)
+    assert EMPTY_EXTENSIONS.run_event_store_factories == ()
+
+
+@pytest.mark.parametrize("name", ["memory", "db", "jsonl"])
+def test_run_event_store_rejects_builtin_name(name):
+    registry = ExtensionRegistry()
+    with registry.attributed_to("ext-a"), pytest.raises(ValueError, match="Invalid or reserved"):
+        registry.run_event_store(name, _factory)
+    assert registry.build().run_event_store_factories == ()
+
+
+def test_run_event_store_duplicate_name_raises_naming_the_first_registrant():
+    registry = ExtensionRegistry()
+    with registry.attributed_to("ext-a"):
+        assert registry.run_event_store("custom", _factory) is True
+    with registry.attributed_to("ext-b"), pytest.raises(ValueError, match="Duplicate run-event store name 'custom'.*ext-a"):
+        require_capability(registry, RunEventStoreRegistry).run_event_store("custom", _factory)
+    assert registry.build().run_event_store_factories == (("ext-a", ("custom", _factory)),)
+
+
+@pytest.mark.parametrize("name", ["", "Custom", "1abc", "_a", "a b", "a" * 65, None, 5])
+def test_run_event_store_rejects_bad_name(name):
+    registry = ExtensionRegistry()
+    with registry.attributed_to("ext-a"), pytest.raises(ValueError, match="Invalid or reserved"):
+        registry.run_event_store(name, _factory)
+    assert registry.build().run_event_store_factories == ()

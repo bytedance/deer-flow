@@ -370,10 +370,12 @@ async def batch_task(
     continuation_context = None
     if continuation:
         goal = state.get("goal") if isinstance(state, dict) else None
+        turns = context.get("max_turns")
+        has_turn_budget = isinstance(turns, int) and not isinstance(turns, bool) and turns > 0
         continuation_context = {
             "goal": {key: goal.get(key) for key in ("created_at", "status", "objective")} if isinstance(goal, dict) else None,
             "context": {**(runtime.config.get("configurable") or {}), **context},
-            "config": {"recursion_limit": runtime.config["recursion_limit"]} if "recursion_limit" in runtime.config else {},
+            "config": {"recursion_limit": runtime.config["recursion_limit"]} if not has_turn_budget and "recursion_limit" in runtime.config else {},
         }
         if metadata.get("model_name"):
             continuation_context["context"]["model_name"] = metadata["model_name"]

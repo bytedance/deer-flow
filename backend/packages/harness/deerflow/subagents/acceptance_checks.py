@@ -152,6 +152,12 @@ def _unittest_test_summary_holds(text: str) -> bool:
 # must not be mistaken for Go's package-level `ok` record above.
 _NODE_TEST_POINT_RE = re.compile(r"^[ \t]*(?:\#[ \t]+Subtest:[^\r\n]*|(?:not )?ok[ \t]+[0-9]+(?:[ \t]+[-#][^\r\n]*|[ \t]*)|[✔✖﹣▶⚠][ \t]+[^\r\n]*)\r?$", re.MULTILINE)
 _ANSI_SGR_RE = re.compile(r"\x1b\[[0-9;:]*m")
+# In pytest output a parameter ID can precede a verbose outcome or a short
+# report's optional " - message". Keep the outcome, message and actual totals.
+_PYTEST_PARAMETER_ID_RE = re.compile(
+    r"(\.py::[^\[\r\n]+)\[[^\r\n]*?\](?=[ \t]+(?:PASSED|SKIPPED|FAILED|ERROR|XFAIL|XPASS)\b|[ \t]+-[ \t]|[ \t]*\r?$)",
+    re.MULTILINE,
+)
 _NODE_TEST_SUMMARY_RE = re.compile(
     r"^(?P<prefix>\#|ℹ)[ \t]+tests (?P<total>[0-9]{1,9})\r?\n"
     r"(?P=prefix)[ \t]+suites [0-9]{1,9}\r?\n"
@@ -2188,6 +2194,7 @@ def summarize_test_output(output: str) -> Literal["passed", "failed", "unverifie
     # Test names are arbitrary data, not runner summaries. Exclude TAP/spec
     # point labels from negative/zero evidence too (`test('1 failed', ...)`).
     text = _NODE_TEST_POINT_RE.sub("", _ANSI_SGR_RE.sub("", output))
+    text = _PYTEST_PARAMETER_ID_RE.sub(r"\1[]", text)
     build_summary = _build_test_summary_holds(text)
     node_summary = _node_test_summary_outcome(text)
     if node_summary is not None:

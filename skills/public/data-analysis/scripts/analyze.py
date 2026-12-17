@@ -403,7 +403,7 @@ def _load_csv(
     try:
         with _csv_source(file_path) as source:
             con.execute(
-                f"CREATE TABLE {_quote_identifier(table_name)} AS SELECT * FROM read_csv_auto(?)",
+                f"CREATE TABLE {_quote_identifier(table_name)} AS SELECT * FROM read_csv_auto(?, hive_partitioning = false)",
                 [source],
             )
         table_map[alias] = table_name
@@ -553,7 +553,13 @@ def _format_table(columns: list[str], rows: list[tuple]) -> str:
         print(msg)
         return msg
 
-    rows = [["NULL" if v is None else _text_cell(v) for v in row] for row in rows]
+    # Keep each console row on one line and measure the visible escapes.
+    escapes = str.maketrans({"\r": r"\r", "\n": r"\n"})
+    columns = [str(c).translate(escapes) for c in columns]
+    rows = [
+        ["NULL" if v is None else _text_cell(v).translate(escapes) for v in row]
+        for row in rows
+    ]
 
     # Calculate column widths
     col_widths = [len(str(c)) for c in columns]

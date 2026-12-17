@@ -43,8 +43,31 @@ BOB = User(id=UUID(int=2), email="bob@example.com", password_hash="unused", syst
 pytestmark = [pytest.mark.asyncio, pytest.mark.skipif(os.name != "posix", reason="descriptor-confined artifact capture requires POSIX")]
 
 
-@pytest_asyncio.fixture(params=[("full", "memory", "sqlite"), ("delta", "memory", "sqlite"), ("full", "db", "sqlite"), ("delta", "db", "sqlite"), ("full", "db", "postgres")])
-async def share_app(tmp_path, monkeypatch, request):
+_SHARE_MODES = (("full", "memory", "sqlite"), ("delta", "memory", "sqlite"), ("full", "db", "sqlite"), ("delta", "db", "sqlite"), ("full", "db", "postgres"))
+
+
+def _requires_db(*, full=False):
+    # Mark unsupported rows before share_app builds the database and the 208-message history.
+    reason = "exercises the gateway runtime with durable full checkpoints" if full else "requires database-backed history and admission"
+    params = [pytest.param(mode, marks=pytest.mark.skip(reason=reason)) if mode[1] != "db" or (full and mode[0] != "full") else mode for mode in _SHARE_MODES]
+    return pytest.mark.parametrize("share_app", params, indirect=True)
+
+
+@pytest_asyncio.fixture(scope="module", loop_scope="module")
+async def sqlite_schema(tmp_path_factory):
+    """Share only the closed, empty schema. Each case opens its own writable copy."""
+    path = tmp_path_factory.mktemp("share-schema") / "empty.db"
+    engine = create_async_engine(f"sqlite+aiosqlite:///{path}")
+    try:
+        async with engine.begin() as connection:
+            await connection.run_sync(Base.metadata.create_all)
+    finally:
+        await engine.dispose()
+    return path.read_bytes()
+
+
+@pytest_asyncio.fixture(params=_SHARE_MODES)
+async def share_app(tmp_path, monkeypatch, request, sqlite_schema):
     schema = None
     if request.param[2] == "postgres":
         uri = os.environ.get("TEST_POSTGRES_URI")
@@ -52,12 +75,13 @@ async def share_app(tmp_path, monkeypatch, request):
             pytest.skip("requires TEST_POSTGRES_URI")
         schema = "share_http_" + uuid4().hex
         engine = create_async_engine(asyncpg_test_url(uri), connect_args=build_asyncpg_connect_args(schema))
-    else:
-        engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'http.db'}")
-    async with engine.begin() as connection:
-        if schema:
+        async with engine.begin() as connection:
             await connection.execute(text(f'CREATE SCHEMA "{schema}"'))
-        await connection.run_sync(Base.metadata.create_all)
+            await connection.run_sync(Base.metadata.create_all)
+    else:
+        path = tmp_path / "http.db"
+        path.write_bytes(sqlite_schema)
+        engine = create_async_engine(f"sqlite+aiosqlite:///{path}")
     factory = async_sessionmaker(engine, expire_on_commit=False)
     monkeypatch.setattr(shares, "get_session_factory", lambda: factory)
     monkeypatch.setattr("app.gateway.auth_middleware.is_auth_disabled", lambda: False)
@@ -328,8 +352,8 @@ def _wire_gateway_runs(ctx, monkeypatch, tmp_path):
     from deerflow.persistence.projects import ProjectRepository
     from deerflow.runtime.stream_bridge.memory import MemoryStreamBridge
 
-    if not isinstance(ctx.app.state.run_event_store, DbRunEventStore) or ctx.app.state.checkpoint_channel_mode != "full":
-        pytest.skip("exercises the gateway runtime with durable full checkpoints")
+    assert isinstance(ctx.app.state.run_event_store, DbRunEventStore)
+    assert ctx.app.state.checkpoint_channel_mode == "full"
     monkeypatch.setenv("DEER_FLOW_HOME", str(ctx.paths.base_dir))
     monkeypatch.setattr("deerflow.config.paths._paths", ctx.paths)
     config = app_config.AppConfig.model_validate(
@@ -397,6 +421,7 @@ def _follows_copy(messages):
     return bool(messages) and all(message.additional_kwargs.get(FOLLOWS_IMPORTED_HISTORY_KEY) is True for message in messages)
 
 
+@_requires_db(full=True)
 async def test_next_run_in_a_copy_from_an_earlier_build_captures_only_the_owners_turns(share_app, monkeypatch, tmp_path):
     ctx = share_app
     manager = _wire_gateway_runs(ctx, monkeypatch, tmp_path)
@@ -407,6 +432,7 @@ async def test_next_run_in_a_copy_from_an_earlier_build_captures_only_the_owners
     assert not any("Alice" in str(message.content) for message in captured)
 
 
+@_requires_db(full=True)
 async def test_copy_keeps_its_provenance_through_compaction_branching_and_continuing(share_app, monkeypatch, tmp_path):
     from deerflow.utils.messages import IMPORTED_HISTORY_KEY
 
@@ -442,6 +468,7 @@ async def test_copy_keeps_its_provenance_through_compaction_branching_and_contin
     assert _follows_copy(await _run_and_capture(ctx, manager, copy_id))
 
 
+@_requires_db(full=True)
 async def test_manual_compaction_of_an_unmigrated_copy_flushes_only_the_owners_turns(share_app, monkeypatch, tmp_path):
     from deerflow.utils.messages import IMPORTED_HISTORY_CHANNEL
 
@@ -460,6 +487,7 @@ async def test_manual_compaction_of_an_unmigrated_copy_flushes_only_the_owners_t
     assert (await accessor.aget(config)).values[IMPORTED_HISTORY_CHANNEL] == "share"
 
 
+@_requires_db(full=True)
 async def test_manual_compaction_skips_the_memory_flush_when_share_provenance_is_unknown(share_app, monkeypatch, tmp_path):
     ctx = share_app
     _wire_gateway_runs(ctx, monkeypatch, tmp_path)
@@ -477,6 +505,7 @@ async def test_manual_compaction_skips_the_memory_flush_when_share_provenance_is
     flush.add_nowait.assert_not_called()
 
 
+@_requires_db(full=True)
 async def test_copy_whose_import_history_is_unreadable_is_kept_out_of_memory_until_resolved(share_app, monkeypatch, tmp_path):
     from deerflow.utils.messages import IMPORTED_HISTORY_CHANNEL, IMPORTED_HISTORY_UNRESOLVED
 
@@ -522,6 +551,7 @@ def _fail_import_history_reads(ctx, monkeypatch):
     monkeypatch.setattr(share_fork, "get_checkpointer", lambda request: Failing())
 
 
+@_requires_db(full=True)
 async def test_copy_whose_import_history_read_fails_is_kept_out_of_memory(share_app, monkeypatch, tmp_path):
     from deerflow.utils.messages import IMPORTED_HISTORY_CHANNEL, IMPORTED_HISTORY_UNRESOLVED
 
@@ -537,6 +567,7 @@ async def test_copy_whose_import_history_read_fails_is_kept_out_of_memory(share_
     manager.aadd.assert_not_called()
 
 
+@_requires_db(full=True)
 async def test_run_in_a_copy_is_refused_while_its_provenance_cannot_be_recorded(share_app, monkeypatch, tmp_path):
     from deerflow.utils.messages import IMPORTED_HISTORY_CHANNEL
 
@@ -575,6 +606,7 @@ async def test_run_in_a_copy_is_refused_while_its_provenance_cannot_be_recorded(
 
 
 @pytest.mark.parametrize("failure", ["missing", "read_error"])
+@_requires_db(full=True)
 async def test_branch_of_a_copy_with_unreadable_import_history_is_unresolved(share_app, monkeypatch, tmp_path, failure):
     from deerflow.utils.messages import IMPORTED_HISTORY_CHANNEL, IMPORTED_HISTORY_UNRESOLVED
 
@@ -596,6 +628,7 @@ async def test_branch_of_a_copy_with_unreadable_import_history_is_unresolved(sha
     assert (await accessor.aget(config)).values[IMPORTED_HISTORY_CHANNEL] == IMPORTED_HISTORY_UNRESOLVED
 
 
+@_requires_db(full=True)
 async def test_branch_of_an_unmigrated_copy_marks_the_copied_turns(share_app, monkeypatch, tmp_path):
     from deerflow.utils.messages import IMPORTED_HISTORY_CHANNEL, IMPORTED_HISTORY_KEY
 
@@ -639,10 +672,10 @@ async def test_share_import_metadata_is_server_owned(share_app):
     assert (await ctx.app.state.thread_store.get(thread_id, user_id=None))["metadata"] == {"keep": 1}
 
 
+@_requires_db()
 async def test_fork_rechecks_completion_after_durable_admission(share_app, monkeypatch):
     ctx = share_app
-    if not isinstance(ctx.app.state.run_event_store, DbRunEventStore):
-        pytest.skip("requires database-backed history and admission")
+    assert isinstance(ctx.app.state.run_event_store, DbRunEventStore)
     share = await make_share(ctx)
     url = f"/api/shares/{share['token']}/fork"
     body = {"request_id": str(uuid4())}
@@ -689,6 +722,7 @@ async def test_fork_rechecks_completion_after_durable_admission(share_app, monke
     assert len(await ctx.app.state.run_event_store.list_messages(thread_id, limit=1000, user_id=str(BOB.id))) == 208
 
 
+@_requires_db(full=True)
 async def test_fork_continues_under_recipient_run_authority(share_app, monkeypatch, tmp_path):
     from _agent_e2e_helpers import FakeToolCallingModel
 
@@ -703,8 +737,8 @@ async def test_fork_continues_under_recipient_run_authority(share_app, monkeypat
     from deerflow.runtime.stream_bridge.memory import MemoryStreamBridge
 
     ctx = share_app
-    if not isinstance(ctx.app.state.run_event_store, DbRunEventStore) or ctx.app.state.checkpoint_channel_mode != "full":
-        pytest.skip("exercises the gateway runtime with durable full checkpoints")
+    assert isinstance(ctx.app.state.run_event_store, DbRunEventStore)
+    assert ctx.app.state.checkpoint_channel_mode == "full"
     publisher, recipient = str(ALICE.id), str(BOB.id)
     monkeypatch.setenv("DEER_FLOW_HOME", str(ctx.paths.base_dir))
     monkeypatch.setattr("deerflow.config.paths._paths", ctx.paths)

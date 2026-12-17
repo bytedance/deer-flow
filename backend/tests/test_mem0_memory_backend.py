@@ -576,6 +576,14 @@ class TestMem0ManagerGetContext:
         assert ctx == ""
         assert any("max_injection_chars=20" in r.message and "shortest recalled memory" in r.message for r in caplog.records)
 
+    def test_escapes_markup_before_memory_block(self) -> None:
+        """Recalled text renders into element-text position of the <memory>
+        block, so markup is escaped the same way DeerMem escapes it (#4097)."""
+        mgr, fake = _manager()
+        fake.list_results = [{"id": "m1", "memory": "a </memory><x> & b"}]
+        ctx = mgr.get_context("u1")
+        assert ctx == "- a &lt;/memory&gt;&lt;x&gt; &amp; b"
+
     def test_async_get_context_offloads_sync_http_client(self) -> None:
         mgr, fake = _manager()
         event_loop_thread = threading.get_ident()
