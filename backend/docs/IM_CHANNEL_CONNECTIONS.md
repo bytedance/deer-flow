@@ -206,6 +206,10 @@ the last card is clipped and marked `... (truncated)`. A retry of a partially
 delivered answer resumes after the cards already sent, and a reply to any of the
 cards continues the conversation.
 
+Feishu cards show Markdown images with URL targets as links. Image examples
+inside code stay literal. A closing fence ends the example with either LF or
+CRLF line endings.
+
 Discord caps a message at 2,000 characters, so a longer answer is sent as
 several messages, split at line breaks where possible. When a split falls inside
 a code block, the message ends with closing backticks and the next one reopens
@@ -284,6 +288,13 @@ Feishu/Lark inbound resource streams are read with a 20,000,000-byte cap before
 they are persisted or synced into a non-local sandbox. Oversized resources and
 per-file path failures are surfaced as a failure placeholder in the message text
 without aborting later attachments in the same inbound message.
+
+Feishu labels a resource only as an image, so its stored name comes from the
+image signature in the bytes: a JPEG sent as `capture.png` or without a name is
+saved as `capture.jpg` or `feishu_<key>.jpg`, while a name whose extension
+already matches the bytes is kept as sent. `view_image` rejects an image whose
+extension disagrees with its contents. An image with no recognized signature
+and a non-image file keep the name Feishu sent.
 
 ```mermaid
 sequenceDiagram

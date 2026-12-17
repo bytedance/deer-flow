@@ -49,6 +49,7 @@ from deerflow.uploads.manager import (
     normalize_filename,
     write_upload_file_no_symlink,
 )
+from deerflow.utils.image_format import IMAGE_MIME_TO_EXTENSION, detect_image_mime, match_image_extension
 
 logger = logging.getLogger(__name__)
 PENDING_CLARIFICATION_TTL_SECONDS = 30 * 60
@@ -165,7 +166,7 @@ _LONE_SURROGATE = re.compile("[\ud800-\udfff]")
 
 # A markdown image marker, rewritten for the card so Feishu never sees one.
 _MARKDOWN_IMAGE = re.compile(r"!\[(?P<alt>[^\]]*)\]\((?P<target>[^)\s]*)[^)]*\)")
-_FENCED_CODE = re.compile(r"(?ms)^[ \t]*(?P<fence>`{3,}|~{3,})[^\n]*\n.*?^[ \t]*(?P=fence)[ \t]*$")
+_FENCED_CODE = re.compile(r"(?ms)^[ \t]*(?P<fence>`{3,}|~{3,})[^\n]*\n.*?^[ \t]*(?P=fence)[ \t]*\r?$")
 # Both delimiters are complete backtick runs of the same length.
 _INLINE_CODE_SPAN = re.compile(r"(?<!`)(?P<ticks>`+)(?!`)[^\n]*?(?<!`)(?P=ticks)(?!`)")
 # A fence a streamed snapshot cut open: what follows its opener is still code.
@@ -1062,7 +1063,14 @@ class FeishuChannel(Channel):
         effective_user_id = user_id or get_effective_user_id()
         paths = await asyncio.to_thread(get_paths)
 
+        # Feishu reports that a resource is an image but not which format it is,
+        # and ``view_image`` refuses a file whose extension disagrees with its
+        # bytes. Name an image after the format its content declares; a resource
+        # of any other type keeps the name Feishu sent.
         default_ext = "png" if type == "image" else "bin"
+        detected_mime = detect_image_mime(content) if type == "image" else None
+        if detected_mime is not None:
+            default_ext = IMAGE_MIME_TO_EXTENSION[detected_mime][1:]
         key_token = re.sub(r"[^A-Za-z0-9_-]", "", file_key)[-12:] or "attachment"
         fallback_name = f"feishu_{key_token}.{default_ext}"
         raw_filename = getattr(response, "file_name", "") or fallback_name
@@ -1070,6 +1078,12 @@ class FeishuChannel(Channel):
             safe_filename = normalize_filename(raw_filename)
         except (TypeError, ValueError):
             safe_filename = fallback_name
+        if detected_mime is not None:
+            try:
+                # A longest legal name can exceed the limit again once the extension is appended.
+                safe_filename = normalize_filename(match_image_extension(safe_filename, detected_mime))
+            except (TypeError, ValueError):
+                safe_filename = fallback_name
 
         def _persist():
             paths.ensure_thread_dirs(thread_id, user_id=effective_user_id)

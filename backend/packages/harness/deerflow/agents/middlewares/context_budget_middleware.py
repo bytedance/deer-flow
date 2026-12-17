@@ -26,7 +26,7 @@ from langchain.agents.middleware.types import ModelCallResult, ModelRequest, Mod
 from langchain_core.messages import SystemMessage
 from langchain_core.messages.utils import count_tokens_approximately
 
-from deerflow.agents.middlewares.context_window import replace_request_messages, trim_messages_to_budget
+from deerflow.agents.middlewares.context_window import CONTEXT_TRIM_POLICY, replace_request_messages, trim_messages_to_budget
 
 logger = logging.getLogger(__name__)
 
@@ -53,6 +53,7 @@ class ContextBudgetMiddleware(AgentMiddleware[AgentState]):
 
     def release_policy_parameters(self) -> dict[str, object]:
         return {
+            "context_trim_policy": CONTEXT_TRIM_POLICY,
             "max_input_tokens": self._max_input_tokens,
             "output_reserve_tokens": self._output_reserve_tokens,
             "default_output_reserve_ratio": _DEFAULT_OUTPUT_RESERVE_RATIO,
@@ -109,13 +110,22 @@ class ContextBudgetMiddleware(AgentMiddleware[AgentState]):
         )
         return replace_request_messages(request, trimmed) or request
 
+    def bound_request(self, request: ModelRequest) -> ModelRequest:
+        """Apply this guard's budget to one request copy.
+
+        Public so a model switch can reuse the same trimming with the model it
+        is switching to: the middleware instance that wraps this call is
+        anchored to the primary's window, which may be larger than a fallback's.
+        """
+        return self._bounded_request(request)
+
     @override
     def wrap_model_call(
         self,
         request: ModelRequest,
         handler: Callable[[ModelRequest], ModelResponse],
     ) -> ModelCallResult:
-        return handler(self._bounded_request(request))
+        return handler(self.bound_request(request))
 
     @override
     async def awrap_model_call(
@@ -123,4 +133,4 @@ class ContextBudgetMiddleware(AgentMiddleware[AgentState]):
         request: ModelRequest,
         handler: Callable[[ModelRequest], Awaitable[ModelResponse]],
     ) -> ModelCallResult:
-        return await handler(self._bounded_request(request))
+        return await handler(self.bound_request(request))

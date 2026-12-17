@@ -174,6 +174,8 @@ def _setup_executor_classes():
     sandbox_overwrite_module = importlib.import_module("deerflow.sandbox.overwrite")
     sandbox_prewarm_module = importlib.import_module("deerflow.sandbox.prewarm")
     for module_name in (
+        # Compaction imports this leaf lazily after its parent package is stubbed.
+        "deerflow.agents.middlewares.skill_activation_middleware",
         "deerflow.agents.middlewares.tool_call_args",
         "deerflow.agents.middlewares.tool_error_handling_middleware",
         "deerflow.sandbox.tools",
@@ -342,6 +344,10 @@ async def async_iterator(items):
 def classes(_setup_executor_classes):
     """Provide access to executor classes."""
     return _setup_executor_classes
+
+
+def _make_executor(classes, config):
+    return classes["SubagentExecutor"](config=config, tools=[], thread_id="test-thread")
 
 
 @pytest.fixture
@@ -931,7 +937,6 @@ class TestAgentConstruction:
         tmp_path,
     ):
         """_build_initial_state merges system_prompt and skill discovery metadata."""
-        SubagentExecutor = classes["SubagentExecutor"]
 
         skill_dir = tmp_path / "my-skill"
         skill_dir.mkdir()
@@ -944,7 +949,7 @@ class TestAgentConstruction:
             lambda user_id, *, app_config=None: SimpleNamespace(load_skills=lambda *, enabled_only: [SimpleNamespace(name="my-skill", skill_file=skill_file, allowed_tools=None)]),
         )
 
-        executor = SubagentExecutor(config=base_config, tools=[], thread_id="test-thread")
+        executor = _make_executor(classes, base_config)
 
         state, _final_tools, _deferred_setup = await executor._build_initial_state("Do the task")
 
@@ -986,7 +991,6 @@ class TestAgentConstruction:
         monkeypatch: pytest.MonkeyPatch,
     ):
         """_build_initial_state works when there are no skills."""
-        SubagentExecutor = classes["SubagentExecutor"]
 
         monkeypatch.setattr(
             sys.modules["deerflow.skills.storage"],
@@ -994,11 +998,7 @@ class TestAgentConstruction:
             lambda user_id, *, app_config=None: SimpleNamespace(load_skills=lambda *, enabled_only: []),
         )
 
-        executor = SubagentExecutor(
-            config=base_config,
-            tools=[],
-            thread_id="test-thread",
-        )
+        executor = _make_executor(classes, base_config)
 
         state, _final_tools, _deferred_setup = await executor._build_initial_state("Do the task")
 
@@ -1279,7 +1279,6 @@ class TestAgentConstruction:
     ):
         """RFC #4651 PR3: every subagent system prompt carries the report
         contract so receipt citations never depend on the config author."""
-        SubagentExecutor = classes["SubagentExecutor"]
 
         monkeypatch.setattr(
             sys.modules["deerflow.skills.storage"],
@@ -1287,7 +1286,7 @@ class TestAgentConstruction:
             lambda user_id, *, app_config=None: SimpleNamespace(load_skills=lambda *, enabled_only: []),
         )
 
-        executor = SubagentExecutor(config=base_config, tools=[], thread_id="test-thread")
+        executor = _make_executor(classes, base_config)
 
         state, _final_tools, _deferred_setup = await executor._build_initial_state("Do the task")
 
@@ -1342,7 +1341,6 @@ class TestAgentConstruction:
     ):
         """The citation clause only makes sense while receipts render; with
         verification.receipts_enabled off the contract keeps handles/honesty."""
-        SubagentExecutor = classes["SubagentExecutor"]
 
         app_config = _default_app_config()
         app_config.verification = SimpleNamespace(receipts_enabled=False)
@@ -1354,7 +1352,7 @@ class TestAgentConstruction:
             lambda user_id, *, app_config=None: SimpleNamespace(load_skills=lambda *, enabled_only: []),
         )
 
-        executor = SubagentExecutor(config=base_config, tools=[], thread_id="test-thread")
+        executor = _make_executor(classes, base_config)
 
         state, _final_tools, _deferred_setup = await executor._build_initial_state("Do the task")
 
@@ -1458,7 +1456,6 @@ class TestAgentConstruction:
         base_config,
         monkeypatch: pytest.MonkeyPatch,
     ):
-        SubagentExecutor = classes["SubagentExecutor"]
 
         monkeypatch.setattr(
             sys.modules["deerflow.skills.storage"],
@@ -1466,7 +1463,7 @@ class TestAgentConstruction:
             lambda user_id, *, app_config=None: SimpleNamespace(load_skills=lambda *, enabled_only: []),
         )
 
-        executor = SubagentExecutor(config=base_config, tools=[], thread_id="test-thread")
+        executor = _make_executor(classes, base_config)
 
         state, _final_tools, _deferred_setup = await executor._build_initial_state("Do the task")
 
@@ -1872,7 +1869,6 @@ class TestAsyncExecutionPath:
         rather than treating normal graph termination as task success.
         """
         AIMessage = classes["AIMessage"]
-        SubagentExecutor = classes["SubagentExecutor"]
         SubagentStatus = classes["SubagentStatus"]
 
         fallback_text = "LLM request failed: provider rejected the request"
@@ -1888,7 +1884,7 @@ class TestAsyncExecutionPath:
         final_state = {"messages": [msg.human("Do something"), fallback_message]}
         mock_agent.astream = lambda *args, **kwargs: async_iterator([final_state])
 
-        executor = SubagentExecutor(config=base_config, tools=[], thread_id="test-thread")
+        executor = _make_executor(classes, base_config)
         with patch.object(executor, "_create_agent", return_value=mock_agent):
             result = await executor._aexecute("Do something")
 
@@ -1907,7 +1903,6 @@ class TestAsyncExecutionPath:
         was written for.
         """
         AIMessage = classes["AIMessage"]
-        SubagentExecutor = classes["SubagentExecutor"]
         SubagentStatus = classes["SubagentStatus"]
 
         fallback_message = AIMessage(content="placeholder").model_copy(
@@ -1923,7 +1918,7 @@ class TestAsyncExecutionPath:
         final_state = {"messages": [msg.human("Do something"), fallback_message]}
         mock_agent.astream = lambda *args, **kwargs: async_iterator([final_state])
 
-        executor = SubagentExecutor(config=base_config, tools=[], thread_id="test-thread")
+        executor = _make_executor(classes, base_config)
         with patch.object(executor, "_create_agent", return_value=mock_agent):
             result = await executor._aexecute("Do something")
 
@@ -1933,14 +1928,13 @@ class TestAsyncExecutionPath:
     @pytest.mark.anyio
     async def test_aexecute_does_not_infer_llm_failure_from_message_text(self, classes, base_config, mock_agent, msg):
         """Error-looking prose without the middleware marker is valid output."""
-        SubagentExecutor = classes["SubagentExecutor"]
         SubagentStatus = classes["SubagentStatus"]
 
         final_text = "LLM request failed is the message shown by the previous system."
         final_state = {"messages": [msg.human("Explain the prior error"), msg.ai(final_text)]}
         mock_agent.astream = lambda *args, **kwargs: async_iterator([final_state])
 
-        executor = SubagentExecutor(config=base_config, tools=[], thread_id="test-thread")
+        executor = _make_executor(classes, base_config)
         with patch.object(executor, "_create_agent", return_value=mock_agent):
             result = await executor._aexecute("Explain the prior error")
 
@@ -1961,7 +1955,6 @@ class TestAsyncExecutionPath:
         justifies scanning the tail instead of all messages.
         """
         AIMessage = classes["AIMessage"]
-        SubagentExecutor = classes["SubagentExecutor"]
         SubagentStatus = classes["SubagentStatus"]
 
         stale_fallback = AIMessage(
@@ -1976,7 +1969,7 @@ class TestAsyncExecutionPath:
         final_state = {"messages": [stale_fallback, msg.human("Do something"), msg.ai("real result")]}
         mock_agent.astream = lambda *args, **kwargs: async_iterator([final_state])
 
-        executor = SubagentExecutor(config=base_config, tools=[], thread_id="test-thread")
+        executor = _make_executor(classes, base_config)
         with patch.object(executor, "_create_agent", return_value=mock_agent):
             result = await executor._aexecute("Do something")
 
@@ -1985,42 +1978,30 @@ class TestAsyncExecutionPath:
         assert result.error is None
 
     @pytest.mark.anyio
-    async def test_aexecute_exposes_collected_usage_before_subagent_finishes(self, classes, base_config, mock_agent, msg, monkeypatch):
-        """Polling callers can read a cumulative token snapshot while running."""
-        from deerflow.subagents import executor as executor_module
+    async def test_aexecute_exposes_collected_usage_before_subagent_finishes(self, classes, base_config, mock_agent, msg):
+        """Progress carries measured tokens. Final delivery also counts unmetered calls."""
+        from langchain_core.outputs import ChatGeneration, LLMResult
 
-        SubagentExecutor = classes["SubagentExecutor"]
+        from deerflow.tools.builtins.task_tool import _report_usage_records
+
         SubagentResult = classes["SubagentResult"]
         SubagentStatus = classes["SubagentStatus"]
-        collectors = []
         yielded = asyncio.Event()
         release = asyncio.Event()
+        usage = {"input_tokens": 100, "output_tokens": 20, "total_tokens": 120}
+        journal = RunJournal(run_id="parent-run", thread_id="parent-thread", event_store=MagicMock())
 
-        class Collector:
-            def __init__(self, caller):
-                self.records = []
-                collectors.append(self)
-
-            def snapshot_records(self):
-                return list(self.records)
-
-        async def streaming_agent(*args, **kwargs):
-            collectors[0].records = [
-                {
-                    "source_run_id": "subagent-llm-1",
-                    "caller": "subagent:test-agent",
-                    "input_tokens": 100,
-                    "output_tokens": 20,
-                    "total_tokens": 120,
-                }
-            ]
-            yielded.set()
+        async def streaming_agent(state, config, **kwargs):
+            collector = config["callbacks"][0]
+            for run_id, tokens in [("measured", usage), ("unmetered", None)]:
+                message = classes["AIMessage"](content="Working", usage_metadata=tokens, response_metadata={"model_name": "worker"})
+                collector.on_llm_end(LLMResult(generations=[[ChatGeneration(message=message)]]), run_id=run_id)
             yield {"messages": [msg.human("Task"), msg.ai("Working", "m1")]}
+            yielded.set()
             await release.wait()
 
-        monkeypatch.setattr(executor_module, "SubagentTokenCollector", Collector)
         mock_agent.astream = streaming_agent
-        executor = SubagentExecutor(config=base_config, tools=[], thread_id="test-thread")
+        executor = _make_executor(classes, base_config)
         result_holder = SubagentResult(
             task_id="task-1",
             trace_id="trace-1",
@@ -2029,26 +2010,25 @@ class TestAsyncExecutionPath:
 
         with patch.object(executor, "_create_agent", return_value=mock_agent):
             running = asyncio.create_task(executor._aexecute("Task", result_holder=result_holder))
-            await yielded.wait()
-            await asyncio.sleep(0)
-            await asyncio.sleep(0)
-            assert result_holder.status == SubagentStatus.RUNNING
-            assert result_holder.token_usage_records == [
-                {
-                    "source_run_id": "subagent-llm-1",
-                    "caller": "subagent:test-agent",
-                    "input_tokens": 100,
-                    "output_tokens": 20,
-                    "total_tokens": 120,
-                }
-            ]
-            release.set()
-            await running
+            try:
+                await asyncio.wait_for(yielded.wait(), timeout=5)
+                assert result_holder.status == SubagentStatus.RUNNING
+                _report_usage_records(journal, result_holder)
+                assert journal.get_completion_data()["token_usage_by_model"] == {"worker": usage}
+            finally:
+                release.set()
+                await running
+
+        _report_usage_records(journal, result_holder, final=True)
+        _report_usage_records(journal, result_holder, final=True)
+        completion = journal.get_completion_data()
+        assert completion["llm_call_count"] == 2
+        assert completion["subagent_tokens"] == 120
+        assert completion["token_usage_by_model"] == {"worker": {**usage, "missing_usage_calls": 1}}
 
     @pytest.mark.anyio
     async def test_aexecute_collects_ai_messages(self, classes, base_config, mock_agent, msg):
         """Test that AI messages are collected during streaming."""
-        SubagentExecutor = classes["SubagentExecutor"]
         SubagentStatus = classes["SubagentStatus"]
 
         msg1 = msg.ai("First response", "msg-1")
@@ -2059,11 +2039,7 @@ class TestAsyncExecutionPath:
 
         mock_agent.astream = lambda *args, **kwargs: async_iterator([chunk1, chunk2])
 
-        executor = SubagentExecutor(
-            config=base_config,
-            tools=[],
-            thread_id="test-thread",
-        )
+        executor = _make_executor(classes, base_config)
 
         with patch.object(executor, "_create_agent", return_value=mock_agent):
             result = await executor._aexecute("Task")
@@ -2076,7 +2052,6 @@ class TestAsyncExecutionPath:
     @pytest.mark.anyio
     async def test_aexecute_handles_duplicate_messages(self, classes, base_config, mock_agent, msg):
         """Test that duplicate AI messages are not added."""
-        SubagentExecutor = classes["SubagentExecutor"]
 
         msg1 = msg.ai("Response", "msg-1")
 
@@ -2086,11 +2061,7 @@ class TestAsyncExecutionPath:
 
         mock_agent.astream = lambda *args, **kwargs: async_iterator([chunk1, chunk2])
 
-        executor = SubagentExecutor(
-            config=base_config,
-            tools=[],
-            thread_id="test-thread",
-        )
+        executor = _make_executor(classes, base_config)
 
         with patch.object(executor, "_create_agent", return_value=mock_agent):
             result = await executor._aexecute("Task")
@@ -2102,7 +2073,6 @@ class TestAsyncExecutionPath:
         """``stream_mode="values"`` re-yields the same trailing message across many
         snapshots before the next one appears. Dedup must collapse the repeats and
         still capture each distinct message exactly once, in arrival order."""
-        SubagentExecutor = classes["SubagentExecutor"]
 
         m1 = msg.ai("first", "msg-1")
         m2 = msg.ai("second", "msg-2")
@@ -2118,7 +2088,7 @@ class TestAsyncExecutionPath:
         ]
         mock_agent.astream = lambda *args, **kwargs: async_iterator(chunks)
 
-        executor = SubagentExecutor(config=base_config, tools=[], thread_id="test-thread")
+        executor = _make_executor(classes, base_config)
         with patch.object(executor, "_create_agent", return_value=mock_agent):
             result = await executor._aexecute("Task")
 
@@ -2129,7 +2099,6 @@ class TestAsyncExecutionPath:
         """Messages without an id can't be keyed by the seen-id set, so dedup must
         fall back to a full content compare: identical content collapses, distinct
         content is kept."""
-        SubagentExecutor = classes["SubagentExecutor"]
 
         chunks = [
             {"messages": [msg.human("Task"), msg.ai("same")]},  # id-less
@@ -2138,7 +2107,7 @@ class TestAsyncExecutionPath:
         ]
         mock_agent.astream = lambda *args, **kwargs: async_iterator(chunks)
 
-        executor = SubagentExecutor(config=base_config, tools=[], thread_id="test-thread")
+        executor = _make_executor(classes, base_config)
         with patch.object(executor, "_create_agent", return_value=mock_agent):
             result = await executor._aexecute("Task")
 
@@ -2150,7 +2119,6 @@ class TestAsyncExecutionPath:
         turn, LangGraph's ToolNode appends all their ToolMessages in a single
         ``values`` super-step. Capturing only ``messages[-1]`` dropped every tool
         output but the last; all three must now survive in ``ai_messages``."""
-        SubagentExecutor = classes["SubagentExecutor"]
 
         human = msg.human("Task")
         ai_turn = msg.ai("running three tools", "ai-1")
@@ -2166,7 +2134,7 @@ class TestAsyncExecutionPath:
         ]
         mock_agent.astream = lambda *args, **kwargs: async_iterator(chunks)
 
-        executor = SubagentExecutor(config=base_config, tools=[], thread_id="test-thread")
+        executor = _make_executor(classes, base_config)
         with patch.object(executor, "_create_agent", return_value=mock_agent):
             result = await executor._aexecute("Task")
 
@@ -2187,7 +2155,6 @@ class TestAsyncExecutionPath:
         messages), NOT a synthetic summary AIMessage. So the contraction chunk
         is the already-seen tail (deduped, no new step); the real regression
         coverage is that POST-compaction growth is still captured."""
-        SubagentExecutor = classes["SubagentExecutor"]
 
         human = msg.human("Task")
         ai1 = msg.ai("turn one", "ai-1")
@@ -2212,7 +2179,7 @@ class TestAsyncExecutionPath:
         ]
         mock_agent.astream = lambda *args, **kwargs: async_iterator(chunks)
 
-        executor = SubagentExecutor(config=base_config, tools=[], thread_id="test-thread")
+        executor = _make_executor(classes, base_config)
         with patch.object(executor, "_create_agent", return_value=mock_agent):
             result = await executor._aexecute("Task")
 
@@ -2229,7 +2196,6 @@ class TestAsyncExecutionPath:
     @pytest.mark.anyio
     async def test_aexecute_handles_list_content(self, classes, base_config, mock_agent, msg):
         """Test handling of list-type content in AIMessage."""
-        SubagentExecutor = classes["SubagentExecutor"]
         SubagentStatus = classes["SubagentStatus"]
 
         final_message = msg.ai([{"text": "Part 1"}, {"text": "Part 2"}])
@@ -2241,11 +2207,7 @@ class TestAsyncExecutionPath:
         }
         mock_agent.astream = lambda *args, **kwargs: async_iterator([final_state])
 
-        executor = SubagentExecutor(
-            config=base_config,
-            tools=[],
-            thread_id="test-thread",
-        )
+        executor = _make_executor(classes, base_config)
 
         with patch.object(executor, "_create_agent", return_value=mock_agent):
             result = await executor._aexecute("Task")
@@ -2263,18 +2225,13 @@ class TestAsyncExecutionPath:
         ``"None"``, so ``text if text else "No response generated"`` reported the
         sentinel's literal name as the subagent's answer.
         """
-        SubagentExecutor = classes["SubagentExecutor"]
         SubagentStatus = classes["SubagentStatus"]
 
         contentless = classes["AIMessage"](content="").model_copy(update={"content": None})
         final_state = {"messages": [msg.human("Task"), contentless]}
         mock_agent.astream = lambda *args, **kwargs: async_iterator([final_state])
 
-        executor = SubagentExecutor(
-            config=base_config,
-            tools=[],
-            thread_id="test-thread",
-        )
+        executor = _make_executor(classes, base_config)
 
         with patch.object(executor, "_create_agent", return_value=mock_agent):
             result = await executor._aexecute("Task")
@@ -2285,16 +2242,11 @@ class TestAsyncExecutionPath:
     @pytest.mark.anyio
     async def test_aexecute_handles_agent_exception(self, classes, base_config, mock_agent):
         """Test that exceptions during execution are caught and returned as FAILED."""
-        SubagentExecutor = classes["SubagentExecutor"]
         SubagentStatus = classes["SubagentStatus"]
 
         mock_agent.astream.side_effect = Exception("Agent error")
 
-        executor = SubagentExecutor(
-            config=base_config,
-            tools=[],
-            thread_id="test-thread",
-        )
+        executor = _make_executor(classes, base_config)
 
         with patch.object(executor, "_create_agent", return_value=mock_agent):
             result = await executor._aexecute("Task")
@@ -2310,7 +2262,6 @@ class TestAsyncExecutionPath:
         base_config,
         mock_agent,
     ):
-        SubagentExecutor = classes["SubagentExecutor"]
         SubagentStatus = classes["SubagentStatus"]
         close_attempted = False
 
@@ -2327,11 +2278,7 @@ class TestAsyncExecutionPath:
                 raise RuntimeError("close failed")
 
         mock_agent.astream.return_value = Stream()
-        executor = SubagentExecutor(
-            config=base_config,
-            tools=[],
-            thread_id="test-thread",
-        )
+        executor = _make_executor(classes, base_config)
 
         with patch.object(executor, "_create_agent", return_value=mock_agent):
             result = await executor._aexecute("Task")
@@ -2348,7 +2295,6 @@ class TestAsyncExecutionPath:
         mock_agent,
         caplog,
     ):
-        SubagentExecutor = classes["SubagentExecutor"]
         SubagentResult = classes["SubagentResult"]
         SubagentStatus = classes["SubagentStatus"]
         cancel_event = threading.Event()
@@ -2372,11 +2318,7 @@ class TestAsyncExecutionPath:
             started_at=datetime.now(),
         )
         result_holder.cancel_event = cancel_event
-        executor = SubagentExecutor(
-            config=base_config,
-            tools=[],
-            thread_id="test-thread",
-        )
+        executor = _make_executor(classes, base_config)
 
         with (
             patch.object(executor, "_create_agent", return_value=mock_agent),
@@ -2400,7 +2342,6 @@ class TestAsyncExecutionPath:
         monkeypatch,
     ):
         executor_module = importlib.import_module("deerflow.subagents.executor")
-        SubagentExecutor = classes["SubagentExecutor"]
         SubagentStatus = classes["SubagentStatus"]
         warning_handle = MagicMock()
         loop = asyncio.get_running_loop()
@@ -2426,11 +2367,7 @@ class TestAsyncExecutionPath:
                 raise RuntimeError("close failed")
 
         mock_agent.astream.return_value = Stream()
-        executor = SubagentExecutor(
-            config=base_config,
-            tools=[],
-            thread_id="test-thread",
-        )
+        executor = _make_executor(classes, base_config)
         monkeypatch.setattr(loop, "call_later", record_warning_handle)
 
         with patch.object(executor, "_create_agent", return_value=mock_agent):
@@ -2448,7 +2385,6 @@ class TestAsyncExecutionPath:
         mock_agent,
         caplog,
     ):
-        SubagentExecutor = classes["SubagentExecutor"]
         started = asyncio.Event()
         close_attempted = False
 
@@ -2466,11 +2402,7 @@ class TestAsyncExecutionPath:
                 raise RuntimeError("close failed")
 
         mock_agent.astream.return_value = Stream()
-        executor = SubagentExecutor(
-            config=base_config,
-            tools=[],
-            thread_id="test-thread",
-        )
+        executor = _make_executor(classes, base_config)
 
         with caplog.at_level(logging.WARNING, logger="deerflow.subagents.executor"):
             with patch.object(executor, "_create_agent", return_value=mock_agent):
@@ -2494,7 +2426,6 @@ class TestAsyncExecutionPath:
         monkeypatch,
     ):
         """The executor's outer finally must clean up a lease on graph failure."""
-        SubagentExecutor = classes["SubagentExecutor"]
         SubagentStatus = classes["SubagentStatus"]
 
         sandbox = MagicMock()
@@ -2528,11 +2459,7 @@ class TestAsyncExecutionPath:
         lease_module = importlib.import_module("deerflow.sandbox.lease")
         monkeypatch.setattr(lease_module, "get_sandbox_lease_manager", lambda _provider: manager)
 
-        executor = SubagentExecutor(
-            config=base_config,
-            tools=[],
-            thread_id="test-thread",
-        )
+        executor = _make_executor(classes, base_config)
 
         with patch.object(executor, "_create_agent", return_value=mock_agent):
             result = await executor._aexecute("Task")
@@ -2619,7 +2546,6 @@ class TestAsyncExecutionPath:
         contract, which this change corrects."""
         from langgraph.errors import GraphRecursionError
 
-        SubagentExecutor = classes["SubagentExecutor"]
         SubagentStatus = classes["SubagentStatus"]
 
         partial_ai = msg.ai("Found 3 of 5 sources; still working", "msg-1")
@@ -2631,11 +2557,7 @@ class TestAsyncExecutionPath:
 
         mock_agent.astream = mock_astream
 
-        executor = SubagentExecutor(
-            config=base_config,
-            tools=[],
-            thread_id="test-thread",
-        )
+        executor = _make_executor(classes, base_config)
 
         with patch.object(executor, "_create_agent", return_value=mock_agent):
             result = await executor._aexecute("Task")
@@ -2661,7 +2583,6 @@ class TestAsyncExecutionPath:
         orphaned in the guard's bounded dict."""
         from langgraph.errors import GraphRecursionError
 
-        SubagentExecutor = classes["SubagentExecutor"]
         SubagentStatus = classes["SubagentStatus"]
 
         partial_ai = msg.ai("Found 3 of 5 sources; still working", "msg-1")
@@ -2673,7 +2594,7 @@ class TestAsyncExecutionPath:
 
         mock_agent.astream = mock_astream
 
-        executor = SubagentExecutor(config=base_config, tools=[], thread_id="test-thread")
+        executor = _make_executor(classes, base_config)
         # A guard fired earlier this run and stamped token_capped.
         executor._stop_reason_middlewares = [SimpleNamespace(consume_stop_reason=lambda _run_id: "token_capped")]
 
@@ -2693,7 +2614,6 @@ class TestAsyncExecutionPath:
         nothing was streamed."""
         from langgraph.errors import GraphRecursionError
 
-        SubagentExecutor = classes["SubagentExecutor"]
         SubagentStatus = classes["SubagentStatus"]
 
         async def mock_astream(*args, **kwargs):
@@ -2702,11 +2622,7 @@ class TestAsyncExecutionPath:
 
         mock_agent.astream = mock_astream
 
-        executor = SubagentExecutor(
-            config=base_config,
-            tools=[],
-            thread_id="test-thread",
-        )
+        executor = _make_executor(classes, base_config)
 
         with patch.object(executor, "_create_agent", return_value=mock_agent):
             result = await executor._aexecute("Task")
@@ -2735,7 +2651,6 @@ class TestAsyncExecutionPath:
         from langgraph.errors import GraphRecursionError
 
         AIMessage = classes["AIMessage"]
-        SubagentExecutor = classes["SubagentExecutor"]
         SubagentStatus = classes["SubagentStatus"]
 
         fallback_text = "LLM request failed: provider rejected the request"
@@ -2756,7 +2671,7 @@ class TestAsyncExecutionPath:
 
         mock_agent.astream = mock_astream
 
-        executor = SubagentExecutor(config=base_config, tools=[], thread_id="test-thread")
+        executor = _make_executor(classes, base_config)
 
         with patch.object(executor, "_create_agent", return_value=mock_agent):
             result = await executor._aexecute("Task")
@@ -2774,13 +2689,12 @@ class TestAsyncExecutionPath:
         ``consume_stop_reason``, the completed result carries
         ``stop_reason=token_capped`` so the lead can tell a budget-capped
         completion from a clean one."""
-        SubagentExecutor = classes["SubagentExecutor"]
         SubagentStatus = classes["SubagentStatus"]
 
         final_state = {"messages": [msg.human("Task"), msg.ai("partial final answer", "msg-1")]}
         mock_agent.astream = lambda *args, **kwargs: async_iterator([final_state])
 
-        executor = SubagentExecutor(config=base_config, tools=[], thread_id="test-thread")
+        executor = _make_executor(classes, base_config)
         # Simulate the hard-stop having fired: the captured guard reports
         # token_capped for this run. _create_agent is mocked below so the real
         # capture path is bypassed and this list is what _aexecute reads.
@@ -2802,13 +2716,12 @@ class TestAsyncExecutionPath:
         — proving the contract's full cap vocabulary is reachable, not only the
         token axis. A ``next(...)`` capture would stop at the first guard and
         miss the loop cap entirely."""
-        SubagentExecutor = classes["SubagentExecutor"]
         SubagentStatus = classes["SubagentStatus"]
 
         final_state = {"messages": [msg.human("Task"), msg.ai("partial final answer", "msg-1")]}
         mock_agent.astream = lambda *args, **kwargs: async_iterator([final_state])
 
-        executor = SubagentExecutor(config=base_config, tools=[], thread_id="test-thread")
+        executor = _make_executor(classes, base_config)
         executor._stop_reason_middlewares = [
             SimpleNamespace(consume_stop_reason=lambda _run_id: None),
             SimpleNamespace(consume_stop_reason=lambda _run_id: "loop_capped"),
@@ -2856,6 +2769,36 @@ class TestAsyncExecutionPath:
         assert read_subagent_result_metadata(metadata)["stop_reason"] == expected_reason
 
     @pytest.mark.anyio
+    @pytest.mark.parametrize(("finish", "expected"), [("stop", None), ("length", "model_length_capped")])
+    async def test_steer_reports_only_terminal_provider_cap(self, classes, base_config, finish, expected):
+        from _agent_e2e_helpers import FakeToolCallingModel
+        from langchain.agents import create_agent
+
+        from deerflow.agents.middlewares.model_length_finish_reason_middleware import ModelLengthFinishReasonMiddleware
+        from deerflow.agents.middlewares.run_input_middleware import ChildInputContinuationMiddleware
+        from deerflow.agents.middlewares.safety_finish_reason_middleware import SafetyFinishReasonMiddleware
+        from deerflow.runtime.runs.input_control import ChildInputGate
+
+        gate = ChildInputGate()
+        assert gate.release("What is two plus two?")
+        length = ModelLengthFinishReasonMiddleware()
+        responses = [
+            classes["AIMessage"](content="partial", response_metadata={"finish_reason": "content_filter"}),
+            classes["AIMessage"](content="4", response_metadata={"finish_reason": finish}),
+        ]
+        graph = create_agent(model=FakeToolCallingModel(responses=responses), middleware=[SafetyFinishReasonMiddleware(), length, ChildInputContinuationMiddleware(gate)], context_schema=dict)
+        executor = classes["SubagentExecutor"](config=base_config, tools=[], thread_id="steer-thread")
+        executor._stop_reason_middlewares = [length]
+        with patch.object(executor, "_create_agent", side_effect=_async_create_agent_double(graph)):
+            result = await executor._aexecute("Task")
+
+        assert gate.closed
+        assert result.status == classes["SubagentStatus"].COMPLETED
+        assert result.result == "4"
+        assert result.stop_reason == expected
+        assert length.consume_stop_reason(executor.run_id) is None
+
+    @pytest.mark.anyio
     async def test_aexecute_consumes_all_guards_and_prefers_higher_priority_stop_reason(self, classes, base_config, mock_agent, msg):
         """When multiple guards fire in one run, every guard is drained and the
         higher-severity cap (e.g. token_capped over model_length_capped) wins."""
@@ -2891,16 +2834,11 @@ class TestAsyncExecutionPath:
     @pytest.mark.anyio
     async def test_aexecute_no_final_state(self, classes, base_config, mock_agent):
         """Test handling when no final state is returned."""
-        SubagentExecutor = classes["SubagentExecutor"]
         SubagentStatus = classes["SubagentStatus"]
 
         mock_agent.astream = lambda *args, **kwargs: async_iterator([])
 
-        executor = SubagentExecutor(
-            config=base_config,
-            tools=[],
-            thread_id="test-thread",
-        )
+        executor = _make_executor(classes, base_config)
 
         with patch.object(executor, "_create_agent", return_value=mock_agent):
             result = await executor._aexecute("Task")
@@ -2911,17 +2849,12 @@ class TestAsyncExecutionPath:
     @pytest.mark.anyio
     async def test_aexecute_no_ai_message_in_state(self, classes, base_config, mock_agent, msg):
         """Test fallback when no AIMessage found in final state."""
-        SubagentExecutor = classes["SubagentExecutor"]
         SubagentStatus = classes["SubagentStatus"]
 
         final_state = {"messages": [msg.human("Task")]}
         mock_agent.astream = lambda *args, **kwargs: async_iterator([final_state])
 
-        executor = SubagentExecutor(
-            config=base_config,
-            tools=[],
-            thread_id="test-thread",
-        )
+        executor = _make_executor(classes, base_config)
 
         with patch.object(executor, "_create_agent", return_value=mock_agent):
             result = await executor._aexecute("Task")
@@ -2948,7 +2881,6 @@ class TestAsyncExecutionPath:
         """
         from langchain_core.messages import AIMessage, SystemMessage
 
-        SubagentExecutor = classes["SubagentExecutor"]
         SubagentStatus = classes["SubagentStatus"]
 
         # Set up a skill so both system_prompt AND skill content are present,
@@ -2972,11 +2904,7 @@ class TestAsyncExecutionPath:
         mock_agent = MagicMock()
         mock_agent.astream = capturing_astream
 
-        executor = SubagentExecutor(
-            config=base_config,
-            tools=[],
-            thread_id="test-thread",
-        )
+        executor = _make_executor(classes, base_config)
 
         with patch.object(executor, "_create_agent", return_value=mock_agent):
             result = await executor._aexecute("Do something")
@@ -3000,7 +2928,6 @@ class TestAsyncExecutionPath:
         """The run config carries the scaled super-step budget ``_create_agent`` resolved."""
         from langchain_core.messages import AIMessage
 
-        SubagentExecutor = classes["SubagentExecutor"]
         captured_configs: list[dict] = []
 
         async def capturing_astream(state, *, config, **kwargs):
@@ -3010,7 +2937,7 @@ class TestAsyncExecutionPath:
         mock_agent = MagicMock()
         mock_agent.astream = capturing_astream
 
-        executor = SubagentExecutor(config=base_config, tools=[], thread_id="test-thread")
+        executor = _make_executor(classes, base_config)
 
         def create_agent_resolving_budget(*args, **kwargs):
             executor._recursion_limit = 77
@@ -3028,7 +2955,6 @@ class TestAsyncExecutionPath:
         The run must still get a usable limit rather than ``None``, which
         LangGraph would reject.
         """
-        SubagentExecutor = classes["SubagentExecutor"]
         captured_configs: list[dict] = []
 
         async def capturing_astream(state, *, config, **kwargs):
@@ -3037,7 +2963,7 @@ class TestAsyncExecutionPath:
 
         mock_agent.astream = capturing_astream
 
-        executor = SubagentExecutor(config=base_config, tools=[], thread_id="test-thread")
+        executor = _make_executor(classes, base_config)
 
         with patch.object(executor, "_create_agent", return_value=mock_agent):
             await executor._aexecute("Do something")
@@ -3094,7 +3020,6 @@ class TestSyncExecutionPath:
 
     def test_execute_runs_async_in_event_loop(self, classes, base_config, mock_agent, msg):
         """Test that execute() runs _aexecute() in a new event loop via asyncio.run()."""
-        SubagentExecutor = classes["SubagentExecutor"]
         SubagentStatus = classes["SubagentStatus"]
 
         final_message = msg.ai("Sync result", "msg-1")
@@ -3106,11 +3031,7 @@ class TestSyncExecutionPath:
         }
         mock_agent.astream = lambda *args, **kwargs: async_iterator([final_state])
 
-        executor = SubagentExecutor(
-            config=base_config,
-            tools=[],
-            thread_id="test-thread",
-        )
+        executor = _make_executor(classes, base_config)
 
         with patch.object(executor, "_create_agent", return_value=mock_agent):
             result = executor.execute("Task")
@@ -3126,7 +3047,6 @@ class TestSyncExecutionPath:
         """
         from concurrent.futures import ThreadPoolExecutor
 
-        SubagentExecutor = classes["SubagentExecutor"]
         SubagentStatus = classes["SubagentStatus"]
 
         final_message = msg.ai("Thread pool result", "msg-1")
@@ -3141,11 +3061,7 @@ class TestSyncExecutionPath:
             mock_agent = MagicMock()
             mock_agent.astream = lambda *args, **kwargs: async_iterator([final_state])
 
-            executor = SubagentExecutor(
-                config=base_config,
-                tools=[],
-                thread_id="test-thread",
-            )
+            executor = _make_executor(classes, base_config)
 
             with patch.object(executor, "_create_agent", return_value=mock_agent):
                 return executor.execute("Task")
@@ -3167,7 +3083,6 @@ class TestSyncExecutionPath:
             set_current_user,
         )
 
-        SubagentExecutor = classes["SubagentExecutor"]
         SubagentStatus = classes["SubagentStatus"]
 
         caller_thread = threading.current_thread().name
@@ -3188,11 +3103,7 @@ class TestSyncExecutionPath:
 
         mock_agent.astream = mock_astream
 
-        executor = SubagentExecutor(
-            config=base_config,
-            tools=[],
-            thread_id="test-thread",
-        )
+        executor = _make_executor(classes, base_config)
 
         original_isolated_execute = executor._execute_in_isolated_loop
 
@@ -3219,7 +3130,6 @@ class TestSyncExecutionPath:
     @pytest.mark.anyio
     async def test_execute_in_running_event_loop_reuses_persistent_isolated_loop(self, classes, base_config, mock_agent, msg):
         """Regression: repeated isolated executions should reuse one long-lived loop."""
-        SubagentExecutor = classes["SubagentExecutor"]
         SubagentStatus = classes["SubagentStatus"]
         execution_loops = []
 
@@ -3236,11 +3146,7 @@ class TestSyncExecutionPath:
 
         mock_agent.astream = mock_astream
 
-        executor = SubagentExecutor(
-            config=base_config,
-            tools=[],
-            thread_id="test-thread",
-        )
+        executor = _make_executor(classes, base_config)
 
         with patch.object(executor, "_create_agent", return_value=mock_agent):
             first = executor.execute("Task 1")
@@ -3254,14 +3160,9 @@ class TestSyncExecutionPath:
 
     def test_execute_handles_asyncio_run_failure(self, classes, base_config):
         """Test handling when asyncio.run() itself fails."""
-        SubagentExecutor = classes["SubagentExecutor"]
         SubagentStatus = classes["SubagentStatus"]
 
-        executor = SubagentExecutor(
-            config=base_config,
-            tools=[],
-            thread_id="test-thread",
-        )
+        executor = _make_executor(classes, base_config)
 
         with patch.object(executor, "_aexecute") as mock_aexecute:
             mock_aexecute.side_effect = Exception("Asyncio run error")
@@ -3274,7 +3175,6 @@ class TestSyncExecutionPath:
 
     def test_execute_with_result_holder(self, classes, base_config, mock_agent, msg):
         """Test execute() updates provided result_holder in real-time."""
-        SubagentExecutor = classes["SubagentExecutor"]
         SubagentResult = classes["SubagentResult"]
         SubagentStatus = classes["SubagentStatus"]
 
@@ -3291,11 +3191,7 @@ class TestSyncExecutionPath:
             started_at=datetime.now(),
         )
 
-        executor = SubagentExecutor(
-            config=base_config,
-            tools=[],
-            thread_id="test-thread",
-        )
+        executor = _make_executor(classes, base_config)
 
         with patch.object(executor, "_create_agent", return_value=mock_agent):
             result = executor.execute("Task", result_holder=result_holder)
@@ -3321,7 +3217,6 @@ class TestAsyncToolSupport:
         This verifies the fix for: async MCP tools not being executed properly
         because they were being called synchronously.
         """
-        SubagentExecutor = classes["SubagentExecutor"]
         SubagentStatus = classes["SubagentStatus"]
 
         async_tool_calls = []
@@ -3345,11 +3240,7 @@ class TestAsyncToolSupport:
 
         mock_agent.astream = mock_astream
 
-        executor = SubagentExecutor(
-            config=base_config,
-            tools=[],
-            thread_id="test-thread",
-        )
+        executor = _make_executor(classes, base_config)
 
         with patch.object(executor, "_create_agent", return_value=mock_agent):
             result = await executor._aexecute("Task")
@@ -3359,7 +3250,6 @@ class TestAsyncToolSupport:
 
     def test_sync_execute_with_async_tools(self, classes, base_config, msg):
         """Test that sync execute() properly runs async tools via asyncio.run()."""
-        SubagentExecutor = classes["SubagentExecutor"]
         SubagentStatus = classes["SubagentStatus"]
 
         async_tool_calls = []
@@ -3382,11 +3272,7 @@ class TestAsyncToolSupport:
 
         mock_agent.astream = mock_astream
 
-        executor = SubagentExecutor(
-            config=base_config,
-            tools=[],
-            thread_id="test-thread",
-        )
+        executor = _make_executor(classes, base_config)
 
         with patch.object(executor, "_create_agent", return_value=mock_agent):
             result = executor.execute("Task")
@@ -4121,7 +4007,6 @@ class TestCooperativeCancellation:
     @pytest.mark.anyio
     async def test_aexecute_cancelled_before_streaming(self, classes, base_config, mock_agent, msg):
         """Test that _aexecute returns CANCELLED when cancel_event is set before streaming."""
-        SubagentExecutor = classes["SubagentExecutor"]
         SubagentResult = classes["SubagentResult"]
         SubagentStatus = classes["SubagentStatus"]
 
@@ -4144,11 +4029,7 @@ class TestCooperativeCancellation:
         )
         result_holder.cancel_event.set()
 
-        executor = SubagentExecutor(
-            config=base_config,
-            tools=[],
-            thread_id="test-thread",
-        )
+        executor = _make_executor(classes, base_config)
 
         with patch.object(executor, "_create_agent", return_value=mock_agent):
             result = await executor._aexecute("Task", result_holder=result_holder)
@@ -4169,7 +4050,6 @@ class TestCooperativeCancellation:
         close_fails,
     ):
         """Test that _aexecute returns CANCELLED when cancel_event is set during streaming."""
-        SubagentExecutor = classes["SubagentExecutor"]
         SubagentResult = classes["SubagentResult"]
         SubagentStatus = classes["SubagentStatus"]
 
@@ -4243,11 +4123,7 @@ class TestCooperativeCancellation:
         )
         result_holder.cancel_event = cancel_event
 
-        executor = SubagentExecutor(
-            config=base_config,
-            tools=[],
-            thread_id="test-thread",
-        )
+        executor = _make_executor(classes, base_config)
         original_try_set_terminal = result_holder.try_set_terminal
 
         def record_terminal(*args, **kwargs):
@@ -4283,7 +4159,6 @@ class TestCooperativeCancellation:
         msg,
         close_fails,
     ):
-        SubagentExecutor = classes["SubagentExecutor"]
         SubagentResult = classes["SubagentResult"]
         SubagentStatus = classes["SubagentStatus"]
         cancel_event = threading.Event()
@@ -4320,11 +4195,7 @@ class TestCooperativeCancellation:
             started_at=datetime.now(),
         )
         result_holder.cancel_event = cancel_event
-        executor = SubagentExecutor(
-            config=base_config,
-            tools=[],
-            thread_id="test-thread",
-        )
+        executor = _make_executor(classes, base_config)
 
         with patch.object(executor, "_create_agent", return_value=mock_agent):
             result = await executor._aexecute(
@@ -4344,7 +4215,6 @@ class TestCooperativeCancellation:
         msg,
         close_fails,
     ):
-        SubagentExecutor = classes["SubagentExecutor"]
         SubagentResult = classes["SubagentResult"]
         SubagentStatus = classes["SubagentStatus"]
         cancel_event = threading.Event()
@@ -4384,11 +4254,7 @@ class TestCooperativeCancellation:
             started_at=datetime.now(),
         )
         result_holder.cancel_event = cancel_event
-        executor = SubagentExecutor(
-            config=base_config,
-            tools=[],
-            thread_id="test-thread",
-        )
+        executor = _make_executor(classes, base_config)
 
         with patch.object(executor, "_create_agent", return_value=mock_agent):
             execution = asyncio.create_task(
@@ -4415,7 +4281,6 @@ class TestCooperativeCancellation:
         caplog,
     ):
         executor_module = importlib.import_module("deerflow.subagents.executor")
-        SubagentExecutor = classes["SubagentExecutor"]
         SubagentResult = classes["SubagentResult"]
         SubagentStatus = classes["SubagentStatus"]
         cancel_event = threading.Event()
@@ -4454,11 +4319,7 @@ class TestCooperativeCancellation:
             started_at=datetime.now(),
         )
         result_holder.cancel_event = cancel_event
-        executor = SubagentExecutor(
-            config=base_config,
-            tools=[],
-            thread_id="test-thread",
-        )
+        executor = _make_executor(classes, base_config)
         monkeypatch.setattr(
             executor_module,
             "_STREAM_CLOSE_SLOW_WARNING_SECONDS",
@@ -4527,8 +4388,7 @@ class TestCooperativeCancellation:
         here comes from the same chained future ``run_coroutine_threadsafe`` hands
         back in production rather than from a stand-in that was never scheduled.
         """
-        SubagentExecutor = classes["SubagentExecutor"]
-        executor = SubagentExecutor(config=base_config, tools=[], thread_id="test-thread")
+        executor = _make_executor(classes, base_config)
         body_ran = threading.Event()
 
         async def never_started() -> None:
@@ -4696,8 +4556,7 @@ class TestCooperativeCancellation:
         opens only after the loop has settled the body, and cleanup removes the
         entry.
         """
-        SubagentExecutor = classes["SubagentExecutor"]
-        executor = SubagentExecutor(config=base_config, tools=[], thread_id="test-thread")
+        executor = _make_executor(classes, base_config)
         task_created = threading.Event()
         execution_ran = threading.Event()
         factory_release = threading.Event()
@@ -4771,8 +4630,7 @@ class TestCooperativeCancellation:
         body that already started must win: it reports "Cancelled by user" after its
         own cleanup, not the pre-start message.
         """
-        SubagentExecutor = classes["SubagentExecutor"]
-        executor = SubagentExecutor(config=base_config, tools=[], thread_id="test-thread")
+        executor = _make_executor(classes, base_config)
         execution_ran = threading.Event()
 
         async def slow_execution(_task, result_holder=None):
@@ -6279,6 +6137,7 @@ class TestInterruptedTokenUsage:
             assert _summarize_usage(result.token_usage_records) == {"input_tokens": 10, "output_tokens": 5, "total_tokens": 15}
             journal = RunJournal(run_id="parent-run", thread_id="parent-thread", event_store=MagicMock())
             _report_usage_records(journal, result)
+            assert journal.get_completion_data()["llm_call_count"] == 1
             if outcome == "cancelled":
                 executor_module.request_cancel_background_task(execution_id)
             elif outcome == "completed":
@@ -6299,9 +6158,11 @@ class TestInterruptedTokenUsage:
             # The final delivery must add only the unseen response, once.
             _report_usage_records(journal, result, final=True)
             _report_usage_records(journal, result, final=True)
-            assert journal.get_completion_data()["total_tokens"] == 45
-            assert journal.get_completion_data()["subagent_tokens"] == 45
-            assert journal.get_completion_data()["token_usage_by_model"]["usage-test-model"] == expected_usage
+            completion = journal.get_completion_data()
+            assert completion["llm_call_count"] == 2
+            assert completion["total_tokens"] == 45
+            assert completion["subagent_tokens"] == 45
+            assert completion["token_usage_by_model"]["usage-test-model"] == expected_usage
         finally:
             if "release" in gate:
                 gate["loop"].call_soon_threadsafe(gate["release"].set)
@@ -6495,7 +6356,6 @@ class TestToolReceiptHarvest:
     ):
         from langgraph.errors import GraphRecursionError
 
-        SubagentExecutor = classes["SubagentExecutor"]
         SubagentStatus = classes["SubagentStatus"]
         bounded = [{"id": "r24", "tool_call_id": "tc-cited"}]
         latest = [{"id": "r1", "tool_call_id": "tc-omitted"}]
@@ -6518,11 +6378,7 @@ class TestToolReceiptHarvest:
 
         mock_agent = MagicMock()
         mock_agent.astream = mock_astream
-        executor = SubagentExecutor(
-            config=base_config,
-            tools=[],
-            thread_id="test-thread",
-        )
+        executor = _make_executor(classes, base_config)
         with (
             patch.object(executor, "_build_initial_state", new=AsyncMock(return_value=({}, [], None))),
             patch.object(executor, "_create_agent", return_value=mock_agent),
@@ -6535,7 +6391,6 @@ class TestToolReceiptHarvest:
 
     @pytest.mark.anyio
     async def test_aexecute_harvests_tool_receipts_on_completion(self, classes, base_config, mock_agent, msg, monkeypatch):
-        SubagentExecutor = classes["SubagentExecutor"]
         SubagentStatus = classes["SubagentStatus"]
 
         harvested = [
@@ -6565,7 +6420,7 @@ class TestToolReceiptHarvest:
             ]
         }
         mock_agent.astream = lambda *args, **kwargs: async_iterator([final_state])
-        executor = SubagentExecutor(config=base_config, tools=[], thread_id="test-thread")
+        executor = _make_executor(classes, base_config)
         with (
             patch.object(executor, "_build_initial_state", new=AsyncMock(return_value=({}, [], None))),
             patch.object(executor, "_create_agent", return_value=mock_agent),
@@ -6577,7 +6432,6 @@ class TestToolReceiptHarvest:
 
     @pytest.mark.anyio
     async def test_aexecute_cancelled_before_stream_has_no_receipts(self, classes, base_config, mock_agent, msg):
-        SubagentExecutor = classes["SubagentExecutor"]
         SubagentStatus = classes["SubagentStatus"]
 
         holder = classes["SubagentResult"](
@@ -6587,7 +6441,7 @@ class TestToolReceiptHarvest:
             started_at=datetime.now(),
         )
         holder.cancel_event.set()
-        executor = SubagentExecutor(config=base_config, tools=[], thread_id="test-thread")
+        executor = _make_executor(classes, base_config)
         with patch.object(executor, "_create_agent", return_value=mock_agent):
             result = await executor._aexecute_admitted("Do something", result_holder=holder)
 
@@ -6596,7 +6450,6 @@ class TestToolReceiptHarvest:
 
     @pytest.mark.anyio
     async def test_aexecute_harvests_receipt_from_chunk_yielded_after_cancellation(self, classes, base_config, msg, monkeypatch):
-        SubagentExecutor = classes["SubagentExecutor"]
         SubagentStatus = classes["SubagentStatus"]
         harvested = [
             {
@@ -6631,7 +6484,7 @@ class TestToolReceiptHarvest:
 
         mock_agent = MagicMock()
         mock_agent.astream = mock_astream
-        executor = SubagentExecutor(config=base_config, tools=[], thread_id="test-thread")
+        executor = _make_executor(classes, base_config)
         with (
             patch.object(executor, "_build_initial_state", new=AsyncMock(return_value=({}, [], None))),
             patch.object(executor, "_create_agent", return_value=mock_agent),
@@ -6896,7 +6749,6 @@ class TestToolReceiptHarvest:
     @pytest.mark.anyio
     async def test_harvest_honors_globally_resolved_disabled_receipts(self, classes, base_config, mock_agent, msg, monkeypatch):
         executor_module = importlib.import_module("deerflow.subagents.executor")
-        SubagentExecutor = classes["SubagentExecutor"]
         SubagentStatus = classes["SubagentStatus"]
         harvested = [{"id": "r1", "tool_call_id": "tc-1"}]
         fake_tool_receipt = _module(
@@ -6911,7 +6763,7 @@ class TestToolReceiptHarvest:
 
         final_state = {"messages": [msg.human("Do something"), msg.ai("Done", "msg-1")]}
         mock_agent.astream = lambda *args, **kwargs: async_iterator([final_state])
-        executor = SubagentExecutor(config=base_config, tools=[], thread_id="test-thread")
+        executor = _make_executor(classes, base_config)
         with (
             patch.object(executor, "_build_initial_state", new=AsyncMock(return_value=({}, [], None))),
             patch.object(executor, "_create_agent", return_value=mock_agent),
@@ -6925,7 +6777,6 @@ class TestToolReceiptHarvest:
 
     @pytest.mark.anyio
     async def test_harvest_failure_never_breaks_execution(self, classes, base_config, mock_agent, msg, monkeypatch):
-        SubagentExecutor = classes["SubagentExecutor"]
         SubagentStatus = classes["SubagentStatus"]
 
         def _explode(messages):
@@ -6940,7 +6791,7 @@ class TestToolReceiptHarvest:
 
         final_state = {"messages": [msg.human("Do something"), msg.ai("Done", "msg-1")]}
         mock_agent.astream = lambda *args, **kwargs: async_iterator([final_state])
-        executor = SubagentExecutor(config=base_config, tools=[], thread_id="test-thread")
+        executor = _make_executor(classes, base_config)
         with (
             patch.object(executor, "_build_initial_state", new=AsyncMock(return_value=({}, [], None))),
             patch.object(executor, "_create_agent", return_value=mock_agent),
@@ -7438,12 +7289,11 @@ class TestBashExecutionHarvest:
 
     @pytest.mark.anyio
     async def test_completed_run_without_criteria_harvests_nothing(self, classes, base_config, mock_agent, msg, monkeypatch):
-        SubagentExecutor = classes["SubagentExecutor"]
         SubagentStatus = classes["SubagentStatus"]
 
         final_state = {"messages": [msg.human("Do something"), msg.ai("Done", "msg-9")]}
         mock_agent.astream = lambda *args, **kwargs: async_iterator([final_state])
-        executor = SubagentExecutor(config=base_config, tools=[], thread_id="test-thread")
+        executor = _make_executor(classes, base_config)
         with (
             patch.object(executor, "_build_initial_state", new=AsyncMock(return_value=({}, [], None))),
             patch.object(executor, "_create_agent", return_value=mock_agent),
@@ -8375,13 +8225,32 @@ class TestExecutionTimeoutStartsAtAdmission:
         module = importlib.import_module("deerflow.subagents.executor")
         executor = classes["SubagentExecutor"](config=replace(base_config, timeout_seconds=60), tools=[])
 
+        started, finished = threading.Event(), threading.Event()
+        wait_for_admission = executor._await_admitted_execution
+        execution = []
+
+        async def observe_wrapper(child, *args, **kwargs):
+            execution.append(child)
+            asyncio.current_task().add_done_callback(lambda _: finished.set())
+            return await wait_for_admission(child, *args, **kwargs)
+
         async def never_admitted(task, result_holder=None):
+            started.set()
             await asyncio.Event().wait()
 
+        def expire_backstop():
+            assert started.wait(timeout=5)
+            return 0
+
         monkeypatch.setattr(executor, "_aexecute", never_admitted)
-        monkeypatch.setattr(executor, "_sync_timeout_backstop_seconds", lambda: 0.2)
+        monkeypatch.setattr(executor, "_await_admitted_execution", observe_wrapper)
+        monkeypatch.setattr(executor, "_sync_timeout_backstop_seconds", expire_backstop)
         try:
             result = executor.execute("wait forever")
+            # Loop shutdown also cancels pending tasks. First prove the backstop
+            # itself cancelled the child and let the wrapper drain it.
+            assert finished.wait(timeout=5)
+            assert execution[0].cancelled()
         finally:
             module._shutdown_isolated_subagent_loop()
 

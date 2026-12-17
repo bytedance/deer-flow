@@ -1,0 +1,85 @@
+---
+title: Contribute and Publish Extensions
+description: Propose an extension, choose a host, test the package, publish to PyPI and submit a Registry entry for the Marketplace.
+---
+
+# Contribute and Publish Extensions
+
+Develop the extension and its tests in an independent repository, publish the installable package on PyPI, then submit a catalog entry to the Registry. This guide uses [Report Sections](https://github.com/deer-flow/deerflow-extension-report-sections) to show how the repositories fit together.
+
+## Discuss the proposal
+
+Open an [Extension proposal](https://github.com/bytedance/deer-flow/issues/new?template=extension-proposal.yml) upstream. Describe a concrete user problem, the features and design, DeerFlow hooks and permissions, target versions, maintainers and hosting preference. For a prototype, link the repository, source directory and a commit reviewers can inspect.
+
+Use the [contribution guidelines](https://github.com/bytedance/deer-flow/blob/main/CONTRIBUTING.md#propose-a-new-extension) to agree on scope with the community. If a reusable hook is missing, discuss and implement that hook separately upstream. Keep the new extension's behavior, browser assets and tests in its independent repository.
+
+## Choose where to host the code
+
+- **DeerFlow organization.** Request hosting in the proposal. Confirm the package name, GitHub logins, license and attribution. A community maintainer opens a provisioning PR in [deer-flow-devops](https://github.com/deer-flow/deer-flow-devops). Start from a Python template or agree on a source repository, full commit SHA and subdirectory for import. Accept the GitHub invitation and review the initialization PR and integration checks. The community can help maintain CI and release workflows.
+- **Self-hosted.** Manage access, CI and publishing under your own account or organization. You can use the same Registry submission process after publication.
+
+## Develop and verify the package
+
+Follow [Quick Start](/docs/harness/extensions/quick-start) to implement `install(registry, config)`. Report Sections uses the distribution name `deerflow-extension-report-sections` for installation, the Python module `deerflow_extension_report_sections` for imports and the entry point name `report-sections` for management commands.
+
+```toml
+[project.entry-points."deerflow.extensions"]
+report-sections = "deerflow_extension_report_sections:install"
+```
+
+Declare the supported `deerflow-extension-api` versions. Document configuration, external dependencies, permissions and an observable result in the README. Run the tests in the extension's development environment, then check packaging from a DeerFlow checkout with its backend environment installed.
+
+```bash
+uv run --project backend --no-sync python scripts/check_extension.py /absolute/path/to/your-extension
+```
+
+Install the built wheel in a separate test deployment, restart the Gateway and verify the task from the proposal. For a UI extension, exercise the packaged [browser assets](/docs/harness/extensions/plugins). Keep offline tests in `tests/` and run database or live-service cases in separate isolated jobs.
+
+## Publish to PyPI
+
+If you use the community [release template](https://github.com/deer-flow/deer-flow-devops/blob/main/template/extension-release.yml), coordinate [PyPI Trusted Publishing](https://docs.pypi.org/trusted-publishers/creating-a-project-through-oidc/) before the first release. Supply the distribution name, GitHub owner and repository, workflow filename `release.yml` and environment `release`.
+
+Update the version in `pyproject.toml`, merge it into `main` and push a matching tag on that commit. For example, version `0.1.1` uses `v0.1.1`. The workflow checks the repository and package names, version and commit ancestry, runs integration tests and publishes the package. Confirm the wheel is available on PyPI and keep the tests at the matching tag for Registry verification.
+
+## Submit a Registry pull request
+
+On a branch or fork of [deer-flow-registry](https://github.com/deer-flow/deer-flow-registry), add one file under `catalog/extensions/<slug>.json`. Here is a minimal `catalog/extensions/report-sections.json`. Substitute your repository, package, documentation path and issue tracker.
+
+```json
+{
+  "id": "deer-flow/deerflow-extension-report-sections",
+  "kind": "extension",
+  "category": "workspace",
+  "repository_url": "https://github.com/deer-flow/deerflow-extension-report-sections",
+  "documentation": {
+    "manifest_path": "deerflow_extension_report_sections/deerflow-extension.json"
+  },
+  "distribution": {
+    "type": "pypi",
+    "package": "deerflow-extension-report-sections"
+  },
+  "support": {
+    "level": "community-listed",
+    "issue_url": "https://github.com/deer-flow/deerflow-extension-report-sections/issues"
+  }
+}
+```
+
+Keep the lowercase `owner/repository` ID stable. The manifest path points to [localized documentation](https://github.com/deer-flow/deerflow-extension-report-sections/blob/main/deerflow_extension_report_sections/deerflow-extension.json) on the extension's `main` branch. Provide `title`, `description` and `usage` under `locales` for `en-US` and `zh-CN`. Alternatively, omit `documentation` and provide top-level `name`, `summary` and `docs_url`.
+
+Start with `community-listed`. Confirm consent before naming maintainers. Agree on ongoing support and verification with Registry maintainers before requesting `deerflow-community`. In a Python virtual environment at the Registry root, run the following commands.
+
+```bash
+python -m pip install -r requirements.txt
+python scripts/build.py --validate
+python scripts/build.py
+python -m http.server 8000 --directory dist
+```
+
+## Check the Marketplace listing
+
+Open `http://localhost:8000`, search for the package and switch languages. Check the card, usage steps, installation command and issue link. The build selects the latest stable PyPI release, excluding prereleases and yanked files.
+
+Link the proposal and PyPI project in your PR. Compatibility CI installs the published wheel and runs offline tests from its matching Git tag. Inspect the job links in the PR comment. For a passing same-repository PR, the bot can fill missing `compatibility` records. For a fork, merge the suggested `verified_hosts` into the record for that package version. Set `requires_deerflow` only for a range you commit to supporting.
+
+After merge and Pages deployment, search the [Marketplace](https://deer-flow.github.io/deer-flow-registry/) and open the details. Share the URL from the address bar. Verify compatibility again after publishing a new version. Each release has its own evidence.

@@ -52,6 +52,7 @@ from deerflow.subagents.capacity import (
 )
 from deerflow.subagents.config import SubagentConfig, resolve_subagent_model_name
 from deerflow.subagents.context_snapshot import SNAPSHOT_SYSTEM_NOTE, ParentContextSnapshot
+from deerflow.subagents.provider_failures import is_provider_outage
 from deerflow.subagents.report_contract import (
     build_acceptance_criteria_system_note,
     build_report_contract_section,
@@ -154,6 +155,15 @@ class SubagentResult:
         completed_at: When execution completed.
         ai_messages: List of complete AI messages (as dicts) generated during execution.
         admission_failure: Whether capacity rejected/timed out before execution started.
+        provider_outage: Whether the attempt ended because the shared model
+            provider was unreachable after its retries (middleware reasons
+            ``busy`` / ``transient``). A durable batch gives such an attempt
+            back and waits instead of spending the item's remaining attempts on
+            a dead endpoint (#8972).
+        tool_executed: Whether a tool ran before the run ended. The batch's
+            outage requeue refunds an attempt only when this is false — once a
+            tool has had side effects, the attempt is charged so ``max_attempts``
+            still bounds how many times the tools can run.
         tool_receipts: The child's tool receipts harvested from its terminal
             message stream (RFC #4651 PR2). ``None`` when the run ended before
             streaming produced a state (e.g. pre-stream cancellation), when
@@ -193,6 +203,8 @@ class SubagentResult:
     token_usage_records: list[dict[str, int | str | None]] = field(default_factory=list)
     usage_reported: bool = False
     admission_failure: bool = False
+    provider_outage: bool = False
+    tool_executed: bool = False
     tool_receipts: list[dict[str, Any]] | None = field(default=None, kw_only=True)
     bash_executions: list[dict[str, Any]] | None = field(default=None, kw_only=True)
     knowledge_sources: list[dict[str, Any]] = field(default_factory=list, kw_only=True)
@@ -290,6 +302,8 @@ class SubagentResult:
         ai_messages: list[dict[str, Any]] | None = None,
         token_usage_records: list[dict[str, int | str | None]] | None = None,
         admission_failure: bool = False,
+        provider_outage: bool = False,
+        tool_executed: bool = False,
         tool_receipts: list[dict[str, Any]] | None = None,
     ) -> bool:
         """Set a terminal status exactly once.
@@ -325,6 +339,8 @@ class SubagentResult:
             if tool_receipts is not None:
                 self.tool_receipts = [dict(receipt) for receipt in tool_receipts]
             self.admission_failure = admission_failure
+            self.provider_outage = provider_outage
+            self.tool_executed = tool_executed
             self.completed_at = completed_at or _utcnow()
             self.status = status
             return True
@@ -345,6 +361,24 @@ def _terminal_direct_results(final_state: Any, return_direct_tools: set[str]) ->
             if all(call["id"] in results for call in calls):
                 return [results[call["id"]] for call in calls]
         return None
+    return None
+
+
+def _terminal_provider_cap(final_state: Any) -> SubagentStopReasonValue | None:
+    """A steer can supersede a filtered or truncated response in the same run."""
+    from deerflow.agents.middlewares.model_length_finish_reason_middleware import MODEL_LENGTH_TERMINATION_MARKER
+    from deerflow.agents.middlewares.model_length_termination_detectors import StreamTruncatedToolCallDetector
+    from deerflow.agents.middlewares.safety_finish_reason_middleware import SAFETY_TERMINATION_MARKER
+
+    messages = final_state.get("messages") if isinstance(final_state, dict) else None
+    last = next((message for message in reversed(messages or []) if isinstance(message, AIMessage)), None)
+    if last is None:
+        return None
+    if last.additional_kwargs.get(SAFETY_TERMINATION_MARKER):
+        return "safety_capped"
+    marker = last.additional_kwargs.get(MODEL_LENGTH_TERMINATION_MARKER)
+    if isinstance(marker, dict) and marker:
+        return "model_stream_interrupted" if marker.get("detector") == StreamTruncatedToolCallDetector.name else "model_length_capped"
     return None
 
 
@@ -1223,6 +1257,31 @@ class SubagentExecutor:
             attach_tracing=False,
         )
 
+        # Resolve the subagent model's fallback chain with the same principal and
+        # provider the tool authorization layer used. Building fallback models
+        # can read local credentials too, so keep it off the event loop. The
+        # import stays lazy so hosts that stub the models package for tests do
+        # not need this module just to build an agent.
+        model_fallbacks: tuple[object, ...] = ()
+        if model_config is not None and model_config.fallbacks:
+            from deerflow.models.fallbacks import resolve_model_fallbacks
+
+            model_fallbacks = await run_assembly(
+                resolve_model_fallbacks,
+                self.model_name,
+                app_config=app_config,
+                context=getattr(self, "_authz_context", None) or self._skill_authz_context(),
+                authorization_provider=getattr(self, "_authz_provider", None),
+                thinking_enabled=self.thinking_enabled,
+                reasoning_effort=self.reasoning_effort,
+            )
+            if model_fallbacks:
+                logger.info(
+                    "Subagent model '%s' has fallback chain: %s",
+                    self.model_name,
+                    ", ".join(fallback.name for fallback in model_fallbacks),
+                )
+
         from deerflow.agents.middlewares.tool_error_handling_middleware import build_subagent_runtime_middlewares
 
         # Reuse shared middleware composition with lead agent. ``agent_name``
@@ -1261,6 +1320,8 @@ class SubagentExecutor:
         skill_authorization = self._resolve_skill_authorization()
         if skill_authorization is not None:
             middleware_kwargs["skill_authorization"] = skill_authorization
+        if model_fallbacks:
+            middleware_kwargs["model_fallbacks"] = model_fallbacks
         # Standalone executors have no parent view; durable batch workers pass
         # the submitting lead's view while they hold a pin on its revision.
         # A restricted view can share the parent sandbox only when both
@@ -1507,7 +1568,7 @@ class SubagentExecutor:
         self.assembly_descriptor = descriptor
         notify_agent_assembled(descriptor, extensions)
 
-    def _consume_guard_stop_reason(self, context: dict[str, Any] | None) -> SubagentStopReasonValue | None:
+    def _consume_guard_stop_reason(self, context: dict[str, Any] | None, final_state: Any = None) -> SubagentStopReasonValue | None:
         """Return the highest-priority reportable reason and drain every guard cache.
 
         The context carries the first stamp at its priority and includes guards
@@ -1522,6 +1583,12 @@ class SubagentExecutor:
             if reason in SUBAGENT_STOP_REASON_VALUES and (priority := stop_reason_priority(reason)) > selected_priority:
                 selected = reason
                 selected_priority = priority
+        # A normal graph exit has a definitive response. Keep run-level
+        # guards authoritative and discard stale provider stamps and caches.
+        if final_state is not None and selected_priority <= stop_reason_priority("safety_capped"):
+            terminal = _terminal_provider_cap(final_state)
+            if terminal is not None or selected_priority == stop_reason_priority("safety_capped"):
+                return terminal
         return selected
 
     async def _load_skills(self) -> list[Skill]:
@@ -2120,7 +2187,8 @@ class SubagentExecutor:
                         cancelled_during_stream = True
                         break
 
-                    result.update_token_usage_records(collector.snapshot_records())
+                    # The parent journal accepts each call ID only once.
+                    result.update_token_usage_records(collector.snapshot_records(include_pending=False))
 
                     # Capture every step message (assistant turns AND tool outputs)
                     # appended since the last chunk. A single super-step can append
@@ -2188,6 +2256,8 @@ class SubagentExecutor:
                 result.try_set_terminal(
                     SubagentStatus.FAILED,
                     error=llm_error,
+                    provider_outage=is_provider_outage(final_state),
+                    tool_executed=collector.tool_executed(),
                     token_usage_records=token_usage_records,
                     tool_receipts=terminal_receipts(),
                 )
@@ -2208,7 +2278,7 @@ class SubagentExecutor:
                         tool_receipts=terminal_receipts(),
                     )
                     return result
-                stop_reason = self._consume_guard_stop_reason(execution_context)
+                stop_reason = self._consume_guard_stop_reason(execution_context, final_state)
                 result.try_set_terminal(
                     SubagentStatus.COMPLETED,
                     result=final_result,
@@ -2238,6 +2308,7 @@ class SubagentExecutor:
             max_turns = self.config.max_turns
             logger.warning(f"[trace={self.trace_id}] Subagent {self.config.name} reached max_turns={max_turns} (GraphRecursionError); recovering partial result")
             records = collector.snapshot_records() if collector is not None else None
+            tool_executed = collector.tool_executed() if collector is not None else False
             stop_reason = self._consume_guard_stop_reason(execution_context) or "turn_capped"
 
             # A handled LLM provider failure (#4042) carries non-empty
@@ -2252,6 +2323,8 @@ class SubagentExecutor:
                     SubagentStatus.FAILED,
                     error=llm_error,
                     stop_reason=stop_reason,
+                    provider_outage=is_provider_outage(final_state),
+                    tool_executed=tool_executed,
                     token_usage_records=records,
                     tool_receipts=terminal_receipts(),
                 )

@@ -9,12 +9,16 @@ import copy
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
+from deerflow.runtime.runs.schemas import PENDING_INPUT_RUN, LatestRunStatus
 from deerflow.runtime.runs.store.base import (
+    SETTLED_TOKEN_RUN_STATUSES,
     LeaseRenewal,
     RunIdempotencyConflict,
+    RunRecovery,
     RunStore,
     StatusFinalization,
     canonical_run_created_at,
+    execution_created_at,
     run_is_before_cursor,
     run_sort_key,
 )
@@ -48,6 +52,25 @@ class MemoryRunStore(RunStore):
             rows = await self.list_by_thread(thread_id, user_id=user_id, limit=len(self._runs_by_thread.get(thread_id, {})))
         with_inputs = [row for row in rows if (row.get("run_inputs") or {}).get("items")]
         return copy.deepcopy(with_inputs[:limit])
+
+    async def latest_statuses(self, thread_ids: list[str], *, user_id: str) -> dict[str, LatestRunStatus]:
+        result = {}
+        for thread_id in thread_ids:
+            rows = (self._runs[run_id] for run_id in self._runs_by_thread.get(thread_id, ()))
+            latest = max(
+                (row for row in rows if row.get("user_id") == user_id and row.get("operation_kind", "run") == "run"),
+                key=lambda row: run_sort_key(row.get("created_at"), row["run_id"]),
+                default=None,
+            )
+            if latest is not None:
+                result[thread_id] = LatestRunStatus(
+                    latest["status"],
+                    latest.get("stop_reason"),
+                    (latest.get("metadata") or {}).get(PENDING_INPUT_RUN) == latest["run_id"],
+                    execution_created_at(latest.get("created_at")),
+                    run_id=latest["run_id"],
+                )
+        return result
 
     async def active_input_run(self, thread_id, *, user_id=None):
         for run_id in reversed(self._runs_by_thread.get(thread_id, {})):
@@ -124,9 +147,12 @@ class MemoryRunStore(RunStore):
         evidence_origin="unknown",
         evidence_agent_id=None,
         idempotency_request=None,
+        recovery: RunRecovery | None = None,
     ):
         now = datetime.now(UTC).isoformat()
         existing = self._runs.get(run_id)
+        if recovery is not None and existing is not None:
+            return existing
         self._runs[run_id] = {
             "run_id": run_id,
             "thread_id": thread_id,
@@ -144,7 +170,7 @@ class MemoryRunStore(RunStore):
             "stop_reason": stop_reason,
             "goal_verdict": copy.deepcopy(goal_verdict),
             "created_at": created_at or now,
-            "updated_at": now,
+            "updated_at": recovery.updated_at if recovery is not None and recovery.updated_at is not None else now,
             "owner_worker_id": owner_worker_id,
             "lease_expires_at": lease_expires_at,
             "idempotency_key": idempotency_key,
@@ -355,11 +381,15 @@ class MemoryRunStore(RunStore):
             removed += 1
         return removed
 
-    async def update_run_completion(self, run_id, *, status, require_terminal=False, owner_worker_id=None, **kwargs):
+    async def update_run_completion(self, run_id, *, status, require_terminal=False, owner_worker_id=None, recovery: RunRecovery | None = None, **kwargs):
         run = self._runs.get(run_id)
         if run is None:
             return False
         current_status = run.get("status")
+        if recovery is not None and (
+            run["thread_id"] != recovery.thread_id or run.get("user_id") != recovery.user_id or run.get("owner_worker_id") != recovery.owner_worker_id or run["created_at"] != recovery.created_at or current_status != recovery.status
+        ):
+            return False
         if require_terminal and (status in ("pending", "running") or current_status != status or run.get("owner_worker_id") != owner_worker_id):
             return False
         allowed_sources = {"pending", "running", status}
@@ -369,11 +399,12 @@ class MemoryRunStore(RunStore):
             return False
         run["status"] = status
         for key, value in kwargs.items():
-            if require_terminal and key in ("error", "stop_reason", "goal_verdict"):
+            if key == "updated_at" or (require_terminal and key in ("error", "stop_reason", "goal_verdict")):
                 continue
             if value is not None:
                 run[key] = copy.deepcopy(value) if key == "goal_verdict" else value
-        run["updated_at"] = datetime.now(UTC).isoformat()
+        if not require_terminal and (current_status != status or status not in SETTLED_TOKEN_RUN_STATUSES):
+            run["updated_at"] = datetime.now(UTC).isoformat()
         self._mark_changed(run)
         return True
 
@@ -397,7 +428,7 @@ class MemoryRunStore(RunStore):
         return results
 
     async def aggregate_tokens_by_thread(self, thread_id: str, *, include_active: bool = False, user_id: str | None = None) -> dict[str, Any]:
-        statuses = ("success", "error", "running") if include_active else ("success", "error")
+        statuses = (*SETTLED_TOKEN_RUN_STATUSES, "running") if include_active else SETTLED_TOKEN_RUN_STATUSES
         # Use the thread index for an O(runs-in-thread) lookup instead of
         # scanning every run in the process (mirrors ``list_by_thread``).
         run_ids = self._runs_by_thread.get(thread_id) or ()
