@@ -75,3 +75,19 @@ An unavailable optional view is reported as unobserved. Grade verifies
 the seal and the observations manifest, including all record members.
 Scripts using `position: ledger` also retain a sealed `script-progress.jsonl`
 for diagnostics. Its token estimates are independent of provider billing.
+
+### Running a scripted experiment with the test observer
+
+From `backend/`, use the test adapter for Plan and Run. It approves the
+fixture only for that invocation and refuses live execution. Grade and
+Report use the ordinary offline entry point, without the fixture.
+
+```sh
+PYTHONPATH=.:tests uv run python -m support.agent_tasks_offline plan "$EXPERIMENT" --out "$NEW_DIR/preview"
+PYTHONPATH=.:tests uv run python -m support.agent_tasks_offline run "$EXPERIMENT" --out "$NEW_DIR/run"
+PYTHONPATH=. uv run python -m scripts.benchmark.agent_tasks grade "$NEW_DIR/run"
+PYTHONPATH=. uv run python -m scripts.benchmark.agent_tasks report "$NEW_DIR/run"
+```
+
+Set `EXPERIMENT` to the experiment name and use a fresh private directory
+for `NEW_DIR`. The preview has a different execution ID from Run.

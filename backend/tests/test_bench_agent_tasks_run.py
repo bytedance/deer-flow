@@ -2782,15 +2782,36 @@ def test_source_settings_pin_includes_fields_absent_from_assembly(tmp_path: Path
 
 
 def _approve_fixture(monkeypatch):
-    from support import agent_tasks_observer as fixture
+    from support import agent_tasks_offline
 
     from scripts.benchmark.agent_tasks.core import config
 
-    source = Path(fixture.__file__)
-    provider = fixture.descriptor().model_copy(update={"digest": hashlib.sha256(source.read_bytes()).hexdigest()})
-    binding = config.ObserverBinding(provider, "support.agent_tasks_observer:install", source.parents[1], ("LogicalBoundary", "PhysicalObserver"))
+    binding = agent_tasks_offline.binding()
     monkeypatch.setattr(config, "APPROVED_OBSERVERS", (binding,))
-    return provider
+    return binding.descriptor
+
+
+def test_offline_observer_adapter_refuses_live_and_restores_approval(tmp_path, monkeypatch):
+    from support import agent_tasks_offline
+
+    from scripts.benchmark.agent_tasks.core import config
+
+    original = config.APPROVED_OBSERVERS
+    argv = ["run", "smoke", "--out", str(tmp_path / "out")]
+    for flag in ("--live", "--li"):
+        with pytest.raises(SystemExit) as refusal:
+            agent_tasks_offline.main([*argv, flag])
+        assert refusal.value.code == 2
+    assert not (tmp_path / "out").exists()
+
+    def inspect_binding(args):
+        assert config.APPROVED_OBSERVERS == (agent_tasks_offline.binding(),)
+        assert args == argv
+        return 0
+
+    monkeypatch.setattr(agent_tasks_offline.cli, "main", inspect_binding)
+    assert agent_tasks_offline.main(argv) == 0
+    assert config.APPROVED_OBSERVERS is original
 
 
 def test_missing_required_evidence_precedes_assembly_and_optional_is_explicit(tmp_path: Path):
