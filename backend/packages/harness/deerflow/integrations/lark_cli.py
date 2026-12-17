@@ -1490,7 +1490,6 @@ def _ensure_managed_sandbox_lark_cli_locked(tag: str, target: Path, parent: Path
         return target
 
     staging = Path(tempfile.mkdtemp(prefix=".installing-sandbox-cli-", dir=str(parent)))
-    backup: Path | None = None
     try:
         source_override = os.getenv(LARK_CLI_SANDBOX_RUNTIME_SOURCE_ENV)
         if source_override:
@@ -1514,21 +1513,119 @@ def _ensure_managed_sandbox_lark_cli_locked(tag: str, target: Path, parent: Path
             json.dumps({"version": tag}, indent=2) + "\n",
             encoding="utf-8",
         )
-        if target.exists():
-            backup = parent / f".replacing-sandbox-cli-{os.getpid()}"
-            if backup.exists():
-                shutil.rmtree(backup, ignore_errors=True)
-            target.rename(backup)
-        staging.rename(target)
-        if backup is not None:
-            shutil.rmtree(backup, ignore_errors=True)
+        if target.is_dir() and not target.is_symlink():
+            # Running AIO containers hold a read-only bind mount of ``target``,
+            # and that mount pins the directory inode. Publishing through a
+            # directory rename left every running container bound to a
+            # directory whose contents were deleted right after, so the next
+            # in-container ``lark-cli`` call failed with "command not found"
+            # until the sandbox was recreated (upstream issue #9386). Replacing
+            # files inside the directory keeps the inode — and every existing
+            # mount — live.
+            _publish_sandbox_runtime_over(staging, target)
+        else:
+            # First install, or a non-directory leftover that no bind mount can
+            # pin: the atomic directory swap stays safe here.
+            if target.exists() or target.is_symlink():
+                target.unlink()
+            staging.rename(target)
         return target
-    except Exception:
-        if backup is not None and backup.exists() and not target.exists():
-            backup.rename(target)
-        raise
     finally:
         shutil.rmtree(staging, ignore_errors=True)
+
+
+def _publish_sandbox_runtime_over(staging: Path, target: Path) -> None:
+    """Publish a fully validated staging tree into the existing runtime dir.
+
+    ``staging`` lives under the same parent as ``target``, so every file flip is
+    an atomic same-filesystem rename. The old manifest is invalidated before
+    the first flip and the new manifest flips in last, so an interrupted
+    publish leaves no readable manifest at all: the next install of any
+    version tag — including a reinstall of the previously recorded one — takes
+    the full install path and redoes the swap, so a partial update never
+    presents itself as any version. Layout entries the new tree no longer
+    contains are removed after the manifest flips; running containers only
+    execute ``bin/lark-cli``, so this cleanup cannot break them.
+
+    The existing tree is sanitized against the staged layout before any flip: a
+    symlink along a destination path is removed instead of followed (writing
+    through one would land files outside ``target``), and a type conflict (a
+    directory where the staged layout has a file, or the reverse) is removed
+    because ``os.replace`` cannot swap those. The sanitized flips stay inside
+    ``target``, whose inode — and therefore every running container's bind
+    mount — remains live throughout.
+    """
+    manifest_relative = Path(LARK_CLI_RUNTIME_MANIFEST_FILE)
+    manifest_path = target / manifest_relative
+    # Invalidate before the first flip: while the manifest is absent the
+    # runtime presents no version at all, so any later install replays the
+    # full publish and converges regardless of which tag it asks for.
+    manifest_path.unlink(missing_ok=True)
+
+    staged: set[Path] = set()
+    for source in sorted(staging.rglob("*")):
+        relative = source.relative_to(staging)
+        staged.add(relative)
+        if relative == manifest_relative:
+            continue
+        _sanitize_publish_destination(target, relative, needs_directory=source.is_dir())
+        destination = target / relative
+        if source.is_dir():
+            destination.mkdir(parents=True, exist_ok=True)
+        else:
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            os.replace(source, destination)
+    os.replace(staging / manifest_relative, manifest_path)
+    _prune_unstaged_runtime_entries(target, target, staged)
+
+
+def _sanitize_publish_destination(target: Path, relative: Path, *, needs_directory: bool) -> None:
+    """Make ``target / relative`` publishable without following any symlink.
+
+    Every component of the destination path is inspected with ``lstat``
+    semantics: a symlink is unlinked — removing only the link, never the entry
+    it points at — and an entry of the wrong type (a regular file standing
+    where the staged layout needs a directory, or a directory where it needs a
+    file) is removed, because publishing through the former or replacing the
+    latter with ``os.replace`` is impossible. The staged tree sorts parents
+    before children, so each component is sanitized before it is descended
+    into.
+    """
+    parts = relative.parts
+    current = target
+    for index, part in enumerate(parts):
+        current = current / part
+        is_leaf = index == len(parts) - 1
+        if current.is_symlink():
+            current.unlink()
+        if not is_leaf or needs_directory:
+            if current.is_dir():
+                continue
+            if current.exists():
+                current.unlink()
+            current.mkdir(parents=True, exist_ok=True)
+        elif current.is_dir():
+            # A directory where the staged layout has a file: ``os.replace``
+            # cannot overwrite a directory with a file; remove it first.
+            shutil.rmtree(current)
+
+
+def _prune_unstaged_runtime_entries(target: Path, directory: Path, staged: set[Path]) -> None:
+    """Remove entries below ``directory`` that the staged tree no longer has.
+
+    Walks with ``iterdir`` and never descends into symlinks, so a stale link
+    pointing outside ``target`` can neither be followed nor cause deletions
+    beyond it.
+    """
+    for entry in sorted(directory.iterdir()):
+        if entry.relative_to(target) in staged:
+            if entry.is_dir() and not entry.is_symlink():
+                _prune_unstaged_runtime_entries(target, entry, staged)
+            continue
+        if entry.is_dir() and not entry.is_symlink():
+            shutil.rmtree(entry, ignore_errors=True)
+        else:
+            entry.unlink(missing_ok=True)
 
 
 def _lark_cli_managed_bin_dir() -> Path:

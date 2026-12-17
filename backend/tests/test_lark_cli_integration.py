@@ -538,6 +538,214 @@ def test_concurrent_managed_sandbox_runtime_installs_serialize_replacement(monke
     assert not list(results[0].parent.glob(".replacing-sandbox-cli-*"))
 
 
+def _write_sandbox_runtime_source(root: Path, amd64_payload: bytes, arm64_payload: bytes) -> None:
+    """Build a pre-staged runtime source tree with the given binary payloads."""
+    if root.exists():
+        shutil.rmtree(root)
+    for arch, payload in (("amd64", amd64_payload), ("arm64", arm64_payload)):
+        binary = root / f"linux-{arch}" / "lark-cli"
+        binary.parent.mkdir(parents=True, exist_ok=True)
+        binary.write_bytes(b"\x7fELF" + payload)
+        binary.chmod(0o755)
+    launcher = root / "bin" / "lark-cli"
+    launcher.parent.mkdir(parents=True, exist_ok=True)
+    launcher.write_text(lark_cli.LARK_CLI_SANDBOX_LAUNCHER_SCRIPT, encoding="utf-8")
+    launcher.chmod(0o755)
+
+
+def test_managed_sandbox_runtime_upgrade_keeps_directory_inode_for_running_mounts(monkeypatch, tmp_path) -> None:
+    """An upgrade must keep the runtime directory inode so live mounts survive.
+
+    A running AIO container holds a read-only bind mount of the sandbox runtime
+    directory, and the mount pins the directory inode. The previous
+    rename-and-delete swap emptied that directory under every running
+    container, so the next in-container ``lark-cli`` call failed with "command
+    not found" until the sandbox was recreated (upstream issue #9386).
+    """
+    _patch_paths(monkeypatch, tmp_path / "home")
+    source = tmp_path / "pre-staged"
+    _write_sandbox_runtime_source(source, b"-v1-amd64", b"-v1-arm64")
+    monkeypatch.setenv(lark_cli.LARK_CLI_SANDBOX_RUNTIME_SOURCE_ENV, str(source))
+
+    runtime = lark_cli._ensure_managed_sandbox_lark_cli("v1.0.65")
+    installed_inode = runtime.stat().st_ino
+
+    _write_sandbox_runtime_source(source, b"-v2-amd64", b"-v2-arm64")
+    upgraded = lark_cli._ensure_managed_sandbox_lark_cli("v1.0.101")
+
+    assert upgraded == runtime
+    if os.name != "nt":
+        # POSIX bind mounts pin the directory inode; keep it byte-for-byte stable.
+        assert upgraded.stat().st_ino == installed_inode
+    assert (upgraded / "linux-amd64" / "lark-cli").read_bytes() == b"\x7fELF-v2-amd64"
+    assert (upgraded / "linux-arm64" / "lark-cli").read_bytes() == b"\x7fELF-v2-arm64"
+    manifest = json.loads((upgraded / lark_cli.LARK_CLI_RUNTIME_MANIFEST_FILE).read_text(encoding="utf-8"))
+    assert manifest["version"] == "v1.0.101"
+    assert not list(upgraded.parent.glob(".replacing-sandbox-cli-*"))
+    assert not list(upgraded.parent.glob(".installing-sandbox-cli-*"))
+
+
+def test_managed_sandbox_runtime_interrupted_publish_keeps_previous_version_and_recovers(monkeypatch, tmp_path) -> None:
+    """A crash mid-swap must present no version at all and converge on retry.
+
+    The manifest is invalidated before the first flip and only re-published at
+    the very end, so an interrupted in-place publish leaves no readable
+    manifest: the next install of any tag takes the full install path and
+    redoes the swap.
+    """
+    _patch_paths(monkeypatch, tmp_path / "home")
+    source = tmp_path / "pre-staged"
+    _write_sandbox_runtime_source(source, b"-v1-amd64", b"-v1-arm64")
+    monkeypatch.setenv(lark_cli.LARK_CLI_SANDBOX_RUNTIME_SOURCE_ENV, str(source))
+
+    runtime = lark_cli._ensure_managed_sandbox_lark_cli("v1.0.65")
+    _write_sandbox_runtime_source(source, b"-v2-amd64", b"-v2-arm64")
+
+    real_replace = os.replace
+
+    def _fail_on_arm64_flip(source_path, destination_path, **kwargs):
+        if str(destination_path).endswith("linux-arm64/lark-cli"):
+            raise OSError("simulated crash mid-swap")
+        return real_replace(source_path, destination_path, **kwargs)
+
+    monkeypatch.setattr(lark_cli.os, "replace", _fail_on_arm64_flip)
+    with pytest.raises(OSError, match="simulated crash"):
+        lark_cli._ensure_managed_sandbox_lark_cli("v1.0.101")
+
+    # No manifest survives the interrupted swap, even though the tree itself
+    # is a structurally valid v1/v2 mix that would still pass artifact checks.
+    assert not (runtime / lark_cli.LARK_CLI_RUNTIME_MANIFEST_FILE).exists()
+    assert (runtime / "linux-amd64" / "lark-cli").read_bytes() == b"\x7fELF-v2-amd64"
+    assert (runtime / "linux-arm64" / "lark-cli").read_bytes() == b"\x7fELF-v1-arm64"
+
+    monkeypatch.setattr(lark_cli.os, "replace", real_replace)
+    recovered = lark_cli._ensure_managed_sandbox_lark_cli("v1.0.101")
+    assert recovered == runtime
+    assert (recovered / "linux-amd64" / "lark-cli").read_bytes() == b"\x7fELF-v2-amd64"
+    assert (recovered / "linux-arm64" / "lark-cli").read_bytes() == b"\x7fELF-v2-arm64"
+    manifest = json.loads((recovered / lark_cli.LARK_CLI_RUNTIME_MANIFEST_FILE).read_text(encoding="utf-8"))
+    assert manifest["version"] == "v1.0.101"
+
+
+def test_managed_sandbox_runtime_interrupted_publish_reinstalls_requested_old_version(monkeypatch, tmp_path) -> None:
+    """Reinstalling the recorded tag after a crash must rebuild, not early-exit.
+
+    A crash mid-swap used to leave the previous manifest in place, so asking
+    again for that very tag hit the manifest-match early exit and returned the
+    mixed tree forever. The invalidated manifest forces a full re-publish that
+    restores every file of the requested version.
+    """
+    _patch_paths(monkeypatch, tmp_path / "home")
+    source = tmp_path / "pre-staged"
+    _write_sandbox_runtime_source(source, b"-v1-amd64", b"-v1-arm64")
+    monkeypatch.setenv(lark_cli.LARK_CLI_SANDBOX_RUNTIME_SOURCE_ENV, str(source))
+
+    runtime = lark_cli._ensure_managed_sandbox_lark_cli("v1.0.65")
+    installed_inode = runtime.stat().st_ino
+    _write_sandbox_runtime_source(source, b"-v2-amd64", b"-v2-arm64")
+
+    real_replace = os.replace
+
+    def _fail_on_arm64_flip(source_path, destination_path, **kwargs):
+        if str(destination_path).endswith("linux-arm64/lark-cli"):
+            raise OSError("simulated crash mid-swap")
+        return real_replace(source_path, destination_path, **kwargs)
+
+    monkeypatch.setattr(lark_cli.os, "replace", _fail_on_arm64_flip)
+    with pytest.raises(OSError, match="simulated crash"):
+        lark_cli._ensure_managed_sandbox_lark_cli("v1.0.101")
+    assert not (runtime / lark_cli.LARK_CLI_RUNTIME_MANIFEST_FILE).exists()
+    assert (runtime / "linux-amd64" / "lark-cli").read_bytes() == b"\x7fELF-v2-amd64"
+    assert (runtime / "linux-arm64" / "lark-cli").read_bytes() == b"\x7fELF-v1-arm64"
+
+    # Reinstalling the previously recorded tag must not trust the mixed tree:
+    # it has to re-publish and restore every file of that version.
+    _write_sandbox_runtime_source(source, b"-v1-amd64", b"-v1-arm64")
+    monkeypatch.setattr(lark_cli.os, "replace", real_replace)
+    restored = lark_cli._ensure_managed_sandbox_lark_cli("v1.0.65")
+    assert restored == runtime
+    if os.name != "nt":
+        assert restored.stat().st_ino == installed_inode
+    assert (restored / "linux-amd64" / "lark-cli").read_bytes() == b"\x7fELF-v1-amd64"
+    assert (restored / "linux-arm64" / "lark-cli").read_bytes() == b"\x7fELF-v1-arm64"
+    assert (restored / "bin" / "lark-cli").read_text(encoding="utf-8") == lark_cli.LARK_CLI_SANDBOX_LAUNCHER_SCRIPT
+    manifest = json.loads((restored / lark_cli.LARK_CLI_RUNTIME_MANIFEST_FILE).read_text(encoding="utf-8"))
+    assert manifest["version"] == "v1.0.65"
+
+
+def test_managed_sandbox_runtime_upgrade_never_writes_through_nested_symlinks(monkeypatch, tmp_path) -> None:
+    """An upgrade must replace in-target symlinks, never follow them.
+
+    The in-place publish writes into the existing runtime directory, so a
+    symlink standing along a destination path must be removed instead of
+    followed — following one would land the new files outside ``target`` while
+    the cleanup loop kept the link.
+    """
+    if os.name == "nt":
+        pytest.skip("POSIX symlink semantics")
+    _patch_paths(monkeypatch, tmp_path / "home")
+    source = tmp_path / "pre-staged"
+    _write_sandbox_runtime_source(source, b"-v1-amd64", b"-v1-arm64")
+    monkeypatch.setenv(lark_cli.LARK_CLI_SANDBOX_RUNTIME_SOURCE_ENV, str(source))
+
+    runtime = lark_cli._ensure_managed_sandbox_lark_cli("v1.0.65")
+    installed_inode = runtime.stat().st_ino
+
+    # Corrupt the layout the way a legacy/foreign install could: point the
+    # arm64 directory at a tree outside the runtime.
+    external = tmp_path / "outside-runtime"
+    external.mkdir()
+    shutil.move(str(runtime / "linux-arm64"), str(external / "linux-arm64"))
+    (runtime / "linux-arm64").symlink_to(external / "linux-arm64", target_is_directory=True)
+
+    _write_sandbox_runtime_source(source, b"-v2-amd64", b"-v2-arm64")
+    upgraded = lark_cli._ensure_managed_sandbox_lark_cli("v1.0.101")
+
+    assert upgraded == runtime
+    if os.name != "nt":
+        assert upgraded.stat().st_ino == installed_inode
+    # The link was replaced inside the runtime, never followed: the external
+    # directory still holds exactly the old binary it had before the upgrade.
+    assert (external / "linux-arm64" / "lark-cli").read_bytes() == b"\x7fELF-v1-arm64"
+    lark_cli._validate_lark_cli_sandbox_runtime(upgraded)
+    assert (upgraded / "linux-amd64" / "lark-cli").read_bytes() == b"\x7fELF-v2-amd64"
+    assert (upgraded / "linux-arm64" / "lark-cli").read_bytes() == b"\x7fELF-v2-arm64"
+    manifest = json.loads((upgraded / lark_cli.LARK_CLI_RUNTIME_MANIFEST_FILE).read_text(encoding="utf-8"))
+    assert manifest["version"] == "v1.0.101"
+
+
+def test_managed_sandbox_runtime_upgrade_replaces_type_conflicts(monkeypatch, tmp_path) -> None:
+    """Entries of the wrong type are removed before the publish, not fatal.
+
+    ``os.replace`` cannot swap a file with a directory or the reverse, so the
+    in-place publish clears such conflicts along the staged layout first.
+    """
+    _patch_paths(monkeypatch, tmp_path / "home")
+    source = tmp_path / "pre-staged"
+    _write_sandbox_runtime_source(source, b"-v1-amd64", b"-v1-arm64")
+    monkeypatch.setenv(lark_cli.LARK_CLI_SANDBOX_RUNTIME_SOURCE_ENV, str(source))
+
+    runtime = lark_cli._ensure_managed_sandbox_lark_cli("v1.0.65")
+
+    # A directory where the staged layout has a file, and a file where it has
+    # a directory.
+    shutil.rmtree(runtime / "linux-arm64")
+    (runtime / "linux-arm64").write_bytes(b"previously a directory")
+    shutil.rmtree(runtime / "bin")
+    (runtime / "bin").write_bytes(b"previously a directory")
+
+    _write_sandbox_runtime_source(source, b"-v2-amd64", b"-v2-arm64")
+    upgraded = lark_cli._ensure_managed_sandbox_lark_cli("v1.0.101")
+
+    assert upgraded == runtime
+    lark_cli._validate_lark_cli_sandbox_runtime(upgraded)
+    assert (upgraded / "linux-amd64" / "lark-cli").read_bytes() == b"\x7fELF-v2-amd64"
+    assert (upgraded / "linux-arm64" / "lark-cli").read_bytes() == b"\x7fELF-v2-arm64"
+    assert (upgraded / "bin" / "lark-cli").is_file()
+    manifest = json.loads((upgraded / lark_cli.LARK_CLI_RUNTIME_MANIFEST_FILE).read_text(encoding="utf-8"))
+    assert manifest["version"] == "v1.0.101"
+
+
 def test_install_lark_integration_installs_one_readonly_pack_for_all_users(monkeypatch, tmp_path):
     reset_skill_storage()
     _patch_paths(monkeypatch, tmp_path / "home")
