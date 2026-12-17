@@ -12,6 +12,8 @@ against it, so an anchor cannot pass because the key was never read.
 from __future__ import annotations
 
 import asyncio
+import ssl
+import threading
 from collections.abc import Iterator
 from pathlib import Path
 
@@ -87,6 +89,76 @@ async def test_refresh_reads_a_rotated_key_off_the_loop(key_file) -> None:
     jwt.decode(seen_jwts[1], rotated_public_key, algorithms=["RS256"])
     with pytest.raises(jwt.InvalidSignatureError):
         jwt.decode(seen_jwts[1], first_public_key, algorithms=["RS256"])
+
+
+async def test_default_client_loads_tls_off_loop_and_caches_token(key_file, monkeypatch) -> None:
+    _, public_key = key_file
+    loop_thread = threading.get_ident()
+    tls_threads: list[int] = []
+    requests: list[httpx.Request] = []
+    original_load = ssl.SSLContext.load_verify_locations
+
+    def load_verify_locations(self, *args, **kwargs):
+        tls_threads.append(threading.get_ident())
+        return original_load(self, *args, **kwargs)
+
+    async def send(self, request, **kwargs):
+        requests.append(request)
+        return httpx.Response(201, json={"token": "ghs_default"}, request=request)
+
+    monkeypatch.setattr(ssl.SSLContext, "load_verify_locations", load_verify_locations)
+    monkeypatch.setattr(httpx.AsyncClient, "send", send)
+
+    first = await app_auth.mint_installation_token(42)
+    second = await app_auth.mint_installation_token(42)
+
+    assert first == second == "ghs_default"
+    assert len(requests) == 1
+    assert requests[0].url == httpx.URL("https://api.github.com/app/installations/42/access_tokens")
+    authorization = requests[0].headers["Authorization"]
+    assert authorization.startswith("Bearer ")
+    jwt.decode(authorization.removeprefix("Bearer "), public_key, algorithms=["RS256"])
+    assert tls_threads
+    assert loop_thread not in tls_threads
+
+
+async def test_cancelled_default_client_closes_late_client(key_file, monkeypatch) -> None:
+    real_client = httpx.AsyncClient
+    started = threading.Event()
+    release = threading.Event()
+    finished = threading.Event()
+    built: list[httpx.AsyncClient] = []
+    sent: list[httpx.URL] = []
+
+    def gated_client(*args, **kwargs):
+        started.set()
+        assert release.wait(10), "the constructor was never released"
+        client = real_client(*args, **kwargs)
+        built.append(client)
+        finished.set()
+        return client
+
+    async def send(self, request, **kwargs):
+        sent.append(request.url)
+        return httpx.Response(201, request=request, json={"token": "ghs_unreachable"})
+
+    monkeypatch.setattr(httpx, "AsyncClient", gated_client)
+    monkeypatch.setattr(real_client, "send", send)
+
+    pending = asyncio.ensure_future(app_auth.mint_installation_token(42))
+    assert await asyncio.to_thread(started.wait, 10), "the constructor never started"
+    pending.cancel()
+    await asyncio.sleep(0)
+    await asyncio.sleep(0)
+    release.set()
+
+    with pytest.raises(asyncio.CancelledError):
+        await pending
+
+    assert await asyncio.to_thread(finished.wait, 10), "the constructor never finished"
+    assert sent == []
+    assert len(built) == 1
+    assert built[0].is_closed
 
 
 async def test_blocking_probe_inline_app_jwt_actually_trips_the_gate(key_file) -> None:
