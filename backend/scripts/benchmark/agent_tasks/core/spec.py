@@ -29,6 +29,7 @@ EXPERIMENTS_DIR = ROOT / "experiments"
 TaskType = Literal[
     "artifact_delivery",
     "request_budget",
+    "request_stability",
     "skill_use",
     "constraint_after_compaction",
     "tool_error_recovery",

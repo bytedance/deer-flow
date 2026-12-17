@@ -60,7 +60,8 @@ each Trial with its own preview, independently of descriptor equality.
 A Python check can declare `requires: [model_requests.v1, conversation_state.v1]`.
 Read observed requests with `ctx.evidence.get("model_requests.v1").require()`
 and native conversation state with `ctx.state`. Existing events, runs and files
-remain available. A task can use the `request_budget` type. Provide matching
+remain available. Use `request_budget` for boundary tests or `request_stability` for
+comparisons across calls. Both labels use the same evidence contract. Provide matching
 `evidence.json` in each validation example. Map the state ID to a JSON object
 and each observed ID to an array of ObservationRecord objects in sequence
 order, starting at 1. Use 32 zeroes for execution_id, the task ID, arm

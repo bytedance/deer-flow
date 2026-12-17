@@ -1019,3 +1019,13 @@ def test_evidence_requests_change_grader_only_and_survive_staging(tmp_path: Path
     assert staged.evidence.optional == ["model_requests.v1"]
     with pytest.raises(ValidationError):
         ExperimentSpec.model_validate(EXPERIMENT | {"evidence": {"use": "unapproved.module:install"}})
+
+
+def test_request_stability_is_a_task_label_with_the_existing_evidence_contract():
+    check = {"id": "stable", "kind": "python", "fn": "probe:stable", "requires": ["model_requests.v1", "conversation_state.v1"]}
+    data = {"id": "stable", "type": "request_stability", "turns": ["Use the tool."], "checks": [check]}
+    task = TaskSpec.model_validate(data)
+    assert task.type == "request_stability"
+    assert task.checks[0].requires == check["requires"]
+    with pytest.raises(ValidationError):
+        TaskSpec.model_validate(data | {"type": "unknown_stability"})
