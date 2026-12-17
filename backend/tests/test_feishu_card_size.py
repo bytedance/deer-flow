@@ -244,6 +244,7 @@ async def test_reply_without_running_card_and_push_without_source_split_too(feis
         ("example ``use ` before ![a](b)`` and ![c](d)", "example ``use ` before ![a](b)`` and [c](d)", True),
         ("unclosed `` before ![c](d)", "unclosed `` before [c](d)", False),
         ("```\n![a](b)\n```", "```\n![a](b)\n```", True),
+        ("```md\r\n![a](b)\r\n```\r\ntail ![c](d)", "```md\r\n![a](b)\r\n```\r\ntail [c](d)", True),
         # A snapshot streamed before the closing fence arrives keeps its open block literal.
         ("```\n![a](b)", "```\n![a](b)", True),
         ("```\n![a](b)\n```\ntail ![c](d)", "```\n![a](b)\n```\ntail [c](d)", True),

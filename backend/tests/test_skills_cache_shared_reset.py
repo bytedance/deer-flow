@@ -19,6 +19,9 @@ import asyncio
 import json
 import threading
 import zipfile
+from collections.abc import Iterator
+from concurrent.futures import Future, ThreadPoolExecutor
+from contextlib import contextmanager
 from pathlib import Path
 from types import SimpleNamespace
 from uuid import uuid4
@@ -115,6 +118,42 @@ def _install_prompt_storage(monkeypatch: pytest.MonkeyPatch, skills_root: Path) 
     return storage
 
 
+@pytest.fixture()
+def user_skill_catalog(shared_config, monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> SimpleNamespace:
+    paths = Paths(base_dir=tmp_path)
+    monkeypatch.setattr("deerflow.config.paths.get_paths", lambda: paths)
+
+    def write_skill(user_id: str, description: str) -> None:
+        skill_dir = _user_custom_dir(tmp_path, user_id) / "changed-skill"
+        skill_dir.mkdir(parents=True, exist_ok=True)
+        (skill_dir / "SKILL.md").write_text(_skill_content("changed-skill", description), encoding="utf-8", newline="")
+
+    return SimpleNamespace(config=_skills_config(tmp_path / "skills"), write_skill=write_skill)
+
+
+@contextmanager
+def _park_user_skill_scan(monkeypatch: pytest.MonkeyPatch, config: SimpleNamespace) -> Iterator[Future[list[Skill]]]:
+    snapshot_read = threading.Event()
+    release = threading.Event()
+    load_skills = UserScopedSkillStorage.load_skills
+
+    def _park_first_load(self: UserScopedSkillStorage, *, enabled_only: bool = False) -> list[Skill]:
+        skills = load_skills(self, enabled_only=enabled_only)
+        if not snapshot_read.is_set():
+            snapshot_read.set()
+            assert release.wait(timeout=5), "test never released the parked skill scan"
+        return skills
+
+    with monkeypatch.context() as patch, ThreadPoolExecutor(max_workers=1) as executor:
+        patch.setattr(UserScopedSkillStorage, "load_skills", _park_first_load)
+        scan = executor.submit(prompt_module.get_enabled_skills_for_config, config, user_id="alice")
+        try:
+            assert snapshot_read.wait(timeout=5), "skill scan never reached the snapshot"
+            yield scan
+        finally:
+            release.set()
+
+
 # --------------------------------------------------------------------------- #
 # Prompt layer: replica B observes a marker written by replica A
 # --------------------------------------------------------------------------- #
@@ -163,6 +202,73 @@ def test_peer_user_scoped_reset_invalidates_only_that_user(shared_config, monkey
     assert prompt_module.get_enabled_skills_for_config(config, user_id="bob")[0].description == "old description"
     with prompt_module._enabled_skills_lock:
         assert (id(config), "bob") in prompt_module._enabled_skills_by_config_cache
+
+
+def test_local_user_refresh_prevents_in_flight_cache_refill(user_skill_catalog, monkeypatch, tmp_path: Path) -> None:
+    config = user_skill_catalog.config
+    other_config = _skills_config(tmp_path / "skills")
+    get_skills = prompt_module.get_enabled_skills_for_config
+    user_skill_catalog.write_skill("alice", "old description")
+    user_skill_catalog.write_skill("bob", "Bob's cached description")
+    assert get_skills(other_config, user_id="alice")[0].description == "old description"
+    assert get_skills(config, user_id="bob")[0].description == "Bob's cached description"
+
+    with _park_user_skill_scan(monkeypatch, config) as old_scan:
+        user_skill_catalog.write_skill("alice", "new description")
+        user_skill_catalog.write_skill("bob", "Bob's changed description")
+        asyncio.run(prompt_module.refresh_user_skills_system_prompt_cache_async("alice"))
+
+    assert old_scan.result()[0].description == "old description"
+    assert get_skills(config, user_id="alice")[0].description == "new description"
+    assert get_skills(other_config, user_id="alice")[0].description == "new description"
+
+    user_skill_catalog.write_skill("alice", "unannounced description")
+    assert get_skills(config, user_id="alice")[0].description == "new description"
+    assert get_skills(config, user_id="bob")[0].description == "Bob's cached description"
+
+
+def test_peer_user_reset_prevents_in_flight_scan_from_overwriting_fresh_cache(shared_config, user_skill_catalog, monkeypatch) -> None:
+    config = user_skill_catalog.config
+    get_skills = prompt_module.get_enabled_skills_for_config
+    user_skill_catalog.write_skill("alice", "old description")
+
+    with _park_user_skill_scan(monkeypatch, config) as old_scan:
+        user_skill_catalog.write_skill("alice", "new description")
+        shared_config.marker.publish(shared_config.path, user_id="alice")
+        shared_config.clock.advance(1.0)
+        assert get_skills(config, user_id="alice")[0].description == "new description"
+
+    assert old_scan.result()[0].description == "old description"
+    assert get_skills(config, user_id="alice")[0].description == "new description"
+
+
+def test_failed_user_skill_scan_releases_tracking_and_can_retry(user_skill_catalog, monkeypatch) -> None:
+    load_skills = UserScopedSkillStorage.load_skills
+    scan_error = OSError("injected skill storage error")
+    attempts = 0
+
+    def _load_skills(self: UserScopedSkillStorage, *, enabled_only: bool = False) -> list[Skill]:
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            raise scan_error
+        return load_skills(self, enabled_only=enabled_only)
+
+    monkeypatch.setattr(UserScopedSkillStorage, "load_skills", _load_skills)
+    get_skills = prompt_module.get_enabled_skills_for_config
+    config = user_skill_catalog.config
+
+    with pytest.raises(OSError) as exc_info:
+        get_skills(config, user_id="alice")
+    assert exc_info.value is scan_error
+    with prompt_module._enabled_skills_lock:
+        assert not prompt_module._enabled_skills_in_flight
+
+    assert get_skills(config, user_id="alice") == []
+    assert get_skills(config, user_id="alice") == []
+    assert attempts == 2
+    with prompt_module._enabled_skills_lock:
+        assert not prompt_module._enabled_skills_in_flight
 
 
 def test_peer_global_reset_refreshes_the_global_enabled_skills_cache(shared_config, monkeypatch, tmp_path: Path) -> None:

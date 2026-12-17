@@ -590,6 +590,29 @@ class TestTitleMiddlewareCoreLogic:
 
         assert title == "请帮我总结这段代码"
 
+    @pytest.mark.parametrize(
+        ("model_title", "expected"),
+        [
+            ("Plan the\nbudget review", "Plan the budget review"),
+            ('"Plan the budget\treview"\n', "Plan the budget review"),
+        ],
+    )
+    def test_generate_title_collapses_line_breaks_in_model_title(self, monkeypatch, model_title, expected):
+        _set_test_title_config(max_chars=40, model_name="title-model")
+        middleware = TitleMiddleware()
+        model = MagicMock()
+        model.ainvoke = AsyncMock(return_value=AIMessage(content=model_title))
+        monkeypatch.setattr(title_middleware_module, "create_chat_model", MagicMock(return_value=model))
+
+        state = {
+            "messages": [
+                HumanMessage(content="Help me plan the budget review"),
+                AIMessage(content="Sure"),
+            ]
+        }
+
+        assert asyncio.run(middleware._agenerate_title_result(state)) == {"title": expected}
+
     def test_generate_title_fallback_for_long_message(self, monkeypatch):
         _set_test_title_config(max_chars=20, model_name="title-model")
         middleware = TitleMiddleware()
@@ -765,6 +788,29 @@ class TestTitleMiddlewareCoreLogic:
         title = middleware._fallback_title("x" * 200)
 
         assert title == "x" * 50 + "..."
+
+    @pytest.mark.parametrize(
+        ("user_message", "expected_title"),
+        [
+            ("Hi,\n\nplease review this:\n\tdef f(): pass", "Hi, please review this: def f(): pass"),
+            ("\n\n  hello world  \n", "hello world"),
+            (" " * 60 + "Quarterly report", "Quarterly report"),
+            ("line one\r\n" * 20, "line one line one line one line one line one line..."),
+        ],
+        ids=["line-breaks-and-tab", "surrounding-whitespace", "leading-whitespace-past-the-cut", "cut-after-collapsing"],
+    )
+    def test_fallback_title_is_a_single_line(self, user_message, expected_title):
+        """The local title is a one-line label, as the attachment title already is.
+
+        ``model_name: null`` is the shipped default, so a multi-line first
+        message put its line breaks into the title, and enough leading
+        whitespace left a title made of the ellipsis alone.
+        """
+        _set_test_title_config(max_chars=60, model_name=None)
+        middleware = TitleMiddleware()
+        state = {"messages": [HumanMessage(content=user_message), AIMessage(content="ok")]}
+
+        assert middleware.after_model(state, runtime=MagicMock()) == {"title": expected_title}
 
     def test_parse_title_strips_think_tags(self):
         """Title model responses with <think>...</think> blocks are stripped before use."""

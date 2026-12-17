@@ -376,6 +376,9 @@ class DeerFlowClient:
         tool_groups = getattr(agent_config, "tool_groups", None)
         subagent_policy = getattr(agent_config, "subagent_policy", None)
         reasoning_effort = cfg.get("reasoning_effort", getattr(agent_config, "reasoning_effort", None))
+        from deerflow.mcp.user_scoped_auth import user_scoped_stdio_catalog_revision
+
+        mcp_catalog_revision = user_scoped_stdio_catalog_revision(effective_user_id, mcp_plugins)
         # Delegation reads this run's metadata, including when the graph is cached.
         config.setdefault("metadata", {})["mcp_plugins"] = mcp_plugins
         config["metadata"]["tool_groups"] = tool_groups
@@ -415,6 +418,7 @@ class DeerFlowClient:
             self._checkpoint_channel_mode,
             self._checkpoint_snapshot_frequency,
             effective_user_id,
+            mcp_catalog_revision,
             authorization_identity,
         )
 
@@ -503,12 +507,32 @@ class DeerFlowClient:
         max_concurrent_subagents = resolved_subagent_limits.max_concurrent
         max_total_subagents = resolved_subagent_limits.max_total
 
+        # Same assembly-time fallback resolution as the Gateway lead agent.
+        from deerflow.models.fallbacks import resolve_model_fallbacks
+
+        model_fallbacks = resolve_model_fallbacks(
+            model_name,
+            app_config=self._app_config,
+            context=cfg,
+            thinking_enabled=thinking_enabled,
+            reasoning_effort=reasoning_effort,
+        )
+
         # attach_tracing=False because ``stream()`` injects tracing
         # callbacks at the graph invocation root so a single embedded run
         # produces one trace with correct session_id / user_id propagation.
         # Attaching them again on the model would emit duplicate spans.
-        chat_model = create_chat_model(name=model_name, thinking_enabled=thinking_enabled, reasoning_effort=reasoning_effort, attach_tracing=False, model_overrides=agent_model_overrides)
-        tools = self._get_tools(model_name=model_name, subagent_enabled=subagent_enabled, mcp_plugins=mcp_plugins, groups=tool_groups, chat_model=chat_model)
+        chat_model = create_chat_model(name=model_name, thinking_enabled=thinking_enabled, reasoning_effort=reasoning_effort, app_config=self._app_config, attach_tracing=False, model_overrides=agent_model_overrides)
+        mcp_discovery_status = {"complete": True}
+        tools = self._get_tools(
+            model_name=model_name,
+            subagent_enabled=subagent_enabled,
+            mcp_plugins=mcp_plugins,
+            groups=tool_groups,
+            chat_model=chat_model,
+            mcp_user_id=effective_user_id,
+            mcp_discovery_status=mcp_discovery_status,
+        )
 
         # Add framework-provided tools before authorization so Layer 1 sees
         # every capability that can become model-visible.
@@ -567,6 +591,7 @@ class DeerFlowClient:
                 skill_authorization=skill_authorization,
                 subagent_execution_capacity=subagent_execution_capacity,
                 resolved_subagent_limits=resolved_subagent_limits,
+                model_fallbacks=model_fallbacks,
             ),
             outcome=layer_one,
             context=cfg,
@@ -610,16 +635,41 @@ class DeerFlowClient:
             kwargs["checkpointer"] = checkpointer
 
         graph = create_agent(**kwargs)
-        self._agent_cache = _CachedAgent(key, graph, model_name)
+        if mcp_discovery_status["complete"]:
+            self._agent_cache = _CachedAgent(key, graph, model_name)
+        else:
+            # A partial per-user catalog must not become sticky. Leave the
+            # graph available for this invocation, then retry discovery on the
+            # next one in case a selected stdio server has recovered.
+            self._agent_cache = None
+            logger.warning("Not caching embedded agent after incomplete user-scoped MCP discovery")
         logger.info("Agent created: agent_name=%s, model=%s, thinking=%s", self._agent_name, model_name, thinking_enabled)
         return graph, model_name
 
-    @staticmethod
-    def _get_tools(*, model_name: str | None, subagent_enabled: bool, chat_model: BaseChatModel, mcp_plugins: list[str] | None = None, groups: list[str] | None = None):
+    def _get_tools(
+        self,
+        *,
+        model_name: str | None,
+        subagent_enabled: bool,
+        chat_model: BaseChatModel,
+        mcp_plugins: list[str] | None = None,
+        groups: list[str] | None = None,
+        mcp_user_id: str | None = None,
+        mcp_discovery_status: dict[str, bool] | None = None,
+    ):
         """Lazy import to avoid circular dependency at module level."""
         from deerflow.tools import get_available_tools
 
-        return get_available_tools(model_name=model_name, subagent_enabled=subagent_enabled, mcp_plugins=mcp_plugins, groups=groups, chat_model=chat_model)
+        return get_available_tools(
+            app_config=self._app_config,
+            model_name=model_name,
+            subagent_enabled=subagent_enabled,
+            mcp_plugins=mcp_plugins,
+            groups=groups,
+            chat_model=chat_model,
+            mcp_user_id=mcp_user_id,
+            mcp_discovery_status=mcp_discovery_status,
+        )
 
     @staticmethod
     def _serialize_tool_calls(tool_calls) -> list[dict]:
@@ -798,6 +848,13 @@ class DeerFlowClient:
             pass
         return {"goal": None}
 
+    def has_thread(self, thread_id: str) -> bool:
+        """Return whether the checkpointer has a root-namespace checkpoint for *thread_id*."""
+        validate_thread_id(thread_id)
+        checkpointer = self._get_thread_checkpointer()
+        config = {"configurable": {"thread_id": thread_id, "checkpoint_ns": ""}}
+        return checkpointer.get_tuple(config) is not None
+
     def list_threads(self, limit: int = 10, *, sort_by: Literal["created_at", "updated_at"] = "created_at") -> dict:
         """List the recent N threads.
 
@@ -886,7 +943,8 @@ class DeerFlowClient:
                 }
             )
 
-        checkpoints.sort(key=lambda checkpoint: checkpoint["ts"] or "")
+        # Goal writes keep their parent's timestamp but get a new, time-ordered checkpoint ID.
+        checkpoints.sort(key=lambda checkpoint: (checkpoint["ts"] or "", checkpoint["checkpoint_id"] or ""))
         return {"thread_id": thread_id, "checkpoints": checkpoints}
 
     # ------------------------------------------------------------------
@@ -1728,7 +1786,30 @@ class DeerFlowClient:
             FileNotFoundError: If the file does not exist.
             ValueError: If the file is invalid.
         """
-        return get_or_new_user_skill_storage(get_effective_user_id(), app_config=self._app_config).install_skill_from_archive(skill_path)
+        user_id = get_effective_user_id()
+        result = get_or_new_user_skill_storage(user_id, app_config=self._app_config).install_skill_from_archive(skill_path)
+        if not result.get("success"):
+            return result
+
+        # The archive is already installed. A local cache failure must not
+        # prevent the graph reset or the notification to other processes.
+        local_cache_invalidated = False
+        try:
+            from deerflow.agents.lead_agent.prompt import invalidate_user_skill_cache
+
+            invalidate_user_skill_cache(user_id)
+            local_cache_invalidated = True
+        except Exception:
+            logger.warning("Skill installed, but local skill cache invalidation failed", exc_info=True)
+        self.reset_agent()
+
+        try:
+            from deerflow.agents.lead_agent.prompt import publish_skills_cache_reset
+
+            publish_skills_cache_reset(user_id=user_id, local_cache_invalidated=local_cache_invalidated)
+        except Exception:
+            logger.warning("Skill installed, but the shared skill cache reset could not be published", exc_info=True)
+        return result
 
     # ------------------------------------------------------------------
     # Public API — memory management
@@ -1841,7 +1922,7 @@ class DeerFlowClient:
     def upload_files(self, thread_id: str, files: list[str | Path]) -> dict:
         """Upload local files into a thread's uploads directory.
 
-        For PDF, PPT, Excel, and Word files, they are also converted to Markdown.
+        For PDF, Excel, PowerPoint (.pptx), and Word (.docx) files, they are also converted to Markdown.
 
         The uploads directory is writable from inside the sandbox, so neither
         the upload nor its Markdown companion is ever written through an

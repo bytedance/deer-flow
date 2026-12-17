@@ -263,9 +263,13 @@ class SandboxConfig(BaseModel):
     AioSandboxProvider specific options:
         port: Base port for sandbox containers (default: 8080)
         container_prefix: Prefix for container names (default: deer-flow-sandbox)
+        auto_restart: Replace crashed cached containers before reuse (default: true).
         mounts: List of volume mounts to share directories with the container
         thread_data_mounts: Override whether thread data is already visible to
             the sandbox through shared mounts. Omit to auto-detect from the backend.
+        provisioner_api_key: API key sent to the provisioner service.
+        provisioner_url: Base URL of the sandbox provisioner. A non-empty value
+            selects remote provisioner mode instead of local containers.
 
     AioSandboxProvider and E2BSandboxProvider shared options:
         ownership: Cross-instance sandbox ownership store (memory | redis). Multi-instance
@@ -280,6 +284,10 @@ class SandboxConfig(BaseModel):
         resource, resource_requests: Sandbox limits and requests as maps of
             resource names to quantities, e.g. {cpu: "2", memory: 4Gi}. Without
             resource, the SDK default of 1 CPU / 2Gi applies.
+        thread_workspace: Keep a thread's /mnt/user-data on a PVC named
+            <claim_prefix><sandbox id>: {size: 2Gi, storage_class, claim_prefix}.
+            Unset = off. Thread deletion empties the claim; OpenSandbox never
+            deletes claims. Kubernetes, non-pooled sandboxes only.
         ready_timeout: Create/readiness deadline in seconds (default: 30).
         sandbox_timeout: Remote lifetime in seconds (default: 14400); 0 requires
             explicit provider cleanup.
@@ -296,7 +304,7 @@ class SandboxConfig(BaseModel):
             ``access_key`` / ``secret_key`` / ``session_token`` (or ``*_env``),
             ``sandbox_access_token``, ``cpu_milli``, ``memory_mb``,
             ``timeout_minutes``, ``ready_timeout``, ``request_timeout``,
-            ``allow_insecure_http``, ``tos_mount``, ``metadata``,
+            ``allow_insecure_http``, ``command``, ``tos_mount``, ``metadata``,
             ``snapshot_id``, ``pause_on_idle``, ``auto_pause``,
             ``snapshot_on_idle``, ``snapshot_type``, ``snapshot_retention_days``,
             ``snapshot_timeout``, ``max_snapshots_per_sandbox``,
@@ -346,7 +354,7 @@ class SandboxConfig(BaseModel):
     )
     overflow_policy: SandboxOverflowPolicy = Field(
         default="wait",
-        description="E2B capacity policy. Use wait, reject, or burst.",
+        description="E2B and OpenSandbox capacity policy. OpenSandbox wait keeps its legacy soft cap; reject enforces a process-local hard cap. Burst is E2B-only.",
     )
     acquire_timeout: int = Field(
         default=30,
@@ -403,6 +411,10 @@ class SandboxConfig(BaseModel):
         default_factory=list,
         description="List of volume mounts to share directories between host and container",
     )
+    auto_restart: bool = Field(
+        default=True,
+        description="startup-only: AioSandboxProvider replaces crashed cached containers before reuse. Set false to skip liveness-based replacement.",
+    )
     thread_data_mounts: bool | None = Field(
         default=None,
         description=("AioSandboxProvider: override whether /mnt/user-data is already visible through shared mounts. Omitted uses backend auto-detection; true skips explicit upload synchronization; false forces it."),
@@ -452,8 +464,20 @@ class SandboxConfig(BaseModel):
         description=(
             "API key sent as X-API-Key header to the provisioner service. "
             "Must match PROVISIONER_API_KEY on the provisioner container. "
-            "Both sides must be set to the same value; "
-            "the provisioner rejects all /api/* requests when the key is unset or mismatched."
+            "Both sides must be set to the same value; surrounding whitespace is "
+            "stripped on each side before comparing, so a Secret-mounted key with "
+            "a trailing newline still authenticates. "
+            "The provisioner rejects all /api/* requests when the key is unset or mismatched."
+        ),
+    )
+    provisioner_url: str | None = Field(
+        default=None,
+        description=(
+            "Base URL of the sandbox provisioner (e.g. http://provisioner:8002). "
+            "A non-empty value selects AioSandboxProvider's remote provisioner mode; "
+            "empty, null or absent selects local Docker containers. The URL is not "
+            "validated here: the documented mode detection treats any non-empty "
+            "string as provisioner mode."
         ),
     )
 

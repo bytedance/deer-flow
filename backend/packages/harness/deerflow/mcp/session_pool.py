@@ -618,13 +618,21 @@ class MCPSessionPool:
                 self._inflight[key] = (current_loop, ready, task, close_evt)
                 task.add_done_callback(lambda owner: self._discard_owner(key, owner))
 
-        for loop, _ent_task, ent_close in evicted:
+        for loop, ent_task, ent_close in evicted:
+            if loop is not current_loop:
+                self._track_detached_owner(loop, ent_task)
             self._signal_close(loop, ent_close)
+        evict_idx = 0
         try:
-            for loop, ent_task, ent_close in evicted:
+            while evict_idx < len(evicted):
+                loop, ent_task, ent_close = evicted[evict_idx]
+                evict_idx += 1
                 if loop is current_loop and not loop.is_closed():
                     await self._shutdown(ent_close, ent_task)
         except BaseException:
+            for rem_loop, rem_task, _rem_close in evicted[evict_idx:]:
+                if rem_loop is current_loop:
+                    self._track_detached_owner(rem_loop, rem_task)
             if task is not None and not self._creation_committed(ready):
                 assert ready is not None and close_evt is not None
                 try:
@@ -651,14 +659,10 @@ class MCPSessionPool:
             session = await asyncio.shield(ready)
         except BaseException:
             if not self._creation_committed(ready):
-                owner_already_failed = ready.done() and not ready.cancelled() and ready.exception() is not None
-                if not owner_already_failed:
-                    close_evt.set()
-                    task.cancel()
                 try:
-                    await asyncio.shield(task)
+                    await self._shutdown(close_evt, task, cancel=True, ready=ready)
                 except BaseException:
-                    logger.debug("Owner task ended during get_session unwind", exc_info=True)
+                    logger.debug("Owner teardown interrupted during get_session unwind", exc_info=True)
                 with self._lock:
                     if self._inflight.get(key) == (current_loop, ready, task, close_evt):
                         self._inflight.pop(key)
@@ -880,18 +884,28 @@ class MCPSessionPool:
         a cancellation of the close call can never strand an owner that is no
         longer reachable through the registries: each has its close event (and,
         for in-flight creations, its guarded cancel) in hand and tears down in
-        its own task regardless. The awaiting phase adds best-effort
-        determinism on top; skipping the remaining awaits on unwind is safe.
+        its own task regardless. If the close call is cancelled mid-loop, the
+        interrupted and remaining detached owners are handed to
+        ``_track_detached_owner`` so their teardown stays strongly retained in
+        ``_teardown_tasks``.
         """
         for _session, loop, ent_task, ent_close in entries:
             self._signal_close(loop, ent_close)
         for loop, ent_ready, ent_task, ent_close in inflight:
             self._signal_close(loop, ent_close)
             self._cancel_owner(loop, ent_task, ent_ready)
-        for _session, loop, ent_task, ent_close in entries:
-            await self._shutdown_entry(loop, ent_task, ent_close)
-        for loop, ent_ready, ent_task, ent_close in inflight:
-            await self._shutdown_entry(loop, ent_task, ent_close, ready=ent_ready)
+        targets: list[tuple[asyncio.AbstractEventLoop, asyncio.Task[Any], asyncio.Event, asyncio.Future[ClientSession] | None]] = [(loop, ent_task, ent_close, None) for _session, loop, ent_task, ent_close in entries]
+        targets.extend((loop, ent_task, ent_close, ent_ready) for loop, ent_ready, ent_task, ent_close in inflight)
+        idx = 0
+        try:
+            while idx < len(targets):
+                loop, ent_task, ent_close, ent_ready = targets[idx]
+                idx += 1
+                await self._shutdown_entry(loop, ent_task, ent_close, ready=ent_ready)
+        except BaseException:
+            for rem_loop, rem_task, _rem_close, _rem_ready in targets[max(idx - 1, 0) :]:
+                self._track_detached_owner(rem_loop, rem_task)
+            raise
 
     async def close_scope(self, scope_key: str) -> None:
         """Close all sessions for a scope across ownership domains."""

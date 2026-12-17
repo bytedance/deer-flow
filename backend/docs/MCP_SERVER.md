@@ -14,6 +14,22 @@ DeerFlow supports configurable MCP servers and skills to extend its capabilities
 3. Configure each server’s command, arguments, and environment variables as needed.
 4. Restart the application to load and register MCP tools.
 
+### Static headers for HTTP and SSE servers
+
+In `extensions_config.json`, an environment variable reference must occupy the
+entire header value. DeerFlow sends `"Bearer $MCP_DISCOVERY_TOKEN"` literally,
+which can cause a `401` during tool discovery.
+
+For bearer authentication, put the full header value in the backend environment.
+In `.env`, quote the value so shell scripts preserve the space after `Bearer`.
+
+```dotenv
+MCP_DISCOVERY_AUTHORIZATION="Bearer <discovery-token>"
+```
+
+Use `"Authorization": "$MCP_DISCOVERY_AUTHORIZATION"` in the server's `headers`
+and restart DeerFlow. Use a separate variable for each distinct credential.
+
 ## Image results and model capabilities
 
 For a model configured with `supports_vision: false`, image blocks returned by
@@ -21,20 +37,50 @@ MCP tools become text placeholders in the model request. This covers standard
 `image` blocks, legacy `image_url` blocks, and native OpenAI Responses
 `input_image` blocks. Other result text remains available, and the original
 images stay in tool messages and checkpoints. Models configured with
-`supports_vision: true` continue to receive images. Direct SDK factories without
-a model capability profile retain their existing image handling.
+`supports_vision: true` continue to receive images. OpenAI Chat Completions
+accepts only text in a tool message, so for an OpenAI-compatible model that uses
+it, the images go in a user message right after the tool results, marked as tool
+output, and the tool message refers to them by number. The stored tool message
+keeps the images, and a thread that already holds an image result recovers on
+its next turn. The Responses API, Anthropic and native Gemini receive the images
+in the tool result. An image stored only as a provider file ID cannot be sent
+through Chat Completions, so the tool message gets a text note in its place.
+The choice follows langchain-openai's routing for the call, so a built-in tool
+such as `{"type": "web_search"}` or a Responses-only setting such as `reasoning`
+in the model request keeps the images in the tool result. The middleware sees
+the request as it receives it, so a middleware that adds such a tool must run
+outside it, for example an SDK extra anchored with
+`@Prev(ModelContentCompatibilityMiddleware)`.
+Direct SDK factories have no model capability profile, so they get no
+placeholders. They move tool images to a user message only when
+`RuntimeFeatures(vision=True)` declares a model that accepts images; without
+it, tool images stay in the tool message.
 
 When the compatibility middleware rewrites history, the OpenAI Responses API
 request replays the projected messages. After a switch to a text-only model,
 this lets the provider see the placeholders and surrounding tool text.
 
-## Structured-only stdio tool results
+## Structured-only tool results
 
-When a stdio MCP tool returns `structuredContent` with an empty `content` list,
-DeerFlow exposes the JSON result as model-visible text. File references in its
-string values follow the same `/mnt/user-data/...` translation as text results.
-The tool artifact retains the original JSON. Existing content blocks take
+When an MCP tool returns `structuredContent` with an empty `content` list or
+only empty/whitespace text blocks (including embedded text resources),
+DeerFlow exposes the JSON result as model-visible text, over stdio, HTTP and
+SSE. For stdio servers, file references in its string values follow the same
+`/mnt/user-data/...` translation as text results. The text is stored with the
+tool result, so the tool output budget applies to it like any other result.
+The JSON block precedes the original blank blocks, so whitespace cannot crowd
+the structured data out of the budgeted preview.
+The tool artifact retains the original JSON. Existing nonblank text/media blocks take
 precedence over the fallback, and errors follow the usual error handling.
+
+## Tool results without content
+
+A successful tool result with no content at all, such as an MCP tool that
+returns `None` without a return annotation, is stored as an empty list. The
+model request gets a short note in its place. OpenAI Chat Completions rejects a
+tool message with an empty content array, so without the note every later turn
+of the thread would fail. The stored tool message keeps the empty list, and
+threads that already hold one recover on their next turn.
 
 ## Stdio Working Directory
 
@@ -63,6 +109,59 @@ reference), discovery inherits the Gateway's working directory and pooled calls
 use the thread workspace. HTTP/SSE servers ignore it.
 Files created outside the thread's user-data tree are not exposed through the
 sandbox/artifact API.
+
+## Per-user stdio credentials
+
+A shared stdio server can authenticate each DeerFlow user through a child-process
+variable configured in `user_auth.env_var`.
+
+```json
+{
+  "mcpServers": {
+    "shared-service": {
+      "type": "stdio",
+      "command": "uvx",
+      "args": ["service-mcp"],
+      "user_auth": {
+        "env_var": "SERVICE_TOKEN",
+        "users": {
+          "alice": "$ALICE_SERVICE_TOKEN",
+          "bob": "$BOB_SERVICE_TOKEN"
+        },
+        "on_missing": "deny"
+      }
+    }
+  }
+}
+```
+
+Use the authenticated DeerFlow storage user ID as each `users` key. Credential
+values support whole-string `$ENV_VAR` references. The mapping requires an ASCII
+environment-variable identifier and `on_missing: "deny"`. Code-loading variables
+such as `LD_PRELOAD`, `PYTHONPATH`, `PYTHONSTARTUP`, and `NODE_OPTIONS` are rejected.
+For backward compatibility, an older stdio `user_auth` block without `env_var`
+does not enable per-user authentication and remains ignored by this feature.
+
+Selected servers are discovered with the authenticated user's credential during
+Agent assembly. Each run gets its own catalog. An empty MCP selection launches
+zero user-authenticated discovery processes. A server without a mapped credential
+is skipped while other selected servers remain available.
+
+Tool calls reload the credential configuration before acquiring a session. They
+replace every case-insensitive spelling of the mapped variable in the static
+`env`. Sessions are scoped by user, thread, incarnation, and an opaque credential
+generation. Every credential change, including a rollback to an earlier value,
+creates a fresh session. Removal or an empty resolved value
+denies subsequent calls. Changes to the underlying launch configuration require
+a new run. Thread deletion closes all credential generations, including sessions
+still initializing.
+
+Changing the authentication mode or the exact `env_var` name retires existing
+bindings and sessions. ACP delegation forwards ordinary MCP servers and omits
+user-authenticated stdio servers because delegated processes receive static
+connection settings.
+
+User-scoped stdio credentials cannot currently be combined with `task_toolsets`.
 
 ## OpenViking MCP Tools
 
@@ -567,14 +666,15 @@ Enable enforcement on the deployment server in `extensions_config.json`:
     "ticketing": {
       "type": "http",
       "url": "https://ticketing.example/mcp",
-      "headers": {"Authorization": "Bearer $MCP_DISCOVERY_TOKEN"},
+      "headers": {"Authorization": "$MCP_DISCOVERY_AUTHORIZATION"},
       "agent_auth": true
     }
   }
 }
 ```
 
-Tool discovery still uses the server's static headers or server-level OAuth.
+Tool discovery still uses the server's
+[static headers](#static-headers-for-http-and-sse-servers) or server-level OAuth.
 Use a discovery credential limited to listing tools. Calls to a protected
 server always require an agent grant; there is no passthrough to discovery
 credentials. Default Lead, bootstrap runs and owners without a matching grant
@@ -609,6 +709,74 @@ on deployment-managed HTTP servers. An owners list lets a GitOps job maintain
 membership for identical per-user copies. Wildcards, group matching, static
 per-agent tokens and refresh-token grants are not supported. Enabled bindings
 must not overlap for the same server, agent and owner.
+
+### Runtime grants
+
+A use case deployed by CI changes its definition digest with every release,
+and a sync job that copies one agent into many accounts changes the owners
+with every member. With the grants in `config.yaml`, each such change is a
+configuration rollout. Declare the binding with `grants: runtime` to keep the
+server and OAuth client in `config.yaml` and let an administrator maintain the
+owners and digests through the Gateway API instead:
+
+```yaml
+mcp_agent_auth:
+  research-tickets:
+    server: ticketing
+    agent: research-bot
+    grants: runtime  # owners and definition_digests come from the admin API
+    oauth:
+      grant_type: client_credentials
+      token_url: https://idp.example/realms/work/protocol/openid-connect/token
+      client_id: research-bot
+      client_secret: $RESEARCH_BOT_CLIENT_SECRET
+```
+
+A runtime binding admits nobody until it has a grant, and `config.yaml` must
+not list owners or digests for it. Grants are stored with the same backend as
+custom agents (`agent_storage.backend`: the database, or one JSON file per
+binding under the data root). All routes require an administrator; PATs are
+not accepted.
+
+| Method and path | Effect |
+|---|---|
+| `GET /api/mcp/agent-auth` | Every binding with the owners and digests in force, then retired grants; never the OAuth settings |
+| `GET /api/mcp/agent-auth/{binding}` | One binding |
+| `GET /api/mcp/agent-auth/{binding}/definition-digest?owner=<user id>` | The digest of that user's stored copy of the agent, computed as run admission does |
+| `PUT /api/mcp/agent-auth/{binding}/grants` | Replace the grant: `{"owners": [...], "definition_digests": [...]}` |
+| `DELETE /api/mcp/agent-auth/{binding}/grants` | Remove the grant; the binding admits nobody. Also removes a retired grant |
+
+A write to a `grants: config` binding returns 409, as does a grant whose owners
+another enabled binding already covers for the same server and agent. A stored
+grant covers its owners for the agent and server it was approved for even when
+it is `stale` or `retired`, because rolling `config.yaml` back makes it current
+again; delete it to release them.
+
+Changes apply without a restart. The next run admits against the new owners
+and digests, and every protected call rechecks the owners, so removing an
+owner denies that owner's next call, poll or cancellation. Removing a digest
+stops new runs of that definition; runs and durable tasks already admitted
+keep the definition version they started with. If the grant store cannot be
+read, admission and calls are denied.
+
+A `PUT` records what the grant is approved for: the binding's agent and
+server, the server's destination (transport and URL) and its OAuth client
+(every OAuth setting except the secret). If `config.yaml` later changes any of
+them, the stored grant admits nobody and the API reports it with
+`"approval": "stale"` until an administrator replaces it. Rotating the client
+secret of the same account keeps the grant. `approval` is otherwise `current`
+(the grant is in force), `none` (no grant), `config` (`grants: config`) or
+`retired`: the binding was removed from `config.yaml` and the grant is still
+stored, shown with the agent and server it was approved for.
+A binding moved to `grants: config` while its runtime grant is still stored
+also returns that grant as `stored_grant` (the server and agent it was
+approved for, its owners and digests): it admits nobody but keeps those
+owners reserved until it is deleted.
+
+A deploy pipeline adds the new digest right after it deploys (read it from the
+deploy account's copy with `definition-digest`, after reviewing that copy),
+then removes the old one once every copy is updated. A membership sync replaces
+the owners.
 
 ### Approve a definition
 
@@ -662,7 +830,8 @@ references; rotating the same account's client secret keeps them valid and
 refreshes the cache. Missing grants or failed token acquisition never fall
 back to user or server credentials.
 
-Grant edits are hot-reloaded independently of the server connection snapshot.
+Grant edits are hot-reloaded independently of the server connection snapshot;
+runtime grants need no reload at all.
 As with other task-tool connection settings, changing the server's
 `agent_auth` flag requires a Gateway restart when it has `task_toolsets`.
 Environment secrets are resolved at configuration load; roll out a config
@@ -692,7 +861,7 @@ Each entry maps an HTTP header name to a key of the run request's
          "enabled": true,
          "type": "http",
          "url": "https://mcp.example.com/mcp",
-         "headers": { "Authorization": "Bearer $MCP_DISCOVERY_TOKEN" },
+         "headers": { "Authorization": "$MCP_DISCOVERY_AUTHORIZATION" },
          "headers_from_context": {
             "enabled": true,
             "headers": {
@@ -725,8 +894,9 @@ The caller supplies the values on each run request:
   returned unmasked by `GET /api/mcp/config`. The values travel out-of-band with
   each run and are stripped from persisted run configuration, API responses, and
   trace payloads.
-- The server's static `headers` are used for startup tool discovery. A mapped
-  header replaces the static one for that tool call, as shown above for
+- Startup tool discovery uses the server's
+  [static headers](#static-headers-for-http-and-sse-servers). A mapped header
+  replaces the static one for that tool call, as shown above for
   `Authorization`. Header names are matched case-insensitively, so a mapped
   `Authorization` still replaces a static `authorization` instead of putting a
   second copy of the field on the wire. Mapping one header under two spellings

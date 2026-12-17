@@ -7,7 +7,7 @@ DeerFlow 后端提供了完整的文件上传功能，支持多文件上传，�
 ## 功能特性
 
 - ✅ 支持多文件同时上传
-- ✅ 可选地转换文档为 Markdown（PDF、PPT、Excel、Word）
+- ✅ 可选地转换文档为 Markdown（PDF、PPTX、Excel、DOCX）
 - ✅ 文件存储在线程隔离的目录中
 - ✅ Agent 自动感知当前消息中附带的文件
 - ✅ 支持文件列表查询和删除
@@ -136,9 +136,11 @@ DELETE /api/threads/{thread_id}/uploads/{filename}
 
 以下格式在显式启用 `uploads.auto_convert_documents: true` 时会自动转换为 Markdown：
 - PDF (`.pdf`)
-- PowerPoint (`.ppt`, `.pptx`)
+- PowerPoint (`.pptx`)
 - Excel (`.xls`, `.xlsx`)
-- Word (`.doc`, `.docx`)
+- Word (`.docx`)
+
+旧版二进制 `.doc` / `.ppt` 仍可上传并作为原文件保存，但不会生成 Markdown；请先转换为 `.docx` / `.pptx`，或使用文档转换扩展。
 
 所有大小的文档都在线程池中解析，避免压缩后较小的 Office 文件长时间占用网关事件循环。取消上传时，会等待转换线程退出后再清理其临时原文件。
 

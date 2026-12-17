@@ -31,7 +31,7 @@ from langchain_core.messages import BaseMessage
 from pydantic import PrivateAttr
 
 from deerflow.models.credential_loader import OAUTH_ANTHROPIC_BETAS
-from deerflow.utils.retry_after import bounded_retry_after_ms, parse_retry_after_date_ms
+from deerflow.utils.retry_after import retry_after_hint_ms
 
 logger = logging.getLogger(__name__)
 
@@ -67,6 +67,9 @@ class ClaudeChatModel(ChatAnthropic):
     prompt_cache_size: int = 3
     auto_thinking_budget: bool = True
     retry_max_attempts: int = MAX_RETRIES
+    # False pins the model to its configured api_key: an empty or placeholder key is an
+    # error instead of falling back to Claude Code CLI credentials (managed profiles).
+    allow_cli_credentials: bool = True
     _is_oauth: bool = PrivateAttr(default=False)
     _oauth_access_token: str = PrivateAttr(default="")
 
@@ -104,10 +107,12 @@ class ClaudeChatModel(ChatAnthropic):
 
         # Try the explicit Claude Code OAuth handoff sources if no valid key.
         if not current_key or current_key in ("your-anthropic-api-key",):
+            if not self.allow_cli_credentials:
+                raise ValueError("An Anthropic API key is required; Claude Code CLI credentials are not used for this model")
             cred = load_claude_code_credential()
             if cred:
                 current_key = cred.access_token
-                logger.info(f"Using Claude Code CLI credential (source: {cred.source})")
+                logger.warning(f"No usable Anthropic API key configured; using Claude Code CLI credential (source: {cred.source}), prompt caching is disabled")
             else:
                 logger.warning("No Anthropic API key or explicit Claude Code OAuth credential found.")
 
@@ -465,21 +470,11 @@ class ClaudeChatModel(ChatAnthropic):
 
     @staticmethod
     def _calc_backoff_ms(attempt: int, error: Exception) -> int:
-        """Exponential backoff with a fixed 20% buffer."""
+        """Prefer the server's retry hint, falling back to the local buffered schedule."""
+        hint_ms = retry_after_hint_ms(error, now=time.time())
+        if hint_ms is not None:
+            return hint_ms
+
         backoff_ms = 2000 * (1 << (attempt - 1))
         jitter_ms = int(backoff_ms * 0.2)
-        total_ms = backoff_ms + jitter_ms
-
-        if hasattr(error, "response") and error.response is not None:
-            retry_after = error.response.headers.get("Retry-After")
-            if retry_after:
-                try:
-                    hint_ms = bounded_retry_after_ms(int(retry_after) * 1000)
-                    if hint_ms is not None:
-                        total_ms = hint_ms
-                except (ValueError, TypeError, OverflowError):
-                    hint_ms = parse_retry_after_date_ms(retry_after, now=time.time())
-                    if hint_ms is not None:
-                        total_ms = hint_ms
-
-        return total_ms
+        return backoff_ms + jitter_ms

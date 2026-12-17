@@ -2143,6 +2143,15 @@ test("reconnected turn order moves same-run steps back behind the user message",
   expect(
     restoreReconnectedTurnMessageOrder([stepA1, stepA2, human, stepB1]),
   ).toEqual([human, stepA1, stepA2, stepB1]);
+
+  // An unreadable call list must not split narration from its tool result.
+  const truncated = {
+    ...stepA1,
+    tool_calls: '[{"id":"tc-a2"',
+  } as unknown as Message;
+  expect(
+    restoreReconnectedTurnMessageOrder([truncated, stepA2, human, stepB1]),
+  ).toEqual([human, truncated, stepA2, stepB1]);
 });
 
 test("reconnected turn order leaves a resent turn after an interrupted run untouched", () => {

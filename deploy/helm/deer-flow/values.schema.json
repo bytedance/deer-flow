@@ -2,6 +2,23 @@
   "$schema": "http://json-schema.org/draft-07/schema#",
   "type": "object",
   "properties": {
+    "postgresql": {
+      "type": "object",
+      "properties": {
+        "external": {
+          "type": "object",
+          "properties": {
+            "rolloutRevision": { "type": "string" }
+          }
+        },
+        "image": {
+          "type": "object",
+          "properties": {
+            "useChartDataDirectory": { "type": "boolean" }
+          }
+        }
+      }
+    },
     "provisioner": {
       "type": "object",
       "properties": {

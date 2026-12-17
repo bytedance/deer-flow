@@ -48,8 +48,8 @@ directories and response schemas with the Gateway.
   before `lark-cli config init`: on Linux the new secret is written under the
   same data directory, and a later clear would remove it.
 - **Workspace snapshots (`workspace_changes/recorder.py`).** On cancellation,
-  drain a text scan before you remove the cache that its worker reads. A
-  metadata scan owns no cache and is cancelled at once.
+  drain a text scan or the run-end diff before you remove the cache that its
+  worker reads. A metadata scan owns no cache and is cancelled at once.
 - **Project summaries (`projects/summaries.py`).** `stop()` closes admission
   first, and `start()` reopens it only after the stop has finished.
 - **Environment values are strings.** Parse a boolean before you pass it to an

@@ -20,6 +20,8 @@ from langchain_core.tools import StructuredTool, tool
 from langgraph.checkpoint.memory import InMemorySaver
 from langgraph.types import Command
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+from support.str_replace import TEST_PATH, edit_agent, read_then_replace
+from support.str_replace import batch_file as batch_file
 from test_hitl_approval_api import (  # noqa: F401
     _MODEL_PATCH,
     _create_thread,
@@ -532,6 +534,45 @@ async def test_ask_really_stops_then_executes_exact_call_once():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(("decision", "changed"), [("approve", False), ("reject", False), ("approve", True)])
+async def test_batch_str_replace_approval_applies_to_one_file_version(batch_file, decision, changed):
+    from deerflow.agents.middlewares.read_before_write_middleware import WRITE_BLOCK_KEY, ReadBeforeWriteMiddleware
+
+    target, _, writes, state = batch_file
+    source = b"old first\r\nold second\n"
+    target.write_bytes(source)
+    edits = [{"old_str": "old first", "new_str": "new first"}, {"old_str": "old second", "new_str": "new second"}]
+    policy = HitlApprovalConfig(enabled=True, tools=["str_replace"], default_mode="ask")
+    approval = ToolApprovalMiddleware(policy, app_config=AppConfig(sandbox={"use": "deerflow.sandbox.local:LocalSandboxProvider"}, hitl_approval=policy))
+    graph = edit_agent(read_then_replace(TEST_PATH, edits=edits), approval, ReadBeforeWriteMiddleware(), checkpointer=InMemorySaver())
+    context = {"thread_id": "approval-test"}
+    config = {"configurable": context.copy()}
+    paused = await graph.ainvoke(state, config, context=context)
+    actions = paused["__interrupt__"][0].value["actions"]
+    assert len(actions) == 1
+    assert actions[0]["tool_call_id"] == "replace"
+    assert actions[0]["args_summary"] == {"path": TEST_PATH, "edits": edits}
+    writes.assert_not_called()
+    assert target.read_bytes() == source
+
+    # Leave both anchors in place. Only the version check can refuse this case.
+    externally_changed = source + b"another writer\r\n"
+    if changed:
+        target.write_bytes(externally_changed)
+    result = await graph.ainvoke(Command(resume=response(paused, decision)), config, context=context)
+    message = next(m for m in result["messages"] if isinstance(m, ToolMessage) and m.tool_call_id == "replace")
+    if decision == "approve" and not changed:
+        assert message.content == "OK"
+        assert writes.call_count == 1
+        assert target.read_bytes() == b"new first\r\nnew second\n"
+    else:
+        assert message.status == "error"
+        assert (WRITE_BLOCK_KEY in message.additional_kwargs) is changed
+        writes.assert_not_called()
+        assert target.read_bytes() == (externally_changed if changed else source)
+
+
+@pytest.mark.asyncio
 async def test_rejection_and_stale_response_never_execute():
     for decision in ("reject", "approve"):
         graph, config, calls = graph_fixture()
@@ -628,6 +669,36 @@ async def test_child_in_an_isolated_loop_waits_for_parent_decision(cancel):
     assert calls == ([] if cancel else ["original"])
     assert (await store.get(row["request_id"], scope=scope))["status"] == ("cancelled" if cancel else "consumed")
     await bridge.close()
+
+
+@pytest.mark.asyncio
+async def test_unattended_child_cannot_open_an_approval_wait():
+    import asyncio
+    import threading
+    from types import SimpleNamespace
+
+    from deerflow.approvals.runtime import ApprovalRuntime
+    from deerflow.approvals.store import ApprovalStore
+
+    store = ApprovalStore()
+    scope = ("owner", "scheduled-thread", "incarnation")
+    bridge = ApprovalRuntime(
+        store,
+        scope=scope,
+        run_id="scheduled-run",
+        mode="ask",
+        timeout=5,
+        record=SimpleNamespace(ownership_lost=False, abort_event=threading.Event()),
+        interactive=False,
+    )
+    graph, config, calls = graph_fixture()
+    context = {"is_subagent": True, "__tool_approval_runtime": bridge.child(), "user_id": "owner", "thread_id": "scheduled-thread"}
+    try:
+        result = await asyncio.wait_for(graph.ainvoke({"messages": [("user", "delegated work")]}, config, context=context), timeout=2)
+        assert not calls and not result.get("__interrupt__")
+        assert not await store.list(scope=scope, status="pending")
+    finally:
+        await bridge.close()
 
 
 @pytest.mark.asyncio

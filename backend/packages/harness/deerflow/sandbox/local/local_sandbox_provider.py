@@ -3,7 +3,9 @@ import threading
 from collections import OrderedDict
 from pathlib import Path
 
+from deerflow.config.paths import SkillSandboxScope
 from deerflow.constants import DEFAULT_SKILLS_CONTAINER_PATH
+from deerflow.sandbox.exceptions import SandboxRuntimeError
 from deerflow.sandbox.local.local_sandbox import LocalSandbox, PathMapping
 from deerflow.sandbox.sandbox import Sandbox
 from deerflow.sandbox.sandbox_provider import SandboxProvider
@@ -508,6 +510,8 @@ class LocalSandboxProvider(SandboxProvider):
                 user_id=effective_user_id,
             )
         )
+        if isinstance(thread_id, SkillSandboxScope) and not policy_scoped:
+            raise SandboxRuntimeError("The isolated sandbox skill projection is unavailable")
         new_mappings = self._without_managed_skill_mappings(
             list(self._path_mappings),
             policy_scoped=policy_scoped,
