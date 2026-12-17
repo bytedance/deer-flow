@@ -10,6 +10,7 @@ import { enUS } from "@/core/i18n/locales/en-US";
 import { isHiddenFromUIMessage } from "@/core/messages/utils";
 import { DEFAULT_LOCAL_SETTINGS } from "@/core/settings/local";
 import type { RunMessage } from "@/core/threads/types";
+import type { PromptInputFilePart } from "@/core/uploads";
 
 const streamMockState = rs.hoisted(() => ({
   isLoading: false,
@@ -24,6 +25,18 @@ const streamMockState = rs.hoisted(() => ({
   onCustomEvent: undefined as ((event: unknown) => void) | undefined,
   stop: rs.fn(async () => undefined),
   submit: rs.fn(async () => undefined),
+}));
+
+const uploadsMockState = rs.hoisted(() => ({
+  uploadFiles: rs.fn(async () => ({
+    files: [
+      {
+        filename: "notes.txt",
+        size: 4,
+        virtual_path: "/uploads/notes.txt",
+      },
+    ],
+  })),
 }));
 
 rs.mock("@langchain/langgraph-sdk/react", () => ({
@@ -53,6 +66,14 @@ rs.mock("@langchain/langgraph-sdk/react", () => ({
       },
     };
   },
+}));
+
+rs.mock("@/core/uploads", () => ({
+  // The hook's runtime graph consumes exactly these two exports; attachment
+  // uploads succeed without touching the network.
+  promptInputFilePartToFile: (filePart: { file?: unknown }) =>
+    Promise.resolve(filePart.file instanceof File ? filePart.file : null),
+  uploadFiles: uploadsMockState.uploadFiles,
 }));
 
 function humanMessage(
@@ -724,6 +745,85 @@ test("keeps the submitted user message until a positioned confirmed copy sticks"
     "old-human",
     "recent-human",
     "recent-answer",
+    `${submittedId}__user`,
+    "new-step",
+  ]);
+});
+
+test("retires the upload placeholder once the upload completes, before any positioned echo", async () => {
+  rs.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+  const { rerender, result } = await renderSeededThread({
+    historyRows: () => [],
+  });
+
+  // First turn with an attachment: the optimistic pair is the question plus
+  // the "Uploading files, please wait..." task placeholder.
+  const filePart: PromptInputFilePart = {
+    type: "file",
+    filename: "notes.txt",
+    mediaType: "text/plain",
+    url: "",
+    file: new File(["data"], "notes.txt", { type: "text/plain" }),
+  };
+  await act(async () => {
+    await result.current.sendMessage("thread-1", {
+      files: [filePart],
+      text: "Summarize the notes",
+    });
+  });
+  const submitCalls = streamMockState.submit.mock.calls as unknown as Array<
+    [{ messages: Message[] }]
+  >;
+  const submittedId = submitCalls.at(-1)?.[0].messages.at(-1)?.id;
+  expect(typeof submittedId).toBe("string");
+
+  // Uploading has finished on its own (isUploading already false), so the
+  // placeholder must be gone already — it must not wait for the human turn
+  // to confirm.
+  expect(result.current.isUploading).toBe(false);
+  expect(
+    visibleMessageIds(result.current.thread.messages).some((id) =>
+      id.startsWith("opt-ai-"),
+    ),
+  ).toBe(false);
+
+  // The chat client strips the `values` stream mode, so the visible
+  // `<id>__user` echo reaches the snapshot through messages-tuple without a
+  // sequence stamp. The echo must not confirm the human bubble mid-run, and
+  // no upload placeholder may reappear beside the streaming answer.
+  const echoedHuman = {
+    id: `${submittedId}__user`,
+    type: "human",
+    content: "Summarize the notes",
+    run_id: "run-new",
+  } as Message;
+  const newStep = aiMessage("new-step", "Working on the notes", {
+    run_id: "run-new",
+  });
+  streamMockState.messages = [echoedHuman, newStep];
+  streamMockState.isLoading = true;
+  rerender();
+  await act(async () => {
+    await rs.advanceTimersByTimeAsync(100);
+  });
+  expect(result.current.isUploading).toBe(false);
+  expect(
+    visibleMessageIds(result.current.thread.messages).some((id) =>
+      id.startsWith("opt-ai-"),
+    ),
+  ).toBe(false);
+  expect(visibleMessageIds(result.current.thread.messages)).toEqual([
+    submittedId,
+    "new-step",
+  ]);
+
+  // Once the run settles, the visible copy confirms and takes over the turn.
+  streamMockState.isLoading = false;
+  rerender();
+  await act(async () => {
+    await rs.advanceTimersByTimeAsync(100);
+  });
+  expect(visibleMessageIds(result.current.thread.messages)).toEqual([
     `${submittedId}__user`,
     "new-step",
   ]);

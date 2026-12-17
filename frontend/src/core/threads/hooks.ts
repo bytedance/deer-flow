@@ -3406,7 +3406,12 @@ export function useThreadStream({
                 status: "uploaded" as const,
               }));
 
-              // Update optimistic human message with uploaded status + paths
+              // Update optimistic human message with uploaded status + paths.
+              // The upload-status AI placeholder retires here: uploading has
+              // finished, so "Uploading files, please wait..." must not linger
+              // until the human turn itself confirms — the visible echo can
+              // arrive without a feed sequence for the whole run, and the
+              // placeholder has no reason to outlive its own upload.
               setOptimisticMessages((messages) => {
                 if (messages.length > 1 && messages[0]) {
                   const humanMessage: Message = messages[0];
@@ -3418,7 +3423,6 @@ export function useThreadStream({
                         uploadedFiles,
                       ),
                     },
-                    ...messages.slice(1),
                   ];
                 }
                 return messages;
