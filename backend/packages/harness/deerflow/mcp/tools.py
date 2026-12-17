@@ -798,19 +798,9 @@ def _make_session_pool_tool(
         thread_id = _extract_thread_id(deerflow_runtime)
         owner = resolve_runtime_owner(deerflow_runtime)
         user_id = owner or DEFAULT_USER_ID
-        # Scope the pooled session by user *and* thread. Filesystem isolation is
-        # per-(user_id, thread_id), so a thread_id alone could otherwise let two
-        # users with a colliding thread_id share one stateful MCP session.
         thread_incarnation = runtime_thread_incarnation(deerflow_runtime)
-        scope_key = mcp_session_scope_key(
-            user_id=user_id,
-            thread_id=thread_id,
-            thread_incarnation=thread_incarnation,
-            # Keep anonymous static sessions distinct even when the storage
-            # bucket and thread coincide with those of the named default user.
-            credential_generation="anonymous" if owner is None else None,
-        )
         session_connection = dict(connection)
+        credential_generation = None
         if stdio_user_id is not None:
             if owner != stdio_user_id:
                 raise ToolException("This MCP tool catalog belongs to another user")
@@ -820,12 +810,12 @@ def _make_session_pool_tool(
                 base_connection,
                 stdio_user_auth_env_var,
             )
-            scope_key = mcp_session_scope_key(
-                user_id=user_id,
-                thread_id=thread_id,
-                thread_incarnation=thread_incarnation,
-                credential_generation=credential_generation,
-            )
+        scope_key = mcp_session_scope_key(
+            user_id=owner,
+            thread_id=thread_id,
+            thread_incarnation=thread_incarnation,
+            credential_generation=credential_generation,
+        )
         # cwd/temp pinning and the workspace snapshot only matter for stdio
         # servers, which run as local subprocesses writing to a real filesystem.
         # SSE/HTTP servers have no local cwd to pin, so skip the filesystem work
@@ -1012,8 +1002,7 @@ def _make_background_submit_tool(
         from langchain_core.tools import ToolException
 
         owner = resolve_runtime_owner(deerflow_runtime)
-        # Poll and cancel bind the persisted ID as the caller. Anonymous
-        # passthrough cannot survive that handoff to a user-mapped server.
+        # A user-mapped task needs a durable credential owner even for passthrough.
         if requires_owner and owner is None:
             raise ToolException("An execution user is required for this user-scoped background MCP task")
         submitter = get_mcp_task_submitter()
@@ -1042,6 +1031,7 @@ def _make_background_submit_tool(
                     "status_tool": status_tool,
                     "cancel_tool": cancel_tool,
                     "connection_scope": connection_scope,
+                    **({"anonymous": True} if owner is None else {}),
                     **({"agent_auth": agent_reference} if agent_reference is not None else {}),
                 },
             ),

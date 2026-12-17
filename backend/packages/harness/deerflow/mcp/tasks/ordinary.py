@@ -43,7 +43,7 @@ class McpTaskToolCaller(Protocol):
         server_name: str,
         tool_name: str,
         arguments: dict[str, Any],
-        user_id: str,
+        user_id: str | None,
         thread_id: str,
         thread_incarnation: str | None = None,
         request_scoped_headers: bool = False,
@@ -99,6 +99,14 @@ def _tool_name(data: dict[str, Any], role: str) -> str:
     if not isinstance(value, str) or not value:
         raise McpTaskProtocolError(f"Task driver_data is missing required {role!r}")
     return value
+
+
+def _execution_owner(task: TaskSubmitRequest | TaskReference) -> str | None:
+    # Older rows only recorded the storage ID. Never infer anonymity from "default".
+    anonymous = task.driver_data.get("anonymous", False)
+    if not isinstance(anonymous, bool):
+        raise McpTaskProtocolError("Task driver_data has an invalid anonymous flag")
+    return None if anonymous else task.user_id
 
 
 def _connection_scope(data: dict[str, Any]) -> Literal["deployment", "personal"]:
@@ -181,7 +189,7 @@ class OrdinaryMcpTaskDriver:
             server_name=request.server_name,
             tool_name=tool_name,
             arguments=request.arguments,
-            user_id=request.user_id,
+            user_id=_execution_owner(request),
             thread_id=request.thread_id,
             thread_incarnation=request.thread_incarnation,
             # Submit alone is awaited inside the Agent run, so it is the one
@@ -209,7 +217,7 @@ class OrdinaryMcpTaskDriver:
             server_name=task.server_name,
             tool_name=tool_name,
             arguments={"task_id": task.remote_task_id},
-            user_id=task.user_id,
+            user_id=_execution_owner(task),
             thread_id=task.thread_id,
             thread_incarnation=task.thread_incarnation,
             connection_scope=_connection_scope(task.driver_data),
@@ -230,7 +238,7 @@ class OrdinaryMcpTaskDriver:
             server_name=task.server_name,
             tool_name=tool_name,
             arguments={"task_id": task.remote_task_id},
-            user_id=task.user_id,
+            user_id=_execution_owner(task),
             thread_id=task.thread_id,
             thread_incarnation=task.thread_incarnation,
             connection_scope=_connection_scope(task.driver_data),

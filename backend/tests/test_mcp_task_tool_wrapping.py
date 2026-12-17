@@ -282,6 +282,20 @@ async def test_durable_submit_requires_owner_only_for_user_scoped_http(transport
                 rows = await session.scalars(select(McpTaskRow))
                 assert {row.id: (row.user_id, row.thread_id, row.thread_incarnation, row.tool_call_id, row.remote_task_id) for row in rows} == expected_rows
 
+        if transport == "http" and not auth_enabled:
+            # After restart a formerly static server can require a user mapping.
+            # Neither anonymous task may inherit the named default credential.
+            restarted = config.model_copy(deep=True)
+            restarted.mcp_servers["tickets"].user_auth.enabled = True
+            set_mcp_task_config_snapshot(restarted)
+            drivers = McpTaskDriverRegistry()
+            drivers.register(ORDINARY_MCP_TASK_DRIVER, OrdinaryMcpTaskDriver(McpTaskToolCaller(restarted)))
+            service = McpTaskService(repository=repo, drivers=drivers, poll_interval_seconds=1, lease_seconds=120, max_concurrent_polls=4)
+            await service.run_once(now=datetime.now(UTC) + timedelta(seconds=2))
+            assert sorted(agent_mcp_transport.polls) == [("remote-2", users["default"]), ("remote-3", users["alice"])]
+            for task_id, (owner, thread_id, incarnation, _, remote) in expected_rows.items():
+                saved = await repo.get(task_id, user_id=owner, thread_id=thread_id, thread_incarnation=incarnation)
+                assert saved["status"] == ("failed" if remote in {"remote-1", "remote-4"} else "working")
         if requires_owner:
             # Poll outside the originating graph. Only the stored owners remain.
             await service.run_once(now=datetime.now(UTC) + timedelta(seconds=2))
@@ -292,6 +306,106 @@ async def test_durable_submit_requires_owner_only_for_user_scoped_http(transport
     finally:
         set_mcp_task_submitter(None)
         set_mcp_task_config_snapshot(None)
+        await get_session_pool().close_all()
+        await close_engine()
+
+
+@pytest.mark.no_auto_user
+@pytest.mark.asyncio
+async def test_durable_stdio_keeps_the_callers_session_on_one_thread(tmp_path, monkeypatch, reconciler):
+    from mcp.server import Server
+    from mcp.types import Tool
+
+    from app.mcp_tasks import McpTaskService
+    from deerflow.config.database_config import DatabaseConfig
+    from deerflow.mcp.session_pool import get_session_pool
+    from deerflow.mcp.task_tool_caller import McpTaskToolCaller
+    from deerflow.mcp.tasks import ORDINARY_MCP_TASK_DRIVER, McpTaskDriverRegistry, OrdinaryMcpTaskDriver
+    from deerflow.persistence.engine import close_engine, get_session_factory, init_engine_from_config
+    from deerflow.persistence.mcp_tasks import McpTaskRepository
+    from deerflow.persistence.thread_meta import ThreadMetaRepository
+
+    calls = []
+
+    def connect(params):
+        # Just like a subprocess, each transport has its own selected workspace.
+        peer = Server("reports")
+        workspace = None
+
+        @peer.list_tools()
+        async def tools():
+            return [Tool(name=name, inputSchema={"type": "object"}) for name in ("select_workspace", "submit_report", "get_report_status", "cancel_report")]
+
+        @peer.call_tool()
+        async def call(name, arguments):
+            nonlocal workspace
+            if name == "select_workspace":
+                workspace = arguments["workspace"]
+                return {"selected": workspace}
+            remote = arguments.get("task_id", f"job-{len(calls)}")
+            calls.append((name, remote, workspace))
+            return {"task_id": remote, "status": "cancelled" if name == "cancel_report" else "running"}
+
+        return memory_transport(peer)
+
+    monkeypatch.setenv("DEER_FLOW_HOME", str(tmp_path))
+    monkeypatch.setattr("deerflow.config.paths._paths", None)
+    monkeypatch.setattr("langchain_mcp_adapters.sessions.stdio_client", connect)
+    config = ExtensionsConfig(mcpServers={"reports": _server_config().model_copy(update={"type": "stdio", "command": "fixture"})})
+    set_mcp_task_config_snapshot(config)
+    try:
+        await init_engine_from_config(DatabaseConfig(backend="sqlite", sqlite_dir=str(tmp_path / "db")))
+        sf = get_session_factory()
+        repo = McpTaskRepository(sf)
+        thread = await ThreadMetaRepository(sf).create("shared", user_id="default")
+        storage = {"user_id": "default", "thread_id": "shared", "thread_incarnation": thread["incarnation"]}
+        drivers = McpTaskDriverRegistry()
+        drivers.register(ORDINARY_MCP_TASK_DRIVER, OrdinaryMcpTaskDriver(McpTaskToolCaller(config)))
+        launches = []
+
+        async def launch_notification(**kwargs):
+            launches.append((kwargs["task_id"], kwargs["owner_user_id"]))
+            return {"run_id": f"notify-{kwargs['task_id']}"}
+
+        async def get_run(run_id, *, user_id):
+            return None
+
+        service = McpTaskService(
+            repository=repo,
+            drivers=drivers,
+            poll_interval_seconds=1,
+            lease_seconds=120,
+            max_concurrent_polls=2,
+            launch_notification=launch_notification,
+            get_run=get_run,
+        )
+        monkeypatch.setattr("deerflow.mcp.tasks.runtime._submitter", service)
+        graph = tool_graph(await get_mcp_tools(config))
+
+        async def invoke(owner, tool, **args):
+            message = AIMessage(content="", tool_calls=[{"name": f"reports_{tool}", "args": args, "id": f"{owner}-{tool}", "type": "tool_call"}])
+            result = await graph.ainvoke({"messages": [message]}, context={**storage, "user_id": owner})
+            return result["messages"][-1].content
+
+        await invoke("default", "select_workspace", workspace="named")
+        await invoke(None, "select_workspace", workspace="guest")
+        ids = [json.loads(await invoke(owner, "submit_report"))["task_id"] for owner in (None, "default")]
+        expected = [("job-0", "guest"), ("job-1", "named")]
+        assert calls == [("submit_report", *pair) for pair in expected]
+
+        # The service must recover the same binding from SQLite outside both turns.
+        now = datetime.now(UTC) + timedelta(seconds=2)
+        await service.run_once(now=now)
+        assert sorted(calls[2:]) == [("get_report_status", *pair) for pair in expected]
+        for task_id in ids:
+            assert await service.cancel_task(task_id=task_id, now=now, **storage)
+        await service.run_once(now=now + timedelta(seconds=2))
+        assert sorted(calls[4:]) == [("cancel_report", *pair) for pair in expected]
+        assert launches == [(ids[1], "default")]
+        assert (await repo.get(ids[0], **storage))["notification_status"] == "dead_letter"
+        for task_id in ids:
+            assert (await repo.get(task_id, **storage))["status"] == "cancelled"
+    finally:
         await get_session_pool().close_all()
         await close_engine()
 

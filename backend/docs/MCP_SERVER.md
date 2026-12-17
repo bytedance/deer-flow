@@ -553,6 +553,18 @@ instead of retrying forever; if the user had requested cancellation, it also
 ends as `failed` because the remote task can no longer be reached. Restoring
 the same definition does not revive an already terminal task.
 
+On a static stdio server, ordinary calls and durable submit, status and
+cancel calls reuse the same live session for the same caller, thread
+incarnation and event loop. New tasks record whether the caller was anonymous
+so a worker can select the correct session even when the storage owner is
+`default`. Older records keep their stored owner. A restart or another event
+loop opens a new session, so the server must still persist its task handles.
+If the server starts requiring owner credentials, outstanding anonymous tasks
+fail without using the named user's credentials. Check anonymous task results
+in the thread's task list. The Gateway requires an owner to launch a notification
+run, so it marks anonymous notifications as `dead_letter` and leaves the task
+result intact. Upgrade all workers together before accepting anonymous tasks.
+
 When `user_auth` is enabled on an HTTP/SSE server, submitting a durable
 task requires an identified caller, even with `on_missing: "passthrough"`.
 DeerFlow rejects anonymous submissions before contacting the remote tool.

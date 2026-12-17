@@ -18,6 +18,7 @@ from deerflow.constants import (
     MCP_TASK_RESULT_ARTIFACT_MAX_BYTES,
 )
 from deerflow.mcp.tasks import (
+    ORDINARY_MCP_TASK_DRIVER,
     McpTaskConnectionUnavailableError,
     McpTaskDriverRegistry,
     McpTaskProtocolError,
@@ -1143,6 +1144,10 @@ class McpTaskService:
             )
             return
         try:
+            # The Gateway launches a notification as its owner. A storage
+            # fallback must never authorize a new run as the named default user.
+            if record.get("driver_name") == ORDINARY_MCP_TASK_DRIVER and (record.get("driver_data") or {}).get("anonymous"):
+                raise PermanentNotificationError("Anonymous MCP tasks have no owner for a notification run")
             result = await self._launch_notification(
                 thread_id=record["thread_id"],
                 assistant_id=getattr(source_run, "assistant_id", None),

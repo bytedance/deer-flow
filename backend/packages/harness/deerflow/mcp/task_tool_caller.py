@@ -31,8 +31,9 @@ from deerflow.mcp.session_pool import (
 from deerflow.mcp.tasks.ordinary import McpTaskConnectionUnavailableError
 from deerflow.mcp.tasks.runtime import get_mcp_task_oauth_token_manager
 from deerflow.mcp.user_config import PersonalMcpConfigSnapshot, load_user_mcp_config_if_changed
+from deerflow.mcp.user_scoped_auth import get_http_user_auth
 from deerflow.mcp_scope import mcp_session_scope_key
-from deerflow.runtime.user_context import reset_current_user, set_current_user
+from deerflow.runtime.user_context import DEFAULT_USER_ID, reset_current_user, set_current_user
 
 logger = logging.getLogger(__name__)
 # Cached callers retain personal credentials and OAuth state in memory.
@@ -115,7 +116,7 @@ class McpTaskToolCaller:
         server_name: str,
         tool_name: str,
         arguments: dict[str, Any],
-        user_id: str,
+        user_id: str | None,
         thread_id: str,
         thread_incarnation: str | None = None,
         request_scoped_headers: bool = False,
@@ -130,13 +131,18 @@ class McpTaskToolCaller:
         run after that run ended. ``connection_scope`` is captured in the task
         binding, so an equal deployment server name cannot change its owner.
         """
+        anonymous_token = set_current_user(None) if user_id is None else None
         try:
             if connection_scope == "personal" and agent_auth is not None:
                 raise McpAgentAuthorizationError("Personal MCP tasks cannot use deployment agent credentials")
-            authority = await validate_task_agent_reference(user_id, server_name, agent_auth)
+            if user_id is None and agent_auth is not None:
+                raise McpTaskConnectionUnavailableError("Anonymous MCP tasks cannot use agent credentials")
+            authority = await validate_task_agent_reference(user_id, server_name, agent_auth) if user_id is not None else None
             with bind_task_agent_authority(authority):
                 caller = self
                 if connection_scope == "personal":
+                    if user_id is None:
+                        raise McpTaskConnectionUnavailableError("Personal MCP tasks require an owner")
                     caller = await asyncio.to_thread(self._personal_caller_for, user_id, server_name)
                     await require_personal_mcp_access(user_id, caller._extensions_config.mcp_servers[server_name])
                 elif connection_scope != "deployment":
@@ -153,6 +159,9 @@ class McpTaskToolCaller:
                 )
         except McpAgentAuthorizationError as exc:
             raise McpTaskConnectionUnavailableError(str(exc)) from None
+        finally:
+            if anonymous_token is not None:
+                reset_current_user(anonymous_token)
 
     def _personal_caller_for(self, user_id: str, server_name: str) -> McpTaskToolCaller:
         with self._personal_callers_lock:
@@ -179,7 +188,7 @@ class McpTaskToolCaller:
         server_name: str,
         tool_name: str,
         arguments: dict[str, Any],
-        user_id: str,
+        user_id: str | None,
         thread_id: str,
         thread_incarnation: str | None,
         request_scoped_headers: bool,
@@ -190,6 +199,9 @@ class McpTaskToolCaller:
         server_config = self._extensions_config.get_enabled_mcp_servers().get(server_name)
         if server_config is None:
             raise McpTaskConnectionUnavailableError(f"MCP task server {server_name!r} is missing or disabled in the startup configuration")
+        # A restart can replace a static connection with a user-mapped one.
+        if user_id is None and (get_http_user_auth(server_config) is not None or server_config.agent_auth or server_config.uses_user_scoped_stdio_auth):
+            raise McpTaskConnectionUnavailableError("Anonymous MCP tasks cannot use owner credentials")
         connection = build_server_params(server_name, server_config)
         transport = connection.get("transport", "stdio")
         scope_key = mcp_session_scope_key(
@@ -214,7 +226,7 @@ class McpTaskToolCaller:
             connection = await asyncio.to_thread(
                 _prepare_stdio_connection,
                 connection,
-                user_id=user_id,
+                user_id=user_id or DEFAULT_USER_ID,
                 thread_id=thread_id,
             )
             session_init_timeout = server_config.session_init_timeout
