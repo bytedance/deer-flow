@@ -209,6 +209,17 @@ class TaskSpec(_Model):
         return self._dir("negative")
 
 
+def trial_order(tasks: list[str], trials: int) -> list[tuple[str, str, int]]:
+    return [(task, arm, rep) for rep in range(1, trials + 1) for task in tasks for arm in (("control", "treatment") if rep % 2 else ("treatment", "control"))]
+
+
+class Comparison(_Model):
+    version: Literal[1] = 1
+    kind: Literal["config"] = "config"
+    differences: list[str] = Field(min_length=1)
+    order: list[tuple[str, str, int]] = Field(min_length=2)
+
+
 class ArmSpec(_Model):
     # Merged into the baseline config after the task's own patch.
     config: dict[str, Any] = Field(default_factory=dict)

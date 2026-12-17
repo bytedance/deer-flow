@@ -2533,3 +2533,43 @@ def test_the_trial_records_the_model_the_assembly_shows(tmp_path: Path, monkeypa
     assert read_json(directory / ASSEMBLY_FILE)["descriptors"][0]["effective_model"] == "$AGENT_TASKS_OTHER_MODEL"
     assert record.model_name == "$AGENT_TASKS_OTHER_MODEL"
     _sealed(directory)
+
+
+def test_read_before_write_pair_keeps_recovery_separate_from_delivery(tmp_path: Path):
+    task = load_task(_write_task(tmp_path / "tasks", "edit", checks=[{"id": "present", "kind": "delivered", "path": "outputs/edit.txt"}]))
+    spec = _spec(declared_lever="read_before_write.enabled", arms={arm: {"config": {"read_before_write": {"enabled": enabled}}} for arm, enabled in [("control", False), ("treatment", True)]})
+    path = "/mnt/user-data/outputs/edit.txt"
+
+    def call(name, **kwargs):
+        return {"tool_calls": [{"name": name, "args": kwargs}]}
+
+    edit = call("write_file", description="Revise", path=path, content="final")
+    steps = [call("write_file", description="Draft", path=path, content="draft"), edit, call("read_file", description="Review", path=path), edit, call("present_files", filepaths=[path]), {"text": "Done."}]
+    _write_script(tmp_path / "scripts", task.id, [steps])
+    out = tmp_path / "out"
+    records = run_experiment(spec, [task], out=out, scripts_dir=tmp_path / "scripts")
+    assert [r.status for r in records] == ["completed", "completed"]
+    blocks = {}
+    for bundle in iter_trials(out):
+        messages = [msg for msg in bundle.state["values"]["messages"] if msg["type"] == "tool"]
+        assert [msg["name"] for msg in messages][:4] == ["write_file", "write_file", "read_file", "write_file"]
+        blocks[bundle.record.arm] = [i for i, msg in enumerate(messages) if "deerflow_write_block" in msg["additional_kwargs"]]
+        assert (bundle.user_data / "outputs/edit.txt").read_text(encoding="utf-8").strip() == "final"
+    assert blocks == {"control": [], "treatment": [1]}
+    assert [grade.passed for grade in grade_output(out)] == [True, True]
+    assert build_report(out)["paired"]["concordant"]["both_passed"] == 1
+    data = read_json(out / EXPERIMENT_FILE)
+    assert data["comparison"]["version"] == 1
+    assert data["comparison"]["differences"] == ["read_before_write.enabled"]
+    assert data["comparison"]["order"] == [["edit", "control", 1], ["edit", "treatment", 1]]
+    displaced = tmp_path / "displaced"
+    shutil.copytree(out, displaced, ignore=shutil.ignore_patterns("grades.jsonl", "report.*"))
+    directory = trial_dir(displaced, "edit", "control", 1)
+    wrong = read_json(directory / "trial.json") | {"order": 1}
+    (directory / "trial.json").write_bytes(json.dumps(wrong).encode())
+    seal_trial(displaced, directory)
+    assert "evidence_mismatch" in grade_output(displaced)[0].flags
+    assert build_report(displaced)["paired"]["pairs"] == 0
+    del data["fingerprints"]["control"]["edit"]
+    with pytest.raises(ValueError):
+        ExperimentRecord.model_validate(data)

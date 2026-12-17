@@ -54,9 +54,9 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
 
-from .spec import Budget, TaskSpec, load_task, task_grader_digest, task_input_digest
+from .spec import Budget, Comparison, TaskSpec, load_task, task_grader_digest, task_input_digest, trial_order
 
 SCHEMA_VERSION = 2
 
@@ -214,6 +214,18 @@ class ExperimentRecord(_Record):
     # ``tools`` or ``middlewares.ToolSearchMiddleware``.
     descriptor_diff: list[str] = Field(default_factory=list)
     started_at: str
+
+    comparison: Comparison | None = Field(default=None, exclude_if=lambda value: value is None)
+
+    @model_validator(mode="after")
+    def complete_design(self) -> ExperimentRecord:
+        if self.comparison is not None:
+            if self.comparison.order != trial_order(list(self.tasks), self.trials):
+                raise ValueError("the paired order does not match the tasks and repetitions")
+            for arm in ("control", "treatment"):
+                if any(not self.fingerprints.get(arm, {}).get(task) for task in self.tasks):
+                    raise ValueError("missing planned assembly fingerprint")
+        return self
 
 
 class EvidenceSeal(_Record):

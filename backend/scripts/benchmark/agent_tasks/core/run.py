@@ -3,10 +3,11 @@
 from pathlib import Path
 
 from .bundle import TrialRecord, file_sha256, load_staged_task, read_experiment, staged_scripts_dir
+from .comparison import pair_reason
 from .config import KILL_GRACE_SECONDS
 from .plan import prepare_plan, trial_references
 from .progress import ProgressCallback, emit
-from .spec import ExperimentSpec, TaskSpec, script_path
+from .spec import Comparison, ExperimentSpec, TaskSpec, script_path, trial_order
 
 
 def trial_progress(directory: Path) -> tuple[str | None, int]:
@@ -23,12 +24,8 @@ def schedule(spec: ExperimentSpec, tasks: list[TaskSpec]) -> list[tuple[TaskSpec
     first alternates between repetitions, so provider drift over time does not
     line up with one arm.
     """
-    order: list[tuple[TaskSpec, str, int]] = []
-    for rep in range(1, spec.trials + 1):
-        arms = ["control", "treatment"] if rep % 2 else ["treatment", "control"]
-        for task in tasks:
-            order.extend((task, arm, rep) for arm in arms)
-    return order
+    by_id = {task.id: task for task in tasks}
+    return [(by_id[task_id], arm, rep) for task_id, arm, rep in trial_order(list(by_id), spec.trials)]
 
 
 def run_experiment(
@@ -89,11 +86,11 @@ def run_experiment(
                 progress=progress,
             )
         )
-    _refuse_identical_pairs(records)
+    _refuse_identical_pairs(records, experiment.comparison)
     return records
 
 
-def _refuse_identical_pairs(records: list[TrialRecord]) -> None:
+def _refuse_identical_pairs(records: list[TrialRecord], rule: Comparison | None = None) -> None:
     """Fail the run when both arms of a pair ran the same agent.
 
     Plan refuses identical arms, and a trial whose agent differs from the plan
@@ -103,6 +100,6 @@ def _refuse_identical_pairs(records: list[TrialRecord]) -> None:
     by_pair: dict[tuple[str, int], dict[str, str | None]] = {}
     for record in records:
         by_pair.setdefault((record.task_id, record.rep), {})[record.arm] = record.assembly_fingerprint
-    identical = [f"{task_id} rep {rep}" for (task_id, rep), arms in by_pair.items() if arms.get("control") is not None and arms.get("control") == arms.get("treatment")]
+    identical = [f"{task_id} rep {rep}" for (task_id, rep), arms in by_pair.items() if pair_reason(rule, arms.get("control"), arms.get("treatment")) == "identical_assembly"]
     if identical:
         raise ValueError(f"both arms ran the same agent in: {', '.join(identical)}; the comparison is void")

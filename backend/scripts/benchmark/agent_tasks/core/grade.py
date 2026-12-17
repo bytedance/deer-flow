@@ -419,6 +419,10 @@ def _check_trial_identity(
             reasons.append(f"task {record.task_id!r} is not in plan")
         if record.arm not in PLANNED_ARMS:
             reasons.append(f"arm {record.arm!r} is not in plan")
+        if experiment.comparison:
+            order = experiment.comparison.order
+            if record.order >= len(order) or order[record.order] != (dir_task, dir_arm, dir_rep):
+                reasons.append("trial position does not match the paired plan")
         if record.rep < 1 or record.rep > experiment.trials:
             reasons.append(f"rep {record.rep} is outside planned trials 1..{experiment.trials}")
     return "; ".join(reasons) if reasons else None

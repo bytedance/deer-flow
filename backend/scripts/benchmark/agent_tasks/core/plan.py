@@ -51,6 +51,9 @@ from pathlib import Path
 from typing import Any, Literal
 
 from .bundle import ARM_FILE, EXPERIMENT_FILE, STAGED_DIR, ArmRecord, ExperimentRecord, TaskDigests, arm_dir, file_sha256, new_execution_id, staged_scripts_dir, staged_tasks_dir, write_json
+from .comparison import PlanRefused, check_lever, format_path, pair_reason
+from .comparison import changed_paths as changed_paths
+from .comparison import patch_difference as patch_difference
 from .config import (
     BACKEND_DIR,
     check_redactable,
@@ -70,7 +73,7 @@ from .config import (
     values_in_files,
 )
 from .progress import ProgressCallback, emit
-from .spec import SCRIPTS_DIR, ExperimentSpec, TaskSpec, require_unique_tasks, script_path, seed_name_problems, stage_task, task_grader_digest, task_input_digest
+from .spec import SCRIPTS_DIR, Comparison, ExperimentSpec, TaskSpec, require_unique_tasks, script_path, seed_name_problems, stage_task, task_grader_digest, task_input_digest, trial_order
 
 # Words in a key name that mark a credential. A string under such a key, or
 # anywhere below it, must be a ``$NAME`` reference.
@@ -97,10 +100,6 @@ _UNFINGERPRINTED = frozenset({"build", "requested_model"})
 # List fields whose entries are compared by name.
 _NAMED_LISTS = ("tools", "middlewares")
 _ORDERED_LISTS = ("middlewares",)
-
-
-class PlanRefused(ValueError):
-    """The experiment cannot run as written. The message says why."""
 
 
 def _words(key: Any) -> list[str]:
@@ -195,14 +194,6 @@ def check_credentials(spec: ExperimentSpec, tasks: list[TaskSpec]) -> None:
     found = list(dict.fromkeys(found))
     if found:
         raise PlanRefused(f"credentials must be environment references such as $OPENAI_API_KEY, not literal values: {', '.join(found)}; {_HOW}")
-
-
-def format_path(path: tuple[str, ...], prefix: str = "") -> str:
-    """``a.b`` for a nested path; a key that holds a dot is shown as ``["a.b"]``."""
-    shown = prefix
-    for key in path:
-        shown += f'["{key}"]' if "." in key else (f".{key}" if shown else key)
-    return shown
 
 
 def _config_fields() -> frozenset[str]:
@@ -333,76 +324,6 @@ def check_scripts(spec: ExperimentSpec, tasks: list[TaskSpec], scripts_dir: Path
         raise PlanRefused(f"the scripted model has no script for: {', '.join(missing)} (looked in {scripts_dir})")
     for task in needed:
         _validate_script(script_path(task, scripts_dir))
-
-
-def changed_paths(spec: ExperimentSpec) -> list[tuple[str, tuple[str, ...]]]:
-    """``(section, path)`` at which the two arms' patches differ, paths as tuples of keys."""
-    control, treatment = spec.arms["control"], spec.arms["treatment"]
-    differing = []
-    for section in ("config", "context"):
-        left = leaf_paths(getattr(control, section))
-        right = leaf_paths(getattr(treatment, section))
-        differing += [(section, path) for path in sorted(set(left) | set(right)) if not _same(left.get(path, _MISSING), right.get(path, _MISSING))]
-    return differing
-
-
-def _shown(section: str, path: tuple[str, ...]) -> str:
-    return format_path(("context", *path) if section == "context" else path)
-
-
-def patch_difference(spec: ExperimentSpec) -> list[str]:
-    """Config and context paths at which the two arms' patches differ.
-
-    Config paths are bare (``tool_search.enabled``) and context paths carry a
-    ``context.`` prefix (``context.subagent_enabled``). A key that holds a dot
-    is one key and is shown as ``["a.b"]``.
-    """
-    return [_shown(section, path) for section, path in changed_paths(spec)]
-
-
-_MISSING = object()
-
-
-def _same(left: Any, right: Any) -> bool:
-    """Equal in type and value: ``0`` and ``False``, or ``1`` and ``1.0``, are different settings."""
-    if left is _MISSING or right is _MISSING:
-        return left is right
-    return json.dumps(left, sort_keys=True, default=repr) == json.dumps(right, sort_keys=True, default=repr)
-
-
-def check_lever(spec: ExperimentSpec) -> None:
-    """The arms must differ at the declared lever and nowhere else.
-
-    A lever names a config path (``tool_search.enabled``) or a run context key
-    (``subagent_enabled`` or ``context.subagent_enabled``); its dots separate
-    keys. Patch paths are compared as tuples of keys, so a patch key that
-    holds a dot never stands for a nested setting. A path counts as the lever
-    only when it is the lever or lies below it: a patch that replaces a parent
-    (a whole list, or a mapping set to ``None``) changes the lever's siblings
-    too, so it is a stray difference. The lever must change in one place,
-    config or context, not in both.
-    """
-    lever = spec.declared_lever
-    key = lever.removeprefix("context.")
-    lever_path = tuple(key.split("."))
-    if not key or lever == "context" or any(not part for part in lever_path):
-        raise PlanRefused(f"the declared lever {lever!r} does not name one config path or context key")
-    context_only = lever.startswith("context.")
-
-    def under_lever(section: str, path: tuple[str, ...]) -> bool:
-        if section == "config" and context_only:
-            return False
-        return path[: len(lever_path)] == lever_path
-
-    differing = changed_paths(spec)
-    stray = [_shown(section, path) for section, path in differing if not under_lever(section, path)]
-    if stray:
-        raise PlanRefused(f"the arms differ outside the declared lever {lever!r}: {', '.join(stray)}")
-    if not differing:
-        raise PlanRefused(f"the arms' patches do not differ at the declared lever {lever!r}")
-    sections = {section for section, _ in differing}
-    if len(sections) > 1:
-        raise PlanRefused(f"the declared lever {lever!r} differs in both config and run context: {', '.join(_shown(section, path) for section, path in differing)}; change it in one place")
 
 
 def descriptor_diff(left: Mapping[str, Any], right: Mapping[str, Any]) -> list[str]:
@@ -595,13 +516,15 @@ def plan_claimed(spec: ExperimentSpec, tasks: list[TaskSpec], *, out: Path | Non
 
     emit(progress, "comparing")
     diff: list[str] = []
+    comparison = Comparison(differences=patch_difference(spec), order=trial_order(list(digests), spec.trials))
     identical = []
     aliased = []
     for task in staged:
         control, treatment = assemblies["control"][task.id], assemblies["treatment"][task.id]
-        if control["fingerprint"] == treatment["fingerprint"]:
+        reason = pair_reason(comparison, control["fingerprint"], treatment["fingerprint"], resolved=(control["resolved"], treatment["resolved"]))
+        if reason == "identical_assembly":
             identical.append(task.id)
-        elif control["resolved"] == treatment["resolved"]:
+        elif reason == "aliased_assembly":
             aliased.append(task.id)
         diff += [path for path in descriptor_diff(control["descriptor"], treatment["descriptor"]) if path not in diff]
     if identical:
@@ -623,6 +546,7 @@ def plan_claimed(spec: ExperimentSpec, tasks: list[TaskSpec], *, out: Path | Non
         spec=spec_dump,
         spec_sha256=_sha256_json(spec_dump),
         tasks=digests,
+        comparison=comparison,
         scripts=scripts,
         fingerprints={arm: {task_id: item["fingerprint"] for task_id, item in by_task.items()} for arm, by_task in assemblies.items()},
         trials=spec.trials,

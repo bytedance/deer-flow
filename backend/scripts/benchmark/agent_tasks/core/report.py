@@ -37,10 +37,11 @@ from .bundle import (
     write_json,
     write_text_atomic,
 )
+from .comparison import pair_reason
 from .config import model_info
 from .metrics import valid_cache_read
 from .progress import ProgressCallback, emit
-from .spec import ExperimentSpec
+from .spec import Comparison, ExperimentSpec
 from .triage import LIMIT_STOP_REASONS, model_error_details
 
 TRIAGE_CLASSES: tuple[str, ...] = ("behavior", "budget", "blocked", "eval_error")
@@ -213,6 +214,7 @@ def _build_paired(
     bundles: dict[_Key, TrialBundle],
     rejected: dict[_Key, list[str]],
     *,
+    rule: Comparison | None = None,
     planned_pair_keys: set[tuple[str, int]] | None = None,
 ) -> tuple[
     dict[str, Any],
@@ -332,7 +334,7 @@ def _build_paired(
         ctrl_record, trt_record = records.get(_key(ctrl)), records.get(_key(trt))
         ctrl_fp = ctrl_record.assembly_fingerprint if ctrl_record else None
         trt_fp = trt_record.assembly_fingerprint if trt_record else None
-        if isinstance(ctrl_fp, str) and ctrl_fp and ctrl_fp == trt_fp:
+        if pair_reason(rule, ctrl_fp, trt_fp) == "identical_assembly":
             excluded_pairs.append(
                 {
                     "task_id": task_id,
@@ -836,6 +838,7 @@ def _comparison(
     planned_task_ids: list[str] | None,
     planned_pair_keys: set[tuple[str, int]] | None,
     *,
+    rule: Comparison | None = None,
     progress: ProgressCallback | None = None,
 ) -> dict[str, Any]:
     emit(progress, "report_pairing")
@@ -844,6 +847,7 @@ def _comparison(
         records,
         bundles,
         rejected,
+        rule=rule,
         planned_pair_keys=planned_pair_keys,
     )
     emit(progress, "report_computing")
@@ -927,7 +931,8 @@ def build_report(out: Path, *, progress: ProgressCallback | None = None) -> dict
     grades, unexpected_rows, rejected = _partition_grades(out, all_grades, experiment_record, bundles, progress=progress)
     arms_order = _ordered_arm_names(all_grades, has_plan=has_experiment_file)
     records = _read_records(grades, bundles)
-    comparison = _comparison(grades, records, bundles, rejected, arms_order, planned_task_ids, planned_pair_keys, progress=progress)
+    rule = experiment_record.comparison if experiment_record else None
+    comparison = _comparison(grades, records, bundles, rejected, arms_order, planned_task_ids, planned_pair_keys, rule=rule, progress=progress)
     arms, paired, tasks = comparison["arms"], comparison["paired"], comparison["tasks"]
     emit(progress, "report_analyzing")
     grader_changed = _grader_changed_tasks(grades, planned_graders)
@@ -971,7 +976,7 @@ def build_report(out: Path, *, progress: ProgressCallback | None = None) -> dict
         remaining = [g for g in grades if (g.task_id, g.rep) not in affected]
         remaining_keys = planned_pair_keys - affected if planned_pair_keys is not None else None
         remaining_rejected = {k: v for k, v in rejected.items() if (k[0], k[2]) not in affected}
-        report["without_unclassified_model_errors"] = _comparison(remaining, records, bundles, remaining_rejected, arms_order, planned_task_ids, remaining_keys)
+        report["without_unclassified_model_errors"] = _comparison(remaining, records, bundles, remaining_rejected, arms_order, planned_task_ids, remaining_keys, rule=rule)
     markdown = render_markdown(report)
     emit(progress, "report_saving")
     write_json(out / REPORT_JSON_FILE, report)
