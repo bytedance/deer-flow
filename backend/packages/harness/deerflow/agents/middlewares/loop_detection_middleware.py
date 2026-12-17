@@ -96,6 +96,7 @@ from deerflow.agents.middlewares.tool_call_metadata import clone_ai_message_with
 from deerflow.agents.middlewares.tool_result_meta import TOOL_META_KEY
 from deerflow.agents.middlewares.tool_transform_meta import tool_content_fingerprint, tool_result_source_digest
 from deerflow.runtime.events.catalog import MIDDLEWARE_LOOP_DETECTION_TAG
+from deerflow.utils.messages import LOOP_WARNING_MESSAGE_NAME
 
 if TYPE_CHECKING:
     from deerflow.config.loop_detection_config import LoopDetectionConfig
@@ -1029,7 +1030,7 @@ class LoopDetectionMiddleware(AgentMiddleware[AgentState]):
             return request
         new_messages = [
             *request.messages,
-            HumanMessage(content=self._format_warning_message(warnings), name="loop_warning"),
+            HumanMessage(content=self._format_warning_message(warnings), name=LOOP_WARNING_MESSAGE_NAME),
         ]
         return request.override(messages=new_messages)
 

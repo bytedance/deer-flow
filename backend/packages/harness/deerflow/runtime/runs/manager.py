@@ -10,7 +10,7 @@ import socket
 import sqlite3
 import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
-from contextlib import AsyncExitStack, asynccontextmanager
+from contextlib import AsyncExitStack, asynccontextmanager, suppress
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from enum import StrEnum
@@ -29,6 +29,7 @@ from .schemas import EVIDENCE_ORIGINS, PENDING_INPUT_RUN, DisconnectMode, RunSta
 from .store.base import (
     EditReplayVisibility,
     RunIdempotencyConflict,
+    RunRecovery,
     RunStore,
     canonical_run_created_at,
     normalize_run_created_at_iso,
@@ -215,6 +216,19 @@ def _store_accepts_idempotency_parameter(store: RunStore, parameter_name: str) -
         None,
     )
     return bool(implementation_owner and implementation_owner.__dict__.get("supports_idempotency_request_kwargs", False))
+
+
+def _store_supports_recovery(store: RunStore, method: str) -> bool:
+    """Keep legacy store signatures unchanged unless the implementation opts in."""
+    with suppress(AttributeError, TypeError, ValueError):
+        parameters = inspect.signature(getattr(store, method)).parameters
+        # A forwarding wrapper can accept the underlying store's explicit
+        # keyword. A narrow instance override cannot.
+        if "recovery" not in parameters and any(p.kind == inspect.Parameter.VAR_KEYWORD for p in parameters.values()):
+            parameters = inspect.signature(getattr(type(store), method)).parameters
+        parameter = parameters.get("recovery")
+        return parameter is not None and parameter.kind == inspect.Parameter.KEYWORD_ONLY
+    return False
 
 
 def _store_supports_terminal_completion(store: RunStore) -> bool:
@@ -546,6 +560,7 @@ class RunManager:
         return all(
             row.get(key) == payload.get(key)
             for key in (
+                "created_at",
                 "thread_id",
                 "user_id",
                 "owner_worker_id",
@@ -586,27 +601,49 @@ class RunManager:
                 delay = min(policy.max_delay, delay * policy.backoff_factor if delay else policy.initial_delay)
                 attempt += 1
 
+    def _warn_recovery_type_error(self, method: str, run_id: str) -> None:
+        logger.warning(
+            "TypeError calling %s.%s for run %s with the 'recovery' keyword. Check that any wrapper forwards it to a store that supports it.",
+            type(self._store).__name__,
+            method,
+            run_id,
+            exc_info=True,
+        )
+
     async def _persist_snapshot_to_store(
         self,
         run_id: str,
         payload: dict[str, Any],
         *,
         on_persisted: Callable[[dict[str, Any] | None], None] | None = None,
+        recovery: RunRecovery | None = None,
     ) -> bool:
         """Best-effort persist a previously captured run snapshot."""
         if self._store is None:
             return True
+        if recovery is not None:
+            # An ownerless run must not inherit an ambient request user.
+            payload = {**payload, "user_id": recovery.user_id}
+            if _store_supports_recovery(self._store, "put"):
+                payload["recovery"] = recovery
         try:
             admitted = await self._call_store_with_retry(
                 "put",
                 run_id,
                 lambda: self._store.put(run_id, **payload),
             )
+            # A matching row can be our own retry after a lost acknowledgement.
+            # Don't apply the old counters if a different run won the insert.
+            if "recovery" in payload and isinstance(admitted, dict) and not self._terminal_row_matches_payload(admitted, payload):
+                return False
             if on_persisted is not None:
                 on_persisted(admitted)
             return True
-        except Exception:
-            logger.warning("Failed to persist run %s to store", run_id, exc_info=True)
+        except Exception as exc:
+            if isinstance(exc, TypeError) and "recovery" in payload:
+                self._warn_recovery_type_error("put", run_id)
+            else:
+                logger.warning("Failed to persist run %s to store", run_id, exc_info=True)
             return False
 
     async def _persist_snapshot_with_reconciliation(
@@ -679,6 +716,11 @@ class RunManager:
 
     def _has_final_terminal_ack(self, record: RunRecord) -> bool:
         return not record.rollback_finalization_pending and self._has_terminal_ack(record)
+
+    def _confirmed_terminal_time(self, record: RunRecord) -> str | None:
+        if record.status in (RunStatus.pending, RunStatus.running):
+            return None
+        return record.updated_at if record.terminal_status_persisted or self._has_terminal_ack(record) else None
 
     @staticmethod
     def _active_paused_worker_status(record: RunRecord) -> str | None:
@@ -845,6 +887,7 @@ class RunManager:
             return False
         row_recovery_payload = self._store_put_payload(record, error=error, stop_reason=stop_reason)
         row_recovery_payload["status"] = status.value
+        recovered_updated_at = self._confirmed_terminal_time(record) if record.status == status else None
         try:
             updated = await self._call_store_with_retry(
                 "update_status",
@@ -896,7 +939,8 @@ class RunManager:
                             existing_status,
                         )
                     return False
-                return await self._persist_snapshot_to_store(record.run_id, row_recovery_payload)
+                recovery = RunRecovery.from_snapshot(row_recovery_payload, recovered_updated_at)
+                return await self._persist_snapshot_to_store(record.run_id, row_recovery_payload, recovery=recovery)
             return True
         except Exception:
             logger.warning("Failed to persist status update for run %s", record.run_id, exc_info=True)
@@ -956,6 +1000,7 @@ class RunManager:
     async def update_run_completion(self, run_id: str, **kwargs) -> None:
         """Persist token usage and completion data to the backing store."""
         row_recovery_payload: dict[str, Any] | None = None
+        recovered_updated_at: str | None = None
         record: RunRecord | None = None
         async with self._run_registry_lock(run_id):
             record = self._runs.get(run_id)
@@ -983,11 +1028,15 @@ class RunManager:
                     # in that same update rather than leaving a success gap.
                     kwargs.setdefault("goal_verdict", copy.deepcopy(record.goal_verdict))
                 for key, value in kwargs.items():
-                    if key == "status":
+                    if key in ("status", "updated_at"):
                         continue
                     if hasattr(record, key) and value is not None:
                         setattr(record, key, value)
-                record.updated_at = _now_iso()
+                # A staged outcome may still need its first durable write.
+                # Late statistics must preserve an acknowledged terminal time.
+                recovered_updated_at = self._confirmed_terminal_time(record)
+                if recovered_updated_at is None:
+                    record.updated_at = _now_iso()
                 row_recovery_payload = self._store_put_payload(record, error=kwargs.get("error"))
         if self._store is None:
             return
@@ -1020,11 +1069,12 @@ class RunManager:
                 lambda: self._store.update_run_completion(run_id, **kwargs),
             )
             if updated is False:
-                existing = await self._store.get(run_id)
+                if row_recovery_payload is None:
+                    logger.warning("Failed to recreate missing run %s for completion persistence", run_id)
+                    return
+                # The request may have ended. Pass the captured owner even when it is None.
+                existing = await self._store.get(run_id, user_id=row_recovery_payload.get("user_id"))
                 requested_status = kwargs.get("status")
-                if existing is not None and existing.get("status") == requested_status:
-                    if record is not None and requested_status == record.status.value:
-                        record.terminal_status_persisted = True
                 if existing is not None and existing.get("status") != requested_status:
                     existing_status = existing.get("status")
                     logger.warning(
@@ -1039,11 +1089,15 @@ class RunManager:
                             require_active=False,
                         )
                     return
-                if row_recovery_payload is None:
-                    logger.warning("Failed to recreate missing run %s for completion persistence", run_id)
+                if existing is not None and not self._terminal_row_matches_payload(existing, row_recovery_payload):
                     return
-                if not await self._persist_snapshot_to_store(run_id, row_recovery_payload):
+                recovery = RunRecovery.from_snapshot(row_recovery_payload, recovered_updated_at)
+                if existing is None and not await self._persist_snapshot_to_store(run_id, row_recovery_payload, recovery=recovery):
                     return
+                # Another worker can replace the row between recovery and retry.
+                # Only a successful write below can confirm a staged outcome.
+                if _store_supports_recovery(self._store, "update_run_completion"):
+                    kwargs["recovery"] = recovery
                 recovered = await self._call_store_with_retry(
                     "update_run_completion",
                     run_id,
@@ -1054,8 +1108,11 @@ class RunManager:
                     return
             if record is not None and kwargs.get("status") in (None, record.status.value):
                 record.terminal_status_persisted = True
-        except Exception:
-            logger.warning("Failed to persist run completion for %s", run_id, exc_info=True)
+        except Exception as exc:
+            if isinstance(exc, TypeError) and "recovery" in kwargs:
+                self._warn_recovery_type_error("update_run_completion", run_id)
+            else:
+                logger.warning("Failed to persist run completion for %s", run_id, exc_info=True)
 
     async def update_run_progress(self, run_id: str, **kwargs) -> None:
         """Persist a running token/message snapshot without changing status."""

@@ -15,7 +15,6 @@ import asyncio
 import hashlib
 import logging
 import re
-import unicodedata
 import uuid
 from collections import Counter
 from collections.abc import Mapping
@@ -65,6 +64,7 @@ from app.gateway.conversation_reader import (
 )
 from app.gateway.deps import get_current_user, get_feedback_repo, get_run_event_store, get_run_manager, get_run_store, get_stream_bridge
 from app.gateway.internal_auth import INTERNAL_SYSTEM_ROLE, get_trusted_internal_owner_user_id
+from app.gateway.mention_edits import ends_mention_label, iter_mention_starts
 from app.gateway.pagination import trim_run_message_page
 from app.gateway.run_inputs import RunInputRequest, change_run_input, list_thread_inputs, submit_http_run_input
 from app.gateway.run_models import RunCreateRequest
@@ -260,8 +260,8 @@ def compute_run_durations(runs) -> dict[str, int]:
             try:
                 created = datetime.fromisoformat(r.created_at.replace("Z", "+00:00"))
                 updated = datetime.fromisoformat(r.updated_at.replace("Z", "+00:00"))
-                # Note: updated_at - created_at represents the row's total lifetime,
-                # which can slightly overshoot the actual AI turn end if the row is mutated later.
+                # Duration includes admission time. The store preserves the last
+                # lifecycle timestamp across evidence and queued input updates.
                 durations[r.run_id] = int((updated - created).total_seconds())
             except Exception:
                 logger.warning("Failed to parse timestamps for run %s", r.run_id, exc_info=True)
@@ -722,32 +722,6 @@ def _clean_human_message_for_regenerate(message: Any) -> dict[str, Any]:
     return clean_message
 
 
-# The composer's mention picker opens on an "@" at the start of the text or after
-# one of these characters (mentions/query.ts), so an "@" inside an email
-# address or URL is not a mention. A selected mention may later be wrapped in
-# Markdown emphasis, strikethrough or code, so those markers may sit between
-# the boundary and the "@".
-_MENTION_AT = re.compile(r"(?:^|(?<=[\s（(，,。:：]))([*_~`]*)@")
-
-
-def _continues_label(char: str) -> bool:
-    # The composer's right boundary: a letter, mark, number, "_" or "-".
-    return char in "_-" or unicodedata.category(char)[0] in "LMN"
-
-
-def _ends_label(text: str, end: int, opening: str) -> bool:
-    """Whether a label that stops at end is the whole mention.
-
-    The markers that close an opening run, as in "_@name_", also end it, but
-    "_@name_extra" is still a longer name.
-    """
-    if end == len(text) or not _continues_label(text[end]):
-        return True
-    closing = opening[::-1]
-    after = end + len(closing)
-    return bool(closing) and text.startswith(closing, end) and (after == len(text) or not _continues_label(text[after]))
-
-
 def _mentioned_labels(text: str, labels: list[str]) -> Counter[str]:
     """Count the "@label" spans in text, matching the longest label first.
 
@@ -756,12 +730,12 @@ def _mentioned_labels(text: str, labels: list[str]) -> Counter[str]:
     """
     found: Counter[str] = Counter()
     position = 0
-    for match in _MENTION_AT.finditer(text):
-        if match.start() < position:
+    for at, opening in iter_mention_starts(text):
+        if at - len(opening) < position:
             continue
         for label in labels:
-            end = match.end() + len(label)
-            if text.startswith(label, match.end()) and _ends_label(text, end, match.group(1)):
+            end = at + 1 + len(label)
+            if text.startswith(label, at + 1) and ends_mention_label(text, end, opening):
                 found[label] += 1
                 position = end
                 break

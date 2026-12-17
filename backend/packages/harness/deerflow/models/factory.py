@@ -43,6 +43,9 @@ _MODEL_METADATA_FIELDS: frozenset[str] = frozenset(
         # forward unknown kwargs into the completion request payload.
         "pricing",
         "request_admission",
+        # Assembly-time provider-availability policy; the middleware resolves
+        # it, and a provider client would forward it into the request payload.
+        "fallbacks",
     }
 )
 

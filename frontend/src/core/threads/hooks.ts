@@ -2663,8 +2663,8 @@ export function useThreadStream({
         return;
       }
 
-      if (eventType === "llm_retry") {
-        const e = event as { type: "llm_retry"; message?: unknown };
+      if (eventType === "llm_retry" || eventType === "llm_model_fallback") {
+        const e = event as { type: string; message?: unknown };
         if (typeof e.message === "string" && e.message.trim()) {
           toast(e.message);
         }
