@@ -59,7 +59,8 @@ from deerflow.config.subagent_runtime_config import SubagentRuntimeConfig
 from deerflow.mcp.lifecycle import LIFECYCLE_KEY, plan_mcp_lifecycle
 from deerflow.mcp_scope import THREAD_INCARNATION_CONTEXT_KEY
 from deerflow.models import create_chat_model
-from deerflow.models.reasoning import reasoning_capabilities_payload, resolve_reasoning_contract
+from deerflow.models.factory import get_effective_reasoning_effort
+from deerflow.models.reasoning import reasoning_capabilities_payload, resolve_reasoning_contract, resolve_reasoning_request
 from deerflow.runtime import CheckpointStateAccessor
 from deerflow.runtime.checkpoint_mode import (
     ensure_checkpoint_mode_compatible,
@@ -182,6 +183,19 @@ class _CachedAgent:
     key: tuple
     graph: CompiledStateGraph
     model_name: str | None
+    thinking_enabled: bool | None = None
+    reasoning_effort: str | None = None
+    effort_aliases: tuple[tuple[str, str], ...] = ()
+
+    def for_run(self, config: RunnableConfig) -> tuple[CompiledStateGraph, str | None]:
+        """Publish the selected graph's reasoning settings without sharing mutable run metadata."""
+        config.setdefault("metadata", {}).update(
+            model_name=self.model_name,
+            thinking_enabled=self.thinking_enabled,
+            reasoning_effort=self.reasoning_effort,
+            reasoning_effort_aliases=dict(self.effort_aliases),
+        )
+        return self.graph, self.model_name
 
 
 class DeerFlowClient:
@@ -371,6 +385,7 @@ class DeerFlowClient:
         memory_enabled = getattr(agent_config, "memory_enabled", True) is not False
         mcp_plugins = getattr(agent_config, "mcp_plugins", None)
         tool_groups = getattr(agent_config, "tool_groups", None)
+        thinking_enabled = cfg.get("thinking_enabled", True)
         reasoning_effort = cfg.get("reasoning_effort", getattr(agent_config, "reasoning_effort", None))
         from deerflow.mcp.user_scoped_auth import user_scoped_stdio_catalog_revision
 
@@ -396,7 +411,7 @@ class DeerFlowClient:
             )
         key = (
             cfg.get("model_name"),
-            cfg.get("thinking_enabled"),
+            thinking_enabled,
             reasoning_effort,
             cfg.get("is_plan_mode"),
             cfg.get("subagent_enabled"),
@@ -418,9 +433,8 @@ class DeerFlowClient:
         # cache entry without affecting the graph this turn has selected.
         cached = self._agent_cache
         if cached is not None and cached.key == key:
-            return cached.graph, cached.model_name
+            return cached.for_run(config)
 
-        thinking_enabled = cfg.get("thinking_enabled", True)
         model_name = cfg.get("model_name")
         if model_name is None:
             model_name = getattr(agent_config, "model", None)
@@ -512,6 +526,8 @@ class DeerFlowClient:
         # produces one trace with correct session_id / user_id propagation.
         # Attaching them again on the model would emit duplicate spans.
         chat_model = create_chat_model(name=model_name, thinking_enabled=thinking_enabled, reasoning_effort=reasoning_effort, app_config=self._app_config, attach_tracing=False, model_overrides=agent_model_overrides)
+        contract = resolve_reasoning_contract(self._app_config.get_model_config(model_name) if model_name is not None else None)
+        resolved = resolve_reasoning_request(contract, thinking_enabled=thinking_enabled, reasoning_effort=reasoning_effort)
         mcp_discovery_status = {"complete": True}
         tools = self._get_tools(
             model_name=model_name,
@@ -623,8 +639,16 @@ class DeerFlowClient:
             kwargs["checkpointer"] = checkpointer
 
         graph = create_agent(**kwargs)
+        assembled = _CachedAgent(
+            key=key,
+            graph=graph,
+            model_name=model_name,
+            thinking_enabled=resolved.thinking_enabled,
+            reasoning_effort=get_effective_reasoning_effort(chat_model, resolved.reasoning_effort),
+            effort_aliases=tuple(contract.effort.aliases.items()) if contract.effort is not None else (),
+        )
         if mcp_discovery_status["complete"]:
-            self._agent_cache = _CachedAgent(key, graph, model_name)
+            self._agent_cache = assembled
         else:
             # A partial per-user catalog must not become sticky. Leave the
             # graph available for this invocation, then retry discovery on the
@@ -632,7 +656,7 @@ class DeerFlowClient:
             self._agent_cache = None
             logger.warning("Not caching embedded agent after incomplete user-scoped MCP discovery")
         logger.info("Agent created: agent_name=%s, model=%s, thinking=%s", self._agent_name, model_name, thinking_enabled)
-        return graph, model_name
+        return assembled.for_run(config)
 
     def _get_tools(
         self,
