@@ -37,7 +37,7 @@ from deerflow.agents.middlewares.tool_result_meta import (
 )
 from deerflow.agents.middlewares.tool_transform_meta import append_tool_transform
 from deerflow.config.harness_guard_config import HarnessGuardConfig
-from deerflow.sandbox.tools import _BATCH_SYNTAX_CHECK, _replace_keeping_line_endings, _uses_locked_str_replace_batch, read_current_file_content
+from deerflow.sandbox.tools import _STR_REPLACE_SYNTAX_CHECK, _replace_keeping_line_endings, read_current_file_content, str_replace_tool
 
 logger = logging.getLogger(__name__)
 
@@ -282,21 +282,21 @@ class HarnessGuardMiddleware(AgentMiddleware):
         return file_path
 
     @contextmanager
-    def _batch_syntax_check(self, request: ToolCallRequest) -> Iterator[bool]:
-        batch = _uses_locked_str_replace_batch(request.tool, request.tool_call.get("args"))
-        path = self._syntax_path(request) if batch else None
+    def _locked_syntax_check(self, request: ToolCallRequest) -> Iterator[bool]:
+        locked = request.tool is str_replace_tool
+        path = self._syntax_path(request) if locked else None
         if path is None:
-            yield batch
+            yield locked
             return
-        check = partial(self._check_spliced_syntax, request, path, reject_empty_json=True)
-        token = _BATCH_SYNTAX_CHECK.set((request.tool_call.get("id"), path, check))
+        check = partial(self._check_spliced_syntax, request, path, reject_empty_json="edits" in request.tool_call["args"])
+        token = _STR_REPLACE_SYNTAX_CHECK.set((request.tool_call.get("id"), path, check))
         try:
-            yield batch
+            yield locked
         finally:
-            _BATCH_SYNTAX_CHECK.reset(token)
+            _STR_REPLACE_SYNTAX_CHECK.reset(token)
 
     def _check_write_syntax_block(self, request: ToolCallRequest) -> ToolMessage | None:
-        """Check a legacy single replacement before its tool handler."""
+        """Check a replacement handled outside the built-in str_replace tool."""
         file_path = self._syntax_path(request)
         if file_path is None:
             return None
@@ -460,8 +460,8 @@ class HarnessGuardMiddleware(AgentMiddleware):
         if not self.config.enabled:
             return handler(request)
 
-        with self._batch_syntax_check(request) as batch:
-            if not batch:
+        with self._locked_syntax_check(request) as locked:
+            if not locked:
                 blocked = self._check_write_syntax_block(request)
                 if blocked is not None:
                     return blocked
@@ -477,8 +477,8 @@ class HarnessGuardMiddleware(AgentMiddleware):
         if not self.config.enabled:
             return await handler(request)
 
-        with self._batch_syntax_check(request) as batch:
-            if not batch:
+        with self._locked_syntax_check(request) as locked:
+            if not locked:
                 blocked = await asyncio.to_thread(self._check_write_syntax_block, request)
                 if blocked is not None:
                     return blocked

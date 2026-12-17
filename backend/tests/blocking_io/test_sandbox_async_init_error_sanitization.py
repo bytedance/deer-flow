@@ -220,15 +220,16 @@ async def test_async_init_error_sanitization_drains_on_cancellation(monkeypatch:
             await task
 
 
-async def test_async_write_and_replace_readonly_guard_stays_off_event_loop_with_cold_cache(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize("batch", [False, True], ids=["single", "batch"])
+async def test_async_write_and_replace_readonly_guard_stays_off_event_loop_with_cold_cache(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, batch: bool) -> None:
     """Cold skills-path cache reads during async write/replace preflight must stay off-loop."""
     config_file = tmp_path / "config.yaml"
     await asyncio.to_thread(config_file.write_text, "skills:\n  container_path: /mnt/skills\n", "utf-8")
 
     loop_tid = threading.get_ident()
     config_reads_on_loop: list[bool] = []
-    batch_steps: list[tuple[str, int]] = []
-    batch_path = "/mnt/user-data/workspace/note.py"
+    edit_steps: list[tuple[str, int]] = []
+    edit_path = "/mnt/user-data/workspace/note.py"
 
     def tracked_get_app_config():
         config_reads_on_loop.append(threading.get_ident() == loop_tid)
@@ -247,13 +248,13 @@ async def test_async_write_and_replace_readonly_guard_stays_off_event_loop_with_
             self.files: dict[str, str] = {}
 
         def read_file(self, target: str) -> str:
-            if target == batch_path:
-                batch_steps.append(("read", threading.get_ident()))
+            if target == edit_path:
+                edit_steps.append(("read", threading.get_ident()))
             return self.files[target]
 
         def write_file(self, target: str, content: str, append: bool = False) -> None:
-            if target == batch_path:
-                batch_steps.append(("write", threading.get_ident()))
+            if target == edit_path:
+                edit_steps.append(("write", threading.get_ident()))
             self.files[target] = (self.files.get(target, "") + content) if append else content
 
     remote_sandbox = FakeRemoteSandbox()
@@ -278,7 +279,7 @@ async def test_async_write_and_replace_readonly_guard_stays_off_event_loop_with_
     verify_syntax = harness_guard_middleware.verify_content_syntax
 
     def tracked_syntax(path, content):
-        batch_steps.append(("verify", threading.get_ident()))
+        edit_steps.append(("verify", threading.get_ident()))
         return verify_syntax(path, content)
 
     monkeypatch.setattr(harness_guard_middleware, "verify_content_syntax", tracked_syntax)
@@ -291,7 +292,7 @@ async def test_async_write_and_replace_readonly_guard_stays_off_event_loop_with_
         state={"sandbox": {"sandbox_id": remote_sandbox.id}},
         context={"thread_id": "t1", "user_id": "u1"},
         config={},
-        tool_call_id="batch-replace",
+        tool_call_id="guarded-replace",
     )
 
     try:
@@ -302,10 +303,13 @@ async def test_async_write_and_replace_readonly_guard_stays_off_event_loop_with_
         assert await sandbox_tools._str_replace_tool_async(runtime, "/mnt/user-data/workspace/note.txt", "world", "deer") == "OK"
         assert remote_sandbox.files["/mnt/user-data/workspace/note.txt"] == "hello deer"
 
-        remote_sandbox.files[batch_path] = "value = (1)\n"
-        batch_args = {"path": batch_path, "edits": [{"old_str": "(", "new_str": "["}, {"old_str": ")", "new_str": "]"}]}
+        remote_sandbox.files[edit_path] = "value = (1)\n"
+        if batch:
+            edit_args = {"path": edit_path, "edits": [{"old_str": "(", "new_str": "["}, {"old_str": ")", "new_str": "]"}]}
+        else:
+            edit_args = dict(path=edit_path, old_str="(1)", new_str="[1]")
         request = ToolCallRequest(
-            tool_call={"name": "str_replace", "args": batch_args, "id": "batch-replace"},
+            tool_call={"name": "str_replace", "args": edit_args, "id": "guarded-replace"},
             tool=sandbox_tools.str_replace_tool,
             state=runtime.state,
             runtime=runtime,
@@ -313,15 +317,15 @@ async def test_async_write_and_replace_readonly_guard_stays_off_event_loop_with_
         guard = harness_guard_middleware.HarnessGuardMiddleware(HarnessGuardConfig(write_verify_syntax=True, block_on_syntax_error=True))
 
         async def replace(_request):
-            content = await sandbox_tools.str_replace_tool.coroutine(runtime, **batch_args)
+            content = await sandbox_tools.str_replace_tool.coroutine(runtime, **edit_args)
             assert content == "OK"
-            return ToolMessage(content=content, tool_call_id="batch-replace", name="str_replace")
+            return ToolMessage(content=content, tool_call_id="guarded-replace", name="str_replace")
 
         _clear_skills_cache()
         assert (await guard.awrap_tool_call(request, replace)).content == "OK"
-        assert remote_sandbox.files[batch_path] == "value = [1]\n"
-        assert [step for step, _ in batch_steps] == ["read", "verify", "verify", "write"]
-        assert all(tid != loop_tid for _, tid in batch_steps)
+        assert remote_sandbox.files[edit_path] == "value = [1]\n"
+        assert [step for step, _ in edit_steps] == ["read", "verify", "verify", "write"]
+        assert all(tid != loop_tid for _, tid in edit_steps)
 
         # 2. Rejected read-only paths with a cold cache must stay off-loop and avoid acquisition.
         init_calls.clear()

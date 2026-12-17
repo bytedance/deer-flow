@@ -794,7 +794,7 @@ def _last_tool_message(state):
 def _check_guarded_edit(batch_file, suffix, source, args, expected, *, blocking=True):
     from _agent_e2e_helpers import build_single_tool_call_model
 
-    target, _, writes, state = batch_file
+    target, reads, writes, state = batch_file
     target = target.with_suffix(suffix)
     target.write_bytes(source)
     path = f"{WORKSPACE}/{target.name}"
@@ -811,6 +811,7 @@ def _check_guarded_edit(batch_file, suffix, source, args, expected, *, blocking=
         assert message.content == "OK"
         writes.assert_called_once()
     assert target.read_bytes() == expected
+    assert reads.call_count == 1
 
 
 @pytest.mark.parametrize(
@@ -833,6 +834,21 @@ def test_batch_syntax_guard_checks_only_the_complete_edit(batch_file, monkeypatc
     if blocking and source == b"value = (1)\n":
         checks.append(f"value = [1{closing_replacement}\n")
     assert [call.args for call in syntax.call_args_list] == [(f"{WORKSPACE}/test.py", text) for text in checks]
+
+
+@pytest.mark.parametrize(
+    ("suffix", "source", "old", "new", "expected"),
+    [
+        (".py", b"value = 1\r\n", "1", "2", b"value = 2\r\n"),
+        (".py", b"value = 1\r\n", "1", "(", b"value = 1\r\n"),
+        (".py", b"value = (\nother = (\n", "value = (", "value = 1", b"value = 1\nother = (\n"),
+        (".json", b'{"value": 1}\r\n', "1", "2", b'{"value": 2}\r\n'),
+        (".json", b'{"value": 1}\n', "1", "[", b'{"value": 1}\n'),
+    ],
+    ids=["python-valid", "python-invalid", "python-partial-repair", "json-valid", "json-invalid"],
+)
+def test_single_syntax_guard_checks_the_written_candidate(batch_file, suffix, source, old, new, expected):
+    _check_guarded_edit(batch_file, suffix, source, {"old_str": old, "new_str": new}, expected)
 
 
 @pytest.mark.parametrize("edit_mode", ["empty-batch", "valid-batch", "empty-single"])
