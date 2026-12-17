@@ -71,6 +71,14 @@ _AIO_DEFAULT_MAX_SHELL_SESSIONS = 10
 # Upper bound on the provisioner error detail echoed into Gateway-side errors,
 # including the trailing ellipsis.
 _ERROR_DETAIL_SNIPPET_CHARS = 200
+_PERCENT_ESCAPE_RE = re.compile(r"%[0-9A-Fa-f]{2}")
+
+
+def _lower_percent_hex(value: str) -> str:
+    """Lowercase percent-escape hex digits without touching the rest of the value."""
+    return _PERCENT_ESCAPE_RE.sub(lambda match: match.group(0).lower(), value)
+
+
 # ``sandbox.environment`` keys the provider composes itself and forwards through
 # dedicated request fields. Sending them in the operator map as well would spend
 # the provisioner's entry budget on values it already owns, so the map trimmed
@@ -328,11 +336,18 @@ class RemoteSandboxBackend(SandboxBackend):
             repr(key)[1:-1],
             json.dumps(key)[1:-1],
             json.dumps(key, ensure_ascii=False)[1:-1],
-            # A proxy error page may percent-encode the header value instead of
-            # echoing it verbatim.
-            quote(key, safe=""),
-            quote_plus(key, safe=""),
         }
+        # A proxy error page may percent-encode the header value instead of
+        # echoing it verbatim. Skip a spelling this key cannot produce (a lone
+        # surrogate from a bad config) rather than fail the error path itself.
+        for encoder in (quote, quote_plus):
+            try:
+                encoded = encoder(key, safe="")
+            except UnicodeEncodeError:
+                continue
+            variants.add(encoded)
+            # RFC 3986 permits lowercase hex; proxies differ.
+            variants.add(_lower_percent_hex(encoded))
         # A log line may have collapsed the key's interior whitespace already.
         # Include the normalized form of every spelling so an escaped variant
         # such as ``a\t  b`` cannot survive as ``a\t b``.

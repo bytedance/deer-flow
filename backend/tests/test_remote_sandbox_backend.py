@@ -381,18 +381,26 @@ def test_provisioner_list_bounds_the_error_detail_exactly(monkeypatch, length, t
     assert len(snippet) == (remote_backend_mod._ERROR_DETAIL_SNIPPET_CHARS if truncated else length)
 
 
-def test_provisioner_list_does_not_split_the_redaction_marker_when_truncating(monkeypatch):
-    """Truncation lands inside ``[REDACTED]``, so the partial marker is dropped."""
+@pytest.mark.parametrize(
+    "split",
+    range(1, 11),
+    ids=[f"cut-{offset}-chars-into-marker" if offset < 10 else "cut-at-marker-end" for offset in range(1, 11)],
+)
+def test_provisioner_list_handles_every_truncation_point_inside_the_marker(monkeypatch, split):
+    """Truncation must drop a split marker and keep a complete one."""
+    marker_start = 197 - split
     backend = RemoteSandboxBackend("http://provisioner:8002", api_key="s3cr3t")
-    response = _StubResponse(status_code=500, payload={"detail": f"{'a' * 190}s3cr3t{'b' * 100}"})
+    response = _StubResponse(status_code=500, payload={"detail": f"{'a' * marker_start}s3cr3t{'b' * 100}"})
     monkeypatch.setattr(requests, "get", lambda *_args, **_kwargs: response)
 
     with pytest.raises(RuntimeError) as excinfo:
         backend._provisioner_list()
 
     snippet = str(excinfo.value).split("(provisioner detail: ", 1)[1][:-1]
-    assert snippet == f"{'a' * 190}..."
-    assert "[R" not in snippet
+    if split == 10:
+        assert snippet == f"{'a' * marker_start}[REDACTED]..."
+    else:
+        assert snippet == f"{'a' * marker_start}..."
 
 
 def test_provisioner_list_redacts_a_key_reflowed_by_detail_whitespace(monkeypatch):
@@ -490,8 +498,16 @@ def test_provisioner_list_redacts_a_key_with_regex_metacharacters(monkeypatch):
 
 @pytest.mark.parametrize(
     ("key", "encoded"),
-    [("a&b", "a%26b"), ("a b", "a%20b"), ("a b", "a+b"), ("é", "%C3%A9")],
-    ids=["ampersand", "percent-space", "plus-space", "non-ascii"],
+    [
+        ("a&b", "a%26b"),
+        ("a b", "a%20b"),
+        ("a b", "a+b"),
+        ("é", "%C3%A9"),
+        ("a/b", "a%2fb"),
+        ("ab=c", "ab%3dc"),
+        ("é", "%c3%a9"),
+    ],
+    ids=["ampersand", "percent-space", "plus-space", "non-ascii", "lower-slash", "lower-equals", "lower-non-ascii"],
 )
 def test_provisioner_list_redacts_a_percent_encoded_key(monkeypatch, key, encoded):
     """A proxy may echo the header value percent-encoded rather than verbatim."""
@@ -505,6 +521,19 @@ def test_provisioner_list_redacts_a_percent_encoded_key(monkeypatch, key, encode
     message = str(excinfo.value)
     assert encoded not in message
     assert "[REDACTED]" in message
+
+
+def test_provisioner_list_survives_a_key_that_cannot_be_percent_encoded(monkeypatch):
+    """A lone surrogate in the key must not raise from the error path itself."""
+    backend = RemoteSandboxBackend("http://provisioner:8002", api_key="\ud800")
+
+    def mock_get(*_args, **_kwargs):
+        raise UnicodeEncodeError("latin-1", "\ud800", 0, 1, "ordinal not in range(256)")
+
+    monkeypatch.setattr(requests, "get", mock_get)
+
+    with pytest.raises(RuntimeError, match="Provisioner list_running failed"):
+        backend._provisioner_list()
 
 
 def test_provisioner_list_strips_control_characters_from_the_error_detail(monkeypatch):
