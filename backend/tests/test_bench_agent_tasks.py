@@ -273,7 +273,7 @@ def test_the_input_digest_hashes_exactly_the_files_the_agent_is_given(tmp_path: 
     (uploads / "second.csv").write_text("a,b\n", encoding="utf-8")
     assert [path.name for path in load_task(root).seed_uploads()] == ["sales.csv", "second.csv"]
     assert task_input_digest(load_task(root)) != before
-    assert [task.seed_strays() for task in load_tasks()] == [[], [], []]
+    assert all(task.seed_strays() == [] for task in load_tasks())
 
 
 def _edit(path: Path, suffix: str) -> None:
@@ -450,7 +450,7 @@ def test_a_seed_file_the_gateway_would_not_store_is_reported(tmp_path: Path):
     # The upload endpoint skips such a file and still answers with success, so
     # the digest would count a file the agent never got.
     assert len(problems) == 1 and problems[0].startswith("seed/uploads/bad:name.csv: the Gateway refuses this file name")
-    assert [seed_name_problems(task) for task in load_tasks()] == [[], [], []]
+    assert all(seed_name_problems(task) == [] for task in load_tasks())
 
 
 def _sealed_pair(tmp_path: Path, name: str = "out") -> tuple[Path, ExperimentRecord, Path, Path]:

@@ -49,7 +49,7 @@ from scripts.benchmark.agent_tasks.core.bundle import (
     write_json,
     write_jsonl,
 )
-from scripts.benchmark.agent_tasks.core.checks import run_check, validate_check_spec, validate_task
+from scripts.benchmark.agent_tasks.core.checks import _FixtureReader, run_check, validate_check_spec, validate_task
 from scripts.benchmark.agent_tasks.core.evidence import manifest as evidence_manifest
 from scripts.benchmark.agent_tasks.core.evidence.contract import ObserverPlacement
 from scripts.benchmark.agent_tasks.core.grade import grade_output, grade_trial
@@ -110,16 +110,19 @@ def _make_task_dir(
     return load_task(task_dir)
 
 
+_DELIVERY_TASKS = ["deliver-csv-summary", "extract-incident-json", "join-inventory-csv"]
+
+
 def test_every_committed_task_validates_and_each_negative_tree_fails_exact_checks():
     tasks = load_tasks()
     task_ids = [task.id for task in tasks]
-    assert task_ids == ["deliver-csv-summary", "extract-incident-json", "join-inventory-csv"]
+    assert task_ids == sorted(set(task_ids)) and set(_DELIVERY_TASKS) <= set(task_ids)
 
     for task in tasks:
         assert validate_task(task) == [], f"task {task.id} had validation problems"
-        # Independently verify each negative case has an expect.json and at least 3 failure classes exist.
+        # The original delivery tasks cover at least three failure classes each.
         cases = sorted(p for p in task.negative_dir.iterdir() if p.is_dir())
-        assert len(cases) >= 3
+        assert len(cases) >= (3 if task.id in _DELIVERY_TASKS else 1)
         for case_dir in cases:
             expect = read_json(case_dir / "expect.json")
             delivered = expect.get("delivered")
@@ -128,7 +131,10 @@ def test_every_committed_task_validates_and_each_negative_tree_fails_exact_check
                 delivered = sorted(p.relative_to(case_dir).as_posix() for p in outputs.rglob("*") if p.is_file()) if outputs.is_dir() else []
             events = synthetic.delivery_events(task.turns[0], delivered)
             runs = [synthetic.run_record(events)]
-            results = [run_check(check, task=task, user_data=case_dir, events=events, runs=runs) for check in task.checks]
+            results = []
+            for check in task.checks:
+                reader = _FixtureReader(case_dir, task.id, check) if check.requires else None
+                results.append(run_check(check, task=task, user_data=case_dir, events=events, runs=runs, evidence=reader, state=reader.state if reader else None))
             assert all(result.error is None for result in results)
             actual_failed = {result.id for result in results if not result.passed}
             assert actual_failed == set(expect["fails"]), f"{task.id}/negative/{case_dir.name}"
@@ -1238,7 +1244,7 @@ def broken(ctx):
 
 def test_report_hand_computed_three_tasks_two_arms_three_reps_with_blocked_pair(tmp_path: Path):
     out = tmp_path / "exp"
-    synthetic.write_plan(out, load_tasks(), experiment="tool-search-ab", trials=3)
+    synthetic.write_plan(out, load_tasks(_DELIVERY_TASKS), experiment="tool-search-ab", trials=3)
 
     good_files = {
         "deliver-csv-summary": (
@@ -2134,7 +2140,7 @@ def test_report_excludes_identical_assembly_pairs_and_copes_with_missing_trials_
 
 def test_report_plans_missing_tasks_and_pairs_from_experiment_json(tmp_path: Path):
     out = tmp_path / "partial"
-    synthetic.write_plan(out, load_tasks(), experiment="partial-ab", trials=3)
+    synthetic.write_plan(out, load_tasks(_DELIVERY_TASKS), experiment="partial-ab", trials=3)
 
     valid_summary = '{"totals": {"north": 350, "south": 215, "east": 375, "west": 460}, "grand_total": 1400}'
     ev = synthetic.delivery_events("summarize", ["outputs/summary.json"])
