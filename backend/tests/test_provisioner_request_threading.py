@@ -207,6 +207,23 @@ def test_sandbox_container_drops_capabilities_and_blocks_privilege_escalation(pr
     assert set(capabilities["add"]) == {"CHOWN", "FOWNER", "SETUID", "SETGID", "DAC_OVERRIDE"}
 
 
+def test_sandbox_capability_allowlist_matches_local_docker_backend(provisioner_module):
+    """The provisioner and local Docker allowlists must not drift apart.
+
+    The docs promise both backends add the same compatibility capabilities, but
+    each list is maintained in its own file, so a one-sided change would pass
+    every other test.
+    """
+    local_backend = Path(__file__).resolve().parents[1] / "packages/harness/deerflow/community/aio_sandbox/local_backend.py"
+    docker_caps = set(re.findall(r"--cap-add=([A-Z0-9_]+)", local_backend.read_text(encoding="utf-8")))
+    spec = provisioner_module.k8s_client.ApiClient().sanitize_for_serialization(provisioner_module._build_pod("sandbox-1", "thread-1"))["spec"]
+    sandbox = next(container for container in spec["containers"] if container["name"] == "sandbox")
+    pod_caps = set(sandbox["securityContext"]["capabilities"]["add"])
+
+    assert docker_caps, "no --cap-add flags found in local_backend.py; update this guard's extraction"
+    assert pod_caps == docker_caps, f"provisioner allowlist {sorted(pod_caps)} drifted from local Docker allowlist {sorted(docker_caps)}"
+
+
 @pytest.mark.parametrize("port", ["1", "80", "1023"])
 def test_low_sandbox_container_port_propagates_and_lowers_the_port_floor(monkeypatch, request, port):
     """A low port reaches every consumer, and the Pod can bind it without NET_BIND_SERVICE."""
