@@ -440,13 +440,22 @@ def _is_readable_non_utf8(file_path: str) -> bool:
     return False
 
 
+_CONSOLE_ESCAPES = str.maketrans({"\r": r"\r", "\n": r"\n"})
+
+
+def _console_text(text: str) -> str:
+    return text.translate(_CONSOLE_ESCAPES)
+
+
 def action_inspect(con: duckdb.DuckDBPyConnection, table_map: dict[str, str]) -> str:
     """Inspect the schema of all loaded tables."""
     output_parts = []
 
     for original_name, table_name in table_map.items():
         output_parts.append(f"\n{'=' * 60}")
-        output_parts.append(f'Table: {original_name} (SQL name: "{table_name}")')
+        output_parts.append(
+            f'Table: {_console_text(original_name)} (SQL name: "{_console_text(table_name)}")'
+        )
         output_parts.append(f"{'=' * 60}")
 
         # Get row count
@@ -462,7 +471,7 @@ def action_inspect(con: duckdb.DuckDBPyConnection, table_map: dict[str, str]) ->
         output_parts.append(f"{'-' * 30} {'-' * 15} {'-' * 8}")
         for col in columns:
             col_name, col_type, nullable = col[0], col[1], col[2]
-            output_parts.append(f"{col_name:<30} {col_type:<15} {nullable}")
+            output_parts.append(f"{_console_text(col_name):<30} {col_type:<15} {nullable}")
 
         # Get non-null counts per column
         col_names = [col[0] for col in columns]
@@ -476,7 +485,7 @@ def action_inspect(con: duckdb.DuckDBPyConnection, table_map: dict[str, str]) ->
             non_null_counts = con.execute(non_null_sql).fetchone()
             output_parts.append("\nNon-null counts:")
             for i, c in enumerate(col_names):
-                output_parts.append(f"  {c}: {non_null_counts[i]} / {row_count}")
+                output_parts.append(f"  {_console_text(c)}: {non_null_counts[i]} / {row_count}")
         except Exception:
             pass
 
@@ -491,7 +500,7 @@ def action_inspect(con: duckdb.DuckDBPyConnection, table_map: dict[str, str]) ->
             sample = con.execute(
                 f"SELECT * FROM {_quote_identifier(table_name)} LIMIT 5"
             ).fetchall()
-            header = [col[0] for col in columns]
+            header = [_console_text(col[0]) for col in columns]
             output_parts.append("  " + " | ".join(header))
             for row in sample:
                 output_parts.append("  " + " | ".join(str(v) for v in row))
@@ -554,10 +563,9 @@ def _format_table(columns: list[str], rows: list[tuple]) -> str:
         return msg
 
     # Keep each console row on one line and measure the visible escapes.
-    escapes = str.maketrans({"\r": r"\r", "\n": r"\n"})
-    columns = [str(c).translate(escapes) for c in columns]
+    columns = [_console_text(str(c)) for c in columns]
     rows = [
-        ["NULL" if v is None else _text_cell(v).translate(escapes) for v in row]
+        ["NULL" if v is None else _console_text(_text_cell(v)) for v in row]
         for row in rows
     ]
 

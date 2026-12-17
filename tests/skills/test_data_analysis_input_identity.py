@@ -323,6 +323,21 @@ def test_inspect_and_summary_handle_quoted_headers(analysis, tmp_path):
         assert "    Alice: 2 (66.7%)" in summary
 
 
+@pytest.mark.parametrize("fallback", [False, True])
+def test_inspect_keeps_multiline_names_on_one_line(analysis, monkeypatch, fallback):
+    if fallback:
+        monkeypatch.delattr(duckdb.DuckDBPyConnection, "fetchdf")
+
+    with duckdb.connect() as con:
+        con.execute('CREATE TABLE sales AS SELECT 42 AS "net\namount"')
+        lines = analysis["action_inspect"](con, {"Q1\rsales": "sales"}).splitlines()
+
+    assert r'Table: Q1\rsales (SQL name: "sales")' in lines
+    assert r"  net\namount: 1 / 1" in lines
+    assert any(line.startswith(r"net\namount") and "INTEGER" in line for line in lines)
+    assert lines[lines.index("Sample data (first 5 rows):") + 1].strip() == r"net\namount"
+
+
 def test_excel_paths_and_sheet_names_are_bound_as_values(analysis, tmp_path):
     extension_dir = os.environ.get("DEERFLOW_TEST_SPATIAL_DIRECTORY")
     if not extension_dir:
