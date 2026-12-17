@@ -1583,7 +1583,7 @@ class SubagentExecutor:
             if reason in SUBAGENT_STOP_REASON_VALUES and (priority := stop_reason_priority(reason)) > selected_priority:
                 selected = reason
                 selected_priority = priority
-        # A normal graph exit has a definitive response. Keep run-level
+        # Inspect the latest response even if the graph ran out of steps. Keep run-level
         # guards authoritative and discard stale provider stamps and caches.
         if final_state is not None and selected_priority <= stop_reason_priority("safety_capped"):
             terminal = _terminal_provider_cap(final_state)
@@ -2309,7 +2309,7 @@ class SubagentExecutor:
             logger.warning(f"[trace={self.trace_id}] Subagent {self.config.name} reached max_turns={max_turns} (GraphRecursionError); recovering partial result")
             records = collector.snapshot_records() if collector is not None else None
             tool_executed = collector.tool_executed() if collector is not None else False
-            stop_reason = self._consume_guard_stop_reason(execution_context) or "turn_capped"
+            stop_reason = self._consume_guard_stop_reason(execution_context, final_state) or "turn_capped"
 
             # A handled LLM provider failure (#4042) carries non-empty
             # user-facing text on its terminal ``AIMessage`` just like genuine

@@ -2572,15 +2572,9 @@ class TestAsyncExecutionPath:
         assert result.completed_at is not None
 
     @pytest.mark.anyio
-    async def test_aexecute_recursion_error_prefers_guard_stop_reason_over_turn_capped(self, classes, base_config, mock_agent, msg):
-        """If a guard (token budget / loop) already hard-stopped this run and
-        set its stop reason, and ``GraphRecursionError`` then trips on the next
-        super-step before the forced final answer lands, the exception handler
-        surfaces the guard's reason (the binding constraint) instead of blindly
-        falling back to ``turn_capped``. Keeps the exception path consistent
-        with the normal-completion path (both consult
-        ``_consume_guard_stop_reason``) and pops the reason so it is not
-        orphaned in the guard's bounded dict."""
+    @pytest.mark.parametrize(("cached_reason", "expected"), [("token_capped", "token_capped"), ("model_length_capped", "turn_capped")])
+    async def test_aexecute_recursion_error_checks_latest_response(self, classes, base_config, mock_agent, msg, cached_reason, expected):
+        """A run-level stop survives a later reply, but a prior response's length cap does not."""
         from langgraph.errors import GraphRecursionError
 
         SubagentStatus = classes["SubagentStatus"]
@@ -2590,20 +2584,18 @@ class TestAsyncExecutionPath:
 
         async def mock_astream(*args, **kwargs):
             yield partial_state
-            raise GraphRecursionError("Recursion limit reached after the token budget fired")
+            raise GraphRecursionError("Recursion limit reached after the latest reply")
 
         mock_agent.astream = mock_astream
 
         executor = _make_executor(classes, base_config)
-        # A guard fired earlier this run and stamped token_capped.
-        executor._stop_reason_middlewares = [SimpleNamespace(consume_stop_reason=lambda _run_id: "token_capped")]
+        executor._stop_reason_middlewares = [SimpleNamespace(consume_stop_reason=lambda _run_id: cached_reason)]
 
         with patch.object(executor, "_create_agent", return_value=mock_agent):
             result = await executor._aexecute("Task")
 
         assert result.status == SubagentStatus.COMPLETED
-        # Guard reason wins; not the turn_capped fallback.
-        assert result.stop_reason == "token_capped"
+        assert result.stop_reason == expected
         assert result.result == "Found 3 of 5 sources; still working"
 
     @pytest.mark.anyio
