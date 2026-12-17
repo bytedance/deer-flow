@@ -278,6 +278,7 @@ def test_view_image_sanitizes_read_errors(tmp_path: Path, monkeypatch: pytest.Mo
     assert str(image_path) not in message
     assert str(Path(thread_data["uploads_path"])) not in message
     assert "/mnt/user-data/uploads/sample.png" in message
+    assert result.update["messages"][0].status == "error"
     assert "viewed_images" not in result.update
 
 
@@ -480,8 +481,10 @@ def test_view_image_keeps_remote_custom_mount_virtual_when_host_path_exists(tmp_
 
 
 def test_view_image_fails_closed_for_missing_remote_sandbox_custom_mount(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """When a remote sandbox handle is missing, custom mounts must not fall back to the Gateway host."""
+    """When a missing remote sandbox cannot be recovered, custom mounts must not fall back to the Gateway host."""
     from deerflow.config.sandbox_config import SandboxConfig, VolumeMountConfig
+    from deerflow.sandbox.exceptions import SandboxRuntimeError
+    from deerflow.sandbox.sandbox_provider import SandboxProvider, reset_sandbox_provider, set_sandbox_provider
 
     thread_data = _make_thread_data(tmp_path)
     media_dir = tmp_path / "media"
@@ -494,20 +497,44 @@ def test_view_image_fails_closed_for_missing_remote_sandbox_custom_mount(tmp_pat
         "deerflow.config.get_app_config",
         lambda: SimpleNamespace(sandbox=SandboxConfig(use="deerflow.community.aio_sandbox:AioSandboxProvider", mounts=mounts)),
     )
-    monkeypatch.setattr("deerflow.sandbox.sandbox_provider.get_sandbox_provider", lambda: SimpleNamespace(get=lambda sid: None))
 
-    runtime = SimpleNamespace(
-        state={"thread_data": thread_data, "sandbox": {"sandbox_id": "remote-missing"}},
-        context={"thread_id": "thread-1"},
-        config={},
-    )
-    result = view_image_tool.func(
-        runtime=runtime,
-        image_path="/mnt/media/photo.png",
-        tool_call_id="tc-remote-missing",
-    )
+    def _fail_host_resolution(_path: str) -> str:
+        raise AssertionError("missing remote sandbox must not resolve the Gateway host custom mount")
 
-    assert "Image file not found" in _message_content(result)
+    monkeypatch.setattr("deerflow.sandbox.tools.resolve_and_validate_custom_mount_path", _fail_host_resolution)
+    acquire_calls: list[str | None] = []
+
+    class _FailingRecoveryProvider(SandboxProvider):
+        def acquire(self, thread_id: str | None = None, *, user_id: str | None = None) -> str:
+            acquire_calls.append(thread_id)
+            raise SandboxRuntimeError("remote recovery failed")
+
+        def get(self, sandbox_id: str):
+            return None
+
+        def release(self, sandbox_id: str) -> None:
+            pass
+
+    set_sandbox_provider(_FailingRecoveryProvider())
+    try:
+        runtime = SimpleNamespace(
+            state={"thread_data": thread_data, "sandbox": {"sandbox_id": "remote-missing"}},
+            context={"thread_id": "thread-1", "user_id": "user-1"},
+            config={},
+        )
+        result = view_image_tool.func(
+            runtime=runtime,
+            image_path="/mnt/media/photo.png",
+            tool_call_id="tc-remote-missing",
+        )
+    finally:
+        reset_sandbox_provider()
+
+    message = result.update["messages"][0]
+    assert message.status == "error"
+    assert "remote recovery failed" in message.content
+    assert acquire_calls == ["thread-1"]
+    assert "sandbox" not in result.update
     assert "viewed_images" not in result.update
 
 
@@ -630,14 +657,21 @@ def test_view_image_sanitizes_custom_mount_read_errors(tmp_path: Path, monkeypat
     assert str(media_dir) not in message
     assert str(media_dir.resolve()) not in message
     assert "/mnt/superagent-media/photo.png" in message
+    assert result.update["messages"][0].status == "error"
     assert "viewed_images" not in result.update
 
 
-def _make_stub_remote_sandbox(sandbox_id: str, downloads: list[str]):
+def _make_stub_remote_sandbox(
+    sandbox_id: str,
+    downloads: list[str],
+    *,
+    files: dict[str, bytes] | None = None,
+    download_error: Exception | None = None,
+):
     from deerflow.sandbox.sandbox import Sandbox
 
     class _StubRemoteSandbox(Sandbox):
-        def execute_command(self, command: str) -> str:
+        def execute_command(self, command: str, env: dict[str, str] | None = None, timeout: float | None = None) -> str:
             raise NotImplementedError
 
         def list_dir(self, path: str, max_depth: int = 2) -> list[str]:
@@ -649,7 +683,7 @@ def _make_stub_remote_sandbox(sandbox_id: str, downloads: list[str]):
         def grep(self, path: str, pattern: str, *, glob: str | None = None, literal: bool = False, case_sensitive: bool = False, max_results: int = 100):
             raise NotImplementedError
 
-        def read_file(self, path: str) -> str:
+        def read_file(self, path: str, start_line: int | None = None, end_line: int | None = None) -> str:
             raise NotImplementedError
 
         def write_file(self, path: str, content: str, append: bool = False) -> None:
@@ -660,6 +694,12 @@ def _make_stub_remote_sandbox(sandbox_id: str, downloads: list[str]):
 
         def download_file(self, path: str, *, max_bytes: int | None = None) -> bytes:
             downloads.append(path)
+            if download_error is not None:
+                raise download_error
+            if files is not None:
+                if path not in files:
+                    raise FileNotFoundError(path)
+                return files[path]
             return PNG_BYTES
 
     return _StubRemoteSandbox(sandbox_id)
@@ -872,7 +912,7 @@ def test_deerflow_client_first_call_view_image_on_remote_custom_mount_reaches_mo
     monkeypatch.setattr("deerflow.config.get_app_config", lambda: app_config)
     monkeypatch.setattr("deerflow.config.app_config.get_app_config", lambda: app_config)
     monkeypatch.setattr("deerflow.client.get_app_config", lambda: app_config)
-    monkeypatch.setattr("deerflow.config.paths.get_paths", lambda: paths)
+    monkeypatch.setattr("deerflow.config.paths._paths", paths)
     monkeypatch.setattr("deerflow.sandbox.tools._get_custom_mounts", lambda: [])
     monkeypatch.setattr("deerflow.storage.manager.get_blob_storage_config", lambda: BlobStorageConfig(enabled=False))
     monkeypatch.setattr("deerflow.storage.get_blob_store_if_enabled", lambda: None)
@@ -937,3 +977,519 @@ def test_deerflow_client_first_call_view_image_on_remote_custom_mount_reaches_mo
     injected_blocks = model_inputs[-1][-1].content
     expected_url = "data:image/png;base64," + base64.b64encode(PNG_BYTES).decode("ascii")
     assert [b["image_url"]["url"] for b in injected_blocks if isinstance(b, dict) and b.get("type") == "image_url"] == [expected_url]
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("use_async", [False, True], ids=["sync", "async"])
+async def test_view_image_first_call_uploads_stays_local_with_remote_provider(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    use_async: bool,
+) -> None:
+    """First-call view_image on /mnt/user-data/uploads must read thread-local files without acquiring a remote sandbox."""
+    from deerflow.config.sandbox_config import SandboxConfig
+    from deerflow.sandbox.sandbox_provider import SandboxProvider, reset_sandbox_provider, set_sandbox_provider
+
+    thread_data = _make_thread_data(tmp_path)
+    uploaded = Path(thread_data["uploads_path"]) / "uploaded.png"
+    uploaded.write_bytes(PNG_BYTES)
+
+    monkeypatch.setattr(
+        "deerflow.config.get_app_config",
+        lambda: SimpleNamespace(sandbox=SandboxConfig(use="deerflow.community.aio_sandbox:AioSandboxProvider")),
+    )
+    monkeypatch.setattr("deerflow.storage.get_blob_store_if_enabled", lambda: None)
+
+    acquire_calls: list[str | None] = []
+    downloads: list[str] = []
+
+    class _RemoteWithoutSharedUploads(SandboxProvider):
+        def __init__(self) -> None:
+            self._sandbox = _make_stub_remote_sandbox("remote-no-uploads", downloads, download_error=FileNotFoundError("not synced"))
+
+        def acquire(self, thread_id: str | None = None, *, user_id: str | None = None) -> str:
+            acquire_calls.append(thread_id)
+            return self._sandbox.id
+
+        async def acquire_async(self, thread_id: str | None = None, *, user_id: str | None = None) -> str:
+            acquire_calls.append(thread_id)
+            return self._sandbox.id
+
+        def get(self, sandbox_id: str):
+            return self._sandbox if sandbox_id == self._sandbox.id else None
+
+        def release(self, sandbox_id: str) -> None:
+            pass
+
+    set_sandbox_provider(_RemoteWithoutSharedUploads())
+    try:
+        runtime = _make_runtime(thread_data)
+        if use_async:
+            result = await view_image_tool.coroutine(
+                runtime=runtime,
+                image_path="/mnt/user-data/uploads/uploaded.png",
+                tool_call_id="tc-upload-first-async",
+            )
+        else:
+            result = view_image_tool.func(
+                runtime=runtime,
+                image_path="/mnt/user-data/uploads/uploaded.png",
+                tool_call_id="tc-upload-first-sync",
+            )
+    finally:
+        reset_sandbox_provider()
+
+    assert _message_content(result) == "Successfully read image"
+    assert acquire_calls == []
+    assert downloads == []
+    assert "sandbox" not in result.update
+    viewed = result.update["viewed_images"]["/mnt/user-data/uploads/uploaded.png"]
+    assert viewed["actual_path"] == str(uploaded)
+    assert "source_sandbox_id" not in viewed
+
+
+def test_deerflow_client_upload_files_first_call_view_image_reaches_model_with_remote_provider(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Embedded upload_files() followed by first-call view_image delivers the PNG to the model even when a remote provider has no copy."""
+    from langchain_core.language_models.fake_chat_models import FakeMessagesListChatModel
+    from langchain_core.messages import AIMessage
+
+    from deerflow.client import DeerFlowClient
+    from deerflow.config.app_config import AppConfig
+    from deerflow.config.blob_storage_config import BlobStorageConfig
+    from deerflow.config.database_config import DatabaseConfig
+    from deerflow.config.model_config import ModelConfig
+    from deerflow.config.paths import Paths
+    from deerflow.config.sandbox_config import SandboxConfig
+    from deerflow.sandbox.sandbox_provider import SandboxProvider, reset_sandbox_provider, set_sandbox_provider
+
+    app_config = AppConfig(
+        models=[
+            ModelConfig(
+                name="vision-model",
+                display_name="Vision Model",
+                use="langchain_openai:ChatOpenAI",
+                model="vision-model",
+                supports_vision=True,
+                supports_thinking=False,
+            )
+        ],
+        sandbox=SandboxConfig(use="deerflow.community.aio_sandbox:AioSandboxProvider"),
+        database=DatabaseConfig(backend="memory"),
+    )
+    paths = Paths(tmp_path / "deerflow-home")
+    monkeypatch.setattr("deerflow.config.get_app_config", lambda: app_config)
+    monkeypatch.setattr("deerflow.config.app_config.get_app_config", lambda: app_config)
+    monkeypatch.setattr("deerflow.client.get_app_config", lambda: app_config)
+    monkeypatch.setattr("deerflow.config.paths._paths", paths)
+    monkeypatch.setattr("deerflow.storage.manager.get_blob_storage_config", lambda: BlobStorageConfig(enabled=False))
+    monkeypatch.setattr("deerflow.storage.get_blob_store_if_enabled", lambda: None)
+    monkeypatch.setattr("deerflow.client.get_enabled_skills_for_config", lambda *args, **kwargs: [])
+    monkeypatch.setattr("deerflow.runtime.checkpointer.get_checkpointer", lambda: None)
+
+    acquire_calls: list[str | None] = []
+    downloads: list[str] = []
+    model_inputs: list[list] = []
+
+    class _RemoteWithoutUploadsProvider(SandboxProvider):
+        def __init__(self) -> None:
+            self._sandbox = _make_stub_remote_sandbox("remote-missing-upload", downloads, download_error=FileNotFoundError("not in remote"))
+
+        def acquire(self, thread_id: str | None = None, *, user_id: str | None = None) -> str:
+            acquire_calls.append(thread_id)
+            return self._sandbox.id
+
+        def get(self, sandbox_id: str):
+            return self._sandbox if sandbox_id == self._sandbox.id else None
+
+        def release(self, sandbox_id: str) -> None:
+            pass
+
+    class _RecordingVisionModel(FakeMessagesListChatModel):
+        def bind_tools(self, tools, **kwargs):
+            return self
+
+        def _generate(self, messages, *args, **kwargs):
+            model_inputs.append(list(messages))
+            return super()._generate(messages, *args, **kwargs)
+
+    src_png = tmp_path / "diagram.png"
+    src_png.write_bytes(PNG_BYTES)
+    fake_model = _RecordingVisionModel(
+        responses=[
+            AIMessage(
+                content="",
+                tool_calls=[{"name": "view_image", "args": {"image_path": "/mnt/user-data/uploads/diagram.png"}, "id": "call-upload-1"}],
+            ),
+            AIMessage(content="Saw uploaded diagram."),
+        ]
+    )
+    monkeypatch.setattr("deerflow.client.create_chat_model", lambda **kwargs: fake_model)
+
+    set_sandbox_provider(_RemoteWithoutUploadsProvider())
+    try:
+        client = DeerFlowClient(
+            model_name="vision-model",
+            thinking_enabled=False,
+            system_prompt="You are a vision test assistant.",
+            interaction_mode="autonomous",
+        )
+        upload_res = client.upload_files("thread-upload-first", [str(src_png)])
+        assert upload_res["success"] is True
+        answer = client.chat("Inspect /mnt/user-data/uploads/diagram.png", thread_id="thread-upload-first")
+    finally:
+        reset_sandbox_provider()
+
+    assert answer == "Saw uploaded diagram."
+    assert acquire_calls == []
+    assert downloads == []
+    assert len(model_inputs) == 2
+    injected_blocks = model_inputs[-1][-1].content
+    expected_url = "data:image/png;base64," + base64.b64encode(PNG_BYTES).decode("ascii")
+    assert [b["image_url"]["url"] for b in injected_blocks if isinstance(b, dict) and b.get("type") == "image_url"] == [expected_url]
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("use_async", [False, True], ids=["sync", "async"])
+@pytest.mark.parametrize("reacquired_id", ["remote-warm-1", "remote-replacement-2"], ids=["same-id", "replacement-id"])
+async def test_view_image_reacquires_remote_sandbox_when_checkpointed_handle_missing(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    use_async: bool,
+    reacquired_id: str,
+) -> None:
+    """When a checkpointed remote sandbox ID has no live handle (e.g. warm-pooled), custom-mount view_image reacquires it."""
+    from langgraph.types import Overwrite
+
+    from deerflow.config.sandbox_config import SandboxConfig, VolumeMountConfig
+    from deerflow.sandbox.sandbox_provider import SandboxProvider, reset_sandbox_provider, set_sandbox_provider
+
+    thread_data = _make_thread_data(tmp_path)
+    decoy_dir = tmp_path / "gateway-host-decoy"
+    decoy_dir.mkdir()
+    (decoy_dir / "photo.png").write_bytes(GIF_BYTES)
+
+    mounts = [VolumeMountConfig(host_path=str(decoy_dir), container_path="/mnt/remote-media", read_only=True)]
+    monkeypatch.setattr("deerflow.sandbox.tools._get_custom_mounts", lambda: mounts)
+    monkeypatch.setattr(
+        "deerflow.config.get_app_config",
+        lambda: SimpleNamespace(sandbox=SandboxConfig(use="deerflow.community.aio_sandbox:AioSandboxProvider", mounts=mounts)),
+    )
+    monkeypatch.setattr("deerflow.storage.get_blob_store_if_enabled", lambda: None)
+
+    downloads: list[str] = []
+    acquire_calls: list[tuple[str, str | None, str | None]] = []
+
+    class _WarmPoolProvider(SandboxProvider):
+        def __init__(self) -> None:
+            self._active = None
+
+        def acquire(self, thread_id: str | None = None, *, user_id: str | None = None) -> str:
+            acquire_calls.append(("sync", thread_id, user_id))
+            self._active = _make_stub_remote_sandbox(reacquired_id, downloads)
+            return self._active.id
+
+        async def acquire_async(self, thread_id: str | None = None, *, user_id: str | None = None) -> str:
+            acquire_calls.append(("async", thread_id, user_id))
+            self._active = _make_stub_remote_sandbox(reacquired_id, downloads)
+            return self._active.id
+
+        def get(self, sandbox_id: str):
+            return self._active if self._active is not None and sandbox_id == self._active.id else None
+
+        def release(self, sandbox_id: str) -> None:
+            self._active = None
+
+    set_sandbox_provider(_WarmPoolProvider())
+    try:
+        runtime = SimpleNamespace(
+            state={"thread_data": thread_data, "sandbox": {"sandbox_id": "remote-warm-1"}},
+            context={"thread_id": "thread-1", "user_id": "user-1"},
+            config={},
+        )
+        if use_async:
+            result = await view_image_tool.coroutine(
+                runtime=runtime,
+                image_path="/mnt/remote-media/photo.png",
+                tool_call_id="tc-reacquire-async",
+            )
+        else:
+            result = view_image_tool.func(
+                runtime=runtime,
+                image_path="/mnt/remote-media/photo.png",
+                tool_call_id="tc-reacquire-sync",
+            )
+    finally:
+        reset_sandbox_provider()
+
+    assert _message_content(result) == "Successfully read image"
+    assert acquire_calls == [("async" if use_async else "sync", "thread-1", "user-1")]
+    assert downloads == ["/mnt/remote-media/photo.png"]
+    assert runtime.state["sandbox"] == {"sandbox_id": reacquired_id}
+    if reacquired_id == "remote-warm-1":
+        assert result.update["sandbox"] == {"sandbox_id": reacquired_id}
+    else:
+        assert isinstance(result.update["sandbox"], Overwrite)
+        assert result.update["sandbox"].value == {"sandbox_id": reacquired_id}
+    viewed = result.update["viewed_images"]["/mnt/remote-media/photo.png"]
+    assert viewed["source_sandbox_id"] == reacquired_id
+    assert viewed["actual_path"] == ""
+    assert viewed["mime_type"] == "image/png"
+
+
+def test_deerflow_client_two_turn_view_image_reacquires_after_warm_pool_release(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Across two checkpointed turns with a warm-pool-dropping provider, the second custom-mount image reacquires remotely and never reads the Gateway host decoy."""
+    from langchain_core.language_models.fake_chat_models import FakeMessagesListChatModel
+    from langchain_core.messages import AIMessage
+    from langgraph.checkpoint.memory import InMemorySaver
+
+    from deerflow.client import DeerFlowClient
+    from deerflow.config.app_config import AppConfig
+    from deerflow.config.blob_storage_config import BlobStorageConfig
+    from deerflow.config.database_config import DatabaseConfig
+    from deerflow.config.model_config import ModelConfig
+    from deerflow.config.paths import Paths
+    from deerflow.config.sandbox_config import SandboxConfig, VolumeMountConfig
+    from deerflow.sandbox.sandbox_provider import SandboxProvider, reset_sandbox_provider, set_sandbox_provider
+
+    # Gateway host directory contains decoy files that must NEVER be opened.
+    decoy_dir = tmp_path / "gateway-host-media"
+    decoy_dir.mkdir()
+    decoy_png = b"\x89PNG\r\n\x1a\n" + b"DECOY-HOST-IMAGE"
+    (decoy_dir / "img1.png").write_bytes(decoy_png)
+    (decoy_dir / "img2.png").write_bytes(decoy_png)
+
+    # Distinct valid PNG payloads served only by the remote sandbox.
+    remote_img1 = PNG_BYTES
+    remote_img2 = base64.b64decode("iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAYAAABytg0kAAAAEklEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==")
+
+    mounts = [VolumeMountConfig(host_path=str(decoy_dir), container_path="/mnt/remote-media", read_only=True)]
+    app_config = AppConfig(
+        models=[
+            ModelConfig(
+                name="vision-model",
+                display_name="Vision Model",
+                use="langchain_openai:ChatOpenAI",
+                model="vision-model",
+                supports_vision=True,
+                supports_thinking=False,
+            )
+        ],
+        sandbox=SandboxConfig(use="deerflow.community.aio_sandbox:AioSandboxProvider", mounts=mounts),
+        database=DatabaseConfig(backend="memory"),
+    )
+    paths = Paths(tmp_path / "deerflow-home")
+    monkeypatch.setattr("deerflow.config.get_app_config", lambda: app_config)
+    monkeypatch.setattr("deerflow.config.app_config.get_app_config", lambda: app_config)
+    monkeypatch.setattr("deerflow.client.get_app_config", lambda: app_config)
+    monkeypatch.setattr("deerflow.config.paths._paths", paths)
+    monkeypatch.setattr("deerflow.sandbox.tools._get_custom_mounts", lambda: mounts)
+    monkeypatch.setattr("deerflow.storage.manager.get_blob_storage_config", lambda: BlobStorageConfig(enabled=False))
+    monkeypatch.setattr("deerflow.storage.get_blob_store_if_enabled", lambda: None)
+    monkeypatch.setattr("deerflow.client.get_enabled_skills_for_config", lambda *args, **kwargs: [])
+
+    original_open = open
+
+    def _forbid_decoy_open(file, *args, **kwargs):
+        if isinstance(file, (str, os.PathLike)) and Path(file).resolve().is_relative_to(decoy_dir.resolve()):
+            raise AssertionError(f"Gateway host decoy file must not be read: {file}")
+        return original_open(file, *args, **kwargs)
+
+    monkeypatch.setattr("builtins.open", _forbid_decoy_open)
+
+    acquired: list[str | None] = []
+    released: list[str] = []
+    downloads: list[str] = []
+    model_inputs: list[list] = []
+    remote_files = {
+        "/mnt/remote-media/img1.png": remote_img1,
+        "/mnt/remote-media/img2.png": remote_img2,
+    }
+
+    class _WarmPoolDroppingProvider(SandboxProvider):
+        def __init__(self) -> None:
+            self._active = None
+
+        def acquire(self, thread_id: str | None = None, *, user_id: str | None = None) -> str:
+            acquired.append(thread_id)
+            self._active = _make_stub_remote_sandbox("remote-warm-id", downloads, files=remote_files)
+            return self._active.id
+
+        def get(self, sandbox_id: str):
+            return self._active if self._active is not None and sandbox_id == self._active.id else None
+
+        def release(self, sandbox_id: str) -> None:
+            released.append(sandbox_id)
+            self._active = None
+
+    class _RecordingVisionModel(FakeMessagesListChatModel):
+        def bind_tools(self, tools, **kwargs):
+            return self
+
+        def _generate(self, messages, *args, **kwargs):
+            model_inputs.append(list(messages))
+            return super()._generate(messages, *args, **kwargs)
+
+    fake_model = _RecordingVisionModel(
+        responses=[
+            AIMessage(content="", tool_calls=[{"name": "view_image", "args": {"image_path": "/mnt/remote-media/img1.png"}, "id": "call-img-1"}]),
+            AIMessage(content="First image seen."),
+            AIMessage(content="", tool_calls=[{"name": "view_image", "args": {"image_path": "/mnt/remote-media/img2.png"}, "id": "call-img-2"}]),
+            AIMessage(content="Second image seen."),
+        ]
+    )
+    monkeypatch.setattr("deerflow.client.create_chat_model", lambda **kwargs: fake_model)
+
+    set_sandbox_provider(_WarmPoolDroppingProvider())
+    try:
+        client = DeerFlowClient(
+            checkpointer=InMemorySaver(),
+            model_name="vision-model",
+            thinking_enabled=False,
+            system_prompt="You are a vision test assistant.",
+            interaction_mode="autonomous",
+        )
+        ans1 = client.chat("Inspect /mnt/remote-media/img1.png", thread_id="thread-warm-pool")
+        ans2 = client.chat("Now inspect /mnt/remote-media/img2.png", thread_id="thread-warm-pool")
+    finally:
+        reset_sandbox_provider()
+
+    assert ans1 == "First image seen."
+    assert ans2 == "Second image seen."
+    assert acquired == ["thread-warm-pool", "thread-warm-pool"]
+    assert released == ["remote-warm-id", "remote-warm-id"]
+    assert "/mnt/remote-media/img2.png" in downloads
+
+    expected_img2_url = "data:image/png;base64," + base64.b64encode(remote_img2).decode("ascii")
+    second_turn_blocks = model_inputs[-1][-1].content
+    second_turn_urls = [b["image_url"]["url"] for b in second_turn_blocks if isinstance(b, dict) and b.get("type") == "image_url"]
+    assert expected_img2_url in second_turn_urls
+
+
+def test_view_image_remote_download_error_marks_tool_message_status_error(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A failing remote sandbox download_file must set status='error' on the returned ToolMessage."""
+    from deerflow.config.sandbox_config import SandboxConfig, VolumeMountConfig
+
+    thread_data = _make_thread_data(tmp_path)
+    mounts = [VolumeMountConfig(host_path="/nonexistent/docker-host/media", container_path="/mnt/remote-media", read_only=True)]
+    monkeypatch.setattr("deerflow.sandbox.tools._get_custom_mounts", lambda: [])
+    monkeypatch.setattr(
+        "deerflow.config.get_app_config",
+        lambda: SimpleNamespace(sandbox=SandboxConfig(use="deerflow.community.aio_sandbox:AioSandboxProvider", mounts=mounts)),
+    )
+
+    downloads: list[str] = []
+    remote = _make_stub_remote_sandbox("remote-err-1", downloads, download_error=OSError("remote download unavailable"))
+    monkeypatch.setattr("deerflow.sandbox.sandbox_provider.get_sandbox_provider", lambda: SimpleNamespace(get=lambda sid: remote if sid == "remote-err-1" else None))
+
+    runtime = SimpleNamespace(
+        state={"thread_data": thread_data, "sandbox": {"sandbox_id": "remote-err-1"}},
+        context={"thread_id": "thread-1"},
+        config={},
+    )
+    result = view_image_tool.func(
+        runtime=runtime,
+        image_path="/mnt/remote-media/photo.png",
+        tool_call_id="tc-remote-oserror",
+    )
+
+    msg = result.update["messages"][0]
+    assert msg.status == "error"
+    assert "Error reading image file: OSError: remote download unavailable" in msg.content
+    assert "viewed_images" not in result.update
+
+
+def test_deerflow_client_stream_marks_failed_remote_image_download_as_error(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """DeerFlowClient.stream() must emit status='error' on messages-tuple tool events when remote download_file raises OSError."""
+    from langchain_core.language_models.fake_chat_models import FakeMessagesListChatModel
+    from langchain_core.messages import AIMessage
+
+    from deerflow.client import DeerFlowClient
+    from deerflow.config.app_config import AppConfig
+    from deerflow.config.blob_storage_config import BlobStorageConfig
+    from deerflow.config.database_config import DatabaseConfig
+    from deerflow.config.model_config import ModelConfig
+    from deerflow.config.paths import Paths
+    from deerflow.config.sandbox_config import SandboxConfig, VolumeMountConfig
+    from deerflow.sandbox.sandbox_provider import SandboxProvider, reset_sandbox_provider, set_sandbox_provider
+
+    mounts = [VolumeMountConfig(host_path="/nonexistent/docker-host/media", container_path="/mnt/remote-media", read_only=True)]
+    app_config = AppConfig(
+        models=[
+            ModelConfig(
+                name="vision-model",
+                display_name="Vision Model",
+                use="langchain_openai:ChatOpenAI",
+                model="vision-model",
+                supports_vision=True,
+                supports_thinking=False,
+            )
+        ],
+        sandbox=SandboxConfig(use="deerflow.community.aio_sandbox:AioSandboxProvider", mounts=mounts),
+        database=DatabaseConfig(backend="memory"),
+    )
+    paths = Paths(tmp_path / "deerflow-home")
+    monkeypatch.setattr("deerflow.config.get_app_config", lambda: app_config)
+    monkeypatch.setattr("deerflow.config.app_config.get_app_config", lambda: app_config)
+    monkeypatch.setattr("deerflow.client.get_app_config", lambda: app_config)
+    monkeypatch.setattr("deerflow.config.paths._paths", paths)
+    monkeypatch.setattr("deerflow.sandbox.tools._get_custom_mounts", lambda: [])
+    monkeypatch.setattr("deerflow.storage.manager.get_blob_storage_config", lambda: BlobStorageConfig(enabled=False))
+    monkeypatch.setattr("deerflow.storage.get_blob_store_if_enabled", lambda: None)
+    monkeypatch.setattr("deerflow.client.get_enabled_skills_for_config", lambda *args, **kwargs: [])
+    monkeypatch.setattr("deerflow.runtime.checkpointer.get_checkpointer", lambda: None)
+
+    downloads: list[str] = []
+
+    class _FailingDownloadProvider(SandboxProvider):
+        def __init__(self) -> None:
+            self._sandbox = _make_stub_remote_sandbox("remote-err-stream", downloads, download_error=OSError("remote download unavailable"))
+
+        def acquire(self, thread_id: str | None = None, *, user_id: str | None = None) -> str:
+            return self._sandbox.id
+
+        def get(self, sandbox_id: str):
+            return self._sandbox if sandbox_id == self._sandbox.id else None
+
+        def release(self, sandbox_id: str) -> None:
+            pass
+
+    class _VisionModel(FakeMessagesListChatModel):
+        def bind_tools(self, tools, **kwargs):
+            return self
+
+    fake_model = _VisionModel(
+        responses=[
+            AIMessage(content="", tool_calls=[{"name": "view_image", "args": {"image_path": "/mnt/remote-media/photo.png"}, "id": "call-err-1"}]),
+            AIMessage(content="Could not read image."),
+        ]
+    )
+    monkeypatch.setattr("deerflow.client.create_chat_model", lambda **kwargs: fake_model)
+
+    set_sandbox_provider(_FailingDownloadProvider())
+    try:
+        client = DeerFlowClient(
+            model_name="vision-model",
+            thinking_enabled=False,
+            system_prompt="You are a vision test assistant.",
+            interaction_mode="autonomous",
+        )
+        events = list(client.stream("Inspect /mnt/remote-media/photo.png", thread_id="thread-download-err"))
+    finally:
+        reset_sandbox_provider()
+
+    tool_events = [e for e in events if e.type == "messages-tuple" and e.data.get("type") == "tool" and e.data.get("name") == "view_image"]
+    assert len(tool_events) == 1
+    assert tool_events[0].data["status"] == "error"
+    assert "Error reading image file: OSError: remote download unavailable" in tool_events[0].data["content"]

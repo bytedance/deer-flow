@@ -796,7 +796,7 @@ class DeerFlowClient:
         msg_status = getattr(msg, "status", None)
 
         status: str | None = meta_status if isinstance(meta_status, str) and meta_status else None
-        if status is None or (status == "success" and msg_status == "error"):
+        if msg_status == "error" or status is None:
             if isinstance(msg_status, str) and msg_status:
                 status = msg_status
         if status is not None:

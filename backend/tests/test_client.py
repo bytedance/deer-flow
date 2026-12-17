@@ -6229,8 +6229,9 @@ class TestToolMessageEventMetadata:
         assert event.data["status"] == "error"
         assert "exit_code" not in event.data
 
-    def test_artifact_exit_code_fallback_and_direct_error_precedence(self):
-        from deerflow.agents.middlewares.tool_result_meta import TOOL_META_KEY
+    @pytest.mark.parametrize("meta_status", ["success", "partial_success"])
+    def test_artifact_exit_code_fallback_and_direct_error_precedence(self, meta_status):
+        from deerflow.agents.middlewares.tool_result_meta import TOOL_META_KEY, normalize_tool_message
 
         msg = ToolMessage(
             content="not found",
@@ -6238,11 +6239,11 @@ class TestToolMessageEventMetadata:
             tool_call_id="tc-6",
             name="bash",
             status="error",
-            additional_kwargs={TOOL_META_KEY: {"status": "success"}},
+            additional_kwargs={TOOL_META_KEY: {"status": meta_status}},
             artifact={"exit_code": 127},
         )
 
-        event = DeerFlowClient._tool_message_event(msg)
+        event = DeerFlowClient._tool_message_event(normalize_tool_message(msg))
 
         assert event.data["status"] == "error"
         assert event.data["exit_code"] == 127

@@ -3869,6 +3869,39 @@ def test_raise_on_error_changes_release_policy_parameters() -> None:
     assert canonical_hash(default_mw.release_policy_parameters()) != canonical_hash(raising_mw.release_policy_parameters())
 
 
+def test_raise_on_error_advances_fallback_chain_before_raising() -> None:
+    from deerflow.models.fallbacks import ModelFallback
+
+    middleware = _build_middleware(retry_max_attempts=1)
+    middleware.raise_on_error = True
+    middleware.primary_model_name = "primary"
+    middleware.fallback_models = (ModelFallback("backup", _FallbackModel("backup")),)
+
+    seen: list[str] = []
+
+    def fallback_succeeds(request: _FallbackRequest) -> AIMessage:
+        seen.append(request.model.model_name)
+        if request.model.model_name == "primary":
+            raise FakeError("primary down", status_code=503)
+        return AIMessage(content="backup ok")
+
+    result = middleware.wrap_model_call(_FallbackRequest(model=_FallbackModel("primary"), runtime=SimpleNamespace(context={})), fallback_succeeds)
+    assert result.content == "backup ok"
+    assert seen == ["primary", "backup"]
+
+    seen.clear()
+    final_error = FakeError("backup down too", status_code=503)
+
+    def all_fail(request: _FallbackRequest) -> AIMessage:
+        seen.append(request.model.model_name)
+        raise final_error
+
+    with pytest.raises(FakeError) as exc_info:
+        middleware.wrap_model_call(_FallbackRequest(model=_FallbackModel("primary"), runtime=SimpleNamespace(context={})), all_fail)
+    assert exc_info.value is final_error
+    assert seen == ["primary", "backup"]
+
+
 # --- Model fallback chain ---------------------------------------------------
 
 
