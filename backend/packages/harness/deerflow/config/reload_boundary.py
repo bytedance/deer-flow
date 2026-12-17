@@ -49,6 +49,8 @@ STARTUP_ONLY_FIELDS: dict[str, str] = {
     "run_events": ("make_run_event_store() picks the run-event store backend (built-in or extension-provided) at startup and is frozen onto app.state.run_events_config to stay paired with the underlying event store."),
     "agent_storage": ("langgraph_runtime() validates agent_storage.backend against database.backend once at startup, and the db backend's synchronous SQLAlchemy engine is process-cached on first use; switching backend needs a restart."),
     "stream_bridge": ("make_stream_bridge() constructs the stream-bridge singleton once during startup."),
+    "stream_bridge.redis_mode": "make_stream_bridge() selects the Redis client and key layout at Gateway startup.",
+    "stream_bridge.redis_cluster_nodes": "make_stream_bridge() supplies discovery seeds when it constructs the Redis client.",
     "sandbox": ("get_sandbox_provider() caches the provider singleton (``_default_sandbox_provider``); a different ``sandbox.use`` class path only takes effect on next process start."),
     "sandbox.auto_restart": "AioSandboxProvider captures its cached-container liveness setting when the provider starts.",
     "skills.container_path": (

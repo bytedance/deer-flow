@@ -15,7 +15,8 @@ from uuid import uuid4
 
 try:
     from redis.asyncio import Redis
-    from redis.exceptions import RedisError, ResponseError
+    from redis.asyncio.cluster import ClusterNode, RedisCluster
+    from redis.exceptions import RedisClusterException, RedisError, ResponseError
 except ImportError:  # pragma: no cover - only hit when the optional extra is missing
     # ``redis`` is an optional extra (mirrors the ``postgres``/asyncpg path in
     # persistence/engine.py). This module is imported lazily from
@@ -30,6 +31,7 @@ except ImportError:  # pragma: no cover - only hit when the optional extra is mi
         "Or switch to stream_bridge.type: memory in config.yaml for single-process deployment."
     ) from None
 
+from ...config.redis_config import parse_cluster_node, validate_cluster_redis_url
 from ...utils.file_io import await_drained
 from ..keyed_lock import AsyncKeyedLockTable
 from .base import DEFAULT_HEARTBEAT_INTERVAL_SECONDS, END_SENTINEL, HEARTBEAT_SENTINEL, StreamBridge, StreamEvent, StreamGap, StreamItem, StreamProducerLeaseState
@@ -62,6 +64,14 @@ _PRODUCER_LEASE_START_TIMEOUT_SECONDS = 5.0
 _PRODUCER_LEASE_RELEASE_TIMEOUT_SECONDS = 5.0
 _PRODUCER_LEASE_RELEASE_RETRY_SECONDS = 0.05
 _PRODUCER_TRACKING_MIN_TTL_SECONDS = _PRODUCER_LEASE_SECONDS * 4
+# Async cluster pipelines cannot reliably transact XREAD across redis-py versions.
+# Keep the bounds and the non-blocking read in one operation on the stream's primary.
+_RETAINED_SNAPSHOT_SCRIPT = """
+local first = redis.call("xrange", KEYS[1], "-", "+", "COUNT", 1)
+local last = redis.call("xrevrange", KEYS[1], "+", "-", "COUNT", 1)
+local rows = redis.call("xread", "COUNT", ARGV[2], "STREAMS", KEYS[1], ARGV[1])
+return {first, last, rows or {}}
+"""
 _COMPARE_DELETE_SCRIPT = """
 if redis.call("get", KEYS[1]) == ARGV[1] then
   return redis.call("del", KEYS[1])
@@ -168,6 +178,11 @@ class _ProducerLease:
     discard_tracking_requested: bool = False
 
 
+def _parse_lua_entries(entries: list[Any]) -> list[Any]:
+    """EVAL returns flat field/value pairs instead of redis-py's stream mappings."""
+    return [(entry_id, dict(zip(fields[::2], fields[1::2], strict=True))) for entry_id, fields in entries]
+
+
 class RedisStreamBridge(StreamBridge):
     """Per-run stream bridge backed by Redis Streams.
 
@@ -190,7 +205,8 @@ class RedisStreamBridge(StreamBridge):
         stream_ttl_seconds: int | None = 86400,
         producer_lease_recovery_enabled: bool = False,
         legacy_end_scan_enabled: bool = True,
-        client: Redis | None = None,
+        cluster_nodes: list[str] | None = None,
+        client: Redis | RedisCluster | None = None,
     ) -> None:
         super().__init__(heartbeat_interval=heartbeat_interval)
         self._redis_url = redis_url
@@ -204,7 +220,16 @@ class RedisStreamBridge(StreamBridge):
         # Each live SSE subscriber holds one pooled connection blocked in
         # ``XREAD ... BLOCK`` for up to ``heartbeat_interval``. ``max_connections``
         # caps that pool; ``None`` keeps redis-py's effectively-unbounded default.
-        self._redis = client if client is not None else Redis.from_url(redis_url, decode_responses=True, max_connections=max_connections)
+        self._cluster = cluster_nodes is not None or isinstance(client, RedisCluster)
+        if client is not None:
+            self._redis = client
+        elif cluster_nodes is not None:
+            validate_cluster_redis_url(redis_url)  # The effective seed may come from the environment.
+            seeds = [ClusterNode(*parse_cluster_node(node)) for node in cluster_nodes]
+            options = {"max_connections": max_connections} if max_connections is not None else {}
+            self._redis = RedisCluster.from_url(redis_url, startup_nodes=seeds, decode_responses=True, **options)
+        else:
+            self._redis = Redis.from_url(redis_url, decode_responses=True, max_connections=max_connections)
         self._owns_client = client is None
         self.producer_lease_recovery_enabled = producer_lease_recovery_enabled
         self._producer_leases: dict[str, _ProducerLease] = {}
@@ -216,6 +241,9 @@ class RedisStreamBridge(StreamBridge):
         self._producer_setups_drained.set()
 
     def _stream_key(self, run_id: str) -> str:
+        # MGET and the lease, append and cleanup scripts must stay in one hash slot.
+        if self._cluster:
+            return f"{self._key_prefix}:{{{run_id}}}"
         return f"{self._key_prefix}:{run_id}"
 
     def _producer_tracking_key(self, run_id: str) -> str:
@@ -266,7 +294,7 @@ class RedisStreamBridge(StreamBridge):
                         await self._delete_if_token(key, token)
                     remaining = await self._redis.mget(*keys)
                 return all(value is None or self._decode(value) != token for value in remaining)
-            except RedisError as exc:
+            except (RedisError, RedisClusterException) as exc:
                 last_error = exc
                 await asyncio.sleep(
                     min(
@@ -373,7 +401,7 @@ class RedisStreamBridge(StreamBridge):
                 deadline = loop.time() + _PRODUCER_LEASE_SECONDS
             except asyncio.CancelledError:
                 raise
-            except (RedisError, TimeoutError):
+            except (RedisError, RedisClusterException, TimeoutError):
                 if loop.time() >= deadline:
                     self._cancel_lost_producer(run_id, lease)
                     return
@@ -438,7 +466,7 @@ class RedisStreamBridge(StreamBridge):
                     self._rollback_producer_lease(run_id, token),
                 )
                 raise
-            except (RedisError, TimeoutError) as exc:
+            except (RedisError, RedisClusterException, TimeoutError) as exc:
                 if await self._rollback_producer_lease(run_id, token):
                     logger.warning(
                         "Could not start Redis stream producer lease for run %s; the partial registration was rolled back",
@@ -588,7 +616,7 @@ class RedisStreamBridge(StreamBridge):
                             self._producer_active_key(run_id),
                             lease.token,
                         )
-                except (RedisError, TimeoutError):
+                except (RedisError, RedisClusterException, TimeoutError):
                     # The key still has a short TTL; consumers remain conservative until it expires.
                     logger.warning(
                         "Failed to stop Redis stream producer lease for run %s",
@@ -795,7 +823,7 @@ class RedisStreamBridge(StreamBridge):
         """
         try:
             return bool(await self._redis.ping())
-        except RedisError:
+        except (RedisError, RedisClusterException):
             logger.warning("Redis stream bridge ping failed", exc_info=True)
             return False
 
@@ -823,9 +851,14 @@ class RedisStreamBridge(StreamBridge):
         A blocking ``XREAD`` cannot participate in a Redis transaction. Live
         subscribers therefore use this non-blocking atomic snapshot for
         correctness, and a separate blocking read only as a wake-up signal.
-        This deliberately adds a three-command pipeline per poll (and a second
-        round trip while idle) so retained-bound checks cannot race with reads.
+        The snapshot uses a transaction on standalone Redis and a single-key
+        script on Redis Cluster so retained-bound checks cannot race with reads.
         """
+        if self._cluster:
+            first, last, rows = await self._redis.eval(_RETAINED_SNAPSHOT_SCRIPT, 1, key, stream_id, _XREAD_COUNT)
+            response = [(name, _parse_lua_entries(entries)) for name, entries in rows]
+            return _parse_lua_entries(first), _parse_lua_entries(last), response
+
         async with self._redis.pipeline(transaction=True) as pipe:
             pipe.xrange(key, count=1)
             pipe.xrevrange(key, count=1)
@@ -880,7 +913,7 @@ class RedisStreamBridge(StreamBridge):
                     exc_info=True,
                 )
                 raise
-            except RedisError:
+            except (RedisError, RedisClusterException):
                 consecutive_errors += 1
                 if consecutive_errors > _MAX_SUBSCRIBE_RETRIES:
                     raise
@@ -977,7 +1010,7 @@ class RedisStreamBridge(StreamBridge):
                         exc_info=True,
                     )
                     raise
-                except RedisError:
+                except (RedisError, RedisClusterException):
                     consecutive_errors += 1
                     if consecutive_errors > _MAX_SUBSCRIBE_RETRIES:
                         raise

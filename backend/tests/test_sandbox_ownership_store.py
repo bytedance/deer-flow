@@ -593,6 +593,24 @@ def test_stream_bridge_redis_in_config_yaml_implies_redis_ownership(monkeypatch)
     assert resolved.redis_url == "redis://in-yaml:6379/0"
 
 
+def test_inferred_ownership_uses_stream_bridge_cluster_seeds():
+    bridge = StreamBridgeConfig(type="redis", redis_url="redis://seed:7000", redis_mode="cluster", redis_cluster_nodes=["backup:7001"])
+    inferred = resolve_ownership_config(None, stream_bridge=bridge)
+    assert inferred.redis_url == bridge.redis_url
+    assert inferred.cluster_nodes == ["backup:7001"]
+    explicit = SandboxOwnershipConfig(type="redis", redis_url="redis://standalone")
+    assert resolve_ownership_config(explicit, stream_bridge=bridge) is explicit
+
+
+def test_dedicated_ownership_url_does_not_inherit_stream_cluster_nodes(monkeypatch):
+    monkeypatch.setenv("DEER_FLOW_SANDBOX_OWNERSHIP_REDIS_URL", "redis://ownership:6379/1")
+    monkeypatch.setenv("DEER_FLOW_STREAM_BRIDGE_REDIS_URL", "redis://stream:7000")
+    bridge = StreamBridgeConfig(type="redis", redis_mode="cluster", redis_cluster_nodes=["backup:7001"])
+    inferred = resolve_ownership_config(None, stream_bridge=bridge)
+    assert inferred.redis_url == "redis://ownership:6379/1"
+    assert inferred.cluster_nodes is None
+
+
 def test_memory_stream_bridge_does_not_imply_redis_ownership(monkeypatch):
     """The other direction: a single-process bridge must not force redis."""
     monkeypatch.delenv("DEER_FLOW_STREAM_BRIDGE_REDIS_URL", raising=False)
