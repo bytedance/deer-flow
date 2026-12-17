@@ -958,9 +958,22 @@ async def test_record_workspace_changes_releases_discarded_snapshot_before_resca
             previous_refs.extend(weakref.ref(snapshot_file) for snapshot_file in result.files.values())
         return result
 
-    monkeypatch.setattr(recorder, "scan_workspace_roots", _inspect_previous_snapshot_and_edit)
+    real_to_thread = asyncio.to_thread
+
+    async def _to_thread(func, /, *args, **kwargs):
+        if func is not _inspect_previous_snapshot_and_edit or not kwargs.get("include_text"):
+            return await real_to_thread(func, *args, **kwargs)
+
+        # The previous Future can still hold its result when the next scan
+        # starts. Empty its container so the weakrefs track recorder ownership.
+        box = await real_to_thread(lambda: [func(*args, **kwargs)])
+        return box.pop()
+
     store = MemoryRunEventStore()
-    await record_workspace_changes(store, "thread-1", "run-1", before, user_id=user_id)
+    with monkeypatch.context() as patch:
+        patch.setattr(recorder, "scan_workspace_roots", _inspect_previous_snapshot_and_edit)
+        patch.setattr(asyncio, "to_thread", _to_thread)
+        await record_workspace_changes(store, "thread-1", "run-1", before, user_id=user_id)
 
     expected_scans = 3 if force_fallback else 2
     assert text_scan_count == expected_scans
