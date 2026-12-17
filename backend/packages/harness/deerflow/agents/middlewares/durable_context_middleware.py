@@ -220,7 +220,10 @@ def _read_rendered_sections(body: str, digests: dict[str, str]) -> dict[str, str
     for end in chain(boundaries, (len(body),)):
         if end < start:
             continue
-        fingerprint.update(body[hashed_until:end].encode("utf-8"))
+        try:
+            fingerprint.update(body[hashed_until:end].encode("utf-8"))
+        except UnicodeEncodeError:
+            return None
         hashed_until = end
         name = names_by_digest.get(fingerprint.hexdigest()[:16])
         if name is None:
@@ -384,21 +387,42 @@ def _restated_update_fields(message: AnyMessage) -> set[str]:
     sections = _read_rendered_sections(body, digests)
     if not sections or _render_data_block(sections, replace=False) != text:
         return set()
+    # Digests prove the bytes, but restored metadata can assign those bytes to
+    # the wrong field. Only the renderer's own heading or goal wrapper names it.
+    headers = {
+        "summary": "## Conversation summary so far",
+        "delegations": "## Work already delegated",
+        "skills": "## Active skills (loaded earlier - re-read the file before applying its instructions)",
+        "artifacts": "## Available artifact handles",
+        "task_notes": "## Task working notes",
+    }
+    for name, section in sections.items():
+        if name == "goal":
+            if not section.startswith(f"{_ACTIVE_GOAL_OPEN}\n") or not section.endswith(f"\n{_ACTIVE_GOAL_CLOSE}"):
+                return set()
+        elif section.partition("\n")[0] != headers.get(name):
+            return set()
     return set(sections)
 
 
-def durable_context_compaction_rescue(candidates: list[AnyMessage], *, later: list[AnyMessage]) -> list[AnyMessage]:
+def durable_context_compaction_rescue(candidates: list[AnyMessage], *, later: list[AnyMessage], boundaries: Collection[AnyMessage] = ()) -> list[AnyMessage]:
     """Prune fully superseded updates only on the summary side of the cutoff.
 
     A newer update in the retained conversation may come *after* a reply
     that depends on the older view. Only a full refresh has the existing
     cross-cutoff replacement semantics. Normal request trimming and emission
-    accounting still use the unpruned tail.
+    accounting still use the unpruned tail. Separately rescued conversation
+    messages bound coverage too: their references may depend on the older view.
     """
-    tail = durable_context_messages_to_rescue(candidates, later=later)
+    tail_ids = set(map(id, durable_context_messages_to_rescue(candidates, later=later)))
+    boundary_ids = set(map(id, boundaries))
     covered: set[str] = set()
     kept = []
-    for message in reversed(tail):
+    for message in reversed(candidates):
+        if id(message) in boundary_ids:
+            covered.clear()
+        if id(message) not in tail_ids:
+            continue
         fields = _restated_update_fields(message)
         if not fields:
             # A refresh or an unreadable checkpoint bounds what we can prove.

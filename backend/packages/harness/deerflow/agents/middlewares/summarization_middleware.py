@@ -1206,11 +1206,13 @@ class DeerFlowSummarizationMiddleware(SummarizationMiddleware):
         Rescuing the whole partition is legitimate: ``_prepare_compaction``
         skips compaction when there is no history left to summarize.
         """
-        rescued_durable = set(map(id, durable_context_compaction_rescue(messages_to_summarize, later=preserved_messages)))
+        required_context = [msg for msg in messages_to_summarize if isinstance(msg, SystemMessage) or is_dynamic_context_reminder(msg) or (latest_user_id is not None and msg.id == latest_user_id)]
+        required_ids = set(map(id, required_context))
+        rescued_durable = set(map(id, durable_context_compaction_rescue(messages_to_summarize, later=preserved_messages, boundaries=required_context)))
         rescued: list[AnyMessage] = []
         remaining: list[AnyMessage] = []
         for msg in messages_to_summarize:
-            if isinstance(msg, SystemMessage) or is_dynamic_context_reminder(msg) or (latest_user_id is not None and msg.id == latest_user_id) or id(msg) in rescued_durable:
+            if id(msg) in required_ids or id(msg) in rescued_durable:
                 rescued.append(msg)
             elif not is_durable_context_data(msg):
                 remaining.append(msg)

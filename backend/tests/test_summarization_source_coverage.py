@@ -10,7 +10,7 @@ from unittest.mock import AsyncMock, Mock
 
 import pytest
 from langchain_core.language_models import BaseChatModel
-from langchain_core.messages import AIMessage, HumanMessage, ToolMessage, get_buffer_string
+from langchain_core.messages import AIMessage, HumanMessage, SystemMessage, ToolMessage, get_buffer_string
 from langchain_core.outputs import ChatGeneration, ChatResult
 from langgraph.graph.message import add_messages
 from pydantic import Field
@@ -278,8 +278,10 @@ def test_compaction_retains_individually_filtered_skills_but_replaces_artifacts(
     assert [m.id for m in result.preserved_messages] == ["base", "mixed", "goal", "first-skill", "second-skill", "current", "answer"]
 
 
-@pytest.mark.parametrize("damage", ["legacy", "mismatch", "extra-block", "ambiguous", "invalid-digest"])
-def test_compaction_keeps_unverifiable_durable_updates(damage):
+@pytest.mark.asyncio
+@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
+@pytest.mark.parametrize("damage", ["legacy", "mismatch", "extra-block", "ambiguous", "invalid-digest", "swapped-fields", "invalid-unicode"])
+async def test_compaction_keeps_unverifiable_durable_updates(damage, asynchronous):
     _, state, _ = _artifact_history()
     messages = state["messages"]
     latest = next(m for m in messages if m.id == "latest")
@@ -287,6 +289,11 @@ def test_compaction_keeps_unverifiable_durable_updates(damage):
         del latest.additional_kwargs["durable_context_sections"]
     elif damage == "mismatch":
         latest.content = latest.content.replace("art_latest", "art_changed")
+    elif damage == "invalid-unicode":
+        latest.content = latest.content.replace("art_latest", "art_\ud800")
+    elif damage == "swapped-fields":
+        digests = latest.additional_kwargs["durable_context_sections"]
+        digests["summary"], digests["artifacts"] = digests["artifacts"], digests["summary"]
     elif damage == "extra-block":
         latest.content = [latest.content, "unrecognized content"]
     elif damage == "invalid-digest":
@@ -296,10 +303,74 @@ def test_compaction_keeps_unverifiable_durable_updates(damage):
         digests["summary"] = digests["artifacts"]
     messages.extend([HumanMessage(content="Continue", id="current"), AIMessage(content="Ok", id="answer")])
 
-    result = _middleware(RecordingSummaryModel()).compact_state(state, SimpleNamespace(context={}))
+    middleware = _middleware(RecordingSummaryModel())
+    runtime = SimpleNamespace(context={})
+    result = await middleware.acompact_state(state, runtime) if asynchronous else middleware.compact_state(state, runtime)
 
     assert result is not None
     assert [m.id for m in result.preserved_messages] == ["base", "mixed", "obsolete", "latest", "goal", "current", "answer"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
+async def test_compaction_rejects_a_summary_mislabeled_as_the_goal(asynchronous):
+    durable, state, emit = _artifact_history()
+    emit("swapped", summary_text="Only the summary changed")
+    swapped = state["messages"][-2]
+    digests = swapped.additional_kwargs["durable_context_sections"]
+    digests["goal"], digests["summary"] = digests["summary"], digests["goal"]
+    # A later artifact-only update has correct digests for every field, so the
+    # missing goal body would not be re-emitted on the next normal model call.
+    emit("digest-only", tool_artifacts=[*state["tool_artifacts"], {"handle": "art_final"}])
+    state["messages"].extend([HumanMessage(content="Continue", id="current"), AIMessage(content="Ok", id="answer")])
+    original = copy.deepcopy(state)
+    model = RecordingSummaryModel()
+    middleware = _middleware(model)
+    runtime = SimpleNamespace(context={})
+
+    result = await middleware.acompact_state(state, runtime) if asynchronous else middleware.compact_state(state, runtime)
+
+    assert result is not None
+    kept = [m for m in result.preserved_messages if m.additional_kwargs.get("durable_context_data")]
+    assert [m.id for m in kept] == ["base", "mixed", "latest", "goal", "swapped", "digest-only"]
+    assert not durable._plan_emission(state, list(result.preserved_messages), None)[2]
+    assert model.prompts and all("<durable_context_" not in html.unescape(prompt) for prompt in model.prompts)
+    assert state == original
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
+@pytest.mark.parametrize("boundary_kind", ["user", "system", "dynamic-reminder"])
+@pytest.mark.parametrize("full_refresh", [False, True], ids=["update", "full-refresh"])
+async def test_compaction_respects_separately_rescued_context_boundaries(asynchronous, boundary_kind, full_refresh):
+    _, state, emit = _artifact_history()
+    messages = state["messages"]
+    if boundary_kind == "system":
+        boundary = SystemMessage(content="Use the registry above for the report", id="boundary")
+    else:
+        boundary = HumanMessage(content="Use the handle above", id="boundary")
+        if boundary_kind == "dynamic-reminder":
+            boundary.additional_kwargs.update(hide_from_ui=True, dynamic_context_reminder=True)
+    messages.insert(next(index for index, message in enumerate(messages) if message.id == "latest"), boundary)
+    if full_refresh:
+        emit("refresh", tool_artifacts=[])
+    messages.extend([AIMessage(content="Recent work", id="recent"), AIMessage(content="Final work", id="answer")])
+    original = copy.deepcopy(state)
+    model = RecordingSummaryModel()
+    middleware = _middleware(model)
+    runtime = SimpleNamespace(context={})
+
+    result = await middleware.acompact_state(state, runtime) if asynchronous else middleware.compact_state(state, runtime)
+
+    assert result is not None
+    kept = [m.id for m in result.preserved_messages if m.additional_kwargs.get("durable_context_data")]
+    assert kept == (["refresh"] if full_refresh else ["base", "mixed", "obsolete", "latest", "goal"])
+    assert boundary in result.preserved_messages
+    if not full_refresh:
+        ids = [m.id for m in result.preserved_messages]
+        assert ids.index("obsolete") < ids.index("boundary") < ids.index("latest")
+    assert model.prompts and all("<durable_context_" not in html.unescape(prompt) for prompt in model.prompts)
+    assert state == original
 
 
 @pytest.mark.parametrize("content_blocks", [False, True], ids=["text", "content-blocks"])
