@@ -13,6 +13,7 @@ import pytest
 
 from deerflow.utils.file_conversion import (
     _MIN_CHARS_PER_PAGE,
+    CONVERTIBLE_EXTENSIONS,
     MAX_OUTLINE_ENTRIES,
     _do_convert,
     _get_pdf_converter,
@@ -581,3 +582,11 @@ def test_conversion_inside_file_io_worker_runs_nested_offload_inline(tmp_path, m
 
     assert asyncio.run(file_io.run_file_io(_worker_body)) == "ok"
     assert observed["nested_thread"] is observed["worker_thread"], "nested run_file_io from inside a file-io worker must run inline; submitting to the same bounded executor can deadlock conversion"
+
+
+def test_legacy_binary_office_formats_are_not_advertised_as_convertible():
+    # MarkItDown 0.1.5 raises UnsupportedFormatException for .doc/.ppt, so an
+    # upload must not claim a markdown companion it cannot produce.
+    assert ".doc" not in CONVERTIBLE_EXTENSIONS
+    assert ".ppt" not in CONVERTIBLE_EXTENSIONS
+    assert {".docx", ".pptx"} <= CONVERTIBLE_EXTENSIONS

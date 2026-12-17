@@ -11,6 +11,7 @@ run in K8s and are accessed by the backend via the configured Service mode.
 Endpoints:
     POST   /api/sandboxes              — Create a sandbox Pod + Service
     DELETE /api/sandboxes/{sandbox_id} — Destroy a sandbox Pod + Service
+    DELETE /api/sandboxes/{sandbox_id}/recovery — Recover a specific Pod generation
     GET    /api/sandboxes/{sandbox_id} — Get sandbox status & URL
     GET    /api/sandboxes/{sandbox_id}/presence — Inspect Pod presence & generation
     GET    /api/sandboxes              — List all sandboxes
@@ -40,6 +41,7 @@ import os
 import posixpath
 import re
 import secrets
+import string
 import time
 from contextlib import asynccontextmanager
 from decimal import Decimal, DecimalException, localcontext
@@ -47,7 +49,7 @@ from pathlib import PurePosixPath, PureWindowsPath
 from urllib.parse import urlsplit
 
 import urllib3
-from fastapi import FastAPI, HTTPException, Request, Response
+from fastapi import FastAPI, HTTPException, Query, Request, Response
 from kubernetes import client as k8s_client
 from kubernetes import config as k8s_config
 from kubernetes.client.rest import ApiException
@@ -120,7 +122,49 @@ DEER_FLOW_HOST_BASE_DIR = os.environ.get("DEER_FLOW_HOST_BASE_DIR", "/.deer-flow
 SKILLS_PVC_NAME = os.environ.get("SKILLS_PVC_NAME", "")
 USERDATA_PVC_NAME = os.environ.get("USERDATA_PVC_NAME", "")
 USERDATA_VOLUME_NAME = "user-data"
-SKILLS_PVC_SUBPATH_TEMPLATE = os.environ.get("SKILLS_PVC_SUBPATH_TEMPLATE", "")
+_ALLOWED_SKILLS_PVC_SUBPATH_FIELDS = frozenset({"user_id", "thread_id"})
+
+
+def _validate_skills_pvc_subpath_template(raw: str) -> str:
+    """Validate the optional skills-PVC subPath template at startup.
+
+    Only the ``{user_id}`` and ``{thread_id}`` placeholders may be used, and the
+    rendered subPath must stay a relative path without ``..`` segments.
+    """
+    if not raw:
+        return raw
+    try:
+        parsed = list(string.Formatter().parse(raw))
+    except ValueError as exc:
+        raise RuntimeError(
+            f"Invalid SKILLS_PVC_SUBPATH_TEMPLATE={raw!r}; expected only {{user_id}} and {{thread_id}} placeholders: {exc}"
+        ) from exc
+    for _literal, field_name, format_spec, conversion in parsed:
+        if field_name is None:
+            continue
+        if field_name not in _ALLOWED_SKILLS_PVC_SUBPATH_FIELDS:
+            raise RuntimeError(
+                f"Invalid SKILLS_PVC_SUBPATH_TEMPLATE={raw!r}; field {field_name!r} is not supported "
+                "(expected only {user_id} and {thread_id})"
+            )
+        if conversion or format_spec:
+            raise RuntimeError(
+                f"Invalid SKILLS_PVC_SUBPATH_TEMPLATE={raw!r}; field {field_name!r} "
+                "must not use a conversion or format spec"
+            )
+    rendered = raw.format(user_id="user", thread_id="thread")
+    if "{" in rendered or "}" in rendered:
+        raise RuntimeError(
+            f"Invalid SKILLS_PVC_SUBPATH_TEMPLATE={raw!r}; rendered subPath must not contain literal braces"
+        )
+    if rendered.startswith("/") or ".." in rendered.split("/"):
+        raise RuntimeError(
+            f"Invalid SKILLS_PVC_SUBPATH_TEMPLATE={raw!r}; rendered subPath must be relative and must not contain a '..' path segment"
+        )
+    return raw
+
+
+SKILLS_PVC_SUBPATH_TEMPLATE = _validate_skills_pvc_subpath_template(os.environ.get("SKILLS_PVC_SUBPATH_TEMPLATE", ""))
 SANDBOX_CONTAINER_PORT_RAW = os.environ.get("SANDBOX_CONTAINER_PORT", "8080")
 SANDBOX_SERVICE_TYPE = os.environ.get("SANDBOX_SERVICE_TYPE", "NodePort")
 try:
@@ -885,6 +929,7 @@ class SandboxResponse(BaseModel):
     max_bash_sessions: int | None = None
     container_id: str | None = None
     lark_cli_broker: bool | None = None
+    sandbox_crash_looping: bool = False
 
 
 class SandboxPresenceResponse(BaseModel):
@@ -1348,6 +1393,27 @@ def _pod_environment_value(value: str) -> str:
     return value.replace("$", "$$")
 
 
+def _sandbox_pod_security_context() -> k8s_client.V1PodSecurityContext | None:
+    """Lower the unprivileged port floor when the configured port is below 1024.
+
+    The sandbox container drops NET_BIND_SERVICE, so a low port binds only when
+    the Pod network namespace allows unprivileged low ports. Gating on the
+    configured port keeps the default configuration free of the sysctl, which
+    some clusters reject.
+    """
+    if SANDBOX_CONTAINER_PORT >= 1024:
+        return None
+    return k8s_client.V1PodSecurityContext(
+        sysctls=[
+            k8s_client.V1Sysctl(
+                name="net.ipv4.ip_unprivileged_port_start",
+                # Match Docker's container default rather than the configured port.
+                value="0",
+            )
+        ]
+    )
+
+
 def _build_pod(
     sandbox_id: str,
     thread_id: str,
@@ -1399,6 +1465,14 @@ def _build_pod(
             },
         ),
         spec=k8s_client.V1PodSpec(
+            # Sandbox code never calls the Kubernetes API and must not receive
+            # the namespace's default ServiceAccount token. Service-link
+            # environment variables would also expose other Services in the
+            # namespace; sandbox code receives any needed endpoint explicitly
+            # through sandbox_env.
+            automount_service_account_token=False,
+            enable_service_links=False,
+            security_context=_sandbox_pod_security_context(),
             containers=[
                 k8s_client.V1Container(
                     name="sandbox",
@@ -1441,9 +1515,20 @@ def _build_pod(
                         provision_lark_cli_runtime=provision_lark_cli_runtime,
                         provision_lark_cli_broker=provision_lark_cli_broker,
                     ),
+                    # Sandbox code is untrusted, model-authored code, so match
+                    # the local Docker backend's hardening: drop every
+                    # capability except the set the AIO image's root entrypoint
+                    # needs (create the runtime user, su to it, write nginx
+                    # logs, chmod /run/user/1000), and block setuid/sudo from
+                    # gaining new privileges.
+                    # See backend/packages/harness/deerflow/community/aio_sandbox/local_backend.py.
                     security_context=k8s_client.V1SecurityContext(
                         privileged=False,
-                        allow_privilege_escalation=True,
+                        allow_privilege_escalation=False,
+                        capabilities=k8s_client.V1Capabilities(
+                            drop=["ALL"],
+                            add=["CHOWN", "FOWNER", "SETUID", "SETGID", "DAC_OVERRIDE"],
+                        ),
                     ),
                 ),
                 *_build_lark_cli_broker_sidecars(
@@ -1466,12 +1551,16 @@ def _build_pod(
     )
 
 
-def _build_service(sandbox_id: str) -> k8s_client.V1Service:
+_SERVICE_POD_UID = "deer-flow/pod-uid"
+
+
+def _build_service(sandbox_id: str, *, pod_uid: str | None = None) -> k8s_client.V1Service:
     """Construct a Service manifest for the configured access mode."""
     return k8s_client.V1Service(
         metadata=k8s_client.V1ObjectMeta(
             name=_svc_name(sandbox_id),
             namespace=K8S_NAMESPACE,
+            annotations={_SERVICE_POD_UID: pod_uid} if pod_uid else None,
             labels={
                 "app": "deer-flow-sandbox",
                 "sandbox-id": sandbox_id,
@@ -1799,10 +1888,14 @@ def _sandbox_response(
     # one terminating Pod (HTTPException escapes their narrower catch clause).
     if (required_capacity is not None or required_bash_capacity is not None or required_broker is not None) and status == "Terminating":
         raise HTTPException(status_code=409, detail="Existing sandbox is still terminating")
+    container_statuses = getattr(pod.status, "container_statuses", None) or []
+    sandbox_status = next((item for item in container_statuses if item.name == "sandbox"), None)
+    waiting = getattr(getattr(sandbox_status, "state", None), "waiting", None)
     return SandboxResponse(
         sandbox_id=sandbox_id,
         sandbox_url=sandbox_url,
         status=status,
+        sandbox_crash_looping=getattr(waiting, "reason", None) == "CrashLoopBackOff",
         max_shell_sessions=capacity,
         max_bash_sessions=bash_capacity,
         container_id=getattr(metadata, "uid", None),
@@ -1924,7 +2017,7 @@ def create_sandbox(req: CreateSandboxRequest):
 
     # ── Create Service ───────────────────────────────────────────────
     try:
-        core_v1.create_namespaced_service(K8S_NAMESPACE, _build_service(sandbox_id))
+        core_v1.create_namespaced_service(K8S_NAMESPACE, _build_service(sandbox_id, pod_uid=created_pod_uid))
         logger.info(f"Created Service {_svc_name(sandbox_id)}")
     except ApiException as exc:
         if exc.status != 409:
@@ -2000,6 +2093,54 @@ def destroy_sandbox(sandbox_id: str):
     if errors:
         raise HTTPException(status_code=500, detail=f"Partial cleanup: {', '.join(errors)}")
 
+    return {"ok": True, "sandbox_id": sandbox_id}
+
+
+@app.delete("/api/sandboxes/{sandbox_id}/recovery")
+def destroy_sandbox_generation(sandbox_id: str, pod_uid: str = Query(min_length=1)):
+    """Delete the expected Pod and the Service created for that generation."""
+    try:
+        pod = core_v1.read_namespaced_pod(_pod_name(sandbox_id), K8S_NAMESPACE)
+    except ApiException as exc:
+        if exc.status != 404:
+            raise HTTPException(status_code=500, detail="Could not verify sandbox Pod") from exc
+    else:
+        if pod.metadata.uid != pod_uid:
+            raise HTTPException(status_code=409, detail="Sandbox Pod generation changed")
+
+    try:
+        service = core_v1.read_namespaced_service(_svc_name(sandbox_id), K8S_NAMESPACE)
+    except ApiException as exc:
+        if exc.status != 404:
+            raise HTTPException(status_code=500, detail="Could not verify sandbox Service") from exc
+    else:
+        metadata = service.metadata
+        if (metadata.annotations or {}).get(_SERVICE_POD_UID) == pod_uid:
+            if not metadata.uid:
+                raise HTTPException(status_code=409, detail="Sandbox Service identity is unverified")
+            try:
+                core_v1.delete_namespaced_service(
+                    _svc_name(sandbox_id),
+                    K8S_NAMESPACE,
+                    body=k8s_client.V1DeleteOptions(preconditions=k8s_client.V1Preconditions(uid=metadata.uid, resource_version=metadata.resource_version)),
+                )
+            except ApiException as exc:
+                if exc.status == 409:
+                    raise HTTPException(status_code=409, detail="Sandbox Service generation changed") from exc
+                if exc.status != 404:
+                    raise HTTPException(status_code=500, detail="Could not remove sandbox Service") from exc
+
+    try:
+        core_v1.delete_namespaced_pod(
+            _pod_name(sandbox_id),
+            K8S_NAMESPACE,
+            body=k8s_client.V1DeleteOptions(preconditions=k8s_client.V1Preconditions(uid=pod_uid)),
+        )
+    except ApiException as exc:
+        if exc.status == 409:
+            raise HTTPException(status_code=409, detail="Sandbox Pod generation changed") from exc
+        if exc.status != 404:
+            raise HTTPException(status_code=500, detail="Could not remove sandbox Pod") from exc
     return {"ok": True, "sandbox_id": sandbox_id}
 
 

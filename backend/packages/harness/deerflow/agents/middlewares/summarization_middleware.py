@@ -30,7 +30,7 @@ from deerflow.agents.middlewares.dynamic_context_middleware import is_dynamic_co
 from deerflow.agents.middlewares.message_utils import is_genuine_user_message
 from deerflow.agents.middlewares.model_length_termination_detectors import OllamaLengthDetector, default_detectors
 from deerflow.agents.middlewares.pii_redaction_middleware import redact_text
-from deerflow.agents.middlewares.todo_middleware import TODO_REMINDER_MESSAGE_NAME
+from deerflow.agents.middlewares.todo_middleware import is_todo_reminder_message
 from deerflow.config.app_config import get_app_config
 from deerflow.config.summarization_config import DEFAULT_KEEP
 from deerflow.config.task_continuity_config import TaskContinuityConfig
@@ -918,11 +918,12 @@ class DeerFlowSummarizationMiddleware(SummarizationMiddleware):
             return None
 
         # Todo reminders are snapshots of state["todos"], not conversation history.
-        # Exclude them before partitioning so neither the summary nor the retained
-        # tail contains stale task statuses. TodoMiddleware restores current context
-        # when needed before the next model call. Keep state untouched if compaction
-        # is skipped or summary generation fails.
-        messages = [message for message in messages if not (isinstance(message, HumanMessage) and message.name == TODO_REMINDER_MESSAGE_NAME)]
+        # Exclude only framework-rendered reminders before partitioning so neither
+        # the summary nor the retained tail contains stale task statuses while a
+        # caller-supplied message named todo_reminder stays conversation history.
+        # TodoMiddleware restores current context when needed before the next
+        # model call. Keep state untouched if compaction is skipped or fails.
+        messages = [message for message in messages if not is_todo_reminder_message(message)]
 
         cutoff_index = self._determine_cutoff_index(messages)
         if replayed:

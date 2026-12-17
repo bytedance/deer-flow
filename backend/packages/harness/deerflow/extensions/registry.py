@@ -9,23 +9,27 @@ from __future__ import annotations
 
 import inspect
 import re
-from collections.abc import Iterator, Sequence
+from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
-from typing import Any
+from typing import Any, cast
 
 from deerflow_extension_api import (
     AgentAssemblyObserver,
+    CapabilityLookup,
     ContextCompactionObserver,
     ExtensionData,
     ExtensionService,
     MiddlewareContributor,
+    RunEventStoreFactory,
+    RunEventStoreRegistry,
     SystemModelCallObserver,
     TaskLifecycleContributor,
 )
 from deerflow_extension_api import ExtensionRegistry as ExtensionRegistryContract
 from deerflow_extension_api.plugins import BrowserAssets, BrowserModule, PluginContribution
 
+from deerflow.constants import BUILTIN_RUN_EVENT_BACKENDS, RUN_EVENTS_BACKEND_PATTERN
 from deerflow.extensions.model_access import ModelInvocationScope, ModelInvocationService
 
 _Entry = tuple[str, Any]
@@ -58,6 +62,7 @@ class LoadedExtensions:
     plugins: tuple[tuple[str, PluginContribution], ...] = ()
     knowledge_providers: tuple[tuple[str, tuple[str, Any]], ...] = ()
     workspace_search_providers: tuple[tuple[str, Any], ...] = ()
+    run_event_store_factories: tuple[tuple[str, tuple[str, RunEventStoreFactory]], ...] = ()
     documentation: tuple[tuple[str, dict], ...] = ()
 
     # Precomputed attributes, not methods: hook sites read one attribute to
@@ -69,7 +74,7 @@ class LoadedExtensions:
     needs_task_store: bool = False
 
 
-class ExtensionRegistry(ExtensionRegistryContract):
+class ExtensionRegistry(ExtensionRegistryContract, CapabilityLookup):
     """Mutable, registration-phase only.
 
     Subclasses the public contract Protocol so the host implementation is
@@ -89,8 +94,14 @@ class ExtensionRegistry(ExtensionRegistryContract):
         self._plugins: list[_Entry] = []
         self._knowledge_providers: list[_Entry] = []
         self._workspace_search_providers: list[_Entry] = []
+        self._run_event_stores: list[_Entry] = []
         self._current_source: str | None = None
         self._model_access: ModelInvocationScope | None = None
+
+    def capability[T](self, capability_type: type[T]) -> T | None:
+        """Offer only explicitly supported registration interfaces."""
+        factory = _CAPABILITY_FACTORIES.get(capability_type)
+        return cast(T, factory(self)) if factory is not None else None
 
     @contextmanager
     def attributed_to(self, source: str, *, model_access: ModelInvocationScope | None = None) -> Iterator[None]:
@@ -175,6 +186,17 @@ class ExtensionRegistry(ExtensionRegistryContract):
         self._knowledge_providers.append((self._source(), (name, provider)))
         return True
 
+    def run_event_store(self, name: str, factory: RunEventStoreFactory) -> bool:
+        # A rejected name raises so the extension fails to load with a diagnostic:
+        # dropping it silently would surface later as "no loaded extension provides it".
+        if not isinstance(name, str) or not re.fullmatch(RUN_EVENTS_BACKEND_PATTERN, name) or name in BUILTIN_RUN_EVENT_BACKENDS:
+            raise ValueError(f"Invalid or reserved run-event store name: {name!r}")
+        for source, (existing, _) in self._run_event_stores:
+            if existing == name:
+                raise ValueError(f"Duplicate run-event store name {name!r}: already registered by extension {source}")
+        self._run_event_stores.append((self._source(), (name, factory)))
+        return True
+
     def task_lifecycle(self, contributor: TaskLifecycleContributor) -> None:
         self._task_lifecycle.append((self._source(), contributor))
 
@@ -220,6 +242,7 @@ class ExtensionRegistry(ExtensionRegistryContract):
             self._plugins,
             self._knowledge_providers,
             self._workspace_search_providers,
+            self._run_event_stores,
         ):
             bucket[:] = [entry for entry in bucket if entry[0] != source]
 
@@ -236,6 +259,7 @@ class ExtensionRegistry(ExtensionRegistryContract):
             len(self._plugins),
             len(self._knowledge_providers),
             len(self._workspace_search_providers),
+            len(self._run_event_stores),
         )
 
     def rollback_to(self, mark: tuple[int, ...]) -> None:
@@ -257,6 +281,7 @@ class ExtensionRegistry(ExtensionRegistryContract):
                 self._plugins,
                 self._knowledge_providers,
                 self._workspace_search_providers,
+                self._run_event_stores,
             ),
             mark,
             strict=True,
@@ -276,12 +301,28 @@ class ExtensionRegistry(ExtensionRegistryContract):
             plugins=tuple(self._plugins),
             knowledge_providers=tuple(self._knowledge_providers),
             workspace_search_providers=tuple(self._workspace_search_providers),
+            run_event_store_factories=tuple(self._run_event_stores),
             has_middleware_contributors=bool(self._middlewares),
             has_task_lifecycle=bool(self._task_lifecycle),
             has_system_model_observers=bool(self._system_model_observers),
             has_agent_assembly_observers=bool(self._agent_assembly_observers),
             needs_task_store=bool(self._middlewares or self._task_lifecycle or self._system_model_observers or self._context_compaction_observers),
         )
+
+
+@dataclass(frozen=True, slots=True)
+class _RunEventStores:
+    """Use the active install's attribution and rollback bucket on every call."""
+
+    _registry: ExtensionRegistry
+
+    def run_event_store(self, name: str, factory: RunEventStoreFactory) -> bool:
+        return self._registry.run_event_store(name, factory)
+
+
+_CAPABILITY_FACTORIES: dict[type, Callable[[ExtensionRegistry], object]] = {
+    RunEventStoreRegistry: _RunEventStores,
+}
 
 
 #: Shared empty instance for hosts that load no extensions.

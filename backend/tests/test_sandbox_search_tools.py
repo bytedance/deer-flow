@@ -1,5 +1,8 @@
 import json
 import os
+import re
+import subprocess
+import sys
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -9,6 +12,7 @@ from support.symlinks import symlink_or_skip
 
 from deerflow.community.aio_sandbox.aio_sandbox import AioSandbox
 from deerflow.config.paths import Paths
+from deerflow.sandbox.exceptions import RegexSearchTimeoutError
 from deerflow.sandbox.local.local_sandbox import LocalSandbox, PathMapping
 from deerflow.sandbox.search import GrepMatch, find_glob_matches, find_grep_matches
 from deerflow.sandbox.tools import glob_tool, grep_tool, ls_tool
@@ -258,6 +262,122 @@ def test_grep_tool_invalid_regex_returns_error(tmp_path, monkeypatch) -> None:
     )
 
     assert "Invalid regex pattern" in result
+
+
+def test_regex_grep_stops_a_backtracking_pattern_without_holding_the_gil(tmp_path) -> None:
+    target = tmp_path / "data.txt"
+    target.write_text("a" * 40 + "!\n", encoding="utf-8")
+    env = os.environ.copy()
+    harness = Path(__file__).resolve().parents[1] / "packages" / "harness"
+    env["PYTHONPATH"] = os.pathsep.join(filter(None, (str(harness), env.get("PYTHONPATH", ""))))
+    script = """
+import sys, threading, time
+from pathlib import Path
+from deerflow.sandbox import search
+search.REGEX_SEARCH_BUDGET_SECONDS = 1.0
+gaps, beating, done = [], threading.Event(), threading.Event()
+def heartbeat():
+    last = time.perf_counter()
+    while not done.is_set():
+        time.sleep(0.01)
+        now = time.perf_counter()
+        gaps.append(now - last)
+        last = now
+        beating.set()
+thread = threading.Thread(target=heartbeat)
+thread.start()
+beating.wait()
+started = time.perf_counter()
+try:
+    search.find_grep_matches(Path(sys.argv[1]), r"(a|aa)+$")
+    outcome = "finished"
+except Exception as exc:
+    outcome = type(exc).__name__
+elapsed = time.perf_counter() - started
+done.set()
+thread.join()
+print(outcome, elapsed, max(gaps))
+"""
+
+    # A subprocess deadline kills a regressing search instead of leaving an
+    # uninterruptible worker running after this test fails.
+    result = subprocess.run([sys.executable, "-c", script, str(target)], env=env, capture_output=True, text=True, timeout=20, check=False)
+
+    assert result.returncode == 0, result.stderr
+    outcome, elapsed, worst_gap = result.stdout.split()
+    assert outcome == "RegexSearchTimeoutError"
+    assert float(elapsed) < 5
+    # Another thread keeps running while the pattern backtracks.
+    assert float(worst_gap) < 0.5
+
+
+def test_regex_grep_budget_covers_the_whole_search(tmp_path, monkeypatch) -> None:
+    target = tmp_path / "data.txt"
+    target.write_text(("a" * 28 + "!\n") * 50, encoding="utf-8")
+    monkeypatch.setattr("deerflow.sandbox.search.REGEX_SEARCH_BUDGET_SECONDS", 0.5)
+
+    # Each line takes well under the budget, and all of them together far more.
+    with pytest.raises(RegexSearchTimeoutError, match="Regex search stopped after 0.5 seconds"):
+        find_grep_matches(target, r"(a|aa)+$")
+
+
+def test_grep_tool_reports_a_regex_search_out_of_budget(tmp_path, monkeypatch) -> None:
+    runtime = _make_runtime(tmp_path)
+    (tmp_path / "workspace" / "data.txt").write_text(("a" * 28 + "!\n") * 10, encoding="utf-8")
+    monkeypatch.setattr("deerflow.sandbox.tools.ensure_sandbox_initialized", lambda runtime: LocalSandbox(id="local"))
+    monkeypatch.setattr("deerflow.sandbox.search.REGEX_SEARCH_BUDGET_SECONDS", 0.2)
+
+    result = grep_tool.func(
+        runtime=runtime,
+        description="backtracking pattern",
+        pattern="(a|aa)+$",
+        path="/mnt/user-data/workspace",
+    )
+
+    assert result.startswith("Error: Regex search stopped after 0.2 seconds of matching.")
+    assert "literal=true" in result
+
+
+@pytest.mark.filterwarnings("ignore:Possible nested set:FutureWarning")
+@pytest.mark.parametrize(
+    ("pattern", "line"),
+    [
+        # ``regex`` would read these braces as fuzzy-match constraints.
+        ("Error: {e}", "Error: anything here"),
+        ("Error: {e}", "Error: {e}"),
+        ("value={d}", "value=7"),
+        ("{i<=1}x", "ax"),
+        # ``regex`` would read ``[:space:]`` inside a set as a POSIX class.
+        ("[[:space:]]+TODO", "  TODO"),
+        ("[[:space:]]+TODO", "e]]TODO"),
+        ("[][:space:]]", " ]"),
+        # Repetition braces and escapes keep their meaning.
+        ("x{2}y", "xxy"),
+        ("x{,2}y", "y"),
+        (r"\N{LATIN SMALL LETTER A}{2}", "aa"),
+        # A ``[`` in a comment starts no set, and ``#`` starts a comment only
+        # where the verbose flag is on.
+        ("(?#[)[ab]{e}", "b{e}"),
+        ("(?x) # [\n [[]", "["),
+        ("(?x)(?-x:#[[:a:]])", "#a]"),
+        ("(?x: a )# [[:a:]]", "a# a]"),
+        # An escaped ``)`` or newline does not end a comment.
+        (r"(?#\)[)[ab]", "a"),
+        ("(?x)a#\\\nb", "a"),
+        ("(?x)a # \\\n[\nb", "ab"),
+        # The verbose flag skips ASCII whitespace only; a no-break space stays.
+        ("(?x)a\u00a0b", "a\u00a0b"),
+        ("(?x)a\u00a0b", "ab"),
+    ],
+)
+def test_regex_grep_keeps_the_match_re_gives(tmp_path, pattern, line) -> None:
+    target = tmp_path / "data.txt"
+    target.write_text(line + "\n", encoding="utf-8")
+    expected = re.search(pattern, line, re.IGNORECASE) is not None
+
+    matches, _ = find_grep_matches(target, pattern)
+
+    assert bool(matches) is expected
 
 
 def test_aio_sandbox_glob_include_dirs_filters_nested_ignored(monkeypatch) -> None:

@@ -19,12 +19,16 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from deerflow.persistence.run.model import CompletedRunSnapshotRow, RunChangeClockRow, RunRow
 from deerflow.runtime.run_origin import origin_kind_of
+from deerflow.runtime.runs.schemas import PENDING_INPUT_RUN, LatestRunStatus
 from deerflow.runtime.runs.store.base import (
+    SETTLED_TOKEN_RUN_STATUSES,
     LeaseRenewal,
     RunIdempotencyConflict,
+    RunRecovery,
     RunStore,
     StatusFinalization,
     canonical_run_created_at,
+    execution_created_at,
     normalize_run_created_at_iso,
 )
 from deerflow.runtime.user_context import AUTO, _AutoSentinel, resolve_user_id
@@ -93,6 +97,25 @@ class RunRepository(RunStore):
                 query = query.where(scope_filter(RunRow.user_id, user_id))
             rows = await session.execute(query.order_by(RunRow.created_at.desc(), RunRow.run_id.desc()).limit(limit))
             return [self._row_to_dict(row) for row in rows.scalars()]
+
+    async def latest_statuses(self, thread_ids: list[str], *, user_id: str) -> dict[str, LatestRunStatus]:
+        if not thread_ids:
+            return {}
+        # Rank only IDs; read the tiny projection (including one JSON key)
+        # from the winning rows, not the transcripts or metadata of every run.
+        ranked = (
+            select(RunRow.run_id, func.row_number().over(partition_by=RunRow.thread_id, order_by=(RunRow.created_at.desc(), RunRow.run_id.desc())).label("rank"))
+            .where(RunRow.thread_id.in_(thread_ids), RunRow.user_id == user_id, RunRow.operation_kind == "run")
+            .subquery()
+        )
+        query = (
+            select(RunRow.thread_id, RunRow.status, RunRow.stop_reason, RunRow.metadata_json[PENDING_INPUT_RUN].as_string() == RunRow.run_id, RunRow.created_at, RunRow.run_id)
+            .join(ranked, ranked.c.run_id == RunRow.run_id)
+            .where(ranked.c.rank == 1)
+        )
+        async with self._sf() as session:
+            rows = await session.execute(query)
+            return {thread_id: LatestRunStatus(status, reason, bool(has_request), execution_created_at(created_at), run_id=run_id) for thread_id, status, reason, has_request, created_at, run_id in rows}
 
     async def active_input_run(self, thread_id, *, user_id=None):
         async with self._sf() as session:
@@ -212,12 +235,16 @@ class RunRepository(RunStore):
         evidence_origin: str = "unknown",
         evidence_agent_id: str | None = None,
         idempotency_request: dict[str, Any] | None = None,
+        recovery: RunRecovery | None = None,
     ):
         """Insert or update a run row.
 
         ``RunManager`` retries ``put`` after transient SQLite failures.  Making
         this operation idempotent prevents a successful-but-unacknowledged first
         commit from turning the retry into a primary-key failure.
+
+        Recovery inserts only missing rows, even for a staged outcome.
+        A confirmed outcome also carries its original timestamp.
         """
         resolved_user_id = resolve_user_id(user_id, method_name="RunRepository.put")
         now = datetime.now(UTC)
@@ -249,13 +276,30 @@ class RunRepository(RunStore):
         async with self._sf() as session:
             values["change_seq"] = await self._next_change_seq(session)
             row = await session.get(RunRow, run_id)
+            if recovery is not None and row is not None:
+                existing = self._row_to_dict(row)
+                await session.rollback()
+                return existing
             if row is None:
+                if recovery is not None and recovery.updated_at is not None:
+                    values["updated_at"] = datetime.fromisoformat(recovery.updated_at)
                 row = RunRow(run_id=run_id, created_at=created, evidence_seal_state="pending", run_incarnation=uuid4().hex, producer_epoch=uuid4().hex, producer_state="open", **values)
                 session.add(row)
             else:
                 for key, value in values.items():
                     setattr(row, key, value)
-            await session.flush()
+            try:
+                await session.flush()
+            except IntegrityError:
+                await session.rollback()
+                if recovery is None:
+                    raise
+                # A writer outside the change clock can win the insert. Let
+                # the manager validate its row, but propagate other conflicts.
+                winner = await session.get(RunRow, run_id)
+                if winner is None:
+                    raise
+                return self._row_to_dict(winner)
             admitted = self._row_to_dict(row)
             await session.commit()
             return admitted
@@ -276,7 +320,7 @@ class RunRepository(RunStore):
                     RunRow.owner_worker_id == owner_worker_id,
                     or_(RunRow.lease_expires_at.is_(None), RunRow.lease_expires_at > datetime.now(UTC)),
                     RunRow.evidence_retention_revision == receipt.retention_revision,
-                    RunRow.status.in_(("success", "error", "timeout", "interrupted", "waiting_for_input")),
+                    RunRow.status.in_(SETTLED_TOKEN_RUN_STATUSES),
                     RunRow.evidence_seal_state == "pending",
                 )
                 .values(evidence_seal_state="sealed", evidence_revision=uuid4().hex, evidence_upper_seq=receipt.upper_event_seq, evidence_event_count=receipt.event_count, change_seq=change_seq)
@@ -533,18 +577,34 @@ class RunRepository(RunStore):
 
     async def start_run(self, run_id: str) -> bool:
         """Start only a still-pending run; cancelled rows must not be resurrected."""
+        return await self.start_run_with_outcome(run_id, owner_worker_id=None) == "running"
+
+    async def start_run_with_outcome(self, run_id: str, *, owner_worker_id: str | None) -> str | None:
+        from deerflow.persistence.coordination.workers import WAKEUP_KEY_PREFIX, consume_wakeup_for_start
+
         async with self._sf() as session:
             change_seq = await self._next_change_seq(session)
-            result = await session.execute(
-                update(RunRow)
-                .where(
-                    RunRow.run_id == run_id,
-                    RunRow.status == "pending",
-                )
-                .values(status="running", updated_at=datetime.now(UTC), change_seq=change_seq)
-            )
+            pending = [RunRow.run_id == run_id, RunRow.status == "pending"]
+            query = select(RunRow.user_id, RunRow.thread_id, RunRow.idempotency_key).where(*pending).with_for_update()
+            run = (await session.execute(query)).one_or_none()
+            if run is None:
+                return None
+            status = "running"
+            # Avoid selecting newer columns (e.g. origin_kind) on ordinary starts
+            # so historical pre-0032 schema downgrade checks remain compatible.
+            if (run.idempotency_key or "").startswith(WAKEUP_KEY_PREFIX):
+                origin_kind = await session.scalar(select(RunRow.origin_kind).where(RunRow.run_id == run_id))
+                if origin_kind == "coordination_wakeup":
+                    pending.append(RunRow.cancel_action.is_(None))
+                    if not await consume_wakeup_for_start(session, run.thread_id, run.user_id, run.idempotency_key, run_id):
+                        status = "interrupted"
+            if owner_worker_id is not None:
+                pending.extend([RunRow.owner_worker_id == owner_worker_id, self._live_lease_predicate(session)])
+            result = await session.execute(update(RunRow).where(*pending).values(status=status, updated_at=datetime.now(UTC), change_seq=change_seq))
+            if not result.rowcount:
+                return None
             await session.commit()
-            return result.rowcount != 0
+            return status
 
     async def update_model_name(self, run_id, model_name):
         async with self._sf() as session:
@@ -668,6 +728,7 @@ class RunRepository(RunStore):
         status: str,
         require_terminal: bool = False,
         owner_worker_id: str | None = None,
+        recovery: RunRecovery | None = None,
         total_input_tokens: int = 0,
         total_output_tokens: int = 0,
         total_tokens: int = 0,
@@ -698,16 +759,20 @@ class RunRepository(RunStore):
             "middleware_tokens": middleware_tokens,
             "token_usage_by_model": self._safe_json(token_usage_by_model) or {},
             "message_count": message_count,
-            "updated_at": datetime.now(UTC),
         }
         if last_ai_message is not None:
             values["last_ai_message"] = last_ai_message[:2000]
         if first_human_message is not None:
             values["first_human_message"] = first_human_message[:2000]
-        if not require_terminal and error is not None:
-            values["error"] = error
-        if not require_terminal and goal_verdict is not None:
-            values["goal_verdict"] = self._safe_json(goal_verdict)
+        if not require_terminal:
+            # A single-worker write can either finish the run or fill in stats
+            # after the status commit. Check the old status in the same UPDATE.
+            now = datetime.now(UTC)
+            values["updated_at"] = case((RunRow.status == status, RunRow.updated_at), else_=now) if status in SETTLED_TOKEN_RUN_STATUSES else now
+            if error is not None:
+                values["error"] = error
+            if goal_verdict is not None:
+                values["goal_verdict"] = self._safe_json(goal_verdict)
         allowed_sources = ["pending", "running"]
         if status not in allowed_sources:
             allowed_sources.append(status)
@@ -722,6 +787,16 @@ class RunRepository(RunStore):
                 conditions.extend([RunRow.status == status, RunRow.owner_worker_id == owner_worker_id])
             else:
                 conditions.append(RunRow.status.in_(tuple(allowed_sources)))
+            if recovery is not None:
+                conditions.extend(
+                    [
+                        RunRow.thread_id == recovery.thread_id,
+                        RunRow.user_id == recovery.user_id,
+                        RunRow.owner_worker_id == recovery.owner_worker_id,
+                        RunRow.created_at == datetime.fromisoformat(recovery.created_at),
+                        RunRow.status == recovery.status,
+                    ]
+                )
             result = await session.execute(
                 update(RunRow)
                 .where(
@@ -793,7 +868,7 @@ class RunRepository(RunStore):
         their own columns and are therefore unaffected by the JSON column being
         empty.
         """
-        statuses = ("success", "error", "running") if include_active else ("success", "error")
+        statuses = (*SETTLED_TOKEN_RUN_STATUSES, "running") if include_active else SETTLED_TOKEN_RUN_STATUSES
         _completed = RunRow.status.in_(statuses)
         _thread = RunRow.thread_id == thread_id
         _run_operation = RunRow.operation_kind == "run"
@@ -1082,7 +1157,7 @@ class RunRepository(RunStore):
         cutoff = datetime.now(UTC) - timedelta(seconds=grace_seconds)
         predicates = (
             RunRow.operation_kind == "run",
-            RunRow.status.in_(("success", "error", "timeout", "interrupted", "waiting_for_input")),
+            RunRow.status.in_(SETTLED_TOKEN_RUN_STATUSES),
             RunRow.evidence_seal_state == "pending",
             RunRow.created_at <= before_dt,
             _lease_expired_or_null(RunRow.lease_expires_at, cutoff),
@@ -1241,7 +1316,15 @@ class RunRepository(RunStore):
                 if current is None:
                     raise ConflictError("Scheduled launch claim is no longer current")
 
-            from deerflow.persistence.coordination.workers import RUN_GRANT_METADATA, THREAD_PREFIX, bind_admitted_worker
+            from deerflow.persistence.coordination.workers import RUN_GRANT_METADATA, THREAD_PREFIX, WAKEUP_PARENT_RUN_METADATA, bind_admitted_wakeup, bind_admitted_worker, latest_wakeup_parent_run
+
+            if values["origin_kind"] == "coordination_wakeup":
+                parent = await latest_wakeup_parent_run(session, thread_id, resolved_user_id)
+                expected = (metadata or {}).get(WAKEUP_PARENT_RUN_METADATA)
+                if (parent.run_id if parent else None) != expected or (parent and parent.status in ("pending", "running")):
+                    raise ConflictError("Parent conversation advanced")
+                values["metadata_json"].pop(WAKEUP_PARENT_RUN_METADATA, None)
+                await bind_admitted_wakeup(session, thread_id, resolved_user_id, idempotency_key, run_id)
 
             if thread_id.startswith(THREAD_PREFIX) and values["operation_kind"] == "run":
                 await bind_admitted_worker(session, thread_id, resolved_user_id, idempotency_key, run_id, grant_id=(metadata or {}).get(RUN_GRANT_METADATA))
