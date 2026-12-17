@@ -5,16 +5,13 @@ arguments indefinitely until the recursion limit kills the run.
 
 Detection strategy:
   1. After each model response, hash the tool calls (name + args).
-  2. Reconcile the preceding batch with its results, then track call/result
-     fingerprints in a sliding window. A pending call uses its last observed
-     result; changed successful results count separately, including file versions.
-  3. If the same fingerprint appears >= warn_threshold times, queue a
-     "you are repeating yourself — wrap up" warning for the current
-     thread/run. The warning is **injected at the next model call** (in
-     ``wrap_model_call``) as a ``HumanMessage`` appended to the message
-     list, *after* all ToolMessage responses to the previous
-     AIMessage(tool_calls).
-  4. If it appears >= hard_limit times, strip all tool_calls from the
+  2. Predict the next result for the hard limit, which must run before
+     dispatch. A successful write invalidates a read prediction, but not
+     the count of already observed repetitions.
+  3. At the next model call, reconcile the batch with its actual results
+     before warning. Append the warning as a HumanMessage after the tool
+     results. Calls without a message ID use the call-only fallback.
+  4. At the hard limit, strip all tool_calls from the
      response so the agent is forced to produce a final text answer.
 
 Why the warning is injected at ``wrap_model_call`` instead of
@@ -273,7 +270,7 @@ class _CallObservation:
     """Bounded process state; result fingerprints are never persisted or logged."""
 
     call_hash: str
-    message_id: str | None
+    pending_message_id: str | None
     result_hash: str | None = None
     written_paths: frozenset[str] = frozenset()
 
@@ -282,7 +279,7 @@ class _CallObservation:
         return self.call_hash, self.result_hash
 
 
-def _tool_result_hash(result: ToolMessage) -> str | None:
+def _tool_result_hash(result: ToolMessage, tool_name: str) -> str | None:
     """Fingerprint successful data, ignoring receipt IDs and diagnostic churn."""
     metadata = result.additional_kwargs if isinstance(result.additional_kwargs, dict) else {}
     meta = metadata.get(TOOL_META_KEY)
@@ -304,7 +301,7 @@ def _tool_result_hash(result: ToolMessage) -> str | None:
     # blocks (every MCP result) carry a fresh random block id.
     source_digest = tool_result_source_digest(result)
     try:
-        data = source_digest if source_digest is not None else tool_content_fingerprint(result.content)
+        data = source_digest if source_digest is not None else tool_content_fingerprint(result.content, tool_name=tool_name)
         blob = json.dumps((data, version), sort_keys=True, allow_nan=False)
     except (TypeError, ValueError, RecursionError):
         return None
@@ -317,49 +314,56 @@ def _tool_file_path(tool_call: dict) -> str | None:
     return posixpath.normpath(path) if isinstance(path, str) and path else None
 
 
-def _previous_observation(messages: Sequence) -> _CallObservation | None:
+def _previous_observation(messages: Sequence, end: int, pending: _CallObservation) -> tuple[_CallObservation, list[dict]] | None:
     """Read only the preceding response's results, pairing reused IDs per turn."""
-    for index in range(len(messages) - 2, -1, -1):
+    for index in range(end - 1, -1, -1):
         message = messages[index]
         if not isinstance(message, AIMessage):
             continue
-        if not message.tool_calls or not isinstance(message.id, str) or not message.id:
+        if not message.tool_calls or message.id != pending.pending_message_id or _hash_tool_calls(message.tool_calls) != pending.call_hash:
             return None
-        observation = _CallObservation(_hash_tool_calls(message.tool_calls), message.id)
-        occurrences = pair_tool_call_results(messages[index:-1])
+        observation = _CallObservation(pending.call_hash, pending_message_id=None)
+        occurrences = pair_tool_call_results(messages[index:end])
         # Unaddressable calls and incomplete batches cannot establish progress.
         ids = [call.get("id") for call in message.tool_calls]
         if len(occurrences) != len(ids) or any(not isinstance(call_id, str) or not call_id for call_id in ids) or len(set(ids)) != len(ids):
-            return observation
+            return observation, message.tool_calls
         outcomes = []
         written_paths: set[str] = set()
         for occurrence in occurrences:
             result = occurrence.result
             if result is None:
                 continue
-            result_hash = _tool_result_hash(result)
+            call = occurrence.tool_call
+            result_hash = _tool_result_hash(result, call.get("name", ""))
             if result_hash is None:
                 continue
-            call = occurrence.tool_call
             outcomes.append((_hash_tool_calls([call]), result_hash))
             if result.status == "success" and result_hash != _ERROR_RESULT_HASH and call.get("name") in _FILE_WRITE_TOOLS:
                 path = _tool_file_path(call)
                 if path is not None:
                     written_paths.add(path)
         result_hash = hashlib.sha256(json.dumps(sorted(outcomes)).encode()).hexdigest() if len(outcomes) == len(ids) else None
-        return replace(observation, result_hash=result_hash, written_paths=frozenset(written_paths))
+        return replace(observation, result_hash=result_hash, written_paths=frozenset(written_paths)), message.tool_calls
     return None
 
 
-def _predict_result_hash(history: Sequence[_CallObservation], call_hash: str, read_paths: set[str]) -> str | None:
+def _predict_result_hash(history: Sequence[_CallObservation], call_hash: str, read_paths: set[str]) -> tuple[str | None, int | None]:
+    """Return a prediction, or the confirmed count when writes invalidate it."""
+    writes: set[_ObservationKey] = set()
     for entry in reversed(history):
-        # A completed write can invalidate an older read result. Let the next
-        # read see the file and keep the completed observations for counting.
         if not read_paths.isdisjoint(entry.written_paths):
-            return None
-        if entry.call_hash == call_hash:
-            return entry.result_hash
-    return None
+            writes.add(entry.key)
+        if entry.call_hash != call_hash:
+            continue
+        if not writes or entry.result_hash is None:
+            return entry.result_hash, None
+        # A new edit always gets a verification read. Only stop on completed
+        # repeats of both the read and every intervening write, including a
+        # write in the read's own batch. Never count the speculative read.
+        counts = Counter(item.key for item in history if item.pending_message_id is None and item.result_hash is not None)
+        return None, min(counts[key] for key in writes | {entry.key})
+    return None, None
 
 
 # Warn-level messages ask the agent to wrap up, but must not make it drop work
@@ -488,9 +492,7 @@ class LoopDetectionMiddleware(AgentMiddleware[AgentState]):
         # A metric is reported once per burst and re-armed when the windowed
         # count decays below its threshold.
         self._tool_freq_reported: dict[_RunScopeKey, set[tuple[str, str]]] = defaultdict(set)
-        # Per-thread/run queue of warnings to inject at the next model call.
-        # Populated by ``after_model`` (detection) and drained by
-        # ``wrap_model_call`` (injection); see module docstring.
+        # Keep call-only warnings and warnings awaiting a model retry per run.
         self._pending_warnings: dict[_RunScopeKey, list[str]] = defaultdict(list)
         self._pending_warning_touch_order: OrderedDict[_RunScopeKey, None] = OrderedDict()
         self._max_pending_warning_keys = max(1, self.max_tracked_threads * 2)
@@ -508,7 +510,7 @@ class LoopDetectionMiddleware(AgentMiddleware[AgentState]):
 
     def release_policy_parameters(self) -> dict[str, object]:
         return {
-            "repetition_key": "call_and_result_v1",
+            "repetition_key": "call_and_result_v2",
             "read_prediction": "refresh_after_successful_write",
             "warn_threshold": self.warn_threshold,
             "hard_limit": self.hard_limit,
@@ -706,18 +708,14 @@ class LoopDetectionMiddleware(AgentMiddleware[AgentState]):
 
         scope_key = self._run_scope_key(runtime)
         thread_id, run_id = scope_key
-        previous = _previous_observation(messages)
+        self._settle_batch(scope_key, messages, len(messages) - 1)
         tool_calls = getattr(last_msg, "tool_calls", None)
-        call_hash = _hash_tool_calls(tool_calls) if tool_calls else ""
-        read_paths = {path for call in tool_calls or () if call.get("name") == "read_file" and (path := _tool_file_path(call)) is not None}
+        if not tool_calls:
+            return None
+        call_hash = _hash_tool_calls(tool_calls)
+        read_paths = {path for call in tool_calls if call.get("name") == "read_file" and (path := _tool_file_path(call)) is not None}
 
         with self._lock:
-            history = self._history.get(scope_key)
-            if history and previous is not None and history[-1].message_id == previous.message_id and history[-1].call_hash == previous.call_hash:
-                history[-1] = previous
-            if not tool_calls:
-                return None
-
             # Touch / create entry (move to end for LRU)
             if scope_key in self._history:
                 self._history.move_to_end(scope_key)
@@ -727,13 +725,10 @@ class LoopDetectionMiddleware(AgentMiddleware[AgentState]):
 
             history = self._history[scope_key]
             # The current tools have not run. Predict their outcome from the
-            # most recent matching batch, then settle it on the next response.
-            # This preserves warning/stop timing for stagnant calls while a new
-            # successful outcome separates prior observations instead of resetting
-            # the entire budget (so repeated result cycles still accumulate).
-            result_hash = _predict_result_hash(history, call_hash, read_paths)
+            # most recent matching batch, except for reads invalidated by a write.
+            result_hash, confirmed_count = _predict_result_hash(history, call_hash, read_paths)
             message_id = last_msg.id if isinstance(last_msg.id, str) and last_msg.id else None
-            observation = _CallObservation(call_hash, message_id, result_hash)
+            observation = _CallObservation(call_hash, message_id, result_hash=result_hash)
             history.append(observation)
             if len(history) > self.window_size:
                 history[:] = history[-self.window_size :]
@@ -744,11 +739,10 @@ class LoopDetectionMiddleware(AgentMiddleware[AgentState]):
                 if not warned_hashes:
                     self._warned.pop(scope_key, None)
 
-            count = sum(entry.key == observation.key for entry in history)
-            tool_names = [str(tc.get("name") or "?") for tc in tool_calls]
-
+            count = confirmed_count if confirmed_count is not None else sum(entry.key == observation.key for entry in history)
             # --- Layer 1: hash-based (identical call sets) ---
             if count >= self.hard_limit:
+                tool_names = [str(tc.get("name") or "?") for tc in tool_calls]
                 logger.error(
                     "Loop hard limit reached — forcing stop",
                     extra={
@@ -766,20 +760,6 @@ class LoopDetectionMiddleware(AgentMiddleware[AgentState]):
                     tool_names=tuple(tool_names),
                     count=count,
                     threshold=self.hard_limit,
-                )
-
-            # Warnings admit the whole batch, so they must not skip frequency
-            # accounting. Keep one hash-warning candidate until every admitted
-            # call has been checked. Only the selected warning is marked/logged.
-            warning: _LoopDecision | None = None
-            if count >= self.warn_threshold and observation.key not in self._warned.get(scope_key, set()):
-                warning = _LoopDecision(
-                    message=_WARNING_MSG,
-                    action="warn",
-                    detection_layer="identical_call_set",
-                    tool_names=tuple(tool_names),
-                    count=count,
-                    threshold=self.warn_threshold,
                 )
 
             # --- Layer 2: per-tool-type frequency (windowed observation) ---
@@ -827,19 +807,51 @@ class LoopDetectionMiddleware(AgentMiddleware[AgentState]):
                         )
                         reported_metrics.add(metric_key)
 
-            if warning is not None:
-                self._warned[scope_key].add(observation.key)
-                logger.warning(
-                    "Repetitive tool calls detected — injecting warning",
-                    extra={
-                        "thread_id": thread_id,
-                        "run_id": run_id,
-                        "call_hash": call_hash,
-                        "count": warning.count,
-                        "tools": list(warning.tool_names),
-                    },
-                )
-            return warning
+            if message_id is None:
+                return self._warning_locked(scope_key, observation, tool_calls)
+            return None
+
+    def _warning_locked(self, scope_key: _RunScopeKey, observation: _CallObservation, tool_calls: Sequence[dict]) -> _LoopDecision | None:
+        history = self._history[scope_key]
+        if len(history) < self.warn_threshold or observation.key in self._warned.get(scope_key, ()):
+            return None
+        count = sum(item.key == observation.key for item in history)
+        if count < self.warn_threshold:
+            return None
+        self._warned[scope_key].add(observation.key)
+        tool_names = [str(tc.get("name") or "?") for tc in tool_calls]
+        logger.warning(
+            "Repetitive tool calls detected — injecting warning",
+            extra={"thread_id": scope_key[0], "run_id": scope_key[1], "call_hash": observation.call_hash, "count": count, "tools": tool_names},
+        )
+        return _LoopDecision(
+            message=_WARNING_MSG,
+            action="warn",
+            detection_layer="identical_call_set",
+            tool_names=tuple(tool_names),
+            count=count,
+            threshold=self.warn_threshold,
+        )
+
+    def _settle_batch(self, scope_key: _RunScopeKey, messages: Sequence, end: int, *, warn: bool = False) -> _LoopDecision | None:
+        """Settle the last batch once. Hash tool output outside the shared run lock."""
+        with self._lock:
+            history = self._history.get(scope_key)
+            if not history or history[-1].pending_message_id is None:
+                return None
+            pending = history[-1]
+        observed = _previous_observation(messages, end, pending)
+        if observed is None:
+            return None
+        actual, tool_calls = observed
+        with self._lock:
+            history = self._history.get(scope_key)
+            if not history or history[-1] is not pending:
+                return None
+            history[-1] = actual
+            if warn:
+                return self._warning_locked(scope_key, actual, tool_calls)
+        return None
 
     @staticmethod
     def _append_text(content: str | list | None, text: str) -> str | list:
@@ -862,6 +874,8 @@ class LoopDetectionMiddleware(AgentMiddleware[AgentState]):
         self,
         decision: _LoopDecision,
         runtime: Runtime,
+        *,
+        hook: str = "after_model",
     ) -> None:
         """Persist a loop-detection transition without sensitive tool data."""
         recorder, is_subagent, agent_id = resolve_audit_recorder(
@@ -875,7 +889,7 @@ class LoopDetectionMiddleware(AgentMiddleware[AgentState]):
             recorder.record_middleware(
                 tag=MIDDLEWARE_LOOP_DETECTION_TAG,
                 name=type(self).__name__,
-                hook="after_model",
+                hook=hook,
                 action=decision.action,
                 changes={
                     "is_subagent": is_subagent,
@@ -945,9 +959,11 @@ class LoopDetectionMiddleware(AgentMiddleware[AgentState]):
 
         return None
 
-    def _clear_current_run_pending_warnings(self, runtime: Runtime) -> None:
-        """Drop pending warnings owned by the current thread/run."""
+    def _clear_current_run_pending_warnings(self, state: AgentState, runtime: Runtime) -> None:
+        """Settle direct returns without carrying a warning into the next graph entry."""
         pending_key = self._pending_key(runtime)
+        messages = state.get("messages", [])
+        self._settle_batch(pending_key, messages, len(messages))
         with self._lock:
             self._drop_pending_warning_key_locked(pending_key)
 
@@ -979,22 +995,28 @@ class LoopDetectionMiddleware(AgentMiddleware[AgentState]):
 
     @override
     def after_agent(self, state: AgentState, runtime: Runtime) -> dict | None:
-        self._clear_current_run_pending_warnings(runtime)
+        self._clear_current_run_pending_warnings(state, runtime)
         self._release_fallback_run_id(runtime)
         return None
 
     @override
     async def aafter_agent(self, state: AgentState, runtime: Runtime) -> dict | None:
-        self._clear_current_run_pending_warnings(runtime)
+        self._clear_current_run_pending_warnings(state, runtime)
         self._release_fallback_run_id(runtime)
         return None
 
-    def _drain_pending_warnings(self, runtime: Runtime) -> list[str]:
-        """Pop and return all queued warnings for *runtime*'s thread/run."""
+    def _drain_pending_warnings(self, request: ModelRequest, hook: str) -> list[str]:
+        """Confirm progress before delivering a warning, preserving retries."""
+        runtime = request.runtime
         pending_key = self._pending_key(runtime)
+        messages = request.state.get("messages", [])
+        decision = self._settle_batch(pending_key, messages, len(messages), warn=True)
         with self._lock:
             warnings = self._pending_warnings.pop(pending_key, [])
             self._pending_warning_touch_order.pop(pending_key, None)
+        if decision is not None:
+            self._record_audit_event(decision, runtime, hook=hook)
+            warnings.append(decision.message)
         return warnings
 
     def _restore_pending_warnings(self, runtime: Runtime, warnings: list[str]) -> None:
@@ -1040,7 +1062,7 @@ class LoopDetectionMiddleware(AgentMiddleware[AgentState]):
         request: ModelRequest,
         handler: Callable[[ModelRequest], ModelResponse],
     ) -> ModelCallResult:
-        warnings = self._drain_pending_warnings(request.runtime)
+        warnings = self._drain_pending_warnings(request, "wrap_model_call")
         try:
             response = handler(self._inject_warnings(request, warnings))
         except Exception:
@@ -1056,7 +1078,7 @@ class LoopDetectionMiddleware(AgentMiddleware[AgentState]):
         request: ModelRequest,
         handler: Callable[[ModelRequest], Awaitable[ModelResponse]],
     ) -> ModelCallResult:
-        warnings = self._drain_pending_warnings(request.runtime)
+        warnings = self._drain_pending_warnings(request, "awrap_model_call")
         try:
             response = await handler(self._inject_warnings(request, warnings))
         except Exception:

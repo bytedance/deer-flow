@@ -881,7 +881,7 @@ def _patch_tool_message(
     # The replacement can name a per-call file, so record what it replaced:
     # identical outputs of repeated calls must still compare equal.
     try:
-        source_sha256 = tool_content_fingerprint(msg.content)
+        source_sha256 = tool_content_fingerprint(msg.content, tool_name=tool_name)
     except (TypeError, ValueError, RecursionError):
         source_sha256 = None
     if citation_result is not None and budgeted is not None and budgeted.transform_kind == "externalized":
