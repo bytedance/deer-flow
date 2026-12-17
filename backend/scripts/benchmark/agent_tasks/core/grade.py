@@ -23,6 +23,7 @@ from .bundle import (
     TRIAL_FILE,
     USER_DATA_DIR,
     USER_DATA_MANIFEST_FILE,
+    CheckResult,
     ExperimentRecord,
     GradeRecord,
     TrialBundle,
@@ -39,6 +40,7 @@ from .bundle import (
     write_jsonl,
 )
 from .checks import compile_probe_module, run_check
+from .evidence import NATIVE_EVIDENCE, EvidencePlan, TrialIdentity, open_evidence
 from .grade_summary import PLANNED_ARMS, GradeSummary, summarize_grades
 from .metrics import extract_metrics_from_data, valid_cache_read
 from .progress import ProgressCallback, emit
@@ -248,6 +250,7 @@ def grade_trial(
     extra_flags: Sequence[str] = (),
     probe_module: types.ModuleType | None = None,
     _record: TrialRecord | None = None,
+    _evidence: EvidencePlan | None = None,
 ) -> GradeRecord:
     """Grade one trial bundle using ``task`` (or record ``eval_error``/``blocked``)."""
     try:
@@ -260,7 +263,7 @@ def grade_trial(
     if _redacted(record):
         return _error_grade(bundle, "Redaction changed files under user-data/ after the agent wrote them", "redacted_user_data", *extra_flags, record=record)
     try:
-        return _score_trial(bundle, record, task, grader_digest, extra_flags, probe_module)
+        return _score_trial(bundle, record, task, grader_digest, extra_flags, probe_module, _evidence)
     except (OSError, ValueError, TypeError, OverflowError, RecursionError) as exc:
         return _error_grade(bundle, f"unreadable evidence: {type(exc).__name__}: {exc}", "incomplete_evidence", "evidence_unreadable", *extra_flags, record=record)
 
@@ -272,6 +275,7 @@ def _score_trial(
     grader_digest: str | None,
     extra_flags: Sequence[str],
     probe_module: types.ModuleType | None,
+    evidence_plan: EvidencePlan | None = None,
 ) -> GradeRecord:
     # A harness_error trial is blocked before any other evidence of it is read.
     if record.status == "harness_error":
@@ -373,7 +377,25 @@ def _score_trial(
     if compiled_probe is None and task.root is not None and any(c.kind == "python" for c in task.checks) and task.probe_path.is_file():
         compiled_probe, _ = compile_probe_module(task.probe_path, task_root=task.root)
 
-    results = [run_check(check, task=task, user_data=bundle.user_data, events=events, runs=runs, probe_module=compiled_probe) for check in task.checks]
+    results = []
+    for check in task.checks:
+        reader = None
+        if check.requires:
+            if evidence_plan is None or not record.execution_id:
+                return _error_grade(bundle, "check needs a declared evidence plan", "unobserved", record=record)
+            identity = TrialIdentity(execution_id=record.execution_id, task_id=record.task_id, arm=record.arm, rep=record.rep)
+            reader = open_evidence(bundle.directory, identity, evidence_plan, check.requires)
+            missing = []
+            for evidence in check.requires:
+                if evidence == "conversation_state.v1" and state is None:
+                    missing.append(evidence)
+                if evidence not in NATIVE_EVIDENCE and not reader.get(evidence).complete:
+                    missing.append(evidence)
+            if missing:
+                results.append(CheckResult(id=check.id, kind=check.kind, passed=False, error="unobserved: " + ", ".join(missing)))
+                extra_flags = _merge_flags(extra_flags, ["unobserved"])
+                continue
+        results.append(run_check(check, task=task, user_data=bundle.user_data, events=events, runs=runs, probe_module=compiled_probe, evidence=reader, state=state if "conversation_state.v1" in check.requires else None))
     decision = triage_trial(record, runs, events, metrics, results, state=state, gateway_log=log)
     passed: bool | None = None if decision.triage in {"blocked", "eval_error"} else all(result.passed for result in results)
     return GradeRecord(
@@ -545,7 +567,9 @@ def _grade_verified(
         grade = _error_grade(bundle, loaded.load_error, "task_changed" if experiment else "task_load_error", *_record_flags(record), record=record)
         grade.grader_digest = loaded.grader_digest
         return grade
-    return grade_trial(bundle, loaded.spec, grader_digest=loaded.grader_digest, extra_flags=("grader_changed",) if loaded.grader_changed else (), probe_module=loaded.probe_module, _record=record)
+    return grade_trial(
+        bundle, loaded.spec, grader_digest=loaded.grader_digest, extra_flags=("grader_changed",) if loaded.grader_changed else (), probe_module=loaded.probe_module, _record=record, _evidence=experiment.evidence_plan if experiment else None
+    )
 
 
 def grade_with_summary(
@@ -581,7 +605,7 @@ def grade_with_summary(
                 if experiment and not directory.is_symlink():
                     digest = seal_digest(directory)
                 if reason:
-                    grade = _error_grade(bundle, reason, "seal_broken", experiment=name)
+                    grade = _error_grade(bundle, reason, "observations_broken" if "observations/" in reason else "seal_broken", experiment=name)
                 else:
                     result = _verified_record(bundle, experiment)
                     if isinstance(result, GradeRecord):

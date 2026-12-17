@@ -28,6 +28,7 @@ EXPERIMENTS_DIR = ROOT / "experiments"
 
 TaskType = Literal[
     "artifact_delivery",
+    "request_budget",
     "skill_use",
     "constraint_after_compaction",
     "tool_error_recovery",
@@ -74,6 +75,11 @@ class Budget(_Model):
     max_steps: int = Field(default=MAX_STEPS, gt=0, le=MAX_STEPS)
 
 
+class EvidenceRequests(_Model):
+    required: list[str] = Field(default_factory=list)
+    optional: list[str] = Field(default_factory=list)
+
+
 class CheckSpec(BaseModel):
     """One check. Fields other than ``id`` and ``kind`` are the kind's parameters.
 
@@ -91,6 +97,7 @@ class CheckSpec(BaseModel):
 
     id: str = Field(min_length=1, pattern=r"^[a-z0-9][a-z0-9_-]*$")
     kind: CheckKind
+    requires: list[str] = Field(default_factory=list, exclude_if=lambda v: not v)
 
     @property
     def params(self) -> dict[str, Any]:
@@ -114,6 +121,7 @@ class TaskSpec(_Model):
     context: dict[str, Any] = Field(default_factory=dict)
     config: dict[str, Any] = Field(default_factory=dict)
     budget: Budget = Field(default_factory=Budget)
+    evidence: EvidenceRequests | None = Field(default=None, exclude_if=lambda v: v is None)
     checks: list[CheckSpec] = Field(min_length=1)
     # Set by ``load_task``; not part of ``task.yaml``.
     root: Path | None = Field(default=None, exclude=True)
@@ -258,6 +266,7 @@ class ExperimentSpec(_Model):
     # The one thing this experiment changes, as a config path or a context key.
     # ``plan`` compares it with the difference between the assembled arms.
     declared_lever: str = Field(min_length=1)
+    evidence: EvidenceRequests | None = Field(default=None, exclude_if=lambda v: v is None)
     subject: Subject | None = Field(default=None, exclude_if=lambda v: v is None)
     intervention: Intervention | None = Field(default=None, exclude_if=lambda v: v is None)
     _materials: Path | None = PrivateAttr(default=None)
@@ -372,7 +381,7 @@ def task_grader_digest(task: TaskSpec) -> str:
     ``reference/`` and ``negative/`` are in neither digest. They test the
     checks and take no part in grading a trial.
     """
-    return _digest(task, {"checks": [check.model_dump(mode="json") for check in task.checks]}, [*_tree_files(task.probe_path), *_tree_files(task.hidden_dir)])
+    return _digest(task, task.model_dump(mode="json", include={"checks", "evidence"}), [*_tree_files(task.probe_path), *_tree_files(task.hidden_dir)])
 
 
 def seed_name_problems(task: TaskSpec) -> list[str]:

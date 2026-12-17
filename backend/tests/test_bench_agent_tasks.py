@@ -82,7 +82,9 @@ EXPERIMENT = {
 def test_imports_follow_the_execution_layers_even_inside_functions():
     root = Path(core.__file__).parents[1]
     package = "scripts.benchmark.agent_tasks"
-    contracts = {"core.spec", "core.subject", "core.config", "core.bundle", "core.progress"}
+    # The declared-evidence modules are contracts too: plan resolves them, the
+    # worker's collector writes them and grade reads them.
+    contracts = {"core.spec", "core.subject", "core.config", "core.bundle", "core.progress"} | {f"core.evidence.{name}" for name in ("contract", "records", "resolve", "manifest", "reader")} | {"core.evidence"}
     forwarders = {
         "bundle": {"core.bundle"},
         "checks": {"core.checks", "core.grade"},
@@ -999,3 +1001,21 @@ def test_frozen_v2_plan_and_seal_are_read_without_rewriting(tmp_path: Path):
     assert verify_seal(tmp_path, directory, plan) is None
     assert next(iter_trials(tmp_path)).record.execution_id == plan.execution_id
     assert all((tmp_path / name).read_bytes() == content.encode() for name, content in files.items())
+
+
+def test_evidence_requests_change_grader_only_and_survive_staging(tmp_path: Path):
+    task = load_tasks(["deliver-csv-summary"])[0]
+    before = task.model_dump(mode="json")
+    assert "evidence" not in before and "requires" not in before["checks"][0]
+    before["checks"][0]["requires"] = ["run_events.v1"]
+    before["evidence"] = {"optional": ["model_requests.v1"]}
+    requested = TaskSpec.model_validate(before)
+    requested.root = task.root
+    assert task_input_digest(requested) == task_input_digest(task)
+    assert task_grader_digest(requested) != task_grader_digest(task)
+    staged = stage_task(requested, tmp_path)
+    assert staged.checks[0].requires == ["run_events.v1"]
+    assert "requires" not in staged.checks[0].params
+    assert staged.evidence.optional == ["model_requests.v1"]
+    with pytest.raises(ValidationError):
+        ExperimentSpec.model_validate(EXPERIMENT | {"evidence": {"use": "unapproved.module:install"}})

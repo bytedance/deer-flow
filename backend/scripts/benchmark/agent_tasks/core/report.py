@@ -39,6 +39,7 @@ from .bundle import (
 )
 from .comparison import pair_reason
 from .config import model_info
+from .evidence import read_manifest
 from .metrics import valid_cache_read
 from .progress import ProgressCallback, emit
 from .spec import Comparison, ExperimentSpec
@@ -102,7 +103,7 @@ def _current_seal(out: Path, grade: GradeRecord, bundle: TrialBundle | None, exp
         # Report rereads order, fingerprint and fallback metadata. Do not let
         # post-grade edits change those figures while the seal file stays put.
         # A broken-seal verdict itself is still useful in the error inventory.
-        if grade.triage == "eval_error" and "seal_broken" in grade.flags:
+        if grade.triage == "eval_error" and {"seal_broken", "observations_broken"}.intersection(grade.flags):
             return True
         return verify_seal(out, bundle.directory, experiment) is None
     except (OSError, ValueError, RecursionError):
@@ -722,6 +723,12 @@ def render_markdown(report: dict[str, Any]) -> str:
             lines.append(f"| {row['task_id']} | {row['arm']} | {row['rep']} | {row['triage']} | {', '.join(row['flags'])} |")
         lines.append("")
 
+    if report.get("observations"):
+        lines.extend(["## Observation coverage", "", "| Task | Arm | Rep | Evidence | Status | Records |", "| --- | --- | ---: | --- | --- | ---: |"])
+        for row in report["observations"]:
+            count = row["records"] if row["records"] is not None else "n/a"
+            lines.append(f"| {row['task_id']} | {row['arm']} | {row['rep']} | {row['evidence']} | {row['status']} | {count} |")
+        lines.append("")
     _append_comparison(lines, report, "Paired Comparison")
     if report.get("unclassified_model_errors"):
         lines.extend(["## Unclassified Model Errors", "", "| Task | Arm | Rep | Status | Error Type | Passed |", "| --- | --- | ---: | ---: | --- | --- |"])
@@ -952,6 +959,31 @@ def build_report(out: Path, *, progress: ProgressCallback | None = None) -> dict
         "unexpected_rows": unexpected_rows,
         "caveats": caveats,
     }
+    if experiment_record and experiment_record.evidence_plan:
+        plan = experiment_record.evidence_plan
+        rows = []
+        for grade in grades:
+            broken = bool({"seal_broken", "observations_broken"}.intersection(grade.flags))
+            members = {}
+            if not broken and plan.observed():
+                members = {item.evidence: item for item in read_manifest(bundles[_key(grade)].directory).entries}
+            for entry in plan.entries:
+                if entry.provider_kind == "native":
+                    continue
+                member = members.get(entry.evidence)
+                count = None
+                if broken:
+                    status = "unverified"
+                elif not member or member.status == "missing":
+                    status = "unobserved"
+                elif member.status == "partial":
+                    status = "partial"
+                else:
+                    count = member.records
+                    status = "observed" if count else "no_calls_observed"
+                rows.append({"task_id": grade.task_id, "arm": grade.arm, "rep": grade.rep, "evidence": entry.evidence, "status": status, "records": count})
+        if rows:
+            report["observations"] = rows
     if paired["has_external_usage"]:
         caveats.append("No detected gap means each run reported usage covering the observed responses. The Gateway HTTP record omits the count of subagent and middleware calls without usage, so reported totals may be low.")
     if paired["has_cache_reads"]:

@@ -50,7 +50,7 @@ from itertools import product
 from pathlib import Path
 from typing import Any, Literal
 
-from . import subject
+from . import config, subject
 from .bundle import ARM_FILE, EXPERIMENT_FILE, STAGED_DIR, ArmRecord, ExperimentRecord, TaskDigests, arm_dir, file_sha256, new_execution_id, staged_scripts_dir, staged_tasks_dir, write_json
 from .comparison import PlanRefused, check_lever, format_path, pair_reason
 from .comparison import changed_paths as changed_paths
@@ -73,6 +73,7 @@ from .config import (
     trial_context,
     values_in_files,
 )
+from .evidence import EvidencePlan, EvidenceRequirement, native_providers, resolve_evidence
 from .progress import ProgressCallback, emit
 from .spec import SCRIPTS_DIR, Comparison, ExperimentSpec, TaskSpec, require_unique_tasks, script_path, seed_name_problems, stage_task, task_grader_digest, task_input_digest, trial_order
 
@@ -478,8 +479,26 @@ def stage_inputs(spec: ExperimentSpec, tasks: list[TaskSpec], root: Path, script
     return staged, scripts
 
 
+def plan_evidence(spec: ExperimentSpec, tasks: list[TaskSpec]) -> EvidencePlan:
+    requirements = []
+    for task in tasks:
+        for check in task.checks:
+            for evidence in check.requires:
+                requirements.append(EvidenceRequirement(evidence=evidence, requested_by=f"{task.id}/{check.id}"))
+    for requests in (spec.evidence, *(task.evidence for task in tasks)):
+        if requests:
+            for required, ids in ((True, requests.required), (False, requests.optional)):
+                requirements.extend(EvidenceRequirement(evidence=item, required=required, requested_by="designer") for item in ids)
+    if not requirements:
+        return EvidencePlan()
+    plan = resolve_evidence(requirements, [*native_providers(), *(binding.descriptor for binding in config.APPROVED_OBSERVERS)])
+    config.observer_bindings(plan)
+    return plan
+
+
 def plan_claimed(spec: ExperimentSpec, tasks: list[TaskSpec], *, out: Path | None, scripts_dir: Path | None = None, progress: ProgressCallback | None = None) -> ExperimentRecord:
     """``plan_experiment`` for a caller that has run ``check_experiment`` and ``check_scripts`` and holds ``out``."""
+    evidence = plan_evidence(spec, tasks)
     started_at = datetime.now(UTC).isoformat()
     from ..runtime import assembly
 
@@ -509,12 +528,13 @@ def plan_claimed(spec: ExperimentSpec, tasks: list[TaskSpec], *, out: Path | Non
             home = work / "home"
             assemblies[arm][task.id] = assembly.assemble_in_subprocess(
                 work,
-                trial_config(spec, task, spec.arms[arm], home),
+                config.observer_config(trial_config(spec, task, spec.arms[arm], home), evidence),
                 trial_context(task, spec.arms[arm]),
                 text=task.turns[0],
                 redact_names=sorted(references),
                 recursion_limit=trial_budget(spec, task).max_steps,
                 salt=salt,
+                **({"evidence": evidence} if evidence.observers else {}),
                 **({"source": (subject.source_root(root, arm), subjects[arm])} if subjects else {}),
             )
             if subjects:
@@ -554,6 +574,7 @@ def plan_claimed(spec: ExperimentSpec, tasks: list[TaskSpec], *, out: Path | Non
         tasks=digests,
         comparison=comparison,
         subjects=subjects,
+        evidence_plan=evidence if evidence.entries else None,
         previews=previews,
         scripts=scripts,
         fingerprints={arm: {task_id: item["fingerprint"] for task_id, item in by_task.items()} for arm, by_task in assemblies.items()},

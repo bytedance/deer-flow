@@ -6,6 +6,7 @@ import hashlib
 import json
 import os
 import subprocess
+import sys
 import time
 from pathlib import Path
 from typing import Any
@@ -16,10 +17,11 @@ from ..core.bundle import (
     read_json,
     write_json,
 )
-from ..core.config import env_references, isolated_env, prepare_home, redact, redact_text, redaction_values
+from ..core.config import env_references, isolated_env, observer_environment, prepare_home, redact, redact_text, redaction_values
+from ..core.evidence import EvidencePlan
 from ..core.spec import MAX_STEPS
 from ..core.subject import Identity, Receipt, validate_receipt
-from . import worker
+from . import collector, worker
 from .gateway import Gateway, wait_terminal
 from .worker import HOME_DIR, INPUT_FILE
 
@@ -28,6 +30,36 @@ COMPARE_SALT_ENV = "AGENT_TASKS_COMPARE_SALT"
 ASSEMBLY_FILE = "assembly.json"
 
 LEAD_TEMPLATE = "deerflow-lead-agent-v1"
+
+
+class MountedObservers(collector.ObservationCollector):
+    """Count installed lead stacks. A contributor can also be queried during discovery."""
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.pending = {}
+
+    def register(self, identity, *, mounts=1):
+        name = identity.get("name")
+        if self.pending.get(name, identity) != identity or mounts != 1:
+            raise collector.ObserverPreflightError("inconsistent observer registration")
+        self.pending[name] = dict(identity)
+
+    def confirm(self, descriptor):
+        bindings = json.loads(os.environ["AGENT_TASKS_OBSERVER_BINDINGS"])
+        if set(bindings) != set(self.pending):
+            raise collector.ObserverPreflightError("missing or extra observer registration")
+        for name, (use, expected) in bindings.items():
+            actual = [m.name for m in descriptor.middlewares if m.extension == use]
+            module = sys.modules.get(use.split(":")[0])
+            filename = getattr(module, "__file__", None)
+            if not filename or hashlib.sha256(Path(filename).read_bytes()).hexdigest() != self.pending[name]["digest"]:
+                raise collector.ObserverPreflightError("wrong observer implementation")
+            if not actual or len(set(actual)) != len(actual) or (expected and sorted(actual) != sorted(expected)):
+                raise collector.ObserverPreflightError("missing or duplicate middleware on lead stack")
+            super().register(self.pending[name])
+        self.pending.clear()
+        self.require_planned_observers()
 
 
 class Captured:
@@ -63,6 +95,9 @@ def capture_descriptors(*, stop: bool = False) -> Captured:
         if not _is_lead(descriptor):
             captured.subagents.append(descriptor)
             return descriptor
+        collecting = collector.active()
+        if isinstance(collecting, MountedObservers):
+            collecting.confirm(descriptor)
         captured.lead.append(descriptor)
         if stop:
             raise AssemblyCaptured("plan stops the run at the end of assembly")
@@ -218,6 +253,7 @@ def assemble_in_subprocess(
     recursion_limit: int = MAX_STEPS,
     salt: str | None = None,
     source: tuple[Path, Identity] | None = None,
+    evidence: EvidencePlan | None = None,
 ) -> dict[str, Any]:
     """Assemble one arm in a fresh process whose home is ``directory/home``.
 
@@ -235,6 +271,9 @@ def assemble_in_subprocess(
     if source:
         worker.launch_subject(env, *source)
         inputs.update(source=str(source[0]), identity=source[1].model_dump(mode="json"))
+    if evidence:
+        observer_environment(env, evidence)
+        inputs["evidence_plan"] = evidence.model_dump(mode="json")
     write_json(directory / INPUT_FILE, inputs)
     try:
         result = subprocess.run(

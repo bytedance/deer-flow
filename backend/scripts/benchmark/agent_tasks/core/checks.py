@@ -25,6 +25,7 @@ from .bundle import (
     read_json,
     user_data_path,
 )
+from .evidence import NATIVE_EVIDENCE, EvidencePlan, EvidenceReader, EvidenceView, ObservationRecord, TrialIdentity
 from .spec import CheckSpec, TaskSpec, seed_name_problems
 
 _ALLOWED_PARAMS: dict[str, tuple[frozenset[str], frozenset[str]]] = {
@@ -384,6 +385,8 @@ def _run_python(
     events: Sequence[dict[str, Any]],
     runs: Sequence[dict[str, Any]],
     probe_module: types.ModuleType | None = None,
+    evidence: EvidenceReader | None = None,
+    state: dict[str, Any] | None = None,
 ) -> CheckResult:
     func_name, err = _parse_probe_fn(check.params["fn"])
     if err is not None or func_name is None:
@@ -398,6 +401,8 @@ def _run_python(
     ctx = ProbeContext(
         user_data=user_data,
         hidden=task.hidden_dir,
+        evidence=evidence,
+        state=state,
         events=list(events),
         runs=list(runs),
         params=dict(check.params.get("params") or {}),
@@ -461,6 +466,8 @@ def run_check(
     events: Sequence[dict[str, Any]],
     runs: Sequence[dict[str, Any]],
     probe_module: types.ModuleType | None = None,
+    evidence: EvidenceReader | None = None,
+    state: dict[str, Any] | None = None,
 ) -> CheckResult:
     """Run one check defensively; invalid specs or crashes become ``CheckResult.error``."""
     spec_errors = validate_check_spec(check)
@@ -477,7 +484,7 @@ def run_check(
         elif check.kind == "event":
             result = _run_event(check, events)
         elif check.kind == "python":
-            result = _run_python(check, task=task, user_data=user_data, events=events, runs=runs, probe_module=probe_module)
+            result = _run_python(check, task=task, user_data=user_data, events=events, runs=runs, probe_module=probe_module, evidence=evidence, state=state)
         else:
             return CheckResult(id=check.id, kind=check.kind, passed=False, error=f"unsupported check kind: {check.kind!r}")
 
@@ -548,6 +555,44 @@ def _check_grade_roundtrip(task_id: str, results: list[CheckResult]) -> str | No
     return None
 
 
+class _FixtureReader(EvidenceReader):
+    """Validate synthetic facts with the live record schema, without inventing a seal."""
+
+    def __init__(self, tree: Path, task_id: str, check: CheckSpec):
+        super().__init__(tree, EvidencePlan(), None, frozenset(check.requires))
+        self.state = None
+        required = set(check.requires) - {"artifacts.v1", "run_events.v1"}
+        if not required:
+            return
+        path = tree / "evidence.json"
+        if path.is_symlink() or not path.is_file():
+            raise ValueError("missing evidence.json")
+        data = read_json(path)
+        if not isinstance(data, dict) or not required.issubset(data):
+            raise ValueError("missing required evidence fixture")
+        identity = TrialIdentity(execution_id="0" * 32, task_id=task_id, arm="fixture", rep=1)
+        for name in required:
+            if name == "conversation_state.v1":
+                if not isinstance(data[name], dict):
+                    raise ValueError("invalid conversation state")
+                self.state = data[name]
+            elif name not in NATIVE_EVIDENCE:
+                if not isinstance(data[name], list):
+                    raise ValueError("expected an array of observations")
+                rows = tuple(ObservationRecord.model_validate(row) for row in data[name])
+                if any(row.trial != identity or row.evidence != name or row.seq != seq for seq, row in enumerate(rows, 1)):
+                    raise ValueError("invalid fixture identity or sequence")
+                self._cache[name] = EvidenceView(evidence=name, status="available", complete=True, records=rows)
+
+
+def _validate_example(check: CheckSpec, task: TaskSpec, tree: Path, events: list, runs: list, module: types.ModuleType | None) -> CheckResult:
+    try:
+        reader = _FixtureReader(tree, task.id, check) if check.requires else None
+    except (ValueError, OSError, RecursionError):
+        return CheckResult(id=check.id, kind=check.kind, passed=False, error="missing or invalid evidence.json fixture")
+    return run_check(check, task=task, user_data=tree, events=events, runs=runs, probe_module=module, evidence=reader, state=reader.state if reader else None)
+
+
 def validate_task(task: TaskSpec) -> list[str]:
     """Validate the reference, optional positive examples, and exact failures of each negative example."""
     problems: list[str] = []
@@ -584,7 +629,7 @@ def validate_task(task: TaskSpec) -> list[str]:
             ref_events, ref_runs = _events_for_tree(task, tree)
             ref_results: list[CheckResult] = []
             for check in task.checks:
-                result = run_check(check, task=task, user_data=tree, events=ref_events, runs=ref_runs, probe_module=probe_module)
+                result = _validate_example(check, task, tree, ref_events, ref_runs, probe_module)
                 ref_results.append(result)
                 if result.error is not None:
                     problems.append(f"{label}: check {result.id!r} errored: {result.error}")
@@ -643,7 +688,7 @@ def validate_task(task: TaskSpec) -> list[str]:
             covered_checks.update(expected_failed)
 
             case_events, case_runs = _events_for_tree(task, case_dir, delivered=delivered_override, events=events_override)
-            results = [run_check(check, task=task, user_data=case_dir, events=case_events, runs=case_runs, probe_module=probe_module) for check in task.checks]
+            results = [_validate_example(check, task, case_dir, case_events, case_runs, probe_module) for check in task.checks]
             errored = [result for result in results if result.error is not None]
             if errored:
                 for result in errored:

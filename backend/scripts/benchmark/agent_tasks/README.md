@@ -545,6 +545,36 @@ delay: nothing would then show that the lever took effect. It decides whether
 the arms differ on the values their `$NAME` references resolve to, so two
 variable names for one value are no lever.
 
+## Declared evidence
+
+`core/evidence/` defines evidence that a check can require beyond the native
+files: an id with a major version (`model_requests.v1`), the providers that can
+supply it, and the records and manifest a trial keeps under
+`trials/<task>/<arm>/<rep>/observations/`. It is a contract that `plan`, `run`
+and `grade` do not call yet; until they do, no trial writes observations.
+
+- `resolve_evidence` merges every requirement and picks a native provider when
+  one exists, so a check that needs only `run_events.v1` loads no observer. It
+  refuses required evidence without a provider, with an ambiguous or
+  unapproved provider, with only another major version, or with a provider that
+  does not cover the requested callers, all before an arm is assembled.
+  Optional evidence with such a gap is recorded as unavailable with the reason.
+- `runtime/collector.py` numbers each caller's logical calls and the attempts
+  within one, from the MODEL_LOGICAL and MODEL_PHYSICAL placements, and writes
+  digests and counts, never message content.
+- `verify_manifest` refuses a record file that is missing, changed, added or
+  linked, a record of another trial, and an observer set that is not the plan's.
+- `open_evidence` reads only the evidence a check declared. A view is
+  `available` (possibly with no records), `unobserved` with the reason, or
+  `not_requested`; neither of the last two is an empty list.
+
+The model-request observer in `tests/support/agent_tasks_observer.py` is a
+test fixture. A production observer ships as its own extension package, and
+records from the fixture do not show that one exists.
+
+A scripted task whose middleware under test can drop earlier messages sets
+`position: ledger` in its script; see `runtime/scripted_model.py`.
+
 ## Limits of this version
 
 - The sandbox is the local one, so tasks have file tools and no shell. Tasks

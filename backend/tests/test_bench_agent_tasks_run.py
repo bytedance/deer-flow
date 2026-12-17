@@ -1969,6 +1969,50 @@ def test_scripted_model_fails_loudly_and_plays_every_raise_form(tmp_path: Path, 
     assert (answer.content, answer.id) == ("Recovered.", f"{ID_PREFIX}0:0")
 
 
+def test_scripted_ledger_position_survives_trimmed_history_and_tells_retries_from_new_steps(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
+
+    monkeypatch.setattr(scripted_model, "_FAILED_CALLS", {})
+    monkeypatch.setattr(scripted_model, "_LEDGER", [])
+    ledger_file = tmp_path / "script-progress.jsonl"
+    monkeypatch.setenv(scripted_model.LEDGER_ENV, str(ledger_file))
+    script = {
+        "position": "ledger",
+        "turns": [
+            [{"tool_calls": [{"name": "read_file", "args": {"path": "/mnt/user-data/uploads/a.txt"}}]}, {"raise": {"status": 503, "times": 1}, "text": "Read it."}],
+            [{"text": "Second turn."}],
+        ],
+    }
+    path = _script_file(tmp_path, "ledger", script)
+    assert scripted_model.load_script_position(path) == "ledger" and scripted_model.load_script_position(_script_file(tmp_path, "plain", {"turns": [[{"text": "x"}]]})) == "history"
+    model = _scripted(monkeypatch, path)
+    first = [HumanMessage("go")]
+    assert model.invoke(first).id == f"{ID_PREFIX}0:0"
+    # The same input again is a retry of the same step.
+    assert model.invoke(first).id == f"{ID_PREFIX}0:0"
+    # A middleware under test dropped the AI message that carried the scripted id.
+    trimmed = [HumanMessage("go"), ToolMessage("contents", tool_call_id="call_0_0_0")]
+    assert scripted_model.next_position(trimmed, scripted_model.load_script(path)) == (0, 0)
+    with pytest.raises(ScriptedProviderError):
+        model.invoke(trimmed)
+    assert model.invoke(trimmed).id == f"{ID_PREFIX}0:1"
+    assert model.invoke([HumanMessage("go"), AIMessage("Read it."), HumanMessage("again")]).content == "Second turn."
+
+    rows = [json.loads(line) for line in ledger_file.read_text(encoding="utf-8").splitlines()]
+    assert rows == scripted_model._LEDGER
+    assert [(row["call"], row["turn"], row["step"], row["attempt"], row["outcome"]) for row in rows] == [
+        (1, 0, 0, 1, "answered"),
+        (2, 0, 0, 2, "answered"),
+        (3, 0, 1, 1, "raised"),
+        (4, 0, 1, 2, "answered"),
+        (5, 1, 0, 1, "answered"),
+    ]
+    assert rows[0]["input_sha256"] == rows[1]["input_sha256"] == scripted_model.input_digest(first)
+    # The token split of the request the model saw: the trimmed call has no history left.
+    assert rows[3]["tokens"]["history"] == 0 and rows[4]["tokens"]["history"] > 0
+    assert all(row["tokens"]["total"] >= row["tokens"]["protected"] > 0 for row in rows)
+
+
 @pytest.mark.parametrize(
     ("data", "refusal"),
     [
@@ -1982,6 +2026,7 @@ def test_scripted_model_fails_loudly_and_plays_every_raise_form(tmp_path: Path, 
         ({"turns": [[{"raise": {"status": 503, "times": 1}}]]}, "'times' is a positive integer"),
         ({"turns": [[{"raise": {"status": 503, "times": 0}, "text": "x"}]]}, "'times' is a positive integer"),
         ({"turns": [[{"raise": {"status": 503, "times": True}, "text": "x"}]]}, "'times' is a positive integer"),
+        ({"position": "transcript", "turns": [[{"text": "x"}]]}, "'position' is one of history, ledger"),
     ],
 )
 def test_load_script_refuses_malformed_scripts(tmp_path: Path, data: object, refusal: str):
@@ -2734,3 +2779,109 @@ def test_source_settings_pin_includes_fields_absent_from_assembly(tmp_path: Path
         (directory / worker.INPUT_FILE).write_bytes(json.dumps(inputs).encode())
         digests.append(worker.settings_digest(directory))
     assert digests[0] == digests[1] != digests[2]
+
+
+def _approve_fixture(monkeypatch):
+    from support import agent_tasks_observer as fixture
+
+    from scripts.benchmark.agent_tasks.core import config
+
+    source = Path(fixture.__file__)
+    provider = fixture.descriptor().model_copy(update={"digest": hashlib.sha256(source.read_bytes()).hexdigest()})
+    binding = config.ObserverBinding(provider, "support.agent_tasks_observer:install", source.parents[1], ("LogicalBoundary", "PhysicalObserver"))
+    monkeypatch.setattr(config, "APPROVED_OBSERVERS", (binding,))
+    return provider
+
+
+def test_missing_required_evidence_precedes_assembly_and_optional_is_explicit(tmp_path: Path):
+    spec = _spec(evidence={"required": ["model_requests.v1"]})
+    tasks = load_tasks(["deliver-csv-summary"])
+    events = []
+    with pytest.raises(ValueError, match="no_provider"):
+        run_experiment(spec, tasks, out=tmp_path / "out", progress=events.append)
+    assert not (tmp_path / "out" / "trials").exists()
+    assert all(event.phase != "assembling" for event in events)
+    optional = plan_module.plan_evidence(_spec(evidence={"optional": ["model_requests.v1"], "required": ["run_events.v1"]}), tasks)
+    assert not optional.observers
+    assert optional.entry("model_requests.v1").status == "unavailable"
+    assert optional.entry("run_events.v1").provider_kind == "native"
+
+
+def test_observer_two_turns_retries_and_grade_use_the_sealed_manifest(tmp_path: Path, monkeypatch):
+    from scripts.benchmark.agent_tasks.core.evidence import read_manifest
+
+    provider = _approve_fixture(monkeypatch)
+    request = "model_requests.v1"
+    checks = [{"id": name, "kind": "python", "fn": "probe:inspect_requests", "requires": [request, "conversation_state.v1"]} for name in ("first", "second")]
+    root = _write_task(tmp_path / "tasks", "observe", turns=["First.", "Second."], checks=checks)
+    (root / "probe.py").write_text(
+        """def inspect_requests(ctx):
+    view=ctx.evidence.get("model_requests.v1")
+    calls=view.require()
+    turns=[r.call.turn for r in calls]
+    return {"passed":bool(ctx.state["values"]["messages"]) and turns==[1,1,2], "fields":{"turns":turns},"detail":"observed turns"}
+""",
+        encoding="utf-8",
+        newline="\n",
+    )
+    script = _write_script(tmp_path / "scripts", "observe", [[{"raise": {"status": 429, "times": 1}, "text": "Recovered."}], [{"text": "Done."}]])
+    script.write_bytes(b"position: ledger\n" + script.read_bytes())
+    out = tmp_path / "out"
+    records = run_experiment(_spec(), [load_task(root)], out=out, scripts_dir=tmp_path / "scripts")
+    assert [record.status for record in records] == ["completed"] * 2
+    plan = read_experiment(out)
+    assert plan.evidence_plan.observers == (provider.identity(),)
+    assert len(plan.evidence_plan.entry(request).requested_by) == 2
+    assert not list((out / "arms").rglob("observations"))
+    for trial in iter_trials(out):
+        assert verify_seal(out, trial.directory, plan) is None
+        assert "script-progress.jsonl" in read_json(trial.directory / "seal.json")["files"]
+        manifest = read_manifest(trial.directory)
+        assert len(manifest.observers) == 1
+        assert manifest.observers[0].assemblies == 2
+        path = trial.directory / "observations/model_requests.v1.jsonl"
+        calls = [json.loads(line)["call"] for line in path.read_text(encoding="utf-8").splitlines()]
+        assert [(c["run_id"], c["turn"], c["logical_call"], c["attempt"]) for c in calls] == [(trial.record.run_ids[0], 1, 1, 1), (trial.record.run_ids[0], 1, 1, 2), (trial.record.run_ids[1], 2, 2, 1)]
+        assert "First." not in path.read_text(encoding="utf-8")
+    assert [g.passed for g in grade_output(out)] == [True, True]
+    assert build_report(out)["paired"]["pairs"] == 1
+    damaged = tmp_path / "damaged"
+    shutil.copytree(out, damaged, ignore=shutil.ignore_patterns("grades.jsonl", "report.*"))
+    member = trial_dir(damaged, "observe", "control", 1) / "observations/model_requests.v1.jsonl"
+    member.write_bytes(b"")
+    assert verify_seal(damaged, member.parent.parent, plan)
+    assert "observations_broken" in grade_output(damaged)[0].flags
+    assert build_report(damaged)["paired"]["pairs"] == 0
+
+
+def test_validate_request_budget_examples_use_declared_views(tmp_path: Path):
+    from scripts.benchmark.agent_tasks.core.checks import validate_task
+    from scripts.benchmark.agent_tasks.core.evidence import model_request_facts
+
+    key = "model_requests.v1"
+    root = _write_task(tmp_path, "boundary", type="request_budget", checks=[{"id": "boundary", "kind": "python", "fn": "probe:boundary", "requires": [key, "conversation_state.v1"]}])
+    (root / "probe.py").write_text(
+        """def boundary(ctx):
+    calls=ctx.evidence.get('model_requests.v1').require()
+    return {'passed':bool(ctx.state['ok']) and len(calls)==1,'fields':{},'detail':'synthetic'}
+""",
+        encoding="utf-8",
+        newline="\n",
+    )
+    row = {
+        "trial": {"execution_id": "0" * 32, "task_id": "boundary", "arm": "fixture", "rep": 1},
+        "evidence": key,
+        "seq": 1,
+        "provider": "synthetic",
+        "call": {"turn": 1, "caller": "lead", "logical_call": 1, "attempt": 1, "placement": "model_physical"},
+        "facts": model_request_facts([]).model_dump(mode="json"),
+    }
+    for tree, ok in [(root / "reference", True), (root / "negative" / "wrong", False)]:
+        tree.mkdir(parents=True)
+        (tree / "evidence.json").write_bytes(json.dumps({key: [row], "conversation_state.v1": {"ok": ok}}).encode())
+        if not ok:
+            (tree / "expect.json").write_bytes(b'{"fails":["boundary"]}')
+    task = load_task(root)
+    assert validate_task(task) == []
+    (root / "reference" / "evidence.json").write_bytes(b"{}")
+    assert any("evidence.json" in issue for issue in validate_task(task))

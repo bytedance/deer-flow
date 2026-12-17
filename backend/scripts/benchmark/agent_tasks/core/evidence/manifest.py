@@ -1,0 +1,221 @@
+"""The observation manifest of one trial, and its verification.
+
+    trials/<task>/<arm>/<rep>/observations/
+      manifest.json             ObservationManifest
+      <evidence>.jsonl          ObservationRecord, one per line, ascending seq
+
+The trial worker's collector writes the records and the manifest. The parent
+redacts the trial directory, then calls ``restamp_manifest`` so the file
+digests describe the redacted files, then seals the trial with the manifest
+among the sealed files. ``verify_manifest`` checks every member against the
+manifest and the manifest against the trial and the evidence plan, so a seal
+that covers the manifest covers the records.
+
+A manifest entry tells "observed, and nothing happened" from "not observed":
+``complete`` with zero records means the observer was mounted and saw no call;
+``missing`` means it could not observe, with the reason. A reader must not
+turn either into a zero or a false.
+
+A trial of a plan that observes nothing has no ``observations/`` directory, as
+every trial before this contract did.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+from pathlib import Path
+from typing import Literal
+
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
+
+from .records import ObservationRecord, TrialIdentity
+from .resolve import EvidencePlan, LoadedObserver, check_loaded_observers
+
+OBSERVATIONS_DIR = "observations"
+MANIFEST_FILE = "manifest.json"
+# The path a seal lists, relative to the trial directory.
+MANIFEST_PATH = f"{OBSERVATIONS_DIR}/{MANIFEST_FILE}"
+MANIFEST_VERSION = "observation-manifest.v1"
+
+EntryStatus = Literal["complete", "partial", "missing"]
+
+
+class ManifestEntry(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    evidence: str
+    provider: str
+    status: EntryStatus
+    # Why the entry is partial or missing. Empty when complete.
+    reason: str = ""
+    records: int = Field(ge=0)
+    # ``<evidence>.jsonl``, or ``None`` when no record file was written.
+    file: str | None = None
+    sha256: str | None = None
+    bytes: int | None = Field(default=None, ge=0)
+
+
+class ObservationManifest(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    manifest_version: Literal["observation-manifest.v1"] = MANIFEST_VERSION
+    trial: TrialIdentity
+    evidence_plan_sha256: str
+    observers: tuple[LoadedObserver, ...]
+    entries: tuple[ManifestEntry, ...]
+    # Run ids in turn order, as the collector knew them when it closed.
+    run_ids: tuple[str, ...] = ()
+
+
+def observations_dir(trial_directory: Path) -> Path:
+    return Path(trial_directory) / OBSERVATIONS_DIR
+
+
+def record_file_name(evidence: str) -> str:
+    return f"{evidence}.jsonl"
+
+
+def _sha256(path: Path) -> tuple[str, int]:
+    content = path.read_bytes()
+    return hashlib.sha256(content).hexdigest(), len(content)
+
+
+def write_manifest(trial_directory: Path, manifest: ObservationManifest) -> None:
+    """Write ``manifest.json`` whole and rename it into place."""
+    path = observations_dir(trial_directory) / MANIFEST_FILE
+    path.parent.mkdir(parents=True, exist_ok=True)
+    partial = path.with_name(f".{path.name}.{os.getpid()}.partial")
+    try:
+        partial.write_text(json.dumps(manifest.model_dump(mode="json"), ensure_ascii=False, indent=2) + "\n", encoding="utf-8", newline="\n")
+        os.replace(partial, path)
+    finally:
+        partial.unlink(missing_ok=True)
+
+
+def read_manifest(trial_directory: Path) -> ObservationManifest:
+    path = observations_dir(trial_directory) / MANIFEST_FILE
+    return ObservationManifest.model_validate(json.loads(path.read_text(encoding="utf-8")))
+
+
+def restamp_manifest(trial_directory: Path) -> list[str]:
+    """Recompute each member's digest after redaction. Returns the members it changed.
+
+    The parent calls it after ``redact_tree`` and before ``seal_trial``. It
+    changes only ``sha256`` and ``bytes``; counts and statuses stay what the
+    collector wrote. A member that redaction changed should also be listed in
+    the trial's ``redacted_files``.
+    """
+    manifest = read_manifest(trial_directory)
+    changed = []
+    entries = []
+    for entry in manifest.entries:
+        if entry.file is None:
+            entries.append(entry)
+            continue
+        digest, size = _sha256(observations_dir(trial_directory) / entry.file)
+        if (digest, size) != (entry.sha256, entry.bytes):
+            changed.append(f"{OBSERVATIONS_DIR}/{entry.file}")
+        entries.append(entry.model_copy(update={"sha256": digest, "bytes": size}))
+    if changed:
+        write_manifest(trial_directory, manifest.model_copy(update={"entries": tuple(entries)}))
+    return changed
+
+
+def _is_plain_name(name: str) -> bool:
+    return bool(name) and "/" not in name and "\\" not in name and name not in (".", "..") and not name.startswith(".")
+
+
+def verify_manifest(trial_directory: Path, trial: TrialIdentity, plan: EvidencePlan) -> str | None:
+    """Why the trial's observations are not what its collector recorded under ``plan``, or ``None``.
+
+    ``trial`` comes from the trial's place in the output directory and the
+    execution plan, never from a record. The check refuses a manifest of
+    another trial or another evidence plan, a member that is missing, added,
+    replaced, linked or named outside the directory, a record that names
+    another trial, evidence or provider, a count that does not match, and an
+    observer set that is not the plan's.
+    """
+    directory = observations_dir(trial_directory)
+    observed = {entry.evidence: entry for entry in plan.observed()}
+    if not observed:
+        if directory.exists() or directory.is_symlink():
+            return f"{OBSERVATIONS_DIR}/ exists and the evidence plan observes nothing"
+        return None
+    if directory.is_symlink() or not directory.is_dir():
+        return f"{OBSERVATIONS_DIR}/ is missing and the evidence plan observes {', '.join(sorted(observed))}"
+    manifest_path = directory / MANIFEST_FILE
+    if manifest_path.is_symlink() or not manifest_path.is_file():
+        return f"{MANIFEST_PATH} is missing"
+    try:
+        manifest = read_manifest(trial_directory)
+    except (OSError, ValueError, ValidationError):
+        return f"{MANIFEST_PATH} cannot be read"
+    if manifest.trial != trial:
+        return f"{MANIFEST_PATH} names trial {manifest.trial.task_id}/{manifest.trial.arm}/{manifest.trial.rep} of execution {manifest.trial.execution_id[:12]}"
+    if manifest.evidence_plan_sha256 != plan.digest:
+        return f"{MANIFEST_PATH} was written under another evidence plan"
+    entries = {entry.evidence: entry for entry in manifest.entries}
+    if len(entries) != len(manifest.entries) or set(entries) != set(observed):
+        return f"{MANIFEST_PATH} lists {', '.join(sorted(entries)) or 'nothing'} and the evidence plan observes {', '.join(sorted(observed))}"
+    # An observer that was never mounted is a gap the entries must admit, not
+    # tampering: its entries are missing or partial and a reader reports them
+    # unobserved. Anything else that differs from the plan fails.
+    registered = {str(item.identity.get("name")) for item in manifest.observers}
+    absent = {name for name in (item["name"] for item in plan.observers) if name not in registered}
+    claimed = sorted(entry.evidence for entry in entries.values() if entry.provider in absent and entry.status == "complete")
+    if claimed:
+        return f"{', '.join(claimed)} is complete and its observer was not loaded"
+    loaded = check_loaded_observers(plan.model_copy(update={"observers": tuple(item for item in plan.observers if item["name"] not in absent)}), manifest.observers)
+    if loaded:
+        return "; ".join(loaded)
+    named = {MANIFEST_FILE}
+    for evidence, entry in sorted(entries.items()):
+        if entry.provider != observed[evidence].provider:
+            return f"{evidence} names provider {entry.provider}, the plan selected {observed[evidence].provider}"
+        if entry.file is None:
+            if entry.records or entry.status != "missing":
+                return f"{evidence} has no record file and claims {entry.records} records ({entry.status})"
+            continue
+        if entry.file != record_file_name(evidence) or not _is_plain_name(entry.file):
+            return f"{evidence} names a record file outside its place: {entry.file!r}"
+        named.add(entry.file)
+        reason = _verify_records(directory / entry.file, entry, trial)
+        if reason:
+            return reason
+    present = {path.name for path in directory.iterdir()}
+    links = sorted(name for name in present if (directory / name).is_symlink())
+    if links:
+        return f"a symbolic link stands in for {', '.join(links)} in {OBSERVATIONS_DIR}/"
+    if present - named:
+        return f"{', '.join(sorted(present - named))} was added to {OBSERVATIONS_DIR}/ after the collector closed"
+    lost = sorted(named - present)
+    if lost:
+        return f"{', '.join(lost)} was recorded and is missing"
+    return None
+
+
+def _verify_records(path: Path, entry: ManifestEntry, trial: TrialIdentity) -> str | None:
+    name = f"{OBSERVATIONS_DIR}/{entry.file}"
+    if path.is_symlink() or not path.is_file():
+        return f"{name} was recorded and is missing"
+    digest, size = _sha256(path)
+    if (digest, size) != (entry.sha256, entry.bytes):
+        return f"{name} was changed after the collector closed"
+    count = 0
+    for number, line in enumerate(path.read_text(encoding="utf-8").splitlines(), start=1):
+        if not line.strip():
+            continue
+        try:
+            record = ObservationRecord.model_validate(json.loads(line))
+        except (ValueError, ValidationError):
+            return f"{name} line {number} is not an observation record"
+        count += 1
+        if record.trial != trial or record.evidence != entry.evidence or record.provider != entry.provider:
+            return f"{name} line {number} names another trial, evidence or provider"
+        if record.seq != count:
+            return f"{name} line {number} has seq {record.seq}; records are numbered from 1 without gaps"
+    if count != entry.records:
+        return f"{name} holds {count} records and the manifest counts {entry.records}"
+    return None

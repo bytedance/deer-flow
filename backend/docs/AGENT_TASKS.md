@@ -54,3 +54,24 @@ all materials first. Hashes detect drift and do not sandbox untrusted code.
 secret expansion. The worker checks and normalizes only the pinned SQLite
 and skills paths. Both previews must agree. The parent and Grade compare
 each Trial with its own preview, independently of descriptor equality.
+
+## Evidence for offline checks
+
+A Python check can declare `requires: [model_requests.v1, conversation_state.v1]`.
+Read observed requests with `ctx.evidence.get("model_requests.v1").require()`
+and native conversation state with `ctx.state`. Existing events, runs and files
+remain available. A task can use the `request_budget` type. Provide matching
+`evidence.json` in each validation example. Map the state ID to a JSON object
+and each observed ID to an array of ObservationRecord objects in sequence
+order, starting at 1. Use 32 zeroes for execution_id, the task ID, arm
+`fixture` and rep 1. Fixtures exercise the check without starting a worker.
+
+An experiment can also declare `evidence.required` and `evidence.optional`.
+The runner resolves a single provider per capability before assembly.
+Only runner-approved bindings can add plugins. The approval list defaults
+to empty. Tests install a synthetic observer at the physical request
+boundary. There is no production observer in this repository.
+An unavailable optional view is reported as unobserved. Grade verifies
+the seal and the observations manifest, including all record members.
+Scripts using `position: ledger` also retain a sealed `script-progress.jsonl`
+for diagnostics. Its token estimates are independent of provider billing.

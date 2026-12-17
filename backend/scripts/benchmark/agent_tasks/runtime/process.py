@@ -29,6 +29,7 @@ from typing import Any
 
 from ..core.bundle import (
     GATEWAY_LOG_FILE,
+    SCRIPT_PROGRESS_FILE,
     SEAL_FILE,
     SEALED_FILES,
     TRIAL_FILE,
@@ -45,11 +46,12 @@ from ..core.bundle import (
     user_data_manifest,
     write_json,
 )
-from ..core.config import KILL_GRACE_SECONDS, env_references, isolated_env, prepare_home, redact, redact_text, redact_tree, redaction_values, trial_budget, trial_config, trial_context, trial_model_name
+from ..core.config import KILL_GRACE_SECONDS, env_references, isolated_env, observer_config, observer_environment, prepare_home, redact, redact_text, redact_tree, redaction_values, trial_budget, trial_config, trial_context, trial_model_name
+from ..core.evidence import MANIFEST_PATH, OBSERVATIONS_DIR, EvidencePlan, TrialIdentity, restamp_manifest, verify_manifest
 from ..core.progress import Phase, ProgressCallback, emit
 from ..core.spec import ExperimentSpec, TaskSpec
 from ..core.subject import SUBJECT_FILE, Receipt, source_root, validate_receipt
-from . import worker
+from . import collector, worker
 from .scripted_model import SCRIPT_ENV
 from .worker import HOME_DIR, INPUT_FILE, PROGRESS_FILE, now_utc
 
@@ -141,7 +143,8 @@ def run_trial(
         raise ValueError(f"{directory} already holds files; a trial never writes over another trial")
     directory.mkdir(parents=True, exist_ok=True)
     home = directory / HOME_DIR
-    config = trial_config(spec, task, spec.arms[arm], home)
+    evidence = experiment.evidence_plan or EvidencePlan()
+    config = observer_config(trial_config(spec, task, spec.arms[arm], home), evidence)
     paths = prepare_home(home, config)
     references = env_references(config)
     names = sorted(references | set(redact_names or ()))
@@ -155,6 +158,7 @@ def run_trial(
         directory / INPUT_FILE,
         {
             **({"source": str(source_root(out, arm)), "identity": experiment.subjects[arm].model_dump(mode="json")} if experiment.subjects else {}),
+            **({"evidence_plan": evidence.model_dump(mode="json")} if evidence.observers else {}),
             "experiment": spec.name,
             "execution_id": experiment.execution_id,
             "task_id": task.id,
@@ -177,6 +181,9 @@ def run_trial(
     env = isolated_env(paths, references=references, extra={**({SCRIPT_ENV: str(script)} if script else {}), **(extra_env or {})})
     if experiment.subjects:
         worker.launch_subject(env, source_root(out, arm), experiment.subjects[arm])
+    observer_environment(env, evidence)
+    if script:
+        env["AGENT_TASKS_SCRIPT_LEDGER"] = str(directory / SCRIPT_PROGRESS_FILE)
     killed = False
     interrupted = False
     returncode: int | None = None
@@ -363,6 +370,23 @@ def _finish(out: Path, directory: Path, values: dict[str, str], record: TrialRec
         except (ValueError, OSError, KeyError):
             record = record.model_copy(update={"status": "harness_error", "error": TrialError(phase="collect", type="SubjectMismatch", message="missing or incorrect source receipt")})
     touched = redact_tree(directory, values)
+    if experiment and experiment.evidence_plan and experiment.evidence_plan.observers:
+        plan = experiment.evidence_plan
+        identity = TrialIdentity(execution_id=experiment.execution_id, task_id=record.task_id, arm=record.arm, rep=record.rep)
+        observations = directory / OBSERVATIONS_DIR
+        try:
+            if observations.is_symlink() or any(item.is_symlink() or not item.is_file() for item in observations.glob("*")):
+                raise ValueError("unexpected observation member")
+            if not (directory / MANIFEST_PATH).is_file():
+                collector.salvage_manifest(directory, identity, plan)
+            if any(observations in path.parents for path in touched):
+                changed = restamp_manifest(directory)
+                touched.extend(directory / name for name in changed if directory / name not in touched)
+            reason = verify_manifest(directory, identity, plan)
+            if reason:
+                raise ValueError(reason)
+        except (OSError, ValueError):
+            record = record.model_copy(update={"status": "harness_error", "error": TrialError(phase="collect", type="ObservationMismatch", message="invalid observation manifest")})
     user_data = directory / USER_DATA_DIR
     if any(user_data in path.parents for path in touched) and user_data.is_dir() and not user_data.is_symlink():
         write_json(directory / USER_DATA_MANIFEST_FILE, user_data_manifest(user_data))

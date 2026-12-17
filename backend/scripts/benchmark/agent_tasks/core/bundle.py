@@ -56,6 +56,7 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
 
+from .evidence import MANIFEST_PATH, OBSERVATIONS_DIR, EvidencePlan, EvidenceReader, TrialIdentity, verify_manifest
 from .spec import Budget, Comparison, ExperimentSpec, TaskSpec, load_task, task_grader_digest, task_input_digest, trial_order
 from .subject import SUBJECT_FILE, Identity, Receipt, validate_receipt
 
@@ -78,7 +79,8 @@ REPORT_MD_FILE = "report.md"
 
 # The files of a trial directory that a grader reads, and so the files a seal
 # covers. ``user-data/`` is covered through its manifest.
-SEALED_FILES = (SUBJECT_FILE, TRIAL_FILE, RUNS_FILE, EVENTS_FILE, STATE_FILE, USER_DATA_MANIFEST_FILE, GATEWAY_LOG_FILE)
+SCRIPT_PROGRESS_FILE = "script-progress.jsonl"
+SEALED_FILES = (MANIFEST_PATH, SCRIPT_PROGRESS_FILE, SUBJECT_FILE, TRIAL_FILE, RUNS_FILE, EVENTS_FILE, STATE_FILE, USER_DATA_MANIFEST_FILE, GATEWAY_LOG_FILE)
 
 # The agent sees the thread's user data below this prefix.
 VIRTUAL_USER_DATA = "/mnt/user-data"
@@ -216,6 +218,7 @@ class ExperimentRecord(_Record):
     descriptor_diff: list[str] = Field(default_factory=list)
     started_at: str
 
+    evidence_plan: EvidencePlan | None = Field(default=None, exclude_if=lambda v: v is None)
     subjects: dict[str, Identity] = Field(default_factory=dict, exclude_if=lambda v: not v)
     previews: dict[str, dict[str, Receipt]] = Field(default_factory=dict, exclude_if=lambda v: not v)
     comparison: Comparison | None = Field(default=None, exclude_if=lambda value: value is None)
@@ -387,6 +390,8 @@ class ProbeContext(BaseModel):
 
     user_data: Path
     hidden: Path
+    evidence: EvidenceReader | None = None
+    state: dict[str, Any] | None = None
     events: list[dict[str, Any]]
     runs: list[dict[str, Any]]
     params: dict[str, Any] = Field(default_factory=dict)
@@ -553,13 +558,15 @@ def seal_trial(out: Path, directory: Path) -> EvidenceSeal:
     task_id, arm, rep = directory.parent.parent.name, directory.parent.name, repetition_of(directory.name)
     if rep is None or directory != trial_dir(out, task_id, arm, rep):
         raise ValueError(f"{directory} is not a trial directory of {out}")
+    if (directory / OBSERVATIONS_DIR).is_symlink():
+        raise ValueError("linked observation directory")
     seal = EvidenceSeal(
         execution_id=experiment.execution_id,
         experiment_sha256=plan_digest,
         task_id=task_id,
         arm=arm,
         rep=rep,
-        files={name: file_sha256(directory / name) for name in SEALED_FILES if (directory / name).is_file()},
+        files={name: file_sha256(directory / name) for name in SEALED_FILES if (directory / name).is_file() and not (directory / name).is_symlink()},
     )
     write_json(directory / SEAL_FILE, seal)
     return seal
@@ -593,6 +600,8 @@ def verify_seal(out: Path, directory: Path, experiment: ExperimentRecord | None)
     here = (directory.parent.parent.name, directory.parent.name, repetition_of(directory.name))
     if (seal.task_id, seal.arm, seal.rep) != here:
         return f"sealed as {seal.task_id}/{seal.arm}/{seal.rep}, and lies in {here[0]}/{here[1]}/{directory.name}"
+    if (directory / OBSERVATIONS_DIR).is_symlink():
+        return "observations/ is a symbolic link"
     present = {name for name in SEALED_FILES if (directory / name).exists() or (directory / name).is_symlink()}
     linked = sorted(name for name in present if (directory / name).is_symlink())
     if linked:
@@ -604,6 +613,11 @@ def verify_seal(out: Path, directory: Path, experiment: ExperimentRecord | None)
             return f"{name} was added after the trial was sealed"
         if name in present and (not (directory / name).is_file() or file_sha256(directory / name) != seal.files[name]):
             return f"{name} was changed after the trial was sealed"
+    if experiment.evidence_plan is not None or (directory / OBSERVATIONS_DIR).exists():
+        trial = TrialIdentity(execution_id=experiment.execution_id, task_id=here[0], arm=here[1], rep=here[2])
+        reason = verify_manifest(directory, trial, experiment.evidence_plan or EvidencePlan())
+        if reason:
+            return f"observations/ failed verification: {reason}"
     links = _links_below(directory / USER_DATA_DIR)
     if links:
         return f"{USER_DATA_DIR} holds a symbolic link ({', '.join(links[:3])}); a grader reads only files inside the trial directory"

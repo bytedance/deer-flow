@@ -11,6 +11,7 @@ from typing import Any
 
 from ..core.bundle import TrialError, TrialPhase, TrialStatus, write_json
 from ..core.spec import MAX_STEPS
+from . import collector
 from .worker import PROGRESS_FILE, inject_fault
 
 POLL_SECONDS = 0.2
@@ -217,6 +218,8 @@ def run_turns(gateway: Gateway, progress: TrialProgress, inputs: dict[str, Any],
         run_id = _start_turn(gateway, progress, text, inputs["context"], later=index > 0, deadline=deadline, recursion_limit=inputs["recursion_limit"])
         if run_id is None:
             return "timeout", TrialError(phase="run", type="WallBudgetExceeded", message=f"the wall budget of {wall_seconds}s ran out while turn {index + 1} waited for the previous run to finish finalizing")
+        if collecting := collector.active():
+            collecting.note_run(run_id)
         progress.run_ids.append(run_id)
         progress.save()
         record = wait_terminal(gateway, progress.thread_id, run_id, deadline)

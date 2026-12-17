@@ -32,10 +32,11 @@ from ..core.bundle import (
     write_jsonl,
 )
 from ..core.config import BACKEND_DIR, redact, redaction_values
+from ..core.evidence import TrialIdentity, evidence_plan_from
 from ..core.spec import Budget
 from ..core.subject import SUBJECT_FILE, Identity
-from . import worker
-from .assembly import Captured, assemble_main, assembly_fingerprint, assembly_verdict, capture_descriptors, check_pins, descriptor_dict, write_assembly
+from . import collector, worker
+from .assembly import Captured, MountedObservers, assemble_main, assembly_fingerprint, assembly_verdict, capture_descriptors, check_pins, descriptor_dict, write_assembly
 from .gateway import Gateway, TrialProgress, run_turns, upload_seeds
 from .worker import BUDGET_FROM_RUN_ENV, INPUT_FILE, inject_fault, now_utc
 
@@ -137,6 +138,16 @@ def _trial_main(directory: Path) -> int:
             write_json(directory / SUBJECT_FILE, receipt)
         except Exception as exc:
             fail(exc)
+    collecting = collector.active()
+    if collecting:
+        try:
+            collecting.close(progress.run_ids)
+            if progress.run_ids:
+                collecting.require_planned_observers()
+                if len(captured.lead) != len(progress.run_ids):
+                    raise collector.ObserverPreflightError("not all runs assembled the planned observers")
+        except Exception as exc:
+            fail(exc)
     planned = inputs.get("planned_fingerprint")
     lead = [redact(descriptor_dict(descriptor), values) for descriptor in captured.lead]
     write_assembly(directory, lead, [redact(descriptor_dict(descriptor), values) for descriptor in captured.subagents], planned)
@@ -199,7 +210,16 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     if Path.cwd() == BACKEND_DIR:
         raise SystemExit("run from the trial home, not from backend/")
-    return _trial_main(args.directory) if args.mode == "trial" else assemble_main(args.directory)
+    inputs = read_json(args.directory / INPUT_FILE)
+    operation = _trial_main if args.mode == "trial" else assemble_main
+    evidence = evidence_plan_from(inputs.get("evidence_plan"))
+    if not evidence.observers:
+        return operation(args.directory)
+    preview = args.mode == "assemble"
+    identity = TrialIdentity(execution_id="preview", task_id=args.directory.parent.name, arm=args.directory.name, rep=1) if preview else TrialIdentity.model_validate({k: inputs[k] for k in TrialIdentity.model_fields})
+    collecting = MountedObservers(None if preview else args.directory, identity, evidence, persist=not preview)
+    with collector.activate(collecting):
+        return operation(args.directory)
 
 
 if __name__ == "__main__":

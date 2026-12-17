@@ -19,15 +19,19 @@ resolved value by its ``$NAME``.
 from __future__ import annotations
 
 import copy
+import hashlib
+import importlib.util
 import json
 import os
 import re
 from collections.abc import Iterable, Mapping
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 import yaml
 
+from .evidence import EvidencePlan, ProviderDescriptor
 from .spec import MAX_STEPS, ROOT, ArmSpec, Budget, ExperimentSpec, TaskSpec
 
 BACKEND_DIR = ROOT.parents[2]
@@ -602,3 +606,56 @@ def isolated_env(paths: Mapping[str, Path], *, references: Iterable[str] = (), e
     )
     env.update(extra or {})
     return env
+
+
+@dataclass(frozen=True)
+class ObserverBinding:
+    """Runner-owned import address. Never deserialize a binding from experiment data."""
+
+    descriptor: ProviderDescriptor
+    use: str
+    python_root: Path | None = None
+    middlewares: tuple[str, ...] = ()
+
+
+APPROVED_OBSERVERS: tuple[ObserverBinding, ...] = ()
+
+
+def observer_bindings(plan: EvidencePlan) -> list[ObserverBinding]:
+    bindings = []
+    for identity in plan.observers:
+        matches = [item for item in APPROVED_OBSERVERS if item.descriptor.approved and item.descriptor.identity() == identity]
+        if len(matches) != 1:
+            raise ValueError("missing or ambiguous approved observer binding")
+        binding = matches[0]
+        module, _, entry = binding.use.partition(":")
+        if not module or not entry:
+            raise ValueError("invalid observer entry point")
+        if binding.python_root:
+            source = binding.python_root.joinpath(*module.split(".")).with_suffix(".py")
+        else:
+            spec = importlib.util.find_spec(module)
+            if not spec or not spec.origin:
+                raise ValueError("missing observer module")
+            source = Path(spec.origin)
+        if not source.is_file() or source.is_symlink() or hashlib.sha256(source.read_bytes()).hexdigest() != binding.descriptor.digest:
+            raise ValueError("observer implementation digest mismatch")
+        bindings.append(binding)
+    return bindings
+
+
+def observer_config(config: dict[str, Any], plan: EvidencePlan) -> dict[str, Any]:
+    if not plan.observers:
+        return config
+    bindings = observer_bindings(plan)
+    return {**config, "plugins": [{"use": binding.use, "required": True, "config": {"identity": binding.descriptor.identity()}} for binding in bindings]}
+
+
+def observer_environment(env: dict[str, str], plan: EvidencePlan) -> None:
+    if not plan.observers:
+        return
+    bindings = observer_bindings(plan)
+    env["AGENT_TASKS_OBSERVER_BINDINGS"] = json.dumps({item.descriptor.name: [item.use, item.middlewares] for item in bindings})
+    for binding in bindings:
+        if binding.python_root:
+            env["PYTHONPATH"] += os.pathsep + str(binding.python_root.resolve())
