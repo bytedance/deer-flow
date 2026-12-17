@@ -29,6 +29,7 @@ class BwrapSandboxProvider(LocalSandboxProvider):
     def __init__(self, max_cached_threads: int = DEFAULT_MAX_CACHED_THREAD_SANDBOXES):
         super().__init__(max_cached_threads=max_cached_threads)
         self._bwrap_config = self._load_bwrap_config()
+        self._require_runtime()
 
     def _load_bwrap_config(self) -> BwrapSandboxConfig:
         try:

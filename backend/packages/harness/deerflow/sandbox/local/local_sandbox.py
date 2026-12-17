@@ -360,30 +360,35 @@ def escape_powershell_path(match: re.Match[str], path: str) -> str:
     return re.sub(characters, lambda char: "`" + char.group(), path) + closing_quote
 
 
+def cancel_command_scope_for(sandbox: "LocalSandbox", scope_id: str) -> None:
+    """Cancel one sandbox command scope and clean up its process group."""
+    scope = sandbox._command_scopes.find(scope_id)
+    if scope is None:
+        return
+    sandbox.request_command_cancel(scope_id)
+    with scope.lock:
+        processes = list(scope.processes)
+    for process in processes:
+        if process.poll() is None:
+            LocalSandbox._terminate_process_group(process, process.pid)
+            continue
+        # A returned shell may leave nohup children. Verify the execution
+        # marker in this recorded group before signalling a recycled PGID.
+        members = subprocess.run(["pgrep", "-g", str(process.pid)], capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=2)
+        pids = ",".join(x for x in members.stdout.split() if x.isdecimal())
+        if not pids:
+            continue
+        result = subprocess.run(["ps", "eww", "-o", "command=", "-p", pids], capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=2)
+        if f"{COMMAND_OWNER_ENV}={scope.token}" in result.stdout:
+            with suppress(ProcessLookupError):
+                os.killpg(process.pid, signal.SIGKILL)
+
+
 class LocalSandbox(Sandbox):
     supports_command_cancellation = os.name == "posix"
 
     def cancel_command_scope(self, scope_id: str) -> None:
-        scope = self._command_scopes.find(scope_id)
-        if scope is None:
-            return
-        self.request_command_cancel(scope_id)
-        with scope.lock:
-            processes = list(scope.processes)
-        for process in processes:
-            if process.poll() is None:
-                self._terminate_process_group(process, process.pid)
-                continue
-            # A returned shell may leave nohup children. Verify the execution
-            # marker in this recorded group before signalling a recycled PGID.
-            members = subprocess.run(["pgrep", "-g", str(process.pid)], capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=2)
-            pids = ",".join(x for x in members.stdout.split() if x.isdecimal())
-            if not pids:
-                continue
-            result = subprocess.run(["ps", "eww", "-o", "command=", "-p", pids], capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=2)
-            if f"{COMMAND_OWNER_ENV}={scope.token}" in result.stdout:
-                with suppress(ProcessLookupError):
-                    os.killpg(process.pid, signal.SIGKILL)
+        cancel_command_scope_for(self, scope_id)
 
     #: Every call is a fresh ``subprocess.run([shell, "-c", ...])`` process —
     #: no shell state survives into the next command.
@@ -510,6 +515,8 @@ class LocalSandbox(Sandbox):
         id: str,
         path_mappings: list[PathMapping] | None = None,
         environment: dict[str, str] | None = None,
+        *,
+        translate_content_paths: bool = True,
     ):
         """
         Initialize local sandbox with optional path mappings.
@@ -534,6 +541,7 @@ class LocalSandbox(Sandbox):
         # startup error — instead of on the first command execution.
         _validate_extra_env(environment)
         self.environment: dict[str, str] = environment
+        self._translate_content_paths = translate_content_paths
         # Track files written through write_file so read_file only
         # reverse-resolves paths in agent-authored content.
         self._agent_written_paths: set[str] = set()
@@ -1393,7 +1401,7 @@ class LocalSandbox(Sandbox):
             # by write_file (agent-authored content). User-uploaded files,
             # external tool output, and other non-agent content should not be
             # silently rewritten — see discussion on PR #1935.
-            if resolved_path in self._agent_written_paths:
+            if self._translate_content_paths and resolved_path in self._agent_written_paths:
                 content = self._reverse_resolve_paths_in_output(content)
             return content
         except OSError as e:
@@ -1435,7 +1443,7 @@ class LocalSandbox(Sandbox):
             # Resolve container paths in content to local paths, but only for
             # executable content: a script needs host-resolvable paths when
             # bash runs it, while a document's bytes must survive the write.
-            translate_paths = _content_path_translation_applies(path, content, append=append, resolved_path=resolved_path)
+            translate_paths = self._translate_content_paths and _content_path_translation_applies(path, content, append=append, resolved_path=resolved_path)
             resolved_content = self._resolve_paths_in_content(content) if translate_paths else content
             if append or sys.platform not in {"darwin", "linux"}:
                 # Other hosts retain their existing write/ACL semantics.
