@@ -71,10 +71,8 @@ _DURABLE_CONTEXT_DATA_KEY = "durable_context_data"
 # message's record, so a compaction that drops the earlier messages re-triggers
 # a full refresh instead of silently losing the updates they carried.
 _DURABLE_CONTEXT_SECTIONS_KEY = "durable_context_sections"
-# Consolidation budget for the update tail: every update since the last full
-# refresh is rescued from every compaction, so past this many updates (or this
-# many accumulated bytes) the next emission restates everything still in effect
-# and the superseded updates become compressible (#7334 review).
+# Bound the update tail even when no compaction occurs. At either limit
+# the next emission restates everything still in effect (#7334 review).
 _UPDATE_CONSOLIDATION_LIMIT = 8
 _UPDATE_CONSOLIDATION_BYTES = 32 * 1024
 _DATA_BLOCK_OPEN = "<durable_context_data>"
@@ -355,6 +353,64 @@ def durable_context_messages_to_rescue(candidates: list[AnyMessage], *, later: l
     if last_refresh is None:
         return [message for message in candidates if is_durable_context_data(message)]
     return [message for index, message in enumerate(candidates) if index >= last_refresh and is_durable_context_data(message)]
+
+
+def _restated_update_fields(message: AnyMessage) -> set[str]:
+    """Return only fields proved to be in this update's body, or none on ambiguity."""
+    if not isinstance(message, HumanMessage) or message.additional_kwargs.get("hide_from_ui") is not True:
+        return set()
+    content = message.content
+    if isinstance(content, list):
+        if len(content) != 1:
+            return set()
+        block = content[0]
+        if isinstance(block, dict) and block.get("type") != "text":
+            return set()
+    text = _durable_message_text(message)
+    opening, _, rest = text.partition("\n")
+    body, _, closing = rest.rpartition("\n")
+    if opening != _UPDATE_BLOCK_OPEN or closing != _UPDATE_BLOCK_CLOSE or not body:
+        return set()
+
+    # The digest map describes the entire effective view, including fields
+    # that this update did not emit. Match the actual rendered sections.
+    digests = message.additional_kwargs.get(_DURABLE_CONTEXT_SECTIONS_KEY)
+    if not isinstance(digests, dict) or not digests:
+        return set()
+    if not all(isinstance(name, str) and isinstance(value, str) and re.fullmatch(r"[0-9a-f]{16}", value) for name, value in digests.items()):
+        return set()
+    if len(set(digests.values())) != len(digests):
+        return set()
+    sections = _read_rendered_sections(body, digests)
+    if not sections or _render_data_block(sections, replace=False) != text:
+        return set()
+    return set(sections)
+
+
+def durable_context_compaction_rescue(candidates: list[AnyMessage], *, later: list[AnyMessage]) -> list[AnyMessage]:
+    """Prune fully superseded updates only on the summary side of the cutoff.
+
+    A newer update in the retained conversation may come *after* a reply
+    that depends on the older view. Only a full refresh has the existing
+    cross-cutoff replacement semantics. Normal request trimming and emission
+    accounting still use the unpruned tail.
+    """
+    tail = durable_context_messages_to_rescue(candidates, later=later)
+    covered: set[str] = set()
+    kept = []
+    for message in reversed(tail):
+        fields = _restated_update_fields(message)
+        if not fields:
+            # A refresh or an unreadable checkpoint bounds what we can prove.
+            covered.clear()
+        elif fields <= covered:
+            continue
+        else:
+            # Only whole-field replacements can retire an earlier update.
+            # Authorization can filter skill rows individually on replay.
+            covered.update(fields & {"goal", "summary", "delegations", "artifacts", "task_notes"})
+        kept.append(message)
+    return kept[::-1]
 
 
 def durable_context_history_to_keep(messages: list[AnyMessage]) -> list[AnyMessage]:
@@ -807,9 +863,8 @@ class DurableContextMiddleware(AgentMiddleware[AgentState]):
             # earlier values standing. One that ends a field — or the first one,
             # when nothing was ever shown — restates everything still in effect
             # so omission can carry the removal. So does one that follows a long
-            # update chain: every update since the last full refresh is rescued
-            # from every compaction, so past a budget the tail is consolidated
-            # into a refresh and the superseded updates become compressible.
+            # update chain. Count every update still in history, including
+            # those a future compaction might retire.
             tail = durable_context_messages_to_rescue(messages)
             tail_updates = [message for message in tail if not is_durable_context_refresh(message)]
             tail_bytes = sum(len(str(message.content)) for message in tail_updates)

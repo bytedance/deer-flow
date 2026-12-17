@@ -210,6 +210,98 @@ async def test_superseded_durable_projections_never_reach_the_summary_model(asyn
     assert state == original
 
 
+def _artifact_history():
+    from deerflow.agents.middlewares.durable_context_middleware import DurableContextMiddleware
+
+    durable = DurableContextMiddleware()
+    messages = [HumanMessage(content="Build a report", id="question")]
+    state = {"messages": messages, "tool_artifacts": []}
+    _, snapshot, _ = durable._plan_emission(state, messages, None)
+    state["durable_context_snapshot"] = snapshot
+
+    def emit(message_id, **changes):
+        state.update(changes)
+        _, _, [update] = durable._plan_emission(state, messages, None)
+        messages.append(update.model_copy(update={"id": message_id}))
+        messages.append(AIMessage(content="Done", id=f"reply-{message_id}"))
+
+    for name in ("base", "mixed", "obsolete", "latest"):
+        state["tool_artifacts"].append({"handle": f"art_{name}", "display_name": f"{name}\n\n## Details"})
+        if name == "mixed":
+            state["summary_text"] = "still needed"
+        emit(name)
+    # The digest map still includes artifacts, but this body only restates the goal.
+    emit("goal", goal={"status": "active", "objective": "Check the report"})
+    return durable, state, emit
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
+@pytest.mark.parametrize("replace_summary", [False, True], ids=["partial", "complete"])
+async def test_compaction_rescues_only_needed_durable_updates(asynchronous, replace_summary):
+    durable, state, emit = _artifact_history()
+    messages = state["messages"]
+    if replace_summary:
+        emit("summary", summary_text="new summary")
+    messages.append(HumanMessage(content="Continue", id="current"))
+    # The retained tail must not justify pruning an earlier projection.
+    emit("tail", tool_artifacts=[*state["tool_artifacts"], {"handle": "art_tail"}])
+    if asynchronous:
+        for message in messages:
+            if message.additional_kwargs.get("durable_context_data"):
+                message.content = [{"type": "text", "text": message.content}]
+    original = copy.deepcopy(state)
+    model = RecordingSummaryModel()
+    middleware = _middleware(model, keep=("messages", 2))
+    runtime = SimpleNamespace(context={"thread_id": "durable-rescue"})
+
+    result = await middleware.acompact_state(state, runtime) if asynchronous else middleware.compact_state(state, runtime)
+
+    assert result is not None
+    removed = {"obsolete", "mixed"} if replace_summary else {"obsolete"}
+    expected = [m for m in messages if (m.additional_kwargs.get("durable_context_data") and m.id not in removed) or m.id in {"current", "reply-tail"}]
+    assert list(result.preserved_messages) == expected
+    assert model.prompts and all("<durable_context_" not in html.unescape(prompt) for prompt in model.prompts)
+    assert not durable._plan_emission(state, list(result.preserved_messages), None)[2]
+    assert state == original
+
+
+def test_compaction_retains_individually_filtered_skills_but_replaces_artifacts():
+    _, state, emit = _artifact_history()
+    emit("first-skill", skill_context=[{"name": "first", "path": "/first/SKILL.md"}])
+    emit("second-skill", skill_context=[{"name": "second", "path": "/second/SKILL.md"}], tool_artifacts=[{"handle": "art_replacement"}])
+    state["messages"].extend([HumanMessage(content="Continue", id="current"), AIMessage(content="Ok", id="answer")])
+
+    result = _middleware(RecordingSummaryModel()).compact_state(state, SimpleNamespace(context={}))
+
+    assert result is not None
+    assert [m.id for m in result.preserved_messages] == ["base", "mixed", "goal", "first-skill", "second-skill", "current", "answer"]
+
+
+@pytest.mark.parametrize("damage", ["legacy", "mismatch", "extra-block", "ambiguous", "invalid-digest"])
+def test_compaction_keeps_unverifiable_durable_updates(damage):
+    _, state, _ = _artifact_history()
+    messages = state["messages"]
+    latest = next(m for m in messages if m.id == "latest")
+    if damage == "legacy":
+        del latest.additional_kwargs["durable_context_sections"]
+    elif damage == "mismatch":
+        latest.content = latest.content.replace("art_latest", "art_changed")
+    elif damage == "extra-block":
+        latest.content = [latest.content, "unrecognized content"]
+    elif damage == "invalid-digest":
+        latest.additional_kwargs["durable_context_sections"]["summary"] = []
+    else:
+        digests = latest.additional_kwargs["durable_context_sections"]
+        digests["summary"] = digests["artifacts"]
+    messages.extend([HumanMessage(content="Continue", id="current"), AIMessage(content="Ok", id="answer")])
+
+    result = _middleware(RecordingSummaryModel()).compact_state(state, SimpleNamespace(context={}))
+
+    assert result is not None
+    assert [m.id for m in result.preserved_messages] == ["base", "mixed", "obsolete", "latest", "goal", "current", "answer"]
+
+
 @pytest.mark.parametrize("content_blocks", [False, True], ids=["text", "content-blocks"])
 def test_retained_partition_drops_superseded_durable_projections(content_blocks):
     from deerflow.agents.middlewares.durable_context_middleware import is_durable_context_refresh

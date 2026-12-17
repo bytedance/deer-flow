@@ -25,7 +25,7 @@ from langgraph.constants import TAG_NOSTREAM
 from langgraph.graph.message import REMOVE_ALL_MESSAGES
 from langgraph.runtime import Runtime
 
-from deerflow.agents.middlewares.durable_context_middleware import durable_context_history_to_keep, durable_context_messages_to_rescue, is_durable_context_data
+from deerflow.agents.middlewares.durable_context_middleware import durable_context_compaction_rescue, durable_context_history_to_keep, is_durable_context_data
 from deerflow.agents.middlewares.dynamic_context_middleware import is_dynamic_context_reminder
 from deerflow.agents.middlewares.message_utils import is_genuine_user_message
 from deerflow.agents.middlewares.model_length_termination_detectors import OllamaLengthDetector, default_detectors
@@ -1200,14 +1200,13 @@ class DeerFlowSummarizationMiddleware(SummarizationMiddleware):
         Durable-context data messages ride along the same way. They are the
         persisted summary/ledger/registry view, and compressing them would make
         the next request silently lose it — the block is append-only history, so
-        there is no later re-render to fall back on. Only the reconstructable
-        tail is rescued (the last full refresh plus the updates after it);
-        blocks a later refresh supersedes compress with the history.
+        there is no later re-render to fall back on. Keep the last full
+        refresh and the updates still needed to reconstruct that view.
 
         Rescuing the whole partition is legitimate: ``_prepare_compaction``
         skips compaction when there is no history left to summarize.
         """
-        rescued_durable = set(map(id, durable_context_messages_to_rescue(messages_to_summarize, later=preserved_messages)))
+        rescued_durable = set(map(id, durable_context_compaction_rescue(messages_to_summarize, later=preserved_messages)))
         rescued: list[AnyMessage] = []
         remaining: list[AnyMessage] = []
         for msg in messages_to_summarize:
@@ -1217,7 +1216,7 @@ class DeerFlowSummarizationMiddleware(SummarizationMiddleware):
                 remaining.append(msg)
             # Superseded durable projections are framework-owned renderings, not
             # conversation sources. Drop them instead of letting the summary model
-            # preserve information that the latest refresh retired.
+            # preserve information that a later block retired.
         return remaining, durable_context_history_to_keep(rescued + preserved_messages)
 
     def _fire_hooks(
