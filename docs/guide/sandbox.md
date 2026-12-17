@@ -264,9 +264,42 @@ and `enableServiceLinks: false`. They receive no ServiceAccount token and no
 same-namespace Service environment variables, except that the `kubernetes` master
 Service in the `default` namespace is always linked, so `KUBERNETES_SERVICE_HOST`
 and `KUBERNETES_SERVICE_PORT` remain. DNS resolution and network reachability are
-unchanged. This applies to newly created Pods only, and only after the
-provisioner is upgraded, so upgrade the provisioner and recreate an existing
-sandbox to pick up the change.
+unchanged. The sandbox container further sets `allowPrivilegeEscalation: false`
+and drops all Linux capabilities except `CHOWN`, `FOWNER`, `SETUID`, `SETGID`,
+and `DAC_OVERRIDE` — the same compatibility set the local Docker backend uses by
+default: `CHOWN`, `SETUID`, and `SETGID` for the AIO image's root entrypoint and
+runtime-user handoff, `FOWNER` for the AIO 1.11.x startup `chmod /run/user/1000`,
+and `DAC_OVERRIDE` for the root nginx master's gem-owned log writes. The
+container still starts as root, and the provisioner has no capability or
+container-user opt-out equivalent to `DEER_FLOW_SANDBOX_IMAGE_STARTUP_CAPS` or
+`DEER_FLOW_SANDBOX_CONTAINER_USER`. Because `NET_BIND_SERVICE` is dropped, a
+sandbox port below 1024 needs the Pod's unprivileged port floor at or below that
+port; when the configured port is below 1024 the provisioner sets the safe
+`net.ipv4.ip_unprivileged_port_start=0` sysctl on the Pod, so the server can bind
+it without the capability, matching Docker's default. A cluster that does not
+allow that safe sysctl rejects the Pod; it is in the kubelet's safe list since
+Kubernetes 1.22 and needs a kernel that provides it (Linux 4.11+ or a vendor
+backport). Ports at or above 1024 add no sysctl, so a secondary low port may fail
+if it falls below the runtime's effective `ip_unprivileged_port_start`:
+containerd 2.0 defaults that floor to 0 for CRI Pods, while older or differently
+configured runtimes may leave it at 1024. These Pods set no `seccompProfile`.
+When neither the Pod nor the container specifies a profile, the kubelet requests
+`Unconfined`; with `seccompDefault` enabled, it requests `RuntimeDefault`.
+`RuntimeDefault` may prevent the AIO Chromium browser from starting. Pod Security
+Admission does not choose a profile, but a `restricted` namespace rejects this Pod
+because it starts as root, adds capabilities, and sets no `seccompProfile`.
+This applies to newly created Pods only, and only after the provisioner is
+upgraded, so upgrade the provisioner and recreate an existing sandbox to pick up
+the change.
+
+In provisioner-created Pods and the hardened Docker backend, sandboxed code also
+cannot open raw sockets or capture packets (`tcpdump` and other
+`AF_PACKET`/`SOCK_RAW` code) in the sandbox's network namespace, create device
+nodes in its existing mount namespace, or gain privileges through setuid helpers
+such as `sudo`. Where unprivileged user namespaces are enabled, a nested user
+namespace can still grant namespace-local capabilities: `unshare -Urn` enables
+raw sockets in the new network namespace, and `unshare -Ur -m` lets the new mount
+namespace call `chroot`.
 
 ## Redis Cluster for shared sandbox ownership
 
