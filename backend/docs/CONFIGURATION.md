@@ -185,10 +185,16 @@ share its remaining turns. A new run on the same thread gets a fresh counter.
 A native batch follow-up starts a new run with the original turn limit, even
 if the first run used some of its turns.
 
-A run that reaches its limit ends with status `error` and
-`stop_reason: recursion_capped`. Its error message lists up to five outputs it
-created but did not present and asks the user to send a message to continue.
-An active goal stands down without an evaluator call and stays active.
+The last allowed model turn can finish normally. The Goal Evaluator can
+still assess the final answer and mark an active goal as satisfied. If the
+goal remains unmet and no turns remain, the worker skips the continuation.
+
+If the graph attempts another model turn after exhausting `max_turns`, or
+exceeds its step budget, the run ends with status `error` and
+`stop_reason: recursion_capped`. In this error path, an active goal stays
+active without an evaluator call. The error message lists up to five outputs
+the run created but did not present and asks the user to send a message to
+continue.
 
 These settings also apply to IM channel runs. A `recursion_limit` in an IM
 channel's `session.config` (for all channels, one channel or one user) takes
