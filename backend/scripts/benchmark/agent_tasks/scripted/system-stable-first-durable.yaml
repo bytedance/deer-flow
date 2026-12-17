@@ -1,0 +1,6 @@
+# List the uploads (the listing names /mnt/user-data/uploads/note.txt, which
+# becomes the first artifact handle), then answer.
+position: ledger
+turns:
+  - - tool_calls: [{name: ls, args: {description: List the uploads, path: /mnt/user-data/uploads}}]
+    - text: Done.

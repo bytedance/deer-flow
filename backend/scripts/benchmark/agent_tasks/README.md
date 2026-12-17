@@ -547,11 +547,12 @@ variable names for one value are no lever.
 
 ## Declared evidence
 
-`core/evidence/` defines evidence that a check can require beyond the native
-files: an id with a major version (`model_requests.v1`), the providers that can
-supply it, and the records and manifest a trial keeps under
-`trials/<task>/<arm>/<rep>/observations/`. It is a contract that `plan`, `run`
-and `grade` do not call yet; until they do, no trial writes observations.
+A check can declare `requires: [model_requests.v1, conversation_state.v1]`.
+Plan resolves versioned requests before assembly. Run collects approved
+observations under `trials/<task>/<arm>/<rep>/observations/` and seals their
+manifest. Grade verifies every member before offline checks. Report lists
+coverage by trial. See the [offline fixture instructions](../../../docs/AGENT_TASKS.md)
+to reproduce the source comparisons.
 
 - `resolve_evidence` merges every requirement and picks a native provider when
   one exists, so a check that needs only `run_events.v1` loads no observer. It
@@ -575,19 +576,31 @@ records from the fixture do not show that one exists.
 A scripted task whose middleware under test can drop earlier messages sets
 `position: ledger` in its script; see `runtime/scripted_model.py`.
 
+The fixture observer counts a fixed set of protocol markers, `MARKERS` in
+`tests/support/agent_tasks_offline.py`, in every request. The adapter fixes
+them for both arms. For `system-prompt-stability` (PR 9171), the control arm
+applies the reverse of `71d6e30ca` and the treatment runs the fixed harness.
+`system-stable-tool-result` covers an ordinary tool result and a retried call,
+and `system-stable-first-durable` covers a tool result that creates the
+thread's first durable field. Each check needs a non-empty system digest and
+every contract counted once before it compares digests, and a scenario check
+reports a run that missed its case. The lead always binds tools, so requests
+without tools are left to the component tests of PR 9171. An offline pass
+shows that the prompt stayed the same. Provider acceptance of a thinking
+signature remains unverified.
+
 ## Limits of this version
 
 - The sandbox is the local one, so tasks have file tools and no shell. Tasks
   with `sandbox: docker` or `interaction: autonomous` are refused.
 - `budget.max_tokens` is checked after the trial, not enforced during it, and
   there is no spend cap. Watch a live run.
-- The three tasks are artifact deliveries with synthetic inputs. A capable model
-  is likely to pass them in both arms, which the report labels as saturated.
-  They exercise the pipeline; they are not yet a measure of the agent.
-- No committed task has more than one turn, a subagent or a skill. A two-turn
-  run is covered by a test on a real Gateway. The scripted model plays the lead
-  agent only, so subagent usage is covered with DeerFlow's own collector and
-  journal classes and not with a subagent run on a real Gateway.
+- The three original artifact deliveries use synthetic inputs and may
+  saturate. Source comparisons target specific regressions. The context
+  budget cases run two turns through the Gateway.
+- The scripted model plays only the lead agent. The suite checks subagent
+  usage with DeerFlow's collector and journal classes. It does not run a
+  subagent through the Gateway.
 - No experiment can add an MCP server, an extension or a tool class other than
   the file tools, because the runner owns those settings. A lever whose effect
   depends on MCP tools, such as tool search, changes only a policy entry of the

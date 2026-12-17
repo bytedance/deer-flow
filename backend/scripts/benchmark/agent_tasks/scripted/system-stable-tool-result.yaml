@@ -1,0 +1,5 @@
+# Read the upload, then answer; the host retries the answering call once (429).
+position: ledger
+turns:
+  - - tool_calls: [{name: read_file, args: {description: Read the note, path: /mnt/user-data/uploads/note.txt}}]
+    - {raise: {status: 429, times: 1}, text: lantern}
