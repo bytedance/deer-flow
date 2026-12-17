@@ -1585,7 +1585,7 @@ def _sandbox_access_url(sandbox_id: str, *, tolerate_read_errors: bool = False) 
                 "Transient error reading Service %s: status=%s reason=%s",
                 _svc_name(sandbox_id),
                 exc.status,
-                exc.reason,
+                _api_error_reason(exc),
             )
             return None
         raise
@@ -1604,7 +1604,7 @@ def _service_confirmed_absent(sandbox_id: str) -> bool:
         core_v1.read_namespaced_service(_svc_name(sandbox_id), K8S_NAMESPACE)
     except ApiException as exc:
         if exc.status != 404:
-            logger.warning("Service %s absence check failed: %s", _svc_name(sandbox_id), exc.reason)
+            logger.warning("Service %s absence check failed: %s", _svc_name(sandbox_id), _api_error_reason(exc))
         return exc.status == 404
     except urllib3.exceptions.HTTPError as exc:
         # A transport failure leaves the Service state unknown; keep the Pod
@@ -1714,7 +1714,7 @@ def _delete_pod_unless_adopted(sandbox_id: str, *, expected_uid: str | None = No
         pod = core_v1.read_namespaced_pod(target, K8S_NAMESPACE)
     except ApiException as exc:
         if exc.status != 404:
-            logger.warning("Could not read Pod %s before deletion: %s", target, exc.reason)
+            logger.warning("Could not read Pod %s before deletion: %s", target, _api_error_reason(exc))
         return False
     except urllib3.exceptions.HTTPError as exc:
         logger.warning("Could not read Pod %s before deletion: %s", target, exc)
@@ -1990,7 +1990,7 @@ def create_sandbox(req: CreateSandboxRequest):
         logger.info(f"Created Pod {_pod_name(sandbox_id)}")
     except ApiException as exc:
         if exc.status != 409:  # 409 = AlreadyExists
-            raise HTTPException(status_code=500, detail=f"Pod creation failed: {exc.reason}")
+            raise HTTPException(status_code=500, detail=f"Pod creation failed: {_api_error_reason(exc)}")
 
     # ── Create Service ───────────────────────────────────────────────
     try:
@@ -2005,7 +2005,7 @@ def create_sandbox(req: CreateSandboxRequest):
             # another Gateway is waiting on or already using.
             if pod_created and _service_confirmed_absent(sandbox_id):
                 _delete_pod_unless_adopted(sandbox_id, expected_uid=created_pod_uid)
-            raise HTTPException(status_code=500, detail=f"Service creation failed: {exc.reason}")
+            raise HTTPException(status_code=500, detail=f"Service creation failed: {_api_error_reason(exc)}")
 
     if not pod_created:
         # Pre-adopt before the URL wait so a concurrent creator's rollback
@@ -2057,7 +2057,7 @@ def destroy_sandbox(sandbox_id: str):
         logger.info(f"Deleted Service {_svc_name(sandbox_id)}")
     except ApiException as exc:
         if exc.status != 404:
-            errors.append(f"service: {exc.reason}")
+            errors.append(f"service: {_api_error_reason(exc)}")
 
     # Delete Pod
     try:
@@ -2065,7 +2065,7 @@ def destroy_sandbox(sandbox_id: str):
         logger.info(f"Deleted Pod {_pod_name(sandbox_id)}")
     except ApiException as exc:
         if exc.status != 404:
-            errors.append(f"pod: {exc.reason}")
+            errors.append(f"pod: {_api_error_reason(exc)}")
 
     if errors:
         raise HTTPException(status_code=500, detail=f"Partial cleanup: {', '.join(errors)}")
@@ -2128,7 +2128,7 @@ def sandbox_presence(sandbox_id: str):
         pod = core_v1.read_namespaced_pod(_pod_name(sandbox_id), K8S_NAMESPACE)
     except ApiException as exc:
         if exc.status != 404:
-            raise HTTPException(status_code=500, detail=f"Failed to check Pod presence: {exc.reason}") from exc
+            raise HTTPException(status_code=500, detail=f"Failed to check Pod presence: {_api_error_reason(exc)}") from exc
         return SandboxPresenceResponse(sandbox_id=sandbox_id, exists=False)
     return SandboxPresenceResponse(
         sandbox_id=sandbox_id,

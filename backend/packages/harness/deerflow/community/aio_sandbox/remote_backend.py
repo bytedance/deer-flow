@@ -68,8 +68,9 @@ _RESERVED_SANDBOX_MOUNT_PATHS = (
 )
 
 _AIO_DEFAULT_MAX_SHELL_SESSIONS = 10
-# Upper bound on the provisioner error body echoed into Gateway-side errors.
-_ERROR_BODY_SNIPPET_CHARS = 200
+# Upper bound on the provisioner error detail echoed into Gateway-side errors,
+# including the trailing ellipsis.
+_ERROR_DETAIL_SNIPPET_CHARS = 200
 # ``sandbox.environment`` keys the provider composes itself and forwards through
 # dedicated request fields. Sending them in the operator map as well would spend
 # the provisioner's entry budget on values it already owns, so the map trimmed
@@ -317,7 +318,7 @@ class RemoteSandboxBackend(SandboxBackend):
         """
         return self._redact_secrets(str(exc))
 
-    def _redact_secrets(self, text: str, *, extra_variants: tuple[str, ...] = ()) -> str:
+    def _redact_secrets(self, text: str) -> str:
         """Replace every spelling of the configured key with the marker in one pass."""
         if not self._api_key:
             return text
@@ -327,8 +328,11 @@ class RemoteSandboxBackend(SandboxBackend):
             repr(key)[1:-1],
             json.dumps(key)[1:-1],
             json.dumps(key, ensure_ascii=False)[1:-1],
-            *extra_variants,
         }
+        # A log line may have collapsed the key's interior whitespace already.
+        # Include the normalized form of every spelling so an escaped variant
+        # such as ``a\t  b`` cannot survive as ``a\t b``.
+        variants |= {self._normalize_error_body(variant) for variant in variants}
         variants.discard("")
         pattern = re.compile("|".join(re.escape(variant) for variant in sorted(variants, key=len, reverse=True)))
         return pattern.sub(REDACTION_MARKER, text)
@@ -339,18 +343,24 @@ class RemoteSandboxBackend(SandboxBackend):
         printable = "".join(ch if ch.isprintable() else " " for ch in text)
         return " ".join(printable.split())
 
-    def _error_body_snippet(self, exc: BaseException) -> str:
-        """Bounded, redacted response body carried by an HTTP error.
+    def _error_detail_snippet(self, exc: BaseException) -> str:
+        """Bounded, redacted provisioner ``detail`` from a JSON error response.
 
         ``raise_for_status()`` turns a provisioner 500 into an ``HTTPError``
-        whose text keeps only the status line; the JSON ``detail`` naming the
-        offending sandbox is dropped before the Gateway sees it. Fold a short
-        body snippet back in so the reconciliation warning names the sandbox
-        to fix.
+        whose text keeps only the status line; the FastAPI ``{"detail": ...}``
+        body naming the offending sandbox is dropped before the Gateway sees
+        it. Fold that one string field back in so the reconciliation warning
+        names the sandbox to fix.
 
-        The body is untrusted text on its way to a log line: non-printable
-        bytes (ANSI escapes, NULs) become spaces and whitespace collapses.
-        Redaction runs after that normalization, because the body may have
+        Only the structured ``detail`` is copied. The raw body can carry proxy
+        diagnostics or an HTML/URL-encoded echo of the request headers, and
+        copying it would put those beyond the transport redaction that already
+        scrubbed the error text. A body that is not a JSON object with a string
+        ``detail`` contributes nothing.
+
+        The detail is untrusted text on its way to a log line: non-printable
+        characters (ANSI escapes, NULs) become spaces and whitespace collapses.
+        Redaction runs after that normalization, because the detail may have
         reflowed the key's interior whitespace, and before truncating, because
         cutting inside the key would leave a prefix that exact-match redaction
         no longer recognizes.
@@ -359,20 +369,20 @@ class RemoteSandboxBackend(SandboxBackend):
         if response is None:
             return ""
         try:
-            text = response.text
-        except Exception:
+            payload = response.json()
+        except (AttributeError, ValueError):
             return ""
-        if not isinstance(text, str) or not text:
+        if not isinstance(payload, dict):
             return ""
-        normalized = self._normalize_error_body(text)
+        detail = payload.get("detail")
+        if not isinstance(detail, str) or not detail:
+            return ""
+        normalized = self._normalize_error_body(detail)
         if not normalized:
             return ""
-        # The body may echo the key with its whitespace reflowed; looking for
-        # the normalized key catches that spelling too.
-        normalized_key = self._normalize_error_body(self._api_key)
-        text = self._redact_secrets(normalized, extra_variants=(normalized_key,) if normalized_key else ())
-        if len(text) > _ERROR_BODY_SNIPPET_CHARS:
-            text = text[:_ERROR_BODY_SNIPPET_CHARS].rstrip() + "..."
+        text = self._redact_secrets(normalized)
+        if len(text) > _ERROR_DETAIL_SNIPPET_CHARS:
+            text = text[: _ERROR_DETAIL_SNIPPET_CHARS - 3].rstrip() + "..."
         return text
 
     def _requires_shell_capacity_replacement(self, payload: dict[str, object]) -> bool:
@@ -581,9 +591,9 @@ class RemoteSandboxBackend(SandboxBackend):
             return infos
         except (requests.RequestException, ValueError) as exc:
             message = f"Provisioner list_running failed: {self._safe_error_text(exc)}"
-            body = self._error_body_snippet(exc)
-            if body:
-                message = f"{message} (response body: {body})"
+            detail = self._error_detail_snippet(exc)
+            if detail:
+                message = f"{message} (provisioner detail: {detail})"
             raise RuntimeError(message) from None
 
     def _provisioner_create(

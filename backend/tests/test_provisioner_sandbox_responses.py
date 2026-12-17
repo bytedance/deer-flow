@@ -237,6 +237,19 @@ def test_list_sandboxes_listing_failure_falls_back_to_status_when_reason_is_miss
     assert exc_info.value.detail == "Failed to list services: HTTP 403"
 
 
+def test_sandbox_presence_falls_back_to_status_when_reason_is_missing(monkeypatch, provisioner_module):
+    """Every ``ApiException`` formatter uses the fallback, not just list_sandboxes."""
+    core = MagicMock()
+    core.read_namespaced_pod.side_effect = provisioner_module.ApiException(status=503)
+    monkeypatch.setattr(provisioner_module, "core_v1", core)
+
+    with pytest.raises(provisioner_module.HTTPException) as exc_info:
+        provisioner_module.sandbox_presence("sandbox-1")
+
+    assert exc_info.value.status_code == 500
+    assert exc_info.value.detail == "Failed to check Pod presence: HTTP 503"
+
+
 def test_list_sandboxes_raises_for_a_service_without_sandbox_id(monkeypatch, provisioner_module):
     core = MagicMock()
     core.list_namespaced_service.return_value = SimpleNamespace(items=[SimpleNamespace(metadata=SimpleNamespace(name="bad-svc", labels={"app": "deer-flow-sandbox"}), spec=SimpleNamespace(ports=[]))])

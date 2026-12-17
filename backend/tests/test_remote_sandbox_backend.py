@@ -308,18 +308,17 @@ def test_provisioner_list_redacts_key_from_transport_refusal(monkeypatch):
         backend._provisioner_list()
     assert "secret" not in str(excinfo.value)
     assert "[REDACTED]" in str(excinfo.value)
-    assert "response body" not in str(excinfo.value)
+    assert "provisioner detail" not in str(excinfo.value)
 
 
-def test_provisioner_list_includes_the_provisioner_error_body(monkeypatch):
+def test_provisioner_list_includes_the_provisioner_error_detail(monkeypatch):
     """A 500 detail naming the offending sandbox must reach the Gateway error.
 
     ``raise_for_status()`` keeps only the status line and drops the body, and
     the reconciliation warning is where remote operators see the failure first.
     """
     backend = RemoteSandboxBackend("http://provisioner:8002")
-    response = _StubResponse(status_code=500)
-    response.text = '{"detail":"Failed to inspect sandbox abc123: HTTP 503"}'
+    response = _StubResponse(status_code=500, payload={"detail": "Failed to inspect sandbox abc123: HTTP 503"})
     monkeypatch.setattr(requests, "get", lambda *_args, **_kwargs: response)
 
     with pytest.raises(RuntimeError, match="Provisioner list_running failed") as excinfo:
@@ -327,14 +326,32 @@ def test_provisioner_list_includes_the_provisioner_error_body(monkeypatch):
 
     message = str(excinfo.value)
     assert "Failed to inspect sandbox abc123: HTTP 503" in message
-    assert "(response body:" in message
+    assert "(provisioner detail:" in message
 
 
-def test_provisioner_list_redacts_and_bounds_the_error_body(monkeypatch):
-    """Redaction runs before truncation, and the body stays bounded."""
+def test_provisioner_list_copies_only_the_detail_field(monkeypatch):
+    """Proxy diagnostics outside the JSON detail never reach the log."""
+    backend = RemoteSandboxBackend("http://provisioner:8002", api_key="a&b")
+    response = _StubResponse(
+        status_code=500,
+        payload={"detail": "Failed to inspect sandbox abc123: HTTP 503", "proxy": "X-API-Key: a&amp;b"},
+    )
+    response.text = "proxy error: X-API-Key: a&amp;b"
+    monkeypatch.setattr(requests, "get", lambda *_args, **_kwargs: response)
+
+    with pytest.raises(RuntimeError) as excinfo:
+        backend._provisioner_list()
+
+    message = str(excinfo.value)
+    assert "Failed to inspect sandbox abc123: HTTP 503" in message
+    assert "a&amp;b" not in message
+    assert "X-API-Key" not in message
+
+
+def test_provisioner_list_redacts_and_bounds_the_error_detail(monkeypatch):
+    """Redaction runs before truncation, and the detail stays bounded."""
     backend = RemoteSandboxBackend("http://provisioner:8002", api_key="s3cr3t-key-0123456789")
-    response = _StubResponse(status_code=500)
-    response.text = f"{'a' * 190}s3cr3t-key-0123456789{'b' * 400}"
+    response = _StubResponse(status_code=500, payload={"detail": f"s3cr3t-key-0123456789{'a' * 400}"})
     monkeypatch.setattr(requests, "get", lambda *_args, **_kwargs: response)
 
     with pytest.raises(RuntimeError) as excinfo:
@@ -342,38 +359,23 @@ def test_provisioner_list_redacts_and_bounds_the_error_body(monkeypatch):
 
     message = str(excinfo.value)
     assert "s3cr3t-key" not in message, "a partial key survived truncation before redaction"
-    snippet = message.split("(response body: ", 1)[1]
+    snippet = message.split("(provisioner detail: ", 1)[1]
     assert "[REDACTED]" in snippet
     assert snippet.endswith("...)")
-    assert snippet.count("a") == 190, "the snippet is not bounded at the configured length"
-    assert "bbbb" not in snippet
+    assert len(snippet) <= 201, "the detail is not bounded at the configured length"
+    assert "a" * 188 not in snippet
+    assert "a" * 150 in snippet
 
 
-def test_provisioner_list_redacts_a_key_reflowed_by_body_whitespace(monkeypatch):
-    """A body that reflows the key's interior whitespace must still be redacted.
+def test_provisioner_list_redacts_a_key_reflowed_by_detail_whitespace(monkeypatch):
+    """A detail that reflows the key's interior whitespace must still be redacted.
 
-    Normalization collapses the body's whitespace, so the key is looked up in
+    Normalization collapses the detail's whitespace, so the key is looked up in
     its normalized form too; redacting the raw text before collapsing would
-    miss ``abc\\n   def`` against ``abc def``.
+    miss ``abc\\n   def`` against ``abc  def``.
     """
-    backend = RemoteSandboxBackend("http://provisioner:8002", api_key="abc def")
-    response = _StubResponse(status_code=500)
-    response.text = '{"detail":"bad key abc\n   def echoed"}'
-    monkeypatch.setattr(requests, "get", lambda *_args, **_kwargs: response)
-
-    with pytest.raises(RuntimeError) as excinfo:
-        backend._provisioner_list()
-
-    message = str(excinfo.value)
-    assert "abc def" not in message
-    assert "[REDACTED]" in message
-
-
-def test_provisioner_list_redacts_a_verbatim_whitespace_key(monkeypatch):
-    """A key with repeated whitespace echoed verbatim must survive normalization."""
     backend = RemoteSandboxBackend("http://provisioner:8002", api_key="abc  def")
-    response = _StubResponse(status_code=500)
-    response.text = "bad key abc  def echoed"
+    response = _StubResponse(status_code=500, payload={"detail": "bad key abc\n   def echoed"})
     monkeypatch.setattr(requests, "get", lambda *_args, **_kwargs: response)
 
     with pytest.raises(RuntimeError) as excinfo:
@@ -384,11 +386,42 @@ def test_provisioner_list_redacts_a_verbatim_whitespace_key(monkeypatch):
     assert "[REDACTED]" in message
 
 
-def test_provisioner_list_redacts_a_json_escaped_key(monkeypatch):
-    """A quote in the key arrives JSON-escaped; that spelling must be scrubbed."""
+def test_provisioner_list_redacts_an_escaped_key_reflowed_by_detail_whitespace(monkeypatch):
+    """An escaped spelling that normalization reflows must still be redacted.
+
+    The detail carries ``a\\t  b`` literally; collapsing its whitespace yields
+    ``a\\t b``, so the normalized form of the escaped variant is what matches.
+    """
+    backend = RemoteSandboxBackend("http://provisioner:8002", api_key="a\t  b")
+    response = _StubResponse(status_code=500, payload={"detail": "bad key a\\t  b echoed"})
+    monkeypatch.setattr(requests, "get", lambda *_args, **_kwargs: response)
+
+    with pytest.raises(RuntimeError) as excinfo:
+        backend._provisioner_list()
+
+    message = str(excinfo.value)
+    assert "a\\t" not in message
+    assert "[REDACTED]" in message
+
+
+def test_provisioner_list_redacts_a_verbatim_whitespace_key(monkeypatch):
+    """A key with repeated whitespace echoed verbatim must survive normalization."""
+    backend = RemoteSandboxBackend("http://provisioner:8002", api_key="abc  def")
+    response = _StubResponse(status_code=500, payload={"detail": "bad key abc  def echoed"})
+    monkeypatch.setattr(requests, "get", lambda *_args, **_kwargs: response)
+
+    with pytest.raises(RuntimeError) as excinfo:
+        backend._provisioner_list()
+
+    message = str(excinfo.value)
+    assert "abc" not in message
+    assert "[REDACTED]" in message
+
+
+@pytest.mark.parametrize("detail", ['bad key ab"cd echoed', 'bad key ab\\"cd echoed'], ids=["verbatim", "escaped"])
+def test_provisioner_list_redacts_every_spelling_of_a_quoted_key(monkeypatch, detail):
     backend = RemoteSandboxBackend("http://provisioner:8002", api_key='ab"cd')
-    response = _StubResponse(status_code=500)
-    response.text = '{"detail":"bad key ab\\"cd echoed"}'
+    response = _StubResponse(status_code=500, payload={"detail": detail})
     monkeypatch.setattr(requests, "get", lambda *_args, **_kwargs: response)
 
     with pytest.raises(RuntimeError) as excinfo:
@@ -400,11 +433,37 @@ def test_provisioner_list_redacts_a_json_escaped_key(monkeypatch):
     assert "[REDACTED]" in message
 
 
-def test_provisioner_list_strips_control_characters_from_the_error_body(monkeypatch):
-    """Control bytes in an upstream body must not reach the log line."""
+def test_provisioner_list_redacts_a_non_ascii_quoted_key(monkeypatch):
+    """``ensure_ascii=False`` spellings must be scrubbed too."""
+    backend = RemoteSandboxBackend("http://provisioner:8002", api_key='é"x')
+    response = _StubResponse(status_code=500, payload={"detail": 'bad key é\\"x echoed'})
+    monkeypatch.setattr(requests, "get", lambda *_args, **_kwargs: response)
+
+    with pytest.raises(RuntimeError) as excinfo:
+        backend._provisioner_list()
+
+    message = str(excinfo.value)
+    assert 'é\\"x' not in message
+    assert "[REDACTED]" in message
+
+
+def test_provisioner_list_redacts_a_key_with_regex_metacharacters(monkeypatch):
+    backend = RemoteSandboxBackend("http://provisioner:8002", api_key="a.b*c")
+    response = _StubResponse(status_code=500, payload={"detail": "bad key a.b*c echoed"})
+    monkeypatch.setattr(requests, "get", lambda *_args, **_kwargs: response)
+
+    with pytest.raises(RuntimeError) as excinfo:
+        backend._provisioner_list()
+
+    message = str(excinfo.value)
+    assert "a.b*c" not in message
+    assert "[REDACTED]" in message
+
+
+def test_provisioner_list_strips_control_characters_from_the_error_detail(monkeypatch):
+    """Control bytes in an upstream detail must not reach the log line."""
     backend = RemoteSandboxBackend("http://provisioner:8002")
-    response = _StubResponse(status_code=500)
-    response.text = "line1\x1b[31mRED\x1b[0m\r\nnext\x00"
+    response = _StubResponse(status_code=500, payload={"detail": "line1\x1b[31mRED\x1b[0m\r\nnext\x00"})
     monkeypatch.setattr(requests, "get", lambda *_args, **_kwargs: response)
 
     with pytest.raises(RuntimeError) as excinfo:
@@ -416,26 +475,50 @@ def test_provisioner_list_strips_control_characters_from_the_error_body(monkeypa
     assert "line1 [31mRED [0m next" in message
 
 
-@pytest.mark.parametrize("body", ["", "   \n\t", None], ids=["empty", "whitespace-only", "non-str"])
-def test_provisioner_list_omits_an_unusable_error_body(monkeypatch, body):
+@pytest.mark.parametrize(
+    ("payload", "json_exc"),
+    [
+        ({}, None),
+        ({"detail": ""}, None),
+        ({"detail": "   \n\t"}, None),
+        ({"detail": 42}, None),
+        ({"detail": ["bad key"]}, None),
+        (None, None),
+        (["detail"], None),
+        (None, ValueError("Expecting value")),
+    ],
+    ids=["no-detail", "empty", "whitespace-only", "non-str", "non-str-list", "null", "non-object", "non-json"],
+)
+def test_provisioner_list_omits_an_unusable_error_detail(monkeypatch, payload, json_exc):
     backend = RemoteSandboxBackend("http://provisioner:8002")
-    response = _StubResponse(status_code=500)
-    response.text = body
+    response = _StubResponse(status_code=500, payload=payload, json_exc=json_exc)
     monkeypatch.setattr(requests, "get", lambda *_args, **_kwargs: response)
 
     with pytest.raises(RuntimeError, match="Provisioner list_running failed") as excinfo:
         backend._provisioner_list()
 
-    assert "response body" not in str(excinfo.value)
+    assert "provisioner detail" not in str(excinfo.value)
 
 
-def test_provisioner_list_omits_a_body_that_cannot_be_read(monkeypatch):
-    class UnreadableBodyResponse:
+def test_provisioner_list_omits_a_proxy_error_body(monkeypatch):
+    """A non-provisioner error page is not copied, even when it echoes headers."""
+    backend = RemoteSandboxBackend("http://provisioner:8002", api_key="a&b")
+    response = _StubResponse(status_code=502, json_exc=ValueError("Expecting value"))
+    response.text = "proxy error: X-API-Key: a&amp;b; path=/api/sandboxes%20"
+    monkeypatch.setattr(requests, "get", lambda *_args, **_kwargs: response)
+
+    with pytest.raises(RuntimeError) as excinfo:
+        backend._provisioner_list()
+
+    message = str(excinfo.value)
+    assert "a&amp;b" not in message
+    assert "a%20" not in message
+    assert "provisioner detail" not in message
+
+
+def test_provisioner_list_omits_a_detail_that_cannot_be_read(monkeypatch):
+    class NoJsonResponse:
         status_code = 500
-
-        @property
-        def text(self):
-            raise RuntimeError("body unavailable")
 
         def raise_for_status(self):
             error = requests.HTTPError("HTTP 500")
@@ -443,20 +526,19 @@ def test_provisioner_list_omits_a_body_that_cannot_be_read(monkeypatch):
             raise error
 
     backend = RemoteSandboxBackend("http://provisioner:8002")
-    response = UnreadableBodyResponse()
+    response = NoJsonResponse()
     monkeypatch.setattr(requests, "get", lambda *_args, **_kwargs: response)
 
     with pytest.raises(RuntimeError, match="Provisioner list_running failed") as excinfo:
         backend._provisioner_list()
 
-    assert "response body" not in str(excinfo.value)
+    assert "provisioner detail" not in str(excinfo.value)
 
 
 def test_provisioner_list_does_not_reexpand_the_redaction_marker(monkeypatch):
     """A key that is a substring of the marker must be replaced once."""
     backend = RemoteSandboxBackend("http://provisioner:8002", api_key="REDACTED")
-    response = _StubResponse(status_code=500)
-    response.text = "bad key REDACTED here"
+    response = _StubResponse(status_code=500, payload={"detail": "bad key REDACTED here"})
     monkeypatch.setattr(requests, "get", lambda *_args, **_kwargs: response)
 
     with pytest.raises(RuntimeError) as excinfo:
