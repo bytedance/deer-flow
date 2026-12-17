@@ -24,6 +24,7 @@ from deerflow_extension_api.auth import (
     require_plugin_management,
     resolve_principal,
 )
+from deerflow_extension_api.capabilities import CapabilityLookup, CapabilityUnavailableError, RunEventStoreRegistry, lookup_capability, require_capability
 from deerflow_extension_api.compaction import (
     CompactionEvent,
     ContextCompactionObserver,
@@ -102,10 +103,11 @@ from deerflow_extension_api.runtime_bridge import (
 from deerflow_extension_api.settings import SettingsField
 from deerflow_extension_api.skill_mutations import AssessmentRef, AssetRevision, BundleFile, HostCheckResult, MutationCapabilities, Operation, Proposal, ProposalBundle, SkillMutationService, SkillRevisionView
 from deerflow_extension_api.state import ExtensionData
+from deerflow_extension_api.testing import TestRegistry
 
 #: Contract version. Before 1.0, minors may break and patches are additive.
 #: From 1.0 on, bump the major for breaking changes.
-API_VERSION = "0.2.14"
+API_VERSION = "0.2.15"
 
 __all__ = [
     "AGENT_RUNS_CONTEXT_KEY",
@@ -141,6 +143,11 @@ __all__ = [
     "CompletedRunSnapshot",
     "EvidenceLimits",
     "HostCapabilityError",
+    "CapabilityLookup",
+    "CapabilityUnavailableError",
+    "lookup_capability",
+    "require_capability",
+    "TestRegistry",
     "AssessmentRef",
     "AssetRevision",
     "BundleFile",
@@ -186,6 +193,7 @@ __all__ = [
     "RUN_EVIDENCE_READER_RESOLVER_KEY",
     "RunEventPage",
     "RunEventStoreFactory",
+    "RunEventStoreRegistry",
     "RunEventView",
     "RunPage",
     "RunStatusView",

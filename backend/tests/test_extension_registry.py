@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import pytest
+from deerflow_extension_api import CapabilityLookup, RunEventStoreRegistry, lookup_capability, require_capability
 
 from deerflow.extensions.registry import EMPTY_EXTENSIONS, ExtensionRegistry
 
@@ -191,6 +192,39 @@ def _factory(cfg):
     return object()
 
 
+def test_run_event_store_handle_is_scoped_and_uses_the_active_install():
+    registry = ExtensionRegistry()
+    assert isinstance(registry, CapabilityLookup)
+    assert lookup_capability(registry, CapabilityLookup) is None
+    stores = lookup_capability(registry, RunEventStoreRegistry)
+    assert stores is not None
+    assert {name for name in dir(stores) if not name.startswith("_")} == {"run_event_store"}
+    with pytest.raises(RuntimeError, match="attributed_to"):
+        stores.run_event_store("outside", _factory)
+
+    with registry.attributed_to("ext-a"):
+        assert stores.run_event_store("first", _factory) is True
+    mark = registry.mark()
+    with registry.attributed_to("ext-a"):
+        stores.run_event_store("second", _factory)
+    registry.rollback_to(mark)
+    with registry.attributed_to("ext-b"):
+        stores.run_event_store("second", _factory)
+    loaded = registry.build()
+    assert loaded.run_event_store_factories == (("ext-a", ("first", _factory)), ("ext-b", ("second", _factory)))
+    registry.discard("ext-a")
+    assert registry.build().run_event_store_factories == (("ext-b", ("second", _factory)),)
+
+
+@pytest.mark.parametrize("name", ["memory", "bad name"])
+def test_run_event_store_handle_explains_rejected_names(name):
+    registry = ExtensionRegistry()
+    stores = require_capability(registry, RunEventStoreRegistry)
+    with registry.attributed_to("ext-a"), pytest.raises(ValueError, match=f"Invalid or reserved.*{name}"):
+        stores.run_event_store(name, _factory)
+    assert registry.build().run_event_store_factories == ()
+
+
 def test_run_event_store_registration_collected():
     registry = ExtensionRegistry()
     with registry.attributed_to("ext-a"):
@@ -213,7 +247,7 @@ def test_run_event_store_duplicate_name_raises_naming_the_first_registrant():
     with registry.attributed_to("ext-a"):
         assert registry.run_event_store("custom", _factory) is True
     with registry.attributed_to("ext-b"), pytest.raises(ValueError, match="Duplicate run-event store name 'custom'.*ext-a"):
-        registry.run_event_store("custom", _factory)
+        require_capability(registry, RunEventStoreRegistry).run_event_store("custom", _factory)
     assert registry.build().run_event_store_factories == (("ext-a", ("custom", _factory)),)
 
 
