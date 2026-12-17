@@ -51,6 +51,7 @@ from ..core.evidence import MANIFEST_PATH, OBSERVATIONS_DIR, EvidencePlan, Trial
 from ..core.progress import Phase, ProgressCallback, emit
 from ..core.spec import ExperimentSpec, TaskSpec
 from ..core.subject import SUBJECT_FILE, Receipt, source_root, validate_receipt
+from ..core.turns import schedule, verify_turns
 from . import collector, worker
 from .scripted_model import SCRIPT_ENV
 from .worker import HOME_DIR, INPUT_FILE, PROGRESS_FILE, now_utc
@@ -138,6 +139,9 @@ def run_trial(
     experiment = read_experiment(out)
     if experiment is None:
         raise ValueError(f"{out} holds no plan ({out.name}/experiment.json); a trial runs under the plan of its execution")
+    steps = schedule(task)
+    if steps != experiment.turn_plans.get(task.id, []):
+        raise ValueError("turn materials differ from the planned schedule")
     directory = trial_dir(out, task.id, arm, rep)
     if directory.exists() and (not directory.is_dir() or any(directory.iterdir())):
         raise ValueError(f"{directory} already holds files; a trial never writes over another trial")
@@ -170,7 +174,8 @@ def run_trial(
             "budget": budget.model_dump(mode="json"),
             "recursion_limit": budget.max_steps,
             "context": context,
-            "turns": task.turns,
+            "turns": task.turn_texts,
+            **({"turn_plan": [step.model_dump(mode="json") for step in steps], "materials": str((task.root / "materials").absolute())} if steps else {}),
             "seed_uploads": [str(path) for path in task.seed_uploads()],
             "planned_fingerprint": planned_fingerprint,
             "redact_names": names,
@@ -387,6 +392,11 @@ def _finish(out: Path, directory: Path, values: dict[str, str], record: TrialRec
                 raise ValueError(reason)
         except (OSError, ValueError):
             record = record.model_copy(update={"status": "harness_error", "error": TrialError(phase="collect", type="ObservationMismatch", message="invalid observation manifest")})
+    if experiment and record.status != "harness_error":
+        try:
+            verify_turns(directory, experiment.turn_plans.get(record.task_id, []), record.run_ids, completed=record.status == "completed")
+        except (OSError, ValueError, RecursionError):
+            record = record.model_copy(update={"status": "harness_error", "error": TrialError(phase="collect", type="TurnEvidenceMismatch", message="missing or invalid turn evidence after redaction")})
     user_data = directory / USER_DATA_DIR
     if any(user_data in path.parents for path in touched) and user_data.is_dir() and not user_data.is_symlink():
         write_json(directory / USER_DATA_MANIFEST_FILE, user_data_manifest(user_data))

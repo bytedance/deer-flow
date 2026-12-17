@@ -49,6 +49,7 @@ from .bundle import (
     write_jsonl,
 )
 from .spec import Budget, TaskSpec, stage_task, task_grader_digest, task_input_digest
+from .turns import schedule
 
 CLOCK = "2026-01-01T00:00:00+00:00"
 USER_ID = "00000000-0000-4000-8000-000000000000"
@@ -481,6 +482,7 @@ def write_plan(out: Path, tasks: list[TaskSpec], *, experiment: str = "synthetic
         declared_lever=lever,
         spec=spec,
         spec_sha256=hashlib.sha256(json.dumps(spec, sort_keys=True, separators=(",", ":")).encode("utf-8")).hexdigest(),
+        turn_plans={task.id: steps for task in staged if (steps := schedule(task))},
         tasks={task.id: TaskDigests(input=task_input_digest(task), grader=task_grader_digest(task)) for task in staged},
         fingerprints={arm: {task.id: arm_fingerprint(arm) for task in staged} for arm in ("control", "treatment")} if fingerprints else {},
         trials=trials,

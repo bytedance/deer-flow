@@ -59,6 +59,7 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_valida
 from .evidence import MANIFEST_PATH, OBSERVATIONS_DIR, EvidencePlan, EvidenceReader, TrialIdentity, verify_manifest
 from .spec import Budget, Comparison, ExperimentSpec, TaskSpec, load_task, task_grader_digest, task_input_digest, trial_order
 from .subject import SUBJECT_FILE, Identity, Receipt, validate_receipt
+from .turns import TURN_FILE, TurnPlan, verify_turns
 
 SCHEMA_VERSION = 2
 
@@ -80,7 +81,7 @@ REPORT_MD_FILE = "report.md"
 # The files of a trial directory that a grader reads, and so the files a seal
 # covers. ``user-data/`` is covered through its manifest.
 SCRIPT_PROGRESS_FILE = "script-progress.jsonl"
-SEALED_FILES = (MANIFEST_PATH, SCRIPT_PROGRESS_FILE, SUBJECT_FILE, TRIAL_FILE, RUNS_FILE, EVENTS_FILE, STATE_FILE, USER_DATA_MANIFEST_FILE, GATEWAY_LOG_FILE)
+SEALED_FILES = (TURN_FILE, MANIFEST_PATH, SCRIPT_PROGRESS_FILE, SUBJECT_FILE, TRIAL_FILE, RUNS_FILE, EVENTS_FILE, STATE_FILE, USER_DATA_MANIFEST_FILE, GATEWAY_LOG_FILE)
 
 # The agent sees the thread's user data below this prefix.
 VIRTUAL_USER_DATA = "/mnt/user-data"
@@ -203,6 +204,7 @@ class ExperimentRecord(_Record):
     # Every planned task. With ``trials`` it is the list of pairs a complete
     # run holds, so a reader can tell which pairs never ran.
     tasks: dict[str, TaskDigests]
+    turn_plans: dict[str, list[TurnPlan]] = Field(default_factory=dict, exclude_if=lambda v: not v)
     # SHA-256 of each staged script, by task id. Empty when no trial uses the
     # scripted model.
     scripts: dict[str, str] = Field(default_factory=dict)
@@ -614,6 +616,12 @@ def verify_seal(out: Path, directory: Path, experiment: ExperimentRecord | None)
             return f"{name} was added after the trial was sealed"
         if name in present and (not (directory / name).is_file() or file_sha256(directory / name) != seal.files[name]):
             return f"{name} was changed after the trial was sealed"
+    turn_plan = experiment.turn_plans.get(here[0], [])
+    try:
+        trial_record = TrialRecord.model_validate(read_json(directory / TRIAL_FILE)) if turn_plan else None
+        verify_turns(directory, turn_plan, trial_record.run_ids if trial_record else [], completed=bool(trial_record and trial_record.status == "completed"))
+    except (OSError, ValueError, RecursionError) as error:
+        return f"turn evidence failed verification: {error}"
     if experiment.evidence_plan is not None or (directory / OBSERVATIONS_DIR).exists():
         trial = TrialIdentity(execution_id=experiment.execution_id, task_id=here[0], arm=here[1], rep=here[2])
         plan = experiment.evidence_plan or EvidencePlan()

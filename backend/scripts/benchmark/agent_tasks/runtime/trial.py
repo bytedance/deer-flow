@@ -35,6 +35,7 @@ from ..core.config import BACKEND_DIR, redact, redaction_values
 from ..core.evidence import TrialIdentity, evidence_plan_from
 from ..core.spec import Budget
 from ..core.subject import SUBJECT_FILE, Identity
+from ..core.turns import TurnPlan, verify_turns
 from . import collector, worker
 from .assembly import Captured, MountedObservers, assemble_main, assembly_fingerprint, assembly_verdict, capture_descriptors, check_pins, descriptor_dict, write_assembly
 from .gateway import Gateway, TrialProgress, run_turns, upload_seeds
@@ -127,6 +128,8 @@ def _trial_main(directory: Path) -> int:
                 progress.enter("collect")
                 if progress.thread_id is not None:
                     _collect(gateway, directory, progress)
+                    if inputs.get("turn_plan"):
+                        verify_turns(directory, [TurnPlan.model_validate(s) for s in inputs["turn_plan"]], progress.run_ids, completed=status == "completed")
             except Exception as exc:
                 fail(exc)
     except Exception as exc:

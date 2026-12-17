@@ -76,6 +76,7 @@ from .config import (
 from .evidence import EvidencePlan, EvidenceRequirement, native_providers, resolve_evidence
 from .progress import ProgressCallback, emit
 from .spec import SCRIPTS_DIR, Comparison, ExperimentSpec, TaskSpec, require_unique_tasks, script_path, seed_name_problems, stage_task, task_grader_digest, task_input_digest, trial_order
+from .turns import schedule
 
 # Words in a key name that mark a credential. A string under such a key, or
 # anywhere below it, must be a ``$NAME`` reference.
@@ -530,7 +531,7 @@ def plan_claimed(spec: ExperimentSpec, tasks: list[TaskSpec], *, out: Path | Non
                 work,
                 config.observer_config(trial_config(spec, task, spec.arms[arm], home), evidence),
                 trial_context(task, spec.arms[arm]),
-                text=task.turns[0],
+                text=task.turn_texts[0],
                 redact_names=sorted(references),
                 recursion_limit=trial_budget(spec, task).max_steps,
                 salt=salt,
@@ -572,6 +573,7 @@ def plan_claimed(spec: ExperimentSpec, tasks: list[TaskSpec], *, out: Path | Non
         spec=spec_dump,
         spec_sha256=_sha256_json(spec_dump),
         tasks=digests,
+        turn_plans={task.id: steps for task in staged if (steps := schedule(task))},
         comparison=comparison,
         subjects=subjects,
         evidence_plan=evidence if evidence.entries else None,
@@ -621,6 +623,8 @@ def check_frozen_plan(out: Path, record: ExperimentRecord, spec: ExperimentSpec,
     if resolved != (record.evidence_plan or EvidencePlan()):
         raise PlanRefused("observer drift")
     for task in tasks:
+        if record.turn_plans.get(task.id, []) != schedule(task):
+            raise PlanRefused("turn schedule drift")
         if record.tasks[task.id] != TaskDigests(input=task_input_digest(task), grader=task_grader_digest(task)):
             raise PlanRefused("task or evaluator drift")
         if task.id in record.scripts and file_sha256(script_path(task, SCRIPTS_DIR)) != record.scripts[task.id]:

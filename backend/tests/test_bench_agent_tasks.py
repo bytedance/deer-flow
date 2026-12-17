@@ -84,7 +84,7 @@ def test_imports_follow_the_execution_layers_even_inside_functions():
     package = "scripts.benchmark.agent_tasks"
     # The declared-evidence modules are contracts too: plan resolves them, the
     # worker's collector writes them and grade reads them.
-    contracts = {"core.spec", "core.subject", "core.config", "core.bundle", "core.progress"} | {f"core.evidence.{name}" for name in ("contract", "records", "resolve", "manifest", "reader")} | {"core.evidence"}
+    contracts = {"core.turns", "core.spec", "core.subject", "core.config", "core.bundle", "core.progress"} | {f"core.evidence.{name}" for name in ("contract", "records", "resolve", "manifest", "reader")} | {"core.evidence"}
     forwarders = {
         "bundle": {"core.bundle"},
         "checks": {"core.checks", "core.grade"},

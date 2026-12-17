@@ -165,3 +165,42 @@ records. The archive admits one writer. Keep it local and trusted. Digest
 checks detect drift and provide no protection against an operator replacing
 the entire archive. The original flat commands continue to use their
 original output layout.
+
+## Per-turn uploads and snapshots
+
+A task can mix plain messages and structured turns. Keep files needed from the
+start under `seed/uploads/`. Put later files directly in `materials/` beside
+`task.yaml`. Give each upload a unique basename across seeds and turns.
+
+```yaml
+turns:
+  - text: Draft a note from the first source.
+    uploads: [first.txt]
+    snapshots: [uploads/first.txt, outputs/note.txt]
+  - Review the draft.
+  - text: Integrate the update and present the note.
+    uploads: [update.txt]
+    snapshots: [outputs/note.txt]
+```
+
+The plan pins the turn order, file bytes and requested snapshot paths. Only
+declared materials enter the staged input. The worker checks the Gateway's
+stored bytes before each run and waits for the preceding run's terminal event.
+An abnormal stop ends the sequence. Relative snapshot paths start with
+`uploads/`, `workspace/` or `outputs/`. Links, hidden components, parent
+references and absolute paths are refused.
+
+Each structured trial keeps a sealed `turns.json`. Its rows link the run ID to
+new uploads, the actual visible upload inventory before that run, terminal
+snapshot digests and the paths missing at capture time. Inspect the bytes
+under `snapshots/<turn>/` with turn numbers starting at 1. A missing draft is
+recorded in `missing`. Removing a captured draft later breaks verification.
+The final delivery check still reads the final thread data and delivery event.
+
+Reproduce the two-turn visibility and six-turn editing comparisons offline
+with `uv run python -m pytest -q tests/test_bench_agent_tasks_run.py -k 'turn_materials or turn_schedule'`.
+The tests save `editing-diagnostics.json` in each test's temporary directory
+beside the original bundle. Compare the blind write block, actual read-back,
+retried arguments, retry block and number of duplicate final lines separately.
+The scripted agent retries in both arms. These trials measure the gate under
+a fixed recovery sequence and cannot estimate how often a live model recovers.

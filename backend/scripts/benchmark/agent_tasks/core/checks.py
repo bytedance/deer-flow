@@ -518,10 +518,10 @@ def _events_for_tree(
     else:
         output_paths = _output_paths_under(tree)
         if delivered is None:
-            ev = synthetic.delivery_events(task.turns[0], output_paths)
+            ev = synthetic.delivery_events(task.turn_texts[0], output_paths)
         else:
             log = synthetic.EventLog()
-            log.start(task.turns[0])
+            log.start(task.turn_texts[0])
             for path in output_paths:
                 (call_id,) = log.ai(tool_calls=[{"name": "write_file", "args": {"path": f"{VIRTUAL_USER_DATA}/{path}"}}])
                 log.tool_result(call_id, "write_file", stamped=False)

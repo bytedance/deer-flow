@@ -239,7 +239,7 @@ def _record_flags(record: TrialRecord) -> list[str]:
 
 
 def _redacted(record: TrialRecord) -> bool:
-    return any(Path(name).is_relative_to(USER_DATA_DIR) for name in record.redacted_files)
+    return any(Path(name).is_relative_to(USER_DATA_DIR) or Path(name).is_relative_to("snapshots") or name == "turns.json" for name in record.redacted_files)
 
 
 def grade_trial(
@@ -261,7 +261,7 @@ def grade_trial(
     if not is_task_id(record.task_id):
         return _error_grade(bundle, f"trial.json task_id {record.task_id!r} is not a valid task id", "evidence_mismatch", *extra_flags, record=record)
     if _redacted(record):
-        return _error_grade(bundle, "Redaction changed files under user-data/ after the agent wrote them", "redacted_user_data", *extra_flags, record=record)
+        return _error_grade(bundle, "Redaction changed files under user-data/ or turn evidence after collection", "redacted_user_data", *extra_flags, record=record)
     try:
         return _score_trial(bundle, record, task, grader_digest, extra_flags, probe_module, _evidence)
     except (OSError, ValueError, TypeError, OverflowError, RecursionError) as exc:

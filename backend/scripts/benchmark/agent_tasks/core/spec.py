@@ -16,10 +16,10 @@ import re
 import shutil
 from collections.abc import Iterable
 from pathlib import Path
-from typing import Any, Literal
+from typing import Annotated, Any, Literal
 
 import yaml
-from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, field_validator, model_validator
+from pydantic import AfterValidator, BaseModel, ConfigDict, Field, PrivateAttr, field_validator, model_validator
 
 ROOT = Path(__file__).resolve().parents[1]
 SCRIPTS_DIR = ROOT / "scripted"
@@ -105,6 +105,43 @@ class CheckSpec(BaseModel):
         return dict(self.model_extra or {})
 
 
+def _safe_parts(name: str) -> list[str]:
+    parts = name.split("/")
+    if any(not part or part.startswith(".") or part != part.strip() for part in parts) or any(c in name for c in ("\\", ":", "\x00")):
+        raise ValueError(f"expected a plain relative path, got {name!r}")
+    return parts
+
+
+def _material_name(name: str) -> str:
+    if len(_safe_parts(name)) != 1:
+        raise ValueError("turn uploads name files directly under materials/")
+    return name
+
+
+def _snapshot_name(name: str) -> str:
+    parts = _safe_parts(name)
+    if len(parts) < 2 or parts[0] not in {"uploads", "workspace", "outputs"}:
+        raise ValueError("snapshot must be a file under uploads/, workspace/ or outputs/")
+    return name
+
+
+MaterialName = Annotated[str, AfterValidator(_material_name)]
+SnapshotName = Annotated[str, AfterValidator(_snapshot_name)]
+
+
+class Turn(_Model):
+    text: str
+    uploads: list[MaterialName] = Field(default_factory=list)
+    snapshots: list[SnapshotName] = Field(default_factory=list)
+
+    @field_validator("uploads", "snapshots")
+    @classmethod
+    def _unique(cls, names: list[str]) -> list[str]:
+        if len(set(map(str.casefold, names))) != len(names):
+            raise ValueError("duplicate turn path")
+        return names
+
+
 class TaskSpec(_Model):
     id: str = Field(min_length=1, pattern=r"^[a-z0-9][a-z0-9-]*$")
     type: TaskType
@@ -116,7 +153,7 @@ class TaskSpec(_Model):
     # ``docker`` marks a task that needs a shell. A host without Docker skips it.
     sandbox: Literal["local", "docker"] = "local"
     # One user message per turn. A later turn starts after the earlier run ends.
-    turns: list[str] = Field(min_length=1)
+    turns: list[str | Turn] = Field(min_length=1)
     # Run-context keys and a config patch that belong to the scenario. They are
     # applied to both arms, before the arm's own patch.
     context: dict[str, Any] = Field(default_factory=dict)
@@ -129,8 +166,8 @@ class TaskSpec(_Model):
 
     @field_validator("turns")
     @classmethod
-    def _turns_have_text(cls, turns: list[str]) -> list[str]:
-        if any(not turn.strip() for turn in turns):
+    def _turns_have_text(cls, turns: list[str | Turn]) -> list[str | Turn]:
+        if any(not (turn if isinstance(turn, str) else turn.text).strip() for turn in turns):
             raise ValueError("every turn needs text")
         return turns
 
@@ -146,6 +183,27 @@ class TaskSpec(_Model):
             raise ValueError("task was not loaded from a directory")
         return self.root / name
 
+    @property
+    def turn_texts(self) -> list[str]:
+        return [turn if isinstance(turn, str) else turn.text for turn in self.turns]
+
+    def material_uploads(self) -> list[Path]:
+        names = [name for turn in self.turns if isinstance(turn, Turn) for name in turn.uploads]
+        if not names:
+            return []
+        root = self._dir("materials")
+        taken = {path.name.casefold() for path in self.seed_uploads()}
+        paths = []
+        for name in names:
+            path = root / name
+            if name.casefold() in taken:
+                raise ValueError(f"duplicate upload across seeds or turns: {name}")
+            if root.is_symlink() or path.is_symlink() or not path.is_file() or path.stat().st_nlink != 1:
+                raise ValueError(f"materials/{name} must be a regular file without links")
+            taken.add(name.casefold())
+            paths.append(path)
+        return paths
+
     def seed_uploads(self) -> list[Path]:
         """Files the trial uploads to the thread before the first turn.
 
@@ -155,9 +213,14 @@ class TaskSpec(_Model):
         hashed is what the agent is given.
         """
         directory = self._dir("seed") / "uploads"
+        if directory.parent.is_symlink() or directory.is_symlink():
+            raise ValueError("seed/uploads must not follow a symbolic link")
         if not directory.is_dir():
             return []
-        return sorted(path for path in directory.iterdir() if path.is_file() and not path.is_symlink() and not path.name.startswith("."))
+        paths = sorted(path for path in directory.iterdir() if path.is_file() and not path.is_symlink() and not path.name.startswith("."))
+        if any(path.stat().st_nlink != 1 for path in paths):
+            raise ValueError("seed/uploads must not expose hard-linked files")
+        return paths
 
     def seed_strays(self) -> list[Path]:
         """Entries under ``seed/`` that no trial uploads, apart from dot files.
@@ -360,14 +423,14 @@ def task_input_digest(task: TaskSpec) -> str:
     """SHA-256 over what the agent is given.
 
     It covers the turns, the scenario's context, config patch, budget,
-    interaction mode and sandbox, and the files of ``seed_uploads``: the same
+    interaction mode and sandbox, and per-turn materials plus the files of ``seed_uploads``: the same
     list the trial uploads, so a file is hashed exactly when the agent gets it.
     ``plan`` records the digest in ``experiment.json`` and stages the task
     (``stage_task``). ``run`` and ``grade`` check the staged copy against the
     digest before they use it: a copy that no longer has it is not the task the
     experiment planned.
     """
-    return _digest(task, task.model_dump(mode="json", include=set(_INPUT_FIELDS)), task.seed_uploads())
+    return _digest(task, task.model_dump(mode="json", include=set(_INPUT_FIELDS)), [*task.seed_uploads(), *task.material_uploads()])
 
 
 def task_grader_digest(task: TaskSpec) -> str:
@@ -396,14 +459,19 @@ def seed_name_problems(task: TaskSpec) -> list[str]:
     from deerflow.uploads.manager import normalize_filename
 
     problems = []
-    for path in task.seed_uploads():
+    try:
+        uploads = [*task.seed_uploads(), *task.material_uploads()]
+    except ValueError as error:
+        return [str(error)]
+    for path in uploads:
+        relative = path.relative_to(task.root)
         try:
             stored = normalize_filename(path.name)
         except ValueError as error:
-            problems.append(f"seed/uploads/{path.name}: the Gateway refuses this file name ({error})")
+            problems.append(f"{relative}: the Gateway refuses this file name ({error})")
             continue
         if stored != path.name:
-            problems.append(f"seed/uploads/{path.name}: the Gateway would store this file as {stored!r}")
+            problems.append(f"{relative}: the Gateway would store this file as {stored!r}")
     return problems
 
 
@@ -411,7 +479,7 @@ def stage_task(task: TaskSpec, tasks_root: Path) -> TaskSpec:
     """Write a copy of ``task`` to ``<tasks_root>/<task.id>`` and return the copy, loaded.
 
     The copy holds what the two digests cover and nothing else: ``task.yaml``,
-    the files of ``seed_uploads``, ``probe.py`` and ``hidden/``. ``task.yaml`` is
+    the seed and per-turn uploads, ``probe.py`` and ``hidden/``. ``task.yaml`` is
     written from ``task`` as it is in memory, so a caller that changed a loaded
     task gets the task it passed in. A symbolic link among the files is copied
     as the file it points to.
@@ -434,7 +502,7 @@ def stage_task(task: TaskSpec, tasks_root: Path) -> TaskSpec:
     try:
         target.mkdir(parents=True)
         (target / "task.yaml").write_text(yaml.safe_dump(task.model_dump(mode="json"), sort_keys=False, allow_unicode=True), encoding="utf-8", newline="\n")
-        for source in [*task.seed_uploads(), *_tree_files(task.probe_path), *_tree_files(task.hidden_dir)]:
+        for source in [*task.seed_uploads(), *task.material_uploads(), *_tree_files(task.probe_path), *_tree_files(task.hidden_dir)]:
             copy = target / source.relative_to(task.root)
             copy.parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(source, copy)

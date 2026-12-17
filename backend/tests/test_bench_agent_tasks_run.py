@@ -3113,3 +3113,200 @@ def test_frozen_archive_never_infers_live_permission_from_formal_batch(tmp_path:
     assert cli_main(["run", str(path), "--from-plan", str(design)]) == 2
     assert "--live" in read_json(root / "index.json")["entries"][-1]["reason"]
     assert not list((root / "runs").iterdir())
+
+
+def _editing_scenario(tmp_path: Path, count: int):
+    path = "/mnt/user-data/outputs/edit.txt"
+    turns = []
+    script = []
+
+    def call(name, **kwargs):
+        return {"tool_calls": [{"name": name, "args": kwargs}]}
+
+    for n in range(1, count + 1):
+        name = f"round-{n}.txt"
+        turns.append({"text": f"Integrate {name} into the draft once.", "uploads": [name], "snapshots": ["outputs/edit.txt", f"uploads/{name}", "workspace/absent.txt"]})
+        write = call("write_file", description="Revise", path=path, content="\n".join(f"item {i}" for i in range(1, n + 1)))
+        steps = [call("ls", description="List uploads", path="/mnt/user-data/uploads"), call("read_file", description="Read addition", path=f"/mnt/user-data/uploads/{name}"), write]
+        if n > 1:
+            steps.extend([call("read_file", description="Review draft", path=path), write])
+        if n == count:
+            steps.append(call("present_files", filepaths=[path]))
+        script.append([*steps, {"text": "Done."}])
+    root = _write_task(tmp_path / "tasks", "edit", turns=turns, checks=[{"id": "present", "kind": "delivered", "path": "outputs/edit.txt"}])
+    for relative in ("seed/uploads", "materials", "hidden"):
+        (root / relative).mkdir(parents=True)
+    (root / "seed/uploads/start.txt").write_bytes(b"start")
+    (root / "hidden/answer.txt").write_bytes(b"must stay hidden")
+    for n in range(1, count + 1):
+        (root / f"materials/round-{n}.txt").write_bytes(f"item {n}".encode())
+    script_path = _write_script(tmp_path / "scripts", "edit", script)
+    script_path.write_text("position: ledger\n" + script_path.read_text())
+    return load_task(root)
+
+
+@pytest.mark.parametrize("count", [2, 6])
+def test_turn_materials_and_persistent_edits(tmp_path: Path, count: int):
+    task = _editing_scenario(tmp_path, count)
+    spec = _spec(declared_lever="read_before_write.enabled", arms={arm: {"config": {"read_before_write": {"enabled": enabled}}} for arm, enabled in [("control", False), ("treatment", True)]})
+    out = tmp_path / "out"
+    records = run_experiment(spec, [task], out=out, scripts_dir=tmp_path / "scripts")
+    assert [(r.status, r.error) for r in records] == [("completed", None)] * 2
+    assert [g.passed for g in grade_output(out)] == [True, True]
+    assert build_report(out)["paired"]["concordant"]["both_passed"] == 1
+    diagnostics = {}
+    for bundle in iter_trials(out):
+        _sealed(bundle.directory)
+        rows = read_json(bundle.directory / "turns.json")
+        assert len(rows) == count
+        messages = bundle.state["values"]["messages"]
+        tools = [msg for msg in messages if msg["type"] == "tool"]
+        listings = [str(msg["content"]) for msg in tools if msg["name"] == "ls"]
+        assert len(listings) == count
+        visible = {"start.txt": hashlib.sha256(b"start").hexdigest()}
+        for n, row in enumerate(rows, 1):
+            name = f"round-{n}.txt"
+            digest = hashlib.sha256(f"item {n}".encode()).hexdigest()
+            visible[name] = digest
+            assert row["visible"] == visible
+            assert row["uploads"] == {name: digest}
+            assert name in listings[n - 1] and f"round-{n + 1}.txt" not in listings[n - 1] and "answer.txt" not in listings[n - 1]
+            assert row["missing"] == ["workspace/absent.txt"]
+            snapshot = bundle.directory / f"snapshots/{n}"
+            assert (snapshot / "uploads" / name).read_bytes() == f"item {n}".encode()
+            assert (snapshot / "outputs/edit.txt").read_text().splitlines() == [f"item {i}" for i in range(1, n + 1)]
+        final = (bundle.user_data / "outputs/edit.txt").read_bytes()
+        assert final == (snapshot / "outputs/edit.txt").read_bytes()
+        revisions = []
+        calls = [call for msg in messages if msg["type"] == "ai" for call in msg.get("tool_calls", [])]
+        assert [c["name"] for c in calls] == [msg["name"] for msg in tools]
+        for n in range(2, count + 1):
+            offset = 3 + (n - 2) * 5 + 2
+            attempt, read, retry = calls[offset : offset + 3]
+            assert [attempt["name"], read["name"], retry["name"]] == ["write_file", "read_file", "write_file"]
+            revisions.append(
+                {
+                    "turn": n,
+                    "blocked": "deerflow_write_block" in tools[offset]["additional_kwargs"],
+                    "read_back": read["args"]["path"] == attempt["args"]["path"] and f"item {n - 1}" in str(tools[offset + 1]["content"]),
+                    "retry_same_args": attempt["args"] == retry["args"],
+                    "retry_blocked": "deerflow_write_block" in tools[offset + 2]["additional_kwargs"],
+                }
+            )
+        lines = final.splitlines()
+        diagnostics[bundle.record.arm] = {"revisions": revisions, "duplicate_lines": len(lines) - len(set(lines))}
+    (tmp_path / "editing-diagnostics.json").write_text(json.dumps(diagnostics, indent=2))
+    for arm, report in diagnostics.items():
+        assert report["duplicate_lines"] == 0
+        assert all(r["read_back"] and r["retry_same_args"] and not r["retry_blocked"] for r in report["revisions"])
+        assert all(r["blocked"] == (arm == "treatment") for r in report["revisions"])
+    out = shutil.copytree(out, tmp_path / "tampered", ignore=shutil.ignore_patterns("grades.jsonl", "report.*"))
+    directory = trial_dir(out, "edit", "control", 1)
+    (directory / "snapshots/1/outputs/edit.txt").unlink()
+    assert "missing, changed or extra snapshot" in verify_seal(out, directory, read_experiment(out))
+    assert "seal_broken" in grade_output(out)[0].flags
+    assert build_report(out)["paired"]["pairs"] == 0
+    directory = trial_dir(out, "edit", "treatment", 1)
+    (directory / "turns.json").write_text("[]")
+    assert "turns.json was changed" in verify_seal(out, directory, read_experiment(out))
+
+
+@pytest.mark.parametrize(
+    ("field", "name"),
+    [
+        ("uploads", "../hidden/answer.txt"),
+        ("uploads", "hidden/answer"),
+        ("uploads", "/absolute"),
+        ("uploads", r"..\hidden"),
+        ("snapshots", "hidden/answer.txt"),
+        ("snapshots", "outputs/../hidden/answer.txt"),
+        ("snapshots", "workspace//file"),
+        ("snapshots", "/mnt/user-data/outputs/x"),
+    ],
+)
+def test_turn_schedule_rejects_paths_outside_each_area(tmp_path, field, name):
+    root = _write_task(tmp_path, "unsafe", turns=[{"text": "edit", field: [name]}])
+    with pytest.raises(ValueError, match=field):
+        load_task(root)
+
+
+def test_turn_schedule_freezes_material_bytes_and_rejects_aliases(tmp_path):
+    from scripts.benchmark.agent_tasks.core.spec import task_input_digest
+    from scripts.benchmark.agent_tasks.core.turns import schedule
+
+    task = _editing_scenario(tmp_path, 2)
+    staged, plan = _planned(tmp_path / "out", task)
+    material = task.root / "materials/round-2.txt"
+    material.write_bytes(b"changed")
+    assert task_input_digest(staged) != task_input_digest(task)
+    assert schedule(staged) == plan.turn_plans["edit"] != schedule(task)
+    material.unlink()
+    with pytest.raises(ValueError, match="regular file"):
+        task_input_digest(task)
+    material.symlink_to(task.root / "hidden/answer.txt")
+    with pytest.raises(ValueError, match="without links"):
+        task_input_digest(task)
+    (task.root / "seed/uploads/round-1.txt").write_bytes(b"visible too early")
+    with pytest.raises(ValueError, match="duplicate upload"):
+        task_input_digest(task)
+    (task.root / "seed/uploads/alias.txt").hardlink_to(task.root / "hidden/answer.txt")
+    with pytest.raises(ValueError, match="hard-linked"):
+        task_input_digest(task)
+
+
+@pytest.mark.parametrize("mode", ["failure", "guard", "unconfirmed", "skipped", "linked"])
+def test_turn_schedule_stops_before_next_material(tmp_path, clock, monkeypatch, mode):
+    from types import SimpleNamespace
+
+    from deerflow.config import paths
+    from deerflow.uploads import manager
+    from scripts.benchmark.agent_tasks.core.turns import schedule
+
+    root = _write_task(tmp_path, "early", turns=[{"text": "first", "uploads": ["one"], "snapshots": ["workspace/draft"]}, "second", {"text": "end", "uploads": ["future"]}])
+    (root / "materials").mkdir()
+    for name in ["one", "future"]:
+        (root / "materials" / name).write_bytes(name.encode())
+    source = tmp_path / "user"
+    uploads = source / "uploads"
+    uploads.mkdir(parents=True)
+    if mode == "linked":
+        (source / "workspace").symlink_to(root / "materials", target_is_directory=True)
+    monkeypatch.setattr(paths, "get_paths", lambda: SimpleNamespace(sandbox_user_data_dir=lambda *a, **kw: source))
+    monkeypatch.setattr(manager, "get_uploads_dir", lambda *a, **kw: uploads)
+    gateway = _FakeGateway([["error" if mode == "failure" else "success"]], stop_reasons=["guard" if mode == "guard" else None], terminal_event=mode != "unconfirmed")
+    submitted = []
+
+    def upload(thread, sent):
+        submitted.extend(sent)
+        if mode == "skipped":
+            return {"success": True, "skipped_files": ["one"]}
+        for name, data in sent.items():
+            (uploads / name).write_bytes(data)
+        return {"success": True, "files": [{"filename": key} for key in sent]}
+
+    gateway.upload = upload
+    task = load_task(root)
+    progress = gateway_module.TrialProgress(tmp_path)
+    progress.thread_id = "t"
+    inputs = {"turns": task.turn_texts, "context": {}, "recursion_limit": 7, "turn_plan": [step.model_dump() for step in schedule(task)], "materials": str(root / "materials")}
+
+    def run():
+        return gateway_module.run_turns(gateway, progress, inputs, gateway_module._monotonic() + 30, 30)
+
+    if mode == "skipped":
+        with pytest.raises(gateway_module.SeedNotStored, match="turn 1 upload failed.*skipped"):
+            run()
+        assert progress.phase == "seed" and not gateway.started
+    elif mode == "linked":
+        with pytest.raises(ValueError, match="snapshot follows a link"):
+            run()
+        assert progress.phase == "collect"
+    elif mode == "unconfirmed":
+        status, error = run()
+        assert status == "harness_error" and error.type == "IncompleteEvidence"
+        assert not (tmp_path / "snapshots").exists()
+    else:
+        assert run() == ("completed", None)
+        assert len(read_json(tmp_path / "turns.json")) == 1
+    assert submitted == ["one"] and len(gateway.started) <= 1
+    assert not (uploads / "future").exists()

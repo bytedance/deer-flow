@@ -11,6 +11,7 @@ from typing import Any
 
 from ..core.bundle import TrialError, TrialPhase, TrialStatus, write_json
 from ..core.spec import MAX_STEPS
+from ..core.turns import SNAPSHOTS, TURN_FILE, TurnPlan, TurnReceipt, inventory
 from . import collector
 from .worker import PROGRESS_FILE, inject_fault
 
@@ -212,9 +213,21 @@ def run_turns(gateway: Gateway, progress: TrialProgress, inputs: dict[str, Any],
     rather than evidence about the agent. That wait is the evidence grace and
     is the one wait that may outlast ``deadline``; it starts no work.
     """
+    plan = [TurnPlan.model_validate(step) for step in inputs.get("turn_plan", [])]
+    receipts = []
+    if plan:
+        if len(plan) != len(inputs["turns"]):
+            raise ValueError("turn plan length differs from messages")
+        from deerflow.config.paths import get_paths
+
+        source = get_paths().sandbox_user_data_dir(progress.thread_id, user_id=gateway.user_id)
     for index, text in enumerate(inputs["turns"]):
         if _monotonic() >= deadline:
             return "timeout", TrialError(phase="run", type="WallBudgetExceeded", message=f"the wall budget of {wall_seconds}s ran out before turn {index + 1} started")
+        if plan:
+            progress.enter("seed")
+            visible = _deliver_turn(gateway, progress.thread_id, source, Path(inputs["materials"]), plan, index)
+            progress.enter("run")
         run_id = _start_turn(gateway, progress, text, inputs["context"], later=index > 0, deadline=deadline, recursion_limit=inputs["recursion_limit"])
         if run_id is None:
             return "timeout", TrialError(phase="run", type="WallBudgetExceeded", message=f"the wall budget of {wall_seconds}s ran out while turn {index + 1} waited for the previous run to finish finalizing")
@@ -229,6 +242,13 @@ def run_turns(gateway: Gateway, progress: TrialProgress, inputs: dict[str, Any],
             cancelled = record is None
         if not _wait_terminal_event(gateway, progress.thread_id, run_id, EVIDENCE_WAIT_SECONDS):
             return "harness_error", TrialError(phase="collect", type="IncompleteEvidence", message=f"run {run_id} (turn {index + 1}) has no run.terminal event after {EVIDENCE_WAIT_SECONDS}s; its token totals and delivery may be incomplete")
+        if plan:
+            progress.enter("collect")
+            receipt = TurnReceipt(number=index + 1, run_id=run_id, uploads=plan[index].uploads, visible=visible, snapshots={}, missing=[])
+            _capture_turn(source, progress.path.parent, plan[index], receipt)
+            receipts.append(receipt.model_dump(mode="json"))
+            write_json(progress.path.parent / TURN_FILE, receipts)
+            progress.enter("run")
         if cancelled:
             return "timeout", TrialError(phase="run", type="WallBudgetExceeded", message=f"turn {index + 1} was still running after {wall_seconds}s; the run was cancelled")
         assert record is not None
@@ -275,11 +295,72 @@ def upload_seeds(gateway: Gateway, thread_id: str, paths: list[Path]) -> None:
     """Upload the seed files and check what the Gateway stored. Raises ``SeedNotStored``."""
     if not paths:
         return
-    from deerflow.uploads.manager import get_uploads_dir
-
     # Read once: the bytes sent are the bytes compared.
     sent = {path.name: path.read_bytes() for path in paths}
+    _upload_checked(gateway, thread_id, sent)
+
+
+def _upload_checked(gateway: Gateway, thread_id: str, sent: dict[str, bytes]) -> None:
+    from deerflow.uploads.manager import get_uploads_dir
+
     response = gateway.upload(thread_id, sent)
     problems = seed_upload_problems(response, sent, get_uploads_dir(thread_id, user_id=gateway.user_id))
     if problems:
         raise SeedNotStored("the seed files did not reach the thread as planned: " + "; ".join(problems))
+
+
+def _deliver_turn(gateway: Gateway, thread_id: str, source: Path, materials: Path, plan: list[TurnPlan], index: int) -> dict[str, str]:
+    """Publish only this turn's bytes and inspect actual visibility before starting it."""
+    step = plan[index]
+    if source.is_symlink() or materials.is_symlink():
+        raise SeedNotStored(f"turn {index + 1}: linked material or user data directory")
+    uploads = source / "uploads"
+    existing = inventory(uploads)
+    pending = {name.casefold() for later in plan[index:] for name in later.uploads}
+    if pending.intersection(name.casefold() for name in existing):
+        raise SeedNotStored(f"turn {index + 1}: material visible before upload")
+    sent = {}
+    for name, digest in step.uploads.items():
+        path = materials / name
+        if path.is_symlink() or not path.is_file() or path.stat().st_nlink != 1:
+            raise SeedNotStored(f"turn {index + 1}: missing or linked material {name}")
+        sent[name] = path.read_bytes()
+        if hashlib.sha256(sent[name]).hexdigest() != digest:
+            raise SeedNotStored(f"turn {index + 1}: material changed: {name}")
+    if sent:
+        try:
+            _upload_checked(gateway, thread_id, sent)
+        except (SeedNotStored, GatewayHTTPError) as error:
+            raise SeedNotStored(f"turn {index + 1} upload failed: {error}") from error
+    visible = inventory(uploads)
+    names = {name.casefold() for name in visible}
+    if any(name.casefold() in names for later in plan[index + 1 :] for name in later.uploads):
+        raise SeedNotStored(f"turn {index + 1}: exposed future material")
+    return visible
+
+
+def _capture_turn(source: Path, directory: Path, step: TurnPlan, receipt: TurnReceipt) -> None:
+    """Only confirmed terminal events reach here. Missing drafts are observations."""
+    if source.is_symlink():
+        raise ValueError("linked user data directory")
+    target = directory / SNAPSHOTS / str(receipt.number)
+    if target.parent.is_symlink():
+        raise ValueError("linked snapshot directory")
+    target.mkdir(parents=True, exist_ok=False)
+    for name in step.snapshots:
+        path = source
+        for part in name.split("/"):
+            path = path / part
+            if path.is_symlink():
+                raise ValueError(f"turn {receipt.number}: snapshot follows a link: {name}")
+        if not path.exists():
+            receipt.missing.append(name)
+            continue
+        if not path.is_file() or path.stat().st_nlink != 1:
+            raise ValueError(f"turn {receipt.number}: snapshot needs an unlinked regular file: {name}")
+        content = path.read_bytes()
+        copy = target / name
+        copy.parent.mkdir(parents=True, exist_ok=True)
+        with copy.open("xb") as stream:
+            stream.write(content)
+        receipt.snapshots[name] = hashlib.sha256(content).hexdigest()
