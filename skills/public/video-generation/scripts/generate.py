@@ -489,7 +489,7 @@ def generate_video(
     output_file: str,
     aspect_ratio: str = "16:9",
 ) -> str:
-    with open(prompt_file, encoding="utf-8") as f:
+    with open(prompt_file, encoding="utf-8-sig") as f:
         prompt = f.read()
     provider = _resolve_provider("VIDEO_GENERATION_PROVIDER", "gemini", bool(os.getenv("GEMINI_API_KEY")))
     if provider in ("byteplus", "byteplus_agentplan", "byteplus-agentplan", "seedance"):

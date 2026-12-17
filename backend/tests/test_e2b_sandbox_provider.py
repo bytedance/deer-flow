@@ -8,7 +8,6 @@ import importlib
 import importlib.util
 import json
 import os
-import shutil
 import signal
 import subprocess
 import sys
@@ -27,6 +26,7 @@ import pytest
 from e2b import CommandExitException, FileNotFoundException, TimeoutException
 from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 from pydantic import ValidationError
+from support.remote_search import RemoteSearchContract, remote_search_env, requires_search_tools, run_search
 
 from deerflow.community.e2b_sandbox.capacity import (
     CapacityBackendError,
@@ -6658,10 +6658,7 @@ def test_read_file_non_utf8_through_real_filesystem(monkeypatch):
 
 # ── Remote grep/glob failure contract against a real POSIX sh (#5376) ─────────
 
-_RS_POSIX = pytest.mark.skipif(
-    os.name == "nt" or any(shutil.which(tool) is None for tool in ("sh", "head", "grep", "find")),
-    reason="POSIX sh, head, grep and find required",
-)
+
 _RS_NON_LF_SEPARATORS = [
     pytest.param("\r", id="carriage-return"),
     pytest.param("\v", id="vertical-tab"),
@@ -6673,18 +6670,6 @@ _RS_NON_LF_SEPARATORS = [
     pytest.param("\u2028", id="line-separator"),
     pytest.param("\u2029", id="paragraph-separator"),
 ]
-
-
-def _rs_env(tmp_path, failing: str | None = None) -> dict[str, str]:
-    env = os.environ.copy()
-    if failing is not None:
-        bin_dir = tmp_path / "fake-bin"
-        bin_dir.mkdir()
-        fake = bin_dir / failing
-        fake.write_text("#!/bin/sh\nexit 127\n", encoding="utf-8")
-        fake.chmod(0o755)
-        env["PATH"] = str(bin_dir) + os.pathsep + env.get("PATH", "")
-    return env
 
 
 class _RsShellCommands:
@@ -6703,14 +6688,10 @@ class _RsShellCommands:
 
 
 def _rs_sandbox(tmp_path, failing: str | None = None):
-    return _make_sandbox(FakeClient(commands=_RsShellCommands(_rs_env(tmp_path, failing))))
+    return _make_sandbox(FakeClient(commands=_RsShellCommands(remote_search_env(tmp_path, failing))))
 
 
-def _rs_search(sb, op: str, root: str):
-    return sb.grep(root, "needle") if op == "grep" else sb.glob(root, "**/*.py")
-
-
-@_RS_POSIX
+@requires_search_tools
 @pytest.mark.parametrize("relative_path", ["plain.txt", "report:2026.txt", "report:2:2026.txt", "2026-10-09T13:45:00.txt", "reports:2026/result.txt"])
 @pytest.mark.parametrize("search_scope", ["directory", "single_file", "filtered_directory"])
 def test_remote_grep_preserves_colons_in_paths(tmp_path, relative_path, search_scope):
@@ -6726,7 +6707,7 @@ def test_remote_grep_preserves_colons_in_paths(tmp_path, relative_path, search_s
     assert truncated is False
 
 
-@_RS_POSIX
+@requires_search_tools
 @pytest.mark.parametrize("separator", _RS_NON_LF_SEPARATORS)
 @pytest.mark.parametrize("path_template", ["report{}2026.txt", "reports{}2026/result.txt"], ids=["filename", "parent-directory"])
 @pytest.mark.parametrize("search_scope", ["directory", "single_file", "filtered_directory"])
@@ -6743,7 +6724,7 @@ def test_remote_grep_preserves_non_lf_separators_in_paths(tmp_path, separator, p
     assert truncated is False
 
 
-@_RS_POSIX
+@requires_search_tools
 @pytest.mark.parametrize("separator", _RS_NON_LF_SEPARATORS)
 def test_remote_grep_preserves_non_lf_separators_in_content(tmp_path, separator):
     target = tmp_path / "plain.txt"
@@ -6756,7 +6737,7 @@ def test_remote_grep_preserves_non_lf_separators_in_content(tmp_path, separator)
     assert truncated is False
 
 
-@_RS_POSIX
+@requires_search_tools
 @pytest.mark.parametrize("separator", _RS_NON_LF_SEPARATORS)
 @pytest.mark.parametrize("path_template", ["report{}2026.txt", "reports{}2026/result.txt"], ids=["filename", "parent-directory"])
 def test_remote_glob_preserves_non_lf_separators_in_paths(tmp_path, separator, path_template):
@@ -6770,76 +6751,13 @@ def test_remote_glob_preserves_non_lf_separators_in_paths(tmp_path, separator, p
     assert truncated is False
 
 
-@_RS_POSIX
-@pytest.mark.parametrize("op", ["grep", "glob"])
-def test_remote_search_missing_root_raises_file_not_found(tmp_path, op):
-    with pytest.raises(FileNotFoundError):
-        _rs_search(_rs_sandbox(tmp_path), op, str(tmp_path / "missing"))
+class TestRemoteSearch(RemoteSearchContract):
+    @staticmethod
+    def make_sandbox(tmp_path, monkeypatch, failing=None):
+        return _rs_sandbox(tmp_path, failing)
 
 
-@_RS_POSIX
-@pytest.mark.parametrize(("op", "binary"), [("grep", "grep"), ("glob", "find")])
-def test_remote_search_missing_binary_raises_instead_of_no_matches(tmp_path, op, binary):
-    with pytest.raises(OSError, match="exited with code 127"):
-        _rs_search(_rs_sandbox(tmp_path, failing=binary), op, str(tmp_path))
-
-
-@_RS_POSIX
-def test_remote_search_keeps_real_matches_and_genuine_no_match(tmp_path):
-    (tmp_path / "src").mkdir()
-    (tmp_path / "src" / "app.py").write_text("def needle():\n", encoding="utf-8")
-    sb = _rs_sandbox(tmp_path)
-
-    matches, _ = sb.grep(str(tmp_path), "needle")
-    assert [(os.path.basename(m.path), m.line_number) for m in matches] == [("app.py", 1)]
-    assert sb.grep(str(tmp_path), "zzz_nothing") == ([], False)
-    found, _ = sb.glob(str(tmp_path), "**/*.py")
-    assert [os.path.basename(path) for path in found] == ["app.py"]
-    assert sb.glob(str(tmp_path), "*.md") == ([], False)
-
-
-@_RS_POSIX
-@pytest.mark.parametrize(("op", "entries", "truncated"), [("grep", 51, False), ("grep", 52, True), ("glob", 51, False), ("glob", 52, True)])
-def test_remote_search_reports_truncation_when_the_cap_hides_filtered_results(tmp_path, op, entries, truncated) -> None:
-    # max_results=1 caps the raw stream at 51 lines, and every line falls outside
-    # the glob, so nothing survives the Python-side filter. Only the cap decides
-    # whether that empty result is complete; reporting it as such reads as "no
-    # matches" while an in-scope file may sit past the cap.
-    (tmp_path / "other").mkdir()
-    for index in range(entries):
-        (tmp_path / "other" / f"f{index}.js").write_text("needle\n", encoding="utf-8")
-    sb = _rs_sandbox(tmp_path)
-
-    if op == "grep":
-        result = sb.grep(str(tmp_path), "needle", glob="src/*.js", max_results=1)
-    else:
-        result = sb.glob(str(tmp_path), "src/*.js", max_results=1)
-
-    assert result == ([], truncated)
-
-
-@_RS_POSIX
-@pytest.mark.parametrize(("op", "entries", "truncated"), [("grep", 1, False), ("grep", 2, True), ("glob", 1, False), ("glob", 2, True)])
-def test_remote_search_exactly_full_is_not_truncated(tmp_path, op, entries, truncated) -> None:
-    # max_results=1 over a tree holding one in-scope match is a complete result:
-    # the Python-side loop used to return on the max-th match without looking for
-    # one more, so an exhausted search over a one-match tree read as cut off. A
-    # second match keeps that report honest.
-    (tmp_path / "src").mkdir()
-    for index in range(entries):
-        (tmp_path / "src" / f"f{index}.js").write_text("needle\n", encoding="utf-8")
-    sb = _rs_sandbox(tmp_path)
-
-    if op == "grep":
-        matches, reported = sb.grep(str(tmp_path), "needle", glob="src/*.js", max_results=1)
-    else:
-        matches, reported = sb.glob(str(tmp_path), "src/*.js", max_results=1)
-
-    assert len(matches) == 1
-    assert reported is truncated
-
-
-@_RS_POSIX
+@requires_search_tools
 @pytest.mark.parametrize(("entries", "truncated"), [(50, False), (51, True)])
 def test_remote_grep_reports_single_file_overflow(tmp_path, entries, truncated) -> None:
     # The shell command must retain one more match per file than the caller's
@@ -6858,7 +6776,7 @@ def test_remote_grep_reports_single_file_overflow(tmp_path, entries, truncated) 
 def test_remote_search_raises_when_the_client_call_fails(op):
     sb = _make_sandbox(FakeClient(commands=FakeCommandsAPI([FakeCommandsAPI.GONE])))
     with pytest.raises(OSError):
-        _rs_search(sb, op, "/mnt/user-data/workspace")
+        run_search(sb, op, "/mnt/user-data/workspace")
 
 
 def _signal_lifecycle_wait(monkeypatch, provider, worker_name, reached):

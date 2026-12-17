@@ -82,6 +82,7 @@ from deerflow.agents.middlewares.tool_result_meta import (
     ToolResultMeta,
 )
 from deerflow.runtime.events.catalog import MIDDLEWARE_TOOL_PROGRESS_TAG
+from deerflow.utils.messages import PROGRESS_HINT_MESSAGE_NAME
 
 if TYPE_CHECKING:
     from deerflow.config.tool_progress_config import ToolProgressConfig
@@ -767,7 +768,7 @@ class ToolProgressMiddleware(AgentMiddleware[AgentState]):
         )
         new_messages = [
             *request.messages,
-            HumanMessage(content="\n\n".join(deduped), name="progress_hint"),
+            HumanMessage(content="\n\n".join(deduped), name=PROGRESS_HINT_MESSAGE_NAME),
         ]
         return request.override(messages=new_messages)
 

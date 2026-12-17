@@ -103,8 +103,14 @@ for model usage and cost, and `skip_count / call_count` for the cache reuse rate
 
 ## Todo reminders
 
-Compaction filters `HumanMessage(name="todo_reminder")` snapshots after the
-trigger check and before selecting the retained tail. They enter neither summary
+Compaction filters rendered todo reminder snapshots (`is_todo_reminder_message`:
+the provenance-stamped current format or a recognized pre-stamp rendering,
+including the pre-#2907 truncated inside-block layout when `hide_from_ui` is
+absent) after the trigger check and before selecting the retained tail. A
+caller-supplied message that merely reuses `todo_reminder` in its name or hidden
+flag remains conversation history, including hidden human-input replies carrying
+a valid `human_input_response` and visible messages that explicitly set
+`hide_from_ui` to `false`. Rendered reminders enter neither summary
 generation/pre-compaction hooks nor retained messages, while `state["todos"]`
 remains unchanged. Only a successful compaction commits the removal; no-op and
 failure paths keep the original state. The following `TodoMiddleware.before_model`
@@ -112,8 +118,10 @@ rebuilds one reminder from current todos when no `write_todos` call is still
 visible; empty todos need no reminder. Both automatic and manual compaction use
 this shared preparation path. Coverage: `tests/test_todo_compaction.py`.
 `todo_middleware.py::TODO_REMINDER_MESSAGE_NAME` owns the backend message name;
-the producer, presence check, and compaction filter share it. Its value remains
-`todo_reminder` for compatibility with the frontend's hidden-message filtering.
+the producer, presence check, and compaction filter share it, and the filter only
+removes messages carrying a middleware stamp or a verified pre-stamp rendering.
+Its value remains `todo_reminder` for compatibility with the frontend's
+hidden-message filtering.
 
 ## Configuration
 
@@ -412,18 +420,22 @@ Before the call, `ContextBudgetMiddleware` compares an approximate token count
 for the request messages and the static system prompt with the model entry's
 `context_window`, less room for the completion and provider framing. If the
 request is over budget, the middleware edits only the outgoing request copy. It
-keeps the leading system messages and the current user turn, keeps each
-tool-call/tool-result pair together, shortens older tool output first, and then
-drops the oldest remaining turns. Checkpoints, saved messages, and the UI keep
+keeps leading system messages, injected memory and language preferences, the
+latest durable context, and the current user turn. Quotes and sidecar context
+stay with the current question and can be trimmed with older turns. A hidden
+Save Agent command starts a new turn. The guard shortens older tool output
+first, then drops old messages in order, keeping each tool call with its
+results. Checkpoints, saved messages, and the UI keep
 the original history, so the next request starts from the same state.
 
 If a provider still rejects a request with a context-overflow error, the LLM
 error middleware recognizes the status and error code and retries once with the
-same request-only trim. It uses the provider's stated limit when the error
-contains one, reserving the request's declared output cap when one exists, and
-otherwise reduces the rejected request substantially. A
-provider overflow that cannot be reduced, for example because the current turn
-alone is larger than the window, still reaches the user as an error. The
+same request-only trim. It reserves space for output and uses the provider's
+reported prompt count, when available, to convert the remaining budget into
+local token estimates. If the provider omits the limit or the calculated budget
+would still fit the rejected request, the retry targets 60% of the original
+estimated token count. If the current turn alone exceeds the budget, the
+middleware reports the error without sending an unchanged request. The
 proactive guard also does nothing when the model entry has no
 `context_window`; in that deployment, the provider-specific recovery path is the
 only bound.
