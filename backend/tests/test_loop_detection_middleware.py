@@ -2179,3 +2179,195 @@ class TestStagnationCycleAndJitterDetection:
         warnings = [m.content for msgs in model.seen_messages for m in msgs if isinstance(m, HumanMessage) and m.name == "loop_warning"]
         assert any("ModuleNotFoundError" in str(w) for w in warnings)
         assert len(model.seen_messages) <= 5
+
+    def test_rotating_error_classes_across_edits_warns_and_hard_stops(self):
+        from deerflow.agents.middlewares.tool_error_handling_middleware import ToolErrorHandlingMiddleware
+
+        step = {"n": 0}
+
+        @as_tool
+        def str_replace(path: str, old_str: str, new_str: str) -> str:
+            """Apply edit."""
+            return f"Updated {path}"
+
+        @as_tool
+        def bash(command: str) -> str:
+            """Run tests."""
+            step["n"] += 1
+            err = "TypeError: bad operand" if step["n"] % 2 == 1 else "KeyError: 'id'"
+            raise RuntimeError(f"{err}\nExit Code: 1")
+
+        responses = []
+        for i in range(6):
+            responses.append(AIMessage(content="", tool_calls=[{"id": f"e{i}", "name": "str_replace", "args": {"path": "/w/app.py", "old_str": f"v{i}", "new_str": f"v{i + 1}"}}]))
+            responses.append(AIMessage(content="", tool_calls=[{"id": f"b{i}", "name": "bash", "args": {"command": "pytest"}}]))
+        responses.append(AIMessage(content="Done."))
+
+        model = _CapturingFakeMessagesListChatModel(responses=responses)
+        mw = LoopDetectionMiddleware()
+        graph = create_agent(model=model, tools=[str_replace, bash], middleware=[ToolErrorHandlingMiddleware(), mw])
+        graph.invoke({"messages": [("user", "Fix app.py")]}, context={"thread_id": "rot-t", "run_id": "rot-r"})
+
+        assert mw.consume_stop_reason("rot-r") == "loop_capped"
+        warnings = [m.content for msgs in model.seen_messages for m in msgs if isinstance(m, HumanMessage) and m.name == "loop_warning"]
+        assert len(warnings) == 1
+        assert "Unconverged error churn" in str(warnings[0])
+        assert "TypeError" in str(warnings[0]) and "KeyError" in str(warnings[0])
+
+    def test_distinct_unconverged_error_classes_across_edits_eventually_stops(self):
+        from deerflow.agents.middlewares.tool_error_handling_middleware import ToolErrorHandlingMiddleware
+
+        errors = ["TypeError", "KeyError", "ValueError", "NameError", "IndexError", "ZeroDivisionError", "AttributeError"]
+        step = {"n": 0}
+
+        @as_tool
+        def str_replace(path: str, old_str: str, new_str: str) -> str:
+            """Apply edit."""
+            return f"Updated {path}"
+
+        @as_tool
+        def bash(command: str) -> str:
+            """Run tests."""
+            err = errors[min(step["n"], len(errors) - 1)]
+            step["n"] += 1
+            raise RuntimeError(f"{err}: failure #{step['n']}\nExit Code: 1")
+
+        responses = []
+        for i in range(len(errors)):
+            responses.append(AIMessage(content="", tool_calls=[{"id": f"de{i}", "name": "str_replace", "args": {"path": "/w/app.py", "old_str": f"a{i}", "new_str": f"b{i}"}}]))
+            responses.append(AIMessage(content="", tool_calls=[{"id": f"db{i}", "name": "bash", "args": {"command": "pytest"}}]))
+        responses.append(AIMessage(content="Done."))
+
+        model = _CapturingFakeMessagesListChatModel(responses=responses)
+        mw = LoopDetectionMiddleware()
+        graph = create_agent(model=model, tools=[str_replace, bash], middleware=[ToolErrorHandlingMiddleware(), mw])
+        graph.invoke({"messages": [("user", "Fix app.py")]}, context={"thread_id": "drot-t", "run_id": "drot-r"})
+
+        assert mw.consume_stop_reason("drot-r") == "loop_capped"
+        warnings = [m.content for msgs in model.seen_messages for m in msgs if isinstance(m, HumanMessage) and m.name == "loop_warning"]
+        assert len(warnings) == 1
+        assert "Unconverged error churn" in str(warnings[0])
+
+    def test_extract_error_signature_ignores_trailing_warning_noise(self):
+        content = "\n".join(
+            [
+                "Error: Tool 'bash' failed with RuntimeError: AssertionError: 404 != 200",
+                "warnings summary:",
+                "  DeprecationWarning: pkg_resources is deprecated",
+                "  PytestUnraisableExceptionWarning: unclosed resource",
+            ]
+        )
+        msg = ToolMessage(content=content, tool_call_id="c1", name="bash", status="error")
+        assert loop_detection_module._extract_error_signature(msg) == "AssertionError"
+
+    def test_period_3_pingpong_cycle_warns_then_hard_stops(self):
+        from deerflow.agents.middlewares.tool_error_handling_middleware import ToolErrorHandlingMiddleware
+
+        @as_tool
+        def read_file(path: str) -> str:
+            """Read file."""
+            return "content"
+
+        @as_tool
+        def str_replace(path: str, old_str: str, new_str: str) -> str:
+            """Apply edit."""
+            return f"Updated {path}"
+
+        @as_tool
+        def bash(command: str) -> str:
+            """Run tests."""
+            raise RuntimeError("ValueError: invalid schema\nExit Code: 1")
+
+        responses = []
+        for i in range(4):
+            responses.append(AIMessage(content="", tool_calls=[{"id": f"r{i}", "name": "read_file", "args": {"path": "/w/app.py"}}]))
+            responses.append(AIMessage(content="", tool_calls=[{"id": f"e{i}", "name": "str_replace", "args": {"path": "/w/app.py", "old_str": f"x{i}", "new_str": f"y{i}"}}]))
+            responses.append(AIMessage(content="", tool_calls=[{"id": f"b{i}", "name": "bash", "args": {"command": "pytest"}}]))
+        responses.append(AIMessage(content="Done."))
+
+        model = _CapturingFakeMessagesListChatModel(responses=responses)
+        mw = LoopDetectionMiddleware(warn_threshold=5, hard_limit=8, pingpong_warn_cycles=2, pingpong_hard_cycles=3)
+        graph = create_agent(model=model, tools=[read_file, str_replace, bash], middleware=[ToolErrorHandlingMiddleware(), mw])
+        graph.invoke({"messages": [("user", "Fix app.py")]}, context={"thread_id": "p3-t", "run_id": "p3-r"})
+
+        assert mw.consume_stop_reason("p3-r") == "loop_capped"
+        warnings = [m.content for msgs in model.seen_messages for m in msgs if isinstance(m, HumanMessage) and m.name == "loop_warning"]
+        assert len(warnings) == 1
+        assert "read_file -> str_replace -> bash" in str(warnings[0])
+        assert "ValueError" in str(warnings[0])
+
+    def test_stagnation_detection_disabled_keeps_all_new_detectors_inert(self):
+        from deerflow.agents.middlewares.tool_error_handling_middleware import ToolErrorHandlingMiddleware
+
+        @as_tool
+        def str_replace(path: str, old_str: str, new_str: str) -> str:
+            """Apply edit."""
+            return f"Updated {path}"
+
+        @as_tool
+        def bash(command: str) -> str:
+            """Run command."""
+            raise RuntimeError("ModuleNotFoundError: missing_pkg\nExit Code: 2")
+
+        # 1. Ping-pong edit/bash stays inert when disabled (Layer 1 thresholds raised high).
+        pp_responses = [
+            AIMessage(content="", tool_calls=[{"id": f"pe{i}", "name": "str_replace", "args": {"path": "/w/a.py", "old_str": f"a{i}", "new_str": f"b{i}"}}])
+            if i % 2 == 0
+            else AIMessage(content="", tool_calls=[{"id": f"pb{i}", "name": "bash", "args": {"command": "pytest"}}])
+            for i in range(6)
+        ] + [AIMessage(content="Done.")]
+        mw_pp = LoopDetectionMiddleware(warn_threshold=10, hard_limit=15, stagnation_detection_enabled=False)
+        model_pp = _CapturingFakeMessagesListChatModel(responses=pp_responses)
+        graph_pp = create_agent(model=model_pp, tools=[str_replace, bash], middleware=[ToolErrorHandlingMiddleware(), mw_pp])
+        graph_pp.invoke({"messages": [("user", "Fix")]}, context={"thread_id": "off-pp", "run_id": "off-pp-r"})
+        assert mw_pp.consume_stop_reason("off-pp-r") is None
+        assert [m for msgs in model_pp.seen_messages for m in msgs if isinstance(m, HumanMessage) and m.name == "loop_warning"] == []
+
+        # 2. Jitter + divergent-command error stagnation stay inert when disabled.
+        cmds = ["pytest a.py", "pytest a.py -q", "pytest a.py -v", "ls -la", "env", "pip list"]
+        jit_responses = [AIMessage(content="", tool_calls=[{"id": f"jc{i}", "name": "bash", "args": {"command": cmd}}]) for i, cmd in enumerate(cmds)] + [AIMessage(content="Done.")]
+        mw_jit = LoopDetectionMiddleware(warn_threshold=10, hard_limit=15, stagnation_detection_enabled=False)
+        model_jit = _CapturingFakeMessagesListChatModel(responses=jit_responses)
+        graph_jit = create_agent(model=model_jit, tools=[bash], middleware=[ToolErrorHandlingMiddleware(), mw_jit])
+        graph_jit.invoke({"messages": [("user", "Check")]}, context={"thread_id": "off-jit", "run_id": "off-jit-r"})
+        assert mw_jit.consume_stop_reason("off-jit-r") is None
+        assert [m for msgs in model_jit.seen_messages for m in msgs if isinstance(m, HumanMessage) and m.name == "loop_warning"] == []
+
+    def test_stagnation_warn_once_dedup_before_hard_stop(self):
+        from deerflow.agents.middlewares.tool_error_handling_middleware import ToolErrorHandlingMiddleware
+
+        @as_tool
+        def bash(command: str) -> str:
+            """Run tests."""
+            raise RuntimeError("ModuleNotFoundError: No module named 'missing_pkg'\nExit Code: 2")
+
+        cmds = ["pytest a.py", "pytest a.py -q", "pytest a.py -v", "pytest a.py -vv", "pytest a.py -s", "pytest a.py -x"]
+        responses = [AIMessage(content="", tool_calls=[{"id": f"w{i}", "name": "bash", "args": {"command": cmd}}]) for i, cmd in enumerate(cmds)] + [AIMessage(content="Done.")]
+        model = _CapturingFakeMessagesListChatModel(responses=responses)
+        mw = LoopDetectionMiddleware(jitter_warn_threshold=3, jitter_hard_limit=6)
+        graph = create_agent(model=model, tools=[bash], middleware=[ToolErrorHandlingMiddleware(), mw])
+        graph.invoke({"messages": [("user", "Run pytest")]}, context={"thread_id": "dedup-t", "run_id": "dedup-r"})
+
+        assert mw.consume_stop_reason("dedup-r") == "loop_capped"
+        warnings = [m.content for msgs in model.seen_messages for m in msgs if isinstance(m, HumanMessage) and m.name == "loop_warning"]
+        assert len(warnings) == 1
+        assert "argument-jitter" in str(warnings[0])
+
+    def test_layer1_precedence_over_stagnation_warning_when_both_qualify(self):
+        mw = LoopDetectionMiddleware(warn_threshold=2, hard_limit=5, jitter_warn_threshold=3, jitter_hard_limit=5)
+        runtime = _make_runtime("prec-t", "prec-r")
+
+        ai1 = AIMessage(id="ai1", content="", tool_calls=[{"id": "c1", "name": "bash", "args": {"command": "pytest tests/a.py"}}])
+        tm1 = ToolMessage(content="ModuleNotFoundError: missing", tool_call_id="c1", name="bash", status="error")
+        ai2 = AIMessage(id="ai2", content="", tool_calls=[{"id": "c2", "name": "bash", "args": {"command": "pytest tests/a.py -q"}}])
+        tm2 = ToolMessage(content="ModuleNotFoundError: missing", tool_call_id="c2", name="bash", status="error")
+        ai3 = AIMessage(id="ai3", content="", tool_calls=[{"id": "c3", "name": "bash", "args": {"command": "pytest tests/a.py"}}])
+
+        assert mw._track_and_check({"messages": [ai1]}, runtime) is None
+        assert mw._track_and_check({"messages": [ai1, tm1, ai2]}, runtime) is None
+        decision = mw._track_and_check({"messages": [ai1, tm1, ai2, tm2, ai3]}, runtime)
+
+        assert decision is not None
+        assert decision.action == "warn"
+        assert decision.detection_layer == "identical_call_set"
+        assert not mw._stagnation_warned.get(_scope_key("prec-t", "prec-r"))

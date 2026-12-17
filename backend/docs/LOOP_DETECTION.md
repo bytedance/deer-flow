@@ -80,6 +80,12 @@ The jitter layer covers two stagnation modes on `_JITTER_TRACKED_TOOLS`:
    on the same tool with no intervening file write or successful execution still
    triggers the same warn/hard-stop thresholds and resets immediately after any
    file edit or success.
+3. **Unconverged cross-edit error churn**: a single error-class change across a
+   file edit counts as progress, but repeatedly editing and failing on the same
+   target with zero passing runs — either oscillating back to an earlier error
+   class (e.g. `TypeError -> KeyError -> TypeError`) or churning through
+   unbounded distinct failure classes — still escalates to a warning and hard
+   stop until a passing run resets the streak.
 
 `read_file` is deliberately outside `_JITTER_TRACKED_TOOLS`. Sequential pages of
 one file are near-identical arguments by construction, and `_normalized_read_range`
@@ -90,8 +96,7 @@ different target.
 ## Error signatures
 
 A failed result is not one opaque `"error"` class. `_extract_error_signature`
-keeps the most specific exception name the tool reported, so a run that moves
-from `ImportError` to `AssertionError` is progress, not a loop. This is what
-keeps the jitter layer from firing on a legitimate fix-test-fix cycle: the
-arguments are similar, but the failure class changed, so the stagnation count
-resets.
+keeps the most specific exception name (`*Error`, `*Exception`, `*Failure`,
+excluding non-fatal `*Warning` diagnostics such as `DeprecationWarning`) the
+tool reported, so a run that moves from `ImportError` to `AssertionError` is
+progress, not a loop, and trailing warning output cannot mask the real failure.

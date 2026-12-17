@@ -134,7 +134,7 @@ _BASH_TOOL_NAMES = frozenset({"bash", "bash_tool"})
 _JITTER_TRACKED_TOOLS = frozenset({"web_search", "web_fetch", "bash", "bash_tool", "grep", "glob"})
 _ERROR_RESULT_HASH = "error"
 
-_EXCEPTION_CLASS_RE = re.compile(r"\b([A-Z][A-Za-z0-9_]*(?:Error|Exception|Warning|Failure))\b")
+_EXCEPTION_CLASS_RE = re.compile(r"\b([A-Z][A-Za-z0-9_]*(?:Error|Exception|Failure))\b")
 _HTTP_STATUS_RE = re.compile(r"\bHTTP\s+([45]\d\d)\b", re.IGNORECASE)
 _TOKEN_RE = re.compile(r"[a-z0-9_./:-]+")
 _BASH_NOISE_FLAGS = frozenset({"-q", "-v", "-vv", "-vvv", "-s", "-x", "--quiet", "--verbose", "--no-header"})
@@ -293,6 +293,8 @@ def _extract_error_signature(result: ToolMessage) -> str | None:
     text = result.content if isinstance(result.content, str) else str(result.content or "")
     # Prefer the most specific Python/runtime exception class mentioned after
     # ToolErrorHandlingMiddleware's outer wrapper (e.g. "failed with RuntimeError: AssertionError: ...").
+    # Non-fatal ``*Warning`` classes (e.g. ``DeprecationWarning``) are excluded by
+    # ``_EXCEPTION_CLASS_RE`` so trailing warning noise cannot mask the real failure.
     exc_matches = _EXCEPTION_CLASS_RE.findall(text)
     generic_fallback: str | None = None
     if exc_matches:
@@ -583,6 +585,15 @@ def _format_jitter_warning(tool_name: str, count: int, error_sig: str | None) ->
     return (
         f"[LOOP DETECTED] Stagnant argument-jitter loop on '{tool_name}': {count} near-identical calls{err_detail}. "
         "Tweaking minor query or flag variations is not making progress — switch approach or choose another tool. " + _WRAP_UP_INSTRUCTIONS
+    )
+
+
+def _format_error_churn_warning(tool_name: str, count: int, error_sigs: Sequence[str]) -> str:
+    classes = ", ".join(sorted(dict.fromkeys(error_sigs))[:4])
+    detail = f" rotating across error classes ({classes})" if classes else ""
+    return (
+        f"[LOOP DETECTED] Unconverged error churn on '{tool_name}': {count} consecutive failing attempts{detail} with no passing run. "
+        "Step back, verify the root cause, or try a different strategy instead of oscillating edits. " + _WRAP_UP_INSTRUCTIONS
     )
 
 
@@ -965,7 +976,10 @@ class LoopDetectionMiddleware(AgentMiddleware[AgentState]):
                     None,
                 )
 
-            warn_key = f"pingpong:{period}:{pattern}"
+            # Canonicalize across cyclic rotations so (A, B, C), (B, C, A), and
+            # (C, A, B) share one warn-once key instead of warning on every phase.
+            canonical_pattern = min((pattern[i:] + pattern[:i] for i in range(period)), key=repr)
+            warn_key = f"pingpong:{period}:{canonical_pattern}"
             if warn_key not in self._stagnation_warned.get(scope_key, set()):
                 return (
                     _LoopDecision(
@@ -1065,12 +1079,15 @@ class LoopDetectionMiddleware(AgentMiddleware[AgentState]):
         current: _CallObservation,
         scope_key: _RunScopeKey,
     ) -> tuple[_LoopDecision | None, str | None]:
-        """Detect repeated identical-error stagnation on a tool even when args diverge widely.
+        """Detect repeated identical-error stagnation and unconverged cross-edit error churn.
 
-        Real LLMs often try syntactically diverse commands/queries (Jaccard < threshold)
-        while repeatedly hitting the exact same concrete failure class (e.g.
-        ``ModuleNotFoundError`` or ``HTTP_403``) with zero intervening file edits or
-        successful executions of that tool.
+        Covers two stagnation shapes on tracked tools:
+        1. Divergent commands/queries (Jaccard < threshold) hitting the exact same
+           concrete error class with no intervening file write or tool success.
+        2. Unconverged edit->verify error churn where repeated edits on the same
+           target oscillate back to earlier error classes (e.g. ``TypeError`` ->
+           ``KeyError`` -> ``TypeError``) or accumulate distinct failing classes
+           with zero passing runs in between.
         """
         if not current.tool_names:
             return None, None
@@ -1079,59 +1096,104 @@ class LoopDetectionMiddleware(AgentMiddleware[AgentState]):
             return None, None
 
         for tool_name in tracked:
-            prior_errors: list[_CallObservation] = []
+            prior_errors_no_write: list[_CallObservation] = []
+            target_errors_unconverged: list[_CallObservation] = []
+            saw_write = False
+
             for entry in reversed(history[:-1]):
                 if not entry.settled:
                     continue
                 if entry.written_paths:
-                    break
+                    saw_write = True
+                    continue
                 if tool_name not in entry.tool_names:
                     continue
                 if not entry.is_error:
                     break
                 if entry.error_signature:
-                    prior_errors.append(entry)
+                    if not saw_write:
+                        prior_errors_no_write.append(entry)
+                    if current.target_signature is None or entry.target_signature == current.target_signature:
+                        target_errors_unconverged.append(entry)
 
-            if len(prior_errors) < 2:
-                continue
-            if all(entry.call_hash == current.call_hash for entry in prior_errors):
-                continue
+            # Mode 1: divergent-command identical-error stagnation without intervening edits.
+            if len(prior_errors_no_write) >= 2 and not all(entry.call_hash == current.call_hash for entry in prior_errors_no_write):
+                sig_counts = Counter(entry.error_signature for entry in prior_errors_no_write if entry.error_signature)
+                if sig_counts:
+                    best_sig, prior_count = sig_counts.most_common(1)[0]
+                    if prior_count >= 2:
+                        stagnant_count = prior_count + 1
+                        if stagnant_count >= self.jitter_hard_limit:
+                            return (
+                                _LoopDecision(
+                                    message=_HARD_STOP_MSG,
+                                    action="hard_stop",
+                                    detection_layer="jitter_stagnation",
+                                    tool_names=current.tool_names,
+                                    count=stagnant_count,
+                                    threshold=self.jitter_hard_limit,
+                                ),
+                                None,
+                            )
 
-            sig_counts = Counter(entry.error_signature for entry in prior_errors if entry.error_signature)
-            if not sig_counts:
-                continue
-            best_sig, prior_count = sig_counts.most_common(1)[0]
-            if prior_count < 2:
-                continue
+                        if stagnant_count >= self.jitter_warn_threshold:
+                            # Share warn_key with _check_jitter_stagnation's error cluster so
+                            # the same (tool, error_sig) pattern warns strictly once before hard-stop.
+                            warn_key = f"jitter:{tool_name}:error:{best_sig}"
+                            if warn_key not in self._stagnation_warned.get(scope_key, set()):
+                                return (
+                                    _LoopDecision(
+                                        message=_format_jitter_warning(tool_name, stagnant_count, best_sig),
+                                        action="warn",
+                                        detection_layer="jitter_stagnation",
+                                        tool_names=current.tool_names,
+                                        count=stagnant_count,
+                                        threshold=self.jitter_warn_threshold,
+                                    ),
+                                    warn_key,
+                                )
 
-            stagnant_count = prior_count + 1
-            if stagnant_count >= self.jitter_hard_limit:
-                return (
-                    _LoopDecision(
-                        message=_HARD_STOP_MSG,
-                        action="hard_stop",
-                        detection_layer="jitter_stagnation",
-                        tool_names=current.tool_names,
-                        count=stagnant_count,
-                        threshold=self.jitter_hard_limit,
-                    ),
-                    None,
-                )
+            # Mode 2: unconverged error-class churn across intervening edits (zero successes).
+            if saw_write and len(target_errors_unconverged) >= 3:
+                sigs = [entry.error_signature for entry in target_errors_unconverged if entry.error_signature]
+                distinct_sigs = set(sigs)
+                revisited_error = len(sigs) > len(distinct_sigs)
+                if revisited_error:
+                    churn_warn = max(self.jitter_warn_threshold + 1, 4)
+                    churn_hard = churn_warn if self.jitter_hard_limit == self.jitter_warn_threshold else max(churn_warn + 1, self.jitter_hard_limit)
+                else:
+                    churn_warn = self.jitter_warn_threshold + 2
+                    churn_hard = churn_warn if self.jitter_hard_limit == self.jitter_warn_threshold else max(churn_warn + 1, self.jitter_hard_limit + 2)
 
-            if stagnant_count >= self.jitter_warn_threshold:
-                warn_key = f"error_stagnation:{tool_name}:{best_sig}"
-                if warn_key not in self._stagnation_warned.get(scope_key, set()):
+                churn_count = len(target_errors_unconverged) + 1
+                if churn_count >= churn_hard:
                     return (
                         _LoopDecision(
-                            message=_format_jitter_warning(tool_name, stagnant_count, best_sig),
-                            action="warn",
+                            message=_HARD_STOP_MSG,
+                            action="hard_stop",
                             detection_layer="jitter_stagnation",
                             tool_names=current.tool_names,
-                            count=stagnant_count,
-                            threshold=self.jitter_warn_threshold,
+                            count=churn_count,
+                            threshold=churn_hard,
                         ),
-                        warn_key,
+                        None,
                     )
+
+                if churn_count >= churn_warn:
+                    warn_target = current.target_signature or tool_name
+                    warn_key = f"error_churn:{tool_name}:{warn_target}"
+                    if warn_key not in self._stagnation_warned.get(scope_key, set()):
+                        return (
+                            _LoopDecision(
+                                message=_format_error_churn_warning(tool_name, churn_count, sigs),
+                                action="warn",
+                                detection_layer="jitter_stagnation",
+                                tool_names=current.tool_names,
+                                count=churn_count,
+                                threshold=churn_warn,
+                            ),
+                            warn_key,
+                        )
         return None, None
 
     def _track_and_check(
