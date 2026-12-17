@@ -150,18 +150,18 @@ def load_run_results(benchmark_dir: Path) -> dict:
                     continue
 
                 summary = grading.get("summary", {}) if isinstance(grading, dict) else {}
+                pass_rate = summary.get("pass_rate") if isinstance(summary, dict) else None
+                if type(pass_rate) not in (int, float) or not 0 <= pass_rate <= 1:
+                    print(f"Warning: Missing or invalid grading summary in {grading_file}", file=sys.stderr)
+                    continue
                 if is_flat:
-                    pass_rate = summary.get("pass_rate") if isinstance(summary, dict) else None
-                    if type(pass_rate) not in (int, float) or not 0 <= pass_rate <= 1:
-                        print(f"Warning: Missing or invalid grading summary in {grading_file}", file=sys.stderr)
-                        continue
                     has_flat_runs = True
 
                 # Extract metrics
                 result = {
                     "eval_id": eval_id,
                     "run_number": run_number,
-                    "pass_rate": summary.get("pass_rate", 0.0),
+                    "pass_rate": pass_rate,
                     "passed": summary.get("passed", 0),
                     "failed": summary.get("failed", 0),
                     "total": summary.get("total", 0),
