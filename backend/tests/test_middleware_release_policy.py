@@ -331,7 +331,7 @@ def _middleware_fingerprint(middleware):
     return _middleware_descriptor(middleware).fingerprint
 
 
-@pytest.mark.parametrize("check", ["version", "syntax"])
+@pytest.mark.parametrize("check", ["version", "syntax", "candidate-depth"])
 def test_single_str_replace_locked_checks_change_run_policy_version(check, monkeypatch):
     from deerflow.agents.middlewares.harness_guard_middleware import HarnessGuardMiddleware
     from deerflow.agents.middlewares.read_before_write_middleware import ReadBeforeWriteMiddleware
@@ -350,12 +350,21 @@ def test_single_str_replace_locked_checks_change_run_policy_version(check, monke
         config = HarnessGuardConfig(write_verify_syntax=True)
         current = HarnessGuardMiddleware(config)
         previous = HarnessGuardMiddleware(config)
-        assert current.release_policy_parameters() == {
+        params = current.release_policy_parameters()
+        assert params == {
             "config": config.model_dump(mode="python"),
-            "single_str_replace_syntax_check": {"source": "locked_snapshot", "on_source_recursion_error": "allow_edit"},
+            "single_str_replace_syntax_check": {
+                "source": "locked_snapshot",
+                "on_source_recursion_error": "allow_edit",
+                "on_candidate_recursion_error": "allow_edit",
+            },
         }
-        # Before the lock change HarnessGuard did not declare a release policy.
-        monkeypatch.setattr(previous, "release_policy_parameters", None)
+        if check == "candidate-depth":
+            del params["single_str_replace_syntax_check"]["on_candidate_recursion_error"]
+            monkeypatch.setattr(previous, "release_policy_parameters", lambda: params)
+        else:
+            # Before the lock change HarnessGuard did not declare a release policy.
+            monkeypatch.setattr(previous, "release_policy_parameters", None)
 
     before = project_assembly_evidence(_middleware_descriptor(previous), thread_id="thread", run_id="run")
     after = project_assembly_evidence(_middleware_descriptor(current), thread_id="thread", run_id="run")

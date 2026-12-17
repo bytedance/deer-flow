@@ -852,7 +852,8 @@ def test_single_syntax_guard_checks_the_written_candidate(batch_file, suffix, so
     _check_guarded_edit(batch_file, suffix, source, {"old_str": old, "new_str": new}, expected)
 
 
-def test_single_edit_repairs_python_source_beyond_parser_depth(batch_file):
+@pytest.mark.parametrize("edit", ["repair-source", "executable-candidate", "candidate-at-parser-limit"])
+def test_single_edit_handles_python_parser_depth(batch_file, edit):
     from _agent_e2e_helpers import build_single_tool_call_model
 
     from deerflow.agents.middlewares.read_before_write_middleware import ReadBeforeWriteMiddleware
@@ -860,9 +861,17 @@ def test_single_edit_repairs_python_source_beyond_parser_depth(batch_file):
     target, reads, writes, state = batch_file
     target = target.with_suffix(".py")
     path = f"{WORKSPACE}/{target.name}"
-    source = "value = " + " + ".join(["1"] * 10_000)
-    with pytest.raises(RecursionError):
-        ast.parse(source)
+    simple = "value = 1"
+    term_count = 2_980 if edit == "executable-candidate" else 10_000
+    deep = "value = " + " + ".join(["1"] * term_count)
+    if edit == "executable-candidate":
+        namespace = {}
+        exec(compile(deep, path, "exec"), namespace)
+        assert namespace["value"] == term_count
+    else:
+        with pytest.raises(RecursionError):
+            ast.parse(deep)
+    source, candidate = (deep, simple) if edit == "repair-source" else (simple, deep)
     target.write_bytes(f"{source}\r\n".encode())
 
     gate = ReadBeforeWriteMiddleware()
@@ -872,11 +881,11 @@ def test_single_edit_repairs_python_source_beyond_parser_depth(batch_file):
     read_state = edit_agent(reader, gate, guard).invoke(state, context=context)
     reads.reset_mock()
 
-    editor = build_single_tool_call_model(tool_name="str_replace", tool_args={"path": path, "old_str": source, "new_str": "value = 1"})
+    editor = build_single_tool_call_model(tool_name="str_replace", tool_args={"path": path, "old_str": source, "new_str": candidate})
     result = edit_agent(editor, gate, guard).invoke(read_state, context=context)
 
     assert _last_tool_message(result).content == "OK"
-    assert target.read_bytes() == b"value = 1\r\n"
+    assert target.read_bytes() == f"{candidate}\r\n".encode()
     reads.assert_called_once()
     writes.assert_called_once()
 

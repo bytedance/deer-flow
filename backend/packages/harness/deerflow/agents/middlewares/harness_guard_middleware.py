@@ -223,7 +223,11 @@ class HarnessGuardMiddleware(AgentMiddleware):
     def release_policy_parameters(self) -> dict[str, object]:
         return {
             "config": self.config.model_dump(mode="python"),
-            "single_str_replace_syntax_check": {"source": "locked_snapshot", "on_source_recursion_error": "allow_edit"},
+            "single_str_replace_syntax_check": {
+                "source": "locked_snapshot",
+                "on_source_recursion_error": "allow_edit",
+                "on_candidate_recursion_error": "allow_edit",
+            },
         }
 
     def _get_history(self, scope_key: _ScopeKey) -> deque[_ToolRecord]:
@@ -321,18 +325,17 @@ class HarnessGuardMiddleware(AgentMiddleware):
 
     def _check_spliced_syntax(self, request: ToolCallRequest, file_path: str, current: str, spliced: str, *, batch: bool = False) -> ToolMessage | None:
         try:
-            current_error = verify_content_syntax(file_path, current)
+            if verify_content_syntax(file_path, current) is not None:
+                return None
+            if batch and not spliced and file_path.endswith(".json"):
+                err = "Invalid JSON format: empty document"
+            else:
+                err = verify_content_syntax(file_path, spliced)
         except RecursionError:
             if batch:
                 raise
-            # A single edit can repair Python source that exceeds the AST parser's depth.
+            # Preserve the single-edit behavior when the AST parser reaches its depth limit.
             return None
-        if current_error is not None:
-            return None
-        if batch and not spliced and file_path.endswith(".json"):
-            err = "Invalid JSON format: empty document"
-        else:
-            err = verify_content_syntax(file_path, spliced)
         if err:
             tool_name = str(request.tool_call.get("name") or "")
             tool_call_id = str(request.tool_call.get("id") or "missing-id")
