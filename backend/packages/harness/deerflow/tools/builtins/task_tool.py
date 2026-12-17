@@ -31,7 +31,7 @@ from deerflow.mcp_scope import (
     runtime_thread_incarnation,
 )
 from deerflow.models.selection import authorize_selected_model
-from deerflow.runtime.user_context import resolve_runtime_user_id
+from deerflow.runtime.user_context import DEFAULT_USER_ID, resolve_runtime_owner
 from deerflow.sandbox.security import LOCAL_BASH_SUBAGENT_DISABLED_MESSAGE, is_host_bash_allowed
 from deerflow.sandbox.skill_view import SharedThreadSkillViewSnapshot, resolve_shared_thread_skill_view_snapshot
 from deerflow.subagents import SubagentExecutor, get_available_subagent_names, get_subagent_config
@@ -1124,8 +1124,8 @@ async def task_tool(
         # Get or generate trace_id for distributed tracing
         trace_id = metadata.get("trace_id") or str(uuid.uuid4())[:8]
 
-    # Get user_id for tracing (uses standard resolution order)
-    user_id = resolve_runtime_user_id(runtime)
+    # Delegate the execution owner. Only the shared skill view needs a storage bucket.
+    user_id = resolve_runtime_owner(runtime)
 
     # Propagate the authenticated runtime context so delegated tool calls are
     # evaluated by GuardrailMiddleware with the same identity/attribution as
@@ -1307,7 +1307,7 @@ async def task_tool(
                     view_snapshot,
                     config=config,
                     thread_id=str(thread_id),
-                    user_id=user_id,
+                    user_id=user_id or DEFAULT_USER_ID,
                     app_config=resolved_app_config or runtime_app_config,
                     tool_call_id=tool_call_id,
                     capacity=explicit_capacity,
@@ -1561,7 +1561,7 @@ async def task_tool(
                 )
 
             # Still running, wait before next poll
-            await asyncio.sleep(5)
+            await asyncio.sleep(_SUBAGENT_POLL_INTERVAL_SECONDS)
             poll_count += 1
 
             # Polling timeout as a safety net (in case thread pool timeout doesn't work)

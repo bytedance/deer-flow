@@ -10,6 +10,10 @@ from unittest.mock import ANY, AsyncMock, MagicMock, create_autospec
 import pytest
 from langchain.agents.middleware import AgentMiddleware
 from langchain_core.messages import HumanMessage
+from support.mcp_agent_auth import agent_mcp_transport as agent_mcp_transport
+from support.mcp_cache import discovery_session as discovery_session
+from support.mcp_cache import owner_catalog as owner_catalog
+from support.mcp_cache import reconciler as reconciler
 
 from deerflow.agents.lead_agent import agent as lead_agent_module
 from deerflow.agents.middlewares import summarization_middleware as summarization_middleware_module
@@ -165,6 +169,105 @@ def test_lead_conversation_tool_requires_callable_host_reader(monkeypatch, reade
         assert "include_conversation_reader" not in kwargs
     else:
         assert kwargs["include_conversation_reader"] is expected
+
+
+@pytest.fixture
+def standalone_mcp_config():
+    app_config = _make_app_config([_make_model("safe-model", supports_thinking=False)])
+    app_config.tool_search.enabled = False
+    app_config.title.enabled = False
+    app_config.memory.enabled = False
+    app_config.summarization.enabled = False
+    return app_config
+
+
+@pytest.mark.no_auto_user
+@pytest.mark.parametrize(
+    ("legacy", "caller", "bootstrap"),
+    [(None, None, False), ("default", None, False), ("alice", None, False), (None, "default", False), ("alice", "default", False), ("alice", None, True), ("alice", "default", True)],
+)
+def test_lead_mcp_assembly_distinguishes_storage_fallback(monkeypatch, owner_catalog, discovery_session, agent_mcp_transport, standalone_mcp_config, legacy, caller, bootstrap):
+    from _agent_e2e_helpers import FakeToolCallingModel, build_single_tool_call_model
+    from langchain_core.messages import ToolMessage
+    from langchain_core.runnables import RunnableConfig
+
+    class RunConfig(RunnableConfig):
+        context: dict
+
+    catalogs = []
+
+    class LeadModel(FakeToolCallingModel):
+        def bind_tools(self, tools, **kwargs):
+            catalogs.append({tool.name for tool in tools})
+            return self
+
+    users = {"default": "Bearer research-client-default", "alice": "Bearer research-client-alice"}
+    work = {
+        "type": "http",
+        "url": "https://mcp.example",
+        "headers": {"Authorization": "Bearer discovery-secret"},
+        "user_auth": {"users": users, "on_missing": "passthrough"},
+    }
+    owner_catalog("default", "default", work=work)
+    responses = build_single_tool_call_model(tool_name="work_search", tool_args={}).responses
+    if caller:
+        responses[0].tool_calls.append({"name": "mapped_search", "args": {}, "id": "mapped", "type": "tool_call"})
+    model = LeadModel(responses=responses)
+    monkeypatch.setattr(lead_agent_module, "create_chat_model", lambda **kwargs: model)
+
+    context = {"user_id": caller, "is_bootstrap": bootstrap, "thread_incarnation": "standalone-1", "app_config": standalone_mcp_config}
+    config = RunConfig(configurable={"thread_id": "standalone", "user_id": legacy}, context=context)
+    graph = lead_agent_module.make_lead_agent(config)
+    result = graph.invoke({"messages": [HumanMessage(content="lookup")]}, config=config, context=context)
+
+    assert catalogs
+    for names in catalogs:
+        assert "work_search" in names
+        assert ("mapped_search" in names) == (caller == "default")
+        assert any(name.startswith("personal_") for name in names) == (caller == "default")
+    assert agent_mcp_transport.calls == [("search", users.get(caller, "Bearer discovery-secret"))]
+    assert set(discovery_session.opened) == ({"sse", "stdio"} if caller else set())
+    assert discovery_session.calls == ([("search", "fixture-default")] if caller else [])
+    expected = [("work_search", "success")]
+    if caller:
+        expected.append(("mapped_search", "success"))
+    assert [(msg.name, msg.status) for msg in result["messages"] if isinstance(msg, ToolMessage)] == expected
+
+
+@pytest.mark.no_auto_user
+@pytest.mark.parametrize(("caller", "expected"), [(None, "alice"), ("default", "default")])
+def test_standalone_lead_loads_agent_from_storage_owner(tmp_path, monkeypatch, standalone_mcp_config, caller, expected):
+    from _agent_e2e_helpers import FakeToolCallingModel
+    from langchain_core.messages import AIMessage, SystemMessage
+
+    monkeypatch.setenv("DEER_FLOW_HOME", str(tmp_path))
+    monkeypatch.setattr("deerflow.config.paths._paths", None)
+    path = tmp_path / "extensions_config.json"
+    path.write_text("{}", encoding="utf-8", newline="\n")
+    monkeypatch.setenv("DEER_FLOW_EXTENSIONS_CONFIG_PATH", str(path))
+    markers = {"alice": "alice-storage-tag", "default": "default-storage-tag"}
+    for user, marker in markers.items():
+        directory = tmp_path / "users" / user / "agents" / "demo"
+        directory.mkdir(parents=True)
+        (directory / "config.yaml").write_text(f"name: demo\nmcp_plugins: [{user}-plugin]\n", encoding="utf-8", newline="\n")
+        (directory / "SOUL.md").write_text(marker, encoding="utf-8", newline="\n")
+
+    seen = []
+
+    class LeadModel(FakeToolCallingModel):
+        def _generate(self, messages, *args, **kwargs):
+            for message in messages:
+                if isinstance(message, SystemMessage):
+                    seen.extend(user for user, marker in markers.items() if marker in message.content)
+            return super()._generate(messages, *args, **kwargs)
+
+    monkeypatch.setattr(lead_agent_module, "create_chat_model", lambda **kwargs: LeadModel(responses=[AIMessage(content="done")]))
+    context = {"agent_name": "demo", "user_id": caller, "app_config": standalone_mcp_config}
+    config = {"configurable": {"thread_id": "standalone", "user_id": "alice"}, "context": context}
+    graph = lead_agent_module.make_lead_agent(config)
+    graph.invoke({"messages": [HumanMessage(content="lookup")]}, config=config, context=context)
+    assert seen == [expected]
+    assert config["metadata"]["mcp_plugins"] == [f"{expected}-plugin"]
 
 
 def test_make_lead_agent_uses_server_auth_identity_for_all_user_scoped_inputs(monkeypatch):
@@ -723,6 +826,7 @@ def test_make_lead_agent_reads_runtime_options_from_context(monkeypatch):
         {
             "context": {
                 "model_name": "context-model",
+                "user_id": None,
                 "thinking_enabled": False,
                 "reasoning_effort": "high",
                 "is_plan_mode": True,
@@ -739,7 +843,7 @@ def test_make_lead_agent_reads_runtime_options_from_context(monkeypatch):
         "app_config": app_config,
     }
     get_available_tools.assert_called_once_with(
-        mcp_user_id=ANY,
+        mcp_user_id=None,
         model_name="context-model",
         groups=None,
         subagent_enabled=True,

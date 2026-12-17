@@ -39,10 +39,10 @@ from deerflow.mcp.tasks.runtime import (
     get_mcp_task_submitter,
     validate_mcp_task_config_snapshot,
 )
-from deerflow.mcp.user_scoped_auth import resolve_stdio_user_connection
+from deerflow.mcp.user_scoped_auth import get_http_user_auth, resolve_stdio_user_connection
 from deerflow.mcp_scope import mcp_session_scope_key, runtime_thread_incarnation
 from deerflow.reflection import resolve_variable
-from deerflow.runtime.user_context import resolve_runtime_user_id
+from deerflow.runtime.user_context import DEFAULT_USER_ID, resolve_runtime_owner
 from deerflow.tools.mcp_metadata import tag_mcp_routing, tag_mcp_tool
 from deerflow.tools.resource_placeholder import model_visible_location, resource_placeholder_text
 from deerflow.tools.sync import make_sync_tool_wrapper
@@ -796,7 +796,8 @@ def _make_session_pool_tool(
         from langchain_core.tools import ToolException
 
         thread_id = _extract_thread_id(deerflow_runtime)
-        user_id = resolve_runtime_user_id(deerflow_runtime)
+        owner = resolve_runtime_owner(deerflow_runtime)
+        user_id = owner or DEFAULT_USER_ID
         # Scope the pooled session by user *and* thread. Filesystem isolation is
         # per-(user_id, thread_id), so a thread_id alone could otherwise let two
         # users with a colliding thread_id share one stateful MCP session.
@@ -805,10 +806,13 @@ def _make_session_pool_tool(
             user_id=user_id,
             thread_id=thread_id,
             thread_incarnation=thread_incarnation,
+            # Keep anonymous static sessions distinct even when the storage
+            # bucket and thread coincide with those of the named default user.
+            credential_generation="anonymous" if owner is None else None,
         )
         session_connection = dict(connection)
         if stdio_user_id is not None:
-            if user_id != stdio_user_id:
+            if owner != stdio_user_id:
                 raise ToolException("This MCP tool catalog belongs to another user")
             session_connection, credential_generation = await resolve_stdio_user_connection(
                 server_name,
@@ -996,6 +1000,7 @@ def _make_background_submit_tool(
     status_tool: str,
     cancel_tool: str,
     connection_scope: str,
+    requires_owner: bool,
     agent_auth: bool = False,
 ) -> BaseTool:
     background_contract = f"Submitted as durable background task {task_name!r}; returns a DeerFlow task ID immediately and status polling is handled automatically."
@@ -1004,9 +1009,16 @@ def _make_background_submit_tool(
         deerflow_runtime: Runtime | None = None,
         **arguments: Any,
     ) -> dict[str, Any]:
+        from langchain_core.tools import ToolException
+
+        owner = resolve_runtime_owner(deerflow_runtime)
+        # Poll and cancel bind the persisted ID as the caller. Anonymous
+        # passthrough cannot survive that handoff to a user-mapped server.
+        if requires_owner and owner is None:
+            raise ToolException("An execution user is required for this user-scoped background MCP task")
         submitter = get_mcp_task_submitter()
         thread_id = _extract_thread_id(deerflow_runtime)
-        user_id = resolve_runtime_user_id(deerflow_runtime)
+        user_id = owner or DEFAULT_USER_ID
         thread_incarnation = runtime_thread_incarnation(deerflow_runtime)
         context = deerflow_runtime.context if deerflow_runtime is not None and deerflow_runtime.context else {}
         run_id = context.get("run_id")
@@ -1107,6 +1119,7 @@ def _configure_task_tools_for_server(
                 status_tool=toolset.status_tool,
                 cancel_tool=toolset.cancel_tool,
                 connection_scope=connection_scope,
+                requires_owner=get_http_user_auth(server_config) is not None,
                 agent_auth=server_config.agent_auth,
             )
         )
@@ -1764,7 +1777,7 @@ async def get_user_scoped_stdio_mcp_tools(
 ) -> list[BaseTool]:
     """Discover deployment stdio servers whose credentials belong to one user."""
     server_names = [name for name, server in extensions_config.get_discoverable_mcp_servers().items() if server.uses_user_scoped_stdio_auth and (selected is None or name in selected)]
-    if not server_names:
+    if not user_id or not server_names:
         if discovery_status is not None:
             discovery_status["complete"] = True
         return []

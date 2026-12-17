@@ -68,7 +68,7 @@ from deerflow.runtime.checkpoint_mode import (
     inject_checkpoint_mode,
 )
 from deerflow.runtime.goal import DEFAULT_MAX_GOAL_CONTINUATIONS, build_goal_state, goal_thread_lock, read_thread_goal, write_thread_goal
-from deerflow.runtime.user_context import get_effective_user_id
+from deerflow.runtime.user_context import DEFAULT_USER_ID, bind_embedded_user, get_current_user, get_effective_user_id, resolve_context_owner
 from deerflow.skills.describe import build_skill_search_setup
 from deerflow.skills.storage import get_or_new_user_skill_storage
 from deerflow.subagents.capacity import configure_subagent_execution_capacity
@@ -346,12 +346,9 @@ class DeerFlowClient:
         if context is not None:
             cfg.update(context)
 
-        # Prompt and middleware assembly bind user-scoped SOUL, skills, and
-        # storage even when authorization enforcement is disabled. Keep that
-        # storage identity in the graph cache key independently of the
-        # authorization principal so one trusted embedded client can safely
-        # serve more than one caller.
-        effective_user_id = cfg.get("user_id") or get_effective_user_id()
+        # Anonymous and named "default" share storage, but must never share a tool catalog.
+        owner = resolve_context_owner(context)
+        effective_user_id = owner or DEFAULT_USER_ID
         agent_config = None
         if self._agent_name is not None:
             loaded_config_key = (self._agent_name, effective_user_id)
@@ -374,7 +371,7 @@ class DeerFlowClient:
         reasoning_effort = cfg.get("reasoning_effort", getattr(agent_config, "reasoning_effort", None))
         from deerflow.mcp.user_scoped_auth import user_scoped_stdio_catalog_revision
 
-        mcp_catalog_revision = user_scoped_stdio_catalog_revision(effective_user_id, mcp_plugins)
+        mcp_catalog_revision = user_scoped_stdio_catalog_revision(owner, mcp_plugins)
         # Delegation reads this run's metadata, including when the graph is cached.
         config.setdefault("metadata", {})["mcp_plugins"] = mcp_plugins
         config["metadata"]["tool_groups"] = tool_groups
@@ -409,7 +406,7 @@ class DeerFlowClient:
             frozenset(self._available_skills) if self._available_skills is not None else None,
             self._checkpoint_channel_mode,
             self._checkpoint_snapshot_frequency,
-            effective_user_id,
+            owner,
             mcp_catalog_revision,
             authorization_identity,
         )
@@ -446,14 +443,6 @@ class DeerFlowClient:
         # is left untouched (it feeds the cache key at line 282); the filtered
         # result is a local used for assembly only.
         from deerflow.authz.skill_filter import filter_available_skills_by_authorization, resolve_skill_authorization
-
-        # One effective identity for the whole skill surface: the filter's
-        # candidate universe, the candidate pre-load's cache bucket, and the
-        # middleware's user-scoped storage must all resolve the same user, or
-        # per-user custom skills visible to the middleware would be missing
-        # from the filtered set (and vice versa). Resolved before anything
-        # consumes a user id below.
-        effective_user_id = cfg.get("user_id") or get_effective_user_id()
 
         skill_authorization = resolve_skill_authorization(cfg, self._app_config)
         # Resolve the filter's candidate names through the cached catalog
@@ -519,7 +508,7 @@ class DeerFlowClient:
             mcp_plugins=mcp_plugins,
             groups=tool_groups,
             chat_model=chat_model,
-            mcp_user_id=effective_user_id,
+            mcp_user_id=owner,
             mcp_discovery_status=mcp_discovery_status,
         )
 
@@ -978,20 +967,21 @@ class DeerFlowClient:
         # Per-step set/reset keeps LangGraph node execution and its log
         # records inside the binding while returning control to the caller
         # with the ContextVar restored.
+        # Pin even an absent caller. A host can resume this generator under
+        # another user between the model response and a delegated tool call.
+        caller = get_current_user()
+        owner = resolve_context_owner(overrides)
         inner = self._stream_turn(message, emit_values, thread_id=thread_id, **overrides)
-        _EXHAUSTED = object()
         try:
             while True:
                 token = bind_trace_id(trace_id)
                 try:
-                    try:
+                    with bind_embedded_user(caller, owner):
                         event = next(inner)
-                    except StopIteration:
-                        event = _EXHAUSTED
+                except StopIteration:
+                    break
                 finally:
                     reset_trace_id(token)
-                if event is _EXHAUSTED:
-                    break
                 yield event
         finally:
             # close() drives the inner generator's finally path (GeneratorExit
@@ -1002,7 +992,8 @@ class DeerFlowClient:
             # when GC closes the generator from another Context.
             token = bind_trace_id(trace_id)
             try:
-                inner.close()
+                with bind_embedded_user(caller, owner):
+                    inner.close()
             finally:
                 reset_trace_id(token)
 
@@ -1146,12 +1137,10 @@ class DeerFlowClient:
                 context[key] = kwargs[key]
 
         deerflow_trace_id = ensure_trace_id()
-        effective_user_id = context.get("user_id") or get_effective_user_id()
-        # Materialize the storage owner in runtime context in every auth mode.
-        # ContextVars normally propagate, but this explicit channel also
-        # survives worker/isolated-loop boundaries and matches the identity
-        # used by prompt assembly and the agent cache.
-        context["user_id"] = effective_user_id
+        # Carry the caller across worker boundaries. Anonymous storage shares a
+        # bucket with the user named "default", but their MCP catalogs differ.
+        context["user_id"] = resolve_context_owner(context)
+        effective_user_id = context["user_id"] or DEFAULT_USER_ID
         agent, effective_model_name = self._ensure_agent(config, context=context)
         configurable = config.get("configurable") or {}
         inject_langfuse_metadata(

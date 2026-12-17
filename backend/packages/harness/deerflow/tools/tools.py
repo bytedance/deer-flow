@@ -13,6 +13,7 @@ from deerflow.config.tool_config import ToolConfig
 from deerflow.constants import CONVERSATION_TOOL_USE
 from deerflow.mcp.tasks.runtime import is_mcp_task_runtime_available
 from deerflow.reflection import resolve_variable
+from deerflow.runtime.user_context import AUTO, _AutoSentinel, resolve_runtime_owner
 from deerflow.sandbox.security import is_host_bash_allowed
 from deerflow.scheduler.runtime import SchedulerRunCapability, is_scheduler_capability, scheduler_tools_enabled
 from deerflow.subagents.batch_runtime import is_subagent_batch_runtime_available
@@ -175,9 +176,10 @@ def get_available_tools(
     extensions=None,
     chat_model: BaseChatModel | None = None,
     mcp_browser_user: str | None = None,
-    mcp_user_id: str | None = None,
+    mcp_user_id: str | None | _AutoSentinel = AUTO,
     mcp_discovery_status: dict[str, bool] | None = None,
     include_computer_tools: bool = False,
+    personal_mcp_user_id: str | None | _AutoSentinel = AUTO,
 ) -> list[BaseTool]:
     """Get all available tools from config.
 
@@ -202,6 +204,9 @@ def get_available_tools(
         scheduler_capability: Current-run host grant for conversation schedule
             management or own-schedule stopping. Omitted for embedded,
             bootstrap and subagent assembly.
+        mcp_user_id: Execution owner for personal and mapped stdio discovery.
+            Omit to inherit the request user. Explicit None is anonymous.
+        personal_mcp_user_id: Override only personal discovery for Batch workers.
         include_computer_tools: Assemble computer_* tools. Only the interactive
             lead assembly passes true; embedded, bootstrap, subagent and
             approval-escape callers keep the default.
@@ -308,17 +313,15 @@ def get_available_tools(
                     mcp_discovery_status["complete"] = False
                 logger.error("Failed to load MCP extensions config (%s)", type(exc).__name__)
             else:
+                owner = resolve_runtime_owner(None) if isinstance(mcp_user_id, _AutoSentinel) else mcp_user_id
+                personal_owner = owner if isinstance(personal_mcp_user_id, _AutoSentinel) else personal_mcp_user_id
                 if extensions_config.get_discoverable_mcp_servers():
-                    if mcp_discovery_status is not None:
+                    if owner and mcp_discovery_status is not None:
                         from deerflow.capabilities.runtime import selected_mcp_server_names
-                        from deerflow.runtime.user_context import resolve_runtime_user_id
 
                         selected = None if mcp_plugins is None else selected_mcp_server_names(mcp_plugins, extensions_config)
-                        discovery_user_id = mcp_user_id if mcp_user_id is not None else resolve_runtime_user_id(None)
                         expected_user_servers = [
-                            name
-                            for name, server in extensions_config.get_discoverable_mcp_servers().items()
-                            if server.uses_user_scoped_stdio_auth and (selected is None or name in selected) and server.user_auth.users.get(discovery_user_id, "")
+                            name for name, server in extensions_config.get_discoverable_mcp_servers().items() if server.uses_user_scoped_stdio_auth and (selected is None or name in selected) and server.user_auth.users.get(owner, "")
                         ]
                         mcp_discovery_status["complete"] = not expected_user_servers
 
@@ -343,16 +346,15 @@ def get_available_tools(
                 from deerflow.mcp.user_tools import get_user_mcp_tools
 
                 try:
-                    personal_tools, personal_config = get_user_mcp_tools()
+                    personal_tools, personal_config = get_user_mcp_tools(personal_owner)
                 except Exception as exc:
                     # Invalid personal credentials must neither be logged nor
                     # bypass explicit selection of the platform tools.
                     logger.warning("Could not load personal MCP tools (%s)", type(exc).__name__)
                     personal_tools, personal_config = [], ExtensionsConfig()
-                if any(server.uses_user_scoped_stdio_auth for server in extensions_config.get_discoverable_mcp_servers().values()):
+                if owner and any(server.uses_user_scoped_stdio_auth for server in extensions_config.get_discoverable_mcp_servers().values()):
                     from deerflow.capabilities.runtime import selected_mcp_server_names
                     from deerflow.mcp.tools import get_user_scoped_stdio_mcp_tools
-                    from deerflow.runtime.user_context import resolve_runtime_user_id
 
                     selected = None if mcp_plugins is None else selected_mcp_server_names(mcp_plugins, extensions_config)
                     if mcp_discovery_status is not None:
@@ -363,7 +365,7 @@ def get_available_tools(
                             "user-scoped stdio MCP discovery",
                         )(
                             extensions_config,
-                            mcp_user_id if mcp_user_id is not None else resolve_runtime_user_id(None),
+                            owner,
                             selected,
                             mcp_discovery_status,
                         )

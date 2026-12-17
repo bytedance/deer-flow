@@ -1,13 +1,19 @@
 import asyncio
+import json
+from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
 from langchain_core.messages import AIMessage
-from langchain_core.tools import StructuredTool
+from langchain_core.tools import StructuredTool, ToolException
 from langgraph.graph import END, START, MessagesState, StateGraph
 from langgraph.prebuilt import ToolNode
 from pydantic import BaseModel
+from sqlalchemy import select
+from support.mcp_agent_auth import agent_mcp_transport as agent_mcp_transport
+from support.mcp_cache import memory_transport, tool_graph
+from support.mcp_cache import reconciler as reconciler
 
 from deerflow.config.extensions_config import ExtensionsConfig, McpServerConfig
 from deerflow.mcp.tasks.runtime import (
@@ -175,6 +181,116 @@ async def test_submit_wrapper_persists_before_returning_only_the_local_handle(co
         }
     finally:
         set_mcp_task_submitter(None)
+
+
+@pytest.mark.no_auto_user
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("transport", "auth_enabled", "missing", "requires_owner"),
+    [
+        ("http", True, "deny", True),
+        ("http", True, "passthrough", True),
+        ("sse", True, "deny", True),
+        ("sse", True, "passthrough", True),
+        ("http", False, "deny", False),
+        ("stdio", True, "deny", False),  # Legacy block without env_var.
+    ],
+)
+async def test_durable_submit_requires_owner_only_for_user_scoped_http(transport, auth_enabled, missing, requires_owner, tmp_path, monkeypatch, reconciler, agent_mcp_transport):
+    from mcp.server import Server
+    from mcp.types import Tool
+
+    from app.mcp_tasks import McpTaskService
+    from deerflow.config.database_config import DatabaseConfig
+    from deerflow.mcp.session_pool import get_session_pool
+    from deerflow.mcp.task_tool_caller import McpTaskToolCaller
+    from deerflow.mcp.tasks import ORDINARY_MCP_TASK_DRIVER, McpTaskDriverRegistry, OrdinaryMcpTaskDriver
+    from deerflow.persistence.engine import close_engine, get_session_factory, init_engine_from_config
+    from deerflow.persistence.mcp_tasks import McpTaskRepository
+    from deerflow.persistence.mcp_tasks.model import McpTaskRow
+    from deerflow.persistence.thread_meta import ThreadMetaRepository
+
+    monkeypatch.setenv("DEER_FLOW_HOME", str(tmp_path))
+    monkeypatch.setattr("deerflow.config.paths._paths", None)
+    calls = agent_mcp_transport.calls
+    users = {name: f"Bearer research-client-{name}" for name in ("default", "alice")}
+    static = "Bearer discovery-secret"
+    connection = {"url": f"https://mcp.example/{transport}", "headers": {"Authorization": static}}
+    if transport == "stdio":
+        connection = {"command": "fixture"}
+        peer = Server("tickets")
+
+        @peer.list_tools()
+        async def tools():
+            return [Tool(name=name, inputSchema={"type": "object"}) for name in ("submit_job", "poll_job", "cancel_job")]
+
+        @peer.call_tool()
+        async def call(name, arguments):
+            calls.append((name, None))
+            return {"task_id": f"remote-{len(calls)}", "status": "running"}
+
+        monkeypatch.setattr("langchain_mcp_adapters.sessions.stdio_client", lambda params: memory_transport(peer))
+
+    server = McpServerConfig.model_validate(
+        {
+            **connection,
+            "type": transport,
+            "task_toolsets": [{"name": "job", "submit_tool": "submit_job", "status_tool": "poll_job", "cancel_tool": "cancel_job"}],
+            "user_auth": {"enabled": auth_enabled, "on_missing": missing, "users": users},
+        }
+    )
+    config = ExtensionsConfig(mcpServers={"tickets": server})
+    try:
+        await init_engine_from_config(DatabaseConfig(backend="sqlite", sqlite_dir=str(tmp_path / "db")))
+        sf = get_session_factory()
+        repo = McpTaskRepository(sf)
+        threads = ThreadMetaRepository(sf)
+        set_mcp_task_config_snapshot(config)
+        drivers = McpTaskDriverRegistry()
+        drivers.register(ORDINARY_MCP_TASK_DRIVER, OrdinaryMcpTaskDriver(McpTaskToolCaller(config)))
+        service = McpTaskService(repository=repo, drivers=drivers, poll_interval_seconds=1, lease_seconds=120, max_concurrent_polls=2)
+        set_mcp_task_submitter(service)
+        graph = tool_graph(await get_mcp_tools(config))
+        expected_rows = {}
+        expected_calls = []
+        for index, owner in enumerate((None, "default", "alice", None)):
+            thread_id = f"thread-{index}"
+            thread = await threads.create(thread_id, user_id=owner or "default")
+            context = {"user_id": owner, "thread_id": thread_id, "thread_incarnation": thread["incarnation"]}
+            call_id = f"call-{index}"
+            message = AIMessage(content="", tool_calls=[{"name": "tickets_submit_job", "args": {}, "id": call_id, "type": "tool_call"}])
+            invocation = graph.ainvoke({"messages": [message]}, context=context)
+            if requires_owner and owner is None:
+                sessions = list(agent_mcp_transport.sessions)
+                with pytest.raises(ToolException, match="execution user.*background MCP task"):
+                    await invocation
+                assert agent_mcp_transport.sessions == sessions
+            else:
+                result = await invocation
+                handle = json.loads(result["messages"][-1].content)
+                assert handle["status"] == "submitted"
+                header = users[owner] if requires_owner else (None if transport == "stdio" else static)
+                expected_calls.append(("submit_job", header))
+                expected_rows[handle["task_id"]] = (owner or "default", thread_id, thread["incarnation"], call_id, f"remote-{len(expected_calls)}")
+
+            # A rejected turn must leave no record under any owner, even after reuse.
+            assert calls == expected_calls
+            async with sf() as session:
+                rows = await session.scalars(select(McpTaskRow))
+                assert {row.id: (row.user_id, row.thread_id, row.thread_incarnation, row.tool_call_id, row.remote_task_id) for row in rows} == expected_rows
+
+        if requires_owner:
+            # Poll outside the originating graph. Only the stored owners remain.
+            await service.run_once(now=datetime.now(UTC) + timedelta(seconds=2))
+            assert sorted(agent_mcp_transport.polls) == [("remote-1", users["default"]), ("remote-2", users["alice"])]
+            for task_id, (owner, thread_id, incarnation, _, _) in expected_rows.items():
+                saved = await repo.get(task_id, user_id=owner, thread_id=thread_id, thread_incarnation=incarnation)
+                assert saved["status"] == "working"
+    finally:
+        set_mcp_task_submitter(None)
+        set_mcp_task_config_snapshot(None)
+        await get_session_pool().close_all()
+        await close_engine()
 
 
 @pytest.mark.asyncio

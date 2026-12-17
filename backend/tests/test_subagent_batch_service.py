@@ -10,6 +10,11 @@ from unittest.mock import AsyncMock
 import pytest
 from sqlalchemy import event
 from sqlalchemy.orm import Session
+from support.mcp_agent_auth import real_subagents as real_subagents
+from support.mcp_cache import discovery_session as discovery_session
+from support.mcp_cache import owner_catalog as owner_catalog
+from support.mcp_cache import reconciler as reconciler
+from support.mcp_cache import tool_graph
 from support.subagent_batches import batch_repository as batch_repository
 from support.subagent_batches import create_batch, finalize_item, item_state
 
@@ -337,6 +342,62 @@ async def test_submit_defaults_only_the_limits_the_caller_omitted(overrides: dic
 
     kwargs = repository.create_batch.await_args.kwargs
     assert (kwargs["max_live_items"], kwargs["max_running_items"]) == (live, running)
+
+
+@pytest.mark.no_auto_user
+@pytest.mark.asyncio
+@pytest.mark.parametrize("owner", ["user-1", "default"])
+@pytest.mark.parametrize("ambient", [None, "host"])
+async def test_batch_keeps_legacy_personal_discovery_separate_from_stdio(owner_catalog, discovery_session, real_subagents, batch_repository, monkeypatch, owner, ambient):
+    from _agent_e2e_helpers import FakeToolCallingModel, build_single_tool_call_model
+    from langchain_core.messages import AIMessage
+
+    from deerflow.config.app_config import AppConfig, reset_app_config, set_app_config
+    from deerflow.runtime.user_context import reset_current_user, set_current_user
+    from deerflow.tools.builtins.batch_task_tool import bind_batch_tools
+
+    owner_catalog(owner, ambient or "default", other_owners=("host", "user-1", "default"))
+    app = AppConfig.model_validate(
+        {
+            "models": [{"name": "model-a", "model": "offline", "use": "langchain_openai:ChatOpenAI"}],
+            "sandbox": {"use": "deerflow.sandbox.local:LocalSandboxProvider"},
+            "tool_search": {"enabled": False},
+        }
+    )
+    catalogs = []
+
+    class ChildModel(FakeToolCallingModel):
+        def bind_tools(self, tools, **kwargs):
+            catalogs.append({tool.name for tool in tools})
+            return self
+
+    def model(**kwargs):
+        return ChildModel(responses=build_single_tool_call_model(tool_name="mapped_search", tool_args={}).responses)
+
+    monkeypatch.setattr(real_subagents, "create_chat_model", model)
+    service = SubagentBatchService(repository=batch_repository, config=app.subagent_batches, runtime_config=app.subagent_runtime, app_config=app)
+    set_app_config(app)
+    token = set_current_user(SimpleNamespace(id=ambient) if ambient else None)
+    try:
+        graph = tool_graph(bind_batch_tools(service, app_config=app))
+        args = {"title": "Search", "subagent_type": "general-purpose", "items": [{"key": "item-1", "prompt": "Search."}]}
+        message = AIMessage(content="", tool_calls=[{"name": "batch_task", "args": args, "id": "batch-1", "type": "tool_call"}])
+        result = await graph.ainvoke(
+            {"messages": [message]},
+            config={"metadata": {"model_name": "model-a", "tool_groups": ["mcp"], "available_skills": []}},
+            context={"user_id": owner, "thread_id": "thread-1", "run_id": "run-1", THREAD_INCARNATION_CONTEXT_KEY: "batch-thread"},
+        )
+        batch_id = result["messages"][-1].additional_kwargs["subagent_batch_id"]
+        await service.run_once(now=datetime.now(UTC))
+        await asyncio.wait_for(asyncio.gather(*list(service._executions.values())), timeout=30)
+        saved = await batch_repository.get_batch(batch_id, user_id=owner)
+        assert saved["counts"]["succeeded"] == 1, saved
+        assert any("mapped_search" in names and any(name.startswith("personal_") for name in names) for names in catalogs)
+        assert discovery_session.calls == [("search", f"fixture-{owner}")]
+    finally:
+        await service.stop()
+        reset_current_user(token)
+        reset_app_config()
 
 
 @pytest.mark.asyncio

@@ -94,6 +94,32 @@ use the thread workspace. HTTP/SSE servers ignore it.
 Files created outside the thread's user-data tree are not exposed through the
 sandbox/artifact API.
 
+## Execution identity for per-user tools
+
+An embedded client without a caller still stores files under `default`.
+Its lead agent and direct Tasks skip personal tools and user-mapped stdio
+discovery. Ordinary HTTP/SSE calls with `user_auth` follow the existing
+`on_missing` policy for anonymous callers. They deny the call by default or
+forward static headers when the operator selects `passthrough`. An explicit
+`user_id="default"` selects that user's mapping as usual. Static servers still
+work without a caller. The embedded client can reuse a compiled graph for
+the same caller. Switching callers or enabling per-user authentication on
+a selected server in the configuration file requires a fresh graph.
+Anonymous turns also use a separate static stdio session from the named
+`default` user, even on the same thread. Hosts still need to isolate
+thread history and storage when serving unrelated callers.
+
+An omitted caller can inherit the current request identity. An explicit
+`user_id=None` in run context keeps the turn anonymous even on a reused
+worker. Authenticated Agent Server identity still takes precedence.
+During an embedded turn, storage helpers such as the ACP workspace resolver
+use the same storage bucket as the sandbox. The SDK restores the host's
+user context between stream events and when the stream closes.
+
+For standalone graphs, pass the caller in the run context. The legacy
+`configurable.user_id` field alone selects storage during graph assembly
+and does not supply an MCP caller.
+
 ## Per-user stdio credentials
 
 A shared stdio server can authenticate each DeerFlow user through a child-process
@@ -522,9 +548,11 @@ instead of retrying forever; if the user had requested cancellation, it also
 ends as `failed` because the remote task can no longer be reached. Restoring
 the same definition does not revive an already terminal task.
 
-When `user_auth` is enabled on an HTTP/SSE server, background status and
-cancellation calls use the persisted task owner's configured credential,
-including after a Gateway restart.
+When `user_auth` is enabled on an HTTP/SSE server, submitting a durable
+task requires an identified caller, even with `on_missing: "passthrough"`.
+DeerFlow rejects anonymous submissions before contacting the remote tool.
+Background status and cancellation calls use the persisted task owner's
+configured credential, including after a Gateway restart.
 Only the user ID is carried from the task record; no request credential is stored.
 An unmapped owner remains denied unless `user_auth.on_missing` is `passthrough`.
 Request-scoped secrets from a particular Agent run are not durable task
