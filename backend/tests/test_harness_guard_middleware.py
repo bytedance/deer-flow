@@ -2,6 +2,8 @@
 
 import ast
 import json
+import subprocess
+import sys
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -864,14 +866,22 @@ def test_single_edit_handles_python_parser_depth(batch_file, edit):
     simple = "value = 1"
     term_count = 2_980 if edit == "executable-candidate" else 10_000
     deep = "value = " + " + ".join(["1"] * term_count)
+    source, candidate = (deep, simple) if edit == "repair-source" else (simple, deep)
+    candidate_bytes = f"{candidate}\r\n".encode()
     if edit == "executable-candidate":
-        namespace = {}
-        exec(compile(deep, path, "exec"), namespace)
-        assert namespace["value"] == term_count
+        # A fresh interpreter keeps pytest's stack depth out of the executability check.
+        result = subprocess.run(
+            [sys.executable, "-I", "-c", "import sys\nexec(sys.stdin.buffer.read())\nprint(value)"],
+            input=candidate_bytes,
+            capture_output=True,
+            check=False,
+            timeout=30,
+        )
+        assert result.returncode == 0, result.stderr.decode(errors="replace")
+        assert result.stdout.strip() == str(term_count).encode()
     else:
         with pytest.raises(RecursionError):
             ast.parse(deep)
-    source, candidate = (deep, simple) if edit == "repair-source" else (simple, deep)
     target.write_bytes(f"{source}\r\n".encode())
 
     gate = ReadBeforeWriteMiddleware()
@@ -885,7 +895,7 @@ def test_single_edit_handles_python_parser_depth(batch_file, edit):
     result = edit_agent(editor, gate, guard).invoke(read_state, context=context)
 
     assert _last_tool_message(result).content == "OK"
-    assert target.read_bytes() == f"{candidate}\r\n".encode()
+    assert target.read_bytes() == candidate_bytes
     reads.assert_called_once()
     writes.assert_called_once()
 
