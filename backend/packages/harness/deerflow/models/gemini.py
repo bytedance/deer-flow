@@ -23,6 +23,18 @@ def _str_replace_declaration() -> Tool:
     )
 
 
+def _is_str_replace_tool(tool: Any) -> bool:
+    if tool is str_replace_tool:
+        return True
+    if not isinstance(tool, dict):
+        return False
+    function = tool.get("function")
+    name = tool.get("name")
+    if not isinstance(name, str) and isinstance(function, dict):
+        name = function.get("name")
+    return name == str_replace_tool.name
+
+
 def _restore_tool_call_ids(messages: list[BaseMessage], contents: list[Content]) -> None:
     # LangChain emits one model Content per AIMessage. It groups the matching
     # ToolMessages into the following user Content, in tool-result arrival order.
@@ -50,17 +62,17 @@ def _restore_tool_call_ids(messages: list[BaseMessage], contents: list[Content])
 
 class GeminiChatModel(ChatGoogleGenerativeAI):
     def bind_tools(self, tools: Sequence[Any], tool_config=None, *, tool_choice=None, **kwargs: Any):
-        if all(tool is not str_replace_tool for tool in tools):
+        if not any(_is_str_replace_tool(tool) for tool in tools):
             return super().bind_tools(tools, tool_config, tool_choice=tool_choice, **kwargs)
 
-        other_tools = [tool for tool in tools if tool is not str_replace_tool]
+        other_tools = [tool for tool in tools if not _is_str_replace_tool(tool)]
         binding = super().bind_tools(other_tools, tool_config, tool_choice=tool_choice, **kwargs)
         # Bind the native Tool object after LangChain formats the other tools.
         return binding.bind(tools=[*binding.kwargs["tools"], _str_replace_declaration()])
 
     def _format_tools(self, tools=None, functions=None):
-        if tools and any(tool is str_replace_tool for tool in tools):
-            tools = [_str_replace_declaration() if tool is str_replace_tool else tool for tool in tools]
+        if tools and any(_is_str_replace_tool(tool) for tool in tools):
+            tools = [_str_replace_declaration() if _is_str_replace_tool(tool) else tool for tool in tools]
         return super()._format_tools(tools, functions)
 
 
