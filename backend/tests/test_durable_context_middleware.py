@@ -11,10 +11,10 @@ from _agent_e2e_helpers import FakeToolCallingModel
 from langchain.agents import create_agent
 from langchain.tools import InjectedToolCallId
 from langchain_anthropic import ChatAnthropic
-from langchain_core.messages import AIMessage, HumanMessage, SystemMessage, ToolMessage
+from langchain_core.messages import AIMessage, HumanMessage, RemoveMessage, SystemMessage, ToolMessage
 from langchain_core.tools import tool
 from langgraph.checkpoint.memory import InMemorySaver
-from langgraph.types import Command
+from langgraph.types import Command, Overwrite
 
 from deerflow.agents import thread_state as thread_state_module
 from deerflow.agents.lead_agent import agent as lead_agent_module
@@ -22,6 +22,7 @@ from deerflow.agents.middlewares import delegation_ledger as delegation_ledger_m
 from deerflow.agents.middlewares import durable_context_middleware as durable_context_module
 from deerflow.agents.middlewares.artifact_capture_middleware import ArtifactCaptureMiddleware
 from deerflow.agents.middlewares.durable_context_middleware import DurableContextMiddleware
+from deerflow.agents.middlewares.pii_redaction_middleware import redact_text
 from deerflow.agents.middlewares.subagent_limit_middleware import SubagentLimitMiddleware
 from deerflow.agents.middlewares.summarization_middleware import DeerFlowSummarizationMiddleware
 from deerflow.agents.middlewares.system_message_coalescing_middleware import SystemMessageCoalescingMiddleware
@@ -29,11 +30,13 @@ from deerflow.agents.middlewares.tool_error_handling_middleware import ToolError
 from deerflow.agents.thread_state import ThreadState, merge_delegations
 from deerflow.config.app_config import AppConfig
 from deerflow.config.model_config import ModelConfig
+from deerflow.config.pii_redaction_config import PiiRedactionConfig
 from deerflow.config.sandbox_config import SandboxConfig
 from deerflow.models.claude_provider import ClaudeChatModel
 from deerflow.runtime.context_keys import CURRENT_RUN_PRE_EXISTING_MESSAGE_IDS_KEY
 from deerflow.runtime.goal import build_goal_state
 from deerflow.subagents.status_contract import make_subagent_additional_kwargs
+from deerflow.tools.artifact_registry import ARTIFACT_RENDER_HEADING, ARTIFACT_RENDER_UPDATE_HEADING, parse_rendered_artifact_rows, render_artifact_registry
 
 
 def _make_app_config() -> AppConfig:
@@ -1741,6 +1744,218 @@ class TestArtifactRegistryProjection:
 
         data = [message for message in model.received[-1] if isinstance(message, HumanMessage) and message.additional_kwargs.get("durable_context_data")]
         assert all("art_a1b2c3d4" not in message.content for message in data)
+
+
+def _delta_artifact_entry(handle: str, *, consumed: bool = False, display_name: str | None = None) -> dict:
+    entry = {
+        "handle": handle,
+        "tool_name": "write_file",
+        "tool_call_id": f"call_{handle}",
+        "call_index": 0,
+        "artifact_type": "file",
+        "display_name": display_name or f"{handle}.txt",
+        "real_ref": f"/mnt/user-data/outputs/{handle}.txt",
+        "mime_type": "text/plain",
+        "created_at": "2026-08-19T00:00:00Z",
+    }
+    if consumed:
+        entry["consumed_by"] = ["call_1"]
+    return entry
+
+
+def _durable_artifact_sections(messages) -> list[str]:
+    """Return the artifact section text of each durable message, in request order."""
+    sections = []
+    for message in messages:
+        if not (isinstance(message, HumanMessage) and message.additional_kwargs.get("durable_context_data")):
+            continue
+        lines = str(message.content).split("\n")
+        start = next((index for index, line in enumerate(lines) if line in (ARTIFACT_RENDER_HEADING, ARTIFACT_RENDER_UPDATE_HEADING)), None)
+        if start is None:
+            continue
+        end = start + 1
+        while end < len(lines) and lines[end] and not lines[end].startswith("</durable_context"):
+            end += 1
+        sections.append("\n".join(lines[start:end]))
+    return sections
+
+
+def _reconstructed_artifact_rows(messages) -> dict[str, str]:
+    """What the model reads, applying the contract rule for changed sections."""
+    rows: dict[str, str] = {}
+    for message in messages:
+        if not (isinstance(message, HumanMessage) and message.additional_kwargs.get("durable_context_data")):
+            continue
+        full = str(message.content).startswith("<durable_context_data>")
+        sections = _durable_artifact_sections([message])
+        if not sections:
+            if full:
+                rows = {}
+            continue
+        rows_in_section = [line for line in sections[0].split("\n") if line.startswith("- `")]
+        if sections[0].startswith(ARTIFACT_RENDER_UPDATE_HEADING):
+            for row in rows_in_section:
+                rows[row.split("`")[1]] = row
+        else:
+            rows = {row.split("`")[1]: row for row in rows_in_section}
+    return rows
+
+
+class TestArtifactDeltaProjection:
+    """#9392: artifact-only updates repeat only added or changed handles on the wire."""
+
+    def test_artifact_additions_and_consumption_project_only_changed_handles(self):
+        a, b, c = (_delta_artifact_entry(f"art_0000000{i}") for i in (1, 2, 3))
+        a_consumed = _delta_artifact_entry("art_00000001", consumed=True)
+        model = RecordingFakeModel(responses=[AIMessage(content="ok")] * 5)
+        agent = create_agent(model=model, tools=[], middleware=[DurableContextMiddleware()], state_schema=ThreadState, checkpointer=InMemorySaver())
+        config = {"configurable": {"thread_id": "artifact-delta-additions"}}
+        agent.invoke({"messages": [HumanMessage(content="start")], "summary_text": "S0"}, config)
+        agent.invoke({"messages": [HumanMessage(content="add a")], "tool_artifacts": [a]}, config)
+        agent.invoke({"messages": [HumanMessage(content="add b")], "tool_artifacts": [a, b]}, config)
+        agent.invoke({"messages": [HumanMessage(content="add c")], "tool_artifacts": [a, b, c]}, config)
+        agent.invoke({"messages": [HumanMessage(content="consume a")], "tool_artifacts": [a_consumed, b, c]}, config)
+
+        sections = _durable_artifact_sections(model.received[-1])
+        assert sections[0].startswith(ARTIFACT_RENDER_HEADING)
+        assert [section.split("\n")[0] for section in sections[1:]] == [ARTIFACT_RENDER_UPDATE_HEADING] * 3
+        assert "`art_00000002`" in sections[1] and "`art_00000001`" not in sections[1]
+        assert "`art_00000003`" in sections[2] and "`art_00000001`" not in sections[2]
+        assert "`art_00000001`" in sections[3] and "[consumed]" in sections[3] and "`art_00000002`" not in sections[3]
+        assert _reconstructed_artifact_rows(model.received[-1]) == parse_rendered_artifact_rows(render_artifact_registry([a_consumed, b, c]))
+        for previous, current in zip(model.received, model.received[1:]):
+            previous_view = _request_view(previous)
+            assert _request_view(current)[: len(previous_view)] == previous_view
+
+    def test_mixed_update_keeps_the_full_artifact_list(self):
+        a, b = _delta_artifact_entry("art_00000001"), _delta_artifact_entry("art_00000002")
+        model = RecordingFakeModel(responses=[AIMessage(content="ok")] * 3)
+        agent = create_agent(model=model, tools=[], middleware=[DurableContextMiddleware()], state_schema=ThreadState, checkpointer=InMemorySaver())
+        config = {"configurable": {"thread_id": "artifact-delta-mixed"}}
+        agent.invoke({"messages": [HumanMessage(content="start")], "summary_text": "S0", "tool_artifacts": [a]}, config)
+        agent.invoke({"messages": [HumanMessage(content="update")], "summary_text": "S1", "tool_artifacts": [a, b]}, config)
+
+        section = _durable_artifact_sections(model.received[-1])[-1]
+        assert section.startswith(ARTIFACT_RENDER_HEADING)
+        assert "`art_00000001`" in section and "`art_00000002`" in section
+
+    def test_deletion_and_reorder_fall_back_to_the_full_list(self):
+        a, b, c = (_delta_artifact_entry(f"art_0000000{i}") for i in (1, 2, 3))
+        model = RecordingFakeModel(responses=[AIMessage(content="ok")] * 4)
+        agent = create_agent(model=model, tools=[], middleware=[DurableContextMiddleware()], state_schema=ThreadState, checkpointer=InMemorySaver())
+        config = {"configurable": {"thread_id": "artifact-delta-fallback"}}
+        agent.invoke({"messages": [HumanMessage(content="start")], "tool_artifacts": [a, b]}, config)
+        agent.invoke({"messages": [HumanMessage(content="add c")], "tool_artifacts": [a, b, c]}, config)
+        assert _durable_artifact_sections(model.received[-1])[-1].startswith(ARTIFACT_RENDER_UPDATE_HEADING)
+
+        agent.update_state(config, {"tool_artifacts": Overwrite([a, c])})
+        agent.invoke({"messages": [HumanMessage(content="drop b")]}, config)
+        section = _durable_artifact_sections(model.received[-1])[-1]
+        assert section.startswith(ARTIFACT_RENDER_HEADING)
+        assert "`art_00000001`" in section and "`art_00000002`" not in section and "`art_00000003`" in section
+
+        agent.update_state(config, {"tool_artifacts": Overwrite([c, a])})
+        agent.invoke({"messages": [HumanMessage(content="reorder")]}, config)
+        section = _durable_artifact_sections(model.received[-1])[-1]
+        assert section.startswith(ARTIFACT_RENDER_HEADING)
+        assert "`art_00000001`" in section and "`art_00000003`" in section
+
+    def test_compaction_dropping_an_update_recomputes_the_delta_from_surviving_messages(self):
+        a, b, c = (_delta_artifact_entry(f"art_0000000{i}") for i in (1, 2, 3))
+        model = RecordingFakeModel(responses=[AIMessage(content="ok")] * 4)
+        agent = create_agent(model=model, tools=[], middleware=[DurableContextMiddleware()], state_schema=ThreadState, checkpointer=InMemorySaver())
+        config = {"configurable": {"thread_id": "artifact-delta-compaction"}}
+        agent.invoke({"messages": [HumanMessage(content="start")], "summary_text": "S0", "tool_artifacts": [a]}, config)
+        agent.invoke({"messages": [HumanMessage(content="add b")], "tool_artifacts": [a, b]}, config)
+        agent.invoke({"messages": [HumanMessage(content="add c")], "tool_artifacts": [a, b, c]}, config)
+        ab_update = next(
+            message for message in agent.get_state(config).values["messages"] if message.additional_kwargs.get("durable_context_data") and "`art_00000002`" in str(message.content) and "`art_00000003`" not in str(message.content)
+        )
+        agent.update_state(config, {"messages": [RemoveMessage(id=ab_update.id)]})
+        agent.invoke({"messages": [HumanMessage(content="resume")]}, config)
+
+        request = model.received[-1]
+        sections = _durable_artifact_sections(request)
+        assert sections[0].startswith(ARTIFACT_RENDER_HEADING) and "`art_00000001`" in sections[0]
+        assert sections[1].startswith(ARTIFACT_RENDER_UPDATE_HEADING)
+        assert "`art_00000002`" in sections[1] and "`art_00000003`" in sections[1] and "`art_00000001`" not in sections[1]
+        assert _reconstructed_artifact_rows(request) == parse_rendered_artifact_rows(render_artifact_registry([a, b, c]))
+
+    def test_legacy_history_without_section_digests_keeps_the_full_protocol(self):
+        a, b = _delta_artifact_entry("art_00000001"), _delta_artifact_entry("art_00000002")
+        legacy_section = render_artifact_registry([a])
+        legacy = HumanMessage(
+            content=f"<durable_context_update>\n{legacy_section}\n</durable_context_update>",
+            id="legacy-update",
+            additional_kwargs={"hide_from_ui": True, "durable_context_data": True},
+        )
+        model = RecordingFakeModel(responses=[AIMessage(content="ok")])
+        agent = create_agent(model=model, tools=[], middleware=[DurableContextMiddleware()], state_schema=ThreadState)
+
+        agent.invoke({"messages": [HumanMessage(content="start"), legacy], "tool_artifacts": [a, b]})
+
+        request = model.received[-1]
+        sections = _durable_artifact_sections(request)
+        assert sections[0].startswith(ARTIFACT_RENDER_HEADING)
+        assert sections[1] == legacy_section
+        assert sections[-1].startswith(ARTIFACT_RENDER_HEADING)
+        assert "`art_00000001`" in sections[-1] and "`art_00000002`" in sections[-1]
+
+    def test_pii_policy_redacts_delta_rows_without_repeating_unchanged_handles(self):
+        policy = PiiRedactionConfig(enabled=True, token_secret="synthetic-redaction-test-key")
+        a = _delta_artifact_entry("art_00000001", display_name="alpha.person@example.test.txt")
+        b = _delta_artifact_entry("art_00000002", display_name="beta.person@example.test.txt")
+        model = RecordingFakeModel(responses=[AIMessage(content="ok")] * 3)
+        agent = create_agent(model=model, tools=[], middleware=[DurableContextMiddleware(pii_redaction_config=policy)], state_schema=ThreadState, checkpointer=InMemorySaver())
+        config = {"configurable": {"thread_id": "artifact-delta-pii"}}
+        agent.invoke({"messages": [HumanMessage(content="start")], "summary_text": "S0", "tool_artifacts": [a]}, config)
+        agent.invoke({"messages": [HumanMessage(content="add b")], "tool_artifacts": [a, b]}, config)
+
+        visible = "\n".join(str(message.content) for message in model.received[-1])
+        assert "alpha.person@example.test" not in visible and "beta.person@example.test" not in visible
+        section = _durable_artifact_sections(model.received[-1])[-1]
+        assert section.startswith(ARTIFACT_RENDER_UPDATE_HEADING)
+        assert "`art_00000002`" in section and "`art_00000001`" not in section
+        assert redact_text(b["display_name"], policy) in section
+
+    def test_policy_change_reprojects_earlier_rows_and_keeps_the_delta_consistent(self):
+        policy = PiiRedactionConfig(enabled=True, token_secret="synthetic-redaction-test-key")
+        a = _delta_artifact_entry("art_00000001", display_name="alpha.person@example.test.txt")
+        b = _delta_artifact_entry("art_00000002", display_name="beta.person@example.test.txt")
+        c = _delta_artifact_entry("art_00000003", display_name="gamma.person@example.test.txt")
+        config = {"configurable": {"thread_id": "artifact-delta-policy-change"}}
+        saver = InMemorySaver()
+        original_model = RecordingFakeModel(responses=[AIMessage(content="ok")] * 3)
+        original = create_agent(model=original_model, tools=[], middleware=[DurableContextMiddleware()], state_schema=ThreadState, checkpointer=saver)
+        original.invoke({"messages": [HumanMessage(content="start")], "summary_text": "S0", "tool_artifacts": [a]}, config)
+        original.invoke({"messages": [HumanMessage(content="add b")], "tool_artifacts": [a, b]}, config)
+
+        resumed_model = RecordingFakeModel(responses=[AIMessage(content="ok")] * 2)
+        resumed = create_agent(model=resumed_model, tools=[], middleware=[DurableContextMiddleware(pii_redaction_config=policy)], state_schema=ThreadState, checkpointer=saver)
+        resumed.invoke({"messages": [HumanMessage(content="add c")], "tool_artifacts": [a, b, c]}, config)
+
+        request = resumed_model.received[-1]
+        visible = "\n".join(str(message.content) for message in request)
+        assert "alpha.person@example.test" not in visible and "beta.person@example.test" not in visible and "gamma.person@example.test" not in visible
+        section = _durable_artifact_sections(request)[-1]
+        assert section.startswith(ARTIFACT_RENDER_UPDATE_HEADING)
+        assert "`art_00000003`" in section and "`art_00000001`" not in section and "`art_00000002`" not in section
+        assert redact_text(c["display_name"], policy) in section
+        full_redacted = render_artifact_registry([*[{**entry, "display_name": redact_text(entry["display_name"], policy)} for entry in (a, b, c)]])
+        assert _reconstructed_artifact_rows(request) == parse_rendered_artifact_rows(full_redacted)
+
+    def test_unchanged_calls_append_no_artifact_update(self):
+        a = _delta_artifact_entry("art_00000001")
+        model = RecordingFakeModel(responses=[AIMessage(content="ok")] * 3)
+        agent = create_agent(model=model, tools=[], middleware=[DurableContextMiddleware()], state_schema=ThreadState, checkpointer=InMemorySaver())
+        config = {"configurable": {"thread_id": "artifact-delta-unchanged"}}
+        agent.invoke({"messages": [HumanMessage(content="start")], "summary_text": "S0", "tool_artifacts": [a]}, config)
+        agent.invoke({"messages": [HumanMessage(content="noop")], "tool_artifacts": [a]}, config)
+
+        state = agent.get_state(config).values
+        assert not [message for message in state["messages"] if message.additional_kwargs.get("durable_context_data")]
+        sections = _durable_artifact_sections(model.received[-1])
+        assert len(sections) == 1 and sections[0].startswith(ARTIFACT_RENDER_HEADING)
 
 
 def test_artifact_projection_coexists_with_task_notes_and_summary():
