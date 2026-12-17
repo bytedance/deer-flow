@@ -50,6 +50,7 @@ from itertools import product
 from pathlib import Path
 from typing import Any, Literal
 
+from . import subject
 from .bundle import ARM_FILE, EXPERIMENT_FILE, STAGED_DIR, ArmRecord, ExperimentRecord, TaskDigests, arm_dir, file_sha256, new_execution_id, staged_scripts_dir, staged_tasks_dir, write_json
 from .comparison import PlanRefused, check_lever, format_path, pair_reason
 from .comparison import changed_paths as changed_paths
@@ -499,6 +500,8 @@ def plan_claimed(spec: ExperimentSpec, tasks: list[TaskSpec], *, out: Path | Non
             raise
         # Read while the copies exist: without ``out`` they go with the scratch directory.
         digests = {task.id: TaskDigests(input=task_input_digest(task), grader=task_grader_digest(task)) for task in staged}
+        subjects = subject.prepare(spec, root) if spec.intervention else {}
+        previews = {arm: {} for arm in subjects}
         total = len(staged) * len(assemblies)
         for index, (task, arm) in enumerate(product(staged, assemblies), start=1):
             emit(progress, "assembling", current=index, total=total, arm=arm, task_id=task.id)
@@ -512,11 +515,14 @@ def plan_claimed(spec: ExperimentSpec, tasks: list[TaskSpec], *, out: Path | Non
                 redact_names=sorted(references),
                 recursion_limit=trial_budget(spec, task).max_steps,
                 salt=salt,
+                **({"source": (subject.source_root(root, arm), subjects[arm])} if subjects else {}),
             )
+            if subjects:
+                previews[arm][task.id] = assemblies[arm][task.id]["subject"]
 
     emit(progress, "comparing")
     diff: list[str] = []
-    comparison = Comparison(differences=patch_difference(spec), order=trial_order(list(digests), spec.trials))
+    comparison = Comparison(kind="source_patch" if subjects else "config", differences=sorted(subjects["control"].targets) if subjects else patch_difference(spec), order=trial_order(list(digests), spec.trials))
     identical = []
     aliased = []
     for task in staged:
@@ -547,6 +553,8 @@ def plan_claimed(spec: ExperimentSpec, tasks: list[TaskSpec], *, out: Path | Non
         spec_sha256=_sha256_json(spec_dump),
         tasks=digests,
         comparison=comparison,
+        subjects=subjects,
+        previews=previews,
         scripts=scripts,
         fingerprints={arm: {task_id: item["fingerprint"] for task_id, item in by_task.items()} for arm, by_task in assemblies.items()},
         trials=spec.trials,

@@ -19,7 +19,7 @@ from pathlib import Path
 from typing import Any, Literal
 
 import yaml
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, field_validator, model_validator
 
 ROOT = Path(__file__).resolve().parents[1]
 SCRIPTS_DIR = ROOT / "scripted"
@@ -213,9 +213,34 @@ def trial_order(tasks: list[str], trials: int) -> list[tuple[str, str, int]]:
     return [(task, arm, rep) for rep in range(1, trials + 1) for task in tasks for arm in (("control", "treatment") if rep % 2 else ("treatment", "control"))]
 
 
+class HarnessRevision(_Model):
+    revision: str = Field(pattern=r"^[a-f0-9]{40}$")
+
+
+class Subject(_Model):
+    harness: HarnessRevision
+
+
+class Patch(_Model):
+    patch: str | None
+
+    @field_validator("patch")
+    @classmethod
+    def relative_material(cls, value: str | None) -> str | None:
+        if value is not None and (not re.fullmatch(r"[A-Za-z0-9_./-]+", value) or any(part in ("", ".", "..") for part in value.split("/"))):
+            raise ValueError("expected a relative patch path")
+        return value
+
+
+class Intervention(_Model):
+    type: Literal["source_patch"]
+    control: Patch
+    treatment: Patch
+
+
 class Comparison(_Model):
     version: Literal[1] = 1
-    kind: Literal["config"] = "config"
+    kind: Literal["config", "source_patch"] = "config"
     differences: list[str] = Field(min_length=1)
     order: list[tuple[str, str, int]] = Field(min_length=2)
 
@@ -233,6 +258,17 @@ class ExperimentSpec(_Model):
     # The one thing this experiment changes, as a config path or a context key.
     # ``plan`` compares it with the difference between the assembled arms.
     declared_lever: str = Field(min_length=1)
+    subject: Subject | None = Field(default=None, exclude_if=lambda v: v is None)
+    intervention: Intervention | None = Field(default=None, exclude_if=lambda v: v is None)
+    _materials: Path | None = PrivateAttr(default=None)
+
+    @model_validator(mode="before")
+    @classmethod
+    def source_defaults(cls, data: Any) -> Any:
+        if isinstance(data, dict) and data.get("intervention") is not None:
+            return {"declared_lever": "source_patch", "arms": {"control": {}, "treatment": {}}, **data}
+        return data
+
     # One entry of ``models:`` in ``config.yaml``. Credentials are environment
     # references such as ``$OPENAI_API_KEY``, never literal values.
     model: dict[str, Any]
@@ -245,6 +281,10 @@ class ExperimentSpec(_Model):
 
     @model_validator(mode="after")
     def _exactly_control_and_treatment(self) -> ExperimentSpec:
+        if (self.subject is None) != (self.intervention is None):
+            raise ValueError("a source intervention requires a pinned subject")
+        if self.intervention and (self.declared_lever != "source_patch" or any(arm.config or arm.context for arm in self.arms.values())):
+            raise ValueError("source comparisons require identical settings and empty arms")
         if set(self.arms) != {"control", "treatment"}:
             raise ValueError("an experiment has exactly the arms 'control' and 'treatment'")
         if "name" not in self.model:
@@ -441,7 +481,10 @@ def load_experiment(path: Path) -> ExperimentSpec:
     """Load an experiment file. The file stem is the experiment name."""
     data = _read_yaml(path)
     data.setdefault("name", path.stem)
-    return ExperimentSpec.model_validate(data)
+    spec = ExperimentSpec.model_validate(data)
+    if spec.intervention:
+        spec._materials = path.absolute().parent
+    return spec
 
 
 def resolve_experiment(name_or_path: str, *, experiments_dir: Path = EXPERIMENTS_DIR) -> Path:

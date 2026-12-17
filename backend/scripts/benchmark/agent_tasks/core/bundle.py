@@ -56,7 +56,8 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
 
-from .spec import Budget, Comparison, TaskSpec, load_task, task_grader_digest, task_input_digest, trial_order
+from .spec import Budget, Comparison, ExperimentSpec, TaskSpec, load_task, task_grader_digest, task_input_digest, trial_order
+from .subject import SUBJECT_FILE, Identity, Receipt, validate_receipt
 
 SCHEMA_VERSION = 2
 
@@ -77,7 +78,7 @@ REPORT_MD_FILE = "report.md"
 
 # The files of a trial directory that a grader reads, and so the files a seal
 # covers. ``user-data/`` is covered through its manifest.
-SEALED_FILES = (TRIAL_FILE, RUNS_FILE, EVENTS_FILE, STATE_FILE, USER_DATA_MANIFEST_FILE, GATEWAY_LOG_FILE)
+SEALED_FILES = (SUBJECT_FILE, TRIAL_FILE, RUNS_FILE, EVENTS_FILE, STATE_FILE, USER_DATA_MANIFEST_FILE, GATEWAY_LOG_FILE)
 
 # The agent sees the thread's user data below this prefix.
 VIRTUAL_USER_DATA = "/mnt/user-data"
@@ -215,10 +216,35 @@ class ExperimentRecord(_Record):
     descriptor_diff: list[str] = Field(default_factory=list)
     started_at: str
 
+    subjects: dict[str, Identity] = Field(default_factory=dict, exclude_if=lambda v: not v)
+    previews: dict[str, dict[str, Receipt]] = Field(default_factory=dict, exclude_if=lambda v: not v)
     comparison: Comparison | None = Field(default=None, exclude_if=lambda value: value is None)
 
     @model_validator(mode="after")
     def complete_design(self) -> ExperimentRecord:
+        if self.comparison and self.comparison.kind == "source_patch":
+            if set(self.subjects) != {"control", "treatment"}:
+                raise ValueError("missing source subjects")
+            left, right = self.subjects["control"], self.subjects["treatment"]
+            if (left.revision, left.baseline, left.host, left.dependencies) != (right.revision, right.baseline, right.host, right.dependencies):
+                raise ValueError("different source baselines or hosts")
+            if left.tree == right.tree or left.targets.keys() != right.targets.keys() or sorted(left.targets) != self.comparison.differences or any(left.targets[k] == right.targets[k] for k in left.targets):
+                raise ValueError("invalid source difference list")
+            definition = ExperimentSpec.model_validate(self.spec)
+            if not definition.subject or not definition.intervention or definition.subject.harness.revision != left.revision:
+                raise ValueError("source baseline mismatch")
+            for arm, subject in self.subjects.items():
+                if (getattr(definition.intervention, arm).patch is None) != (subject.patch is None) or (subject.patch is None) != (subject.tree == subject.baseline):
+                    raise ValueError("inconsistent source patch identity")
+                for task in self.tasks:
+                    preview = self.previews.get(arm, {}).get(task)
+                    if preview is None:
+                        raise ValueError("missing source preview")
+                    validate_receipt(preview, arm, subject)
+                    if preview.settings_sha256 != self.previews["control"][task].settings_sha256:
+                        raise ValueError("source comparisons require the same merged settings")
+        elif self.subjects or self.previews or self.spec.get("intervention"):
+            raise ValueError("source materials without source rule")
         if self.comparison is not None:
             if self.comparison.order != trial_order(list(self.tasks), self.trials):
                 raise ValueError("the paired order does not match the tasks and repetitions")

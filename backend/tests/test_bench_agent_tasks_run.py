@@ -2573,3 +2573,164 @@ def test_read_before_write_pair_keeps_recovery_separate_from_delivery(tmp_path: 
     del data["fingerprints"]["control"]["edit"]
     with pytest.raises(ValueError):
         ExperimentRecord.model_validate(data)
+
+
+def _source_spec(root: Path, *, trials=1, patch=None):
+    revision = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=BACKEND_DIR, text=True).strip()
+    if patch is None:
+        patch = """diff --git a/backend/packages/harness/deerflow/__init__.py b/backend/packages/harness/deerflow/__init__.py
+--- a/backend/packages/harness/deerflow/__init__.py
++++ b/backend/packages/harness/deerflow/__init__.py
+@@ -0,0 +1 @@
++SYNTHETIC_TAG = 1
+diff --git a/backend/packages/harness/deerflow/tui/__init__.py b/backend/packages/harness/deerflow/tui/__init__.py
+--- a/backend/packages/harness/deerflow/tui/__init__.py
++++ b/backend/packages/harness/deerflow/tui/__init__.py
+@@ -1 +1,2 @@
+ \"\"\"DeerFlow terminal workbench (TUI), embedded over DeerFlowClient.\"\"\"
++SYNTHETIC_TAG = 1
+"""
+    (root / "change.patch").write_text(patch, encoding="utf-8", newline="\n")
+    data = {"model": SCRIPTED, "trials": trials, "tasks": ["deliver-csv-summary"], "subject": {"harness": {"revision": revision}}, "intervention": {"type": "source_patch", "control": {"patch": None}, "treatment": {"patch": "change.patch"}}}
+    path = root / "source.yaml"
+    path.write_text(yaml.safe_dump(data), encoding="utf-8", newline="\n")
+    return load_experiment(path)
+
+
+def test_source_pair_pins_actual_imports_in_both_orders(tmp_path: Path):
+    spec = _source_spec(tmp_path, trials=2)
+    out = tmp_path / "out"
+    records = run_experiment(spec, load_tasks(spec.tasks), out=out)
+    assert [r.arm for r in records] == ["control", "treatment", "treatment", "control"]
+    assert [r.status for r in records] == ["completed"] * 4
+    assert len({r.assembly_fingerprint for r in records}) == 1
+    plan = read_experiment(out)
+    assert plan.subjects["control"].tree != plan.subjects["treatment"].tree
+    for bundle in iter_trials(out):
+        arm = bundle.record.arm
+        receipt = read_json(bundle.directory / "subject.json")
+        assert receipt["loaded"]["__init__.py"] == plan.subjects[arm].targets["__init__.py"]
+        assert receipt["origins"]["deerflow"] == f"staged/subjects/{arm}/deerflow"
+        assert receipt["unloaded"] == ["tui/__init__.py"]
+        assert verify_seal(out, bundle.directory, plan) is None
+    assert [g.passed for g in grade_output(out)] == [True] * 4
+    assert build_report(out)["paired"]["pairs"] == 2
+    from scripts.benchmark.agent_tasks.core.subject import validate_receipt
+
+    preview = plan.previews["control"][spec.tasks[0]]
+    drifted = preview.model_copy(update={"settings_sha256": "0" * 64})
+    with pytest.raises(ValueError, match="configuration differs"):
+        validate_receipt(drifted, "control", plan.subjects["control"], preview)
+    damaged = tmp_path / "copy"
+    shutil.copytree(out, damaged, ignore=shutil.ignore_patterns("grades.jsonl", "report.*", "subjects"))
+    control = trial_dir(damaged, spec.tasks[0], "control", 1)
+    treatment = trial_dir(damaged, spec.tasks[0], "treatment", 1)
+    shutil.copyfile(control / "subject.json", treatment / "subject.json")
+    assert "subject.json" in verify_seal(damaged, treatment, plan)
+    seal_trial(damaged, treatment)
+    assert any("subject_mismatch" in grade.flags for grade in grade_output(damaged))
+    assert build_report(damaged)["paired"]["pairs"] == 1
+
+
+def test_source_snapshot_drift_and_wrong_editable_import(tmp_path: Path, monkeypatch):
+    from scripts.benchmark.agent_tasks.core import subject
+
+    spec = _source_spec(tmp_path)
+    identities = subject.prepare(spec, tmp_path)
+    root = subject.source_root(tmp_path, "treatment")
+    identity = identities["treatment"]
+    subject.verify_materials(root, identity)
+    with pytest.raises(ValueError, match="outside snapshot"):
+        worker.subject_receipt(root, identity, tmp_path)
+    with monkeypatch.context() as scoped:
+        scoped.setattr(subject, "dependencies", lambda: "wrong")
+        with pytest.raises(ValueError, match="dependency drift"):
+            subject.verify_materials(root, identity)
+    (root / "deerflow/__init__.py").write_bytes(b"")
+    with pytest.raises(ValueError, match="snapshot drift"):
+        subject.verify_materials(root, identity)
+
+
+@pytest.mark.parametrize("target", ["backend/app/gateway/app.py", "backend/scripts/benchmark/agent_tasks/core/grade.py", "backend/uv.lock", "backend/packages/harness/deerflow/../../escape.py"])
+def test_source_patch_scope_fails_before_assembly(tmp_path: Path, target):
+    patch = f"diff --git a/{target} b/{target}\n--- a/{target}\n+++ b/{target}\n@@ -1 +1 @@\n-x\n+y\n"
+    spec = _source_spec(tmp_path, patch=patch)
+    with pytest.raises(ValueError, match="outside approved"):
+        plan_experiment(spec, load_tasks(spec.tasks), out=tmp_path / "refused")
+    assert not (tmp_path / "refused" / "experiment.json").exists()
+
+
+def test_source_rejects_identical_materials_and_mixed_arms(tmp_path: Path):
+    from scripts.benchmark.agent_tasks.core import subject
+
+    spec = _source_spec(tmp_path)
+    raw = spec.model_dump()
+    raw["arms"]["control"]["config"] = {"plugins": ["unapproved"]}
+    with pytest.raises(ValueError, match="empty arms"):
+        ExperimentSpec.model_validate(raw)
+    spec.intervention.control.patch = "change.patch"
+    with pytest.raises(ValueError, match="identical Harness"):
+        subject.prepare(spec, tmp_path / "same")
+    spec.intervention.control.patch = None
+    (tmp_path / "change.patch").write_bytes(b"")
+    with pytest.raises(ValueError, match="empty source patch"):
+        subject.prepare(spec, tmp_path / "empty")
+    with pytest.raises(ValueError, match="relative patch path"):
+        ExperimentSpec.model_validate(spec.model_dump() | {"intervention": spec.intervention.model_dump() | {"treatment": {"patch": "../foreign.patch"}}})
+
+
+def test_source_working_tree_drift_and_link_escape(tmp_path: Path, monkeypatch):
+    from scripts.benchmark.agent_tasks.core import subject
+
+    spec = _source_spec(tmp_path)
+    identity = subject.prepare(spec, tmp_path)["control"]
+    root = subject.source_root(tmp_path, "control")
+    with monkeypatch.context() as scoped:
+        checkout = tmp_path / "checkout"
+        package = checkout / "packages/harness/deerflow"
+        package.mkdir(parents=True)
+        (package / "__init__.py").write_bytes(b"# changed\n")
+        scoped.setattr(subject, "BACKEND", checkout)
+        with pytest.raises(ValueError, match="working Harness drift"):
+            subject.verify_materials(root, identity)
+    symlink_or_skip(root / "deerflow" / "escape.py", tmp_path / "change.patch")
+    with pytest.raises(ValueError, match="linked source"):
+        subject.verify_materials(root, identity)
+
+
+def test_source_trial_import_failure_is_sealed_and_excluded(tmp_path: Path):
+    patch = """diff --git a/backend/packages/harness/deerflow/__init__.py b/backend/packages/harness/deerflow/__init__.py
+--- a/backend/packages/harness/deerflow/__init__.py
++++ b/backend/packages/harness/deerflow/__init__.py
+@@ -0,0 +1,3 @@
++import sys
++if "trial" in sys.argv:
++    raise ImportError("synthetic trial import failure")
+"""
+    spec = _source_spec(tmp_path, patch=patch)
+    out = tmp_path / "out"
+    control, treatment = run_experiment(spec, load_tasks(spec.tasks), out=out)
+    assert control.status == "completed"
+    assert treatment.status == "harness_error"
+    assert treatment.error.type == "ImportError"
+    assert "synthetic trial import failure" in treatment.error.message
+    directory = trial_dir(out, treatment.task_id, treatment.arm, 1)
+    assert verify_seal(out, directory, read_experiment(out)) is None
+    assert grade_output(out)[1].passed is None
+    assert build_report(out)["paired"]["pairs"] == 0
+
+
+def test_source_settings_pin_includes_fields_absent_from_assembly(tmp_path: Path):
+    spec = _source_spec(tmp_path)
+    task = load_tasks(spec.tasks)[0]
+    inputs = {"context": trial_context(task, spec.arms["control"])}
+    digests = []
+    for name, delay in [("left", 3000), ("right", 3000), ("drift", 6000)]:
+        directory = tmp_path / name
+        home = directory / worker.HOME_DIR
+        config = trial_config(spec, task, spec.arms["control"], home)
+        config["llm_call"] = {"retry_base_delay_ms": delay}
+        prepare_home(home, config)
+        (directory / worker.INPUT_FILE).write_bytes(json.dumps(inputs).encode())
+        digests.append(worker.settings_digest(directory))
+    assert digests[0] == digests[1] != digests[2]

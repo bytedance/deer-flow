@@ -33,6 +33,8 @@ from ..core.bundle import (
 )
 from ..core.config import BACKEND_DIR, redact, redaction_values
 from ..core.spec import Budget
+from ..core.subject import SUBJECT_FILE, Identity
+from . import worker
 from .assembly import Captured, assemble_main, assembly_fingerprint, assembly_verdict, capture_descriptors, check_pins, descriptor_dict, write_assembly
 from .gateway import Gateway, TrialProgress, run_turns, upload_seeds
 from .worker import BUDGET_FROM_RUN_ENV, INPUT_FILE, inject_fault, now_utc
@@ -98,6 +100,8 @@ def _trial_main(directory: Path) -> int:
 
     try:
         inject_fault("setup")
+        if "source" in inputs:
+            worker.check_launch(Path(inputs["source"]))
         captured = capture_descriptors()
         from starlette.testclient import TestClient
 
@@ -127,6 +131,12 @@ def _trial_main(directory: Path) -> int:
     except Exception as exc:
         fail(exc)
 
+    if "source" in inputs and status != "harness_error":
+        try:
+            receipt = worker.subject_receipt(Path(inputs["source"]), Identity.model_validate(inputs["identity"]), directory)
+            write_json(directory / SUBJECT_FILE, receipt)
+        except Exception as exc:
+            fail(exc)
     planned = inputs.get("planned_fingerprint")
     lead = [redact(descriptor_dict(descriptor), values) for descriptor in captured.lead]
     write_assembly(directory, lead, [redact(descriptor_dict(descriptor), values) for descriptor in captured.subagents], planned)

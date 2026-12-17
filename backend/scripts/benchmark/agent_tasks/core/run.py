@@ -61,6 +61,8 @@ def run_experiment(
     records = []
     trials = schedule(spec, tasks)
     for order, (task, arm, rep) in enumerate(trials):
+        if experiment.subjects and (spec.model_dump(mode="json") != experiment.spec or read_experiment(out) != experiment):
+            raise ValueError("source comparison definition or plan drift")
         try:
             staged = load_staged_task(out, task.id, experiment)
         except ValueError as error:

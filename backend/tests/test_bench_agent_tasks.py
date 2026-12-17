@@ -82,7 +82,7 @@ EXPERIMENT = {
 def test_imports_follow_the_execution_layers_even_inside_functions():
     root = Path(core.__file__).parents[1]
     package = "scripts.benchmark.agent_tasks"
-    contracts = {"core.spec", "core.config", "core.bundle", "core.progress"}
+    contracts = {"core.spec", "core.subject", "core.config", "core.bundle", "core.progress"}
     forwarders = {
         "bundle": {"core.bundle"},
         "checks": {"core.checks", "core.grade"},

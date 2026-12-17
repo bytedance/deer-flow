@@ -15,3 +15,42 @@ In the synthetic editing check, both arms write a draft, attempt a blind
 overwrite, read the file and submit the final revision. Compare the
 `deerflow_write_block` receipts in the tool messages separately from delivery
 and final bytes. Successful recovery can leave identical correct files.
+
+## Trusted local source comparisons
+
+Keep the usual model, tasks and trials. Replace the lever and arms with a
+pinned local revision and one reviewed intervention. The patch is relative to
+the experiment YAML. Use a full commit ID whose Harness tree matches the
+checkout. This example uses the offline scripted model.
+
+```yaml
+name: synthetic-source
+model: {name: scripted, model: scripted, use: "scripts.benchmark.agent_tasks.scripted_model:ScriptedChatModel"}
+tasks: [deliver-csv-summary]
+trials: 2
+subject:
+  harness: {revision: 3ee9d0e0945d736749dbbb97a450abeea0d9bd43}
+intervention:
+  type: source_patch
+  control: {patch: null}
+  treatment: {patch: patches/reviewed.patch}
+```
+
+Supply a standard repository-relative Git diff editing existing Python
+modules under `backend/packages/harness/deerflow/`. The benchmark reads
+local Git objects and applies each patch inside its own staged tree. Both
+arms share the Gateway, extension API, evaluator, settings and dependencies.
+The comparison requires different resulting module contents. It permits
+matching assemblies. Each Trial must match its own planned assembly.
+
+Plan records the tree, patch and host digests and the preview imports.
+Each Trial seals a separate `subject.json` with observed module locations,
+content digests and unloaded targets. Loading a module cannot establish that
+a particular branch ran. Grade checks the receipt offline. Keep the complete
+directory private. The workers execute Python with local privileges. Review
+all materials first. Hashes detect drift and do not sandbox untrusted code.
+
+`settings_sha256` covers the written configuration and run context, before
+secret expansion. The worker checks and normalizes only the pinned SQLite
+and skills paths. Both previews must agree. The parent and Grade compare
+each Trial with its own preview, independently of descriptor equality.

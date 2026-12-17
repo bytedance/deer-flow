@@ -48,6 +48,7 @@ from ..core.bundle import (
 from ..core.config import KILL_GRACE_SECONDS, env_references, isolated_env, prepare_home, redact, redact_text, redact_tree, redaction_values, trial_budget, trial_config, trial_context, trial_model_name
 from ..core.progress import Phase, ProgressCallback, emit
 from ..core.spec import ExperimentSpec, TaskSpec
+from ..core.subject import SUBJECT_FILE, Receipt, source_root, validate_receipt
 from . import worker
 from .scripted_model import SCRIPT_ENV
 from .worker import HOME_DIR, INPUT_FILE, PROGRESS_FILE, now_utc
@@ -153,6 +154,7 @@ def run_trial(
     write_json(
         directory / INPUT_FILE,
         {
+            **({"source": str(source_root(out, arm)), "identity": experiment.subjects[arm].model_dump(mode="json")} if experiment.subjects else {}),
             "experiment": spec.name,
             "execution_id": experiment.execution_id,
             "task_id": task.id,
@@ -173,6 +175,8 @@ def run_trial(
         },
     )
     env = isolated_env(paths, references=references, extra={**({SCRIPT_ENV: str(script)} if script else {}), **(extra_env or {})})
+    if experiment.subjects:
+        worker.launch_subject(env, source_root(out, arm), experiment.subjects[arm])
     killed = False
     interrupted = False
     returncode: int | None = None
@@ -352,6 +356,12 @@ def _finish(out: Path, directory: Path, values: dict[str, str], record: TrialRec
     after redaction and redacted in memory, and the seal comes last: nothing
     writes into the directory after it.
     """
+    experiment = read_experiment(out)
+    if experiment and experiment.subjects and record.status != "harness_error":
+        try:
+            validate_receipt(Receipt.model_validate(read_json(directory / SUBJECT_FILE)), record.arm, experiment.subjects[record.arm], experiment.previews[record.arm][record.task_id])
+        except (ValueError, OSError, KeyError):
+            record = record.model_copy(update={"status": "harness_error", "error": TrialError(phase="collect", type="SubjectMismatch", message="missing or incorrect source receipt")})
     touched = redact_tree(directory, values)
     user_data = directory / USER_DATA_DIR
     if any(user_data in path.parents for path in touched) and user_data.is_dir() and not user_data.is_symlink():

@@ -204,6 +204,8 @@ def baseline_config(model: Mapping[str, Any], home: Path) -> dict[str, Any]:
 
 
 def trial_config(spec: ExperimentSpec, task: TaskSpec, arm: ArmSpec, home: Path) -> dict[str, Any]:
+    if spec.intervention and (arm.config or arm.context):
+        raise ValueError("source comparisons cannot override arm settings")
     baseline = baseline_config(spec.model, home)
     merged = deep_merge(deep_merge(baseline, task.config), arm.config)
     check_owned(merged, baseline)

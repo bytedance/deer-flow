@@ -43,6 +43,7 @@ from .grade_summary import PLANNED_ARMS, GradeSummary, summarize_grades
 from .metrics import extract_metrics_from_data, valid_cache_read
 from .progress import ProgressCallback, emit
 from .spec import TASKS_DIR, TaskSpec, is_task_id, load_task, stage_task, task_grader_digest, task_input_digest
+from .subject import SUBJECT_FILE, Receipt, validate_receipt
 from .triage import check_blocked, triage_trial
 
 
@@ -511,6 +512,11 @@ def _verified_record(bundle: TrialBundle, experiment: ExperimentRecord | None) -
     mismatch = _check_trial_identity(record, dir_task=task, dir_arm=arm, dir_rep=rep, experiment=experiment)
     if mismatch:
         return _error_grade(bundle, f"evidence mismatch: {mismatch}", "evidence_mismatch", *flags, experiment=name, record=record)
+    if experiment and experiment.subjects and record.status != "harness_error":
+        try:
+            validate_receipt(Receipt.model_validate(read_json(bundle.directory / SUBJECT_FILE)), arm, experiment.subjects[arm], experiment.previews[arm][task])
+        except (ValueError, OSError, KeyError):
+            return _error_grade(bundle, "missing or incorrect source receipt", "subject_mismatch", *flags, record=record)
     if experiment and record.status == "completed":
         planned = experiment.fingerprints.get(arm, {}).get(task)
         if planned is not None and record.assembly_fingerprint != planned:

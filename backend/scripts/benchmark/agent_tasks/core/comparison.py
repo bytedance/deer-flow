@@ -68,6 +68,10 @@ def check_lever(spec: ExperimentSpec) -> None:
     too, so it is a stray difference. The lever must change in one place,
     config or context, not in both.
     """
+    if spec.intervention:
+        if not spec.subject or any(arm.config or arm.context for arm in spec.arms.values()):
+            raise PlanRefused("invalid source comparison settings")
+        return
     lever = spec.declared_lever
     key = lever.removeprefix("context.")
     lever_path = tuple(key.split("."))
@@ -93,6 +97,10 @@ def check_lever(spec: ExperimentSpec) -> None:
 
 def pair_reason(rule: Comparison | None, control: str | None, treatment: str | None, *, resolved: tuple[str, str] | None = None) -> str | None:
     """Old, unversioned archives use the original configuration rule."""
+    if rule and rule.kind == "source_patch":
+        # The plan validator requires distinct snapshot identities. A patch
+        # may change the descriptor, but need not do so.
+        return None
     if control and control == treatment:
         return "identical_assembly"
     if resolved and resolved[0] == resolved[1]:

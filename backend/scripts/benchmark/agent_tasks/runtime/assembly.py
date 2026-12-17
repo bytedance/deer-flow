@@ -18,6 +18,7 @@ from ..core.bundle import (
 )
 from ..core.config import env_references, isolated_env, prepare_home, redact, redact_text, redaction_values
 from ..core.spec import MAX_STEPS
+from ..core.subject import Identity, Receipt, validate_receipt
 from . import worker
 from .gateway import Gateway, wait_terminal
 from .worker import HOME_DIR, INPUT_FILE
@@ -174,6 +175,8 @@ def assemble_main(directory: Path) -> int:
     """
     inputs = read_json(directory / INPUT_FILE)
     values = redaction_values(inputs.get("redact_names") or [])
+    if "source" in inputs:
+        worker.check_launch(Path(inputs["source"]))
     captured = capture_descriptors(stop=True)
     descriptors = captured.lead
     from starlette.testclient import TestClient
@@ -197,7 +200,10 @@ def assemble_main(directory: Path) -> int:
     # The resolved descriptor, salted with a value only the plan process holds, so ``plan`` can tell two names for one value from two values.
     salt = os.environ.get(COMPARE_SALT_ENV, "")
     resolved = hashlib.sha256(f"{salt}\0{assembly_fingerprint(raw)}".encode()).hexdigest() if salt else None
-    write_json(directory / ASSEMBLY_FILE, {"fingerprint": assembly_fingerprint(descriptor), "descriptor": descriptor, "resolved": resolved})
+    result = {"fingerprint": assembly_fingerprint(descriptor), "descriptor": descriptor, "resolved": resolved}
+    if "source" in inputs:
+        result["subject"] = worker.subject_receipt(Path(inputs["source"]), Identity.model_validate(inputs["identity"]), directory).model_dump(mode="json")
+    write_json(directory / ASSEMBLY_FILE, result)
     return 0
 
 
@@ -211,6 +217,7 @@ def assemble_in_subprocess(
     redact_names: list[str] | None = None,
     recursion_limit: int = MAX_STEPS,
     salt: str | None = None,
+    source: tuple[Path, Identity] | None = None,
 ) -> dict[str, Any]:
     """Assemble one arm in a fresh process whose home is ``directory/home``.
 
@@ -223,12 +230,17 @@ def assemble_in_subprocess(
     directory.mkdir(parents=True, exist_ok=True)
     paths = prepare_home(directory / HOME_DIR, config)
     names = sorted(env_references(config) | set(redact_names or ()))
-    write_json(directory / INPUT_FILE, {"context": context, "text": text, "timeout": timeout, "redact_names": names, "recursion_limit": recursion_limit})
+    env = isolated_env(paths, references=env_references(config), extra={COMPARE_SALT_ENV: salt} if salt else None)
+    inputs = {"context": context, "text": text, "timeout": timeout, "redact_names": names, "recursion_limit": recursion_limit}
+    if source:
+        worker.launch_subject(env, *source)
+        inputs.update(source=str(source[0]), identity=source[1].model_dump(mode="json"))
+    write_json(directory / INPUT_FILE, inputs)
     try:
         result = subprocess.run(
             worker.module_command("assemble", str(directory)),
             cwd=paths["home"],
-            env=isolated_env(paths, references=env_references(config), extra={COMPARE_SALT_ENV: salt} if salt else None),
+            env=env,
             capture_output=True,
             text=True,
             timeout=timeout + 60,
@@ -238,4 +250,7 @@ def assemble_in_subprocess(
     if result.returncode != 0 or not (directory / ASSEMBLY_FILE).is_file():
         tail = "\n".join((result.stdout + result.stderr).strip().splitlines()[-30:])
         raise RuntimeError(redact_text(f"assembling the agent failed with exit code {result.returncode}:\n{tail}", redaction_values(names)))
-    return read_json(directory / ASSEMBLY_FILE)
+    data = read_json(directory / ASSEMBLY_FILE)
+    if source:
+        validate_receipt(Receipt.model_validate(data["subject"]), source[0].name, source[1])
+    return data
