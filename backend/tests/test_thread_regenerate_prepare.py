@@ -1353,6 +1353,15 @@ def test_edit_prepare_keeps_worker_labels_wrapped_in_markdown(wrapper):
     ]
 
 
+def test_edit_prepare_skips_long_marker_runs_and_keeps_wrapped_mentions():
+    markers = "*" * 4096
+    prefix = f"{markers} word{markers}@Build，{markers}_"
+    source = {"worker_references": [{"task_id": "build", "title": "Build"}], "skill_references": ["skill-a"]}
+    edited = _edited_kwargs("@Build @skill-a", source, f"{prefix}@Build_{markers} and ~~@skill-a~~")
+    assert edited["worker_references"] == [{"task_id": "build", "title": "Build", "mention_spans": [{"start": len(prefix), "end": len(prefix) + 6}]}]
+    assert edited["skill_references"] == ["skill-a"]
+
+
 def test_unchanged_edit_keeps_an_authored_worker_span_without_a_left_boundary():
     reference = {"task_id": "build", "title": "Build", "mention_spans": [{"start": 3, "end": 9}]}
     human = HumanMessage(content="Ask@Build, or quote @Build", additional_kwargs={"worker_references": [reference]})
