@@ -2987,3 +2987,129 @@ def test_context_budget_levels_pin_the_same_input_and_one_reserve():
     changed["arms"]["treatment"]["config"]["tool_search"] = {"enabled": True}
     with pytest.raises(ValueError, match="identical settings"):
         ExperimentSpec.model_validate(changed)
+
+
+def test_archive_consumes_one_plan_and_appends_two_grades_and_reports(tmp_path: Path, monkeypatch):
+    from scripts.benchmark.agent_tasks.core.archive import _fingerprint
+
+    root = tmp_path / "batches"
+
+    def entries():
+        return read_json(root / "index.json")["entries"]
+
+    assert cli_main(["plan", "smoke", "--archive", str(root), "--batch", "pilot", "--json"]) == 0
+    version = entries()[-1]
+    design = root / "designs" / version["id"]
+    out = root / "runs" / design.name
+    monkeypatch.setattr(assembly_module, "assemble_in_subprocess", lambda *a, **k: pytest.fail("the design was rebuilt"))
+    run = ["run", "smoke", "--from-plan", str(design), "--json"]
+    assert cli_main(run) == 0
+    assert entries()[-1]["completed"] == 2 and entries()[-1]["batch"] == "pilot"
+    assert read_experiment(out) == read_experiment(design)
+    assert entries()[-1]["execution_id"] == version["execution_id"]
+    before = _fingerprint(out)
+    monkeypatch.setattr(process_module, "run_trial", lambda *a, **k: pytest.fail("unexpected worker"))
+    assert cli_main(run) == 2 and "already been executed" in entries()[-1]["reason"]
+    assert cli_main(["grade", str(out)]) == 2
+    paths = []
+    for override in ([], ["--tasks", str(staged_tasks_dir(design))]):
+        assert cli_main(["grade", str(out), "--archive", str(root), *override]) == 0
+        grade = entries()[-1]["grade"]
+        assert cli_main(["report", str(out), "--archive", str(root), "--grade-id", grade]) == 0
+        report = entries()[-1]
+        assert report["pairs"] == report["cost_pairs"] == 1
+        paths.append((root / "grades" / grade, root / "reports" / report["id"]))
+    assert paths[0] != paths[1]
+    for grades, reports in paths:
+        assert (grades / "grades.jsonl").is_file() and (reports / "report.md").is_file()
+        ref = read_json(reports / "report.json")["archive"]
+        assert ref["grade"] == grades.name and ref["report"] == reports.name
+        assert ref["evidence_sha256"] == before and ref["batch"] == "pilot"
+    index = read_json(root / "index.json")
+    assert index["selected"] == {design.name: {"grade": grade, "report": report["id"]}}
+    assert _fingerprint(out) == before and not (out / "grades.jsonl").exists()
+    assert cli_main(["report", str(out), "--archive", str(root), "--grade-id", "../bad"]) == 2
+    (paths[1][0] / "grades.jsonl").write_bytes(b"")
+    assert cli_main(["report", str(out), "--archive", str(root), "--grade-id", grade]) == 2
+    assert read_json(root / "index.json")["selected"] == index["selected"]
+
+
+@pytest.mark.parametrize("mutation", ["code", "definition", "staged"])
+def test_archive_refuses_drift_before_any_trial(tmp_path: Path, monkeypatch, mutation):
+    _fake_assembly(monkeypatch)
+    root = tmp_path / "archive"
+    path = tmp_path / "smoke.yaml"
+    shutil.copyfile(resolve_experiment("smoke"), path)
+    assert cli_main(["plan", str(path), "--archive", str(root), "--batch", "formal"]) == 0
+    design = next((root / "designs").iterdir())
+    if mutation == "code":
+        monkeypatch.setattr(plan_module, "execution_code", lambda: {"host": "different"})
+    elif mutation == "definition":
+        path.write_bytes(path.read_bytes() + b"\n# changed\n")
+    else:
+        (staged_tasks_dir(design) / "deliver-csv-summary/task.yaml").write_bytes(b"{}")
+    monkeypatch.setattr(process_module, "run_trial", lambda *a, **k: pytest.fail("drift reached a worker"))
+    assert cli_main(["run", str(path), "--from-plan", str(design)]) == 2
+    assert not list((root / "runs").iterdir())
+
+
+def test_archive_validation_plan_failures_are_private_and_skip_all_dependants(tmp_path: Path, monkeypatch):
+    root = tmp_path / "archive"
+    _fake_assembly(monkeypatch)
+    args = ["pipeline", "smoke", "--archive", str(root), "--batch", "smoke", "--json"]
+    with monkeypatch.context() as patch:
+        patch.setattr("scripts.benchmark.agent_tasks.core.archive.validate_task", lambda task: ["secret-validation-text"])
+        assert cli_main(args) == 2
+
+    def refused(*args, **kwargs):
+        raise ValueError("secret-assembly-text")
+
+    monkeypatch.setattr(assembly_module, "assemble_in_subprocess", refused)
+    assert cli_main(args) == 2
+    rows = read_json(root / "index.json")["entries"]
+    assert [row["status"] for row in rows] == ["failed"] + ["skipped"] * 4 + ["complete", "failed"] + ["skipped"] * 3
+    for row in rows:
+        directory = root / "events" / row["id"]
+        assert row["started"] <= row["ended"] and row["command"]
+        assert read_json(directory / "event.json") == row
+        assert (directory / "stdout").is_file() and (directory / "stderr").is_file()
+    assert not any(b"secret-" in f.read_bytes() for f in (root / "events").rglob("*") if f.is_file())
+
+
+@pytest.mark.parametrize("stop,exit_code", [("interrupt", 130), ("partial", 1)])
+def test_archive_preserves_partial_evidence_and_isolates_batches(tmp_path: Path, monkeypatch, stop, exit_code):
+    _fake_assembly(monkeypatch)
+    root = tmp_path / "archive"
+
+    def fake(spec, task, arm, rep, *, order, out, planned_fingerprint, **kwargs):
+        if order and stop == "interrupt":
+            raise KeyboardInterrupt
+        directory = synthetic.write_trial(out, experiment=spec.name, task_id=task.id, arm=arm, rep=rep, order=order, fingerprint=planned_fingerprint, status="completed" if order == 0 else "timeout")
+        return TrialBundle(directory).record
+
+    monkeypatch.setattr(process_module, "run_trial", fake)
+    for batch in ["smoke", "pilot", "formal"]:
+        assert cli_main(["pipeline", "smoke", "--archive", str(root), "--batch", batch]) == exit_code
+        rows = read_json(root / "index.json")["entries"][-5:]
+        assert [r["batch"] for r in rows] == [batch] * 5
+        assert rows[2]["status"] == ("interrupted" if stop == "interrupt" else "partial")
+        assert rows[2]["completed"] == 1 and rows[2]["recorded"] == (1 if stop == "interrupt" else 2)
+        assert all(r["status"] == "skipped" for r in rows[3:])
+        out = root / "runs" / rows[2]["run"]
+        assert cli_main(["grade", str(out), "--archive", str(root)]) == 0
+    assert len(list((root / "runs").iterdir())) == 3
+
+
+def test_frozen_archive_never_infers_live_permission_from_formal_batch(tmp_path: Path, monkeypatch):
+    _fake_assembly(monkeypatch)
+    model = {"name": "external", "use": "langchain_openai:ChatOpenAI", "model": "offline-test-only"}
+    spec = _spec(model=model, tasks=["deliver-csv-summary"])
+    path = tmp_path / "review.yaml"
+    path.write_bytes(yaml.safe_dump(spec.model_dump()).encode())
+    root = tmp_path / "archive"
+    assert cli_main(["plan", str(path), "--archive", str(root), "--batch", "formal"]) == 0
+    design = next((root / "designs").iterdir())
+    monkeypatch.setattr(process_module, "run_trial", lambda *a, **k: pytest.fail("a live call was attempted"))
+    assert cli_main(["run", str(path), "--from-plan", str(design)]) == 2
+    assert "--live" in read_json(root / "index.json")["entries"][-1]["reason"]
+    assert not list((root / "runs").iterdir())

@@ -600,3 +600,35 @@ def plan_claimed(spec: ExperimentSpec, tasks: list[TaskSpec], *, out: Path | Non
         # never rewritten.
         redact_tree(out, values, skip=[out / STAGED_DIR])
     return record
+
+
+def execution_code() -> dict[str, str]:
+    """Content and dependency pins for a separately confirmed execution."""
+    return {
+        "host": subject.host_identity(),
+        "harness": _sha256_json(subject.tree(BACKEND_DIR / "packages/harness/deerflow")),
+        "dependencies": subject.dependencies(),
+    }
+
+
+def check_frozen_plan(out: Path, record: ExperimentRecord, spec: ExperimentSpec, tasks: list[TaskSpec], *, live: bool) -> None:
+    """Refuse drift before claiming the run or starting a single worker."""
+    if not record.batch or not record.comparison or spec.model_dump(mode="json") != record.spec or list(record.tasks) != [t.id for t in tasks]:
+        raise PlanRefused("definition or selection drift")
+    check_experiment(spec, tasks, require_scripted=not live)
+    check_scripts(spec, tasks, SCRIPTS_DIR)
+    resolved = plan_evidence(spec, tasks)
+    if resolved != (record.evidence_plan or EvidencePlan()):
+        raise PlanRefused("observer drift")
+    for task in tasks:
+        if record.tasks[task.id] != TaskDigests(input=task_input_digest(task), grader=task_grader_digest(task)):
+            raise PlanRefused("task or evaluator drift")
+        if task.id in record.scripts and file_sha256(script_path(task, SCRIPTS_DIR)) != record.scripts[task.id]:
+            raise PlanRefused("script drift")
+    for arm, identity in record.subjects.items():
+        subject.verify_materials(subject.source_root(out, arm), identity)
+        patch = getattr(spec.intervention, arm).patch
+        if patch:
+            path = spec._materials / patch
+            if path.is_symlink() or not path.resolve().is_relative_to(spec._materials.resolve()) or file_sha256(path) != identity.patch:
+                raise PlanRefused("patch drift")

@@ -115,3 +115,53 @@ digests against calibration, the two human turns in the stored state,
 and the observed counts against the scripted ledger. The ledger estimates
 are useful for checking the request shape. They cannot establish real
 provider billing.
+
+## Versioned execution batches
+
+Choose a private archive directory outside the checkout. From `backend/`,
+the following command validates the selected tasks, freezes one plan, runs
+it once, grades the recorded trials and publishes a report.
+
+```sh
+PYTHONPATH=. uv run python -m scripts.benchmark.agent_tasks pipeline smoke --batch smoke --archive "$ARCHIVE" --json
+```
+
+Each invocation creates a new design and execution. Choose `smoke`, `pilot`
+or `formal` explicitly. They have independent inputs, run IDs and reports.
+Batch names describe intent. They do not change the selected task IDs,
+repetition count or model. A provider run still requires explicit `--live`
+for that invocation. Use the test adapter with `pipeline` for the scripted
+observer cases. It always refuses live execution.
+
+To review a plan before starting its workers, use these commands instead.
+Read the design ID from the plan event. Use the grade ID printed by grade
+when producing a report.
+
+```sh
+PYTHONPATH=. uv run python -m scripts.benchmark.agent_tasks plan smoke --batch pilot --archive "$ARCHIVE"
+PYTHONPATH=. uv run python -m scripts.benchmark.agent_tasks run smoke --from-plan "$ARCHIVE/designs/$DESIGN_ID"
+PYTHONPATH=. uv run python -m scripts.benchmark.agent_tasks grade "$ARCHIVE/runs/$DESIGN_ID" --archive "$ARCHIVE"
+PYTHONPATH=. uv run python -m scripts.benchmark.agent_tasks report "$ARCHIVE/runs/$DESIGN_ID" --archive "$ARCHIVE" --grade-id "$GRADE_ID"
+```
+
+A frozen design owns the execution ID in its experiment record. Its Run
+directory uses the design ID for the one-time claim. Run checks the original
+definition, staged materials, current tasks and scripts, observer identity,
+code and installed versions before execution. Drift requires a new plan.
+A second invocation cannot resume or replace a consumed design.
+
+Run Grade again with the same explicit Run path to create a new version.
+Use `--tasks DIR` for a reviewed grader correction. The archive retains
+that grader separately. The new Report must name the resulting Grade.
+`index.json` and `index.md` select the most recent successful report per
+Run and retain earlier event references. Keep additional analysis in
+`analysis/` and human findings in `conclusions/`.
+
+Each stage records its command with private paths replaced, UTC times,
+status, exit code and summary streams under `events/`. Skipped stages
+have a reason and no process exit code. An interrupted or partly executed
+batch retains its trials. Inspect the event before explicitly grading those
+records. The archive admits one writer. Keep it local and trusted. Digest
+checks detect drift and provide no protection against an operator replacing
+the entire archive. The original flat commands continue to use their
+original output layout.

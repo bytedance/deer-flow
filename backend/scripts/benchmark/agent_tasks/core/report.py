@@ -898,7 +898,7 @@ def _unclassified_rows(grades: list[GradeRecord], bundles: dict[_Key, TrialBundl
     return rows
 
 
-def build_report(out: Path, *, progress: ProgressCallback | None = None) -> dict[str, Any]:
+def build_report(out: Path, *, progress: ProgressCallback | None = None, grade_dir: Path | None = None, destination: Path | None = None, archive_ref: dict[str, str] | None = None) -> dict[str, Any]:
     """Read ``grades.jsonl``, write ``report.json`` and ``report.md``, and return the report dict.
 
     ``progress`` receives a ``ProgressEvent`` at each step, in this order:
@@ -909,11 +909,13 @@ def build_report(out: Path, *, progress: ProgressCallback | None = None) -> dict
     emit(progress, "report_reading")
     # An unreadable experiment.json stops the command and writes nothing.
     experiment_record = read_experiment(out)
-    grades_path = out / GRADES_FILE
+    if experiment_record and experiment_record.batch and (grade_dir is None or destination is None):
+        raise ValueError("use report RUN --archive ROOT --grade-id ID for versioned evidence")
+    grades_path = (grade_dir or out) / GRADES_FILE
     if not grades_path.is_file():
         raise ValueError(f"grades file not found: {grades_path}")
 
-    all_grades = read_grades(out)
+    all_grades = read_grades(grade_dir or out)
     has_experiment_file = experiment_record is not None
 
     if experiment_record is not None:
@@ -1009,10 +1011,17 @@ def build_report(out: Path, *, progress: ProgressCallback | None = None) -> dict
         remaining_keys = planned_pair_keys - affected if planned_pair_keys is not None else None
         remaining_rejected = {k: v for k, v in rejected.items() if (k[0], k[2]) not in affected}
         report["without_unclassified_model_errors"] = _comparison(remaining, records, bundles, remaining_rejected, arms_order, planned_task_ids, remaining_keys, rule=rule)
+    if archive_ref:
+        report["archive"] = archive_ref
     markdown = render_markdown(report)
+    if archive_ref:
+        markdown += f"\nBatch {archive_ref['batch']} · Run {archive_ref['execution_id']} · Grade {archive_ref['grade']} · Report {archive_ref['report']}\n"
     emit(progress, "report_saving")
-    write_json(out / REPORT_JSON_FILE, report)
-    write_text_atomic(out / REPORT_MD_FILE, markdown)
+    target = destination or out
+    if destination is not None and any((target / name).exists() for name in (REPORT_JSON_FILE, REPORT_MD_FILE)):
+        raise ValueError("report version exists")
+    write_json(target / REPORT_JSON_FILE, report)
+    write_text_atomic(target / REPORT_MD_FILE, markdown)
     return report
 
 

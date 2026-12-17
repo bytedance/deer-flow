@@ -49,7 +49,10 @@ def build_parser() -> argparse.ArgumentParser:
     plan = sub.add_parser("plan", help="Preview the experiment without calling a model", description="Compare the assembled agents and preview the trial count without calling a model. Progress goes to stderr.")
     plan.add_argument("experiment", help="A file, or a name in experiments/")
     plan.add_argument("--json", action="store_true", help="Print the full plan as JSON without progress messages")
-    plan.add_argument("--out", type=_output_directory, default=None, help="Also write experiment.json and the arm records here")
+    plan_output = plan.add_mutually_exclusive_group()
+    plan_output.add_argument("--archive", type=_output_directory, help="Freeze this design in a versioned archive")
+    plan.add_argument("--batch", choices=("smoke", "pilot", "formal"), help="Required with --archive")
+    plan_output.add_argument("--out", type=_output_directory, default=None, help="Also write experiment.json and the arm records here")
     plan.set_defaults(handler=commands.plan)
 
     run = sub.add_parser(
@@ -58,7 +61,9 @@ def build_parser() -> argparse.ArgumentParser:
         description="Build a fresh plan and run each trial through a real Gateway. Follow progress on stderr and read the execution summary on stdout. Use grade afterwards to check task outcomes.",
     )
     run.add_argument("experiment", help="A file, or a name in experiments/")
-    run.add_argument("--out", type=_output_directory, required=True, metavar="DIR", help="New or empty directory for the plan and trial evidence")
+    destination = run.add_mutually_exclusive_group(required=True)
+    destination.add_argument("--from-plan", type=_output_directory, metavar="DESIGN", help="Execute a frozen design once, without assembling another")
+    destination.add_argument("--out", type=_output_directory, metavar="DIR", help="New or empty directory for the plan and trial evidence")
     run.add_argument("--json", action="store_true", help="Print one JSON execution summary without progress messages")
     run.add_argument("--live", action="store_true", help="Allow calls to a model provider (charges may apply)")
     run.set_defaults(handler=commands.run)
@@ -100,4 +105,14 @@ def build_parser() -> argparse.ArgumentParser:
     validate = sub.add_parser("validate-tasks", help="Run each task's checks over its reference and negative trees")
     validate.add_argument("tasks", nargs="*", help="Task ids; every task when omitted")
     validate.set_defaults(handler=commands.validate_tasks)
+    grade.add_argument("--archive", type=_output_directory, help="Append a grade of this Run to its source archive")
+    report.add_argument("--archive", type=_output_directory, help="Append a report of a specific Grade")
+    report.add_argument("--grade-id", help="Required with --archive")
+    pipeline = sub.add_parser("pipeline", help="Validate, freeze, execute, grade and report one new batch")
+    pipeline.add_argument("experiment")
+    pipeline.add_argument("--archive", type=_output_directory, required=True)
+    pipeline.add_argument("--batch", choices=("smoke", "pilot", "formal"), required=True)
+    pipeline.add_argument("--live", action="store_true", help="Explicitly permit provider calls in this batch")
+    pipeline.add_argument("--json", action="store_true")
+    pipeline.set_defaults(handler=commands.archived)
     return parser

@@ -49,6 +49,11 @@ def run_experiment(
     """
     out = Path(out).absolute()
     prepare_plan(spec, tasks, out=out, scripts_dir=scripts_dir, purpose="live" if live else "offline", progress=progress)
+    return _execute_plan(spec, tasks, out=out, kill_grace_seconds=kill_grace_seconds, progress=progress)
+
+
+def _execute_plan(spec: ExperimentSpec, tasks: list[TaskSpec], *, out: Path, kill_grace_seconds: float = KILL_GRACE_SECONDS, progress: ProgressCallback | None = None) -> list[TrialRecord]:
+    """Execute a checked, staged design. Never assemble a replacement plan."""
     # Execute against the same redacted plan that grade and report will consume.
     experiment = read_experiment(out)
     if experiment is None:
@@ -61,7 +66,7 @@ def run_experiment(
     records = []
     trials = schedule(spec, tasks)
     for order, (task, arm, rep) in enumerate(trials):
-        if experiment.subjects and (spec.model_dump(mode="json") != experiment.spec or read_experiment(out) != experiment):
+        if (experiment.subjects or experiment.batch) and (spec.model_dump(mode="json") != experiment.spec or read_experiment(out) != experiment):
             raise ValueError("source comparison definition or plan drift")
         try:
             staged = load_staged_task(out, task.id, experiment)

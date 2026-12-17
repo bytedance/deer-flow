@@ -218,6 +218,7 @@ class ExperimentRecord(_Record):
     descriptor_diff: list[str] = Field(default_factory=list)
     started_at: str
 
+    batch: Literal["smoke", "pilot", "formal"] | None = Field(default=None, exclude_if=lambda value: value is None)
     evidence_plan: EvidencePlan | None = Field(default=None, exclude_if=lambda v: v is None)
     subjects: dict[str, Identity] = Field(default_factory=dict, exclude_if=lambda v: not v)
     previews: dict[str, dict[str, Receipt]] = Field(default_factory=dict, exclude_if=lambda v: not v)

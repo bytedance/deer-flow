@@ -578,10 +578,13 @@ def grade_with_summary(
     tasks_dir: Path | None = None,
     progress: ProgressCallback | None = None,
     write_empty: bool = False,
+    destination: Path | None = None,
 ) -> tuple[list[GradeRecord], GradeSummary]:
     """Grade and summarize one snapshot. An empty listing leaves previous results intact by default."""
     emit(progress, "grade_reading")
     experiment = read_experiment(out)
+    if experiment and experiment.batch and destination is None:
+        raise ValueError("use grade RUN --archive ROOT for versioned evidence")
     name = experiment.name if experiment else ""
     trials, strays = discover_trials(out)
     total = len(trials)
@@ -633,7 +636,11 @@ def grade_with_summary(
     summary = summarize_grades(out, grades, experiment, tasks_dir, strays, unverified, planned_found)
     if grades or write_empty:
         emit(progress, "grade_saving", name=name, current=total, total=total)
-        write_jsonl(out / GRADES_FILE, grades)
+        path = (destination or out) / GRADES_FILE
+        if destination is not None and path.exists():
+            raise ValueError("grade version exists")
+        write_jsonl(path, grades)
+        summary.grades_file = str(path)
     return grades, summary
 
 

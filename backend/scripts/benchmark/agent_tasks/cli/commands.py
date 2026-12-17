@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 import shlex
 import time
 from pathlib import Path
@@ -19,6 +20,8 @@ def _load(experiment: str) -> tuple[core.ExperimentSpec, list[core.TaskSpec]]:
 
 
 def plan(args: argparse.Namespace) -> int:
+    if args.archive or args.batch:
+        return archived(args)
     from .presentation.plan import plan_stage, plan_summary
     from .presentation.progress import Progress
 
@@ -34,6 +37,8 @@ def plan(args: argparse.Namespace) -> int:
 
 
 def run(args: argparse.Namespace) -> int:
+    if args.from_plan:
+        return archived(args)
     from .presentation.progress import Progress
 
     interrupted = False
@@ -94,6 +99,8 @@ def _grade_file_id(path: Path) -> int:
 
 
 def grade(args: argparse.Namespace) -> int:
+    if args.archive:
+        return archived(args)
     from .presentation.formatting import plain
     from .presentation.progress import Progress
 
@@ -132,6 +139,8 @@ def grade(args: argparse.Namespace) -> int:
 
 
 def report(args: argparse.Namespace) -> int:
+    if args.archive or args.grade_id:
+        return archived(args)
     from ..core.report import planned_setting
     from .presentation.formatting import plain
     from .presentation.progress import Progress
@@ -186,3 +195,80 @@ def validate_tasks(args: argparse.Namespace) -> int:
         failed |= bool(problems)
         print(f"{task.id}: " + ("ok" if not problems else "; ".join(problems)))
     return 1 if failed else 0
+
+
+def archived(args: argparse.Namespace) -> int:
+    from ..core.archive import Archive, Refusal
+    from .presentation.archive import present
+
+    pipeline = args.command == "pipeline"
+    root = args.from_plan.parent.parent if args.command == "run" else args.archive
+    if not root:
+        return _refuse("choose --archive ROOT with a batch or grade ID")
+    if args.command == "run" and (args.from_plan.parent.name != "designs" or not (root / "index.json").is_file()):
+        return _refuse("use --from-plan ROOT/designs/ID")
+    if args.command in ("grade", "report") and not (root / "index.json").is_file():
+        return _refuse("pass the existing archive of this run")
+    if getattr(args, "verbose", False) or getattr(args, "markdown", False):
+        return _refuse("use --json or read the saved version")
+    archive = Archive(root)
+    batch = getattr(args, "batch", None)
+    stages = ("validate", "plan", "run", "grade", "report") if pipeline else (args.command,)
+    events = []
+    failed = None
+    design = getattr(args, "from_plan", None)
+    directory = getattr(args, "out", None)
+    grade_id = getattr(args, "grade_id", None)
+    try:
+        with archive.writer():
+            for stage in stages:
+
+                def action(event, stage=stage):
+                    if stage == "validate":
+                        archive.validate(event, args.experiment)
+                    elif stage == "plan":
+                        archive.freeze(event, args.experiment)
+                    elif stage == "run":
+                        archive.execute(event, args.experiment, design, args.live)
+                    elif stage == "grade":
+                        archive.score(event, directory, getattr(args, "tasks", None))
+                    elif stage == "report":
+                        if not grade_id:
+                            raise Refusal("specify --grade-id for this report")
+                        archive.render(event, directory, grade_id)
+
+                # Keep reproducible archive-relative arguments, never raw paths or invalid input.
+                name = getattr(args, "experiment", "")
+                name = name if re.fullmatch("[a-z0-9][a-z0-9-]*", name) else "<definition>"
+                if args.command == "run":
+                    key = design.name if re.fullmatch("[a-f0-9]{32}", design.name) else "<design>"
+                    command = f"run {name} --from-plan designs/{key}"
+                elif args.command in ("grade", "report"):
+                    key = directory.name if re.fullmatch("[a-f0-9]{32}", directory.name) else "<run>"
+                    command = f"{args.command} runs/{key} --archive ."
+                    if getattr(args, "tasks", None):
+                        command += " --tasks <override>"
+                    if grade_id and re.fullmatch("[a-f0-9]{32}", grade_id):
+                        command += " --grade-id " + grade_id
+                else:
+                    command = f"{args.command} {name} --archive . --batch {batch}"
+                if getattr(args, "live", False):
+                    command += " --live"
+                if args.json:
+                    command += " --json"
+                event = archive.record(stage, command, None if failed else action, batch=batch, reason=f"skipped after {failed['stage']}" if failed else "")
+                events.append(event)
+                if event["exit"] and not failed:
+                    failed = event
+                if stage == "plan":
+                    design = root / "designs" / event["id"]
+                    directory = root / "runs" / event["id"]
+                if stage == "grade":
+                    grade_id = event["id"]
+    except Refusal as exc:
+        return _refuse(str(exc))
+    except (ValueError, OSError, RuntimeError) as exc:
+        diagnostic(f"archive error ({type(exc).__name__})")
+        return 1
+    present(root, events, machine=args.json)
+    return failed["exit"] if failed else 0

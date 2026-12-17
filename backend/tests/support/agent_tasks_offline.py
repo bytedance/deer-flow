@@ -32,8 +32,8 @@ def binding(*, markers: dict[str, str] | None = MARKERS) -> config.ObserverBindi
 def main(argv: list[str] | None = None) -> int:
     parser = cli.build_parser()
     args = parser.parse_args(argv)
-    if args.command not in ("plan", "run") or getattr(args, "live", False):
-        parser.error("the observer fixture supports offline plan and run only")
+    if args.command not in ("plan", "run", "pipeline") or getattr(args, "live", False):
+        parser.error("the observer fixture supports offline plan, run and pipeline only")
     with patch.object(config, "APPROVED_OBSERVERS", (binding(),)):
         return cli.main(argv)
 
