@@ -25,7 +25,7 @@ import re
 import time
 from collections.abc import Mapping
 from pathlib import PurePosixPath
-from urllib.parse import unquote, urlsplit
+from urllib.parse import quote, quote_plus, unquote, urlsplit
 
 import httpx
 import requests
@@ -328,6 +328,10 @@ class RemoteSandboxBackend(SandboxBackend):
             repr(key)[1:-1],
             json.dumps(key)[1:-1],
             json.dumps(key, ensure_ascii=False)[1:-1],
+            # A proxy error page may percent-encode the header value instead of
+            # echoing it verbatim.
+            quote(key, safe=""),
+            quote_plus(key, safe=""),
         }
         # A log line may have collapsed the key's interior whitespace already.
         # Include the normalized form of every spelling so an escaped variant
@@ -370,7 +374,9 @@ class RemoteSandboxBackend(SandboxBackend):
             return ""
         try:
             payload = response.json()
-        except (AttributeError, ValueError):
+        except Exception:
+            # A deeply nested body raises RecursionError, and an exception
+            # escaping this helper would replace the composed RuntimeError.
             return ""
         if not isinstance(payload, dict):
             return ""
@@ -382,7 +388,13 @@ class RemoteSandboxBackend(SandboxBackend):
             return ""
         text = self._redact_secrets(normalized)
         if len(text) > _ERROR_DETAIL_SNIPPET_CHARS:
-            text = text[: _ERROR_DETAIL_SNIPPET_CHARS - 3].rstrip() + "..."
+            cut = _ERROR_DETAIL_SNIPPET_CHARS - 3
+            # Do not end on half a redaction marker; drop the partial marker.
+            for length in range(len(REDACTION_MARKER) - 1, 0, -1):
+                if text[:cut].endswith(REDACTION_MARKER[:length]):
+                    cut -= length
+                    break
+            text = text[:cut].rstrip() + "..."
         return text
 
     def _requires_shell_capacity_replacement(self, payload: dict[str, object]) -> bool:

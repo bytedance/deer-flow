@@ -359,12 +359,40 @@ def test_provisioner_list_redacts_and_bounds_the_error_detail(monkeypatch):
 
     message = str(excinfo.value)
     assert "s3cr3t-key" not in message, "a partial key survived truncation before redaction"
-    snippet = message.split("(provisioner detail: ", 1)[1]
+    snippet = message.split("(provisioner detail: ", 1)[1][:-1]
     assert "[REDACTED]" in snippet
-    assert snippet.endswith("...)")
-    assert len(snippet) <= 201, "the detail is not bounded at the configured length"
+    assert snippet.endswith("...")
+    assert len(snippet) == remote_backend_mod._ERROR_DETAIL_SNIPPET_CHARS, "the detail is not bounded at the configured length"
     assert "a" * 188 not in snippet
     assert "a" * 150 in snippet
+
+
+@pytest.mark.parametrize(("length", "truncated"), [(199, False), (200, False), (201, True)])
+def test_provisioner_list_bounds_the_error_detail_exactly(monkeypatch, length, truncated):
+    backend = RemoteSandboxBackend("http://provisioner:8002")
+    response = _StubResponse(status_code=500, payload={"detail": "x" * length})
+    monkeypatch.setattr(requests, "get", lambda *_args, **_kwargs: response)
+
+    with pytest.raises(RuntimeError) as excinfo:
+        backend._provisioner_list()
+
+    snippet = str(excinfo.value).split("(provisioner detail: ", 1)[1][:-1]
+    assert snippet.endswith("...") is truncated
+    assert len(snippet) == (remote_backend_mod._ERROR_DETAIL_SNIPPET_CHARS if truncated else length)
+
+
+def test_provisioner_list_does_not_split_the_redaction_marker_when_truncating(monkeypatch):
+    """Truncation lands inside ``[REDACTED]``, so the partial marker is dropped."""
+    backend = RemoteSandboxBackend("http://provisioner:8002", api_key="s3cr3t")
+    response = _StubResponse(status_code=500, payload={"detail": f"{'a' * 190}s3cr3t{'b' * 100}"})
+    monkeypatch.setattr(requests, "get", lambda *_args, **_kwargs: response)
+
+    with pytest.raises(RuntimeError) as excinfo:
+        backend._provisioner_list()
+
+    snippet = str(excinfo.value).split("(provisioner detail: ", 1)[1][:-1]
+    assert snippet == f"{'a' * 190}..."
+    assert "[R" not in snippet
 
 
 def test_provisioner_list_redacts_a_key_reflowed_by_detail_whitespace(monkeypatch):
@@ -460,6 +488,25 @@ def test_provisioner_list_redacts_a_key_with_regex_metacharacters(monkeypatch):
     assert "[REDACTED]" in message
 
 
+@pytest.mark.parametrize(
+    ("key", "encoded"),
+    [("a&b", "a%26b"), ("a b", "a%20b"), ("a b", "a+b"), ("é", "%C3%A9")],
+    ids=["ampersand", "percent-space", "plus-space", "non-ascii"],
+)
+def test_provisioner_list_redacts_a_percent_encoded_key(monkeypatch, key, encoded):
+    """A proxy may echo the header value percent-encoded rather than verbatim."""
+    backend = RemoteSandboxBackend("http://provisioner:8002", api_key=key)
+    response = _StubResponse(status_code=500, payload={"detail": f"bad key {encoded} echoed"})
+    monkeypatch.setattr(requests, "get", lambda *_args, **_kwargs: response)
+
+    with pytest.raises(RuntimeError) as excinfo:
+        backend._provisioner_list()
+
+    message = str(excinfo.value)
+    assert encoded not in message
+    assert "[REDACTED]" in message
+
+
 def test_provisioner_list_strips_control_characters_from_the_error_detail(monkeypatch):
     """Control bytes in an upstream detail must not reach the log line."""
     backend = RemoteSandboxBackend("http://provisioner:8002")
@@ -486,8 +533,9 @@ def test_provisioner_list_strips_control_characters_from_the_error_detail(monkey
         (None, None),
         (["detail"], None),
         (None, ValueError("Expecting value")),
+        (None, RecursionError("maximum recursion depth exceeded")),
     ],
-    ids=["no-detail", "empty", "whitespace-only", "non-str", "non-str-list", "null", "non-object", "non-json"],
+    ids=["no-detail", "empty", "whitespace-only", "non-str", "non-str-list", "null", "non-object", "non-json", "recursion"],
 )
 def test_provisioner_list_omits_an_unusable_error_detail(monkeypatch, payload, json_exc):
     backend = RemoteSandboxBackend("http://provisioner:8002")
