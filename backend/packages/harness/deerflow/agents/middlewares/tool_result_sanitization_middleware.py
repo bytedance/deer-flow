@@ -130,21 +130,10 @@ def _sanitize_result(result: ToolMessage | Command) -> ToolMessage | Command:
 class ToolResultSanitizationMiddleware(AgentMiddleware[AgentState]):
     """Escape injection/framework tags in remote tool results before the model sees them.
 
-    Mirrors the user-input guardrail for built-in web tools, the host resource
-    reader, and MCP-sourced tools. Neutralization only touches structural control
-    tokens so benign MCP content passes through unchanged.
-
-    Results of the first-party network tools (``web_fetch`` / ``web_search`` /
-    ``image_search`` / ``web_capture``) and of the browser tools that return
-    page content are rewritten; every other tool's output is returned
-    unchanged. Mirrors the user-input guardrail so untrusted remote content and
-    untrusted user input receive the same structural neutralization.
-
-    Scope: the built-in web tools are covered by name (``_REMOTE_CONTENT_TOOL_NAMES``),
-    and every MCP-sourced tool is covered via its ``deerflow_mcp`` metadata tag —
-    an MCP server is third-party remote code, so its results are untrusted by
-    default. Neutralization only touches structural control tokens, so benign MCP
-    content passes through unchanged.
+    Mirrors the user-input guardrail by neutralizing only structural control
+    tokens. It applies to selected web and browser tools by name, the host
+    ``read_mcp_resource`` tool by name and object identity, and MCP-sourced
+    tools by their ``deerflow_mcp`` metadata tag.
     """
 
     def _should_sanitize(self, request: ToolCallRequest) -> bool:
