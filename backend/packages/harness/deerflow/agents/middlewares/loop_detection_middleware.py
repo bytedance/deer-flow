@@ -303,24 +303,6 @@ class _CallObservation:
         return self.call_hash, self.result_hash
 
 
-@dataclass(frozen=True, slots=True)
-class _PreviousTurnOutcome:
-    """A settled observation and the call hash with which it was first recorded."""
-
-    observation: _CallObservation
-    prior_call_hash: str
-
-
-def _same_observation_message(recorded: _CallObservation, observed: _CallObservation) -> bool:
-    """Match a pending observation to its AIMessage by ID, or object identity when ID is absent."""
-    if recorded.message_id is not None or observed.message_id is not None:
-        return recorded.message_id == observed.message_id
-    if recorded.message_ref is None or observed.message_ref is None:
-        return False
-    recorded_msg = recorded.message_ref()
-    return recorded_msg is not None and recorded_msg is observed.message_ref()
-
-
 def _is_progress_guard_blocked(result: ToolMessage) -> bool:
     metadata = result.additional_kwargs if isinstance(result.additional_kwargs, dict) else {}
     meta = metadata.get(TOOL_META_KEY)
@@ -362,7 +344,7 @@ def _tool_file_path(tool_call: dict) -> str | None:
     return posixpath.normpath(path) if isinstance(path, str) and path else None
 
 
-def _previous_observation(messages: Sequence, recorded: _CallObservation) -> _PreviousTurnOutcome | None:
+def _previous_observation(messages: Sequence, recorded: _CallObservation) -> _CallObservation | None:
     """Read only the preceding response's results, pairing reused IDs per turn."""
     entry_epoch = recorded.entry_epoch
     for index in range(len(messages) - 2, -1, -1):
@@ -372,16 +354,20 @@ def _previous_observation(messages: Sequence, recorded: _CallObservation) -> _Pr
         if not message.tool_calls:
             return None
         message_id = message.id if isinstance(message.id, str) and message.id else None
-        message_ref = None if message_id is not None else _safe_message_ref(message)
-        if message_id is None and message_ref is None:
+        # Reject stale history before pairing results or hashing their payloads.
+        # A missing ID is safe only while the original AIMessage is still live.
+        if message_id != recorded.message_id:
             return None
-        prior_call_hash = _hash_tool_calls(message.tool_calls)
-        observation = _CallObservation(prior_call_hash, message_id, message_ref=message_ref, entry_epoch=entry_epoch)
+        if message_id is None and (recorded.message_ref is None or recorded.message_ref() is not message):
+            return None
+        if _hash_tool_calls(message.tool_calls) != recorded.call_hash:
+            return None
+        observation = _CallObservation(recorded.call_hash, message_id, message_ref=recorded.message_ref, entry_epoch=entry_epoch)
         occurrences = pair_tool_call_results(messages[index:-1])
         # Unaddressable calls and incomplete batches cannot establish progress.
         ids = [call.get("id") for call in message.tool_calls]
         if len(occurrences) != len(ids) or any(not isinstance(call_id, str) or not call_id for call_id in ids) or len(set(ids)) != len(ids):
-            return _PreviousTurnOutcome(observation=observation, prior_call_hash=prior_call_hash)
+            return observation
         blocked_names: set[str] = set()
         block_ids: set[str] = set()
         for occurrence in occurrences:
@@ -393,7 +379,7 @@ def _previous_observation(messages: Sequence, recorded: _CallObservation) -> _Pr
                 if isinstance(block_id, str):
                     block_ids.add(block_id)
         blocked_tools = frozenset(blocked_names)
-        settled_call_hash = _hash_tool_calls(message.tool_calls, blocked_tools, entry_epoch=entry_epoch)
+        settled_call_hash = _hash_tool_calls(message.tool_calls, blocked_tools, entry_epoch=entry_epoch) if blocked_tools else recorded.call_hash
         outcomes = []
         written_paths: set[str] = set()
         for occurrence in occurrences:
@@ -410,8 +396,7 @@ def _previous_observation(messages: Sequence, recorded: _CallObservation) -> _Pr
                 if path is not None:
                     written_paths.add(path)
         result_hash = hashlib.sha256(json.dumps(sorted(outcomes)).encode()).hexdigest() if len(outcomes) == len(ids) else None
-        settled = replace(observation, call_hash=settled_call_hash, result_hash=result_hash, written_paths=frozenset(written_paths), blocked_tools=blocked_tools, block_ids=frozenset(block_ids))
-        return _PreviousTurnOutcome(observation=settled, prior_call_hash=prior_call_hash)
+        return replace(observation, call_hash=settled_call_hash, result_hash=result_hash, written_paths=frozenset(written_paths), blocked_tools=blocked_tools, block_ids=frozenset(block_ids))
     return None
 
 
@@ -781,10 +766,8 @@ class LoopDetectionMiddleware(AgentMiddleware[AgentState]):
             entry_epoch = self._entry_epochs.get(scope_key, 0)
             history = self._history.get(scope_key)
             if history:
-                recorded = history[-1]
-                previous_outcome = _previous_observation(messages, recorded)
-                if previous_outcome is not None and _same_observation_message(recorded, previous_outcome.observation) and recorded.call_hash == previous_outcome.prior_call_hash:
-                    settled = previous_outcome.observation
+                settled = _previous_observation(messages, history[-1])
+                if settled is not None:
                     history[-1] = settled
             if not tool_calls:
                 return None
