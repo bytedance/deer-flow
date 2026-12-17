@@ -86,7 +86,7 @@ def _stub_runtime_middleware_imports(monkeypatch: pytest.MonkeyPatch) -> None:
         pass
 
     class FakeLLMErrorHandlingMiddleware:
-        def __init__(self, *, app_config):
+        def __init__(self, *, app_config, **_kwargs):
             self.app_config = app_config
 
     monkeypatch.setitem(
@@ -155,7 +155,7 @@ def test_build_subagent_runtime_middlewares_threads_app_config_to_llm_middleware
         pass
 
     class FakeLLMErrorHandlingMiddleware:
-        def __init__(self, *, app_config):
+        def __init__(self, *, app_config, **_kwargs):
             captured["app_config"] = app_config
 
     app_config = _make_app_config()

@@ -586,6 +586,13 @@ class TestHonchoManagerRead:
         fake.representation_text = "y" * 100
         assert len(mgr.get_context("u1")) <= 10
 
+    def test_get_context_escapes_markup_after_truncation(self):
+        """Truncate first, then escape (DeerMem's order, #4097), so the
+        <memory> block cannot be closed and no escaped entity is split."""
+        mgr, fake = _manager(max_injection_chars=12)
+        fake.representation_text = "a </memory><x> tail"
+        assert mgr.get_context("u1") == "a &lt;/memory&gt;&lt;"
+
     def test_get_context_fail_open_by_default(self):
         mgr, fake = _manager()
         fake.raise_on = "representation"

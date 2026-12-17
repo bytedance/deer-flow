@@ -593,6 +593,7 @@ def test_empty_response_error_uses_one_retry_budget() -> None:
         "empty_response_retry_scope": "run",
         "error_classification": "structured_evidence_v1",
         "overflow_retry_budget": "provider_scaled_v1",
+        "fallback_chain": [],
     }
 
 
@@ -3786,3 +3787,384 @@ def test_overflow_retry_still_shrinks_when_the_estimate_contradicts_the_limit(de
     assert len(seen) == 2
     assert count_tokens_approximately(seen[1]) <= estimated * 0.6
     assert seen[1][-1] == messages[-1]
+
+
+# --- Model fallback chain ---------------------------------------------------
+
+
+class _FallbackModel:
+    def __init__(self, name: str) -> None:
+        self.model_name = name
+
+
+class _FallbackRequest:
+    """Minimal ModelRequest stand-in that supports the one method used here."""
+
+    def __init__(self, **values: Any) -> None:
+        self.__dict__.update(values)
+
+    def override(self, **overrides: Any) -> _FallbackRequest:
+        values = dict(self.__dict__)
+        values.update(overrides)
+        return _FallbackRequest(**values)
+
+
+def _fallback_middleware(*names: str) -> LLMErrorHandlingMiddleware:
+    from deerflow.models.fallbacks import ModelFallback
+
+    middleware = _build_middleware(retry_max_attempts=1)
+    middleware.primary_model_name = "primary"
+    middleware.fallback_models = tuple(ModelFallback(name, _FallbackModel(name)) for name in names)
+    return middleware
+
+
+def test_async_transient_failure_switches_to_fallback(monkeypatch: pytest.MonkeyPatch) -> None:
+    middleware = _fallback_middleware("backup")
+    seen: list[str] = []
+    events: list[dict] = []
+
+    async def handler(request: _FallbackRequest) -> AIMessage:
+        name = request.model.model_name
+        seen.append(name)
+        if name == "primary":
+            raise FakeError("provider unavailable", status_code=503)
+        return AIMessage(content="ok")
+
+    async def fake_emit(payload: dict, *, writer: Any) -> None:
+        events.append(payload)
+
+    monkeypatch.setattr("langgraph.config.get_stream_writer", lambda: lambda _payload: None)
+    monkeypatch.setattr("deerflow.agents.middlewares.llm_error_handling_middleware.aemit_custom_event", fake_emit)
+
+    result = asyncio.run(middleware.awrap_model_call(_FallbackRequest(model=_FallbackModel("primary")), handler))
+
+    assert isinstance(result, AIMessage)
+    assert result.content == "ok"
+    assert seen == ["primary", "backup"]
+    assert [event["type"] for event in events] == ["llm_model_fallback"]
+    assert events[0]["from_model"] == "primary"
+    assert events[0]["to_model"] == "backup"
+    assert events[0]["reason"] == "transient"
+
+
+def test_sync_open_circuit_uses_fallback_without_calling_primary(monkeypatch: pytest.MonkeyPatch) -> None:
+    middleware = _fallback_middleware("backup")
+    middleware._circuit_state = "open"
+    middleware._circuit_open_until = middleware._circuit_clock() + 60
+    seen: list[str] = []
+    events: list[dict] = []
+
+    def handler(request: _FallbackRequest) -> AIMessage:
+        seen.append(request.model.model_name)
+        return AIMessage(content="ok")
+
+    def fake_emit(payload: dict, *, writer: Any) -> None:
+        events.append(payload)
+
+    monkeypatch.setattr("langgraph.config.get_stream_writer", lambda: lambda _payload: None)
+    monkeypatch.setattr("deerflow.agents.middlewares.llm_error_handling_middleware.emit_custom_event", fake_emit)
+
+    result = middleware.wrap_model_call(_FallbackRequest(model=_FallbackModel("primary")), handler)
+
+    assert result.content == "ok"
+    assert seen == ["backup"]
+    assert events == [
+        {
+            "type": "llm_model_fallback",
+            "from_model": "primary",
+            "to_model": "backup",
+            "reason": "circuit_open",
+            "message": "Model 'primary' is unavailable (circuit_open); continuing with fallback model 'backup'.",
+        }
+    ]
+
+
+def test_open_circuit_without_fallback_keeps_the_existing_error() -> None:
+    middleware = _build_middleware(retry_max_attempts=1)
+    middleware._circuit_state = "open"
+    middleware._circuit_open_until = middleware._circuit_clock() + 60
+
+    result = middleware.wrap_model_call(_FallbackRequest(model=_FallbackModel("primary")), lambda _request: AIMessage("unreachable"))
+
+    assert result.additional_kwargs["error_type"] == "CircuitBreakerOpen"
+
+
+def test_deterministic_failure_does_not_switch_models() -> None:
+    middleware = _fallback_middleware("backup")
+    seen: list[str] = []
+
+    def handler(request: _FallbackRequest) -> AIMessage:
+        seen.append(request.model.model_name)
+        raise FakeError("bad request body", status_code=400)
+
+    result = middleware.wrap_model_call(_FallbackRequest(model=_FallbackModel("primary")), handler)
+
+    assert seen == ["primary"]
+    assert result.additional_kwargs["deerflow_error_fallback"] is True
+
+
+def test_fallback_chain_advances_and_stays_sticky() -> None:
+    middleware = _fallback_middleware("backup-a", "backup-b")
+    seen: list[str] = []
+
+    def first_handler(request: _FallbackRequest) -> AIMessage:
+        name = request.model.model_name
+        seen.append(name)
+        if name in {"primary", "backup-a"}:
+            raise FakeError("provider unavailable", status_code=503)
+        return AIMessage(content="ok")
+
+    first = middleware.wrap_model_call(_FallbackRequest(model=_FallbackModel("primary")), first_handler)
+
+    assert first.content == "ok"
+    assert seen == ["primary", "backup-a", "backup-b"]
+
+    # The run stays on the fallback even though the primary would work again;
+    # the switch is per run, not per call.
+    second_seen: list[str] = []
+
+    def second_handler(request: _FallbackRequest) -> AIMessage:
+        second_seen.append(request.model.model_name)
+        return AIMessage(content="still ok")
+
+    second = middleware.wrap_model_call(_FallbackRequest(model=_FallbackModel("primary")), second_handler)
+
+    assert second.content == "still ok"
+    assert second_seen == ["backup-b"]
+
+
+def test_fallback_state_is_scoped_to_the_run_context() -> None:
+    middleware = _fallback_middleware("backup")
+
+    def fail_primary(request: _FallbackRequest) -> AIMessage:
+        if request.model.model_name == "primary":
+            raise FakeError("provider unavailable", status_code=503)
+        return AIMessage(content="ok")
+
+    # One compiled graph may serve several runs; progress must follow the run
+    # context, not the middleware instance.
+    first = middleware.wrap_model_call(_FallbackRequest(model=_FallbackModel("primary"), runtime=SimpleNamespace(context={})), fail_primary)
+    assert first.content == "ok"
+
+    seen: list[str] = []
+
+    def observe(request: _FallbackRequest) -> AIMessage:
+        seen.append(request.model.model_name)
+        return AIMessage(content="fresh run")
+
+    second = middleware.wrap_model_call(_FallbackRequest(model=_FallbackModel("primary"), runtime=SimpleNamespace(context={})), observe)
+
+    assert second.content == "fresh run"
+    assert seen == ["primary"]
+
+
+def test_breaker_guards_the_active_fallback() -> None:
+    middleware = _fallback_middleware("backup")
+    middleware.circuit_failure_threshold = 1
+    middleware.circuit_recovery_timeout_sec = 60
+    runtime = SimpleNamespace(context={})
+    seen: list[str] = []
+
+    def outage(request: _FallbackRequest) -> AIMessage:
+        seen.append(request.model.model_name)
+        raise FakeError("provider unavailable", status_code=503)
+
+    first = middleware.wrap_model_call(_FallbackRequest(model=_FallbackModel("primary"), runtime=runtime), outage)
+
+    assert seen == ["primary", "backup"]
+    assert first.additional_kwargs["deerflow_error_fallback"] is True
+    # Each model has its own breaker: the primary's failure opened its breaker,
+    # then the fallback's own failure opened the fallback's breaker.
+    assert middleware._circuit_breakers["primary"].state == "open"
+    assert middleware._circuit_breakers["backup"].state == "open"
+
+    def unreachable(request: _FallbackRequest) -> AIMessage:
+        seen.append("called")
+        return AIMessage(content="unreachable")
+
+    second = middleware.wrap_model_call(_FallbackRequest(model=_FallbackModel("primary"), runtime=runtime), unreachable)
+
+    assert second.additional_kwargs["error_type"] == "CircuitBreakerOpen"
+    assert seen == ["primary", "backup"]
+
+
+def test_circuit_breaker_state_is_keyed_by_active_model() -> None:
+    middleware = _fallback_middleware("backup")
+    middleware.circuit_failure_threshold = 1
+    middleware.circuit_recovery_timeout_sec = 60
+    now = 100.0
+    middleware._circuit_clock = lambda: now
+    runtime_a = SimpleNamespace(context={})
+    runtime_b = SimpleNamespace(context={})
+
+    def primary_down_backup_ok(request: _FallbackRequest) -> AIMessage:
+        if request.model.model_name == "primary":
+            raise FakeError("provider unavailable", status_code=503)
+        return AIMessage(content="ok")
+
+    # Run A fails over to the backup; the primary's breaker opens.
+    first = middleware.wrap_model_call(_FallbackRequest(model=_FallbackModel("primary"), runtime=runtime_a), primary_down_backup_ok)
+    assert first.content == "ok"
+
+    # After the recovery window the primary is healthy again; run B probes and
+    # closes the primary's breaker.
+    now += 61.0
+    seen_b: list[str] = []
+
+    def primary_ok(request: _FallbackRequest) -> AIMessage:
+        seen_b.append(request.model.model_name)
+        return AIMessage(content="primary ok")
+
+    second = middleware.wrap_model_call(_FallbackRequest(model=_FallbackModel("primary"), runtime=runtime_b), primary_ok)
+    assert second.content == "primary ok"
+    assert seen_b == ["primary"]
+
+    # Run A is still sticky on the backup; the backup now trips its own breaker.
+    def backup_down(request: _FallbackRequest) -> AIMessage:
+        raise FakeError("provider unavailable", status_code=503)
+
+    middleware.wrap_model_call(_FallbackRequest(model=_FallbackModel("primary"), runtime=runtime_a), backup_down)
+    assert middleware._circuit_breakers["backup"].state == "open"
+
+    # The backup's open circuit must not make run B skip its healthy primary.
+    seen_b.clear()
+    third = middleware.wrap_model_call(_FallbackRequest(model=_FallbackModel("primary"), runtime=runtime_b), primary_ok)
+    assert third.content == "primary ok"
+    assert seen_b == ["primary"]
+
+
+def test_fallback_switch_keeps_primary_breaker_history() -> None:
+    middleware = _fallback_middleware("backup")
+    middleware.circuit_failure_threshold = 2
+    middleware.circuit_recovery_timeout_sec = 60
+
+    def primary_or_backup(request: _FallbackRequest) -> AIMessage:
+        if request.model.model_name == "primary":
+            raise FakeError("provider unavailable", status_code=503)
+        return AIMessage(content="ok")
+
+    first = middleware.wrap_model_call(_FallbackRequest(model=_FallbackModel("primary"), runtime=SimpleNamespace(context={})), primary_or_backup)
+    assert first.content == "ok"
+    assert middleware._circuit_breakers["primary"].failure_count == 1
+    assert middleware._circuit_breakers["primary"].state == "closed"
+
+    # A switch does not clear the primary's failure history: the next primary
+    # failure reaches the threshold and opens its breaker.
+    second = middleware.wrap_model_call(_FallbackRequest(model=_FallbackModel("primary"), runtime=SimpleNamespace(context={})), primary_or_backup)
+    assert second.content == "ok"
+    assert middleware._circuit_breakers["primary"].failure_count == 2
+    assert middleware._circuit_breakers["primary"].state == "open"
+
+
+def test_open_circuit_skips_a_fallback_whose_breaker_is_open() -> None:
+    from deerflow.agents.middlewares.llm_error_handling_middleware import _CircuitBreakerState
+
+    middleware = _fallback_middleware("backup-a", "backup-b")
+    middleware._circuit_breakers["backup-a"] = _CircuitBreakerState(state="open", open_until=middleware._circuit_clock() + 60)
+    middleware._circuit_state = "open"
+    middleware._circuit_open_until = middleware._circuit_clock() + 60
+    seen: list[str] = []
+
+    def handler(request: _FallbackRequest) -> AIMessage:
+        seen.append(request.model.model_name)
+        return AIMessage(content="ok")
+
+    result = middleware.wrap_model_call(_FallbackRequest(model=_FallbackModel("primary")), handler)
+
+    assert result.content == "ok"
+    assert seen == ["backup-b"]
+
+
+def test_fallback_switch_applies_the_fallbacks_own_window() -> None:
+    from deerflow.models.fallbacks import ModelFallback
+
+    middleware = _build_middleware(retry_max_attempts=1)
+    middleware.primary_model_name = "primary"
+    middleware.fallback_models = (ModelFallback("backup", _FallbackModel("backup"), context_window=4000),)
+    old = HumanMessage(content="word " * 3000)
+    current = HumanMessage(content="current question")
+    seen: list[list[Any]] = []
+
+    def handler(request: _FallbackRequest) -> AIMessage:
+        if request.model.model_name == "primary":
+            raise FakeError("provider unavailable", status_code=503)
+        seen.append(list(request.messages))
+        return AIMessage(content="ok")
+
+    result = middleware.wrap_model_call(_FallbackRequest(model=_FallbackModel("primary"), messages=[old, current]), handler)
+
+    assert result.content == "ok"
+    # The smaller fallback window is enforced at the switch, so the first
+    # fallback call is not rejected for length.
+    assert len(seen) == 1
+    assert [message.content for message in seen[0]] == ["current question"]
+
+
+def test_release_policy_lists_the_fallback_chain_without_credentials() -> None:
+    from deerflow.models.fallbacks import ModelFallback
+
+    middleware = _fallback_middleware("backup-a")
+    middleware.fallback_models = (
+        ModelFallback(
+            "backup-a",
+            object(),
+            context_window=32000,
+            output_cap=2048,
+            policy={"provider": "langchain_openai:ChatOpenAI", "model": "gpt-mini", "settings_hash": "abc"},
+        ),
+    )
+
+    policy = middleware.release_policy_parameters()["fallback_chain"]
+
+    assert policy == [
+        {
+            "name": "backup-a",
+            "provider": "langchain_openai:ChatOpenAI",
+            "model": "gpt-mini",
+            "settings_hash": "abc",
+            "context_window": 32000,
+            "output_cap": 2048,
+        }
+    ]
+    assert json.loads(json.dumps(middleware.release_policy_parameters())) == middleware.release_policy_parameters()
+
+
+class _UnavailableChatModel(BaseChatModel):
+    """Real LangGraph model that always reports a provider outage."""
+
+    @property
+    def _llm_type(self) -> str:
+        return "unavailable"
+
+    def _generate(self, messages, stop=None, run_manager=None, **kwargs):  # noqa: ANN001
+        raise ConnectionError("provider unavailable")
+
+
+def test_graph_run_continues_on_the_fallback_model() -> None:
+    from langchain_core.language_models.fake_chat_models import FakeMessagesListChatModel
+
+    from deerflow.models.fallbacks import ModelFallback
+
+    middleware = _build_middleware(retry_max_attempts=1)
+    middleware.primary_model_name = "primary"
+    middleware.fallback_models = (ModelFallback("backup", FakeMessagesListChatModel(responses=[AIMessage(content="fallback answered")])),)
+    agent = create_agent(model=_UnavailableChatModel(), tools=[], middleware=[middleware])
+
+    result = agent.invoke({"messages": [HumanMessage(content="hello")]})
+
+    assert result["messages"][-1].content == "fallback answered"
+
+
+def test_graph_async_run_continues_on_the_fallback_model() -> None:
+    from langchain_core.language_models.fake_chat_models import FakeMessagesListChatModel
+
+    from deerflow.models.fallbacks import ModelFallback
+
+    middleware = _build_middleware(retry_max_attempts=1)
+    middleware.primary_model_name = "primary"
+    middleware.fallback_models = (ModelFallback("backup", FakeMessagesListChatModel(responses=[AIMessage(content="fallback answered")])),)
+    agent = create_agent(model=_UnavailableChatModel(), tools=[], middleware=[middleware])
+
+    result = asyncio.run(agent.ainvoke({"messages": [HumanMessage(content="hello")]}))
+
+    assert result["messages"][-1].content == "fallback answered"

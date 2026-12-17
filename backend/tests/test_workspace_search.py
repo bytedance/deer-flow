@@ -382,11 +382,12 @@ def test_snippet_preserves_unicode_expansions_and_never_returns_markup():
 @pytest.mark.anyio
 async def test_search_projection_matches_chat_control_message_exclusions(index):
     from app.gateway.search_corpus import GatewaySearchCorpus
+    from deerflow.utils.messages import SYNTHETIC_HINT_MESSAGE_NAMES
 
     threads = MemoryThreadMetaStore(InMemoryStore())
     events = MemoryRunEventStore()
     await threads.create("t", user_id="alice")
-    for name in ("summary", "loop_warning", "todo_reminder", "todo_completion_reminder"):
+    for name in ("summary", "todo_reminder", "todo_completion_reminder", *sorted(SYNTHETIC_HINT_MESSAGE_NAMES)):
         await events.put(thread_id="t", run_id="r", event_type="llm.ai.response", category="message", content={"type": "ai", "id": name, "name": name, "content": "hidden marker"})
     await events.put(thread_id="t", run_id="r", event_type="llm.human.input", category="message", content={"type": "human", "id": "activation", "content": "<slash_skill_activation>hidden marker</slash_skill_activation>"})
     await events.put(thread_id="t", run_id="r", event_type="llm.human.input", category="message", content={"type": "human", "id": "upload", "content": "user text<current_uploads>hidden marker</current_uploads>"})

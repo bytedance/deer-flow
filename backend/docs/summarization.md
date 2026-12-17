@@ -103,8 +103,14 @@ for model usage and cost, and `skip_count / call_count` for the cache reuse rate
 
 ## Todo reminders
 
-Compaction filters `HumanMessage(name="todo_reminder")` snapshots after the
-trigger check and before selecting the retained tail. They enter neither summary
+Compaction filters rendered todo reminder snapshots (`is_todo_reminder_message`:
+the provenance-stamped current format or a recognized pre-stamp rendering,
+including the pre-#2907 truncated inside-block layout when `hide_from_ui` is
+absent) after the trigger check and before selecting the retained tail. A
+caller-supplied message that merely reuses `todo_reminder` in its name or hidden
+flag remains conversation history, including hidden human-input replies carrying
+a valid `human_input_response` and visible messages that explicitly set
+`hide_from_ui` to `false`. Rendered reminders enter neither summary
 generation/pre-compaction hooks nor retained messages, while `state["todos"]`
 remains unchanged. Only a successful compaction commits the removal; no-op and
 failure paths keep the original state. The following `TodoMiddleware.before_model`
@@ -112,8 +118,10 @@ rebuilds one reminder from current todos when no `write_todos` call is still
 visible; empty todos need no reminder. Both automatic and manual compaction use
 this shared preparation path. Coverage: `tests/test_todo_compaction.py`.
 `todo_middleware.py::TODO_REMINDER_MESSAGE_NAME` owns the backend message name;
-the producer, presence check, and compaction filter share it. Its value remains
-`todo_reminder` for compatibility with the frontend's hidden-message filtering.
+the producer, presence check, and compaction filter share it, and the filter only
+removes messages carrying a middleware stamp or a verified pre-stamp rendering.
+Its value remains `todo_reminder` for compatibility with the frontend's
+hidden-message filtering.
 
 ## Configuration
 

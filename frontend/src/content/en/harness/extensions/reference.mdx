@@ -36,7 +36,7 @@ def install(registry: ExtensionRegistry, config: Mapping[str, Any]) -> None: ...
 
 ### `ExtensionRegistry`
 
-A `runtime_checkable` Protocol: the write-only surface passed to `install()`. Every method has a default implementation that registers nothing. A host whose registry predates a method inherits that default, so the call succeeds but the contribution is not registered. `plugin()` is the one method that reports this, by returning `False`; the version marker and package metadata are how you prevent it for the others.
+The write-only, runtime-checkable protocol passed to `install()`. Subclasses inherit defaults that register nothing and return `False` for boolean methods. Independent registries can implement the same methods without inheriting the protocol.
 
 | Method                                                     | Returns | Registers                                                                                |
 | ---------------------------------------------------------- | ------- | ---------------------------------------------------------------------------------------- |
@@ -49,6 +49,22 @@ A `runtime_checkable` Protocol: the write-only surface passed to `install()`. Ev
 | `routers(routers: Sequence[Any])`                          | `None`  | FastAPI routers, built during `install()`                                                |
 | `plugin(contribution: PluginContribution)`                 | `bool`  | A full-stack plugin. `True` when accepted, `False` on a host without plugin support. Experimental |
 | `run_event_store(name: str, factory: RunEventStoreFactory)` | `bool` | A named run-event store backend. `True` when accepted, `False` on a host without support. Raises `ValueError` for a built-in name (`memory`, `db`, `jsonl`), a name already registered, or a name that fails the syntax check, so the extension fails to load with a diagnostic. See [Run-event stores](#run-event-stores) |
+
+### Optional capabilities
+
+Since `deerflow-extension-api>=0.2.15,<0.3`, hosts can implement `CapabilityLookup` separately from `ExtensionRegistry`. Use `require_capability` when the extension needs the integration to work.
+
+```python
+from deerflow_extension_api import RunEventStoreRegistry, require_capability
+
+def install(registry, config):
+    stores = require_capability(registry, RunEventStoreRegistry)
+    stores.run_event_store("example", create_store)
+```
+
+For an optional integration, `lookup_capability(registry, RunEventStoreRegistry)` returns `None` when the host lacks lookup or the requested capability. The required form raises `CapabilityUnavailableError` naming the missing interface. Both helpers raise `TypeError` for an incompatible handle. A supported store registration can still raise `ValueError` for a rejected name. The existing `registry.run_event_store()` call remains available.
+
+To test an install function using only the contract package, pass `TestRegistry()` for a host without capabilities. With `TestRegistry(run_event_stores=True)`, inspect `registry.run_event_store_factories` and `registry.services` after installation. Duplicate names raise `ValueError`. Use `registry.provide(RunEventStoreRegistry, handle)` to supply a custom policy.
 
 ## Middleware
 
@@ -565,5 +581,6 @@ The host's contract version as a dotted string, such as `"0.2.10"`. Always equal
 | 0.2.9 | [#7138](https://github.com/bytedance/deer-flow/pull/7138) | `ExecutionFence`, and the `execution_fence` argument of `AgentRuns.start()` and `cancel()` |
 | 0.2.10 | [#7729](https://github.com/bytedance/deer-flow/pull/7729), [#7831](https://github.com/bytedance/deer-flow/pull/7831) | `AgentRuns.send_input()`, `list_inputs()`, `authorize_control()`, `dispatch_input()` (#7729). `CompactionEvent.task_id`, `run_id`, `thread_id`; compaction observers receive the live task store, and every task store carries its `TaskInfo` (#7831) |
 | 0.2.14 | [#9178](https://github.com/bytedance/deer-flow/pull/9178) | `run_event_store` registration with `RunEventStoreFactory` |
+| 0.2.15 | [#9374](https://github.com/bytedance/deer-flow/pull/9374) | [Optional capabilities](#optional-capabilities) with `RunEventStoreRegistry` and `TestRegistry` |
 
 No release has removed a public name.
