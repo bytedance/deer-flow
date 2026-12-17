@@ -349,6 +349,25 @@ def test_provisioner_list_redacts_and_bounds_the_error_body(monkeypatch):
     assert "bbbb" not in snippet
 
 
+def test_provisioner_list_redacts_a_key_reflowed_by_body_whitespace(monkeypatch):
+    """A body that reflows the key's interior whitespace must still be redacted.
+
+    Collapsing whitespace first and redacting once would rebuild a key the
+    first pass could not match, so redaction runs again after the collapse.
+    """
+    backend = RemoteSandboxBackend("http://provisioner:8002", api_key="abc def")
+    response = _StubResponse(status_code=500)
+    response.text = '{"detail":"bad key abc\n   def echoed"}'
+    monkeypatch.setattr(requests, "get", lambda *_args, **_kwargs: response)
+
+    with pytest.raises(RuntimeError) as excinfo:
+        backend._provisioner_list()
+
+    message = str(excinfo.value)
+    assert "abc def" not in message
+    assert "[REDACTED]" in message
+
+
 def test_create_failure_redacts_key_from_error_and_log(monkeypatch, caplog):
     backend = RemoteSandboxBackend("http://provisioner:8002", api_key="secret")
     monkeypatch.setattr(remote_backend_mod, "user_should_see_legacy_skills", lambda _user_id: False)

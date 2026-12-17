@@ -326,6 +326,9 @@ class RemoteSandboxBackend(SandboxBackend):
         body snippet back in so the reconciliation warning names the sandbox
         to fix. Redact before truncating: cutting inside the configured key
         would leave a prefix that exact-match redaction no longer recognizes.
+        Redact again after whitespace collapse, because the collapse can join
+        a key that the body reflowed across lines into the exact configured
+        value the first pass could not match.
         """
         response = getattr(exc, "response", None)
         if response is None:
@@ -337,6 +340,7 @@ class RemoteSandboxBackend(SandboxBackend):
         if not isinstance(text, str) or not text:
             return ""
         text = " ".join(self._safe_error_text(text).split())
+        text = self._safe_error_text(text)
         if len(text) > _ERROR_BODY_SNIPPET_CHARS:
             text = text[:_ERROR_BODY_SNIPPET_CHARS].rstrip() + "..."
         return text
