@@ -406,8 +406,9 @@ def test_sync_model_call_uses_retry_after_header(monkeypatch: pytest.MonkeyPatch
     assert [event["type"] for event in events] == ["llm_retry"]
 
 
-def test_sync_empty_stop_retries_before_response_is_returned(monkeypatch: pytest.MonkeyPatch) -> None:
-    """An empty stop is retried before the failed attempt reaches graph state."""
+@pytest.mark.parametrize("finish_reason", ["stop", "MALFORMED_FUNCTION_CALL"])
+def test_sync_empty_stop_retries_before_response_is_returned(monkeypatch: pytest.MonkeyPatch, finish_reason: str) -> None:
+    """Retry an empty completion before the failed attempt reaches graph state."""
     middleware = _build_middleware(retry_max_attempts=3, retry_base_delay_ms=1, retry_cap_delay_ms=1)
     attempts = 0
     monkeypatch.setattr("time.sleep", lambda _delay: None)
@@ -416,7 +417,7 @@ def test_sync_empty_stop_retries_before_response_is_returned(monkeypatch: pytest
         nonlocal attempts
         attempts += 1
         if attempts == 1:
-            return AIMessage(content="", response_metadata={"finish_reason": "stop"})
+            return AIMessage(content="", response_metadata={"finish_reason": finish_reason})
         return AIMessage(content="recovered", response_metadata={"finish_reason": "stop"})
 
     result = middleware.wrap_model_call(SimpleNamespace(), handler)
@@ -426,7 +427,8 @@ def test_sync_empty_stop_retries_before_response_is_returned(monkeypatch: pytest
     assert attempts == 2
 
 
-def test_persistent_empty_stop_returns_explicit_error_fallback(monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize("finish_reason", ["stop", "MALFORMED_FUNCTION_CALL"])
+def test_persistent_empty_stop_returns_explicit_error_fallback(monkeypatch: pytest.MonkeyPatch, finish_reason: str) -> None:
     middleware = _build_middleware(retry_max_attempts=3, retry_base_delay_ms=1, retry_cap_delay_ms=1)
     attempts = 0
     monkeypatch.setattr("time.sleep", lambda _delay: None)
@@ -434,7 +436,7 @@ def test_persistent_empty_stop_returns_explicit_error_fallback(monkeypatch: pyte
     def handler(_request) -> AIMessage:
         nonlocal attempts
         attempts += 1
-        return AIMessage(content="", response_metadata={"finish_reason": "stop"})
+        return AIMessage(content="", response_metadata={"finish_reason": finish_reason})
 
     result = middleware.wrap_model_call(SimpleNamespace(), handler)
 

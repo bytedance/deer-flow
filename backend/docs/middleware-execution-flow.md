@@ -25,6 +25,10 @@
 
 ## 执行流程
 
+Gemini 返回 `MALFORMED_FUNCTION_CALL`，且回复没有可见文字和工具调用意图时，
+`LLMErrorHandlingMiddleware` 会使用本次运行的空回复重试机会（最多一次）。
+如果仍然收到空回复，用户会看到错误提示。这个结束原因不属于默认的安全截停原因。
+
 LangChain `create_agent` 的规则：
 - **`before_*` 正序执行**（列表位置 0 → N）
 - **`after_*` 反序执行**（列表位置 N → 0）

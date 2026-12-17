@@ -72,7 +72,8 @@ def is_empty_stop_response(response: Any) -> bool:
         return True
     if has_visible_content(message) or has_tool_call_intent(message):
         return False
-    return finish_reason(message) in (None, "", "stop", "end_turn")
+    # Gemini can report a malformed call without returning any call or text.
+    return finish_reason(message) in (None, "", "stop", "end_turn", "malformed_function_call")
 
 
 def finish_reason(message: AIMessage) -> str | None:
