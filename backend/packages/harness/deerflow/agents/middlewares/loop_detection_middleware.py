@@ -76,7 +76,7 @@ import threading
 import uuid
 import weakref
 from collections import Counter, OrderedDict, defaultdict, deque
-from collections.abc import Awaitable, Callable, Sequence
+from collections.abc import Awaitable, Callable, Iterator, Sequence
 from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Literal, override
 
@@ -400,12 +400,17 @@ def _previous_observation(messages: Sequence, recorded: _CallObservation) -> _Ca
     return None
 
 
-def _predict_result_hash(history: Sequence[_CallObservation], call_hash: str, read_paths: set[str]) -> str | None:
+def _prediction_history(history: Sequence[_CallObservation], read_paths: set[str]) -> Iterator[_CallObservation]:
     for entry in reversed(history):
         # A completed write can invalidate an older read result. Let the next
         # read see the file and keep the completed observations for counting.
         if not read_paths.isdisjoint(entry.written_paths):
-            return None
+            break
+        yield entry
+
+
+def _predict_result_hash(history: Sequence[_CallObservation], call_hash: str, read_paths: set[str]) -> str | None:
+    for entry in _prediction_history(history, read_paths):
         if entry.call_hash == call_hash:
             return entry.result_hash
     return None
@@ -796,7 +801,7 @@ class LoopDetectionMiddleware(AgentMiddleware[AgentState]):
             # replies from the same block generation, never a reset/evicted one.
             confirmed_block = None
             candidates = {str(call.get("name") or "") for call in tool_calls}
-            for prior in reversed(history):
+            for prior in _prediction_history(history, read_paths):
                 if not prior.blocked_tools or prior.entry_epoch != entry_epoch or not prior.blocked_tools.issubset(candidates):
                     continue
                 if _hash_tool_calls(tool_calls, prior.blocked_tools, entry_epoch=entry_epoch) != prior.call_hash:

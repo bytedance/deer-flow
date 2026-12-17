@@ -672,6 +672,32 @@ def test_progress_guard_blocked_tool_with_varying_args_triggers_hard_stop():
     assert loop.consume_stop_reason("history") == "loop_capped"
 
 
+@pytest.mark.parametrize("written_path", ["report.md", "other.md"])
+def test_blocked_retry_respects_intervening_writes_in_mixed_batches(written_path):
+    loop = LoopDetectionMiddleware(warn_threshold=2, hard_limit=3)
+    runtime = _runtime()
+    messages = []
+
+    def retry(index):
+        calls = [_call("web_search", {"query": str(index)}, "search"), _call("read_file", {"path": "report.md"}, "read")]
+        messages.append(AIMessage(id=f"retry-{index}", content="", tool_calls=calls))
+        return loop.after_model({"messages": messages}, runtime)
+
+    for index in range(loop.hard_limit):
+        assert retry(index) is None
+        metadata = {TOOL_META_KEY: {"status": "error", "error_type": PROGRESS_GUARD_ERROR_TYPE}}
+        messages.append(ToolMessage(content="blocked", tool_call_id="search", status="error", additional_kwargs=metadata))
+        messages.append(ToolMessage(content="original", tool_call_id="read"))
+
+    messages.append(AIMessage(id="write", content="", tool_calls=[_call("write_file", {"path": written_path}, "write")]))
+    assert loop.after_model({"messages": messages}, runtime) is None
+    messages.append(ToolMessage(content="saved", tool_call_id="write"))
+
+    retry(loop.hard_limit)
+    expected = None if written_path == "report.md" else "loop_capped"
+    assert loop.consume_stop_reason("history") == expected
+
+
 def test_non_blocked_result_does_not_extend_blocked_repetition():
     loop = LoopDetectionMiddleware(warn_threshold=3, hard_limit=5)
     runtime = _runtime()
