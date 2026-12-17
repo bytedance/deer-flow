@@ -9,7 +9,7 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 from langchain.agents import create_agent
 from langchain_core.language_models import BaseChatModel
-from langchain_core.messages import AIMessage, HumanMessage, RemoveMessage, SystemMessage, ToolMessage
+from langchain_core.messages import AIMessage, HumanMessage, RemoveMessage, SystemMessage, ToolMessage, get_buffer_string
 from langchain_core.messages.utils import count_tokens_approximately
 from langchain_core.outputs import ChatGeneration, ChatResult
 from langchain_core.runnables import RunnableBinding
@@ -1420,6 +1420,64 @@ async def test_compaction_requests_use_configured_or_builtin_summary_prompt(monk
     else:
         assert prompt.startswith("Operator summary:\n")
         assert "## ACTIVE USER REQUIREMENTS" not in prompt
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("custom_prompt", [None, "Operator summary:\n{messages}"], ids=["built-in", "custom"])
+@pytest.mark.parametrize(
+    ("reply", "carry"),
+    [
+        ("How much is B?", "[tool result] Recommended B."),
+        ("I choose B.", "[tool result] Recommended B. [user message] Chose B."),
+        ("How much is B?", "B is preferred."),
+    ],
+    ids=["recommendation", "adoption", "legacy-unattributed"],
+)
+async def test_decision_sources_across_compactions(monkeypatch, custom_prompt, reply, carry):
+    """Inspect the actual requests; the first summary is a fixture, not a model quality assertion."""
+    from deerflow.runtime.context_compaction import _create_compaction_middleware
+
+    model = _CompactionSummaryModel(responses=[AIMessage(content=carry)])
+    monkeypatch.setattr("deerflow.agents.middlewares.summarization_middleware.create_chat_model", lambda **kwargs: model)
+    config = _factory_app_config(
+        ("summary-model",),
+        summarization_kwargs={
+            "trigger": ContextSize(type="messages", value=4),
+            "keep": ContextSize(type="messages", value=1),
+            "summary_prompt": custom_prompt,
+        },
+    )
+    history = [
+        HumanMessage(content="Compare A and B."),
+        AIMessage(content="", tool_calls=[{"id": "c1", "name": "compare", "args": {}}]),
+        ToolMessage(content="I recommend B.", tool_call_id="c1"),
+        AIMessage(content="The comparison is ready."),
+        HumanMessage(content=reply),
+        AIMessage(content="Noted."),
+    ]
+    middleware = create_summarization_middleware(app_config=config)
+    assert middleware is not None
+    graph = create_agent(_StaticChatModel(text="Tomorrow."), middleware=[middleware], state_schema=ThreadState)
+    state = await graph.ainvoke({"messages": [*history, HumanMessage(content="When is the next meeting?")]})
+
+    manual = _create_compaction_middleware(app_config=config, keep=None)
+    state["messages"].append(HumanMessage(content="Where is it?"))
+    assert await manual.acompact_state(state, _runtime(), force=True) is not None
+
+    first, second = model.prompts
+    assert "Tool: I recommend B." in first
+    assert f"Human: {reply}" in first
+    assert "Tool: I recommend B." not in second
+    assert f"<existing_summary>\n{carry}\n</existing_summary>" in second
+    if custom_prompt is not None:
+        assert first == f"Operator summary:\n<new_messages>\n{get_buffer_string(history)}\n</new_messages>"
+        assert second == f"Operator summary:\n<existing_summary>\n{carry}\n</existing_summary>\n\n<new_messages>\nHuman: When is the next meeting?\nAI: Tomorrow.\n</new_messages>"
+    else:
+        for prompt in (first, second):
+            rules = prompt.split("</instructions>", 1)[0]
+            assert "[user message]" in rules and "explicitly adopted" in rules
+            assert "[tool result]" in rules
+            assert "[source unclear]" in rules
 
 
 @pytest.fixture
