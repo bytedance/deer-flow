@@ -526,12 +526,13 @@ class TestBuildPatchedMessagesPatching:
     def test_valid_adjacent_tool_results_are_unchanged(self):
         mw = DanglingToolCallMiddleware()
         msgs = [
-            _ai_with_tool_calls([_tc("bash", "call_1")]),
+            AIMessage(content="", tool_calls=[_tc("bash", "call_1")], response_metadata={"id": "resp_valid"}),
             _tool_msg("call_1", "bash"),
             HumanMessage(content="next"),
         ]
 
         assert mw._build_patched_messages(msgs) is None
+        assert msgs[0].response_metadata["id"] == "resp_valid"
 
     def test_reused_tool_call_ids_across_ai_turns_keep_their_own_tool_results(self):
         mw = DanglingToolCallMiddleware()
@@ -1106,6 +1107,60 @@ class TestMalformedToolCallIdRecovery:
         assert first_id != second_id
         assert [m.content for m in patched[1:]] == ["first", "second"]
         assert [m.tool_call_id for m in patched[1:]] == [first_id, second_id]
+
+    @pytest.mark.parametrize(
+        ("calls", "result_names", "expected"),
+        [
+            (["bash", "ls"], [None, "bash"], ["second", "first"]),
+            (["", "ls"], [None, "bash"], ["second", "first"]),
+            (["bash", "ls", "grep"], [None, "ls", "bash"], ["third", "second", "first"]),
+            (["bash", "bash", "ls"], [None, None, "bash"], ["first", "third", "second"]),
+            (["bash", "bash", "ls"], [None, "ls", "bash"], ["first", "third", "second"]),
+        ],
+    )
+    def test_idless_results_reserve_named_calls_before_using_position(self, calls, result_names, expected):
+        messages = [
+            _ai_with_tool_calls([_tc(name, "") for name in calls]),
+            *(ToolMessage(content=text, tool_call_id="", name=name) for text, name in zip(("first", "second", "third"), result_names, strict=False)),
+        ]
+        patched = DanglingToolCallMiddleware()._build_patched_messages(messages)
+
+        assert patched is not None
+        assistant, *results = [_convert_message_to_dict(message) for message in patched]
+        assert [result["content"] for result in results] == expected
+        assert [result["tool_call_id"] for result in results] == [call["id"] for call in assistant["tool_calls"]]
+        assert all(call["id"] == "" for call in messages[0].tool_calls)
+        assert all(result.tool_call_id == "" for result in messages[1:])
+
+    @pytest.mark.parametrize("calls", [["bash", "ls"], ["bash", "ls", "grep"]])
+    def test_conflicting_results_do_not_justify_positional_pairing(self, calls):
+        messages = [
+            _ai_with_tool_calls([_tc(name, "") for name in calls]),
+            ToolMessage(content="ambiguous", tool_call_id=""),
+            ToolMessage(content="shell output", tool_call_id="", name="bash"),
+            ToolMessage(content="duplicate", tool_call_id="", name="bash"),
+        ]
+        _, shell, *remaining = DanglingToolCallMiddleware()._build_patched_messages(messages)
+        assert shell.content == "shell output"
+        assert all(result.status == "error" for result in remaining)
+
+    def test_responses_replays_repaired_pairs_without_resuming_the_original_turn(self):
+        from langchain_openai import ChatOpenAI
+
+        model = ChatOpenAI(model="gpt-4.1", api_key="test-key", use_responses_api=True, use_previous_response_id=True)
+        messages = [
+            AIMessage(content="earlier", response_metadata={"id": "resp_earlier"}),
+            AIMessage(content="", tool_calls=[_tc("bash", ""), _tc("ls", "")], response_metadata={"id": "resp_latest"}),
+            ToolMessage(content="listing", tool_call_id=""),
+            ToolMessage(content="shell output", tool_call_id="", name="bash"),
+        ]
+        patched = DanglingToolCallMiddleware()._build_patched_messages(messages)
+        payload = model._get_request_payload(patched)
+        assert "previous_response_id" not in payload
+        calls = [item["call_id"] for item in payload["input"] if item.get("type") == "function_call"]
+        outputs = [(item["call_id"], item["output"]) for item in payload["input"] if item.get("type") == "function_call_output"]
+        assert outputs == [(calls[0], "shell output"), (calls[1], "listing")]
+        assert model._get_request_payload(messages)["previous_response_id"] == "resp_latest"
 
     def test_empty_id_invalid_tool_call_is_normalized(self):
         mw = DanglingToolCallMiddleware()
