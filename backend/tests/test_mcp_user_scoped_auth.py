@@ -184,21 +184,34 @@ async def test_empty_stdio_owner_skips_user_discovery(discovery_session, reconci
 
 @pytest.mark.no_auto_user
 @pytest.mark.asyncio
-async def test_static_stdio_sessions_separate_anonymous_and_default(discovery_session, reconciler):
+@pytest.mark.parametrize("incarnation", [None, "one"])
+async def test_static_stdio_sessions_separate_anonymous_and_default(discovery_session, reconciler, incarnation):
     from deerflow.mcp.session_pool import get_session_pool
     from deerflow.mcp.tools import get_mcp_tools
 
     config = ExtensionsConfig.model_validate({"mcpServers": {"shared": {"type": "stdio", "command": "fixture"}}})
     graph = tool_graph(await get_mcp_tools(config))
     discovery_session.opened.clear()
+
+    async def invoke(owner, thread_id="shared"):
+        context = {"user_id": owner, "thread_id": thread_id, "thread_incarnation": incarnation}
+        result = await graph.ainvoke(_call("shared_search"), context=context)
+        assert result["messages"][-1].status == "success"
+        return discovery_session.callers[-1]
+
     try:
         for owner, connections in [(None, 1), ("default", 2), (None, 2)]:
-            context = {"user_id": owner, "thread_id": "shared", "thread_incarnation": "one"}
-            result = await graph.ainvoke(_call("shared_search"), context=context)
-            assert result["messages"][-1].status == "success"
+            await invoke(owner)
             assert discovery_session.opened == ["stdio"] * connections
         first, named, last = discovery_session.callers
         assert first is last and first is not named
+
+        # Deletion knows the storage bucket, not which callers used the thread.
+        neighbor = await invoke(None, "other")
+        await get_session_pool().close_thread_scope(user_id="default", thread_id="shared")
+        for owner in (None, "default"):
+            assert await invoke(owner) not in (first, named, neighbor)
+        assert await invoke(None, "other") is neighbor
     finally:
         await get_session_pool().close_all()
 
