@@ -86,6 +86,7 @@ except ImportError:  # pragma: no cover - Windows fallback
 from deerflow.config.app_config import AppConfig
 from deerflow.config.paths import Paths, get_paths
 from deerflow.integrations.lark_broker import LARK_BROKER_URL_ENV
+from deerflow.skills.frontmatter import split_skill_markdown
 from deerflow.skills.installer import is_symlink_member, is_unsafe_zip_member
 from deerflow.skills.package_files import EXEC_SNIFF_BYTES, is_executable_binary_prefix
 from deerflow.skills.parser import parse_skill_file
@@ -156,36 +157,8 @@ _DEERFLOW_LARK_SHARED_GUIDANCE_MARKER = "<!-- deerflow-lark-cli-auth-guidance-v3
 _DEERFLOW_LARK_SHARED_GUIDANCE_LEGACY_MARKERS = ("<!-- deerflow-lark-cli-auth-guidance-v1 -->", "<!-- deerflow-lark-cli-auth-guidance-v2 -->")
 _LARK_APP_REGISTRATION_PATH = "/oauth/v1/app/registration"
 
-LARK_SKILL_NAMES: tuple[str, ...] = (
-    "lark-approval",
-    "lark-apps",
-    "lark-attendance",
-    "lark-base",
-    "lark-calendar",
-    "lark-contact",
-    "lark-doc",
-    "lark-drive",
-    "lark-event",
-    "lark-im",
-    "lark-mail",
-    "lark-markdown",
-    "lark-minutes",
-    "lark-note",
-    "lark-okr",
-    "lark-openapi-explorer",
-    "lark-shared",
-    "lark-sheets",
-    "lark-skill-maker",
-    "lark-slides",
-    "lark-task",
-    "lark-vc",
-    "lark-vc-agent",
-    "lark-whiteboard",
-    "lark-wiki",
-    "lark-workflow-meeting-summary",
-    "lark-workflow-standup-report",
-)
-LARK_SKILL_NAME_SET = frozenset(LARK_SKILL_NAMES)
+# The CLI owns the inventory. DeerFlow appends setup guidance to this one entry.
+_LARK_SKILL_NAME = re.compile(r"lark-[a-z0-9]+(?:-[a-z0-9]+)*")
 # Allow long installs to finish without waiting indefinitely on a stuck holder.
 _INSTALL_LOCK_TIMEOUT_SECONDS = 15 * 60
 _LARK_INSTALL_THREAD_LOCK = threading.Lock()
@@ -305,9 +278,7 @@ def lark_skills_installed(user_id: str | None = None) -> bool:
     """
     root = lark_integration_root(user_id)
     manifest = _read_manifest(root)
-    if not manifest:
-        return False
-    return "lark-shared" in _installed_lark_skill_names(root)
+    return "lark-shared" in _manifest_skill_names(manifest) and (root / "lark-shared" / SKILL_MD_FILE).is_file()
 
 
 def lark_cli_config_dir(user_id: str) -> Path:
@@ -1952,8 +1923,9 @@ def get_lark_integration_status(
     if credential_snapshot is None:
         credential_snapshot = _read_lark_credential_snapshot(user_id, verify_auth=verify_auth)
     app_config = credential_snapshot.app_config
-    installed_skills = tuple(sorted(_installed_lark_skill_names(root)))
-    enabled_skills = tuple(sorted(_enabled_lark_skill_names(user_id, config)))
+    expected = _manifest_skill_names(manifest)
+    installed_skills = tuple(sorted(name for name in expected if (root / name / SKILL_MD_FILE).is_file()))
+    enabled_skills = tuple(sorted(_enabled_lark_skill_names(user_id, config).intersection(installed_skills)))
     manifest_version = str(manifest.get("version")) if manifest else None
     cli = probe_lark_cli()
     latest_available = _cached_latest_lark_cli_version() if check_latest else None
@@ -1967,7 +1939,7 @@ def get_lark_integration_status(
         app_configured=bool(app_config["configured"]),
         app_id=app_config["app_id"],
         app_brand=app_config["brand"],
-        skills_expected=len(LARK_SKILL_NAMES),
+        skills_expected=len(expected),
         skills_installed=len(installed_skills),
         installed_skills=installed_skills,
         enabled_skills=enabled_skills,
@@ -2076,6 +2048,7 @@ def install_lark_integration(
     *,
     source_archive: str | Path | None = None,
 ) -> LarkInstallResult:
+    expected = None
     env_archive = os.getenv(LARK_CLI_SOURCE_ARCHIVE_ENV)
     if source_archive is not None:
         archive_path = Path(source_archive)
@@ -2087,15 +2060,18 @@ def install_lark_integration(
         created_temp_archive = False
     else:
         cli = _ensure_managed_gateway_lark_cli()
+        expected = _list_lark_skills(cli)
         runtime_version = _normalize_version(cli.version)
-        resolved_version = f"v{runtime_version}" if runtime_version is not None else FALLBACK_LARK_CLI_VERSION
+        if runtime_version is None:
+            raise ValueError("Cannot match a skill pack to the installed Lark CLI version.")
+        resolved_version = f"v{runtime_version}"
         archive_path = _download_lark_archive(resolved_version)
         created_temp_archive = True
 
     previous = _read_manifest(lark_integration_root(user_id))
     previous_content_sha = str(previous.get("content_sha256")) if previous else None
     try:
-        installed_skills, content_sha = _install_lark_skills_from_archive(user_id, archive_path, version=resolved_version)
+        installed_skills, content_sha = _install_lark_skills_from_archive(user_id, archive_path, version=resolved_version, expected=expected)
     finally:
         if created_temp_archive:
             try:
@@ -3381,14 +3357,45 @@ def _read_manifest(root: Path) -> dict[str, Any] | None:
     return data if isinstance(data, dict) else None
 
 
-def _installed_lark_skill_names(root: Path) -> set[str]:
-    names: set[str] = set()
-    if not root.is_dir():
-        return names
-    for skill_name in LARK_SKILL_NAMES:
-        if (root / skill_name / SKILL_MD_FILE).is_file():
-            names.add(skill_name)
-    return names
+def _is_lark_skill_name(name: object) -> bool:
+    return isinstance(name, str) and len(name) <= 64 and _LARK_SKILL_NAME.fullmatch(name) is not None
+
+
+def _manifest_skill_names(manifest: dict[str, Any] | None) -> set[str]:
+    names = manifest.get("skills") if manifest else None
+    if not isinstance(names, list) or not all(_is_lark_skill_name(name) for name in names):
+        return set()
+    return set(names)
+
+
+def _list_lark_skills(cli: LarkCliProbe) -> set[str]:
+    """Read the selected binary's embedded inventory without a user's credentials."""
+    if not cli.available or not cli.path:
+        raise ValueError("Cannot list skills without a working Lark CLI.")
+    env = {key: os.environ[key] for key in ("PATH", "SYSTEMROOT", "PATHEXT", "TEMP", "TMP", "TMPDIR") if key in os.environ}
+    env.update(LARKSUITE_CLI_NO_UPDATE_NOTIFIER="1", LARKSUITE_CLI_NO_SKILLS_NOTIFIER="1")
+    try:
+        with tempfile.TemporaryDirectory(prefix="lark-inventory-") as home:
+            env.update(HOME=home, USERPROFILE=home, LARKSUITE_CLI_CONFIG_DIR=home, LARKSUITE_CLI_DATA_DIR=home)
+            result = subprocess.run(
+                [cli.path, "skills", "list"],
+                check=True,
+                capture_output=True,
+                encoding=LARK_CLI_SUBPROCESS_ENCODING,
+                timeout=15,
+                env=env,
+            )
+        listing = json.loads(result.stdout)
+    except (OSError, subprocess.SubprocessError, ValueError, TypeError):
+        raise ValueError("Could not read the Lark CLI skill list.") from None
+
+    entries = listing.get("skills") if isinstance(listing, dict) else None
+    if not isinstance(entries, list) or listing.get("ok") is not True or type(listing.get("count")) is not int or listing["count"] != len(entries):
+        raise ValueError("Invalid Lark CLI skill list.")
+    names = [entry.get("name") if isinstance(entry, dict) else None for entry in entries]
+    if not all(_is_lark_skill_name(name) for name in names) or len(set(names)) != len(names) or "lark-shared" not in names:
+        raise ValueError("Invalid or incomplete Lark CLI skill list.")
+    return set(names)
 
 
 def _enabled_lark_skill_names(user_id: str, config: AppConfig) -> set[str]:
@@ -3396,7 +3403,7 @@ def _enabled_lark_skill_names(user_id: str, config: AppConfig) -> set[str]:
 
     try:
         storage = get_or_new_user_skill_storage(user_id, app_config=config)
-        return {skill.name for skill in storage.load_skills(enabled_only=True) if skill.name in LARK_SKILL_NAME_SET}
+        return {skill.name for skill in storage.load_skills(enabled_only=True) if skill.category == SkillCategory.INTEGRATION and skill.relative_path == Path(INTEGRATION_ID) / skill.name}
     except Exception:
         return set()
 
@@ -3517,6 +3524,7 @@ def _infer_lark_archive_version(zf: zipfile.ZipFile) -> str | None:
     This keeps air-gapped / pre-staged archives from being mislabeled as the
     fallback version when the archive itself clearly identifies its release.
     """
+    version = None
     for info in zf.infolist():
         normalized = posixpath.normpath(info.filename.replace("\\", "/"))
         parts = PurePosixPath(normalized).parts
@@ -3524,18 +3532,21 @@ def _infer_lark_archive_version(zf: zipfile.ZipFile) -> str | None:
             continue
         match = re.fullmatch(r"cli-(\d+\.\d+\.\d+)", parts[0])
         if match:
-            return f"v{match.group(1)}"
-    return None
+            tag = f"v{match.group(1)}"
+            if version and version != tag:
+                raise ValueError("Lark CLI skill archive contains multiple release versions.")
+            version = tag
+    return version
 
 
-def _install_lark_skills_from_archive(user_id: str, archive_path: Path, *, version: str | None = None) -> tuple[tuple[str, ...], str]:
+def _install_lark_skills_from_archive(user_id: str, archive_path: Path, *, version: str | None = None, expected: set[str] | None = None) -> tuple[tuple[str, ...], str]:
     if not archive_path.is_file():
         raise FileNotFoundError(f"Lark CLI skills archive not found: {archive_path}")
 
     parent = get_paths().integration_skills_dir()
     parent.mkdir(parents=True, exist_ok=True)
     with _lark_install_lock(parent):
-        return _install_lark_skills_from_archive_locked(archive_path, parent, version=version)
+        return _install_lark_skills_from_archive_locked(archive_path, parent, version=version, expected=expected)
 
 
 @contextmanager
@@ -3550,6 +3561,7 @@ def _install_lark_skills_from_archive_locked(
     parent: Path,
     *,
     version: str | None = None,
+    expected: set[str] | None = None,
 ) -> tuple[tuple[str, ...], str]:
     """Prepare a private skill tree and publish its body/manifest pair together.
 
@@ -3570,9 +3582,12 @@ def _install_lark_skills_from_archive_locked(
     backup: Path | None = None
     try:
         with zipfile.ZipFile(archive_path, "r") as zf:
-            archive_version = version or _infer_lark_archive_version(zf)
+            tag = _infer_lark_archive_version(zf)
+            if version and tag and version != tag:
+                raise ValueError("Lark CLI skill archive version does not match the selected CLI.")
+            archive_version = version or tag
             extracted = _extract_lark_skills(zf, staging_target)
-        _validate_extracted_lark_skills(staging_target, extracted)
+        _validate_extracted_lark_skills(staging_target, extracted, expected)
         _append_deerflow_lark_shared_guidance(staging_target)
         content_sha = _content_sha256(staging_target, extracted)
         _write_manifest(staging_target, extracted, version=archive_version, content_sha256=content_sha)
@@ -3619,7 +3634,9 @@ def _extract_lark_skills(zf: zipfile.ZipFile, destination: Path) -> set[str]:
             raise ValueError(f"Archive member escapes destination: {info.filename!r}")
         target.parent.mkdir(parents=True, exist_ok=True)
 
-        with zf.open(info) as src, target.open("wb") as out:
+        if target.exists():
+            raise ValueError("Duplicate Lark CLI skill archive member.")
+        with zf.open(info) as src, target.open("xb") as out:
             first_chunk = True
             while chunk := src.read(65536):
                 if first_chunk and is_executable_binary_prefix(chunk):
@@ -3640,37 +3657,45 @@ def _resolve_lark_skill_member(raw_name: str) -> tuple[str | None, Path | None]:
         return None, None
     parts = PurePosixPath(normalized).parts
 
-    if "skills" in parts:
-        idx = parts.index("skills")
-        if len(parts) <= idx + 2:
-            return None, None
-        skill_name = parts[idx + 1]
-        rel_parts = parts[idx + 2 :]
-    elif parts and parts[0] in LARK_SKILL_NAME_SET:
-        skill_name = parts[0]
-        rel_parts = parts[1:]
-    else:
+    # GitHub release ZIP, skills-only ZIP, or a pre-staged pack. Never pick up
+    # nested tests/fixtures/skills/ trees from the source repository.
+    if len(parts) >= 2 and parts[1] == "skills" and parts[0].startswith("cli-"):
+        parts = parts[2:]
+    elif parts and parts[0] == "skills":
+        parts = parts[1:]
+    if len(parts) < 2 or not _is_lark_skill_name(parts[0]):
         return None, None
-
-    if skill_name not in LARK_SKILL_NAME_SET or not rel_parts:
-        return None, None
+    skill_name, rel_parts = parts[0], parts[1:]
     if any(part in {"", ".", ".."} for part in rel_parts):
         raise ValueError(f"Unsafe Lark skill archive member: {raw_name!r}")
     return skill_name, Path(*rel_parts)
 
 
-def _validate_extracted_lark_skills(root: Path, extracted: set[str]) -> None:
-    missing = sorted(set(LARK_SKILL_NAMES) - extracted)
-    if missing:
-        raise ValueError(f"Lark CLI archive is missing required skills: {', '.join(missing)}")
-
-    for skill_name in LARK_SKILL_NAMES:
+def _validate_extracted_lark_skills(root: Path, extracted: set[str], expected: set[str] | None = None) -> None:
+    if expected is not None and extracted - expected:
+        raise ValueError("Lark CLI skill archive contains skills absent from the CLI inventory.")
+    required = {"lark-shared"}.union(expected or ())
+    for skill_name in sorted(extracted):
         skill_file = root / skill_name / SKILL_MD_FILE
         parsed = parse_skill_file(skill_file, SkillCategory.INTEGRATION, relative_path=Path(INTEGRATION_ID) / skill_name)
         if parsed is None:
             raise ValueError(f"Invalid Lark skill metadata: {skill_name}/{SKILL_MD_FILE}")
         if parsed.name != skill_name:
             raise ValueError(f"Lark skill directory {skill_name!r} declares name {parsed.name!r}")
+
+        # Pre-staged archives can be installed offline, without a Gateway CLI.
+        # Enforce the upstream skill dependency contract in both install modes.
+        parts, _ = split_skill_markdown(skill_file.read_text(encoding="utf-8"))
+        metadata = parts.metadata.get("metadata", {}) if parts else None
+        requires = metadata.get("requires", {}) if isinstance(metadata, dict) else None
+        dependencies = requires.get("skills", []) if isinstance(requires, dict) else None
+        if not isinstance(dependencies, list) or not all(_is_lark_skill_name(name) for name in dependencies):
+            raise ValueError(f"Invalid Lark skill dependencies: {skill_name}")
+        required.update(dependencies)
+
+    missing = sorted(required - extracted)
+    if missing:
+        raise ValueError(f"Lark CLI archive is missing required skills: {', '.join(missing)}")
 
 
 def _append_deerflow_lark_shared_guidance(root: Path) -> None:

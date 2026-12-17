@@ -22,7 +22,7 @@ import re
 from collections.abc import Mapping
 
 DEERFLOW_ORIGIN_KEY = "deerflow_origin"
-ORIGIN_KINDS: frozenset[str] = frozenset({"schedule", "im_channel", "github", "extension", "mcp_notification", "subagent_batch"})
+ORIGIN_KINDS: frozenset[str] = frozenset({"schedule", "im_channel", "github", "extension", "mcp_notification", "subagent_batch", "coordination_wakeup"})
 
 _PROVIDER_RE = re.compile(r"[a-z0-9_-]{1,32}")
 _MAX_NAMESPACE_CHARS = 96
@@ -77,4 +77,8 @@ def origin_kind_of(metadata: Mapping | None) -> str | None:
     return origin["kind"] if origin is not None else None
 
 
-__all__ = ["DEERFLOW_ORIGIN_KEY", "ORIGIN_KINDS", "admit_origin", "make_origin", "origin_kind_of"]
+def is_coordination_worker_thread(thread_id: str, metadata: Mapping | None) -> bool:
+    return thread_id.startswith("coord-worker-") and (metadata or {}).get(DEERFLOW_ORIGIN_KEY) == {"kind": "extension", "namespace": "native-coordination"}
+
+
+__all__ = ["DEERFLOW_ORIGIN_KEY", "ORIGIN_KINDS", "admit_origin", "is_coordination_worker_thread", "make_origin", "origin_kind_of"]

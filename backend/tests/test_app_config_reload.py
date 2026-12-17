@@ -10,7 +10,6 @@ from pydantic import ValidationError
 
 import deerflow.config.app_config as app_config_module
 import deerflow.config.extensions_config as extensions_config_module
-from deerflow.config.acp_config import load_acp_config_from_dict
 from deerflow.config.agents_api_config import get_agents_api_config, load_agents_api_config_from_dict
 from deerflow.config.app_config import AppConfig, get_app_config, peek_loaded_app_config, reset_app_config
 from deerflow.config.checkpointer_config import get_checkpointer_config, load_checkpointer_config_from_dict
@@ -45,7 +44,6 @@ def _reset_config_singletons() -> None:
     load_guardrails_config_from_dict({})
     load_checkpointer_config_from_dict(None)
     load_stream_bridge_config_from_dict(None)
-    load_acp_config_from_dict({})
     reset_checkpointer()
     reset_store()
     reset_app_config()
@@ -637,6 +635,7 @@ def test_get_app_config_resets_singleton_configs_when_sections_removed(tmp_path,
     _write_config_with_sections(
         config_path,
         {
+            "acp_agents": {"codex": {"command": "codex-acp", "description": "Codex CLI"}},
             "title": {"enabled": False, "max_words": 3},
             "summarization": {"enabled": True},
             "memory": {"enabled": False, "max_facts": 50},
@@ -653,7 +652,8 @@ def test_get_app_config_resets_singleton_configs_when_sections_removed(tmp_path,
     reset_app_config()
 
     try:
-        get_app_config()
+        previous = get_app_config()
+        assert set(previous.acp_agents) == {"codex"}
         assert get_title_config().enabled is False
         assert get_summarization_config().enabled is True
         assert get_memory_config().enabled is False
@@ -667,7 +667,8 @@ def test_get_app_config_resets_singleton_configs_when_sections_removed(tmp_path,
         next_mtime = config_path.stat().st_mtime + 5
         os.utime(config_path, (next_mtime, next_mtime))
 
-        get_app_config()
+        assert get_app_config().acp_agents == {}
+        assert set(previous.acp_agents) == {"codex"}
         assert get_title_config().enabled is True
         assert get_summarization_config().enabled is False
         assert get_memory_config().enabled is True

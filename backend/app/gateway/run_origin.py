@@ -28,7 +28,9 @@ def resolve_request_origin(request: Any, body_metadata: Mapping | None) -> dict[
     if host is not None:
         return admit_origin(host)
     if getattr(state, "auth_source", None) == AUTH_SOURCE_INTERNAL and isinstance(body_metadata, Mapping):
-        return admit_origin(body_metadata.get(DEERFLOW_ORIGIN_KEY))
+        origin = admit_origin(body_metadata.get(DEERFLOW_ORIGIN_KEY))
+        if origin is not None and origin["kind"] != "coordination_wakeup":
+            return origin
     return None
 
 

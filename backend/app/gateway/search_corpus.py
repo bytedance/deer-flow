@@ -11,18 +11,48 @@ from deerflow_extension_api.search import SearchMessage, SearchMessagePage, Sear
 from app.gateway.conversation_access import _visible_text
 from app.gateway.conversation_reader import default_history_hidden_run_ids, read_visible_message_page
 from deerflow.runtime.events.message_identity import message_identity
+from deerflow.runtime.run_origin import is_coordination_worker_thread
 from deerflow.runtime.user_context import DEFAULT_USER_ID
+from deerflow.utils.messages import SUMMARY_MESSAGE_NAME, SYNTHETIC_HINT_MESSAGE_NAMES
 from deerflow.utils.time import coerce_iso
+
+_HIDDEN_BLOCK_OPENING = re.compile(r"<(current_uploads|uploaded_files|slash_skill_activation)>")
+# Transcript rows that are framework control/plumbing, not chat content.
+_HIDDEN_MESSAGE_NAMES = frozenset({SUMMARY_MESSAGE_NAME, "todo_reminder", "todo_completion_reminder"}) | SYNTHETIC_HINT_MESSAGE_NAMES
+
+
+def _strip_hidden_blocks(text: str) -> str:
+    r"""Remove each ``<name>...</name>`` block the chat UI does not show.
+
+    The result is what ``re.sub(r"<(current_uploads|...)>[\s\S]*?</\1>", "", text)``
+    returns, in linear time. That lazy pattern scans to the end of the text from
+    every opening that is never closed. When one opening of a name has no closing
+    after it, no later opening of that name has one either, so those are skipped.
+    """
+    parts: list[str] = []
+    kept_from = search_from = 0
+    unclosed: set[str] = set()
+    while (opening := _HIDDEN_BLOCK_OPENING.search(text, search_from)) is not None:
+        name = opening.group(1)
+        closing = -1 if name in unclosed else text.find(f"</{name}>", opening.end())
+        if closing < 0:
+            unclosed.add(name)
+            search_from = opening.end()
+            continue
+        parts.append(text[kept_from : opening.start()])
+        kept_from = search_from = closing + len(name) + 3
+    parts.append(text[kept_from:])
+    return "".join(parts)
 
 
 def visible_search_text(row: dict, *, thread_id: str):
     """Use the transcript reader and the chat UI's display-only exclusions."""
     content = row.get("content")
-    if isinstance(content, dict) and content.get("name") in {"summary", "loop_warning", "todo_reminder", "todo_completion_reminder"}:
+    if isinstance(content, dict) and content.get("name") in _HIDDEN_MESSAGE_NAMES:
         return None
     visible = _visible_text(row, thread_id=thread_id)
     if visible and visible[0] == "user":
-        text = re.sub(r"<(current_uploads|uploaded_files|slash_skill_activation)>[\s\S]*?</\1>", "", visible[1]).strip()
+        text = _strip_hidden_blocks(visible[1]).strip()
         return ("user", text) if text else None
     return visible
 
@@ -39,15 +69,19 @@ class GatewaySearchCorpus:
         result = []
         offset = 0
         while True:
-            rows = await self.thread_store.search(user_id=self.user_id, limit=200, offset=offset)
+            rows = await self.thread_store.search(user_id=self.user_id, limit=200, offset=offset, exclude_managed_workers=True)
             for row in rows:
-                metadata = row.get("metadata") or {}
-                if metadata.get("deerflow_sidecar") is True:
+                if self._hidden(row):
                     continue
                 result.append(self.project_thread(row))
             offset += len(rows)
             if len(rows) < 200:
                 return tuple(result)
+
+    @staticmethod
+    def _hidden(row):
+        metadata = row.get("metadata") or {}
+        return metadata.get("deerflow_sidecar") is True or is_coordination_worker_thread(row["thread_id"], metadata)
 
     @staticmethod
     def project_thread(row) -> SearchThread:
@@ -90,7 +124,7 @@ class GatewaySearchCorpus:
 
     async def owns(self, thread: SearchThread) -> bool:
         row = await self.thread_store.get(thread.thread_id, user_id=self.user_id)
-        return bool(row and str(row.get("incarnation") or row.get("created_at") or "") == thread.incarnation and (row.get("metadata") or {}).get("deerflow_sidecar") is not True)
+        return bool(row and str(row.get("incarnation") or row.get("created_at") or "") == thread.incarnation and not self._hidden(row))
 
     async def revision(self, thread: SearchThread) -> str | None:
         if not await self.owns(thread):

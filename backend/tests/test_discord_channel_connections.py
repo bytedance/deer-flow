@@ -58,7 +58,8 @@ async def test_discord_inbound_attaches_owner_identity_from_user_level_connectio
 
 
 @pytest.mark.anyio
-async def test_discord_connect_command_binds_gateway_identity(repo):
+@pytest.mark.parametrize("guild_id", [123, None], ids=["guild", "private"])
+async def test_discord_connect_command_binds_gateway_identity(repo, guild_id):
     state = "discord-bind-code"
     await repo.create_oauth_state(
         owner_user_id="deerflow-user-1",
@@ -71,10 +72,10 @@ async def test_discord_connect_command_binds_gateway_identity(repo):
         config={"bot_token": "discord-bot", "connection_repo": repo},
     )
     message = MagicMock()
+    message.id = 111
     message.author.id = 987
     message.author.display_name = "Alice"
-    message.guild.id = 123
-    message.guild.name = "Deer Guild"
+    message.guild = SimpleNamespace(id=guild_id, name="Deer Guild") if guild_id is not None else None
     message.channel.id = 456
     message.channel.send = AsyncMock()
 
@@ -92,10 +93,12 @@ async def test_discord_connect_command_binds_gateway_identity(repo):
     assert await repo.get_binding_connection_id(owner_user_id="deerflow-user-1", provider="discord", attempt_id=repo.hash_state(state)) == connections[0]["id"]
     assert connections[0]["external_account_id"] == "987"
     assert connections[0]["external_account_name"] == "Alice"
-    assert connections[0]["workspace_id"] == "123"
-    assert connections[0]["workspace_name"] == "Deer Guild"
+    assert connections[0]["workspace_id"] == (str(guild_id) if guild_id is not None else None)
+    assert connections[0]["workspace_name"] == ("Deer Guild" if guild_id is not None else None)
     assert connections[0]["metadata"]["channel_id"] == "456"
     message.channel.send.assert_awaited_once()
+    await channel._bind_connection_from_connect_code_on_main(message, state)
+    message.channel.send.assert_awaited_with("Discord connection request was already processed.")
 
 
 # ---------------------------------------------------------------------------
@@ -234,7 +237,7 @@ async def test_discord_connect_code_binds_on_gateway_loop_and_replies_on_discord
 
     connections = await repo.list_connections("deerflow-user-1")
     assert [c["external_account_id"] for c in connections] == ["987"]
-    assert [name for name, _loop in recording.calls] == ["consume_oauth_state", "upsert_connection"]
+    assert [name for name, _loop in recording.calls] == ["confirm_binding"]
     assert all(loop is main_loop for _name, loop in recording.calls)
     assert reply_loops == [discord_loop]
     # A consumed bind code is a control-plane command, never an agent turn.

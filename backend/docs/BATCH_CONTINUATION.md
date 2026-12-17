@@ -11,8 +11,17 @@ self-references and cycles are rejected before saving. Dependent items consume n
 worker slot until every prerequisite succeeds without a guardrail stop reason.
 Retryable attempts keep dependents waiting; exhausted failures, cancellation or
 terminal capped results fail unstarted descendants. Independent items continue.
-Retrying a failed prerequisite by hand does not requeue the descendants it already
-failed; retry each blocked item as well.
+When the Gateway records a prerequisite's final failure, it fails unstarted
+descendants in the same transaction. Retrying the prerequisite alone leaves
+those descendants failed. Retry each blocked item you want to run.
+
+**Paused batches after an upgrade.** This rule applies to failures recorded by
+the updated Gateway. An older Gateway may have left A failed and its dependent
+B pending. If you retry A before resuming, B can run as soon as A succeeds.
+
+To keep B from starting automatically, resume the batch while A is still
+failed. Resuming can also start independent work. Wait until a worker marks B
+as failed, then retry A. Retry B separately when you want it to run.
 
 Item prompts must name their input/output paths. Ordering does not certify factual
 accuracy or make advisory acceptance mandatory. Use existing result readers; full

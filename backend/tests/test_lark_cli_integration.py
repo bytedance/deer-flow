@@ -42,15 +42,13 @@ def _skill_content(name: str) -> str:
     return f"---\nname: {name}\ndescription: {name} integration skill\n---\n\n# {name}\n"
 
 
-def _make_lark_cli_source_zip(tmp_path: Path, *, omit_skill: str | None = None, renamed_skill: str | None = None) -> Path:
+def _make_lark_cli_source_zip(tmp_path: Path, *, names: tuple[str, ...] = ("lark-shared", "lark-doc", "lark-im"), renamed_skill: str | None = None, version: str = "1.0.65") -> Path:
     archive = tmp_path / "lark-cli.zip"
     with zipfile.ZipFile(archive, "w") as zf:
-        for skill_name in lark_cli.LARK_SKILL_NAMES:
-            if skill_name == omit_skill:
-                continue
+        for skill_name in names:
             declared_name = f"{skill_name}-renamed" if skill_name == renamed_skill else skill_name
-            zf.writestr(f"cli-1.0.65/skills/{skill_name}/SKILL.md", _skill_content(declared_name))
-            zf.writestr(f"cli-1.0.65/skills/{skill_name}/references/readme.md", f"# {skill_name}\n")
+            zf.writestr(f"cli-{version}/skills/{skill_name}/SKILL.md", _skill_content(declared_name))
+            zf.writestr(f"cli-{version}/skills/{skill_name}/references/readme.md", f"# {skill_name}\n")
     return archive
 
 
@@ -1475,12 +1473,67 @@ def test_install_lark_integration_rejects_oversized_extraction(monkeypatch, tmp_
 def test_install_lark_integration_rejects_missing_required_skill(monkeypatch, tmp_path):
     _patch_paths(monkeypatch, tmp_path / "home")
     config = _config(tmp_path / "skills")
-    archive = _make_lark_cli_source_zip(tmp_path, omit_skill="lark-doc")
+    archive = _make_lark_cli_source_zip(tmp_path, names=("lark-shared",))
+    with zipfile.ZipFile(archive, "a") as zf:
+        zf.writestr("cli-1.0.65/skills/lark-note/SKILL.md", "---\nname: lark-note\ndescription: Compatibility entry\nmetadata: {requires: {skills: [lark-meeting]}}\n---\n")
 
-    with pytest.raises(ValueError, match="missing required skills: lark-doc"):
+    with pytest.raises(ValueError, match="missing required skills: lark-meeting"):
         lark_cli.install_lark_integration("alice", config, source_archive=archive)
 
     _assert_lark_root_missing("alice")
+
+
+def test_lark_pack_rejects_missing_shared_skill(monkeypatch, tmp_path):
+    _patch_paths(monkeypatch, tmp_path / "home")
+    archive = _make_lark_cli_source_zip(tmp_path, names=("lark-doc",))
+    with pytest.raises(ValueError, match="missing required skills: lark-shared"):
+        lark_cli.install_lark_integration("alice", _config(tmp_path / "skills"), source_archive=archive)
+    _assert_lark_root_missing("alice")
+
+
+def test_offline_lark_pack_follows_archive_and_keeps_user_choices(monkeypatch, tmp_path):
+    _patch_paths(monkeypatch, tmp_path / "home")
+    config = _config(tmp_path / "skills")
+    monkeypatch.setattr(lark_cli, "probe_lark_cli", lambda: lark_cli.LarkCliProbe(available=False))
+    monkeypatch.setattr(lark_cli, "_resolve_latest_lark_cli_version", lambda: pytest.fail("offline install contacted GitHub"))
+    alice = UserScopedSkillStorage("alice", host_path=str(config.skills.get_skills_path()), app_config=config)
+    alice.set_skill_enabled_state("lark-doc", False)
+    for names in (("lark-shared", "lark-doc", "lark-vc", "lark-meeting"), ("lark-doc", "lark-meeting", "lark-shared")):
+        archive = _make_lark_cli_source_zip(tmp_path, names=names)
+        with zipfile.ZipFile(archive, "a") as zf:
+            zf.writestr("cli-1.0.65/tests/skills/lark-fixture/SKILL.md", _skill_content("lark-fixture"))
+        result = lark_cli.install_lark_integration("alice", config, source_archive=archive)
+        assert set(result.installed_skills) == set(names)
+        assert result.status.skills_expected == result.status.skills_installed == len(names)
+        assert set(result.status.enabled_skills) == set(names) - {"lark-doc"}
+        assert "lark-doc" in lark_cli.get_lark_integration_status("bob", config).enabled_skills
+    root = lark_cli.lark_integration_root()
+    assert not (root / "lark-vc").exists()
+    (root / "lark-meeting" / "SKILL.md").unlink()
+    status = lark_cli.get_lark_integration_status("alice", config)
+    assert (status.skills_installed, status.skills_expected) == (2, 3)
+
+
+@pytest.mark.parametrize("names", [("lark-doc",), ("lark-shared",), ("lark-shared", "lark-doc", "lark-extra"), ("lark-shared", "lark-doc", "lark-doc"), ("lark-shared", "../bad")])
+def test_lark_discovery_rejects_invalid_or_mismatched_inventory(monkeypatch, tmp_path, names):
+    _patch_paths(monkeypatch, tmp_path / "home")
+    config = _config(tmp_path / "skills")
+    archive = _make_lark_cli_source_zip(tmp_path, names=("lark-shared", "lark-doc"))
+    monkeypatch.setattr(lark_cli, "_ensure_managed_gateway_lark_cli", lambda: lark_cli.LarkCliProbe(available=True, path="/mock/cli", version="1.0.65"))
+    monkeypatch.setattr(lark_cli, "_download_lark_archive", lambda _: archive)
+    listing = {"ok": True, "count": len(names), "skills": [{"name": name} for name in names]}
+    monkeypatch.setattr(lark_cli.subprocess, "run", lambda *a, **kw: subprocess.CompletedProcess(a, 0, json.dumps(listing), ""))
+    with pytest.raises(ValueError, match="skill"):
+        lark_cli.install_lark_integration("alice", config)
+    _assert_lark_root_missing("alice")
+
+
+@pytest.mark.parametrize("output", ["bad json", '{"ok":true,"count":2,"skills":[{"name":"lark-shared"}]}', '{"ok":false,"skills":[]}'])
+def test_lark_inventory_errors_do_not_fall_back_to_archive(monkeypatch, output):
+    cli = lark_cli.LarkCliProbe(available=True, path="/mock/cli", version="1.0.65")
+    monkeypatch.setattr(lark_cli.subprocess, "run", lambda *a, **kw: subprocess.CompletedProcess(a, 0, output, ""))
+    with pytest.raises(ValueError, match="skill list"):
+        lark_cli._list_lark_skills(cli)
 
 
 def test_install_lark_integration_rejects_renamed_skill_metadata(monkeypatch, tmp_path):
@@ -1553,7 +1606,19 @@ def test_install_lark_integration_installs_managed_gateway_cli_before_skill_pack
     (skills_root / "public").mkdir(parents=True)
     (skills_root / "custom").mkdir()
     config = _config(skills_root)
-    archive = _make_lark_cli_source_zip(tmp_path)
+    names = ("lark-shared", "lark-meeting", "lark-future")
+    archive = _make_lark_cli_source_zip(tmp_path, names=names, version="9.9.9")
+
+    monkeypatch.setenv("LARKSUITE_CLI_CONFIG_DIR", "private")
+    monkeypatch.setenv("LARK_APP_SECRET", "test-only")
+
+    def list_skills(cmd, **kwargs):
+        assert kwargs["env"]["LARKSUITE_CLI_CONFIG_DIR"] != "private"
+        assert "LARK_APP_SECRET" not in kwargs["env"]
+        assert cmd == ["/managed/bin/lark-cli", "skills", "list"]
+        return subprocess.CompletedProcess(cmd, 0, json.dumps({"ok": True, "count": len(names), "skills": [{"name": name} for name in names]}), "")
+
+    monkeypatch.setattr(lark_cli.subprocess, "run", list_skills)
     downloaded_versions: list[str] = []
 
     monkeypatch.setattr(lark_cli, "probe_lark_auth", lambda _user_id, **_kwargs: lark_cli.LarkAuthProbe(status="not_configured", message="not configured"))
@@ -1569,6 +1634,8 @@ def test_install_lark_integration_installs_managed_gateway_cli_before_skill_pack
 
     assert downloaded_versions == ["v9.9.9"]
     assert result.status.manifest_version == "v9.9.9"
+    assert result.status.skills_expected == result.status.skills_installed == len(names)
+    assert set(result.installed_skills) == set(names)
     reset_skill_storage()
 
 

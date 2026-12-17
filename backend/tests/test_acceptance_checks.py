@@ -303,6 +303,18 @@ class TestFileLeaves:
         assert (leaf["checked"], leaf["holds"]) == (True, True)
         assert "exists" in leaf["detail"]
 
+    def test_error_prefixed_content_is_valid_on_a_provider_that_marks_failures(self, monkeypatch):
+        """A provider that marks failed reads returns genuine ``Error:``-
+        prefixed content as plain text, so a real report heading is verified
+        instead of being refused as a provider error."""
+        runtime = SimpleNamespace(state={"sandbox": {"sandbox_id": "sb-remote"}})
+        provider = SimpleNamespace(get=lambda _sandbox_id: SimpleNamespace(marks_read_failures=True))
+        monkeypatch.setattr("deerflow.sandbox.tools.get_sandbox_provider", lambda: provider)
+        files = {"/mnt/user-data/outputs/error.log": "Error: summary of yesterday's incidents\n..."}
+        for criterion in ("file:../outputs/error.log exists", "file:../outputs/error.log non-empty", "file_written:../outputs/error.log"):
+            verdict = check_acceptance_criteria([criterion], runtime=runtime, thread_data=THREAD_DATA, content_reader=_reader(files), size_prober=_prober(files))
+            assert verdict["leaves"][0]["holds"] is True, criterion
+
     def test_binary_deliverable_holds_file_leaves(self):
         """PR review: a valid binary deliverable raises UnicodeDecodeError on
         a text read — that proves existence and non-emptiness, not failure,
@@ -1415,6 +1427,7 @@ class TestTestsPassedLeaf:
         assert "passing test summary" in leaf["detail"]
 
     def test_wrapped_command_still_matches(self):
+        # A silent cd prefix leaves the summary attributable to make test.
         executions = [_bash_execution("cd backend && make test", output_tail="3 passed")]
         verdict = check_acceptance_criteria(["tests_passed:make test"], bash_executions=executions)
 
@@ -2146,11 +2159,6 @@ class TestTestsPassedLeaf:
         leaf = verdict["leaves"][0]
         assert leaf["checked"] is False
         assert leaf["holds"] is False
-
-    def test_silent_preceding_segments_keep_output_attributable(self):
-        executions = [_bash_execution("cd backend && make test", output_tail="3 passed")]
-        verdict = check_acceptance_criteria(["tests_passed:make test"], bash_executions=executions)
-        assert verdict["leaves"][0]["holds"] is True
 
     def test_non_silent_invocation_forms_are_rejected(self):
         """PR review: allowlisted names with output-emitting forms —
@@ -2999,6 +3007,23 @@ class TestTestsPassedLeaf:
         assert leaf["checked"] is True
         assert leaf["holds"] is False
         assert "status=error" in leaf["detail"]
+
+    @pytest.mark.parametrize(
+        ("output", "expected"),
+        [
+            ("test_parser.py::test_parse[1 passed] SKIPPED (optional) [100%]\n1 skipped in 0.01s", (False, False)),
+            ("test_parser.py::test_parse[1 failed] PASSED [100%]\n1 passed in 0.01s", (True, True)),
+            ("PASSED tests/test_parser.py::TestParser::test_parse[0 passed]\r\n1 passed in 0.01s", (True, True)),
+            ("XFAIL tests/test_parser.py::test_parse[1 failed] - known issue\n1 xfailed in 0.05s", (False, False)),
+            ("XFAIL tests/test_parser.py::test_parse[1 failed] - known issue\n1 passed, 1 xfailed in 0.05s", (True, True)),
+            ("FAILED tests/test_parser.py::test_parse[1 passed] - assert False\n1 failed, 1 passed in 0.05s", (True, False)),
+            ("test_parser.py::test_parse[1 passed] FAILED [100%]\n1 failed, 2 passed in 0.01s", (True, False)),
+        ],
+    )
+    def test_pytest_parameter_ids_are_not_test_counts(self, output, expected):
+        record = _bash_execution("pytest -v", output_tail=output)
+        leaf = check_acceptance_criteria(["tests_passed:pytest -v"], bash_executions=[record])["leaves"][0]
+        assert (leaf["checked"], leaf["holds"]) == expected
 
     def test_failing_summary_shape_does_not_hold(self):
         executions = [_bash_execution("pytest", output_tail="1 failed, 4 passed in 2s")]

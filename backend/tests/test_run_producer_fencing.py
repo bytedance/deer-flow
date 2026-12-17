@@ -120,7 +120,7 @@ async def test_invalid_batch_commits_no_rows_or_watermark(producer_db, mutation)
 
 
 @pytest.mark.asyncio
-async def test_terminal_status_does_not_close_live_producer(producer_db):
+async def test_terminal_status_does_not_close_live_producer(producer_db, run_lease_clock):
     from deerflow.runtime.events.producer import producer_authority, producer_scope
 
     db = producer_db
@@ -129,7 +129,14 @@ async def test_terminal_status_does_not_close_live_producer(producer_db):
     with producer_scope(authority):
         written = await db.events.put_batch(batch())
     assert written[0]["seq"] == 1
-    assert (await db.runs.get("run", user_id="alice"))["producer_state"] == "open"
+    completed = await db.runs.get("run", user_id="alice")
+    assert completed["producer_state"] == "open"
+    run_lease_clock.current += timedelta(seconds=10)
+    assert await db.events.close_producer(authority)
+    closed = await db.runs.get("run", user_id="alice")
+    assert closed["producer_state"] == "closed"
+    assert closed["evidence_seal_state"] == "pending"
+    assert closed["updated_at"] == completed["updated_at"]
 
 
 @pytest.mark.asyncio

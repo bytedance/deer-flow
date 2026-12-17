@@ -8,6 +8,7 @@ from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from support.scaling import LINEAR_LIMIT, growth
 
 from deerflow.agents.memory.backends.deermem.deermem.config import DeerMemConfig
 from deerflow.agents.memory.backends.deermem.deermem.core.prompt import format_conversation_for_update
@@ -1135,6 +1136,32 @@ class TestFormatConversationForUpdate:
 
         result = format_conversation_for_update([msg])
         assert result == "User: what is in this screenshot?"
+
+    @pytest.mark.parametrize(
+        ("text", "rendered"),
+        [
+            ("<current_uploads>\na.pdf\n</current_uploads>\n\nfirst <current_uploads>b</current_uploads>second", "User: first second"),
+            ("q<current_uploads>open <current_uploads>x</current_uploads>tail", "User: qtail"),
+            ("before <current_uploads>a</current_uploads>\n\nafter", "User: before after"),
+            ("<current_uploads>a</current_uploads>\nask <current_uploads>tail", "User: ask &lt;current_uploads&gt;tail"),
+            # This copy matches case-sensitively, unlike the message filter.
+            ("<CURRENT_UPLOADS>a</current_uploads>\nquestion", "User: &lt;CURRENT_UPLOADS&gt;a&lt;/current_uploads&gt;\nquestion"),
+        ],
+    )
+    def test_upload_blocks_are_stripped_like_the_former_regex(self, text, rendered):
+        msg = MagicMock()
+        msg.type = "human"
+        msg.content = text
+        assert format_conversation_for_update([msg]) == rendered
+
+    def test_upload_strip_is_linear_in_unclosed_openings(self):
+        def render(n):
+            msg = MagicMock()
+            msg.type = "human"
+            msg.content = "question " + "<current_uploads>" * n
+            return format_conversation_for_update([msg])
+
+        assert growth(render, 200) < LINEAR_LIMIT
 
 
 # ---------------------------------------------------------------------------
