@@ -73,6 +73,7 @@ export interface Translations {
     allStatuses: string;
     pending: string;
     running: string;
+    waitingForInput: string;
     success: string;
     error: string;
     timeout: string;

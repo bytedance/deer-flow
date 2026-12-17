@@ -24,6 +24,7 @@ from deerflow.runtime.runs.store.base import (
     SETTLED_TOKEN_RUN_STATUSES,
     LeaseRenewal,
     RunIdempotencyConflict,
+    RunRecovery,
     RunStore,
     StatusFinalization,
     canonical_run_created_at,
@@ -234,12 +235,16 @@ class RunRepository(RunStore):
         evidence_origin: str = "unknown",
         evidence_agent_id: str | None = None,
         idempotency_request: dict[str, Any] | None = None,
+        recovery: RunRecovery | None = None,
     ):
         """Insert or update a run row.
 
         ``RunManager`` retries ``put`` after transient SQLite failures.  Making
         this operation idempotent prevents a successful-but-unacknowledged first
         commit from turning the retry into a primary-key failure.
+
+        Recovery inserts only missing rows, even for a staged outcome.
+        A confirmed outcome also carries its original timestamp.
         """
         resolved_user_id = resolve_user_id(user_id, method_name="RunRepository.put")
         now = datetime.now(UTC)
@@ -271,13 +276,30 @@ class RunRepository(RunStore):
         async with self._sf() as session:
             values["change_seq"] = await self._next_change_seq(session)
             row = await session.get(RunRow, run_id)
+            if recovery is not None and row is not None:
+                existing = self._row_to_dict(row)
+                await session.rollback()
+                return existing
             if row is None:
+                if recovery is not None and recovery.updated_at is not None:
+                    values["updated_at"] = datetime.fromisoformat(recovery.updated_at)
                 row = RunRow(run_id=run_id, created_at=created, evidence_seal_state="pending", run_incarnation=uuid4().hex, producer_epoch=uuid4().hex, producer_state="open", **values)
                 session.add(row)
             else:
                 for key, value in values.items():
                     setattr(row, key, value)
-            await session.flush()
+            try:
+                await session.flush()
+            except IntegrityError:
+                await session.rollback()
+                if recovery is None:
+                    raise
+                # A writer outside the change clock can win the insert. Let
+                # the manager validate its row, but propagate other conflicts.
+                winner = await session.get(RunRow, run_id)
+                if winner is None:
+                    raise
+                return self._row_to_dict(winner)
             admitted = self._row_to_dict(row)
             await session.commit()
             return admitted
@@ -706,6 +728,7 @@ class RunRepository(RunStore):
         status: str,
         require_terminal: bool = False,
         owner_worker_id: str | None = None,
+        recovery: RunRecovery | None = None,
         total_input_tokens: int = 0,
         total_output_tokens: int = 0,
         total_tokens: int = 0,
@@ -736,16 +759,20 @@ class RunRepository(RunStore):
             "middleware_tokens": middleware_tokens,
             "token_usage_by_model": self._safe_json(token_usage_by_model) or {},
             "message_count": message_count,
-            "updated_at": datetime.now(UTC),
         }
         if last_ai_message is not None:
             values["last_ai_message"] = last_ai_message[:2000]
         if first_human_message is not None:
             values["first_human_message"] = first_human_message[:2000]
-        if not require_terminal and error is not None:
-            values["error"] = error
-        if not require_terminal and goal_verdict is not None:
-            values["goal_verdict"] = self._safe_json(goal_verdict)
+        if not require_terminal:
+            # A single-worker write can either finish the run or fill in stats
+            # after the status commit. Check the old status in the same UPDATE.
+            now = datetime.now(UTC)
+            values["updated_at"] = case((RunRow.status == status, RunRow.updated_at), else_=now) if status in SETTLED_TOKEN_RUN_STATUSES else now
+            if error is not None:
+                values["error"] = error
+            if goal_verdict is not None:
+                values["goal_verdict"] = self._safe_json(goal_verdict)
         allowed_sources = ["pending", "running"]
         if status not in allowed_sources:
             allowed_sources.append(status)
@@ -760,6 +787,16 @@ class RunRepository(RunStore):
                 conditions.extend([RunRow.status == status, RunRow.owner_worker_id == owner_worker_id])
             else:
                 conditions.append(RunRow.status.in_(tuple(allowed_sources)))
+            if recovery is not None:
+                conditions.extend(
+                    [
+                        RunRow.thread_id == recovery.thread_id,
+                        RunRow.user_id == recovery.user_id,
+                        RunRow.owner_worker_id == recovery.owner_worker_id,
+                        RunRow.created_at == datetime.fromisoformat(recovery.created_at),
+                        RunRow.status == recovery.status,
+                    ]
+                )
             result = await session.execute(
                 update(RunRow)
                 .where(

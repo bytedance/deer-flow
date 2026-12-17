@@ -572,6 +572,17 @@ class DeerFlowClient:
         )
         max_total_subagents = effective_total_subagents_per_run(cfg.get("max_total_subagents"), self._app_config)
 
+        # Same assembly-time fallback resolution as the Gateway lead agent.
+        from deerflow.models.fallbacks import resolve_model_fallbacks
+
+        model_fallbacks = resolve_model_fallbacks(
+            model_name,
+            app_config=self._app_config,
+            context=cfg,
+            thinking_enabled=thinking_enabled,
+            reasoning_effort=reasoning_effort,
+        )
+
         # attach_tracing=False because ``stream()`` injects tracing
         # callbacks at the graph invocation root so a single embedded run
         # produces one trace with correct session_id / user_id propagation.
@@ -646,6 +657,7 @@ class DeerFlowClient:
                 authorization_provider=_authz_provider,
                 skill_authorization=skill_authorization,
                 subagent_execution_capacity=subagent_execution_capacity,
+                model_fallbacks=model_fallbacks,
                 **({"raise_on_llm_error": True} if raise_on_llm_error else {}),
             ),
             outcome=layer_one,
@@ -1023,7 +1035,8 @@ class DeerFlowClient:
                 }
             )
 
-        checkpoints.sort(key=lambda checkpoint: checkpoint["ts"] or "")
+        # Goal writes keep their parent's timestamp but get a new, time-ordered checkpoint ID.
+        checkpoints.sort(key=lambda checkpoint: (checkpoint["ts"] or "", checkpoint["checkpoint_id"] or ""))
         return {"thread_id": thread_id, "checkpoints": checkpoints}
 
     # ------------------------------------------------------------------
