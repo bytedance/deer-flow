@@ -11,6 +11,7 @@ import pytest
 from langchain.agents.middleware import AgentMiddleware
 from langchain_core.messages import HumanMessage
 from support.mcp_agent_auth import agent_mcp_transport as agent_mcp_transport
+from support.mcp_agent_auth import real_subagents as real_subagents
 from support.mcp_cache import discovery_session as discovery_session
 from support.mcp_cache import owner_catalog as owner_catalog
 from support.mcp_cache import reconciler as reconciler
@@ -232,6 +233,61 @@ def test_lead_mcp_assembly_distinguishes_storage_fallback(monkeypatch, owner_cat
     if caller:
         expected.append(("mapped_search", "success"))
     assert [(msg.name, msg.status) for msg in result["messages"] if isinstance(msg, ToolMessage)] == expected
+
+
+@pytest.mark.no_auto_user
+@pytest.mark.parametrize("server_owner", [None, "default", "alice"])
+def test_standalone_task_authorizes_the_execution_owner(monkeypatch, standalone_mcp_config, owner_catalog, real_subagents, agent_mcp_transport, server_owner):
+    from importlib import import_module
+
+    from _agent_e2e_helpers import build_single_tool_call_model
+    from langchain_core.messages import ToolMessage
+
+    from deerflow.authz.provider import AuthzDecision
+    from deerflow.config.app_config import reset_app_config, set_app_config
+    from deerflow.config.authorization_config import AuthorizationConfig, AuthorizationProviderConfig
+
+    observed = []
+
+    class Policy:
+        name = "caller"
+
+        def filter_resources(self, principal, resource_type, candidates):
+            if resource_type == "tool" and "work_search" in candidates:
+                observed.append(("catalog", principal.user_id))
+            return candidates
+
+        def authorize(self, request):
+            if request.target in {"safe-model", "child", "task", "work_search"}:
+                observed.append((request.target, request.principal.user_id))
+            return AuthzDecision(allow=True)
+
+        async def aauthorize(self, request):
+            return self.authorize(request)
+
+    monkeypatch.setattr(__name__ + ".Policy", Policy, raising=False)
+    app = AppConfig.model_validate({**standalone_mcp_config.model_dump(), "models": [*standalone_mcp_config.models, _make_model("child", supports_thinking=False)]})
+    app.authorization = AuthorizationConfig(enabled=True, provider=AuthorizationProviderConfig(use=f"{__name__}:Policy"))
+    users = {owner: f"Bearer research-client-{owner}" for owner in ("default", "alice")}
+    static = "Bearer discovery-secret"
+    owner_catalog("default", "default", work={"type": "http", "url": "https://mcp.example", "headers": {"Authorization": static}, "user_auth": {"users": users, "on_missing": "passthrough"}})
+    args = {"prompt": "lookup", "subagent_type": "general-purpose", "model_name": "child"}
+    monkeypatch.setattr(lead_agent_module, "create_chat_model", lambda **kwargs: build_single_tool_call_model(tool_name="task", tool_args=args))
+    monkeypatch.setattr(real_subagents, "create_chat_model", lambda **kwargs: build_single_tool_call_model(tool_name="work_search", tool_args={}))
+    monkeypatch.setattr(import_module("deerflow.tools.builtins.task_tool"), "_SUBAGENT_POLL_INTERVAL_SECONDS", 0.01)
+    context = {"app_config": app, "subagent_enabled": True, "thread_id": "standalone", "thread_incarnation": "one"}
+    if server_owner:
+        context["user_id"] = "other"
+    config = {"configurable": {"thread_id": "standalone", "user_id": "default", "langgraph_auth_user_id": server_owner}, "context": context}
+    set_app_config(app)
+    try:
+        graph = lead_agent_module.make_lead_agent(config)
+        result = graph.invoke({"messages": [HumanMessage(content="lookup")]}, config=config, context=context)
+        assert [msg.additional_kwargs["subagent_status"] for msg in result["messages"] if isinstance(msg, ToolMessage)] == ["completed"]
+        assert agent_mcp_transport.calls == [("search", users.get(server_owner, static))]
+        assert set(observed) == {(name, server_owner) for name in ("safe-model", "child", "catalog", "task", "work_search")}
+    finally:
+        reset_app_config()
 
 
 @pytest.mark.no_auto_user

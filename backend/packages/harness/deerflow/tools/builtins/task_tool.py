@@ -1143,7 +1143,7 @@ async def task_tool(
         try:
             if not isinstance(selected_model, str) or not selected_model.strip():
                 raise ValueError("A configured model name is required.")
-            await run_assembly(authorize_selected_model, selected_model, context=parent_context, app_config=resolved_config)
+            await run_assembly(authorize_selected_model, selected_model, context={**parent_context, "user_id": user_id}, app_config=resolved_config)
         except ValueError as exc:
             return result_command(tool_call_id=tool_call_id, status="failed", error=str(exc))
         runtime_app_config = resolved_config

@@ -1104,6 +1104,8 @@ def _assemble_lead_agent(
     from deerflow.runtime.user_context import resolve_config_owner, resolve_config_user_id
 
     owner = resolve_config_owner(config)
+    # Keep the legacy storage fallback out of model and tool authorization.
+    cfg["user_id"] = owner
     resolved_user_id = resolve_config_user_id(config)
     if skill_storage is not None:
         validate_injected_skill_storage(skill_storage, container_root=resolved_app_config.skills.container_path, user_id=resolved_user_id)
