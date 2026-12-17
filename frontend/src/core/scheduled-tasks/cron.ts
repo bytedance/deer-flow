@@ -379,7 +379,7 @@ export function describeSchedule(
   }
 
   const parts = state.parts ?? {};
-  const hhmm = `${pad2(parts.hour ?? 0)}:${pad2(parts.minute ?? 0)}`;
+  const hhmm = `${pad2(parts.hour ?? 9)}:${pad2(parts.minute ?? 0)}`;
 
   switch (state.preset) {
     case "hourly": {
