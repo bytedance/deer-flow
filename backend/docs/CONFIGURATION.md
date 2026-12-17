@@ -1397,6 +1397,35 @@ screens a configured base URL like the other delegated fetch backends: a host
 that resolves to a loopback, private or unverifiable address is refused unless
 the tool entry sets `network_isolation_confirmed: true`.
 
+#### Exa source filters
+
+```yaml
+tools:
+  - name: web_search
+    group: web
+    use: deerflow.community.exa.tools:web_search_tool
+    max_results: 5
+    include_domains: [example.com]
+    exclude_domains: [ads.example.com]
+```
+
+Only operators can set these lists on Exa `web_search`. Each accepts up to 10
+domains before deduplication and follows the
+[DuckDuckGo domain rules](#duckduckgo-source-filters): exact hosts and
+dot-delimited subdomains match, and exclusion takes precedence over inclusion.
+Omitting both lists or leaving them empty (`[]`) preserves existing behavior and
+sends no domain fields to Exa. Invalid settings fail before client construction
+or HTTP; the validation log and returned error name only the field and reason.
+
+When active, normalized ASCII domain names are sent to Exa's `includeDomains`
+and `excludeDomains` fields, with any included domain already covered by
+`exclude_domains` omitted from `includeDomains` (and returning `[]` without an
+Exa search call if exclusions shadow every included domain). DeerFlow also
+checks returned result URLs locally before the usual URL safety checks so
+Exa-compatible endpoints cannot return out-of-scope hosts, malformed URLs, or
+URLs with credentials. There are no refill requests, `web_fetch` is unchanged,
+and the model-facing tool schema remains `{query}`.
+
 #### DuckDuckGo source filters
 
 ```yaml

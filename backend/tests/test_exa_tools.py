@@ -423,3 +423,159 @@ class TestBaseUrl:
         result, mock_exa_cls = self._fetch({"api_key": "k", "base_url": "https://93.184.216.34"})
         assert result == "# Page\n\nBody"
         mock_exa_cls.assert_called_once_with(api_key="k", base_url="https://93.184.216.34")
+
+
+class TestWebSearchDomainFilters:
+    def _search_via_sdk(self, extra, results=(), query="search terms"):
+        from exa_py import Exa
+
+        from deerflow.community.exa.tools import web_search_tool
+
+        sent: list[dict] = []
+
+        def fake_request(self, endpoint, data=None, *args, **kwargs):
+            sent.append({"endpoint": endpoint, "data": dict(data or {})})
+            return {"results": list(results), "requestId": "req"}
+
+        patcher = _patch_tool_config({"api_key": "test-key", **extra})
+        try:
+            with patch.object(Exa, "request", fake_request):
+                raw = web_search_tool.invoke({"query": query})
+        finally:
+            patcher.stop()
+        return raw, sent
+
+    @pytest.mark.parametrize("extra", [{}, {"include_domains": [], "exclude_domains": []}])
+    def test_empty_domain_filters_preserve_request_and_results(self, extra):
+        raw, sent = self._search_via_sdk(extra, results=[{"title": "Raw", "url": "not a URL", "highlights": ["note"]}])
+        parsed = json.loads(raw)
+        assert parsed == [{"title": "Raw", "url": "", "snippet": "note"}]
+        assert len(sent) == 1
+        assert "includeDomains" not in sent[0]["data"]
+        assert "excludeDomains" not in sent[0]["data"]
+
+    def test_forwards_normalized_domains_and_post_filters_results(self):
+        upstream = [
+            {"title": "Upper", "url": "https://EXAMPLE.com./a", "highlights": ["h1"]},
+            {"title": "Guide", "url": "https://docs.example.com/guide", "highlights": ["h2"]},
+            {"title": "Ad", "url": "https://ads.example.com/ad", "highlights": ["h3"]},
+            {"title": "DeepAd", "url": "https://deep.ads.example.com/x", "highlights": ["h4"]},
+            {"title": "Lookalike", "url": "https://example.com.evil.test/", "highlights": ["h5"]},
+            {"title": "IdnaUni", "url": "https://bücher.de/book", "highlights": ["h6"]},
+            {"title": "IdnaAscii", "url": "https://xn--bcher-kva.de/item", "highlights": ["h7"]},
+            {"title": "Outside", "url": "https://other.org/", "highlights": ["h8"]},
+        ]
+        raw, sent = self._search_via_sdk(
+            {"include_domains": ["EXAMPLE.COM.", "bücher.de", "example.com"], "exclude_domains": ["ads.example.com"]},
+            results=upstream,
+        )
+        parsed = json.loads(raw)
+        assert [row["title"] for row in parsed] == ["Upper", "Guide", "IdnaUni", "IdnaAscii"]
+        assert len(sent) == 1
+        assert sent[0]["data"]["includeDomains"] == ["example.com", "xn--bcher-kva.de"]
+        assert sent[0]["data"]["excludeDomains"] == ["ads.example.com"]
+
+    @pytest.mark.parametrize(
+        ("extra", "expected"),
+        [
+            ({"include_domains": ["example.com"]}, ["example.com"]),
+            ({"exclude_domains": ["example.com"]}, ["example.com.evil.test", "search.localhost"]),
+            ({"include_domains": ["search.localhost"]}, ["search.localhost"]),
+            ({"include_domains": ["unrelated.example"]}, []),
+        ],
+    )
+    def test_domain_filters_match_original_hosts_before_url_screening(self, extra, expected):
+        upstream = [{"title": host, "url": f"https://{host}/", "highlights": [host]} for host in ("example.com", "example.com.evil.test", "search.localhost")]
+        raw, sent = self._search_via_sdk(extra, results=upstream)
+        parsed = json.loads(raw)
+        assert [row["title"] for row in parsed] == expected
+        assert [row["url"] for row in parsed] == ["" if host == "search.localhost" else f"https://{host}/" for host in expected]
+        assert len(sent) == 1
+
+    def test_prunes_shadowed_included_domain_before_request(self):
+        upstream = [
+            {"title": "Blocked", "url": "https://example.com/a", "highlights": ["a"]},
+            {"title": "Allowed", "url": "https://docs.org/b", "highlights": ["b"]},
+        ]
+        raw, sent = self._search_via_sdk(
+            {"include_domains": ["example.com", "docs.org"], "exclude_domains": ["example.com"]},
+            results=upstream,
+        )
+        assert [row["title"] for row in json.loads(raw)] == ["Allowed"]
+        assert len(sent) == 1
+        assert sent[0]["data"]["includeDomains"] == ["docs.org"]
+        assert sent[0]["data"]["excludeDomains"] == ["example.com"]
+
+    @pytest.mark.parametrize(
+        "extra",
+        [
+            {"include_domains": ["example.com"], "exclude_domains": ["example.com"]},
+            {"include_domains": ["ads.example.com"], "exclude_domains": ["example.com"]},
+        ],
+    )
+    def test_fully_shadowed_inclusion_returns_empty_without_request(self, extra):
+        raw, sent = self._search_via_sdk(extra, results=[{"title": "Blocked", "url": "https://example.com/", "highlights": ["x"]}])
+        assert json.loads(raw) == []
+        assert sent == []
+
+    def test_fully_shadowed_inclusion_still_validates_endpoint_config(self):
+        raw, sent = self._search_via_sdk(
+            {"include_domains": ["example.com"], "exclude_domains": ["example.com"], "base_url": "ftp://invalid.example"},
+        )
+        assert raw.startswith("Error: Invalid Exa base_url/EXA_BASE_URL")
+        assert sent == []
+
+    @pytest.mark.parametrize(
+        "url",
+        [None, "", "ftp://example.com", "https://user@example.com", "https://example.com:99999", "https://example.com\\@evil.com"],
+    )
+    def test_malformed_result_urls_filtered_when_filter_active(self, url):
+        raw, sent = self._search_via_sdk({"exclude_domains": ["blocked.com"]}, results=[{"title": "Bad", "url": url, "highlights": ["x"]}])
+        assert json.loads(raw) == []
+        assert len(sent) == 1
+
+    @pytest.mark.parametrize("field", ["include_domains", "exclude_domains"])
+    @pytest.mark.parametrize(
+        "value",
+        [
+            None,
+            "private.example",
+            ["https://private.example/secret"],
+            ["*.private.example"],
+            ["127.0.0.1"],
+            ["a.com"] * 11,
+        ],
+    )
+    def test_invalid_domain_filters_fail_before_client_without_echoing_values(self, caplog, field, value):
+        from deerflow.community.exa import tools
+
+        patcher = _patch_tool_config({"api_key": "test-key", field: value})
+        try:
+            with caplog.at_level(logging.ERROR, logger=tools.__name__), patch("deerflow.community.exa.tools.Exa") as mock_exa_cls:
+                raw = tools.web_search_tool.invoke({"query": "private-search-query"})
+        finally:
+            patcher.stop()
+
+        mock_exa_cls.assert_not_called()
+        assert raw.startswith("Error:")
+        assert field in raw
+        assert "private.example" not in raw
+        assert "private-search-query" not in raw
+        errors = [record.getMessage() for record in caplog.records if record.levelno == logging.ERROR]
+        assert len(errors) == 1
+        assert field in errors[0]
+        assert "private.example" not in errors[0]
+        assert "private-search-query" not in errors[0]
+
+    def test_tool_schema_and_web_fetch_ignore_domain_settings(self):
+        from deerflow.community.exa import tools
+
+        assert set(tools.web_search_tool.args_schema.model_json_schema()["properties"]) == {"query"}
+        patcher = _patch_tool_config({"api_key": "test-key", "include_domains": "invalid"})
+        try:
+            with patch("deerflow.community.exa.tools.Exa") as mock_exa_cls:
+                mock_exa_cls.return_value.get_contents.return_value = MagicMock(results=[MagicMock(title="Page", text="Body")])
+                result = tools.web_fetch_tool.invoke({"url": "https://example.com"})
+        finally:
+            patcher.stop()
+        assert result == "# Page\n\nBody"
