@@ -1,16 +1,22 @@
-"""Shared AI/tool pairing rules for the model request and the summary source.
+"""AI/tool pairing rules for the model request and the summary source.
 
 Two readers must agree on which ``ToolMessage`` answers which tool call: the
 request repair in ``DanglingToolCallMiddleware``, which keeps strict providers
 from rejecting a replay, and the summarizer, which renders a slice of history as
 text and would otherwise read a bare call or an unattributed result as a
-conversation that never happened that way. The ID and name rules live here so
-the two paths cannot drift apart.
+conversation that never happened that way.
 
-``pair_tool_call_history`` returns the repaired transcript. The middleware sends
-it to the provider; the summarization middleware only renders it into the source
-text it hands to the summary model. Neither path writes the repair back to the
-checkpoint: state keeps the results exactly as the tools produced them.
+The request path currently keeps its own inline copy of the pairing primitives
+in ``dangling_tool_call_middleware.py``, so in production only the summarization
+middleware imports this module. Any change to the shared ID, tool-name or
+absent-id rules must be mirrored in both files, or the request reader and the
+summary reader will disagree on the same history.
+
+``pair_tool_call_history`` returns the repaired transcript. The summarization
+middleware renders it into the source text it hands to the summary model; the
+request path applies the same rules through its own copy. Neither path writes
+the repair back to the checkpoint: state keeps the results exactly as the tools
+produced them.
 """
 
 from __future__ import annotations
@@ -725,15 +731,17 @@ def pair_tool_call_history(messages: list, *, cross_turn_reuse: bool = True, inc
     the wrong request.
 
     Providers can number every response's calls from ``call_0``, so one id can
-    name a call in several turns. ``cross_turn_reuse=True`` keeps the request
-    path's per-call ownership: a result answers the most recent turn that
+    name a call in several turns. ``cross_turn_reuse=True`` mirrors the request
+    path's per-call ownership rule: a result answers the most recent turn that
     issued the id under its tool name, so an interrupted call never takes the
-    next turn's output. ``cross_turn_reuse=False`` is the summary projection:
-    named matches lock first, a completed group closes at a declaration
-    boundary, and only the remaining results fall back to the latest compatible
-    turn. The summary path uses that ordering because moving a reused id's
-    output under an earlier interrupted call would misattribute it in the
-    summary text.
+    next turn's output. The request path applies that rule through its inline
+    copy in ``DanglingToolCallMiddleware``; this mode keeps the rule available
+    for probes and parity checks. ``cross_turn_reuse=False`` is the summary
+    projection: named matches lock first, a completed group closes at a
+    declaration boundary, and only the remaining results fall back to the
+    latest compatible turn. The summary path uses that ordering because moving
+    a reused id's output under an earlier interrupted call would misattribute
+    it in the summary text.
 
     The input list and its messages are not modified; changed messages are
     copies. Returns the repaired list, the number of placeholders injected and
@@ -747,8 +755,9 @@ def pair_tool_call_history(messages: list, *, cross_turn_reuse: bool = True, inc
     # result_2) while still naming exactly one issuing turn. A reused id names
     # several turns; when those turns call different tools, the result's name
     # decides. When the names cannot decide, storage order settles a complete
-    # group and the latest declaring turn keeps any other result. FIFO mode
-    # ignores the owner; the summary path claims results through it.
+    # group and the latest declaring turn keeps any other result. Both modes
+    # claim results through those owners: the summary mode uses that ordering,
+    # while the request mode mirrors the request path's ownership rule.
     declarations_by_id: dict[str, list[tuple[int, object]]] = defaultdict(list)
     results_by_id: dict[str, list[tuple[int, ToolMessage]]] = defaultdict(list)
     for index, msg in enumerate(normalized):
@@ -819,11 +828,11 @@ def pair_tool_call_history(messages: list, *, cross_turn_reuse: bool = True, inc
                 )
                 patch_count += 1
 
-    # Owner mode can leave a queued result whose issuer never claimed it (for
-    # example, two results for a reused id whose names cannot tell them apart),
-    # and FIFO mode can leave extra results after every call is answered.
-    # Emitting them would require inventing an issuer, so count them as dropped
-    # instead of skipping them silently in the loop above.
+    # Some queued results can remain unclaimed even though their issuer is in
+    # this history (for example, two results for a reused id whose names cannot
+    # tell them apart, or extra results after every call is answered). Emitting
+    # them would require inventing an issuer, so count them as dropped instead
+    # of skipping them silently in the loop above.
     for tc_id, queue in tool_messages_by_id.items():
         if tc_id in tool_call_ids:
             drop_count += len(queue)
