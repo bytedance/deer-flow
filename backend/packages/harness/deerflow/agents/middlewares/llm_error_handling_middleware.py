@@ -1017,7 +1017,7 @@ class LLMErrorHandlingMiddleware(AgentMiddleware[AgentState]):
         """Rebind the request to the run's active fallback, when it has one."""
         if state.active is None:
             return request
-        return request.override(model=state.active.model)
+        return self._prepare_fallback_request(request, state.active)
 
     def _prepare_fallback_request(self, request: ModelRequest, fallback: Any) -> ModelRequest:
         """Rebind to ``fallback`` and apply the fallback's own context budget."""

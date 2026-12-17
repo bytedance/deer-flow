@@ -4100,6 +4100,36 @@ def test_fallback_switch_applies_the_fallbacks_own_window() -> None:
     assert [message.content for message in seen[0]] == ["current question"]
 
 
+def test_later_fallback_calls_stay_within_the_fallbacks_own_window() -> None:
+    from deerflow.models.fallbacks import ModelFallback
+
+    middleware = _build_middleware(retry_max_attempts=1)
+    middleware.primary_model_name = "primary"
+    middleware.fallback_models = (ModelFallback("backup", _FallbackModel("backup"), context_window=4000),)
+    runtime = SimpleNamespace(context={})
+    old = HumanMessage(content="word " * 3000)
+    current = HumanMessage(content="current question")
+
+    def primary_down(request: _FallbackRequest) -> AIMessage:
+        if request.model.model_name == "primary":
+            raise FakeError("provider unavailable", status_code=503)
+        return AIMessage(content="ok")
+
+    assert middleware.wrap_model_call(_FallbackRequest(model=_FallbackModel("primary"), messages=[old, current], runtime=runtime), primary_down).content == "ok"
+
+    seen: list[list[Any]] = []
+
+    def observe(request: _FallbackRequest) -> AIMessage:
+        seen.append(list(request.messages))
+        return AIMessage(content="ok")
+
+    result = middleware.wrap_model_call(_FallbackRequest(model=_FallbackModel("primary"), messages=[old, current], runtime=runtime), observe)
+
+    assert result.content == "ok"
+    # The sticky fallback keeps its smaller window on later calls in the run.
+    assert [message.content for message in seen[0]] == ["current question"]
+
+
 def test_release_policy_lists_the_fallback_chain_without_credentials() -> None:
     from deerflow.models.fallbacks import ModelFallback
 
