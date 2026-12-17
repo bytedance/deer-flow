@@ -25,6 +25,7 @@ from deerflow.config.pii_redaction_config import PiiRedactionConfig
 from deerflow.config.sandbox_config import SandboxConfig
 from deerflow.runtime.context_keys import CURRENT_RUN_PRE_EXISTING_MESSAGE_IDS_KEY
 from deerflow.runtime.serialization import serialize
+from deerflow.tools.artifact_registry import ARTIFACT_RENDER_HEADING, ARTIFACT_RENDER_UPDATE_HEADING
 
 
 class RecordingModel(FakeToolCallingModel):
@@ -290,6 +291,54 @@ def test_responses_api_replays_projected_durable_context(artifact_turn):
     assert "Continue with the summary" in user_inputs
     assert any("Keep this summary" in content for content in user_inputs)
     assert "sample-artifact-handle" not in json.dumps(replay["input"])
+
+
+def test_responses_api_receives_changed_artifact_rows_while_the_checkpoint_keeps_the_full_list():
+    payloads = []
+
+    def respond(request):
+        assert request.url.path == "/v1/responses"
+        payloads.append(json.loads(request.content))
+        turn = len(payloads)
+        return httpx.Response(
+            200,
+            json={
+                "id": f"resp_{turn}",
+                "object": "response",
+                "model": "gpt-4.1",
+                "created_at": 0,
+                "status": "completed",
+                "output": [{"type": "message", "id": f"msg_{turn}", "role": "assistant", "status": "completed", "content": [{"type": "output_text", "text": "Done", "annotations": []}]}],
+            },
+        )
+
+    def artifact(handle, name):
+        return {
+            "handle": handle,
+            "display_name": name,
+            "artifact_type": "file",
+            "tool_name": "write_file",
+            "mime_type": "text/plain",
+            "real_ref": f"/mnt/user-data/outputs/{name}",
+        }
+
+    config = {"configurable": {"thread_id": "durable-artifact-delta-responses"}}
+    saver = InMemorySaver()
+    with httpx.Client(transport=httpx.MockTransport(respond)) as client:
+        model = ChatOpenAI(model="gpt-4.1", api_key="test-key", http_client=client, use_responses_api=True, use_previous_response_id=True)
+        agent = create_agent(model, middleware=[DurableContextMiddleware(inject_tool_artifacts=True)], state_schema=ThreadState, checkpointer=saver)
+        agent.invoke({"messages": [HumanMessage(content="Turn 1")], "tool_artifacts": [artifact("art_00000001", "a.txt")]}, config)
+        agent.invoke({"messages": [HumanMessage(content="Turn 2")], "tool_artifacts": [artifact("art_00000001", "a.txt"), artifact("art_00000002", "b.txt")]}, config)
+        stored = [str(message.content) for message in agent.get_state(config).values["messages"] if message.additional_kwargs.get("durable_context_data")]
+
+    assert payloads[1]["previous_response_id"] == "resp_1"
+    second_input = json.dumps(payloads[1]["input"])
+    assert ARTIFACT_RENDER_UPDATE_HEADING in second_input
+    assert "art_00000002" in second_input
+    assert "art_00000001" not in second_input
+    # The checkpoint keeps the full recovery format, not the projected delta.
+    assert stored and ARTIFACT_RENDER_HEADING in stored[-1]
+    assert "art_00000001" in stored[-1] and "art_00000002" in stored[-1]
 
 
 @pytest.mark.parametrize("history_blocks", [False, True], ids=["text", "content-blocks"])
