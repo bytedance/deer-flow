@@ -67,6 +67,8 @@ _RESERVED_SANDBOX_MOUNT_PATHS = (
 )
 
 _AIO_DEFAULT_MAX_SHELL_SESSIONS = 10
+# Upper bound on the provisioner error body echoed into Gateway-side errors.
+_ERROR_BODY_SNIPPET_CHARS = 200
 # ``sandbox.environment`` keys the provider composes itself and forwards through
 # dedicated request fields. Sending them in the operator map as well would spend
 # the provisioner's entry budget on values it already owns, so the map trimmed
@@ -315,6 +317,30 @@ class RemoteSandboxBackend(SandboxBackend):
             text = text.replace(repr(self._api_key)[1:-1], REDACTION_MARKER)
         return text
 
+    def _error_body_snippet(self, exc: BaseException) -> str:
+        """Bounded, redacted response body carried by an HTTP error.
+
+        ``raise_for_status()`` turns a provisioner 500 into an ``HTTPError``
+        whose text keeps only the status line; the JSON ``detail`` naming the
+        offending sandbox is dropped before the Gateway sees it. Fold a short
+        body snippet back in so the reconciliation warning names the sandbox
+        to fix. Redact before truncating: cutting inside the configured key
+        would leave a prefix that exact-match redaction no longer recognizes.
+        """
+        response = getattr(exc, "response", None)
+        if response is None:
+            return ""
+        try:
+            text = response.text
+        except Exception:
+            return ""
+        if not isinstance(text, str) or not text:
+            return ""
+        text = " ".join(self._safe_error_text(text).split())
+        if len(text) > _ERROR_BODY_SNIPPET_CHARS:
+            text = text[:_ERROR_BODY_SNIPPET_CHARS].rstrip() + "..."
+        return text
+
     def _requires_shell_capacity_replacement(self, payload: dict[str, object]) -> bool:
         if self._required_shell_sessions == 0:
             return False
@@ -520,7 +546,11 @@ class RemoteSandboxBackend(SandboxBackend):
             logger.info("Provisioner list_running: %d sandbox(es) found", len(infos))
             return infos
         except (requests.RequestException, ValueError) as exc:
-            raise RuntimeError(f"Provisioner list_running failed: {self._safe_error_text(exc)}") from None
+            message = f"Provisioner list_running failed: {self._safe_error_text(exc)}"
+            body = self._error_body_snippet(exc)
+            if body:
+                message = f"{message} (response body: {body})"
+            raise RuntimeError(message) from None
 
     def _provisioner_create(
         self,

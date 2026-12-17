@@ -1563,6 +1563,16 @@ def _url_from_service(svc, sandbox_id: str) -> str | None:
     return None
 
 
+def _api_error_reason(exc) -> str:
+    """Readable reason for an ``ApiException`` whose ``reason`` may be unset.
+
+    ``ApiException(status=503)`` leaves ``reason`` as ``None``; formatting it
+    directly puts "None" in the HTTP detail and the warning log. The status
+    code is always present, so fall back to it.
+    """
+    return exc.reason or f"HTTP {exc.status}"
+
+
 def _sandbox_access_url(sandbox_id: str, *, tolerate_read_errors: bool = False) -> str | None:
     """Read the sandbox Service and return its backend-facing URL when ready."""
     try:
@@ -2146,7 +2156,7 @@ def list_sandboxes():
             label_selector="app=deer-flow-sandbox",
         )
     except ApiException as exc:
-        raise HTTPException(status_code=500, detail=f"Failed to list services: {exc.reason}")
+        raise HTTPException(status_code=500, detail=f"Failed to list services: {_api_error_reason(exc)}")
 
     sandboxes: list[SandboxResponse] = []
     for svc in services.items:
@@ -2165,8 +2175,8 @@ def list_sandboxes():
             if exc.status == 404:
                 # The Service outlived its Pod: that Pod is confirmed absent.
                 continue
-            logger.warning("Failed to inspect sandbox %s: %s", sid, exc.reason)
-            raise HTTPException(status_code=500, detail=f"Failed to inspect sandbox {sid}: {exc.reason}") from exc
+            logger.warning("Failed to inspect sandbox %s: %s", sid, _api_error_reason(exc))
+            raise HTTPException(status_code=500, detail=f"Failed to inspect sandbox {sid}: {_api_error_reason(exc)}") from exc
         except RuntimeError as exc:
             logger.warning("Failed to inspect sandbox %s: %s", sid, exc)
             raise HTTPException(status_code=500, detail=f"Failed to inspect sandbox {sid}: {exc}") from exc

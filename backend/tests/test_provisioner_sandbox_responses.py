@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
@@ -200,6 +201,40 @@ def test_list_sandboxes_raises_when_a_pod_cannot_be_read(monkeypatch, provisione
     assert exc_info.value.status_code == 500
     assert "sandbox-2" in exc_info.value.detail
     assert "Service Unavailable" in exc_info.value.detail
+
+
+def test_list_sandboxes_falls_back_to_status_when_reason_is_missing(monkeypatch, provisioner_module, caplog):
+    """``ApiException(status=503)`` has ``reason=None``; the detail must stay useful."""
+    core = MagicMock()
+
+    def read_pod(name, namespace):
+        if name == provisioner_module._pod_name("sandbox-2"):
+            raise provisioner_module.ApiException(status=503)
+        return _pod(phase="Running")
+
+    core.read_namespaced_pod.side_effect = read_pod
+    core.list_namespaced_service.return_value = SimpleNamespace(items=[_service_item("sandbox-1", 31001), _service_item("sandbox-2", 31002)])
+    monkeypatch.setattr(provisioner_module, "core_v1", core)
+
+    with caplog.at_level(logging.WARNING):
+        with pytest.raises(provisioner_module.HTTPException) as exc_info:
+            provisioner_module.list_sandboxes()
+
+    assert exc_info.value.status_code == 500
+    assert exc_info.value.detail == "Failed to inspect sandbox sandbox-2: HTTP 503"
+    assert "Failed to inspect sandbox sandbox-2: HTTP 503" in caplog.text
+
+
+def test_list_sandboxes_listing_failure_falls_back_to_status_when_reason_is_missing(monkeypatch, provisioner_module):
+    core = MagicMock()
+    core.list_namespaced_service.side_effect = provisioner_module.ApiException(status=403)
+    monkeypatch.setattr(provisioner_module, "core_v1", core)
+
+    with pytest.raises(provisioner_module.HTTPException) as exc_info:
+        provisioner_module.list_sandboxes()
+
+    assert exc_info.value.status_code == 500
+    assert exc_info.value.detail == "Failed to list services: HTTP 403"
 
 
 def test_list_sandboxes_raises_for_a_service_without_sandbox_id(monkeypatch, provisioner_module):

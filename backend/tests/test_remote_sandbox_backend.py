@@ -308,6 +308,45 @@ def test_provisioner_list_redacts_key_from_transport_refusal(monkeypatch):
         backend._provisioner_list()
     assert "secret" not in str(excinfo.value)
     assert "[REDACTED]" in str(excinfo.value)
+    assert "response body" not in str(excinfo.value)
+
+
+def test_provisioner_list_includes_the_provisioner_error_body(monkeypatch):
+    """A 500 detail naming the offending sandbox must reach the Gateway error.
+
+    ``raise_for_status()`` keeps only the status line and drops the body, and
+    the reconciliation warning is where remote operators see the failure first.
+    """
+    backend = RemoteSandboxBackend("http://provisioner:8002")
+    response = _StubResponse(status_code=500)
+    response.text = '{"detail":"Failed to inspect sandbox abc123: HTTP 503"}'
+    monkeypatch.setattr(requests, "get", lambda *_args, **_kwargs: response)
+
+    with pytest.raises(RuntimeError, match="Provisioner list_running failed") as excinfo:
+        backend._provisioner_list()
+
+    message = str(excinfo.value)
+    assert "Failed to inspect sandbox abc123: HTTP 503" in message
+    assert "(response body:" in message
+
+
+def test_provisioner_list_redacts_and_bounds_the_error_body(monkeypatch):
+    """Redaction runs before truncation, and the body stays bounded."""
+    backend = RemoteSandboxBackend("http://provisioner:8002", api_key="s3cr3t-key-0123456789")
+    response = _StubResponse(status_code=500)
+    response.text = f"{'a' * 190}s3cr3t-key-0123456789{'b' * 400}"
+    monkeypatch.setattr(requests, "get", lambda *_args, **_kwargs: response)
+
+    with pytest.raises(RuntimeError) as excinfo:
+        backend._provisioner_list()
+
+    message = str(excinfo.value)
+    assert "s3cr3t-key" not in message, "a partial key survived truncation before redaction"
+    snippet = message.split("(response body: ", 1)[1]
+    assert "[REDACTED]" in snippet
+    assert snippet.endswith("...)")
+    assert snippet.count("a") == 190, "the snippet is not bounded at the configured length"
+    assert "bbbb" not in snippet
 
 
 def test_create_failure_redacts_key_from_error_and_log(monkeypatch, caplog):
