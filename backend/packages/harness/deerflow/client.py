@@ -42,7 +42,7 @@ from deerflow.agents.middlewares.tool_declarations import layer_one_outcome, nar
 from deerflow.agents.thread_state import get_thread_state_schema, normalize_middleware_state_schemas
 from deerflow.authz.principal import build_principal_from_context
 from deerflow.config.agents_config import AGENT_NAME_PATTERN, AgentConfig, load_agent_config
-from deerflow.config.app_config import get_app_config, reload_app_config
+from deerflow.config.app_config import get_app_config, preview_sandbox_config, reload_app_config
 from deerflow.config.extensions_config import (
     ExtensionsConfig,
     atomic_write_extensions_config,
@@ -55,6 +55,7 @@ from deerflow.config.extensions_config import (
     validate_raw_extensions_config,
 )
 from deerflow.config.paths import get_paths
+from deerflow.config.sandbox_config import SandboxConfig
 from deerflow.config.subagent_runtime_config import SubagentRuntimeConfig
 from deerflow.mcp.lifecycle import LIFECYCLE_KEY, plan_mcp_lifecycle
 from deerflow.mcp_scope import THREAD_INCARNATION_CONTEXT_KEY
@@ -69,6 +70,7 @@ from deerflow.runtime.checkpoint_mode import (
 )
 from deerflow.runtime.goal import DEFAULT_MAX_GOAL_CONTINUATIONS, build_goal_state, goal_thread_lock, read_thread_goal, write_thread_goal
 from deerflow.runtime.user_context import get_effective_user_id
+from deerflow.sandbox.sandbox_provider import bind_sandbox_config, get_bound_sandbox_config
 from deerflow.skills.describe import build_skill_search_setup
 from deerflow.skills.storage import get_or_new_user_skill_storage
 from deerflow.subagents.capacity import configure_subagent_execution_capacity
@@ -255,9 +257,15 @@ class DeerFlowClient:
                 explicit value for programmatic callers that do not want
                 env-var coupling.
         """
+        if get_bound_sandbox_config() is not None:
+            candidate_sandbox = preview_sandbox_config(config_path)
+            if isinstance(candidate_sandbox, SandboxConfig):
+                bind_sandbox_config(candidate_sandbox)
         if config_path is not None:
             reload_app_config(config_path)
         self._app_config = get_app_config()
+        if isinstance(self._app_config.sandbox, SandboxConfig):
+            bind_sandbox_config(self._app_config.sandbox)
         runtime_config = getattr(self._app_config, "subagent_runtime", None)
         if not isinstance(runtime_config, SubagentRuntimeConfig):
             # Preserve compatibility with lightweight embedded/test configs

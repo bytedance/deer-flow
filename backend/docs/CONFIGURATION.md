@@ -1756,6 +1756,12 @@ sandbox:
    prewarm_max_concurrent: 1 # pending or ready-but-unused prewarms per process/provider
 ```
 
+The effective `sandbox` configuration is bound when a `DeerFlowClient` is
+created, while provider construction stays lazy. A new client can reuse the same
+effective sandbox configuration; a different one fails before applying its
+`config.yaml` or changing the existing client's provider. Restart the process to
+switch sandbox settings.
+
 For AIO images on the supported semver line (`1.9.3` through the recommended
 `1.11.0` image), `sandbox.bash_command_timeout` is enforced server-side through
 the `hard_timeout` API when the image exposes it. DeerFlow's legacy frozen

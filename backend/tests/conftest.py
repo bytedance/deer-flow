@@ -190,6 +190,16 @@ def _reset_frozen_checkpoint_channel_mode(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def _reset_sandbox_config_binding():
+    """Reset the process-global sandbox config binding between tests."""
+    from deerflow.sandbox.sandbox_provider import clear_sandbox_config_binding
+
+    clear_sandbox_config_binding()
+    yield
+    clear_sandbox_config_binding()
+
+
+@pytest.fixture(autouse=True)
 def _restore_title_config_singleton():
     """Reset ``_title_config`` to its pristine default after every test.
 

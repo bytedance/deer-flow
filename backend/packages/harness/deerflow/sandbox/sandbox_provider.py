@@ -7,6 +7,7 @@ from contextlib import contextmanager
 from typing import TYPE_CHECKING
 
 from deerflow.config import get_app_config
+from deerflow.config.sandbox_config import SandboxConfig
 from deerflow.reflection import resolve_class
 from deerflow.sandbox.exceptions import SandboxRuntimeError
 from deerflow.sandbox.lease import run_sync_lifecycle_operation
@@ -272,7 +273,12 @@ class SandboxProvider(ABC):
         )
 
 
+class SandboxConfigBindingError(RuntimeError):
+    """Raised when a process tries to bind a different sandbox configuration."""
+
+
 _default_sandbox_provider: SandboxProvider | None = None
+_bound_sandbox_config: SandboxConfig | None = None
 # Guards every read and write of `_default_sandbox_provider`. The singleton is
 # reachable from more than one OS thread (e.g. the main event loop and the Feishu
 # channel thread, which runs its own loop), so a bare check-then-create can double
@@ -327,6 +333,36 @@ def get_initialized_sandbox_provider() -> SandboxProvider | None:
         return _default_sandbox_provider
 
 
+def get_bound_sandbox_config() -> SandboxConfig | None:
+    """Return the sandbox configuration bound to this process, if any."""
+    with _provider_lock:
+        return _bound_sandbox_config
+
+
+def bind_sandbox_config(config: SandboxConfig) -> None:
+    """Bind the process to one effective sandbox configuration.
+
+    Provider construction stays lazy, but the first bound configuration owns
+    the process. A different configuration fails before providers or cached
+    application configuration can change.
+    """
+    global _bound_sandbox_config
+    snapshot = config.model_copy(deep=True)
+    with _provider_lock:
+        if _bound_sandbox_config is None:
+            _bound_sandbox_config = snapshot
+            return
+        if _bound_sandbox_config != snapshot:
+            raise SandboxConfigBindingError("Sandbox configuration is already bound for this process; reset the sandbox provider before changing sandbox settings.")
+
+
+def clear_sandbox_config_binding() -> None:
+    """Clear the process sandbox binding after a provider/config reset."""
+    global _bound_sandbox_config
+    with _provider_lock:
+        _bound_sandbox_config = None
+
+
 def get_sandbox_provider(**kwargs) -> SandboxProvider:
     """Get the sandbox provider singleton.
 
@@ -347,6 +383,8 @@ def get_sandbox_provider(**kwargs) -> SandboxProvider:
     # provider constructor are plugin code and must not run under a non-reentrant
     # lock. The construction may race another caller; we reconcile under the lock.
     config = get_app_config()
+    if isinstance(config.sandbox, SandboxConfig):
+        bind_sandbox_config(config.sandbox)
     cls = resolve_class(config.sandbox.use, SandboxProvider)
     provider = cls(**kwargs)
 
@@ -383,12 +421,13 @@ def reset_sandbox_provider() -> None:
     Do not reuse the detached provider after reset.
     Use `shutdown_sandbox_provider()` for proper cleanup.
     """
-    global _default_sandbox_provider
+    global _default_sandbox_provider, _bound_sandbox_config
     # Detach the reference under the lock, then run the provider's `reset()`
     # callback outside it (see the `_provider_lock` note).
     with _provider_lock:
         provider = _default_sandbox_provider
         _default_sandbox_provider = None
+        _bound_sandbox_config = None
     if provider is not None:
         from deerflow.sandbox.lease import discard_sandbox_lease_manager
 
@@ -403,12 +442,14 @@ def shutdown_sandbox_provider() -> None:
     Provider callbacks run outside the registry lock; discard execution leases
     only after successful shutdown.
     """
-    global _default_sandbox_provider
+    global _default_sandbox_provider, _bound_sandbox_config
     # Detach the reference under the lock, then run the (potentially slow)
     # `shutdown()` callback outside it (see the `_provider_lock` note).
     with _provider_lock:
         provider = _default_sandbox_provider
+        binding = _bound_sandbox_config
         _default_sandbox_provider = None
+        _bound_sandbox_config = None
     if provider is not None and hasattr(provider, "shutdown"):
         from deerflow.sandbox.lease import discard_sandbox_lease_manager
 
@@ -420,6 +461,7 @@ def shutdown_sandbox_provider() -> None:
             with _provider_lock:
                 if _default_sandbox_provider is None:
                     _default_sandbox_provider = provider
+                    _bound_sandbox_config = binding
             raise
         else:
             discard_sandbox_lease_manager(provider)
@@ -436,10 +478,11 @@ def set_sandbox_provider(provider: SandboxProvider) -> None:
     Args:
         provider: The SandboxProvider instance to use.
     """
-    global _default_sandbox_provider
+    global _default_sandbox_provider, _bound_sandbox_config
     with _provider_lock:
         previous = _default_sandbox_provider
         _default_sandbox_provider = provider
+        _bound_sandbox_config = None
     if previous is not None and previous is not provider:
         from deerflow.sandbox.lease import discard_sandbox_lease_manager
 

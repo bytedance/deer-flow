@@ -898,6 +898,34 @@ def reload_app_config(config_path: str | None = None) -> AppConfig:
     return merge_managed_models(loaded)
 
 
+def preview_sandbox_config(config_path: str | None = None) -> SandboxConfig:
+    """Load the effective sandbox configuration without changing host state."""
+    if config_path is None:
+        runtime_override = _current_app_config.get()
+        if runtime_override is not None:
+            return runtime_override.sandbox
+    with _app_config_lock:
+        if config_path is None and _app_config is not None and _app_config_is_custom:
+            return _app_config.sandbox
+        source = _app_config_source if config_path is None else None
+    resolved_path = AppConfig.resolve_config_path(config_path if config_path is not None else source).absolute()
+    raw, _ = _read_config_with_signature(resolved_path)
+    config_data = yaml.safe_load(raw.decode("utf-8")) or {}
+    config_data = AppConfig.resolve_env_variables(config_data)
+    if not isinstance(config_data, dict):
+        raise ValueError(f"Config file at {resolved_path} must contain a YAML mapping")
+    config_data = AppConfig._drop_null_config_sections(config_data)
+    return SandboxConfig.model_validate(config_data.get("sandbox"))
+
+
+def _clear_sandbox_binding() -> None:
+    try:
+        from deerflow.sandbox.sandbox_provider import clear_sandbox_config_binding
+    except ImportError:
+        return
+    clear_sandbox_config_binding()
+
+
 def reset_app_config() -> None:
     """Reset the cached config instance.
 
@@ -915,6 +943,7 @@ def reset_app_config() -> None:
         _app_config_is_custom = False
         _app_config_source = None
         _app_config_extensions_source = None
+    _clear_sandbox_binding()
 
 
 def set_app_config(config: AppConfig) -> None:
@@ -935,6 +964,7 @@ def set_app_config(config: AppConfig) -> None:
         _app_config_is_custom = True
         _app_config_source = None
         _app_config_extensions_source = None
+    _clear_sandbox_binding()
 
 
 def peek_current_app_config() -> AppConfig | None:
