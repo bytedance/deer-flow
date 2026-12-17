@@ -137,7 +137,7 @@ Run `make config-upgrade` to merge new fields into your config.
 ```
 
 - **Missing `config_version`** in your config is treated as version 0.
-- Run `make config-upgrade` to auto-merge missing fields (your existing values are preserved, a `.bak` backup is created). It upgrades the file the Gateway loads, resolved as in [Configuration Priority](#configuration-priority).
+- Run `make config-upgrade` to auto-merge missing fields (your existing values are preserved, a `.bak` backup is created). It upgrades the file the Gateway loads, resolved as in [Configuration Priority](#configuration-priority). It reuses the synced host backend environment (`uv run --no-sync`), so on a Docker-only checkout without `backend/.venv`, run `cd backend && uv sync --locked` first.
 - When changing the config schema, bump `config_version` in `config.example.yaml`.
 
 ## Configuration Sections
@@ -332,6 +332,66 @@ models:
           type: enabled
 ```
 
+#### Provider fallbacks
+
+A model profile may name an ordered list of other configured models to switch
+to when its provider stays unavailable:
+
+```yaml
+models:
+  - name: primary-model
+    use: langchain_openai:ChatOpenAI
+    model: gpt-4o
+    fallbacks: [backup-model]
+
+  - name: backup-model
+    use: langchain_openai:ChatOpenAI
+    model: gpt-4o-mini
+    base_url: https://another-provider.example/v1
+```
+
+The chain is resolved once per agent assembly, before the run starts:
+
+- Each entry must name a model in the same `models:` list. Unknown names, the
+  model itself and duplicates are rejected or skipped with a warning.
+- With `authorization.enabled`, every entry is checked against the caller's
+  `model:use` policy. An unauthorized entry is never used as a bypass.
+- Each fallback model is built with the run's resolved thinking and
+  reasoning-effort request (its own contract normalizes what it cannot honor).
+  The primary profile's per-agent sampling overrides are **not** copied: they
+  were authored for the primary model and may be invalid on another provider.
+
+At runtime the switch happens only for provider-availability failures: a
+transient error that exhausts its retry budget, a burst-rate limit, an empty
+response, or an open circuit breaker. Context-overflow, authentication, quota
+and generic (often request-shape) errors are deterministic for that request and
+never switch models.
+
+A switch is sticky for the rest of the run: once the agent moves to a fallback
+it stays there, even if the primary recovers, so a long task does not flap
+between providers. The progress is kept in the run's context, not on the
+middleware, so two runs that share a cached compiled graph do not inherit each
+other's fallback. Each switch emits an `llm_model_fallback` custom stream event
+with the model that failed, the selected fallback name and the failure reason;
+the run metadata records the resolved chain.
+
+Two limits follow the model that is actually active:
+
+- A fallback that declares a smaller `context_window` re-applies the budget at
+  the switch. The outbound request is trimmed to the fallback's window (with its
+  `max_tokens` as the output reserve) before the first call to it, instead of
+  inheriting the primary's larger allowance.
+- Activating a fallback resets the circuit breaker, so the breaker then guards
+  the fallback's provider rather than fast-failing the run on the primary's
+  outage. If the fallback also trips it, the next call fails fast with the
+  circuit message.
+
+The configured model and the model descriptor still name the primary. The
+ordered chain appears in the middleware release policy (name, provider, model, a
+hash of the provider settings, window and output cap — never a credential
+value), so an assembly fingerprint changes when a backup's provider, model or
+settings change even without a rename.
+
 #### Models registered through the Web
 
 An administrator can open **Settings → Models → Add model**, select a provider,
@@ -378,6 +438,8 @@ are:
 | `zai` | Z.AI, international ordinary API | `https://api.z.ai/api/paas/v4` | Chat Completions / Bearer |
 | `minimax` | MiniMax, international API | `https://api.minimax.io/v1` | Chat Completions / Bearer |
 | `minimax-cn` | MiniMax, China API | `https://api.minimaxi.com/v1` | Chat Completions / Bearer |
+| `minimax-token-plan` | MiniMax Token Plan, international, separate key/plan | `https://api.minimax.io/v1` | Chat Completions / Bearer |
+| `minimax-cn-token-plan` | MiniMax Token Plan, China, separate key/plan | `https://api.minimax.cn/v1` | Chat Completions / Bearer |
 | `stepfun` | StepFun, ordinary API | `https://api.stepfun.com/v1` | Chat Completions / Bearer |
 | `openai-compatible` | Custom OpenAI-compatible, including unauthenticated local endpoints | Administrator-supplied HTTP(S) base URL | Chat Completions / optional key |
 
@@ -1377,6 +1439,35 @@ that cannot be parsed or exceed 0–65535 are removed only when filtering is
 enabled; omitted/empty-filter request and output behavior remains unchanged.
 These settings do not affect `image_search` or the model-facing tool schema.
 Source selection is not a factuality guarantee or a fetch allowlist.
+
+#### You.com source filters
+
+Replace the existing `web_search` entry in `config.yaml` with this one.
+
+```yaml
+tools:
+  - name: web_search
+    group: web
+    use: deerflow.community.youcom.tools:web_search_tool
+    max_results: 5
+    include_domains: [example.com]
+    exclude_domains: [ads.example.com]
+```
+
+Only operators can set these lists. Each accepts up to 10 domains before
+deduplication and follows the [DuckDuckGo domain rules](#duckduckgo-source-filters).
+Entries match the exact host and its subdomains. Exclusion takes precedence.
+Omitting both lists or leaving them empty (`[]`) preserves existing behavior.
+Invalid settings fail before any request. The validation log and `error` field
+contain only the field name and reason.
+
+With or without an API key, DeerFlow filters the original URLs locally,
+preserving the order within each section (web first, then news). It applies
+`max_results` to the remaining rows before the usual URL safety checks.
+The request stays unchanged and DeerFlow makes no extra requests to replace
+discarded results. With either filter enabled, the tool returns `[]` when
+You.com finds no results or filtering removes every result. Without filters,
+an empty response keeps the existing `No results found` error.
 
 #### Serper source filters
 

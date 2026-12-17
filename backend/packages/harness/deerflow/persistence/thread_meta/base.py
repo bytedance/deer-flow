@@ -101,6 +101,7 @@ class ThreadMetaStore(abc.ABC):
         status: str | None = None,
         archived: bool | None = None,
         project_id: str | None | _ProjectFilterUnset = PROJECT_FILTER_UNSET,
+        exclude_managed_workers: bool = False,
         limit: int = 100,
         offset: int = 0,
         user_id: str | None | _AutoSentinel = AUTO,

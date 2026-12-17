@@ -13,7 +13,7 @@ on:
       - ".github/workflows/backend-blocking-io-tests.yml"
 
 concurrency:
-  group: blocking-io-${{ github.event.pull_request.number || github.ref }}
+  group: blocking-io-${{ github.event.pull_request.number || github.ref }}${{ github.event.pull_request.draft && '-draft' || '' }}
   cancel-in-progress: true
 
 permissions:

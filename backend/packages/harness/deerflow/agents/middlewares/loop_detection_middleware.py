@@ -94,9 +94,11 @@ from deerflow.agents.middlewares.audit_context import (
 from deerflow.agents.middlewares.model_response import is_empty_stop_response
 from deerflow.agents.middlewares.tool_call_args import pair_tool_call_results
 from deerflow.agents.middlewares.tool_call_metadata import clone_ai_message_with_tool_calls
+from deerflow.agents.middlewares.tool_progress_middleware import is_live_progress_block
 from deerflow.agents.middlewares.tool_result_meta import PROGRESS_GUARD_ERROR_TYPE, TOOL_META_KEY
 from deerflow.agents.middlewares.tool_transform_meta import tool_content_fingerprint, tool_result_source_digest
 from deerflow.runtime.events.catalog import MIDDLEWARE_LOOP_DETECTION_TAG
+from deerflow.utils.messages import LOOP_WARNING_MESSAGE_NAME
 
 if TYPE_CHECKING:
     from deerflow.config.loop_detection_config import LoopDetectionConfig
@@ -294,6 +296,7 @@ class _CallObservation:
     message_ref: weakref.ReferenceType[AIMessage] | None = field(default=None, compare=False)
     entry_epoch: int = 0
     blocked_tools: frozenset[str] = frozenset()
+    block_ids: frozenset[str] = frozenset()
 
     @property
     def key(self) -> _ObservationKey:
@@ -380,11 +383,15 @@ def _previous_observation(messages: Sequence, recorded: _CallObservation) -> _Pr
         if len(occurrences) != len(ids) or any(not isinstance(call_id, str) or not call_id for call_id in ids) or len(set(ids)) != len(ids):
             return _PreviousTurnOutcome(observation=observation, prior_call_hash=prior_call_hash)
         blocked_names: set[str] = set()
+        block_ids: set[str] = set()
         for occurrence in occurrences:
             result = occurrence.result
             tool_name = occurrence.tool_call.get("name")
             if isinstance(tool_name, str) and tool_name and result is not None and _is_progress_guard_blocked(result):
                 blocked_names.add(tool_name)
+                block_id = result.additional_kwargs[TOOL_META_KEY].get("progress_block_id")
+                if isinstance(block_id, str):
+                    block_ids.add(block_id)
         blocked_tools = frozenset(blocked_names)
         settled_call_hash = _hash_tool_calls(message.tool_calls, blocked_tools, entry_epoch=entry_epoch)
         outcomes = []
@@ -403,7 +410,7 @@ def _previous_observation(messages: Sequence, recorded: _CallObservation) -> _Pr
                 if path is not None:
                     written_paths.add(path)
         result_hash = hashlib.sha256(json.dumps(sorted(outcomes)).encode()).hexdigest() if len(outcomes) == len(ids) else None
-        settled = replace(observation, call_hash=settled_call_hash, result_hash=result_hash, written_paths=frozenset(written_paths), blocked_tools=blocked_tools)
+        settled = replace(observation, call_hash=settled_call_hash, result_hash=result_hash, written_paths=frozenset(written_paths), blocked_tools=blocked_tools, block_ids=frozenset(block_ids))
         return _PreviousTurnOutcome(observation=settled, prior_call_hash=prior_call_hash)
     return None
 
@@ -773,15 +780,12 @@ class LoopDetectionMiddleware(AgentMiddleware[AgentState]):
         with self._lock:
             entry_epoch = self._entry_epochs.get(scope_key, 0)
             history = self._history.get(scope_key)
-            confirmed_block = None
             if history:
                 recorded = history[-1]
                 previous_outcome = _previous_observation(messages, recorded)
                 if previous_outcome is not None and _same_observation_message(recorded, previous_outcome.observation) and recorded.call_hash == previous_outcome.prior_call_hash:
                     settled = previous_outcome.observation
                     history[-1] = settled
-                    if settled.entry_epoch == entry_epoch and settled.blocked_tools:
-                        confirmed_block = settled
             if not tool_calls:
                 return None
 
@@ -805,10 +809,19 @@ class LoopDetectionMiddleware(AgentMiddleware[AgentState]):
             message_ref = None if message_id is not None else _safe_message_ref(last_msg)
             observation = _CallObservation(call_hash, message_id, result_hash, message_ref=message_ref, entry_epoch=entry_epoch)
             blocked_count = 0
-            # A retry with fresh arguments may run if another invocation reset or
-            # evicted the progress guard. Only dispatched blocks spend this budget.
-            if confirmed_block is not None and _hash_tool_calls(tool_calls, confirmed_block.blocked_tools, entry_epoch=entry_epoch) == confirmed_block.call_hash:
-                blocked_count = sum(item.key == confirmed_block.key for item in history)
+            # A/B/A/B retries need not be adjacent. Count only confirmed
+            # replies from the same block generation, never a reset/evicted one.
+            confirmed_block = None
+            candidates = {str(call.get("name") or "") for call in tool_calls}
+            for prior in reversed(history):
+                if not prior.blocked_tools or prior.entry_epoch != entry_epoch or not prior.blocked_tools.issubset(candidates):
+                    continue
+                if _hash_tool_calls(tool_calls, prior.blocked_tools, entry_epoch=entry_epoch) != prior.call_hash:
+                    continue
+                if all(is_live_progress_block(block_id) for block_id in prior.block_ids):
+                    confirmed_block = prior
+                    blocked_count = sum(item.key == prior.key and item.block_ids == prior.block_ids for item in history)
+                break
 
             history.append(observation)
             if len(history) > self.window_size:
@@ -1113,7 +1126,7 @@ class LoopDetectionMiddleware(AgentMiddleware[AgentState]):
             return request
         new_messages = [
             *request.messages,
-            HumanMessage(content=self._format_warning_message(warnings), name="loop_warning"),
+            HumanMessage(content=self._format_warning_message(warnings), name=LOOP_WARNING_MESSAGE_NAME),
         ]
         return request.override(messages=new_messages)
 
