@@ -20,7 +20,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: jev-plugin-package-${{ github.event.pull_request.number || github.ref }}
+  group: jev-plugin-package-${{ github.event.pull_request.number || github.ref }}${{ github.event.pull_request.draft && '-draft' || '' }}
   cancel-in-progress: true
 
 jobs:

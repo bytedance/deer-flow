@@ -1,4 +1,4 @@
-import { throwGatewayApiError } from "@/core/api/errors";
+import { GatewayApiError, throwGatewayApiError } from "@/core/api/errors";
 import { fetch } from "@/core/api/fetcher";
 import { getBackendBaseURL } from "@/core/config";
 
@@ -14,15 +14,33 @@ async function readConsole<T>(path: string, signal?: AbortSignal): Promise<T> {
   return response.json() as Promise<T>;
 }
 
-export function fetchUsage(
+export interface UsageTimezone {
+  name?: string;
+  offsetMinutes: number;
+}
+
+export async function fetchUsage(
   days: number,
-  timezoneOffsetMinutes: number,
+  timezone: UsageTimezone,
   signal?: AbortSignal,
 ): Promise<UsageSummary> {
   const query = new URLSearchParams({
     days: String(days),
-    tz_offset_minutes: String(timezoneOffsetMinutes),
+    tz_offset_minutes: String(timezone.offsetMinutes),
   });
+  if (timezone.name && !/^[+-]/.test(timezone.name)) {
+    query.set("timezone", timezone.name);
+    try {
+      return await readConsole<UsageSummary>(
+        `usage?${query.toString()}`,
+        signal,
+      );
+    } catch (error) {
+      if (!(error instanceof GatewayApiError) || error.status !== 422)
+        throw error;
+      query.delete("timezone");
+    }
+  }
   return readConsole(`usage?${query.toString()}`, signal);
 }
 

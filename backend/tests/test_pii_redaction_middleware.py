@@ -168,11 +168,21 @@ class TestDetectors:
             payload = make_payload(size)
             return Timer(lambda: redact_text(payload, _PII_CFG), timer=process_time)
 
+        def batch_size(timer: Timer) -> int:
+            # Keep autorange's 1-2-5 progression. A 25 ms CPU sample resolves
+            # the gap between linear and quadratic growth without spending
+            # the default 200 ms on every batch of the smaller input.
+            scale = 1
+            while True:
+                for count in (scale, 2 * scale, 5 * scale):
+                    if timer.timeit(count) >= 0.025:
+                        return count
+                scale *= 10
+
         small_timer = redaction_timer(32768)
         large_timer = redaction_timer(65536)
-        # CPU time excludes runner pauses. Calibrate the batch size above the
-        # clock's resolution and sample both sizes together to limit drift.
-        repeats, _ = small_timer.autorange()
+        # Interleave the two sizes with the same repeat count to limit drift.
+        repeats = batch_size(small_timer)
         samples = [(small_timer.timeit(repeats), large_timer.timeit(repeats)) for _ in range(3)]
         small_elapsed, large_elapsed = (median(times) / repeats for times in zip(*samples))
 
@@ -745,18 +755,20 @@ class TestRedactTextSharedSeam:
 
 
 class _StateRequest:
-    """Duck-typed ModelRequest carrying .state, .messages, .runtime and .override()."""
+    """Duck-typed ModelRequest carrying .state, .messages, .runtime, .tools and .override()."""
 
     def __init__(self, state, messages):
         self.state = state
         self.messages = list(messages)
         self.runtime = None
+        self.tools = []
 
     def override(self, **kwargs):
         copy = object.__new__(type(self))
         copy.state = kwargs.get("state", self.state)
         copy.messages = kwargs.get("messages", self.messages)
         copy.runtime = kwargs.get("runtime", self.runtime)
+        copy.tools = kwargs.get("tools", self.tools)
         return copy
 
 

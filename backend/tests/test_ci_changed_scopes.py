@@ -317,6 +317,17 @@ def test_workflow_cancels_superseded_runs(name: str) -> None:
     assert concurrency["cancel-in-progress"] == "true"
 
 
+def test_late_draft_approval_cannot_cancel_ready_checks() -> None:
+    # Workflow concurrency applies before jobs evaluate their draft guards.
+    for path in WORKFLOWS.glob("*.y*ml"):
+        workflow = _workflow(path.name)
+        if "concurrency" not in workflow:
+            continue
+        if any("github.event.pull_request.draft" in job.get("if", "") for job in workflow["jobs"].values()):
+            group = workflow["concurrency"]["group"]
+            assert group.endswith("${{ github.event.pull_request.draft && '-draft' || '' }}"), path.name
+
+
 # --- frontend reads stay inside the frontend scope ---------------------------
 # lint-check.yml runs this check on every PR; these tests pin the scanner.
 

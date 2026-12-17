@@ -368,6 +368,64 @@ async def test_cleanup_between_existence_check_and_first_read(cleanup_bridge, en
 
 
 @pytest.mark.anyio
+@pytest.mark.parametrize("cleanup_bridge", BACKENDS, indirect=True)
+async def test_wait_completes_after_cleanup_between_existence_check_and_first_read(cleanup_bridge):
+    from app.gateway.services import wait_for_run_completion
+
+    manager = RunManager()
+    record = await manager.create("cleanup-gap-thread")
+    racing = _CleanupAfterExistsBridge(cleanup_bridge)
+    try:
+        await cleanup_bridge.publish(record.run_id, "messages", "last update")
+        await manager.set_status(record.run_id, RunStatus.success)
+        await cleanup_bridge.publish_end(record.run_id)
+
+        with anyio.fail_after(2):
+            assert await wait_for_run_completion(racing, record, _ConnectedRequest(), manager, apply_on_disconnect=False)
+        assert racing.exists_calls >= 2
+        assert not await cleanup_bridge.stream_exists(record.run_id)
+    finally:
+        await cleanup_bridge.cleanup(record.run_id)
+        await manager.shutdown()
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("cleanup_bridge", BACKENDS, indirect=True)
+async def test_wait_rechecks_store_only_run_after_cleanup_before_first_read(cleanup_bridge, monkeypatch):
+    from app.gateway.services import wait_for_run_completion
+    from deerflow.runtime.runs.store.memory import MemoryRunStore
+
+    store = MemoryRunStore()
+    owner = RunManager(store=store, worker_id="owner")
+    peer = RunManager(store=store, worker_id="peer")
+    record = await owner.create_or_reject("cleanup-thread", idempotency_key="retry")
+    subscribe = cleanup_bridge.subscribe
+
+    async def finish_before_first_read(run_id, **kwargs):
+        await owner.set_status(run_id, RunStatus.success)
+        await cleanup_bridge.publish_end(run_id)
+        await cleanup_bridge.cleanup(run_id)
+        async for entry in subscribe(run_id, **kwargs):
+            yield entry
+
+    try:
+        await owner.set_status(record.run_id, RunStatus.running)
+        await cleanup_bridge.publish(record.run_id, "messages", "last update")
+        retry = await peer.create_or_reject("cleanup-thread", idempotency_key="retry")
+        assert retry.run_id == record.run_id and retry.store_only and retry.status == RunStatus.running
+        monkeypatch.setattr(cleanup_bridge, "subscribe", finish_before_first_read)
+
+        with anyio.fail_after(2):
+            assert await wait_for_run_completion(cleanup_bridge, retry, _ConnectedRequest(), peer, apply_on_disconnect=False)
+        assert record.status == RunStatus.success
+        assert not await cleanup_bridge.stream_exists(record.run_id)
+    finally:
+        await cleanup_bridge.cleanup(record.run_id)
+        await peer.shutdown()
+        await owner.shutdown()
+
+
+@pytest.mark.anyio
 @pytest.mark.parametrize("store_only", [False, True])
 async def test_wait_completes_when_gap_has_no_retained_tail(store_only):
     from app.gateway.services import wait_for_run_completion
