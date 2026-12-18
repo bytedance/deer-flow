@@ -11,9 +11,9 @@ call for a few milliseconds. Over a 16x larger input a linear scan grows about
 
 from __future__ import annotations
 
-import gc
 import time
 from collections.abc import Callable
+from timeit import Timer
 
 SCALE = 16
 # Four times the linear growth and a quarter of the quadratic one.
@@ -21,22 +21,14 @@ LINEAR_LIMIT = 64
 
 
 def _best_time(call: Callable[[], object], *, samples: int, sample_seconds: float = 0.005) -> float:
+    # timeit suspends cyclic GC only during each timed loop and restores its
+    # previous state even on error. A full collection scans the entire pytest
+    # worker and can cost more than the scan we measure.
+    timer = Timer(call, timer=time.thread_time)
     repeats = 1
-    while True:
-        started = time.thread_time()
-        for _ in range(repeats):
-            call()
-        if time.thread_time() - started >= sample_seconds or repeats >= 1 << 12:
-            break
+    while timer.timeit(number=repeats) < sample_seconds and repeats < 1 << 12:
         repeats *= 4
-    best = float("inf")
-    for _ in range(samples):
-        gc.collect()
-        started = time.thread_time()
-        for _ in range(repeats):
-            call()
-        best = min(best, (time.thread_time() - started) / repeats)
-    return best
+    return min(timer.repeat(repeat=samples, number=repeats)) / repeats
 
 
 def growth(run: Callable[[int], object], size: int) -> float:

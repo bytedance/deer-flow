@@ -91,7 +91,7 @@
     {
       "event_type": "run.end",
       "category": "outputs",
-      "producer": "RunJournal.on_chain_end(parent_run_id=None)",
+      "producer": "run_agent() finalization, after the RunRow terminal commit and Journal drain",
       "content_schema": true,
       "content_description": "Opaque root graph outputs as supplied by LangGraph. Values nested inside the output may have backend-dependent representations when they are not directly JSON serializable.",
       "storage_semantics": {
@@ -102,9 +102,10 @@
       "metadata_schema": {
         "type": "object",
         "required": ["status"],
-        "properties": {"status": {"const": "success"}},
+        "properties": {"status": {"enum": ["success", "error", "interrupted", "timeout"]}},
         "additionalProperties": true
-      }
+      },
+      "notes": "Published at most once per run through a run-scoped put_if_absent; a retry keeps the first payload. Mirrors the confirmed RunRow outcome. A fenced worker, a paused waiting_for_input run and a crash before finalization leave no end. Content is the latest captured root graph output, empty when none was captured."
     },
     {
       "event_type": "run.terminal",
@@ -143,7 +144,7 @@
     {
       "event_type": "llm.human.input",
       "category": "message",
-      "producer": "RunJournal.on_chat_model_start() for the first persisted lead-agent HumanMessage",
+      "producer": "RunJournal.record_initial_prompt() at the first lead model call or a pre-model pause, plus RunJournal.on_chat_model_start() for each Steer input belonging to this run",
       "content_schema": {
         "type": "object",
         "required": ["type", "content"],
@@ -493,7 +494,7 @@
     {
       "id": "terminal-run-status",
       "status": "split source of truth",
-      "notes": "run.end is only a root graph completion marker and always says success. RunRow.status is authoritative for success, error, interrupted, timeout, and waiting_for_input (added for HITL approval pauses); worker loss may leave no terminal run event."
+      "notes": "run.end mirrors the confirmed RunRow outcome but is emitted by the owning worker's finalization, so a fenced or lost worker leaves no end. RunRow.status stays authoritative for success, error, interrupted, timeout, and waiting_for_input (added for HITL approval pauses)."
     },
     {
       "id": "run-end-backend-serialization",

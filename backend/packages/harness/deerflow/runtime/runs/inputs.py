@@ -164,10 +164,16 @@ class RunInputs:
         await self._change(change)
 
     async def publication_failed(self, input_id: str, run_id: str, *, attempt: int, require_unstarted: bool = False) -> dict:
+        return await self._restore_input(input_id, run_id, attempt=attempt, require_unstarted=require_unstarted, attachments_only=True)
+
+    async def defer_unstarted_input(self, input_id: str, run_id: str, *, attempt: int) -> dict:
+        return await self._restore_input(input_id, run_id, attempt=attempt, require_unstarted=True, attachments_only=False)
+
+    async def _restore_input(self, input_id: str, run_id: str, *, attempt: int, require_unstarted: bool, attachments_only: bool) -> dict:
         def change(state, row):
             item = next(x for x in state["items"] if x["id"] == input_id)
-            stage = item.get("attachment_stage")
-            if not stage or stage.get("published") is True or item["status"] not in ("dispatching", "applied"):
+            stage = item.get("attachment_stage") or {}
+            if (attachments_only and not stage) or stage.get("published") is True or item["status"] not in ("dispatching", "applied"):
                 return
             if item.get("attachment_attempt", 0) != attempt or item.get("run_id") not in (None, run_id):
                 return

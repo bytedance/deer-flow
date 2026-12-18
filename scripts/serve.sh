@@ -437,21 +437,25 @@ fi
 #   - whitelist warnings (e.g. "ignoring invalid UV_EXTRAS entry ';'");
 #   - detector crashes (e.g. unexpected Python error).
 # If the detector fails, startup continues without extras.
-UV_EXTRAS_FLAGS=""
-# Resolve the probed Python before changing directories so a relative PATH
-# entry still points to the executable we probed at the checkout root.
-if DETECT_PYTHON="$(_pick_python)" && DETECT_PYTHON="$(command -v "$DETECT_PYTHON")"; then
-    case "$DETECT_PYTHON" in
-        /*|[A-Za-z]:/*) ;;
-        */*) DETECT_PYTHON="$REPO_ROOT/$DETECT_PYTHON" ;;
-    esac
-    UV_EXTRAS_FLAGS=$(
-        cd "$CONFIG_LOOKUP_DIR" && "$DETECT_PYTHON" "$REPO_ROOT/scripts/detect_uv_extras.py" || {
+_detect_uv_extras() {
+    local detect_python=""
+    # Resolve the probed Python before changing directories so a relative PATH
+    # entry still points to the executable we probed at the checkout root.
+    if detect_python="$(_pick_python)" && detect_python="$(command -v "$detect_python")"; then
+        case "$detect_python" in
+            /*|[A-Za-z]:/*) ;;
+            */*) detect_python="$REPO_ROOT/$detect_python" ;;
+        esac
+        (
+            cd "$CONFIG_LOOKUP_DIR" && "$detect_python" "$REPO_ROOT/scripts/detect_uv_extras.py"
+        ) || {
             echo "[serve.sh] detect_uv_extras.py failed (exit $?) — proceeding without extras" >&2
             echo ""
         }
-    )
-fi
+    fi
+}
+
+UV_EXTRAS_FLAGS="$(_detect_uv_extras)"
 
 if ! $SKIP_INSTALL; then
     echo "Syncing dependencies..."
@@ -469,9 +473,18 @@ else
 fi
 
 if ! $CONFIG_UPGRADED; then
-    # Extras were selected from the pre-upgrade config. Any extras newly required
-    # by this upgrade will be installed on the next dependency sync.
     bash "$REPO_ROOT/scripts/config-upgrade.sh"
+    if ! $SKIP_INSTALL; then
+        POST_UPGRADE_UV_EXTRAS_FLAGS="$(_detect_uv_extras)"
+        if [ "$POST_UPGRADE_UV_EXTRAS_FLAGS" != "$UV_EXTRAS_FLAGS" ]; then
+            echo "Re-syncing backend dependencies for upgraded config extras..."
+            if [ -n "$POST_UPGRADE_UV_EXTRAS_FLAGS" ]; then
+                echo "  • uv extras: $POST_UPGRADE_UV_EXTRAS_FLAGS"
+            fi
+            (cd backend && uv sync --locked --quiet --all-packages $POST_UPGRADE_UV_EXTRAS_FLAGS) || { echo "✗ Backend dependency install failed"; exit 1; }
+            echo "✓ Backend dependencies re-synced"
+        fi
+    fi
 fi
 
 # ── Banner ───────────────────────────────────────────────────────────────────

@@ -311,7 +311,9 @@ See [CONTRIBUTING.md](../../CONTRIBUTING.md) for detailed Docker development gui
 Keep `config.yaml`, `.env`, and `extensions_config.json`. Stop the services you
 currently use, run `git pull --ff-only`, then start the same mode again. Do not run
 `make config` or `make docker-init` again for a routine source upgrade. If the new
-version requires configuration changes, run `make config-upgrade` before restarting.
+version requires configuration changes, run `make config-upgrade` before restarting
+(on a Docker-only checkout without `backend/.venv`, run `cd backend && uv sync --locked`
+first because `make config-upgrade` uses the host backend environment).
 See [Operations and Troubleshooting](../../frontend/src/content/en/application/operations-and-troubleshooting.mdx#upgrading-an-existing-checkout)
 for the commands for each mode.
 
@@ -388,7 +390,7 @@ in the checkout by default. Set `DEER_FLOW_HOME` to choose a different location.
 Skills default to `skills/` under the project root and can be moved with
 `DEER_FLOW_SKILLS_PATH`. Run `make doctor` to verify your setup before starting.
 
-Configuration checks and agent-storage migrations use the installed backend environment through `uv run --no-sync --project backend` from the repository root. This preserves relative runtime paths and installed optional dependencies; see the [setup checks](../../backend/docs/SETUP.md#steps) and [agent-storage migration](../../backend/docs/CONFIGURATION.md#agent-storage).
+Configuration checks and agent-storage migrations use the installed backend environment through `uv run --no-sync --project backend` from the repository root. This preserves relative runtime paths and installed optional dependencies. See [configuration verification](../../backend/docs/CONFIGURATION.md#verify-the-local-configuration) and [agent-storage migration](../../backend/docs/CONFIGURATION.md#agent-storage).
 
 On Windows, run the local development flow from Git Bash. Native `cmd.exe` and PowerShell shells are not supported for the bash-based service scripts, and WSL is not guaranteed because some scripts rely on Git for Windows utilities such as `cygpath`.
 
@@ -632,6 +634,32 @@ Connected installs and upgrades stop if the old claim exists and the new claim i
 missing. This includes `helm upgrade --install` after the release record is gone.
 For client-side or GitOps rendering, check the two claim names in the cluster
 before applying the manifests.
+
+## Switching the Gateway to another PostgreSQL database
+
+With bundled PostgreSQL disabled, a cluster-connected `helm upgrade` compares
+`postgresql.external.databaseUrl` with the URL in the installed chart-managed
+Secret. A change gives the Gateway a new required Secret key derived from the
+Helm release revision. A replacement Pod waits until its node has that key.
+An upgrade with the same URL reuses the installed revision.
+
+For offline renderers such as Argo CD, set `postgresql.external.rolloutRevision`
+to a new, non-secret string with each URL or password change. If you supply an
+existing Secret, restart the Gateway after rotating its `database-url` key.
+
+When moving to a different database, schedule a maintenance window. During a
+normal rolling update the Service can send writes to both old and new Gateway
+Pods. To keep writes on one database at a time:
+
+1. Pause incoming writes and scheduled work, and let in-flight writes finish.
+2. With the old URL still configured, set `gateway.replicas: 0` and apply the
+   release. Keep any autoscaler from restoring replicas. Wait until all Gateway
+   Pods for the release have terminated.
+3. Finish synchronizing the target database. Apply the new URL or Secret
+   reference while the Gateway is still scaled to zero. For a Secret you manage,
+   use a new Secret name so replacement Pods must read the new credentials.
+4. Restore the desired replica count. Wait for the Gateway to become ready and
+   verify it connects to the target database before resuming writes and scheduled work.
 
 ## Docker Production Deployment
 

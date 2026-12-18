@@ -21,7 +21,7 @@ import asyncio
 import logging
 import os
 import tempfile
-from collections.abc import AsyncGenerator, Callable
+from collections.abc import AsyncGenerator, Awaitable, Callable
 from contextlib import AsyncExitStack, asynccontextmanager
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, TypeVar, cast
@@ -860,7 +860,7 @@ def get_config() -> AppConfig:
 
 
 @asynccontextmanager
-async def langgraph_runtime(app: FastAPI, startup_config: AppConfig) -> AsyncGenerator[None, None]:
+async def langgraph_runtime(app: FastAPI, startup_config: AppConfig) -> AsyncGenerator[Callable[[], Awaitable[None]], None]:
     """Bootstrap and tear down all LangGraph runtime singletons.
 
     ``startup_config`` is the ``AppConfig`` snapshot taken once during
@@ -879,7 +879,11 @@ async def langgraph_runtime(app: FastAPI, startup_config: AppConfig) -> AsyncGen
     new ``run_events_config`` with an event store still bound to the
     previous backend.
 
-    Usage in ``app.py``::
+    The yielded callback drains in-flight Runs at most once. The Gateway
+    lifespan receives it through ``_runtime_with_mcp_pool_shutdown`` and
+    awaits it before flushing and closing memory. ``await_drained`` shields
+    the entire ``_shutdown_runs_and_memory`` sequence from cancellation.
+    Callers that ignore the callback still drain Runs on context exit::
 
         async with langgraph_runtime(app, startup_config):
             yield
@@ -1030,7 +1034,16 @@ async def langgraph_runtime(app: FastAPI, startup_config: AppConfig) -> AsyncGen
         # so the configured event store must exist before those services start.
         run_events_config = getattr(config, "run_events", None)
         app.state.run_events_config = run_events_config
-        app.state.run_event_store = make_run_event_store(run_events_config)
+        # A non-built-in backend resolves against this app's own extension
+        # snapshot (create_app loads extensions after config validation). An
+        # unresolvable name stops startup: events are persistent state, so
+        # silently falling back to another backend would split the history.
+        try:
+            app.state.run_event_store = make_run_event_store(run_events_config, extensions=getattr(app.state, "extensions", None))
+        except (ValueError, TypeError, RuntimeError) as exc:
+            failed = sorted({d.source for d in getattr(app.state, "extension_diagnostics", None) or () if d.level == "error"})
+            detail = f"; extensions that failed to load: {', '.join(failed)}" if failed else ""
+            raise RuntimeError(f"Gateway startup stopped: {exc}{detail}") from exc
         if sf is not None:
             from deerflow.persistence.run.producer import validate_producer_fencing
 
@@ -1216,9 +1229,14 @@ async def langgraph_runtime(app: FastAPI, startup_config: AppConfig) -> AsyncGen
         # Start the lease heartbeat if enabled (multi-worker deployments).
         await app.state.run_manager.start_heartbeat()
 
-        try:
-            yield
-        finally:
+        drained = False
+
+        async def drain_runs() -> None:
+            nonlocal drained
+            if drained:
+                return
+            # Claim the single drain budget before awaiting, even on cancellation.
+            drained = True
             app.state.agent_runs_host.close()
             # Drain in-flight run tasks BEFORE the AsyncExitStack tears down the
             # checkpointer (and its connection pool). A run still mid-graph would
@@ -1242,6 +1260,12 @@ async def langgraph_runtime(app: FastAPI, startup_config: AppConfig) -> AsyncGen
                             ),
                         ),
                     )
+
+        try:
+            yield drain_runs
+        finally:
+            # Direct callers and early exits may not have drained before teardown.
+            await drain_runs()
 
 
 # ---------------------------------------------------------------------------

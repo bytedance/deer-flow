@@ -3,9 +3,10 @@ import { expect, test } from "@playwright/test";
 import { handleRunStream, mockLangGraphAPI } from "./utils/mock-api";
 
 test.describe("custom-agent knowledge scope", () => {
-  test("selects one file and sends one immutable scope snapshot", async ({
+  test("scrolls a long file list and sends one immutable scope snapshot", async ({
     page,
   }) => {
+    await page.setViewportSize({ width: 800, height: 520 });
     mockLangGraphAPI(page, {
       agents: [
         {
@@ -28,6 +29,15 @@ test.describe("custom-agent knowledge scope", () => {
         }),
       }),
     );
+    const documents = [
+      { id: "doc-2", name: "Parsing.pdf", selectable: false },
+      ...Array.from({ length: 98 }, (_, index) => ({
+        id: `reference-${index + 1}`,
+        name: `Reference ${index + 1}.pdf`,
+        selectable: true,
+      })),
+      { id: "doc-1", name: "Leave.pdf", selectable: true },
+    ];
     await page.route(
       "**/api/knowledge/retrieval-catalog/datasets/dataset-1/documents?*",
       (route) =>
@@ -35,13 +45,10 @@ test.describe("custom-agent knowledge scope", () => {
           status: 200,
           contentType: "application/json",
           body: JSON.stringify({
-            items: [
-              { id: "doc-1", name: "Leave.pdf", selectable: true },
-              { id: "doc-2", name: "Parsing.pdf", selectable: false },
-            ],
+            items: documents,
             page: 1,
             page_size: 100,
-            total: 2,
+            total: documents.length,
           }),
         }),
     );
@@ -71,9 +78,28 @@ test.describe("custom-agent knowledge scope", () => {
     await page.getByLabel("Policies").check();
     await page.getByRole("button", { name: "Files" }).click();
     await page.getByLabel("Selected files").check();
-    await page.getByLabel("Leave.pdf").check();
-    await expect(page.getByLabel("Parsing.pdf")).toBeDisabled();
-    await page.getByRole("button", { name: "Apply" }).click();
+    const dialog = page.getByRole("dialog");
+    const apply = dialog.getByRole("button", { name: "Apply" });
+    const lastDocument = dialog.getByLabel("Leave.pdf");
+    await expect(dialog.getByLabel("Parsing.pdf")).toBeDisabled();
+    await expect(lastDocument).not.toBeInViewport();
+    await expect(apply).toBeInViewport({ ratio: 1 });
+
+    await lastDocument.scrollIntoViewIfNeeded();
+    await expect(lastDocument).toBeInViewport({ ratio: 1 });
+    await lastDocument.check();
+    await expect(
+      dialog.getByPlaceholder("Search knowledge bases"),
+    ).toBeInViewport({
+      ratio: 1,
+    });
+    await expect(
+      dialog.getByText("1 selected", { exact: true }),
+    ).toBeInViewport({
+      ratio: 1,
+    });
+    await expect(apply).toBeInViewport({ ratio: 1 });
+    await apply.click();
     await expect(trigger).toHaveAttribute("aria-pressed", "true");
     await expect(trigger).toHaveClass(/text-foreground/);
     await expect(trigger).not.toHaveClass(/bg-primary\/10/);
