@@ -59,6 +59,7 @@ class GatewayLifecycle:
         self._memory_enabled = memory_enabled
         self._memory_timeout = memory_timeout
         self._flush_task: asyncio.Task[MemoryDrainReport] | None = None
+        self._flush_deadline = 0.0
         self._flushed_manager: MemoryManager | None = None
         self._failure: MemoryDrainReport | None = None
         self._shutting_down = False
@@ -101,7 +102,9 @@ class GatewayLifecycle:
         except Exception:
             logger.exception("Failed to inspect memory drain")
             memory = MemoryDrainSnapshot(last_error=_MEMORY_ERROR)
-        if memory.last_error is not None or self._failure:
+        if runs.admission_state == AdmissionState.open:
+            memory = replace(memory, failed_since_drain=0, last_error=None)
+        elif memory.last_error is not None or self._failure:
             failed = max(memory.failed_since_drain, self._failure.failed if self._failure else 0)
             memory = replace(memory, failed_since_drain=failed, last_error=_MEMORY_ERROR)
         return DrainStatus(
@@ -147,30 +150,35 @@ class GatewayLifecycle:
 
         if not await self._runs.wait_runs_drained(timeout=timeout):
             return result(DrainOutcome.RUNS_TIMED_OUT)
-        if self._failure is not None:
-            return result(DrainOutcome.MEMORY_FLUSH_FAILED, self._failure)
-        manager = self._memory()
-        if not flush_memory or manager is None:
+        if not flush_memory:
             return result(DrainOutcome.DRAINED)
-        if self._shutting_down:
-            return result(DrainOutcome.MEMORY_FLUSH_FAILED, MemoryDrainReport(completed=False, error="Memory shutdown in progress"))
+        deadline = loop.time() + self._memory_timeout if timeout is None else start + timeout
+        while True:
+            if self._failure is not None:
+                return result(DrainOutcome.MEMORY_FLUSH_FAILED, self._failure)
+            manager = self._memory()
+            if manager is None:
+                return result(DrainOutcome.DRAINED)
+            if self._shutting_down:
+                return result(DrainOutcome.MEMORY_FLUSH_FAILED, MemoryDrainReport(completed=False, error="Memory shutdown in progress"))
+            if self._flushed_manager is manager:
+                if self.drain_status().memory == MemoryDrainSnapshot():
+                    return result(DrainOutcome.DRAINED, MemoryDrainReport())
+                self._flushed_manager = None
 
-        if self._flushed_manager is manager:
-            snapshot = self.drain_status().memory
-            if snapshot == MemoryDrainSnapshot():
-                return result(DrainOutcome.DRAINED, MemoryDrainReport())
-            self._flushed_manager = None
-
-        remaining = self._memory_timeout if timeout is None else max(0.0, start + timeout - loop.time())
-        if self._flush_task is None or self._flush_task.done():
-            self._flush_task = asyncio.create_task(self._flush_memory(manager, remaining), name="gateway-memory-drain")
-        task = self._flush_task
-        done, _ = await asyncio.wait({task}, timeout=remaining)
-        if not done:
-            return result(DrainOutcome.MEMORY_FLUSH_TIMED_OUT)
-        report = task.result()
-        if report.failed or report.error is not None:
-            return result(DrainOutcome.MEMORY_FLUSH_FAILED, report)
-        if not report.completed or report.pending or report.processing:
-            return result(DrainOutcome.MEMORY_FLUSH_TIMED_OUT, report)
-        return result(DrainOutcome.DRAINED, report)
+            remaining = max(0.0, deadline - loop.time())
+            if self._flush_task is None or self._flush_task.done():
+                self._flush_deadline = deadline
+                self._flush_task = asyncio.create_task(self._flush_memory(manager, remaining), name="gateway-memory-drain")
+            task = self._flush_task
+            flush_deadline = self._flush_deadline
+            done, _ = await asyncio.wait({task}, timeout=remaining)
+            if not done:
+                return result(DrainOutcome.MEMORY_FLUSH_TIMED_OUT)
+            report = task.result()
+            if report.failed or report.error is not None:
+                return result(DrainOutcome.MEMORY_FLUSH_FAILED, report)
+            if report.completed and not report.pending and not report.processing:
+                return result(DrainOutcome.DRAINED, report)
+            if flush_deadline >= deadline or loop.time() >= deadline:
+                return result(DrainOutcome.MEMORY_FLUSH_TIMED_OUT, report)

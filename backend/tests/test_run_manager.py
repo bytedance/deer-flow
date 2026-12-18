@@ -78,10 +78,54 @@ async def test_drain_tracks_store_pending_attachment_and_terminal_tail():
 
 
 @pytest.mark.anyio
-async def test_shutdown_cancels_worker_attached_after_store_admission():
+@pytest.mark.parametrize("store_backed", [False, True])
+@pytest.mark.parametrize("strategy", ["interrupt", "rollback"])
+async def test_replaced_pending_worker_does_not_block_drain(store_backed, strategy):
+    manager = RunManager(store=MemoryRunStore() if store_backed else None)
+    original = await manager.create_or_reject("thread")
+    entered = asyncio.Event()
+    release = asyncio.Event()
+
+    async def before_agent():
+        entered.set()
+        await release.wait()
+
+    worker = asyncio.create_task(before_agent())
+    manager.attach_task(original.run_id, worker)
+    try:
+        await asyncio.wait_for(entered.wait(), 2)
+        assert original.status == RunStatus.pending
+        replacement = await manager.create_or_reject("thread", multitask_strategy=strategy)
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(asyncio.shield(worker), 2)
+        assert worker.cancelled() and original.status == RunStatus.interrupted
+        await manager.set_status(replacement.run_id, RunStatus.success)
+        manager.begin_drain()
+        assert await manager.wait_runs_drained(timeout=0)
+        assert manager.drain_snapshot().active_run_ids == ()
+    finally:
+        release.set()
+        await asyncio.gather(worker, return_exceptions=True)
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("finish_before_scan", [False, True])
+async def test_shutdown_cancels_worker_attached_after_store_admission(monkeypatch, finish_before_scan):
+    from deerflow.persistence.coordination.workers import RUN_GRANT_METADATA, WORKER_SHUTDOWN
+
     store = GatedAdmissionStore()
     manager = RunManager(store=store)
-    submit = asyncio.create_task(manager.create_or_reject("thread"))
+    resume_scan = asyncio.Event()
+    if finish_before_scan:
+        stop_heartbeat = manager.stop_heartbeat
+
+        async def pause_shutdown(*, timeout):
+            await stop_heartbeat(timeout=timeout)
+            await resume_scan.wait()
+
+        monkeypatch.setattr(manager, "stop_heartbeat", pause_shutdown)
+
+    submit = asyncio.create_task(manager.create_or_reject("thread", metadata={RUN_GRANT_METADATA: "grant"}))
     tasks = [submit]
     blocked = asyncio.Event()
     try:
@@ -98,13 +142,20 @@ async def test_shutdown_cancels_worker_attached_after_store_admission():
         worker = asyncio.create_task(blocked.wait())
         tasks.append(worker)
         manager.attach_task(record.run_id, worker)
+        if finish_before_scan:
+            assert await manager.wait_runs_drained(timeout=1)
+            assert worker.cancelled()
+            resume_scan.set()
         await asyncio.wait_for(shutdown, timeout=3)
         assert worker.cancelled()
+        assert record.coordination_shutdown and record.abort_action == "interrupt"
+        assert (await store.get(record.run_id))["stop_reason"] == WORKER_SHUTDOWN
         assert record.status == RunStatus.interrupted
         assert (await store.get(record.run_id))["status"] == "interrupted"
         assert manager.begin_drain().admission_state == AdmissionState.closed
         assert manager.drain_snapshot().inflight_runs == 0
     finally:
+        resume_scan.set()
         store.release.set()
         blocked.set()
         for task in tasks:

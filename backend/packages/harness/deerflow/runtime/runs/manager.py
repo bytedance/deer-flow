@@ -521,11 +521,12 @@ class RunManager:
     def _sync_drain_run(self, run_id: str) -> None:
         """Publish an immutable active-ID snapshot, excluding retained terminal history."""
         record = self._runs.get(run_id)
-        active = (
-            record is not None
-            and record.operation_kind == ThreadOperationKind.run
-            and (record.status in (RunStatus.pending, RunStatus.running) or record.finalizing or record.scheduled_goal_cleanup_pending or (record.task is not None and not record.task.done()))
-        )
+        active = False
+        if record is not None and record.operation_kind == ThreadOperationKind.run:
+            if record.task is not None:
+                active = not record.task.done()
+            else:
+                active = record.status in (RunStatus.pending, RunStatus.running) or record.finalizing or record.scheduled_goal_cleanup_pending
         with self._state_lock:
             if active and run_id not in self._active_run_ids:
                 self._active_run_ids += (run_id,)
@@ -533,13 +534,25 @@ class RunManager:
                 self._active_run_ids = tuple(current for current in self._active_run_ids if current != run_id)
         self._drain_changed.set()
 
+    @staticmethod
+    def _signal_shutdown(record: RunRecord, action: str = "interrupt") -> None:
+        from deerflow.persistence.coordination.workers import RUN_GRANT_METADATA
+
+        if record.abort_event.is_set():
+            return
+        unstarted_wakeup = record.status == RunStatus.pending and origin_kind_of(record.metadata) == "coordination_wakeup"
+        if (record.metadata or {}).get(RUN_GRANT_METADATA) or unstarted_wakeup:
+            record.coordination_shutdown = True
+        record.abort_action = action
+        record.abort_event.set()
+
     def attach_task(self, run_id: str, task: asyncio.Task[Any]) -> None:
         record = self._runs[run_id]
         record.task = task
         task.add_done_callback(lambda _: self._sync_drain_run(run_id))
         self._sync_drain_run(run_id)
         if self._shutdown_cancelling:
-            record.abort_event.set()
+            self._signal_shutdown(record)
             task.cancel()
 
     @asynccontextmanager
@@ -933,6 +946,7 @@ class RunManager:
                 if task_active and not record.finalizing:
                     record.task.cancel()
                 record.finalizing = task_active
+                self._sync_drain_run(record.run_id)
             return result
         finally:
             for record, was_pending, future, revision in attempts:
@@ -3876,7 +3890,7 @@ class RunManager:
             self._drain_started_at = self._drain_started_at or _now_iso()
         self._drain_changed.set()
 
-        from deerflow.persistence.coordination.workers import RUN_GRANT_METADATA, WORKER_SHUTDOWN
+        from deerflow.persistence.coordination.workers import WORKER_SHUTDOWN
 
         loop = asyncio.get_running_loop()
         deadline = loop.time() + timeout
@@ -3948,12 +3962,7 @@ class RunManager:
             finalizing = [record for record in candidates if record.run_id not in inflight_ids]
             finalizing_ids = {record.run_id for record in finalizing}
             for record in inflight:
-                unstarted_wakeup = record.status == RunStatus.pending and origin_kind_of(record.metadata) == "coordination_wakeup"
-                if not record.abort_event.is_set() and ((record.metadata or {}).get(RUN_GRANT_METADATA) or unstarted_wakeup):
-                    record.coordination_shutdown = True
-                if not record.abort_event.is_set():
-                    record.abort_action = pending_winners.get(record.run_id, "interrupt")
-                record.abort_event.set()
+                self._signal_shutdown(record, pending_winners.get(record.run_id, "interrupt"))
                 record.task.cancel()  # type: ignore[union-attr]  # filtered above
                 # Status is decided AFTER the drain (below), not here: a run that
                 # completes on its own during the drain must keep its real status.
@@ -3965,7 +3974,7 @@ class RunManager:
         while True:
             self._drain_changed.clear()
             snapshot = self.drain_snapshot()
-            late = [self._runs[run_id] for run_id in snapshot.active_run_ids if run_id not in seen]
+            late = (self._runs[run_id] for run_id in snapshot.active_run_ids if run_id not in seen)
             awaiting_attachment = any(record.task is None and record.status == RunStatus.pending for record in late)
             if not snapshot.admitting_runs and not awaiting_attachment:
                 break
@@ -3975,12 +3984,16 @@ class RunManager:
             except TimeoutError:
                 logger.warning("Run drain budget exhausted waiting for admissions or worker attachment")
                 break
-        for record in late:
+        for record in self._runs.values():
+            if record.run_id in seen or record.operation_kind != ThreadOperationKind.run:
+                continue
             if record.status not in (RunStatus.pending, RunStatus.running):
+                if record.task is None or record.task.done():
+                    continue
                 finalizing_ids.add(record.run_id)
             else:
-                record.abort_event.set()
-        inflight.extend(late)
+                self._signal_shutdown(record)
+            inflight.append(record)
 
         if not inflight:
             await self._drain_orphan_recovery_task(timeout=max(0.0, deadline - loop.time()))
