@@ -189,6 +189,8 @@ comparisons across calls. Both labels use the same evidence contract. Provide ma
 and each observed ID to an array of ObservationRecord objects in sequence
 order, starting at 1. Use 32 zeroes for execution_id, the task ID, arm
 `fixture` and rep 1. Fixtures exercise the check without starting a worker.
+A check that reads the run journal maps `run_events.v1` to the example's
+events in the same file. Without it the example is a clean delivery.
 
 An experiment can also declare `evidence.required` and `evidence.optional`.
 The runner resolves a single provider per capability before assembly.
@@ -238,6 +240,107 @@ digests against calibration, the two human turns in the stored state,
 and the observed counts against the scripted ledger. The ledger estimates
 are useful for checking the request shape. They cannot establish real
 provider billing.
+
+### Compaction observation
+
+`compaction-observation` records a completed context compaction as evidence.
+It registers a test fixture with the host's existing context-compaction
+observer registry. It adds no hook and changes no Gateway code.
+
+PR 8114 added an ACTIVE USER REQUIREMENTS section to the built-in summary
+template. Both arms run the pinned harness. The control arm sets
+`summarization.summary_prompt` to the template that PR 8114 replaced, copied
+from langchain 1.3.14. The treatment arm sets null, which selects the built-in
+template. A test compares both template hashes with the installed packages.
+
+```sh
+PYTHONPATH=.:tests uv run --offline python -m support.agent_tasks_offline pipeline compaction-observation --archive "$NEW_DIR"
+```
+
+The adapter approves the request fixture and the compaction fixture for its
+invocation. The ordinary entry point approves no observer and refuses the
+experiment at Plan with `context_compaction.v1: no_provider`. Grade and
+Report of a finished run work through the ordinary entry point.
+
+Both tasks send the same three synthetic turns, and the scripted model
+answers the summarizer with one fixed synthetic summary in both arms.
+`compaction-single` reaches a five-message threshold in the third turn, so
+the host compacts the first two turns once. `compaction-none` has a threshold
+of 100 and never compacts.
+
+A `context_compaction.v1` record identifies a host event by run, turn,
+thread and host task. It holds content hashes and counts, and no text. The
+checks of `compaction-single` compare these items with the task's own turns:
+
+| Item | Compared with |
+| --- | --- |
+| Source hashes, in order | The four messages of the first two turns |
+| Turn, caller, kept count | The third turn, the lead agent, two messages |
+| Output hash | The scripted summary and `summary_text` of the stored state |
+| Stored messages | The current request once, and no compacted message |
+| Summarizer call | One call in the same run, whose receipt names the same output |
+
+The scripted model writes a receipt on the summarizer's response in the run
+journal. It counts the markers that the task's script names, in the
+instructions before the conversation. `## ACTIVE USER REQUIREMENTS` counts 0
+in the control arm and 1 in the treatment arm. The count is the reported
+field `template_markers`. No check judges it, because a check cannot know its
+arm, so both arms pass. Each arm's assembly also records its
+`summary_prompt_hash`.
+
+#### Zero events and lost events
+
+The host dispatches the event without waiting for the observer. An observer
+that received nothing therefore proves nothing: the dispatch can be late,
+lost or cancelled while the trial ends cleanly. The collector calls the
+evidence complete only when all of these hold:
+
+- the fixture was registered once in the served Gateway application;
+- the collector closed after the Gateway shut down and drained its dispatches;
+- the record count agrees with two sources apart from the observer: the
+  `summary_result` entries of the run journal, and `summary_text` of the
+  stored state.
+
+The manifest entry then holds the count as `expected` and the sources as
+`basis`. Grade derives both again from the sealed `events.jsonl` and
+`state.json`, and binds each record to the trial's runs and thread by the
+host's ids. Content hashes never attribute a record.
+
+| State | Manifest and report | Checks |
+| --- | --- | --- |
+| Not selected | No entry; the plan gives the reason | Not requested |
+| Events confirmed | `complete`, `expected` equals the records | Scored |
+| Zero confirmed | `complete`, `expected: 0`; `no_events_confirmed` | Scored |
+| Missing | `missing` with the reason; `unobserved` | Unscored |
+| Partial | `partial` with the reason; the count is unconfirmed | Unscored |
+| Failed verification | The trial is `unverified` | Unscored |
+
+An unscored trial is an evaluation error. It stays out of both pass rates.
+A report names a zero of events as zero compaction events and never as zero
+model calls. A coverage row gets a `reason` only when it has one, so a report
+of older evidence is unchanged.
+
+#### Limits
+
+- The example shows that a compaction can be observed and that each arm's
+  template reached the summarizer. Both arms receive the same fixed summary,
+  so it says nothing about how well a real model keeps a user's requirements.
+- The run journal entry is best-effort telemetry of the host. When the host
+  cannot write it, the count stays unconfirmed and the entry is partial.
+- A callback that arrives after the collector closed is refused. It leaves a
+  warning in the worker's log and no record.
+- The fixture records compactions of the lead agent. An event of another
+  task is noted as a gap, so that trial's evidence is partial.
+- Completeness needs a completed scripted run with one scripted model for the
+  lead and the summarizer. A run that failed, a summarizer call that failed
+  or was abandoned, and a receipt that disagrees with its response leave the
+  evidence partial.
+- Generic verification confirms the count, the runs and the output hash. The
+  source hashes have no second source in the sealed files: only the task's
+  own check compares them with its turns.
+- The seal and the manifest are digests without a signature. They detect an
+  accident and an inconsistent edit. They do not detect an editor who rewrites
+  the journal, the state, the records, the manifest and the seal together.
 
 ## Versioned execution batches
 

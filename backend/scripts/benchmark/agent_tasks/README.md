@@ -172,6 +172,8 @@ When the plan asked for observers, the summary shows the coverage of each
 evidence type over the planned trials. Zero calls observed, a missing
 observation, a partial capture and a failed verification are different
 states, and an optional observer that was unavailable was never selected.
+Evidence of host events, such as `context_compaction.v1`, reports a zero as
+zero events confirmed by the run journal and the stored state.
 `--verbose` lists the manifests of the trials with a gap. A report of an old
 run without these records leaves the lines out.
 
@@ -621,10 +623,18 @@ to reproduce the source comparisons.
 - `open_evidence` reads only the evidence a check declared. A view is
   `available` (possibly with no records), `unobserved` with the reason, or
   `not_requested`; neither of the last two is an empty list.
+- A record identifies a model call (`call`) or a host event (`event`), chosen
+  by its evidence id. `context_compaction.v1` is event evidence: its observer
+  has a `registration` instead of a placement. The host does not await the
+  event, so `core/evidence/compaction.py` confirms the record count against
+  the run journal and the stored state, in the worker and again in Grade. An
+  empty record file alone is never a zero. See
+  [Compaction observation](../../../docs/AGENT_TASKS.md#compaction-observation).
 
-The model-request observer in `tests/support/agent_tasks_observer.py` is a
-test fixture. A production observer ships as its own extension package, and
-records from the fixture do not show that one exists.
+The model-request observer in `tests/support/agent_tasks_observer.py` and the
+compaction observer in `tests/support/agent_tasks_compaction.py` are test
+fixtures. A production observer ships as its own extension package, and
+records from a fixture do not show that one exists.
 
 A scripted task whose middleware under test can drop earlier messages sets
 `position: ledger` in its script; see `runtime/scripted_model.py`.
