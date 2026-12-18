@@ -98,10 +98,6 @@ def _files(issue: GradeIssue, verbose: bool) -> str:
     return f"{TRIAL_FILE}, {RUNS_FILE}, {EVENTS_FILE}"
 
 
-def _clip(value: str) -> str:
-    return plain(value[:157] + "..." if len(value) > 160 else value)
-
-
 def _describe(issue: GradeIssue, verbose: bool) -> str:
     details = ["  ".join([issue.task_id, issue.arm, f"rep {issue.rep}", issue.triage])]
     if issue.failed_checks:
@@ -112,12 +108,9 @@ def _describe(issue: GradeIssue, verbose: bool) -> str:
     if files := _files(issue, verbose):
         lines.append(f"    Open  {files}")
     if verbose:
+        # A probe's detail or exception may quote credentials or trial content.
         for check in issue.failed_checks:
             lines.append(f"    {plain(check.id)} ({plain(check.kind)})")
-            if check.detail:
-                lines.append(f"      Grader text  |  Detail  {_clip(check.detail)}")
-            if check.error:
-                lines.append(f"      Grader text  |  Error   {_clip(check.error)}")
     return "\n".join(lines)
 
 
@@ -148,7 +141,9 @@ def render_grade(summary: GradeSummary, verbose: bool, *, where: Locations | Non
         lines.extend(["", "Failed or unscored trials", *(_describe(issue, verbose) for issue in shown)])
         if len(shown) < len(summary.issues):
             lines.append(f"  ... and {len(summary.issues) - len(shown)} more. Use --verbose to list all.")
-    lines.extend(["", fields([("Grades", str(where.grades_file) if where is not None and where.grades_file else summary.grades_file)]), ""])
+    label = "Grades (private check details and errors)" if verbose and any(issue.failed_checks for issue in summary.issues) else "Grades"
+    grades = where.grades_file if where is not None else None
+    lines.extend(["", fields([(label, str(grades or summary.grades_file))]), ""])
     if summary.passed + summary.failed:
         command = (where or Locations(out=Path(summary.out))).report_command()
         lines.append(next_command(command) if command else "Next  No report command applies here.")

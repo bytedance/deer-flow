@@ -1351,7 +1351,7 @@ def test_grade_caps_only_human_issues_and_keeps_evidence_private(tmp_path: Path,
                 assert "2 more" in captured.out and "--verbose" in captured.out
 
 
-def test_grade_verbose_clips_grader_diagnostics_and_keeps_them_out_of_json(tmp_path: Path, capsys: pytest.CaptureFixture[str]):
+def test_grade_keeps_grader_diagnostics_in_the_private_grade_file(tmp_path: Path, capsys: pytest.CaptureFixture[str]):
     checks = [
         {"kind": "event", "id": "started", "type": "run.start"},
         {"kind": "python", "id": "custom", "fn": "probe:check"},
@@ -1367,18 +1367,17 @@ def broken(ctx):
     synthetic.write_trial(tmp_path, task_id=task.id, events=synthetic.delivery_events("go", []))
     for mode in ([], ["--json"], ["--verbose"]):
         assert cli.main(["grade", str(tmp_path), *mode]) == 0
-        output = capsys.readouterr().out
-        assert "END" not in output and "custom" in output and "broken" in output
+        captured = capsys.readouterr()
+        output = captured.out
+        assert "custom" in output and "broken" in output
+        assert all(marker not in output + captured.err for marker in ("wrong?value", "wrong\nvalue", "bad?probe", "bad\x1bprobe", "x" * 100, "END"))
         if mode == ["--verbose"]:
-            assert "python" in output and "bad?probe" in output and "Grader text" in output
-            detail = output.split("Detail  ", 1)[1].splitlines()[0]
-            assert detail == "wrong?value".ljust(157, "x") + "..."
-        else:
-            assert "wrong?value" not in output and "bad?probe" not in output and "x" * 100 not in output and "Grader text" not in output
+            assert "custom (python)" in output and "broken (python)" in output and "check_error" in output
+            assert output.count(str(tmp_path / GRADES_FILE)) == 1
         if mode == ["--json"]:
             (grade,) = read_grades(tmp_path)
             assert grade.triage == "eval_error" and [c.passed for c in grade.checks] == [True, False, False]
-            assert len(grade.checks[1].detail) == 161 and grade.checks[2].error
+            assert grade.checks[1].detail == "wrong\nvalue".ljust(158, "x") + "END" and "bad\x1bprobe" in grade.checks[2].error
             data = json.loads(output)
             assert (data["checks_passed"], data["checks_run"]) == (0, 0)
 
@@ -4042,6 +4041,52 @@ def test_report_summary_counts_observation_states_and_locates_gaps_without_reque
     assert evidence.MANIFEST_PATH not in short and str(manifests["observed"]) not in full
     for status in ("partial", "unobserved", "unverified"):
         assert str(manifests[status]) in full
+
+
+@pytest.mark.parametrize("archived", [False, True])
+def test_grade_verbose_keeps_probe_credentials_and_exceptions_off_both_streams(tmp_path: Path, capsys, archived):
+    from scripts.benchmark.agent_tasks.core.archive import Archive, _fingerprint
+
+    marker = "Bearer made-up-check-1234567890"
+    checks = [
+        {"kind": "python", "id": "private", "fn": "probe:private", "params": {"marker": marker}},
+        {"kind": "python", "id": "broken", "fn": "probe:broken"},
+    ]
+    probe = """def private(ctx):
+    return dict(passed=False, fields={}, detail=ctx.params["marker"])
+def broken(ctx):
+    raise ValueError("private-error-body-123456")
+"""
+    task = _make_task_dir(tmp_path / "tasks", "example", checks=checks, probe_code=probe)
+    root = tmp_path / "archive"
+    out = root / "runs" / uuid4().hex if archived else tmp_path / "run"
+    args = ["grade", str(out), "--tasks", str(task.root.parent), "--verbose"]
+
+    def write_run(event=None):
+        plan = synthetic.write_plan(out, [task])
+        if event is not None:
+            plan.batch = event["batch"]
+            write_json(out / EXPERIMENT_FILE, plan)
+        synthetic.write_trial(out, task_id=task.id, events=synthetic.delivery_events("go", []))
+        if event is not None:
+            event.update(run=out.name, execution_id=plan.execution_id, recorded=1, completed=1, planned=2, not_started=1, sha256=_fingerprint(out))
+
+    if archived:
+        archive = Archive(root)
+        with archive.writer():
+            assert archive.record("run", "synthetic run", write_run, batch="smoke")["exit"] == 0
+        args.extend(["--archive", str(root)])
+    else:
+        write_run()
+    assert cli.main(args) == 0
+    captured = capsys.readouterr()
+    grade_dir = root / "grades" / read_json(root / "index.json")["entries"][-1]["id"] if archived else out
+    (grade,) = read_grades(grade_dir)
+    assert grade.checks[0].detail == marker and "private-error-body-123456" in grade.checks[1].error
+    assert "made-up-check" not in captured.out + captured.err and "private-error-body" not in captured.out + captured.err
+    summary = captured.out.partition("Archive flow")[0]
+    assert "private (python)" in summary and "broken (python)" in summary and "check_error" in summary
+    assert summary.count(str(grade_dir / GRADES_FILE)) == 1
 
 
 def test_report_summary_lists_the_discordant_pairs_with_their_trial_directories(tmp_path: Path, capsys: pytest.CaptureFixture[str]):
