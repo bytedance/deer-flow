@@ -667,6 +667,57 @@ test("Stop releases a pre-header POST before recovery rejoins the previous run",
   }
 });
 
+test("leaving a chat closes only the SDK reader without AbortSignal.any", async () => {
+  clientMockState.useAdapter = true;
+  clientMockState.listRuns.mockResolvedValue([]);
+  const original = fetch;
+  let reader: AbortSignal | null | undefined;
+  rs.stubGlobal(
+    "fetch",
+    async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = input instanceof Request ? input.url : String(input);
+      if (!url.endsWith("/runs/stream")) return original(input, init);
+      reader = init?.signal;
+      const body = new ReadableStream<Uint8Array>({
+        start(controller) {
+          controller.enqueue(
+            new TextEncoder().encode(
+              'event: values\ndata: {"messages":[]}\n\n',
+            ),
+          );
+          reader?.addEventListener("abort", () => controller.close(), {
+            once: true,
+          });
+        },
+      });
+      return new Response(body, {
+        headers: {
+          "Content-Type": "text/event-stream",
+          "Content-Location": "/threads/thread-1/runs/run-active",
+        },
+      });
+    },
+  );
+  const any = Object.getOwnPropertyDescriptor(AbortSignal, "any");
+  Reflect.deleteProperty(AbortSignal, "any");
+  try {
+    const { result, unmount } = renderThread();
+    await flushFrames();
+    await act(async () =>
+      result.current.sendMessage("thread-1", { text: "start", files: [] }),
+    );
+    await flushFrames();
+    expect(result.current.thread.isLoading).toBe(true);
+    expect(reader?.aborted).toBe(false);
+    unmount();
+    await flushFrames();
+    expect(reader?.aborted).toBe(true);
+    expect(clientMockState.cancel).not.toHaveBeenCalled();
+  } finally {
+    if (any) Object.defineProperty(AbortSignal, "any", any);
+  }
+});
+
 test.each(["terminal", "Stop", "stale preflight"])(
   "recovery does not open another stream after %s",
   async (mode) => {

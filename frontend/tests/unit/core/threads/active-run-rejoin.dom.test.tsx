@@ -1959,7 +1959,9 @@ test.each(["runs", "inputs"])(
   },
 );
 
-test("replaces a pending live usage read across an active to active handoff", async () => {
+test("replaces a pending live usage read across an active to active handoff without AbortSignal.any", async () => {
+  const any = Object.getOwnPropertyDescriptor(AbortSignal, "any");
+  Reflect.deleteProperty(AbortSignal, "any");
   const client = new QueryClient();
   const original = fetch;
   let resolve!: (value: Response) => void;
@@ -2014,6 +2016,7 @@ test("replaces a pending live usage read across an active to active handoff", as
     await advance(100);
     expect(result.current.data?.total_tokens).toBe(180);
   } finally {
+    if (any) Object.defineProperty(AbortSignal, "any", any);
     unmount();
     client.clear();
   }

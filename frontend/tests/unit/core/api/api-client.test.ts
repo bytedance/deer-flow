@@ -834,6 +834,48 @@ test("passes AbortSignals through initial and directly-signalled join streams", 
   expect(joinSignal).toBe(joinController.signal);
 });
 
+test.each(["initial", "join"])(
+  "forwards parent cancellation to the scoped %s reader without AbortSignal.any",
+  async (mode) => {
+    const parent = new AbortController();
+    let transport: AbortSignal | null | undefined;
+    rs.stubGlobal("window", {
+      location: { origin: "http://localhost:2026" },
+      sessionStorage: makeSessionStorage(),
+    });
+    rs.stubGlobal("fetch", async (url: string | URL, init?: RequestInit) => {
+      if (new URL(url.toString()).pathname.endsWith("/runs/run-signal"))
+        return Response.json({ status: "running" });
+      transport = init?.signal;
+      return makeSSEResponse('event: values\ndata: {"messages":[]}\n\n', {
+        "Content-Location": "/threads/thread-signal/runs/run-signal",
+      });
+    });
+    const any = Object.getOwnPropertyDescriptor(AbortSignal, "any");
+    Reflect.deleteProperty(AbortSignal, "any");
+    try {
+      const client = getAPIClient(true, new Set());
+      const options = { signal: parent.signal };
+      const stream =
+        mode === "initial"
+          ? client.runs.stream("thread-signal", "lead_agent", options)
+          : client.runs.joinStream("thread-signal", "run-signal", options);
+      for await (const part of stream) {
+        expect(part.event).toBe("values");
+        expect(transport?.aborted).toBe(false);
+        const reason = new DOMException("Reader stopped", "AbortError");
+        parent.abort(reason);
+        expect(transport?.aborted).toBe(true);
+        expect(transport?.reason).toBe(reason);
+        break;
+      }
+      expect(parent.signal.aborted).toBe(true);
+    } finally {
+      if (any) Object.defineProperty(AbortSignal, "any", any);
+    }
+  },
+);
+
 test("recovers a join stream gap from durable state and resumes after the retained tail", async () => {
   const sessionStorage = makeSessionStorage();
   sessionStorage.setItem("lg:stream:thread-1", "run-1");
