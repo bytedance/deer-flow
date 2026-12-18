@@ -25,7 +25,15 @@ from langchain_core.messages import AIMessage, SystemMessage
 from langgraph.errors import GraphBubbleUp
 
 from deerflow.agents.middlewares.context_window import CONTEXT_TRIM_POLICY, overflow_target_tokens, replace_request_messages, trim_messages_to_budget
-from deerflow.agents.middlewares.model_response import append_visible_text, is_empty_stop_response, last_ai_message
+from deerflow.agents.middlewares.model_response import (
+    append_visible_text,
+    build_unhandled_termination_fallback,
+    finish_reason,
+    has_tool_call_intent,
+    has_visible_content,
+    is_empty_stop_response,
+    last_ai_message,
+)
 from deerflow.config.app_config import AppConfig
 from deerflow.models.request_admission import AdmissionError, RequestAdmission
 from deerflow.models.response_errors import EmptyModelResponseError
@@ -437,6 +445,8 @@ class LLMErrorHandlingMiddleware(AgentMiddleware[AgentState]):
         # the error path never constructs providers while a request is failing.
         self.primary_model_name = primary_model_name
         self.fallback_models = tuple(fallback_models)
+        self._safety_finish_reason_config = getattr(app_config, "safety_finish_reason", None)
+        self._resolved_termination_detectors: tuple[Any, ...] | None = None
         # Fallback progress is run-scoped (see ``_fallback_state``); this
         # instance-level state only backs direct calls that carry no runtime
         # context, where there is exactly one caller.
@@ -478,6 +488,42 @@ class LLMErrorHandlingMiddleware(AgentMiddleware[AgentState]):
         # ``0.0`` is below any monotonic reading, so the initial closed state never
         # reads as a pending open window.
         self._circuit_clock = time.monotonic
+
+    def _termination_detectors(self) -> tuple[Any, ...]:
+        detectors = self._resolved_termination_detectors
+        if detectors is not None:
+            return detectors
+        from deerflow.agents.middlewares.model_length_finish_reason_middleware import ModelLengthFinishReasonMiddleware
+        from deerflow.agents.middlewares.safety_finish_reason_middleware import SafetyFinishReasonMiddleware
+
+        resolved: list[Any] = list(ModelLengthFinishReasonMiddleware()._detectors)
+        safety_cfg = self._safety_finish_reason_config
+        if safety_cfg is None:
+            resolved.extend(SafetyFinishReasonMiddleware()._detectors)
+        elif getattr(safety_cfg, "enabled", False):
+            try:
+                resolved.extend(SafetyFinishReasonMiddleware.from_config(safety_cfg)._detectors)
+            except Exception:
+                logger.debug("Could not resolve safety_finish_reason detectors for empty-response guard", exc_info=True)
+        detectors = tuple(resolved)
+        self._resolved_termination_detectors = detectors
+        return detectors
+
+    def _finalize_non_stop_empty_response(self, response: ModelCallResult) -> ModelCallResult:
+        """Surface a visible fallback when an empty non-stop reply has no matching detector."""
+        message = last_ai_message(response)
+        if message is None or has_visible_content(message) or has_tool_call_intent(message):
+            return response
+        reason = finish_reason(message)
+        if reason in (None, "", "stop", "end_turn"):
+            return response
+        for detector in self._termination_detectors():
+            try:
+                if detector.detect(message) is not None:
+                    return response
+            except Exception:
+                continue
+        return build_unhandled_termination_fallback(message, str(reason))
 
     def release_policy_parameters(self) -> dict[str, object]:
         return {
@@ -1181,6 +1227,7 @@ class LLMErrorHandlingMiddleware(AgentMiddleware[AgentState]):
             try:
                 response = self._bounded_model_call_sync(request, handler)
                 _raise_for_empty_response(response)
+                response = self._finalize_non_stop_empty_response(response)
                 self._record_success(circuit_key, admission=admission)
                 return response
             except GraphBubbleUp:
@@ -1310,6 +1357,7 @@ class LLMErrorHandlingMiddleware(AgentMiddleware[AgentState]):
                 try:
                     response = await self._bounded_model_call(request, handler)
                     _raise_for_empty_response(response)
+                    response = self._finalize_non_stop_empty_response(response)
                     self._record_success(circuit_key, admission=admission)
                     return response
                 except GraphBubbleUp:

@@ -50,6 +50,9 @@ def has_visible_content(message: AIMessage) -> bool:
     return False
 
 
+NON_STOP_EMPTY_FALLBACK_TEMPLATE = "The model provider stopped this response ({reason}) and returned no content. Please rephrase your request or try a different model."
+
+
 def append_visible_text(message: AIMessage, text: str) -> Any:
     """Append a visible text block without dropping existing content blocks."""
     if isinstance(message.content, list):
@@ -57,6 +60,26 @@ def append_visible_text(message: AIMessage, text: str) -> Any:
     if isinstance(message.content, str) and message.content.strip():
         return f"{message.content}\n\n{text}"
     return text
+
+
+def build_unhandled_termination_fallback(message: AIMessage, reason: str) -> AIMessage:
+    """Build a visible error-fallback AIMessage for an unhandled empty non-stop reply."""
+    text = NON_STOP_EMPTY_FALLBACK_TEMPLATE.format(reason=reason)
+    additional_kwargs = dict(message.additional_kwargs or {})
+    additional_kwargs.update(
+        {
+            "deerflow_error_fallback": True,
+            "error_type": "FilteredModelResponse" if reason == "content_filter" else "TerminatedModelResponse",
+            "error_reason": reason,
+            "error_detail": f"Model response stopped with {reason} and no visible content",
+        }
+    )
+    return message.model_copy(
+        update={
+            "content": append_visible_text(message, text),
+            "additional_kwargs": additional_kwargs,
+        }
+    )
 
 
 def is_empty_stop_response(response: Any) -> bool:

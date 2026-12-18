@@ -417,3 +417,96 @@ def test_reasoning_only_responses_incomplete_is_not_retried_or_failed_over_as_em
     assert "deerflow_error_fallback" not in last.additional_kwargs
     assert last.additional_kwargs[marker_key]["detector"] == expected_detector
     assert expected_notice in last.text
+
+
+@pytest.mark.parametrize("chain_mode", ["app_config_chain", "terminal_guard_chain"])
+@pytest.mark.parametrize(
+    "output_items",
+    [
+        [],
+        [{"type": "reasoning", "id": "rs-filtered", "summary": []}],
+    ],
+    ids=["empty", "reasoning_only"],
+)
+def test_responses_content_filter_with_detector_override_reports_terminal_fallback_without_retry(
+    monkeypatch,
+    chain_mode,
+    output_items,
+):
+    from deerflow.agents.middlewares.llm_error_handling_middleware import LLMErrorHandlingMiddleware
+    from deerflow.agents.middlewares.safety_finish_reason_middleware import SafetyFinishReasonMiddleware
+    from deerflow.agents.middlewares.terminal_response_middleware import TerminalResponseMiddleware
+    from deerflow.config.app_config import AppConfig
+    from deerflow.config.safety_finish_reason_config import SafetyFinishReasonConfig
+    from deerflow.config.sandbox_config import SandboxConfig
+    from deerflow.models.fallbacks import ModelFallback
+    from deerflow.runtime.runs.worker import _extract_llm_error_fallback_message
+
+    monkeypatch.setattr("time.sleep", lambda _delay: None)
+    override_cfg = SafetyFinishReasonConfig.model_validate(
+        {
+            "detectors": [
+                {
+                    "use": "deerflow.agents.middlewares.safety_termination_detectors:OpenAICompatibleContentFilterDetector",
+                    "config": {"finish_reasons": ["content_filter", "sensitive", "risk_control"]},
+                },
+                {"use": "deerflow.agents.middlewares.safety_termination_detectors:AnthropicRefusalDetector"},
+                {"use": "deerflow.agents.middlewares.safety_termination_detectors:GeminiSafetyDetector"},
+            ]
+        }
+    )
+    requests = []
+    payload = {
+        **_response(status="incomplete", reason="content_filter"),
+        "output": output_items,
+    }
+
+    def send(request):
+        requests.append(json.loads(request.content))
+        return httpx.Response(200, json=payload)
+
+    backup_requests = []
+    with (
+        httpx.Client(transport=httpx.MockTransport(send)) as primary_http,
+        httpx.Client(transport=httpx.MockTransport(lambda req: (backup_requests.append(req), httpx.Response(500))[1])) as backup_http,
+    ):
+        primary = ChatOpenAI(model="gpt-6", api_key="offline-not-a-key", use_responses_api=True, http_client=primary_http, max_retries=0)
+        backup = ChatOpenAI(model="gpt-6-mini", api_key="offline-not-a-key", use_responses_api=True, http_client=backup_http, max_retries=0)
+        if chain_mode == "app_config_chain":
+            app_config = AppConfig(sandbox=SandboxConfig(use="test"), safety_finish_reason=override_cfg)
+            middlewares = [
+                LLMErrorHandlingMiddleware(
+                    app_config=app_config,
+                    primary_model_name="primary",
+                    fallback_models=(ModelFallback(name="backup", model=backup),),
+                ),
+                ModelLengthFinishReasonMiddleware(),
+                SafetyFinishReasonMiddleware.from_config(override_cfg),
+            ]
+        else:
+            app_config = AppConfig(sandbox=SandboxConfig(use="test"))
+            middlewares = [
+                LLMErrorHandlingMiddleware(
+                    app_config=app_config,
+                    primary_model_name="primary",
+                    fallback_models=(ModelFallback(name="backup", model=backup),),
+                ),
+                TerminalResponseMiddleware(),
+                ModelLengthFinishReasonMiddleware(),
+                SafetyFinishReasonMiddleware.from_config(override_cfg),
+            ]
+        context = {"thread_id": f"responses-override-{chain_mode}"}
+        graph = create_agent(primary, [], middleware=middlewares)
+        result = graph.invoke({"messages": [HumanMessage("Solve the proof.")]}, context=context)
+
+    assert len(requests) == 1
+    assert backup_requests == []
+    last = result["messages"][-1]
+    assert last.additional_kwargs["deerflow_error_fallback"] is True
+    assert last.additional_kwargs["error_reason"] == "content_filter"
+    assert "content_filter" in last.text
+    assert "returned no content" in last.text
+    if output_items:
+        assert any(isinstance(block, dict) and block.get("type") == "reasoning" for block in last.content)
+    extracted_error = _extract_llm_error_fallback_message(result)
+    assert extracted_error is not None and "content_filter" in extracted_error

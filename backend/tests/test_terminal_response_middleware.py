@@ -119,6 +119,26 @@ def test_empty_response_without_tool_result_is_not_handled_by_terminal_guard():
     assert middleware.after_model(state, _runtime()) is None
 
 
+def test_unhandled_first_turn_filtered_response_becomes_terminal_fallback():
+    middleware = TerminalResponseMiddleware()
+    message = AIMessage(
+        id="filtered-1",
+        content=[{"type": "reasoning", "id": "rs-1", "summary": []}],
+        response_metadata={"status": "incomplete", "incomplete_details": {"reason": "content_filter"}},
+    )
+    state = {"messages": [HumanMessage(content="Hello"), message]}
+
+    result = middleware.after_model(state, _runtime())
+
+    assert result is not None
+    replacement = result["messages"][0]
+    assert replacement.id == "filtered-1"
+    assert replacement.additional_kwargs["deerflow_error_fallback"] is True
+    assert replacement.additional_kwargs["error_reason"] == "content_filter"
+    assert "content_filter" in replacement.text
+    assert _extract_llm_error_fallback_message(result) == "Model response stopped with content_filter and no visible content"
+
+
 def test_tool_call_is_not_treated_as_empty_terminal():
     middleware = TerminalResponseMiddleware()
     message = AIMessage(
