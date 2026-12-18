@@ -4572,6 +4572,30 @@ def test_evidence_resolution_uses_native_evidence_and_loads_a_shared_observer_on
     assert evidence.evidence_plan_from(None) == evidence.EvidencePlan() and evidence.evidence_plan_from(plan.model_dump(mode="json")) == plan
 
 
+def test_request_evidence_dumps_stay_byte_identical(tmp_path: Path):
+    """Pins what plans, seals and manifests of request evidence hash, so a new evidence kind cannot shift them."""
+    provider = _observer(params={"markers": {"m": "M"}})
+    identity = provider.identity()
+    assert list(identity) == ["name", "version", "kind", "provides", "scope", "digest", "placement", "order", "params"]
+    assert evidence.canonical_sha256(identity) == evidence.canonical_sha256(
+        {"name": observer_fixture.OBSERVER_NAME, "version": "1", "kind": "observer", "provides": ["model_requests.v1"], "scope": ["lead"], "digest": "0" * 64, "placement": "model_physical", "order": 0, "params": {"markers": {"m": "M"}}}
+    )
+    plan = evidence.resolve_evidence([_need("model_requests.v1", by="t/c"), _need("run_events.v1", by="t/c")], _catalog(provider))
+    assert plan.digest == "d62bc72803c7f86c67df648efccab3561972cfd1d9cdea2a1f5cc3bd47bae0f5"
+
+    trial = evidence.TrialIdentity(execution_id="a" * 32, task_id="t", arm="control", rep=1)
+    call = evidence.CallIdentity(run_id="r1", turn=1, caller="lead", logical_call=1, attempt=1, placement="model_physical")
+    record = evidence.ObservationRecord(evidence="model_requests.v1", provider=observer_fixture.OBSERVER_NAME, seq=1, trial=trial, call=call, facts=evidence.model_request_facts([]).model_dump(mode="json"))
+    line = json.dumps(record.model_dump(mode="json"), ensure_ascii=False)
+    assert hashlib.sha256(line.encode("utf-8")).hexdigest() == "f5a212889d18365754b7693ce341cf7a9d646833919a4e003ca3bfeb6659e3c3"
+
+    entry = evidence.ManifestEntry(evidence="model_requests.v1", provider=observer_fixture.OBSERVER_NAME, status="complete", records=1, file="model_requests.v1.jsonl", sha256="b" * 64, bytes=10)
+    manifest = evidence.ObservationManifest(trial=trial, evidence_plan_sha256=plan.digest, observers=(evidence.LoadedObserver(identity=identity, assemblies=2),), entries=(entry,), run_ids=("r1",))
+    evidence_manifest.write_manifest(tmp_path, manifest)
+    written = (tmp_path / evidence.MANIFEST_PATH).read_bytes()
+    assert hashlib.sha256(written).hexdigest() == "624f373f72d149d2fb625a9af120343c194be34a623026a47b759f47103a39fe"
+
+
 @pytest.mark.parametrize(
     ("requirements", "observers", "code"),
     [
@@ -4762,6 +4786,149 @@ def test_manifest_verification_ties_records_to_the_trial_the_plan_and_the_observ
     assert "mounted 2 times" in evidence.verify_manifest(_collect(tmp_path / "twice", plan, [("lead", 1)], mounts=2), _TRIAL, plan)
     # A trial directory without observations does not verify under a plan that observes.
     assert "is missing" in evidence.verify_manifest(tmp_path / "empty", _TRIAL, plan)
+
+
+_COMPACTION = "context_compaction.v1"
+_COMPACTION_PROVIDER = "fixture:context-compaction"
+_RUNS = ("run-01", "run-02", "run-03")
+_THREAD = "thread-01"
+_SUMMARY = "Fixed synthetic summary"
+
+
+def _compaction_observer(**kwargs: Any) -> evidence.ProviderDescriptor:
+    fields = {"version": "1", "kind": "observer", "provides": (_COMPACTION,), "digest": "c" * 64, "registration": "context_compaction_observer", "approved": True}
+    return evidence.ProviderDescriptor(name=_COMPACTION_PROVIDER, **{**fields, **kwargs})
+
+
+def _compaction_plan(*, with_requests: bool = False) -> evidence.EvidencePlan:
+    needs = [_need(_COMPACTION), _need("run_events.v1"), _need("conversation_state.v1")]
+    observers = [_compaction_observer()]
+    if with_requests:
+        needs.append(_need("model_requests.v1"))
+        observers.append(observer_fixture.descriptor())
+    return evidence.resolve_evidence(needs, _catalog(*observers))
+
+
+def _event_row(seq: int = 1, *, sources: tuple[str, ...] = ("U1", "A1", "U2", "A2"), output: str = _SUMMARY, **identity: Any) -> dict[str, Any]:
+    event = {"run_id": "run-03", "turn": 3, "thread_id": _THREAD, "host_task_id": identity.get("run_id", "run-03"), "caller": "lead"} | identity
+    facts = {
+        "transform_kind": "summarization",
+        "transform_version": "2",
+        "source_content_hashes": [evidence.canonical_sha256(text) for text in sources],
+        "output_content_hash": evidence.canonical_sha256(output),
+        "compacted_message_count": len(sources),
+        "kept_message_count": 2,
+    }
+    return {"record_version": 1, "evidence": _COMPACTION, "provider": _COMPACTION_PROVIDER, "seq": seq, "trial": _TRIAL.model_dump(mode="json"), "event": event, "facts": facts}
+
+
+def _journal(*passes: tuple[str, int]) -> list[dict[str, Any]]:
+    """A run journal with plain events for every run and one ``summary_result`` per ``(run, count)``."""
+    rows = [{"run_id": run, "thread_id": _THREAD, "event_type": "run.start", "content": {}} for run in _RUNS]
+    rows += [{"run_id": run, "thread_id": _THREAD, "event_type": "middleware:summarize", "content": {"action": "summary_result", "changes": {"summarized_message_count": count}}} for run, count in passes]
+    return [{**row, "seq": seq} for seq, row in enumerate(rows, 1)]
+
+
+def _event_trial(
+    root: Path,
+    rows: list[dict[str, Any]],
+    *,
+    journal: list[dict[str, Any]] | None = None,
+    summary: str | None = _SUMMARY,
+    status: str = "complete",
+    expected: int | None = None,
+    basis: tuple[str, ...] = (evidence.SUMMARY_RESULT, evidence.SUMMARY_TEXT),
+    reason: str = "",
+) -> tuple[Path, evidence.EvidencePlan]:
+    """A trial directory with event records and the manifest a collector would write for them."""
+    plan = _compaction_plan()
+    directory = root / "trial"
+    observations = evidence_manifest.observations_dir(directory)
+    observations.mkdir(parents=True)
+    content = "".join(json.dumps(row) + "\n" for row in rows).encode("utf-8")
+    (observations / f"{_COMPACTION}.jsonl").write_bytes(content)
+    events = _journal(("run-03", 4)) if journal is None else journal
+    (directory / EVENTS_FILE).write_text("".join(json.dumps(event) + "\n" for event in events), encoding="utf-8", newline="\n")
+    values: dict[str, Any] = {"messages": []} | ({"summary_text": summary} if summary is not None else {})
+    write_json(directory / STATE_FILE, {"values": values})
+    entry = evidence.ManifestEntry(
+        evidence=_COMPACTION,
+        provider=_COMPACTION_PROVIDER,
+        status=status,
+        reason=reason,
+        records=len(rows),
+        file=f"{_COMPACTION}.jsonl",
+        sha256=hashlib.sha256(content).hexdigest(),
+        bytes=len(content),
+        expected=len(rows) if expected is None else expected,
+        basis=basis,
+    )
+    manifest = evidence.ObservationManifest(trial=_TRIAL, evidence_plan_sha256=plan.digest, observers=(evidence.LoadedObserver(identity=plan.observers[0], assemblies=3),), entries=(entry,), run_ids=_RUNS)
+    evidence_manifest.write_manifest(directory, manifest)
+    return directory, plan
+
+
+def test_event_records_verify_by_the_host_ids_and_a_complete_count_by_the_sealed_files(tmp_path: Path):
+    assert (evidence_manifest.EVENTS_FILE, evidence_manifest.STATE_FILE) == (EVENTS_FILE, STATE_FILE)
+    # One compaction in turn 3, and a confirmed zero: both verify, with and without the caller's run order.
+    one, plan = _event_trial(tmp_path / "one", [_event_row()])
+    assert evidence.verify_manifest(one, _TRIAL, plan, run_ids=_RUNS, thread_id=_THREAD) is None
+    assert evidence.verify_manifest(one, _TRIAL, plan) is None
+    zero, _ = _event_trial(tmp_path / "zero", [], journal=_journal(), summary=None)
+    assert evidence.verify_manifest(zero, _TRIAL, plan, run_ids=_RUNS, thread_id=_THREAD) is None
+
+    # A record that parses and does not belong to the trial fails, also in a partial entry.
+    foreign = {
+        "another thread": ({"thread_id": "thread-09"}, "another thread"),
+        "a run of another trial": ({"run_id": "run-09"}, "not one of the trial's"),
+        "a host task that is not the lead run": ({"host_task_id": "task-09"}, "not its lead run"),
+        "the wrong turn": ({"turn": 2}, "turn 3"),
+    }
+    for case, (identity, found) in foreign.items():
+        for status in ("complete", "partial"):
+            directory, _ = _event_trial(tmp_path / f"{case}-{status}", [_event_row(**identity)], status=status, reason="" if status == "complete" else "unconfirmed")
+            reason = evidence.verify_manifest(directory, _TRIAL, plan, run_ids=_RUNS, thread_id=_THREAD)
+            assert reason is not None and found in reason, (case, status)
+    # Only a complete entry needs its turns; a partial one of a collector that never closed has none.
+    unturned, _ = _event_trial(tmp_path / "unturned", [_event_row(turn=None)], status="partial", reason="not closed")
+    assert evidence.verify_manifest(unturned, _TRIAL, plan, run_ids=_RUNS, thread_id=_THREAD) is None
+    out_of_order, _ = _event_trial(tmp_path / "order", [_event_row(1), _event_row(2, run_id="run-02", turn=2)], journal=_journal(("run-03", 4), ("run-02", 4)))
+    assert "out of run order" in evidence.verify_manifest(out_of_order, _TRIAL, plan, run_ids=_RUNS, thread_id=_THREAD)
+
+
+def test_a_complete_event_entry_cannot_claim_more_than_the_sealed_files_support(tmp_path: Path):
+    plan = _compaction_plan()
+    claims = {
+        # The observer lost the event and the collector still claimed a confirmed zero.
+        "a lost event": (_event_trial(tmp_path / "lost", [], expected=0), "1 completed compaction passes and the observer recorded 0"),
+        # The same count with a summary that was never committed.
+        "a same-count replacement": (_event_trial(tmp_path / "replaced", [_event_row(output="Another summary")]), "output hash"),
+        "another number of messages": (_event_trial(tmp_path / "count", [_event_row(sources=("U1", "A1"))]), "counts 2 compacted messages"),
+        "a count that the records do not hold": (_event_trial(tmp_path / "expected", [_event_row()], expected=2), "establishes 2"),
+        "another basis": (_event_trial(tmp_path / "basis", [_event_row()], basis=(evidence.SUMMARY_RESULT,)), "the sealed files establish 1"),
+        "no basis at all": (_event_trial(tmp_path / "none", [_event_row()], basis=()), "no basis"),
+        "a pass the state did not commit": (_event_trial(tmp_path / "state", [_event_row()], summary=None), "holds no summary"),
+        "a summary without a pass": (_event_trial(tmp_path / "pass", [], journal=_journal(), expected=0), "reports no compaction pass"),
+    }
+    for case, ((directory, _), found) in claims.items():
+        reason = evidence.verify_manifest(directory, _TRIAL, plan, run_ids=_RUNS, thread_id=_THREAD)
+        assert reason is not None and found in reason, case
+    # The files the count rests on are read, never assumed.
+    gone, _ = _event_trial(tmp_path / "gone", [_event_row()])
+    (gone / EVENTS_FILE).unlink()
+    assert "run events are missing" in evidence.verify_manifest(gone, _TRIAL, plan, run_ids=_RUNS, thread_id=_THREAD)
+    torn, _ = _event_trial(tmp_path / "torn", [_event_row()])
+    (torn / STATE_FILE).write_text("{", encoding="utf-8")
+    assert "cannot be read" in evidence.verify_manifest(torn, _TRIAL, plan, run_ids=_RUNS, thread_id=_THREAD)
+    # A partial entry is believed as such, with its reason and the count the sources established.
+    partial, _ = _event_trial(tmp_path / "partial", [], status="partial", expected=1, reason="the run journal reports 1 completed compaction passes and the observer recorded 0")
+    assert evidence.verify_manifest(partial, _TRIAL, plan, run_ids=_RUNS, thread_id=_THREAD) is None
+    # Request evidence never claims a count from other sources.
+    requests = _model_requests_plan()
+    directory = _collect(tmp_path / "requests", requests, [("lead", 1)])
+    manifest = evidence.read_manifest(directory)
+    evidence_manifest.write_manifest(directory, manifest.model_copy(update={"entries": (manifest.entries[0].model_copy(update={"expected": 1}),)}))
+    assert "claims a count from other sources" in evidence.verify_manifest(directory, _TRIAL, requests)
 
 
 def test_restamp_after_redaction_keeps_counts_and_a_salvaged_trial_reads_as_partial(tmp_path: Path):

@@ -30,7 +30,9 @@ from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
-from .records import ObservationRecord, TrialIdentity
+from .compaction import EVIDENCE as COMPACTION_EVIDENCE
+from .compaction import compaction_sources, event_ownership_problems, reconcile_compactions
+from .records import ObservationRecord, TrialIdentity, identity_kind
 from .resolve import EvidencePlan, LoadedObserver, check_loaded_observers
 
 OBSERVATIONS_DIR = "observations"
@@ -38,6 +40,11 @@ MANIFEST_FILE = "manifest.json"
 # The path a seal lists, relative to the trial directory.
 MANIFEST_PATH = f"{OBSERVATIONS_DIR}/{MANIFEST_FILE}"
 MANIFEST_VERSION = "observation-manifest.v1"
+# The native files that event evidence is reconciled with. They are
+# ``bundle.EVENTS_FILE`` and ``bundle.STATE_FILE``, named again here because
+# the bundle imports this package; a test keeps the names in step.
+EVENTS_FILE = "events.jsonl"
+STATE_FILE = "state.json"
 
 EntryStatus = Literal["complete", "partial", "missing"]
 
@@ -133,7 +140,7 @@ def _is_plain_name(name: str) -> bool:
     return bool(name) and "/" not in name and "\\" not in name and name not in (".", "..") and not name.startswith(".")
 
 
-def verify_manifest(trial_directory: Path, trial: TrialIdentity, plan: EvidencePlan, *, run_ids: tuple[str, ...] | None = None) -> str | None:
+def verify_manifest(trial_directory: Path, trial: TrialIdentity, plan: EvidencePlan, *, run_ids: tuple[str, ...] | None = None, thread_id: str | None = None) -> str | None:
     """Why the trial's observations are not what its collector recorded under ``plan``, or ``None``.
 
     ``trial`` comes from the trial's place in the output directory and the
@@ -142,6 +149,15 @@ def verify_manifest(trial_directory: Path, trial: TrialIdentity, plan: EvidenceP
     replaced, linked or named outside the directory, a record that names
     another trial, evidence or provider, a count that does not match, and an
     observer set that is not the plan's.
+
+    A record of a host event is also bound to the trial by the host's ids:
+    its run must be one of ``run_ids`` (the manifest's own run order when the
+    caller has none), its thread ``thread_id`` and its host task the lead run.
+    That holds for a partial entry too; the turn is required only when the
+    entry is complete. A complete event entry is derived again from the sealed
+    run events and conversation state, so it cannot claim a count, a basis or a
+    completeness that the trial's own files do not support. A partial or
+    missing entry is believed as such.
     """
     directory = observations_dir(trial_directory)
     observed = {entry.evidence: entry for entry in plan.observed()}
@@ -182,6 +198,8 @@ def verify_manifest(trial_directory: Path, trial: TrialIdentity, plan: EvidenceP
     for evidence, entry in sorted(entries.items()):
         if entry.provider != observed[evidence].provider:
             return f"{evidence} names provider {entry.provider}, the plan selected {observed[evidence].provider}"
+        if identity_kind(evidence) == "call" and (entry.expected is not None or entry.basis):
+            return f"{evidence} observes model calls and claims a count from other sources"
         if entry.file is None:
             if entry.records or entry.status != "missing":
                 return f"{evidence} has no record file and claims {entry.records} records ({entry.status})"
@@ -189,9 +207,13 @@ def verify_manifest(trial_directory: Path, trial: TrialIdentity, plan: EvidenceP
         if entry.file != record_file_name(evidence) or not _is_plain_name(entry.file):
             return f"{evidence} names a record file outside its place: {entry.file!r}"
         named.add(entry.file)
-        reason = _verify_records(directory / entry.file, entry, trial, run_ids if entry.status == "complete" else None)
+        reason, records = _verify_records(directory / entry.file, entry, trial, run_ids if entry.status == "complete" else None)
         if reason:
             return reason
+        if identity_kind(evidence) == "event":
+            reason = _verify_events(Path(trial_directory), entry, records, run_ids if run_ids is not None else manifest.run_ids, thread_id)
+            if reason:
+                return reason
     present = {path.name for path in directory.iterdir()}
     links = sorted(name for name in present if (directory / name).is_symlink())
     if links:
@@ -204,30 +226,72 @@ def verify_manifest(trial_directory: Path, trial: TrialIdentity, plan: EvidenceP
     return None
 
 
-def _verify_records(path: Path, entry: ManifestEntry, trial: TrialIdentity, run_ids: tuple[str, ...] | None) -> str | None:
+def _verify_records(path: Path, entry: ManifestEntry, trial: TrialIdentity, run_ids: tuple[str, ...] | None) -> tuple[str | None, list[ObservationRecord]]:
     name = f"{OBSERVATIONS_DIR}/{entry.file}"
     if path.is_symlink() or not path.is_file():
-        return f"{name} was recorded and is missing"
+        return f"{name} was recorded and is missing", []
     digest, size = _sha256(path)
     if (digest, size) != (entry.sha256, entry.bytes):
-        return f"{name} was changed after the collector closed"
-    count = 0
+        return f"{name} was changed after the collector closed", []
+    records = []
     for number, line in enumerate(path.read_text(encoding="utf-8").splitlines(), start=1):
         if not line.strip():
             continue
         try:
             record = ObservationRecord.model_validate(json.loads(line))
         except (ValueError, ValidationError):
-            return f"{name} line {number} is not an observation record"
-        count += 1
+            return f"{name} line {number} is not an observation record", []
+        records.append(record)
         if record.trial != trial or record.evidence != entry.evidence or record.provider != entry.provider:
-            return f"{name} line {number} names another trial, evidence or provider"
+            return f"{name} line {number} names another trial, evidence or provider", []
         if run_ids is not None and entry.evidence == "model_requests.v1":
             turn = record.call.turn
             if not turn or turn > len(run_ids) or record.call.run_id != run_ids[turn - 1]:
-                return f"{name} line {number} does not identify its run and turn"
-        if record.seq != count:
-            return f"{name} line {number} has seq {record.seq}; records are numbered from 1 without gaps"
-    if count != entry.records:
-        return f"{name} holds {count} records and the manifest counts {entry.records}"
+                return f"{name} line {number} does not identify its run and turn", []
+        if record.seq != len(records):
+            return f"{name} line {number} has seq {record.seq}; records are numbered from 1 without gaps", []
+    if len(records) != entry.records:
+        return f"{name} holds {len(records)} records and the manifest counts {entry.records}", []
+    return None, records
+
+
+def _read_native(trial_directory: Path) -> tuple[list[dict] | None, dict | None]:
+    """The sealed run events and conversation state; ``None`` for a file the trial lacks.
+
+    ``ValueError`` when a file is there and cannot be read.
+    """
+    events = state = None
+    path = trial_directory / EVENTS_FILE
+    if path.is_file() and not path.is_symlink():
+        events = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line.strip()]
+        if not all(isinstance(event, dict) for event in events):
+            raise ValueError("an event is not an object")
+    path = trial_directory / STATE_FILE
+    if path.is_file() and not path.is_symlink():
+        state = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(state, dict):
+            raise ValueError("the state is not an object")
+    return events, state
+
+
+def _verify_events(trial_directory: Path, entry: ManifestEntry, records: list[ObservationRecord], run_ids: tuple[str, ...], thread_id: str | None) -> str | None:
+    name = f"{OBSERVATIONS_DIR}/{entry.file}"
+    problems = event_ownership_problems(records, run_ids=run_ids, thread_id=thread_id, turns_required=entry.status == "complete")
+    if problems:
+        return f"{name}: {problems[0]}"
+    if entry.status != "complete":
+        return None
+    if entry.expected is None or entry.records != entry.expected:
+        return f"{entry.evidence} is complete with {entry.records} records and establishes {entry.expected} from other sources"
+    try:
+        events, state = _read_native(trial_directory)
+    except (OSError, ValueError, RecursionError):
+        return f"{entry.evidence} is complete and {EVENTS_FILE} or {STATE_FILE} cannot be read to confirm it"
+    if entry.evidence != COMPACTION_EVIDENCE:
+        return f"{entry.evidence} is complete and no source apart from its observer can confirm it"
+    derived = reconcile_compactions(records, compaction_sources(events, state))
+    if not derived.complete:
+        return f"{entry.evidence} is complete and the sealed files do not confirm it: {'; '.join(derived.unconfirmed)}"
+    if (derived.expected, derived.basis) != (entry.expected, entry.basis):
+        return f"{entry.evidence} claims {entry.expected} records on {', '.join(entry.basis) or 'no basis'}; the sealed files establish {derived.expected} on {', '.join(derived.basis)}"
     return None
