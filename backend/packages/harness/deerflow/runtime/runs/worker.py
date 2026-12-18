@@ -2659,12 +2659,31 @@ async def run_agent(
 
                         async def confirm_terminal() -> None:
                             nonlocal evidence_failure
-                            from deerflow.runtime.events.terminal import confirm_terminal_event
+                            from deerflow.runtime.events.terminal import confirm_terminal_event, publish_run_end
 
                             status = run_manager.terminal_event_status(record)
                             if status is None:
                                 evidence_failure = "Terminal event lacks an attributable final commit ACK"
                                 raise RuntimeError(evidence_failure)
+                            # The Journal drained its buffered events before this
+                            # callback, and the RunRow already reached this
+                            # terminal ACK, so this is the single authoritative
+                            # ``run.end`` for the Gateway run.
+                            try:
+                                await publish_run_end(
+                                    event_store,
+                                    thread_id=thread_id,
+                                    run_id=run_id,
+                                    user_id=record.user_id,
+                                    status=status,
+                                    content=journal.latest_root_outputs(),
+                                )
+                            except Exception:
+                                logger.warning(
+                                    "Failed to publish authoritative run.end for %s (non-fatal)",
+                                    run_id,
+                                    exc_info=True,
+                                )
                             confirmation = await confirm_terminal_event(
                                 event_store,
                                 thread_id=thread_id,
