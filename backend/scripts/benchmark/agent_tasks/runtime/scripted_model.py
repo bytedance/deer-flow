@@ -28,9 +28,13 @@ response carries the id ``scripted:<turn>:<step>``; the next call continues
 after the newest such id in its input. A step past the end of the script,
 a missing script, or a call from an undeclared caller raises.
 
-The optional top-level ``summary: {text: "Fixed synthetic summary"}`` answers
-only the summarization middleware. It has no position in the lead script.
-The journal keeps its receipt in the summary response's metadata.
+The optional top-level summary answers only the summarization middleware.
+It has no position in the lead script. The journal keeps its receipt in
+the summary response's metadata, counting optional instruction markers::
+
+    summary:
+      text: Fixed synthetic summary
+      markers: {heading: "## Instructions"}
 
 A script may set ``position: ledger``. The model then keeps its own record
 of the steps it answered instead of reading ``scripted:`` ids from the
@@ -55,7 +59,7 @@ import json
 import math
 import os
 from pathlib import Path
-from typing import Any
+from typing import Annotated, Any
 
 import yaml
 from deerflow_extension_api import canonical_hash
@@ -63,7 +67,7 @@ from langchain_core.language_models.chat_models import BaseChatModel
 from langchain_core.messages import AIMessage, BaseMessage
 from langchain_core.outputs import ChatGeneration, ChatResult
 from langchain_core.utils.function_calling import convert_to_openai_tool
-from pydantic import PrivateAttr
+from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, ValidationError
 
 SCRIPT_ENV = "AGENT_TASKS_SCRIPT"
 LEDGER_ENV = "AGENT_TASKS_SCRIPT_LEDGER"
@@ -132,7 +136,17 @@ def load_script_position(path: Path) -> str:
     return _load(path)[1]
 
 
-def _load(path: Path) -> tuple[list[list[dict[str, Any]]], str, str | None]:
+_NonBlank = Annotated[str, Field(pattern=r"\S")]
+
+
+class _Summary(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    text: _NonBlank
+    markers: dict[_NonBlank, _NonBlank] = Field(default_factory=dict)
+
+
+def _load(path: Path) -> tuple[list[list[dict[str, Any]]], str, _Summary | None]:
     """Read a script, or raise ``ScriptFault`` for one that cannot be played as written.
 
     ``plan`` loads every script before a trial runs. A script that fails only
@@ -149,9 +163,10 @@ def _load(path: Path) -> tuple[list[list[dict[str, Any]]], str, str | None]:
         raise ScriptFault(f"{path}: 'position' is one of {', '.join(POSITIONS)}; got {position!r}")
     if not isinstance(turns, list) or not turns or not all(isinstance(turn, list) and turn for turn in turns):
         raise ScriptFault(f"{path}: a script needs 'turns', a non-empty list of non-empty step lists")
-    summary = data.get("summary")
-    if "summary" in data and (not isinstance(summary, dict) or summary.keys() != {"text"} or not isinstance(summary["text"], str) or not summary["text"].strip()):
-        raise ScriptFault(f"{path}: 'summary' needs only a non-empty 'text' string")
+    try:
+        summary = _Summary.model_validate(data["summary"]) if "summary" in data else None
+    except ValidationError as exc:
+        raise ScriptFault(f"{path}: 'summary' needs nonblank text and optionally a mapping of marker names to nonblank strings") from exc
     for turn in turns:
         for step in turn:
             if not isinstance(step, dict) or not ({"text", "tool_calls", "block", "raise"} & set(step)):
@@ -166,7 +181,7 @@ def _load(path: Path) -> tuple[list[list[dict[str, Any]]], str, str | None]:
                 raise ScriptFault(f"{path}: a raise mapping needs an integer 'status' or 'error' in {sorted(_TRANSPORT_ERRORS)}: {step!r}")
             if isinstance(failure, dict) and "times" in failure and not (_is_int(failure["times"]) and failure["times"] >= 1 and {"text", "tool_calls"} & set(step)):
                 raise ScriptFault(f"{path}: 'times' is a positive integer on a step that also has text or tool_calls: {step!r}")
-    return turns, position, summary["text"] if summary else None
+    return turns, position, summary
 
 
 def _tokens(text: str) -> int:
@@ -258,7 +273,7 @@ def _append_ledger(entry: dict[str, Any]) -> None:
 
 class ScriptedChatModel(BaseChatModel):
     _script: list[list[dict[str, Any]]] | None = PrivateAttr(default=None)
-    _summary: str | None = PrivateAttr(default=None)
+    _summary: _Summary | None = PrivateAttr(default=None)
     _position: str = PrivateAttr(default="history")
     _tool_chars: int = PrivateAttr(default=0)
 
@@ -311,7 +326,7 @@ class ScriptedChatModel(BaseChatModel):
             _append_ledger({"turn": turn, "step": step, "attempt": attempt, "input_sha256": input_digest(messages), "messages": len(messages), "tokens": request_tokens(messages), "outcome": outcome})
         return None if spec.get("block") else self._respond(messages, turn, step, spec)
 
-    def _summarize(self, messages: list[BaseMessage], text: str) -> ChatResult:
+    def _summarize(self, messages: list[BaseMessage], summary: _Summary) -> ChatResult:
         if len(messages) != 1 or messages[0].type != "human" or not isinstance(messages[0].content, str):
             raise ScriptFault("middleware:summarize needs one rendered text prompt")
         prompt = messages[0].content
@@ -320,10 +335,10 @@ class ScriptedChatModel(BaseChatModel):
         instructions = prompt.partition("\n<messages>\n")[0]
         receipt = {
             "input_sha256": canonical_hash(prompt),
-            "output_sha256": canonical_hash(text),
-            "active_user_requirements": instructions.count("## ACTIVE USER REQUIREMENTS"),
+            "output_sha256": canonical_hash(summary.text),
+            "markers": {name: instructions.count(literal) for name, literal in summary.markers.items()},
         }
-        return self._result(messages, AIMessage(content=text, response_metadata={"scripted_summary": receipt}))
+        return self._result(messages, AIMessage(content=summary.text, response_metadata={"scripted_summary": receipt}))
 
     def _respond(self, messages: list[BaseMessage], turn: int, step: int, spec: dict[str, Any]) -> ChatResult:
         if "raise" in spec:

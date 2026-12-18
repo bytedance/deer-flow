@@ -2434,7 +2434,7 @@ async def test_scripted_summary_is_opt_in_and_independent_of_lead_retries(tmp_pa
     monkeypatch.setattr(scripted_model, "_LEDGER", [])
     text = "Fixed synthetic summary"
     turns = [[{"raise": {"times": 1, "status": 503}, "text": "Recovered."}], [{"text": "Done."}]]
-    path = _script_file(tmp_path, "summary", {"position": "ledger", "turns": turns, "summary": {"text": text}})
+    path = _script_file(tmp_path, "summary", {"position": "ledger", "turns": turns, "summary": {"text": text, "markers": {"heading": "## ACTIVE USER REQUIREMENTS", "absent": "dummy"}}})
     model = _scripted(monkeypatch, path)
     config = {"tags": ["middleware:summarize", "nostream"], "metadata": {"lc_source": "summarization", "model_name": "scripted"}}
     with pytest.raises(ScriptedProviderError):
@@ -2442,9 +2442,11 @@ async def test_scripted_summary_is_opt_in_and_independent_of_lead_retries(tmp_pa
     prompt = "## ACTIVE USER REQUIREMENTS\n<messages>\n<new_messages>\nHuman: ## ACTIVE USER REQUIREMENTS\n</new_messages>"
     response = await model.ainvoke(prompt, config=config)
     assert response.content == text and not response.id.startswith(ID_PREFIX)
-    assert response.response_metadata["scripted_summary"] == {"input_sha256": canonical_hash(prompt), "output_sha256": canonical_hash(text), "active_user_requirements": 1}
+    assert response.response_metadata["scripted_summary"] == {"input_sha256": canonical_hash(prompt), "output_sha256": canonical_hash(text), "markers": {"heading": 1, "absent": 0}}
     quoted = model.invoke("Old template\n<messages>\nHuman: ## ACTIVE USER REQUIREMENTS", config=config)
-    assert quoted.response_metadata["scripted_summary"]["active_user_requirements"] == 0
+    assert quoted.response_metadata["scripted_summary"]["markers"] == {"heading": 0, "absent": 0}
+    unmarked = _scripted(monkeypatch, _script_file(tmp_path, "unmarked", {"turns": turns, "summary": {"text": text}}))
+    assert unmarked.invoke(prompt, config=config).response_metadata["scripted_summary"]["markers"] == {}
     for tags in (["middleware:other"], ["middleware:summarize", "subagent:general"], ["middleware:summarize", "middleware:other"]):
         with pytest.raises(scripted_model.ScriptFault):
             model.invoke(prompt, config={**config, "tags": tags})
@@ -2519,6 +2521,8 @@ def test_scripted_ledger_position_survives_trimmed_history_and_tells_retries_fro
         ({"turns": [[{"text": "x"}]], "summary": {"text": "  "}}, "summary"),
         ({"turns": [[{"text": "x"}]], "summary": {"text": "x", "tool_calls": []}}, "summary"),
         ({"turns": [[{"text": "x"}]], "summary": True}, "summary"),
+        ({"turns": [[{"text": "x"}]], "summary": {"text": "x", "markers": {"heading": ""}}}, "summary"),
+        ({"turns": [[{"text": "x"}]], "summary": {"text": "x", "markers": {"heading": 1}}}, "summary"),
     ],
 )
 def test_load_script_refuses_malformed_scripts(tmp_path: Path, data: object, refusal: str):
