@@ -4089,6 +4089,29 @@ def broken(ctx):
     assert summary.count(str(grade_dir / GRADES_FILE)) == 1
 
 
+@pytest.mark.parametrize("linked", [False, True])
+def test_grade_and_report_point_to_the_trial_when_the_observer_manifest_is_missing(tmp_path, capsys, linked):
+    plan = synthetic.write_plan(tmp_path, load_tasks([SALES]))
+    plan.evidence_plan = _model_requests_plan()
+    write_json(tmp_path / EXPERIMENT_FILE, plan)
+    trials = [synthetic.write_trial(tmp_path, task_id=SALES, arm=arm, events=synthetic.delivery_events("go", [])) for arm in ("control", "treatment")]
+    if linked:
+        # The other arm's file is inside the run but cannot explain this trial.
+        manifest = trials[0] / evidence.MANIFEST_PATH
+        manifest.parent.mkdir()
+        symlink_or_skip(manifest, trials[1] / TRIAL_FILE)
+    for args in (["grade", str(tmp_path)], ["grade", str(tmp_path), "--verbose"], ["report", str(tmp_path), "--verbose"]):
+        assert cli.main(args) == 0
+        output = capsys.readouterr().out
+        assert ("observations_broken" if args[0] == "grade" else "2 unverified") in output
+        assert evidence.MANIFEST_PATH not in output
+        for trial in trials:
+            assert str(trial) in output
+        assert output.lower().count("observation manifest missing") == 2
+        if args[0] == "grade":
+            assert output.count(f"Open  {SEAL_FILE}") == 2
+
+
 def test_report_summary_lists_the_discordant_pairs_with_their_trial_directories(tmp_path: Path, capsys: pytest.CaptureFixture[str]):
     out = tmp_path / "out"
     synthetic.write_plan(out, load_tasks([SALES]), trials=3)
