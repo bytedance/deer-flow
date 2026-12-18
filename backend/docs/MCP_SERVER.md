@@ -335,6 +335,12 @@ backward compatibility. Disable it only when every resulting tool name remains
 unique across the enabled servers. Stdio tools continue to use DeerFlow's
 persistent per-thread session pool regardless of this setting.
 
+For function-calling compatibility, the final tool name, including any server
+prefix, must contain 1–64 ASCII letters, digits, underscores, or hyphens.
+Discovery drops tools with incompatible names and logs a warning while keeping
+valid siblings. If the prefix makes a name too long, shorten the server name or
+disable the prefix when the resulting names remain unique.
+
 Session reuse also requires the same owning event loop. Parallel synchronous
 tool calls from the embedded client use separate loops and separate stdio
 sessions, so they can finish independently without cancelling a sibling's
