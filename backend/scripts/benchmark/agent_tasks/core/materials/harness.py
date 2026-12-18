@@ -47,8 +47,53 @@ def _hash(value: object) -> str:
     return digest(json.dumps(value, sort_keys=True, separators=(",", ":")).encode())
 
 
+# The benchmark's top-level entries. A code root and a top-level ``*.py`` file
+# are runner code: every file in them except bytecode is part of the host
+# identity, whatever its suffix, because code may load it. A data root is bound
+# by its own digest instead (task digests and staged copies, script hashes, the
+# definition hash, material digests, the frozen environment record), so adding
+# a file there that no plan uses leaves a frozen plan executable. A top-level
+# file that is not Python is documentation. ``IGNORED`` is what the interpreter
+# writes. A test classifies every top-level entry.
+CODE_ROOTS = ("cli", "core", "runtime")
+DATA_ROOTS = ("tasks", "experiments", "environments", "scripted", "docs")
+IGNORED = ("__pycache__",)
+HOST_PARTS = ("gateway", "extension_api", "runner")
+GATEWAY = BACKEND / "app"
+EXTENSION_API = BACKEND / "packages/extension-api/deerflow_extension_api"
+
+
+def runner_files(root: Path | None = None) -> dict[str, str]:
+    """Digest of every runner file below ``root`` (the benchmark), by relative path.
+
+    A top-level directory that is neither declared code nor declared data is
+    covered as code, so an undeclared code root can never escape the identity.
+    """
+    root = ROOT if root is None else root
+    files: dict[str, str] = {}
+    for path in sorted(root.iterdir()):
+        name = path.name
+        if name in IGNORED or name in DATA_ROOTS:
+            continue
+        if path.is_symlink():
+            raise ValueError("linked runner member")
+        if path.is_dir():
+            files.update({f"{name}/{key}": value for key, value in tree(path).items()})
+        elif path.is_file() and path.suffix == ".py":
+            files[name] = digest(path.read_bytes())
+        elif not path.is_file():
+            raise ValueError("unexpected runner member")
+    return files
+
+
+def host_parts() -> dict[str, str]:
+    """The fixed host by part: the Gateway, the extension API and the runner's code."""
+    return {"gateway": _hash(tree(GATEWAY)), "extension_api": _hash(tree(EXTENSION_API)), "runner": _hash(runner_files())}
+
+
 def host_identity() -> str:
-    return _hash([tree(BACKEND / "app"), tree(BACKEND / "packages/extension-api/deerflow_extension_api"), tree(ROOT)])
+    """One string for a source comparison's subject record; it changes when any part does."""
+    return _hash(host_parts())
 
 
 def dependencies() -> str:

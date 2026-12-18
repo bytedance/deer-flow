@@ -145,6 +145,8 @@ The comparison requires different resulting module contents. It permits
 matching assemblies. Each Trial must match its own planned assembly.
 
 Plan records the tree, patch and host digests and the preview imports.
+The host digest covers code only, as described under
+[Versioned execution batches](#versioned-execution-batches).
 Each Trial seals a separate `subject.json` with observed module locations,
 content digests and unloaded targets. Loading a module cannot establish that
 a particular branch ran. Grade checks the receipt offline. Keep the complete
@@ -250,6 +252,14 @@ directory uses the design ID for the one-time claim. Run checks the original
 definition, staged materials, current tasks and scripts, observer identity,
 code and installed versions before execution. Drift requires a new plan.
 A second invocation cannot resume or replace a consumed design.
+
+The code check covers the Harness, the installed versions and the host in
+three parts: the Gateway, the extension API and the runner. The runner part
+is every file in `cli/`, `core/` and `runtime/` except bytecode, and the
+top-level `*.py` files of the benchmark. Tasks, experiments, environment
+profiles, scripts, `docs/` and the README are bound by their own digests,
+so a file that the plan does not use can be added or edited without a new
+plan.
 
 Run Grade again with the same explicit Run path to create a new version.
 Use `--tasks DIR` for a reviewed grader correction. The archive retains

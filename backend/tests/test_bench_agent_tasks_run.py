@@ -3108,6 +3108,43 @@ def test_source_snapshot_drift_and_wrong_editable_import(tmp_path: Path, monkeyp
         harness.verify_materials(root, identity)
 
 
+@pytest.fixture
+def benchmark_copy(tmp_path: Path, monkeypatch) -> tuple[Path, Path]:
+    """Point the host identity at a copy of the benchmark and at a small Gateway, so a test can change them."""
+    from scripts.benchmark.agent_tasks.core.materials import harness
+
+    benchmark = tmp_path / "benchmark"
+    shutil.copytree(harness.ROOT, benchmark, ignore=shutil.ignore_patterns("__pycache__"))
+    gateway = tmp_path / "gateway"
+    gateway.mkdir()
+    (gateway / "app.py").write_bytes(b"app = None\n")
+    monkeypatch.setattr(harness, "ROOT", benchmark)
+    monkeypatch.setattr(harness, "GATEWAY", gateway)
+    return benchmark, gateway
+
+
+@pytest.mark.parametrize(
+    ("mutation", "refused"),
+    [("docs/architecture.zh-CN.md", False), ("environments/unused-v1/profile.yaml", False), ("tasks/unused-task/task.yaml", False), ("core/grade.py", True), ("checks.py", True)],
+)
+def test_source_host_identity_covers_runner_code_and_not_benchmark_data(tmp_path: Path, benchmark_copy, mutation: str, refused: bool):
+    from scripts.benchmark.agent_tasks.core.materials import harness
+
+    benchmark, _ = benchmark_copy
+    spec = _source_spec(tmp_path)
+    identity = resolve_intervention(spec).apply(tmp_path)["treatment"].source
+    root = harness.source_root(tmp_path, "treatment")
+    target = benchmark / mutation
+    target.parent.mkdir(parents=True, exist_ok=True)
+    with target.open("ab") as handle:
+        handle.write(b"\n# changed\n")
+    if refused:
+        with pytest.raises(ValueError, match="fixed host drift"):
+            harness.verify_materials(root, identity)
+    else:
+        harness.verify_materials(root, identity)
+
+
 @pytest.mark.parametrize("target", ["backend/app/gateway/app.py", "backend/scripts/benchmark/agent_tasks/core/grade.py", "backend/uv.lock", "backend/packages/harness/deerflow/../../escape.py"])
 def test_source_patch_scope_fails_before_assembly(tmp_path: Path, target):
     patch = f"diff --git a/{target} b/{target}\n--- a/{target}\n+++ b/{target}\n@@ -1 +1 @@\n-x\n+y\n"

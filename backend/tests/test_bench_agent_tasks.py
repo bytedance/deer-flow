@@ -191,6 +191,28 @@ assert not any(name.startswith((package + "cli", "app.gateway")) for name in sys
         assert "trial" in result.stdout and "assemble" in result.stdout
 
 
+def test_every_top_level_benchmark_entry_is_runner_code_or_declared_data(tmp_path: Path):
+    from scripts.benchmark.agent_tasks.core.materials import harness
+
+    assert not {*harness.CODE_ROOTS} & {*harness.DATA_ROOTS}
+    unclassified = []
+    for path in harness.ROOT.iterdir():
+        if path.name in harness.IGNORED or path.is_file() and not path.is_symlink():
+            continue  # a top-level *.py file is code, any other file is documentation
+        if not path.is_dir() or path.is_symlink() or path.name not in {*harness.CODE_ROOTS, *harness.DATA_ROOTS}:
+            unclassified.append(path.name)
+    assert not unclassified, f"declare each as a code root or a data root in core/materials/harness.py: {unclassified}"
+    covered = {name.split("/")[0] for name in harness.runner_files()}
+    assert covered == {*harness.CODE_ROOTS, *(path.name for path in harness.ROOT.glob("*.py"))}
+
+    # On a synthetic tree: every code file counts, whatever its suffix; bytecode,
+    # data roots and top-level documentation do not; an undeclared directory counts as code.
+    for name in ("core/a.py", "core/data/table.json", "core/.hidden", "core/__pycache__/a.cpython-312.pyc", "docs/x.md", "tasks/t/task.yaml", "README.md", "top.py", "lib/b.py", "__pycache__/top.pyc"):
+        (tmp_path / name).parent.mkdir(parents=True, exist_ok=True)
+        (tmp_path / name).write_bytes(name.encode())
+    assert sorted(harness.runner_files(tmp_path)) == ["core/.hidden", "core/a.py", "core/data/table.json", "lib/b.py", "top.py"]
+
+
 def test_original_worker_probe_and_model_addresses_reach_the_new_implementations():
     from scripts.benchmark.agent_tasks import bundle, checks, scripted_model, trial
     from scripts.benchmark.agent_tasks.core import bundle as contracts
