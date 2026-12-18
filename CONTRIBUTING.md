@@ -19,9 +19,9 @@ commands and links to published extensions.
 
 New third-party sandbox providers follow the same default: develop and ship them
 as independent packages rather than new `deerflow/community/` directories. You
-can configure an external provider today with `sandbox.use: pkg.mod:Class`.
-External packages are planned to integrate with the extension registry and
-`deer-flow-registry` after the sandbox control plane and
+can configure an external provider today with `sandbox: {use: "pkg.mod:Class"}`
+in `config.yaml`. External packages are planned to integrate with the extension
+registry and `deer-flow-registry` after the sandbox control plane and
 [#9188](https://github.com/bytedance/deer-flow/issues/9188) settle.
 
 ## Development Environment Setup
