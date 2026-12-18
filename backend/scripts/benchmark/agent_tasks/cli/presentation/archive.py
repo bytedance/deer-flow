@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shlex
 import sys
 import time
@@ -53,6 +54,8 @@ class Invocation:
     verbose: bool = False
     # The run that ``grade`` or ``report`` was given, for a refusal that ends before the archive names it.
     run: Path | None = None
+    # The grader override of ``grade --tasks``: a next grade command repeats it.
+    tasks: Path | None = None
 
 
 @dataclass
@@ -63,11 +66,29 @@ class Step:
     command: str | None = None
 
 
-def _emit(text: str) -> bool:
+def _emit(text: str, *, end: str = "\n") -> bool:
     """Print a result to stdout. False when its reader is gone: that ends the output, never the archive."""
     stream = sys.stdout
     try:
-        print(text, file=stream, flush=True)
+        print(text, file=stream, end=end, flush=True)
+    except (OSError, ValueError):
+        _discard(stream)
+        return False
+    return True
+
+
+def write_document(data: bytes) -> bool:
+    """Write a saved document to stdout exactly as saved, with the guarded write of ``_emit``."""
+    stream = sys.stdout
+    try:
+        stream.flush()
+        target = getattr(stream, "buffer", None)
+        if target is None:
+            stream.write(data.decode("utf-8"))
+            stream.flush()
+        else:
+            target.write(data)
+            target.flush()
     except (OSError, ValueError):
         _discard(stream)
         return False
@@ -128,24 +149,43 @@ class ArchiveView:
         """Show the progress of one stage on stderr, and clear it before its summary reaches stdout."""
         self.results.pop(name, None)
         self.started = time.monotonic()
-        if not self.human:
-            yield
-            return
-        display = Progress(enabled=True, first=FIRST[name])
-        shown = display.enabled
+        display = self._open(name) if self.human else None
         try:
-            with display:
-                self.display = display
-                self.target = self._follow(name, display)
-                try:
-                    yield
-                finally:
-                    self.display = None
-                    self.target = None
+            yield
         finally:
-            if shown and not display.enabled:
-                # A write to stderr failed and the display turned itself off.
-                _discard(display.stream)
+            # The stage's own exception, if any, goes on unchanged: closing the display cannot replace it.
+            self.display = None
+            self.target = None
+            if display is not None:
+                self._close(display)
+
+    def _open(self, name: str) -> Progress | None:
+        """Start the display of a stage. A failure leaves the stage running without one."""
+        display = None
+        try:
+            display = Progress(enabled=True, first=FIRST[name])
+            shown = display.enabled
+            display.__enter__()
+            display.shown = shown
+            self.display = display
+            self.target = self._follow(name, display)
+        except Exception:
+            self.display = self.target = None
+            if display is not None:
+                self._close(display)
+            return None
+        return display
+
+    @staticmethod
+    def _close(display: Progress) -> None:
+        try:
+            display.__exit__(None, None, None)
+        except Exception:
+            # A display that cannot clear itself must not fail a stage that has ended.
+            pass
+        if getattr(display, "shown", False) and not display.enabled:
+            # A write to stderr failed and the display turned itself off.
+            _discard(display.stream)
 
     @staticmethod
     def _follow(name: str, display: Progress) -> ProgressCallback | None:
@@ -289,6 +329,78 @@ def _history(root: Path, run: str | None) -> list[dict[str, Any]]:
     return versions(root, run) if is_id(run) else []
 
 
+def _frozen(root: Path, run: str) -> tuple[bool, str | None, str | None]:
+    """Whether the archive froze design ``run``, and the experiment name and batch its plan event recorded.
+
+    The name is the one the caller typed, as the event's command keeps it: a
+    name of ``experiments/`` and never a path (``<definition>``), so a command
+    built from it freezes the same definition.
+    """
+    from ...core.archive import BATCHES, VERSION
+    from ...core.bundle import read_json
+
+    try:
+        data = read_json(root / "index.json")
+    except (OSError, ValueError):
+        return False, None, None
+    if not isinstance(data, dict) or data.get("version") != VERSION or not isinstance(data.get("entries"), list):
+        return False, None, None
+    for entry in data["entries"]:
+        if isinstance(entry, dict) and entry.get("stage") == "plan" and entry.get("status") == "complete" and entry.get("design") == run:
+            words = str(entry.get("command") or "").split()
+            name = words[1] if len(words) > 1 and re.fullmatch("[a-z0-9][a-z0-9-]*", words[1]) else None
+            batch = entry.get("batch") if entry.get("batch") in BATCHES else None
+            return True, name, batch
+    return False, None, None
+
+
+def _override_problem(tasks: Path | None, run: Path) -> str | None:
+    """Why the grader override ``tasks`` cannot grade ``run``, or ``None``."""
+    from ...core.bundle import read_experiment
+
+    if tasks is None:
+        return None
+    if not tasks.is_dir():
+        return f"--tasks {tasks} is not a directory"
+    try:
+        record = read_experiment(run)
+        planned = list(record.tasks) if record is not None else []
+        held = any((child / "task.yaml").is_file() for child in tasks.iterdir())
+    except (OSError, ValueError):
+        planned, held = [], False
+    if not held or any(not (tasks / task_id / "task.yaml").is_file() for task_id in planned):
+        return f"--tasks {tasks} does not hold the tasks of this run"
+    return None
+
+
+def _recorded(rows: list[dict[str, Any]]) -> bool:
+    return any(row.get("stage") == "run" and isinstance(row.get("recorded"), int) and not isinstance(row.get("recorded"), bool) and row["recorded"] > 0 for row in rows)
+
+
+def _grade_step(root: Path, run: str | None, rows: list[dict[str, Any]], *, tasks: Path | None = None, experiment: str | None = None) -> Step:
+    """A grade of ``run`` when the archive recorded trials of it; else a new design, or words without a command.
+
+    A grade command repeats the grader override. An override that is itself
+    the fault is named, and no command without it is offered: that would
+    switch the grader.
+    """
+    if run is None:
+        return Step(["Pass a run of this archive: ROOT/runs/ID."])
+    if _recorded(rows):
+        if problem := _override_problem(tasks, root / "runs" / run):
+            return Step([f"{problem}. Correct the override and grade again; a grade without it would use another grader."])
+        return Step([], Locations(root=root, design_id=run).grade_command(tasks))
+    known, name, batch = _frozen(root, run)
+    if any(row.get("stage") == "run" and "recorded" in row for row in rows):
+        name = name or experiment
+        if name and batch:
+            return Step(["This run recorded no trial, so there is nothing to grade, and its design is consumed. Freeze a new design to run again."], f"plan {shlex.quote(name)} --archive {_quoted(root)} --batch {batch}")
+        return Step(["This run recorded no trial, so there is nothing to grade, and its design is consumed. Freeze a new design from its definition: plan EXPERIMENT --archive ROOT --batch BATCH."])
+    if not known and not rows:
+        return Step([f"The archive {root} has no run {run}. Pass ROOT/runs/ID of a run that recorded trials; index.md lists them."])
+    return Step(["No trial of this run is recorded in the archive, so there is nothing to grade."])
+
+
 def next_step(call: Invocation, events: list[dict[str, Any]]) -> Step:
     """The next legal step after ``events``: what the archive accepts from here, never a consumed design again."""
     root = call.root
@@ -302,6 +414,12 @@ def next_step(call: Invocation, events: list[dict[str, Any]]) -> Step:
     if run is None and call.run is not None and call.run.parent == root / "runs" and is_id(call.run.name):
         run = call.run.name
     where = Locations(root=root, design_id=run, grade_id=event.get("grade") if stage == "grade" else None)
+
+    if stage in ("validate", "plan") and status != "complete" and call.experiment and re.fullmatch(rf"{stage} failed \([A-Za-z_][A-Za-z0-9_]*\)", reason):
+        # The archive keeps only the class of this error. The ordinary preview prints the refusal itself and writes nothing.
+        step = next_step(call, [{**event, "reason": ""}])
+        preview = next_command(f"plan {shlex.quote(call.experiment)}").removeprefix("Next  ")
+        return Step([*step.lines, f"The archive keeps only the error class. To see the cause, preview the plan; it prints the refusal and writes nothing: {preview}"], step.command)
 
     if stage == "validate":
         invalid = sorted(str(task) for task in (event.get("invalid_tasks") or {}))
@@ -329,8 +447,7 @@ def next_step(call: Invocation, events: list[dict[str, Any]]) -> Step:
             return Step(["This design calls a model provider (charges may apply). Pass --live to allow it; nothing has run yet."], command)
         if reason == _REFUSED_AGAIN:
             # The design is consumed. Its recorded trials can only be graded, as a new version.
-            recorded_rows = [row for row in rows if row.get("stage") == "run" and row.get("recorded")]
-            if not recorded_rows:
+            if not _recorded(rows):
                 return Step(["This design has been consumed without a recorded trial. Freeze a new design to run again."], _plan_again(call, event.get("batch")))
             lines = ["This design has been consumed: a design runs once. Its recorded trials can be graded as a new version."]
             versions = _grade_versions(root, run, rows) if run else []
@@ -370,11 +487,10 @@ def next_step(call: Invocation, events: list[dict[str, Any]]) -> Step:
             return Step(lines, where.report_command())
         if reason == _CHANGED:
             return Step(["The recorded evidence changed after it was recorded. Do not grade it; compare the run directory with its event in index.md."])
-        if reason == "no recorded trials for this execution":
-            return Step(["This run recorded no trial, so there is nothing to grade. Freeze a new design to run again."], _plan_again(call, event.get("batch")))
-        if run is None:
-            return Step(["Pass a run of this archive: ROOT/runs/ID."])
-        return Step(["No grade version was written. Correct the cause above, then grade again; this appends a new version."], Locations(root=root, design_id=run).grade_command())
+        step = _grade_step(root, run, rows, tasks=call.tasks, experiment=call.experiment)
+        if step.command and step.command.startswith("grade "):
+            return Step(["No grade version was written. Correct the cause above, then grade again; this appends a new version."], step.command)
+        return step
 
     if stage == "report":
         rows = _history(root, run)
@@ -388,9 +504,10 @@ def next_step(call: Invocation, events: list[dict[str, Any]]) -> Step:
         versions = _grade_versions(root, run, rows) if run else []
         if versions:
             return Step(["Name one grade version of this run; a report never picks one by itself:", *versions])
-        if run is not None:
-            return Step(["This run has no complete grade yet."], Locations(root=root, design_id=run).grade_command())
-        return Step(["Pass a run of this archive: ROOT/runs/ID."])
+        step = _grade_step(root, run, rows, experiment=call.experiment)
+        if step.command and step.command.startswith("grade "):
+            return Step(["This run has no complete grade yet.", *step.lines], step.command)
+        return step
     return Step()
 
 
@@ -404,7 +521,8 @@ def present(call: Invocation, events: list[dict[str, Any]], *, machine: bool, vi
     """Print the archive's JSON, or the flow block and the next step."""
     root = call.root
     if machine:
-        print(json.dumps({"archive": str(root), "events": events}, indent=2))
+        # The same guarded write as the summaries: a lost reader ends the output, never the exit status.
+        _emit(json.dumps({"archive": str(root), "events": events}, indent=2))
         return
     for event in events:
         if event.get("reason") and event["status"] != "skipped":
@@ -431,22 +549,47 @@ def present(call: Invocation, events: list[dict[str, Any]], *, machine: bool, vi
         _emit("\n".join(lines).rstrip())
 
 
-def archived_run_refusal(run: Path, root: Path, command: str) -> tuple[str, list[str]]:
+def _refusal_lines(step: Step) -> list[str]:
+    return [*step.lines, *([next_command(step.command)] if step.command else [])]
+
+
+def archived_run_refusal(run: Path, root: Path, command: str, *, tasks: Path | None = None) -> tuple[str, list[str]]:
     """What an ordinary ``grade`` or ``report`` says about a run that an archive holds, without touching it."""
     rows = _history(root, run.name)
     lines: list[str] = []
-    where = Locations(root=root, design_id=run.name)
     if command == "grade":
         message = f"{run} is a run of the archive {root}. Grade it as a new version of that archive; an ordinary grade would write into its evidence."
         if versions := _grade_versions(root, run.name, rows):
             lines += ["Existing grades of this run:", *versions]
-        if cmd := where.grade_command():
-            lines.append(next_command(cmd))
-        return message, lines
+        return message, lines + _refusal_lines(_grade_step(root, run.name, rows, tasks=tasks))
     message = f"{run} is a run of the archive {root}. A report of it belongs to one grade version of that archive."
     versions = _grade_versions(root, run.name, rows)
     if versions:
-        lines += ["Name one grade version; a report never picks one by itself:", *versions]
-    elif cmd := where.grade_command():
-        lines += ["This run has no complete grade yet. Grade it as a new version first:", next_command(cmd)]
-    return message, lines
+        return message, ["Name one grade version; a report never picks one by itself:", *versions]
+    step = _grade_step(root, run.name, rows)
+    if step.command and step.command.startswith("grade "):
+        return message, ["This run has no complete grade yet. Grade it as a new version first:", next_command(step.command)]
+    return message, _refusal_lines(step)
+
+
+def wrong_archive_refusal(run: Path, owner: Path, command: str, *, grade_id: str | None = None, tasks: Path | None = None) -> tuple[str, list[str]]:
+    """``grade``/``report RUN --archive ROOT`` where RUN belongs to the archive ``owner``: the same request against it.
+
+    A report keeps its ``--grade-id`` when that is a complete grade of this run
+    in ``owner``; otherwise the grades are listed. A grade keeps its override.
+    """
+    rows = _history(owner, run.name)
+    message = f"{run} belongs to the archive {owner}."
+    if command == "grade":
+        return message, _refusal_lines(_grade_step(owner, run.name, rows, tasks=tasks))
+    complete = {row["id"] for row in rows if row.get("stage") == "grade" and row.get("status") == "complete" and is_id(row.get("id"))}
+    if grade_id in complete:
+        report = Locations(root=owner, design_id=run.name, grade_id=grade_id).report_command()
+        return message, [next_command(report)] if report else []
+    if versions := _grade_versions(owner, run.name, rows):
+        named = "is not a complete grade of this run there" if grade_id else "is required"
+        return message, [f"--grade-id {named}. Name one grade version; a report never picks one by itself:", *versions]
+    step = _grade_step(owner, run.name, rows)
+    if step.command and step.command.startswith("grade "):
+        return message, ["This run has no complete grade yet. Grade it as a new version first:", next_command(step.command)]
+    return message, _refusal_lines(step)
