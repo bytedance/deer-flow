@@ -51,7 +51,58 @@ _DEFAULT_BILLING_HEADER = "x-anthropic-billing-header: cc_version=2.1.85.351; cc
 OAUTH_BILLING_HEADER = os.environ.get("ANTHROPIC_BILLING_HEADER", _DEFAULT_BILLING_HEADER)
 
 
-class ClaudeChatModel(ChatAnthropic):
+_ANTHROPIC_UNSUPPORTED_ROOT_SCHEMA_KEYS = ("oneOf", "anyOf", "allOf", "not")
+
+
+def _sanitize_anthropic_tool_list(tools: list[Any]) -> list[Any]:
+    """Return a copy of *tools* with unsupported root-level schema keywords stripped.
+
+    Anthropic's Messages API rejects custom tool ``input_schema`` objects that
+    declare ``oneOf``, ``anyOf``, ``allOf``, or ``not`` at the top level.
+    """
+    sanitized: list[Any] = []
+    changed = False
+    for tool in tools:
+        if isinstance(tool, dict) and isinstance(tool.get("input_schema"), dict):
+            schema = tool["input_schema"]
+            if any(k in schema for k in _ANTHROPIC_UNSUPPORTED_ROOT_SCHEMA_KEYS):
+                new_schema = {k: v for k, v in schema.items() if k not in _ANTHROPIC_UNSUPPORTED_ROOT_SCHEMA_KEYS}
+                sanitized.append({**tool, "input_schema": new_schema})
+                changed = True
+                continue
+        sanitized.append(tool)
+    return sanitized if changed else tools
+
+
+class GuardedChatAnthropic(ChatAnthropic):
+    """ChatAnthropic subclass that strips unsupported root-level schema keywords from tools."""
+
+    def bind_tools(self, tools: Any, **kwargs: Any) -> Any:
+        bound = super().bind_tools(tools, **kwargs)
+        bound_tools = getattr(bound, "kwargs", None)
+        if isinstance(bound_tools, dict) and isinstance(bound_tools.get("tools"), list):
+            cleaned = _sanitize_anthropic_tool_list(bound_tools["tools"])
+            if cleaned is not bound_tools["tools"]:
+                bound.kwargs = {**bound_tools, "tools": cleaned}
+        return bound
+
+    def _get_request_payload(
+        self,
+        input_: Any,
+        *,
+        stop: list[str] | None = None,
+        **kwargs: Any,
+    ) -> dict:
+        payload = super()._get_request_payload(input_, stop=stop, **kwargs)
+        tools = payload.get("tools")
+        if isinstance(tools, list):
+            cleaned = _sanitize_anthropic_tool_list(tools)
+            if cleaned is not tools:
+                payload["tools"] = cleaned
+        return payload
+
+
+class ClaudeChatModel(GuardedChatAnthropic):
     """ChatAnthropic with OAuth Bearer auth, prompt caching, and smart thinking.
 
     Config example:
