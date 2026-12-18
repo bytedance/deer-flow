@@ -30,7 +30,7 @@ from langchain.agents.middleware import AgentMiddleware
 from langchain.agents.middleware.types import ModelCallResult, ModelRequest, ModelResponse
 from langchain_core.messages import ToolMessage
 
-from deerflow.agents.middlewares.tool_call_args import without_response_chain_id
+from deerflow.agents.middlewares.tool_call_args import sanitize_response_metadata
 
 logger = logging.getLogger(__name__)
 
@@ -665,9 +665,14 @@ class DanglingToolCallMiddleware(AgentMiddleware[AgentState]):
                 drop_count,
                 patch_count,
             )
-        # Resuming a stored Responses turn would send the repaired outputs
-        # without the matching calls and their request-local ids.
-        return [without_response_chain_id(message) for message in patched]
+        # Unchanged messages retain their identity. A copy, move, insertion or
+        # deletion ends the reusable prefix. Every later response chains back
+        # through the old history, even if its own message was unchanged.
+        replay = False
+        for index, message in enumerate(patched):
+            replay = replay or index >= len(messages) or message is not messages[index]
+            patched[index] = sanitize_response_metadata(message, clear_chain_id=replay)
+        return patched
 
     @override
     def wrap_model_call(

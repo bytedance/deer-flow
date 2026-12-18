@@ -1144,23 +1144,62 @@ class TestMalformedToolCallIdRecovery:
         assert shell.content == "shell output"
         assert all(result.status == "error" for result in remaining)
 
-    def test_responses_replays_repaired_pairs_without_resuming_the_original_turn(self):
+    @pytest.mark.parametrize("prefix_id", ["resp_earlier", "msg_earlier"])
+    def test_responses_replays_repaired_pairs_without_resuming_the_original_turn(self, prefix_id):
         from langchain_openai import ChatOpenAI
 
         model = ChatOpenAI(model="gpt-4.1", api_key="test-key", use_responses_api=True, use_previous_response_id=True)
         messages = [
-            AIMessage(content="earlier", response_metadata={"id": "resp_earlier"}),
+            AIMessage(content="earlier", response_metadata={"id": prefix_id}),
+            AIMessage(content="legacy").model_copy(update={"response_metadata": ["legacy"]}),
             AIMessage(content="", tool_calls=[_tc("bash", ""), _tc("ls", "")], response_metadata={"id": "resp_latest"}),
             ToolMessage(content="listing", tool_call_id=""),
             ToolMessage(content="shell output", tool_call_id="", name="bash"),
+            AIMessage(content="later reply", response_metadata={"id": "resp_later", "model_name": "gpt-4.1"}),
+            HumanMessage(content="continue"),
         ]
         patched = DanglingToolCallMiddleware()._build_patched_messages(messages)
         payload = model._get_request_payload(patched)
-        assert "previous_response_id" not in payload
+        if prefix_id == "resp_earlier":
+            assert payload["previous_response_id"] == prefix_id
+        else:
+            assert "previous_response_id" not in payload
+        assert patched[0] is messages[0]
+        assert patched[1].response_metadata == {}
+        assert messages[1].response_metadata == ["legacy"]
+        assert patched[-2].response_metadata == {"model_name": "gpt-4.1"}
         calls = [item["call_id"] for item in payload["input"] if item.get("type") == "function_call"]
         outputs = [(item["call_id"], item["output"]) for item in payload["input"] if item.get("type") == "function_call_output"]
         assert outputs == [(calls[0], "shell output"), (calls[1], "listing")]
-        assert model._get_request_payload(messages)["previous_response_id"] == "resp_latest"
+        assert model._get_request_payload(messages)["previous_response_id"] == "resp_later"
+        assert messages[2].response_metadata["id"] == "resp_latest"
+
+    @pytest.mark.parametrize("metadata", [["legacy"], None, {"id": 42, "model_name": "legacy"}])
+    def test_repaired_history_handles_malformed_response_metadata(self, metadata):
+        from langchain_openai import ChatOpenAI
+
+        call = _ai_with_tool_calls([_tc("ls", "")]).model_copy(update={"response_metadata": metadata})
+        patched = DanglingToolCallMiddleware()._build_patched_messages([call])
+
+        model = ChatOpenAI(model="gpt-4.1", api_key="test-key", use_responses_api=True, use_previous_response_id=True)
+        payload = model._get_request_payload(patched)
+        assert "previous_response_id" not in payload
+        request_call, output = payload["input"]
+        assert request_call["call_id"] == output["call_id"]
+        assert call.response_metadata == metadata
+
+    @pytest.mark.parametrize("change", ["placeholder", "orphan", "regroup"])
+    def test_replay_starts_at_first_changed_message(self, change):
+        prefix = AIMessage(content="before", response_metadata={"id": "resp_prefix"})
+        later = AIMessage(content="after", response_metadata={"id": "resp_later"})
+        call = _ai_with_tool_calls([_tc("ls", "call_1")])
+        result = _tool_msg("call_1", "ls")
+        edit = {"placeholder": [call], "orphan": [result], "regroup": [call, HumanMessage(content="note"), result]}[change]
+
+        patched = DanglingToolCallMiddleware()._build_patched_messages([prefix, *edit, later])
+        assert patched[0] is prefix
+        assert "id" not in patched[-1].response_metadata
+        assert later.response_metadata["id"] == "resp_later"
 
     def test_empty_id_invalid_tool_call_is_normalized(self):
         mw = DanglingToolCallMiddleware()
