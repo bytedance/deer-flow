@@ -809,7 +809,10 @@ Base URL: `/api`
 Drain is **one-way and local to a single Gateway process**. Address each worker
 directly, not through a load balancer. Only an administrator session (normal
 CSRF checks apply) or authenticated internal caller can use these routes;
-personal access tokens cannot. Restart the worker to accept runs again.
+personal access tokens cannot. Internal calls to `POST /api/lifecycle/*` with
+`X-DeerFlow-Internal-Token` still pass through `CSRFMiddleware`: send a matching
+`csrf_token` cookie and `X-CSRF-Token` header, as `ChannelManager._csrf_headers()`
+does. Restart the worker to accept runs again.
 
 1. `POST /api/lifecycle/drain` stops new admissions without cancelling existing
    work. Repeating it returns the current snapshot without resetting failures.
@@ -827,7 +830,8 @@ personal access tokens cannot. Restart the worker to accept runs again.
 
 While draining, `GET /health` stays live and `GET /health/ready` reports 503
 without probing dependencies. Run creation (including resume and idempotent
-replay), steer, queue and input retry return 503 with `detail.code` set to
+replay), steer, queue, input retry and manual scheduled triggers
+(`POST /api/scheduled-tasks/{id}/trigger`) return 503 with `detail.code` set to
 `gateway_draining` and `Retry-After: 5`. Retry on an accepting instance. Reads,
 joining or streaming existing runs, cancellation, deleting queued inputs and
 answering pending tool approvals remain available.
