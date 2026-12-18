@@ -1017,17 +1017,16 @@ class LLMErrorHandlingMiddleware(AgentMiddleware[AgentState]):
         """Rebind the request to the run's active fallback, when it has one."""
         if state.active is None:
             return request
-        return self._prepare_fallback_request(request, state.active)
+        # Trimming only changes the request copy, so later calls can repeat the same trim.
+        return self._prepare_fallback_request(request, state.active, trim_log_level=logging.DEBUG)
 
-    def _prepare_fallback_request(self, request: ModelRequest, fallback: Any) -> ModelRequest:
+    def _prepare_fallback_request(self, request: ModelRequest, fallback: Any, *, trim_log_level: int = logging.WARNING) -> ModelRequest:
         """Rebind to ``fallback`` and apply the fallback's own context budget."""
         rebound = request.override(model=fallback.model)
         window = getattr(fallback, "context_window", None)
         if isinstance(window, int) and window > 0:
-            # The request guard is anchored to the primary's window (it is
-            # constructed with that fixed budget), so it cannot enforce a
-            # smaller fallback window. Apply the fallback's own budget here, or
-            # the first call to it can be rejected for length.
+            # The configured guard uses the primary's window. Enforce the fallback's
+            # own budget both at the switch and on every later call in the run.
             from deerflow.agents.middlewares.context_budget_middleware import ContextBudgetMiddleware
 
             output_cap = getattr(fallback, "output_cap", None)
@@ -1035,7 +1034,7 @@ class LLMErrorHandlingMiddleware(AgentMiddleware[AgentState]):
                 window,
                 output_reserve_tokens=output_cap if isinstance(output_cap, int) and output_cap > 0 else None,
             )
-            rebound = budget.bound_request(rebound)
+            rebound = budget.bound_request(rebound, trim_log_level=trim_log_level)
         return rebound
 
     def _activate_next_fallback(self, request: ModelRequest, state: _ModelFallbackState, *, reason: str) -> tuple[ModelRequest, str] | None:
