@@ -673,7 +673,9 @@ def test_make_lead_agent_drops_update_agent_when_self_update_disabled(monkeypatc
 
     mock_app_config = MagicMock()
     mock_app_config.database.checkpoint_delta.snapshot_frequency = 10
-    mock_app_config.get_model_config.return_value = SimpleNamespace(supports_thinking=False, supports_vision=False)
+    mock_app_config.get_model_config.return_value = SimpleNamespace(
+        supports_thinking=False, supports_vision=False, fallbacks=[]
+    )
     mock_app_config.agents_api.self_update_enabled = False
     monkeypatch.setattr(lead_agent_module, "get_app_config", lambda: mock_app_config)
 
