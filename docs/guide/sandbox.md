@@ -365,9 +365,19 @@ against an unauthenticated profile.
 On POSIX, the Gateway requests owner-only permissions (`0600`) when it saves
 tool outputs on the host or restores them from shared blob storage. A stricter
 umask can remove owner permissions. Existing files reused without a rewrite
-keep their current permissions. For a mounted sandbox, map the reader's UID
-to the file owner on the shared mount. Group access alone no longer suffices.
-Windows uses the filesystem ACL.
+keep their current permissions. Windows uses the filesystem ACL.
+
+On Linux shared storage that enforces POSIX permissions, the AIO file API
+needs to see files owned by its effective UID. The recommended AIO 1.11.0
+image runs that API as UID 1000. If your deployment previously relied on group
+access, configure the Gateway that publishes the output and every Gateway
+that can restore it to write under the same UID as the reader on the mount.
+Prepare existing thread storage for that identity, including directory
+traversal and write access. For Docker-outside-of-Docker deployments, preserve
+the Gateway's access to its runtime configuration and the Docker socket when
+changing its service UID. Verify the mapping by reading a newly externalized
+output with the sandbox's `read_file` tool, then repeat after a blob restore.
+
 Host and sandbox outputs use deterministic filenames hashed from the raw tool
 call ID and output content. Missing, colliding, or oversized IDs cannot overwrite
 different output or make the filename too long; identical output can reuse its path.
