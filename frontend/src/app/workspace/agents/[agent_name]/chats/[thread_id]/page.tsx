@@ -82,7 +82,6 @@ import {
 import {
   selectContextUsage,
   selectContextUsageBreakdown,
-  threadTokenUsageToTokenUsage,
 } from "@/core/threads/token-usage";
 import { projectIdOfThread, textOfMessage } from "@/core/threads/utils";
 import { env } from "@/env";
@@ -244,7 +243,6 @@ export default function AgentChatPage() {
     isNewThread || isMock ? undefined : threadId,
     { ...tokenUsageRun, tracking: tokenUsageEnabled },
   );
-  const backendTokenUsage = threadTokenUsageToTokenUsage(threadTokenUsage.data);
   const contextUsage = selectContextUsage(threadTokenUsage.data);
   const contextUsageBreakdown = selectContextUsageBreakdown(
     threadTokenUsage.data,
@@ -589,7 +587,7 @@ export default function AgentChatPage() {
                 {tokenUsageEnabled ? (
                   <TokenUsageIndicator
                     threadId={isNewThread ? undefined : threadId}
-                    backendUsage={backendTokenUsage}
+                    backendUsage={threadTokenUsage.headerUsage}
                     contextUsage={contextUsage}
                     enabled={tokenUsageEnabled}
                     messages={thread.messages}

@@ -113,6 +113,7 @@ import {
 import {
   retainThreadTokenUsagePlaceholder,
   threadTokenUsageQueryKey,
+  threadTokenUsageToTokenUsage,
 } from "./token-usage";
 import {
   approvalsKey,
@@ -5393,10 +5394,15 @@ export function useThreadTokenUsage(
     threadId,
     tracking,
   ]);
-  // A failed refetch leaves React Query's last successful result in data.
-  // It may predate this turn. Fall back to visible messages until the next
-  // live read succeeds, without erasing the cached snapshot.
-  return live && query.isRefetchError ? { ...query, data: null } : query;
+  // A failed refresh leaves the last successful snapshot in the cache.
+  // Keep its context window visible, but let messages supply the header
+  // total until a successful read, even if the stream disconnects meanwhile.
+  return {
+    ...query,
+    headerUsage: query.isRefetchError
+      ? null
+      : threadTokenUsageToTokenUsage(query.data),
+  };
 }
 
 export function useBranchThread() {

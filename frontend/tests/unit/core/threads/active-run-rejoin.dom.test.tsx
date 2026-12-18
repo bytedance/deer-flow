@@ -15,7 +15,6 @@ import { enUS } from "@/core/i18n/locales/en-US";
 import { selectHeaderTokenUsage } from "@/core/messages/usage";
 import { DEFAULT_LOCAL_SETTINGS } from "@/core/settings/local";
 import { useThreadStream, useThreadTokenUsage } from "@/core/threads/hooks";
-import { threadTokenUsageToTokenUsage } from "@/core/threads/token-usage";
 
 type StreamOptions = {
   onCustomEvent?: (event: unknown) => void;
@@ -1473,11 +1472,19 @@ test.each([
 });
 
 test.each([503, 404, 200])(
-  "uses visible messages when the first live refresh fails (HTTP %i)",
+  "selects the header independently of cached context across HTTP %i and disconnect",
   async (status) => {
     const client = new QueryClient();
     const snapshot = (total_tokens: number) =>
-      Response.json({ thread_id: "thread-1", total_tokens });
+      Response.json({
+        thread_id: "thread-1",
+        total_tokens,
+        context_usage: {
+          token_count: total_tokens,
+          max_context_tokens: 500,
+          percentage: total_tokens / 5,
+        },
+      });
     const request = rs
       .fn()
       .mockResolvedValueOnce(snapshot(100))
@@ -1487,35 +1494,50 @@ test.each([503, 404, 200])(
       .mockResolvedValueOnce(snapshot(190));
     rs.stubGlobal("fetch", request);
     const { result, rerender, unmount } = renderHook(
-      (active) => {
-        const usage = useThreadTokenUsage("thread-1", { active });
-        return selectHeaderTokenUsage({
-          backendUsage: threadTokenUsageToTokenUsage(usage.data),
-          messages: [100, 40].map((total_tokens, index) => ({
-            type: "ai" as const,
-            id: String(index),
-            content: "answer",
-            usage_metadata: {
-              input_tokens: total_tokens,
-              output_tokens: 0,
-              total_tokens,
-            },
-          })),
-        })?.totalTokens;
+      (phase: string) => {
+        const usage = useThreadTokenUsage("thread-1", {
+          active: phase === "live",
+          awaitingStatus: phase === "disconnected",
+        });
+        return {
+          percentage: usage.data?.context_usage?.percentage,
+          total: selectHeaderTokenUsage({
+            backendUsage: usage.headerUsage,
+            messages: [100, 40].map((total_tokens, index) => ({
+              type: "ai" as const,
+              id: String(index),
+              content: "answer",
+              usage_metadata: {
+                input_tokens: total_tokens,
+                output_tokens: 0,
+                total_tokens,
+              },
+            })),
+          })?.totalTokens,
+        };
       },
-      { initialProps: false, wrapper: createWrapper(client) },
+      { initialProps: "idle", wrapper: createWrapper(client) },
     );
     try {
       await flushFrames();
-      expect(result.current).toBe(100);
-      rerender(true);
+      expect(result.current).toEqual({ total: 100, percentage: 20 });
+      rerender("live");
       await flushFrames();
       expect(String(request.mock.calls[1]?.[0])).toContain(
         "include_active=true",
       );
-      expect(result.current).toBe(status === 200 ? 175 : 140);
-      await advance(5001);
-      expect(result.current).toBe(190);
+      const expected = {
+        total: status === 200 ? 175 : 140,
+        percentage: status === 200 ? 35 : status === 503 ? 20 : undefined,
+      };
+      const live = result.current;
+      rerender("disconnected");
+      await flushFrames();
+      expect(request).toHaveBeenCalledTimes(2);
+      expect([live, result.current]).toEqual([expected, expected]);
+      rerender("live");
+      await flushFrames();
+      expect(result.current).toEqual({ total: 190, percentage: 38 });
     } finally {
       unmount();
       client.clear();
