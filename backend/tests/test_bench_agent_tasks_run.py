@@ -2426,6 +2426,38 @@ def test_scripted_model_fails_loudly_and_plays_every_raise_form(tmp_path: Path, 
     assert (answer.content, answer.id) == ("Recovered.", f"{ID_PREFIX}0:0")
 
 
+@pytest.mark.asyncio
+async def test_scripted_summary_is_opt_in_and_independent_of_lead_retries(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    from deerflow_extension_api import canonical_hash
+
+    monkeypatch.setattr(scripted_model, "_FAILED_CALLS", {})
+    monkeypatch.setattr(scripted_model, "_LEDGER", [])
+    text = "Fixed synthetic summary"
+    turns = [[{"raise": {"times": 1, "status": 503}, "text": "Recovered."}], [{"text": "Done."}]]
+    path = _script_file(tmp_path, "summary", {"position": "ledger", "turns": turns, "summary": {"text": text}})
+    model = _scripted(monkeypatch, path)
+    config = {"tags": ["middleware:summarize", "nostream"], "metadata": {"lc_source": "summarization", "model_name": "scripted"}}
+    with pytest.raises(ScriptedProviderError):
+        model.invoke("first")
+    prompt = "## ACTIVE USER REQUIREMENTS\n<messages>\n<new_messages>\nHuman: ## ACTIVE USER REQUIREMENTS\n</new_messages>"
+    response = await model.ainvoke(prompt, config=config)
+    assert response.content == text and not response.id.startswith(ID_PREFIX)
+    assert response.response_metadata["scripted_summary"] == {"input_sha256": canonical_hash(prompt), "output_sha256": canonical_hash(text), "active_user_requirements": 1}
+    quoted = model.invoke("Old template\n<messages>\nHuman: ## ACTIVE USER REQUIREMENTS", config=config)
+    assert quoted.response_metadata["scripted_summary"]["active_user_requirements"] == 0
+    for tags in (["middleware:other"], ["middleware:summarize", "subagent:general"], ["middleware:summarize", "middleware:other"]):
+        with pytest.raises(scripted_model.ScriptFault):
+            model.invoke(prompt, config={**config, "tags": tags})
+    with pytest.raises(scripted_model.ScriptFault):
+        model.invoke(prompt, config={"tags": ["middleware:summarize"]})
+    with pytest.raises(scripted_model.ScriptFault):
+        _scripted(monkeypatch, _script_file(tmp_path, "plain", {"turns": turns})).invoke(prompt, config=config)
+    assert model.invoke("first").content == "Recovered."
+    assert model.invoke("second").content == "Done."
+    assert [(entry["turn"], entry["attempt"]) for entry in scripted_model._LEDGER] == [(0, 1), (0, 2), (1, 1)]
+    assert scripted_model._FAILED_CALLS == {(0, 0): 1}
+
+
 def test_scripted_ledger_position_survives_trimmed_history_and_tells_retries_from_new_steps(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 
@@ -2484,6 +2516,9 @@ def test_scripted_ledger_position_survives_trimmed_history_and_tells_retries_fro
         ({"turns": [[{"raise": {"status": 503, "times": 0}, "text": "x"}]]}, "'times' is a positive integer"),
         ({"turns": [[{"raise": {"status": 503, "times": True}, "text": "x"}]]}, "'times' is a positive integer"),
         ({"position": "transcript", "turns": [[{"text": "x"}]]}, "'position' is one of history, ledger"),
+        ({"turns": [[{"text": "x"}]], "summary": {"text": "  "}}, "summary"),
+        ({"turns": [[{"text": "x"}]], "summary": {"text": "x", "tool_calls": []}}, "summary"),
+        ({"turns": [[{"text": "x"}]], "summary": True}, "summary"),
     ],
 )
 def test_load_script_refuses_malformed_scripts(tmp_path: Path, data: object, refusal: str):
