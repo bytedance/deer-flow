@@ -180,6 +180,11 @@ Saving a model switch waits until the selected model is available; unrelated
 edits remain saveable without the catalog. Incompatible saved reasoning values
 are shown explicitly so they can be replaced with Inherit or a supported value.
 
+In a custom Agent chat, an available conversation or account model takes
+precedence. Otherwise the composer waits for the Agent's configured model
+before enabling Send. If the Agent has no available default, the first
+available model is used. Automatic choices leave account preferences unchanged.
+
 In web chats, an Agent's thinking and effort settings take precedence over the
 mode preset. A dispatch-only Agent can turn thinking off and still delegate in
 Ultra. If you switch to a model that requires thinking, it runs with thinking

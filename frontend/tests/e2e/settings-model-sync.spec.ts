@@ -1,4 +1,4 @@
-import { expect, test } from "@playwright/test";
+import { expect, test, type Page } from "@playwright/test";
 
 import {
   handleRunStream,
@@ -6,6 +6,17 @@ import {
   MOCK_THREAD_ID,
   MOCK_THREAD_ID_2,
 } from "./utils/mock-api";
+
+async function submitAndReadContext(page: Page) {
+  await page.route("**/api/langgraph/threads/*/runs/stream", (route) =>
+    handleRunStream(route),
+  );
+  const submitted = page.waitForRequest(
+    (req) => req.method() === "POST" && req.url().endsWith("/runs/stream"),
+  );
+  await page.getByRole("button", { name: "Send", exact: true }).click();
+  return (await submitted).postDataJSON().context as Record<string, unknown>;
+}
 
 for (const agent of [false, true]) {
   for (const field of ["effort", "mode"] as const) {
@@ -181,18 +192,10 @@ for (const agent of [false, true]) {
               : "Reasoning Effort: High",
           }),
         ).toBeVisible();
-        await page.route("**/api/langgraph/threads/*/runs/stream", (route) =>
-          handleRunStream(route),
-        );
-        const submitted = page.waitForRequest(
-          (req) =>
-            req.method() === "POST" && req.url().endsWith("/runs/stream"),
-        );
         await page
           .getByPlaceholder(/how can i assist you/i)
           .fill("Check this task");
-        await page.getByRole("button", { name: "Send", exact: true }).click();
-        expect((await submitted).postDataJSON().context).toMatchObject({
+        expect(await submitAndReadContext(page)).toMatchObject({
           model_name: removeModel ? "account-model" : "thread-model",
           reasoning_effort: removeModel ? "medium" : "high",
           mode_default_fields: removeModel
@@ -205,20 +208,23 @@ for (const agent of [false, true]) {
   }
 }
 
-test("custom agent automatic default does not become an account preference", async ({
-  page,
-}) => {
+async function openAgentChat(page: Page, first: "agent" | "models") {
   mockLangGraphAPI(page, {
     agents: [{ name: "researcher", description: "Research agent" }],
   });
   const patches: unknown[] = [];
   let reads = 0;
+  let allowAgent!: () => void;
+  const agentReady = new Promise<void>((resolve) => {
+    allowAgent = resolve;
+  });
   let allowModels!: () => void;
   const modelsReady = new Promise<void>((resolve) => {
     allowModels = resolve;
   });
-  await page.route("**/api/agents/researcher", (route) =>
-    route.fulfill({
+  await page.route("**/api/agents/researcher", async (route) => {
+    await agentReady;
+    await route.fulfill({
       json: {
         name: "researcher",
         description: "Research agent",
@@ -227,8 +233,8 @@ test("custom agent automatic default does not become an account preference", asy
         tools: [],
         skills: [],
       },
-    }),
-  );
+    });
+  });
   await page.route("**/api/models", async (route) => {
     // Do not let the auth-disabled fixture select a model before the account
     // is activated. The real agent page must then choose its configured model.
@@ -287,21 +293,68 @@ test("custom agent automatic default does not become an account preference", asy
     document.dispatchEvent(new Event("visibilitychange")),
   );
   await expect.poll(() => reads).toBe(1);
-  allowModels();
-  await expect(
-    page.getByRole("button", { name: "Agent Model", exact: true }),
-  ).toBeVisible();
+  // Wait for the first result to render in the signed-in workspace before
+  // releasing the second. A response alone can belong to the previous mount.
+  if (first === "agent") {
+    allowAgent();
+    await expect(
+      page.getByText("Research agent", { exact: true }),
+    ).toBeVisible();
+    allowModels();
+  } else {
+    allowModels();
+    await expect(
+      page.getByRole("button", { name: "Send", exact: true }),
+    ).toBeDisabled();
+    await page
+      .getByRole("button", { name: "Choose a model", exact: true })
+      .click();
+    await expect(
+      page.getByRole("button", {
+        name: "First Model (first-model)",
+        exact: true,
+      }),
+    ).toBeVisible();
+    await page.keyboard.press("Escape");
+    const input = page.getByPlaceholder(/how can i assist you/i);
+    await input.fill("Check this task");
+    await input.press("Enter");
+    allowAgent();
+  }
+  const picker = page.getByRole("button", { name: "Agent Model", exact: true });
+  await expect(picker).toBeVisible();
   // Flush the local outbox cycle through a completed server read, so this also
   // catches a PATCH that would otherwise arrive just after the UI assertion.
   await page.evaluate(() => window.dispatchEvent(new Event("focus")));
   await expect.poll(() => reads).toBe(2);
   expect(patches).toEqual([]);
+  return { picker, patches };
+}
+
+test("custom agent automatic default does not become an account preference", async ({
+  page,
+}) => {
+  const { picker, patches } = await openAgentChat(page, "agent");
   // Explicit model selections on this same page must still be synchronized.
-  await page.getByRole("button", { name: "Agent Model", exact: true }).click();
+  await picker.click();
   await page
     .getByRole("button", { name: "First Model (first-model)", exact: true })
     .click();
   await expect.poll(() => patches).toEqual([{ model_name: "first-model" }]);
+});
+
+test("custom agent uses its default for the first run when models load first", async ({
+  page,
+}) => {
+  const { patches } = await openAgentChat(page, "models");
+  await expect(page.getByPlaceholder(/how can i assist you/i)).toHaveValue(
+    "Check this task",
+  );
+  expect(await submitAndReadContext(page)).toMatchObject({
+    agent_name: "researcher",
+    model_name: "agent-model",
+  });
+  expect(patches).toEqual([]);
 });
 
 test("automatic model fallback cannot overwrite a slowly loaded account preference", async ({

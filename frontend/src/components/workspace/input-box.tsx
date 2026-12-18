@@ -507,7 +507,7 @@ export function InputBox({
   const mentionInFlight = useRef(false);
   const dismissedMention = useRef<string | null>(null);
   const [modelDialogOpen, setModelDialogOpen] = useState(false);
-  const { models } = useModels();
+  const { models, isLoading: modelsLoading } = useModels();
   const { user } = useAuth();
   const { thread, isMock } = useThread();
   const { attachments, textInput } = usePromptInputController();
@@ -928,27 +928,30 @@ export function InputBox({
     () => getThreadEffortOverride(threadId),
     () => undefined,
   );
+  // The agent query supplies both skills and the default model. Committing
+  // models[0] while it is pending would turn it into the current selection
+  // and mask the agent default when it arrives.
+  const selectedModel = useMemo(() => {
+    const current = models.find((model) => model.name === context.model_name);
+    if (current || agentSkillsLoading) return current;
+    return models.find((model) => model.name === defaultModelName) ?? models[0];
+  }, [models, context.model_name, agentSkillsLoading, defaultModelName]);
+  const waitingForAgentModel =
+    !managedWorkerMode &&
+    !selectedModel &&
+    (agentSkillsLoading || (!!defaultModelName && modelsLoading));
+
   useEffect(() => {
-    if (managedWorkerMode || models.length === 0) {
-      return;
-    }
-    const currentModel = models.find((m) => m.name === context.model_name);
-    // Prefer the active agent's configured default model over models[0] as the
-    // auto-selection fallback, so an agent chat respects the agent's own
-    // default instead of snapping to the first model (issue #4336).
-    const agentDefaultModel = defaultModelName
-      ? models.find((m) => m.name === defaultModelName)
-      : undefined;
-    const fallbackModel = currentModel ?? agentDefaultModel ?? models[0]!;
+    if (managedWorkerMode || !selectedModel) return;
     if (threadEffort && typeof context.model_name === "string") {
-      reconcileThreadEffort(threadId, context.model_name, fallbackModel);
+      reconcileThreadEffort(threadId, context.model_name, selectedModel);
     }
-    const nextModelName = fallbackModel.name;
-    const nextMode = getResolvedMode(context.mode, fallbackModel);
+    const nextModelName = selectedModel.name;
+    const nextMode = getResolvedMode(context.mode, selectedModel);
     // A remembered effort may not exist in this model's contract (issue #5073);
     // map it through the aliases / default instead of sending it verbatim.
     const nextEffort = resolveReasoningEffort(
-      fallbackModel,
+      selectedModel,
       context.reasoning_effort,
     );
 
@@ -971,20 +974,12 @@ export function InputBox({
     );
   }, [
     context,
-    models,
-    defaultModelName,
+    selectedModel,
     managedWorkerMode,
     onContextChange,
     threadId,
     threadEffort,
   ]);
-
-  const selectedModel = useMemo(() => {
-    if (models.length === 0) {
-      return undefined;
-    }
-    return models.find((m) => m.name === context.model_name) ?? models[0];
-  }, [context.model_name, models]);
 
   const resolvedModelName = selectedModel?.name;
 
@@ -1997,6 +1992,10 @@ export function InputBox({
         toast.info(t.inputBox.startTurnUnavailable);
         return Promise.reject(new Error("runs-create-denied"));
       }
+      if (startsRun && waitingForAgentModel) {
+        // Enter can submit the form directly. Reject to preserve the draft.
+        return Promise.reject(new Error("Agent model is loading"));
+      }
       if (startsRun && unfinishedSuggestion) {
         rejectUnfinishedSuggestion(draftText);
       }
@@ -2089,6 +2088,7 @@ export function InputBox({
       rejectUnfinishedSuggestion,
       voiceListening,
       canCreateRuns,
+      waitingForAgentModel,
       canSendBusyInput,
       onBusySubmit,
       runInputMode,
@@ -4197,7 +4197,9 @@ export function InputBox({
                   >
                     <div className="flex min-w-0 flex-col text-left">
                       <span className="flex-1 truncate text-left text-xs font-normal">
-                        {selectedModel?.display_name}
+                        {waitingForAgentModel
+                          ? t.modelPicker.title
+                          : selectedModel?.display_name}
                       </span>
                     </div>
                   </PromptInputButton>
@@ -4302,7 +4304,8 @@ export function InputBox({
                   : composerLocked || voiceListening) ||
                 stopDenied ||
                 sendDenied ||
-                (status !== "streaming" && conversationReferencesUnavailable)
+                (status !== "streaming" &&
+                  (waitingForAgentModel || conversationReferencesUnavailable))
               }
               variant="outline"
               status={status}
