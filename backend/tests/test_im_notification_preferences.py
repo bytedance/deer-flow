@@ -17,6 +17,7 @@ from deerflow.persistence.base import Base
 from deerflow.persistence.notification_deliveries import NotificationDeliveryRepository
 from deerflow.persistence.notification_deliveries.model import NotificationDeliveryRow
 from deerflow.persistence.postgres_schema import build_asyncpg_connect_args
+from deerflow.persistence.user.im_notifications import ImNotificationPreferenceRow
 from deerflow.persistence.user.model import UserRow
 
 
@@ -67,10 +68,10 @@ async def enqueue(repo, *, owner="alice", provider="feishu", suffix="one"):
 @pytest.mark.anyio
 async def test_defaults_persist_and_disjoint_channel_edits_do_not_clobber(repositories):
     preferences, _ = repositories
-    assert await preferences.get("alice") == dict.fromkeys(("feishu", "wecom", "wechat", "qq"), True)
+    assert await preferences.get("alice") == {"feishu": True, "wecom": True, "wechat": True, "qq": True, "dingtalk": False}
     await asyncio.gather(preferences.patch("alice", {"feishu": False}), preferences.patch("alice", {"qq": False}))
     values = await type(preferences)(preferences.sessions).get("alice")
-    assert values == {"feishu": False, "wecom": True, "wechat": True, "qq": False}
+    assert values == {"feishu": False, "wecom": True, "wechat": True, "qq": False, "dingtalk": False}
     assert (await preferences.get("bob"))["feishu"] is True
     assert (await preferences.patch("alice", {"feishu": None}))["feishu"] is True
     assert (await preferences.get("alice"))["qq"] is False
@@ -108,6 +109,40 @@ async def test_disable_cancels_pending_parked_claimed_and_group_but_not_other_ow
     # A stale worker cannot overwrite the opt-out or enqueue another retry.
     row = await deliveries.mark_failed(claimed["id"], claim_token="old-claim", error="temporary", count_attempt=False)
     assert row["status"] == "failed"
+
+
+@pytest.mark.anyio
+async def test_existing_owner_editing_only_feishu_does_not_opt_in_to_dingtalk(repositories, api):
+    preferences, _ = repositories
+    client, _ = api
+    path = "/api/channels/notification-preferences"
+    async with preferences.sessions() as session, session.begin():
+        session.add_all(ImNotificationPreferenceRow(owner_user_id="alice", provider=key, enabled=True) for key in ("feishu", "wecom", "wechat", "qq"))
+
+    assert (await client.get(path)).json()["dingtalk"] is False
+    updated = await client.patch(path, json={"feishu": False})
+    assert updated.json() == {"feishu": False, "wecom": True, "wechat": True, "qq": True, "dingtalk": False}
+    async with preferences.sessions() as session:
+        row = await session.get(ImNotificationPreferenceRow, ("alice", "dingtalk"))
+        assert row.enabled is False
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("opt_out", [False, None])
+async def test_dingtalk_opt_out_cancels_notices_even_on_reset(repositories, api, opt_out):
+    preferences, deliveries = repositories
+    client, _ = api
+    assert (await preferences.patch("alice", {"dingtalk": True}))["dingtalk"] is True
+    await enqueue(deliveries, provider="dingtalk")
+    (claimed,) = await deliveries.claim_due_deliveries(now=datetime.now(UTC), limit=1)
+    pending = await enqueue(deliveries, provider="dingtalk", suffix="pending")
+    response = await client.patch("/api/channels/notification-preferences", json={"dingtalk": opt_out})
+    assert response.json()["dingtalk"] is False
+    await preferences.patch("alice", {"dingtalk": True})
+    async with deliveries.session_factory() as session:
+        for item in (claimed, pending):
+            row = await session.get(NotificationDeliveryRow, item["id"])
+            assert (row.status, row.last_error, row.claim_token) == ("failed", "disabled_by_owner", None)
 
 
 @pytest.mark.anyio
@@ -163,7 +198,7 @@ async def api(repositories, monkeypatch):
 async def test_api_partial_updates_auth_and_stale_tab_fencing(api):
     client, identity = api
     path = "/api/channels/notification-preferences"
-    assert (await client.patch(path, json={"feishu": False})).json() == {"feishu": False, "wecom": True, "wechat": True, "qq": True}
+    assert (await client.patch(path, json={"feishu": False})).json() == {"feishu": False, "wecom": True, "wechat": True, "qq": True, "dingtalk": False}
     identity.id = "bob"
     assert (await client.patch(path, json={"qq": False})).status_code == 409
     assert (await client.get(path)).status_code == 409
@@ -176,7 +211,7 @@ async def test_api_partial_updates_auth_and_stale_tab_fencing(api):
 
 
 @pytest.mark.anyio
-@pytest.mark.parametrize("body", [{"qq": "false"}, {"qq": 0}, {"slack": False}, {"owner_user_id": "bob"}, {"notification_enabled": False}])
+@pytest.mark.parametrize("body", [{"dingtalk": "true"}, {"qq": "false"}, {"qq": 0}, {"slack": False}, {"owner_user_id": "bob"}, {"notification_enabled": False}])
 async def test_api_rejects_coercion_unknown_platforms_and_browser_settings(api, body):
     client, _ = api
     assert (await client.patch("/api/channels/notification-preferences", json=body)).status_code == 422

@@ -13,6 +13,7 @@ function renderIn(
   locale: Locale,
   proactive: boolean | undefined,
   connected?: boolean,
+  provider = "wecom",
 ) {
   return render(
     <I18nContext.Provider
@@ -23,7 +24,7 @@ function renderIn(
       }}
     >
       <ChannelScheduledUpdates
-        provider={{ proactive_notifications: proactive }}
+        provider={{ provider, proactive_notifications: proactive }}
         connected={connected}
       />
     </I18nContext.Provider>,
@@ -50,6 +51,14 @@ describe("ChannelScheduledUpdates", () => {
       const line = screen.getByTestId("channel-scheduled-updates");
       expect(line.textContent).toBe(afterConnect);
       expect(line.getAttribute("data-supported")).toBe("true");
+    });
+
+    test(`DingTalk explains the private binding before offering notification settings (${locale})`, () => {
+      renderIn(locale, true, true, "dingtalk");
+      const t = locale === "zh-CN" ? zhCN : enUS;
+      expect(screen.getByTestId("channel-scheduled-updates").textContent).toBe(
+        t.channels.scheduledUpdates.dingtalkPrivateBinding,
+      );
     });
 
     test(`an app without push says so whether or not it is connected (${locale})`, () => {

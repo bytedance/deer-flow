@@ -11,6 +11,8 @@ import stat
 import threading
 import time
 import uuid
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
 from urllib.parse import quote_plus
@@ -18,9 +20,9 @@ from urllib.parse import quote_plus
 import httpx
 
 from app.channels.allowed_users import parse_allowed_users, parse_string_or_int_user_id
-from app.channels.base import Channel, ChannelStopTimeout, abort_connection_transport, shutdown_private_loop
+from app.channels.base import Channel, ChannelStopTimeout, ChannelUnavailable, InvalidNotificationTarget, abort_connection_transport, shutdown_private_loop
 from app.channels.commands import is_known_channel_command, strip_leading_mentions
-from app.channels.connection_identity import attach_connection_identity
+from app.channels.connection_identity import attach_connection_identity, is_dingtalk_private_binding
 from app.channels.message_bus import InboundMessage, InboundMessageType, InboundReservation, MessageBus, OutboundMessage, ResolvedAttachment
 from app.channels.sandbox_files import sync_file_to_thread_sandbox
 from deerflow.config.paths import VIRTUAL_PATH_PREFIX, get_paths
@@ -369,6 +371,36 @@ class DingTalkChannel(Channel):
             sender_staff_id = msg.chat_id or sender_staff_id
         return conversation_type, sender_staff_id, conversation_id
 
+    async def send_notification(self, *, target: str, text_markdown: str) -> None:
+        raise InvalidNotificationTarget("DingTalk notifications require an owner-bound private conversation")
+
+    async def send_notification_for_owner(self, *, owner_user_id: str | None, target: str, text_markdown: str) -> None:
+        if not owner_user_id:
+            raise ChannelUnavailable("DingTalk notification binding unavailable")
+        robot_code = self._client_id
+        await self._require_notification_binding(owner_user_id, target, robot_code)
+        try:
+            await self._send_p2p_message(robot_code, target, text_markdown, notification_owner=owner_user_id)
+        except httpx.TransportError as exc:
+            raise ChannelUnavailable("DingTalk notification transport unavailable") from exc
+
+    async def _require_notification_binding(self, owner_user_id: str, target: str, robot_code: str) -> None:
+        if self._connection_repo is None:
+            raise ChannelUnavailable("DingTalk notification binding unavailable")
+        try:
+            binding = await self._connection_repo.find_connection_by_external_identity(provider=self.name, external_account_id=target, workspace_id=None)
+        except Exception as exc:
+            # A failed lookup cannot establish revocation. Park without sending until storage recovers.
+            raise ChannelUnavailable("DingTalk notification binding lookup unavailable") from exc
+        if not self.is_running or not self._client_id:
+            raise ChannelUnavailable("DingTalk is not running")
+        if not target.strip() or (self._allowed_users is not None and target not in self._allowed_users):
+            raise InvalidNotificationTarget("DingTalk notification recipient is not allowed")
+        if self._client_id != robot_code:
+            raise InvalidNotificationTarget("DingTalk robot changed during notification delivery")
+        if not binding or binding.get("owner_user_id") != owner_user_id or not is_dingtalk_private_binding(workspace_id=binding.get("workspace_id"), metadata=binding.get("metadata"), robot_code=robot_code):
+            raise InvalidNotificationTarget("DingTalk requires a private binding to the current robot")
+
     async def send(self, msg: OutboundMessage, *, _max_retries: int = 3) -> None:
         conversation_type, sender_staff_id, conversation_id = self._resolve_routing(msg)
         robot_code = self._client_id
@@ -652,7 +684,8 @@ class DingTalkChannel(Channel):
                 if self._main_loop and self._main_loop.is_running():
                     scheduled = self._submit_threadsafe_coroutine(
                         self._bind_connection_from_connect_code(
-                            conversation_type=conversation_type,
+                            # The chat routing fallback to P2P is not proof of a private binding.
+                            conversation_type=str(message.conversation_type or "").strip(),
                             sender_staff_id=sender_staff_id,
                             sender_nick=sender_nick,
                             conversation_id=conversation_id,
@@ -1079,6 +1112,7 @@ class DingTalkChannel(Channel):
             metadata={
                 "conversation_type": conversation_type,
                 "conversation_id": conversation_id,
+                "robot_code": self._client_id,
             },
         )
         if confirmation is None:
@@ -1215,10 +1249,29 @@ class DingTalkChannel(Channel):
             if rejection:
                 raise RuntimeError(f"DingTalk group text not delivered: {rejection}")
 
-    async def _send_p2p_message(self, robot_code: str, user_id: str, text: str) -> None:
+    @asynccontextmanager
+    async def _p2p_client(self, robot_code: str, user_id: str, notification_owner: str | None) -> AsyncIterator[httpx.AsyncClient]:
+        client = await _open_http_client(timeout=httpx.Timeout(30.0))
+        if notification_owner is None:
+            async with client:
+                yield client
+            return
+
+        try:
+            # Token acquisition and TLS setup can both overlap a disconnect.
+            await self._require_notification_binding(notification_owner, user_id, robot_code)
+            yield client
+        finally:
+            try:
+                await client.aclose()
+            except Exception as exc:
+                # The outbox must see the send outcome even if cleanup fails.
+                logger.warning("[DingTalk] Notification client close failed (%s)", type(exc).__name__)
+
+    async def _send_p2p_message(self, robot_code: str, user_id: str, text: str, *, notification_owner: str | None = None) -> None:
         text = _adapt_markdown_for_dingtalk(text)
         token = await self._get_access_token()
-        async with await _open_http_client(timeout=httpx.Timeout(30.0)) as client:
+        async with self._p2p_client(robot_code, user_id, notification_owner) as client:
             response = await client.post(
                 f"{DINGTALK_API_BASE}/v1.0/robot/oToMessages/batchSend",
                 headers=self._api_headers(token),

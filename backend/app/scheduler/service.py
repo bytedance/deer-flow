@@ -14,6 +14,7 @@ from zoneinfo import ZoneInfo
 from sqlalchemy import select
 
 from app.channels.capabilities import supports_proactive_group_notifications, supports_proactive_notifications
+from app.channels.connection_identity import is_dingtalk_private_binding
 from app.channels.notification_groups import is_notification_group
 from app.scheduler.notification_text import NOTIFICATION_LOCALES
 from deerflow.persistence.channel_connections.model import ChannelConnectionRow
@@ -378,6 +379,7 @@ class ScheduledTaskService:
             binding
             for binding in bindings
             if preferences.get(binding.provider, False)
+            and (binding.provider != "dingtalk" or is_dingtalk_private_binding(workspace_id=binding.workspace_id, metadata=binding.metadata_json))
             # QQ group member OpenIDs are not the C2C recipient namespace.
             and (binding.provider != "qq" or ((binding.metadata_json or {}).get("chat_type") == "c2c" and (binding.workspace_id or "").endswith(":c2c")))
         ]
@@ -1343,6 +1345,7 @@ class ScheduledTaskService:
                 if binding.provider
                 and binding.external_account_id
                 and supports_proactive_notifications(binding.provider)
+                and (binding.provider != "dingtalk" or is_dingtalk_private_binding(workspace_id=binding.workspace_id, metadata=binding.metadata_json))
                 and (binding.provider != "qq" or ((binding.metadata_json or {}).get("chat_type") == "c2c" and (binding.workspace_id or "").endswith(":c2c")))
             ]
             candidate_group_provider: str | None = None

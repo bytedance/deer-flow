@@ -2,6 +2,7 @@
 
 import { BellIcon, BellOffIcon } from "lucide-react";
 
+import { needsDingTalkPrivateBinding } from "@/core/channels/provider-state";
 import type { ChannelProvider } from "@/core/channels/types";
 import { useI18n } from "@/core/i18n/hooks";
 import { cn } from "@/lib/utils";
@@ -16,7 +17,10 @@ export function ChannelScheduledUpdates({
   connected = true,
   className,
 }: {
-  provider: Pick<ChannelProvider, "proactive_notifications">;
+  provider: Pick<
+    ChannelProvider,
+    "provider" | "proactive_notifications" | "private_notification_ready"
+  >;
   /** False for an app not connected yet: nothing is sent until it is. */
   connected?: boolean;
   className?: string;
@@ -40,9 +44,11 @@ export function ChannelScheduledUpdates({
       <span>
         {!supported
           ? t.channels.scheduledUpdates.unsupported
-          : connected
-            ? t.channels.scheduledUpdates.supported
-            : t.channels.scheduledUpdates.supportedAfterConnect}
+          : needsDingTalkPrivateBinding(provider)
+            ? t.channels.scheduledUpdates.dingtalkPrivateBinding
+            : connected
+              ? t.channels.scheduledUpdates.supported
+              : t.channels.scheduledUpdates.supportedAfterConnect}
       </span>
     </p>
   );

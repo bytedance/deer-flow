@@ -15,6 +15,7 @@ import {
   updateChannelNotificationPreference,
   type NotificationPreferenceKey,
 } from "@/core/channels/notification-preferences";
+import { needsDingTalkPrivateBinding } from "@/core/channels/provider-state";
 import { useI18n } from "@/core/i18n/hooks";
 import { isStaticWebsiteOnly } from "@/core/static-mode";
 
@@ -121,19 +122,28 @@ function UserChannelNotifications({ userId }: { userId: string }) {
     );
   }
   const { preferences, catalog } = query.data;
-  const providers = notificationProviderIds.filter(
-    (id) =>
-      catalog.enabled &&
-      catalog.providers.some(
+  const connected = catalog.enabled
+    ? catalog.providers.filter(
         (provider) =>
-          provider.provider === id &&
           provider.proactive_notifications === true &&
           provider.connection_status === "connected",
-      ),
+      )
+    : [];
+  const needsPrivateChat = connected.some(needsDingTalkPrivateBinding);
+  const providers = notificationProviderIds.filter((id) =>
+    connected.some(
+      (provider) =>
+        provider.provider === id && !needsDingTalkPrivateBinding(provider),
+    ),
   );
   return (
     <div className="space-y-3">
-      {providers.length === 0 && (
+      {needsPrivateChat && (
+        <p className="text-muted-foreground text-sm">
+          {t.channels.scheduledUpdates.dingtalkPrivateBinding}
+        </p>
+      )}
+      {providers.length === 0 && !needsPrivateChat && (
         <p className="text-muted-foreground text-sm">{text.empty}</p>
       )}
       {providers.map((provider) => (

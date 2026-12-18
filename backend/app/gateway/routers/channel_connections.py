@@ -14,6 +14,7 @@ from fastapi import APIRouter, HTTPException, Request, Response
 from pydantic import BaseModel, Field
 
 from app.channels.catalog import CHANNEL_DEFINITIONS, ChannelDefinition, get_channel_definition
+from app.channels.connection_identity import is_dingtalk_private_binding
 from app.channels.runtime_config_store import (
     RuntimeConfigStore,
     apply_runtime_connection_config,
@@ -62,6 +63,7 @@ class ChannelProviderResponse(BaseModel):
     # implements proactive push); Settings labels each provider card with it.
     proactive_notifications: bool = False
     proactive_group_notifications: bool = False
+    private_notification_ready: bool | None = Field(default=None, exclude_if=lambda value: value is None)
 
 
 class ChannelProvidersResponse(BaseModel):
@@ -486,7 +488,18 @@ async def get_channel_providers(request: Request) -> ChannelProvidersResponse:
 
     providers: list[ChannelProviderResponse] = []
     for provider in enabled_providers:
-        providers.append(_provider_response(config, channels_config, provider, binding_statuses.get(provider, ())))
+        item = _provider_response(config, channels_config, provider, binding_statuses.get(provider, ()))
+        if provider == "dingtalk":
+            # A running local bot or group connection alone has no private destination.
+            item.private_notification_ready = any(
+                row.get("provider") == provider
+                and row.get("owner_user_id") == owner_user_id
+                and row.get("status") == "connected"
+                and row.get("external_account_id")
+                and is_dingtalk_private_binding(workspace_id=row.get("workspace_id"), metadata=row.get("metadata"), robot_code=item.credential_values.get("client_id", ""))
+                for row in connections
+            )
+        providers.append(item)
     return ChannelProvidersResponse(enabled=config.enabled, providers=providers)
 
 

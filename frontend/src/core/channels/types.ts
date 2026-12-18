@@ -29,6 +29,8 @@ export interface ChannelProvider {
    */
   proactive_notifications?: boolean;
   proactive_group_notifications?: boolean;
+  /** A connected bot or group alone does not establish a private DingTalk destination. */
+  private_notification_ready?: boolean | null;
 }
 
 export interface ChannelProvidersResponse {

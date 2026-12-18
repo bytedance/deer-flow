@@ -88,6 +88,19 @@ export function groupChannelConnections(
   );
 }
 
+export function needsDingTalkPrivateBinding(
+  provider: Pick<
+    ChannelProvider,
+    "provider" | "proactive_notifications" | "private_notification_ready"
+  >,
+): boolean {
+  return (
+    provider.provider === "dingtalk" &&
+    provider.proactive_notifications === true &&
+    provider.private_notification_ready !== true
+  );
+}
+
 export function providerCanConnect(
   provider: ChannelProvider,
   bindingStatus?: ChannelBindingStatus,
@@ -101,8 +114,12 @@ export function providerCanConnect(
     provider.personal_binding_enabled === false &&
     provider.proactive_notifications === true &&
     bindingStatus === "revoked";
+  // Even a loginless bot needs a private /connect before it can send notices.
+  const canBindPrivateChat =
+    provider.auth_mode === "binding_code" &&
+    needsDingTalkPrivateBinding(provider);
   return (
-    (supportsBinding || canRestoreNotifications) &&
+    (supportsBinding || canRestoreNotifications || canBindPrivateChat) &&
     provider.enabled &&
     provider.configured &&
     provider.connectable !== false &&

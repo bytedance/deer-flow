@@ -1949,6 +1949,7 @@ export const zhCN: Translations = {
     reconnect: "重新连接",
     addConnection: "添加连接",
     reconnectForNotifications: "重新绑定以接收通知",
+    linkPrivateChat: "绑定私聊",
     unlinkMyAccount: "解绑我的账号",
     accountUnlinked: "账号已解绑",
     channelAdministration: "渠道管理",
@@ -2071,6 +2072,8 @@ export const zhCN: Translations = {
       wecom: "通过 DeerFlow AI Bot 接收企业微信消息。",
     },
     scheduledUpdates: {
+      dingtalkPrivateBinding:
+        "在「设置 → 渠道」获取 /connect 命令，私聊发给钉钉机器人后即可开启通知。",
       supported: "定时任务通知：已支持，可在通知设置中管理",
       supportedAfterConnect: "定时任务通知：已支持，连接后可管理通知",
       unsupported: "定时任务通知：此应用暂不支持",
@@ -2915,6 +2918,7 @@ export const zhCN: Translations = {
           wecom: "企业微信",
           wechat: "微信",
           qq: "QQ",
+          dingtalk: "钉钉（仅私聊）",
         },
         toggleLabel: (provider: string) => `${provider}定时任务通知`,
         eventsTitle: "普通任务与目标提醒",

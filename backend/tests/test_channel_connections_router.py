@@ -279,12 +279,50 @@ def test_get_providers_uses_existing_channels_config(tmp_path):
         "slack": False,
         "discord": False,
         "feishu": True,
-        "dingtalk": False,
+        "dingtalk": True,
         "wechat": True,
         "wecom": True,
     }
 
     anyio.run(close_engine)
+
+
+@pytest.mark.parametrize("local", [False, True])
+def test_dingtalk_private_readiness_is_independent_of_runtime_and_group_status(tmp_path, monkeypatch, local):
+    import anyio
+
+    monkeypatch.setenv("DEER_FLOW_AUTH_DISABLED", "1" if local else "0")
+    repo = anyio.run(_make_repo, tmp_path)
+    app = _make_app(_enabled_connections_config(), repo, _channels_config())
+
+    async def bind(kind, robot, status="connected"):
+        await repo.upsert_connection(
+            owner_user_id=str(_user().id),
+            provider="dingtalk",
+            external_account_id="staff",
+            workspace_id="group" if kind == "2" else None,
+            metadata={"conversation_type": kind, "robot_code": robot},
+            status=status,
+        )
+
+    try:
+        with TestClient(app) as client:
+
+            def ready():
+                providers = client.get("/api/channels/providers").json()["providers"]
+                return next(item for item in providers if item["provider"] == "dingtalk")["private_notification_ready"]
+
+            assert ready() is False
+            client.portal.call(bind, "2", "dingtalk-client")
+            assert ready() is False
+            client.portal.call(bind, "1", "previous-robot")
+            assert ready() is False
+            client.portal.call(bind, "1", "dingtalk-client")
+            assert ready() is True
+            client.portal.call(bind, "1", "dingtalk-client", "revoked")
+            assert ready() is False
+    finally:
+        anyio.run(close_engine)
 
 
 def test_get_providers_degrades_when_persistence_is_unavailable(monkeypatch):

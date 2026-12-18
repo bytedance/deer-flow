@@ -18,6 +18,7 @@ import pytest
 from support.symlinks import symlink_or_skip
 
 from app.channels.commands import KNOWN_CHANNEL_COMMANDS
+from app.channels.connection_identity import is_dingtalk_private_binding
 from app.channels.dingtalk import (
     _CONVERSATION_TYPE_GROUP,
     _CONVERSATION_TYPE_P2P,
@@ -59,7 +60,7 @@ def _make_chatbot_message(
     *,
     text: str = "hello",
     message_type: str = "text",
-    conversation_type: str | int = _CONVERSATION_TYPE_P2P,
+    conversation_type: str | int | None = _CONVERSATION_TYPE_P2P,
     sender_staff_id: str = "user_001",
     sender_nick: str = "Test User",
     conversation_id: str = "conv_001",
@@ -666,6 +667,24 @@ class TestAllowedUsersFiltering:
             assert "secret blocked content" not in caplog.text
 
         _run(go())
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(("kind", "private"), [(None, False), ("", False), (3, False), (1, True), ("1", True)])
+    async def test_connect_binds_for_chat_but_only_explicit_p2p_allows_notifications(self, kind, private):
+        repo = SimpleNamespace(confirm_binding=AsyncMock(return_value=SimpleNamespace(owner_user_id="alice", replayed=False)))
+        channel = DingTalkChannel(MessageBus(), config={"connection_repo": repo})
+        channel._client_id = "robot"
+        channel._main_loop = asyncio.get_running_loop()
+        channel._running = True
+        replied = asyncio.Event()
+        channel._send_text_message_to_user = AsyncMock(side_effect=lambda *_: replied.set())
+        channel._on_chatbot_message(_make_chatbot_message(text="/connect dingtalk-bind-code", conversation_type=kind))
+        await asyncio.wait_for(replied.wait(), timeout=1)
+        repo.confirm_binding.assert_awaited_once()
+        binding = repo.confirm_binding.await_args.kwargs
+        assert (binding["external_account_id"], binding["workspace_id"]) == ("user_001", None)
+        assert is_dingtalk_private_binding(workspace_id=binding["workspace_id"], metadata=binding["metadata"], robot_code="robot") is private
+        assert "dingtalk-bind-code" not in channel._send_text_message_to_user.await_args.args[-1]
 
     def test_connect_code_bypasses_allowed_users_filter(self):
         async def go():
@@ -3684,6 +3703,13 @@ class TestTextReplyDeliveryVerification:
         error, captured = self._run_send(payload)
         assert isinstance(error, RuntimeError)
         assert len(captured) == 2
+
+    def test_p2p_chat_reply_still_retries_on_client_close_error(self, monkeypatch):
+        close = AsyncMock(side_effect=httpx.CloseError("client close failed"))
+        monkeypatch.setattr(httpx.MockTransport, "aclose", close)
+        error, requests = self._run_send({"processQueryKey": "accepted"})
+        assert isinstance(error, httpx.CloseError)
+        assert len(requests) == close.await_count == 2
 
     def test_group_reply_without_process_key_raises(self):
         error, captured = self._run_send({"code": "Forbidden.AccessDenied"}, group=True)
