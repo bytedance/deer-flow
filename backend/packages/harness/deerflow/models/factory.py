@@ -662,6 +662,13 @@ def create_chat_model(name: str | None = None, thinking_enabled: bool = False, *
 
         if model_class is ChatDeepSeek:
             model_class = GuardedChatDeepSeek
+    if getattr(model_class, "__name__", "") == "ChatAnthropic" and getattr(model_class, "__module__", "").startswith("langchain_anthropic"):
+        from langchain_anthropic import ChatAnthropic
+
+        from deerflow.models.claude_provider import GuardedChatAnthropic
+
+        if model_class is ChatAnthropic:
+            model_class = GuardedChatAnthropic
     model_settings_from_config = model_config.model_dump(exclude_none=True, exclude=set(_MODEL_METADATA_FIELDS))
     if isinstance(model_config.reasoning, bool | str):
         # Before the capability contract, ``reasoning`` was an unrestricted
