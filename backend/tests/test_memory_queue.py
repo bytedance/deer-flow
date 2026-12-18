@@ -698,6 +698,72 @@ def test_flush_sync_enforces_timeout_without_false_positive_on_followup() -> Non
         queue.clear()
 
 
+def test_flush_sync_preserves_pending_timer_when_budget_expires_before_followup() -> None:
+    """If the shutdown budget expires as the first flush finishes, flush_sync
+    must leave the late arrival's re-armed debounce timer armed instead of
+    cancelling it and returning False with no worker or timer left."""
+    processed: list[str] = []
+    mock_updater = MagicMock()
+    queue = _queue(mock_updater)
+
+    def _update_memory(*, thread_id: str, **_kwargs) -> bool:
+        processed.append(thread_id)
+        if thread_id == "thread-1":
+            queue.add(thread_id="thread-2", messages=["late-arrival"])
+        return True
+
+    mock_updater.update_memory.side_effect = _update_memory
+    queue._items = [ConversationContext(thread_id="thread-1", messages=["conversation"], agent_name="lead_agent")]
+
+    timeout = 5.0
+    start_now = 100.0
+    deadline = start_now + timeout
+    created_timer = MagicMock()
+    timer_rearmed = threading.Event()
+    created_timer.start.side_effect = timer_rearmed.set
+
+    real_event = threading.Event
+    clock: MagicMock | None = None
+
+    class _DeadlineAdvancingEvent(real_event):
+        def wait(self, timeout: float | None = None) -> bool:
+            # Advance the clock on the main thread right after the wait
+            # observes completion, so iteration 2 always sees an expired
+            # deadline with no cross-thread race.
+            finished = super().wait(timeout=timeout)
+            if finished and timer_rearmed.is_set() and clock is not None:
+                clock.return_value = deadline + 1.0
+            return finished
+
+    spawned: list[threading.Thread] = []
+    real_thread = threading.Thread
+
+    class _RecordingThread(real_thread):
+        def start(self) -> None:
+            super().start()
+            spawned.append(self)
+
+    try:
+        with (
+            patch(_QUEUE_MODULE + ".time.monotonic", return_value=start_now) as mock_clock,
+            patch(_QUEUE_MODULE + ".threading.Timer", return_value=created_timer),
+            patch(_QUEUE_MODULE + ".threading.Event", _DeadlineAdvancingEvent),
+            patch(_QUEUE_MODULE + ".threading.Thread", _RecordingThread),
+        ):
+            clock = mock_clock
+            completed = queue.flush_sync(timeout=timeout)
+
+        assert completed is False
+        assert processed == ["thread-1"]
+        assert queue.pending_count == 1
+        assert queue._timer is created_timer
+        created_timer.cancel.assert_not_called()
+    finally:
+        for worker in spawned:
+            worker.join(timeout=5.0)
+        queue.clear()
+
+
 def test_add_nowait_and_flush_nowait_defer_without_spawning_timer_while_processing() -> None:
     """While a worker is active, add_nowait and flush_nowait must defer to it
     instead of spawning a redundant 0-delay timer thread."""
@@ -706,27 +772,35 @@ def test_add_nowait_and_flush_nowait_defer_without_spawning_timer_while_processi
     queue = _queue(mock_updater)
     queue._items = [ConversationContext(thread_id="thread-1", messages=["conversation"], agent_name="lead_agent")]
     created_timer = MagicMock()
+    observations: dict[str, object] = {}
 
     with patch(_QUEUE_MODULE + ".threading.Timer", return_value=created_timer) as timer_cls:
 
         def _update_memory(*, thread_id: str, **_kwargs) -> bool:
             processed.append(thread_id)
             if thread_id == "thread-1":
-                assert queue._processing is True
+                observations["processing_during_thread1"] = queue._processing
                 queue.add_nowait(thread_id="thread-2", messages=["pre-compaction"])
-                timer_cls.assert_not_called()
-                assert queue._reprocess_pending is True
+                observations["timer_calls_after_add_nowait"] = timer_cls.call_count
+                observations["reprocess_after_add_nowait"] = queue._reprocess_pending
 
                 queue._reprocess_pending = False
                 queue.flush_nowait()
-                timer_cls.assert_not_called()
-                assert queue._reprocess_pending is True
+                observations["timer_calls_after_flush_nowait"] = timer_cls.call_count
+                observations["reprocess_after_flush_nowait"] = queue._reprocess_pending
             return True
 
         mock_updater.update_memory.side_effect = _update_memory
 
         queue._process_queue()
 
+        # _process_queue swallows updater exceptions, so assert what the
+        # callback observed only after it returns.
+        assert observations["processing_during_thread1"] is True
+        assert observations["timer_calls_after_add_nowait"] == 0
+        assert observations["reprocess_after_add_nowait"] is True
+        assert observations["timer_calls_after_flush_nowait"] == 0
+        assert observations["reprocess_after_flush_nowait"] is True
         assert queue._reprocess_pending is False
         timer_cls.assert_called_once_with(0.05, queue._process_queue)
         created_timer.start.assert_called_once_with()

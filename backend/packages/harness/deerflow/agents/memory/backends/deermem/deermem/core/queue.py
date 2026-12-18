@@ -419,7 +419,9 @@ class MemoryUpdateQueue:
           contexts before our join returned.
         - **Late arrivals.** Contexts enqueued while the shutdown flush runs
           keep ``_items`` non-empty; the next iteration cancels their debounce
-          timer and flushes again within the remaining budget.
+          timer and flushes again within the remaining budget. If the budget
+          expires before that iteration, the timer stays armed so the item is
+          not stranded with neither worker nor wakeup.
         - **Failed flush.** ``flush`` makes a synchronous LLM call that can
           raise; success is tracked on the happy path only, so the return value
           matches the docstring's "completed".
@@ -444,6 +446,12 @@ class MemoryUpdateQueue:
                         return False
                 else:
                     in_flight = None
+                    # Check the budget before cancelling the timer: returning
+                    # False after cancelling it would leave pending items with
+                    # neither a worker nor a wakeup. Once cancelled, the
+                    # worker below is launched unconditionally.
+                    if deadline - time.monotonic() <= 0:
+                        return False
                     if self._timer is not None:
                         self._timer.cancel()
                         self._timer = None
@@ -457,10 +465,6 @@ class MemoryUpdateQueue:
                 if in_flight.is_alive():
                     return False
                 continue
-
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                return False
 
             # Drain the queue on a daemon thread so the timeout is a real hard
             # stop: flush() makes a synchronous LLM call that cannot be
