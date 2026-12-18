@@ -107,8 +107,19 @@ def _refuse_lines(message: str, lines: list[str]) -> int:
 
     diagnostic(plain(f"error: {message}"))
     for line in lines:
-        diagnostic(line)
+        diagnostic(plain(line))
     return 2
+
+
+def _frozen_by_a_batch(out: Path) -> bool:
+    """Whether the plan in ``out`` carries a batch: evidence of an archive, also when its index is gone or damaged."""
+    from ..core.bundle import read_experiment
+
+    try:
+        record = read_experiment(out)
+    except (OSError, ValueError):
+        return False
+    return bool(record and record.batch)
 
 
 def _refuse_archived(out: Path, command: str, tasks: Path | None = None) -> int | None:
@@ -185,6 +196,10 @@ def report(args: argparse.Namespace) -> int:
     if (refused := _refuse_archived(out, "report")) is not None:
         return refused
     if not (out / GRADES_FILE).is_file():
+        if _frozen_by_a_batch(out):
+            return _refuse(
+                f"{out} holds evidence that an archive batch froze, and no archive index names it. Restore index.json of its archive, then use grade RUN --archive ROOT. An ordinary grade or report does not write into this evidence."
+            )
         return _refuse(f"{out} has no {GRADES_FILE}. Grade the trials first.", f"grade {shlex.quote(str(out))}")
     machine = args.json or args.markdown
     view = None

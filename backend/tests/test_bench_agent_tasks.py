@@ -1297,6 +1297,25 @@ def test_a_number_is_shown_only_as_the_index_of_a_declared_sequence(tmp_path: Pa
         assert "987654321" not in terminal.out + terminal.err and "invalid_key" in terminal.err
     written = [path for path in root.rglob("*") if path.is_file()]
     assert written and all("987654321" not in path.read_text(encoding="utf-8") for path in written)
+    # The items of a declared list can be mappings: a number below an index is a key again.
+    from scripts.benchmark.agent_tasks.core.checks import ProbeContext
+
+    with pytest.raises(ValidationError) as nested:
+        ProbeContext.model_validate({"events": [{823746: "marker"}]})
+    assert "823746" not in safe_message(nested.value) and "events.0.*" in safe_message(nested.value)
+    # A wrapper that lists the raw paths of a validation error keeps its words and loses the keys.
+    record = tmp_path / "record"
+    synthetic.write_plan(record, core.load_tasks(["deliver-csv-summary"]))
+    plan = json.loads((record / "experiment.json").read_text(encoding="utf-8"))
+    plan["turn_plans"] = {"ReviewPrivateTurn": [0, 1]}
+    plan["materials"] = {"ReviewPrivateArm": [0]}
+    (record / "experiment.json").write_text(json.dumps(plan), encoding="utf-8")
+    (record / "grades.jsonl").write_text("", encoding="utf-8")
+    for command in ("grade", "report"):
+        assert cli.main([command, str(record)]) != 0
+        shown = capsys.readouterr().err
+        assert "is not an experiment record this version can read" in shown and "turn_plans.*.*: model_type" in shown and "materials.*.*: model_type" in shown
+        assert "ReviewPrivate" not in shown
 
 
 @pytest.mark.parametrize(

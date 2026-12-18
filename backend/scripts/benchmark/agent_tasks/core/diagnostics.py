@@ -66,6 +66,24 @@ def _field_names() -> tuple[set[str], set[str], set[str]]:
     return names, mappings, sequences
 
 
+def _safe_path(loc: tuple[Any, ...], kind: str, names: tuple[set[str], set[str], set[str]]) -> str:
+    known, mappings, sequences = names
+    parts: list[str] = []
+    for part in loc:
+        # Mapping keys can look like a field name or a numeric list index.
+        below_mapping = bool(parts) and parts[-1] in mappings
+        if isinstance(part, int):
+            # Directly below a declared sequence only: the items of a list can be mappings with numeric keys.
+            safe = bool(parts) and not below_mapping and parts[-1] in sequences
+        else:
+            safe = part in known and not below_mapping
+        parts.append(str(part) if safe else "*")
+    if kind in ("extra_forbidden", "invalid_key") and parts:
+        # The last part is the key that the author wrote.
+        parts[-1] = "*"
+    return ".".join(parts) or "*"
+
+
 def validation_detail(error: ValidationError) -> str:
     """Field paths and error types only: nothing the author of the input wrote.
 
@@ -76,27 +94,11 @@ def validation_detail(error: ValidationError) -> str:
     author can write a number as a key anywhere else. Values and messages are
     dropped.
     """
-    known, mappings, sequences = _field_names()
+    names = _field_names()
     items = []
     for item in error.errors(include_url=False, include_context=False, include_input=False):
-        parts: list[str] = []
-        indexed = False
-        for part in item.get("loc", ()):
-            # Mapping keys can look like a field name or a numeric list index.
-            below_mapping = bool(parts) and parts[-1] in mappings
-            if isinstance(part, int):
-                safe = bool(parts) and not below_mapping and (parts[-1] in sequences or indexed)
-                indexed = safe
-            else:
-                safe = part in known and not below_mapping
-                indexed = False
-            parts.append(str(part) if safe else "*")
         kind = item.get("type", "")
-        if kind in ("extra_forbidden", "invalid_key") and parts:
-            # The last part is the key that the author wrote.
-            parts[-1] = "*"
-        path = ".".join(parts) or "*"
-        items.append(f"{path} {kind if _ERROR_TYPE.fullmatch(kind) else '*'}")
+        items.append(f"{_safe_path(item.get('loc', ()), kind, names)} {kind if _ERROR_TYPE.fullmatch(kind) else '*'}")
     shown = items[:_MAX_ERRORS]
     if len(items) > len(shown):
         shown.append(f"and {len(items) - len(shown)} more")
@@ -146,6 +148,12 @@ def safe_message(error: BaseException) -> str:
         quoted = link is error or str(link) in message
         if isinstance(link, ValidationError) and quoted:
             return f"invalid input (ValidationError): {validation_detail(link)}"
+        if isinstance(link, ValidationError):
+            # A wrapper that names the file and lists the raw paths of the error: keep its words, mask the keys in its paths.
+            names = _field_names()
+            paths = {".".join(str(part) for part in item["loc"]): _safe_path(item["loc"], item.get("type", ""), names) for item in link.errors(include_url=False, include_context=False, include_input=False) if item.get("loc")}
+            for raw in sorted(paths, key=len, reverse=True):
+                message = message.replace(raw, paths[raw])
         if isinstance(link, yaml.YAMLError) and quoted:
             # ``spec._read_yaml`` prefixes the path of the file; the rest quotes its lines.
             where, found, _ = message.partition(_YAML_SUFFIX)

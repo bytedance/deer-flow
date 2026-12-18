@@ -4469,7 +4469,7 @@ def test_a_run_that_recorded_nothing_or_is_unknown_is_never_offered_a_grade(tmp_
     for argv in (["grade", str(empty)], ["report", str(empty)], ["report", str(empty), "--archive", str(root), "--grade-id", "f" * 32], ["grade", str(empty), "--archive", str(root)]):
         assert cli_main(argv) == 2
         terminal = capsys.readouterr()
-        assert "recorded no trial" in terminal.out + terminal.err
+        assert "recorded no trial" in terminal.out + terminal.err and "Grade it" not in terminal.out + terminal.err
         assert _commands_in(terminal.out + terminal.err) == [new_design], argv
     # An ID that the index does not know is said to be unknown, with no command. (An ordinary grade or
     # report of such a directory treats it as an ordinary output: Locations.detect needs the index to know the run.)
@@ -4479,6 +4479,38 @@ def test_a_run_that_recorded_nothing_or_is_unknown_is_never_offered_a_grade(tmp_
         assert cli_main(argv) == 2
         refused = capsys.readouterr().out
         assert f"has no run {'a' * 32}" in refused and not _commands_in(refused)
+
+
+def test_a_refusal_never_passes_on_control_characters_or_a_grade_that_core_refuses(tmp_path: Path, monkeypatch, capsys):
+    _scripted_archive(monkeypatch)
+    root = tmp_path / "archive"
+    assert cli_main(["pipeline", "smoke", "--archive", str(root), "--batch", "smoke"]) == 0
+    capsys.readouterr()
+    run = root / "runs" / read_json(root / "index.json")["entries"][2]["run"]
+    # A path that the caller typed is quoted in words: its control characters stay off both streams.
+    painted = str(tmp_path / "missing-\x1b[31mred\x1b[0m")
+    for argv in (["grade", str(run), "--tasks", painted], ["grade", str(run), "--archive", str(root), "--tasks", painted], ["grade", str(run), "--archive", str(tmp_path / "elsewhere"), "--tasks", painted]):
+        assert cli_main(argv) == 2
+        terminal = capsys.readouterr()
+        assert "\x1b" not in terminal.out + terminal.err and "missing-?[31mred" in terminal.out + terminal.err, argv
+        # The reports of existing grades may be listed. No grade is offered without the override.
+        assert not any(command[0] == "grade" for command in _commands_in(terminal.out + terminal.err))
+    # Evidence that a batch froze, beside an index that no longer names it: no flat grade, which core would refuse.
+    entries = (root / "index.json").read_text(encoding="utf-8")
+    before = {path: path.read_bytes() for path in run.rglob("*") if path.is_file()}
+    for damaged in ("{", json.dumps({"version": read_json(root / "index.json")["version"], "entries": []}), None):
+        if damaged is None:
+            (root / "index.json").unlink()
+        else:
+            (root / "index.json").write_text(damaged, encoding="utf-8")
+        assert cli_main(["report", str(run)]) == 2
+        refused = capsys.readouterr()
+        assert "no archive index names it" in refused.err and not _commands_in(refused.out + refused.err)
+        # The ordinary grade still meets the refusal of core, and nothing of the evidence changes.
+        assert cli_main(["grade", str(run)]) == 2
+        assert "--archive ROOT" in capsys.readouterr().err
+    assert before == {path: path.read_bytes() for path in run.rglob("*") if path.is_file()}
+    (root / "index.json").write_text(entries, encoding="utf-8")
 
 
 def test_a_closed_stdout_leaves_the_exit_status_to_the_stage_in_json_and_markdown(tmp_path: Path, monkeypatch, capsys):

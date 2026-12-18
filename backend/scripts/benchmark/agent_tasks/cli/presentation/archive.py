@@ -536,7 +536,8 @@ def present(call: Invocation, events: list[dict[str, Any]], *, machine: bool, vi
                 lines.append(f"    {hint}")
     lines += ["", fields(_paths(root, events)), ""]
     step = next_step(call, events)
-    lines += step.lines
+    # A step can quote a path that the caller typed. Commands are checked by next_command.
+    lines += [plain(line) for line in step.lines]
     # The summary of the last stage may already name the next command, from the facts of its stage.
     named = [line for line in view.summaries[-1].splitlines() if line.startswith(_COMMAND_PREFIX)] if view is not None and view.summaries else []
     failed = any(event["exit"] for event in events if event["status"] != "skipped")
@@ -550,7 +551,7 @@ def present(call: Invocation, events: list[dict[str, Any]], *, machine: bool, vi
 
 
 def _refusal_lines(step: Step) -> list[str]:
-    return [*step.lines, *([next_command(step.command)] if step.command else [])]
+    return [*(plain(line) for line in step.lines), *([next_command(step.command)] if step.command else [])]
 
 
 def archived_run_refusal(run: Path, root: Path, command: str, *, tasks: Path | None = None) -> tuple[str, list[str]]:
@@ -558,7 +559,7 @@ def archived_run_refusal(run: Path, root: Path, command: str, *, tasks: Path | N
     rows = _history(root, run.name)
     lines: list[str] = []
     if command == "grade":
-        message = f"{run} is a run of the archive {root}. Grade it as a new version of that archive; an ordinary grade would write into its evidence."
+        message = f"{run} is a run of the archive {root}. An ordinary grade would write into its evidence."
         if versions := _grade_versions(root, run.name, rows):
             lines += ["Existing grades of this run:", *versions]
         return message, lines + _refusal_lines(_grade_step(root, run.name, rows, tasks=tasks))
