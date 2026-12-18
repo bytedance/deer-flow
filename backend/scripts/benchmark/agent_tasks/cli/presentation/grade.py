@@ -80,6 +80,9 @@ def _candidates(issue: GradeIssue, verbose: bool) -> tuple[str, ...]:
         return (ENVIRONMENT_FILE,)
     if "observations_broken" in issue.flags:
         return MANIFEST_PATH, SEAL_FILE
+    if "partial_evidence" in issue.flags or "unobserved" in issue.flags:
+        # The manifest entry holds the reason the declared evidence is not complete.
+        return (MANIFEST_PATH,)
     if "subject_mismatch" in issue.flags:
         return (SUBJECT_FILE,)
     if "material_mismatch" in issue.flags:

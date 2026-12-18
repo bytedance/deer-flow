@@ -25,11 +25,13 @@ from .compaction import (
     reconcile_compactions,
 )
 from .contract import (
+    EVIDENCE_NOUNS,
     NATIVE_EVIDENCE,
     OBSERVED_EVIDENCE,
     EvidenceRequirement,
     ProviderDescriptor,
     canonical_sha256,
+    evidence_noun,
     native_providers,
     parse_evidence_id,
 )
@@ -48,6 +50,7 @@ from .resolve import (
 )
 
 __all__ = [
+    "EVIDENCE_NOUNS",
     "MANIFEST_PATH",
     "NATIVE_EVIDENCE",
     "OBSERVATIONS_DIR",
@@ -81,6 +84,7 @@ __all__ = [
     "check_loaded_observers",
     "compaction_sources",
     "event_ownership_problems",
+    "evidence_noun",
     "evidence_plan_from",
     "identity_kind",
     "model_request_facts",

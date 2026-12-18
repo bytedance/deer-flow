@@ -14,7 +14,7 @@ from pathlib import Path
 from typing import Any
 
 from ...core.bundle import REPORT_JSON_FILE, REPORT_MD_FILE, trial_dir
-from ...core.evidence import MANIFEST_PATH
+from ...core.evidence import MANIFEST_PATH, evidence_noun
 from ...core.progress import ProgressEvent
 from ...core.report import pair_reason_label
 from ...core.spec import ExperimentSpec
@@ -290,17 +290,24 @@ def _notes(report: dict[str, Any], mode: str | None) -> list[str]:
     return lines
 
 
-_OBSERVATION_STATES = {
-    "observed": "observed",
-    "no_calls_observed": "with zero calls observed",
-    "unobserved": "unobserved",
-    "partial": "partial",
-    "unverified": "unverified",
-}
+_OBSERVATION_STATES = ("observed", "no_calls_observed", "no_events_confirmed", "unobserved", "partial", "unverified")
+
+
+def _state_label(status: str, evidence: str) -> str:
+    """The words for one coverage status. A zero is named in the evidence's own unit, never as calls of an event."""
+    noun = evidence_noun(evidence)
+    return {
+        "observed": "observed",
+        "no_calls_observed": f"with zero {noun} observed",
+        "no_events_confirmed": f"with zero {noun}, confirmed",
+        "unobserved": "unobserved",
+        "partial": "partial",
+        "unverified": "unverified",
+    }.get(status, "unknown")
 
 
 def _observations(out: Path, report: dict[str, Any], verbose: bool) -> list[str]:
-    """Count the report's own statuses. An absent row says nothing about calls."""
+    """Count the report's own statuses. An absent row says nothing about calls or events."""
     plan = report["experiment"].get("evidence_plan")
     if not plan:
         return []
@@ -324,14 +331,16 @@ def _observations(out: Path, report: dict[str, Any], verbose: bool) -> list[str]
         lines.append(f"  {safe_label(evidence)}  |  {requirement}  |  {provider}")
         counts = Counter(row["status"] for row in rows)
         coverage = f"{len(rows)}/{2 * planned} planned trials reported" if planned is not None else f"{len(rows)} trials reported"
-        states = [f"{counts[key]} {label}" for key, label in _OBSERVATION_STATES.items() if counts[key]]
+        states = [f"{counts[key]} {_state_label(key, evidence)}" for key in _OBSERVATION_STATES if counts[key]]
+        if counts["observed"]:
+            states[0] += f" ({sum(row['records'] for row in rows if row['status'] == 'observed')} {evidence_noun(evidence)})"
         lines.append(f"    {coverage}  |  {', '.join(states) or 'no observation rows'}")
         if verbose and selected:
             for row in rows:
                 if row["status"] == "observed":
                     continue
                 task, arm, rep = row["task_id"], row["arm"], row["rep"]
-                state = _OBSERVATION_STATES.get(row["status"], "unknown")
+                state = _state_label(row["status"], evidence)
                 path = _trial_location(out, task, arm, rep, member=MANIFEST_PATH)
                 lines.append(plain(f"    {task}  {arm}  rep {rep}  {state}  |  {path}"))
     if len(shown) < len(entries):
