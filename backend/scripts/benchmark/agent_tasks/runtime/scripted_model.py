@@ -25,8 +25,16 @@ fail its first N calls and answer the next one: a failure the retry recovers.
 The position in the script is read from the conversation, never from the
 system prompt or the tool list, because those are what the arms change. Each
 response carries the id ``scripted:<turn>:<step>``; the next call continues
-after the newest such id in its input. A step past the end of the script, a
-missing script, or a call from a caller other than the lead agent raises.
+after the newest such id in its input. A step past the end of the script,
+a missing script, or a call from an undeclared caller raises.
+
+The optional top-level summary answers only the summarization middleware.
+It has no position in the lead script. The journal keeps its receipt in
+the summary response's metadata, counting optional instruction markers::
+
+    summary:
+      text: Fixed synthetic summary
+      markers: {heading: "## Instructions"}
 
 A script may set ``position: ledger``. The model then keeps its own record
 of the steps it answered instead of reading ``scripted:`` ids from the
@@ -51,14 +59,15 @@ import json
 import math
 import os
 from pathlib import Path
-from typing import Any
+from typing import Annotated, Any
 
 import yaml
+from deerflow_extension_api import canonical_hash
 from langchain_core.language_models.chat_models import BaseChatModel
 from langchain_core.messages import AIMessage, BaseMessage
 from langchain_core.outputs import ChatGeneration, ChatResult
 from langchain_core.utils.function_calling import convert_to_openai_tool
-from pydantic import PrivateAttr
+from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, ValidationError
 
 SCRIPT_ENV = "AGENT_TASKS_SCRIPT"
 LEDGER_ENV = "AGENT_TASKS_SCRIPT_LEDGER"
@@ -78,8 +87,8 @@ class ScriptError(RuntimeError):
 class ScriptFault(ScriptError):
     """The script, or the use of the scripted model, is wrong.
 
-    The script cannot be read, has no step for the call, or a caller other than
-    the lead agent asked. That is a fault of the test double and never of the
+    The script cannot be read, has no step for the call, or an undeclared
+    caller asked. That is a fault of the test double and never of the
     agent, so ``grade`` makes the trial an ``eval_error``.
     """
 
@@ -127,7 +136,17 @@ def load_script_position(path: Path) -> str:
     return _load(path)[1]
 
 
-def _load(path: Path) -> tuple[list[list[dict[str, Any]]], str]:
+_NonBlank = Annotated[str, Field(pattern=r"\S")]
+
+
+class _Summary(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    text: _NonBlank
+    markers: dict[_NonBlank, _NonBlank] = Field(default_factory=dict)
+
+
+def _load(path: Path) -> tuple[list[list[dict[str, Any]]], str, _Summary | None]:
     """Read a script, or raise ``ScriptFault`` for one that cannot be played as written.
 
     ``plan`` loads every script before a trial runs. A script that fails only
@@ -144,6 +163,10 @@ def _load(path: Path) -> tuple[list[list[dict[str, Any]]], str]:
         raise ScriptFault(f"{path}: 'position' is one of {', '.join(POSITIONS)}; got {position!r}")
     if not isinstance(turns, list) or not turns or not all(isinstance(turn, list) and turn for turn in turns):
         raise ScriptFault(f"{path}: a script needs 'turns', a non-empty list of non-empty step lists")
+    try:
+        summary = _Summary.model_validate(data["summary"]) if "summary" in data else None
+    except ValidationError as exc:
+        raise ScriptFault(f"{path}: 'summary' needs nonblank text and optionally a mapping of marker names to nonblank strings") from exc
     for turn in turns:
         for step in turn:
             if not isinstance(step, dict) or not ({"text", "tool_calls", "block", "raise"} & set(step)):
@@ -158,7 +181,7 @@ def _load(path: Path) -> tuple[list[list[dict[str, Any]]], str]:
                 raise ScriptFault(f"{path}: a raise mapping needs an integer 'status' or 'error' in {sorted(_TRANSPORT_ERRORS)}: {step!r}")
             if isinstance(failure, dict) and "times" in failure and not (_is_int(failure["times"]) and failure["times"] >= 1 and {"text", "tool_calls"} & set(step)):
                 raise ScriptFault(f"{path}: 'times' is a positive integer on a step that also has text or tool_calls: {step!r}")
-    return turns, position
+    return turns, position, summary
 
 
 def _tokens(text: str) -> int:
@@ -250,6 +273,7 @@ def _append_ledger(entry: dict[str, Any]) -> None:
 
 class ScriptedChatModel(BaseChatModel):
     _script: list[list[dict[str, Any]]] | None = PrivateAttr(default=None)
+    _summary: _Summary | None = PrivateAttr(default=None)
     _position: str = PrivateAttr(default="history")
     _tool_chars: int = PrivateAttr(default=0)
 
@@ -265,6 +289,7 @@ class ScriptedChatModel(BaseChatModel):
     def bind_tools(self, tools: Any, **kwargs: Any) -> ScriptedChatModel:  # type: ignore[override]
         bound = ScriptedChatModel(callbacks=self.callbacks)
         bound._script = self._script
+        bound._summary = self._summary
         bound._position = self._position
         bound._tool_chars = sum(len(json.dumps(convert_to_openai_tool(tool), ensure_ascii=False, default=str)) for tool in tools)
         return bound
@@ -276,13 +301,18 @@ class ScriptedChatModel(BaseChatModel):
                 raise ScriptFault(f"ScriptedChatModel needs ${SCRIPT_ENV}; the trial process sets it to the task's script")
             if not Path(path).is_file():
                 raise ScriptFault(f"no script at {path}")
-            self._script, self._position = _load(Path(path))
+            self._script, self._position, self._summary = _load(Path(path))
         return self._script
 
-    def _step(self, messages: list[BaseMessage], run_manager: Any) -> tuple[int, int, dict[str, Any]]:
-        caller = next((tag for tag in getattr(run_manager, "tags", None) or [] if isinstance(tag, str) and tag.startswith(_FOREIGN_CALLER_PREFIXES)), None)
-        if caller is not None:
-            raise ScriptFault(f"the scripted model plays the lead agent only; {caller} called it")
+    def _play(self, messages: list[BaseMessage], run_manager: Any) -> ChatResult | None:
+        callers = [tag for tag in getattr(run_manager, "tags", None) or [] if isinstance(tag, str) and tag.startswith(_FOREIGN_CALLER_PREFIXES)]
+        if callers:
+            metadata = getattr(run_manager, "metadata", None) or {}
+            if callers == ["middleware:summarize"] and metadata.get("lc_source") == "summarization":
+                self._load()
+                if self._summary is not None:
+                    return self._summarize(messages, self._summary)
+            raise ScriptFault(f"the scripted model plays the lead agent only; {callers[0]} called it")
         script = self._load()
         if self._position == "ledger":
             turn, step, attempt = ledger_position(messages, script, _LEDGER)
@@ -290,11 +320,25 @@ class ScriptedChatModel(BaseChatModel):
             (turn, step), attempt = next_position(messages, script), None
         if turn >= len(script):
             raise ScriptFault(f"the script has {len(script)} turns; a call asked for turn {turn + 1}")
+        spec = script[turn][step]
         if attempt is not None:
-            spec = script[turn][step]
             outcome = "blocked" if spec.get("block") else ("raised" if _will_fail(turn, step, spec) else "answered")
             _append_ledger({"turn": turn, "step": step, "attempt": attempt, "input_sha256": input_digest(messages), "messages": len(messages), "tokens": request_tokens(messages), "outcome": outcome})
-        return turn, step, script[turn][step]
+        return None if spec.get("block") else self._respond(messages, turn, step, spec)
+
+    def _summarize(self, messages: list[BaseMessage], summary: _Summary) -> ChatResult:
+        if len(messages) != 1 or messages[0].type != "human" or not isinstance(messages[0].content, str):
+            raise ScriptFault("middleware:summarize needs one rendered text prompt")
+        prompt = messages[0].content
+        # Both pinned templates put the conversation after this delimiter.
+        # A quoted heading inside the conversation is not an instruction.
+        instructions = prompt.partition("\n<messages>\n")[0]
+        receipt = {
+            "input_sha256": canonical_hash(prompt),
+            "output_sha256": canonical_hash(summary.text),
+            "markers": {name: instructions.count(literal) for name, literal in summary.markers.items()},
+        }
+        return self._result(messages, AIMessage(content=summary.text, response_metadata={"scripted_summary": receipt}))
 
     def _respond(self, messages: list[BaseMessage], turn: int, step: int, spec: dict[str, Any]) -> ChatResult:
         if "raise" in spec:
@@ -310,21 +354,24 @@ class ScriptedChatModel(BaseChatModel):
                 raise ScriptedProviderError(message, status_code=failure["status"], code=failure.get("code"))
         calls = [{"name": call["name"], "args": call.get("args", {}), "id": f"call_{turn}_{step}_{index}", "type": "tool_call"} for index, call in enumerate(spec.get("tool_calls") or [])]
         message = AIMessage(content=spec.get("text", ""), tool_calls=calls, id=f"{ID_PREFIX}{turn}:{step}")
+        return self._result(messages, message)
+
+    def _result(self, messages: list[BaseMessage], message: AIMessage) -> ChatResult:
         input_tokens = _tokens("".join(_message_text(item) for item in messages)) + math.ceil(self._tool_chars / CHARS_PER_TOKEN)
         output_tokens = max(1, _tokens(_message_text(message)))
         message.usage_metadata = {"input_tokens": input_tokens, "output_tokens": output_tokens, "total_tokens": input_tokens + output_tokens}
-        message.response_metadata = {"model_name": "scripted", "finish_reason": "tool_calls" if calls else "stop"}
+        message.response_metadata.update(model_name="scripted", finish_reason="tool_calls" if message.tool_calls else "stop")
         return ChatResult(generations=[ChatGeneration(message=message)])
 
     def _generate(self, messages: list[BaseMessage], stop: list[str] | None = None, run_manager: Any = None, **kwargs: Any) -> ChatResult:
-        turn, step, spec = self._step(messages, run_manager)
-        if spec.get("block"):
+        result = self._play(messages, run_manager)
+        if result is None:
             raise ScriptFault("a blocking step needs the async path")
-        return self._respond(messages, turn, step, spec)
+        return result
 
     async def _agenerate(self, messages: list[BaseMessage], stop: list[str] | None = None, run_manager: Any = None, **kwargs: Any) -> ChatResult:
-        turn, step, spec = self._step(messages, run_manager)
-        if spec.get("block"):
+        result = self._play(messages, run_manager)
+        if result is None:
             # Holds the run open until it is cancelled; the cancellation ends the wait.
-            await asyncio.Event().wait()
-        return self._respond(messages, turn, step, spec)
+            return await asyncio.get_running_loop().create_future()
+        return result
