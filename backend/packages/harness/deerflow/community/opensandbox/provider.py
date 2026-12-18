@@ -306,12 +306,13 @@ class OpenSandboxProvider(WarmPoolLifecycleMixin[OpenSandboxSandbox], SandboxPro
                 raise ValueError("sandbox.thread_workspace.claim_prefix must start with a lowercase letter and contain only lowercase letters, digits and '-' (at most 41 characters)")
             return {"size": size, "storage_class": (storage_class or "").strip() or None, "claim_prefix": claim_prefix}
 
-        api_key = resolve_api_key(option("api_key"))
-        env_api_key = resolve_api_key(os.environ.get("OPEN_SANDBOX_API_KEY"))
+        # The SDK falls back to OPEN_SANDBOX_API_KEY on its own, so resolving it
+        # here only strips a padded value; a configured key still wins.
+        api_key = resolve_api_key(option("api_key")) or resolve_api_key(os.environ.get("OPEN_SANDBOX_API_KEY"))
         domain = option("domain")
         protocol = option("protocol") or "http"
         effective_domain = domain or os.environ.get("OPEN_SANDBOX_DOMAIN")
-        if not (api_key or env_api_key) and not effective_domain:
+        if not api_key and not effective_domain:
             logger.warning("OpenSandboxProvider: no api_key or domain configured (set sandbox.api_key/sandbox.domain in config.yaml or OPEN_SANDBOX_API_KEY/OPEN_SANDBOX_DOMAIN). The SDK will default to unauthenticated localhost:8080.")
         if _uses_insecure_remote_http(effective_domain, protocol):
             logger.warning("OpenSandboxProvider: remote OpenSandbox domain uses HTTP; use HTTPS to protect credentials and sandbox traffic.")

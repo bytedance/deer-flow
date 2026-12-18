@@ -18,6 +18,11 @@ Both are config-normalization bugs, so the fix belongs in the single owner rathe
 than in each provider. These tests pin the three call sites: a placeholder and a
 padded key must read as unconfigured and stripped respectively, and a real key
 must still arrive unchanged.
+
+``e2b`` and ``opensandbox`` resolve their single environment variable too. Tenki's
+environment path stays with its SDK: ``TENKI_API_KEY`` / ``TENKI_AUTH_TOKEN`` are two
+candidates whose precedence the SDK owns, so resolving either here would decide
+which credential wins.
 """
 
 from __future__ import annotations
@@ -32,7 +37,8 @@ from deerflow.community.opensandbox import provider as opensandbox_module
 from deerflow.community.tenki import provider as tenki_module
 from deerflow.config import SkillsConfig
 
-#: Every ``.env.example`` placeholder the sandbox providers read.
+#: A representative ``.env.example`` placeholder value (the template ships one,
+#: for E2B); it stands in for the placeholder shape on all three providers.
 PLACEHOLDER = "your-e2b-api-key"
 RAW_KEY = "e2b_5f4c2a91"
 
@@ -81,13 +87,38 @@ def test_opensandbox_placeholder_key_reads_as_unconfigured(monkeypatch: pytest.M
 
 
 def test_opensandbox_placeholder_key_is_reported_as_unconfigured(monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture) -> None:
-    """The SDK reads the env var itself, so only the configured value can be normalized."""
+    """A placeholder key is not a credential, so the provider warns instead of authenticating."""
     monkeypatch.setattr(opensandbox_module, "get_app_config", lambda: _app_config(api_key=PLACEHOLDER))
 
     with caplog.at_level("WARNING"):
         _bare(opensandbox_module.OpenSandboxProvider)._load_config()
 
     assert "no api_key or domain configured" in caplog.text
+
+
+def test_opensandbox_key_from_env_is_stripped(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The env path is resolved here too, so a padded Secret-mounted key is stripped."""
+    monkeypatch.setattr(opensandbox_module, "get_app_config", lambda: _app_config())
+    monkeypatch.setenv("OPEN_SANDBOX_API_KEY", f"{RAW_KEY}\n")
+
+    assert _bare(opensandbox_module.OpenSandboxProvider)._load_config()["api_key"] == RAW_KEY
+
+
+def test_opensandbox_configured_key_wins_over_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(opensandbox_module, "get_app_config", lambda: _app_config(api_key=RAW_KEY))
+    monkeypatch.setenv("OPEN_SANDBOX_API_KEY", "env-key")
+
+    assert _bare(opensandbox_module.OpenSandboxProvider)._load_config()["api_key"] == RAW_KEY
+
+
+def test_opensandbox_padded_env_key_does_not_warn(monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture) -> None:
+    monkeypatch.setattr(opensandbox_module, "get_app_config", lambda: _app_config())
+    monkeypatch.setenv("OPEN_SANDBOX_API_KEY", f"{RAW_KEY}\n")
+
+    with caplog.at_level("WARNING"):
+        _bare(opensandbox_module.OpenSandboxProvider)._load_config()
+
+    assert "no api_key or domain configured" not in caplog.text
 
 
 def test_tenki_placeholder_key_reads_as_unconfigured(monkeypatch: pytest.MonkeyPatch) -> None:
