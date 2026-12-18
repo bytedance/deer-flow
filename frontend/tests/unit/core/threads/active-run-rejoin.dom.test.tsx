@@ -1743,6 +1743,89 @@ test("aborts an initial idle read and discards pending rechecks on a new run, na
   client.clear();
 });
 
+test.each(["navigation", "unmount", "tracking disabled"])(
+  "the old settlement timer cannot interrupt a fresh context read after %s",
+  async (mode) => {
+    const client = new QueryClient();
+    const request = rs
+      .fn()
+      .mockImplementation(async () =>
+        Response.json({ thread_id: "a", total_tokens: 140 }),
+      );
+    rs.stubGlobal("fetch", request);
+    const wrapper = createWrapper(client);
+    const view = renderHook(
+      ({ id, active, tracking }) =>
+        useThreadTokenUsage(id, {
+          active,
+          tracking,
+          settledRunId: active || id !== "a" ? undefined : "one",
+        }),
+      { initialProps: { id: "a", active: true, tracking: true }, wrapper },
+    );
+    await flushFrames();
+    view.rerender({ id: "a", active: false, tracking: true });
+    await flushFrames();
+    expect(request).toHaveBeenCalledTimes(2);
+    await advance(1000);
+    if (mode === "navigation") {
+      request.mockResolvedValueOnce(
+        Response.json({ thread_id: "b", total_tokens: 200 }),
+      );
+      view.rerender({ id: "b", active: false, tracking: true });
+    }
+    if (mode === "tracking disabled")
+      view.rerender({ id: "a", active: false, tracking: false });
+    if (mode === "unmount") view.unmount();
+    await flushFrames();
+    let finish!: (value: Response) => void;
+    request.mockImplementationOnce(
+      () =>
+        new Promise<Response>((resolve) => {
+          finish = resolve;
+        }),
+    );
+    // Return to the same query key before the old timer would have fired.
+    const next = renderHook(
+      () =>
+        useThreadTokenUsage("a", {
+          active: true,
+          activeRunId: "two",
+          tracking: mode !== "tracking disabled",
+        }),
+      { wrapper },
+    );
+    try {
+      await flushFrames();
+      const count = request.mock.calls.length;
+      const latest = request.mock.calls[count - 1]!;
+      expect(String(latest[0])).toContain("/a/token-usage");
+      expect(String(latest[0]).includes("include_active=true")).toBe(
+        mode !== "tracking disabled",
+      );
+      const signal = latest[1].signal as AbortSignal;
+      expect(signal.aborted).toBe(false);
+      await advance(2100);
+      expect(signal.aborted).toBe(false);
+      expect(request).toHaveBeenCalledTimes(count);
+      finish(
+        Response.json({
+          thread_id: "a",
+          total_tokens: 170,
+          context_usage: { token_count: 71 },
+        }),
+      );
+      await advance(10);
+      expect(next.result.current.headerUsage?.totalTokens).toBe(170);
+      expect(next.result.current.data?.context_usage?.token_count).toBe(71);
+    } finally {
+      next.unmount();
+      if (mode !== "unmount") view.unmount();
+      client.clear();
+    }
+  },
+);
+
 test("stale inputs do not supersede an unavailable native reconnect", async () => {
   window.sessionStorage.setItem("lg:stream:thread-1", "run-active");
   streamMockState.isLoading = true;
