@@ -265,6 +265,46 @@ class TestTriggerCriteria:
         assert result is not None
         assert result["messages"][0].tool_calls == []
 
+    def test_codex_refusal_visible_content_is_preserved(self):
+        mw = SafetyFinishReasonMiddleware()
+        refusal = "I cannot help with that request."
+        state = {
+            "messages": [
+                _ai(
+                    content=refusal,
+                    additional_kwargs={"refusal": refusal},
+                    response_metadata={"finish_reason": "refusal"},
+                )
+            ]
+        }
+        result = mw._apply(state, _runtime())
+        assert result is not None
+        patched = result["messages"][0]
+        assert patched.content == refusal
+        assert patched.additional_kwargs["refusal"] == refusal
+        assert patched.additional_kwargs["safety_termination"]["detector"] == "codex_refusal"
+        assert "safety-related signal" not in patched.content
+
+    def test_codex_refusal_with_tool_calls_suppresses_calls(self):
+        mw = SafetyFinishReasonMiddleware()
+        state = {
+            "messages": [
+                _ai(
+                    content="",
+                    tool_calls=[_write_call()],
+                    additional_kwargs={"refusal": "I cannot help with that request."},
+                    response_metadata={"finish_reason": "refusal"},
+                )
+            ]
+        }
+        result = mw._apply(state, _runtime())
+        assert result is not None
+        patched = result["messages"][0]
+        assert patched.tool_calls == []
+        assert patched.invalid_tool_calls == []
+        assert "safety-related signal" in patched.content
+        assert patched.additional_kwargs["safety_termination"]["detector"] == "codex_refusal"
+
     def test_gemini_safety_with_tool_calls_triggers(self):
         mw = SafetyFinishReasonMiddleware()
         state = {
@@ -541,9 +581,9 @@ class TestDetectorWiring:
 class TestFromConfig:
     def test_default_config_uses_builtin_detectors(self):
         mw = SafetyFinishReasonMiddleware.from_config(SafetyFinishReasonConfig())
-        assert len(mw._detectors) == 4
+        assert len(mw._detectors) == 5
         names = {d.name for d in mw._detectors}
-        assert names == {"openai_compatible_content_filter", "openai_responses_content_filter", "anthropic_refusal", "gemini_safety"}
+        assert names == {"openai_compatible_content_filter", "openai_responses_content_filter", "anthropic_refusal", "codex_refusal", "gemini_safety"}
 
     def test_custom_detectors_loaded_via_reflection(self):
         cfg = SafetyFinishReasonConfig(

@@ -81,7 +81,10 @@ def test_parse_response_text_content():
         "model": "gpt-5.4",
     }
     result = model._parse_response(response)
-    assert result.generations[0].message.content == "Hello world"
+    message = result.generations[0].message
+    assert message.content == "Hello world"
+    assert "refusal" not in message.additional_kwargs
+    assert "finish_reason" not in message.response_metadata
 
 
 def test_parse_response_populates_usage_metadata():
@@ -133,6 +136,115 @@ def test_parse_response_reasoning_content():
     msg = result.generations[0].message
     assert msg.content == "Answer"
     assert msg.additional_kwargs["reasoning_content"] == "I reasoned about this."
+
+
+def test_parse_response_refusal_content_preserves_visible_text_and_signal():
+    model = _make_model()
+    refusal = "I cannot help with that request."
+    response = {
+        "output": [
+            {
+                "type": "message",
+                "role": "assistant",
+                "status": "completed",
+                "content": [{"type": "refusal", "refusal": refusal}],
+            }
+        ],
+        "usage": {},
+    }
+
+    msg = model._parse_response(response).generations[0].message
+
+    assert msg.content == refusal
+    assert msg.additional_kwargs["refusal"] == refusal
+    assert msg.response_metadata["finish_reason"] == "refusal"
+
+
+def test_parse_response_mixed_text_and_refusal_preserves_part_order():
+    model = _make_model()
+    refusal = "I cannot help with that."
+    response = {
+        "output": [
+            {
+                "type": "message",
+                "content": [
+                    {"type": "output_text", "text": "Before\n"},
+                    {"type": "refusal", "refusal": refusal},
+                    {"type": "output_text", "text": "\nAfter"},
+                ],
+            }
+        ],
+        "usage": {},
+    }
+
+    msg = model._parse_response(response).generations[0].message
+
+    assert msg.content == f"Before\n{refusal}\nAfter"
+    assert msg.additional_kwargs["refusal"] == refusal
+    assert msg.response_metadata["finish_reason"] == "refusal"
+
+
+def test_parse_response_multiple_refusal_parts_preserve_exact_text():
+    model = _make_model()
+    parts = ["  First", "\nSecond  "]
+    response = {
+        "output": [
+            {
+                "type": "message",
+                "content": [{"type": "refusal", "refusal": part} for part in parts],
+            }
+        ],
+        "usage": {},
+    }
+
+    msg = model._parse_response(response).generations[0].message
+
+    assert msg.content == "".join(parts)
+    assert msg.additional_kwargs["refusal"] == "".join(parts)
+    assert msg.response_metadata["finish_reason"] == "refusal"
+
+
+@pytest.mark.parametrize("value", [None, [], {}, 42])
+def test_parse_response_malformed_refusal_does_not_fabricate_content(value):
+    model = _make_model()
+    response = {
+        "output": [
+            {
+                "type": "message",
+                "content": [
+                    {"type": "refusal", "refusal": value},
+                    {"type": "output_text", "text": "Original text"},
+                ],
+            }
+        ],
+        "usage": {},
+    }
+
+    msg = model._parse_response(response).generations[0].message
+
+    assert msg.content == "Original text"
+    assert "refusal" not in msg.additional_kwargs
+    assert "finish_reason" not in msg.response_metadata
+
+
+@pytest.mark.parametrize("text", ["", " \n "])
+def test_parse_response_blank_refusal_passes_through_without_refusal_signal(text):
+    model = _make_model()
+    response = {
+        "output": [
+            {
+                "type": "message",
+                "content": [{"type": "refusal", "refusal": text}],
+            }
+        ],
+        "usage": {},
+    }
+
+    msg = model._parse_response(response).generations[0].message
+
+    assert msg.content == text
+    assert msg.additional_kwargs["refusal"] == text
+    assert "finish_reason" not in msg.response_metadata
 
 
 def test_parse_response_tool_call():

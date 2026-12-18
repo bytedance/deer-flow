@@ -1804,9 +1804,9 @@ projects:
 # not be executed. See issue #3028 for the full failure mode.
 #
 # Detectors are loaded by class path via reflection (same pattern as
-# guardrails / models / tools). The built-in set covers OpenAI-compatible
-# content_filter, Anthropic refusal, and Gemini SAFETY/BLOCKLIST/
-# PROHIBITED_CONTENT/SPII/RECITATION.
+# guardrails / models / tools). The built-in set covers OpenAI-compatible and
+# OpenAI Responses content filtering, Anthropic and Codex refusal, and Gemini
+# SAFETY/BLOCKLIST/PROHIBITED_CONTENT/SPII/RECITATION.
 
 safety_finish_reason:
   enabled: true

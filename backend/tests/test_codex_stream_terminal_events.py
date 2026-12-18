@@ -7,8 +7,13 @@ from collections.abc import Iterator
 
 import httpx
 import pytest
+from langchain.agents import create_agent
 from langchain_core.messages import HumanMessage
 
+from deerflow.agents.middlewares.llm_error_handling_middleware import LLMErrorHandlingMiddleware
+from deerflow.agents.middlewares.safety_finish_reason_middleware import SafetyFinishReasonMiddleware
+from deerflow.config.app_config import AppConfig, LlmCallConfig
+from deerflow.config.sandbox_config import SandboxConfig
 from deerflow.models import openai_codex_provider as provider
 from deerflow.models.credential_loader import CodexCliCredential
 
@@ -63,6 +68,9 @@ def serve_events(monkeypatch):
         return stream, requests
 
     return install
+
+
+REFUSAL = "I cannot help with that request."
 
 
 def message_item(text: str) -> dict:
@@ -280,5 +288,56 @@ def test_completed_response_usage_mapping_preserves_counts(model, serve_events, 
     assert result.usage_metadata == {"input_tokens": tokens, "output_tokens": tokens, "total_tokens": 2 * tokens, "input_token_details": {"cache_read": tokens}, "output_token_details": {"reasoning": tokens}}
     assert result.response_metadata["usage"] == usage
     assert result.response_metadata["token_usage"] == {"prompt_tokens": tokens, "completion_tokens": tokens, "total_tokens": 2 * tokens}
+    assert stream.closed
+    assert not stream.read_past_events
+
+
+@pytest.mark.parametrize("recover_streamed_output", [False, True])
+@pytest.mark.parametrize("asynchronous", [False, True])
+@pytest.mark.asyncio
+async def test_completed_refusal_is_visible_and_avoids_empty_response_retry(model, serve_events, recover_streamed_output, asynchronous):
+    item = {
+        "type": "message",
+        "role": "assistant",
+        "status": "completed",
+        "content": [{"type": "refusal", "refusal": REFUSAL}],
+    }
+    usage = {"input_tokens": 3, "output_tokens": 2, "total_tokens": 5}
+    response = {
+        "id": "resp-refusal",
+        "status": "completed",
+        "model": "gpt-5.4",
+        "output": [] if recover_streamed_output else [item],
+        "usage": usage,
+    }
+    events = []
+    if recover_streamed_output:
+        events.append({"type": "response.output_item.done", "output_index": 0, "item": item})
+    events.append({"type": "response.completed", "response": response})
+    stream, requests = serve_events(events)
+    app_config = AppConfig(
+        sandbox=SandboxConfig(use="test"),
+        llm_call=LlmCallConfig(retry_base_delay_ms=1, retry_cap_delay_ms=1),
+    )
+    agent = create_agent(
+        model=model,
+        tools=[],
+        middleware=[
+            LLMErrorHandlingMiddleware(app_config=app_config),
+            SafetyFinishReasonMiddleware(),
+        ],
+    )
+
+    inputs = {"messages": [HumanMessage(content="Synthetic refusal request")]}
+    state = await agent.ainvoke(inputs) if asynchronous else agent.invoke(inputs)
+    message = state["messages"][-1]
+
+    assert len(requests) == 1
+    assert message.content == REFUSAL
+    assert message.additional_kwargs["refusal"] == REFUSAL
+    assert message.additional_kwargs["safety_termination"]["detector"] == "codex_refusal"
+    assert message.response_metadata["finish_reason"] == "refusal"
+    assert message.usage_metadata == usage
+    assert not message.additional_kwargs.get("deerflow_error_fallback")
     assert stream.closed
     assert not stream.read_past_events

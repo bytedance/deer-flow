@@ -231,6 +231,11 @@ models:
 - A `CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR` handoff is drained on first use and the token is kept for the life of the process, so every `ClaudeChatModel` instance reuses it
 - On macOS, DeerFlow does not probe Keychain automatically. Use `scripts/export_claude_code_oauth.py` to export Claude Code auth explicitly when needed
 
+Completed Codex `refusal` content parts are returned as visible assistant text and
+retained in `additional_kwargs["refusal"]`. Nonblank refusals are treated as safety
+terminations and do not enter the empty-response retry path; blank or malformed
+parts do not fabricate visible content.
+
 To use OpenAI's `/v1/responses` endpoint with LangChain, keep using `langchain_openai:ChatOpenAI` and set:
 
 ```yaml

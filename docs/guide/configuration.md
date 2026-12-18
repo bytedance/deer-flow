@@ -424,6 +424,7 @@ fences, including unclosed fences, in complete and streamed replies.
    - Codex honors `tool_choice` in `bind_tools` and direct calls: `auto`, `none`, `required`, or a function name/selection. `any` and `True` mean `required`; `None` and `False` keep the provider default. Per-call choices override the bound policy. Bound choices are validated when binding; direct calls and overrides are validated before HTTP. `required` needs at least one function tool, and named selections must match a supplied function. `auto` and `none` also work without tools.
    - Completed Codex responses still return their text and tool calls when token usage is null, omitted, or empty; usage metadata remains unavailable.
    - The Codex model provider returns completed responses without waiting for the SSE connection to close. Failed or incomplete responses report the provider's error or reason; partial output is not returned as a successful answer. Non-object error details are reported as text.
+   - Completed Codex `refusal` content parts are returned as visible assistant text and retained in `additional_kwargs.refusal`. A nonblank refusal is treated as a refusal termination and does not enter the empty-response retry path; blank or malformed refusal parts do not fabricate visible content.
    - In its own retry loop, `ClaudeChatModel` prefers a valid `retry-after-ms`
      hint in milliseconds, then checks `Retry-After` for seconds (including
      fractional values) or an HTTP date. Dates use UTC, and past dates allow

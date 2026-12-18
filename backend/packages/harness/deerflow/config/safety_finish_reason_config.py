@@ -40,8 +40,9 @@ class SafetyFinishReasonConfig(BaseModel):
         default=None,
         description=(
             "Custom detector list. Leave unset (None) to use the built-in "
-            "set covering OpenAI-compatible content_filter, Anthropic "
-            "refusal, and Gemini SAFETY/BLOCKLIST/PROHIBITED_CONTENT/SPII/"
-            "RECITATION. Provide a non-null list to fully override."
+            "set covering OpenAI-compatible and OpenAI Responses content "
+            "filtering, Anthropic and Codex refusal, and Gemini "
+            "SAFETY/BLOCKLIST/PROHIBITED_CONTENT/SPII/RECITATION. Provide a "
+            "non-null list to fully override."
         ),
     )

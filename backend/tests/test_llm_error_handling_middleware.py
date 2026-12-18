@@ -477,6 +477,18 @@ async def test_async_empty_stop_retries_once(monkeypatch: pytest.MonkeyPatch) ->
             response_metadata={"finish_reason": "tool_calls"},
         ),
         AIMessage(content="", response_metadata={"finish_reason": "length"}),
+        # A refusal must not be retried as an empty stop response, whether the
+        # provider makes the explanation visible or only carries the signal.
+        AIMessage(
+            content="I cannot help with that request.",
+            additional_kwargs={"refusal": "I cannot help with that request."},
+            response_metadata={"finish_reason": "refusal"},
+        ),
+        AIMessage(
+            content="",
+            additional_kwargs={"refusal": "I cannot help with that request."},
+            response_metadata={"finish_reason": "refusal"},
+        ),
     ],
 )
 def test_nonempty_or_non_stop_response_is_not_classified_as_empty(message: AIMessage) -> None:
