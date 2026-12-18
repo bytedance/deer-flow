@@ -39,18 +39,6 @@ def _is_allowed_image_virtual_path(image_path: str, *, require_host_exists: bool
     return is_custom_mount_virtual_path(image_path, require_host_exists=require_host_exists)
 
 
-def _detect_image_mime(image_data: bytes) -> str | None:
-    if image_data.startswith(b"\xff\xd8\xff"):
-        return "image/jpeg"
-    if image_data.startswith(b"\x89PNG\r\n\x1a\n"):
-        return "image/png"
-    if len(image_data) >= 12 and image_data.startswith(b"RIFF") and image_data[8:12] == b"WEBP":
-        return "image/webp"
-    if image_data.startswith((b"GIF87a", b"GIF89a")):
-        return "image/gif"
-    return None
-
-
 def _sanitize_image_error(error: Exception, thread_data: ThreadDataState | None) -> str:
     from deerflow.sandbox.tools import mask_custom_mount_paths_in_output, mask_local_paths_in_output
 
