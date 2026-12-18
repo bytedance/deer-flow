@@ -113,22 +113,44 @@ def _list_prefixed_dirs(parent: Path, prefix: str) -> list[tuple[int, Path]]:
     return prefixed_dirs
 
 
-def _read_eval_id(eval_dir: Path, default_eval_id: int) -> int:
-    """Read a numeric eval_id from metadata, falling back to the directory number."""
+def _read_explicit_eval_id(eval_dir: Path) -> int | None:
+    """Read an explicit numeric eval_id from eval_metadata.json if present."""
     metadata_path = eval_dir / "eval_metadata.json"
     try:
         with open(metadata_path, encoding="utf-8") as mf:
             metadata = json.load(mf)
     except (json.JSONDecodeError, UnicodeDecodeError, OSError):
-        return default_eval_id
+        return None
     if not isinstance(metadata, dict):
-        return default_eval_id
+        return None
     raw_eval_id = metadata.get("eval_id")
     if isinstance(raw_eval_id, int) and not isinstance(raw_eval_id, bool):
         return raw_eval_id
     if isinstance(raw_eval_id, str) and raw_eval_id.isascii() and raw_eval_id.isdigit():
         return int(raw_eval_id)
-    return default_eval_id
+    return None
+
+
+def _list_eval_dirs(parent: Path) -> list[tuple[int, Path]]:
+    """List eval directories by explicit eval_id or numeric name, canonical names first."""
+    eval_dirs = []
+    for entry in parent.glob("eval-*"):
+        if not entry.is_dir():
+            continue
+        dir_eval_id = _parse_prefixed_number(entry.name, "eval")
+        explicit_eval_id = _read_explicit_eval_id(entry)
+        eval_id = explicit_eval_id if explicit_eval_id is not None else dir_eval_id
+        if eval_id is None:
+            continue
+        eval_dirs.append((eval_id, entry))
+    eval_dirs.sort(
+        key=lambda item: (
+            item[0],
+            item[1].name != f"eval-{item[0]}",
+            item[1].name,
+        )
+    )
+    return eval_dirs
 
 
 def load_run_results(benchmark_dir: Path) -> dict:
@@ -140,11 +162,11 @@ def load_run_results(benchmark_dir: Path) -> dict:
     """
     # Support both layouts: eval dirs directly under benchmark_dir, or under runs/
     runs_dir = benchmark_dir / "runs"
-    runs_eval_dirs = _list_prefixed_dirs(runs_dir, "eval") if runs_dir.is_dir() else []
+    runs_eval_dirs = _list_eval_dirs(runs_dir) if runs_dir.is_dir() else []
     if runs_eval_dirs:
         eval_dirs = runs_eval_dirs
     else:
-        eval_dirs = _list_prefixed_dirs(benchmark_dir, "eval")
+        eval_dirs = _list_eval_dirs(benchmark_dir)
     if not eval_dirs:
         print(f"No eval directories found in {benchmark_dir} or {benchmark_dir / 'runs'}", file=sys.stderr)
         return {}
@@ -153,15 +175,17 @@ def load_run_results(benchmark_dir: Path) -> dict:
     has_flat_runs = False
     seen_eval_dirs: dict[int, Path] = {}
 
-    for default_eval_id, eval_dir in eval_dirs:
-        eval_id = _read_eval_id(eval_dir, default_eval_id)
+    for eval_id, eval_dir in eval_dirs:
         if eval_id in seen_eval_dirs:
             print(
                 f"Warning: skipping {eval_dir} because eval_id {eval_id} is already loaded from {seen_eval_dirs[eval_id]}",
                 file=sys.stderr,
             )
             continue
-        seen_eval_dirs[eval_id] = eval_dir
+
+        eval_results: dict[str, list] = {}
+        eval_loaded = False
+        eval_has_flat_runs = False
 
         # Discover config directories dynamically rather than hardcoding names
         for config_dir in sorted(eval_dir.iterdir()):
@@ -178,7 +202,7 @@ def load_run_results(benchmark_dir: Path) -> dict:
                 continue
             config = config_dir.name
             if not is_flat:
-                results.setdefault(config, [])
+                eval_results.setdefault(config, [])
 
             seen_run_dirs: dict[int, Path] = {}
             for run_number, run_dir in run_dirs:
@@ -188,7 +212,6 @@ def load_run_results(benchmark_dir: Path) -> dict:
                         file=sys.stderr,
                     )
                     continue
-                seen_run_dirs[run_number] = run_dir
                 grading_file = run_dir / "grading.json"
 
                 if not grading_file.exists():
@@ -208,7 +231,6 @@ def load_run_results(benchmark_dir: Path) -> dict:
                     if type(pass_rate) not in (int, float) or not 0 <= pass_rate <= 1:
                         print(f"Warning: Missing or invalid grading summary in {grading_file}", file=sys.stderr)
                         continue
-                    has_flat_runs = True
 
                 # Extract metrics
                 result = {
@@ -261,7 +283,18 @@ def load_run_results(benchmark_dir: Path) -> dict:
                 notes.extend(notes_summary.get("workarounds", []))
                 result["notes"] = notes
 
-                results.setdefault(config, []).append(result)
+                eval_results.setdefault(config, []).append(result)
+                seen_run_dirs[run_number] = run_dir
+                eval_loaded = True
+                if is_flat:
+                    eval_has_flat_runs = True
+
+        if not eval_loaded:
+            continue
+        for config, runs in eval_results.items():
+            results.setdefault(config, []).extend(runs)
+        has_flat_runs = has_flat_runs or eval_has_flat_runs
+        seen_eval_dirs[eval_id] = eval_dir
 
     if has_flat_runs and "with_skill" in results:
         return dict(sorted(results.items(), key=lambda item: item[0] != "with_skill"))

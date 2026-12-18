@@ -656,6 +656,43 @@ def test_cli_orders_eval_dirs_numerically(tmp_path, benchmark_script):
     assert completed.stderr == ""
 
 
+@pytest.mark.parametrize("layout", ["workspace", "legacy"])
+def test_cli_descriptive_eval_dirs_load_by_explicit_eval_id(
+    tmp_path, benchmark_script, layout
+):
+    root = tmp_path / "runs" if layout == "legacy" else tmp_path
+    for name, eval_id, pass_rate in (
+        ("eval-10-export", 10, 0.5),
+        ("eval-1-chart", 1, 1.0),
+        ("eval-2-summary", 2, 0.75),
+    ):
+        eval_dir = root / name
+        eval_dir.mkdir(parents=True)
+        (eval_dir / "eval_metadata.json").write_text(
+            json.dumps({"eval_id": eval_id}), encoding="utf-8"
+        )
+        write_grading(eval_dir / "with_skill" / "run-1", pass_rate=pass_rate)
+    for stray, metadata in (
+        ("eval-debug", None),
+        ("eval-broken", '{"eval_id": "abc"}'),
+        ("eval-bad-json", "{invalid"),
+    ):
+        eval_dir = root / stray
+        eval_dir.mkdir(parents=True)
+        if metadata is not None:
+            (eval_dir / "eval_metadata.json").write_text(metadata, encoding="utf-8")
+        write_grading(eval_dir / "with_skill" / "run-1", pass_rate=0.0)
+
+    completed = run_cli(benchmark_script, tmp_path)
+
+    assert completed.returncode == 0, completed.stderr
+    report = json.loads((tmp_path / "benchmark.json").read_text(encoding="utf-8"))
+    assert [run["eval_id"] for run in report["runs"]] == [1, 2, 10]
+    assert [run["result"]["pass_rate"] for run in report["runs"]] == [1.0, 0.75, 0.5]
+    assert report["metadata"]["evals_run"] == [1, 2, 10]
+    assert completed.stderr == ""
+
+
 @pytest.mark.parametrize(
     "metadata_content",
     [
@@ -737,6 +774,29 @@ def test_cli_duplicate_eval_id_keeps_canonical_padded_dir(
     assert str(tmp_path / "eval-007") in err
 
 
+def test_cli_duplicate_eval_id_keeps_canonical_over_descriptive_dir(
+    tmp_path, benchmark_script, capsys
+):
+    write_grading(tmp_path / "eval-1" / "with_skill" / "run-1", pass_rate=1.0)
+    eval_dir = tmp_path / "eval-1-chart"
+    write_grading(eval_dir / "with_skill" / "run-1", pass_rate=0.0)
+    (eval_dir / "eval_metadata.json").write_text(
+        json.dumps({"eval_id": 1}), encoding="utf-8"
+    )
+
+    benchmark = benchmark_script["generate_benchmark"](tmp_path)
+
+    assert len(benchmark["runs"]) == 1
+    assert benchmark["runs"][0]["eval_id"] == 1
+    assert benchmark["runs"][0]["result"]["pass_rate"] == 1.0
+    assert benchmark["run_summary"]["with_skill"]["pass_rate"]["mean"] == 1.0
+    err = capsys.readouterr().err
+    assert "Warning:" in err
+    assert "eval_id 1" in err
+    assert str(tmp_path / "eval-1") in err
+    assert str(eval_dir) in err
+
+
 def test_cli_duplicate_resolved_eval_id_skips_later_eval_dir(
     tmp_path, benchmark_script, capsys
 ):
@@ -750,13 +810,72 @@ def test_cli_duplicate_resolved_eval_id_skips_later_eval_dir(
 
     assert len(benchmark["runs"]) == 1
     assert benchmark["runs"][0]["eval_id"] == 2
-    assert benchmark["runs"][0]["result"]["pass_rate"] == 1.0
-    assert benchmark["run_summary"]["with_skill"]["pass_rate"]["mean"] == 1.0
+    assert benchmark["runs"][0]["result"]["pass_rate"] == 0.0
+    assert benchmark["run_summary"]["with_skill"]["pass_rate"]["mean"] == 0.0
     err = capsys.readouterr().err
     assert "Warning:" in err
     assert "eval_id 2" in err
-    assert str(tmp_path / "eval-1") in err
     assert str(tmp_path / "eval-2") in err
+    assert str(tmp_path / "eval-1") in err
+
+
+def test_cli_descriptive_dirs_claiming_same_eval_id_keep_first(
+    tmp_path, benchmark_script, capsys
+):
+    for name, pass_rate in (("eval-1-export", 0.0), ("eval-1-chart", 1.0)):
+        eval_dir = tmp_path / name
+        write_grading(eval_dir / "with_skill" / "run-1", pass_rate=pass_rate)
+        (eval_dir / "eval_metadata.json").write_text(
+            json.dumps({"eval_id": 1}), encoding="utf-8"
+        )
+
+    benchmark = benchmark_script["generate_benchmark"](tmp_path)
+
+    assert len(benchmark["runs"]) == 1
+    assert benchmark["runs"][0]["eval_id"] == 1
+    assert benchmark["runs"][0]["result"]["pass_rate"] == 1.0
+    err = capsys.readouterr().err
+    assert "Warning:" in err
+    assert "eval_id 1" in err
+    assert str(tmp_path / "eval-1-chart") in err
+    assert str(tmp_path / "eval-1-export") in err
+
+
+def test_cli_empty_eval_dir_does_not_block_padded_eval_dir(
+    tmp_path, benchmark_script, capsys
+):
+    (tmp_path / "eval-1").mkdir()
+    write_grading(tmp_path / "eval-01" / "with_skill" / "run-1", pass_rate=0.75)
+
+    benchmark = benchmark_script["generate_benchmark"](tmp_path)
+
+    assert len(benchmark["runs"]) == 1
+    assert benchmark["runs"][0]["eval_id"] == 1
+    assert benchmark["runs"][0]["result"]["pass_rate"] == 0.75
+    assert set(benchmark["run_summary"]) == {"with_skill", "delta"}
+    assert capsys.readouterr().err == ""
+
+
+def test_cli_ungraded_eval_dir_does_not_block_descriptive_eval_dir(
+    tmp_path, benchmark_script, capsys
+):
+    (tmp_path / "eval-1" / "with_skill" / "run-1").mkdir(parents=True)
+    (tmp_path / "eval-1" / "without_skill" / "run-1").mkdir(parents=True)
+    eval_dir = tmp_path / "eval-1-chart"
+    write_grading(eval_dir / "with_skill" / "run-1", pass_rate=0.75)
+    (eval_dir / "eval_metadata.json").write_text(
+        json.dumps({"eval_id": 1}), encoding="utf-8"
+    )
+
+    benchmark = benchmark_script["generate_benchmark"](tmp_path)
+
+    assert [
+        (run["eval_id"], run["result"]["pass_rate"]) for run in benchmark["runs"]
+    ] == [(1, 0.75)]
+    assert "without_skill" not in benchmark["run_summary"]
+    err = capsys.readouterr().err
+    assert "grading.json not found" in err
+    assert "already loaded" not in err
 
 
 def test_cli_duplicate_run_number_keeps_canonical_padded_dir(
@@ -777,6 +896,29 @@ def test_cli_duplicate_run_number_keeps_canonical_padded_dir(
     assert "run_number 1" in err
     assert str(config_dir / "run-1") in err
     assert str(config_dir / "run-01") in err
+
+
+@pytest.mark.parametrize("grading_state", ["missing", "invalid"])
+def test_cli_unusable_run_does_not_block_zero_padded_run(
+    tmp_path, benchmark_script, capsys, grading_state
+):
+    config_dir = tmp_path / "eval-1" / "with_skill"
+    (config_dir / "run-1").mkdir(parents=True)
+    if grading_state == "invalid":
+        (config_dir / "run-1" / "grading.json").write_text("{invalid", encoding="utf-8")
+    write_grading(config_dir / "run-01", pass_rate=0.75)
+
+    benchmark = benchmark_script["generate_benchmark"](tmp_path)
+
+    assert len(benchmark["runs"]) == 1
+    assert benchmark["runs"][0]["run_number"] == 1
+    assert benchmark["runs"][0]["result"]["pass_rate"] == 0.75
+    err = capsys.readouterr().err
+    if grading_state == "missing":
+        assert "grading.json not found" in err
+    else:
+        assert "Invalid JSON" in err
+    assert "already loaded" not in err
 
 
 def test_cli_non_colliding_zero_padded_dirs_aggregate_without_warning(
