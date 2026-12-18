@@ -22,6 +22,7 @@
     "provisioner": {
       "type": "object",
       "properties": {
+        "clusterDomain": { "type": "string" },
         "sandboxResources": {
           "type": "object",
           "properties": {

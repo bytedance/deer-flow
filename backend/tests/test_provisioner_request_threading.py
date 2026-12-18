@@ -1797,6 +1797,21 @@ def test_sandbox_service_supports_cluster_ip_with_dns_url(provisioner_module) ->
     assert provisioner_module._sandbox_url("abc123") == ("http://sandbox-abc123-svc.mdv-sit.svc.cluster.local:8080")
 
 
+@pytest.mark.parametrize(("raw", "expected"), [("", "cluster.local"), ("  K8s.Example.org. ", "k8s.example.org")])
+def test_cluster_domain_in_service_url(monkeypatch, provisioner_module, raw, expected):
+    monkeypatch.setenv("K8S_CLUSTER_DOMAIN", raw)
+    provisioner_module.SANDBOX_SERVICE_TYPE = "ClusterIP"
+    provisioner_module.K8S_CLUSTER_DOMAIN = provisioner_module._cluster_domain()
+    assert provisioner_module._sandbox_url("abc") == f"http://sandbox-abc-svc.{provisioner_module.K8S_NAMESPACE}.svc.{expected}:{provisioner_module.SANDBOX_CONTAINER_PORT}"
+
+
+@pytest.mark.parametrize("domain", [".", "bad..domain", "-bad.org", "example.org/path", "a" * 64, ".".join(["a" * 63] * 4)])
+def test_invalid_cluster_domain(monkeypatch, provisioner_module, domain):
+    monkeypatch.setenv("K8S_CLUSTER_DOMAIN", domain)
+    with pytest.raises(RuntimeError, match="K8S_CLUSTER_DOMAIN"):
+        provisioner_module._cluster_domain()
+
+
 @pytest.mark.asyncio
 async def test_auth_middleware(monkeypatch: pytest.MonkeyPatch, provisioner_module) -> None:
     """Verify the X-API-Key middleware: /health is open; /api/* requires a correct key."""
