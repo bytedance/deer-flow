@@ -89,7 +89,11 @@ Cases marked for real Compose run only when a `docker` CLI is installed.
   `wait-for-port-bash4.sh`. Older bash waits on each probe and arms a sleeper
   for the whole seconds still left. It signals the probe's process group only
   when that group is the probe's own and not the parent's, on the deadline and
-  on exit, INT, or TERM. The sleeper is killed by pid.
+  on exit, INT, or TERM. The sleeper is killed by pid. If a `make dev` port wait
+  stalls with no visible cause, check whether `DEER_FLOW_WAIT_PORT_DELAY_FIFO`
+  or `DEER_FLOW_WAIT_PORT_HOLD_FIFO` is set in the environment; these are
+  test-only hooks that change the wait's timing and blocking, and they must
+  stay unset in normal runs.
 
 ## Checks and analysis
 
