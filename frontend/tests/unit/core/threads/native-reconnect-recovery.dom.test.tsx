@@ -17,6 +17,8 @@ import { useThreadStream } from "@/core/threads/hooks";
 const clientMockState = rs.hoisted(() => ({
   getHistory: rs.fn(async () => [] as unknown[]),
   joinStream: rs.fn(),
+  cancel: rs.fn(),
+  stream: rs.fn(),
   listRuns: rs.fn(async () => [] as Run[]),
 }));
 
@@ -29,7 +31,8 @@ rs.mock("sonner", () => ({
 rs.mock("@/core/api", () => ({
   getAPIClient: () => ({
     runs: {
-      cancel: async () => undefined,
+      cancel: clientMockState.cancel,
+      stream: clientMockState.stream,
       joinStream: clientMockState.joinStream,
       list: clientMockState.listRuns,
     },
@@ -101,6 +104,9 @@ beforeEach(() => {
   clientMockState.listRuns.mockReset();
   clientMockState.listRuns.mockResolvedValue([ACTIVE_RUN]);
   clientMockState.joinStream.mockReset();
+  clientMockState.stream.mockReset();
+  clientMockState.cancel.mockReset();
+  clientMockState.cancel.mockResolvedValue(undefined);
   clientMockState.getHistory.mockReset();
   clientMockState.getHistory.mockResolvedValue([]);
   toastMockState.error.mockReset();
@@ -228,4 +234,90 @@ test("keeps a run finished when the page's onFinish listener throws", async () =
     listenerError,
   );
   unmount();
+});
+
+function streamGate() {
+  let resolve!: () => void;
+  const promise = new Promise<void>((done) => {
+    resolve = done;
+  });
+  return { promise, resolve };
+}
+
+test("an early stop cancels the submitted run once and allows the next send after it ends", async () => {
+  clientMockState.listRuns.mockResolvedValue([]);
+  const receipt = streamGate();
+  const terminal = streamGate();
+  clientMockState.stream.mockImplementationOnce(async function* (
+    threadId: string,
+    _assistant: string,
+    options: {
+      signal: AbortSignal;
+      onRunCreated: (meta: { thread_id: string; run_id: string }) => void;
+    },
+  ) {
+    await receipt.promise;
+    options.signal.throwIfAborted();
+    options.onRunCreated({ thread_id: threadId, run_id: "run-current" });
+    await terminal.promise;
+    yield { event: "values", data: { messages: [] } };
+  });
+  const chat = renderThread();
+  try {
+    await act(async () => {
+      await chat.result.current.sendMessage("thread-1", {
+        files: [],
+        text: "First",
+      });
+    });
+    await flushFrames();
+    expect(chat.result.current.thread.isLoading).toBe(true);
+    await act(async () => {
+      await chat.result.current.thread.stop();
+      await chat.result.current.thread.stop();
+    });
+    expect(clientMockState.cancel).not.toHaveBeenCalled();
+    act(receipt.resolve);
+    await flushFrames();
+    expect(clientMockState.cancel).toHaveBeenCalledTimes(1);
+    expect(clientMockState.cancel).toHaveBeenCalledWith(
+      "thread-1",
+      "run-current",
+      true,
+    );
+    expect(chat.result.current.thread.isLoading).toBe(true);
+    await act(async () => {
+      await chat.result.current.thread.stop();
+    });
+    expect(clientMockState.cancel).toHaveBeenCalledTimes(1);
+    act(terminal.resolve);
+    await flushFrames();
+    expect(chat.result.current.thread.isLoading).toBe(false);
+    expect(window.sessionStorage.getItem("lg:stream:thread-1")).toBeNull();
+
+    clientMockState.stream.mockImplementationOnce(async function* (
+      threadId: string,
+      _assistant: string,
+      options: {
+        onRunCreated: (meta: { thread_id: string; run_id: string }) => void;
+      },
+    ) {
+      options.onRunCreated({ thread_id: threadId, run_id: "run-next" });
+      yield { event: "values", data: { messages: [] } };
+    });
+    await act(async () => {
+      await chat.result.current.sendMessage("thread-1", {
+        files: [],
+        text: "Next",
+      });
+    });
+    await flushFrames();
+    expect(clientMockState.stream).toHaveBeenCalledTimes(2);
+    expect(clientMockState.cancel).toHaveBeenCalledTimes(1);
+    expect(chat.result.current.thread.error).toBeUndefined();
+  } finally {
+    receipt.resolve();
+    terminal.resolve();
+    chat.unmount();
+  }
 });

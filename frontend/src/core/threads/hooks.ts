@@ -2172,9 +2172,19 @@ function combineAbortSignals(
   return controller.signal;
 }
 
+type SubmittedStream = {
+  viewThreadId: string | null;
+  threadId: string | null;
+  runId?: string;
+  stopRequested: boolean;
+  cancelSent?: boolean;
+};
+
 function withUnmountAbortClient<T extends ReturnType<typeof getAPIClient>>(
   baseClient: T,
   getUnmountSignal: () => AbortSignal | undefined,
+  getViewThreadId: () => string | null,
+  submittedStream: { current: SubmittedStream | null },
 ): T {
   const runs = baseClient?.runs;
   if (
@@ -2201,15 +2211,29 @@ function withUnmountAbortClient<T extends ReturnType<typeof getAPIClient>>(
     }) as typeof runs.joinStream;
   }
   if (typeof runs.stream === "function") {
-    wrappedRuns.stream = ((
-      threadId: Parameters<typeof runs.stream>[0],
-      assistantId: Parameters<typeof runs.stream>[1],
-      payload?: Parameters<typeof runs.stream>[2],
-    ) =>
-      runs.stream(threadId, assistantId, {
-        ...payload,
-        signal: combineAbortSignals(payload?.signal, getUnmountSignal()),
-      })) as typeof runs.stream;
+    wrappedRuns.stream = async function* (threadId, assistantId, payload) {
+      const submission: SubmittedStream = {
+        viewThreadId: getViewThreadId(),
+        threadId,
+        stopRequested: false,
+      };
+      submittedStream.current = submission;
+      try {
+        yield* runs.stream(threadId, assistantId, {
+          ...payload,
+          signal: combineAbortSignals(payload?.signal, getUnmountSignal()),
+          onRunCreated(meta) {
+            submission.threadId = meta.thread_id ?? threadId;
+            submission.runId = meta.run_id;
+            payload?.onRunCreated?.(meta);
+          },
+        });
+      } finally {
+        if (submittedStream.current === submission) {
+          submittedStream.current = null;
+        }
+      }
+    } as typeof runs.stream;
   }
   const wrappedClient = Object.create(baseClient) as T;
   wrappedClient.runs = wrappedRuns;
@@ -2490,11 +2514,39 @@ export function useThreadStream({
       }
     };
   }, []);
+  const submittedStreamRef = useRef<SubmittedStream | null>(null);
   const baseClient = getAPIClient(isMock);
   const streamClient = useMemo(
     () =>
-      withUnmountAbortClient(baseClient, () => unmountAbortRef.current?.signal),
+      withUnmountAbortClient(
+        baseClient,
+        () => unmountAbortRef.current?.signal,
+        () => currentViewThreadIdRef.current,
+        submittedStreamRef,
+      ),
     [baseClient],
+  );
+
+  const cancelSubmittedStream = useCallback(
+    async (submission: SubmittedStream) => {
+      const { threadId, runId } = submission;
+      if (!threadId || !runId || submission.cancelSent) return;
+      submission.cancelSent = true;
+      try {
+        await stopThreadAndInvalidateCaches(
+          queryClient,
+          () => baseClient.runs.cancel(threadId, runId, true),
+          threadId,
+          isMock,
+        );
+      } catch (error) {
+        if (submittedStreamRef.current === submission) {
+          submission.cancelSent = false;
+          toast.error(getStreamErrorToastMessage(error, t));
+        }
+      }
+    },
+    [baseClient, isMock, queryClient, t],
   );
 
   const thread = useStream<AgentThreadState>({
@@ -2511,6 +2563,11 @@ export function useThreadStream({
     // Keep explicit: SDK types claim @default true, but runtime uses throttle ?? false.
     throttle: true,
     onCreated(meta) {
+      const submission = submittedStreamRef.current;
+      if (submission?.stopRequested && submission.runId === meta.run_id) {
+        // Keep listening until the stream reports that the run has ended.
+        void cancelSubmittedStream(submission);
+      }
       const pendingApproval = pendingApprovalSubmissionRef.current;
       const timedOutApproval = timedOutApprovalSubmissionRef.current;
       const acceptedRequestId =
@@ -3041,10 +3098,25 @@ export function useThreadStream({
   ]);
 
   const stopThread = useCallback(async () => {
+    const pendingApproval = pendingApprovalSubmissionRef.current;
+    const pendingReplay = pendingPreparedReplayRef.current;
     settlePendingApproval(false);
     const stoppedThreadId =
       threadIdRef.current ?? displayThreadId ?? threadId ?? null;
-    const pendingReplay = pendingPreparedReplayRef.current;
+    const submission = submittedStreamRef.current;
+    if (
+      !pendingApproval &&
+      !pendingReplay &&
+      submission &&
+      (submission.viewThreadId === currentViewThreadIdRef.current ||
+        submission.threadId === stoppedThreadId) &&
+      (!submission.runId || submission.stopRequested)
+    ) {
+      // SDK stop aborts the response that carries the only run ID for this send.
+      submission.stopRequested = true;
+      await cancelSubmittedStream(submission);
+      return;
+    }
     await stopThreadAndInvalidateCaches(
       queryClient,
       () =>
@@ -3060,6 +3132,7 @@ export function useThreadStream({
       clearPreparedReplayMasks(pendingReplay);
     }
   }, [
+    cancelSubmittedStream,
     clearPreparedReplayMasks,
     displayThreadId,
     knownActiveRunId,

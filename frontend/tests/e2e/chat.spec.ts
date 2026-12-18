@@ -12,6 +12,7 @@ import {
   handleRunStream,
   MOCK_THREAD_ID,
   mockLangGraphAPI,
+  runStreamThreadId,
 } from "./utils/mock-api";
 
 const RESEARCH_PROMPT =
@@ -1257,6 +1258,63 @@ test.describe("Chat workspace", () => {
     await textarea.fill("please /goal");
 
     await expect(page.getByRole("option", { name: /^\/goal / })).toBeHidden();
+  });
+
+  test("stopping before the run receipt still allows a follow-up and refresh", async ({
+    page,
+  }) => {
+    let releaseReceipt!: () => void;
+    const heldReceipt = new Promise<void>((resolve) => {
+      releaseReceipt = resolve;
+    });
+    const runId = "00000000-0000-0000-0000-000000000090";
+    let threadId: string | undefined;
+    let sends = 0;
+    const cancellations: URL[] = [];
+    await page.route("**/runs/*/cancel?*", async (route) => {
+      cancellations.push(new URL(route.request().url()));
+      await route.fulfill({ status: 204 });
+    });
+    await page.route("**/runs/stream", async (route) => {
+      if (++sends !== 1) return route.fallback();
+      threadId = runStreamThreadId(route);
+      await heldReceipt;
+      return route.fulfill({
+        status: 200,
+        contentType: "text/event-stream",
+        headers: {
+          "Content-Location": `/api/threads/${threadId}/runs/${runId}`,
+        },
+        body: "event: end\ndata: {}\n\n",
+      });
+    });
+    try {
+      await page.goto("/workspace/chats/new");
+      const composer = page.getByPlaceholder(/how can i assist you/i);
+      const send = page.getByRole("button", { name: "Send", exact: true });
+      await composer.fill("Stop the first turn");
+      await send.click();
+      await expect.poll(() => sends).toBe(1);
+      const stop = page.getByRole("button", { name: "Stop current task" });
+      await stop.click();
+      await expect(stop).toBeVisible();
+      releaseReceipt();
+      await expect.poll(() => cancellations.length).toBe(1);
+      expect(cancellations[0]?.pathname).toContain(
+        `/threads/${threadId}/runs/${runId}/cancel`,
+      );
+      expect(cancellations[0]?.searchParams.get("wait")).toBe("1");
+      await expect(stop).toBeHidden();
+      await composer.fill("Follow-up after stopping");
+      await send.click();
+      await expect(page.getByText("Hello from DeerFlow!")).toBeVisible();
+      await page.reload();
+      await expect(page.getByText("Hello from DeerFlow!")).toBeVisible();
+      expect(sends).toBe(2);
+      expect(cancellations).toHaveLength(1);
+    } finally {
+      releaseReceipt();
+    }
   });
 
   test("sending a message triggers API call and shows response", async ({
