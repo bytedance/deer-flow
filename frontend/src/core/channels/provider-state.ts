@@ -17,6 +17,14 @@ export function channelProviderName(
     : provider.display_name;
 }
 
+/** WeChat owns the QR endpoints. Older Gateways omit setup metadata. */
+export function providerUsesWechatQr(provider: ChannelProvider): boolean {
+  return (
+    provider.provider === "wechat" &&
+    (provider.setup_mode === undefined || provider.setup_mode === "wechat_qr")
+  );
+}
+
 export function channelConnectionLabel(connection: ChannelConnection): string {
   function identity(name?: string | null, id?: string | null) {
     if (!name) return id;

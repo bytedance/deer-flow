@@ -36,11 +36,13 @@ import {
   resolveArtifactURL,
 } from "@/core/artifacts/utils";
 import { useI18n } from "@/core/i18n/hooks";
+import { getToolCalls } from "@/core/messages/tool-calls";
 import { isErrorToolMessage } from "@/core/messages/tool-error";
 import { indexToolResults } from "@/core/messages/tool-result";
 import { formatTokenCount } from "@/core/messages/usage";
 import type { TokenDebugStep } from "@/core/messages/usage-model";
 import {
+  backgroundTaskReceiptOf,
   extractContentFromMessage,
   extractReasoningContentFromMessage,
   extractTextFromMessage,
@@ -104,6 +106,7 @@ interface MessageGroupProps {
   threadId?: string;
   toolArtifacts?: ArtifactEntry[];
   awaitingApproval?: boolean;
+  sidecarSurface?: boolean;
 }
 
 function MessageGroupComponent({
@@ -117,6 +120,7 @@ function MessageGroupComponent({
   threadId,
   toolArtifacts,
   awaitingApproval = false,
+  sidecarSurface = false,
 }: MessageGroupProps) {
   const { t } = useI18n();
   const markdownComponents = useMemo(
@@ -333,6 +337,7 @@ function MessageGroupComponent({
         isLast={options?.isLast}
         isLoading={isLoading}
         deferBrowserPreview={deferBrowserPreviews}
+        sidecarSurface={sidecarSurface}
         showDetails={showTokenDebugSummaries}
         tokenDebugStep={
           debugStep && !debugStep.sharedAttribution ? debugStep : undefined
@@ -390,7 +395,7 @@ function MessageGroupComponent({
       ? debugStepByMessageId.get(lastReasoningStep.messageId)
       : undefined;
 
-  const processingPanel = (
+  const processingPanel = steps.length > 0 && (
     <ChainOfThought
       className={cn("w-full gap-2 rounded-lg border p-0.5", className)}
       open={true}
@@ -546,6 +551,14 @@ function MessageGroupComponent({
     </ChainOfThought>
   );
 
+  if (
+    !awaitingApproval &&
+    !processingPanel &&
+    clarificationTextSteps.length === 0
+  ) {
+    return null;
+  }
+
   return (
     <>
       {awaitingApproval ? (
@@ -590,6 +603,7 @@ function areMessageGroupPropsEqual(
     previous.durationSeconds === next.durationSeconds &&
     Boolean(previous.isLoading) === Boolean(next.isLoading) &&
     Boolean(previous.awaitingApproval) === Boolean(next.awaitingApproval) &&
+    Boolean(previous.sidecarSurface) === Boolean(next.sidecarSurface) &&
     Boolean(previous.deferBrowserPreviews) ===
       Boolean(next.deferBrowserPreviews) &&
     Boolean(previous.showTokenDebugSummaries) ===
@@ -787,6 +801,7 @@ function ToolCall({
   isLast = false,
   isLoading = false,
   deferBrowserPreview = false,
+  sidecarSurface = false,
   tokenDebugStep,
   showDetails = false,
   resultMessage,
@@ -802,6 +817,7 @@ function ToolCall({
   isLast?: boolean;
   isLoading?: boolean;
   deferBrowserPreview?: boolean;
+  sidecarSurface?: boolean;
   tokenDebugStep?: TokenDebugStep;
   showDetails?: boolean;
   resultMessage?: Extract<Message, { type: "tool" }>;
@@ -849,6 +865,7 @@ function ToolCall({
       })
     : null;
   const autoOpenArtifactUrl =
+    !sidecarSurface &&
     isLoading &&
     isLast &&
     autoOpen &&
@@ -1380,6 +1397,7 @@ function convertToSteps(
         };
         steps.push(step);
       }
+      const toolCalls = getToolCalls(message);
       const content = extractContentFromMessage(message);
       if (content) {
         steps.push({
@@ -1387,12 +1405,12 @@ function convertToSteps(
           messageId: message.id,
           type: "assistantText",
           content,
-          isClarificationContext: message.tool_calls?.some(
+          isClarificationContext: toolCalls.some(
             (toolCall) => toolCall.name === "ask_clarification",
           ),
         });
       }
-      for (const tool_call of message.tool_calls ?? []) {
+      for (const tool_call of toolCalls) {
         if (tool_call.name === "task") {
           continue;
         }
@@ -1405,15 +1423,19 @@ function convertToSteps(
           messageId: message.id,
           type: "toolCall",
           name: tool_call.name,
-          // Persisted or mid-stream tool calls can omit args (or send null);
-          // every ToolCall branch reads them, so normalize once here.
-          args: tool_call.args ?? {},
+          args: tool_call.args,
         };
         const toolCallId = tool_call.id;
         if (toolCallId) {
           const occurrence = `${messageIndex}:${toolCallId}`;
           const toolCallResult = toolCallResults.get(occurrence);
           step.resultMessage = resultMessages.get(occurrence);
+          if (
+            step.resultMessage &&
+            backgroundTaskReceiptOf(step.resultMessage)
+          ) {
+            continue;
+          }
           // Generic details preserve received text; specialized tools retain their parsing.
           if (toolCallResult && getToolCallKind(tool_call.name) !== "generic") {
             try {

@@ -16,6 +16,7 @@ import hashlib
 import logging
 import re
 import uuid
+from collections import Counter
 from collections.abc import Mapping
 from copy import deepcopy
 from datetime import UTC, datetime
@@ -63,6 +64,7 @@ from app.gateway.conversation_reader import (
 )
 from app.gateway.deps import get_current_user, get_feedback_repo, get_run_event_store, get_run_manager, get_run_store, get_stream_bridge
 from app.gateway.internal_auth import INTERNAL_SYSTEM_ROLE, get_trusted_internal_owner_user_id
+from app.gateway.mention_edits import ends_mention_label, iter_mention_starts
 from app.gateway.pagination import trim_run_message_page
 from app.gateway.run_inputs import RunInputRequest, change_run_input, list_thread_inputs, submit_http_run_input
 from app.gateway.run_models import RunCreateRequest
@@ -78,11 +80,13 @@ from app.gateway.services import (
 from app.gateway.sse_headers import sse_response_headers
 from app.gateway.tool_approvals import ApprovalResponseBody, answer_approval, list_approvals, revoke_approval_grants
 from app.gateway.utils import sanitize_log_param
+from app.gateway.worker_reference_edits import AmbiguousWorkerMentions, EditWorkerReference, resolve_edit_worker_references
 from deerflow.agents.human_input import extract_unanswered_human_input_request, read_human_input_response
 from deerflow.agents.middlewares.dynamic_context_middleware import strip_injected_user_message_id_suffix
 from deerflow.authz.sandbox_authz import safe_app_config_async
 from deerflow.config.paths import get_paths, make_safe_user_id
 from deerflow.constants import DELIVERY_PRESENTATION_TOOL_NAMES
+from deerflow.coordination_references import MAX_WORKER_REFERENCES
 from deerflow.knowledge_scope import KNOWLEDGE_SCOPE_KEY
 from deerflow.runtime import CancelOutcome, ConflictError, RunManager, RunRecord, RunStatus, ThreadOperationKind
 from deerflow.runtime.goal import is_active_goal
@@ -92,7 +96,7 @@ from deerflow.runtime.secret_context import redact_config_secrets, redact_metada
 from deerflow.runtime.user_context import get_effective_user_id
 from deerflow.sandbox.exceptions import SandboxAuthorizationError
 from deerflow.utils.llm_text import strip_leading_think_blocks
-from deerflow.utils.messages import ORIGINAL_USER_CONTENT_KEY, get_original_user_content_text, message_to_text
+from deerflow.utils.messages import ORIGINAL_USER_CONTENT_KEY, get_original_user_content_text, message_to_text, prompt_block_text, replace_content_blocks_text, resolve_original_user_content
 from deerflow.utils.thread_id import ThreadId
 from deerflow.workspace_changes import get_workspace_changes_response
 
@@ -256,8 +260,8 @@ def compute_run_durations(runs) -> dict[str, int]:
             try:
                 created = datetime.fromisoformat(r.created_at.replace("Z", "+00:00"))
                 updated = datetime.fromisoformat(r.updated_at.replace("Z", "+00:00"))
-                # Note: updated_at - created_at represents the row's total lifetime,
-                # which can slightly overshoot the actual AI turn end if the row is mutated later.
+                # Duration includes admission time. The store preserves the last
+                # lifecycle timestamp across evidence and queued input updates.
                 durations[r.run_id] = int((updated - created).total_seconds())
             except Exception:
                 logger.warning("Failed to parse timestamps for run %s", r.run_id, exc_info=True)
@@ -345,6 +349,7 @@ class RegeneratePrepareResponse(BaseModel):
 class EditRegeneratePrepareRequest(BaseModel):
     human_message_id: str = Field(..., min_length=1, description="Source human message id to edit and rerun")
     replacement_text: str = Field(..., min_length=1, description="Replacement user-visible text")
+    worker_references: list[EditWorkerReference] | None = Field(default=None, max_length=MAX_WORKER_REFERENCES)
 
 
 class EditRegeneratePrepareResponse(RegeneratePrepareResponse):
@@ -404,10 +409,36 @@ class ThreadTokenUsageCallerBreakdown(BaseModel):
     middleware: int = 0
 
 
+class ThreadContextUsageBreakdown(BaseModel):
+    """Approximate composition of the last model request, by source.
+
+    Counts only: percentages are relative to ``context_window`` when the model
+    declares one, and the frontend derives the per-category share when it does
+    not. ``percentage``/``remaining_tokens`` are null in that case.
+    """
+
+    total_tokens: int = 0
+    percentage: float | None = None
+    remaining_tokens: int | None = None
+    system_prompt_tokens: int = 0
+    builtin_tools_tokens: int = 0
+    mcp_tools_tokens: int = 0
+    skill_body_tokens: int = 0
+    memory_tokens: int = 0
+    task_state_tokens: int = 0
+    other_injection_tokens: int = 0
+    conversation_tokens: int = 0
+    tool_result_tokens: int = 0
+    model_name: str | None = None
+    context_window: int | None = None
+    captured_at: str | None = None
+
+
 class ThreadContextUsage(BaseModel):
     token_count: int = 0
     max_context_tokens: int | None = None
     percentage: float | None = None
+    breakdown: ThreadContextUsageBreakdown | None = None
 
 
 class ThreadTokenUsageResponse(BaseModel):
@@ -641,9 +672,27 @@ def _checkpoint_response(checkpoint_tuple: Any) -> dict[str, Any]:
     }
 
 
+def _replay_source(message: Any) -> tuple[Any, str]:
+    """Resolve the checkpoint content and original editable text together."""
+    return resolve_original_user_content(_message_content(message), _message_additional_kwargs(message).get(ORIGINAL_USER_CONTENT_KEY))
+
+
+def _replay_content(content: Any, text: str) -> list:
+    if not isinstance(content, list):
+        return [{"type": "text", "text": text}]
+    if get_original_user_content_text(content) != text:
+        content = replace_content_blocks_text(content, text)
+    blocks = deepcopy(content)
+    # Send provider text aliases back through the graph as canonical text.
+    for block in blocks:
+        if isinstance(block, dict) and prompt_block_text(block) is not None:
+            block["type"] = "text"
+    return blocks
+
+
 def _clean_human_message_for_regenerate(message: Any) -> dict[str, Any]:
     additional_kwargs = _message_additional_kwargs(message)
-    content = get_original_user_content_text(_message_content(message), additional_kwargs)
+    content, text = _replay_source(message)
     additional_kwargs.pop(ORIGINAL_USER_CONTENT_KEY, None)
     # Conversation attachments and their display chips belong to each send.
     additional_kwargs.pop("conversation_references", None)
@@ -656,7 +705,7 @@ def _clean_human_message_for_regenerate(message: Any) -> dict[str, Any]:
 
     clean_message: dict[str, Any] = {
         "type": "human",
-        "content": [{"type": "text", "text": content}],
+        "content": _replay_content(content, text),
         "additional_kwargs": additional_kwargs,
     }
     # Replay the id the client originally sent. The dynamic-context reminder
@@ -673,23 +722,85 @@ def _clean_human_message_for_regenerate(message: Any) -> dict[str, Any]:
     return clean_message
 
 
+def _mentioned_labels(text: str, labels: list[str]) -> Counter[str]:
+    """Count the "@label" spans in text, matching the longest label first.
+
+    Like restoreReferenceLabels in the composer, each span counts once, so
+    "@Alice Chen" is not also a mention of "Alice".
+    """
+    found: Counter[str] = Counter()
+    position = 0
+    for at, opening in iter_mention_starts(text):
+        if at - len(opening) < position:
+            continue
+        for label in labels:
+            end = at + 1 + len(label)
+            if text.startswith(label, at + 1) and ends_mention_label(text, end, opening):
+                found[label] += 1
+                position = end
+                break
+    return found
+
+
+def _edited_mention_metadata(source_kwargs: dict[str, Any], source_text: str, replacement_text: str) -> dict[str, Any]:
+    """Keep the @ selections whose "@label" text survived the edit.
+
+    The composer sends each @ selection as metadata and replaces its token
+    with readable "@label" text, which is what the edit box shows. Deleting
+    that text is how a user drops the selection.
+
+    Selections that share a label, such as two members both shown as
+    "Release / Alice", cannot be told apart in plain text. They are kept only
+    while the edited text still has every "@label" the source text had;
+    otherwise all of them are dropped rather than guessing which one stays.
+    """
+    skills = source_kwargs.get("skill_references")
+    mentions = source_kwargs.get("extension_mentions")
+    selections = [("skill_references", name, name) for name in (skills if isinstance(skills, list) else []) if isinstance(name, str) and name]
+    selections += [("extension_mentions", item["label"], item) for item in (mentions if isinstance(mentions, list) else []) if isinstance(item, Mapping) and isinstance(item.get("label"), str) and item["label"]]
+    if not selections:
+        return {}
+    shared = Counter(label for _, label, _ in selections)
+    labels = sorted(shared, key=len, reverse=True)
+    before = _mentioned_labels(source_text, labels)
+    after = _mentioned_labels(replacement_text, labels)
+    kept: dict[str, Any] = {}
+    for key, label, value in selections:
+        if after[label] and (shared[label] == 1 or after[label] >= max(before[label], shared[label])):
+            kept.setdefault(key, []).append(deepcopy(value))
+    return kept
+
+
 def _clean_human_message_for_edit(
     message: Any,
     *,
     replacement_id: str,
+    content: list,
     replacement_text: str,
-    preserve_unchanged_context: bool,
+    edited_text: str,
+    preserve_unchanged_context: bool = False,
+    worker_references: list[EditWorkerReference] | None = None,
 ) -> dict[str, Any]:
     source_kwargs = _message_additional_kwargs(message)
     context_keys = ("files", "referenced_message_contexts")
     if preserve_unchanged_context:
         context_keys += ("skill_references", "extension_mentions", KNOWLEDGE_SCOPE_KEY)
     additional_kwargs = {key: deepcopy(source_kwargs[key]) for key in context_keys if key in source_kwargs}
+    if not preserve_unchanged_context:
+        additional_kwargs.update(_edited_mention_metadata(source_kwargs, _message_text(message), edited_text))
+
+    _, original_text = _replay_source(message)
+    try:
+        kept = resolve_edit_worker_references(source_kwargs.get("worker_references"), original_text, replacement_text, worker_references, replay_text=edited_text)
+    except AmbiguousWorkerMentions as exc:
+        raise HTTPException(status_code=409, detail="Edited worker mentions are ambiguous; reselect the referenced workers before rerunning.") from exc
+    if kept:
+        additional_kwargs["worker_references"] = kept
 
     clean_message: dict[str, Any] = {
         "type": "human",
         "id": replacement_id,
-        "content": [{"type": "text", "text": replacement_text}],
+        "content": content,
         "additional_kwargs": additional_kwargs,
     }
     name = _message_name(message)
@@ -1098,6 +1209,8 @@ async def _prepare_edit_regenerate_payload(
     human_message_id: str,
     replacement_text: str,
     request: Request,
+    *,
+    worker_references: list[EditWorkerReference] | None = None,
 ) -> EditRegeneratePrepareResponse:
     normalized_text = replacement_text.strip()
     if not normalized_text:
@@ -1143,6 +1256,20 @@ async def _prepare_edit_regenerate_payload(
         checkpoint_message_ids = [message_id for message in messages[latest_human_index:] if (message_id := _message_id(message))]
         source_message_ids = list(dict.fromkeys([*checkpoint_message_ids, source_ai_id]))
 
+    replacement_human_message_id = str(uuid.uuid4())
+    source_content, original_text = _replay_source(source_human)
+    is_unchanged_text = original_text.strip() == normalized_text
+    replay_text = original_text if is_unchanged_text and isinstance(source_content, list) else normalized_text
+    replacement = _clean_human_message_for_edit(
+        source_human,
+        replacement_id=replacement_human_message_id,
+        content=_replay_content(source_content, replay_text),
+        replacement_text=replacement_text,
+        edited_text=replay_text,
+        preserve_unchanged_context=is_unchanged_text,
+        worker_references=worker_references,
+    )
+
     base_checkpoint_tuple = await _find_base_checkpoint_before_human(
         thread_id,
         human_message_id,
@@ -1153,7 +1280,6 @@ async def _prepare_edit_regenerate_payload(
         target_run_id = await _find_target_run_id(thread_id, source_ai_id, source_ai, source_human, request)
     source_record = await _require_terminal_source_run(thread_id, target_run_id, request)
     checkpoint = _checkpoint_response(base_checkpoint_tuple)
-    replacement_human_message_id = str(uuid.uuid4())
     source_metadata = getattr(source_record, "metadata", None) or {}
     existing_group_id = source_metadata.get("edit_version_group_id") if isinstance(source_metadata, dict) else None
     # Reserved for future edit-chain grouping across repeated edits of the same
@@ -1168,17 +1294,7 @@ async def _prepare_edit_regenerate_payload(
         "edit_message_id": replacement_human_message_id,
         "edit_version_group_id": edit_version_group_id,
     }
-    is_unchanged_text = get_original_user_content_text(_message_content(source_human), _message_additional_kwargs(source_human)).strip() == normalized_text
-    edit_input: dict[str, Any] = {
-        "messages": [
-            _clean_human_message_for_edit(
-                source_human,
-                replacement_id=replacement_human_message_id,
-                replacement_text=normalized_text,
-                preserve_unchanged_context=is_unchanged_text,
-            )
-        ]
-    }
+    edit_input: dict[str, Any] = {"messages": [replacement]}
     base_values = base_checkpoint_tuple.values if isinstance(getattr(base_checkpoint_tuple, "values", None), dict) else {}
     latest_values = latest_checkpoint.values if isinstance(latest_checkpoint.values, dict) else {}
     latest_title = latest_values.get("title")
@@ -1221,7 +1337,7 @@ async def prepare_edit_regenerate_run(
     request: Request,
 ) -> EditRegeneratePrepareResponse:
     """Prepare input and checkpoint for editing then rerunning the latest user turn."""
-    return await _prepare_edit_regenerate_payload(thread_id, body.human_message_id, body.replacement_text, request)
+    return await _prepare_edit_regenerate_payload(thread_id, body.human_message_id, body.replacement_text, request, worker_references=body.worker_references)
 
 
 @router.post("/{thread_id}/runs", response_model=RunResponse)

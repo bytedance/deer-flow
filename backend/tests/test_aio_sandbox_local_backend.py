@@ -174,6 +174,7 @@ def test_restricted_network_requires_docker_engine_28(monkeypatch):
     ("operating_system", "expected"),
     [
         ('"Docker Desktop"', True),
+        ('"OrbStack"', False),
         ('"Ubuntu 24.04.3 LTS"', False),
     ],
 )
@@ -342,11 +343,15 @@ def test_open_create_labels_sandbox_identity_and_mode(monkeypatch):
 
     backend.create(thread_id="thread", sandbox_id="labelled-open")
 
-    assert captured["labels"] == {
+    labels = captured["labels"]
+    # The per-start token identifies this exact start to a later reconcile.
+    start_token = labels.pop("deerflow.start_token")
+    assert labels == {
         "deerflow.sandbox_id": "labelled-open",
         "deerflow.role": "sandbox",
         "deerflow.network_mode": "open",
     }
+    assert len(start_token) == 32
 
 
 def test_create_internal_network_isolates_both_gateway_families_and_labels_policy(monkeypatch):
@@ -684,7 +689,7 @@ def test_resolve_docker_bind_host_follows_host_gateway_mapping_for_dood(monkeypa
     monkeypatch.delenv("DEER_FLOW_SANDBOX_BIND_HOST", raising=False)
     monkeypatch.setenv("DEER_FLOW_SANDBOX_HOST", "host.docker.internal")
     monkeypatch.setattr(
-        "deerflow.community.aio_sandbox.local_backend._docker_server_is_desktop",
+        "deerflow.community.aio_sandbox.local_backend._docker_server_uses_loopback_bind",
         lambda: False,
     )
     monkeypatch.setattr(
@@ -721,6 +726,41 @@ def test_resolve_docker_bind_host_uses_loopback_on_docker_desktop(monkeypatch, s
     assert _resolve_docker_bind_host() == "127.0.0.1"
 
 
+def test_resolve_docker_bind_host_uses_loopback_on_orbstack(monkeypatch):
+    """OrbStack binds host.docker.internal to 127.0.0.1 while restricted mode keeps synthetic DNS disabled."""
+    monkeypatch.delenv("DEER_FLOW_SANDBOX_BIND_HOST", raising=False)
+    monkeypatch.setenv("DEER_FLOW_SANDBOX_HOST", "host.docker.internal")
+
+    def fake_run(cmd, **_kwargs):
+        if cmd[:2] == ["docker", "info"]:
+            return SimpleNamespace(stdout='"OrbStack"\n', stderr="", returncode=0)
+        if cmd[:2] == ["docker", "version"]:
+            return SimpleNamespace(stdout="28.0.0\n", stderr="", returncode=0)
+        raise AssertionError(f"unexpected subprocess command: {cmd}")
+
+    monkeypatch.setattr("subprocess.run", fake_run)
+    monkeypatch.setattr(
+        "deerflow.community.aio_sandbox.local_backend._resolve_sandbox_host_address",
+        lambda host: "0.250.250.254",
+    )
+    monkeypatch.setattr(LocalContainerBackend, "_detect_runtime", lambda self: "docker")
+
+    _docker_server_is_desktop.cache_clear()
+    try:
+        assert _resolve_docker_bind_host() == "127.0.0.1"
+        backend = LocalContainerBackend(
+            image="sandbox:latest",
+            base_port=8080,
+            container_prefix="sandbox",
+            config_mounts=[],
+            environment={},
+            network_config={"mode": "restricted"},
+        )
+        assert backend._allow_synthetic_dns is False
+    finally:
+        _docker_server_is_desktop.cache_clear()
+
+
 def test_resolve_docker_bind_host_preserves_custom_host_on_docker_desktop(monkeypatch):
     """Custom non-loopback sandbox host on Docker Desktop binds the resolved address."""
     monkeypatch.delenv("DEER_FLOW_SANDBOX_BIND_HOST", raising=False)
@@ -754,7 +794,7 @@ def test_resolve_docker_bind_host_brackets_ipv6_host_gateway(monkeypatch):
     monkeypatch.delenv("DEER_FLOW_SANDBOX_BIND_HOST", raising=False)
     monkeypatch.setenv("DEER_FLOW_SANDBOX_HOST", "host.docker.internal")
     monkeypatch.setattr(
-        "deerflow.community.aio_sandbox.local_backend._docker_server_is_desktop",
+        "deerflow.community.aio_sandbox.local_backend._docker_server_uses_loopback_bind",
         lambda: False,
     )
     monkeypatch.setattr(
@@ -810,7 +850,7 @@ def test_resolve_docker_bind_host_uses_discovered_bridge_gateway_when_resolution
     monkeypatch.delenv("DEER_FLOW_SANDBOX_BIND_HOST", raising=False)
     monkeypatch.setenv("DEER_FLOW_SANDBOX_HOST", "host.docker.internal")
     monkeypatch.setattr(
-        "deerflow.community.aio_sandbox.local_backend._docker_server_is_desktop",
+        "deerflow.community.aio_sandbox.local_backend._docker_server_uses_loopback_bind",
         lambda: False,
     )
     monkeypatch.setattr(
@@ -829,7 +869,7 @@ def test_resolve_docker_bind_host_falls_back_to_static_bridge_gateway(monkeypatc
     monkeypatch.delenv("DEER_FLOW_SANDBOX_BIND_HOST", raising=False)
     monkeypatch.setenv("DEER_FLOW_SANDBOX_HOST", "host.docker.internal")
     monkeypatch.setattr(
-        "deerflow.community.aio_sandbox.local_backend._docker_server_is_desktop",
+        "deerflow.community.aio_sandbox.local_backend._docker_server_uses_loopback_bind",
         lambda: False,
     )
     monkeypatch.setattr(
@@ -1815,6 +1855,86 @@ def test_deny_pending_network_policy_events_uses_atomic_proxy_command(monkeypatc
     assert backend.deny_pending_network_policy_events("existing") is True
     proxy_name, _ = backend._resource_names("existing")
     assert commands == [["docker", "exec", proxy_name, "python", "/tmp/deerflow-network-proxy.py", "deny-pending"]]
+
+
+def test_network_policy_helpers_route_through_proxy_commands(monkeypatch):
+    backend = _restricted_backend()
+    commands: list[list[str]] = []
+    responses = iter(
+        [
+            SimpleNamespace(stdout=json.dumps([{"request_id": "req-1"}, "ignored"]), stderr="", returncode=0),
+            SimpleNamespace(stdout="", stderr="", returncode=0),
+            SimpleNamespace(stdout="", stderr="", returncode=0),
+        ]
+    )
+
+    def fake_run(cmd, **_kwargs):
+        commands.append(cmd)
+        return next(responses)
+
+    monkeypatch.setattr("subprocess.run", fake_run)
+
+    assert backend.consume_network_policy_events("existing") == [{"request_id": "req-1"}]
+    assert backend.deny_pending_network_policy_events("existing") is True
+    assert backend.decide_network_policy_request("existing", "req-1", "allow_temporary") is True
+
+    proxy_name, _ = backend._resource_names("existing")
+    script = "/tmp/deerflow-network-proxy.py"
+    assert commands == [
+        ["docker", "exec", proxy_name, "python", script, "pending"],
+        ["docker", "exec", proxy_name, "python", script, "deny-pending"],
+        ["docker", "exec", proxy_name, "python", script, "decide", "req-1", "allow_temporary", "--ttl", "300"],
+    ]
+
+
+@pytest.mark.parametrize(
+    "failure_factory",
+    [
+        lambda cmd: subprocess.TimeoutExpired(cmd=cmd, timeout=10),
+        lambda cmd: FileNotFoundError("docker"),
+        lambda cmd: OSError("docker daemon unavailable"),
+        lambda cmd: ValueError("embedded null byte"),
+    ],
+    ids=["timeout-expired", "file-not-found", "os-error", "invalid-argument"],
+)
+def test_network_policy_helpers_degrade_when_docker_exec_fails(monkeypatch, caplog, failure_factory):
+    backend = _restricted_backend()
+    calls: list[list[str]] = []
+    raised: list[BaseException] = []
+    script = "/tmp/deerflow-network-proxy.py"
+
+    def fake_run(cmd, **_kwargs):
+        calls.append(cmd)
+        error = failure_factory(cmd)
+        raised.append(error)
+        raise error
+
+    def proxy_args(cmd: list[str]) -> list[str]:
+        return cmd[cmd.index(script) + 1 :]
+
+    monkeypatch.setattr("subprocess.run", fake_run)
+
+    with caplog.at_level(logging.WARNING, logger="deerflow.community.aio_sandbox.local_backend"):
+        assert backend.consume_network_policy_events("existing") == []
+        assert backend.deny_pending_network_policy_events("existing") is False
+        assert backend.decide_network_policy_request("existing", "request-secret", "allow_temporary") is False
+
+    assert [proxy_args(call) for call in calls] == [
+        ["pending"],
+        ["deny-pending"],
+        ["decide", "request-secret", "allow_temporary", "--ttl", "300"],
+    ]
+    warnings = [record for record in caplog.records if record.name == "deerflow.community.aio_sandbox.local_backend" and record.levelno == logging.WARNING]
+    assert len(warnings) == len(calls)
+    # TimeoutExpired carries the full command line, including the request id,
+    # so the fixture is adversarial: the warning must not echo the arguments.
+    assert "request-secret" in calls[2]
+    assert "--ttl" in calls[2]
+    if isinstance(raised[2], subprocess.TimeoutExpired):
+        assert "request-secret" in str(raised[2])
+        assert "--ttl" in str(raised[2])
+    assert "request-secret" not in caplog.text
+    assert "--ttl" not in caplog.text
 
 
 def test_is_container_running_false_on_apple_container_not_found(monkeypatch):
@@ -3531,7 +3651,10 @@ def test_restricted_network_proxy_enforces_and_approves_real_traffic(monkeypatch
         direct = sandbox_fetch("https://example.com/", use_proxy=False)
         assert direct.returncode != 0
     finally:
-        backend._cleanup_restricted_resources(sandbox_id)
+        # This test builds the sidecar set by hand, so it has no start token to
+        # authorize the rollback's gated stop; stop its own container directly.
+        backend._stop_container(container_name)
+        backend._cleanup_restricted_resources(sandbox_id, stop_sandbox=False)
         release_port(port)
 
 

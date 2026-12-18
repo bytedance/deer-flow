@@ -29,7 +29,7 @@ from app.channels.service import ChannelService
 from app.channels.store import JsonChannelStore
 from deerflow import reflection
 from deerflow.persistence.base import Base
-from deerflow.persistence.channel_leases import ChannelLeaseRow, SqlChannelLeaseRepository, db_now
+from deerflow.persistence.channel_leases import ChannelLeaseRow, SqlChannelLeaseRepository
 
 pytestmark = pytest.mark.asyncio
 
@@ -422,33 +422,95 @@ async def test_an_active_lease_without_a_database_refuses_to_build(monkeypatch):
         _make_leadership(ChannelLeaderLeaseConfig(enabled=True), owner_id=None)
 
 
-async def test_a_crashed_holder_is_replaced_within_one_lease_period(engine, tmp_path):
+@pytest.mark.parametrize("initial_acquire_timeout", [None, "before_commit", "after_commit"])
+async def test_a_crashed_holder_is_replaced_within_one_lease_period(engine, tmp_path, monkeypatch, initial_acquire_timeout):
     """End to end with the real supervision loop: the holder dies without releasing (kill -9)."""
-    a = _service(engine, "A", tmp_path, channels={"telegram": {"enabled": True}}, lease_seconds=3, grace_seconds=1, supervise=True)
-    b = _service(engine, "B", tmp_path, channels={"telegram": {"enabled": True}}, lease_seconds=3, grace_seconds=1, supervise=True)
-    await a.start()
-    await b.start()
+    started = {owner: asyncio.Event() for owner in ("A", "B")}
+
+    class ObservedTransport(FakeTransport):
+        async def start(self):
+            await super().start()
+            if self.is_running:
+                started[self.config["bot_token"]].set()
+
+    monkeypatch.setattr(reflection, "resolve_class", lambda *_args, **_kwargs: ObservedTransport)
+    repo = _repo(engine)
+    stalled_response = asyncio.Event()
+    acquire_cancelled = asyncio.Event()
+    if initial_acquire_timeout is not None:
+        acquire = repo.acquire
+        first_call = True
+
+        async def stall_first_acquire(*args, **kwargs):
+            nonlocal first_call
+            if not first_call:
+                return await acquire(*args, **kwargs)
+            if initial_acquire_timeout == "after_commit":
+                await acquire(*args, **kwargs)
+            first_call = False
+            try:
+                await stalled_response.wait()
+            finally:
+                acquire_cancelled.set()
+
+        monkeypatch.setattr(repo, "acquire", stall_first_acquire)
+
+    renewed = asyncio.Event()
+    renew = repo.renew
+    renewal_count = 0
+
+    async def observe_renewal(*args, **kwargs):
+        nonlocal renewal_count
+        confirmed = await renew(*args, **kwargs)
+        if confirmed:
+            renewal_count += 1
+            if renewal_count >= 2:
+                renewed.set()
+        return confirmed
+
+    monkeypatch.setattr(repo, "renew", observe_renewal)
+    peer_repo = _repo(engine)
+    peer_acquire = peer_repo.acquire
+    takeover_times: list[float] = []
+
+    async def observe_takeover(*args, **kwargs):
+        grant = await peer_acquire(*args, **kwargs)
+        if grant is not None:
+            takeover_times.append(grant.lease_expires_at - kwargs["ttl_seconds"])
+        return grant
+
+    monkeypatch.setattr(peer_repo, "acquire", observe_takeover)
+    a = _service(engine, "A", tmp_path, repo=repo, channels={"telegram": {"enabled": True, "bot_token": "A"}}, lease_seconds=3, grace_seconds=1, supervise=True)
+    b = _service(engine, "B", tmp_path, repo=peer_repo, channels={"telegram": {"enabled": True, "bot_token": "B"}}, lease_seconds=3, grace_seconds=1, supervise=True)
     try:
+        await a.start()
+        # start() may defer an unconfirmed acquisition to the real supervisor.
+        # Establish the holder before introducing its peer, even on a busy CI host.
+        await asyncio.wait_for(started["A"].wait(), timeout=10)
+        if initial_acquire_timeout is not None:
+            assert acquire_cancelled.is_set()
+        await b.start()
         assert "telegram" in _running(a) and "telegram" not in b._channels
-        await asyncio.sleep(1.5)  # several renewals: B must not take a live lease
+        await asyncio.wait_for(renewed.wait(), timeout=10)
         assert "telegram" not in b._channels
 
         # Crash A: its loop stops renewing and nothing is released.
         await a._stop_supervisor()
-        crashed_at = time.monotonic()
-        deadline = crashed_at + 3 + 1 + 3  # lease + grace + slack for B's tick and the SQLite round trips
-        while "telegram" not in _running(b) and time.monotonic() < deadline:
-            await asyncio.sleep(0.1)
+        last_lease = await _lease(engine, "telegram")
+        assert last_lease.owner_id == "A"
+        # Lease + grace + slack for B's tick and the SQLite round trips.
+        await asyncio.wait_for(started["B"].wait(), timeout=3 + 1 + 3)
         assert "telegram" in _running(b)
-        async with engine.connect() as conn:
-            # The takeover respected the grace period on the database clock.
-            row = (await conn.execute(sa.select(ChannelLeaseRow.owner_id, ChannelLeaseRow.epoch, db_now("sqlite")).where(ChannelLeaseRow.provider == "telegram"))).one()
-        assert (row.owner_id, row.epoch) == ("B", 2)
-        assert time.monotonic() - crashed_at >= 1.0
+        row = await _lease(engine, "telegram")
+        assert row.owner_id == "B" and row.epoch > last_lease.epoch
+        # Use the grant's database timestamp, not a later read after takeover.
+        assert takeover_times[0] >= last_lease.lease_expires_at + 1
     finally:
-        a._running = False
-        a._channels.clear()
-        await b.stop()
+        stalled_response.set()
+        try:
+            await a.stop()
+        finally:
+            await b.stop()
 
 
 async def test_start_channel_service_threads_the_lease_settings(monkeypatch):

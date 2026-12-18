@@ -218,6 +218,45 @@ class TestConsoleRuns:
 
 
 class TestConsoleUsage:
+    @pytest.mark.parametrize(
+        ("today", "at", "offset", "local_day", "in_week"),
+        [
+            ("2026-11-06", "2026-10-31T04:30:00Z", -300, "2026-10-31", True),
+            ("2026-03-13", "2026-03-07T04:30:00Z", -240, "2026-03-06", False),
+        ],
+    )
+    def test_local_days_across_dst(self, client, session_factory, monkeypatch, today, at, offset, local_day, in_week):
+        _FrozenDatetime._frozen = datetime.fromisoformat(f"{today}T12:00:00Z")
+        spent = datetime.fromisoformat(at)
+        monkeypatch.setattr(console, "get_current_user", AsyncMock(return_value="user-c"))
+
+        async def insert_run():
+            async with session_factory() as session:
+                session.add(RunRow(run_id="dst", thread_id="t3", user_id="user-c", status="success", total_tokens=1200, created_at=spent, updated_at=spent))
+                await session.commit()
+
+        asyncio.run(insert_run())
+        _insert_user_c_item(session_factory, {"total_tokens": 50}, model_name="gpt-x", completed_at=spent, updated_at=spent)
+        params = {"timezone": "America/New_York", "tz_offset_minutes": offset}
+        week = client.get("/api/console/usage", params={**params, "days": 7}).json()
+        assert week["total_tokens"] == (1250 if in_week else 0)
+        month = client.get("/api/console/usage", params={**params, "days": 30}).json()
+        assert [(d["date"], d["total_tokens"]) for d in month["days"] if d["total_tokens"]] == [(local_day, 1250)]
+
+        legacy = client.get("/api/console/usage", params={"days": 30, "tz_offset_minutes": offset}).json()
+        fixed_day = (spent + timedelta(minutes=offset)).date().isoformat()
+        assert next(d for d in legacy["days"] if d["date"] == fixed_day)["total_tokens"] == 1250
+
+    def test_invalid_timezone(self, client):
+        assert client.get("/api/console/usage", params={"timezone": "Invalid/Zone"}).status_code == 422
+
+    def test_timezone_length_limit(self, client):
+        response = client.get("/api/console/usage", params={"timezone": "x" * 129})
+        assert response.status_code == 422
+        error = response.json()["detail"][0]
+        assert error["loc"] == ["query", "timezone"]
+        assert error["ctx"]["max_length"] == 128
+
     def test_daily_buckets_and_model_breakdown(self, client):
         resp = client.get("/api/console/usage", params={"days": 14})
         assert resp.status_code == 200
@@ -505,6 +544,47 @@ class TestPricing:
         assert usage["total_cost"] is None
         runs = client.get("/api/console/runs").json()
         assert all(r["cost"] is None for r in runs["runs"])
+
+    def test_dated_snapshot_bucket_is_priced_at_its_alias(self, session_factory, monkeypatch, client):
+        # OpenAI answers a `gpt-4o` request with `model: gpt-4o-2024-08-06`, and
+        # the journal buckets usage under that reported id. Pricing is keyed by
+        # the configured alias, so the snapshot bucket must fall back to it.
+        config = _priced_config(cache_hit_price=None)
+        config.models.append(SimpleNamespace(name="gpt-4o", model="gpt-4o", pricing={"currency": "CNY", "input_per_million": 2.5, "output_per_million": 10}))
+        monkeypatch.setattr(console, "get_app_config", lambda: config)
+        _insert_usage_row(
+            session_factory,
+            "r-snapshot",
+            {
+                "gpt-4o-2024-08-06": {"input_tokens": 1000, "output_tokens": 500, "total_tokens": 1500},
+                "minimax-m2": {"input_tokens": 800, "output_tokens": 400, "total_tokens": 1200},
+            },
+        )
+        gpt_cost = 1000 * 2.5e-6 + 500 * 10e-6
+        runs = client.get("/api/console/runs", params={"limit": 50}).json()
+        row = next(r for r in runs["runs"] if r["run_id"] == "r-snapshot")
+        assert row["cost"] == pytest.approx(gpt_cost + _R1_COST_UNCACHED)
+        usage = client.get("/api/console/usage").json()
+        assert usage["by_model"]["gpt-4o-2024-08-06"]["cost"] == pytest.approx(gpt_cost)
+
+    @pytest.mark.parametrize(
+        "model, expected",
+        [
+            ("gpt-4o", "gpt-4o"),
+            ("gpt-4o-2024-08-06", "gpt-4o"),
+            ("GPT-4o-2024-08-06", "gpt-4o"),
+            ("gpt-4o-mini-2024-07-18", "gpt-4o-mini"),
+            ("claude-sonnet-4-5-20250929", "claude-sonnet-4-5"),
+            ("gpt-4o-2024-05-13", "gpt-4o-2024-05-13"),  # an explicitly priced snapshot keeps its own price
+            ("o1-2024-12-17", None),
+            ("doubao-seed-1-8-251228", None),
+            ("", None),
+            (None, None),
+        ],
+    )
+    def test_lookup_pricing_falls_back_from_dated_snapshot_to_alias(self, model, expected):
+        pricing = {name: console._ModelPricing(index + 1.0, 1.0, "USD") for index, name in enumerate(("gpt-4o", "gpt-4o-mini", "claude-sonnet-4-5", "gpt-4o-2024-05-13"))}
+        assert console._lookup_pricing(pricing, model) == (pricing[expected] if expected else None)
 
 
 class TestUserScoping:
