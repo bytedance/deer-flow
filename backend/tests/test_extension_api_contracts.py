@@ -579,6 +579,9 @@ def test_registry_double_records_document_converters_only_when_asked():
         converters.document_converter("demo", [".rtf"], str)
     with pytest.raises(ValueError, match=r"\.hwpx.*already"):
         converters.document_converter("other", [".odt", ".hwpx"], str)
+    # As the host does: an install test must not pass what loading refuses.
+    with pytest.raises(ValueError, match="'twice' lists a suffix twice"):
+        converters.document_converter("twice", [".odt", ".odt"], str)
     assert list(registry.document_converters) == ["demo"]
 
 

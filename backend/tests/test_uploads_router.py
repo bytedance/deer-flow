@@ -2418,6 +2418,43 @@ def test_upload_files_converts_a_suffix_registered_by_an_extension(tmp_path, loa
     assert [file.markdown_file for file in result.files] == [None, None]
 
 
+def _converter_cancelled_by_its_own_operation(path):
+    raise asyncio.CancelledError
+
+
+def _converter_that_fails(path):
+    raise RuntimeError("damaged document")
+
+
+@pytest.mark.parametrize("convert", [_converter_that_fails, _converter_cancelled_by_its_own_operation])
+def test_upload_keeps_the_original_when_an_extension_converter_fails(tmp_path, load_document_converter, convert):
+    """A converter's own cancellation is a failed conversion, not a cancelled upload."""
+    thread_uploads_dir = tmp_path / "uploads"
+    thread_uploads_dir.mkdir(parents=True)
+    load_document_converter(convert)
+
+    with (
+        patch.object(uploads, "get_uploads_dir", return_value=thread_uploads_dir),
+        patch.object(uploads, "ensure_uploads_dir", return_value=thread_uploads_dir),
+        patch.object(uploads, "get_sandbox_provider", return_value=_mounted_provider()),
+        patch.object(uploads, "_auto_convert_documents_enabled", return_value=True),
+    ):
+        result = asyncio.run(
+            call_unwrapped(
+                uploads.upload_files,
+                "thread-local",
+                request=MagicMock(),
+                files=[UploadFile(filename="report.hwp", file=BytesIO(b"hangul")), UploadFile(filename="notes.txt", file=BytesIO(b"plain"))],
+                config=SimpleNamespace(),
+            )
+        )
+
+    assert result.success is True
+    assert [(file.filename, file.markdown_file) for file in result.files] == [("report.hwp", None), ("notes.txt", None)]
+    assert (thread_uploads_dir / "report.hwp").read_bytes() == b"hangul"
+    assert sorted(path.name for path in thread_uploads_dir.iterdir()) == ["notes.txt", "report.hwp"]
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("staged_with_converter", [True, False])
 async def test_queued_upload_survives_a_converter_installed_or_removed_before_publish(tmp_path, monkeypatch, load_document_converter, staged_with_converter):

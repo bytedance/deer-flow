@@ -665,3 +665,53 @@ def test_failed_extension_conversion_returns_none_and_writes_nothing(tmp_path, l
     source.write_bytes(b"hwp bytes")
     assert asyncio.run(convert_file_to_markdown(source)) is None
     assert not (tmp_path / "report.md").exists()
+
+
+def _cancelled_converter(path):
+    raise asyncio.CancelledError("the converter's own request was cancelled")
+
+
+def test_cancellation_raised_by_the_converter_itself_is_a_failed_conversion(tmp_path, load_document_converter, caplog):
+    """Nobody cancelled the caller, so its upload must go on without a companion."""
+    load_document_converter(_cancelled_converter)
+    source = tmp_path / "report.hwp"
+    source.write_bytes(b"hwp bytes")
+
+    async def scenario():
+        task = asyncio.current_task()
+        result = await convert_file_to_markdown(source)
+        return result, task.cancelling()
+
+    with caplog.at_level("ERROR", logger="deerflow.utils.file_conversion"):
+        assert asyncio.run(scenario()) == (None, 0)
+    assert not (tmp_path / "report.md").exists()
+    assert "cancelled by its own operation" in caplog.text
+
+
+def test_cancelling_the_caller_still_cancels_a_conversion_by_an_extension(tmp_path, load_document_converter):
+    """The caller's cancellation arrives once the converter has finished reading."""
+    started, release, finished = threading.Event(), threading.Event(), threading.Event()
+
+    def convert(path):
+        started.set()
+        release.wait(timeout=10)
+        finished.set()
+        return "# Converted"
+
+    load_document_converter(convert)
+    source = tmp_path / "report.hwp"
+    source.write_bytes(b"hwp bytes")
+
+    async def scenario():
+        task = asyncio.create_task(convert_file_to_markdown(source))
+        assert await asyncio.to_thread(started.wait, 10), "the converter never started"
+        task.cancel()
+        release.set()
+        try:
+            await task
+        except asyncio.CancelledError:
+            return finished.is_set()
+        return "not-cancelled"
+
+    assert asyncio.run(scenario()) is True
+    assert not (tmp_path / "report.md").exists()

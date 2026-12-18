@@ -74,7 +74,13 @@ def is_convertible_suffix(suffix: str) -> bool:
 
 def _convert_with_extension(file_path: Path, source: str, name: str, convert: "DocumentConverter") -> str:
     """Run an extension's converter; it bounds its own time and memory."""
-    text = convert(file_path)
+    try:
+        text = convert(file_path)
+    except asyncio.CancelledError as exc:
+        # The converter's own work was cancelled. A caller's cancellation reaches
+        # the await in convert_file_to_markdown, never this worker thread, so this
+        # is a failed conversion and must not end the upload as a cancellation.
+        raise RuntimeError(f"Document converter {name!r} from extension {source} was cancelled by its own operation") from exc
     if not isinstance(text, str):
         raise TypeError(f"Document converter {name!r} from extension {source} returned {type(text).__name__}, not text")
     return text

@@ -27,6 +27,8 @@ class _RecordingConverters:
     def document_converter(self, name: str, suffixes: Sequence[str], convert: DocumentConverter) -> None:
         if name in self._converters:
             raise ValueError(f"Duplicate document converter name {name!r}")
+        if len(set(suffixes)) != len(suffixes):
+            raise ValueError(f"Document converter {name!r} lists a suffix twice")
         taken = {suffix for claimed, _ in self._converters.values() for suffix in claimed}
         if repeated := sorted(taken.intersection(suffixes)):
             raise ValueError(f"Document suffix {repeated[0]!r} already has a converter")

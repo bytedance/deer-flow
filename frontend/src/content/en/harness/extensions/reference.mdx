@@ -358,7 +358,7 @@ def install(registry, config):
 - a name or suffix another converter already registered. The message names that converter and its extension.
 - a `convert` that is not a synchronous callable.
 
-A registered suffix is then treated like a built-in one: with `uploads.auto_convert_documents: true`, thread uploads, queued attachments and project documents with that suffix get a Markdown companion. Suffixes are matched without regard to case.
+A registered suffix is then treated like a built-in one: with `uploads.auto_convert_documents: true`, thread uploads, queued attachments and project documents with that suffix get a Markdown companion. The embedded `DeerFlowClient` converts DeerFlow's own formats whatever the setting is, and a registered suffix only when it is on. Suffixes are matched without regard to case.
 
 ### `DocumentConverter`
 
@@ -367,11 +367,11 @@ A registered suffix is then treated like a built-in one: with `uploads.auto_conv
 - **Synchronous.** The host calls it from a worker thread, and some callers start a new event loop for each file. State shared between calls must not belong to one event loop.
 - **Calls can overlap.** Several uploads can be converted at the same time.
 - **The converter limits its own time and memory.** The host cannot stop a running conversion and waits for it even after the request is cancelled.
-- **Failure is an exception.** The upload is kept without a Markdown companion. Returning anything other than `str` counts as a failure.
+- **Failure is an exception.** The upload is kept without a Markdown companion. Returning anything other than `str` counts as a failure, and so does an `asyncio.CancelledError` the converter raises from its own work: it does not cancel the upload.
 
 The document comes from the user. Parse it defensively, and prefer a separate process for formats with complex parsers.
 
-With `TestRegistry(document_converters=True)`, inspect `registry.document_converters[name]`, a `(suffixes, convert)` pair, after installation. The double rejects a repeated name or suffix. It does not check suffix syntax or the suffixes a host converts itself, and it never calls the converter.
+With `TestRegistry(document_converters=True)`, inspect `registry.document_converters[name]`, a `(suffixes, convert)` pair, after installation. The double rejects a repeated name and a repeated suffix, inside one registration or across two. It does not check suffix syntax or the suffixes a host converts itself, and it never calls the converter.
 
 ## Run evidence
 
