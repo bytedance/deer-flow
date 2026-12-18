@@ -1,15 +1,12 @@
 """Keep worker identities attached to their mentions during edit replay."""
 
-import re
 from typing import Annotated, Any, Self
-from unicodedata import category
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
+from app.gateway.mention_edits import ends_mention_label, iter_mention_starts
 from deerflow.coordination_references import MAX_WORKER_MENTION_SPANS, Span, read_worker_mention_spans, read_worker_references, utf16_offsets
 from deerflow.coordination_runtime import MAX_WORKER_TITLE_LENGTH
-
-_MENTION_AT = re.compile(r"(?:^|(?<=[\s（(，,。:：]))([*_~`]*)@")
 
 
 class WorkerMentionSpan(BaseModel):
@@ -45,24 +42,16 @@ def _with_spans(ref: dict, spans: list[Span], offsets: list[int]) -> dict:
     return result
 
 
-def _continues_label(text: str, end: int) -> bool:
-    return end < len(text) and (text[end] in "_-" or category(text[end])[0] in "LMN")
-
-
 def _scan_mentions(text: str, titles: list[str]) -> dict[str, list[Span]]:
     matches: dict[str, list[Span]] = {title: [] for title in titles}
     labels = [(title, f"@{title}") for title in sorted(titles, key=len, reverse=True) if title]
     cursor = 0
-    for match in _MENTION_AT.finditer(text):
-        start = match.end() - 1
+    for start, opening in iter_mention_starts(text):
         if start < cursor:
             continue
-        closing = match[1][::-1]
         for title, label in labels:
             end = start + len(label)
-            if not text.startswith(label, start):
-                continue
-            if _continues_label(text, end) and (not closing or not text.startswith(closing, end) or _continues_label(text, end + len(closing))):
+            if not text.startswith(label, start) or not ends_mention_label(text, end, opening):
                 continue
             matches[title].append((start, end))
             cursor = end

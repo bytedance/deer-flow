@@ -69,7 +69,7 @@ async def test_input_migration_preserves_existing_runs_on_upgrade_and_rollback(t
 
 
 @pytest_asyncio.fixture(params=["memory", "sqlite"])
-async def input_store(request, tmp_path):
+async def input_store(request, tmp_path, run_lease_clock):
     engine = None
     if request.param == "memory":
         store = MemoryRunStore()
@@ -78,7 +78,7 @@ async def input_store(request, tmp_path):
         async with engine.begin() as connection:
             await connection.run_sync(Base.metadata.create_all)
         store = RunRepository(async_sessionmaker(engine, expire_on_commit=False))
-    await store.put("run", thread_id="thread", user_id=USER_ID, status="running", owner_worker_id="worker", lease_expires_at=(datetime.now(UTC) + timedelta(minutes=5)).isoformat())
+    await store.put("run", thread_id="thread", user_id=USER_ID, status="running", owner_worker_id="worker", lease_expires_at=(run_lease_clock.current + timedelta(minutes=5)).isoformat())
     yield store
     if engine is not None:
         await engine.dispose()
@@ -312,11 +312,19 @@ async def test_dispatch_and_remove_serialize_and_recovery_retains_the_same_key(i
 
 
 @pytest.mark.asyncio
-async def test_attachment_publication_failure_ignores_a_late_dispatch_receipt(input_store):
+async def test_attachment_publication_failure_ignores_a_late_dispatch_receipt(run_lease_clock, input_store):
     inputs = RunInputs(input_store, "run", USER_ID, "worker")
     await inputs.reopen()
     await inputs.submit("q", "Read this attachment", "queue", attachment_stage={"id": "a" * 32, "files": []})
+    await inputs.submit("cancel", "Remove this request", "queue")
+    run_lease_clock.current += timedelta(seconds=35)
     await input_store.update_status("run", "success")
+    finished_at = run_lease_clock.current.isoformat()
+    completed = await input_store.get("run", user_id=USER_ID)
+    assert completed["updated_at"] == finished_at
+    assert run_lease_clock.current - datetime.fromisoformat(completed["created_at"]) == timedelta(seconds=35)
+    run_lease_clock.current += timedelta(hours=2)
+    assert (await inputs.cancel("cancel"))["status"] == "cancelled"
     await inputs.claim("q")
 
     await inputs.publication_failed("q", "failed-run", attempt=0)
@@ -346,6 +354,7 @@ async def test_attachment_publication_failure_ignores_a_late_dispatch_receipt(in
     retry = await inputs.claim("q", retry=True)
     assert retry["run_id"] == "next-run"
     assert retry["attachment_stage"]["published"] is True
+    assert (await input_store.get("run", user_id=USER_ID))["updated_at"] == finished_at
 
 
 @pytest.mark.asyncio
