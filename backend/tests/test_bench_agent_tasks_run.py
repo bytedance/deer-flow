@@ -4515,13 +4515,18 @@ def test_a_refusal_never_passes_on_control_characters_or_a_grade_that_core_refus
         assert cli_main(["report", str(run)]) == 2
         refused = capsys.readouterr()
         assert "no archive index names it" in refused.err and not _commands_in(refused.out + refused.err)
-        # Whether the run can be graded is for the restored history to say: a run without records cannot.
-        assert "Restore index.json" in refused.err and "grade RUN" not in refused.err
+        # What the run allows is for the restored history to say. A grade is illegal for a run without records,
+        # and an archive report without a grade ID would append a failed event.
+        assert "Restore index.json" in refused.err and "grade RUN" not in refused.err and "--archive" not in refused.err
         # The ordinary grade still meets the refusal of core, and nothing of the evidence changes.
         assert cli_main(["grade", str(run)]) == 2
         assert "--archive ROOT" in capsys.readouterr().err
     assert before == {path: path.read_bytes() for path in run.rglob("*") if path.is_file()}
+    # With the index back, the report that the hint asks for lists the choices and appends no event.
     (root / "index.json").write_text(entries, encoding="utf-8")
+    archive = {path: path.read_bytes() for path in root.rglob("*") if path.is_file()}
+    assert cli_main(["report", str(run)]) == 2
+    assert [command[0] for command in _commands_in(capsys.readouterr().err)] and archive == {path: path.read_bytes() for path in root.rglob("*") if path.is_file()}
 
 
 def test_a_closed_stdout_leaves_the_exit_status_to_the_stage_in_json_and_markdown(tmp_path: Path, monkeypatch, capsys):

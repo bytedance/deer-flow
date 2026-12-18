@@ -198,8 +198,7 @@ def report(args: argparse.Namespace) -> int:
     if not (out / GRADES_FILE).is_file():
         if _frozen_by_a_batch(out):
             return _refuse(
-                f"{out} holds evidence that an archive batch froze, and no archive index names it. Restore index.json of its archive, "
-                "then ask again with --archive ROOT: the restored history says what the run allows. An ordinary grade or report does not write into this evidence."
+                f"{out} holds evidence that an archive batch froze, and no archive index names it. Restore index.json of its archive, then run this report again: with the index back it lists what the run allows, and it writes nothing."
             )
         return _refuse(f"{out} has no {GRADES_FILE}. Grade the trials first.", f"grade {shlex.quote(str(out))}")
     machine = args.json or args.markdown

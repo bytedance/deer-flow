@@ -365,8 +365,9 @@ An ordinary directory that merely has the shape `DIR/runs/ID` beside some
 redirects `grade` and `report` to their archive form. Evidence that a batch
 froze stays refused by the ordinary commands when its index is gone or
 damaged, and no command is offered. Where the run has no `grades.jsonl`,
-`report` says that the index must be restored first; the restored history
-then says whether the run can be graded. The archive admits one writer. Keep it local and trusted. Digest
+`report` says that the index must be restored first. The same ordinary
+`report`, repeated after that, lists what the restored history allows and
+writes nothing. The archive admits one writer. Keep it local and trusted. Digest
 checks detect drift and provide no protection against an operator replacing
 the entire archive. The original flat commands continue to use their
 original output layout.
