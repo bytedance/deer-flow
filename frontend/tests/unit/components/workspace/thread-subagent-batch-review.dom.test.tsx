@@ -375,7 +375,7 @@ describe("cached batch items", () => {
 
     failed.resolve(unavailable("Page unavailable"));
     expect((await screen.findByRole("alert")).textContent).toContain(
-      "Page unavailable",
+      enUS.subagentBatches.moreItemsFailed + ": Page unavailable",
     );
     expect(screen.getByText("record-0")).toBeDefined();
     const retry = screen.getByRole("button", { name: enUS.common.loadMore });
@@ -396,6 +396,36 @@ describe("cached batch items", () => {
     expect(
       screen.queryByRole("button", { name: enUS.common.loadMore }),
     ).toBeNull();
+  });
+
+  it("does not relabel a previous failure while switching request direction", async () => {
+    const refresh = pendingPage();
+    const next = pendingPage();
+    fetchItemPage
+      .mockReturnValueOnce(Response.json(rows.slice(0, 100)))
+      .mockReturnValueOnce(unavailable("Page unavailable"))
+      .mockReturnValueOnce(refresh.promise)
+      .mockReturnValueOnce(next.promise);
+    const t = await openItems();
+    const more = await screen.findByRole("button", {
+      name: enUS.common.loadMore,
+    });
+    fireEvent.click(more);
+    await screen.findByText(t.moreItemsFailed + ": Page unavailable");
+
+    act(() => {
+      void clients[0]!.refetchQueries({ queryKey: itemsKey, exact: true });
+    });
+    await waitFor(() => expect(screen.queryByRole("alert")).toBeNull());
+    refresh.resolve(unavailable("Refresh unavailable"));
+    await screen.findByText(t.refreshFailed + ": Refresh unavailable");
+
+    fireEvent.click(more);
+    await waitFor(() => expect(more).toHaveProperty("disabled", true));
+    await waitFor(() => expect(screen.queryByRole("alert")).toBeNull());
+    next.resolve(Response.json(rows.slice(100)));
+    await screen.findByText("record-100");
+    expect(screen.getByText("record-0")).toBeDefined();
   });
 
   it("keeps Load more disabled during a pause refresh that interrupts pagination", async () => {
@@ -452,7 +482,7 @@ describe("cached batch items", () => {
     expect(within(dialog).getByText("First captured excerpt")).toBeDefined();
     fireEvent.click(within(dialog).getByRole("button", { name: "Close" }));
     expect((await screen.findByRole("alert")).textContent).toContain(
-      "Refresh failed",
+      t.refreshFailed + ": Refresh failed",
     );
     expect(screen.getByText(compactItem.item_key)).toBeDefined();
     expect(
@@ -469,7 +499,7 @@ describe("cached batch items", () => {
     fetchItemPage.mockReturnValueOnce(unavailable("Empty page refresh failed"));
     await refreshItems();
     expect((await screen.findByRole("alert")).textContent).toContain(
-      "Empty page refresh failed",
+      enUS.subagentBatches.refreshFailed + ": Empty page refresh failed",
     );
     expect(
       screen.queryByRole("button", { name: enUS.common.loadMore }),
@@ -479,7 +509,9 @@ describe("cached batch items", () => {
   it("shows the full error when the first page fails", async () => {
     fetchItemPage.mockReturnValueOnce(unavailable("First page unavailable"));
     const t = await openItems();
-    await screen.findByText(t.itemsFailed + ": First page unavailable");
+    expect((await screen.findByRole("alert")).textContent).toContain(
+      t.itemsFailed + ": First page unavailable",
+    );
     expect(screen.queryByRole("button", { name: t.viewResult })).toBeNull();
     expect(
       screen.queryByRole("button", { name: enUS.common.loadMore }),

@@ -1156,6 +1156,8 @@ export const enUS: Translations = {
     viewItems: "View items",
     hideItems: "Hide items",
     itemsFailed: "Couldn't load batch items",
+    moreItemsFailed: "Couldn't load more batch items",
+    refreshFailed: "Couldn't refresh batch items",
     progress: (completed, total) => `${completed} of ${total} finished`,
     limits: (live, running) => `Live ${live} · running ${running}`,
     status: {

@@ -317,7 +317,7 @@ function BatchItems({
   }
   if (query.isError && !query.data) {
     return (
-      <div className="text-destructive mt-3 border-t pt-3 text-xs">
+      <div role="alert" className="text-destructive mt-3 border-t pt-3 text-xs">
         {t.subagentBatches.itemsFailed}: {query.error.message}
       </div>
     );
@@ -336,9 +336,12 @@ function BatchItems({
           onRetry={() => retry.mutate(item.id)}
         />
       ))}
-      {query.isError && (
+      {query.isError && query.fetchStatus === "idle" && (
         <p role="alert" className="text-destructive text-sm">
-          {t.subagentBatches.itemsFailed}: {query.error.message}
+          {query.isFetchNextPageError
+            ? t.subagentBatches.moreItemsFailed
+            : t.subagentBatches.refreshFailed}
+          : {query.error.message}
         </p>
       )}
       {query.hasNextPage && (
