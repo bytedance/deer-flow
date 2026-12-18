@@ -20,6 +20,7 @@ import argparse
 import json
 import os
 import re
+import shutil
 import signal
 import subprocess
 import tempfile
@@ -118,20 +119,24 @@ def validate_result(result: object) -> None:
 
 
 def is_rate_limited(events: TextIO) -> bool:
-    # Only Codex's terminal failure event carries the provider error. Stderr
-    # can include a copy of the snapshot, including a PR numbered 429.
-    message = ""
+    # Structured turn failures carry the provider error. Stderr can include
+    # a copy of the snapshot, including a PR numbered 429.
     for line in events:
         try:
             event = json.loads(line)
         except (ValueError, RecursionError):
             continue
-        if isinstance(event, dict) and event.get("type") == "turn.failed":
-            error = event.get("error")
-            message = error.get("message") if isinstance(error, dict) else ""
-    if not isinstance(message, str):
-        return False
+        if not isinstance(event, dict) or event.get("type") != "turn.failed":
+            continue
+        error = event.get("error")
+        if isinstance(error, dict):
+            message = error.get("message")
+            if isinstance(message, str) and _is_rate_limit_message(message):
+                return True
+    return False
 
+
+def _is_rate_limit_message(message: str) -> bool:
     status = re.match(
         r"\s*(?:unexpected status|api error|http(?: status)?)\s+(\d{3})\b",
         message,
@@ -181,6 +186,12 @@ def analyze(snapshot: dict, timeout: int) -> tuple[str, dict | str]:
     # Pass the snapshot as text and keep unrelated ambient credentials out of
     # the Codex process. Saved login state is available via HOME or CODEX_HOME.
     env = {key: value for key, value in os.environ.items() if key in CODEX_ENV_KEYS}
+    # Resolve before changing cwd, including npm's codex.cmd via Windows PATHEXT.
+    launcher = shutil.which("codex", path=env.get("PATH", ""))
+    if launcher is None:
+        return "unavailable", "Codex CLI was not found"
+    command = str(Path(launcher).absolute())
+
     with (
         tempfile.TemporaryDirectory(prefix="deerflow-pr-triage-") as directory,
         tempfile.TemporaryFile(mode="w+b") as prompt,
@@ -196,9 +207,11 @@ def analyze(snapshot: dict, timeout: int) -> tuple[str, dict | str]:
         )
         prompt.seek(0)
         try:
+            # The batch launcher gets fixed file names relative to cwd. The
+            # snapshot stays on stdin, and the temp path is not a shell argument.
             process = subprocess.Popen(
                 [
-                    "codex",
+                    command,
                     "-a",
                     "never",
                     "--disable",
@@ -213,9 +226,9 @@ def analyze(snapshot: dict, timeout: int) -> tuple[str, dict | str]:
                     "--ephemeral",
                     "--json",
                     "--output-schema",
-                    str(schema_path),
+                    schema_path.name,
                     "-o",
-                    str(result_path),
+                    result_path.name,
                     "-",
                 ],
                 cwd=directory,

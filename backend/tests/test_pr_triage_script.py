@@ -36,13 +36,14 @@ AMBIENT_CREDENTIALS = {
 }
 
 
-@skipUnless(os.name == "posix", "POSIX fake CLI executable required")
 class TestPrTriageScript(TestCase):
     def test_entry_points(self):
         cases = (
             ("ok", "completed", 0),
             ("clean_env", "completed", 0),
             ("quota", "rate_limited", 1),
+            ("quota_before_bad_request", "rate_limited", 1),
+            ("quota_before_malformed_failure", "rate_limited", 1),
             ("failure", "failed", 1),
             ("echoed_snapshot", "failed", 1),
             ("invalid", "invalid_output", 1),
@@ -71,6 +72,23 @@ class TestPrTriageScript(TestCase):
         self.assertIn("--timeout must be positive", run.stderr)
         self.assertEqual(run.stdout, "")
 
+    def test_resolves_relative_path_before_changing_directory(self):
+        with tempfile.TemporaryDirectory(prefix="deerflow triage ") as directory:
+            root = Path(directory)
+            self._write_inputs(root, f"p.write_text({json.dumps(RESULT)!r}, encoding='utf-8')")
+            run = subprocess.run(
+                self._command(root, "5"),
+                cwd=root,
+                env={**self._environment(root), "PATH": "."},
+                capture_output=True,
+                text=True,
+                timeout=8,
+                check=False,
+            )
+            self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+            self.assertEqual(json.loads(run.stdout)["analysis"], RESULT)
+
+    @skipUnless(os.name == "posix", "POSIX FIFO and process group required")
     def test_timeout_stops_launcher_child(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -111,12 +129,15 @@ class TestPrTriageScript(TestCase):
             "type": "turn.failed",
             "error": {"message": "unexpected status 400: PR #429"},
         }
+        malformed_failure = {"type": "turn.failed", "error": "unknown"}
         valid_result = f"p.write_text({json.dumps(RESULT)!r}, encoding='utf-8')"
         result_json = json.dumps(RESULT)
         cases = {
             "ok": valid_result,
             "clean_env": f"assert not ({set(AMBIENT_CREDENTIALS)!r} & os.environ.keys()); assert os.environ['CODEX_HOME']; {valid_result}",
             "quota": f"if '--json' not in sys.argv:\n    sys.exit(2)\nprint({json.dumps(quota)!r}); sys.exit(1)",
+            "quota_before_bad_request": f"print({json.dumps(quota)!r}); print({json.dumps(bad_request)!r}); sys.exit(1)",
+            "quota_before_malformed_failure": f"print({json.dumps(quota)!r}); print({json.dumps(malformed_failure)!r}); sys.exit(1)",
             "failure": "sys.stderr.write('provider failure SENSITIVE-MARKER'); sys.exit(7)",
             "echoed_snapshot": f"sys.stderr.write(prompt); print({json.dumps(bad_request)!r}); sys.exit(1)",
             "invalid": "p.write_text('{}', encoding='utf-8')",
@@ -147,7 +168,7 @@ class TestPrTriageScript(TestCase):
         (root / "snapshot.json").write_text(json.dumps(snapshot), encoding="utf-8")
         if fake_body is None:
             return
-        fake = root / "codex"
+        fake = root / ("fake_codex.py" if os.name == "nt" else "codex")
         fake.write_text(
             f"#!{sys.executable}\n"
             "import os, subprocess, sys, time\n"
@@ -161,7 +182,13 @@ class TestPrTriageScript(TestCase):
             "p = Path(sys.argv[sys.argv.index('-o') + 1])\n" + fake_body + "\n",
             encoding="utf-8",
         )
-        fake.chmod(0o700)
+        if os.name == "nt":
+            (root / "codex.cmd").write_text(
+                f'@echo off\n"{sys.executable}" "%~dp0{fake.name}" %*\n',
+                encoding="mbcs",
+            )
+        else:
+            fake.chmod(0o700)
 
     def _command(self, root, timeout):
         script = root / SCRIPT.name
