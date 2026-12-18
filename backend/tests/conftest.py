@@ -128,6 +128,22 @@ def provisioner_module():
             sys.modules[spec.name] = previous_module
 
 
+@pytest.fixture
+def isolated_extensions_config(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """Keep each test's extensions file and last-known-good cache together."""
+    from deerflow.config.extensions_config import reset_extensions_config
+
+    path = tmp_path / "extensions_config.json"
+    path.write_text("{}", encoding="utf-8", newline="\n")
+    monkeypatch.setenv("DEER_FLOW_EXTENSIONS_CONFIG_PATH", str(path))
+    # Restoring the environment alone leaves the last loaded middleware cached.
+    reset_extensions_config()
+    try:
+        yield path
+    finally:
+        reset_extensions_config()
+
+
 # ---------------------------------------------------------------------------
 # Auto-set user context for every test unless marked no_auto_user
 # ---------------------------------------------------------------------------
