@@ -3766,10 +3766,13 @@ def test_compaction_checks_summary_receipts_without_counting_chunks_as_passes(tm
     assert trial_module._summary_journal_gap([start, error, terminal], progress)
     journal.ai("summary", caller="middleware:summarize")
     reply = journal.events[-1]
-    journal.middleware("summarize", action="summary_result", hook="before_model")
+    journal.middleware("summarize", name="DeerFlowSummarizationMiddleware", action="summary_result", hook="before_model")
     result = journal.events[-1]
     assert trial_module._summary_journal_gap([start, reply, result, terminal], progress)
-    reply["content"]["response_metadata"]["scripted_summary"] = {"output_sha256": canonical_hash("summary")}
+    receipt = {"input_sha256": canonical_hash("prompt"), "output_sha256": canonical_hash("different"), "markers": {}}
+    reply["content"]["response_metadata"]["scripted_summary"] = receipt
+    assert trial_module._summary_journal_gap([start, reply, result, terminal], progress)
+    receipt["output_sha256"] = canonical_hash("summary")
     assert trial_module._summary_journal_gap([start, reply, terminal], progress)
     assert trial_module._summary_journal_gap([start, reply, reply, result, terminal], progress) is None
     result["content"]["changes"]["llm_call_skipped"] = True
