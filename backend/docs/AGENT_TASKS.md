@@ -362,7 +362,9 @@ and the exit status is that of the stages.
 
 An ordinary directory that merely has the shape `DIR/runs/ID` beside some
 `index.json` is not an archived run. Only an index that names the design
-redirects `grade` and `report` to their archive form. The archive admits one writer. Keep it local and trusted. Digest
+redirects `grade` and `report` to their archive form. Evidence that a batch
+froze stays refused by the ordinary commands when its index is gone or
+damaged: the output then points to the index and offers no command. The archive admits one writer. Keep it local and trusted. Digest
 checks detect drift and provide no protection against an operator replacing
 the entire archive. The original flat commands continue to use their
 original output layout.
