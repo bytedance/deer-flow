@@ -26,7 +26,7 @@ HOOKS_BOUNDED_BY_SHUTDOWN_HOOK_TIMEOUT: tuple[str, ...] = (
     "scheduled task service stop",
     "subagent batch service stop",
     "browser session close",
-    "MCP session pool close",
+    "MCP session pool and computer session close",
 )
 
 

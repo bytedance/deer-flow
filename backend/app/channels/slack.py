@@ -507,7 +507,7 @@ class SlackChannel(Channel):
                 scheduled = self._submit_threadsafe_coroutine(
                     self._bind_connection_from_connect_code(
                         event=event,
-                        team_id=str(team_id or ""),
+                        team_id=team_id,
                         code=connect_code,
                     ),
                     self._loop,
@@ -820,34 +820,34 @@ class SlackChannel(Channel):
             workspace_id=workspace_id,
         )
 
-    async def _bind_connection_from_connect_code(self, *, event: dict, team_id: str, code: str) -> bool:
+    async def _bind_connection_from_connect_code(self, *, event: dict, team_id: str | None, code: str) -> bool:
         if self._connection_repo is None or not code:
             return False
 
-        channel_id = str(event.get("channel") or "")
-        thread_ts = str(event.get("thread_ts") or event.get("ts") or "")
-        state = await self._connection_repo.consume_oauth_state(provider="slack", state=code)
-        if state is None:
-            await self._post_connection_reply(channel_id, await self._connect_reply_text("invalid_code"), thread_ts)
+        channel_id = event.get("channel")
+        if not isinstance(channel_id, str) or not channel_id:
+            return True
+        user_id = event.get("user")
+        message_ts = event.get("ts")
+        thread_ts = str(event.get("thread_ts") or message_ts or "")
+        if not isinstance(user_id, str) or not user_id or not isinstance(team_id, str) or not team_id:
+            await self._post_connection_reply(channel_id, await self._connect_reply_text("incomplete"), thread_ts)
             return True
 
-        user_id = str(event.get("user") or "")
-        if not user_id or not team_id:
-            await self._post_connection_reply(channel_id, await self._connect_reply_text("incomplete", owner_user_id=state["owner_user_id"]), thread_ts)
-            return True
-
-        await self._connection_repo.upsert_connection(
-            owner_user_id=state["owner_user_id"],
+        # Slack message timestamps are unique within their channel.
+        confirmation = await self._connection_repo.confirm_binding(
+            state=code,
             provider="slack",
             external_account_id=user_id,
             workspace_id=team_id,
-            metadata={
-                "team_id": team_id,
-                "channel_id": channel_id,
-            },
-            status="connected",
+            platform_event_id=f"{channel_id}:{message_ts}" if isinstance(message_ts, str) and message_ts else None,
+            metadata={"team_id": team_id, "channel_id": channel_id},
         )
-        await self._post_connection_reply(channel_id, await self._connect_reply_text("connected", owner_user_id=state["owner_user_id"]), thread_ts)
+        if confirmation is None:
+            text = await self._connect_reply_text("invalid_code")
+        else:
+            text = await self._connect_reply_text("already_processed" if confirmation.replayed else "connected", owner_user_id=confirmation.owner_user_id)
+        await self._post_connection_reply(channel_id, text, thread_ts)
         return True
 
     async def _post_connection_reply(self, channel_id: str, text: str, thread_ts: str | None = None) -> None:

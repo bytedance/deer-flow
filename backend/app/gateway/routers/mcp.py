@@ -415,7 +415,10 @@ class McpServerConfigResponse(BaseModel):
     """Response model for MCP server configuration."""
 
     enabled: bool = Field(default=True, description="Whether this MCP server is enabled")
-    type: str = Field(default="stdio", description="Transport type: 'stdio', 'sse', or 'http'")
+    type: str = Field(
+        default="stdio",
+        description="Transport type: 'stdio', 'sse', or 'http'. Values are case-insensitive and surrounding whitespace is ignored; 'streamable_http', 'streamable-http' and 'streamablehttp' are accepted as aliases for 'http'.",
+    )
     command: str | None = Field(default=None, description="Command to execute to start the MCP server (for stdio type)")
     args: list[str] = Field(default_factory=list, description="Arguments to pass to the command (for stdio type)")
     env: dict[str, str] = Field(default_factory=dict, description="Environment variables for the MCP server")
@@ -1307,7 +1310,11 @@ def _apply_mcp_config_update(body: McpConfigUpdateRequest) -> dict:
 
     try:
         logger.info(f"MCP configuration updated and saved to: {config_path}")
-        return _mcp_server_responses_from_committed_raw(config_data)
+        committed = _mcp_server_responses_from_committed_raw(config_data)
+        from app.gateway.computer_capability import warn_raw_cua_driver_mcp
+
+        warn_raw_cua_driver_mcp(committed, source="api")
+        return committed
     finally:
         finish_mcp_reconciliation(pending)
 
@@ -1351,7 +1358,12 @@ def _apply_mcp_server_state_update(body: McpServerStateUpdateRequest) -> dict:
 
     try:
         logger.info("MCP server %s enabled state updated to %s", body.server_name, body.enabled)
-        return _mcp_server_responses_from_committed_raw(raw_data)
+        committed = _mcp_server_responses_from_committed_raw(raw_data)
+        if body.enabled and body.server_name in committed:
+            from app.gateway.computer_capability import warn_raw_cua_driver_mcp
+
+            warn_raw_cua_driver_mcp({body.server_name: committed[body.server_name]}, source="api")
+        return committed
     finally:
         finish_mcp_reconciliation(pending)
 
@@ -1450,7 +1462,11 @@ def _apply_mcp_servers_create(body: McpConfigUpdateRequest) -> dict:
 
     try:
         logger.info("Added MCP servers: %s", ", ".join(body.mcp_servers))
-        return _mcp_server_responses_from_committed_raw(raw_data)
+        committed = _mcp_server_responses_from_committed_raw(raw_data)
+        from app.gateway.computer_capability import warn_raw_cua_driver_mcp
+
+        warn_raw_cua_driver_mcp({name: committed[name] for name in body.mcp_servers if name in committed}, source="api")
+        return committed
     finally:
         finish_mcp_reconciliation(pending)
 
@@ -1481,7 +1497,12 @@ def _apply_mcp_server_config_update(body: McpServerConfigUpdateRequest) -> dict:
 
     try:
         logger.info("Updated MCP server: %s", body.server_name)
-        return _mcp_server_responses_from_committed_raw(raw_data)
+        committed = _mcp_server_responses_from_committed_raw(raw_data)
+        if body.server_name in committed:
+            from app.gateway.computer_capability import warn_raw_cua_driver_mcp
+
+            warn_raw_cua_driver_mcp({body.server_name: committed[body.server_name]}, source="api")
+        return committed
     finally:
         finish_mcp_reconciliation(pending)
 

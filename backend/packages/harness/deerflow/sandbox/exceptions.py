@@ -147,3 +147,7 @@ class SandboxAuthorizationError(SandboxError):
         details = {"role": role} if role else None
         super().__init__(message, details)
         self.role = role
+
+
+class RegexSearchTimeoutError(SandboxError):
+    """A regex search used up its matching budget. No partial result is returned."""

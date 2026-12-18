@@ -84,16 +84,7 @@ Cases marked for real Compose run only when a `docker` CLI is installed.
   process-local, so launchers keep `WEB_CONCURRENCY` unset or `1`.
 - **The multi-instance dev harness keeps IM channels disabled** unless asked.
   Credentials saved through the UI could otherwise connect a real bot later.
-- **`wait-for-port.sh` does not contain a `coproc` command.** Bash parses the
-  whole file, and macOS `/bin/bash` 3.2 has no `coproc`. Bash 4 and newer source
-  `wait-for-port-bash4.sh`. Older bash waits on each probe and arms a sleeper
-  for the whole seconds still left. It signals the probe's process group only
-  when that group is the probe's own and not the parent's, on the deadline and
-  on exit, INT, or TERM. The sleeper is killed by pid. If a `make dev` port wait
-  stalls with no visible cause, check whether `DEER_FLOW_WAIT_PORT_DELAY_FIFO`
-  or `DEER_FLOW_WAIT_PORT_HOLD_FIFO` is set in the environment; these are
-  test-only hooks that change the wait's timing and blocking, and they must
-  stay unset in normal runs.
+- **`wait-for-port.sh` has no `coproc`.** Stalled wait: check test-only `DEER_FLOW_WAIT_PORT_DELAY_FIFO` / `DEER_FLOW_WAIT_PORT_HOLD_FIFO`.
 
 ## Checks and analysis
 
@@ -106,3 +97,17 @@ Cases marked for real Compose run only when a `docker` CLI is installed.
   findings to a diff.
 - **`detect-thread-boundaries --runtime-config` imports configured tools and
   models.** It does not call models or external services.
+
+## Website deployment
+
+- **`deploy_website.py` uses the standard library only.** The release job holds
+  the BytePlus key and installs nothing, so no dependency can read it. Project
+  code and `pnpm` run in the build job, which has no secrets.
+
+## Issue triage
+
+- **`score_issues.py` is an opt-in maintainer triage CLI.** Keep issue text in
+  the untrusted input message, retain evidence and failed entries in reports,
+  and exclude invalid assessments from label writes. See the
+  [triage guide](../docs/guide/issue-triage.md) for usage and validation
+  boundaries.

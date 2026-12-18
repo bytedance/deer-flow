@@ -4,7 +4,7 @@ import asyncio
 import os
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 import pytest_asyncio
@@ -69,7 +69,7 @@ async def test_input_migration_preserves_existing_runs_on_upgrade_and_rollback(t
 
 
 @pytest_asyncio.fixture(params=["memory", "sqlite"])
-async def input_store(request, tmp_path):
+async def input_store(request, tmp_path, run_lease_clock):
     engine = None
     if request.param == "memory":
         store = MemoryRunStore()
@@ -78,7 +78,7 @@ async def input_store(request, tmp_path):
         async with engine.begin() as connection:
             await connection.run_sync(Base.metadata.create_all)
         store = RunRepository(async_sessionmaker(engine, expire_on_commit=False))
-    await store.put("run", thread_id="thread", user_id=USER_ID, status="running", owner_worker_id="worker", lease_expires_at=(datetime.now(UTC) + timedelta(minutes=5)).isoformat())
+    await store.put("run", thread_id="thread", user_id=USER_ID, status="running", owner_worker_id="worker", lease_expires_at=(run_lease_clock.current + timedelta(minutes=5)).isoformat())
     yield store
     if engine is not None:
         await engine.dispose()
@@ -312,11 +312,19 @@ async def test_dispatch_and_remove_serialize_and_recovery_retains_the_same_key(i
 
 
 @pytest.mark.asyncio
-async def test_attachment_publication_failure_ignores_a_late_dispatch_receipt(input_store):
+async def test_attachment_publication_failure_ignores_a_late_dispatch_receipt(run_lease_clock, input_store):
     inputs = RunInputs(input_store, "run", USER_ID, "worker")
     await inputs.reopen()
     await inputs.submit("q", "Read this attachment", "queue", attachment_stage={"id": "a" * 32, "files": []})
+    await inputs.submit("cancel", "Remove this request", "queue")
+    run_lease_clock.current += timedelta(seconds=35)
     await input_store.update_status("run", "success")
+    finished_at = run_lease_clock.current.isoformat()
+    completed = await input_store.get("run", user_id=USER_ID)
+    assert completed["updated_at"] == finished_at
+    assert run_lease_clock.current - datetime.fromisoformat(completed["created_at"]) == timedelta(seconds=35)
+    run_lease_clock.current += timedelta(hours=2)
+    assert (await inputs.cancel("cancel"))["status"] == "cancelled"
     await inputs.claim("q")
 
     await inputs.publication_failed("q", "failed-run", attempt=0)
@@ -346,6 +354,7 @@ async def test_attachment_publication_failure_ignores_a_late_dispatch_receipt(in
     retry = await inputs.claim("q", retry=True)
     assert retry["run_id"] == "next-run"
     assert retry["attachment_stage"]["published"] is True
+    assert (await input_store.get("run", user_id=USER_ID))["updated_at"] == finished_at
 
 
 @pytest.mark.asyncio
@@ -377,7 +386,7 @@ async def test_queue_dispatch_skips_cancelled_input_and_runs_its_successor(input
         return SimpleNamespace(run_id=run_id, status="success", stop_reason=None)
 
     with caplog.at_level("INFO", logger="app.gateway.run_inputs"):
-        await dispatch_queued_inputs(inputs, agent_runs=SimpleNamespace(dispatch_input=dispatch_input, wait=wait), thread_id="thread")
+        await dispatch_queued_inputs(inputs, agent_runs=SimpleNamespace(dispatch_input=dispatch_input, wait=wait), thread_id="thread", awaiting_reply=AsyncMock(return_value=False))
 
     assert dispatched == ["B", "D"]
     expected_logs = [] if cancel_at == "before_snapshot" else ["Skipping cancelled queued input C for Run run"]
@@ -391,7 +400,7 @@ async def test_queue_dispatch_skips_cancelled_input_and_runs_its_successor(input
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("failure", ["conflict", "permission", "uncertain_admission", "wait", "cancelled_wait"])
+@pytest.mark.parametrize("failure", ["checkpoint_read", "conflict", "permission", "uncertain_admission", "wait", "cancelled_wait"])
 async def test_queue_dispatch_stops_on_errors_other_than_confirmed_input_cancellation(input_store, failure):
     from deerflow_extension_api.agent_runs import AgentRunError
 
@@ -422,8 +431,13 @@ async def test_queue_dispatch_stops_on_errors_other_than_confirmed_input_cancell
             raise InputCancelled("Cancellation was reported while waiting, not claiming")
         raise RuntimeError("Cannot read child Run status")
 
-    await dispatch_queued_inputs(inputs, agent_runs=SimpleNamespace(dispatch_input=dispatch_input, wait=wait), thread_id="thread")
+    awaiting_reply = AsyncMock(side_effect=OSError("Checkpoint unavailable")) if failure == "checkpoint_read" else AsyncMock(return_value=False)
+    await dispatch_queued_inputs(inputs, agent_runs=SimpleNamespace(dispatch_input=dispatch_input, wait=wait), thread_id="thread", awaiting_reply=awaiting_reply)
 
+    if failure == "checkpoint_read":
+        assert attempted == []
+        assert [item["status"] for item in (await inputs.read())["items"]] == ["not_applied"] * 3
+        return
     assert attempted == ["B"]
     state = await inputs.read()
     assert state["items"][2]["status"] == "pending"

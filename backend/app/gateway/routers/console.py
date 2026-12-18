@@ -14,8 +14,11 @@ which persists no run history to report on.
 import asyncio
 import logging
 import math
+import re
 from datetime import UTC, datetime, time, timedelta
-from typing import NamedTuple
+from datetime import timezone as fixed_timezone
+from typing import Annotated, NamedTuple
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from fastapi import APIRouter, HTTPException, Query, Request
 from pydantic import BaseModel, Field
@@ -223,10 +226,25 @@ def _pricing_currency(pricing: dict[str, _ModelPricing]) -> str | None:
     return next(iter(pricing.values())).currency if pricing else None
 
 
+# Dated snapshot suffix providers append when they resolve an alias, e.g.
+# ``gpt-4o`` -> ``gpt-4o-2024-08-06``, ``claude-sonnet-4-5`` -> ``claude-sonnet-4-5-20250929``.
+_SNAPSHOT_SUFFIX = re.compile(r"-(?:\d{4}-\d{2}-\d{2}|\d{8})$")
+
+
 def _lookup_pricing(pricing: dict[str, _ModelPricing], model: str | None) -> _ModelPricing | None:
+    """Price for a provider-reported model id.
+
+    Usage buckets carry the id the provider reported, which for an alias is
+    often a dated snapshot. An exact match wins, so a snapshot priced on its
+    own keeps that price; otherwise the snapshot falls back to its alias.
+    """
     if not model:
         return None
-    return pricing.get(model) or pricing.get(model.lower())
+    price = pricing.get(model) or pricing.get(model.lower())
+    if price is None:
+        base = _SNAPSHOT_SUFFIX.sub("", model)
+        price = pricing.get(base) or pricing.get(base.lower())
+    return price
 
 
 def _token_cost(input_tokens: int, output_tokens: int, price: _ModelPricing, cache_read_tokens: int = 0) -> float:
@@ -492,16 +510,24 @@ async def console_runs(
 async def console_usage(
     request: Request,
     days: int = Query(default=14, ge=1, le=90),
-    tz_offset_minutes: int = Query(default=0, ge=-840, le=840, description="Local-time offset from UTC for day bucketing"),
+    tz_offset_minutes: int = Query(default=0, ge=-840, le=840, description="UTC offset in minutes for day bucketing when timezone is omitted"),
+    timezone: Annotated[str | None, Query(max_length=128, description="IANA time zone that overrides tz_offset_minutes for day bucketing")] = None,
 ) -> ConsoleUsageResponse:
     """Aggregate token usage by local day and by model."""
     sf = _session_factory_or_503()
     user_id = await get_current_user(request)
 
-    tz_delta = timedelta(minutes=tz_offset_minutes)
-    today_local = (datetime.now(UTC) + tz_delta).date()
+    if timezone is None:
+        tz = fixed_timezone(timedelta(minutes=tz_offset_minutes))
+    else:
+        try:
+            tz = await asyncio.to_thread(ZoneInfo, timezone)
+        except (ZoneInfoNotFoundError, ValueError, OSError) as exc:
+            raise HTTPException(status_code=422, detail="Invalid time zone") from exc
+
+    today_local = datetime.now(tz).date()
     start_local = today_local - timedelta(days=days - 1)
-    window_start_utc = datetime.combine(start_local, time.min, tzinfo=UTC) - tz_delta
+    window_start_utc = datetime.combine(start_local, time.min, tzinfo=tz).astimezone(UTC)
 
     stmt = select(RunRow).where(RunRow.operation_kind == "run", RunRow.created_at >= window_start_utc)
     if user_id:
@@ -526,7 +552,7 @@ async def console_usage(
         created = _as_utc(row.created_at)
         if created is None:
             continue
-        local_date = ((created + tz_delta).date()).isoformat()
+        local_date = created.astimezone(tz).date().isoformat()
         bucket = day_buckets.get(local_date)
         if bucket is None:
             # Row sits just outside the local window (UTC-window over-fetch); skip.
@@ -592,7 +618,7 @@ async def console_usage(
     day_items: dict[str, set[str]] = {}
     for item in batch_items:
         at = _as_utc(item["at"])
-        day = ((at + tz_delta).date()).isoformat() if at is not None else None
+        day = at.astimezone(tz).date().isoformat() if at is not None else None
         bucket = day_buckets.get(day) if day is not None else None
         if bucket is None:
             continue

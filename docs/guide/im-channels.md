@@ -73,6 +73,13 @@ configured value yielding no valid ID denies every guild and logs an error.
 of IDs exempt from `mention_only`, within allowed guilds. An empty value gives
 no exemptions, so `mention_only` applies everywhere when enabled.
 
+With `mention_only`, each mention in a channel starts a new Discord thread when
+the channel allows threads, and messages inside a thread the bot started need no
+mention. That includes the
+bot's earlier threads in the channel, which keep their own conversation after a
+newer mention opens another thread and after a Gateway restart. A thread a
+person started still needs a mention.
+
 Discord inbound attachments have a 25 MiB download limit. Oversized-file notices
 show the enforced limit so senders can resize or compress the attachment.
 
@@ -271,6 +278,10 @@ Scheduled-task result and lifecycle notices can also be pushed to a bound Feishu
 3. Copy the `Client ID` and `Client Secret`, set `DINGTALK_CLIENT_ID` and `DINGTALK_CLIENT_SECRET` in `.env`, and enable the channel in `config.yaml`.
 4. *(Optional)* To enable streaming AI Card replies (typewriter effect), create an **AI Card** template on the [DingTalk Card Platform](https://open.dingtalk.com/document/dingstart/typewriter-effect-streaming-ai-card), then set `card_template_id` in `config.yaml` to the template ID. You also need to apply for the `Card.Streaming.Write` and `Card.Instance.Write` permissions.
 
+In a DingTalk rich-text message, DeerFlow joins the text fragments in order
+and collects inline images separately. An image with a null or non-string
+`text` field keeps its attachment and contributes no caption text.
+
 DingTalk's Markdown fallback converts same-line code spans with equal-length
 backtick delimiters to bold. For spans with non-space content, it removes one
 ASCII space from each end when both ends are padded. Tables display as labeled
@@ -303,5 +314,7 @@ Once a channel is connected, you can interact with DeerFlow directly from the ch
 
 Agent selection is conversation-scoped: `/agent use <name>` starts a fresh conversation and pins that Custom Agent in the thread metadata. Existing conversations never switch agents midway, the selection survives a Gateway restart, and opening the IM-created thread in the Web UI continues through the same Custom Agent.
 Use `/agent use lead_agent` to return to the default agent in a new conversation.
+
+`/bootstrap [text]` starts the agent setup flow in the current conversation. In a conversation with a Custom Agent it updates that agent. With the default agent it would replace the default agent's `SOUL.md`, which every user's default agent reads, so the Gateway refuses it unless the connection's owner is an admin.
 
 Model selection is conversation-scoped too: `/model <name>` pins a model to the *current* conversation — validated against the caller-visible model list, persisted in the thread metadata so it survives a Gateway restart, and applied from the next message without starting a new conversation. `/model` shows the effective model and its source, `/model default` clears the pin, and `/models` reports the pinned model.

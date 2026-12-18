@@ -738,7 +738,17 @@ def test_make_lead_agent_reads_runtime_options_from_context(monkeypatch):
         "reasoning_effort": "high",
         "app_config": app_config,
     }
-    get_available_tools.assert_called_once_with(mcp_user_id=ANY, model_name="context-model", groups=None, subagent_enabled=True, mcp_plugins=None, include_conversation_reader=False, app_config=app_config, chat_model=result["model"])
+    get_available_tools.assert_called_once_with(
+        mcp_user_id=ANY,
+        model_name="context-model",
+        groups=None,
+        subagent_enabled=True,
+        mcp_plugins=None,
+        include_conversation_reader=False,
+        include_computer_tools=True,
+        app_config=app_config,
+        chat_model=result["model"],
+    )
     assert result["model"] is not None
 
 
@@ -1646,6 +1656,7 @@ def test_scheduled_delegation_respects_agent_allowlist(monkeypatch, mcp_plugins,
         mcp_plugins=mcp_plugins,
         subagent_enabled=enabled,
         include_conversation_reader=False,
+        include_computer_tools=False,
         app_config=app_config,
         chat_model=ANY,
     )
