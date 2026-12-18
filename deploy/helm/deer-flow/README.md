@@ -495,8 +495,9 @@ kubectl -n deer-flow exec deploy/deer-flow-provisioner -- curl -s localhost:8002
 
 ### Enforced posture
 
-All workloads run as **non-root** with **all Linux capabilities dropped**. No
-container escalates privileges or runs as uid 0.
+All workloads rendered by the chart run as **non-root** with **all Linux
+capabilities dropped**. No chart-managed container escalates privileges or runs
+as uid 0.
 
 | workload | runAsUser | fsGroup | writable-path handling |
 |---|---|---|---|
@@ -507,15 +508,30 @@ container escalates privileges or runs as uid 0.
 | postgres | 999 (`postgres`) | 999 | the default `postgres:16` initializes a new database in `pgdata/` on the writable volume and reuses an existing database at the volume root |
 | redis | 999 (`redis`) | 999 | official `redis:7-alpine` entrypoint detects non-root and skips the gosu dance; data PVC group-writable via fsGroup |
 
-Every container sets:
+Every chart-rendered container sets:
 
 - `runAsNonRoot: true`
 - `allowPrivilegeEscalation: false`
 - `capabilities.drop: ["ALL"]`
 - `seccompProfile: { type: RuntimeDefault }`
 
-All listening ports are >1024 (8001 / 3000 / 2026 / 8002 / 5432), so no
-`NET_BIND_SERVICE` capability is required.
+All chart-rendered container ports are >1024 (8001 / 3000 / 2026 / 8002 / 5432),
+so no `NET_BIND_SERVICE` capability is required.
+
+Sandbox Pods are created at runtime by the provisioner, not by this chart. The
+Pod sets `automountServiceAccountToken: false` and `enableServiceLinks: false`;
+its sandbox container still starts as root because the AIO image's entrypoint
+creates the runtime user, but that container's `securityContext` sets
+`allowPrivilegeEscalation: false` and drops all capabilities except a
+five-capability compatibility set. A `provisioner.sandboxPort` below 1024 adds the
+safe `net.ipv4.ip_unprivileged_port_start=0` Pod sysctl, which the cluster must
+allow (kubelet safe list since Kubernetes 1.22; kernel 4.11+). It sets no
+`seccompProfile`, so when neither the Pod nor the container specifies a profile
+the kubelet requests `Unconfined`; with `seccompDefault` enabled it requests
+`RuntimeDefault`, which may prevent the AIO Chromium browser from starting.
+A `restricted` Pod Security Admission namespace rejects this Pod. See the
+[provisioner security
+considerations](../../../docker/provisioner/README.md#security-considerations).
 
 **ConfigMap rollout.** ConfigMaps mount via `subPath`, which does **not** receive
 in-place updates — a `helm upgrade` that changes only a ConfigMap would leave

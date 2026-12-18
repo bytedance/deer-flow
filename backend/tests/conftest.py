@@ -262,6 +262,23 @@ def _auto_user_context(request):
         reset_current_user(token)
 
 
+@pytest.fixture
+def load_document_converter():
+    """Install one extension document converter as the process's loaded extensions."""
+    from deerflow_extension_api import DocumentConverterRegistry, require_capability
+
+    from deerflow.extensions import ExtensionRegistry, reset_loaded_extensions, set_loaded_extensions
+
+    def load(convert, suffixes=(".hwp",), name="demo") -> None:
+        registry = ExtensionRegistry()
+        with registry.attributed_to("ext-a"):
+            require_capability(registry, DocumentConverterRegistry).document_converter(name, suffixes, convert)
+        set_loaded_extensions(registry.build())
+
+    yield load
+    reset_loaded_extensions()
+
+
 @pytest.fixture(scope="session")
 def ci_pytest_markers() -> dict[str, str]:
     """Check the expanded selectors, including targets that share Make variables."""

@@ -3801,6 +3801,7 @@ class _FallbackRequest:
     """Minimal ModelRequest stand-in that supports the one method used here."""
 
     def __init__(self, **values: Any) -> None:
+        values.setdefault("tools", [])
         self.__dict__.update(values)
 
     def override(self, **overrides: Any) -> _FallbackRequest:

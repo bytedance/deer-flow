@@ -1393,6 +1393,27 @@ def _pod_environment_value(value: str) -> str:
     return value.replace("$", "$$")
 
 
+def _sandbox_pod_security_context() -> k8s_client.V1PodSecurityContext | None:
+    """Lower the unprivileged port floor when the configured port is below 1024.
+
+    The sandbox container drops NET_BIND_SERVICE, so a low port binds only when
+    the Pod network namespace allows unprivileged low ports. Gating on the
+    configured port keeps the default configuration free of the sysctl, which
+    some clusters reject.
+    """
+    if SANDBOX_CONTAINER_PORT >= 1024:
+        return None
+    return k8s_client.V1PodSecurityContext(
+        sysctls=[
+            k8s_client.V1Sysctl(
+                name="net.ipv4.ip_unprivileged_port_start",
+                # Match Docker's container default rather than the configured port.
+                value="0",
+            )
+        ]
+    )
+
+
 def _build_pod(
     sandbox_id: str,
     thread_id: str,
@@ -1451,6 +1472,7 @@ def _build_pod(
             # through sandbox_env.
             automount_service_account_token=False,
             enable_service_links=False,
+            security_context=_sandbox_pod_security_context(),
             containers=[
                 k8s_client.V1Container(
                     name="sandbox",
@@ -1493,9 +1515,20 @@ def _build_pod(
                         provision_lark_cli_runtime=provision_lark_cli_runtime,
                         provision_lark_cli_broker=provision_lark_cli_broker,
                     ),
+                    # Sandbox code is untrusted, model-authored code, so match
+                    # the local Docker backend's hardening: drop every
+                    # capability except the set the AIO image's root entrypoint
+                    # needs (create the runtime user, su to it, write nginx
+                    # logs, chmod /run/user/1000), and block setuid/sudo from
+                    # gaining new privileges.
+                    # See backend/packages/harness/deerflow/community/aio_sandbox/local_backend.py.
                     security_context=k8s_client.V1SecurityContext(
                         privileged=False,
-                        allow_privilege_escalation=True,
+                        allow_privilege_escalation=False,
+                        capabilities=k8s_client.V1Capabilities(
+                            drop=["ALL"],
+                            add=["CHOWN", "FOWNER", "SETUID", "SETGID", "DAC_OVERRIDE"],
+                        ),
                     ),
                 ),
                 *_build_lark_cli_broker_sidecars(
