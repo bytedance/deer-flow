@@ -4202,6 +4202,27 @@ def test_a_reader_that_goes_away_changes_no_stage_of_the_archive(tmp_path: Path,
             stream.close()
 
 
+@pytest.mark.parametrize("machine", [False, True])
+def test_a_trial_that_started_without_a_record_is_not_counted_as_never_started(tmp_path: Path, monkeypatch, capsys, machine):
+    """Ctrl-C while the first trial waits for its worker: that trial started, and nothing recorded it."""
+
+    def trial(spec, task, arm, rep, **kwargs):
+        raise KeyboardInterrupt
+
+    _scripted_archive(monkeypatch, trial)
+    root = tmp_path / "archive"
+    assert cli_main(["pipeline", "smoke", "--archive", str(root), "--batch", "smoke", *(["--json"] if machine else [])]) == 130
+    terminal = capsys.readouterr()
+    run = read_json(root / "index.json")["entries"][2]
+    # One of the two planned trials never started. The other one did, with or without a display to see it.
+    assert (run["status"], run["recorded"], run["not_started"]) == ("interrupted", 0, 1)
+    if machine:
+        assert json.loads(terminal.out)["events"][2]["not_started"] == 1
+    else:
+        assert "Not started  1  |  Started without a record  1" in terminal.out
+        assert "Not started 1" in terminal.out.split("Archive flow", 1)[1]
+
+
 @pytest.mark.parametrize("state", ["partial", "interrupted", "cleanup", "nothing recorded"])
 def test_an_unfinished_run_keeps_its_evidence_and_leads_to_a_new_grade(tmp_path: Path, monkeypatch, capsys, state):
     def trial(spec, task, arm, rep, *, order, out, planned_fingerprint, **kwargs):

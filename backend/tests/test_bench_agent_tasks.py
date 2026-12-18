@@ -1155,7 +1155,7 @@ def test_help_names_each_json_document_and_every_example_parses(capsys: pytest.C
 
 
 def test_ordinary_diagnostics_keep_field_paths_and_types_but_no_value(tmp_path: Path, capsys: pytest.CaptureFixture[str]):
-    from scripts.benchmark.agent_tasks.core.diagnostics import CLEANUP_UNCONFIRMED, MISSING_CAPABILITY, PREFLIGHT_FAILED, controlled_reason, safe_message
+    from scripts.benchmark.agent_tasks.core.diagnostics import CLEANUP_UNCONFIRMED, MISSING_CAPABILITY, PREFLIGHT_FAILED, PROBE_CLEANUP_UNCONFIRMED, controlled_reason, safe_message
     from scripts.benchmark.agent_tasks.core.spec import PlanRefused
 
     secret, named = "sk-made-up-0123456789abcdef", "api_key_0123456789abcdef"
@@ -1192,7 +1192,8 @@ def test_ordinary_diagnostics_keep_field_paths_and_types_but_no_value(tmp_path: 
     # Harness failures that a reader must recognize get a fixed reason, never the rest of their message.
     cases = {
         "environment cleanup unconfirmed, stopping before the next trial": CLEANUP_UNCONFIRMED,
-        "cannot confirm Docker probe cleanup for dfbench-x": CLEANUP_UNCONFIRMED,
+        "Docker cleanup incomplete": CLEANUP_UNCONFIRMED,
+        "cannot confirm Docker probe cleanup for deerflow.bench_probe=x": PROBE_CLEANUP_UNCONFIRMED,
         "unsupported tasks; t requires missing capabilities: secret-cap": MISSING_CAPABILITY,
         "Docker preflight failed for capability python": PREFLIGHT_FAILED,
         "identical settings": None,
@@ -1216,7 +1217,7 @@ def test_progress_opens_with_the_stage_of_its_command(monkeypatch: pytest.Monkey
 
 def test_each_controlled_reason_is_tied_to_the_message_its_raise_site_composes():
     """``controlled_reason`` matches the start of harness messages, so a reworded raise would lose its reason silently."""
-    from scripts.benchmark.agent_tasks.core.diagnostics import CLEANUP_UNCONFIRMED, PREFLIGHT_FAILED, controlled_reason
+    from scripts.benchmark.agent_tasks.core.diagnostics import CLEANUP_UNCONFIRMED, PREFLIGHT_FAILED, PROBE_CLEANUP_UNCONFIRMED, controlled_reason
     from scripts.benchmark.agent_tasks.core.spec import ROOT
 
     def raised(relative: str) -> list[str]:
@@ -1234,10 +1235,68 @@ def test_each_controlled_reason_is_tied_to_the_message_its_raise_site_composes()
         return starts
 
     reasons = [controlled_reason(ValueError(start)) for start in raised("runtime/environments/aio_docker.py")]
-    # Two cleanup failures and three preflight failures of the Docker environment, and the stop between trials.
-    assert (reasons.count(CLEANUP_UNCONFIRMED), reasons.count(PREFLIGHT_FAILED)) == (2, 3)
+    # Of the Docker environment: the cleanup of a trial, the cleanup of the preflight probe and three preflight failures.
+    assert (reasons.count(CLEANUP_UNCONFIRMED), reasons.count(PROBE_CLEANUP_UNCONFIRMED), reasons.count(PREFLIGHT_FAILED)) == (1, 1, 3)
     assert [controlled_reason(ValueError(start)) for start in raised("runtime/process.py")].count(CLEANUP_UNCONFIRMED) == 1
     assert any(start == "unsupported tasks; " for start in raised("core/plan.py"))
+
+
+def test_a_probe_cleanup_that_cannot_be_confirmed_points_to_the_probe_and_not_to_a_trial(monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]):
+    from types import SimpleNamespace
+
+    from scripts.benchmark.agent_tasks.cli.commands import failure
+    from scripts.benchmark.agent_tasks.core.diagnostics import PROBE_CLEANUP_UNCONFIRMED, controlled_reason
+    from scripts.benchmark.agent_tasks.core.spec import PlanRefused
+    from scripts.benchmark.agent_tasks.runtime.environments import aio_docker
+
+    def docker(endpoint: str, *args: str) -> str:
+        if args[0] == "run":
+            raise subprocess.TimeoutExpired("docker", 30)
+        # The lookup of the probe container fails too, so nothing confirms that it is gone.
+        raise subprocess.CalledProcessError(1, "docker")
+
+    monkeypatch.setattr(aio_docker, "_docker", docker)
+    monkeypatch.setattr(aio_docker, "probe_command", lambda profile: ["true"])
+    with pytest.raises(PlanRefused) as refused:
+        aio_docker._run_probe("unix:///nowhere", SimpleNamespace(cpus=1, memory="1g", image_id="sha256:" + "0" * 64))
+    assert controlled_reason(refused.value) == PROBE_CLEANUP_UNCONFIRMED
+    failure("error: ", refused.value)
+    shown = capsys.readouterr().err
+    # A plan's preflight has no trial yet: the hint names the probe, never a trial's receipt or log.
+    assert "No trial ran" in shown and "deerflow.bench_probe" in shown
+    assert "environment.json" not in shown and "gateway.log" not in shown
+
+
+def test_a_number_is_shown_only_as_the_index_of_a_declared_sequence(tmp_path: Path, capsys: pytest.CaptureFixture[str]):
+    """An author can write a number as a key. Only an index below a declared list is a position."""
+    from scripts.benchmark.agent_tasks.core.diagnostics import safe_message
+
+    def definition(name: str, change) -> Path:
+        data = yaml.safe_load(core.resolve_experiment("smoke").read_text(encoding="utf-8"))
+        change(data)
+        path = tmp_path / f"{name}.yaml"
+        path.write_text(yaml.safe_dump(data), encoding="utf-8")
+        return path
+
+    cases = {
+        "top": (lambda data: data.__setitem__(987654321, 99), "* invalid_key"),
+        "mapping": (lambda data: data["model"].__setitem__(424242, "x"), "model.*.* string_type"),
+        "model": (lambda data: data.__setitem__("evidence", {31337: 1}), "evidence.* invalid_key"),
+        "index": (lambda data: data.__setitem__("evidence", {"required": ["a", 7]}), "evidence.required.1 string_type"),
+    }
+    for name, (change, expected) in cases.items():
+        with pytest.raises(ValidationError) as caught:
+            core.load_experiment(definition(name, change))
+        assert safe_message(caught.value) == f"invalid input (ValidationError): {expected}"
+    # Both layouts, and every file that the archive writes for the refused pipeline.
+    numbered = definition("numbered", cases["top"][0])
+    root = tmp_path / "archive"
+    for argv in (["plan", str(numbered)], ["pipeline", str(numbered), "--archive", str(root), "--batch", "smoke"]):
+        assert cli.main(argv) == 2
+        terminal = capsys.readouterr()
+        assert "987654321" not in terminal.out + terminal.err and "invalid_key" in terminal.err
+    written = [path for path in root.rglob("*") if path.is_file()]
+    assert written and all("987654321" not in path.read_text(encoding="utf-8") for path in written)
 
 
 @pytest.mark.parametrize(
@@ -1282,8 +1341,9 @@ def test_a_summary_table_keeps_labels_left_and_figures_right():
     ]
 
 
-def test_both_layouts_take_paths_and_next_commands_from_one_rule(tmp_path: Path):
+def test_both_layouts_take_paths_and_next_commands_from_one_rule(tmp_path: Path, capsys: pytest.CaptureFixture[str]):
     from scripts.benchmark.agent_tasks.cli.presentation.locations import Locations, short
+    from scripts.benchmark.agent_tasks.core.archive import VERSION
 
     design, grade, report = "a" * 32, "b" * 32, "c" * 32
     out = tmp_path / "it's an output"
@@ -1299,11 +1359,19 @@ def test_both_layouts_take_paths_and_next_commands_from_one_rule(tmp_path: Path)
 
     root = tmp_path / "archive"
     run = root / "runs" / design
-    # Only an archive has an index. A directory that merely looks like one is an ordinary output.
+    # Only an archive whose index names the design holds the run. A directory that merely looks like one is an ordinary output.
     assert Locations.detect(run) == Locations(out=run)
-    (root / "runs").mkdir(parents=True)
-    (root / "index.json").write_text("{}", encoding="utf-8")
-    assert Locations.detect(run) == Locations(root=root, design_id=design)
+    run.mkdir(parents=True)
+    for stray in ("{}", "not json", json.dumps({"version": VERSION, "entries": [{"stage": "plan", "id": "d" * 32}]})):
+        (root / "index.json").write_text(stray, encoding="utf-8")
+        assert Locations.detect(run) == Locations(out=run)
+        # The ordinary commands follow the same rule: they answer for an ordinary directory and name no archive.
+        for command in ("grade", "report"):
+            assert cli.main([command, str(run)]) == 2
+            assert "--archive" not in capsys.readouterr().err
+    for entry in ({"stage": "plan", "id": design}, {"stage": "run", "id": "e" * 32, "run": design}):
+        (root / "index.json").write_text(json.dumps({"version": VERSION, "entries": [entry]}), encoding="utf-8")
+        assert Locations.detect(run) == Locations(root=root, design_id=design)
     assert Locations.detect(root / "runs" / "not-an-id") == Locations(out=root / "runs" / "not-an-id")
     where = Locations(root=root, design_id=design, grade_id=grade, report_id=report)
     assert (where.design, where.run, where.index) == (root / "designs" / design, run, root / "index.md")

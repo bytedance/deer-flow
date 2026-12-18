@@ -339,12 +339,24 @@ batch retains its trials, and the flow says how many were recorded. Grade
 the recorded trials as a new version (`grade ROOT/runs/ID --archive ROOT`).
 To run the missing trials, freeze a new design: a design runs once, and the
 output never recommends running a consumed design again. After drift,
-freeze a new design from the current files. Three harness failures are
+freeze a new design from the current files. Four harness failures are
 recorded with a fixed reason and shown with a place to look: `environment
-cleanup unconfirmed`, `missing capability` and `environment preflight
-failed`. An error message of an ordinary command shows the field paths and
-error types of an invalid definition, and the line of a YAML fault, never
-the values. The archive admits one writer. Keep it local and trusted. Digest
+cleanup unconfirmed` after a trial, `environment probe cleanup unconfirmed`
+after a preflight that ran no trial, `missing capability` and `environment
+preflight failed`. A validation error of an ordinary command shows the
+field paths and error types of an invalid definition, and a YAML fault
+shows its line. Neither shows a value or a key that the author wrote: a
+number counts as a position only below a declared list.
+
+A trial that started and left no record counts as started, with or without
+a display: the run event's `not_started` holds only the trials that never
+began. When the reader of stdout or stderr goes away, as in
+`pipeline ... | head`, the output ends there. Every stage is still recorded
+and the exit status is that of the stages.
+
+An ordinary directory that merely has the shape `DIR/runs/ID` beside some
+`index.json` is not an archived run. Only an index that names the design
+redirects `grade` and `report` to their archive form. The archive admits one writer. Keep it local and trusted. Digest
 checks detect drift and provide no protection against an operator replacing
 the entire archive. The original flat commands continue to use their
 original output layout.
