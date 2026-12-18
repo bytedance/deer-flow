@@ -106,11 +106,11 @@ async def _start_oidc_login(monkeypatch, provider, path="/api/v1/auth/oauth/keyc
     monkeypatch.setattr(auth_router, "_get_oidc_service", lambda: service)
     monkeypatch.setattr(oidc_state, "get_auth_config", lambda: AuthConfig(jwt_secret="test-secret-for-oidc-query-parameters-min-32"))
 
-    async def discovery_get(url):
-        assert url == "https://issuer.example.com/.well-known/openid-configuration"
+    def discovery_handler(request: httpx.Request) -> httpx.Response:
+        assert str(request.url) == "https://issuer.example.com/.well-known/openid-configuration"
         return httpx.Response(
             200,
-            request=httpx.Request("GET", url),
+            request=request,
             json={
                 "issuer": provider.issuer,
                 "authorization_endpoint": "https://issuer.example.com/auth",
@@ -119,7 +119,7 @@ async def _start_oidc_login(monkeypatch, provider, path="/api/v1/auth/oauth/keyc
             },
         )
 
-    monkeypatch.setattr(service._http, "get", discovery_get)
+    service._http = httpx.AsyncClient(transport=httpx.MockTransport(discovery_handler))
     app = FastAPI()
     app.include_router(auth_router.router)
     try:
@@ -447,25 +447,22 @@ async def test_oidc_provision_create_race_on_email_only_raises_409():
 
 
 @pytest.mark.asyncio
-async def test_oidc_discover_rejects_mismatched_issuer(monkeypatch):
+async def test_oidc_discover_rejects_mismatched_issuer():
     service = OIDCService()
-
-    class _Resp:
-        def raise_for_status(self):
-            return None
-
-        def json(self):
-            return {
-                "issuer": "https://evil.example.com",
-                "authorization_endpoint": "https://issuer.example.com/auth",
-                "token_endpoint": "https://issuer.example.com/token",
-                "jwks_uri": "https://issuer.example.com/jwks",
-            }
-
-    async def fake_get(url):
-        return _Resp()
-
-    monkeypatch.setattr(service._http, "get", fake_get)
+    service._http = httpx.AsyncClient(
+        transport=httpx.MockTransport(
+            lambda request: httpx.Response(
+                200,
+                request=request,
+                json={
+                    "issuer": "https://evil.example.com",
+                    "authorization_endpoint": "https://issuer.example.com/auth",
+                    "token_endpoint": "https://issuer.example.com/token",
+                    "jwks_uri": "https://issuer.example.com/jwks",
+                },
+            )
+        )
+    )
 
     with pytest.raises(OIDCError, match="does not match configured issuer"):
         await service.discover("https://issuer.example.com")
@@ -474,25 +471,22 @@ async def test_oidc_discover_rejects_mismatched_issuer(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_oidc_discover_accepts_issuer_with_trailing_slash_difference(monkeypatch):
+async def test_oidc_discover_accepts_issuer_with_trailing_slash_difference():
     service = OIDCService()
-
-    class _Resp:
-        def raise_for_status(self):
-            return None
-
-        def json(self):
-            return {
-                "issuer": "https://issuer.example.com/",
-                "authorization_endpoint": "https://issuer.example.com/auth",
-                "token_endpoint": "https://issuer.example.com/token",
-                "jwks_uri": "https://issuer.example.com/jwks",
-            }
-
-    async def fake_get(url):
-        return _Resp()
-
-    monkeypatch.setattr(service._http, "get", fake_get)
+    service._http = httpx.AsyncClient(
+        transport=httpx.MockTransport(
+            lambda request: httpx.Response(
+                200,
+                request=request,
+                json={
+                    "issuer": "https://issuer.example.com/",
+                    "authorization_endpoint": "https://issuer.example.com/auth",
+                    "token_endpoint": "https://issuer.example.com/token",
+                    "jwks_uri": "https://issuer.example.com/jwks",
+                },
+            )
+        )
+    )
 
     metadata = await service.discover("https://issuer.example.com")
 
