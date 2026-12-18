@@ -1,4 +1,4 @@
-import { expect, test } from "@playwright/test";
+import { expect, type Page, test } from "@playwright/test";
 
 import { mockLangGraphAPI, MOCK_THREAD_ID } from "./utils/mock-api";
 
@@ -49,9 +49,15 @@ for (const { status, body, message } of [
   });
 }
 
-test("shows the answer of a run that ends after rejoining it failed", async ({
-  page,
-}) => {
+for (const chat of ["chats", "agents/test-agent/chats"]) {
+  test(`shows the answer and usage after rejoining fails in ${chat}`, async ({
+    page,
+  }) => {
+    await checkRecoveredRun(page, chat);
+  });
+}
+
+async function checkRecoveredRun(page: Page, chat: string) {
   const runId = "00000000-0000-0000-0000-0000000000a1";
   const question = { type: "human", id: "human-1", content: "Sum the totals" };
   const answer = { type: "ai", id: "ai-1", content: "The totals add up." };
@@ -75,10 +81,33 @@ test("shows the answer of a run that ends after rejoining it failed", async ({
     updated_at: "2026-01-01T00:00:00Z",
   });
   mockLangGraphAPI(page, {
+    agents: [
+      { name: "test-agent", description: "Test agent", system_prompt: "Test" },
+    ],
     threads: [
-      { thread_id: MOCK_THREAD_ID, title: "Totals", messages: [question] },
+      {
+        thread_id: MOCK_THREAD_ID,
+        title: "Totals",
+        ...(chat === "chats" ? {} : { agent_name: "test-agent" }),
+        messages: [question],
+      },
     ],
   });
+  await page.route("**/api/models", (route) =>
+    route.fulfill({ json: { models: [], token_usage: { enabled: true } } }),
+  );
+  await page.route(`**/api/threads/${MOCK_THREAD_ID}/token-usage*`, (route) => {
+    const live =
+      new URL(route.request().url()).searchParams.get("include_active") ===
+      "true";
+    return route.fulfill({
+      json: {
+        thread_id: MOCK_THREAD_ID,
+        total_tokens: live ? 120 : finished ? 160 : 90,
+      },
+    });
+  });
+  const header = page.getByRole("button", { name: /Tokens/ });
   await page.route("**/api/features", (route) =>
     route.fulfill({ json: { run_inputs: true } }),
   );
@@ -131,7 +160,8 @@ test("shows the answer of a run that ends after rejoining it failed", async ({
   );
 
   try {
-    await page.goto(`/workspace/chats/${MOCK_THREAD_ID}`);
+    await page.goto(`/workspace/${chat}/${MOCK_THREAD_ID}`);
+    await expect(header).toContainText("120");
     await expect(
       page.getByRole("button", { name: "Stop current task" }),
     ).toBeVisible();
@@ -150,4 +180,5 @@ test("shows the answer of a run that ends after rejoining it failed", async ({
     page.getByRole("button", { name: "Stop current task" }),
   ).toHaveCount(0);
   expect(joins).toBe(3);
-});
+  await expect(header).toContainText("160");
+}

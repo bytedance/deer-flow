@@ -418,6 +418,8 @@ async function* recoverStreamReplayGaps({
         }
         throw new StreamReplayGapError(gap, recoveryAttempts, error);
       });
+    signal?.throwIfAborted();
+    if (completed?.has(runId)) return;
     if (durableState.values != null) {
       // A gap can arrive after the initial hydration frame but before the
       // input reaches the checkpoint. Rebuild the snapshot from submitted or
@@ -434,6 +436,8 @@ async function* recoverStreamReplayGaps({
               submittedInput,
             )
           : undefined;
+      signal?.throwIfAborted();
+      if (completed?.has(runId)) return;
       yield {
         event: "values",
         data: recoveredSnapshot ?? durableState.values,
@@ -460,6 +464,12 @@ export class RunStreamEnded {
   ) {}
 }
 
+// Rejecting keeps the SDK's last checkpoint intact. StreamManager treats
+// TimeoutError as a local cancellation rather than a run failure.
+export class StreamHistoryTimeout extends Error {
+  override name = "TimeoutError";
+}
+
 export class RunStreamUnavailable {
   constructor(
     readonly thread_id: string,
@@ -468,6 +478,7 @@ export class RunStreamUnavailable {
 }
 
 async function* handleInactiveRunStream({
+  completed,
   threadId,
   expectedRunId,
   stream,
@@ -475,6 +486,7 @@ async function* handleInactiveRunStream({
   threadId: string | null | undefined;
   expectedRunId: () => string | undefined;
   stream: AsyncIterable<StreamPart>;
+  completed?: ReadonlySet<string>;
 }): AsyncGenerator<StreamPart> {
   let ended = false;
   try {
@@ -489,13 +501,15 @@ async function* handleInactiveRunStream({
         }
       }
       yield entry;
+      // The Gateway end frame is final even if the HTTP body stays open.
+      if (completed && entry.event === "end") return;
     }
     if (ended) return;
   } catch (error) {
     if (!expectedRunId() || !isInactiveRunStreamError(error)) throw error;
   }
   const runId = expectedRunId();
-  if (runId && threadId) {
+  if (runId && threadId && !completed?.has(runId)) {
     clearReconnectRun(threadId, runId);
     yield { event: "custom", data: new RunStreamUnavailable(threadId, runId) };
   }
@@ -541,6 +555,59 @@ function createCompatibleClient(
     },
     onRequest: withGatewaySession,
   });
+  // The SDK serializes new streams behind the previous stream's history
+  // refresh. Only bound that refresh. A mount or manual read is independent.
+  let refreshThread: string | null | undefined;
+  if (completed) {
+    const getHistory = client.threads.getHistory.bind(client.threads);
+    client.threads.getHistory = async <T>(
+      threadId: string,
+      options?: Parameters<typeof getHistory>[1],
+    ) => {
+      if (threadId !== refreshThread || options?.signal)
+        return getHistory<T>(threadId, options);
+      refreshThread = undefined;
+      const controller = new AbortController();
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const timeout = new Promise<never>((_, reject) => {
+        timer = setTimeout(() => {
+          reject(new StreamHistoryTimeout());
+          controller.abort(
+            new DOMException("AbortError: SDK history timeout", "AbortError"),
+          );
+        }, 45_000);
+      });
+      try {
+        return await Promise.race([
+          getHistory<T>(threadId, { ...options, signal: controller.signal }),
+          timeout,
+        ]);
+      } finally {
+        clearTimeout(timer);
+      }
+    };
+  }
+  // Returning from the SDK iterator only releases its reader lock. Close
+  // each observer-owned response on end, replay gap or early consumer exit.
+  // Keep the parent signal alive for the next request and history refresh.
+  async function* readStream(
+    parent: AbortSignal | undefined,
+    open: (signal?: AbortSignal) => AsyncIterable<StreamPart>,
+  ): AsyncGenerator<StreamPart> {
+    if (!completed) {
+      yield* open(parent);
+      return;
+    }
+    const controller = new AbortController();
+    const signal = parent
+      ? AbortSignal.any([parent, controller.signal])
+      : controller.signal;
+    try {
+      yield* open(signal);
+    } finally {
+      controller.abort();
+    }
+  }
   const originalRunStream = runCreationClient.stream.bind(runCreationClient);
   const originalJoinStream = client.runs.joinStream.bind(client.runs);
   // Preserve the SDK's lazy AsyncIterable contract. Its StreamManager consumes
@@ -550,13 +617,17 @@ function createCompatibleClient(
     const sanitizedPayload = forceChatRunStreamOptions(payload);
     const originalOnRunCreated = sanitizedPayload?.onRunCreated;
     let runId: string | undefined;
-    const initialStream = originalRunStream(threadId, assistantId, {
-      ...sanitizedPayload,
-      onRunCreated(meta) {
-        runId = meta.run_id;
-        originalOnRunCreated?.(meta);
-      },
-    });
+    const parent = streamOptionSignal(sanitizedPayload);
+    const initialStream = readStream(parent, (signal) =>
+      originalRunStream(threadId, assistantId, {
+        ...sanitizedPayload,
+        signal,
+        onRunCreated(meta) {
+          runId = meta.run_id;
+          originalOnRunCreated?.(meta);
+        },
+      }),
+    );
 
     const recoveredStream = recoverStreamReplayGaps({
       client,
@@ -564,25 +635,29 @@ function createCompatibleClient(
       threadId,
       expectedRunId: () => runId,
       initialStream,
-      signal: streamOptionSignal(sanitizedPayload),
+      signal: parent,
       reconnectRun: undefined,
       submittedInput: sanitizedPayload?.input,
       resume: (resolvedRunId, lastEventId) => {
         // Keep the recovery run id available to the shared inactive-stream
         // handler even if the SDK omitted its onRunCreated callback.
         runId = resolvedRunId;
-        return originalJoinStream(threadId, resolvedRunId, {
-          lastEventId,
-          signal: sanitizedPayload?.signal,
-          streamMode: sanitizedPayload?.streamMode,
-        });
+        return readStream(parent, (signal) =>
+          originalJoinStream(threadId, resolvedRunId, {
+            lastEventId,
+            signal,
+            streamMode: sanitizedPayload?.streamMode,
+          }),
+        );
       },
     });
     yield* handleInactiveRunStream({
       threadId,
       expectedRunId: () => runId,
+      completed,
       stream: recoveredStream,
     });
+    refreshThread = threadId;
   } as typeof client.runs.stream;
 
   const originalCancel = client.runs.cancel.bind(client.runs);
@@ -604,7 +679,7 @@ function createCompatibleClient(
     }
   }) as typeof client.runs.cancel;
 
-  client.runs.joinStream = async function* (threadId, runId, options) {
+  const join = async function* (threadId, runId, options) {
     // Short-circuit reconnects to runs that have already finished: otherwise a
     // reload after the backend's stream bridge is reaped blocks forever on a
     // drained condition variable, pinning ``isLoading`` true so the first
@@ -650,21 +725,33 @@ function createCompatibleClient(
     yield* handleInactiveRunStream({
       threadId,
       expectedRunId: () => runId,
+      completed,
       stream: recoverStreamReplayGaps({
         client,
         completed,
         threadId,
         expectedRunId: () => runId,
-        initialStream: originalJoinStream(threadId, runId, sanitizedOptions),
+        initialStream: readStream(reconnectSignal, (signal) =>
+          originalJoinStream(threadId, runId, { ...sanitizedOptions, signal }),
+        ),
         signal: reconnectSignal,
         reconnectRun,
         resume: (resolvedRunId, lastEventId) =>
-          originalJoinStream(threadId, resolvedRunId, {
-            ...sanitizedOptions,
-            lastEventId,
-          }),
+          readStream(reconnectSignal, (signal) =>
+            originalJoinStream(threadId, resolvedRunId, {
+              ...sanitizedOptions,
+              signal,
+              lastEventId,
+            }),
+          ),
       }),
     });
+  } as typeof client.runs.joinStream;
+  client.runs.joinStream = async function* (threadId, runId, options) {
+    // Every clean return, including retirement during hydration, triggers
+    // SDK onSuccess. Errors and interrupted iteration skip the refresh.
+    yield* join(threadId, runId, options);
+    refreshThread = threadId;
   } as typeof client.runs.joinStream;
 
   return client;

@@ -271,6 +271,7 @@ def test_make_lead_agent_empty_skills_passed_correctly(monkeypatch):
 
     class MockModelConfig:
         supports_thinking = False
+        fallbacks: list[str] = []
 
     mock_app_config = MagicMock()
     # make_lead_agent freezes the delta snapshot frequency from the app config;
@@ -321,7 +322,7 @@ def test_make_lead_agent_custom_skill_allowlist_does_not_activate_tool_policy(mo
     # make_lead_agent freezes the delta snapshot frequency from the app config;
     # a bare MagicMock attribute cannot survive the freeze's positivity check.
     mock_app_config.database.checkpoint_delta.snapshot_frequency = 10
-    mock_app_config.get_model_config.return_value = SimpleNamespace(supports_thinking=False, supports_vision=False)
+    mock_app_config.get_model_config.return_value = SimpleNamespace(supports_thinking=False, supports_vision=False, fallbacks=[])
     mock_app_config.tool_search.enabled = True
     mock_app_config.skills.container_path = "/mnt/skills"
     mock_app_config.skills.deferred_discovery = True  # describe_skill will be added
@@ -355,7 +356,7 @@ def test_make_lead_agent_all_legacy_skills_preserve_all_tools(monkeypatch):
     # make_lead_agent freezes the delta snapshot frequency from the app config;
     # a bare MagicMock attribute cannot survive the freeze's positivity check.
     mock_app_config.database.checkpoint_delta.snapshot_frequency = 10
-    mock_app_config.get_model_config.return_value = SimpleNamespace(supports_thinking=False, supports_vision=False)
+    mock_app_config.get_model_config.return_value = SimpleNamespace(supports_thinking=False, supports_vision=False, fallbacks=[])
     monkeypatch.setattr(lead_agent_module, "get_app_config", lambda: mock_app_config)
 
     agent_kwargs = lead_agent_module.make_lead_agent({"configurable": {"agent_name": "test"}})
@@ -411,7 +412,7 @@ def test_make_lead_agent_passive_empty_skill_policy_preserves_mcp_and_other_tool
     # make_lead_agent freezes the delta snapshot frequency from the app config;
     # a bare MagicMock attribute cannot survive the freeze's positivity check.
     mock_app_config.database.checkpoint_delta.snapshot_frequency = 10
-    mock_app_config.get_model_config.return_value = SimpleNamespace(supports_thinking=False, supports_vision=False)
+    mock_app_config.get_model_config.return_value = SimpleNamespace(supports_thinking=False, supports_vision=False, fallbacks=[])
     mock_app_config.tool_search.enabled = True
     mock_app_config.tool_search.auto_promote_top_k = 3
     mock_storage = SimpleNamespace(load_skills=lambda *, enabled_only: [_make_skill("example-safe-skill", [])])
@@ -460,7 +461,7 @@ def test_default_lead_agent_does_not_apply_installed_skill_allowlists(monkeypatc
     # make_lead_agent freezes the delta snapshot frequency from the app config;
     # a bare MagicMock attribute cannot survive the freeze's positivity check.
     mock_app_config.database.checkpoint_delta.snapshot_frequency = 10
-    mock_app_config.get_model_config.return_value = SimpleNamespace(supports_thinking=False, supports_vision=False)
+    mock_app_config.get_model_config.return_value = SimpleNamespace(supports_thinking=False, supports_vision=False, fallbacks=[])
     mock_app_config.tool_search.enabled = True
     mock_app_config.skills.container_path = "/mnt/skills"
     mock_app_config.skills.deferred_discovery = True
@@ -492,7 +493,7 @@ def test_make_lead_agent_fails_closed_when_skill_policy_load_fails(monkeypatch):
     # make_lead_agent freezes the delta snapshot frequency from the app config;
     # a bare MagicMock attribute cannot survive the freeze's positivity check.
     mock_app_config.database.checkpoint_delta.snapshot_frequency = 10
-    mock_app_config.get_model_config.return_value = SimpleNamespace(supports_thinking=False, supports_vision=False)
+    mock_app_config.get_model_config.return_value = SimpleNamespace(supports_thinking=False, supports_vision=False, fallbacks=[])
 
     def fail_storage(*args, **kwargs):
         raise RuntimeError("skill storage unavailable")
@@ -540,7 +541,7 @@ def test_make_lead_agent_drops_update_agent_on_github_channel(monkeypatch):
     # make_lead_agent freezes the delta snapshot frequency from the app config;
     # a bare MagicMock attribute cannot survive the freeze's positivity check.
     mock_app_config.database.checkpoint_delta.snapshot_frequency = 10
-    mock_app_config.get_model_config.return_value = SimpleNamespace(supports_thinking=False, supports_vision=False)
+    mock_app_config.get_model_config.return_value = SimpleNamespace(supports_thinking=False, supports_vision=False, fallbacks=[])
     monkeypatch.setattr(lead_agent_module, "get_app_config", lambda: mock_app_config)
 
     # ``channel_name`` is plumbed onto run_context by ChannelManager and
@@ -579,7 +580,7 @@ def test_make_lead_agent_keeps_update_agent_on_non_webhook_channels(monkeypatch)
     # make_lead_agent freezes the delta snapshot frequency from the app config;
     # a bare MagicMock attribute cannot survive the freeze's positivity check.
     mock_app_config.database.checkpoint_delta.snapshot_frequency = 10
-    mock_app_config.get_model_config.return_value = SimpleNamespace(supports_thinking=False, supports_vision=False)
+    mock_app_config.get_model_config.return_value = SimpleNamespace(supports_thinking=False, supports_vision=False, fallbacks=[])
     monkeypatch.setattr(lead_agent_module, "get_app_config", lambda: mock_app_config)
 
     # No channel set — equivalent to a chat-UI or direct invocation.
@@ -616,7 +617,7 @@ def test_make_lead_agent_keeps_lead_skill_policy_empty_when_delegating(monkeypat
     mock_app_config.llm_call = LlmCallConfig()
     mock_app_config.database.checkpoint_delta.snapshot_frequency = 10
     mock_app_config.database.checkpoint_channel_mode = "full"
-    mock_app_config.get_model_config.return_value = SimpleNamespace(supports_thinking=False, supports_vision=False)
+    mock_app_config.get_model_config.return_value = SimpleNamespace(supports_thinking=False, supports_vision=False, fallbacks=[])
     mock_app_config.authorization.enabled = False
     mock_app_config.pii_redaction.enabled = False
     mock_app_config.verification.receipts_enabled = False

@@ -950,6 +950,8 @@ test.each([
   ["join", "another run"],
   ["initial", "the same run"],
   ["join", "the same run"],
+  ["initial", "a successor after completion"],
+  ["join", "a successor after completion"],
 ])(
   "handles %s stream gap recovery when %s claims the reconnect pointer",
   async (kind, claimant) => {
@@ -1009,7 +1011,8 @@ test.each([
     });
     rs.stubGlobal("fetch", fetchFn);
 
-    const client = getAPIClient(true);
+    const completed = new Set<string>();
+    const client = getAPIClient(true, completed);
     const stream =
       kind === "initial"
         ? client.runs.stream(threadId, "lead_agent", {})
@@ -1022,10 +1025,18 @@ test.each([
 
     const snapshot = stream.next();
     await stateReadStarted;
+    if (claimant === "a successor after completion") completed.add(runId);
     sessionStorage.setItem(key, claimedRunId);
     sessionStorage.setItem.mockClear();
     sessionStorage.removeItem.mockClear();
     finishStateRead(new Response(JSON.stringify({ values: { messages: [] } })));
+
+    if (completed.has(runId)) {
+      await expect(snapshot).resolves.toMatchObject({ done: true });
+      expect(recoveryHeaders).toHaveLength(0);
+      expect(sessionStorage.getItem(key)).toBe(claimedRunId);
+      return;
+    }
 
     await expect(snapshot).resolves.toEqual({
       done: false,

@@ -67,7 +67,9 @@ class RunRow(Base):
     cancel_requested_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
 
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=lambda: datetime.now(UTC))
-    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=lambda: datetime.now(UTC), onupdate=lambda: datetime.now(UTC))
+    # Lifecycle writes set this explicitly. An ORM onupdate would count later
+    # evidence and queued input updates toward the reported run duration.
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=lambda: datetime.now(UTC))
     change_seq: Mapped[int] = mapped_column(BigInteger, nullable=False, default=0, server_default=text("0"))
     evidence_origin: Mapped[str | None] = mapped_column(String(32), nullable=True)
     evidence_agent_id: Mapped[str | None] = mapped_column(String(128), nullable=True)

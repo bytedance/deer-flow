@@ -31,6 +31,15 @@ type StreamOptions = {
 };
 
 const apiMockState = rs.hoisted(() => ({
+  getRun: rs.fn(
+    async (
+      _threadId: string,
+      _runId: string,
+      _options?: { signal?: AbortSignal },
+    ): Promise<Run> => {
+      throw new Error("unavailable");
+    },
+  ),
   listRuns: rs.fn(
     async (_threadId: string, _options?: { signal?: AbortSignal }) =>
       [] as Run[],
@@ -47,7 +56,7 @@ const streamMockState = rs.hoisted(() => ({
 
 rs.mock("@/core/api", () => ({
   getAPIClient: () => ({
-    runs: { list: apiMockState.listRuns },
+    runs: { list: apiMockState.listRuns, get: apiMockState.getRun },
   }),
 }));
 
@@ -159,6 +168,7 @@ beforeEach(() => {
   });
   window.sessionStorage.clear();
   apiMockState.listRuns.mockReset();
+  apiMockState.getRun.mockReset();
   apiMockState.listRuns.mockResolvedValue([ACTIVE_RUN]);
   apiMockState.inputsActiveRunId = null;
   streamMockState.isLoading = false;
@@ -827,7 +837,7 @@ test.each(["success", "interrupted", "error"] as const)(
   },
 );
 
-test.each(["missing", "active"])(
+test.each(["missing", "active", "detail"])(
   "recovers after a hung %s status request without overlapping it",
   async (mode) => {
     apiMockState.listRuns.mockResolvedValue([]);
@@ -839,21 +849,39 @@ test.each(["missing", "active"])(
       act(failActiveRecoveredStream);
       await advance(100);
       let pending!: AbortSignal;
-      apiMockState.listRuns.mockImplementationOnce(async (_, options) => {
-        pending = options!.signal!;
-        return new Promise<Run[]>((_, reject) =>
+      function stall<T>(signal: AbortSignal) {
+        pending = signal;
+        return new Promise<T>((_, reject) =>
           pending.addEventListener("abort", () =>
             reject(new DOMException("aborted", "AbortError")),
           ),
         );
-      });
+      }
+      if (mode === "detail")
+        apiMockState.getRun.mockImplementationOnce((_, __, options) =>
+          stall<Run>(options!.signal!),
+        );
+      else
+        apiMockState.listRuns.mockImplementationOnce((_, options) =>
+          stall<Run[]>(options!.signal!),
+        );
       await advance(2100);
-      const reads = apiMockState.listRuns.mock.calls.length;
-      apiMockState.listRuns.mockResolvedValue([
-        { ...ACTIVE_RUN, status: "success" },
-      ]);
+      const stalled =
+        mode === "detail" ? apiMockState.getRun : apiMockState.listRuns;
+      const reads = stalled.mock.calls.length;
+      if (mode === "detail") {
+        apiMockState.getRun.mockResolvedValue({
+          ...ACTIVE_RUN,
+          ...ACTIVE_RUN_META,
+          status: "success",
+        });
+      } else {
+        apiMockState.listRuns.mockResolvedValue([
+          { ...ACTIVE_RUN, status: "success" },
+        ]);
+      }
       await advance(30000);
-      expect(apiMockState.listRuns).toHaveBeenCalledTimes(reads);
+      expect(stalled).toHaveBeenCalledTimes(reads);
       expect(pending.aborted).toBe(false);
       await advance(31000);
       expect(pending.aborted).toBe(true);
@@ -1051,6 +1079,103 @@ test.each(["navigate", "unmount"])(
     }
   },
 );
+
+test("follows the next active run when the disconnected run falls outside the newest page", async () => {
+  streamMockState.isLoading = true;
+  apiMockState.listRuns.mockResolvedValue([]);
+  const { result, unmount } = renderThread();
+  try {
+    await flushFrames();
+    apiMockState.listRuns.mockResolvedValue([
+      { ...ACTIVE_RUN, run_id: "next" },
+      ...Array.from({ length: 99 }, (_, i) => ({
+        ...ACTIVE_RUN,
+        run_id: String(i),
+        status: "success" as const,
+      })),
+    ]);
+    const ended = {
+      ...ACTIVE_RUN,
+      ...ACTIVE_RUN_META,
+      status: "success" as const,
+    };
+    apiMockState.getRun
+      .mockRejectedValueOnce(new Error("offline"))
+      .mockResolvedValueOnce({ ...ended, thread_id: "other" })
+      .mockResolvedValueOnce({ ...ended, run_id: "other" })
+      .mockResolvedValue(ended);
+    act(() => streamMockState.options?.onCreated?.(ACTIVE_RUN_META));
+    streamMockState.isLoading = false;
+    act(failActiveRecoveredStream);
+    await flushFrames();
+    await advance(2001);
+    await advance(4001);
+    expect(result.current.tokenUsageRun.awaitingStatus).toBe(true);
+    expect(streamMockState.joinStream).not.toHaveBeenCalled();
+    await advance(8001);
+    expect(result.current.activeRunId).toBe("next");
+    expect(streamMockState.joinStream).toHaveBeenCalledWith("next");
+    expect(apiMockState.getRun.mock.calls[0]?.slice(0, 2)).toEqual([
+      "thread-1",
+      "run-active",
+    ]);
+    expect(apiMockState.getRun).toHaveBeenCalledTimes(4);
+  } finally {
+    unmount();
+  }
+});
+
+test.each(["failed", "stalled"])(
+  "checks a cached active run by ID after a %s list",
+  async (mode) => {
+    const { result, unmount } = renderThread();
+    try {
+      await flushFrames();
+      expect(apiMockState.getRun).not.toHaveBeenCalled();
+      if (mode === "failed")
+        apiMockState.listRuns.mockRejectedValue(new Error("offline"));
+      else
+        apiMockState.listRuns.mockImplementation(
+          () => new Promise<Run[]>(() => undefined),
+        );
+      apiMockState.getRun.mockResolvedValue({
+        ...ACTIVE_RUN,
+        ...ACTIVE_RUN_META,
+        status: "success",
+      });
+      act(failActiveRecoveredStream);
+      await advance(2100);
+      if (mode === "stalled") await advance(46000);
+      expect(result.current.tokenUsageRun.settledRunId).toBe("run-active");
+    } finally {
+      unmount();
+    }
+  },
+);
+
+test("a pending list cannot delay the next status check by ID", async () => {
+  apiMockState.listRuns.mockResolvedValue([]);
+  const { result, unmount } = renderThread();
+  try {
+    await flushFrames();
+    apiMockState.listRuns.mockImplementation(
+      () => new Promise<Run[]>(() => undefined),
+    );
+    act(failActiveRecoveredStream);
+    await flushFrames();
+    expect(result.current.tokenUsageRun.awaitingStatus).toBe(true);
+    apiMockState.getRun.mockResolvedValue({
+      ...ACTIVE_RUN,
+      ...ACTIVE_RUN_META,
+      status: "success",
+    });
+    await advance(2001);
+    expect(result.current.tokenUsageRun.settledRunId).toBe("run-active");
+    expect(streamMockState.joinStream).not.toHaveBeenCalled();
+  } finally {
+    unmount();
+  }
+});
 
 test("a stale active list cannot displace a submitted run before its first status", async () => {
   streamMockState.isLoading = true;

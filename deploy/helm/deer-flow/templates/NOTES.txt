@@ -143,9 +143,11 @@ tools under `config` -> `tools:` (see config.example.yaml); the web tools need
 outbound internet from the gateway pod.
 
 Pod security:
-  • All pods run non-root: gateway/frontend/provisioner uid 1000, nginx uid 101,
-    postgres uid 999. All Linux capabilities are dropped and privilege escalation
-    is disabled on every container.
+  • All chart-rendered pods run non-root: gateway/frontend/provisioner uid 1000,
+    nginx uid 101, postgres and redis uid 999. All Linux capabilities are dropped
+    and privilege escalation is disabled on every chart-rendered container.
+    Provisioner-created sandbox Pods are not chart-managed: they still start as
+    root and run with a reduced capability set.
   • ConfigMap changes roll pods automatically (checksum annotations on the
     gateway and nginx pod templates).
   • See README's "Security" section for the full posture and the deferred
