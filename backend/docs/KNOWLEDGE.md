@@ -166,7 +166,12 @@ from local file paths. Unattributed chunks remain usable text without citations.
 Opaque IDs hash the provider, title, excerpt, and supplied locators. Provider
 dataset UUIDs, chunk IDs, and response-local reference IDs are not exposed in
 citations. The model uses `[citation:Title](#knowledge-source-ID)` to refer to
-the exact evidence. Both StructuredTools use `content_and_artifact`, with this
+the exact evidence. Boundary transforms (tool-result sanitization and PII
+redaction) may neutralize or redact `title`, `excerpt`, and `dataset_name`,
+re-mint the content-hashed source IDs while rewriting citation anchors in
+lockstep, drop `url` whenever policy alters it (or `dataset_name` if emptied),
+and omit a source entry if transformation empties a required field rather than
+retaining untransformed provider text. Both StructuredTools use `content_and_artifact`, with this
 envelope on `ToolMessage.artifact`:
 
 ```json

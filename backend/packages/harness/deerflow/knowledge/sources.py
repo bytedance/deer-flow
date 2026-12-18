@@ -152,9 +152,9 @@ def transform_source_artifact(
                 new_sources.append(raw)
                 continue
             raw_transformed_excerpt = transform(old_source.excerpt)
-            new_title = truncate(transform(old_source.title), 500) or old_source.title
-            new_excerpt = truncate(raw_transformed_excerpt, 100_000) or old_source.excerpt
-            new_dataset = (truncate(transform(old_source.dataset_name), 500) or old_source.dataset_name) if old_source.dataset_name is not None else None
+            new_title = truncate(transform(old_source.title), 500)
+            new_excerpt = truncate(raw_transformed_excerpt, 100_000)
+            new_dataset = truncate(transform(old_source.dataset_name), 500).strip() or None if old_source.dataset_name is not None else None
             dumped = old_source.model_dump(exclude={"id"})
             new_url: Any = old_source.url
             url_changed = False
@@ -174,7 +174,14 @@ def transform_source_artifact(
                     "dataset_name": new_dataset,
                     "url": new_url,
                 }
-                new_source = KnowledgeSource.model_validate(candidate)
+                try:
+                    new_source = KnowledgeSource.model_validate(candidate)
+                except (ValidationError, TypeError):
+                    # Omit the source rather than failing open or retaining
+                    # untransformed provider text when a transform empties a
+                    # required field.
+                    changed = True
+                    continue
                 new_sources.append(new_source.model_dump(mode="json", exclude_none=True))
                 old_cit = transform(citation(old_source))
                 new_cit = citation(new_source)

@@ -1132,3 +1132,32 @@ def test_knowledge_source_url_redacted_or_omitted_and_benign_url_preserved():
     clean_text, clean_art = format_result(RetrievalResult(hits=[RetrievalHit(content=clean_src.excerpt, source=clean_src)]))
     clean_msg = ToolMessage(content=clean_text, artifact=clean_art, tool_call_id="tc-url-clean", name="knowledge_search")
     assert _run_tool_call(mw, "knowledge_search", clean_msg) is clean_msg
+
+
+def test_transform_source_artifact_handles_emptied_fields_without_raising_or_leaking():
+    from deerflow.knowledge.contract import KnowledgeSource, RetrievalHit, RetrievalResult
+    from deerflow.knowledge.sources import format_result, transform_source_artifact
+
+    # If a custom transform empties a required field (whitespace-only), omit
+    # the source rather than raising ValidationError or retaining raw text.
+    src = KnowledgeSource(
+        provider="ragflow",
+        title="Secret Title",
+        excerpt="Secret Excerpt",
+        dataset_name="Secret Dataset",
+    )
+    text, artifact = format_result(RetrievalResult(hits=[RetrievalHit(content=src.excerpt, source=src)]))
+    _, out_artifact, changed = transform_source_artifact(text, artifact, lambda _v: "   ")
+    assert changed is True
+    assert out_artifact["knowledge_sources"] == []
+
+    # Emptying optional dataset_name drops it cleanly while preserving the source.
+    _, ds_artifact, ds_changed = transform_source_artifact(
+        text,
+        artifact,
+        lambda v: "   " if v == "Secret Dataset" else v,
+    )
+    assert ds_changed is True
+    assert len(ds_artifact["knowledge_sources"]) == 1
+    assert "dataset_name" not in ds_artifact["knowledge_sources"][0]
+    assert ds_artifact["knowledge_sources"][0]["id"] != src.id
