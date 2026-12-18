@@ -12,7 +12,9 @@ recognizes them and knows where to look (``controlled_reason``).
 from __future__ import annotations
 
 import re
-from typing import get_origin
+import types
+from collections.abc import Mapping, Sequence, Set
+from typing import Any, Union, get_args, get_origin
 
 import yaml
 from pydantic import BaseModel, ValidationError
@@ -23,17 +25,28 @@ _YAML_SUFFIX = " is not valid YAML: "
 
 # The closed set of controlled reasons, with what each one asks the reader to check.
 CLEANUP_UNCONFIRMED = "environment cleanup unconfirmed"
+PROBE_CLEANUP_UNCONFIRMED = "environment probe cleanup unconfirmed"
 MISSING_CAPABILITY = "missing capability"
 PREFLIGHT_FAILED = "environment preflight failed"
 REASONS = {
     CLEANUP_UNCONFIRMED: "A trial environment may still hold resources. Check environment.json and gateway.log of the last trial before running again.",
+    PROBE_CLEANUP_UNCONFIRMED: "No trial ran. A container of the preflight probe may still exist: look in the local Docker engine for a container with a deerflow.bench_probe label before planning again.",
     MISSING_CAPABILITY: "A task requires a capability that the selected environment profile does not declare. Compare the task's requires with the profile.",
     PREFLIGHT_FAILED: "The isolated environment could not be checked. Check the local Docker engine and the images that the profile pins.",
 }
 
 
-def _field_names() -> tuple[set[str], set[str]]:
-    """Every field name that the benchmark's own models declare.
+def _holds(annotation: Any, kinds: tuple[type, ...]) -> bool:
+    """Whether a field of this annotation can hold one of ``kinds``, also as one member of a union."""
+    origin = get_origin(annotation)
+    if origin in (Union, types.UnionType):
+        return any(_holds(member, kinds) for member in get_args(annotation))
+    target = origin or annotation
+    return isinstance(target, type) and issubclass(target, kinds) and not issubclass(target, str | bytes)
+
+
+def _field_names() -> tuple[set[str], set[str], set[str]]:
+    """Every field name that the benchmark's own models declare, and which of them hold a mapping or a sequence.
 
     A model of another package can be built at run time from text that came
     from outside, so its field names are not counted.
@@ -41,34 +54,46 @@ def _field_names() -> tuple[set[str], set[str]]:
     package = __package__.rpartition(".")[0] + "."
     names: set[str] = set()
     mappings: set[str] = set()
+    sequences: set[str] = set()
     pending: list[type[BaseModel]] = [BaseModel]
     while pending:
         model = pending.pop()
         pending.extend(model.__subclasses__())
         if model.__module__.startswith(package):
             names.update(model.model_fields)
-            mappings.update(name for name, field in model.model_fields.items() if get_origin(field.annotation) is dict)
-    return names, mappings
+            mappings.update(name for name, field in model.model_fields.items() if _holds(field.annotation, (Mapping,)))
+            sequences.update(name for name, field in model.model_fields.items() if _holds(field.annotation, (Sequence, Set)))
+    return names, mappings, sequences
 
 
 def validation_detail(error: ValidationError) -> str:
     """Field paths and error types only: nothing the author of the input wrote.
 
-    A path part is shown when it is a list index or a field name declared by
-    one of the benchmark's models. Every other part is ``*``: a key of a
-    mapping, an unknown key, a name from another package. Values and messages
-    are dropped.
+    A path part is shown when it is a field name declared by one of the
+    benchmark's models, or an index below a declared sequence. Every other
+    part is ``*``: a key of a mapping, an unknown key, a name from another
+    package. A number is an index only where a sequence was declared: an
+    author can write a number as a key anywhere else. Values and messages are
+    dropped.
     """
-    known, mappings = _field_names()
+    known, mappings, sequences = _field_names()
     items = []
     for item in error.errors(include_url=False, include_context=False, include_input=False):
-        parts = []
+        parts: list[str] = []
+        indexed = False
         for part in item.get("loc", ()):
             # Mapping keys can look like a field name or a numeric list index.
-            safe = isinstance(part, int) or part in known
-            parts.append(str(part) if safe and not (parts and parts[-1] in mappings) else "*")
+            below_mapping = bool(parts) and parts[-1] in mappings
+            if isinstance(part, int):
+                safe = bool(parts) and not below_mapping and (parts[-1] in sequences or indexed)
+                indexed = safe
+            else:
+                safe = part in known and not below_mapping
+                indexed = False
+            parts.append(str(part) if safe else "*")
         kind = item.get("type", "")
-        if kind == "extra_forbidden" and parts:
+        if kind in ("extra_forbidden", "invalid_key") and parts:
+            # The last part is the key that the author wrote.
             parts[-1] = "*"
         path = ".".join(parts) or "*"
         items.append(f"{path} {kind if _ERROR_TYPE.fullmatch(kind) else '*'}")
@@ -94,8 +119,11 @@ def controlled_reason(error: BaseException) -> str | None:
     reason is returned, never the rest of the message.
     """
     message = str(error)
-    if message.startswith("environment cleanup unconfirmed") or message == "Docker cleanup incomplete" or message.startswith("cannot confirm Docker probe cleanup"):
+    if message.startswith("environment cleanup unconfirmed") or message == "Docker cleanup incomplete":
         return CLEANUP_UNCONFIRMED
+    if message.startswith("cannot confirm Docker probe cleanup"):
+        # The preflight of a plan: no trial exists yet, so there is no trial receipt to point to.
+        return PROBE_CLEANUP_UNCONFIRMED
     if message.startswith("unsupported tasks; ") and " capabilities: " in message:
         return MISSING_CAPABILITY
     if message.startswith("Docker preflight failed") or message == "isolated AIO needs Docker Engine 28 or newer":

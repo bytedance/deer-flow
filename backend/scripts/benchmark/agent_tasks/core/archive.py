@@ -21,7 +21,7 @@ from .config import model_info
 from .diagnostics import controlled_reason, validation_detail
 from .materials.git import tree
 from .materials.harness import HOST_PARTS
-from .progress import ProgressCallback
+from .progress import ProgressCallback, ProgressEvent
 from .spec import ROOT, PlanRefused, load_experiment, load_tasks, resolve_experiment, stage_task
 from .stages import StageCallback, notify
 from .summary import summarize_run
@@ -105,6 +105,28 @@ def _identifier(value: str) -> str:
     return value
 
 
+def _entries(root: Path, identifier: str) -> list[dict[str, Any]]:
+    """The entries of an archive index of this version, read without the writer lock; none for anything else."""
+    if not re.fullmatch("[a-f0-9]{32}", identifier):
+        return []
+    try:
+        data = read_json(root / "index.json")
+    except (OSError, ValueError):
+        return []
+    if not isinstance(data, dict) or data.get("version") != VERSION or not isinstance(data.get("entries"), list):
+        return []
+    return [entry for entry in data["entries"] if isinstance(entry, dict)]
+
+
+def holds(root: Path, design_id: str) -> bool:
+    """Whether the index of ``root`` names this design or a run of it.
+
+    A directory ``runs/<id>`` beside some ``index.json`` is not yet a run of an
+    archive: an ordinary output directory can have that shape.
+    """
+    return any(entry.get("run") == design_id or (entry.get("stage") == "plan" and entry.get("id") == design_id) for entry in _entries(root, design_id))
+
+
 # What ``versions`` passes on of an index entry: identifiers, a closed set of names and counters.
 _VERSION_FIELDS = ("id", "stage", "status", "batch", "run", "grade", "recorded", "completed", "planned", "not_started", "passed", "failed", "unscored", "grader_source", "pairs", "cost_pairs")
 
@@ -116,17 +138,9 @@ def versions(root: Path, run_id: str) -> list[dict[str, Any]]:
     unreadable or unknown index gives an empty list: the caller then names
     no version at all.
     """
-    if not re.fullmatch("[a-f0-9]{32}", run_id):
-        return []
-    try:
-        data = read_json(root / "index.json")
-    except (OSError, ValueError):
-        return []
-    if not isinstance(data, dict) or data.get("version") != VERSION or not isinstance(data.get("entries"), list):
-        return []
     rows = []
-    for entry in data["entries"]:
-        if not isinstance(entry, dict) or entry.get("run") != run_id or entry.get("stage") not in ("run", "grade", "report"):
+    for entry in _entries(root, run_id):
+        if entry.get("run") != run_id or entry.get("stage") not in ("run", "grade", "report"):
             continue
         if not re.fullmatch("[a-f0-9]{32}", str(entry.get("id"))):
             continue
@@ -321,11 +335,22 @@ class Archive:
         notify(self.observer, "run", directory=dest, spec=spec, tasks=tuple(tasks), plan=frozen_plan)
         # Resolved before the first trial: a failure here must not replace the error of a trial.
         mode = model_info(spec, tasks)[1]
+        started = 0
+
+        def follow(event: ProgressEvent) -> None:
+            # A trial that started and left no record is not a trial that never started.
+            nonlocal started
+            if event.phase == "trial_started":
+                started = max(started, event.current)
+            if self.progress is not None:
+                self.progress(event)
+
         try:
-            run._execute_plan(spec, tasks, out=dest, progress=self.progress)
+            run._execute_plan(spec, tasks, out=dest, progress=follow)
         finally:
             records = [trial.record for trial in iter_trials(dest)]
             summary = summarize_run(dest, records, mode=mode)
+            summary.started = max(summary.started, min(started, summary.planned))
             event.update(sha256=_fingerprint(dest), completed=summary.overall.completed, recorded=len(records), not_started=summary.not_started, usage_complete=summary.overall.usage_complete)
             if summary.overall.completed != summary.planned:
                 event.update(status="partial", exit=1, reason="one or more planned trials did not complete")

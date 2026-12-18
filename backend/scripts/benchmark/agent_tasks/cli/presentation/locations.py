@@ -48,12 +48,17 @@ class Locations:
 
     @classmethod
     def detect(cls, directory: Path) -> Locations:
-        """The layout ``directory`` belongs to: ``ROOT/runs/<design-id>`` of an archive, or an ordinary output directory."""
+        """The layout ``directory`` belongs to: ``ROOT/runs/<design-id>`` of an archive, or an ordinary output directory.
+
+        An archive is one whose index names this design. A stray ``index.json``
+        beside an ordinary ``runs/<id>`` directory does not make it one. With a
+        missing or damaged index the directory counts as ordinary here; the
+        grade and report of core still refuse evidence that a batch froze.
+        """
+        from ...core.archive import holds
+
         parent = directory.parent
-        try:
-            archived = parent.name == "runs" and is_id(directory.name) and (parent.parent / "index.json").is_file()
-        except OSError:
-            archived = False
+        archived = parent.name == "runs" and is_id(directory.name) and holds(parent.parent, directory.name)
         return cls(root=parent.parent, design_id=directory.name) if archived else cls(out=directory)
 
     @property
