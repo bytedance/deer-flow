@@ -76,10 +76,25 @@ def is_empty_stop_response(response: Any) -> bool:
 
 
 def finish_reason(message: AIMessage) -> str | None:
-    """Read and normalize common provider termination-reason fields."""
-    for metadata in (message.response_metadata or {}, message.additional_kwargs or {}):
-        for field in ("finish_reason", "stop_reason"):
+    """Read and normalize common provider termination-reason fields.
+
+    Covers OpenAI/Gemini ``finish_reason``, Anthropic ``stop_reason``, native
+    Ollama ``done_reason``, and OpenAI Responses ``status == 'incomplete'``
+    ``incomplete_details.reason`` (e.g. ``max_output_tokens`` or
+    ``content_filter``) so length- and safety-capped replies without visible
+    text are handed to the downstream termination middlewares rather than
+    retried as empty ``stop`` responses.
+    """
+    for metadata in (message.response_metadata, message.additional_kwargs):
+        if not isinstance(metadata, dict):
+            continue
+        for field in ("finish_reason", "stop_reason", "done_reason"):
             value = metadata.get(field)
-            if isinstance(value, str):
+            if isinstance(value, str) and value.strip():
                 return value.strip().lower()
+        if metadata.get("status") == "incomplete":
+            details = metadata.get("incomplete_details")
+            reason = details.get("reason") if isinstance(details, dict) else None
+            if isinstance(reason, str) and reason.strip():
+                return reason.strip().lower()
     return None

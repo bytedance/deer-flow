@@ -343,3 +343,77 @@ def test_length_cleanup_clears_every_tool_surface_and_preserves_non_call_blocks(
     assert middleware.after_model({"messages": [replacement]}, SimpleNamespace(context={})) is None
     completed = message.model_copy(update={"response_metadata": {"status": "completed"}})
     assert middleware.after_model({"messages": [completed]}, SimpleNamespace(context={})) is None
+
+
+@pytest.mark.parametrize(
+    ("reason", "expected_stop_reason", "marker_key", "expected_detector", "expected_notice"),
+    [
+        ("max_output_tokens", MODEL_LENGTH_CAPPED_STOP_REASON, "model_length_termination", "openai_responses_length", "output limit"),
+        ("content_filter", "safety_capped", "safety_termination", "openai_responses_content_filter", "safety-related signal"),
+    ],
+    ids=["length_cap", "content_filter"],
+)
+@pytest.mark.parametrize("streaming", [False, True], ids=["non_streaming", "streaming"])
+def test_reasoning_only_responses_incomplete_is_not_retried_or_failed_over_as_empty(
+    monkeypatch,
+    streaming,
+    reason,
+    expected_stop_reason,
+    marker_key,
+    expected_detector,
+    expected_notice,
+):
+    from deerflow.agents.middlewares.llm_error_handling_middleware import LLMErrorHandlingMiddleware
+    from deerflow.agents.middlewares.safety_finish_reason_middleware import SafetyFinishReasonMiddleware
+    from deerflow.config.app_config import AppConfig
+    from deerflow.config.sandbox_config import SandboxConfig
+    from deerflow.models.fallbacks import ModelFallback
+
+    monkeypatch.setattr("time.sleep", lambda _delay: None)
+    requests = []
+    payload = {
+        **_response(status="incomplete", reason=reason),
+        "output": [{"type": "reasoning", "id": "rs-only", "summary": []}],
+    }
+
+    def send(request):
+        body = json.loads(request.content)
+        requests.append(body)
+        if body.get("stream"):
+            events = [
+                {"type": "response.created", "sequence_number": 0, "response": {**payload, "status": "in_progress", "incomplete_details": None, "output": [], "usage": None}},
+                {"type": "response.output_item.added", "sequence_number": 1, "output_index": 0, "item": payload["output"][0]},
+                {"type": "response.output_item.done", "sequence_number": 2, "output_index": 0, "item": payload["output"][0]},
+                {"type": "response.incomplete", "sequence_number": 3, "response": payload},
+            ]
+            return httpx.Response(200, headers={"content-type": "text/event-stream"}, content="".join(f"data: {json.dumps(event)}\n\n" for event in events))
+        return httpx.Response(200, json=payload)
+
+    backup_requests = []
+    with (
+        httpx.Client(transport=httpx.MockTransport(send)) as primary_http,
+        httpx.Client(transport=httpx.MockTransport(lambda req: (backup_requests.append(req), httpx.Response(500))[1])) as backup_http,
+    ):
+        primary = ChatOpenAI(model="gpt-6", api_key="offline-not-a-key", use_responses_api=True, streaming=streaming, http_client=primary_http, max_retries=0, max_tokens=8)
+        backup = ChatOpenAI(model="gpt-6-mini", api_key="offline-not-a-key", use_responses_api=True, http_client=backup_http, max_retries=0)
+        app_config = AppConfig(sandbox=SandboxConfig(use="test"))
+        error_mw = LLMErrorHandlingMiddleware(
+            app_config=app_config,
+            primary_model_name="primary",
+            fallback_models=(ModelFallback(name="backup", model=backup),),
+        )
+        context = {"thread_id": f"responses-{reason}-regression"}
+        graph = create_agent(
+            primary,
+            [],
+            middleware=[error_mw, ModelLengthFinishReasonMiddleware(), SafetyFinishReasonMiddleware()],
+        )
+        result = graph.invoke({"messages": [HumanMessage("Solve the proof.")]}, context=context)
+
+    assert len(requests) == 1
+    assert backup_requests == []
+    last = result["messages"][-1]
+    assert context["stop_reason"] == expected_stop_reason
+    assert "deerflow_error_fallback" not in last.additional_kwargs
+    assert last.additional_kwargs[marker_key]["detector"] == expected_detector
+    assert expected_notice in last.text
