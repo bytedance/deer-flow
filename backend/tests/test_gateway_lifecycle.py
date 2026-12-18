@@ -107,8 +107,10 @@ async def test_lifecycle_authority_and_csrf(gateway, monkeypatch):
     assert state.lifecycle.drain_status().accepting
     assert (await client.post(WAIT, json={})).status_code == 409
     assert (await client.post(WAIT, json={"timeout": -1})).status_code == 422
+    assert (await client.post(WAIT, json={"force": True})).status_code == 422
     client.cookies.pop("access_token")
     headers = create_internal_auth_headers()
+    assert (await client.post(DRAIN, headers={**headers, CSRF_HEADER_NAME: ""})).status_code == 403
     started = await client.post(DRAIN, headers=headers)
     assert started.status_code == 200
     status = await client.get(DRAIN, headers=headers)
@@ -303,6 +305,47 @@ async def test_cancelled_memory_waiter_shares_flush_with_next_waiter(monkeypatch
     backend.close.assert_not_called()
 
 
+async def test_longer_waiter_continues_after_short_shared_flush(monkeypatch):
+    started = asyncio.Event()
+    joined = asyncio.Event()
+    release = threading.Event()
+    loop = asyncio.get_running_loop()
+    budgets = []
+
+    def drain_pending(timeout):
+        budgets.append(timeout)
+        if len(budgets) == 1:
+            loop.call_soon_threadsafe(started.set)
+            assert release.wait(10)
+            return memory.MemoryDrainReport(completed=False, pending=1)
+        return memory.MemoryDrainReport()
+
+    backend = Mock(spec=memory.MemoryManager)
+    backend.drain_pending.side_effect = drain_pending
+    backend.drain_snapshot.return_value = memory.MemoryDrainSnapshot()
+    monkeypatch.setattr(memory, "_memory_manager", backend)
+    lifecycle = GatewayLifecycle(RunManager())
+    lifecycle.begin_drain()
+
+    async def longer_wait():
+        joined.set()
+        return await lifecycle.wait_drained(timeout=20)
+
+    waiters = [asyncio.create_task(lifecycle.wait_drained(timeout=5))]
+    try:
+        await asyncio.wait_for(started.wait(), 5)
+        waiters.append(asyncio.create_task(longer_wait()))
+        await asyncio.wait_for(joined.wait(), 5)
+        assert len(budgets) == 1
+    finally:
+        release.set()
+        await asyncio.gather(*waiters, return_exceptions=True)
+        await lifecycle.join_memory_flush(5)
+    assert waiters[0].result().outcome == DrainOutcome.MEMORY_FLUSH_TIMED_OUT
+    assert waiters[1].result().outcome == DrainOutcome.DRAINED
+    assert len(budgets) == 2 and budgets[0] < budgets[1] <= 20
+
+
 async def test_memory_timeout_retry_and_redacted_sticky_exception(gateway, monkeypatch):
     client, state, _ = gateway
     backend = Mock(spec=memory.MemoryManager)
@@ -322,6 +365,8 @@ async def test_memory_timeout_retry_and_redacted_sticky_exception(gateway, monke
         assert "private backend detail" not in response.text
         assert "private backend detail" not in (await client.post(DRAIN)).text
     assert backend.drain_pending.call_count == 2
+    assert (await state.lifecycle.wait_drained(flush_memory=False)).outcome == DrainOutcome.DRAINED
+    assert (await state.lifecycle.wait_drained()).outcome == DrainOutcome.MEMORY_FLUSH_FAILED
     backend.begin_drain.assert_called_once()
     assert state.lifecycle.admission == "draining"
 
@@ -336,6 +381,9 @@ async def test_deermem_extraction_failure_survives_empty_queue(tmp_path, monkeyp
     monkeypatch.setattr(backend._updater, "update_memory", update)
     lifecycle = GatewayLifecycle(RunManager())
     try:
+        backend._queue.add(thread_id="previous", messages=["before drain"])
+        await asyncio.to_thread(backend._queue.flush)
+        assert lifecycle.drain_status().memory == memory.MemoryDrainSnapshot()
         backend._queue.add(thread_id="thread", messages=["extract"])
         assert lifecycle.begin_drain().memory.pending_updates == 1
         for _ in range(2):
@@ -344,7 +392,7 @@ async def test_deermem_extraction_failure_survives_empty_queue(tmp_path, monkeyp
             assert result.memory_flush.failed == 1
             assert result.status.memory.pending_updates == 0
             assert result.status.memory.failed_since_drain == 1
-        update.assert_called_once()
+        assert update.call_count == 2
     finally:
         await lifecycle.join_memory_flush(5)
         backend.close()
