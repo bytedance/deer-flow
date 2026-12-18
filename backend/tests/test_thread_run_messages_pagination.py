@@ -3,14 +3,17 @@
 from __future__ import annotations
 
 import asyncio
+import json
 from unittest.mock import AsyncMock, MagicMock
 
+import httpx
+import pytest
 from _router_auth_helpers import make_authed_test_app
 from _run_message_pagination_helpers import assert_run_message_page
 from fastapi.testclient import TestClient
 
 from app.gateway.routers import thread_runs
-from deerflow.runtime import END_SENTINEL, MemoryStreamBridge, RunManager
+from deerflow.runtime import END_SENTINEL, MemoryStreamBridge, RunManager, RunStatus
 from deerflow.runtime.runs.store.memory import MemoryRunStore
 
 # ---------------------------------------------------------------------------
@@ -266,6 +269,56 @@ def test_join_store_only_run_allowed_with_cross_process_bridge():
 
     assert response.status_code == 200
     assert "event: end" in response.text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("endpoint", ["join", "stream"])
+async def test_memory_run_reconnect_after_cleanup_reports_gap(endpoint):
+    manager = RunManager()
+    bridge = MemoryStreamBridge()
+    record = await manager.create("reconnect-thread")
+    run_id = record.run_id
+    path = f"/api/threads/{record.thread_id}/runs/{run_id}/{endpoint}"
+    try:
+        await bridge.publish(run_id, "messages", "first")
+        subscription = bridge.subscribe(run_id)
+        try:
+            cursor = (await anext(subscription)).id
+        finally:
+            await subscription.aclose()
+        await bridge.publish(run_id, "messages", "second")
+        await manager.set_status(run_id, RunStatus.success)
+        await bridge.publish_end(run_id)
+
+        app = _make_app(run_manager=manager, stream_bridge=bridge)
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+            headers = {"Last-Event-ID": cursor}
+            retained = await client.get(path, headers=headers)
+            assert retained.status_code == 200
+            assert 'event: messages\ndata: "second"' in retained.text
+            assert "event: end" in retained.text
+
+            await bridge.cleanup(run_id)
+            expired = await client.get(path, headers=headers)
+            assert expired.status_code == 200
+            assert [line for line in expired.text.splitlines() if line.startswith("event: ")] == ["event: gap"]
+            data = next(line.removeprefix("data: ") for line in expired.text.splitlines() if line.startswith("data: "))
+            assert json.loads(data) == {
+                "code": "stream_replay_gap",
+                "run_id": run_id,
+                "requested_event_id": cursor,
+                "earliest_available_event_id": None,
+                "latest_available_event_id": None,
+                "recovery": "reload_durable_state",
+            }
+            for no_cursor in ({}, {"Last-Event-ID": "malformed"}):
+                fresh = await client.get(path, headers=no_cursor)
+                assert fresh.status_code == 200
+                assert [line for line in fresh.text.splitlines() if line.startswith("event: ")] == ["event: end"]
+            assert not await bridge.stream_exists(run_id)
+    finally:
+        await bridge.close()
+        await manager.shutdown()
 
 
 def test_list_run_messages_injects_turn_duration_only_on_last_ai():

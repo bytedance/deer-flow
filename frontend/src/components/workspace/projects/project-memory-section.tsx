@@ -12,6 +12,8 @@ import {
   useProjectMemoryAction,
 } from "@/core/projects/memory";
 
+import { ProjectRuleReview, TrackedProjectRule } from "./project-rule-review";
+
 export function ProjectMemorySection({
   project,
   hasUnsavedInstructions,
@@ -24,9 +26,14 @@ export function ProjectMemorySection({
   const { t } = useI18n();
   const query = useProjectMemory(project.id);
   const action = useProjectMemoryAction(project.id);
-  const memory = query.data;
+  const memory =
+    query.isError && !query.isFetchNextPageError ? undefined : query.data;
   const readOnly = project.status === "archived";
   const onError = () => toast.error(t.projects.memoryActionFailed);
+  const canReview = memory?.can_manage_rules && !readOnly;
+  const retainedRules = memory?.retained_rules ?? [];
+  const pending = memory?.pending_rule_changes ?? [];
+  const rules = t.projects.ruleTracking;
 
   return (
     <section
@@ -60,7 +67,7 @@ export function ProjectMemorySection({
       <p className="text-muted-foreground text-xs leading-relaxed">
         {t.projects.memoryDescription}
       </p>
-      {query.isError ? (
+      {query.isError && !memory ? (
         <div role="alert" className="text-sm">
           {t.projects.memoryLoadFailed}
           <Button
@@ -74,9 +81,13 @@ export function ProjectMemorySection({
       ) : !memory ? (
         <p className="text-muted-foreground text-sm">{t.common.loading}</p>
       ) : memory.facts.length === 0 ? (
-        <div className="text-muted-foreground rounded-lg border border-dashed p-6 text-center text-sm">
-          {t.projects.memoryEmpty}
-        </div>
+        retainedRules.length === 0 &&
+        pending.length === 0 &&
+        !query.hasNextPage && (
+          <div className="text-muted-foreground rounded-lg border border-dashed p-6 text-center text-sm">
+            {t.projects.memoryEmpty}
+          </div>
+        )
       ) : (
         <ul className="divide-y rounded-lg border">
           {memory.facts.map((fact) => {
@@ -96,7 +107,7 @@ export function ProjectMemorySection({
                 <p className="min-w-40 flex-1 text-sm leading-relaxed break-words">
                   {fact.content}
                 </p>
-                <div className="flex items-center gap-1">
+                <div className="flex flex-wrap items-center gap-1">
                   <Button
                     variant="ghost"
                     size="sm"
@@ -126,10 +137,28 @@ export function ProjectMemorySection({
                     <FileText className="size-3.5" />
                     {t.projects.memoryPromote}
                   </Button>
+                  {memory.can_manage_rules && (
+                    <Button
+                      variant="ghost"
+                      size="sm"
+                      disabled={!canReview || action.isPending}
+                      onClick={() =>
+                        action.mutate(
+                          { kind: "track", factId: fact.id },
+                          {
+                            onError,
+                            onSuccess: () => toast.success(rules.tracked),
+                          },
+                        )
+                      }
+                    >
+                      {rules.track}
+                    </Button>
+                  )}
                   <Button
                     variant="ghost"
                     size="icon-sm"
-                    disabled={action.isPending}
+                    disabled={readOnly || action.isPending}
                     aria-label={`${t.common.delete}: ${fact.content}`}
                     onClick={() =>
                       action.mutate(
@@ -145,6 +174,64 @@ export function ProjectMemorySection({
             );
           })}
         </ul>
+      )}
+      {pending.length > 0 && (
+        <section aria-label={rules.pending} className="space-y-2">
+          <h3 className="text-sm font-medium">{rules.pending}</h3>
+          <p className="text-muted-foreground text-sm">{rules.pendingHint}</p>
+          <ul className="divide-y rounded-lg border">
+            {pending.map((proposal) => (
+              <ProjectRuleReview
+                key={proposal.id}
+                proposal={proposal}
+                action={action}
+                editable={!!canReview}
+                disabled={action.isPending}
+                onError={onError}
+              />
+            ))}
+          </ul>
+        </section>
+      )}
+      {retainedRules.length > 0 && (
+        <section aria-label={rules.history} className="space-y-2">
+          <h3 className="text-sm font-medium">{rules.history}</h3>
+          <ul className="divide-y rounded-lg border">
+            {retainedRules.map((rule) => (
+              <TrackedProjectRule
+                key={rule.id}
+                rule={rule}
+                disabled={action.isPending}
+                onDelete={
+                  canReview
+                    ? (onSuccess) =>
+                        action.mutate(
+                          { kind: "delete", factId: rule.id },
+                          { onError, onSuccess },
+                        )
+                    : undefined
+                }
+              />
+            ))}
+          </ul>
+        </section>
+      )}
+      {query.hasNextPage && (
+        <div className="space-y-2">
+          {query.isFetchNextPageError && (
+            <p role="alert" className="text-muted-foreground text-sm">
+              {t.projects.memoryLoadFailed}
+            </p>
+          )}
+          <Button
+            variant="outline"
+            size="sm"
+            disabled={query.isFetching || action.isPending}
+            onClick={() => void query.fetchNextPage()}
+          >
+            {query.isFetchNextPageError ? t.trash.retry : rules.more}
+          </Button>
+        </div>
       )}
       {hasUnsavedInstructions && (
         <p className="text-muted-foreground text-xs">

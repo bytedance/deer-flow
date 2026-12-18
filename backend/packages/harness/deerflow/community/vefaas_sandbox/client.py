@@ -49,6 +49,22 @@ _SNAPSHOT_NOT_FOUND_ERROR_CODES = frozenset(
         "ResourceNotFound.SandboxSnapshot",
     }
 )
+_SANDBOX_RESOURCE_ACTIONS = frozenset(
+    {
+        "DescribeSandbox",
+        "KillSandbox",
+        "PauseSandbox",
+        "ResumeSandbox",
+        "SetSandboxTimeout",
+    }
+)
+_SNAPSHOT_RESOURCE_ACTIONS = frozenset(
+    {
+        "DescribeSandboxSnapshot",
+        "DeleteSandboxSnapshot",
+    }
+)
+_RUNNING_SANDBOX_STATUSES = frozenset({"running", "ready"})
 _TRANSITIONING_SANDBOX_STATUSES = frozenset(
     {
         "pending",
@@ -107,7 +123,7 @@ class VeFaaSSandboxRecord:
 
     @property
     def is_running(self) -> bool:
-        return self.status.strip().lower() == "running" and not self.pending
+        return self.status.strip().lower() in _RUNNING_SANDBOX_STATUSES and not self.pending
 
     @property
     def is_paused(self) -> bool:
@@ -347,6 +363,36 @@ def _parse_precache_ticket(payload: Mapping[str, Any], *, fallback_ticket_id: st
     )
 
 
+def _classify_api_error(action: str, error_code: str, error_msg: str) -> type[VeFaaSApiError]:
+    """Map veFaaS OpenAPI error codes to authoritative not-found subclasses when safe."""
+    if error_code in _NOT_FOUND_ERROR_CODES:
+        return VeFaaSSandboxNotFoundError
+    if error_code in _SNAPSHOT_NOT_FOUND_ERROR_CODES:
+        return VeFaaSSnapshotNotFoundError
+    if error_code == "ResourceNotFound":
+        msg_lower = error_msg.lower()
+        # Reject function-level not-found messages before matching resource keywords
+        # (e.g. "function sandbox-app not found" must fail closed as VeFaaSApiError
+        # rather than proving sandbox/snapshot absence).
+        if "function" in msg_lower:
+            return VeFaaSApiError
+        has_snapshot = "snapshot" in msg_lower
+        has_sandbox = "sandbox" in msg_lower
+        if has_snapshot and has_sandbox:
+            if "sandbox snapshot" in msg_lower:
+                return VeFaaSSnapshotNotFoundError
+            return VeFaaSApiError
+        if has_snapshot:
+            return VeFaaSSnapshotNotFoundError
+        if has_sandbox:
+            return VeFaaSSandboxNotFoundError
+        if action in _SNAPSHOT_RESOURCE_ACTIONS:
+            return VeFaaSSnapshotNotFoundError
+        if action in _SANDBOX_RESOURCE_ACTIONS:
+            return VeFaaSSandboxNotFoundError
+    return VeFaaSApiError
+
+
 class VeFaaSClient:
     """Thread-safe BytePlus veFaaS Cloud Sandbox OpenAPI client.
 
@@ -455,13 +501,7 @@ class VeFaaSClient:
         if isinstance(error_obj, dict) and (error_obj.get("Code") or error_obj.get("Message")):
             error_code = str(error_obj.get("Code") or "")
             error_msg = self._redact(error_obj.get("Message") or error_code)
-            err_cls: type[VeFaaSApiError]
-            if error_code in _NOT_FOUND_ERROR_CODES:
-                err_cls = VeFaaSSandboxNotFoundError
-            elif error_code in _SNAPSHOT_NOT_FOUND_ERROR_CODES:
-                err_cls = VeFaaSSnapshotNotFoundError
-            else:
-                err_cls = VeFaaSApiError
+            err_cls = _classify_api_error(action, error_code, error_msg)
             raise err_cls(
                 f"veFaaS {action} failed ({error_code}): {error_msg}",
                 status_code=response.status_code,

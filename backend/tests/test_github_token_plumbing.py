@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import os
-import threading
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
@@ -19,17 +18,11 @@ from deerflow.sandbox.local.local_sandbox import LocalSandbox
 from deerflow.sandbox.tools import bash_tool
 
 
-def _new_aio_sandbox_with_session_state():
-    """Build a manually wired AioSandbox including creation-ownership state."""
-    from deerflow.community.aio_sandbox.aio_sandbox import AioSandbox, _SessionCreationState
+def _new_aio_sandbox():
+    from deerflow.community.aio_sandbox.aio_sandbox import AioSandbox
 
-    sbx = AioSandbox.__new__(AioSandbox)
-    sbx._bash_slots = threading.BoundedSemaphore(50)
-    sbx._session_creation_state_lock = threading.Lock()
-    sbx._shell_session_creation_state = _SessionCreationState()
-    sbx._bash_session_creation_state = _SessionCreationState()
-    sbx._default_shell_stopped = False
-    return sbx
+    with patch("deerflow.community.aio_sandbox.aio_sandbox.AioSandboxClient"):
+        return AioSandbox("test", "https://sandbox.example")
 
 
 def _make_conflict_error(detail: str = "thread_id already exists") -> ConflictError:
@@ -121,8 +114,7 @@ def test_aio_sandbox_env_routes_through_bash_exec() -> None:
         def close_session(self, session_id, **kwargs):
             captured["closed_session"] = session_id
 
-    sbx = _new_aio_sandbox_with_session_state()
-    sbx._lock = __import__("threading").Lock()
+    sbx = _new_aio_sandbox()
     sbx._client = SimpleNamespace(bash=_FakeBash())
     sbx._DEFAULT_NO_CHANGE_TIMEOUT = 30
     sbx._DEFAULT_HARD_TIMEOUT = 30
@@ -156,8 +148,7 @@ def test_aio_sandbox_no_env_leaves_command_unchanged() -> None:
             captured["command"] = command
             return _FakeResult()
 
-    sbx = _new_aio_sandbox_with_session_state()
-    sbx._lock = __import__("threading").Lock()
+    sbx = _new_aio_sandbox()
     sbx._client = SimpleNamespace(shell=_FakeShell())
     sbx._DEFAULT_NO_CHANGE_TIMEOUT = 30
     sbx._recovery_session_id = None
@@ -285,8 +276,7 @@ def test_aio_sandbox_rejects_invalid_env_key() -> None:
             exec_called = True
             return SimpleNamespace(data=SimpleNamespace(output="ok"))
 
-    sbx = _new_aio_sandbox_with_session_state()
-    sbx._lock = __import__("threading").Lock()
+    sbx = _new_aio_sandbox()
     sbx._client = SimpleNamespace(shell=_FakeShell())
     sbx._DEFAULT_NO_CHANGE_TIMEOUT = 30
 

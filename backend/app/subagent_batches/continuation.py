@@ -59,10 +59,15 @@ class BatchContinuations:
             if existing_id is not None:
                 existing = await runs.get(thread_id=batch["thread_id"], run_id=existing_id)
                 return {"status": "dispatched", "run_id": existing.run_id}
-            source = await runs.get(thread_id=batch["thread_id"], run_id=batch["run_id"])
-            if source.status in ("pending", "running"):
+            # Recheck the live read grant and use committed state for admission.
+            # The run view may expose staged success before finalization commits.
+            async with runs._request("runs:read", batch["thread_id"]):
+                source = await self.app.state.run_store.get(batch["run_id"], user_id=batch["user_id"])
+            if source is None or source["thread_id"] != batch["thread_id"]:
+                return {"status": "suppressed"}
+            if source["status"] in ("pending", "running"):
                 return None
-            if source.status != "success" or source.stop_reason in GOAL_RUN_HARD_STOP_REASONS:
+            if source["status"] != "success" or source.get("stop_reason") in GOAL_RUN_HARD_STOP_REASONS:
                 return {"status": "suppressed"}
             thread = await self.app.state.thread_store.get(batch["thread_id"], user_id=batch["user_id"])
             if thread is None or thread.get("incarnation") != continuation.get("thread_incarnation"):
@@ -133,16 +138,35 @@ class BatchContinuations:
         if record is not None:
             await self.app.state.run_manager.cancel(run_id)
 
+    async def _suppress_source_followups(self, run_id: str) -> None:
+        try:
+            affected = await self.app.state.subagent_batch_repo.suppress_run_continuations(run_id)
+        except Exception:
+            logger.warning("Batch follow-up suppression failed for run %s (non-fatal)", run_id, exc_info=True)
+            return
+        # Admission may have committed before the lease was revoked, even if the worker lost its reply.
+        for batch_id, user_id in affected:
+            try:
+                await self.cancel(batch_id, user_id)
+            except Exception:
+                logger.warning("Batch %s follow-up cancellation failed for run %s (non-fatal)", batch_id, run_id, exc_info=True)
+
     async def source_finished(self, record):
         if record.stop_reason == "goal_wakeup_superseded":
             return
-        if record.status == "success" and record.stop_reason not in GOAL_RUN_HARD_STOP_REASONS:
+        hard_stopped = record.stop_reason in GOAL_RUN_HARD_STOP_REASONS
+        if record.status == "success" and not hard_stopped:
             return
-        for batch in await self.app.state.subagent_batch_repo.list_continuation_batches_for_run(record.run_id):
-            try:
-                await self.app.state.subagent_batch_service.cancel_batch(batch_id=batch["id"], user_id=batch["user_id"])
-            except Exception:
-                logger.warning("Batch %s cancellation failed for run %s (non-fatal)", batch["id"], record.run_id, exc_info=True)
+        repo = self.app.state.subagent_batch_repo
+        rolled_back = getattr(record, "abort_action", None) == "rollback" and record.abort_event.is_set()
+        if record.status == "error" and not (hard_stopped or rolled_back):
+            await self._suppress_source_followups(record.run_id)
+        else:
+            for batch in await repo.list_continuation_batches_for_run(record.run_id):
+                try:
+                    await self.app.state.subagent_batch_service.cancel_batch(batch_id=batch["id"], user_id=batch["user_id"])
+                except Exception:
+                    logger.warning("Batch %s cancellation failed for run %s (non-fatal)", batch["id"], record.run_id, exc_info=True)
         goal = await read_thread_goal(self.app.state.checkpointer, record.thread_id)
         if goal and goal.get("status") == "active" and goal.get("created_at"):
-            await self.app.state.subagent_batch_repo.suppress_thread_continuations(record.thread_id, goal_created_at=goal["created_at"])
+            await repo.suppress_thread_continuations(record.thread_id, goal_created_at=goal["created_at"])

@@ -32,7 +32,7 @@ from deerflow.sandbox.exceptions import SandboxCapacityExceededError
 from deerflow.sandbox.identity import derive_sandbox_scope_token
 from deerflow.sandbox.sandbox import Sandbox, _validate_extra_env
 from deerflow.sandbox.sandbox_provider import SandboxProvider
-from deerflow.skills.projection import SkillProjectionPaths, _projection_lock
+from deerflow.skills.projection import SkillProjectionPaths, _projection_lock, current_thread_view_signature
 from deerflow.skills.types import SkillCategory
 
 from ..warm_pool_lifecycle import WarmPoolLifecycleMixin
@@ -56,6 +56,8 @@ _BOOTSTRAP_TIMEOUT = 30.0
 _BOOTSTRAP_COMMAND = "mkdir -p /mnt/user-data/workspace /mnt/user-data/uploads /mnt/user-data/outputs"
 _WINDOWS_RESERVED_NAMES = frozenset({"CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$"} | {f"{prefix}{digit}" for prefix in ("COM", "LPT") for digit in "123456789¹²³"})
 _SKILL_CATEGORIES = (SkillCategory.PUBLIC, SkillCategory.CUSTOM, SkillCategory.LEGACY, SkillCategory.INTEGRATION)
+# A thread view install that has not captured the host view yet.
+_NOT_CAPTURED = object()
 _PROTECTED_SKILLS_ROOTS = tuple(PurePosixPath(path) for path in ("/bin", "/boot", "/dev", "/etc", "/lib", "/lib32", "/lib64", "/libx32", "/proc", "/run", "/sbin", "/sys", "/usr", "/var", "/mnt/user-data", "/mnt/acp-workspace"))
 
 
@@ -207,6 +209,9 @@ class OpenSandboxProvider(WarmPoolLifecycleMixin[OpenSandboxSandbox], SandboxPro
     # remotes, so a fresh policy-scoped run can defer acquisition. An active
     # or initializing remote can already hold a different view.
     supports_lazy_agent_skill_isolation = True
+    # Every remote shows a copy of the host view made under its projection
+    # lock, and the provider tracks which revision each copy is.
+    supports_skill_view_pinning = True
     _idle_checker_thread_name = "opensandbox-idle-reaper"
     # Retry hint for overflow_policy: reject. A slot frees when any run releases
     # its sandbox, so this matches the E2B capacity hint rather than idle_timeout.
@@ -229,6 +234,10 @@ class OpenSandboxProvider(WarmPoolLifecycleMixin[OpenSandboxSandbox], SandboxPro
         # or None while the deletion runs or when the remote has no server-side lifetime.
         self._retiring: dict[str, float | None] = {}
         self._acquire_serializer: AcquireSerializer[str] = AcquireSerializer(thread_name_prefix="opensandbox-acquire-wait")
+        # Thread views being installed: remote id -> signature of the host view
+        # captured under its projection lock, or _NOT_CAPTURED until then
+        # (see can_preserve_skill_view).
+        self._installing_skill_views: dict[str, object] = {}
         self._idle_checker_stop = threading.Event()
         self._idle_checker_thread: threading.Thread | None = None
         self._shutdown_called = False
@@ -466,6 +475,24 @@ class OpenSandboxProvider(WarmPoolLifecycleMixin[OpenSandboxSandbox], SandboxPro
         logger.warning("Invalidating OpenSandbox %s after terminal failure: %s", sandbox_id, reason)
         self._destroy_quietly(sandbox, context="terminal failure")
 
+    def can_preserve_skill_view(self, thread_id: str, *, user_id: str, view_signature: str) -> bool:
+        # Called under the thread's projection lock, which every upload of a
+        # thread view also takes to capture it. An install that has captured
+        # delivers what it captured; on acquire, the capture stays recorded
+        # until the remote is registered. An install that has not captured
+        # yet, and any later one, captures the pinned host view: new and warm
+        # remotes are given it on acquire, and an active remote is
+        # re-synchronized from it. Without either, the active remote must hold
+        # that revision from its last install.
+        sandbox_id = self._sandbox_id(thread_id, user_id)
+        with self._lock:
+            if sandbox_id in self._installing_skill_views:
+                captured = self._installing_skill_views[sandbox_id]
+                return captured is _NOT_CAPTURED or captured == view_signature
+            existing = self._thread_sandboxes.get(self._thread_key(thread_id, user_id))
+            active = self._sandboxes.get(existing) if existing is not None else None
+            return active is None or active.skill_view_signature == view_signature
+
     def requires_eager_agent_skill_sync(self, thread_id: str, *, user_id: str | None) -> bool:
         sandbox_id = self._sandbox_id(thread_id, user_id or "")
         with self._lock:
@@ -547,6 +574,9 @@ class OpenSandboxProvider(WarmPoolLifecycleMixin[OpenSandboxSandbox], SandboxPro
             else:
                 stack.enter_context(self._create_capacity(sandbox_id))
                 sandbox = self._create_sandbox(sandbox_id, thread_id=thread_id, user_id=user_id)
+            # The captured thread view stays recorded until the remote is
+            # registered, so can_preserve_skill_view never sees neither.
+            stack.callback(self._forget_skill_view_capture, sandbox_id)
             try:
                 self._prepare_new_skill_view(sandbox, thread_id=thread_id, user_id=user_id)
             except BaseException as exc:
@@ -556,6 +586,7 @@ class OpenSandboxProvider(WarmPoolLifecycleMixin[OpenSandboxSandbox], SandboxPro
                     self._destroy_quietly(sandbox, context="skill projection setup failed")
                 raise
             with self._lock:
+                self._installing_skill_views.pop(sandbox_id, None)
                 if self._shutdown_called:
                     destroy_after_unlock = True
                 else:
@@ -865,6 +896,10 @@ class OpenSandboxProvider(WarmPoolLifecycleMixin[OpenSandboxSandbox], SandboxPro
         with self._lock:
             return self._sandboxes.get(sandbox_id)
 
+    def _forget_skill_view_capture(self, sandbox_id: str) -> None:
+        with self._lock:
+            self._installing_skill_views.pop(sandbox_id, None)
+
     def _prepare_new_skill_view(self, sandbox: OpenSandboxSandbox, *, thread_id: str | None, user_id: str | None) -> None:
         if not user_id:
             return
@@ -879,7 +914,9 @@ class OpenSandboxProvider(WarmPoolLifecycleMixin[OpenSandboxSandbox], SandboxPro
             # Installing the view here lets the middleware defer acquisition
             # to the first sandbox tool call (supports_lazy_agent_skill_isolation).
             self._replace_skill_projection(sandbox, None)
-            self._replace_skill_projection(sandbox, get_thread_skill_projection_paths(storage, thread_id))
+            # The capture stays recorded for the acquire, which registers
+            # the remote and drops it.
+            self._replace_skill_projection(sandbox, get_thread_skill_projection_paths(storage, thread_id), thread_view=True, keep_capture=True)
             return
         self._replace_skill_projection(sandbox, ensure_skill_projections(storage))
 
@@ -913,7 +950,7 @@ class OpenSandboxProvider(WarmPoolLifecycleMixin[OpenSandboxSandbox], SandboxPro
             if projection != get_thread_skill_projection_paths(storage, thread_id):
                 raise RuntimeError("OpenSandbox skill projection does not belong to this scope")
             try:
-                self._replace_skill_projection(sandbox, projection)
+                self._replace_skill_projection(sandbox, projection, thread_view=True)
             except _SkillUploadError:
                 self._park_failed_skill_upload(sandbox, was_active=True)
                 raise
@@ -921,7 +958,36 @@ class OpenSandboxProvider(WarmPoolLifecycleMixin[OpenSandboxSandbox], SandboxPro
                 self._invalidate_sandbox(sandbox, "skill projection setup failed")
                 raise
 
-    def _replace_skill_projection(self, sandbox: OpenSandboxSandbox, projection: SkillProjectionPaths | None) -> None:
+    def _replace_skill_projection(
+        self,
+        sandbox: OpenSandboxSandbox,
+        projection: SkillProjectionPaths | None,
+        *,
+        thread_view: bool = False,
+        keep_capture: bool = False,
+    ) -> None:
+        """Install a projection on the remote; ``thread_view`` for a thread's own view.
+
+        A thread view's signature is recorded on the remote once it is in
+        place, and cleared first, so a failed install never vouches for one.
+        ``keep_capture`` leaves a successful install's capture recorded for an
+        acquire to drop when it registers the remote.
+        """
+        with self._lock:
+            sandbox.skill_view_signature = None
+            if thread_view:
+                self._installing_skill_views[sandbox.id] = _NOT_CAPTURED
+        try:
+            view_signature = self._install_skill_projection(sandbox, projection, thread_view=thread_view)
+        except BaseException:
+            self._forget_skill_view_capture(sandbox.id)
+            raise
+        with self._lock:
+            sandbox.skill_view_signature = view_signature
+            if not keep_capture:
+                self._installing_skill_views.pop(sandbox.id, None)
+
+    def _install_skill_projection(self, sandbox: OpenSandboxSandbox, projection: SkillProjectionPaths | None, *, thread_view: bool) -> str | None:
         root = self._config["skills_root"]
         stage = root / ".deerflow-skills-stage"
         deadline = time.monotonic() + self._SYNC_DEADLINE_SECONDS
@@ -944,26 +1010,31 @@ class OpenSandboxProvider(WarmPoolLifecycleMixin[OpenSandboxSandbox], SandboxPro
             run(f"{no_links}; mkdir -p -- {qroot}; chmod -R -- u+w {qstage} 2>/dev/null || true; rm -rf -- {qstage}; mkdir -m 700 -- {qstage}; mkdir -- {staged}")
         except Exception as exc:
             raise RuntimeError("Failed to synchronize OpenSandbox skill projection") from exc
+        view_signature = None
         if projection is not None:
             try:
-                self._upload_skill_projection(sandbox, projection, stage=stage, run=run, deadline=deadline)
+                view_signature = self._upload_skill_projection(sandbox, projection, thread_view=thread_view, stage=stage, run=run, deadline=deadline)
             except Exception as exc:
                 raise _SkillUploadError("Failed to synchronize OpenSandbox skill projection") from exc
         try:
             run(f"{no_links}; test ! -L {qstage}; chmod -R -- u+w {destinations} 2>/dev/null || true; rm -rf -- {destinations}; mv -- {staged} {qroot}; rmdir -- {qstage}; chmod -R -- a-w {destinations}")
         except Exception as exc:
             raise RuntimeError("Failed to synchronize OpenSandbox skill projection") from exc
+        return view_signature
 
     def _upload_skill_projection(
         self,
         sandbox: OpenSandboxSandbox,
         projection: SkillProjectionPaths,
         *,
+        thread_view: bool,
         stage: PurePosixPath,
         run: Callable[[str], None],
         deadline: float,
-    ) -> None:
+    ) -> str | None:
+        """Upload a projection; return the signature of a thread view it captured."""
         sources = (projection.public, projection.custom, projection.legacy, projection.integrations)
+        view_signature = None
         entries: list[tuple[PurePosixPath, int, bool]] = []
         links: list[tuple[PurePosixPath, PurePosixPath, bool]] = []
         total = 0
@@ -987,6 +1058,12 @@ class OpenSandboxProvider(WarmPoolLifecycleMixin[OpenSandboxSandbox], SandboxPro
             with ExitStack() as locks:
                 for lock_root in dict.fromkeys(source.parent for source in sources):
                     locks.enter_context(_projection_lock(lock_root, timeout=5.0))
+                if thread_view:
+                    # Sign what this captures, and publish it while the lock
+                    # still keeps the host view from changing.
+                    view_signature = current_thread_view_signature(projection)
+                    with self._lock:
+                        self._installing_skill_views[sandbox.id] = view_signature
                 for category, source in zip(_SKILL_CATEGORIES, sources, strict=True):
                     if source.is_symlink() or any(parent.is_symlink() for parent in source.parents):
                         raise ValueError("Symlink in OpenSandbox skill projection root")
@@ -1052,6 +1129,7 @@ class OpenSandboxProvider(WarmPoolLifecycleMixin[OpenSandboxSandbox], SandboxPro
                 ensure_dir(link.parent)
                 relative = posixpath.relpath(target, start=link.parent)
                 run(f"ln -sT -- {shlex.quote(relative)} {shlex.quote(str(link))}")
+        return view_signature
 
     def release(self, sandbox_id: str) -> None:
         # Same scope lock as acquire: no next turn may reuse a client while its

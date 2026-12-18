@@ -128,11 +128,15 @@ SQLite is convenient for local development and single-user deployments, but it i
 
 In SQLite mode, DeerFlow stores LangGraph checkpoint data and application data in one `deerflow.db` file. WAL mode allows concurrent reads, but SQLite still permits only one writer at a time. When several users run agents at once, checkpoint writes and application writes can contend for the same file and raise `sqlite3.OperationalError: database is locked`.
 
-For production or any multi-user deployment, use Postgres:
+For production or any multi-user deployment, use PostgreSQL. For a single host,
+the [optional production Compose overlay](https://github.com/bytedance/deer-flow/blob/main/docs/guide/deployment.md#bundled-postgresql-on-one-host)
+starts a database on the Docker network through `make up`.
+
+For an external PostgreSQL server, use its address as seen from the Gateway container.
 
 ```bash
 # .env
-DATABASE_URL=postgresql://user:password@postgres:5432/deerflow
+DATABASE_URL=postgresql://user:password@db.example.com:5432/deerflow
 UV_EXTRAS=postgres
 ```
 

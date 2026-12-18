@@ -1,6 +1,6 @@
 import type { Message } from "@langchain/langgraph-sdk";
 import { afterEach, describe, expect, it, rs } from "@rstest/core";
-import { cleanup, render } from "@testing-library/react";
+import { act, cleanup, render, screen } from "@testing-library/react";
 import {
   forwardRef,
   StrictMode,
@@ -16,6 +16,7 @@ import type { MessageGroup } from "@/core/messages/utils";
 
 const mocks = rs.hoisted(() => ({
   pinnedGroups: [] as (string | null)[],
+  onPinSpacerHeightChange: undefined as ((height: number) => void) | undefined,
 }));
 
 rs.mock("@/components/workspace/messages/message-group", () => ({
@@ -37,11 +38,16 @@ rs.mock("@/components/workspace/messages/virtual-message-list", () => ({
     {
       groups: MessageGroup[];
       pinGroupKey?: string | null;
+      onPinSpacerHeightChange?: (height: number) => void;
       renderGroup: (group: MessageGroup, index: number) => ReactNode;
       renderAfterGroup?: (index: number) => ReactNode;
     }
-  >(function VirtualMessageListMock({ groups, pinGroupKey, renderGroup }, ref) {
+  >(function VirtualMessageListMock(
+    { groups, pinGroupKey, onPinSpacerHeightChange, renderGroup },
+    ref,
+  ) {
     mocks.pinnedGroups.push(pinGroupKey ?? null);
+    mocks.onPinSpacerHeightChange = onPinSpacerHeightChange;
     useImperativeHandle(ref, () => ({
       scrollToGroup: () => undefined,
       cancelPinFollow: () => undefined,
@@ -78,6 +84,7 @@ rs.mock("next/link", () => ({
 afterEach(() => {
   cleanup();
   mocks.pinnedGroups = [];
+  mocks.onPinSpacerHeightChange = undefined;
 });
 
 const HUMAN_1 = { id: "human-1", type: "human", content: "First question" };
@@ -334,5 +341,37 @@ describe("MessageList scroll-on-send", () => {
     );
 
     expect(lastPinnedGroup()).toBeNull();
+  });
+
+  it("places the pin spacer after RunActivity so the indicator is not pushed down", () => {
+    const { container, rerender } = render(idle());
+    rerender(
+      view({
+        threadId: "thread-1",
+        messages: [HUMAN_1, AI_1, HUMAN_2] as Message[],
+        isLoading: true,
+      }),
+    );
+
+    act(() => {
+      mocks.onPinSpacerHeightChange?.(320);
+    });
+
+    const activity = screen.getByTestId("run-activity");
+    const spacer = container.querySelector<HTMLElement>(
+      '[aria-hidden="true"][style*="height"]',
+    );
+    expect(spacer).not.toBeNull();
+    expect(spacer?.style.height).toBe("344px");
+    // The spacer must follow RunActivity in DOM order, not precede it.
+    expect(
+      activity.compareDocumentPosition(spacer!) &
+        Node.DOCUMENT_POSITION_FOLLOWING,
+    ).toBeTruthy();
+
+    act(() => {
+      mocks.onPinSpacerHeightChange?.(0);
+    });
+    expect(spacer?.style.height).toBe("24px");
   });
 });

@@ -13,6 +13,7 @@ from e2b_code_interpreter import Sandbox as E2BClientSandbox
 from deerflow.config.paths import VIRTUAL_PATH_PREFIX
 from deerflow.sandbox.download import DEFAULT_DOWNLOAD_LIMIT as _MAX_DOWNLOAD_SIZE
 from deerflow.sandbox.download import download_limit, read_download_stream
+from deerflow.sandbox.read_failure import ReadFailureText
 from deerflow.sandbox.read_file_contract import split_file_lines
 from deerflow.sandbox.remote_list_dir import parse_remote_list_dir_output, remote_list_dir_command
 from deerflow.sandbox.remote_search import parse_remote_search_output, remote_search_command
@@ -59,6 +60,7 @@ class E2BSandbox(Sandbox):
     #: Every call is a fresh ``sandbox.commands.run`` execution — no shell
     #: state survives into the next command.
     persistent_shell_sessions = False
+    marks_read_failures = True
 
     def __init__(
         self,
@@ -268,10 +270,13 @@ class E2BSandbox(Sandbox):
     ) -> str:
         resolved = self._resolve_path(path)
         try:
-            content = self._client.files.read(resolved)
+            # Read bytes: the text format returns httpx's r.text, which decodes
+            # with errors="replace", and str_replace would write U+FFFD back.
+            # format="bytes" returns a bytearray, hence the explicit decode.
+            content = self._client.files.read(resolved, format="bytes")
+            text = content.decode("utf-8") if isinstance(content, (bytes, bytearray)) else content or ""
             if start_line is None and end_line is None:
-                return content.decode("utf-8", errors="replace") if isinstance(content, bytes) else content or ""
-            text = content.decode("utf-8", errors="replace") if isinstance(content, bytes) else content or ""
+                return text
             lines = split_file_lines(text)
             # Clamp like LocalSandbox.read_file: a negative start would otherwise
             # wrap around through Python's negative-index slicing.
@@ -279,9 +284,13 @@ class E2BSandbox(Sandbox):
             end = max(end_line, 0) if end_line is not None else len(lines)
             content = "\n".join(lines[start - 1 : end])
             return content
+        except UnicodeDecodeError:
+            # The broad handler below would turn the strict decode failure into
+            # an "Error: ..." string, so re-raise it for the binary-file hint.
+            raise
         except Exception as e:
             logger.error("Failed to read file %s in e2b sandbox: %s", resolved, e)
-            return f"Error: {e}"
+            return ReadFailureText(f"Error: {e}")
 
     def download_file(self, path: str, *, max_bytes: int | None = None) -> bytes:
         limit = download_limit(max_bytes, _MAX_DOWNLOAD_SIZE)

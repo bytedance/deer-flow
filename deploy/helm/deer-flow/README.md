@@ -43,7 +43,7 @@ Point the chart at the published images:
 ```yaml
 image:
   registry: ghcr.io/<owner>     # owner prefix; images are <owner>/deer-flow-<name>
-  tag: "<version>"              # match the release tag (sans leading `v`)
+  tag: "v<version>"             # full Git release tag, e.g. v2.2.0
   pullSecrets:
     - { name: regcred }         # only if the GHCR package is private
 ```
@@ -76,8 +76,9 @@ REGISTRY=ghcr.io/yourorg
 TAG=latest
 
 # backend - build with the `postgres` extra so multi-replica deploys can use
-# shared Postgres (matches the published image)
-docker build -t $REGISTRY/deer-flow-backend:$TAG --build-arg UV_EXTRAS=postgres -f backend/Dockerfile .
+# shared Postgres, and `opensandbox` for OpenSandboxProvider (matches the
+# published image)
+docker build -t $REGISTRY/deer-flow-backend:$TAG --build-arg UV_EXTRAS=postgres,opensandbox -f backend/Dockerfile .
 # frontend
 docker build -t $REGISTRY/deer-flow-frontend:$TAG -f frontend/Dockerfile .
 # provisioner
@@ -157,7 +158,7 @@ they resolve from the `secrets` map):
 
 ```yaml
 config: |
-  config_version: 68
+  config_version: 70
   models:
     - name: gpt-4
       use: langchain_openai:ChatOpenAI
@@ -494,8 +495,9 @@ kubectl -n deer-flow exec deploy/deer-flow-provisioner -- curl -s localhost:8002
 
 ### Enforced posture
 
-All workloads run as **non-root** with **all Linux capabilities dropped**. No
-container escalates privileges or runs as uid 0.
+All workloads rendered by the chart run as **non-root** with **all Linux
+capabilities dropped**. No chart-managed container escalates privileges or runs
+as uid 0.
 
 | workload | runAsUser | fsGroup | writable-path handling |
 |---|---|---|---|
@@ -506,15 +508,30 @@ container escalates privileges or runs as uid 0.
 | postgres | 999 (`postgres`) | 999 | the default `postgres:16` initializes a new database in `pgdata/` on the writable volume and reuses an existing database at the volume root |
 | redis | 999 (`redis`) | 999 | official `redis:7-alpine` entrypoint detects non-root and skips the gosu dance; data PVC group-writable via fsGroup |
 
-Every container sets:
+Every chart-rendered container sets:
 
 - `runAsNonRoot: true`
 - `allowPrivilegeEscalation: false`
 - `capabilities.drop: ["ALL"]`
 - `seccompProfile: { type: RuntimeDefault }`
 
-All listening ports are >1024 (8001 / 3000 / 2026 / 8002 / 5432), so no
-`NET_BIND_SERVICE` capability is required.
+All chart-rendered container ports are >1024 (8001 / 3000 / 2026 / 8002 / 5432),
+so no `NET_BIND_SERVICE` capability is required.
+
+Sandbox Pods are created at runtime by the provisioner, not by this chart. The
+Pod sets `automountServiceAccountToken: false` and `enableServiceLinks: false`;
+its sandbox container still starts as root because the AIO image's entrypoint
+creates the runtime user, but that container's `securityContext` sets
+`allowPrivilegeEscalation: false` and drops all capabilities except a
+five-capability compatibility set. A `provisioner.sandboxPort` below 1024 adds the
+safe `net.ipv4.ip_unprivileged_port_start=0` Pod sysctl, which the cluster must
+allow (kubelet safe list since Kubernetes 1.22; kernel 4.11+). It sets no
+`seccompProfile`, so when neither the Pod nor the container specifies a profile
+the kubelet requests `Unconfined`; with `seccompDefault` enabled it requests
+`RuntimeDefault`, which may prevent the AIO Chromium browser from starting.
+A `restricted` Pod Security Admission namespace rejects this Pod. See the
+[provisioner security
+considerations](../../../docker/provisioner/README.md#security-considerations).
 
 **ConfigMap rollout.** ConfigMaps mount via `subPath`, which does **not** receive
 in-place updates — a `helm upgrade` that changes only a ConfigMap would leave
@@ -691,6 +708,23 @@ helm template deer-flow deploy/helm/deer-flow -n deer-flow -f my-values.yaml | \
 ```
 
 ## Upgrading an existing GitOps deployment
+
+### Preserve the bundled PostgreSQL password
+
+Older releases could generate a password even when you set
+`postgresql.auth.password`. On a cluster-connected Helm upgrade, the chart
+reuses the password from its installed Secret for both `postgres-password`
+and the Gateway connection string, even if the configured value differs.
+
+An offline `helm template` render cannot read the installed Secret. Before
+the first GitOps sync, verify that the installed Secret's `postgres-password`
+can authenticate to the existing database. Supply that password as
+`postgresql.auth.password` through your GitOps secret mechanism. Quote it in
+YAML and keep it set for subsequent syncs. An empty value generates a fresh
+password on each offline render. Changing this setting alone leaves the
+database role's password on the existing volume untouched.
+
+### Preserve StatefulSet volume claim templates
 
 If your controller syncs `helm template` output, the chart's `lookup` cannot
 read the installed StatefulSets. Kubernetes rejects changes to their

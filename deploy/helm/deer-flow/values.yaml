@@ -239,6 +239,9 @@ provisioner:
   #    CNI/network policy. In Docker Compose this is `host.docker.internal`.
   nodeHost: ""
   # -- Sandbox container port (must match the sandboxImage's listening port).
+  #    Ports below 1024 add the safe net.ipv4.ip_unprivileged_port_start=0 Pod
+  #    sysctl (the cluster must allow it; kubelet safe list since Kubernetes
+  #    1.22, kernel 4.11+) because the sandbox container drops NET_BIND_SERVICE.
   sandboxPort: 8080
   # -- Optional lark-cli init image (Pattern A). Empty (default) leaves the
   #    sandbox without a lark-cli runtime, so an in-sandbox `lark-cli` call
@@ -272,8 +275,8 @@ postgresql:
   auth:
     database: deerflow
     username: deerflow
-    # -- Password auto-generated (32 chars, persisted across upgrades) when
-    #    empty. Ignored if existingSecret is set.
+    # -- Used when Helm cannot find an installed postgres-password. An empty
+    #    value generates a 32-character password. Ignored if existingSecret is set.
     password: ""
   # -- Use an existing Secret (key `database-url`, plus `postgres-password`
   #    in bundled mode) instead of generating one. Skips Secret creation.
@@ -298,6 +301,9 @@ postgresql:
     # -- Full DSN, e.g. postgresql://user:pass@host:5432/deerflow. Chart
     #    writes it into the Secret so it never touches the gateway env directly.
     databaseUrl: ""
+    # -- Optional non-secret revision for offline renderers. Bump it with every DSN change.
+    #    Leave empty for helm upgrade to track changes against the installed Secret.
+    rolloutRevision: ""
     # -- Secret you manage (key `database-url`). Use this with External Secrets
     #    / Vault / Sealed Secrets so the DSN never appears in values files.
     existingSecret: ""
@@ -415,7 +421,7 @@ ingress:
 # -- DeerFlow config.yaml content. Secrets MUST stay as $VAR references — never
 #    inline literal secret values here. The default enables provisioner sandbox.
 config: |
-  config_version: 68
+  config_version: 70
   log_level: info
   recursion_limit: 100
   max_recursion_limit: 1000

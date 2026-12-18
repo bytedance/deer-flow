@@ -11,8 +11,17 @@ self-references and cycles are rejected before saving. Dependent items consume n
 worker slot until every prerequisite succeeds without a guardrail stop reason.
 Retryable attempts keep dependents waiting; exhausted failures, cancellation or
 terminal capped results fail unstarted descendants. Independent items continue.
-Retrying a failed prerequisite by hand does not requeue the descendants it already
-failed; retry each blocked item as well.
+When the Gateway records a prerequisite's final failure, it fails unstarted
+descendants in the same transaction. Retrying the prerequisite alone leaves
+those descendants failed. Retry each blocked item you want to run.
+
+**Paused batches after an upgrade.** This rule applies to failures recorded by
+the updated Gateway. An older Gateway may have left A failed and its dependent
+B pending. If you retry A before resuming, B can run as soon as A succeeds.
+
+To keep B from starting automatically, resume the batch while A is still
+failed. Resuming can also start independent work. Wait until a worker marks B
+as failed, then retry A. Retry B separately when you want it to run.
 
 Item prompts must name their input/output paths. Ordering does not certify factual
 accuracy or make advisory acceptance mandatory. Use existing result readers; full
@@ -20,10 +29,11 @@ reports are not copied into every dependent's context.
 
 ## Requested follow-up
 
-`continuation` describes remaining work the user already requested. After terminal
-batch results are saved, the lead performs that work in the original conversation
-through ordinary Run admission. Preserve the originating model selection, reasoning,
-limits and admitted retrieval scope. Busy conversations wait. While a question is
+`continuation` describes remaining work the user already requested. The lead
+performs that work in the original conversation through ordinary Run admission
+after the batch results and the source Run's successful outcome are both saved.
+Preserve the originating model selection, reasoning, limits and admitted
+retrieval scope. Busy conversations wait. While a question is
 unanswered the claim is kept until its lease expires, so the conversation is not
 reread on every poll.
 
@@ -32,10 +42,24 @@ Pending claims rotate so busy conversations do not starve others. Manual item re
 hold an unadmitted follow-up but do not re-arm one already dispatched. Without a Goal,
 a follow-up cannot request another automatic follow-up.
 
+After an ordinary source Run failure, including at the step limit, accepted
+batch items continue. The Gateway suppresses pending or dispatching follow-ups
+and stops any Run admitted by those follow-ups, including after a lost launch
+reply.
+
+A source Run interruption, user rollback, or token or loop hard stop cancels
+batches whose follow-up is pending or dispatching. A later cleanup or delivery
+error preserves an existing hard stop. When a token or loop hard stop ends with
+a provider fallback, the worker attempts to stop sandbox commands. If that
+cleanup fails, the worker logs the failure and retains the provider error and
+hard-stop reason. Use the batch's cancellation control to stop an ordinary
+batch or cancel any eligible batch directly.
+
 An active Goal wakes only from its own `external_wait`, consuming one existing
 continuation allowance, once even after recovery. Other blockers, no-progress limits
 and hard stops remain effective. Goal replacement, clearing and thread deletion
-suppress pending work; a failed, cancelled or hard-stopped source Run cannot restart.
+suppress pending follow-ups. A failed, cancelled or hard-stopped source Run cannot
+wake a Goal.
 
 ## Authority, cancellation and recovery
 

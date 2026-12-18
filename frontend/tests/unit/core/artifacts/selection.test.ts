@@ -197,6 +197,17 @@ describe("artifact selections", () => {
     expect(artifactReplacement([answer], "edit")).toBeNull();
     expect(artifactReplacement([request, answer], "other")).toBeNull();
     expect(artifactReplacement([request, answer], "edit")).toBe("replacement");
+    for (const tool_calls of [[], "[]"]) {
+      const final = { ...answer, tool_calls } as unknown as Message;
+      expect(artifactReplacement([request, final], "edit")).toBe("replacement");
+    }
+    for (const tool_calls of ['[{"id":', "{}", [{ id: "missing-name" }]]) {
+      const step = { ...answer, tool_calls } as unknown as Message;
+      expect(artifactReplacement([request, step], "edit")).toBeNull();
+      expect(artifactReplacement([request, step, answer], "edit")).toBe(
+        "replacement",
+      );
+    }
     expect(
       artifactReplacement(
         [request, { ...answer, content: "    indented code\n" }],

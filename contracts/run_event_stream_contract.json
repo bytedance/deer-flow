@@ -143,7 +143,7 @@
     {
       "event_type": "llm.human.input",
       "category": "message",
-      "producer": "RunJournal.on_chat_model_start() for the first persisted lead-agent HumanMessage",
+      "producer": "RunJournal.record_initial_prompt() at the first lead model call or a pre-model pause, plus RunJournal.on_chat_model_start() for each Steer input belonging to this run",
       "content_schema": {
         "type": "object",
         "required": ["type", "content"],
