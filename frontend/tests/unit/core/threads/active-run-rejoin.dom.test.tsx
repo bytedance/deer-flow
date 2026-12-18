@@ -1485,21 +1485,30 @@ test.each([503, 404, 200])(
           percentage: total_tokens / 5,
         },
       });
+    let settle!: (response: Response) => void;
+    const pending = new Promise<Response>((resolve) => {
+      settle = resolve;
+    });
     const request = rs
       .fn()
       .mockResolvedValueOnce(snapshot(100))
       .mockResolvedValueOnce(
         status === 200 ? snapshot(175) : new Response(null, { status }),
       )
-      .mockResolvedValueOnce(snapshot(190));
+      .mockReturnValueOnce(pending)
+      .mockResolvedValueOnce(new Response(null, { status: 503 }))
+      .mockResolvedValueOnce(snapshot(190))
+      .mockResolvedValueOnce(new Response(null, { status: 503 }));
     rs.stubGlobal("fetch", request);
     const { result, rerender, unmount } = renderHook(
       (phase: string) => {
         const usage = useThreadTokenUsage("thread-1", {
           active: phase === "live",
           awaitingStatus: phase === "disconnected",
+          settledRunId: phase === "settled" ? "run-1" : undefined,
         });
         return {
+          refetch: usage.refetch,
           percentage: usage.data?.context_usage?.percentage,
           total: selectHeaderTokenUsage({
             backendUsage: usage.headerUsage,
@@ -1520,7 +1529,7 @@ test.each([503, 404, 200])(
     );
     try {
       await flushFrames();
-      expect(result.current).toEqual({ total: 100, percentage: 20 });
+      expect(result.current).toMatchObject({ total: 100, percentage: 20 });
       rerender("live");
       await flushFrames();
       expect(String(request.mock.calls[1]?.[0])).toContain(
@@ -1534,10 +1543,31 @@ test.each([503, 404, 200])(
       rerender("disconnected");
       await flushFrames();
       expect(request).toHaveBeenCalledTimes(2);
-      expect([live, result.current]).toEqual([expected, expected]);
-      rerender("live");
+      expect([live, result.current]).toMatchObject([expected, expected]);
+      rerender("settled");
       await flushFrames();
-      expect(result.current).toEqual({ total: 190, percentage: 38 });
+      expect(request).toHaveBeenCalledTimes(3);
+      expect(String(request.mock.calls[2]?.[0])).not.toContain(
+        "include_active",
+      );
+      expect(result.current).toMatchObject(expected);
+      settle(new Response(null, { status: 503 }));
+      await flushFrames();
+      expect(result.current).toMatchObject(expected);
+      await advance(3001);
+      expect(result.current).toMatchObject(expected);
+      await act(async () => {
+        await result.current.refetch();
+      });
+      await flushFrames();
+      expect(result.current).toMatchObject({ total: 190, percentage: 38 });
+      // Opening context again must not discard a confirmed aggregate.
+      await act(async () => {
+        await result.current.refetch();
+      });
+      await flushFrames();
+      expect(request).toHaveBeenCalledTimes(6);
+      expect(result.current).toMatchObject({ total: 190, percentage: 38 });
     } finally {
       unmount();
       client.clear();

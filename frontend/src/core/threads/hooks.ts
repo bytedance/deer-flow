@@ -5271,6 +5271,10 @@ export function useThreadMetadata(
 
 const TOKEN_USAGE_RECHECK_MS = 3000;
 
+// A live read can fail before the stream disconnects. Keep that fact on the
+// query error, which survives mode changes and is cleared on success.
+class LiveUsageReadError extends Error {}
+
 export function useThreadTokenUsage(
   threadId?: string | null,
   {
@@ -5303,13 +5307,22 @@ export function useThreadTokenUsage(
     queryKey: threadTokenUsageQueryKey(threadId),
     queryFn: async ({ signal }) => {
       if (!threadId) return null;
+      const key = threadTokenUsageQueryKey(threadId);
       const usage = await fetchThreadTokenUsage(threadId, {
         includeActive: live,
         signal,
+      }).catch((error: unknown) => {
+        if (signal.aborted) throw error;
+        if (
+          live ||
+          client.getQueryState(key)?.error instanceof LiveUsageReadError
+        )
+          throw new LiveUsageReadError("Live usage unavailable", {
+            cause: error,
+          });
+        throw error;
       });
-      const cached = client.getQueryData<ThreadTokenUsageResponse | null>(
-        threadTokenUsageQueryKey(threadId),
-      );
+      const cached = client.getQueryData<ThreadTokenUsageResponse | null>(key);
       // Retain the whole snapshot, including its input/output breakdown.
       // The final recheck may legitimately correct a provisional total down.
       if (
@@ -5399,9 +5412,10 @@ export function useThreadTokenUsage(
   // total until a successful read, even if the stream disconnects meanwhile.
   return {
     ...query,
-    headerUsage: query.isRefetchError
-      ? null
-      : threadTokenUsageToTokenUsage(query.data),
+    headerUsage:
+      query.error instanceof LiveUsageReadError
+        ? null
+        : threadTokenUsageToTokenUsage(query.data),
   };
 }
 
