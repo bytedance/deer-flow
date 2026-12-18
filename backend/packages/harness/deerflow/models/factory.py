@@ -662,7 +662,7 @@ def create_chat_model(name: str | None = None, thinking_enabled: bool = False, *
 
         if model_class is ChatDeepSeek:
             model_class = GuardedChatDeepSeek
-    if model_config.use == "langchain_anthropic:ChatAnthropic":
+    if getattr(model_class, "__name__", "") == "ChatAnthropic" and getattr(model_class, "__module__", "").startswith("langchain_anthropic"):
         from langchain_anthropic import ChatAnthropic
 
         from deerflow.models.claude_provider import GuardedChatAnthropic

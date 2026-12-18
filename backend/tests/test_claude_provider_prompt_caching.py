@@ -527,8 +527,13 @@ def test_wizard_anthropic_preset_marks_cache_without_adding_a_thinking_budget(mo
     [
         "deerflow.models.claude_provider:ClaudeChatModel",
         "langchain_anthropic:ChatAnthropic",
+        "langchain_anthropic.chat_models:ChatAnthropic",
     ],
-    ids=["claude_chat_model", "langchain_chat_anthropic"],
+    ids=[
+        "claude_chat_model",
+        "langchain_chat_anthropic",
+        "langchain_chat_models_chat_anthropic",
+    ],
 )
 @pytest.mark.parametrize(
     "mode",
