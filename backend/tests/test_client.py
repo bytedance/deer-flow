@@ -3627,6 +3627,25 @@ class TestUploads:
             assert result["files"][0]["markdown_file"] == "first.md"
             assert result["files"][1]["markdown_file"] == "second.md"
 
+    def test_upload_files_converts_a_suffix_registered_by_an_extension(self, client, tmp_path, load_document_converter):
+        """The embedded client converts each file in an event loop of its own."""
+        uploads_dir = tmp_path / "uploads"
+        uploads_dir.mkdir()
+        sources = []
+        for name in ("first.hwp", "second.hwp", "plain.odt"):
+            source = tmp_path / name
+            source.write_bytes(name.encode())
+            sources.append(source)
+        load_document_converter(lambda path: f"# {path.read_bytes().decode()}")
+
+        with patch("deerflow.client.get_uploads_dir", return_value=uploads_dir), patch("deerflow.client.ensure_uploads_dir", return_value=uploads_dir):
+            result = client.upload_files("thread-extension", sources)
+
+        assert result["success"] is True
+        assert [file.get("markdown_file") for file in result["files"]] == ["first.md", "second.md", None]
+        assert (uploads_dir / "first.md").read_text(encoding="utf-8") == "# first.hwp"
+        assert (uploads_dir / "second.md").read_text(encoding="utf-8") == "# second.hwp"
+
     def test_upload_files_converted_markdown_uses_unique_names_on_stem_collision(self, client):
         """Companion .md from convert must not clobber another same-stem companion."""
         with tempfile.TemporaryDirectory() as tmp:

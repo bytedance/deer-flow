@@ -1846,6 +1846,7 @@ uploads:
   # Automatic Office/PDF conversion runs on the backend host before sandbox
   # isolation applies. Keep this disabled unless uploads come from a fully
   # trusted source and you intentionally accept host-side parser risk.
+  # It also gates converters that extensions register for further formats.
   auto_convert_documents: false
   # Controls which PDF-to-Markdown converter is used whenever PDF conversion
   # runs. Automatic upload conversion is gated separately by
