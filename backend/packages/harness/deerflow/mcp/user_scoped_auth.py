@@ -165,19 +165,17 @@ def build_user_scoped_auth_interceptor(extensions_config: ExtensionsConfig) -> A
     if not user_auth_by_server:
         return None
 
-    async def user_scoped_auth_interceptor(request: Any, handler: Any) -> Any:
+    async def user_scoped_auth_interceptor(request: Any, handler: Any, *, task_owner: str | None = None) -> Any:
         user_auth = user_auth_by_server.get(request.server_name)
         if user_auth is None:
             return await handler(request)
 
-        # Prefer the runtime attached to the request (set by the adapter when
-        # the call originates inside a graph); fall back to the ambient
-        # LangGraph runtime, then to resolve_runtime_owner's own chain
-        # (LangGraph auth config → request-scoped user ContextVar).
-        runtime = getattr(request, "runtime", None)
-        if runtime is None:
-            runtime = _current_runtime()
-        user_id = resolve_runtime_owner(runtime)
+        # Poll and cancel belong to the persisted owner even if another
+        # runnable drives the worker. Only live calls consult the runtime.
+        user_id = task_owner
+        if user_id is None:
+            runtime = getattr(request, "runtime", None)
+            user_id = resolve_runtime_owner(runtime if runtime is not None else _current_runtime())
         # An absent owner has no mapping, even if "default" has one. Apply
         # the same missing-credential policy as for an empty $ENV_VAR.
         credential = user_auth.users.get(user_id, "") if user_id else ""

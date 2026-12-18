@@ -13,7 +13,7 @@ from contextlib import contextmanager
 from enum import Enum
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import ANY, MagicMock, patch
+from unittest.mock import ANY, AsyncMock, MagicMock, patch
 
 import pytest
 from _thread_checkpoint_helpers import INDEXED_SAVER_KINDS, SAVER_KINDS, make_saver, put_goal_write, put_thread
@@ -1658,6 +1658,109 @@ class TestClientMcpSelection:
         assert get_effective_user_id() == host.id
         expected = options.get("user_id", host.id)
         assert observed == [(expected, get_paths().acp_workspace_dir("shared", user_id=expected or "default"))]
+
+    @pytest.mark.parametrize(
+        ("options", "proof", "resume_as", "expected_proof"),
+        [
+            ({"user_id": None}, "alice", "default", None),
+            ({"user_id": None}, "default", "alice", None),
+            ({"user_id": "default"}, "alice", "default", None),
+            ({}, "alice", "default", "alice"),
+            ({}, None, "alice", None),
+            ({}, "alice", "alice", "alice"),
+            ({"user_id": "default"}, "default", "alice", "default"),
+        ],
+    )
+    def test_stream_pins_knowledge_identity(self, offline_client, monkeypatch, options, proof, resume_as, expected_proof):
+        from _agent_e2e_helpers import build_single_tool_call_model
+
+        from deerflow.config.tool_config import ToolConfig
+        from deerflow.extensions import ExtensionRegistry
+        from deerflow.knowledge import KnowledgeCapabilities, RetrievalResult
+        from deerflow.knowledge.providers import GENERIC_KNOWLEDGE_TOOL
+        from deerflow.runtime.user_context import bind_authenticated_user, get_authenticated_user_id, get_current_user, reset_current_user, set_current_user
+
+        client, path = offline_client
+        path.write_text("{}", encoding="utf-8", newline="\n")
+        entry = []
+        provider = SimpleNamespace(capabilities=KnowledgeCapabilities(), search=AsyncMock(), search_scoped=AsyncMock(return_value=RetrievalResult()))
+        registry = ExtensionRegistry()
+        with registry.attributed_to("test:install"):
+            registry.knowledge_provider("offline", provider)
+        monkeypatch.setattr("deerflow.extensions._loaded", registry.build())
+        client._app_config.knowledge_base.enabled = True
+        client._app_config.tools.append(ToolConfig(name="knowledge_search", group="knowledge", use=GENERIC_KNOWLEDGE_TOOL, provider="offline"))
+        client._app_config._build_name_indexes()
+
+        def model(**kwargs):
+            entry.append(get_authenticated_user_id())
+            return build_single_tool_call_model(tool_name="knowledge_search", tool_args={"query": "lookup"})
+
+        monkeypatch.setattr("deerflow.client.create_chat_model", model)
+
+        @contextmanager
+        def host(name, verified):
+            user = SimpleNamespace(id=name)
+            token = set_current_user(user)
+            try:
+                with bind_authenticated_user(verified):
+                    yield
+                    assert get_current_user() is user
+                    assert get_authenticated_user_id() == verified
+            finally:
+                reset_current_user(token)
+
+        stream = client.stream("lookup", **options)
+        try:
+            with host("alice", proof):
+                next(stream)
+                provider.search_scoped.assert_not_awaited()
+            with host(resume_as, resume_as):
+                for _ in stream:
+                    assert get_authenticated_user_id() == resume_as
+        finally:
+            stream.close()
+        provider.search_scoped.assert_awaited_once()
+        context = provider.search_scoped.await_args.kwargs["context"]
+        assert (context.user_id, context.authenticated_user_id) == (options.get("user_id", "alice") or "default", expected_proof)
+        assert entry == [expected_proof]
+
+    @pytest.mark.parametrize("exit_mode", ["close", "error"])
+    def test_stream_cleanup_uses_entry_identity(self, offline_client, monkeypatch, exit_mode):
+        from _agent_e2e_helpers import FakeToolCallingModel
+
+        from deerflow.runtime.user_context import bind_authenticated_user, get_authenticated_user_id, get_current_user
+        from deerflow.sandbox import lease
+
+        client, path = offline_client
+        path.write_text("{}", encoding="utf-8", newline="\n")
+        monkeypatch.setattr("deerflow.client.create_chat_model", lambda **kwargs: FakeToolCallingModel(responses=[AIMessage(content="ok")]))
+        cleanup = []
+        release = lease.release_sandbox_execution_lease
+
+        def record_release(context):
+            cleanup.append((context["user_id"], get_authenticated_user_id()))
+            release(context)
+
+        monkeypatch.setattr(lease, "release_sandbox_execution_lease", record_release)
+        host = get_current_user()
+        stream = client.stream("hello")
+        try:
+            with bind_authenticated_user(host.id):
+                next(stream)
+            with bind_authenticated_user("other"):
+                if exit_mode == "close":
+                    stream.close()
+                else:
+                    error = RuntimeError("host stopped")
+                    with pytest.raises(RuntimeError) as exc:
+                        stream.throw(error)
+                    assert exc.value is error
+                assert get_authenticated_user_id() == "other"
+                assert get_current_user() is host
+        finally:
+            stream.close()
+        assert cleanup == [(host.id, host.id)]
 
     def test_explicit_anonymous_discovery_ignores_ambient_user(self, offline_client, discovery_session, monkeypatch):
         from deerflow.tools.mcp_metadata import get_mcp_source

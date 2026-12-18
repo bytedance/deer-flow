@@ -1136,7 +1136,7 @@ def _assemble_lead_agent(
     pinned_agent = isinstance(agent_authority, AgentMcpAuthority) and not is_bootstrap and not cfg.get("is_subagent")
     if pinned_agent:
         agent_config = agent_authority.agent_config()
-        if agent_authority.user_id != resolved_user_id or agent_config is None or agent_config.name != agent_name:
+        if agent_authority.user_id != owner or agent_config is None or agent_config.name != agent_name:
             raise ValueError("Admitted MCP agent definition does not match this run")
     else:
         agent_config = load_agent_config(agent_name, user_id=resolved_user_id) if not is_bootstrap else None

@@ -249,7 +249,7 @@ async def test_durable_submit_requires_owner_only_for_user_scoped_http(transport
         drivers = McpTaskDriverRegistry()
         drivers.register(ORDINARY_MCP_TASK_DRIVER, OrdinaryMcpTaskDriver(McpTaskToolCaller(config)))
         service = McpTaskService(repository=repo, drivers=drivers, poll_interval_seconds=1, lease_seconds=120, max_concurrent_polls=3)
-        set_mcp_task_submitter(service)
+        monkeypatch.setattr("deerflow.mcp.tasks.runtime._submitter", service)
         graph = tool_graph(await get_mcp_tools(config))
         expected_rows = {}
         expected_calls = []
@@ -297,15 +297,29 @@ async def test_durable_submit_requires_owner_only_for_user_scoped_http(transport
                 saved = await repo.get(task_id, user_id=owner, thread_id=thread_id, thread_incarnation=incarnation)
                 assert saved["status"] == ("failed" if remote in {"remote-1", "remote-4"} else "working")
         if requires_owner:
-            # Poll outside the originating graph. Only the stored owners remain.
+            from langchain_core.runnables import RunnableLambda
+
+            from deerflow.runtime.user_context import bind_authenticated_user, get_authenticated_user_id
+
+            expected_polls = sorted((remote, users.get(owner, static)) for owner, _, _, _, remote in expected_rows.values())
             await service.run_once(now=datetime.now(UTC) + timedelta(seconds=2))
-            assert sorted(agent_mcp_transport.polls) == sorted((remote, users.get(owner, static)) for owner, _, _, _, remote in expected_rows.values())
+            assert sorted(agent_mcp_transport.polls) == expected_polls
+            agent_mcp_transport.polls.clear()
+            agent_mcp_transport.poll_proofs.clear()
+
+            # Repeat the same polls under an unrelated host request.
+            async def poll(_):
+                await service.run_once(now=datetime.now(UTC) + timedelta(seconds=5))
+
+            with bind_authenticated_user("alice"):
+                await RunnableLambda(poll).ainvoke({}, config={"configurable": {"langgraph_auth_user_id": "alice"}})
+                assert get_authenticated_user_id() == "alice"
+            assert sorted(agent_mcp_transport.polls) == expected_polls
+            assert agent_mcp_transport.poll_proofs == [None] * len(expected_rows)
             for task_id, (owner, thread_id, incarnation, _, _) in expected_rows.items():
                 saved = await repo.get(task_id, user_id=owner, thread_id=thread_id, thread_incarnation=incarnation)
                 assert saved["status"] == "working"
     finally:
-        set_mcp_task_submitter(None)
-        set_mcp_task_config_snapshot(None)
         await get_session_pool().close_all()
         await close_engine()
 

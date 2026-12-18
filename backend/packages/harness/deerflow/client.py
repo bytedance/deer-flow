@@ -68,7 +68,7 @@ from deerflow.runtime.checkpoint_mode import (
     inject_checkpoint_mode,
 )
 from deerflow.runtime.goal import DEFAULT_MAX_GOAL_CONTINUATIONS, build_goal_state, goal_thread_lock, read_thread_goal, write_thread_goal
-from deerflow.runtime.user_context import DEFAULT_USER_ID, bind_embedded_user, get_current_user, get_effective_user_id, resolve_context_owner
+from deerflow.runtime.user_context import DEFAULT_USER_ID, bind_embedded_user, get_authenticated_user_id, get_current_user, get_effective_user_id, resolve_context_owner
 from deerflow.skills.describe import build_skill_search_setup
 from deerflow.skills.storage import get_or_new_user_skill_storage
 from deerflow.subagents.capacity import configure_subagent_execution_capacity
@@ -971,12 +971,13 @@ class DeerFlowClient:
         # another user between the model response and a delegated tool call.
         caller = get_current_user()
         owner = resolve_context_owner(overrides)
+        authenticated_user_id = get_authenticated_user_id()
         inner = self._stream_turn(message, emit_values, thread_id=thread_id, **overrides)
         try:
             while True:
                 token = bind_trace_id(trace_id)
                 try:
-                    with bind_embedded_user(caller, owner):
+                    with bind_embedded_user(caller, owner, authenticated_user_id):
                         event = next(inner)
                 except StopIteration:
                     break
@@ -992,7 +993,7 @@ class DeerFlowClient:
             # when GC closes the generator from another Context.
             token = bind_trace_id(trace_id)
             try:
-                with bind_embedded_user(caller, owner):
+                with bind_embedded_user(caller, owner, authenticated_user_id):
                     inner.close()
             finally:
                 reset_trace_id(token)

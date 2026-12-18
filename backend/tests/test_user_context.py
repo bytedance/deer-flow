@@ -15,6 +15,7 @@ from deerflow.config.paths import Paths, make_safe_user_id
 from deerflow.runtime.user_context import (
     DEFAULT_USER_ID,
     CurrentUser,
+    bind_authenticated_user,
     bind_embedded_user,
     get_authenticated_user_id,
     get_current_user,
@@ -38,14 +39,16 @@ def test_default_is_none():
 def test_nested_embedded_storage_does_not_create_a_request_user():
     host = get_current_user()
     assert host is not None
-    with bind_embedded_user(host, "bob"):
-        assert get_effective_user_id() == "bob"
-        assert get_current_user() is None
-        assert get_authenticated_user_id() is None
-        assert resolve_runtime_owner(None) is None
-        with bind_embedded_user(None, None):
-            assert get_effective_user_id() == DEFAULT_USER_ID
-        assert get_effective_user_id() == "bob"
+    with bind_authenticated_user(host.id):
+        with bind_embedded_user(host, "bob", get_authenticated_user_id()):
+            assert get_effective_user_id() == "bob"
+            assert get_current_user() is None
+            assert get_authenticated_user_id() is None
+            assert resolve_runtime_owner(None) is None
+            with bind_embedded_user(None, None, None):
+                assert get_effective_user_id() == DEFAULT_USER_ID
+            assert get_effective_user_id() == "bob"
+        assert get_authenticated_user_id() == host.id
     assert get_current_user() is host
     assert get_effective_user_id() == host.id
 

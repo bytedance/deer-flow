@@ -35,7 +35,7 @@ a background task must *not* see the foreground user, wrap it with
 from __future__ import annotations
 
 from collections.abc import Iterator, Mapping
-from contextlib import contextmanager
+from contextlib import AbstractContextManager, contextmanager
 from contextvars import ContextVar, Token
 from typing import Final, Protocol, runtime_checkable
 
@@ -79,6 +79,11 @@ def get_authenticated_user_id() -> str | None:
     return _authenticated_user_id.get()
 
 
+def bind_execution_proof(owner: str | None, authenticated_user_id: str | None) -> AbstractContextManager[None]:
+    """Narrow a verified host binding to its execution owner, before storage fallback."""
+    return bind_authenticated_user(authenticated_user_id if authenticated_user_id == owner else None)
+
+
 def set_current_user(user: CurrentUser | None) -> Token[CurrentUser | None]:
     """Set or clear the current user for this async task.
 
@@ -95,16 +100,17 @@ def reset_current_user(token: Token[CurrentUser | None]) -> None:
 
 
 @contextmanager
-def bind_embedded_user(caller: CurrentUser | None, owner: str | None) -> Iterator[None]:
+def bind_embedded_user(caller: CurrentUser | None, owner: str | None, authenticated_user_id: str | None) -> Iterator[None]:
     """Align context-only storage helpers with one SDK step, including cleanup.
 
-    Keep the host's user object only for its own turn. A storage override
-    must never manufacture a current user or a verified identity.
+    The host user and its proof are independent. Retain each only if it
+    matched the execution owner at entry, before any storage fallback.
     """
     user_token = set_current_user(caller if caller is not None and str(caller.id) == owner else None)
     storage_token = _embedded_storage_owner.set(owner)
     try:
-        yield
+        with bind_execution_proof(owner, authenticated_user_id):
+            yield
     finally:
         _embedded_storage_owner.reset(storage_token)
         reset_current_user(user_token)

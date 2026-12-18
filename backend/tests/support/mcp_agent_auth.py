@@ -115,6 +115,7 @@ def agent_mcp_transport(monkeypatch):
         discoveries=discoveries,
         sessions=[],
         polls=[],
+        poll_proofs=[],
     )
 
     class EventStream(httpx.AsyncByteStream):
@@ -154,6 +155,9 @@ def agent_mcp_transport(monkeypatch):
             assert authorization.startswith("Bearer research-client") or authorization == "Bearer discovery-secret"
             remote_id = f"remote-{len(calls)}" if name == "submit_job" else message["params"].get("arguments", {}).get("task_id", "remote-1")
             if name == "poll_job":
+                from deerflow.runtime.user_context import get_authenticated_user_id
+
+                transport.poll_proofs.append(get_authenticated_user_id())
                 transport.polls.append((message["params"].get("arguments", {}).get("task_id"), authorization))
             result = {"isError": False, "content": [{"type": "text", "text": "ok"}], "structuredContent": {"task_id": remote_id, "status": "cancelled" if name == "cancel_job" else "running"}}
         else:

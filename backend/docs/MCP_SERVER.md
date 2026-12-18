@@ -118,8 +118,13 @@ direct Task selects a model.
 If your policy relied on the storage fallback, review its anonymous rules.
 Pass `user_id="default"` only for the named user.
 During an embedded turn, storage helpers such as the ACP workspace resolver
-use the same storage bucket as the sandbox. The SDK restores the host's
-user context between stream events and when the stream closes.
+use the same storage bucket as the sandbox. The SDK captures the caller and
+host authentication when the stream first advances. Knowledge providers
+receive a verified identity only if it matches that turn's non-anonymous
+caller. Resuming or closing the stream under another request cannot change
+that proof. Each step restores the host's context before returning control.
+An agent credential grant also requires its own execution owner, even if
+an anonymous turn shares the same storage bucket.
 
 For standalone graphs, pass the caller in the run context. The legacy
 `configurable.user_id` field alone selects storage during graph assembly
@@ -569,7 +574,8 @@ When `user_auth` is enabled on an HTTP/SSE server, submitting a durable
 task requires an identified caller, even with `on_missing: "passthrough"`.
 DeerFlow rejects anonymous submissions before contacting the remote tool.
 Background status and cancellation calls use the persisted task owner's
-configured credential, including after a Gateway restart.
+configured credential, including after a Gateway restart. Driving a worker
+from another request does not transfer that request's authentication.
 Only the user ID is carried from the task record; no request credential is stored.
 An unmapped owner remains denied unless `user_auth.on_missing` is `passthrough`.
 Request-scoped secrets from a particular Agent run are not durable task

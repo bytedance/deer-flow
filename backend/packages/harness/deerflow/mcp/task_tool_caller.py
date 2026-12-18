@@ -9,6 +9,7 @@ from collections import OrderedDict
 from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import timedelta
+from functools import partial
 from typing import Any, Literal
 
 from deerflow.config.extensions_config import ExtensionsConfig
@@ -31,9 +32,9 @@ from deerflow.mcp.session_pool import (
 from deerflow.mcp.tasks.ordinary import McpTaskConnectionUnavailableError
 from deerflow.mcp.tasks.runtime import get_mcp_task_oauth_token_manager
 from deerflow.mcp.user_config import PersonalMcpConfigSnapshot, load_user_mcp_config_if_changed
-from deerflow.mcp.user_scoped_auth import get_http_user_auth
+from deerflow.mcp.user_scoped_auth import build_user_scoped_auth_interceptor, get_http_user_auth
 from deerflow.mcp_scope import mcp_session_scope_key
-from deerflow.runtime.user_context import DEFAULT_USER_ID, reset_current_user, set_current_user
+from deerflow.runtime.user_context import DEFAULT_USER_ID, bind_execution_proof, get_authenticated_user_id, reset_current_user, set_current_user
 
 logger = logging.getLogger(__name__)
 # Cached callers retain personal credentials and OAuth state in memory.
@@ -87,6 +88,7 @@ class McpTaskToolCaller:
         context_headers_interceptor = build_context_headers_interceptor(extensions_config)
         # Built once so the two chains keep an identical interceptor order and a
         # custom ``mcpInterceptors`` builder is invoked exactly once.
+        self._user_auth = build_user_scoped_auth_interceptor(extensions_config)
         self._submit_interceptors = build_mcp_tool_interceptors(
             extensions_config,
             connection_scope=connection_scope,
@@ -94,6 +96,7 @@ class McpTaskToolCaller:
                 config,
                 token_manager=self._oauth_token_manager,
             ),
+            user_auth_builder=lambda _config: self._user_auth,
             context_headers_builder=lambda _config: context_headers_interceptor,
         )
         # Submitting a durable task is awaited inline inside the Agent's tool
@@ -138,7 +141,10 @@ class McpTaskToolCaller:
             if user_id is None and agent_auth is not None:
                 raise McpTaskConnectionUnavailableError("Anonymous MCP tasks cannot use agent credentials")
             authority = await validate_task_agent_reference(user_id, server_name, agent_auth) if user_id is not None else None
-            with bind_task_agent_authority(authority):
+            # A worker can inherit the driving host's context, but a stored
+            # owner is never proof of an authenticated foreground request.
+            proof = get_authenticated_user_id() if request_scoped_headers else None
+            with bind_task_agent_authority(authority), bind_execution_proof(user_id, proof):
                 caller = self
                 if connection_scope == "personal":
                     if user_id is None:
@@ -389,6 +395,8 @@ class McpTaskToolCaller:
 
         handler = execute
         for interceptor in reversed(interceptors):
+            if interceptor is self._user_auth and background_user_id is not None:
+                interceptor = partial(interceptor, task_owner=background_user_id)
             inner = handler
 
             async def wrapped(request: Any, _interceptor: Any = interceptor, _inner: Any = inner) -> Any:
@@ -396,11 +404,8 @@ class McpTaskToolCaller:
 
             handler = wrapped
 
-        # Durable status/cancel calls run after the originating Agent turn, so
-        # there is no LangGraph runtime from which the user-scoped auth
-        # interceptor can resolve an identity. Bind the persisted task owner for
-        # the duration of this call, leaving the live submit context untouched.
-        # ContextVar state keeps parallel polls for different users isolated.
+        # Custom interceptors also see the persisted owner for protected
+        # background calls. Keep the live submit context untouched.
         user_context_token = set_current_user(_TaskOwner(id=background_user_id)) if background_user_id is not None else None
         try:
             return await handler(

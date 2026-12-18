@@ -163,6 +163,39 @@ def test_personal_file_cannot_claim_deployment_credentials(agent_auth_env):
 
 
 @pytest.mark.asyncio
+async def test_anonymous_turn_cannot_use_default_agent_grant(agent_auth_env, agent_mcp_transport, monkeypatch):
+    from _agent_e2e_helpers import FakeToolCallingModel
+    from langchain_core.messages import AIMessage
+    from support.mcp_cache import tool_graph
+
+    from deerflow.agents.lead_agent.agent import assemble_lead_agent
+    from deerflow.mcp.agent_auth import AGENT_AUTH_CONTEXT_KEY, McpAgentAuthorizationError, capture_agent_authority
+    from deerflow.mcp.tools import get_mcp_tools
+
+    env = agent_auth_env
+    directory = env.directory.parents[2] / "default" / "agents" / env.agent.name
+    directory.mkdir(parents=True)
+    (directory / "SOUL.md").write_text(env.soul, encoding="utf-8", newline="\n")
+    env.config.mcp_agent_auth["research-tickets"].owners = ["default"]
+    authority = capture_agent_authority(env.config, user_id="default", agent_config=env.agent)
+
+    app = AppConfig.model_validate({**env.config.model_dump(), "models": [{"name": "offline", "model": "offline", "use": "langchain_openai:ChatOpenAI"}]})
+    monkeypatch.setattr("deerflow.agents.lead_agent.agent.create_chat_model", lambda **kwargs: FakeToolCallingModel(responses=[AIMessage(content="ok")]))
+    context = {AGENT_AUTH_CONTEXT_KEY: authority, "user_id": "default", "agent_name": env.agent.name}
+    assemble_lead_agent({"context": dict(context)}, app_config=app)
+    with pytest.raises(ValueError, match="Admitted MCP agent definition"):
+        assemble_lead_agent({"context": {**context, "user_id": None}}, app_config=app)
+
+    graph = tool_graph(await get_mcp_tools(env.config.extensions))
+    value = {"messages": [AIMessage(content="", tool_calls=[{"name": "tickets_search", "args": {}, "id": "search-1", "type": "tool_call"}])]}
+    await graph.ainvoke(value, context=context)
+    assert agent_mcp_transport.calls == [("search", "Bearer research-client-token")]
+    with pytest.raises(McpAgentAuthorizationError):
+        await graph.ainvoke(value, context={**context, "user_id": None})
+    assert agent_mcp_transport.calls == [("search", "Bearer research-client-token")]
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("admitted", [False, True])
 async def test_existing_tool_rejects_newly_enabled_protection(agent_auth_env, agent_mcp_transport, admitted):
     from langchain_core.messages import AIMessage
