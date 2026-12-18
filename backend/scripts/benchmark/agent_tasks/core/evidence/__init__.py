@@ -14,6 +14,16 @@ The four interfaces the S3 hand-off names:
 The package imports neither the Gateway nor the harness nor a model SDK.
 """
 
+from .compaction import (
+    SUMMARY_RESULT,
+    SUMMARY_TEXT,
+    CompactionPass,
+    CompactionReconciliation,
+    CompactionSources,
+    compaction_sources,
+    event_ownership_problems,
+    reconcile_compactions,
+)
 from .contract import (
     NATIVE_EVIDENCE,
     OBSERVED_EVIDENCE,
@@ -25,7 +35,7 @@ from .contract import (
 )
 from .manifest import MANIFEST_PATH, OBSERVATIONS_DIR, ManifestEntry, ObservationManifest, read_manifest, restamp_manifest, verify_manifest
 from .reader import EvidenceAccessError, EvidenceIntegrityError, EvidenceReader, EvidenceView, open_evidence
-from .records import CallIdentity, ContextBudgetFacts, ModelRequestFacts, ObservationRecord, TrialIdentity, model_request_facts, system_digest
+from .records import CallIdentity, CompactionFacts, ContextBudgetFacts, EventIdentity, ModelRequestFacts, ObservationRecord, TrialIdentity, identity_kind, model_request_facts, system_digest
 from .resolve import (
     EvidencePlan,
     EvidenceResolutionError,
@@ -42,10 +52,17 @@ __all__ = [
     "NATIVE_EVIDENCE",
     "OBSERVATIONS_DIR",
     "OBSERVED_EVIDENCE",
+    "SUMMARY_RESULT",
+    "SUMMARY_TEXT",
     "CallIdentity",
+    "CompactionFacts",
+    "CompactionPass",
+    "CompactionReconciliation",
+    "CompactionSources",
     "ContextBudgetFacts",
     "EvidenceAccessError",
     "EvidenceIntegrityError",
+    "EventIdentity",
     "EvidencePlan",
     "EvidenceReader",
     "EvidenceRequirement",
@@ -62,12 +79,16 @@ __all__ = [
     "TrialIdentity",
     "canonical_sha256",
     "check_loaded_observers",
+    "compaction_sources",
+    "event_ownership_problems",
     "evidence_plan_from",
+    "identity_kind",
     "model_request_facts",
     "native_providers",
     "open_evidence",
     "parse_evidence_id",
     "read_manifest",
+    "reconcile_compactions",
     "resolve_evidence",
     "restamp_manifest",
     "system_digest",
