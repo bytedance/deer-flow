@@ -214,9 +214,10 @@ class SubagentBatchRepository:
         self._sf = session_factory
 
     @staticmethod
-    def _batch_dict(row: SubagentBatchRow) -> dict[str, Any]:
+    def _batch_dict(row: SubagentBatchRow, counts: Counter[str]) -> dict[str, Any]:
         """Return the stable owner-facing projection, never execution context."""
         data = {key: getattr(row, key) for key in _BATCH_PUBLIC_FIELDS}
+        data["counts"] = {status: counts.get(status, 0) for status in ("pending", "queued", "leased", "running", "succeeded", "failed", "cancelled")}
         for key in _BATCH_TIMESTAMP_FIELDS:
             if data.get(key) is not None:
                 data[key] = coerce_iso(data[key])
@@ -352,9 +353,7 @@ class SubagentBatchRepository:
 
     async def _with_counts(self, session: AsyncSession, batch: SubagentBatchRow) -> dict[str, Any]:
         counts = await self._counts(session, batch.id)
-        data = self._batch_dict(batch)
-        data["counts"] = {status: counts.get(status, 0) for status in ("pending", "queued", "leased", "running", "succeeded", "failed", "cancelled")}
-        return data
+        return self._batch_dict(batch, counts)
 
     async def get_batch(self, batch_id: str, *, user_id: str) -> dict[str, Any] | None:
         async with self._sf() as session:
@@ -378,7 +377,16 @@ class SubagentBatchRepository:
                     )
                 ).scalars()
             )
-            return [await self._with_counts(session, row) for row in rows]
+            if not rows:
+                return []
+
+            # Aggregate only the owner-scoped page and preserve its order.
+            counts = {row.id: Counter() for row in rows}
+            item = SubagentBatchItemRow
+            grouped = await session.execute(select(item.batch_id, item.status, func.count()).where(item.batch_id.in_(counts.keys())).group_by(item.batch_id, item.status))
+            for batch_id, status, count in grouped:
+                counts[batch_id][status] = count
+            return [self._batch_dict(row, counts[row.id]) for row in rows]
 
     async def list_items(
         self,
