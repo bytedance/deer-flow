@@ -36,6 +36,7 @@ from deerflow.agents.middlewares.llm_error_handling_middleware import (
 )
 from deerflow.config.app_config import AppConfig, LlmCallConfig
 from deerflow.config.sandbox_config import SandboxConfig
+from deerflow.subagents.batch_service import _has_provider_unavailable_fallback
 
 
 @pytest.fixture(autouse=True)
@@ -3524,6 +3525,8 @@ def _anthropic_stream_error(error_type: str) -> anthropic.APIStatusError:
     [
         pytest.param("overloaded_error", (True, "transient"), id="overloaded"),
         pytest.param("api_error", (True, "transient"), id="api-error"),
+        pytest.param("rate_limit_error", (True, "transient"), id="rate-limit"),
+        pytest.param("authentication_error", (False, "auth"), id="authentication"),
         pytest.param("invalid_request_error", (False, "generic"), id="invalid-request-stays-generic"),
     ],
 )
@@ -3532,9 +3535,16 @@ def test_anthropic_in_stream_error_is_classified_by_its_error_type(error_type: s
 
 
 @pytest.mark.anyio
-async def test_exhausted_anthropic_in_stream_overload_is_reported_as_an_outage() -> None:
+@pytest.mark.parametrize(
+    ("error_type", "is_outage"),
+    [
+        pytest.param("overloaded_error", True, id="overload-is-an-outage"),
+        pytest.param("rate_limit_error", False, id="rate-limit-is-not"),
+    ],
+)
+async def test_exhausted_anthropic_in_stream_error_feeds_the_outage_streak(error_type: str, is_outage: bool) -> None:
     middleware = _build_middleware(retry_max_attempts=2, retry_base_delay_ms=1, retry_cap_delay_ms=1)
-    exc = _anthropic_stream_error("overloaded_error")
+    exc = _anthropic_stream_error(error_type)
 
     async def handler(_request) -> AIMessage:
         raise exc
@@ -3542,9 +3552,12 @@ async def test_exhausted_anthropic_in_stream_overload_is_reported_as_an_outage()
     result = await middleware.awrap_model_call(SimpleNamespace(), handler)
 
     # The subagent batch outage streak reads these fields. 200 is the status
-    # the stream opened with, not the status of the failure.
+    # the stream opened with, not the status of the failure, so only the error
+    # code tells a rate limit from an outage.
     assert result.additional_kwargs["error_reason"] == "transient"
+    assert result.additional_kwargs["error_code"] == error_type
     assert "error_status_code" not in result.additional_kwargs
+    assert _has_provider_unavailable_fallback(SimpleNamespace(ai_messages=[{"type": "ai", "additional_kwargs": result.additional_kwargs}])) is is_outage
 
 
 @pytest.mark.anyio
@@ -3589,6 +3602,18 @@ def test_classify_error_context_length_400_is_context_overflow() -> None:
         body={"code": "context_length_exceeded"},
     )
     assert middleware._classify_error(exc) == (False, "context_overflow")
+
+
+def test_classify_error_anthropic_request_too_large_is_context_overflow() -> None:
+    # Anthropic nests the cause under the {"type": "error"} envelope; the nested
+    # type is the code that the overflow list names.
+    body = {"type": "error", "error": {"type": "request_too_large", "message": "Request exceeds the maximum allowed number of bytes."}}
+    transport = httpx.MockTransport(lambda _request: httpx.Response(413, json=body))
+    client = anthropic.Anthropic(api_key="offline-test-key", base_url="https://anthropic.invalid", http_client=httpx.Client(transport=transport), max_retries=0)
+    with pytest.raises(anthropic.APIStatusError) as raised:
+        client.messages.create(model="claude-test", max_tokens=8, messages=[{"role": "user", "content": "hello"}])
+
+    assert _build_middleware()._classify_error(raised.value) == (False, "context_overflow")
 
 
 def test_classify_error_unrelated_400_stays_generic() -> None:

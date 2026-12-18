@@ -1082,11 +1082,15 @@ def _extract_error_code(exc: BaseException) -> Any:
 
     body = getattr(exc, "body", None)
     if isinstance(body, dict):
-        for key in ("code", "type"):
+        error = body.get("error")
+        # Anthropic wraps every error, over HTTP and inside a stream, as
+        # {"type": "error", "error": {"type": ...}}. The outer type names no
+        # cause, so the nested type is the code.
+        envelope = body.get("type") == "error" and isinstance(error, dict)
+        for key in ("code",) if envelope else ("code", "type"):
             value = body.get(key)
             if value not in (None, ""):
                 return value
-        error = body.get("error")
         if isinstance(error, dict):
             for key in ("code", "type"):
                 value = error.get(key)
