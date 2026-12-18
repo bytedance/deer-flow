@@ -2338,6 +2338,7 @@ export function useThreadStream({
   type RunWatch = {
     thread_id: string;
     run_id?: string | null;
+    anonymousFinish?: symbol;
     messageId?: string;
     // Admission of a new POST is independent of progress on the prior run.
     submission?: { phase: "posting" | "uncertain"; messageId?: string };
@@ -2380,7 +2381,9 @@ export function useThreadStream({
     (run: RunIdentity, source: RunWatch["source"] = "status") => {
       const previous = watchRef.current;
       const same =
-        previous?.thread_id === run.thread_id && previous.run_id === run.run_id;
+        previous?.thread_id === run.thread_id &&
+        previous.run_id === run.run_id &&
+        (run.run_id !== null || !previous.submission);
       if (same && (source === "status" || previous.source === source)) return;
       // Only one turn is admitted per thread. Its predecessor cannot reclaim
       // ownership via late SDK callbacks, stale Inputs or an older runs list.
@@ -2396,6 +2399,9 @@ export function useThreadStream({
       const next: RunWatch = {
         thread_id: run.thread_id,
         run_id: run.run_id,
+        // A rejected POST keeps the old finish. A new metadata-less finish
+        // needs a fresh identity even if the last run also had no ID.
+        anonymousFinish: run.run_id === null ? Symbol() : undefined,
         source,
         submission:
           same && source !== "submitted" && source !== "joined"
@@ -4747,7 +4753,7 @@ export function useThreadStream({
         (streamLoading || !!unfollowedActiveRunId),
       settledRunId:
         onStreamThreadId === threadId && !posting && usageRunEnded
-          ? observedId
+          ? (observedId ?? watch?.anonymousFinish)
           : undefined,
     },
     sendMessage,
@@ -5257,8 +5263,8 @@ export function useThreadTokenUsage(
     active?: boolean;
     activeRunId?: string;
     awaitingStatus?: boolean;
-    // null identifies an explicit finish without SDK metadata.
-    settledRunId?: string | null;
+    // A local symbol distinguishes finishes with no SDK run ID.
+    settledRunId?: string | symbol;
   } = {},
 ) {
   const client = useQueryClient();
@@ -5271,7 +5277,12 @@ export function useThreadTokenUsage(
     tracking,
     settledRunId,
   });
-  const settling = useRef(false);
+  const recheck = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
+  const cancelRecheck = useCallback(() => {
+    clearTimeout(recheck.current);
+    recheck.current = undefined;
+  }, []);
+  useEffect(() => cancelRecheck, [cancelRecheck, client, threadId, tracking]);
   const query = useQuery<ThreadTokenUsageResponse | null>({
     queryKey: threadTokenUsageQueryKey(threadId),
     queryFn: async ({ signal }) => {
@@ -5318,7 +5329,7 @@ export function useThreadTokenUsage(
       // Retain the whole snapshot, including its input/output breakdown.
       // The final recheck may legitimately correct a provisional total down.
       if (
-        (live || settling.current) &&
+        (live || recheck.current !== undefined) &&
         cached &&
         usage &&
         usage.total_tokens < cached.total_tokens
@@ -5355,8 +5366,10 @@ export function useThreadTokenUsage(
       // during that window, reconcile once tracking actually becomes enabled.
       (!sameThread ||
         (!last.tracking && tracking) ||
-        settledRunId !== last.settledRunId ||
-        (settledRunId === null && last.active));
+        settledRunId !== last.settledRunId);
+    // An attempted POST can fail before admission. Keep the original
+    // deadline until a successor is identified or a new finish replaces it.
+    if (activeRunId || awaitingStatus || finished) cancelRecheck();
     const handoff =
       live &&
       last.live &&
@@ -5372,26 +5385,25 @@ export function useThreadTokenUsage(
     // rejected submit can also return to the previous settled run: restore
     // its ordinary read without scheduling a second completion.
     if (!finished && !live && tracking && awaitingStatus) return;
-    settling.current = Boolean(finished && tracking);
     // Binding a new thread already triggered the first read.
     if (sameThread) void client.invalidateQueries(filters);
-    if (!settling.current) return;
+    if (!finished || !tracking) return;
 
     // An equal or higher read can still omit the last model call. Give every
     // confirmed end one later read, independent of the stop/sidebar timer.
-    const timer = setTimeout(() => {
-      settling.current = false;
+    recheck.current = setTimeout(() => {
+      recheck.current = undefined;
+      // A still-pending submission owns the live read. If rejected after
+      // this deadline, the transition back to idle already reads again.
+      if (previous.current.live) return;
       void client.cancelQueries(filters);
       void client.invalidateQueries(filters);
     }, TOKEN_USAGE_RECHECK_MS);
-    return () => {
-      clearTimeout(timer);
-      settling.current = false;
-    };
   }, [
     active,
     activeRunId,
     awaitingStatus,
+    cancelRecheck,
     client,
     live,
     settledRunId,

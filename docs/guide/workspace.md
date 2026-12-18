@@ -25,12 +25,16 @@ leaves Stop available for the current run.
 
 When the stream reports completion or the Gateway confirms that a run has
 ended, the header reads the recorded total immediately and checks once more
-three seconds later for delayed writes. Starting another run or leaving the
-chat cancels the recheck. The last read can correct a provisional count
-downward. If the Gateway has no usage yet or a live read fails, the header
-uses the visible messages without adding them to a server total. The next
-successful read restores the Gateway total. A failed manual refresh while
-idle leaves a confirmed total in place.
+three seconds later for delayed writes. Leaving the chat or confirming a new
+run cancels the old recheck. If a new submission is rejected before that
+deadline, the original recheck still runs. If the request is still pending
+at the deadline, the chat checks again when it returns to idle. The last
+read can correct a provisional count downward.
+
+If the Gateway has no usage yet or a live read fails, the header uses the
+visible messages without adding them to a server total. The next successful
+read restores the Gateway total. A failed manual refresh while idle leaves
+a confirmed total in place.
 
 ## Token usage dashboard
 

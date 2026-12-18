@@ -1016,6 +1016,144 @@ test.each([
   },
 );
 
+test.each([
+  "reject",
+  "late rejection",
+  "stop",
+  "successor",
+  "reject without prior ID",
+  "two anonymous finishes",
+])(
+  "a pending submission preserves the previous usage deadline until admission (%s)",
+  async (mode) => {
+    clientMockState.listRuns.mockResolvedValue([]);
+    const original = fetch;
+    let total = 90;
+    const reads: boolean[] = [];
+    rs.stubGlobal(
+      "fetch",
+      async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = input instanceof Request ? input.url : String(input);
+        if (!url.includes("/token-usage")) return original(input, init);
+        reads.push(url.includes("include_active=true"));
+        return Response.json({ thread_id: "thread-1", total_tokens: total });
+      },
+    );
+    clientMockState.getHistory.mockResolvedValue([
+      { values: { messages: [], title: "Saved" } },
+    ]);
+    const anonymous =
+      mode === "reject without prior ID" || mode === "two anonymous finishes";
+    type Options = {
+      signal: AbortSignal;
+      onRunCreated: (meta: { thread_id: string; run_id: string }) => void;
+    };
+    let respond!: () => void;
+    clientMockState.stream
+      .mockImplementationOnce(async function* (
+        _thread,
+        _agent,
+        options: Options,
+      ) {
+        if (!anonymous)
+          options.onRunCreated({ thread_id: "thread-1", run_id: "first" });
+        yield { event: "values", data: { messages: [] } };
+        yield { event: "end", data: null };
+      })
+      .mockImplementationOnce(async function* (
+        _thread,
+        _agent,
+        options: Options,
+      ) {
+        await new Promise<void>((resolve, reject) => {
+          respond = resolve;
+          options.signal.addEventListener("abort", () =>
+            reject(new DOMException("stopped", "AbortError")),
+          );
+        });
+        if (mode === "two anonymous finishes") {
+          yield { event: "values", data: { messages: [] } };
+          yield { event: "end", data: null };
+          return;
+        }
+        if (mode !== "successor")
+          throw Object.assign(new Error("conflict"), { status: 409 });
+        options.onRunCreated({ thread_id: "thread-1", run_id: "second" });
+        yield { event: "values", data: { messages: [] } };
+        await new Promise<void>(() => undefined);
+      });
+    const { result, unmount, queryClient } = renderThread();
+    const send = async (text: string) => {
+      await act(async () =>
+        result.current.sendMessage("thread-1", { text, files: [] }),
+      );
+      await flushFrames();
+    };
+    const advance = async (ms: number) => {
+      await act(async () => {
+        await rs.advanceTimersByTimeAsync(ms);
+      });
+      await flushFrames();
+    };
+    try {
+      await flushFrames();
+      await send("first");
+      const first = result.current.tokenUsageRun.settledRunId;
+      expect(first).toBeDefined();
+      if (!anonymous) expect(first).toBe("first");
+      expect(result.current.usage.headerUsage?.totalTokens).toBe(90);
+      reads.length = 0;
+      await advance(500);
+      await send("second");
+      expect(reads).toEqual([true]);
+      if (mode === "late rejection") {
+        total = 176;
+        await advance(2600);
+        expect(reads).toEqual([true]);
+      }
+      if (mode === "stop") {
+        await act(async () => result.current.thread.stop());
+        expect(clientMockState.cancel).not.toHaveBeenCalled();
+      } else act(respond);
+      await flushFrames();
+      if (mode === "successor") {
+        expect(result.current.tokenUsageRun.activeRunId).toBe("second");
+        await advance(2600);
+        expect(reads).toEqual([true]);
+        return;
+      }
+      if (mode === "two anonymous finishes") {
+        expect(result.current.tokenUsageRun.settledRunId).toBeDefined();
+        expect(result.current.tokenUsageRun.settledRunId).not.toBe(first);
+        await advance(2999);
+        expect(reads).toEqual([true, false]);
+        total = 176;
+        await advance(2);
+        expect(reads).toEqual([true, false, false]);
+        expect(result.current.usage.headerUsage?.totalTokens).toBe(176);
+        return;
+      }
+      expect(result.current.tokenUsageRun.settledRunId).toBe(first);
+      expect(reads).toEqual([true, false]);
+      if (mode !== "late rejection") {
+        await advance(2499);
+        expect(reads).toEqual([true, false]);
+        total = 176;
+        await advance(2);
+        expect(reads).toEqual([true, false, false]);
+      }
+      expect(result.current.usage.headerUsage?.totalTokens).toBe(176);
+      const count = reads.length;
+      await advance(5000);
+      expect(reads).toHaveLength(count);
+      expect(clientMockState.stream).toHaveBeenCalledTimes(2);
+    } finally {
+      unmount();
+      queryClient.clear();
+    }
+  },
+);
+
 test("restores an initial usage read after a rejected POST without metadata", async () => {
   clientMockState.listRuns.mockResolvedValue([]);
   const original = fetch;
