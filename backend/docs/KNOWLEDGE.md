@@ -292,7 +292,7 @@ errors, and credential redaction retain their existing behavior.
 LightRAG consumes `/query/data` document chunks, joining missing `file_path`
 through `chunks[].reference_id` and `references[].reference_id`. Entities and
 relationships alone cannot produce document citations. Missing attribution and
-`unknown_source` remain unattributed. LightRAG reports an empty retrieval as
+`unknown_source` remain unattributed. LightRAG (v1.4.9.4+) reports an empty retrieval as
 `status: "failure"` with `metadata.failure_reason: "no_results"` and
 `data: {}`; both the built-in tool and the extension return it as no relevant
 content, not an error. The same tag with any other `data` is still an invalid
