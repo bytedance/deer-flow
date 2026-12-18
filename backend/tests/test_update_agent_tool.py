@@ -662,3 +662,46 @@ def test_update_agent_proceeds_on_non_webhook_channel(tmp_path, patched_paths, s
 
     cfg = yaml.safe_load((seeded / "config.yaml").read_text())
     assert cfg["description"] == "bumped"
+
+
+def _app_config_with_self_update(enabled: bool):
+    from deerflow.config.app_config import AppConfig
+
+    return AppConfig.model_validate(
+        {
+            "sandbox": {"use": "deerflow.sandbox.local:LocalSandboxProvider"},
+            "models": [
+                {
+                    "name": "safe-model",
+                    "use": "langchain_openai:ChatOpenAI",
+                    "model": "safe-model",
+                }
+            ],
+            "tools": [
+                {
+                    "name": "update_agent",
+                    "group": "agent",
+                    "use": "deerflow.tools.builtins.update_agent_tool:update_agent",
+                }
+            ],
+            "agents_api": {"self_update_enabled": enabled},
+        }
+    )
+
+
+def test_loader_honors_self_update_switch_for_update_agent():
+    from deerflow.tools.tools import get_available_tools
+
+    enabled = get_available_tools(
+        include_mcp=False,
+        include_upload_tool=False,
+        app_config=_app_config_with_self_update(True),
+    )
+    disabled = get_available_tools(
+        include_mcp=False,
+        include_upload_tool=False,
+        app_config=_app_config_with_self_update(False),
+    )
+
+    assert "update_agent" in [tool.name for tool in enabled]
+    assert "update_agent" not in [tool.name for tool in disabled]
