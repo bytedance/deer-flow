@@ -4572,6 +4572,30 @@ def test_evidence_resolution_uses_native_evidence_and_loads_a_shared_observer_on
     assert evidence.evidence_plan_from(None) == evidence.EvidencePlan() and evidence.evidence_plan_from(plan.model_dump(mode="json")) == plan
 
 
+def test_request_evidence_dumps_stay_byte_identical(tmp_path: Path):
+    """Pins what plans, seals and manifests of request evidence hash, so a new evidence kind cannot shift them."""
+    provider = _observer(params={"markers": {"m": "M"}})
+    identity = provider.identity()
+    assert list(identity) == ["name", "version", "kind", "provides", "scope", "digest", "placement", "order", "params"]
+    assert evidence.canonical_sha256(identity) == evidence.canonical_sha256(
+        {"name": observer_fixture.OBSERVER_NAME, "version": "1", "kind": "observer", "provides": ["model_requests.v1"], "scope": ["lead"], "digest": "0" * 64, "placement": "model_physical", "order": 0, "params": {"markers": {"m": "M"}}}
+    )
+    plan = evidence.resolve_evidence([_need("model_requests.v1", by="t/c"), _need("run_events.v1", by="t/c")], _catalog(provider))
+    assert plan.digest == "d62bc72803c7f86c67df648efccab3561972cfd1d9cdea2a1f5cc3bd47bae0f5"
+
+    trial = evidence.TrialIdentity(execution_id="a" * 32, task_id="t", arm="control", rep=1)
+    call = evidence.CallIdentity(run_id="r1", turn=1, caller="lead", logical_call=1, attempt=1, placement="model_physical")
+    record = evidence.ObservationRecord(evidence="model_requests.v1", provider=observer_fixture.OBSERVER_NAME, seq=1, trial=trial, call=call, facts=evidence.model_request_facts([]).model_dump(mode="json"))
+    line = json.dumps(record.model_dump(mode="json"), ensure_ascii=False)
+    assert hashlib.sha256(line.encode("utf-8")).hexdigest() == "f5a212889d18365754b7693ce341cf7a9d646833919a4e003ca3bfeb6659e3c3"
+
+    entry = evidence.ManifestEntry(evidence="model_requests.v1", provider=observer_fixture.OBSERVER_NAME, status="complete", records=1, file="model_requests.v1.jsonl", sha256="b" * 64, bytes=10)
+    manifest = evidence.ObservationManifest(trial=trial, evidence_plan_sha256=plan.digest, observers=(evidence.LoadedObserver(identity=identity, assemblies=2),), entries=(entry,), run_ids=("r1",))
+    evidence_manifest.write_manifest(tmp_path, manifest)
+    written = (tmp_path / evidence.MANIFEST_PATH).read_bytes()
+    assert hashlib.sha256(written).hexdigest() == "624f373f72d149d2fb625a9af120343c194be34a623026a47b759f47103a39fe"
+
+
 @pytest.mark.parametrize(
     ("requirements", "observers", "code"),
     [
