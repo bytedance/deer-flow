@@ -503,7 +503,7 @@ def action_inspect(con: duckdb.DuckDBPyConnection, table_map: dict[str, str]) ->
             header = [_console_text(col[0]) for col in columns]
             output_parts.append("  " + " | ".join(header))
             for row in sample:
-                output_parts.append("  " + " | ".join(str(v) for v in row))
+                output_parts.append("  " + " | ".join(_console_text(str(v)) for v in row))
 
     result = "\n".join(output_parts)
     print(result)
@@ -840,7 +840,7 @@ def action_summary(
     row_count = con.execute(f"SELECT COUNT(*) FROM {resolved}").fetchone()[0]
 
     output_parts = []
-    output_parts.append(f"\nStatistical Summary: {table_name}")
+    output_parts.append(f"\nStatistical Summary: {_console_text(table_name)}")
     output_parts.append(f"Total rows: {row_count}")
     output_parts.append(f"{'=' * 70}")
 
@@ -860,7 +860,7 @@ def action_summary(
     for col in columns:
         col_name, col_type = col[0], col[1].upper()
         quoted_col = _quote_identifier(col_name)
-        output_parts.append(f"\n--- {col_name} ({col[1]}) ---")
+        output_parts.append(f"\n--- {_console_text(col_name)} ({col[1]}) ---")
 
         # Check base type (strip parameterized parts)
         base_type = re.sub(r"\(.*\)", "", col_type).strip()
@@ -910,7 +910,7 @@ def action_summary(
                 """).fetchone()
                 output_parts.append(f"  count   : {stats[0]}")
                 output_parts.append(f"  unique  : {stats[1]}")
-                output_parts.append(f"  top     : {stats[2]}")
+                output_parts.append(f"  top     : {_console_text(str(stats[2]))}")
                 output_parts.append(f"  nulls   : {stats[3]}")
 
                 # Show top 5 values
@@ -926,7 +926,9 @@ def action_summary(
                     output_parts.append("  top values:")
                     for val, freq in top_vals:
                         pct = (freq / row_count * 100) if row_count > 0 else 0
-                        output_parts.append(f"    {val}: {freq} ({pct:.1f}%)")
+                        output_parts.append(
+                            f"    {_console_text(str(val))}: {freq} ({pct:.1f}%)"
+                        )
             except Exception as e:
                 output_parts.append(f"  Error computing stats: {e}")
 

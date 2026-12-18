@@ -84,8 +84,8 @@ cannot be opened are reported and skipped while other input files continue;
 analysis fails if no tables can be loaded.
 
 The data-analysis console displays carriage returns and line feeds as `\r`
-and `\n` in table and column names during `inspect` and in column names and
-values during `query`. The preview looks the same for literal `\r` and `\n` text.
+and `\n` in table and column names, sample rows (`inspect`), query results
+(`query`), and top values (`summary`). Literal `\r` and `\n` text looks the same.
 Export to CSV or JSON to preserve the original line breaks.
 
 Administrators can see **Could not load** warnings in Capability Center > Skills
