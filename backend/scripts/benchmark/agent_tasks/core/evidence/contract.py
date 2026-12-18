@@ -37,6 +37,11 @@ CALLERS: tuple[Caller, ...] = ("lead", "subagent")
 # keeps the two in step.
 ObserverPlacement = Literal["model_logical", "model_physical", "tool_visible", "tool_raw"]
 
+# How an observer that sits in no middleware chain reaches the host: the name
+# of the extension registry method it registers with. Such an observer has no
+# placement, and its records identify a host event instead of a model call.
+ObserverRegistration = Literal["context_compaction_observer"]
+
 # Evidence the trial already collects. They need no observer and add nothing
 # to the evidence plan's observer list.
 # The scope is what the file can show: the files any caller wrote, but only
@@ -54,6 +59,7 @@ OBSERVED_EVIDENCE: dict[str, str] = {
     "context_budget.v1": "the budget a trimming middleware applied, as the observer recorded it; calibration is recorded apart",
     "tool_raw_results.v1": "a tool's return before truncation and wrapping (TOOL_RAW)",
     "tool_visible_results.v1": "a tool result as the model sees it (TOOL_VISIBLE)",
+    "context_compaction.v1": "a completed compaction as the host reported it to a context-compaction observer: content hashes and counts; never the summary text or the summary model call",
 }
 
 
@@ -125,6 +131,9 @@ class ProviderDescriptor(BaseModel):
     scope: tuple[Caller, ...] = ("lead",)
     digest: str | None = None
     placement: ObserverPlacement | None = None
+    # Left out of every dump when unset, so the identity and the plan digest
+    # of an observer that is mounted in the middleware chain stay what they were.
+    registration: ObserverRegistration | None = Field(default=None, exclude_if=lambda value: value is None)
     order: int = 0
     params: dict[str, Any] = Field(default_factory=dict)
     # Set by the runner for an observer it allows evaluators to request. An
@@ -147,10 +156,11 @@ class ProviderDescriptor(BaseModel):
 
     @model_validator(mode="after")
     def _observer_is_mounted(self) -> ProviderDescriptor:
-        if self.kind == "observer" and (self.placement is None or not self.digest):
-            raise ValueError(f"observer {self.name!r} needs a placement and an implementation digest")
-        if self.kind == "native" and self.placement is not None:
-            raise ValueError(f"native provider {self.name!r} is not mounted and has no placement")
+        mounted = (self.placement is not None) + (self.registration is not None)
+        if self.kind == "observer" and (mounted != 1 or not self.digest):
+            raise ValueError(f"observer {self.name!r} needs an implementation digest and either a placement or a registration")
+        if self.kind == "native" and mounted:
+            raise ValueError(f"native provider {self.name!r} is not mounted and has no placement or registration")
         return self
 
     def identity(self) -> dict[str, Any]:

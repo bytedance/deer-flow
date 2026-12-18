@@ -18,7 +18,7 @@ import hashlib
 import json
 import re
 from collections.abc import Callable, Iterable, Mapping, Sequence
-from typing import Any, Literal
+from typing import Annotated, Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
@@ -67,6 +67,33 @@ class CallIdentity(BaseModel):
 
     @model_validator(mode="after")
     def _known_caller(self) -> CallIdentity:
+        kind = self.caller.split(":", 1)[0]
+        if kind not in CALLERS:
+            raise ValueError(f"caller is lead or subagent:<name>; got {self.caller!r}")
+        return self
+
+
+class EventIdentity(BaseModel):
+    """Which host event a record observed, for evidence that has no model call.
+
+    The host names the task an event happened in. ``host_task_id`` is the
+    host's own task id, never the benchmark's task slug; for the lead agent
+    the host uses the run id. ``turn`` is the 1-based position of ``run_id``
+    among the trial's runs and is filled in when the collector closes.
+    Verification compares every field with the trial's runs and thread: a
+    record is never attributed to a trial by its content hashes.
+    """
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    run_id: str = Field(min_length=1)
+    turn: int | None = Field(default=None, ge=1)
+    thread_id: str = Field(min_length=1)
+    host_task_id: str = Field(min_length=1)
+    caller: str = Field(min_length=1)
+
+    @model_validator(mode="after")
+    def _known_caller(self) -> EventIdentity:
         kind = self.caller.split(":", 1)[0]
         if kind not in CALLERS:
             raise ValueError(f"caller is lead or subagent:<name>; got {self.caller!r}")
@@ -125,7 +152,47 @@ class ContextBudgetFacts(BaseModel):
     messages_after: int | None = Field(default=None, ge=0)
 
 
-_FACTS: dict[str, type[BaseModel]] = {"model_requests.v1": ModelRequestFacts, "context_budget.v1": ContextBudgetFacts}
+SHA256_PATTERN = r"^[0-9a-f]{64}$"
+Sha256 = Annotated[str, Field(pattern=SHA256_PATTERN)]
+
+
+class CompactionFacts(BaseModel):
+    """``context_compaction.v1``: one completed compaction as the host reported it.
+
+    The fields of the extension API's ``CompactionEvent`` without its ids,
+    which are the record's ``EventIdentity``. A hash is the host's
+    ``canonical_hash`` of a message content or of the summary text, which is
+    ``contract.canonical_sha256`` of the same value. No text is kept.
+    """
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    transform_kind: str = Field(min_length=1)
+    transform_version: str = Field(min_length=1)
+    # In the order the messages left the conversation.
+    source_content_hashes: tuple[Sha256, ...]
+    output_content_hash: Sha256
+    compacted_message_count: int = Field(ge=1)
+    kept_message_count: int = Field(ge=0)
+
+    @model_validator(mode="after")
+    def _one_hash_per_message(self) -> CompactionFacts:
+        if len(self.source_content_hashes) != self.compacted_message_count:
+            raise ValueError("a compaction names one source hash for each compacted message")
+        return self
+
+
+_FACTS: dict[str, type[BaseModel]] = {"model_requests.v1": ModelRequestFacts, "context_budget.v1": ContextBudgetFacts, "context_compaction.v1": CompactionFacts}
+
+# The identity a record of each evidence carries: a model call, or a host
+# event. An id that is not listed observes model calls, as every id did
+# before events existed.
+IdentityKind = Literal["call", "event"]
+_IDENTITY: dict[str, IdentityKind] = {"context_compaction.v1": "event"}
+
+
+def identity_kind(evidence: str) -> IdentityKind:
+    return _IDENTITY.get(evidence, "call")
 
 
 class ObservationRecord(BaseModel):
@@ -136,12 +203,20 @@ class ObservationRecord(BaseModel):
     provider: str
     seq: int = Field(ge=1)
     trial: TrialIdentity
-    call: CallIdentity
+    # Exactly one identity, chosen by the evidence id. The other is left out
+    # of the dump, so a record of model calls is written as it always was.
+    call: CallIdentity | None = Field(default=None, exclude_if=lambda value: value is None)
+    event: EventIdentity | None = Field(default=None, exclude_if=lambda value: value is None)
     facts: dict[str, Any]
 
     @model_validator(mode="after")
     def _facts_match(self) -> ObservationRecord:
         parse_evidence_id(self.evidence)
+        kind = identity_kind(self.evidence)
+        if kind == "call" and (self.call is None or self.event is not None):
+            raise ValueError(f"a {self.evidence} record identifies a model call (call), never a host event")
+        if kind == "event" and (self.event is None or self.call is not None):
+            raise ValueError(f"a {self.evidence} record identifies a host event (event), never a model call")
         shape = _FACTS.get(self.evidence)
         if shape is not None:
             shape.model_validate(self.facts)
