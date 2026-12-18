@@ -771,3 +771,17 @@ async def test_anysearch_drains_client_teardown_before_delivering_cancellation(o
         await network.aclose()
         for client in clients:
             await client.aclose()
+
+
+async def test_anysearch_batch_isolates_unparseable_nested_response(transport):
+    def answer(request):
+        if json.loads(request.content)["query"] == "nested":
+            return httpx.Response(200, content=b"[" * 10000 + b"]" * 10000)
+        return httpx.Response(200, json={"code": 0, "data": {"results": []}})
+
+    transport(answer)
+    output = await advanced.anysearch_batch_search_tool.ainvoke({"queries": [{"query": "nested"}, {"query": "ok"}]})
+    assert json.loads(output) == [
+        {"index": 0, "query": "nested", "error": "AnySearch returned invalid JSON"},
+        {"index": 1, "query": "ok", "results": []},
+    ]

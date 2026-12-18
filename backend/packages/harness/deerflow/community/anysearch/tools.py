@@ -173,7 +173,7 @@ async def _request(
 
     try:
         envelope = response.json()
-    except ValueError as exc:
+    except (ValueError, RecursionError) as exc:
         raise _AnySearchError("AnySearch returned invalid JSON") from exc
     if not isinstance(envelope, dict):
         raise _format_error("response", envelope)
