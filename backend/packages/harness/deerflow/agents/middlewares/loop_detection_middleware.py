@@ -96,6 +96,7 @@ from deerflow.runtime.events.catalog import MIDDLEWARE_LOOP_DETECTION_TAG
 from deerflow.utils.messages import LOOP_WARNING_MESSAGE_NAME
 
 if TYPE_CHECKING:
+    from deerflow.agents.middlewares.summarization_middleware import SummarizationEvent
     from deerflow.config.loop_detection_config import LoopDetectionConfig
 
 logger = logging.getLogger(__name__)
@@ -1004,6 +1005,14 @@ class LoopDetectionMiddleware(AgentMiddleware[AgentState]):
         self._clear_current_run_pending_warnings(state, runtime)
         self._release_fallback_run_id(runtime)
         return None
+
+    def before_summarization(self, event: SummarizationEvent) -> None:
+        """Account for a completed batch that the next model request will no longer see."""
+        messages = event.messages_to_summarize
+        decision = self._settle_batch(self._run_scope_key(event.runtime), messages, len(messages), warn=True)
+        if decision is not None:
+            self._queue_pending_warning(event.runtime, decision.message)
+            self._record_audit_event(decision, event.runtime, hook="before_model")
 
     def _drain_pending_warnings(self, request: ModelRequest, hook: str) -> list[str]:
         """Confirm progress before delivering a warning, preserving retries."""

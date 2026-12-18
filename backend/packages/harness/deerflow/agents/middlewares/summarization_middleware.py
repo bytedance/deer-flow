@@ -212,7 +212,7 @@ class DeerFlowSummarizationMiddleware(SummarizationMiddleware):
             self._partial_token_counter = partial(count_tokens_with_replayed_reasoning, token_counter=self._partial_token_counter)
             # Preserve LangChain's unscaled suffix estimate.
         self._task_continuity_config = task_continuity_config if task_continuity_config is not None and task_continuity_config.enabled is True else None
-        self._before_summarization_hooks = before_summarization or []
+        self._before_summarization_hooks = list(before_summarization or ())
         # Model-ownership state. The model that actually executes the run is selected
         # per run and is the authoritative source of truth, so the caller (lead /
         # subagent / manual builders) supplies it directly as ``run_model_name``
@@ -1219,6 +1219,10 @@ class DeerFlowSummarizationMiddleware(SummarizationMiddleware):
             # conversation sources. Drop them instead of letting the summary model
             # preserve information that the latest refresh retired.
         return remaining, durable_context_history_to_keep(rescued + preserved_messages)
+
+    def add_before_summarization_hook(self, hook: BeforeSummarizationHook) -> None:
+        """Register a consumer of compacted messages while assembling the agent."""
+        self._before_summarization_hooks.append(hook)
 
     def _fire_hooks(
         self,
