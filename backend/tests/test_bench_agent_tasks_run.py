@@ -1196,11 +1196,89 @@ def test_plan_cli_previews_the_run_and_reports_each_assembly_before_it_starts(tm
     assert cli_main(["plan", str(path), "--out", str(out)]) == 0
     summary = capsys.readouterr().out
     assert "tool_search.enabled" in summary and "false" in summary and "true" in summary
+    assert "config" in summary and "differ on 1/1" in summary
+    assert "local-files-v1" in summary and "provider local" in summary
     assert "effective_policies.deferred_tools" in summary and "deliver-csv-summary" in summary
     assert "6 trials" in summary and "3 repetitions" in summary
     assert str(out / EXPERIMENT_FILE) in summary and "--live" not in summary
     assert "spec_sha256" not in summary and "\x1b" not in summary
     assert read_experiment(out).trials == 3
+
+
+@pytest.mark.parametrize("kind", ["source_patch", "skill_content"])
+def test_plan_and_frozen_run_describe_the_same_materials_without_another_assembly(tmp_path: Path, monkeypatch, capsys, kind: str):
+    import shlex
+
+    from scripts.benchmark.agent_tasks.cli.presentation.locations import Locations
+    from scripts.benchmark.agent_tasks.cli.presentation.plan import plan_summary
+    from scripts.benchmark.agent_tasks.cli.presentation.progress import Progress
+    from scripts.benchmark.agent_tasks.cli.presentation.run import RunView
+    from scripts.benchmark.agent_tasks.core.progress import ProgressEvent
+
+    spec = _source_spec(tmp_path) if kind == "source_patch" else _skill_spec(tmp_path, monkeypatch)
+    tasks = load_tasks(spec.tasks)
+    where = Locations(root=tmp_path / "trial's archive", design_id="a" * 32)
+    record = plan_experiment(spec, tasks, out=where.design)
+    record.batch = "formal"
+    preview = plan_summary(record, spec, tasks, spec.name, where.design, where=where)
+    assert shlex.split(preview.splitlines()[-1])[-4:] == ["run", spec.name, "--from-plan", str(where.design)]
+    with Progress(enabled=True) as display:
+        view = RunView(display, spec, tasks, where.run, where=where)
+        view(ProgressEvent("planned", plan=record))
+    log = capsys.readouterr().err
+    assert log.count("Agent tasks / Run /") == 1 and "Frozen plan" in log
+    assert "assemblies in" not in log and "Assembling" not in log and view.summary.plan_seconds is None
+    assert str(where.run) in log and view.summary.mode == "scripted"
+    for text in (preview, log):
+        assert "Scripted" in text and "--live" not in text and "provider charges" not in text
+        assert kind in text and spec.tasks[0] in text and "2 trials" in text and "local-files-v1" in text
+        assert all(path in text for path in record.comparison.differences)
+        if kind == "source_patch":
+            assert "control=baseline" in text and "treatment=change.patch" in text
+            assert "same on 1/1" in text and "allowed by the plan" in text
+        else:
+            assert all(f"{arm}={record.materials[arm][0].revision[:12]}" in text for arm in spec.arms)
+            assert "effective_policies.skill_catalog_hash" in text and "differ on 1/1" in text
+
+
+@pytest.mark.parametrize(("cpus", "memory"), [(2, "4g"), (1, "2g")])
+def test_run_cli_shows_resources_only_after_planned_and_uses_the_frozen_values(tmp_path, monkeypatch, capsys, cpus, memory):
+    from scripts.benchmark.agent_tasks.cli.presentation.plan import plan_summary
+    from scripts.benchmark.agent_tasks.cli.presentation.progress import Progress
+    from scripts.benchmark.agent_tasks.cli.presentation.run import RunView
+    from scripts.benchmark.agent_tasks.core import environment
+    from scripts.benchmark.agent_tasks.core.progress import ProgressEvent
+
+    spec = _spec()
+    tasks = load_tasks(["deliver-csv-summary"])
+    record = synthetic.write_plan(tmp_path, tasks)
+    monkeypatch.setattr(environment, "PROFILES_DIR", tmp_path / "not-available")
+    assert "Environment" not in plan_summary(record, spec, tasks, spec.name, None)
+    record.environment = environment.FrozenEnvironment(
+        contract=2,
+        profile="synthetic-profile",
+        provider="aio-docker",
+        cpus=cpus,
+        memory=memory,
+        network="isolated",
+        capabilities=["files", "shell", "python", "python.example"],
+        versions={"python.example": "3.1.2"},
+        image="synthetic",
+        proxy_image="proxy",
+        image_id="sha256:" + "a" * 64,
+        proxy_image_id="sha256:" + "b" * 64,
+    )
+    with Progress(enabled=True) as display:
+        view = RunView(display, spec, tasks, tmp_path)
+        view(ProgressEvent("planning"))
+        before = capsys.readouterr().err
+        assert "Agent tasks / Run /" in before and "Environment" not in before
+        view(ProgressEvent("planned", plan=record))
+    after = capsys.readouterr().err
+    assert "Agent tasks / Run /" not in after and "assemblies in" in after
+    for text in (after, plan_summary(record, spec, tasks, spec.name, None)):
+        assert "synthetic-profile" in text and "aio-docker" in text and f"{cpus} CPU" in text and memory in text
+        assert "python.example==3.1.2" in text
 
 
 def test_plan_cli_json_is_the_full_record_without_progress(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]):
@@ -1222,7 +1300,19 @@ def test_plan_cli_live_requirement_uses_arm_overrides_and_keeps_model_config_pri
     assert cli_main(["plan", str(path)]) == 0
     result = capsys.readouterr()
     assert "--live" in result.out and "models" in result.out
+    assert "Mixed" in result.out and "scripted" in result.out and "external" in result.out and "provider charges" in result.out
     assert "PRIVATE-PROVIDER-VALUE" not in result.out + result.err and "api_key" not in result.out
+
+
+def test_plan_cli_resolves_provider_mode_without_running_the_model(tmp_path, monkeypatch, capsys):
+    _fake_assembly(monkeypatch)
+    spec = _spec(tasks=["deliver-csv-summary"], model={"name": "external", "use": "langchain_openai:ChatOpenAI"})
+    path = tmp_path / "live.yaml"
+    path.write_text(yaml.safe_dump(spec.model_dump()), encoding="utf-8", newline="\n")
+    assert cli_main(["plan", str(path)]) == 0
+    result = capsys.readouterr().out
+    assert "LIVE" in result and "external" in result and "Mixed" not in result
+    assert "0 model calls" in result and "provider charges may apply" in result and "--live" in result
 
 
 def test_plan_cli_clears_terminal_progress_on_interrupt(monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]):
@@ -1896,6 +1986,8 @@ def test_run_cli_reports_only_execution_outcomes_and_next_steps(tmp_path: Path, 
     assert "[1/2] Assembling control" in result.err and "[2/2] Assembling treatment" in result.err
     assert "control  rep 1/1" in result.err and "Sealing evidence" in result.err
     assert "100%" in result.err and "every trial failed in the harness" in result.err
+    assert "control=false" in result.err and "treatment=true" in result.err and "local-files-v1" in result.err
+    assert result.err.count("Agent tasks / Run /") == 1 and "own plan" in result.out and "2 unavailable" in result.out
     assert "\r" not in result.err and "\x1b" not in result.err + result.out
     assert "2/2 trials recorded" in result.out and "harness_error" in result.out and "exit 3" in result.out
     assert "gateway.log" in result.out and "N/A" in result.out and "private log message" not in result.out + result.err
@@ -1934,6 +2026,7 @@ def test_run_cli_checks_overridden_models_before_showing_the_header(tmp_path: Pa
     assert cli_main([*args, "--live"]) == 1
     result = capsys.readouterr()
     assert "LIVE" in result.err and "provider charges" in result.err and "external" in result.err
+    assert "Mixed" in result.err
     assert "estimates for scripted calls" in result.out
     assert "PRIVATE-PROVIDER-VALUE" not in refusal.err + result.out + result.err
 

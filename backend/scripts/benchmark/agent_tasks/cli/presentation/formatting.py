@@ -26,7 +26,9 @@ def table(headers: list[str], rows: list[list[str]], *, text: tuple[int, ...] = 
 
 
 def next_command(command: str) -> str:
-    return f"Next  uv run python -m scripts.benchmark.agent_tasks {plain(command)}"
+    if not command.isprintable():
+        return "Next  Command omitted because a path or argument contains control characters."
+    return f"Next  uv run python -m scripts.benchmark.agent_tasks {command}"
 
 
 def duration(seconds: float) -> str:

@@ -1,11 +1,15 @@
 """Show grading progress and verdicts without quoting trial messages."""
 
-import shlex
+from collections import defaultdict
 from math import ceil
+from pathlib import Path
 
-from ...core.bundle import EVENTS_FILE, GATEWAY_LOG_FILE, RUNS_FILE, SEAL_FILE, TRIAL_FILE, USER_DATA_DIR, USER_DATA_MANIFEST_FILE
-from ...core.grade_summary import GradeIssue, GradeSummary
+from ...core.bundle import ENVIRONMENT_FILE, EVENTS_FILE, GATEWAY_LOG_FILE, RUNS_FILE, SEAL_FILE, TRIAL_FILE, USER_DATA_DIR, USER_DATA_MANIFEST_FILE
+from ...core.evidence import MANIFEST_PATH
+from ...core.grade_summary import PLANNED_ARMS, GradeIssue, GradeSummary
+from ...core.materials.harness import SUBJECT_FILE
 from ...core.progress import ProgressEvent
+from ...core.report import INCLUDED_TRIAGES
 from .console import title
 from .formatting import fields, next_command, plain, table
 from .locations import Locations
@@ -52,15 +56,43 @@ def _graders(summary: GradeSummary) -> str:
     return "  |  ".join([source, *changes])
 
 
-def _files(issue: GradeIssue) -> str:
+def _shared_failures(summary: GradeSummary, verbose: bool) -> list[str]:
+    """Group scored check failures by task, without inferring which repetitions pair."""
+    arms: dict[tuple[str, str], set[str]] = defaultdict(set)
+    for issue in summary.issues:
+        if issue.triage in INCLUDED_TRIAGES:
+            for check in issue.failed_checks:
+                arms[issue.task_id, check.id].add(issue.arm)
+    shared = [key for key, seen in arms.items() if seen.issuperset(PLANNED_ARMS)]
+    if not shared:
+        return []
+    shown = shared if verbose else shared[:5]
+    lines = ["", "Checks failed in both arms (by task, across repetitions)"]
+    lines.extend(plain(f"  {task}  |  {check}") for task, check in shown)
+    if len(shared) > len(shown):
+        lines.append(f"  ... and {len(shared) - len(shown)} more. Use --verbose to list all.")
+    return lines
+
+
+def _files(issue: GradeIssue, verbose: bool) -> str:
+    if "environment_reused" in issue.flags:
+        return ENVIRONMENT_FILE
+    if "observations_broken" in issue.flags:
+        return f"{MANIFEST_PATH}, {SEAL_FILE}"
+    if "subject_mismatch" in issue.flags:
+        return SUBJECT_FILE
+    if "material_mismatch" in issue.flags:
+        return EVENTS_FILE
+    if "manifest_mismatch" in issue.flags or "missing_manifest" in issue.flags:
+        return f"{USER_DATA_MANIFEST_FILE}, {USER_DATA_DIR}/"
     if "seal_broken" in issue.flags:
         return f"{SEAL_FILE}, {TRIAL_FILE}"
+    if not verbose:
+        return ""
     if "harness_error" in issue.flags or "harness_timeout" in issue.flags:
         return f"{TRIAL_FILE}, {GATEWAY_LOG_FILE}"
     if "provider_error" in issue.flags:
         return f"{GATEWAY_LOG_FILE}, {EVENTS_FILE}"
-    if "manifest_mismatch" in issue.flags or "missing_manifest" in issue.flags:
-        return f"{USER_DATA_MANIFEST_FILE}, {USER_DATA_DIR}/"
     if issue.failed_checks:
         return f"{USER_DATA_DIR}/, {EVENTS_FILE}"
     return f"{TRIAL_FILE}, {RUNS_FILE}, {EVENTS_FILE}"
@@ -77,14 +109,15 @@ def _describe(issue: GradeIssue, verbose: bool) -> str:
     if issue.flags:
         details.append("flags: " + ", ".join(issue.flags))
     lines = [plain("  " + "  |  ".join(details)), f"    {plain(issue.directory)}"]
+    if files := _files(issue, verbose):
+        lines.append(f"    Open  {files}")
     if verbose:
-        lines.append(f"    Open  {_files(issue)}")
         for check in issue.failed_checks:
             lines.append(f"    {plain(check.id)} ({plain(check.kind)})")
             if check.detail:
-                lines.append(f"      Detail  {_clip(check.detail)}")
+                lines.append(f"      Grader text  |  Detail  {_clip(check.detail)}")
             if check.error:
-                lines.append(f"      Error   {_clip(check.error)}")
+                lines.append(f"      Grader text  |  Error   {_clip(check.error)}")
     return "\n".join(lines)
 
 
@@ -110,13 +143,14 @@ def render_grade(summary: GradeSummary, verbose: bool, *, where: Locations | Non
         for task, (expected, used) in summary.grader_changed.items():
             lines.append(plain(f"    {task}  planned {expected[:12]}  used {used[:12]}"))
     if summary.issues:
+        lines.extend(_shared_failures(summary, verbose))
         shown = summary.issues if verbose else summary.issues[:5]
         lines.extend(["", "Failed or unscored trials", *(_describe(issue, verbose) for issue in shown)])
         if len(shown) < len(summary.issues):
             lines.append(f"  ... and {len(summary.issues) - len(shown)} more. Use --verbose to list all.")
     lines.extend(["", fields([("Grades", str(where.grades_file) if where is not None and where.grades_file else summary.grades_file)]), ""])
     if summary.passed + summary.failed:
-        command = where.report_command() if where is not None else f"report {shlex.quote(summary.out)}"
+        command = (where or Locations(out=Path(summary.out))).report_command()
         lines.append(next_command(command) if command else "Next  No report command applies here.")
     else:
         lines.append("Next  No trials scored. Inspect the flagged trials above and their files before grading again.")

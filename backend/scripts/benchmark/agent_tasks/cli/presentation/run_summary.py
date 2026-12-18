@@ -25,7 +25,7 @@ def render_summary(summary: RunSummary, elapsed: float, interrupted: bool, *, wh
     total = summary.overall
     if interrupted:
         state = "Run interrupted"
-    elif summary.issues:
+    elif summary.issues or total.count != summary.planned:
         state = "Run finished with issues"
     else:
         state = title("Run finished")
@@ -37,7 +37,7 @@ def render_summary(summary: RunSummary, elapsed: float, interrupted: bool, *, wh
         _row(total, "Total"),
         "",
     ]
-    if interrupted:
+    if interrupted or summary.not_started or summary.unrecorded:
         lines.append(f"  Not started  {summary.not_started}  |  Started without a record  {summary.unrecorded}")
     if summary.mode == "scripted":
         lines.append("  Scripted tokens are estimates. No provider was called.")
@@ -46,7 +46,7 @@ def render_summary(summary: RunSummary, elapsed: float, interrupted: bool, *, wh
     if not total.usage_complete:
         lines.append("  Incomplete usage. >= marks a lower bound and N/A means unavailable.")
     fingerprints = ", ".join(f"{count} {label}" for label, count in summary.fingerprints.items() if count)
-    lines.append(fields([("Fingerprints", fingerprints or "N/A"), ("Evidence", str(where.run or summary.out))]))
+    lines.append(fields([("Fingerprints", f"Against each arm's own plan  |  {fingerprints or 'N/A'}"), ("Evidence", str(where.run or summary.out))]))
     if summary.issues:
         lines.extend(["", "Trial issues", *(_describe(issue) for issue in summary.issues[:5])])
         if len(summary.issues) > 5:

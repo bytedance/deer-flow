@@ -8,18 +8,18 @@ trial, and the summary adds none.
 
 import math
 import re
-import shlex
 import textwrap
-from collections import Counter
+from collections import Counter, defaultdict
 from pathlib import Path
 from typing import Any
 
 from ...core.bundle import REPORT_JSON_FILE, REPORT_MD_FILE, trial_dir
+from ...core.evidence import MANIFEST_PATH
 from ...core.progress import ProgressEvent
 from ...core.report import pair_reason_label
 from ...core.spec import ExperimentSpec
 from .console import title
-from .experiment import setting
+from .experiment import environment_rows, safe_label, setting
 from .formatting import duration, fields, next_command, plain, table
 from .locations import Locations
 from .progress import Progress
@@ -196,18 +196,19 @@ def _bars(paired: dict[str, Any]) -> list[str]:
     return lines
 
 
-def _trial_directory(out: Path, task_id: str, arm: str, rep: int) -> str:
+def _trial_location(out: Path, task_id: str, arm: str, rep: int, *, member: str = "") -> str:
     """The trial directory to open, only when it is there inside the output directory.
 
     Without a plan the task id comes from a grade row, and ``/outside`` would
     otherwise name a path anywhere on the machine.
     """
     directory = trial_dir(out, task_id, arm, rep)
+    path = directory / member
     try:
-        inside = directory.resolve().is_relative_to((out / "trials").resolve()) and directory.is_dir()
+        inside = path.resolve().is_relative_to(out.resolve() / "trials") and directory.is_dir()
     except (OSError, RuntimeError, ValueError):
         inside = False
-    return _clip(str(directory), 400) if inside else "no trial directory"
+    return _clip(str(path), 400) if inside else "no trial directory"
 
 
 def _cases(out: Path, pairs: list[dict[str, Any]], heading: str, limit: int | None) -> list[str]:
@@ -218,7 +219,7 @@ def _cases(out: Path, pairs: list[dict[str, Any]], heading: str, limit: int | No
     for pair in shown:
         task_id, rep = str(pair["task_id"]), int(pair["rep"])
         lines.append(_clip(f"  {task_id}  rep {rep}"))
-        lines.append(fields([(f"  {arm}", _trial_directory(out, task_id, arm, rep)) for arm in ("control", "treatment")]))
+        lines.append(fields([(f"  {arm}", _trial_location(out, task_id, arm, rep)) for arm in ("control", "treatment")]))
     if len(pairs) > len(shown):
         lines.append(f"  ... and {len(pairs) - len(shown)} more under paired.discordant in {REPORT_JSON_FILE}; --verbose lists all.")
     return lines
@@ -241,7 +242,7 @@ def _coverage(paired: dict[str, Any]) -> str:
         f"{planned if planned is not None else NOT_AVAILABLE} planned",
         f"{paired.get('pairs_with_trials', 0)} {observed}",
         f"{paired['pairs']} included",
-        f"{paired['cost_pairs']} for cost",
+        f"{paired['cost_pairs']}/{paired['pairs']} included pairs with complete usage" if paired["pairs"] else "0 for cost",
     ]
     return "  |  ".join(parts) + ("  (no plan)" if planned is None else "")
 
@@ -270,7 +271,56 @@ def _notes(report: dict[str, Any], mode: str | None) -> list[str]:
     return lines
 
 
-def _verbose(out: Path, report: dict[str, Any]) -> list[str]:
+_OBSERVATION_STATES = {
+    "observed": "observed",
+    "no_calls_observed": "with zero calls observed",
+    "unobserved": "unobserved",
+    "partial": "partial",
+    "unverified": "unverified",
+}
+
+
+def _observations(out: Path, report: dict[str, Any], verbose: bool) -> list[str]:
+    """Count the report's own statuses. An absent row says nothing about calls."""
+    plan = report["experiment"].get("evidence_plan")
+    if not plan:
+        return []
+    entries = [entry for entry in plan["entries"] if entry.get("provider_kind") != "native"]
+    if not entries:
+        return ["", "Observers  none selected"]
+    by_evidence = defaultdict(list)
+    for row in report.get("observations", []):
+        by_evidence[row["evidence"]].append(row)
+    planned = report["paired"].get("planned_pairs")
+    lines = ["", "Observers"]
+    shown = entries if verbose else entries[:CASES]
+    for entry in shown:
+        evidence = entry["evidence"]
+        rows = by_evidence[evidence]
+        requirement = "required" if entry["required"] else "optional"
+        selected = entry["status"] == "selected"
+        provider = safe_label(entry["provider"]) if selected and entry.get("provider") else "not selected"
+        if not selected and entry.get("reason"):
+            provider += f" ({safe_label(entry['reason'])})"
+        lines.append(f"  {safe_label(evidence)}  |  {requirement}  |  {provider}")
+        counts = Counter(row["status"] for row in rows)
+        coverage = f"{len(rows)}/{2 * planned} planned trials reported" if planned is not None else f"{len(rows)} trials reported"
+        states = [f"{counts[key]} {label}" for key, label in _OBSERVATION_STATES.items() if counts[key]]
+        lines.append(f"    {coverage}  |  {', '.join(states) or 'no observation rows'}")
+        if verbose and selected:
+            for row in rows:
+                if row["status"] == "observed":
+                    continue
+                task, arm, rep = row["task_id"], row["arm"], row["rep"]
+                state = _OBSERVATION_STATES.get(row["status"], "unknown")
+                path = _trial_location(out, task, arm, rep, member=MANIFEST_PATH)
+                lines.append(plain(f"    {task}  {arm}  rep {rep}  {state}  |  {path}"))
+    if len(shown) < len(entries):
+        lines.append(f"  ... and {len(entries) - len(shown)} more evidence types. Use --verbose to list all.")
+    return lines
+
+
+def _verbose(out: Path, report: dict[str, Any], *, archived: bool) -> list[str]:
     paired = report["paired"]
     lines = ["", "Distribution of pair outcomes", *_bars(paired)]
     if report["tasks"]:
@@ -297,7 +347,8 @@ def _verbose(out: Path, report: dict[str, Any]) -> list[str]:
         lines.extend(["", "Rejected grade rows", table(["Task", "Arm", "Rep", "reasons"], rows, text=(1, 3))])
     if report.get("trial_notes"):
         # Their flags can hold a run's stop reason as the evidence wrote it. grade --verbose lists these trials with filtered flags.
-        lines.extend(["", f"Trial notes  {len(report['trial_notes'])} trial(s) have notes; see Trial Notes in {REPORT_MD_FILE}, or run grade --verbose."])
+        hint = "" if archived else ", or run grade --verbose"
+        lines.extend(["", f"Trial notes  {len(report['trial_notes'])} trial(s) have notes; see Trial Notes in {REPORT_MD_FILE}{hint}."])
     if report.get("unclassified_model_errors"):
         rows = [[_clip(str(row["task_id"]), 60), str(row["arm"]), str(row["rep"]), _status(row["status_code"]), _error_type(row["error_type"]), str(row["passed"])] for row in report["unclassified_model_errors"]]
         lines.extend(["", "Unclassified model errors (see gateway.log in each trial directory)", table(["Task", "Arm", "Rep", "status", "error type", "passed"], rows, text=(1, 4, 5))])
@@ -310,11 +361,12 @@ def _verbose(out: Path, report: dict[str, Any]) -> list[str]:
 def render_summary(report: dict[str, Any], out: Path, spec: ExperimentSpec | None, mode: str | None, *, verbose: bool = False, where: Locations | None = None) -> str:
     """``out`` holds the trials. ``where`` names the layout: without it ``out`` is an ordinary output directory."""
     where = where or Locations(out=out)
+    out = where.run or out
     paired = report["paired"]
     lines = [
         _title(report),
         "",
-        fields([("Setting", _setting(spec)), ("Coverage", _coverage(paired))]),
+        fields([("Setting", _setting(spec)), ("Coverage", _coverage(paired)), *environment_rows(report["experiment"].get("environment"), verbose=verbose)]),
         "",
         *_comparison_table(report),
         "",
@@ -328,10 +380,15 @@ def render_summary(report: dict[str, Any], out: Path, spec: ExperimentSpec | Non
     limit = None if verbose else CASES
     lines += _cases(out, paired["discordant"]["treatment_only"], "Only treatment passed", limit)
     lines += _cases(out, paired["discordant"]["control_only"], "Only control passed", limit)
+    lines += _observations(out, report, verbose)
     if verbose:
-        lines += _verbose(out, report)
+        lines += _verbose(out, report, archived=where.archived)
     lines += _notes(report, mode)
-    lines += ["", fields([("Markdown", str(where.report_markdown or out / REPORT_MD_FILE)), ("JSON", str(where.report_json or out / REPORT_JSON_FILE))])]
+    files = []
+    if where.archived and where.grades_file:
+        files.append(("Grades", str(where.grades_file)))
+    files.extend([("Markdown", str(where.report_markdown or out / REPORT_MD_FILE)), ("JSON", str(where.report_json or out / REPORT_JSON_FILE))])
+    lines += ["", fields(files)]
     not_graded = sum(info.get("by_reason", {}).get("not_graded", 0) for info in (paired.get("excluded_trials_by_arm") or {}).values())
     if not_graded:
         lines += ["", f"{not_graded} trial(s) have evidence that is not graded."]
@@ -339,5 +396,6 @@ def render_summary(report: dict[str, Any], out: Path, spec: ExperimentSpec | Non
             lines.append(next_command(command))
     elif not verbose and not where.archived:
         # In an archive a second report is a new version, not a wider view of this one.
-        lines += ["", next_command(f"report {shlex.quote(str(out))} --verbose")]
+        if command := where.report_command():
+            lines += ["", next_command(f"{command} --verbose")]
     return "\n".join(lines)
