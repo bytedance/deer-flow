@@ -9,6 +9,10 @@ import pytest
 from langchain_core.messages import HumanMessage, ToolMessage
 
 from deerflow.agents.middlewares.model_length_finish_reason_middleware import ModelLengthFinishReasonMiddleware
+from deerflow.config.app_config import AppConfig
+from deerflow.config.model_config import ModelConfig
+from deerflow.config.sandbox_config import SandboxConfig
+from deerflow.models.factory import create_chat_model
 from deerflow.models.openai_response import GuardedChatOpenAI
 from deerflow.models.patched_deepseek import PatchedChatDeepSeek
 from deerflow.models.response_errors import STREAM_TRUNCATED_METADATA_KEY, EmptyModelResponseError
@@ -202,10 +206,11 @@ def _responses_stream(*, cut: bool, response_id: str = "resp_1") -> bytes:
     return "".join(f"data: {json.dumps(event)}\n\n" for event in events).encode()
 
 
+@pytest.mark.parametrize("use", ["langchain_openai:ChatOpenAI", "langchain_openai.chat_models:ChatOpenAI", "langchain_openai.chat_models.base:ChatOpenAI"])
 @pytest.mark.parametrize("responses", [False, True], ids=["chat", "responses"])
 @pytest.mark.parametrize("direct", [False, True], ids=["bound-tool", "request-dict"])
 @pytest.mark.asyncio
-async def test_str_replace_omits_only_root_oneof_on_openai_wire(responses, direct):
+async def test_str_replace_omits_only_root_oneof_on_openai_wire(use, responses, direct):
     from langchain_core.utils.function_calling import convert_to_openai_tool
 
     from deerflow.sandbox.tools import str_replace_tool
@@ -230,8 +235,12 @@ async def test_str_replace_omits_only_root_oneof_on_openai_wire(responses, direc
     transport = httpx.MockTransport(handle)
     with httpx.Client(transport=transport, trust_env=False) as sync_client:
         async with httpx.AsyncClient(transport=transport, trust_env=False) as async_client:
-            model = GuardedChatOpenAI(
-                model="test-model",
+            model = create_chat_model(
+                app_config=AppConfig(
+                    models=[ModelConfig(name="test-model", model="test-model", use=use)],
+                    sandbox=SandboxConfig(use="deerflow.sandbox.local:LocalSandboxProvider"),
+                ),
+                attach_tracing=False,
                 api_key="sk-test",
                 base_url="https://provider.invalid/v1",
                 max_retries=0,
