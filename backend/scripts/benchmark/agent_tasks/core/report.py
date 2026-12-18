@@ -39,7 +39,7 @@ from .bundle import (
 )
 from .comparison import pair_reason
 from .config import SCRIPTED_MODEL_USE, model_info
-from .evidence import read_manifest
+from .evidence import ManifestEntry, ResolvedEvidence, identity_kind, read_manifest
 from .metrics import valid_cache_read
 from .progress import ProgressCallback, emit
 from .spec import Comparison, ExperimentSpec
@@ -108,6 +108,33 @@ def _current_seal(out: Path, grade: GradeRecord, bundle: TrialBundle | None, exp
         return verify_seal(out, bundle.directory, experiment) is None
     except (OSError, ValueError, RecursionError):
         return False
+
+
+def _coverage(entry: ResolvedEvidence, member: ManifestEntry | None, broken: bool) -> dict[str, Any]:
+    """One coverage row of a trial: the status, the record count when it is known, and why it is not complete.
+
+    Zero records of a complete entry is ``no_calls_observed`` for evidence of
+    model calls, as before, and ``no_events_confirmed`` for event evidence,
+    whose zero rests on sources apart from the observer. ``expected`` is the
+    count those sources established, for event evidence only.
+    """
+    count = None
+    reason = ""
+    if broken:
+        status, reason = "unverified", "the trial's seal or observations failed verification"
+    elif entry.status != "selected":
+        status, reason = "unobserved", f"not selected: {entry.reason}"
+    elif not member or member.status == "missing":
+        status, reason = "unobserved", (member.reason if member else "") or "the collector wrote no records"
+    elif member.status == "partial":
+        status, reason = "partial", member.reason
+    else:
+        count = member.records
+        status = "observed" if count else ("no_events_confirmed" if identity_kind(entry.evidence) == "event" else "no_calls_observed")
+    row: dict[str, Any] = {"evidence": entry.evidence, "status": status, "records": count, "reason": reason}
+    if member is not None and member.expected is not None and not broken:
+        row["expected"] = member.expected
+    return row
 
 
 def _partition_grades(
@@ -746,10 +773,12 @@ def render_markdown(report: dict[str, Any]) -> str:
         lines.append("")
 
     if report.get("observations"):
-        lines.extend(["## Observation coverage", "", "| Task | Arm | Rep | Evidence | Status | Records |", "| --- | --- | ---: | --- | --- | ---: |"])
+        lines.extend(["## Observation coverage", "", "| Task | Arm | Rep | Evidence | Status | Records | Reason |", "| --- | --- | ---: | --- | --- | ---: | --- |"])
         for row in report["observations"]:
             count = row["records"] if row["records"] is not None else "n/a"
-            lines.append(f"| {row['task_id']} | {row['arm']} | {row['rep']} | {row['evidence']} | {row['status']} | {count} |")
+            # Older reports have no reason; a reason is one table cell.
+            reason = " ".join(str(row.get("reason") or "").split()).replace("|", "\\|")
+            lines.append(f"| {row['task_id']} | {row['arm']} | {row['rep']} | {row['evidence']} | {row['status']} | {count} | {reason} |")
         lines.append("")
     _append_comparison(lines, report, "Paired Comparison")
     if report.get("unclassified_model_errors"):
@@ -994,18 +1023,7 @@ def build_report(out: Path, *, progress: ProgressCallback | None = None, grade_d
             for entry in plan.entries:
                 if entry.provider_kind == "native":
                     continue
-                member = members.get(entry.evidence)
-                count = None
-                if broken:
-                    status = "unverified"
-                elif not member or member.status == "missing":
-                    status = "unobserved"
-                elif member.status == "partial":
-                    status = "partial"
-                else:
-                    count = member.records
-                    status = "observed" if count else "no_calls_observed"
-                rows.append({"task_id": grade.task_id, "arm": grade.arm, "rep": grade.rep, "evidence": entry.evidence, "status": status, "records": count})
+                rows.append({"task_id": grade.task_id, "arm": grade.arm, "rep": grade.rep, **_coverage(entry, members.get(entry.evidence), broken)})
         if rows:
             report["observations"] = rows
     if paired["has_external_usage"]:

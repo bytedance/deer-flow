@@ -62,6 +62,22 @@ OBSERVED_EVIDENCE: dict[str, str] = {
     "context_compaction.v1": "a completed compaction as the host reported it to a context-compaction observer: content hashes and counts; never the summary text or the summary model call",
 }
 
+# What one record of an observed evidence counts, for a report line such as
+# "with zero compaction events (confirmed)". Report and CLI take the noun from
+# here and never branch on an experiment. An id that is not listed is named
+# by its records.
+EVIDENCE_NOUNS: dict[str, str] = {
+    "model_requests.v1": "calls",
+    "context_budget.v1": "budget records",
+    "tool_raw_results.v1": "tool results",
+    "tool_visible_results.v1": "tool results",
+    "context_compaction.v1": "compaction events",
+}
+
+
+def evidence_noun(evidence: str) -> str:
+    return EVIDENCE_NOUNS.get(evidence, "records")
+
 
 def parse_evidence_id(value: str) -> tuple[str, int]:
     """``("model_requests", 1)`` for ``model_requests.v1``; ``ValueError`` for any other shape."""

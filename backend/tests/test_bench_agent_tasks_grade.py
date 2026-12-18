@@ -4931,6 +4931,169 @@ def test_a_complete_event_entry_cannot_claim_more_than_the_sealed_files_support(
     assert "claims a count from other sources" in evidence.verify_manifest(directory, _TRIAL, requests)
 
 
+def _write_observations(directory: Path, trial: evidence.TrialIdentity, plan: evidence.EvidencePlan, members: dict[str, dict[str, Any]], *, run_ids: tuple[str, ...]) -> None:
+    """Write record files and the manifest a collector would close with.
+
+    ``members`` maps an evidence id to its ``rows`` (record dicts without the
+    trial, which is filled in) and the other manifest entry fields. An entry
+    with ``status: missing`` gets no file, and its observer is left unloaded.
+    """
+    observations = evidence_manifest.observations_dir(directory)
+    observations.mkdir(parents=True, exist_ok=True)
+    entries, loaded = [], []
+    for planned in plan.observed():
+        member = dict(members[planned.evidence])
+        rows = [{**row, "trial": trial.model_dump(mode="json")} for row in member.pop("rows", [])]
+        provider = next(item for item in plan.observers if item["name"] == planned.provider)
+        if member.get("status") == "missing":
+            entries.append(evidence.ManifestEntry(evidence=planned.evidence, provider=str(planned.provider), records=0, **member))
+            continue
+        loaded.append(evidence.LoadedObserver(identity=provider, assemblies=len(run_ids)))
+        content = "".join(json.dumps(row) + "\n" for row in rows).encode("utf-8")
+        (observations / f"{planned.evidence}.jsonl").write_bytes(content)
+        fields = {"status": "complete", "records": len(rows), "file": f"{planned.evidence}.jsonl", "sha256": hashlib.sha256(content).hexdigest(), "bytes": len(content)} | member
+        entries.append(evidence.ManifestEntry(evidence=planned.evidence, provider=str(planned.provider), **fields))
+    manifest = evidence.ObservationManifest(trial=trial, evidence_plan_sha256=plan.digest, observers=tuple(loaded), entries=tuple(entries), run_ids=run_ids)
+    evidence_manifest.write_manifest(directory, manifest)
+
+
+def _compaction_events(*, compacted: bool) -> list[dict[str, Any]]:
+    log = synthetic.EventLog()
+    log.start("go")
+    if compacted:
+        log.add("middleware:summarize", "middleware", {"name": "DeerFlowSummarizationMiddleware", "hook": "before_model", "action": "summary_result", "changes": {"summarized_message_count": 4, "noop": False}})
+    log.ai("Done.")
+    log.finish(delivered=[])
+    return log.events
+
+
+def _compaction_state(*, compacted: bool) -> dict[str, Any]:
+    state = synthetic.thread_state()
+    if compacted:
+        state["values"]["summary_text"] = _SUMMARY
+    return state
+
+
+_COMPACTION_PROBE = """
+def compactions(ctx):
+    view = ctx.evidence.get("context_compaction.v1")
+    records = view.require()
+    return {"passed": len(records) == view.expected, "fields": {"records": len(records), "expected": view.expected, "state": view.state}, "detail": ""}
+"""
+
+
+def test_grade_and_report_tell_the_five_states_of_event_evidence_apart(tmp_path: Path):
+    from scripts.benchmark.agent_tasks.cli.presentation.grade import render_grade
+    from scripts.benchmark.agent_tasks.cli.presentation.report import render_summary
+
+    task = _make_task_dir(tmp_path / "tasks", "compaction-task", checks=[{"id": "compactions", "kind": "python", "fn": "probe:compactions", "requires": [_COMPACTION]}], probe_code=_COMPACTION_PROBE)
+    out = tmp_path / "run"
+    plan = synthetic.write_plan(out, [task], trials=3)
+    plan.evidence_plan = evidence.resolve_evidence([_need(_COMPACTION, by="compaction-task/compactions")], _catalog(_compaction_observer()))
+    write_json(out / EXPERIMENT_FILE, plan)
+    one = {"rows": [_event_row(run_id=synthetic.RUN_ID, turn=1, thread_id=synthetic.THREAD_ID)], "expected": 1, "basis": (evidence.SUMMARY_RESULT, evidence.SUMMARY_TEXT)}
+    lost = "the run journal reports 1 completed compaction passes and the observer recorded 0"
+    cases = {
+        ("control", 1): ("compacted", True, one),
+        ("treatment", 1): ("compacted", True, one),
+        ("control", 2): ("zero", False, {"rows": [], "expected": 0, "basis": (evidence.SUMMARY_RESULT, evidence.SUMMARY_TEXT)}),
+        ("treatment", 2): ("missing", True, {"status": "missing", "reason": collector_module.NOT_LOADED}),
+        ("control", 3): ("partial", True, {"rows": [], "status": "partial", "reason": lost, "expected": 1, "basis": (evidence.SUMMARY_RESULT, evidence.SUMMARY_TEXT)}),
+        # The collector claims a confirmed zero and the sealed journal shows a pass.
+        ("treatment", 3): ("forged", True, {"rows": [], "expected": 0, "basis": (evidence.SUMMARY_RESULT, evidence.SUMMARY_TEXT)}),
+    }
+    for (arm, rep), (_, compacted, member) in cases.items():
+        directory = synthetic.write_trial(out, task_id=task.id, arm=arm, rep=rep, events=_compaction_events(compacted=compacted), state=_compaction_state(compacted=compacted), seal=False)
+        identity = evidence.TrialIdentity(execution_id=plan.execution_id, task_id=task.id, arm=arm, rep=rep)
+        _write_observations(directory, identity, plan.evidence_plan, {_COMPACTION: member}, run_ids=(synthetic.RUN_ID,))
+        seal_trial(out, directory)
+
+    graded, summary = grade_module.grade_with_summary(out)
+    grades = {(grade.arm, grade.rep): grade for grade in graded}
+    by_case = {cases[key][0]: grade for key, grade in grades.items()}
+    for case in ("compacted", "zero"):
+        grade = by_case[case]
+        assert grade.triage == "behavior" and grade.passed is True, case
+        assert grade.checks[0].fields == {"records": 1 if case == "compacted" else 0, "expected": 1 if case == "compacted" else 0, "state": "complete"}
+    # Missing and partial evidence leave the check unscored, keep the reason and stay apart.
+    missing, partial, forged = by_case["missing"], by_case["partial"], by_case["forged"]
+    assert (missing.triage, missing.passed, partial.triage, partial.passed) == ("eval_error", None, "eval_error", None)
+    assert missing.checks[0].error == f"unobserved: {_COMPACTION} ({collector_module.NOT_LOADED})" and "unobserved" in missing.flags and "partial_evidence" not in missing.flags
+    assert partial.checks[0].error == f"partial: {_COMPACTION} ({lost})" and "partial_evidence" in partial.flags and "unobserved" not in partial.flags
+    # A claim the sealed files do not support is an integrity error, never a confirmed zero.
+    assert (forged.triage, forged.passed) == ("eval_error", None) and "observations_broken" in forged.flags
+    # Each gap points to the manifest that holds its reason, and the reason stays off the terminal.
+    shown = render_grade(summary, True)
+    assert shown.count(f"Open  {evidence.MANIFEST_PATH}") == 3 and "partial_evidence" in shown
+    assert lost not in render_grade(summary, False)
+
+    # A task's fixture of event evidence reads as a confirmed count of its rows.
+    tree = tmp_path / "fixture"
+    tree.mkdir()
+    fixture = evidence.TrialIdentity(execution_id="0" * 32, task_id=task.id, arm="fixture", rep=1).model_dump(mode="json")
+    write_json(tree / "evidence.json", {_COMPACTION: [{**_event_row(), "trial": fixture}]})
+    view = _FixtureReader(tree, task.id, task.checks[0]).get(_COMPACTION)
+    assert (len(view.records), view.expected, view.state) == (1, 1, "complete")
+    write_json(tree / "evidence.json", {_COMPACTION: [{**_event_row(), "trial": fixture, "call": {"caller": "lead", "logical_call": 1, "attempt": 1, "placement": "model_physical"}}]})
+    with pytest.raises(ValueError):
+        _FixtureReader(tree, task.id, task.checks[0])
+
+    report = build_report(out)
+    rows = {(row["arm"], row["rep"]): row for row in report["observations"]}
+    assert {cases[key][0]: (row["status"], row["records"], row.get("expected")) for key, row in rows.items()} == {
+        "compacted": ("observed", 1, 1),
+        "zero": ("no_events_confirmed", 0, 0),
+        "missing": ("unobserved", None, None),
+        "partial": ("partial", None, 1),
+        "forged": ("unverified", None, None),
+    }
+    assert rows[("control", 3)]["reason"] == lost and rows[("treatment", 2)]["reason"] == collector_module.NOT_LOADED and rows[("control", 2)]["reason"] == ""
+    markdown = (out / REPORT_MD_FILE).read_text(encoding="utf-8")
+    assert "| Reason |" in markdown and f"| partial | n/a | {lost} |" in markdown
+    for verbose in (False, True):
+        text = render_summary(report, out, None, None, verbose=verbose)
+        assert "2 observed (2 compaction events)" in text and "1 with zero compaction events, confirmed" in text
+        assert "1 unobserved" in text and "1 partial" in text and "1 unverified" in text
+        # Zero compactions never read as zero model calls, and no manifest reason reaches the terminal.
+        assert "calls" not in text and lost not in text
+
+
+def test_request_and_event_evidence_share_a_trial_and_read_apart(tmp_path: Path):
+    plan = _compaction_plan(with_requests=True)
+    assert [item["name"] for item in plan.observers] == [_COMPACTION_PROVIDER, observer_fixture.OBSERVER_NAME]
+    call = evidence.CallIdentity(run_id="run-03", turn=3, caller="lead", logical_call=1, attempt=1, placement="model_physical")
+    request = {"record_version": 1, "evidence": "model_requests.v1", "provider": observer_fixture.OBSERVER_NAME, "seq": 1, "call": call.model_dump(mode="json"), "facts": evidence.model_request_facts([]).model_dump(mode="json")}
+    directory = tmp_path / "trial"
+    (directory).mkdir()
+    (directory / EVENTS_FILE).write_text("".join(json.dumps(event) + "\n" for event in _journal(("run-03", 4))), encoding="utf-8", newline="\n")
+    write_json(directory / STATE_FILE, {"values": {"summary_text": _SUMMARY}})
+    members = {
+        _COMPACTION: {"rows": [_event_row()], "expected": 1, "basis": (evidence.SUMMARY_RESULT, evidence.SUMMARY_TEXT)},
+        "model_requests.v1": {"rows": [request, {**request, "seq": 2, "call": {**request["call"], "attempt": 2}}]},
+    }
+    _write_observations(directory, _TRIAL, plan, members, run_ids=_RUNS)
+    manifest = json.loads((directory / evidence.MANIFEST_PATH).read_text(encoding="utf-8"))
+    request_entry = next(entry for entry in manifest["entries"] if entry["evidence"] == "model_requests.v1")
+    assert "expected" not in request_entry and "basis" not in request_entry
+    reader = evidence.open_evidence(directory, _TRIAL, plan, [_COMPACTION, "model_requests.v1"], run_ids=_RUNS, thread_id=_THREAD)
+    events, requests = reader.get(_COMPACTION), reader.get("model_requests.v1")
+    # Each evidence numbers its own records and keeps its own identity and completeness basis.
+    assert [(r.seq, r.event.turn, r.call) for r in events.records] == [(1, 3, None)] and (events.expected, events.basis, events.state) == (1, (evidence.SUMMARY_RESULT, evidence.SUMMARY_TEXT), "complete")
+    assert [(r.seq, r.call.attempt, r.event) for r in requests.records] == [(1, 1, None), (2, 2, None)] and (requests.expected, requests.basis, requests.state) == (None, (), "complete")
+    # A record of one kind in the other's file is refused.
+    misplaced = tmp_path / "misplaced"
+    shutil.copytree(directory, misplaced)
+    swapped = {**members, "model_requests.v1": {"rows": [{**_event_row(), "evidence": "model_requests.v1", "provider": observer_fixture.OBSERVER_NAME}]}}
+    _write_observations(misplaced, _TRIAL, plan, swapped, run_ids=_RUNS)
+    assert "not an observation record" in evidence.verify_manifest(misplaced, _TRIAL, plan, run_ids=_RUNS, thread_id=_THREAD)
+    # An optional event evidence the plan could not provide is not selected, never an empty list.
+    optional = evidence.resolve_evidence([_need(_COMPACTION, required=False)], _catalog())
+    view = evidence.open_evidence(tmp_path / "none", _TRIAL, optional, [_COMPACTION]).get(_COMPACTION)
+    assert (view.status, view.state) == ("unobserved", "not_selected") and view.reason.startswith("no_provider")
+    with pytest.raises(evidence.EvidenceIntegrityError):
+        view.require()
+
+
 def test_restamp_after_redaction_keeps_counts_and_a_salvaged_trial_reads_as_partial(tmp_path: Path):
     plan = _model_requests_plan()
     directory = _collect(tmp_path, plan, [("lead", 1)])

@@ -42,7 +42,7 @@ from .bundle import (
 )
 from .checks import compile_probe_module, run_check
 from .environment import checked_resources
-from .evidence import NATIVE_EVIDENCE, EvidencePlan, TrialIdentity, open_evidence
+from .evidence import NATIVE_EVIDENCE, EvidencePlan, EvidenceReader, TrialIdentity, open_evidence
 from .grade_summary import PLANNED_ARMS, GradeSummary, summarize_grades
 from .metrics import extract_metrics_from_data, valid_cache_read
 from .progress import ProgressCallback, emit
@@ -269,6 +269,27 @@ def grade_trial(
         return _error_grade(bundle, f"unreadable evidence: {type(exc).__name__}: {exc}", "incomplete_evidence", "evidence_unreadable", *extra_flags, record=record)
 
 
+def _evidence_gaps(requires: Sequence[str], reader: EvidenceReader, state: dict[str, Any] | None) -> list[tuple[str, str]]:
+    """``(flag, text)`` for each required evidence that is not complete, with its reason.
+
+    Missing and unselected evidence keep the old ``unobserved`` flag and text;
+    partial evidence is told apart as ``partial_evidence``, so a reader can see
+    that records exist and their completeness was not confirmed.
+    """
+    gaps = []
+    for evidence in requires:
+        if evidence == "conversation_state.v1" and state is None:
+            gaps.append(("unobserved", f"unobserved: {evidence}"))
+        if evidence in NATIVE_EVIDENCE:
+            continue
+        view = reader.get(evidence)
+        if view.complete:
+            continue
+        flag, label = ("partial_evidence", "partial") if view.state == "partial" else ("unobserved", "unobserved")
+        gaps.append((flag, f"{label}: {evidence}" + (f" ({view.reason})" if view.reason else "")))
+    return gaps
+
+
 def _score_trial(
     bundle: TrialBundle,
     record: TrialRecord,
@@ -385,16 +406,14 @@ def _score_trial(
             if evidence_plan is None or not record.execution_id:
                 return _error_grade(bundle, "check needs a declared evidence plan", "unobserved", record=record)
             identity = TrialIdentity(execution_id=record.execution_id, task_id=record.task_id, arm=record.arm, rep=record.rep)
-            reader = open_evidence(bundle.directory, identity, evidence_plan, check.requires)
-            missing = []
-            for evidence in check.requires:
-                if evidence == "conversation_state.v1" and state is None:
-                    missing.append(evidence)
-                if evidence not in NATIVE_EVIDENCE and not reader.get(evidence).complete:
-                    missing.append(evidence)
-            if missing:
-                results.append(CheckResult(id=check.id, kind=check.kind, passed=False, error="unobserved: " + ", ".join(missing)))
-                extra_flags = _merge_flags(extra_flags, ["unobserved"])
+            run_ids = tuple(record.run_ids) if record.status == "completed" else None
+            reader = open_evidence(bundle.directory, identity, evidence_plan, check.requires, run_ids=run_ids, thread_id=record.thread_id)
+            gaps = _evidence_gaps(check.requires, reader, state)
+            if gaps:
+                # Evidence that is not complete leaves the check unscored: the trial
+                # is an evaluation error, never a pass or a fail of the agent.
+                results.append(CheckResult(id=check.id, kind=check.kind, passed=False, error="; ".join(text for _, text in gaps)))
+                extra_flags = _merge_flags(extra_flags, sorted({flag for flag, _ in gaps}))
                 continue
         results.append(run_check(check, task=task, user_data=bundle.user_data, events=events, runs=runs, probe_module=compiled_probe, evidence=reader, state=state if "conversation_state.v1" in check.requires else None))
     decision = triage_trial(record, runs, events, metrics, results, state=state, gateway_log=log)

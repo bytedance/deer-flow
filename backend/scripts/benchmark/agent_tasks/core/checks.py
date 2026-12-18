@@ -25,7 +25,7 @@ from .bundle import (
     read_json,
     user_data_path,
 )
-from .evidence import NATIVE_EVIDENCE, EvidencePlan, EvidenceReader, EvidenceView, ObservationRecord, TrialIdentity
+from .evidence import NATIVE_EVIDENCE, EvidencePlan, EvidenceReader, EvidenceView, ObservationRecord, TrialIdentity, identity_kind
 from .spec import CheckSpec, TaskSpec, seed_name_problems
 
 _ALLOWED_PARAMS: dict[str, tuple[frozenset[str], frozenset[str]]] = {
@@ -582,7 +582,9 @@ class _FixtureReader(EvidenceReader):
                 rows = tuple(ObservationRecord.model_validate(row) for row in data[name])
                 if any(row.trial != identity or row.evidence != name or row.seq != seq for seq, row in enumerate(rows, 1)):
                     raise ValueError("invalid fixture identity or sequence")
-                self._cache[name] = EvidenceView(evidence=name, status="available", complete=True, records=rows)
+                # A fixture of event evidence stands for a confirmed count: its rows are all there were.
+                expected = len(rows) if identity_kind(name) == "event" else None
+                self._cache[name] = EvidenceView(evidence=name, status="available", complete=True, records=rows, expected=expected)
 
 
 def _validate_example(check: CheckSpec, task: TaskSpec, tree: Path, events: list, runs: list, module: types.ModuleType | None) -> CheckResult:
