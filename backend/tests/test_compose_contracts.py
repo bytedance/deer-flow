@@ -301,6 +301,50 @@ def test_make_docker_start_publishes_the_dotenv_bind_host_and_port(tmp_path, env
     assert (port["host_ip"], port["published"]) == expected
 
 
+def _docker_sh_output(tmp_path: Path, env_file: str, command: str) -> str:
+    """Stdout of ``scripts/docker.sh <command>`` against a checkout whose ``.env`` is ``env_file``; Compose up/restart are no-ops."""
+    shutil.copytree(REPO_ROOT / "docker", tmp_path / "docker")
+    (tmp_path / "frontend").mkdir()
+    (tmp_path / "frontend" / ".env").write_text("", encoding="utf-8")
+    (tmp_path / ".env").write_text(env_file, encoding="utf-8")
+    (tmp_path / "config.yaml").write_text(LOCAL_SANDBOX_CONFIG, encoding="utf-8")
+    (tmp_path / "extensions_config.json").write_text("{}", encoding="utf-8")
+    env = _launcher_env("BIND_HOST", None)
+    env.pop("PORT", None)
+    script = f"""
+source '{REPO_ROOT / "scripts" / "docker.sh"}'
+PROJECT_ROOT='{tmp_path}'
+DOCKER_DIR='{tmp_path / "docker"}'
+require_compose_version() {{ :; }}
+docker() {{
+    case " $* " in
+        *" up "*|*" restart "*) return ;;
+    esac
+    command '{DOCKER}' "$@"
+}}
+{command}
+"""
+    return subprocess.run([BASH_EXECUTABLE, "-c", script], env=env, capture_output=True, text=True, timeout=120, check=True).stdout
+
+
+@requires_docker_compose
+@pytest.mark.skipif(BASH_EXECUTABLE is None, reason="bash is required to run scripts/docker.sh")
+@pytest.mark.parametrize("command", ["start", "restart"])
+@pytest.mark.parametrize(
+    ("env_file", "expected"),
+    [
+        ("", "http://localhost:2026"),
+        ("PORT=8080\n", "http://localhost:8080"),
+        ("BIND_HOST=0.0.0.0\nPORT=8080\n", "http://localhost:8080"),
+        ("BIND_HOST=192.168.1.5\nPORT=8080\n", "http://192.168.1.5:8080"),
+    ],
+    ids=["unset", "port", "all-interfaces", "one-interface"],
+)
+def test_docker_sh_prints_the_published_nginx_address(tmp_path, env_file: str, expected: str, command: str):
+    """The start and restart banners must point at the address nginx is published on, not a fixed localhost:2026."""
+    assert f"Application: {expected}\n" in _docker_sh_output(tmp_path, env_file, command)
+
+
 # --- test_compose_provisioner_api_key ---
 
 PROVISIONER_MODE_CONFIG = "sandbox:\n  use: deerflow.community.aio_sandbox:AioSandboxProvider\n  provisioner_url: http://provisioner:8002\n  provisioner_api_key: $PROVISIONER_API_KEY\n"

@@ -372,6 +372,16 @@ init() {
     echo -e "${YELLOW}Next step: make docker-start${NC}"
 }
 
+# The URL nginx answers on: the published BIND_HOST, or localhost when nginx
+# listens on loopback or on every interface. Call after load_proxy_env_from_dotenv.
+app_url() {
+    local host="${BIND_HOST:-127.0.0.1}"
+    case "$host" in
+        127.0.0.1|0.0.0.0|localhost) host=localhost ;;
+    esac
+    printf 'http://%s:%s' "$host" "${PORT:-2026}"
+}
+
 # Start Docker development environment
 start() {
     local sandbox_mode
@@ -477,8 +487,8 @@ start() {
     echo "  DeerFlow Docker is starting!"
     echo "=========================================="
     echo ""
-    echo "  🌐 Application: http://localhost:${PORT:-2026}"
-    echo "  📡 API Gateway: http://localhost:${PORT:-2026}/api/*"
+    echo "  🌐 Application: $(app_url)"
+    echo "  📡 API Gateway: $(app_url)/api/*"
     echo "  🤖 Runtime:     Gateway embedded"
     echo "  API:            /api/langgraph/* → Gateway"
     echo ""
@@ -608,11 +618,12 @@ restart() {
     echo "========================================"
     echo ""
     echo -e "${BLUE}Restarting containers...${NC}"
+    load_proxy_env_from_dotenv
     cd "$DOCKER_DIR" && $COMPOSE_CMD restart
     echo ""
     echo -e "${GREEN}✓ Docker services restarted${NC}"
     echo ""
-    echo "  🌐 Application: http://localhost:2026"
+    echo "  🌐 Application: $(app_url)"
     echo "  📋 View logs: make docker-logs"
     echo ""
 }
