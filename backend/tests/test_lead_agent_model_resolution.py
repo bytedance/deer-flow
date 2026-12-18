@@ -313,6 +313,7 @@ def test_standalone_task_authorizes_the_execution_owner(monkeypatch, standalone_
     from deerflow.authz.provider import AuthzDecision
     from deerflow.config.app_config import reset_app_config, set_app_config
     from deerflow.config.authorization_config import AuthorizationConfig, AuthorizationProviderConfig
+    from deerflow.config.paths import get_paths
     from deerflow.runtime.user_context import reset_current_user, set_current_user
 
     observed = []
@@ -326,6 +327,8 @@ def test_standalone_task_authorizes_the_execution_owner(monkeypatch, standalone_
             return candidates
 
         def authorize(self, request):
+            if request.resource == "sandbox":
+                observed.append(("sandbox", request.principal.user_id))
             if request.target in {"safe-model", "child", "task", "work_search"}:
                 observed.append((request.target, request.principal.user_id))
             return AuthzDecision(allow=True)
@@ -339,7 +342,10 @@ def test_standalone_task_authorizes_the_execution_owner(monkeypatch, standalone_
     users = {owner: f"Bearer research-client-{owner}" for owner in ("default", "alice")}
     static = "Bearer discovery-secret"
     owner_catalog("default", "default", work={"type": "http", "url": "https://mcp.example", "headers": {"Authorization": static}, "user_auth": {"users": users, "on_missing": "passthrough"}})
-    args = {"prompt": "lookup", "subagent_type": "general-purpose", "model_name": "child"}
+    workspace = get_paths().sandbox_work_dir("standalone", user_id=expected or "default")
+    workspace.mkdir(parents=True, exist_ok=True)
+    (workspace / "evidence.json").write_text('{"found": true}', encoding="utf-8", newline="\n")
+    args = {"prompt": "lookup", "subagent_type": "general-purpose", "model_name": "child", "acceptance_criteria": ['file:evidence.json json-keys:["found"]']}
     monkeypatch.setattr(lead_agent_module, "create_chat_model", lambda **kwargs: build_single_tool_call_model(tool_name="task", tool_args=args))
     monkeypatch.setattr(real_subagents, "create_chat_model", lambda **kwargs: build_single_tool_call_model(tool_name="work_search", tool_args={}))
     monkeypatch.setattr(import_module("deerflow.tools.builtins.task_tool"), "_SUBAGENT_POLL_INTERVAL_SECONDS", 0.01)
@@ -351,9 +357,11 @@ def test_standalone_task_authorizes_the_execution_owner(monkeypatch, standalone_
     try:
         graph = lead_agent_module.make_lead_agent(config)
         result = graph.invoke({"messages": [HumanMessage(content="lookup")]}, config=config, context=context)
-        assert [msg.additional_kwargs["subagent_status"] for msg in result["messages"] if isinstance(msg, ToolMessage)] == ["completed"]
+        (receipt,) = [msg.additional_kwargs for msg in result["messages"] if isinstance(msg, ToolMessage)]
+        assert receipt["subagent_status"] == "completed"
+        assert receipt["subagent_acceptance_verdict"]["all_hold"] is True
         assert agent_mcp_transport.calls == [("search", users.get(expected, static))]
-        assert set(observed) == {(name, expected) for name in ("safe-model", "child", "catalog", "task", "work_search")}
+        assert set(observed) == {(name, expected) for name in ("safe-model", "child", "catalog", "task", "work_search", "sandbox")}
     finally:
         reset_current_user(token)
         reset_app_config()
