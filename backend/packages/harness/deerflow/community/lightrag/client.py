@@ -163,9 +163,11 @@ class LightRAGClient:
     ) -> dict[str, Any]:
         """Run one read-only structured retrieval against ``POST /query/data``.
 
-        The data endpoint performs no LLM generation and always returns
-        entities, relationships, chunks, and references, which is exactly the
-        read-only shape DeerFlow's knowledge tool consumes.
+        The data endpoint performs no LLM generation. On a non-empty retrieval
+        it returns ``entities``, ``relationships``, ``chunks``, and
+        ``references``, which is the read-only shape DeerFlow's knowledge tool
+        consumes. On an empty retrieval (``failure_reason: "no_results"``), the
+        method returns ``{}`` with none of those fields present.
         """
         if mode not in QUERY_MODES:
             raise ValueError(f"mode must be one of {QUERY_MODES}")
