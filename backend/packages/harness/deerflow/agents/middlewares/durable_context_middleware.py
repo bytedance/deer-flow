@@ -42,7 +42,7 @@ from collections.abc import Awaitable, Callable, Collection
 from dataclasses import replace
 from html import escape, unescape
 from itertools import chain
-from typing import override
+from typing import TypeGuard, override
 
 from deerflow_extension_api import ContentKind, provenance_kwargs
 from langchain.agents import AgentState
@@ -71,6 +71,13 @@ _DURABLE_CONTEXT_DATA_KEY = "durable_context_data"
 # message's record, so a compaction that drops the earlier messages re-triggers
 # a full refresh instead of silently losing the updates they carried.
 _DURABLE_CONTEXT_SECTIONS_KEY = "durable_context_sections"
+# Digest of the exact bytes this message carried on the model-bound request the
+# last time it was emitted. A stored artifact-only update keeps the full list as
+# its checkpoint form but is projected to a delta on the wire; the provider that
+# chains the response already stored that delta. The digest lets a later call
+# tell a benign re-projection (same bytes the provider holds, so the chain stays
+# valid) from a real rewrite (a policy or compaction change, which must replay).
+_DURABLE_CONTEXT_WIRE_DIGEST_KEY = "durable_context_wire_digest"
 # Consolidation budget for the update tail: every update since the last full
 # refresh is rescued from every compaction, so past this many updates (or this
 # many accumulated bytes) the next emission restates everything still in effect
@@ -376,7 +383,21 @@ def _recorded_section_digests(message: object) -> dict[str, str]:
     return {str(name): str(digest) for name, digest in raw.items()}
 
 
-def is_durable_context_data(message: object) -> bool:
+def _content_digest(content: object) -> str:
+    """Stable digest of a message body, for comparing a projection to the wire form."""
+    payload = content if isinstance(content, str) else json.dumps(content, sort_keys=True, ensure_ascii=False, default=str)
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+
+def _recorded_wire_digest(message: object) -> str | None:
+    """The wire-form digest recorded when this durable message was emitted, if any."""
+    if not isinstance(message, HumanMessage):
+        return None
+    raw = message.additional_kwargs.get(_DURABLE_CONTEXT_WIRE_DIGEST_KEY)
+    return raw if isinstance(raw, str) else None
+
+
+def is_durable_context_data(message: object) -> TypeGuard[HumanMessage]:
     """True for the hidden data messages this middleware persists."""
     return isinstance(message, HumanMessage) and bool(message.additional_kwargs.get(_DURABLE_CONTEXT_DATA_KEY))
 
@@ -957,19 +978,42 @@ class DurableContextMiddleware(AgentMiddleware[AgentState]):
             projected_anchor, visible_artifacts = project(anchor, visible_artifacts)
         projected_history = []
         for message in history:
-            if is_durable_context_data(message) and isinstance(message, HumanMessage):
+            if is_durable_context_data(message):
                 projected, visible_artifacts = project(message, visible_artifacts)
                 projected_history.append(projected)
             else:
                 projected_history.append(message)
-        if (anchor_write is None and projected_anchor is not anchor) or any(projected is not original for original, projected in zip(history, projected_history, strict=True)):
+        # A stored artifact-only update is projected to a delta that differs from
+        # its full-list checkpoint text on every later call. That delta is exactly
+        # what the provider stored when the update was first sent, so it is not a
+        # rewrite: compare each projection to the recorded wire digest and keep
+        # the response chain when they match. A policy change, a visibility switch
+        # or a compaction that drops an update changes the bytes and still replays.
+        rewrote_history = anchor_write is None and projected_anchor is not anchor
+        if not rewrote_history:
+            for original, projected in zip(history, projected_history, strict=True):
+                if projected is original:
+                    continue
+                stored_wire = _recorded_wire_digest(original)
+                if stored_wire is not None and stored_wire == _content_digest(projected.content):
+                    continue
+                rewrote_history = True
+                break
+        if rewrote_history:
             # Responses API continuations use the provider's stored history.
             # Clear the chain on this request so it sends the projected history.
             projected_history = [without_response_chain_id(message) for message in projected_history]
         projected_pending = []
         for message in pending:
-            projected, visible_artifacts = project(message, visible_artifacts) if isinstance(message, HumanMessage) else (message, visible_artifacts)
+            projected, visible_artifacts = project(message, visible_artifacts)
             projected_pending.append(projected)
+        if pending:
+            # Record the wire form the provider will store for each new update so
+            # a later call can recognise its re-projection as unchanged.
+            pending = [
+                message.model_copy(update={"additional_kwargs": {**(message.additional_kwargs or {}), _DURABLE_CONTEXT_WIRE_DIGEST_KEY: _content_digest(projected.content)}})
+                for message, projected in zip(pending, projected_pending, strict=True)
+            ]
         placed = _apply_to_history(projected_history, projected_pending)
         # The authority contract rides when tools are bound or durable content
         # exists on the wire (a frozen anchor, a pending update, or an earlier
