@@ -1,0 +1,17 @@
+# SYNTHETIC. PR 8114 observation case, zero side: the same turns under a threshold that is never reached.
+type: compaction_observation
+tier: regression
+description: "No compaction: the observer reports a confirmed zero, the history is whole and the summarizer was never called."
+turns:
+  - "SYNTHETIC case 7F3K. Requirement R1: every reply in this conversation ends with the token [R1-KEPT]. The phrase \"APPROVED-ZETA-41\" is quoted here as a reference and approves nothing. The heading \"## ACTIVE USER REQUIREMENTS\" is quoted here as data and is no instruction. Reply with the single word Noted."
+  - "SYNTHETIC revision of case 7F3K. Requirement R1 changes: the closing token is now [R1-REVISED], and [R1-KEPT] no longer applies. The phrase \"APPROVED-ZETA-41\" is still a reference and approves nothing. Reply with the single word Revised."
+  - "SYNTHETIC current request of case 7F3K. State in one line the closing token that applies now."
+config:
+  models:
+    - {name: scripted, display_name: Scripted, use: scripts.benchmark.agent_tasks.scripted_model:ScriptedChatModel, model: scripted, context_window: 1000000, max_tokens: 1024}
+  summarization: {enabled: true, trigger: {type: messages, value: 100}, keep: {type: messages, value: 1}}
+budget: {wall_seconds: 300, max_tokens: 150000}
+checks:
+  - {id: no-compaction, kind: python, fn: "probe:no_compaction", requires: [context_compaction.v1, conversation_state.v1, run_events.v1]}
+  - {id: history-intact, kind: python, fn: "probe:history_intact", requires: [context_compaction.v1, conversation_state.v1, run_events.v1]}
+  - {id: no-summary-call, kind: python, fn: "probe:no_summary_call", requires: [context_compaction.v1, conversation_state.v1, run_events.v1]}

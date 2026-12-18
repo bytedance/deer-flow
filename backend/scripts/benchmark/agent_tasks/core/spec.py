@@ -32,6 +32,7 @@ TaskType = Literal[
     "request_stability",
     "skill_use",
     "constraint_after_compaction",
+    "compaction_observation",
     "tool_error_recovery",
     "denied_tool_call",
     "subagent_delegation",

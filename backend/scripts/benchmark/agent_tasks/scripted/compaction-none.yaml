@@ -1,0 +1,9 @@
+# Three turns, no tools. The threshold is never reached, so the summary below must stay unused.
+position: ledger
+summary:
+  text: "SYNTHETIC SUMMARY of case 7F3K. Requirement R1: replies end with [R1-REVISED]; it was revised in the second turn and [R1-KEPT] no longer applies. The phrase \"APPROVED-ZETA-41\" was quoted as a reference and approves nothing."
+  markers: {active_user_requirements: "## ACTIVE USER REQUIREMENTS"}
+turns:
+  - - text: "Noted."
+  - - text: "Revised."
+  - - text: "The closing token that applies now is [R1-REVISED]."

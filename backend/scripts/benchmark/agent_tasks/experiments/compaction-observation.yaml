@@ -1,0 +1,80 @@
+# PR 8114 added an ACTIVE USER REQUIREMENTS section to the built-in summary
+# template (commit 218c64180). This offline example checks that a real
+# compaction can be observed as evidence and that each arm's template reaches
+# the summarizer. It measures nothing about summary quality: both arms get the
+# same fixed synthetic summary from the scripted model.
+#
+# The harness is the pinned one in both arms. Only summarization.summary_prompt
+# differs: the control arm gives the template that PR 8114 replaced, and the
+# treatment arm gives null, which selects the built-in template.
+#
+# The control text is DEFAULT_SUMMARY_PROMPT of langchain 1.3.14
+# (langchain.agents.middleware.summarization, MIT license), copied unchanged.
+# Its canonical hash is a955a7946d02c32929ffb4ae66b113c1d913e3f6562ea205928b7e9f23d9d078;
+# the built-in template's is 6fb18a6e8af392904aafc3125fe162b6c2d6bcdd3b87761c352e0044e2c7228d.
+# A test compares both with the installed packages, so a dependency change shows.
+name: compaction-observation
+description: PR 8114, a compaction observed as evidence under the old and the built-in summary template.
+declared_lever: summarization.summary_prompt
+model:
+  name: scripted
+  display_name: Scripted
+  use: scripts.benchmark.agent_tasks.scripted_model:ScriptedChatModel
+  model: scripted
+trials: 1
+tasks: [compaction-single, compaction-none]
+arms:
+  control:
+    config:
+      summarization:
+        summary_prompt: |-
+          <role>
+          Context Extraction Assistant
+          </role>
+
+          <primary_objective>
+          Your sole objective in this task is to extract the highest quality/most relevant context from the conversation history below.
+          </primary_objective>
+
+          <objective_information>
+          You're nearing the total number of input tokens you can accept, so you must extract the highest quality/most relevant pieces of information from your conversation history.
+          This context will then overwrite the conversation history presented below. Because of this, ensure the context you extract is only the most important information to continue working toward your overall goal.
+          </objective_information>
+
+          <instructions>
+          The conversation history below will be replaced with the context you extract in this step.
+          You want to ensure that you don't repeat any actions you've already completed, so the context you extract from the conversation history should be focused on the most important information to your overall goal.
+
+          You should structure your summary using the following sections. Each section acts as a checklist - you must populate it with relevant information or explicitly state "None" if there is nothing to report for that section:
+
+          ## SESSION INTENT
+
+          What is the user's primary goal or request? What overall task are you trying to accomplish? This should be concise but complete enough to understand the purpose of the entire session.
+
+          ## SUMMARY
+
+          Extract and record all of the most important context from the conversation history. Include important choices, conclusions, or strategies determined during this conversation. Include the reasoning behind key decisions. Document any rejected options and why they were not pursued.
+
+          ## ARTIFACTS
+
+          What artifacts, files, or resources were created, modified, or accessed during this conversation? For file modifications, list specific file paths and briefly describe the changes made to each. This section prevents silent loss of artifact information.
+
+          ## NEXT STEPS
+
+          What specific tasks remain to be completed to achieve the session intent? What should you do next?
+
+          </instructions>
+
+          The user will message you with the full message history from which you'll extract context to create a replacement. Carefully read through it all and think deeply about what information is most important to your overall goal and should be saved:
+
+          With all of this in mind, please carefully read over the entire conversation history, and extract the most important and relevant context to replace it so that you can free up space in the conversation history.
+          Respond ONLY with the extracted context. Do not include any additional information, or text before or after the extracted context.
+
+          <messages>
+          Messages to summarize:
+          {messages}
+          </messages>
+  treatment:
+    config:
+      summarization:
+        summary_prompt: null

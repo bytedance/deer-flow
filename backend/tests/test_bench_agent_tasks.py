@@ -6,6 +6,7 @@ import ast
 import hashlib
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -1733,3 +1734,83 @@ def test_compaction_records_are_complete_only_when_the_journal_and_the_state_agr
         assert event_ownership_problems([record], run_ids=runs, thread_id="thread-1"), case
     assert event_ownership_problems([_compaction_record(turn=None)], run_ids=runs, thread_id="thread-1", turns_required=False) == []
     assert event_ownership_problems([_compaction_record(1), _compaction_record(2, run_id="run-1", turn=1)], run_ids=runs, thread_id="thread-1")
+
+
+def test_the_compaction_example_is_pinned_to_the_installed_templates_and_to_its_own_turns():
+    from deerflow_extension_api import canonical_hash
+    from langchain.agents.middleware.summarization import DEFAULT_SUMMARY_PROMPT
+
+    from deerflow.agents.middlewares.summarization_middleware import _DEERFLOW_SUMMARY_PROMPT
+    from scripts.benchmark.agent_tasks.core import plan
+    from scripts.benchmark.agent_tasks.core.spec import SCRIPTS_DIR, resolve_experiment
+
+    spec = load_experiment(resolve_experiment("compaction-observation"))
+    prompts = {name: arm.config["summarization"]["summary_prompt"] for name, arm in spec.arms.items()}
+    marker = "## ACTIVE USER REQUIREMENTS"
+    # The control arm carries the template that PR 8114 replaced, and null selects the built-in one.
+    # A dependency or a template change moves a hash here before it moves a result.
+    assert prompts == {"control": DEFAULT_SUMMARY_PROMPT, "treatment": None}
+    assert canonical_hash(DEFAULT_SUMMARY_PROMPT) == "a955a7946d02c32929ffb4ae66b113c1d913e3f6562ea205928b7e9f23d9d078"
+    assert canonical_hash(_DEERFLOW_SUMMARY_PROMPT) == "6fb18a6e8af392904aafc3125fe162b6c2d6bcdd3b87761c352e0044e2c7228d"
+    # The receipt counts the marker before the conversation, so each template must put the conversation behind one delimiter.
+    for template, count in ((DEFAULT_SUMMARY_PROMPT, 0), (_DEERFLOW_SUMMARY_PROMPT, 1)):
+        instructions, delimiter, _ = template.partition("\n<messages>\n")
+        assert delimiter and instructions.count(marker) == template.count(marker) == count
+
+    single, none = load_tasks(["compaction-single", "compaction-none"])
+    turns = single.turn_texts
+    assert turns == none.turn_texts and len(turns) == 3
+    assert {task.type for task in (single, none)} == {"compaction_observation"}
+    scripts = [yaml.safe_load((SCRIPTS_DIR / f"{task.id}.yaml").read_text(encoding="utf-8")) for task in (single, none)]
+    assert scripts[0] == scripts[1]
+    script = scripts[0]
+    answers = [turn[0]["text"] for turn in script["turns"]]
+    # The first turn quotes the marker as data. The receipt must not count it, or the control arm would report a template it never had.
+    assert script["summary"]["markers"] == {"active_user_requirements": marker} and marker in turns[0]
+    expected = json.loads((single.hidden_dir / "expected.json").read_text(encoding="utf-8"))
+    assert expected == {
+        "turn": 3,
+        "sources": [canonical_hash(text) for text in (turns[0], answers[0], turns[1], answers[1])],
+        "kept": 2,
+        "summary": canonical_hash(script["summary"]["text"]),
+        "current": canonical_hash(turns[2]),
+        "turns": [canonical_hash(text) for text in turns],
+    }
+    assert json.loads((none.hidden_dir / "expected.json").read_text(encoding="utf-8")) == {"turns": expected["turns"]}
+    # Both tasks differ in the threshold only, and no check or script names an arm.
+    summarization = [task.config["summarization"] for task in (single, none)]
+    assert [item["trigger"]["value"] for item in summarization] == [5, 100]
+    assert summarization[0] | {"trigger": None} == summarization[1] | {"trigger": None}
+    for task in (single, none):
+        assert all(set(check.requires) == {"context_compaction.v1", "conversation_state.v1", "run_events.v1"} for check in task.checks)
+        for name in ("task.yaml", "probe.py"):
+            assert not {"control", "treatment"} & set(re.findall(r"[a-z]+", (task.root / name).read_text(encoding="utf-8").lower())), (task.id, name)
+
+    # The ordinary runner approves no observer, so it refuses the experiment before it plans a trial.
+    from scripts.benchmark.agent_tasks.core.evidence import EvidenceResolutionError
+
+    with pytest.raises(EvidenceResolutionError, match=r"context_compaction\.v1: no_provider"):
+        plan.plan_experiment(spec, [single, none])
+
+
+def test_an_example_supplies_its_run_journal_in_evidence_json(tmp_path: Path):
+    from scripts.benchmark.agent_tasks.core.checks import _events_for_tree, validate_task
+
+    root = _copy_of_task(tmp_path, "compaction-single")
+    task = load_task(root)
+    assert validate_task(task) == []
+    events, runs = _events_for_tree(task, root / "reference")
+    assert [run["run_id"] for run in runs] == ["run-1", "run-2", "run-3"] and len(events) > len(runs)
+
+    path = root / "reference" / "evidence.json"
+    data = json.loads(path.read_text(encoding="utf-8"))
+    # Without its journal the example falls back to a clean delivery, which holds no summarizer call.
+    path.write_text(json.dumps({key: value for key, value in data.items() if key != "run_events.v1"}), encoding="utf-8")
+    assert any(problem.startswith("reference: check 'summary-request' failed") for problem in validate_task(load_task(root)))
+    for broken in ([], [{"event_type": "run.start"}], {"run_id": "run-1"}):
+        path.write_text(json.dumps(data | {"run_events.v1": broken}), encoding="utf-8")
+        assert any(problem.startswith("reference: invalid run events in evidence.json") for problem in validate_task(load_task(root))), broken
+    # A negative example's own override still wins over the tree's journal.
+    case = root / "negative" / "summary-from-elsewhere"
+    override = [{"run_id": "run-9", "thread_id": "t", "event_type": "run.start", "category": "trace", "content": {}, "metadata": {}, "seq": 1}]
+    assert _events_for_tree(task, case, events=override)[0] == override
