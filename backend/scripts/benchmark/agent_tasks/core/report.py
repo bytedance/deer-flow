@@ -701,6 +701,12 @@ def render_markdown(report: dict[str, Any]) -> str:
     environment = exp.get("environment")
     if environment:
         lines.append(f"- **Agent environment** `{environment['profile']}` (`{environment['provider']}`)")
+        if environment.get("cpus") and environment.get("memory"):
+            lines.append(f"- **Limits** CPU `{environment['cpus']}` · Memory `{environment['memory']}`")
+        if capabilities := environment.get("capabilities"):
+            lines.append("- **Capabilities** " + ", ".join(f"`{name}`" for name in capabilities))
+        if versions := environment.get("versions"):
+            lines.append("- **Pinned versions** " + ", ".join(f"`{name}=={version}`" for name, version in sorted(versions.items())))
         if environment.get("image_id"):
             lines.append(f"- **Agent image** `{environment['image_id']}`")
             lines.append(f"- **Network** `{environment['network']}` · **Proxy image** `{environment['proxy_image_id']}`")

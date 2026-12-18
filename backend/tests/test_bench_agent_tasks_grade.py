@@ -3236,10 +3236,29 @@ def test_base_environment_plans_and_grades_retain_their_bytes(tmp_path, monkeypa
 
     data = read_json(docker / EXPERIMENT_FILE)
     assert data["environment"] == historical
+    build_report(docker)
+    markdown = (docker / REPORT_MD_FILE).read_text(encoding="utf-8")
+    assert "Memory `4g`" in markdown and "`python.duckdb`" in markdown
+    assert "**Pinned versions**" not in markdown
     assert read_experiment(docker).environment.contract == 1
     for change in ({"capabilities": sorted(historical["capabilities"])}, {"profile": "another-name"}, {"versions": {}}):
         with pytest.raises(ValueError):
             environment.FrozenEnvironment.model_validate(historical | change)
+
+
+def test_report_shows_frozen_docker_limits_capabilities_and_pins(tmp_path, monkeypatch):
+    from scripts.benchmark.agent_tasks.core import environment
+
+    _sealed_docker_pair(tmp_path)
+    monkeypatch.setattr(environment, "PROFILES_DIR", tmp_path / "absent")
+    grade_output(tmp_path)
+    report = build_report(tmp_path)
+    frozen = report["experiment"]["environment"]
+    assert frozen == read_json(tmp_path / EXPERIMENT_FILE)["environment"]
+    markdown = (tmp_path / REPORT_MD_FILE).read_text(encoding="utf-8")
+    assert "**Limits** CPU `2` · Memory `4g`" in markdown
+    assert "**Capabilities** `files`, `python`, `python.duckdb`, `python.openpyxl`, `shell`" in markdown
+    assert "**Pinned versions** `python.duckdb==1.5.2`, `python.openpyxl==3.1.5`" in markdown
 
 
 def test_environment_receipts_are_required_only_for_plans_that_freeze_them(tmp_path: Path):

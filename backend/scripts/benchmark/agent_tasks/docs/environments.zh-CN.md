@@ -39,7 +39,7 @@ PYTHONPATH=. uv run python -m scripts.benchmark.agent_tasks pipeline data-dictio
 
 如需断网构建，先缓存基础镜像和代理镜像。将 Dockerfile、requirements.lock 及与锁文件哈希匹配的 CPython 3.10 Linux wheel 一起放入单独的临时构建目录，再运行 `docker build --network none`。只有镜像构建阶段使用安装包。运行时使用预检解析的本地镜像 ID。
 
-运行 `pipeline` 会追加设计、试验、评分、报告和阶段事件。打开归档中的 `index.md` 查看各阶段。部分失败时保留原证据，后续步骤若被跳过，可在归档上单独追加 grade 和 report。重新执行需要新的设计 ID。
+运行 `pipeline` 会追加设计、试验、评分、报告和阶段事件。打开归档中的 `index.md` 查看各阶段。报告按冻结记录列出资源限制、能力和固定版本，旧记录只显示已有信息。部分失败时保留原证据，后续步骤若被跳过，可在归档上单独追加 grade 和 report。重新执行需要新的设计 ID。
 
 实验使用合成订单。脚本读取各自的 `SKILL.md`，执行挂载的 `scripts/analyze.py` 检查表结构，读取字典，写出 SQL 并由 DuckDB 导出 JSON。脚本在第一次 Shell 调用时独占创建临时目录，第二次要求能看到该目录和非空的表结构记录。校验两个文件的实际交付、查询模板和两笔净收入，分别为 192 元、144 元，合计 336 元。两组的工具调用和 SQL 由脚本指定，分数只说明运行路径和产物是否满足预期。脚本上报的 token 是模拟计数。
 
