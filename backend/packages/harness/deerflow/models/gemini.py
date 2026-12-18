@@ -76,13 +76,20 @@ def _restore_tool_call_ids(messages: list[BaseMessage], contents: list[Content])
 
 class GeminiChatModel(ChatGoogleGenerativeAI):
     def bind_tools(self, tools: Sequence[Any], tool_config=None, *, tool_choice=None, **kwargs: Any):
-        if not any(_is_str_replace_tool(tool) for tool in tools):
-            return super().bind_tools(tools, tool_config, tool_choice=tool_choice, **kwargs)
-
-        other_tools = [tool for tool in tools if not _is_str_replace_tool(tool)]
+        # A native Google tool triggers LangChain's fallback for the entire
+        # list. Keep custom declarations out of that lossy conversion.
+        native = []
+        other_tools = []
+        for tool in tools:
+            declaration = _native_tool(tool)
+            if declaration is tool:
+                other_tools.append(tool)
+            else:
+                native.append(declaration)
         binding = super().bind_tools(other_tools, tool_config, tool_choice=tool_choice, **kwargs)
-        # Bind the native Tool object after LangChain formats the other tools.
-        return binding.bind(tools=[*binding.kwargs["tools"], _str_replace_declaration()])
+        if not native:
+            return binding
+        return binding.bind(tools=[*binding.kwargs["tools"], *native])
 
     def _format_tools(self, tools=None, functions=None):
         if tools:

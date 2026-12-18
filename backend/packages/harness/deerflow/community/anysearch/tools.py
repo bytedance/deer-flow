@@ -190,6 +190,12 @@ async def _request(
     return data
 
 
+def _safe_output(text: str) -> str:
+    # Escaped lone surrogates can survive JSON decoding, then break the next
+    # model request when its SDK encodes the tool message as UTF-8.
+    return text.encode("utf-8", errors="replace").decode("utf-8")
+
+
 def _string(value: object) -> str:
     return value if isinstance(value, str) else ""
 
@@ -250,8 +256,8 @@ async def web_search_tool(query: str, max_results: int | None = None, tag: str |
         async with _new_client() as client:
             results = await _search(client, key, client_name, query, _result_count(max_results, configured_count), tag, params)
     except _AnySearchError as exc:
-        return json.dumps({"error": str(exc)}, ensure_ascii=False)
-    return json.dumps(results, ensure_ascii=False)
+        return _safe_output(json.dumps({"error": str(exc)}, ensure_ascii=False))
+    return _safe_output(json.dumps(results, ensure_ascii=False))
 
 
 @tool("web_fetch", parse_docstring=True)
@@ -280,4 +286,4 @@ async def web_fetch_tool(url: str) -> str:
     if not content.strip():
         return "Error: AnySearch found no readable content at that URL"
     content = truncate_markdown(content, max_chars)
-    return f"# {title}\n\n{content}" if title else content
+    return _safe_output(f"# {title}\n\n{content}" if title else content)

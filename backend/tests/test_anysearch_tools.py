@@ -808,3 +808,66 @@ async def test_anysearch_invalid_utf8_params_preserve_batch_sibling(transport):
     ]
     assert json.loads(await anysearch.web_search_tool.ainvoke(invalid)) == {"error": error}
     assert [json.loads(call.content)["query"] for call in calls if call.method == "POST"] == ["general"]
+
+
+@pytest.mark.parametrize("model_name", ["gemini-2.5-flash", "gemini-3.8-flash"])
+async def test_anysearch_gemini_mixed_native_binding(monkeypatch, model_name):
+    from google.genai.types import FunctionDeclaration, Tool
+
+    from deerflow.models.gemini import Gemini38FlashChatModel, GeminiChatModel
+    from deerflow.sandbox.tools import str_replace_tool
+
+    payloads = []
+
+    def respond(self, request):
+        payloads.append(json.loads(request.content))
+        return httpx.Response(200, json={"candidates": [{"content": {"role": "model", "parts": [{"text": "ok"}]}, "finishReason": "STOP"}]})
+
+    monkeypatch.setattr(httpx.HTTPTransport, "handle_request", respond)
+    cls = Gemini38FlashChatModel if model_name == "gemini-3.8-flash" else GeminiChatModel
+    model = cls(model=model_name, google_api_key="unused-offline", vertexai=False)
+    native = Tool(function_declarations=[FunctionDeclaration(name="ordinary", parameters={"type": "OBJECT", "properties": {"value": {"type": "STRING"}}})])
+    tools = [advanced.anysearch_batch_search_tool, native, str_replace_tool]
+    model.bind_tools(tools, tool_choice="any").invoke("test")
+    model.invoke("test", tools=tools)
+    model.bind_tools(tools[:2]).invoke("test")
+    assert len(payloads) == 3
+    assert payloads[0]["toolConfig"]["functionCallingConfig"]["mode"] == "ANY"
+    for index, payload in enumerate(payloads):
+        functions = {f["name"]: f for group in payload["tools"] for f in group["functionDeclarations"]}
+        assert functions["ordinary"]["parameters"]["properties"]["value"]["type"] == "STRING"
+        schemas = {name: f.get("parametersJsonSchema", f.get("parameters_json_schema")) for name, f in functions.items()}
+        if index < 2:
+            assert schemas["str_replace"]
+        item = schemas["anysearch_batch_search"]["properties"]["queries"]["items"]
+        assert set(item["required"]) == set(item["properties"]) == {"query", "max_results", "tag", "params"}
+        for field in ("max_results", "tag", "params"):
+            assert {"type": "null"} in item["properties"][field]["anyOf"]
+
+
+@pytest.mark.parametrize("batch", [False, True])
+async def test_anysearch_unknown_parameter_error_reaches_next_model(transport, batch):
+    from langchain_core.messages import ToolMessage
+    from langchain_openai import ChatOpenAI
+
+    from deerflow.agents.middlewares.tool_result_sanitization_middleware import ToolResultSanitizationMiddleware
+
+    transport(lambda request: _domain_response() if request.method == "GET" else httpx.Response(200, json={"code": 0, "data": {"results": []}}))
+    invalid = {"query": "tagged", "tag": "synthetic.notes", "params": r'{"topic":"ok","bad\ud800":"value"}'}
+    tool = advanced.anysearch_batch_search_tool if batch else anysearch.web_search_tool
+    output = await tool.ainvoke({"queries": [invalid, {"query": "Hà Nội"}]} if batch else invalid)
+    result = json.loads(output)
+    if batch:
+        assert result[1] == {"index": 1, "query": "Hà Nội", "results": []}
+    assert "Unknown parameters" in (result[0] if batch else result)["error"]
+    request = SimpleNamespace(tool_call={"name": tool.name, "id": "tc"})
+    message = ToolResultSanitizationMiddleware().wrap_tool_call(request, lambda _: ToolMessage(content=output, name=tool.name, tool_call_id="tc"))
+    received = []
+
+    def respond(request):
+        received.append(json.loads(request.content)["messages"][-1]["content"])
+        return httpx.Response(200, json={"choices": [{"index": 0, "message": {"role": "assistant", "content": "ok"}, "finish_reason": "stop"}]})
+
+    with httpx.Client(transport=httpx.MockTransport(respond)) as client:
+        ChatOpenAI(model="offline", api_key="unused-offline", http_client=client, use_responses_api=False).invoke([message])
+    assert received == [message.content]

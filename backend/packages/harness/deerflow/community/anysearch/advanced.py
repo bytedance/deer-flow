@@ -8,7 +8,7 @@ from langchain.tools import tool
 from langchain_core.tools import StructuredTool
 from pydantic import BaseModel, ConfigDict, Field, JsonValue, ValidationError
 
-from .tools import _AnySearchError, _format_error, _new_client, _request, _result_count, _search_results, _SearchArguments, _settings, _string
+from .tools import _AnySearchError, _format_error, _new_client, _request, _result_count, _safe_output, _search_results, _SearchArguments, _settings, _string
 
 _MAX_BATCH_QUERIES = 5
 _MAX_DISCOVERY_DOMAINS = 5
@@ -156,8 +156,8 @@ async def anysearch_capabilities_tool(domains: list[str] | None = None) -> str:
         async with _new_client() as client:
             catalog = await _catalog(client, key, client_name, domains)
     except _AnySearchError as exc:
-        return json.dumps({"error": str(exc)}, ensure_ascii=False)
-    return json.dumps({"domains": catalog}, ensure_ascii=False)
+        return _safe_output(json.dumps({"error": str(exc)}, ensure_ascii=False))
+    return _safe_output(json.dumps({"domains": catalog}, ensure_ascii=False))
 
 
 @tool("anysearch_batch_search", parse_docstring=True)
@@ -198,7 +198,7 @@ async def anysearch_batch_search_tool(queries: list[dict[str, JsonValue]]) -> st
             return {"index": index, "query": item.query, "results": results}
 
         results = await asyncio.gather(*(run(index, raw) for index, raw in enumerate(queries)))
-    return json.dumps(results, ensure_ascii=False)
+    return _safe_output(json.dumps(results, ensure_ascii=False))
 
 
 anysearch_batch_search_tool = _BatchSearchTool(**dict(anysearch_batch_search_tool))
