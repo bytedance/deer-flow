@@ -55,6 +55,12 @@ class ManifestEntry(BaseModel):
     file: str | None = None
     sha256: str | None = None
     bytes: int | None = Field(default=None, ge=0)
+    # Event evidence only, and left out of the dump otherwise. ``expected`` is
+    # the record count that sources apart from the observer establish, and
+    # ``basis`` names those sources. Both are the collector's claim: offline
+    # verification derives them again from the sealed files.
+    expected: int | None = Field(default=None, ge=0, exclude_if=lambda value: value is None)
+    basis: tuple[str, ...] = Field(default=(), exclude_if=lambda value: not value)
 
 
 class ObservationManifest(BaseModel):

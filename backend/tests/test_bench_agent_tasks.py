@@ -87,7 +87,7 @@ def test_imports_follow_the_execution_layers_even_inside_functions():
     # worker's collector writes them and grade reads them.
     contracts = {"core.turns", "core.spec", "core.environment", "core.comparison", "core.materials", "core.config", "core.bundle", "core.progress"}
     contracts |= {f"core.materials.{name}" for name in ("prepared", "git", "harness", "skill")}
-    contracts |= {f"core.evidence.{name}" for name in ("contract", "records", "resolve", "manifest", "reader")} | {"core.evidence"}
+    contracts |= {f"core.evidence.{name}" for name in ("compaction", "contract", "records", "resolve", "manifest", "reader")} | {"core.evidence"}
     # Only pure per-kind packages and rules belong to the archive contract.
     contracts |= {"core.interventions", "core.interventions.registry"}
     contracts |= {name for path in (root / "core/interventions").glob("*/rules.py") for name in (f"core.interventions.{path.parent.name}", f"core.interventions.{path.parent.name}.rules")}
@@ -1610,3 +1610,126 @@ def test_request_stability_is_a_task_label_with_the_existing_evidence_contract()
     assert task.checks[0].requires == check["requires"]
     with pytest.raises(ValidationError):
         TaskSpec.model_validate(data | {"type": "unknown_stability"})
+
+
+def _old_format_evidence():
+    from scripts.benchmark.agent_tasks.core.evidence import CallIdentity, EvidenceRequirement, LoadedObserver, ManifestEntry, ObservationManifest, ObservationRecord, ProviderDescriptor, TrialIdentity, native_providers, resolve_evidence
+
+    observer = ProviderDescriptor(name="fixture:model-requests", version="1", kind="observer", provides=("model_requests.v1",), digest="ab" * 32, placement="model_physical", params={"markers": {"m": "## M"}}, approved=True)
+    plan = resolve_evidence([EvidenceRequirement(evidence="model_requests.v1", requested_by="task/check"), EvidenceRequirement(evidence="run_events.v1", requested_by="designer", required=False)], [*native_providers(), observer])
+    trial = TrialIdentity(execution_id="0" * 32, task_id="task", arm="control", rep=1)
+    facts = {"messages": [], "system_sha256": None, "system_blocks": 0, "tools_sha256": "cd" * 32, "tool_names": [], "markers": {}, "tokens": None}
+    record = ObservationRecord(evidence="model_requests.v1", provider=observer.name, seq=1, trial=trial, call=CallIdentity(run_id="run-1", turn=1, caller="lead", logical_call=1, attempt=1, placement="model_physical"), facts=facts)
+    entry = ManifestEntry(evidence="model_requests.v1", provider=observer.name, status="complete", records=1, file="model_requests.v1.jsonl", sha256="ef" * 32, bytes=10)
+    manifest = ObservationManifest(trial=trial, evidence_plan_sha256=plan.digest, observers=(LoadedObserver(identity=observer.identity(), assemblies=1),), entries=(entry,), run_ids=("run-1",))
+    return observer, plan, record, manifest
+
+
+def test_evidence_that_existed_before_events_keeps_every_digest():
+    """The literals were computed at 8a337ba78, before a record could identify a host event."""
+    from scripts.benchmark.agent_tasks.core.evidence import canonical_sha256
+
+    observer, plan, record, manifest = _old_format_evidence()
+    assert canonical_sha256(observer.identity()) == "6380706c31884b853abd51a4926c4b8a5143e0a902326a1d1f59aacf795004ce"
+    assert plan.digest == "a4dd400df9e450e2b8bbc801eb715beda51221050e845e5d0cdd9f87d3de24f8"
+    line = json.dumps(record.model_dump(mode="json"), ensure_ascii=False)
+    assert hashlib.sha256(line.encode()).hexdigest() == "25ac7e607955292151b347be3f371c714322c014d35fbab483c8ea3e04d9b531"
+    assert canonical_sha256(manifest.model_dump(mode="json")) == "06062b04b3263093dd0cb238b2fef657096edb55b90f93d632d74066c39ff5e2"
+    assert {"registration", "event", "expected", "basis"}.isdisjoint({*observer.identity(), *record.model_dump(mode="json"), *manifest.entries[0].model_dump(mode="json")})
+
+
+def _compaction_record(seq: int = 1, *, run_id: str = "run-2", output: str = "Fixed synthetic summary", sources: tuple[str, ...] = ("first", "second"), **identity):
+    from scripts.benchmark.agent_tasks.core.evidence import EventIdentity, ObservationRecord, TrialIdentity, canonical_sha256
+
+    event = EventIdentity(**{"run_id": run_id, "turn": 2, "thread_id": "thread-1", "host_task_id": run_id, "caller": "lead"} | identity)
+    facts = {
+        "transform_kind": "summarization",
+        "transform_version": "2",
+        "source_content_hashes": [canonical_sha256(text) for text in sources],
+        "output_content_hash": canonical_sha256(output),
+        "compacted_message_count": len(sources),
+        "kept_message_count": 2,
+    }
+    return ObservationRecord(evidence="context_compaction.v1", provider="fixture:context-compaction", seq=seq, trial=TrialIdentity(execution_id="0" * 32, task_id="task", arm="control", rep=1), event=event, facts=facts)
+
+
+def test_a_record_identifies_a_model_call_or_a_host_event_by_its_evidence():
+    from deerflow_extension_api import canonical_hash
+
+    from scripts.benchmark.agent_tasks.core.evidence import CallIdentity, ObservationRecord, ProviderDescriptor, canonical_sha256, identity_kind
+
+    _, _, request, _ = _old_format_evidence()
+    event = _compaction_record()
+    assert (identity_kind("model_requests.v1"), identity_kind("context_budget.v1"), identity_kind("context_compaction.v1")) == ("call", "call", "event")
+    assert "call" not in event.model_dump(mode="json") and "event" not in request.model_dump(mode="json")
+    call = CallIdentity(run_id="run-2", turn=2, caller="lead", logical_call=1, attempt=1, placement="model_physical")
+    plain = event.model_dump(mode="json")
+    for change in ({"call": call.model_dump(mode="json")}, {"event": None}, {"evidence": "model_requests.v1"}):
+        with pytest.raises(ValidationError):
+            ObservationRecord.model_validate(plain | change)
+    with pytest.raises(ValidationError):
+        ObservationRecord.model_validate(request.model_dump(mode="json") | {"event": plain["event"]})
+    # The facts are checked as strictly as the identity: a hash is 64 hex digits and every compacted message has one.
+    for facts in ({"output_content_hash": "summary"}, {"compacted_message_count": 3}, {"source_content_hashes": []}, {"summary_text": "raw"}):
+        with pytest.raises(ValidationError):
+            ObservationRecord.model_validate(plain | {"facts": plain["facts"] | facts})
+    # The benchmark's digest of a content is the host's, for text and for multimodal blocks.
+    for content in ("Fixed synthetic summary", "", [{"type": "text", "text": "a"}, {"b": 1, "a": 2}]):
+        assert canonical_sha256(content) == canonical_hash(content)
+    # An observer is mounted in the chain or registered for events, never both and never neither.
+    common = {"name": "fixture:context-compaction", "version": "1", "kind": "observer", "provides": ("context_compaction.v1",), "digest": "ab" * 32}
+    assert ProviderDescriptor(**common, registration="context_compaction_observer").identity()["registration"] == "context_compaction_observer"
+    for mount in ({}, {"placement": "model_physical", "registration": "context_compaction_observer"}):
+        with pytest.raises(ValidationError):
+            ProviderDescriptor(**common, **mount)
+    with pytest.raises(ValidationError):
+        ProviderDescriptor(name="native:x", version="1", kind="native", provides=("run_events.v1",), registration="context_compaction_observer")
+
+
+def _summary_result(run_id: str = "run-2", count: int = 2) -> dict:
+    return {"run_id": run_id, "thread_id": "thread-1", "event_type": "middleware:summarize", "content": {"action": "summary_result", "changes": {"summarized_message_count": count, "noop": False}}}
+
+
+def test_compaction_records_are_complete_only_when_the_journal_and_the_state_agree():
+    from scripts.benchmark.agent_tasks.core.evidence import SUMMARY_RESULT, SUMMARY_TEXT, compaction_sources, event_ownership_problems, reconcile_compactions
+
+    noise = [{"run_id": "run-1", "event_type": "llm.ai.response", "content": {"content": "First answer"}}, {"run_id": "run-2", "event_type": "middleware:summarize", "content": {"action": "other"}}]
+    summarized = {"values": {"summary_text": "Fixed synthetic summary", "messages": []}}
+    one = compaction_sources([*noise, _summary_result()], summarized)
+    assert [item.run_id for item in one.passes] == ["run-2"] and one.passes[0].summarized_message_count == 2 and not one.unreadable
+
+    agreed = reconcile_compactions([_compaction_record()], one)
+    assert agreed.complete and agreed.expected == 1 and agreed.basis == (SUMMARY_RESULT, SUMMARY_TEXT)
+    # Zero is confirmed by a journal without a pass and a state without a summary, never by silence alone.
+    zero = reconcile_compactions([], compaction_sources(noise, {"values": {"messages": []}}))
+    assert zero.complete and zero.expected == 0
+
+    unconfirmed = {
+        "a lost event": reconcile_compactions([], one),
+        "a record the journal does not report": reconcile_compactions([_compaction_record()], compaction_sources(noise, {"values": {}})),
+        "the same count with another output": reconcile_compactions([_compaction_record(output="Another summary")], one),
+        "the same count from another run": reconcile_compactions([_compaction_record(run_id="run-1")], one),
+        "another number of compacted messages": reconcile_compactions([_compaction_record(sources=("first",))], one),
+        "a pass that the state did not commit": reconcile_compactions([_compaction_record()], compaction_sources([_summary_result()], {"values": {}})),
+        "a summary without a pass": reconcile_compactions([], compaction_sources(noise, summarized)),
+    }
+    for case, result in unconfirmed.items():
+        assert not result.complete and result.unconfirmed and result.expected is not None, case
+    # Without the state or the events there is no count at all.
+    for sources in (compaction_sources([_summary_result()], None), compaction_sources(None, summarized)):
+        missing = reconcile_compactions([_compaction_record()], sources)
+        assert missing.expected is None and not missing.complete and not missing.basis and missing.unconfirmed
+
+    runs = ("run-1", "run-2")
+    assert event_ownership_problems([_compaction_record()], run_ids=runs, thread_id="thread-1") == []
+    foreign = {
+        "another trial's run": _compaction_record(run_id="run-9"),
+        "another thread": _compaction_record(thread_id="thread-9"),
+        "a host task that is not the lead run": _compaction_record(host_task_id="task-9"),
+        "the wrong turn": _compaction_record(turn=1),
+        "no turn": _compaction_record(turn=None),
+    }
+    for case, record in foreign.items():
+        assert event_ownership_problems([record], run_ids=runs, thread_id="thread-1"), case
+    assert event_ownership_problems([_compaction_record(turn=None)], run_ids=runs, thread_id="thread-1", turns_required=False) == []
+    assert event_ownership_problems([_compaction_record(1), _compaction_record(2, run_id="run-1", turn=1)], run_ids=runs, thread_id="thread-1")

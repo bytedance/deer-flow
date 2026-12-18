@@ -185,7 +185,7 @@ def resolve_evidence(requirements: Iterable[EvidenceRequirement], providers: Ite
         entries.append(ResolvedEvidence(**common, status="selected", provider=chosen.name, provider_kind=chosen.kind))
     if problems:
         raise EvidenceResolutionError(problems)
-    observers = sorted((item for item in selected.values() if item.kind == "observer"), key=lambda item: (item.placement or "", item.order, item.name))
+    observers = sorted((item for item in selected.values() if item.kind == "observer"), key=lambda item: (item.placement or item.registration or "", item.order, item.name))
     return EvidencePlan(entries=tuple(entries), observers=tuple(item.identity() for item in observers))
 
 
