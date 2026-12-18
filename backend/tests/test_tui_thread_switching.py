@@ -2,6 +2,7 @@
 
 import asyncio
 import threading
+from unittest.mock import patch
 
 import pytest
 
@@ -166,6 +167,28 @@ async def test_invalid_resume_shows_error_and_keeps_app_usable(ref):
         await _settle(pilot, lambda: client.calls and not app._streaming)
         assert client.calls == [("still usable", "thread-a")]
         assert any(row.kind == "assistant" and row.text == "before after" for row in app.state.rows)
+
+
+@pytest.mark.asyncio
+async def test_unexpected_resume_failure_clears_pending_request_and_allows_retry():
+    session = Session(client=_ControlledClient())
+    app = DeerFlowTUI(session, LaunchPlan(mode="tui", thread_id="thread-a"))
+    async with app.run_test() as pilot:
+        composer = app.query_one("#composer")
+        with patch.object(session, "resolve_ref", side_effect=RuntimeError("internal detail")) as lookup:
+            composer.value = "/resume Other thread"
+            await pilot.press("enter")
+            await _settle(pilot, lambda: lookup.called and app._pending_resume is None)
+            lookup.assert_called_once_with("Other thread")
+
+        assert app._conv_thread_id == "thread-a"
+        errors = [row.text for row in app.state.rows if row.kind == "system" and row.tone == "error"]
+        assert len(errors) == 1
+        assert "try again" in errors[0] and "internal detail" not in errors[0]
+
+        composer.value = "/resume Other thread"
+        await pilot.press("enter")
+        await _settle(pilot, lambda: app._conv_thread_id == "thread-b")
 
 
 @pytest.mark.asyncio

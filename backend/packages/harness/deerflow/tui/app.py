@@ -601,6 +601,8 @@ class DeerFlowTUI(App):
                 thread_id = self.session.resolve_ref(ref)
             except ValueError as exc:
                 self.call_later(finish, exc)
+            except Exception:  # noqa: BLE001 - finish the pending request even if the resolver fails unexpectedly
+                self.call_later(finish, ValueError("Could not look up the thread. Please try again."))
             else:
                 self.call_later(finish, thread_id)
 

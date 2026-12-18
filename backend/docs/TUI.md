@@ -144,6 +144,8 @@ opening the thread picker, or submitting another resume request supersedes the p
 `/resume` without an argument opens the recent-thread picker. During an active run, `/resume`, `/threads`, and `/switch`
 ask you to wait instead of switching away from in-flight output. An invalid
 `/resume` reference displays an error and leaves the current conversation intact.
+If the lookup fails unexpectedly, the TUI keeps the current conversation open
+and prompts you to retry.
 After an interrupt, late stream actions from the previous run are discarded when
 they reach the UI, even if the next prompt uses the same conversation. Its final
 usage, title, and completion event cannot replace those of the new run.
