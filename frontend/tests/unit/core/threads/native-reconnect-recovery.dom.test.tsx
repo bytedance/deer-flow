@@ -1096,6 +1096,7 @@ test.each([
   "terminal preflight",
   "retired during state read",
   "open after end",
+  "open after end without AbortSignal.any",
 ])(
   "a stalled SDK history read releases the stream queue after %s",
   async (mode) => {
@@ -1157,6 +1158,9 @@ test.each([
       yield { event: "values", data: { messages: [] } };
       await new Promise<void>(() => undefined);
     });
+    const any = Object.getOwnPropertyDescriptor(AbortSignal, "any");
+    if (mode.endsWith("without AbortSignal.any"))
+      Reflect.deleteProperty(AbortSignal, "any");
     const { unmount, queryClient, result } = renderThread();
     try {
       await flushFrames();
@@ -1180,13 +1184,15 @@ test.each([
         clientMockState.joinStream.mock.calls.map((call) => call[1]),
       ).toEqual(["run-active", "next"]);
       expect(historySignal?.aborted).toBe(true);
-      if (mode === "open after end") expect(streamSignal?.aborted).toBe(true);
+      if (mode.startsWith("open after end"))
+        expect(streamSignal?.aborted).toBe(true);
       expect(result.current.thread.isLoading).toBe(true);
       expect(result.current.thread.error).toBeUndefined();
       expect(clientMockState.cancel).not.toHaveBeenCalled();
       await act(async () => result.current.thread.stop());
       expect(clientMockState.cancel).toHaveBeenCalledWith("thread-1", "next");
     } finally {
+      if (any) Object.defineProperty(AbortSignal, "any", any);
       unmount();
     }
   },

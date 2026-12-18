@@ -25,6 +25,7 @@ import type { PromptInputMessage } from "@/components/ai-elements/prompt-input";
 import { getToolCalls } from "@/core/messages/tool-calls";
 
 import { getAPIClient } from "../api";
+import { combineAbortSignals } from "../api/abort";
 import {
   clearReconnectRun,
   StreamHistoryTimeout,
@@ -2197,29 +2198,6 @@ function isThreadMissingError(error: unknown): boolean {
   // Treat 403 like 404 here to avoid disclosing whether an inaccessible thread
   // exists; callers redirect stale/inaccessible URLs back to a blank chat.
   return status === 403 || status === 404;
-}
-
-function combineAbortSignals(
-  ...signals: Array<AbortSignal | undefined>
-): AbortSignal | undefined {
-  const active = signals.filter(
-    (signal): signal is AbortSignal => signal != null,
-  );
-  if (active.length === 0) return undefined;
-  if (active.length === 1) return active[0];
-  if (typeof AbortSignal.any === "function") {
-    return AbortSignal.any(active);
-  }
-  const controller = new AbortController();
-  const onAbort = () => controller.abort();
-  for (const signal of active) {
-    if (signal.aborted) {
-      controller.abort();
-      return controller.signal;
-    }
-    signal.addEventListener("abort", onAbort, { once: true });
-  }
-  return controller.signal;
 }
 
 function withUnmountAbortClient<T extends ReturnType<typeof getAPIClient>>(
@@ -5318,7 +5296,7 @@ export function useThreadTokenUsage(
         usage = await Promise.race([
           fetchThreadTokenUsage(threadId, {
             includeActive: live,
-            signal: AbortSignal.any([signal, controller.signal]),
+            signal: combineAbortSignals(signal, controller.signal),
           }),
           deadline,
         ]);

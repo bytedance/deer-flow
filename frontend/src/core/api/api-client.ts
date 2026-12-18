@@ -14,6 +14,7 @@ import {
 } from "../threads/static-demo";
 import type { AgentThreadState } from "../threads/types";
 
+import { combineAbortSignals } from "./abort";
 import { isStateChangingMethod, readCsrfCookie } from "./fetcher";
 import { forceChatRunStreamOptions } from "./stream-mode";
 
@@ -606,9 +607,7 @@ function createCompatibleClient(
       return;
     }
     const controller = new AbortController();
-    const signal = parent
-      ? AbortSignal.any([parent, controller.signal])
-      : controller.signal;
+    const signal = combineAbortSignals(parent, controller.signal);
     try {
       yield* open(signal);
     } finally {

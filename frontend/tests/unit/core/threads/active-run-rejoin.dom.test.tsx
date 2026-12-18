@@ -2059,27 +2059,33 @@ test("tracking off keeps settled context reads without active polls or a recheck
       Response.json({ thread_id: "a", context_usage: { token_count: 30 } }),
     );
   rs.stubGlobal("fetch", request);
-  const { result, rerender, unmount } = renderHook(
-    (active) =>
-      useThreadTokenUsage("a", {
-        active,
-        tracking: false,
-        settledRunId: active ? undefined : "one",
-      }),
-    { initialProps: true, wrapper: createWrapper(client) },
-  );
-  await act(async () => {
-    await rs.advanceTimersByTimeAsync(10000);
-  });
-  expect(request).toHaveBeenCalledTimes(1);
-  rerender(false);
-  await act(async () => {
-    await rs.advanceTimersByTimeAsync(10000);
-  });
-  expect(result.current.data?.context_usage?.token_count).toBe(30);
-  expect(request).toHaveBeenCalledTimes(2);
-  for (const [url] of request.mock.calls)
-    expect(String(url)).not.toContain("include_active");
-  unmount();
-  client.clear();
+  const any = Object.getOwnPropertyDescriptor(AbortSignal, "any");
+  Reflect.deleteProperty(AbortSignal, "any");
+  try {
+    const { result, rerender, unmount } = renderHook(
+      (active) =>
+        useThreadTokenUsage("a", {
+          active,
+          tracking: false,
+          settledRunId: active ? undefined : "one",
+        }),
+      { initialProps: true, wrapper: createWrapper(client) },
+    );
+    await act(async () => {
+      await rs.advanceTimersByTimeAsync(10000);
+    });
+    expect(request).toHaveBeenCalledTimes(1);
+    rerender(false);
+    await act(async () => {
+      await rs.advanceTimersByTimeAsync(10000);
+    });
+    expect(result.current.data?.context_usage?.token_count).toBe(30);
+    expect(request).toHaveBeenCalledTimes(2);
+    for (const [url] of request.mock.calls)
+      expect(String(url)).not.toContain("include_active");
+    unmount();
+  } finally {
+    if (any) Object.defineProperty(AbortSignal, "any", any);
+    client.clear();
+  }
 });
