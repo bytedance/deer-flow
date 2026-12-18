@@ -946,8 +946,9 @@ class SubagentBatchRepository:
                 if not cancelled:
                     self._record_provider_unavailability(batch, provider_unavailable=provider_unavailable, succeeded=succeeded)
                 await session.flush()
-                # A manual retry can reset a failed prerequisite before the next poll.
-                if values["status"] == "failed":
+                # A retry can erase a failure before the next poll. A paused batch
+                # with a capped result and no expired leases may never get that poll.
+                if values["status"] == "failed" or (values["status"] == "succeeded" and stop_reason is not None):
                     await self._fail_blocked_dependencies(session, batch, now=completed_at)
                 await self._refresh_batch_status(session, batch, now=completed_at)
             await session.commit()
