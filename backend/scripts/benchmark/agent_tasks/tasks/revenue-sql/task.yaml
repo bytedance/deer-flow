@@ -2,6 +2,7 @@
 type: skill_use
 tier: regression
 sandbox: docker
+requires: [python.duckdb]
 description: Execute a DuckDB revenue query using the mounted data-analysis skill.
 turns:
   - |

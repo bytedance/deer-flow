@@ -303,14 +303,18 @@ def _write_profile(root: Path, base: str, **changes) -> Path:
         ("local-files-v1", {"capabilities": ["files", "shell"]}),
         ("local-files-v1", {"cpus": 1}),
         ("local-files-v1", {"network": "isolated"}),
-        ("data-analysis-v1", {"capabilities": ["files"]}),
-        ("data-analysis-v1", {"capabilities": ["shell"]}),
-        ("data-analysis-v1", {"capabilities": ["files", "shell", "unknown"]}),
+        ("data-analysis-v1", {"capabilities": ["files"], "versions": {}}),
+        ("data-analysis-v1", {"capabilities": ["shell"], "versions": {}}),
+        ("data-analysis-v1", {"capabilities": ["files", "shell", "unknown"], "versions": {}}),
         ("data-analysis-v1", {"network": "none"}),
         ("data-analysis-v1", {"memory": None}),
         ("data-analysis-v1", {"image": None}),
-        ("data-analysis-v1", {"contract": 1}),
+        ("local-files-v1", {"contract": 1}),
         ("data-analysis-v1", {"contract": 3}),
+        ("data-analysis-v1", {"versions": {"python.sqlite3": "3.0"}}),
+        ("data-analysis-v1", {"versions": {"files": "1"}}),
+        ("data-analysis-v1", {"versions": {"python": 3}}),
+        ("local-files-v1", {"versions": {"files": "1"}}),
     ],
 )
 def test_registry_requires_current_contract_and_provider_capabilities(tmp_path, monkeypatch, base, changes):
@@ -345,6 +349,29 @@ def test_registry_checks_directory_names_and_rejects_links(tmp_path, monkeypatch
     symlink_or_skip(original, original.rename(tmp_path / "linked.yaml"))
     with pytest.raises(PlanRefused):
         environment.load_profile(None)
+
+
+def test_plan_checks_task_capabilities_before_preflight(tmp_path, monkeypatch):
+    from scripts.benchmark.agent_tasks.core import environment, plan
+    from scripts.benchmark.agent_tasks.core.spec import resolve_experiment
+    from scripts.benchmark.agent_tasks.runtime import environments
+
+    task = load_tasks(["revenue-sql"])[0]
+    spec = load_experiment(resolve_experiment("data-dictionary-sql"))
+    assert task.requires == ["python.duckdb"]
+    plan.check_experiment(spec, [task])
+    monkeypatch.setattr(environment, "PROFILES_DIR", tmp_path)
+    monkeypatch.setattr(environments, "preflight", lambda _: pytest.fail("unexpected preflight"))
+    _write_profile(tmp_path, "data-analysis-v1", profile="sqlite", capabilities=["files", "shell", "python", "python.sqlite3"], versions={})
+    sqlite = ExperimentSpec.model_validate(spec.model_dump() | {"environment": {"profile": "sqlite"}})
+    with pytest.raises(plan.PlanRefused, match=r"revenue-sql.*python\.duckdb"):
+        plan.plan_experiment(sqlite, [task])
+
+    # The staged task remains readable even if a requirement is unknown to today's runner.
+    other = TaskSpec.model_validate(task.model_dump() | {"id": "other", "requires": ["python.unknown"], "root": task.root})
+    staged = stage_task(other, tmp_path / "staged")
+    with pytest.raises(plan.PlanRefused, match=r"revenue-sql.*python\.duckdb.*other.*python\.unknown"):
+        plan.plan_experiment(sqlite, [task, staged])
 
 
 def test_small_sql_experiment_only_changes_the_shared_limits():
@@ -499,6 +526,15 @@ def test_the_two_task_digests_cover_the_agent_input_and_the_grader_apart(tmp_pat
 
     after = load_task(root)
     assert (task_input_digest(after) != digests[0], task_grader_digest(after) != digests[1]) == (input_changes, grader_changes)
+
+
+def test_task_requires_affects_only_nonempty_input_digests():
+    task = load_tasks(["revenue-sql"])[0]
+    empty = task.model_copy(update={"requires": []})
+    assert "requires" not in empty.model_dump(mode="json")
+    assert task_input_digest(empty) == "201056dcf6caf2a7a45846329bcca47ac51b5874869758a831174006064ad8ca"
+    assert task_input_digest(task) != task_input_digest(empty)
+    assert task_grader_digest(task) == task_grader_digest(empty)
 
 
 def test_changing_a_check_in_task_yaml_changes_only_the_grader_digest():

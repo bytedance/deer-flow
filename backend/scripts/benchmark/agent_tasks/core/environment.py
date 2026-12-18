@@ -14,12 +14,11 @@ from .spec import ROOT, EnvironmentSpec, PlanRefused
 PROFILES_DIR = ROOT / "environments"
 DEFAULT_PROFILE = "local-files-v1"
 PROFILE_CONTRACT = 2
+VERSIONED_CAPABILITIES = frozenset({"python", "python.duckdb", "python.openpyxl", "python.sqlite3"})
 CAPABILITY_PROVIDERS = {
     "files": {"local", "aio-docker"},
     "shell": {"aio-docker"},
-    "python": {"aio-docker"},
-    "python.duckdb": {"aio-docker"},
-    "python.openpyxl": {"aio-docker"},
+    **{name: {"aio-docker"} for name in VERSIONED_CAPABILITIES},
 }
 _ImageID = Annotated[str, Field(pattern=r"^sha256:[0-9a-f]{64}$")]
 _Image = Annotated[str, Field(pattern=r"^[a-z0-9][a-z0-9._:/-]*(?:@sha256:[a-f0-9]{64})?$")]
@@ -34,6 +33,7 @@ class FrozenEnvironment(EnvironmentSpec):
     provider: Literal["local", "aio-docker"]
     network: Literal["none", "isolated"]
     capabilities: list[str]
+    versions: dict[str, Annotated[str, Field(min_length=1)]] = Field(default_factory=dict, exclude_if=lambda v: not v)
     image: _Image | None = None
     proxy_image: _Image | None = None
     cpus: int | None = Field(default=None, gt=0)
@@ -60,6 +60,8 @@ class FrozenEnvironment(EnvironmentSpec):
     @model_validator(mode="after")
     def check_profile(self) -> FrozenEnvironment:
         if self.contract == 1:
+            if "versions" in self.model_fields_set:
+                raise ValueError("contract 1 has no versions field")
             if self.profile not in {"local-files-v1", "data-analysis-v1"}:
                 raise ValueError("unknown contract 1 environment")
             return self._check_profile_v1()
@@ -67,6 +69,8 @@ class FrozenEnvironment(EnvironmentSpec):
         for name in self.capabilities:
             if self.provider not in CAPABILITY_PROVIDERS.get(name, ()):
                 raise ValueError(f"unsupported capability for {self.provider}: {name}")
+        if not self.versions.keys() <= VERSIONED_CAPABILITIES.intersection(self.capabilities):
+            raise ValueError("versions require a declared versioned capability")
         resources = (self.image, self.proxy_image, self.memory, self.cpus)
         if self.provider == "local":
             if self.network != "none" or self.capabilities != ["files"] or any((*resources, self.image_id, self.proxy_image_id)):

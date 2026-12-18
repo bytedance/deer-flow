@@ -7,3 +7,4 @@ network: isolated
 cpus: 2
 memory: 4g
 capabilities: [files, shell, python, python.duckdb, python.openpyxl]
+versions: {python.duckdb: "1.5.2", python.openpyxl: "3.1.5"}

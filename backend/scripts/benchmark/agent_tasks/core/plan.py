@@ -72,7 +72,7 @@ from .config import (
     trial_context,
     values_in_files,
 )
-from .environment import FrozenEnvironment, load_profile
+from .environment import CAPABILITY_PROVIDERS, FrozenEnvironment, load_profile
 from .evidence import EvidencePlan, EvidenceRequirement, native_providers, resolve_evidence
 from .interventions.base import check_lever, resolve_intervention
 from .interventions.config.rules import changed_paths as changed_paths
@@ -287,13 +287,21 @@ def require_new_output(out: Path) -> None:
 
 def check_supported(tasks: list[TaskSpec], environment: FrozenEnvironment | None = None) -> None:
     autonomous = [task.id for task in tasks if task.interaction == "autonomous"]
-    required = environment.sandbox if environment else "local"
+    if environment is None:
+        environment = load_profile(None)
+    required = environment.sandbox
     incompatible = [f"{task.sandbox} ({task.id})" for task in tasks if task.sandbox != required]
     problems = []
     if autonomous:
         problems.append(f"interaction 'autonomous' needs the internal-caller token, which this runner does not hold: {', '.join(autonomous)}")
     if incompatible:
         problems.append(f"the selected environment requires sandbox: {required}, incompatible tasks: {', '.join(incompatible)}")
+    for task in tasks:
+        missing = set(task.requires).difference(environment.capabilities)
+        if unknown := missing - CAPABILITY_PROVIDERS.keys():
+            problems.append(f"{task.id} requires unknown capabilities: {', '.join(sorted(unknown))}")
+        if unavailable := missing & CAPABILITY_PROVIDERS.keys():
+            problems.append(f"{task.id} requires missing capabilities: {', '.join(sorted(unavailable))}")
     if problems:
         raise PlanRefused("unsupported tasks; " + "; ".join(problems))
 

@@ -3237,7 +3237,7 @@ def test_base_environment_plans_and_grades_retain_their_bytes(tmp_path, monkeypa
     data = read_json(docker / EXPERIMENT_FILE)
     assert data["environment"] == historical
     assert read_experiment(docker).environment.contract == 1
-    for change in ({"capabilities": sorted(historical["capabilities"])}, {"profile": "another-name"}):
+    for change in ({"capabilities": sorted(historical["capabilities"])}, {"profile": "another-name"}, {"versions": {}}):
         with pytest.raises(ValueError):
             environment.FrozenEnvironment.model_validate(historical | change)
 

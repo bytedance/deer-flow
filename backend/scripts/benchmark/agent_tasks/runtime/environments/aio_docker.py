@@ -20,6 +20,42 @@ _ROLES = {
 }
 _ID = re.compile(r"[0-9a-f]{64}")
 
+# Only trusted imports and expressions enter the program. Pins travel in argv.
+# Each tuple names the module, the version expression and a smoke check.
+_PYTHON_PROBES = {
+    "python": ("platform", "platform.python_version()", "sys.version_info.major == 3"),
+    "python.duckdb": ("duckdb", "duckdb.__version__", "duckdb.sql('select 1').fetchone() == (1,)"),
+    "python.openpyxl": ("openpyxl", "openpyxl.__version__", "openpyxl.Workbook().active is not None"),
+    "python.sqlite3": ("sqlite3", "sqlite3.sqlite_version", "sqlite3.connect(':memory:').execute('select 1').fetchone() == (1,)"),
+}
+
+
+def probe_command(profile: FrozenEnvironment) -> list[str]:
+    """One isolated process per preflight, including images with only files and shell."""
+    shell = """set -e
+echo files
+probe="${TMPDIR:-/tmp}/.dfbench-probe-$$"
+echo ok > "$probe"
+read -r value < "$probe"
+test "$value" = ok"""
+    requested = [name for name in profile.capabilities if name not in ("files", "shell")]
+    if not requested:
+        return ["bash", "-c", shell]
+
+    code = ["import json, sys", "pins = json.loads(sys.argv[1])"]
+    for name in requested:
+        module, version, smoke = _PYTHON_PROBES[name]
+        code.extend(
+            [
+                f"print({name!r}, flush=True)",
+                f"import {module}",
+                f"if {name!r} in pins and {version} != pins[{name!r}]: sys.exit(1)",
+                f"if not ({smoke}): sys.exit(1)",
+            ]
+        )
+    shell += '\necho python\nexec python -c "$1" "$2"'
+    return ["bash", "-c", shell, "probe", "\n".join(code), json.dumps(profile.versions)]
+
 
 def _docker(endpoint: str, *args: str) -> str:
     # Do not use a context from the caller's HOME for cleanup.
@@ -93,18 +129,17 @@ class AioDocker:
                 raise PlanRefused("isolated AIO needs Docker Engine 28 or newer")
             ids = {key + "_id": _docker(endpoint, "image", "inspect", "--format", "{{.Id}}", str(getattr(self.profile, key))) for key in ("image", "proxy_image")}
             frozen = FrozenEnvironment.model_validate({**self.profile.model_dump(), **ids})
-            _docker(
-                endpoint,
-                "run",
-                "--pull=never",
-                "--network=none",
-                "--rm",
-                "--entrypoint",
-                "python",
-                ids["image_id"],
-                "-c",
-                "import duckdb, openpyxl; assert (duckdb.__version__, openpyxl.__version__) == ('1.5.2','3.1.5'); assert duckdb.sql('select 1').fetchone() == (1,)",
-            )
+            entrypoint, *args = probe_command(frozen)
+            try:
+                _docker(endpoint, "run", "--pull=never", "--network=none", "--rm", "--entrypoint", entrypoint, ids["image_id"], *args)
+            except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as exc:
+                # A probe prints each capability before trying it. Never relay Docker output.
+                if isinstance(exc, subprocess.CalledProcessError) and exc.returncode == 125:
+                    raise
+                output = exc.stdout or ""
+                markers = (output.decode(errors="replace") if isinstance(output, bytes) else output).splitlines()
+                failed = next((name for name in reversed(markers) if name in frozen.capabilities or name == "python"), "shell")
+                raise PlanRefused(f"Docker preflight failed for capability {failed}") from exc
             return frozen
         except (OSError, subprocess.SubprocessError) as exc:
             raise PlanRefused(f"Docker preflight failed. Check the local engine, build {self.profile.image} and load {self.profile.proxy_image} with the pinned dependencies.") from exc

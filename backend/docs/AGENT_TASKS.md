@@ -127,6 +127,11 @@ AIO Docker with 2 CPUs and 4 GiB or 1 CPU and 2 GiB, respectively.
 Plan resolves the profile from the registry and freezes its settings and
 image IDs. Offline grading uses the archived record.
 
+A task declares its `sandbox` and optional `requires` list. For example,
+`revenue-sql` requires `python.duckdb`. Plan checks every task against the
+shared profile before preflight. AIO checks only the selected capabilities
+and exact `versions` pins in one temporary container with networking disabled.
+
 ## Trusted local source comparisons
 
 Keep the usual model, tasks and trials. Replace the lever and arms with a
