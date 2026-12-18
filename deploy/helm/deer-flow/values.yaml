@@ -580,10 +580,17 @@ config: |
     #   chunk_top_k: 8  # Optional; omit to use the server default
     #   max_chars_per_chunk: 800
     #   max_total_chars: 8000
+    # Parallel Search needs no API key; queries go to Parallel.ai over HTTPS
+    # and anonymous access is rate-limited. Swap in the DuckDuckGo entry below
+    # when the cluster should not reach Parallel.ai.
     - name: web_search
       group: web
-      use: deerflow.community.ddg_search.tools:web_search_tool
+      use: deerflow.community.parallel_search.tools:web_search_tool
       max_results: 5
+    # - name: web_search
+    #   group: web
+    #   use: deerflow.community.ddg_search.tools:web_search_tool
+    #   max_results: 5
     - name: web_fetch
       group: web
       use: deerflow.community.jina_ai.tools:web_fetch_tool
