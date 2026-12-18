@@ -50,3 +50,20 @@ def test_sanitize_anthropic_tool_list_strips_root_composition_keywords():
 def test_sanitize_anthropic_tool_list_returns_same_list_when_clean():
     tools = [{"name": "bash", "input_schema": {"type": "object", "properties": {"cmd": {"type": "string"}}}}]
     assert _sanitize_anthropic_tool_list(tools) is tools
+
+
+def test_sanitize_anthropic_tool_list_handles_tuple_tools():
+    tools = (
+        {
+            "name": "str_replace",
+            "input_schema": {
+                "type": "object",
+                "properties": {"path": {"type": "string"}},
+                "oneOf": [{"required": ["old_str"]}, {"required": ["edits"]}],
+            },
+        },
+    )
+    cleaned = _sanitize_anthropic_tool_list(tools)
+    assert isinstance(cleaned, list)
+    assert "oneOf" not in cleaned[0]["input_schema"]
+    assert "oneOf" in tools[0]["input_schema"]

@@ -54,14 +54,14 @@ OAUTH_BILLING_HEADER = os.environ.get("ANTHROPIC_BILLING_HEADER", _DEFAULT_BILLI
 _ANTHROPIC_UNSUPPORTED_ROOT_SCHEMA_KEYS = ("oneOf", "anyOf", "allOf", "not")
 
 
-def _sanitize_anthropic_tool_list(tools: list[Any]) -> list[Any]:
-    """Return a copy of *tools* with unsupported root-level schema keywords stripped.
+def _sanitize_anthropic_tool_list(tools: Any) -> list[Any]:
+    """Return a list copy of *tools* with unsupported root-level schema keywords stripped.
 
     Anthropic's Messages API rejects custom tool ``input_schema`` objects that
     declare ``oneOf``, ``anyOf``, ``allOf``, or ``not`` at the top level.
     """
     sanitized: list[Any] = []
-    changed = False
+    changed = not isinstance(tools, list)
     for tool in tools:
         if isinstance(tool, dict) and isinstance(tool.get("input_schema"), dict):
             schema = tool["input_schema"]
@@ -80,10 +80,12 @@ class GuardedChatAnthropic(ChatAnthropic):
     def bind_tools(self, tools: Any, **kwargs: Any) -> Any:
         bound = super().bind_tools(tools, **kwargs)
         bound_tools = getattr(bound, "kwargs", None)
-        if isinstance(bound_tools, dict) and isinstance(bound_tools.get("tools"), list):
-            cleaned = _sanitize_anthropic_tool_list(bound_tools["tools"])
-            if cleaned is not bound_tools["tools"]:
-                bound.kwargs = {**bound_tools, "tools": cleaned}
+        if isinstance(bound_tools, dict):
+            raw_tools = bound_tools.get("tools")
+            if isinstance(raw_tools, (list, tuple)):
+                cleaned = _sanitize_anthropic_tool_list(raw_tools)
+                if cleaned is not raw_tools:
+                    bound.kwargs = {**bound_tools, "tools": cleaned}
         return bound
 
     def _get_request_payload(
@@ -95,7 +97,7 @@ class GuardedChatAnthropic(ChatAnthropic):
     ) -> dict:
         payload = super()._get_request_payload(input_, stop=stop, **kwargs)
         tools = payload.get("tools")
-        if isinstance(tools, list):
+        if isinstance(tools, (list, tuple)):
             cleaned = _sanitize_anthropic_tool_list(tools)
             if cleaned is not tools:
                 payload["tools"] = cleaned
