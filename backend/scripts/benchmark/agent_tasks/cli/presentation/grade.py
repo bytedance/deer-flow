@@ -14,6 +14,7 @@ from .console import title
 from .formatting import fields, next_command, plain, table
 from .locations import Locations
 from .progress import Progress
+from .report import MISSING_MANIFEST, trial_member_exists
 
 
 def show_grade_progress(display: Progress, event: ProgressEvent) -> None:
@@ -74,32 +75,39 @@ def _shared_failures(summary: GradeSummary, verbose: bool) -> list[str]:
     return lines
 
 
-def _files(issue: GradeIssue, verbose: bool) -> str:
+def _candidates(issue: GradeIssue, verbose: bool) -> tuple[str, ...]:
     if "environment_reused" in issue.flags:
-        return ENVIRONMENT_FILE
+        return (ENVIRONMENT_FILE,)
     if "observations_broken" in issue.flags:
-        return f"{MANIFEST_PATH}, {SEAL_FILE}"
+        return MANIFEST_PATH, SEAL_FILE
     if "subject_mismatch" in issue.flags:
-        return SUBJECT_FILE
+        return (SUBJECT_FILE,)
     if "material_mismatch" in issue.flags:
-        return EVENTS_FILE
+        return (EVENTS_FILE,)
     if "manifest_mismatch" in issue.flags or "missing_manifest" in issue.flags:
-        return f"{USER_DATA_MANIFEST_FILE}, {USER_DATA_DIR}/"
+        return USER_DATA_MANIFEST_FILE, f"{USER_DATA_DIR}/"
     if "seal_broken" in issue.flags:
-        return f"{SEAL_FILE}, {TRIAL_FILE}"
+        return SEAL_FILE, TRIAL_FILE
     if not verbose:
-        return ""
+        return ()
     if "harness_error" in issue.flags or "harness_timeout" in issue.flags:
-        return f"{TRIAL_FILE}, {GATEWAY_LOG_FILE}"
+        return TRIAL_FILE, GATEWAY_LOG_FILE
     if "provider_error" in issue.flags:
-        return f"{GATEWAY_LOG_FILE}, {EVENTS_FILE}"
+        return GATEWAY_LOG_FILE, EVENTS_FILE
     if issue.failed_checks:
-        return f"{USER_DATA_DIR}/, {EVENTS_FILE}"
-    return f"{TRIAL_FILE}, {RUNS_FILE}, {EVENTS_FILE}"
+        return f"{USER_DATA_DIR}/", EVENTS_FILE
+    return TRIAL_FILE, RUNS_FILE, EVENTS_FILE
 
 
-def _clip(value: str) -> str:
-    return plain(value[:157] + "..." if len(value) > 160 else value)
+def _files(issue: GradeIssue, verbose: bool) -> list[str]:
+    candidates = _candidates(issue, verbose)
+    available = [name for name in candidates if trial_member_exists(Path(issue.directory), name)]
+    lines = []
+    if MANIFEST_PATH in candidates and MANIFEST_PATH not in available:
+        lines.append(f"    {MISSING_MANIFEST}")
+    if available:
+        lines.append(f"    Open  {', '.join(available)}")
+    return lines
 
 
 def _describe(issue: GradeIssue, verbose: bool) -> str:
@@ -109,15 +117,11 @@ def _describe(issue: GradeIssue, verbose: bool) -> str:
     if issue.flags:
         details.append("flags: " + ", ".join(issue.flags))
     lines = [plain("  " + "  |  ".join(details)), f"    {plain(issue.directory)}"]
-    if files := _files(issue, verbose):
-        lines.append(f"    Open  {files}")
+    lines.extend(_files(issue, verbose))
     if verbose:
+        # A probe's detail or exception may quote credentials or trial content.
         for check in issue.failed_checks:
             lines.append(f"    {plain(check.id)} ({plain(check.kind)})")
-            if check.detail:
-                lines.append(f"      Grader text  |  Detail  {_clip(check.detail)}")
-            if check.error:
-                lines.append(f"      Grader text  |  Error   {_clip(check.error)}")
     return "\n".join(lines)
 
 
@@ -148,7 +152,9 @@ def render_grade(summary: GradeSummary, verbose: bool, *, where: Locations | Non
         lines.extend(["", "Failed or unscored trials", *(_describe(issue, verbose) for issue in shown)])
         if len(shown) < len(summary.issues):
             lines.append(f"  ... and {len(summary.issues) - len(shown)} more. Use --verbose to list all.")
-    lines.extend(["", fields([("Grades", str(where.grades_file) if where is not None and where.grades_file else summary.grades_file)]), ""])
+    label = "Grades (private check details and errors)" if verbose and any(issue.failed_checks for issue in summary.issues) else "Grades"
+    grades = where.grades_file if where is not None else None
+    lines.extend(["", fields([(label, str(grades or summary.grades_file))]), ""])
     if summary.passed + summary.failed:
         command = (where or Locations(out=Path(summary.out))).report_command()
         lines.append(next_command(command) if command else "Next  No report command applies here.")

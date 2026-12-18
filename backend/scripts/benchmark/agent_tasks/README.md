@@ -129,12 +129,11 @@ failed in both arms`, across repetitions. This states a fact about both arms.
 It establishes neither a grader fault nor an effect of the setting.
 
 The summary points to the first five failed or unscored trials. Use
-`grade DIR --verbose` for every issue, the files to inspect (the receipt or
-manifest that a flag such as `environment_reused` or `observations_broken`
-refers to), clipped check diagnostics and the planned and replacement grader
-digests when they differ. The diagnostics are text that a grader wrote: they
-appear only with `--verbose`, never in `--json`, and can quote what the agent
-produced, so keep that output private.
+`grade DIR --verbose` to see every issue, failed check IDs and kinds, trial
+flags, available receipts and manifests, and the planned and replacement
+grader digests when they differ. Check details and exception messages can
+contain private data, so Grade leaves them in the `grades.jsonl` file named
+in the summary.
 Use `--tasks DIR` to supply corrected checks. Inspect any changes flagged
 beside the grader source before comparing the arms.
 

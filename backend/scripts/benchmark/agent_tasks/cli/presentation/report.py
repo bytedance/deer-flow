@@ -196,6 +196,22 @@ def _bars(paired: dict[str, Any]) -> list[str]:
     return lines
 
 
+MISSING_MANIFEST = "Observation manifest missing or unsafe"
+
+
+def trial_member_exists(directory: Path, member: str) -> bool:
+    """Only offer an existing file or directory belonging to this trial."""
+    path = directory / member
+    try:
+        root = directory.resolve(strict=True)
+        target = path.resolve(strict=True)
+        if directory.is_symlink() or not target.is_relative_to(root) or target != root / member:
+            return False
+        return target.is_dir() if member.endswith("/") else target.is_file()
+    except (OSError, RuntimeError, ValueError):
+        return False
+
+
 def _trial_location(out: Path, task_id: str, arm: str, rep: int, *, member: str = "") -> str:
     """The trial directory to open, only when it is there inside the output directory.
 
@@ -203,12 +219,15 @@ def _trial_location(out: Path, task_id: str, arm: str, rep: int, *, member: str 
     otherwise name a path anywhere on the machine.
     """
     directory = trial_dir(out, task_id, arm, rep)
-    path = directory / member
     try:
-        inside = path.resolve().is_relative_to(out.resolve() / "trials") and directory.is_dir()
+        inside = directory.resolve().is_relative_to(out.resolve() / "trials") and directory.is_dir()
     except (OSError, RuntimeError, ValueError):
         inside = False
-    return _clip(str(path), 400) if inside else "no trial directory"
+    if not inside:
+        return "no trial directory"
+    if member and not trial_member_exists(directory, member):
+        return f"{MISSING_MANIFEST}  |  {_clip(str(directory), 400)}"
+    return _clip(str(directory / member), 400)
 
 
 def _cases(out: Path, pairs: list[dict[str, Any]], heading: str, limit: int | None) -> list[str]:
