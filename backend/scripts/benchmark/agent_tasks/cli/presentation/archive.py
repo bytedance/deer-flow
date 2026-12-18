@@ -12,6 +12,7 @@ the archive accepts, or says in words why none applies.
 from __future__ import annotations
 
 import json
+import os
 import shlex
 import time
 from collections.abc import Iterator
@@ -61,6 +62,31 @@ class Step:
     command: str | None = None
 
 
+def _emit(text: str) -> bool:
+    """Print a result to stdout. False when its reader is gone: that ends the output, never the archive."""
+    try:
+        print(text, flush=True)
+    except (OSError, ValueError):
+        return False
+    return True
+
+
+def _discard(stream: Any) -> None:
+    """Point a stream whose reader is gone at the null device.
+
+    What it still holds can then be flushed when the interpreter exits, so the
+    exit status keeps reporting the stages and not the lost progress lines.
+    """
+    try:
+        null = os.open(os.devnull, os.O_WRONLY)
+        try:
+            os.dup2(null, stream.fileno())
+        finally:
+            os.close(null)
+    except (AttributeError, OSError, ValueError):
+        pass
+
+
 def _without_commands(text: str) -> str:
     """A summary of a stage that a later stage of the same pipeline followed: its next command already ran."""
     return "\n".join(line for line in text.splitlines() if not line.startswith(_COMMAND_PREFIX)).rstrip()
@@ -77,6 +103,8 @@ class ArchiveView:
         self.results: dict[str, StageResult] = {}
         self.started = time.monotonic()
         self.summaries: list[str] = []
+        # The reader of stdout went away, as in ``pipeline ... | head``: the stages go on without their summaries.
+        self.closed = False
 
     # The two callbacks that ``core.archive.Archive`` receives.
 
@@ -100,14 +128,21 @@ class ArchiveView:
         if not self.human:
             yield
             return
-        with Progress(enabled=True, first=FIRST[name]) as display:
-            self.display = display
-            self.target = self._follow(name, display)
-            try:
-                yield
-            finally:
-                self.display = None
-                self.target = None
+        display = Progress(enabled=True, first=FIRST[name])
+        shown = display.enabled
+        try:
+            with display:
+                self.display = display
+                self.target = self._follow(name, display)
+                try:
+                    yield
+                finally:
+                    self.display = None
+                    self.target = None
+        finally:
+            if shown and not display.enabled:
+                # A write to stderr failed and the display turned itself off.
+                _discard(display.stream)
 
     @staticmethod
     def _follow(name: str, display: Progress) -> ProgressCallback | None:
@@ -171,7 +206,8 @@ class ArchiveView:
         if not last:
             text = _without_commands(text)
         self.summaries.append(text)
-        print(text + "\n", flush=True)
+        if not self.closed:
+            self.closed = not _emit(text + "\n")
 
 
 # The flow block, from the archive events alone.
@@ -388,7 +424,8 @@ def present(call: Invocation, events: list[dict[str, Any]], *, machine: bool, vi
     elif not step.command and not named and failed and not any(_COMMAND_PREFIX.removeprefix("Next  ") in line for line in step.lines):
         # The step may already list each version with its own command.
         lines.append("Next  No command applies from here.")
-    print("\n".join(lines).rstrip())
+    if view is None or not view.closed:
+        _emit("\n".join(lines).rstrip())
 
 
 def archived_run_refusal(run: Path, root: Path, command: str) -> tuple[str, list[str]]:

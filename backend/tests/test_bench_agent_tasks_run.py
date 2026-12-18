@@ -10,6 +10,7 @@ only place where the grader meets evidence a real run wrote.
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 import os
@@ -4174,6 +4175,31 @@ def test_a_display_failure_changes_no_stage_of_the_archive(tmp_path: Path, monke
     assert [row["status"] for row in read_json(root / "index.json")["entries"]] == ["complete"] * 5
     assert "grade: the summary could not be shown" in terminal.err and "Grade complete" not in terminal.out
     assert "Report ready" in terminal.out and "Passed 2  |  Failed 0" in terminal.out
+
+
+@pytest.mark.parametrize("lost", ["stdout", "stderr"])
+def test_a_reader_that_goes_away_changes_no_stage_of_the_archive(tmp_path: Path, monkeypatch, capsys, lost):
+    """``pipeline ... | head -1``: the first line meets a closed pipe while the later stages are still to come."""
+    _scripted_archive(monkeypatch)
+    read, write = os.pipe()
+    os.close(read)
+    stream = os.fdopen(write, "w", encoding="utf-8")
+    monkeypatch.setattr(sys, lost, stream)
+    root = tmp_path / "archive"
+    try:
+        assert cli_main(["pipeline", "smoke", "--archive", str(root), "--batch", "smoke"]) == 0
+        assert [row["status"] for row in read_json(root / "index.json")["entries"]] == ["complete"] * 5
+        terminal = capsys.readouterr()
+        if lost == "stdout":
+            # The stages after the first lost summary still ran and showed their progress.
+            assert "Found 2 trials" in terminal.err and "Pairing the arms" in terminal.err
+        else:
+            assert "Report ready" in terminal.out and "Archive flow" in terminal.out
+            # The stream now ends in the null device, so the flush at exit cannot fail and change the exit status.
+            stream.flush()
+    finally:
+        with contextlib.suppress(OSError):
+            stream.close()
 
 
 @pytest.mark.parametrize("state", ["partial", "interrupted", "cleanup", "nothing recorded"])
