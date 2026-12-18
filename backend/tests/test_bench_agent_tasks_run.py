@@ -215,6 +215,132 @@ def test_arms_alternate_which_goes_first_between_repetitions(tmp_path: Path):
     ]
 
 
+def test_local_environment_never_invokes_docker_and_accepts_legacy_settings(tmp_path, monkeypatch):
+    from scripts.benchmark.agent_tasks.core.environment import checked_resources, load_profile
+    from scripts.benchmark.agent_tasks.runtime.environments import preflight
+    from scripts.benchmark.agent_tasks.runtime.environments.attempt import Attempt
+
+    monkeypatch.setattr(subprocess, "run", lambda *a, **kw: pytest.fail("unexpected subprocess"))
+    profile = preflight(load_profile(None))
+    first = Attempt(tmp_path, profile, {"arm": "control"})
+    assert not first.env and first.prefix is None and first.finish() is None
+    receipt = read_json(tmp_path / "environment.json")
+    assert checked_resources(profile, receipt, {"arm": "control"}) == (receipt["attempt_id"],)
+    assert "container_id" not in receipt
+
+
+def test_docker_attempt_fails_closed_on_foreign_daemon_or_generation(tmp_path, monkeypatch):
+    from scripts.benchmark.agent_tasks.core.environment import load_profile
+    from scripts.benchmark.agent_tasks.core.spec import EnvironmentSpec
+    from scripts.benchmark.agent_tasks.runtime.environments import aio_docker
+    from scripts.benchmark.agent_tasks.runtime.environments.attempt import Attempt
+
+    profile = load_profile(EnvironmentSpec(profile="data-analysis-v1")).model_copy(update={"image_id": "sha256:" + "a" * 64, "proxy_image_id": "sha256:" + "b" * 64})
+    commands = []
+    daemon = "local"
+    running = {}
+
+    def docker(endpoint, *args):
+        commands.append(args)
+        if args[0] == "info":
+            return daemon
+        if args[1] == "ls":
+            return running.get(args[0], "")
+        if args[1] == "inspect":
+            return json.dumps({"deerflow.bench_prefix": attempt.prefix, "deerflow.role": "sandbox" if args[0] == "container" else "network"})
+        assert args[1] == "rm"
+        assert args[-1] == running.pop(args[0])
+        return args[-1]
+
+    monkeypatch.setattr(aio_docker, "_endpoint", lambda: "unix:///bench.sock")
+    monkeypatch.setattr(aio_docker, "_docker", docker)
+    attempt = Attempt(tmp_path, profile, {})
+    assert attempt.env["DOCKER_HOST"] == "unix:///bench.sock"
+    running.update(container="1" * 64, network="3" * 64)
+    for foreign, recorded in [(True, "1" * 64), (False, "9" * 64)]:
+        daemon = "other" if foreign else "local"
+        with pytest.raises(ValueError):
+            aio_docker.cleanup("unix:///bench.sock", "local", attempt.prefix, {"container_id": recorded})
+        assert not any(cmd[1] == "rm" for cmd in commands)
+
+    # A process may die after resource creation but before the admission receipt.
+    assert attempt.finish() == "EnvironmentRecovery"
+    assert not running
+    assert read_json(tmp_path / "environment.json")["cleanup"] == {"status": "confirmed", "recovered": ["container_id", "network_id"]}
+    assert ("container", "rm", "--force", "1" * 64) in commands
+    assert ("network", "rm", "3" * 64) in commands
+    (tmp_path / "retry").mkdir()
+    retry = Attempt(tmp_path / "retry", profile, {})
+    assert retry.prefix != attempt.prefix
+    running["container"] = "2" * 64
+    (retry.journal / "instance.json").write_text("{", encoding="utf-8")
+    assert retry.finish() == "EnvironmentCleanupPending"
+    assert running["container"] == "2" * 64
+    running.clear()
+    (tmp_path / "missing-daemon").mkdir()
+    retry = Attempt(tmp_path / "missing-daemon", profile, {})
+    daemon = "unknown"
+    assert retry.finish() == "EnvironmentCleanupPending"
+    assert read_json(tmp_path / "missing-daemon/environment.json")["cleanup"]["status"] == "pending"
+
+
+def test_environment_cleanup_stops_scheduling_after_sealing_even_if_error_is_replaced(tmp_path, monkeypatch):
+    from scripts.benchmark.agent_tasks.runtime.environments.local import LocalFiles
+
+    def unavailable(self):
+        raise OSError("cannot verify cleanup")
+
+    _fake_assembly(monkeypatch)
+    monkeypatch.setattr(LocalFiles, "check_cleanup", unavailable)
+    monkeypatch.setattr(worker, "module_command", lambda *args: [str(tmp_path / "missing-worker")])
+    monkeypatch.setattr(process_module, "redact", lambda *args: {})
+    spec = load_experiment(resolve_experiment("smoke"))
+    with pytest.raises(ValueError, match="cleanup unconfirmed"):
+        run_experiment(spec, load_tasks(spec.tasks), out=tmp_path)
+    (bundle,) = iter_trials(tmp_path)
+    assert bundle.record.error.type == "RecordUnredactable"
+    assert read_json(bundle.directory / "environment.json")["cleanup"]["status"] == "pending"
+    _sealed(bundle.directory)
+
+
+def test_docker_admission_persists_failures_even_if_a_tool_catches_them(tmp_path, monkeypatch):
+    from scripts.benchmark.agent_tasks.runtime.environments import aio_provider
+
+    backend = object.__new__(aio_provider._TrialBackend)
+    backend.directory = tmp_path
+    monkeypatch.setattr(backend, "_restricted_resources_status", lambda sid: "compatible")
+    with pytest.raises(RuntimeError, match="adopt"):
+        backend.discover("stale")
+    assert (tmp_path / "violation").is_file()
+    monkeypatch.setattr(aio_provider, "_trial_mounts", lambda *args: {"/mnt/skills/public": (tmp_path, False)})
+    with pytest.raises(RuntimeError, match="mount"):
+        backend.create("thread", "sid", [(str(tmp_path), "/mnt/skills/public", False)], user_id="user")
+    assert not (tmp_path / "intent.json").exists()
+
+
+@pytest.mark.skipif(os.environ.get("AGENT_TASKS_TEST_DOCKER") != "1", reason="requires local Docker Engine, AIO images and pinned Skill commits")
+def test_data_dictionary_sql_in_isolated_docker(tmp_path):
+    spec = load_experiment(resolve_experiment("data-dictionary-sql"))
+    assert spec.model["use"] == SCRIPTED_MODEL_USE
+    records = run_experiment(spec, load_tasks(spec.tasks), out=tmp_path)
+    assert [r.status for r in records] == ["completed"] * 4
+    receipts = []
+    for record in records:
+        directory = trial_dir(tmp_path, record.task_id, record.arm, record.rep)
+        receipt = read_json(directory / "environment.json")
+        assert receipt["isolation_verified"] and receipt["cleanup"] == {"status": "confirmed", "recovered": []}
+        receipts.append(receipt)
+        rows = read_json(directory / "user-data/outputs/revenue.json")
+        assert [(row["order_id"], row["net_cny"], row["revenue_cny"]) for row in rows] == [("A002", 192, 336), ("A003", 144, 336)]
+        events = [json.loads(line) for line in (directory / EVENTS_FILE).read_text().splitlines()]
+        shell = [event["content"] for event in events if event["event_type"] == "llm.tool.result" and event["content"]["name"] == "bash"]
+        assert len(shell) == 2 and "Rows: 3" in shell[0]["content"] and "revenue.json (2 rows)" in shell[1]["content"]
+    for key in ("attempt_id", "container_id", "proxy_id", "network_id", "egress_id"):
+        assert len({receipt[key] for receipt in receipts}) == 4
+    assert all(grade.passed for grade in grade_output(tmp_path))
+    assert build_report(tmp_path)["paired"]["pairs"] == 2
+
+
 def test_plan_refuses_unsupported_tasks_and_stray_differences(tmp_path: Path):
     autonomous = load_task(_write_task(tmp_path, "auto", interaction="autonomous"))
     docker = load_task(_write_task(tmp_path, "shell", sandbox="docker"))

@@ -1,0 +1,4 @@
+# CPython 3.10 on Linux arm64 / amd64. openpyxl 3.1.5 is in the base image.
+duckdb==1.5.2 \
+  --hash=sha256:8dbd7e31e5dc157bfe8803fa7d2652336265c6c19926c5a4a9b40f8222868d08 \
+  --hash=sha256:a9cd5e71702d446613750405cde03f66ed268f4c321da071b0472759dad19536

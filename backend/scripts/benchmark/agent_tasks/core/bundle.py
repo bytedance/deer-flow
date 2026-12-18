@@ -10,6 +10,7 @@ directory can be graded again without a model call.
       arms/<arm>/arm.json                ArmRecord
       trials/<task>/<arm>/<rep>/
         trial.json                       TrialRecord
+        environment.json                 Runtime identity and cleanup receipt
         runs.json                        Gateway run records, one per turn
         events.jsonl                     raw run events, ascending ``seq``
         state.json                       final thread state (optional)
@@ -57,6 +58,7 @@ from typing import Any, Literal
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
 
 from .comparison import validate_design
+from .environment import FrozenEnvironment, validate_binding
 from .evidence import MANIFEST_PATH, OBSERVATIONS_DIR, EvidencePlan, EvidenceReader, TrialIdentity, verify_manifest
 from .materials import FrozenMaterials, PreparedArm, SkillTree
 from .materials.harness import SUBJECT_FILE, Identity, Receipt
@@ -83,7 +85,8 @@ REPORT_MD_FILE = "report.md"
 # The files of a trial directory that a grader reads, and so the files a seal
 # covers. ``user-data/`` is covered through its manifest.
 SCRIPT_PROGRESS_FILE = "script-progress.jsonl"
-SEALED_FILES = (TURN_FILE, MANIFEST_PATH, SCRIPT_PROGRESS_FILE, SUBJECT_FILE, TRIAL_FILE, RUNS_FILE, EVENTS_FILE, STATE_FILE, USER_DATA_MANIFEST_FILE, GATEWAY_LOG_FILE)
+ENVIRONMENT_FILE = "environment.json"
+SEALED_FILES = (ENVIRONMENT_FILE, TURN_FILE, MANIFEST_PATH, SCRIPT_PROGRESS_FILE, SUBJECT_FILE, TRIAL_FILE, RUNS_FILE, EVENTS_FILE, STATE_FILE, USER_DATA_MANIFEST_FILE, GATEWAY_LOG_FILE)
 
 # The agent sees the thread's user data below this prefix.
 VIRTUAL_USER_DATA = "/mnt/user-data"
@@ -223,6 +226,7 @@ class ExperimentRecord(_Record):
     started_at: str
 
     batch: Literal["smoke", "pilot", "formal"] | None = Field(default=None, exclude_if=lambda value: value is None)
+    environment: FrozenEnvironment | None = Field(default=None, exclude_if=lambda v: v is None)
     evidence_plan: EvidencePlan | None = Field(default=None, exclude_if=lambda v: v is None)
     materials: dict[str, tuple[SkillTree, ...]] = Field(default_factory=dict, exclude_if=lambda v: not v)
     subjects: dict[str, Identity] = Field(default_factory=dict, exclude_if=lambda v: not v)
@@ -241,6 +245,7 @@ class ExperimentRecord(_Record):
 
     @model_validator(mode="after")
     def complete_design(self) -> ExperimentRecord:
+        validate_binding(self.spec, self.environment)
         if self.comparison is not None:
             if self.comparison.order != trial_order(list(self.tasks), self.trials):
                 raise ValueError("the paired order does not match the tasks and repetitions")

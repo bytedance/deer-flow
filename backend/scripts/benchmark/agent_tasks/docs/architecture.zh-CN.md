@@ -1,6 +1,6 @@
 # Agent Tasks 架构设计 v2
 
-[分阶段改造与验收计划](./implementation-plan.zh-CN.md)
+[分阶段改造与验收计划](./implementation-plan.zh-CN.md) · [Agent Environment 实现与验收](./environments.zh-CN.md)
 
 2026-12-17 · 设计提案 · 代码基线 `09c7064baa9815e79034a782117aa97be026fe63`
 

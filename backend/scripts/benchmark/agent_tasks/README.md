@@ -591,8 +591,9 @@ signature remains unverified.
 
 ## Limits of this version
 
-- The sandbox is the local one, so tasks have file tools and no shell. Tasks
-  with `sandbox: docker` or `interaction: autonomous` are refused.
+- The default profile provides file tools. See [Agent environments](docs/environments.zh-CN.md)
+  for the opt-in AIO Docker profile, offline SQL regression and isolation checks.
+  The runner still refuses `interaction: autonomous`.
 - `budget.max_tokens` is checked after the trial, not enforced during it, and
   there is no spend cap. Watch a live run.
 - The three original artifact deliveries use synthetic inputs and may

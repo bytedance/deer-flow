@@ -1,0 +1,4 @@
+profile: local-files-v1
+provider: local
+network: none
+capabilities: [files]

@@ -8,8 +8,8 @@ the factory finishes the descriptor, so no model is called and nothing touches
 the network. ``plan`` refuses when:
 
 - a task needs a scenario this batch does not support (``interaction:
-  autonomous`` needs the internal-caller token; ``sandbox: docker`` needs a
-  shell this host does not have);
+  autonomous`` needs the internal-caller token; ``sandbox: docker`` needs an
+  explicit Docker environment);
 - a task or arm patch sets a runner-owned setting (``config.RUNNER_OWNED``),
   names a class outside ``config.ALLOWED_USE``, or sets a top-level key that
   is not a field of ``AppConfig``;
@@ -57,9 +57,11 @@ from .config import (
     BACKEND_DIR,
     check_redactable,
     env_references,
+    environment_owned,
     foreign_uses,
     is_scripted,
     merged_models,
+    merged_settings,
     model_identity,
     owned_reason,
     redact_tree,
@@ -70,6 +72,7 @@ from .config import (
     trial_context,
     values_in_files,
 )
+from .environment import FrozenEnvironment, load_profile
 from .evidence import EvidencePlan, EvidenceRequirement, native_providers, resolve_evidence
 from .interventions.base import check_lever, resolve_intervention
 from .interventions.config.rules import changed_paths as changed_paths
@@ -78,7 +81,7 @@ from .interventions.config.rules import patch_difference as patch_difference
 from .materials import FrozenMaterials, harness
 from .materials.git import tree
 from .progress import ProgressCallback, emit
-from .spec import SCRIPTS_DIR, ExperimentSpec, TaskSpec, require_unique_tasks, script_path, seed_name_problems, stage_task, task_grader_digest, task_input_digest
+from .spec import SCRIPTS_DIR, EnvironmentSpec, ExperimentSpec, TaskSpec, require_unique_tasks, script_path, seed_name_problems, stage_task, task_grader_digest, task_input_digest
 from .turns import schedule
 
 # Words in a key name that mark a credential. A string under such a key, or
@@ -224,6 +227,7 @@ def check_patches(spec: ExperimentSpec, tasks: list[TaskSpec]) -> None:
     unknown: list[str] = []
     classes: list[str] = []
     for where, patch in patches:
+        owned.extend(f"{where}.{key} (runner-owned by the Docker environment)" for key in environment_owned(spec) if key in patch)
         for path in leaf_paths(patch):
             hit = owned_reason(path)
             if hit is not None:
@@ -279,14 +283,15 @@ def require_new_output(out: Path) -> None:
         raise PlanRefused(f"{out} {reason}. The output directory must be new or empty. Choose another path with --out.")
 
 
-def check_supported(tasks: list[TaskSpec]) -> None:
+def check_supported(tasks: list[TaskSpec], environment: EnvironmentSpec | None = None) -> None:
     autonomous = [task.id for task in tasks if task.interaction == "autonomous"]
-    docker = [task.id for task in tasks if task.sandbox == "docker"]
+    required = environment.sandbox if environment else "local"
+    incompatible = [f"{task.sandbox} ({task.id})" for task in tasks if task.sandbox != required]
     problems = []
     if autonomous:
         problems.append(f"interaction 'autonomous' needs the internal-caller token, which this runner does not hold: {', '.join(autonomous)}")
-    if docker:
-        problems.append(f"sandbox 'docker' needs a shell sandbox, which this runner does not provide: {', '.join(docker)}")
+    if incompatible:
+        problems.append(f"the selected environment requires sandbox: {required}, incompatible tasks: {', '.join(incompatible)}")
     if problems:
         raise PlanRefused("unsupported tasks; " + "; ".join(problems))
 
@@ -396,7 +401,11 @@ def git_provenance(root: Path = BACKEND_DIR) -> tuple[str | None, str | None]:
 
 def trial_references(spec: ExperimentSpec, tasks: list[TaskSpec]) -> set[str]:
     """Every ``$NAME`` a trial config of this experiment refers to."""
-    return set().union(*(env_references(trial_config(spec, task, spec.arms[arm], Path("home"))) for task in tasks for arm in spec.arms))
+    references = set().union(*(env_references(merged_settings(spec, task, spec.arms[arm], Path("home"))) for task in tasks for arm in spec.arms))
+    reserved = {"AGENT_TASKS_CONTAINER_PREFIX", "AGENT_TASKS_ENV_DIR", "AGENT_TASKS_PREVIEW"}
+    if references & reserved or any(name.startswith(("DOCKER_", "DEER_FLOW_SANDBOX_")) for name in references):
+        raise PlanRefused("experiment references a runner environment variable")
+    return references
 
 
 def check_experiment(spec: ExperimentSpec, tasks: list[TaskSpec], *, require_scripted: bool = False) -> dict[str, str]:
@@ -412,7 +421,7 @@ def check_experiment(spec: ExperimentSpec, tasks: list[TaskSpec], *, require_scr
         if providers:
             raise ValueError(f"these models call a provider; pass live=True (--live) to allow that: {', '.join(providers)}")
     check_credentials(spec, tasks)
-    check_supported(tasks)
+    check_supported(tasks, spec.environment)
     check_seed_names(tasks)
     check_lever(spec)
     values = referenced_values(trial_references(spec, tasks))
@@ -504,11 +513,25 @@ def plan_evidence(spec: ExperimentSpec, tasks: list[TaskSpec]) -> EvidencePlan:
     return plan
 
 
+def freeze_environment(spec: ExperimentSpec) -> FrozenEnvironment:
+    """Resolve once for all arms. Only the physical image IDs may come from preflight."""
+    from ..runtime.environments import preflight
+
+    selected = load_profile(spec.environment)
+    environment = preflight(selected)
+    environment.require_resolved()
+    if environment.model_copy(update={"image_id": None, "proxy_image_id": None}) != selected:
+        raise PlanRefused("environment preflight changed the selected profile")
+    return environment
+
+
 def plan_claimed(spec: ExperimentSpec, tasks: list[TaskSpec], *, out: Path | None, scripts_dir: Path | None = None, progress: ProgressCallback | None = None) -> ExperimentRecord:
     """``plan_experiment`` for a caller that has run ``check_experiment`` and ``check_scripts`` and holds ``out``."""
     evidence = plan_evidence(spec, tasks)
     started_at = datetime.now(UTC).isoformat()
-    from ..runtime import assembly
+    from ..runtime import assembly, environments
+
+    environment = freeze_environment(spec)
 
     scripts_dir = Path(scripts_dir or SCRIPTS_DIR).absolute()
     references = trial_references(spec, tasks)
@@ -537,10 +560,14 @@ def plan_claimed(spec: ExperimentSpec, tasks: list[TaskSpec], *, out: Path | Non
             work = Path(scratch) / "assembly" / task.id / arm
             home = work / "home"
             settings = prepared[arm].settings
+            prefix = environments.new_prefix() if environment.provider == "aio-docker" else None
+            settings_config = trial_config(spec, task, settings, home, environment=environment, container_prefix=prefix)
             assemblies[arm][task.id] = assembly.assemble_in_subprocess(
                 work,
-                config.observer_config(trial_config(spec, task, settings, home), evidence),
+                config.observer_config(settings_config, evidence),
                 trial_context(task, settings),
+                environment=environment,
+                container_prefix=prefix,
                 text=task.turn_texts[0],
                 redact_names=sorted(references),
                 recursion_limit=trial_budget(spec, task).max_steps,
@@ -591,6 +618,7 @@ def plan_claimed(spec: ExperimentSpec, tasks: list[TaskSpec], *, out: Path | Non
         subjects=bindings.subjects,
         materials=bindings.materials,
         evidence_plan=evidence if evidence.entries else None,
+        environment=environment,
         previews=bindings.previews,
         scripts=scripts,
         fingerprints={arm: {task_id: item["fingerprint"] for task_id, item in by_task.items()} for arm, by_task in assemblies.items()},
@@ -632,6 +660,8 @@ def check_frozen_plan(out: Path, record: ExperimentRecord, spec: ExperimentSpec,
     if not record.batch or not record.comparison or spec.model_dump(mode="json") != record.spec or list(record.tasks) != [t.id for t in tasks]:
         raise PlanRefused("definition or selection drift")
     check_experiment(spec, tasks, require_scripted=not live)
+    if (record.environment is not None or spec.environment is not None) and freeze_environment(spec) != record.environment:
+        raise PlanRefused("environment drift")
     check_scripts(spec, tasks, SCRIPTS_DIR)
     resolved = plan_evidence(spec, tasks)
     if resolved != (record.evidence_plan or EvidencePlan()):

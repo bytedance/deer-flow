@@ -68,10 +68,14 @@ def check_launch(root: Path) -> None:
 
 
 def settings_digest(directory: Path) -> str:
-    """Hash references before expansion. Normalize only the two runner-owned home paths."""
+    """Hash references before expansion. Check and normalize only runner-owned, attempt-specific values."""
     home = directory / HOME_DIR
     config = yaml.safe_load((home / "config.yaml").read_bytes())
     context = json.loads((directory / INPUT_FILE).read_bytes())["context"]
+    if prefix := os.environ.get("AGENT_TASKS_CONTAINER_PREFIX"):
+        if config["sandbox"].get("container_prefix") != prefix:
+            raise ValueError("source run changed its pinned Docker prefix")
+        config["sandbox"]["container_prefix"] = "<attempt>"
     for section, key, part in [("database", "sqlite_dir", "db"), ("skills", "path", "skills")]:
         if config[section][key] != str(home / part):
             raise ValueError("source run changed a pinned home path")

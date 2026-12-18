@@ -154,7 +154,7 @@ class TaskSpec(_Model):
     # The scenario's interaction mode. ``autonomous`` runs without a person to
     # answer a clarification request.
     interaction: Literal["interactive", "autonomous"] = "interactive"
-    # ``docker`` marks a task that needs a shell. A host without Docker skips it.
+    # The selected environment must satisfy this task's sandbox requirement.
     sandbox: Literal["local", "docker"] = "local"
     # One user message per turn. A later turn starts after the earlier run ends.
     turns: list[str | Turn] = Field(min_length=1)
@@ -375,11 +375,24 @@ class ArmSpec(_Model):
     context: dict[str, Any] = Field(default_factory=dict)
 
 
+class EnvironmentSpec(_Model):
+    """Select a runner-owned profile shared by both arms."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    profile: Literal["local-files-v1", "data-analysis-v1"]
+
+    @property
+    def sandbox(self) -> Literal["local", "docker"]:
+        return "docker" if self.profile == "data-analysis-v1" else "local"
+
+
 class ExperimentSpec(_Model):
     name: str = Field(min_length=1, pattern=r"^[a-z0-9][a-z0-9-]*$")
     description: str = ""
     # A config path, context key or the kind of material being compared.
     declared_lever: str = Field(min_length=1)
+    environment: EnvironmentSpec | None = Field(default=None, exclude_if=lambda v: v is None)
     evidence: EvidenceRequests | None = Field(default=None, exclude_if=lambda v: v is None)
     subject: Subject | None = Field(default=None, exclude_if=lambda v: v is None)
     intervention: Annotated[SourcePatchSpec | SkillContentSpec, Field(discriminator="type")] | None = Field(default=None, exclude_if=lambda v: v is None)

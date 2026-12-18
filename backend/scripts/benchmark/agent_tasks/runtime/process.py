@@ -53,6 +53,7 @@ from ..core.progress import Phase, ProgressCallback, emit
 from ..core.spec import ExperimentSpec, TaskSpec
 from ..core.turns import schedule, verify_turns
 from . import collector, worker
+from .environments.attempt import Attempt
 from .scripted_model import SCRIPT_ENV
 from .worker import HOME_DIR, INPUT_FILE, PROGRESS_FILE, now_utc
 
@@ -149,7 +150,10 @@ def run_trial(
     home = directory / HOME_DIR
     evidence = experiment.evidence_plan or EvidencePlan()
     prepared = experiment.prepared_arms(out, spec)[arm]
-    config = observer_config(trial_config(spec, task, prepared.settings, home), evidence)
+    identity = {"experiment": spec.name, "execution_id": experiment.execution_id, "task_id": task.id, "arm": arm, "rep": rep}
+    attempt = Attempt(directory, experiment.environment, identity) if experiment.environment else None
+    prefix = attempt.prefix if attempt else None
+    config = observer_config(trial_config(spec, task, prepared.settings, home, environment=experiment.environment, container_prefix=prefix), evidence)
     paths = prepare_home(home, config)
     source = prepared.install(home)
     references = env_references(config)
@@ -178,6 +182,7 @@ def run_trial(
             "context": context,
             "turns": task.turn_texts,
             **({"turn_plan": [step.model_dump(mode="json") for step in steps], "materials": str((task.root / "materials").absolute())} if steps else {}),
+            **({"environment": experiment.environment.model_dump(mode="json"), "container_prefix": prefix} if experiment.environment else {}),
             "seed_uploads": [str(path) for path in task.seed_uploads()],
             "planned_fingerprint": planned_fingerprint,
             "redact_names": names,
@@ -186,6 +191,8 @@ def run_trial(
         },
     )
     env = isolated_env(paths, references=references, extra={**({SCRIPT_ENV: str(script)} if script else {}), **(extra_env or {})})
+    if attempt:
+        env.update(attempt.env)
     if source:
         worker.launch_subject(env, *source)
     observer_environment(env, evidence)
@@ -222,7 +229,7 @@ def run_trial(
         # The code the process exited with on its own; ``None`` when it never ran or the parent killed it.
         exit_code = returncode if not_started is None and not killed and not interrupted else None
         notes = _clear_foreign_files(directory)
-        identity = {"experiment": spec.name, "execution_id": experiment.execution_id, "task_id": task.id, "arm": arm, "rep": rep}
+        environment_error = attempt.finish() if attempt else None
         record: TrialRecord | None = None
         if exit_code is not None:
             accepted, note = _child_record(directory / TRIAL_FILE, identity)
@@ -273,8 +280,17 @@ def run_trial(
         elif notes:
             _append_log(log_path, f"agent-tasks: {'; '.join(notes)}")
         record = record.model_copy(update={"execution_id": experiment.execution_id, "exit_code": exit_code})
+        if environment_error:
+            message = f"{environment_error} (see environment.json and gateway.log)"
+            if record.error:
+                message += f" after {record.error.type}: {record.error.message}"
+            record = record.model_copy(update={"status": "harness_error", "error": TrialError(phase="collect", type=environment_error, message=message)})
         record = _finish(out, directory, values, record)
         interrupts.notify("trial_finished", record=record)
+        # A second failure (e.g. redaction) may have replaced the visible error.
+        # A pending cleanup must still stop scheduling after preserving this trial.
+        if environment_error == "EnvironmentCleanupPending":
+            raise ValueError("environment cleanup unconfirmed, stopping before the next trial")
     return record
 
 

@@ -1,0 +1,16 @@
+"""Runtime contract for a reviewed profile. Each adapter belongs to a single attempt."""
+
+from __future__ import annotations
+
+from pathlib import Path
+from typing import Any, Protocol
+
+from ...core.environment import FrozenEnvironment
+
+
+class EnvironmentAdapter(Protocol):
+    def preflight(self) -> FrozenEnvironment: ...
+    def worker_env(self, prefix: str | None) -> dict[str, str]: ...
+    def bind(self, journal: Path, attempt_id: str) -> tuple[dict[str, str], dict[str, str]]: ...
+    def inspect(self) -> dict[str, Any]: ...
+    def check_cleanup(self) -> list[str]: ...

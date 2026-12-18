@@ -38,7 +38,7 @@ from .bundle import (
     write_text_atomic,
 )
 from .comparison import pair_reason
-from .config import model_info
+from .config import SCRIPTED_MODEL_USE, model_info
 from .evidence import read_manifest
 from .metrics import valid_cache_read
 from .progress import ProgressCallback, emit
@@ -698,6 +698,14 @@ def render_markdown(report: dict[str, Any]) -> str:
     lines.append(f"# Agent Task Eval Report: {name}")
     lines.append("")
     lines.append(f"- **Declared lever**: `{lever}`")
+    environment = exp.get("environment")
+    if environment:
+        lines.append(f"- **Agent environment** `{environment['profile']}` (`{environment['provider']}`)")
+        if environment.get("image_id"):
+            lines.append(f"- **Agent image** `{environment['image_id']}`")
+            lines.append(f"- **Network** `{environment['network']}` · **Proxy image** `{environment['proxy_image_id']}`")
+        if (exp.get("model") or {}).get("use") == SCRIPTED_MODEL_USE:
+            lines.append("- **Scripted run** Tool calls were prescribed. Scores only verify execution and artifacts.")
     comparison = exp.get("comparison") or {}
     if comparison and (exp.get("subjects") or exp.get("materials")):
         lines.append("- **Changed files** " + ", ".join(f"`{path}`" for path in comparison["differences"]))

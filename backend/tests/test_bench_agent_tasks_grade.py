@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import py_compile
@@ -25,6 +26,7 @@ from scripts.benchmark.agent_tasks import cli
 from scripts.benchmark.agent_tasks.core import evidence, grade_experiment, synthetic
 from scripts.benchmark.agent_tasks.core import grade as grade_module
 from scripts.benchmark.agent_tasks.core.bundle import (
+    ENVIRONMENT_FILE,
     EVENTS_FILE,
     EXPERIMENT_FILE,
     GRADES_FILE,
@@ -3156,6 +3158,93 @@ def test_g7_strict_json_csv_and_absurd_values_are_wrong_answers_not_eval_errors(
 
 # Round 5. Exercise the same files that the CLI reads, including seals on planned trials.
 SALES = "deliver-csv-summary"
+
+
+def _sealed_docker_pair(out: Path) -> tuple[Path, Path]:
+    """Synthetic resources for real task outputs. Grade must not need a live daemon."""
+    from scripts.benchmark.agent_tasks.core.environment import load_profile
+    from scripts.benchmark.agent_tasks.core.spec import EnvironmentSpec
+
+    task = load_tasks(["revenue-sql"])[0]
+    plan = synthetic.write_plan(out, [task])
+    selection = EnvironmentSpec(profile="data-analysis-v1")
+    plan.spec["environment"] = selection.model_dump()
+    plan.spec_sha256 = hashlib.sha256(json.dumps(plan.spec, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+    plan.environment = load_profile(selection).model_copy(update={"image_id": "sha256:" + "a" * 64, "proxy_image_id": "sha256:" + "b" * 64})
+    write_json(out / EXPERIMENT_FILE, plan)
+    events = synthetic.delivery_events(task.turns[0], ["outputs/answer.sql", "outputs/revenue.json"])
+    directories = []
+    for order, arm in enumerate(("control", "treatment")):
+        directory = synthetic.write_trial(out, task_id=task.id, arm=arm, order=order, events=events, user_data=task.reference_dir, seal=False)
+        attempt = f"{order + 1:032x}"
+        receipt = {
+            "experiment": plan.name,
+            "execution_id": plan.execution_id,
+            "task_id": task.id,
+            "arm": arm,
+            "rep": 1,
+            "attempt_id": attempt,
+            "prefix": "dfbench" + attempt,
+            "daemon_id": "synthetic",
+            "isolation_verified": True,
+            "cleanup": {"status": "confirmed", "recovered": []},
+            **plan.environment.model_dump(include={"profile", "provider", "network", "cpus", "memory", "image_id", "proxy_image_id"}),
+            **{key: f"{order + 1}{index:063x}" for index, key in enumerate(("container_id", "proxy_id", "network_id", "egress_id"))},
+        }
+        write_json(directory / ENVIRONMENT_FILE, receipt)
+        seal_trial(out, directory)
+        directories.append(directory)
+    return directories[0], directories[1]
+
+
+def test_environment_receipts_are_required_only_for_plans_that_freeze_them(tmp_path: Path):
+    legacy = _make_valid_planned_output(tmp_path / "legacy")
+    assert "environment" not in read_json(legacy / EXPERIMENT_FILE)
+    current = tmp_path / "current"
+    control, _ = _sealed_docker_pair(current)
+    for out in (legacy, current):
+        assert [g.passed for g in grade_output(out)] == [True, True]
+        assert build_report(out)["paired"]["pairs"] == 1
+    (control / ENVIRONMENT_FILE).unlink()
+    seal_trial(current, control)
+    bad, peer = grade_output(current)
+    assert bad.triage == "eval_error" and bad.passed is None and not bad.checks and peer.passed is True
+    assert build_report(current)["paired"]["pairs"] == 0
+
+
+@pytest.mark.parametrize("resource", ["container_id", "proxy_id", "network_id", "egress_id"])
+def test_environment_reuse_excludes_both_arms(tmp_path: Path, resource: str):
+    first, second = _sealed_docker_pair(tmp_path)
+    receipt = second / ENVIRONMENT_FILE
+    write_json(receipt, read_json(receipt) | {resource: read_json(first / ENVIRONMENT_FILE)[resource]})
+    seal_trial(tmp_path, second)
+    grades = grade_output(tmp_path)
+    assert grades == read_grades(tmp_path) and {g.arm for g in grades} == {"control", "treatment"}
+    assert all(g.triage == "eval_error" and g.passed is None and "environment_reused" in g.flags for g in grades)
+    assert build_report(tmp_path)["paired"]["pairs"] == 0
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"cleanup": {"status": "pending"}},
+        {"cleanup": {"status": "confirmed", "recovered": ["container_id"]}},
+        {"image_id": "sha256:" + "c" * 64},
+        {"proxy_image_id": "sha256:" + "c" * 64},
+        {"arm": "treatment"},
+    ],
+)
+def test_environment_tampering_and_sealed_invalid_receipts_fail_before_scoring(tmp_path: Path, change: dict):
+    control, _ = _sealed_docker_pair(tmp_path)
+    path = control / ENVIRONMENT_FILE
+    write_json(path, read_json(path) | change)
+    bad, peer = grade_output(tmp_path)
+    assert "seal_broken" in bad.flags and ENVIRONMENT_FILE in bad.triage_reason and bad.passed is None and peer.passed is True
+    # Independently verify the semantic gate on a receipt produced before sealing.
+    seal_trial(tmp_path, control)
+    bad, peer = grade_output(tmp_path)
+    assert "seal_broken" not in bad.flags and bad.triage == "eval_error" and bad.passed is None and not bad.checks
+    assert peer.passed is True and build_report(tmp_path)["paired"]["pairs"] == 0
 
 
 @pytest.mark.parametrize("damage", ["foreign", "record", "events", "plan", "missing", "link", "no_plan"])

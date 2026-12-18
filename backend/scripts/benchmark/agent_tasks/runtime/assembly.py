@@ -17,7 +17,8 @@ from ..core.bundle import (
     read_json,
     write_json,
 )
-from ..core.config import env_references, isolated_env, observer_environment, prepare_home, redact, redact_text, redaction_values
+from ..core.config import PINS, docker_pins, env_references, isolated_env, observer_environment, prepare_home, redact, redact_text, redaction_values
+from ..core.environment import FrozenEnvironment
 from ..core.evidence import EvidencePlan
 from ..core.materials import PreparedArm
 from ..core.materials.harness import Identity, Receipt, validate_receipt
@@ -160,9 +161,10 @@ _LOADED_PINS: dict[str, Any] = {
 }
 
 
-def check_pins() -> None:
+def check_pins(environment: FrozenEnvironment | None = None, container_prefix: str | None = None) -> None:
     """Raise when the configuration the Gateway loaded differs from a pin in ``_LOADED_PINS``."""
     from deerflow.config.app_config import get_app_config
+    from deerflow.config.sandbox_config import SandboxConfig
 
     config: Any = get_app_config()
     wrong = []
@@ -172,6 +174,15 @@ def check_pins() -> None:
             value = getattr(value, key)
         if value != expected:
             wrong.append(f"{dotted}={value!r} (pinned {expected!r})")
+    pins = docker_pins(environment, container_prefix) if environment and environment.provider == "aio-docker" else PINS
+    if config.sandbox != SandboxConfig.model_validate(pins["sandbox"]):
+        wrong.append("sandbox")
+    if environment and environment.provider == "aio-docker":
+        for name in ("tools", "tool_groups"):
+            if [entry.model_dump(exclude_unset=True) for entry in getattr(config, name)] != pins[name]:
+                wrong.append(name)
+        if config.skills.container_path != pins["skills"]["container_path"]:
+            wrong.append("skills.container_path")
     if wrong:
         raise RuntimeError(f"the Gateway did not load the runner's pins: {', '.join(wrong)}")
 
@@ -220,6 +231,8 @@ def assemble_main(directory: Path) -> int:
     from app.gateway.app import create_app
 
     with TestClient(create_app()) as client:
+        environment = FrozenEnvironment.model_validate(inputs["environment"]) if "environment" in inputs else None
+        check_pins(environment, inputs.get("container_prefix"))
         gateway = Gateway(client)
         gateway.login()
         thread_id = gateway.create_thread()
@@ -232,6 +245,8 @@ def assemble_main(directory: Path) -> int:
     if record.get("llm_call_count"):
         raise RuntimeError(f"the plan run reached the model ({record['llm_call_count']} calls)")
     raw = descriptor_dict(descriptors[0])
+    if environment and environment.provider == "aio-docker" and not any(tool["name"] == "bash" for tool in raw["tools"]):
+        raise RuntimeError("the Docker environment requires the bash tool on the lead agent")
     descriptor = redact(raw, values)
     # The resolved descriptor, salted with a value only the plan process holds, so ``plan`` can tell two names for one value from two values.
     salt = os.environ.get(COMPARE_SALT_ENV, "")
@@ -255,6 +270,8 @@ def assemble_in_subprocess(
     salt: str | None = None,
     prepared: PreparedArm | None = None,
     evidence: EvidencePlan | None = None,
+    environment: FrozenEnvironment | None = None,
+    container_prefix: str | None = None,
 ) -> dict[str, Any]:
     """Assemble one arm in a fresh process whose home is ``directory/home``.
 
@@ -270,6 +287,14 @@ def assemble_in_subprocess(
     names = sorted(env_references(config) | set(redact_names or ()))
     env = isolated_env(paths, references=env_references(config), extra={COMPARE_SALT_ENV: salt} if salt else None)
     inputs = {"context": context, "text": text, "timeout": timeout, "redact_names": names, "recursion_limit": recursion_limit}
+    if environment:
+        from .environments import worker_env
+
+        env.update(worker_env(environment, container_prefix))
+        if environment.provider == "aio-docker":
+            env["AGENT_TASKS_ENV_DIR"] = str(directory)
+            env["AGENT_TASKS_PREVIEW"] = "1"
+        inputs.update(environment=environment.model_dump(mode="json"), container_prefix=container_prefix)
     if source:
         worker.launch_subject(env, *source)
         inputs.update(source=str(source[0]), identity=source[1].model_dump(mode="json"))

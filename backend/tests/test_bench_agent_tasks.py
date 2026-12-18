@@ -84,7 +84,7 @@ def test_imports_follow_the_execution_layers_even_inside_functions():
     package = "scripts.benchmark.agent_tasks"
     # The declared-evidence modules are contracts too: plan resolves them, the
     # worker's collector writes them and grade reads them.
-    contracts = {"core.turns", "core.spec", "core.comparison", "core.materials", "core.config", "core.bundle", "core.progress"}
+    contracts = {"core.turns", "core.spec", "core.environment", "core.comparison", "core.materials", "core.config", "core.bundle", "core.progress"}
     contracts |= {f"core.materials.{name}" for name in ("prepared", "git", "harness", "skill")}
     contracts |= {f"core.evidence.{name}" for name in ("contract", "records", "resolve", "manifest", "reader")} | {"core.evidence"}
     # Only pure per-kind packages and rules belong to the archive contract.
@@ -254,6 +254,77 @@ def test_a_task_listed_twice_is_refused():
     task = load_tasks(["deliver-csv-summary"])[0]
     with pytest.raises(ValueError, match="more than once: deliver-csv-summary"):
         require_unique_tasks([task, task.model_copy()])
+
+
+def test_environment_selector_cannot_inject_execution_settings(tmp_path: Path):
+    from scripts.benchmark.agent_tasks.core import plan
+    from scripts.benchmark.agent_tasks.core.config import trial_config
+    from scripts.benchmark.agent_tasks.core.environment import load_profile
+
+    local = ExperimentSpec.model_validate(EXPERIMENT)
+    assert "environment" not in local.model_dump() and load_profile(local.environment).provider == "local"
+    for invalid in ({"profile": "../bad"}, {"profile": "custom"}, {"profile": "data-analysis-v1", "image": "other"}):
+        with pytest.raises(ValidationError):
+            ExperimentSpec.model_validate(EXPERIMENT | {"environment": invalid})
+    task = load_tasks(["deliver-csv-summary"])[0]
+    docker = ExperimentSpec.model_validate(EXPERIMENT | {"environment": {"profile": "data-analysis-v1"}})
+    with pytest.raises(plan.PlanRefused, match="sandbox: docker"):
+        plan.check_experiment(docker, [task])
+    task.sandbox = "docker"
+    with pytest.raises(plan.PlanRefused, match="docker"):
+        plan.check_experiment(local, [task])
+    with pytest.raises(ValueError, match="frozen environment"):
+        trial_config(docker, task, docker.arms["control"], tmp_path)
+    for patch in ({"sandbox": {"image": "other"}}, {"tools": []}, {"tool_groups": []}, {"skills": {"container_path": "/other"}}):
+        task.config = patch
+        with pytest.raises(plan.PlanRefused, match="runner-owned"):
+            plan.check_experiment(docker, [task])
+        with pytest.raises(ValueError):
+            trial_config(docker, task, docker.arms["control"], tmp_path)
+
+
+def test_docker_plan_binds_images_across_arms_and_rejects_drift(tmp_path: Path, monkeypatch):
+    from deerflow.config import app_config
+    from scripts.benchmark.agent_tasks.core import plan
+    from scripts.benchmark.agent_tasks.runtime import assembly, environments
+
+    root = tmp_path / "analysis"
+    root.mkdir()
+    (root / "task.yaml").write_text("type: skill_use\nsandbox: docker\nturns: [analyze]\nchecks: [{id: file, kind: file_exists, path: outputs/answer.sql}]\n", encoding="utf-8", newline="\n")
+    task = load_task(root)
+    spec = ExperimentSpec.model_validate(EXPERIMENT | {"tasks": [task.id], "environment": {"profile": "data-analysis-v1"}})
+    ids = {"image_id": "sha256:" + "a" * 64, "proxy_image_id": "sha256:" + "b" * 64}
+    monkeypatch.setattr(environments, "preflight", lambda profile: profile.model_copy(update=ids))
+    prefixes = set()
+
+    def assemble(directory, config, context, *, environment, container_prefix, **kwargs):
+        assert config["sandbox"]["container_prefix"] == container_prefix
+        assert config["sandbox"]["image"] == ids["image_id"]
+        assert config["sandbox"]["network"] == {"mode": "isolated", "proxy_image": ids["proxy_image_id"]}
+        assert config["tools"][-1] == {"name": "bash", "group": "bash", "use": "deerflow.sandbox.tools:bash_tool"}
+        prefixes.add(container_prefix)
+        loaded = app_config.AppConfig.model_validate(config)
+        monkeypatch.setattr(app_config, "get_app_config", lambda: loaded)
+        assembly.check_pins(environment, container_prefix)
+        loaded.sandbox.network.mode = "open"
+        with pytest.raises(RuntimeError, match="sandbox"):
+            assembly.check_pins(environment, container_prefix)
+        return {"fingerprint": directory.name, "descriptor": {}, "resolved": directory.name}
+
+    monkeypatch.setattr(assembly, "assemble_in_subprocess", assemble)
+    out = tmp_path / "out"
+    record = plan.plan_experiment(spec, [task], out=out)
+    assert len(prefixes) == 2 and record == read_experiment(out)
+    assert record.environment.image_id == ids["image_id"] and record.environment.proxy_image_id == ids["proxy_image_id"]
+    data = record.model_dump(mode="json")
+    for invalid in (None, data["environment"] | {"image_id": None}, data["environment"] | {"network": "open"}, data["environment"] | {"provider": "local"}):
+        with pytest.raises(ValidationError):
+            ExperimentRecord.model_validate(data | {"environment": invalid})
+    record.batch = "pilot"
+    plan.check_frozen_plan(out, record, spec, [task], live=True)
+    ids["proxy_image_id"] = "sha256:" + "c" * 64
+    with pytest.raises(plan.PlanRefused, match="environment drift"):
+        plan.check_frozen_plan(out, record, spec, [task], live=True)
 
 
 @pytest.mark.parametrize("spelling", ["./deliver-csv-summary", "deliver-csv-summary/", "../tasks/deliver-csv-summary"])

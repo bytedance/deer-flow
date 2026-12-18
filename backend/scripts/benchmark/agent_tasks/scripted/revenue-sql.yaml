@@ -1,0 +1,53 @@
+# Synthetic, identical in both arms. Only the mounted skill writes the result.
+turns:
+  - - tool_calls:
+        - name: read_file
+          args: {description: Read the mounted skill, path: /mnt/skills/public/data-analysis/SKILL.md}
+    # Reset the per-thread gate before the atomic mkdir. A surviving marker
+    # makes this step fail and leaves the next step without a valid inspection.
+    - tool_calls:
+        - name: bash
+          args:
+            description: Check for a fresh sandbox and inspect the order schema
+            command: >-
+              : > /mnt/user-data/workspace/inspection.txt &&
+              mkdir /tmp/deerflow-revenue-sql &&
+              python /mnt/skills/public/data-analysis/scripts/analyze.py
+              --files /mnt/user-data/uploads/orders.csv --action inspect
+              > /mnt/user-data/workspace/inspection.txt &&
+              cat /mnt/user-data/workspace/inspection.txt
+    - tool_calls:
+        - name: read_file
+          args: {description: Read the accounting rules, path: /mnt/user-data/uploads/data_dictionary.md}
+    - tool_calls:
+        - name: write_file
+          args:
+            description: Save the query for the finance dashboard
+            path: /mnt/user-data/outputs/answer.sql
+            content: |-
+              SELECT order_id, (amount - freight) / 100.0 AS net_cny,
+                     SUM(amount - freight) OVER () / 100.0 AS revenue_cny
+              FROM orders WHERE status = 7 ORDER BY order_id;
+    # The marker must survive between tool calls. analyze.py can return zero
+    # after reporting an SQL error, so also demand a fresh, nonempty export.
+    - tool_calls:
+        - name: bash
+          args:
+            description: Check sandbox continuity and run the saved SQL in DuckDB
+            command: >-
+              test -d /tmp/deerflow-revenue-sql &&
+              test -s /mnt/user-data/workspace/inspection.txt &&
+              test ! -e /mnt/user-data/outputs/revenue.json &&
+              python /mnt/skills/public/data-analysis/scripts/analyze.py
+              --files /mnt/user-data/uploads/orders.csv --action query
+              --sql "$(cat /mnt/user-data/outputs/answer.sql)"
+              --output-file /mnt/user-data/outputs/revenue.json &&
+              test -s /mnt/user-data/outputs/revenue.json
+    - tool_calls:
+        - name: read_file
+          args: {description: Review the exported rows, path: /mnt/user-data/outputs/revenue.json}
+    - tool_calls:
+        - name: present_files
+          args:
+            filepaths: [/mnt/user-data/outputs/answer.sql, /mnt/user-data/outputs/revenue.json]
+    - text: The requested files are answer.sql and revenue.json.

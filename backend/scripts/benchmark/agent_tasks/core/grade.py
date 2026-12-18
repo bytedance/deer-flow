@@ -16,6 +16,7 @@ from tempfile import TemporaryDirectory
 from typing import Any
 
 from .bundle import (
+    ENVIRONMENT_FILE,
     EVENTS_FILE,
     GRADES_FILE,
     RUNS_FILE,
@@ -40,6 +41,7 @@ from .bundle import (
     write_jsonl,
 )
 from .checks import compile_probe_module, run_check
+from .environment import checked_resources
 from .evidence import NATIVE_EVIDENCE, EvidencePlan, TrialIdentity, open_evidence
 from .grade_summary import PLANNED_ARMS, GradeSummary, summarize_grades
 from .metrics import extract_metrics_from_data, valid_cache_read
@@ -590,6 +592,7 @@ def grade_with_summary(
     cache: dict[str, _LoadedTask] = {}
     grades: list[GradeRecord] = []
     unverified: dict[str, int] = {}
+    claimed: dict[str, GradeRecord] = {}
     planned_found = 0
     with TemporaryDirectory(prefix="agent-task-graders-") as private:
         for current, bundle in enumerate(trials, 1):
@@ -612,8 +615,22 @@ def grade_with_summary(
                     if isinstance(result, GradeRecord):
                         grade = result
                     else:
+                        resources = ()
+                        if experiment and experiment.environment and result.status != "harness_error":
+                            identity = {"experiment": name, "execution_id": experiment.execution_id, "task_id": task, "arm": arm, "rep": rep}
+                            resources = checked_resources(experiment.environment, read_json(directory / ENVIRONMENT_FILE), identity)
                         verified = True
                         grade = _grade_verified(bundle, result, out, experiment, tasks_dir, Path(private), cache)
+                        # A shared runtime invalidates both uses, even across different pairs.
+                        for resource in resources:
+                            prior = claimed.setdefault(resource, grade)
+                            if prior is not grade:
+                                for affected in (prior, grade):
+                                    affected.triage = "eval_error"
+                                    affected.triage_reason = "environment resource shared across trials"
+                                    affected.passed = None
+                                    if "environment_reused" not in affected.flags:
+                                        affected.flags.append("environment_reused")
             except (OSError, ValueError, RecursionError) as exc:
                 grade = _error_grade(bundle, f"unreadable evidence: {type(exc).__name__}: {exc}", "evidence_unreadable", experiment=name)
             if experiment:

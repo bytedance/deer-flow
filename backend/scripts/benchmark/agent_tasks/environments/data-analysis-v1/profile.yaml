@@ -1,0 +1,8 @@
+profile: data-analysis-v1
+provider: aio-docker
+image: deerflow-bench-data-analysis:v1
+proxy_image: ghcr.io/bytedance/deer-flow-sandbox-network-proxy@sha256:62e4f80032be00ca6c5e98e9a4515c9ec41f9036cb1f103dccd3ac952e29cebf
+network: isolated
+cpus: 2
+memory: 4g
+capabilities: [files, shell, python, python.duckdb, python.openpyxl]

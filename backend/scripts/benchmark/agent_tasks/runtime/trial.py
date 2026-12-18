@@ -32,6 +32,7 @@ from ..core.bundle import (
     write_jsonl,
 )
 from ..core.config import BACKEND_DIR, redact, redaction_values
+from ..core.environment import FrozenEnvironment
 from ..core.evidence import TrialIdentity, evidence_plan_from
 from ..core.materials.harness import SUBJECT_FILE, Identity
 from ..core.spec import Budget
@@ -112,7 +113,8 @@ def _trial_main(directory: Path) -> int:
         with TestClient(create_app()) as client:
             gateway = Gateway(client)
             try:
-                check_pins()
+                environment = FrozenEnvironment.model_validate(inputs["environment"]) if "environment" in inputs else None
+                check_pins(environment, inputs.get("container_prefix"))
                 gateway.login()
                 progress.thread_id = gateway.create_thread()
                 progress.enter("seed")

@@ -31,6 +31,7 @@ from typing import Any
 
 import yaml
 
+from .environment import DEFAULT_PROFILE, FrozenEnvironment
 from .evidence import EvidencePlan, ProviderDescriptor
 from .spec import MAX_STEPS, ROOT, ArmSpec, Budget, ExperimentSpec, TaskSpec
 
@@ -43,8 +44,7 @@ KILL_GRACE_SECONDS = 60.0
 # The original path is part of experiment files and previously staged inputs.
 SCRIPTED_MODEL_USE = "scripts.benchmark.agent_tasks.scripted_model:ScriptedChatModel"
 
-# The file tools of ``config.example.yaml``. The machine running this batch has
-# no Docker, so there is no shell tool.
+# The file tools of ``config.example.yaml`` are the only tools available to patches.
 FILE_TOOLS: list[dict[str, Any]] = [
     {"name": "ls", "group": "file:read", "use": "deerflow.sandbox.tools:ls_tool"},
     {"name": "read_file", "group": "file:read", "use": "deerflow.sandbox.tools:read_file_tool"},
@@ -207,12 +207,57 @@ def baseline_config(model: Mapping[str, Any], home: Path) -> dict[str, Any]:
     )
 
 
-def trial_config(spec: ExperimentSpec, task: TaskSpec, arm: ArmSpec, home: Path) -> dict[str, Any]:
+def environment_owned(spec: ExperimentSpec) -> tuple[str, ...]:
+    """Docker profiles provide a fixed command surface and a managed skill projection."""
+    return ("tools", "tool_groups", "skills") if spec.environment and spec.environment.sandbox == "docker" else ()
+
+
+def merged_settings(spec: ExperimentSpec, task: TaskSpec, arm: ArmSpec, home: Path) -> dict[str, Any]:
+    """Validate the designer's settings before adding any runner-only classes."""
     if spec.intervention is not None and (arm.config or arm.context):
         raise ValueError("material comparisons cannot override arm settings")
     baseline = baseline_config(spec.model, home)
     merged = deep_merge(deep_merge(baseline, task.config), arm.config)
     check_owned(merged, baseline)
+    if any(key in patch for patch in (task.config, arm.config) for key in environment_owned(spec)):
+        raise ValueError("a patch changed runner-owned settings of the Docker environment")
+    return merged
+
+
+def docker_pins(environment: FrozenEnvironment, container_prefix: str | None) -> dict[str, Any]:
+    """The shell and provider come only from the runner, never from ALLOWED_USE."""
+    environment.require_resolved()
+    if environment.provider != "aio-docker" or not re.fullmatch(r"dfbench[0-9a-f]{32}", container_prefix or ""):
+        raise ValueError("a Docker environment needs an isolated trial prefix")
+    return {
+        "sandbox": {
+            "use": "scripts.benchmark.agent_tasks.runtime.environments.aio_provider:BenchmarkAioProvider",
+            "image": environment.image_id,
+            "network": {"mode": environment.network, "proxy_image": environment.proxy_image_id},
+            "container_prefix": container_prefix,
+            "prewarm": False,
+        },
+        "skills": {"container_path": "/mnt/skills"},
+        "tool_groups": [*PINS["tool_groups"], {"name": "bash"}],
+        "tools": [*FILE_TOOLS, {"name": "bash", "group": "bash", "use": "deerflow.sandbox.tools:bash_tool"}],
+    }
+
+
+def trial_config(
+    spec: ExperimentSpec,
+    task: TaskSpec,
+    arm: ArmSpec,
+    home: Path,
+    *,
+    environment: FrozenEnvironment | None = None,
+    container_prefix: str | None = None,
+) -> dict[str, Any]:
+    merged = merged_settings(spec, task, arm, home)
+    profile = spec.environment.profile if spec.environment else DEFAULT_PROFILE
+    if profile != (environment.profile if environment else DEFAULT_PROFILE) or task.sandbox != (environment.sandbox if environment else "local"):
+        raise ValueError("task sandbox and experiment must match the frozen environment")
+    if environment and environment.provider == "aio-docker":
+        return deep_merge(merged, docker_pins(environment, container_prefix))
     return merged
 
 
@@ -302,7 +347,7 @@ def merged_models(spec: ExperimentSpec, tasks: list[TaskSpec]) -> list[tuple[str
     found = []
     for task in tasks:
         for arm, arm_spec in spec.arms.items():
-            for index, model in enumerate(trial_config(spec, task, arm_spec, Path("home")).get("models") or []):
+            for index, model in enumerate(merged_settings(spec, task, arm_spec, Path("home")).get("models") or []):
                 found.append((task.id, arm, index, dict(model) if isinstance(model, Mapping) else {"use": model}))
     return found
 
