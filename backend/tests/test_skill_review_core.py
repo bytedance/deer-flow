@@ -419,6 +419,7 @@ def test_resource_graph_link_scan_matches_finditer(payload, expected):
         pytest.param("[x](references/a%2Fb.md)", "references/a%2Fb.md", id="separator"),
         pytest.param("[x](references/a%0Ab.md)", "references/a%0Ab.md", id="control"),
         pytest.param("[x](references/a%FFb.md)", "references/a%FFb.md", id="invalid-utf8"),
+        pytest.param("[x](%20references/guide.md)", "%20references/guide.md", id="leading-space"),
         pytest.param("[x](references/guide.md%20)", "references/guide.md%20", id="trailing-space"),
         pytest.param("[x](references/caf%C3%A9%2F.md)", "references/café%2F.md", id="mixed-run"),
         pytest.param("[x](references/%2E%2E/guide.md)", "references/%2E%2E/guide.md", id="encoded-dot-segment"),
