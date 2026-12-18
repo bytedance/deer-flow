@@ -102,20 +102,24 @@ def _not_a_run(out: Path) -> str:
     return f"{out} is not a directory. Pass the output directory of a run (run EXPERIMENT --out DIR)."
 
 
-def _refuse_archived(out: Path, command: str) -> int | None:
+def _refuse_lines(message: str, lines: list[str]) -> int:
+    from .presentation.formatting import plain
+
+    diagnostic(plain(f"error: {message}"))
+    for line in lines:
+        diagnostic(line)
+    return 2
+
+
+def _refuse_archived(out: Path, command: str, tasks: Path | None = None) -> int | None:
     """Point an ordinary ``grade`` or ``report`` of an archived run to the archive form, before anything is read."""
     from .presentation.archive import archived_run_refusal
-    from .presentation.formatting import plain
     from .presentation.locations import Locations
 
     where = Locations.detect(out)
     if not where.archived or where.root is None:
         return None
-    message, lines = archived_run_refusal(out, where.root, command)
-    diagnostic(plain(f"error: {message}"))
-    for line in lines:
-        diagnostic(line)
-    return 2
+    return _refuse_lines(*archived_run_refusal(out, where.root, command, tasks=tasks))
 
 
 def _grade_file_id(path: Path) -> int:
@@ -134,7 +138,7 @@ def grade(args: argparse.Namespace) -> int:
     # Refuse before the first stage is shown: nothing has been read yet.
     if not args.out.is_dir():
         return _refuse(_not_a_run(args.out))
-    if (refused := _refuse_archived(args.out, "grade")) is not None:
+    if (refused := _refuse_archived(args.out, "grade", args.tasks)) is not None:
         return refused
     if args.tasks is not None and not args.tasks.is_dir():
         return _refuse(f"--tasks {args.tasks} is not a directory. Pass a directory of tasks, or leave --tasks out to grade with the copies the plan staged.")
@@ -252,7 +256,7 @@ def _archive_command(args: argparse.Namespace, batch: str | None, design: Path |
 
 def archived(args: argparse.Namespace) -> int:
     from ..core.archive import Archive, Refusal
-    from .presentation.archive import ArchiveView, Invocation, present
+    from .presentation.archive import ArchiveView, Invocation, present, write_document, wrong_archive_refusal
     from .presentation.locations import Locations
 
     pipeline = args.command == "pipeline"
@@ -263,13 +267,21 @@ def archived(args: argparse.Namespace) -> int:
         return _refuse("use --from-plan ROOT/designs/ID")
     if args.command in ("grade", "report") and not (root / "index.json").is_file():
         owner = Locations.detect(args.out)
-        if owner.archived and owner.root != root:
-            return _refuse(f"{args.out} belongs to the archive {owner.root}.", f"{args.command} {shlex.quote(str(args.out))} --archive {shlex.quote(str(owner.root))}")
+        if owner.archived and owner.root is not None and owner.root != root:
+            return _refuse_lines(*wrong_archive_refusal(args.out, owner.root, args.command, grade_id=getattr(args, "grade_id", None), tasks=getattr(args, "tasks", None)))
         return _refuse("pass the existing archive of this run")
     markdown = getattr(args, "markdown", False)
     # --json and --markdown each print one document. Neither shows progress.
     view = ArchiveView(
-        Invocation(root=root.resolve(), experiment=getattr(args, "experiment", None), batch=getattr(args, "batch", None), live=getattr(args, "live", False), verbose=getattr(args, "verbose", False), run=getattr(args, "out", None)),
+        Invocation(
+            root=root.resolve(),
+            experiment=getattr(args, "experiment", None),
+            batch=getattr(args, "batch", None),
+            live=getattr(args, "live", False),
+            verbose=getattr(args, "verbose", False),
+            run=getattr(args, "out", None),
+            tasks=getattr(args, "tasks", None),
+        ),
         human=not (args.json or markdown),
     )
     archive = Archive(root, progress=view.progress, observer=view.observe)
@@ -319,8 +331,8 @@ def archived(args: argparse.Namespace) -> int:
     if markdown:
         report = events[-1]
         if report["status"] == "complete":
-            # The report that this call published, as written.
-            print((root / "reports" / report["id"] / REPORT_MD_FILE).read_text(encoding="utf-8"), end="")
+            # The report that this call published, byte for byte, through the guarded write of every result.
+            write_document((root / "reports" / report["id"] / REPORT_MD_FILE).read_bytes())
         elif report.get("reason"):
             diagnostic(f"report {report['status']}: {report['reason']}")
     else:

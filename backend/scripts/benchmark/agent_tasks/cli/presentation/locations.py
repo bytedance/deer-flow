@@ -116,11 +116,13 @@ class Locations:
         design = self.design
         return f"run {shlex.quote(experiment)} --from-plan {_quote(design)}{flag}" if design is not None else None
 
-    def grade_command(self) -> str | None:
+    def grade_command(self, tasks: Path | None = None) -> str | None:
+        """Grade the run; ``tasks`` repeats a grader override, so that following the command never switches the grader."""
         run = self.run
         if run is None:
             return None
-        return f"grade {_quote(run)}" if self.root is None else f"grade {_quote(run)} --archive {_quote(self.root)}"
+        command = f"grade {_quote(run)}" if self.root is None else f"grade {_quote(run)} --archive {_quote(self.root)}"
+        return command + f" --tasks {_quote(tasks)}" if tasks is not None else command
 
     def report_command(self) -> str | None:
         """Write a report: of the grades in an ordinary directory, or a new version from ``grade_id`` in an archive."""

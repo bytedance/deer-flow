@@ -4328,6 +4328,151 @@ def test_an_offline_regrade_names_its_versions_and_leaves_the_old_ones_unchanged
     assert read_json(root / "reports" / new_report / "report.json")["archive"]["grade"] == new_grade
 
 
+def _commands_in(text: str) -> list[list[str]]:
+    """Every copyable command in ``text``, the indented version lines included, each accepted by the parser."""
+    import shlex
+
+    from scripts.benchmark.agent_tasks.cli import build_parser
+
+    found = [shlex.split(line.split("scripts.benchmark.agent_tasks ", 1)[1]) for line in text.splitlines() if "uv run python -m scripts.benchmark.agent_tasks " in line]
+    for argv in found:
+        build_parser().parse_args(argv)
+    return found
+
+
+def test_a_next_grade_command_keeps_the_grader_override_or_names_it_as_the_fault(tmp_path: Path, monkeypatch, capsys):
+    _scripted_archive(monkeypatch)
+    root = tmp_path / "archive"
+    assert cli_main(["pipeline", "smoke", "--archive", str(root), "--batch", "smoke", "--json"]) == 0
+    run = root / "runs" / json.loads(capsys.readouterr().out)["events"][2]["run"]
+    # A reviewed grader correction, at a path that needs quoting.
+    tasks = tmp_path / "it's fixed tasks"
+    shutil.copytree(staged_tasks_dir(run), tasks)
+    missing = tmp_path / "no such tasks"
+    grade_with = ["grade", str(run), "--archive", str(root), "--tasks", str(tasks)]
+
+    # The ordinary refusal of an archived run, and a wrong --archive, repeat the override.
+    for argv in (["grade", str(run), "--tasks", str(tasks)], ["grade", str(run), "--archive", str(tmp_path / "other"), "--tasks", str(tasks)]):
+        assert cli_main(argv) == 2
+        assert [command for command in _commands_in(capsys.readouterr().err) if command[0] == "grade"] == [grade_with]
+    # Following it grades with the override.
+    assert cli_main(grade_with) == 0
+    capsys.readouterr()
+    assert read_json(root / "index.json")["entries"][-1]["grader_source"] == "override"
+
+    # An override that is itself the fault is named, and no grade without it is offered.
+    for argv in (["grade", str(run), "--tasks", str(missing)], ["grade", str(run), "--archive", str(root), "--tasks", str(missing)], ["grade", str(run), "--tasks", str(tmp_path)]):
+        assert cli_main(argv) == 2
+        terminal = capsys.readouterr()
+        assert "Correct the override" in terminal.out + terminal.err
+        assert not [command for command in _commands_in(terminal.out + terminal.err) if command[0] == "grade"]
+    # The private path of an override never reaches the archive.
+    assert not any(str(missing).encode() in path.read_bytes() or str(tasks).encode() in path.read_bytes() for path in (root / "events").rglob("*") if path.is_file())
+
+
+@pytest.mark.skipif(os.name == "nt", reason="Windows uses plain stage messages")
+@pytest.mark.parametrize("method", ["show", "_start_timer", "__exit__"])
+def test_a_display_that_cannot_start_or_stop_leaves_every_stage_running(tmp_path: Path, monkeypatch, capsys, method: str):
+    from scripts.benchmark.agent_tasks.cli.presentation import progress
+
+    _scripted_archive(monkeypatch)
+    monkeypatch.setattr(progress, "interactive", lambda stream: True)
+    calls = []
+
+    def broken(*args, **kwargs):
+        calls.append(method)
+        raise RuntimeError("simulated display failure")
+
+    monkeypatch.setattr(progress.Progress, method, broken)
+    root = tmp_path / "archive"
+    assert cli_main(["pipeline", "smoke", "--archive", str(root), "--batch", "smoke"]) == 0
+    terminal = capsys.readouterr()
+    assert calls, "the injected failure did not fire"
+    assert [row["status"] for row in read_json(root / "index.json")["entries"]] == ["complete"] * 5
+    assert "Report ready" in terminal.out and "Archive flow" in terminal.out and "archive error" not in terminal.err
+
+    # The stage's own failure still ends the command as before, whatever the display does.
+    from scripts.benchmark.agent_tasks.core import archive as archive_module
+
+    monkeypatch.setattr(archive_module.Archive, "record", lambda *a, **k: (_ for _ in ()).throw(OSError("stage failed")))
+    assert cli_main(["pipeline", "smoke", "--archive", str(tmp_path / "second"), "--batch", "smoke"]) == 1
+    assert "archive error (OSError)" in capsys.readouterr().err
+
+
+def test_correcting_a_wrong_archive_keeps_a_verified_grade_or_lists_the_grades(tmp_path: Path, monkeypatch, capsys):
+    _scripted_archive(monkeypatch)
+    root = tmp_path / "archive"
+    assert cli_main(["pipeline", "smoke", "--archive", str(root), "--batch", "smoke", "--json"]) == 0
+    events = json.loads(capsys.readouterr().out)["events"]
+    run, grade = root / "runs" / events[2]["run"], events[3]["id"]
+    assert cli_main(["grade", str(run), "--archive", str(root), "--json"]) == 0
+    second = json.loads(capsys.readouterr().out)["events"][-1]["id"]
+    wrong = tmp_path / "missing"
+    before = len(read_json(root / "index.json")["entries"])
+
+    assert cli_main(["report", str(run), "--archive", str(wrong), "--grade-id", grade]) == 2
+    corrected = _commands_in(capsys.readouterr().err)
+    assert corrected == [["report", str(run), "--archive", str(root), "--grade-id", grade]]
+    for argv in (["report", str(run), "--archive", str(wrong), "--grade-id", "f" * 32], ["report", str(run), "--archive", str(wrong)]):
+        assert cli_main(argv) == 2
+        refused = capsys.readouterr().err
+        # Never the bare archive report: every grade with its own command, none chosen.
+        assert _commands_in(refused) == [["report", str(run), "--archive", str(root), "--grade-id", g] for g in (grade, second)]
+    assert len(read_json(root / "index.json")["entries"]) == before
+    # The corrected command works as printed.
+    assert cli_main(corrected[0]) == 0
+    assert read_json(root / "index.json")["entries"][-1]["status"] == "complete"
+
+
+def test_a_run_that_recorded_nothing_or_is_unknown_is_never_offered_a_grade(tmp_path: Path, monkeypatch, capsys):
+    def interrupted(*args, **kwargs):
+        raise KeyboardInterrupt
+
+    _scripted_archive(monkeypatch, interrupted)
+    root = tmp_path / "archive"
+    assert cli_main(["pipeline", "smoke", "--archive", str(root), "--batch", "pilot"]) == 130
+    capsys.readouterr()
+    empty = root / "runs" / read_json(root / "index.json")["entries"][2]["run"]
+    new_design = ["plan", "smoke", "--archive", str(root), "--batch", "pilot"]
+    for argv in (["grade", str(empty)], ["report", str(empty)], ["report", str(empty), "--archive", str(root), "--grade-id", "f" * 32], ["grade", str(empty), "--archive", str(root)]):
+        assert cli_main(argv) == 2
+        terminal = capsys.readouterr()
+        assert "recorded no trial" in terminal.out + terminal.err
+        assert _commands_in(terminal.out + terminal.err) == [new_design], argv
+    unknown = root / "runs" / ("a" * 32)
+    unknown.mkdir()
+    for argv in (["grade", str(unknown)], ["report", str(unknown)]):
+        assert cli_main(argv) == 2
+        refused = capsys.readouterr().err
+        assert f"has no run {'a' * 32}" in refused and not _commands_in(refused)
+
+
+def test_a_closed_stdout_leaves_the_exit_status_to_the_stage_in_json_and_markdown(tmp_path: Path, monkeypatch, capsys):
+    from scripts.benchmark.agent_tasks.core.config import BACKEND_DIR
+
+    _scripted_archive(monkeypatch)
+    root = tmp_path / "archive"
+    assert cli_main(["pipeline", "smoke", "--archive", str(root), "--batch", "smoke", "--json"]) == 0
+    events = json.loads(capsys.readouterr().out)["events"]
+    report = ["report", str(root / "runs" / events[2]["run"]), "--archive", str(root), "--grade-id", events[3]["id"]]
+    command = [sys.executable, "-m", "scripts.benchmark.agent_tasks", *report]
+    env = {key: value for key, value in os.environ.items() if not key.upper().endswith("_PROXY")} | {"PYTHONPATH": str(BACKEND_DIR)}
+    for flag in ("--json", "--markdown", "--verbose"):
+        read, write = os.pipe()
+        os.close(read)
+        try:
+            result = subprocess.run([*command, flag], cwd=BACKEND_DIR, env=env, stdout=write, stderr=subprocess.PIPE, timeout=120)
+        finally:
+            os.close(write)
+        event = read_json(root / "index.json")["entries"][-1]
+        assert (result.returncode, event["status"], event["exit"]) == (0, "complete", 0), (flag, result.stderr.decode())
+        assert b"BrokenPipe" not in result.stderr
+    # With a reader, --markdown prints the published file byte for byte.
+    result = subprocess.run([*command, "--markdown"], cwd=BACKEND_DIR, env=env, capture_output=True, timeout=120)
+    event = read_json(root / "index.json")["entries"][-1]
+    assert result.returncode == 0 and result.stdout == (root / "reports" / event["id"] / "report.md").read_bytes()
+
+
 def _editing_scenario(tmp_path: Path, count: int):
     path = "/mnt/user-data/outputs/edit.txt"
     turns = []
