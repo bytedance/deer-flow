@@ -4320,6 +4320,17 @@ def test_a_missing_capability_has_a_controlled_reason_and_a_place_to_look(tmp_pa
     ordinary = capsys.readouterr().err
     assert "missing capability: A task requires a capability" in ordinary and "deliver-csv-summary" in ordinary
 
+    # A refusal the archive keeps only as a class: the flow names the ordinary preview, which prints the cause and writes nothing.
+    def refused(tasks, environment=None):
+        raise PlanRefused("secret-refusal-text")
+
+    monkeypatch.setattr(plan_module, "check_supported", refused)
+    assert cli_main(["pipeline", "smoke", "--archive", str(root), "--batch", "pilot"]) == 2
+    terminal = capsys.readouterr()
+    assert read_json(root / "index.json")["entries"][-4]["reason"] == "plan failed (PlanRefused)"
+    assert "preview the plan; it prints the refusal and writes nothing" in terminal.out and "secret-refusal-text" not in terminal.out + terminal.err
+    assert _commands_in(terminal.out) == [["plan", "smoke"], ["plan", "smoke", "--archive", str(root), "--batch", "pilot"]]
+
 
 def test_an_offline_regrade_names_its_versions_and_leaves_the_old_ones_unchanged(tmp_path: Path, monkeypatch, capsys):
     _scripted_archive(monkeypatch)

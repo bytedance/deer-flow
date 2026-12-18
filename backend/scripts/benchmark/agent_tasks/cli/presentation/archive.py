@@ -415,6 +415,12 @@ def next_step(call: Invocation, events: list[dict[str, Any]]) -> Step:
         run = call.run.name
     where = Locations(root=root, design_id=run, grade_id=event.get("grade") if stage == "grade" else None)
 
+    if stage in ("validate", "plan") and status != "complete" and call.experiment and re.fullmatch(rf"{stage} failed \([A-Za-z_][A-Za-z0-9_]*\)", reason):
+        # The archive keeps only the class of this error. The ordinary preview prints the refusal itself and writes nothing.
+        step = next_step(call, [{**event, "reason": ""}])
+        preview = next_command(f"plan {shlex.quote(call.experiment)}").removeprefix("Next  ")
+        return Step([*step.lines, f"The archive keeps only the error class. To see the cause, preview the plan; it prints the refusal and writes nothing: {preview}"], step.command)
+
     if stage == "validate":
         invalid = sorted(str(task) for task in (event.get("invalid_tasks") or {}))
         if invalid:
