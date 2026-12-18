@@ -1,6 +1,7 @@
 """Run inputs are durable, owner-scoped and cannot race terminal admission."""
 
 import asyncio
+import json
 import os
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
@@ -15,6 +16,7 @@ from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 from deerflow.persistence.base import Base
 from deerflow.persistence.run.sql import RunRepository
 from deerflow.runtime.runs.inputs import InputCancelled, InputConflict, RunInputs
+from deerflow.runtime.runs.manager import RunManager
 from deerflow.runtime.runs.store.memory import MemoryRunStore
 
 USER_ID = "00000000-0000-0000-0000-000000000001"
@@ -488,7 +490,7 @@ async def test_queue_dispatch_skips_cancelled_input_and_runs_its_successor(input
         return SimpleNamespace(run_id=run_id, status="success", stop_reason=None)
 
     with caplog.at_level("INFO", logger="app.gateway.run_inputs"):
-        await dispatch_queued_inputs(inputs, agent_runs=SimpleNamespace(dispatch_input=dispatch_input, wait=wait), thread_id="thread", awaiting_reply=AsyncMock(return_value=False))
+        await dispatch_queued_inputs(inputs, run_mgr=RunManager(store=input_store), agent_runs=SimpleNamespace(dispatch_input=dispatch_input, wait=wait), thread_id="thread", awaiting_reply=AsyncMock(return_value=False))
 
     assert dispatched == ["B", "D"]
     expected_logs = [] if cancel_at == "before_snapshot" else ["Skipping cancelled queued input C for Run run"]
@@ -534,7 +536,7 @@ async def test_queue_dispatch_stops_on_errors_other_than_confirmed_input_cancell
         raise RuntimeError("Cannot read child Run status")
 
     awaiting_reply = AsyncMock(side_effect=OSError("Checkpoint unavailable")) if failure == "checkpoint_read" else AsyncMock(return_value=False)
-    await dispatch_queued_inputs(inputs, agent_runs=SimpleNamespace(dispatch_input=dispatch_input, wait=wait), thread_id="thread", awaiting_reply=awaiting_reply)
+    await dispatch_queued_inputs(inputs, run_mgr=RunManager(store=input_store), agent_runs=SimpleNamespace(dispatch_input=dispatch_input, wait=wait), thread_id="thread", awaiting_reply=awaiting_reply)
 
     if failure == "checkpoint_read":
         assert attempted == []
@@ -562,7 +564,7 @@ async def test_dispatch_one_input_preserves_claim_error_without_admitting_run(in
     await inputs.cancel("cancelled")
     await input_store.update_status("run", "success")
     monkeypatch.setattr(run_inputs, "get_current_user", AsyncMock(return_value=USER_ID))
-    monkeypatch.setattr(run_inputs, "_store", lambda _: input_store)
+    monkeypatch.setattr(run_inputs, "get_run_manager", lambda _: RunManager(store=input_store))
     create_run = AsyncMock()
     monkeypatch.setattr(thread_runs, "create_run", create_run)
 
@@ -575,6 +577,100 @@ async def test_dispatch_one_input_preserves_claim_error_without_admitting_run(in
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("operation", ["multipart", "retry", "retry_at_admission"])
+async def test_drain_between_input_preflight_and_commit(input_store, monkeypatch, tmp_path, operation):
+    from uuid import UUID
+
+    from _router_auth_helpers import make_authed_test_app
+    from httpx import ASGITransport, AsyncClient
+
+    from app.gateway import run_inputs
+    from app.gateway.auth.models import User
+    from app.gateway.routers.thread_runs import router
+    from deerflow.config import paths as paths_module
+    from deerflow.config.paths import Paths
+
+    paths = Paths(tmp_path)
+    monkeypatch.setattr(paths_module, "_paths", paths)
+    monkeypatch.setattr(run_inputs, "get_config", SimpleNamespace)
+    monkeypatch.setattr(run_inputs, "get_agent_runs", lambda _: object())
+    app = make_authed_test_app(user_factory=lambda: User(id=UUID(USER_ID), email="input-test@example.com"))
+
+    @app.middleware("http")
+    async def session_source(request, call_next):
+        request.state.auth_source = "session"
+        return await call_next(request)
+
+    app.include_router(router)
+    manager = app.state.run_manager = RunManager(store=input_store)
+    inputs = RunInputs(input_store, "run", USER_ID, "worker")
+    await inputs.reopen()
+    url = "/api/threads/thread/runs/run/inputs"
+    reached = asyncio.Event()
+    release = asyncio.Event()
+    staging = paths.thread_dir("thread", user_id=USER_ID) / ".queued-uploads"
+    if operation == "multipart":
+        mutate = input_store.mutate_run_inputs
+
+        async def before_commit(*args, **kwargs):
+            reached.set()
+            await release.wait()
+            return await mutate(*args, **kwargs)
+
+        monkeypatch.setattr(input_store, "mutate_run_inputs", before_commit)
+        payload = {"data": {"input": json.dumps({"request_id": "next", "text": "Read", "mode": "queue"})}, "files": {"files": ("note.txt", b"queued")}}
+    else:
+        await inputs.submit("next", "Read", "queue")
+        await input_store.update_status("run", "success")
+        claim = RunInputs.claim
+
+        async def after_claim(*args, **kwargs):
+            entry = await claim(*args, **kwargs)
+            reached.set()
+            await release.wait()
+            return entry
+
+        if operation == "retry":
+            monkeypatch.setattr(RunInputs, "claim", after_claim)
+        else:
+            from app.gateway import services
+
+            async def resolve_assistant(*args, **kwargs):
+                reached.set()
+                await release.wait()
+                return "lead_agent"
+
+            monkeypatch.setattr(services, "resolve_thread_assistant_id", resolve_assistant)
+        url += "/next/retry"
+        payload = {}
+
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        request = asyncio.create_task(client.post(url, **payload))
+        try:
+            await asyncio.wait_for(reached.wait(), 5)
+            if operation == "multipart":
+                assert [path.read_bytes() for path in staging.glob("*/0")] == [b"queued"]
+            else:
+                assert (await inputs.read())["items"][0]["status"] == "dispatching"
+            manager.begin_drain()
+        finally:
+            release.set()
+            response = await request
+    assert response.status_code == 503, response.text
+    assert response.json()["detail"]["code"] == "gateway_draining"
+    assert response.headers["Retry-After"] == "5"
+    receipts = (await inputs.read())["items"]
+    if operation == "multipart":
+        assert not receipts
+        assert not list(staging.iterdir())
+    else:
+        assert receipts[0]["status"] == "not_applied"
+        assert "dispatch_claims" not in receipts[0]
+        assert "run_id" not in receipts[0]
+        assert (await inputs.cancel("next"))["status"] == "cancelled"
+
+
+@pytest.mark.asyncio
 async def test_http_input_admission_and_status_are_owner_scoped(input_store, monkeypatch):
     from uuid import UUID, uuid4
 
@@ -583,7 +679,6 @@ async def test_http_input_admission_and_status_are_owner_scoped(input_store, mon
 
     from app.gateway.auth.models import User
     from app.gateway.routers.thread_runs import router
-    from deerflow.runtime.runs.manager import RunManager
 
     user = User(id=UUID(USER_ID), email="input-test@example.com", password_hash="unused")
     app = make_authed_test_app(user_factory=lambda: user)

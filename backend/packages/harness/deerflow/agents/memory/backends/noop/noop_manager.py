@@ -45,7 +45,7 @@ from pydantic import PrivateAttr
 
 # ABC contract -- the ONE allowed `from deerflow` in this backend folder.
 # Change this single line (to the other agent's MemoryManager) to port.
-from deerflow.agents.memory.manager import MemoryManager
+from deerflow.agents.memory.manager import MemoryDrainReport, MemoryManager
 
 from .config import NoopConfig
 
@@ -168,6 +168,9 @@ class NoopMemoryManager(MemoryManager):
         return _empty_memory()
 
     # ── Lifecycle ───────────────────────────────────────────────────────
+    def drain_pending(self, timeout: float) -> MemoryDrainReport:
+        return MemoryDrainReport()
+
     def shutdown_flush(self, timeout: float) -> bool:
         """Nothing is ever queued, so shutdown drain is a clean no-op success."""
         return True
