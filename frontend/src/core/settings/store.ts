@@ -28,6 +28,7 @@ const THREAD_EFFORT_KEY_PREFIX = "deerflow.thread-reasoning-effort.";
 const threadEfforts = new Map<string, string | undefined>();
 
 let baseSettings: LocalSettings = DEFAULT_LOCAL_SETTINGS;
+let accountModelName: string | undefined;
 let baseSettingsLoaded = false;
 let storageListenerRegistered = false;
 let preferenceEdit:
@@ -43,12 +44,13 @@ export function activatePreferences(
   preferenceEdit = edit;
   const apply = (value: Preferences) => {
     if (preferenceEdit !== edit) return;
+    accountModelName = value.model_name ?? undefined;
     baseSettings = {
       ...baseSettings,
       notification: { enabled: value.notification_enabled ?? true },
       context: {
         ...baseSettings.context,
-        model_name: value.model_name ?? undefined,
+        model_name: accountModelName,
         mode: value.mode ?? undefined,
         reasoning_effort: value.reasoning_effort ?? undefined,
       },
@@ -208,6 +210,11 @@ export function getBaseSettingsSnapshot(): LocalSettings {
   return baseSettings;
 }
 
+/** The synced account choice, before local model resolution or thread overrides. */
+export function getAccountModelSnapshot(): string | undefined {
+  return accountModelName;
+}
+
 export function getThreadModelSnapshot(threadId: string): string | undefined {
   ensureBaseSettingsLoaded();
 
@@ -334,11 +341,16 @@ export function resolveThreadContext(
     return;
   }
   baseSettings = mergeSettingsSection(baseSettings, "context", context);
-  // Preserve explicit thread overrides, but do not create one from a temporary
-  // fallback: it would mask the account model when a slow GET finally arrives.
-  if (getThreadModelSnapshot(threadId) && "model_name" in context) {
-    threadModelNames.set(threadId, context.model_name);
-    saveThreadModelName(threadId, context.model_name);
+  // A catalog fallback can replace a retired override for this render. Drop
+  // the retired override so a later account response can still take precedence.
+  const threadModelName = getThreadModelSnapshot(threadId);
+  if (
+    threadModelName &&
+    "model_name" in context &&
+    threadModelName !== context.model_name
+  ) {
+    threadModelNames.set(threadId, undefined);
+    saveThreadModelName(threadId, undefined);
   }
   emitChange();
 }

@@ -208,10 +208,29 @@ for (const agent of [false, true]) {
   }
 }
 
-async function openAgentChat(page: Page, first: "agent" | "models") {
+async function openAgentChat(
+  page: Page,
+  first: "agent" | "models",
+  {
+    agentModel = "agent-model",
+    hasRetiredThreadModel = false,
+  }: {
+    agentModel?: string | null;
+    hasRetiredThreadModel?: boolean;
+  } = {},
+) {
   mockLangGraphAPI(page, {
     agents: [{ name: "researcher", description: "Research agent" }],
+    threads: [{ thread_id: MOCK_THREAD_ID, agent_name: "researcher" }],
   });
+  if (hasRetiredThreadModel) {
+    await page.addInitScript((threadId) => {
+      localStorage.setItem(
+        `deerflow.thread-model.${threadId}`,
+        "retired-model",
+      );
+    }, MOCK_THREAD_ID);
+  }
   const patches: unknown[] = [];
   let reads = 0;
   let allowAgent!: () => void;
@@ -228,7 +247,7 @@ async function openAgentChat(page: Page, first: "agent" | "models") {
       json: {
         name: "researcher",
         description: "Research agent",
-        model: "agent-model",
+        model: agentModel,
         system_prompt: "Research",
         tools: [],
         skills: [],
@@ -250,6 +269,11 @@ async function openAgentChat(page: Page, first: "agent" | "models") {
           {
             name: "agent-model",
             display_name: "Agent Model",
+            supports_thinking: true,
+          },
+          {
+            name: "account-model",
+            display_name: "Account Model",
             supports_thinking: true,
           },
         ],
@@ -274,7 +298,7 @@ async function openAgentChat(page: Page, first: "agent" | "models") {
       reads++;
       await route.fulfill({
         json: {
-          model_name: null,
+          model_name: hasRetiredThreadModel ? "account-model" : null,
           mode: null,
           reasoning_effort: null,
           notification_enabled: true,
@@ -283,7 +307,8 @@ async function openAgentChat(page: Page, first: "agent" | "models") {
       });
     }
   });
-  await page.goto("/workspace/agents/researcher/chats/new");
+  const threadId = hasRetiredThreadModel ? MOCK_THREAD_ID : "new";
+  await page.goto(`/workspace/agents/researcher/chats/${threadId}`);
   await page
     .locator("[data-sidebar='sidebar']")
     .getByRole("button", { name: /Settings and more/ })
@@ -295,11 +320,22 @@ async function openAgentChat(page: Page, first: "agent" | "models") {
   await expect.poll(() => reads).toBe(1);
   // Wait for the first result to render in the signed-in workspace before
   // releasing the second. A response alone can belong to the previous mount.
-  if (first === "agent") {
+  if (hasRetiredThreadModel) {
+    allowAgent();
+    allowModels();
+  } else if (first === "agent") {
     allowAgent();
     await expect(
       page.getByText("Research agent", { exact: true }),
     ).toBeVisible();
+    if (agentModel === null) {
+      const input = page.getByPlaceholder(/how can i assist you/i);
+      await input.fill("Check this task");
+      await expect(
+        page.getByRole("button", { name: "Send", exact: true }),
+      ).toBeDisabled();
+      await input.press("Enter");
+    }
     allowModels();
   } else {
     allowModels();
@@ -321,7 +357,12 @@ async function openAgentChat(page: Page, first: "agent" | "models") {
     await input.press("Enter");
     allowAgent();
   }
-  const picker = page.getByRole("button", { name: "Agent Model", exact: true });
+  const pickerName = hasRetiredThreadModel
+    ? "Account Model"
+    : agentModel === null
+      ? "First Model"
+      : "Agent Model";
+  const picker = page.getByRole("button", { name: pickerName, exact: true });
   await expect(picker).toBeVisible();
   // Flush the local outbox cycle through a completed server read, so this also
   // catches a PATCH that would otherwise arrive just after the UI assertion.
@@ -353,6 +394,34 @@ test("custom agent uses its default for the first run when models load first", a
   expect(await submitAndReadContext(page)).toMatchObject({
     agent_name: "researcher",
     model_name: "agent-model",
+  });
+  expect(patches).toEqual([]);
+});
+
+test("custom agent without a default waits for the model catalog before sending", async ({
+  page,
+}) => {
+  const { patches } = await openAgentChat(page, "agent", { agentModel: null });
+  await expect(page.getByPlaceholder(/how can i assist you/i)).toHaveValue(
+    "Check this task",
+  );
+  expect(await submitAndReadContext(page)).toMatchObject({
+    agent_name: "researcher",
+    model_name: "first-model",
+  });
+  expect(patches).toEqual([]);
+});
+
+test("custom agent uses the account model after a thread model retires", async ({
+  page,
+}) => {
+  const { patches } = await openAgentChat(page, "models", {
+    hasRetiredThreadModel: true,
+  });
+  await page.getByPlaceholder(/how can i assist you/i).fill("Check this task");
+  expect(await submitAndReadContext(page)).toMatchObject({
+    agent_name: "researcher",
+    model_name: "account-model",
   });
   expect(patches).toEqual([]);
 });

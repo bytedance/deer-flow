@@ -110,6 +110,7 @@ import {
   useStagedProjectAttachments,
 } from "@/core/projects/composer-attach";
 import {
+  getAccountModelSnapshot,
   getThreadEffortOverride,
   reconcileThreadEffort,
   subscribe,
@@ -928,18 +929,35 @@ export function InputBox({
     () => getThreadEffortOverride(threadId),
     () => undefined,
   );
-  // The agent query supplies both skills and the default model. Committing
-  // models[0] while it is pending would turn it into the current selection
-  // and mask the agent default when it arrives.
+  const isCustomAgentChat = Boolean(draftAgentName);
+  const accountModelName = useSyncExternalStore(
+    subscribe,
+    getAccountModelSnapshot,
+    () => undefined,
+  );
+  // The agent query supplies both skills and the default model. Wait for it
+  // before committing a fallback when neither saved choice is available.
   const selectedModel = useMemo(() => {
     const current = models.find((model) => model.name === context.model_name);
-    if (current || agentSkillsLoading) return current;
+    if (current) return current;
+    const account = isCustomAgentChat
+      ? models.find((model) => model.name === accountModelName)
+      : undefined;
+    if (account || agentSkillsLoading) return account;
     return models.find((model) => model.name === defaultModelName) ?? models[0];
-  }, [models, context.model_name, agentSkillsLoading, defaultModelName]);
+  }, [
+    models,
+    context.model_name,
+    isCustomAgentChat,
+    accountModelName,
+    agentSkillsLoading,
+    defaultModelName,
+  ]);
   const waitingForAgentModel =
     !managedWorkerMode &&
     !selectedModel &&
-    (agentSkillsLoading || (!!defaultModelName && modelsLoading));
+    (agentSkillsLoading ||
+      ((isCustomAgentChat || !!defaultModelName) && modelsLoading));
 
   useEffect(() => {
     if (managedWorkerMode || !selectedModel) return;
