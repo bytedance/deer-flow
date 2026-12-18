@@ -1808,7 +1808,34 @@ time, so parallel tool calls can wait for a slow runtime health check.
 Recovery verifies the runtime's identity and retires a confirmed failure under
 the ownership lease before acquiring a replacement.
 
-Set `sandbox.auto_restart` to `false` to skip proactive liveness checks.
+For remote AIO, a cold acquire that misses the active and warm pools verifies
+an existing Pod before the first tool call. It checks the Pod UID, Service
+binding and readiness, probes `GET /v1/sandbox`, then confirms the same Pod
+still serves that URL. If the state is uncertain, acquisition returns a
+retryable error. A missing Service permits creation only after the provisioner
+confirms the Pod is absent. This cold-admission gate does not extend to warm-pool
+reclaim or startup orphan adoption, which retain their existing liveness policy.
+
+Upgrade the [provisioner](../../docker/provisioner/README.md) before the Gateway.
+Single-sandbox status and list requests are read-only. Service binding proof
+comes from the UID returned during Pod creation. Status reads and idempotent
+creates preserve existing Service annotations. A missing or stale binding
+requires operator-coordinated draining and replacement of the affected Pod and
+Service, respecting active users and ownership leases. Repeated reads leave
+that proof unchanged. Cold discovery requires no additional RBAC permissions.
+
+Missing cold-adoption fields report the required provisioner-first upgrade;
+an unverified binding identifies the missing creation proof and controlled replacement;
+a false readiness value reports the Pod's readiness wait. Missing evidence
+still defers cold adoption when automatic restart is disabled. Retrying never
+turns an uncertain observation into permission to create or delete a Pod.
+
+The schema check precedes phase-specific deferrals, so older provisioners also
+report the upgrade hint for Pending or Terminating Pods. Debug logs for the
+check after probing identify changes to presence, generation, URL, broker mode
+or replacement state using field names only, with snapshot values omitted.
+
+Set `sandbox.auto_restart` to `false` to skip proactive liveness checks on cached clients.
 Docker network restrictions still apply, and failures reported by an existing
 client still go through recovery. Restart the Gateway to apply this setting.
 A command that was already submitted is never replayed automatically.
@@ -1847,9 +1874,10 @@ Use the matching provisioner image for crash-loop detection and generation-fence
 recovery. An indeterminate health result alone permits cached reuse. A Pending
 or Terminating Pod, or a Pod without a ready Service, defers reuse. Recovery
 deletes the verified Pod UID and removes a Service only when it is bound to
-that UID. An unbound Service can be reused by the replacement Pod. If the Pod
-delete fails after Service removal, the next acquire uses Pod presence to
-resume the recorded teardown.
+that UID. Recovery preserves an unbound Service. Retaining missing or stale
+creation proof can defer later cold adoption until operator-coordinated
+replacement. If the Pod delete fails after Service removal, the next acquire
+uses Pod presence to resume the recorded teardown.
 
 ```yaml
 sandbox:

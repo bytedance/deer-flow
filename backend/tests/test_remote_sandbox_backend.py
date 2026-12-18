@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import logging
 import time
 import traceback
@@ -21,6 +22,7 @@ from deerflow.community.aio_sandbox.sandbox_info import SandboxInfo
 from deerflow.config.app_config import AppConfig
 from deerflow.config.paths import SkillSandboxScope
 from deerflow.config.sandbox_config import SandboxConfig
+from deerflow.sandbox.exceptions import SandboxRecoveryDeferredError
 from deerflow.skills.types import SkillCategory
 
 _PAYLOAD_UNSET = object()
@@ -422,7 +424,9 @@ def test_discover_failure_redacts_key_from_log(monkeypatch, caplog):
     monkeypatch.setattr(requests, "get", mock_get)
 
     with caplog.at_level(logging.DEBUG, logger="deerflow.community.aio_sandbox.remote_backend"):
-        assert backend.discover("abc123") is None
+        with pytest.raises(SandboxRecoveryDeferredError) as exc:
+            backend.discover("abc123")
+    assert "secret" not in str(exc.value)
     assert "secret" not in caplog.text
     assert "[REDACTED]" in caplog.text
 
@@ -831,7 +835,7 @@ def test_create_request_error_without_response_keeps_cached_lark_broker_mode(mon
 
 def test_discovery_reports_actual_broker_mode_and_generation(monkeypatch):
     backend = RemoteSandboxBackend("http://provisioner:8002")
-    monkeypatch.setattr(requests, "get", lambda *_args, **_kwargs: _StubResponse(payload={"sandbox_url": "http://sandbox", "container_id": "pod-generation", "lark_cli_broker": True}))
+    monkeypatch.setattr(requests, "get", lambda *_args, **_kwargs: _StubResponse(payload=_running_pod(sandbox_id="sandbox", container_id="pod-generation", service_pod_uid="pod-generation", lark_cli_broker=True)))
     info = backend.discover("sandbox")
     assert info.lark_cli_broker is True
     assert info.container_id == "pod-generation"
@@ -1127,19 +1131,35 @@ def test_provisioner_verifies_pod_absence_after_status_404(monkeypatch, pod_exis
         assert backend._provisioner_is_alive("abc123") is False
 
 
-@pytest.mark.parametrize("absent", [False, True], ids=["still-present", "removed"])
-def test_wait_for_pod_removal_verifies_presence_across_polls(monkeypatch, absent):
+@pytest.mark.parametrize("exists, generation, removed", [(True, "pod-a", False), (False, None, True), (True, "pod-b", True), (True, None, False)], ids=["still-present", "removed", "replaced", "unverified"])
+def test_wait_for_pod_removal_verifies_presence_across_polls(monkeypatch, exists, generation, removed):
     from deerflow.community.aio_sandbox import remote_backend
 
     backend = RemoteSandboxBackend("http://provisioner:8002")
-    presence = iter((False, absent))
-    monkeypatch.setattr(backend, "is_absent", lambda _id: next(presence))
+    presence = iter(
+        (
+            {"sandbox_id": "abc123", "exists": True, "container_id": "pod-a"},
+            {"sandbox_id": "abc123", "exists": exists, "container_id": generation},
+        )
+    )
+    monkeypatch.setattr(requests, "get", lambda *args, **kwargs: _StubResponse(payload=next(presence)))
     time_values = iter((0.0, 0.0, 0.5))
     sleep = Mock()
     monkeypatch.setattr(remote_backend, "time", SimpleNamespace(monotonic=lambda: next(time_values), sleep=sleep))
 
-    assert backend.wait_for_pod_removal("abc123", timeout=0.5) is absent
+    assert backend.wait_for_pod_removal("abc123", expected_uid="pod-a", timeout=0.5) is removed
     sleep.assert_called_once_with(0.5)
+
+
+@pytest.mark.parametrize("uid", [None, "", "  "])
+def test_wait_for_pod_removal_requires_an_expected_generation(monkeypatch, uid):
+    request = Mock(side_effect=AssertionError("an unverified generation must not authorize polling"))
+    monkeypatch.setattr(requests, "get", request)
+
+    with pytest.raises(ValueError, match="Pod UID"):
+        RemoteSandboxBackend("http://provisioner:8002").wait_for_pod_removal("abc123", expected_uid=uid)
+
+    request.assert_not_called()
 
 
 @pytest.mark.parametrize(
@@ -1224,26 +1244,203 @@ def test_discover_delegates_to_provisioner_discover(monkeypatch):
     assert result == expected
 
 
-def test_provisioner_discover_returns_none_on_404(monkeypatch):
+@pytest.fixture
+def remote_http(monkeypatch):
+    state = SimpleNamespace(responses=[], requests=[])
+
+    def send(adapter, request, **kwargs):
+        state.requests.append(request)
+        assert state.responses, (request.method, request.url)
+        expected_url, status_code, payload = state.responses.pop(0)
+        assert request.method == "GET"
+        assert request.url == expected_url
+        response = requests.Response()
+        response.request = request
+        response.url = request.url
+        response.status_code = status_code
+        response._content = json.dumps(payload).encode()
+        return response
+
+    monkeypatch.setattr(requests.adapters.HTTPAdapter, "send", send)
+    return state
+
+
+def _running_pod(**changes):
+    payload = {
+        "sandbox_id": "abc123",
+        "sandbox_url": "http://k3s:31001",
+        "container_id": "pod-a",
+        "service_pod_uid": "pod-a",
+        "status": "Running",
+        "pod_ready": True,
+        "sandbox_crash_looping": False,
+        "lark_cli_broker": False,
+    }
+    return {**payload, **changes}
+
+
+@pytest.mark.parametrize(
+    "change, expected_fields",
+    [
+        ("unchanged", set()),
+        ("absent", {"presence"}),
+        ("generation", {"generation"}),
+        ("url", {"sandbox_url"}),
+        ("broker", {"lark_cli_broker"}),
+        ("replacement", {"requires_replacement"}),
+        ("failed-successor", {"generation", "requires_replacement"}),
+    ],
+)
+def test_cold_recheck_logs_changed_fields_without_snapshot_values(remote_http, caplog, change, expected_fields):
+    api_key = "private-provisioner-key"
+    expected_uid = "private-expected-generation"
+    observed_uid = "private-observed-generation"
+    expected_url = "http://private-expected-host.test:31001"
+    observed_url = "http://private-observed-host.test:31002"
+    initial = _running_pod(container_id=expected_uid, service_pod_uid=expected_uid, sandbox_url=expected_url)
+    current = dict(initial)
+    if change in {"generation", "failed-successor"}:
+        current.update(container_id=observed_uid, service_pod_uid=observed_uid)
+    if change in {"replacement", "failed-successor"}:
+        current.update(status="Failed", pod_ready=False)
+    if change == "url":
+        current["sandbox_url"] = observed_url
+    if change == "broker":
+        current["lark_cli_broker"] = True
+    status_url = "http://provisioner:8002/api/sandboxes/abc123"
+    remote_http.responses = [(status_url, 200, initial), (f"{expected_url}/v1/sandbox", 200, {})]
+    if change == "absent":
+        remote_http.responses.extend([(status_url, 404, {}), (f"{status_url}/presence", 200, {"sandbox_id": "abc123", "exists": False})])
+    else:
+        remote_http.responses.append((status_url, 200, current))
+    caplog.set_level(logging.DEBUG, logger=remote_backend_mod.__name__)
+    backend = RemoteSandboxBackend("http://provisioner:8002", api_key=api_key)
+    candidate = backend.discover("abc123")
+    assert candidate is not None
+
+    if expected_fields:
+        with pytest.raises(SandboxRecoveryDeferredError, match="changed during the readiness probe"):
+            backend.verify_discovered(candidate)
+    else:
+        backend.verify_discovered(candidate)
+
+    records = [record for record in caplog.records if record.name == remote_backend_mod.__name__]
+    if expected_fields:
+        assert len(records) == 1
+        assert records[0].levelno == logging.DEBUG
+        assert records[0].args[0] == "abc123"
+        assert set(records[0].args[1]) == expected_fields
+    else:
+        assert records == []
+    assert remote_http.responses == []
+    assert "X-API-Key" not in remote_http.requests[1].headers
+    for sensitive in (api_key, expected_uid, observed_uid, expected_url, observed_url):
+        assert sensitive not in caplog.text
+
+
+@pytest.mark.parametrize(
+    "changes",
+    [
+        {"status": "Pending"},
+        {"status": "Terminating"},
+        {"status": "Unknown"},
+        {"pod_ready": False},
+        {"pod_ready": "true"},
+        {"container_id": None},
+        {"sandbox_id": "different"},
+        {"service_pod_uid": "previous"},
+        {"service_pod_uid": None},
+        {"sandbox_url": "http://sandbox:99999"},
+        {"sandbox_url": "http://user:password@sandbox"},
+        {"sandbox_url": "http://sandbox/other?query=1"},
+    ],
+)
+def test_discovery_defers_unverified_pods(monkeypatch, changes):
+    backend = RemoteSandboxBackend("http://provisioner:8002")
+    monkeypatch.setattr(requests, "get", lambda *a, **kw: _StubResponse(payload=_running_pod(**changes)))
+
+    with pytest.raises(SandboxRecoveryDeferredError):
+        backend.discover("abc123")
+
+
+@pytest.mark.parametrize(
+    "missing, changes, diagnostic",
+    [
+        ("pod_ready", {}, "upgrade the provisioner before the Gateway"),
+        ("service_pod_uid", {}, "upgrade the provisioner before the Gateway"),
+        (None, {"service_pod_uid": None}, "Service binding is unverified"),
+        (None, {"service_pod_uid": "previous"}, "Service binding is unverified"),
+        (None, {"container_id": None}, "Pod identity is unverified"),
+        (None, {"pod_ready": False}, "Pod is not ready"),
+        pytest.param("pod_ready", {"status": "Pending"}, "upgrade the provisioner before the Gateway", id="pending-missing-ready"),
+        pytest.param("service_pod_uid", {"status": "Pending"}, "upgrade the provisioner before the Gateway", id="pending-missing-binding"),
+        pytest.param("pod_ready", {"status": "Terminating"}, "upgrade the provisioner before the Gateway", id="terminating-missing-ready"),
+        pytest.param("service_pod_uid", {"status": "Terminating"}, "upgrade the provisioner before the Gateway", id="terminating-missing-binding"),
+        pytest.param("pod_ready", {"status": "Unknown"}, "upgrade the provisioner before the Gateway", id="unknown-missing-ready"),
+        pytest.param("service_pod_uid", {"status": "Unknown"}, "upgrade the provisioner before the Gateway", id="unknown-missing-binding"),
+        pytest.param(("pod_ready", "service_pod_uid"), {"status": "Pending"}, "upgrade the provisioner before the Gateway", id="pending-missing-both"),
+        pytest.param(None, {"status": "Pending"}, "the Pod is not running", id="pending-current-provisioner"),
+        pytest.param(None, {"status": "Terminating"}, "the Pod is not running", id="terminating-current-provisioner"),
+    ],
+)
+def test_discovery_distinguishes_upgrade_binding_and_readiness_diagnostics(remote_http, missing, changes, diagnostic):
+    payload = _running_pod(**changes)
+    missing_fields = (missing,) if isinstance(missing, str) else missing or ()
+    for field in missing_fields:
+        del payload[field]
+    remote_http.responses = [("http://provisioner:8002/api/sandboxes/abc123", 200, payload)]
+
+    with pytest.raises(SandboxRecoveryDeferredError) as error:
+        RemoteSandboxBackend("http://provisioner:8002").discover("abc123")
+
+    assert diagnostic in str(error.value)
+    if missing_fields:
+        for field in missing_fields:
+            assert field in str(error.value)
+    else:
+        assert "upgrade" not in str(error.value)
+        if diagnostic == "Service binding is unverified":
+            assert "creation-time Pod UID" in str(error.value)
+            assert "operator-coordinated replacement" in str(error.value)
+    assert remote_http.responses == []
+    assert len(remote_http.requests) == 1
+
+
+@pytest.mark.parametrize("response", [_StubResponse(status_code=503), _StubResponse(status_code=302), _StubResponse(payload=[]), _StubResponse(json_exc=ValueError("invalid JSON"))])
+def test_discovery_does_not_treat_status_errors_as_absence(monkeypatch, response):
+    backend = RemoteSandboxBackend("http://provisioner:8002")
+    monkeypatch.setattr(requests, "get", lambda *a, **kw: response)
+
+    with pytest.raises(SandboxRecoveryDeferredError):
+        backend.discover("abc123")
+
+
+@pytest.mark.parametrize("exists", [True, False, None])
+def test_provisioner_discover_requires_confirmed_absence_on_404(monkeypatch, exists):
     backend = RemoteSandboxBackend("http://provisioner:8002")
 
-    def mock_get(url: str, timeout: int, headers=None):
-        return _StubResponse(status_code=404)
+    def get(url, **kwargs):
+        if not url.endswith("/presence") or exists is None:
+            return _StubResponse(status_code=404)
+        return _StubResponse(payload={"sandbox_id": "abc123", "exists": exists, "container_id": "pod-a" if exists else None})
 
-    monkeypatch.setattr(requests, "get", mock_get)
-
-    assert backend._provisioner_discover("abc123") is None
+    monkeypatch.setattr(requests, "get", get)
+    if exists is False:
+        assert backend.discover("abc123") is None
+    else:
+        with pytest.raises(SandboxRecoveryDeferredError):
+            backend.discover("abc123")
 
 
 def test_provisioner_discover_returns_info_on_success(monkeypatch):
     backend = RemoteSandboxBackend("http://provisioner:8002")
 
     def mock_get(url: str, timeout: int, headers=None):
-        return _StubResponse(payload={"sandbox_id": "abc123", "sandbox_url": "http://k3s:31001"})
+        return _StubResponse(payload=_running_pod())
 
     monkeypatch.setattr(requests, "get", mock_get)
 
-    info = backend._provisioner_discover("abc123")
+    info = backend.discover("abc123")
     assert info is not None
     assert info.sandbox_id == "abc123"
     assert info.sandbox_url == "http://k3s:31001"
@@ -1256,17 +1453,11 @@ def test_provisioner_discover_marks_insufficient_shell_capacity_for_replacement(
     )
 
     def mock_get(url: str, timeout: int, headers=None):
-        return _StubResponse(
-            payload={
-                "sandbox_id": "abc123",
-                "sandbox_url": "http://k3s:31001",
-                "max_shell_sessions": 10,
-            }
-        )
+        return _StubResponse(payload=_running_pod(max_shell_sessions=10))
 
     monkeypatch.setattr(requests, "get", mock_get)
 
-    info = backend._provisioner_discover("abc123")
+    info = backend.discover("abc123")
 
     assert info is not None
     assert info.requires_replacement is True
@@ -1306,7 +1497,7 @@ def test_create_checks_runtime_minimum_without_sending_image_override(monkeypatc
         assert backend.create("thread-a", "example").sandbox_url == "http://sandbox:8080"
 
 
-def test_provisioner_discover_returns_none_on_request_exception(monkeypatch):
+def test_provisioner_discover_defers_on_request_exception(monkeypatch):
     backend = RemoteSandboxBackend("http://provisioner:8002")
 
     def mock_get(url: str, timeout: int, headers=None):
@@ -1314,7 +1505,8 @@ def test_provisioner_discover_returns_none_on_request_exception(monkeypatch):
 
     monkeypatch.setattr(requests, "get", mock_get)
 
-    assert backend._provisioner_discover("abc123") is None
+    with pytest.raises(SandboxRecoveryDeferredError):
+        backend.discover("abc123")
 
 
 def test_provisioner_create_forwards_sandbox_environment(monkeypatch):

@@ -128,6 +128,37 @@ def provisioner_module():
             sys.modules[spec.name] = previous_module
 
 
+@pytest.fixture
+def provisioner_kubernetes(monkeypatch, provisioner_module):
+    """Exercise the real Kubernetes SDK with an offline HTTP transport."""
+    import json
+    from urllib.parse import urlsplit
+
+    import urllib3
+
+    configuration = provisioner_module.k8s_client.Configuration()
+    configuration.host = "http://kubernetes.test"
+    configuration.proxy = None
+    with provisioner_module.k8s_client.ApiClient(configuration) as api_client:
+        state = SimpleNamespace(module=provisioner_module, api_client=api_client, calls=[], dispatch=None)
+
+        def request(method, url, *, body=None, **kwargs):
+            path = urlsplit(url).path
+            payload = json.loads(body) if body else None
+            state.calls.append((method, path, payload))
+            assert state.dispatch is not None
+            status, response = state.dispatch(method, path, payload)
+            return urllib3.HTTPResponse(
+                status=status,
+                body=json.dumps(api_client.sanitize_for_serialization(response)).encode(),
+                headers={"Content-Type": "application/json"},
+            )
+
+        monkeypatch.setattr(api_client.rest_client.pool_manager, "request", request)
+        monkeypatch.setattr(provisioner_module, "core_v1", provisioner_module.k8s_client.CoreV1Api(api_client))
+        yield state
+
+
 # ---------------------------------------------------------------------------
 # Auto-set user context for every test unless marked no_auto_user
 # ---------------------------------------------------------------------------
