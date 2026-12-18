@@ -12,8 +12,10 @@ import { RunStreamUnavailable } from "@/core/api/api-client";
 import { AuthQueryScopeContext } from "@/core/auth/query-scope";
 import { I18nContext } from "@/core/i18n/context";
 import { enUS } from "@/core/i18n/locales/en-US";
+import { selectHeaderTokenUsage } from "@/core/messages/usage";
 import { DEFAULT_LOCAL_SETTINGS } from "@/core/settings/local";
 import { useThreadStream, useThreadTokenUsage } from "@/core/threads/hooks";
+import { threadTokenUsageToTokenUsage } from "@/core/threads/token-usage";
 
 type StreamOptions = {
   onCustomEvent?: (event: unknown) => void;
@@ -1302,6 +1304,10 @@ test("polls active usage and cancels a slow snapshot when the run settles", asyn
       "token-usage?include_active=true",
     );
     expect(result.current.data?.total_tokens).toBe(110);
+    focusManager.setFocused(false);
+    await advance(10000);
+    expect(request).toHaveBeenCalledTimes(1);
+    focusManager.setFocused(true);
     await act(async () => {
       await rs.advanceTimersByTimeAsync(5001);
     });
@@ -1334,6 +1340,7 @@ test("polls active usage and cancels a slow snapshot when the run settles", asyn
     });
     expect(request).toHaveBeenCalledTimes(6);
   } finally {
+    focusManager.setFocused(undefined);
     unmount();
     client.clear();
   }
@@ -1465,11 +1472,63 @@ test.each([
   }
 });
 
-test("accepts a corrected breakdown only after settling", async () => {
+test.each([503, 404, 200])(
+  "uses visible messages when the first live refresh fails (HTTP %i)",
+  async (status) => {
+    const client = new QueryClient();
+    const snapshot = (total_tokens: number) =>
+      Response.json({ thread_id: "thread-1", total_tokens });
+    const request = rs
+      .fn()
+      .mockResolvedValueOnce(snapshot(100))
+      .mockResolvedValueOnce(
+        status === 200 ? snapshot(175) : new Response(null, { status }),
+      )
+      .mockResolvedValueOnce(snapshot(190));
+    rs.stubGlobal("fetch", request);
+    const { result, rerender, unmount } = renderHook(
+      (active) => {
+        const usage = useThreadTokenUsage("thread-1", { active });
+        return selectHeaderTokenUsage({
+          backendUsage: threadTokenUsageToTokenUsage(usage.data),
+          messages: [100, 40].map((total_tokens, index) => ({
+            type: "ai" as const,
+            id: String(index),
+            content: "answer",
+            usage_metadata: {
+              input_tokens: total_tokens,
+              output_tokens: 0,
+              total_tokens,
+            },
+          })),
+        })?.totalTokens;
+      },
+      { initialProps: false, wrapper: createWrapper(client) },
+    );
+    try {
+      await flushFrames();
+      expect(result.current).toBe(100);
+      rerender(true);
+      await flushFrames();
+      expect(String(request.mock.calls[1]?.[0])).toContain(
+        "include_active=true",
+      );
+      expect(result.current).toBe(status === 200 ? 175 : 140);
+      await advance(5001);
+      expect(result.current).toBe(190);
+    } finally {
+      unmount();
+      client.clear();
+    }
+  },
+);
+
+test("refreshes equal totals and accepts a lower breakdown only after settling", async () => {
   const client = new QueryClient();
-  const snapshot = (input: number, output: number) =>
+  const snapshot = (input: number, output: number, context = 60) =>
     Response.json({
       thread_id: "thread-1",
+      context_usage: { token_count: context },
       total_input_tokens: input,
       total_output_tokens: output,
       total_tokens: input + output,
@@ -1477,6 +1536,7 @@ test("accepts a corrected breakdown only after settling", async () => {
   const request = rs
     .fn()
     .mockResolvedValueOnce(snapshot(90, 30))
+    .mockResolvedValueOnce(snapshot(90, 30, 95))
     .mockResolvedValueOnce(snapshot(0, 0))
     .mockResolvedValueOnce(snapshot(75, 25))
     .mockReturnValueOnce(new Promise(() => undefined))
@@ -1496,6 +1556,9 @@ test("accepts a corrected breakdown only after settling", async () => {
   );
   try {
     await flushFrames();
+    expect(result.current.data?.context_usage?.token_count).toBe(60);
+    await advance(5001);
+    expect(result.current.data?.context_usage?.token_count).toBe(95);
     rerender({ active: false, tracking: true });
     await flushFrames();
     expect(result.current.data).toMatchObject({
@@ -1517,7 +1580,7 @@ test("accepts a corrected breakdown only after settling", async () => {
     await act(async () => {
       await rs.advanceTimersByTimeAsync(10000);
     });
-    expect(request).toHaveBeenCalledTimes(5);
+    expect(request).toHaveBeenCalledTimes(6);
     expect(result.current.data?.total_tokens).toBe(110);
   } finally {
     unmount();

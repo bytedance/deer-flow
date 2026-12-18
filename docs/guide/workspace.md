@@ -19,8 +19,9 @@ When the stream reports completion or the Gateway confirms that a run has
 ended, the header reads the recorded total immediately and checks once more
 three seconds later for delayed writes. Starting another run or leaving the
 chat cancels the recheck. The last read can correct a provisional count
-downward. If the Gateway has no usage yet, the header uses the visible
-messages without adding them to a server total.
+downward. If the Gateway has no usage yet or a live read fails, the header
+uses the visible messages without adding them to a server total. The next
+successful live read restores the Gateway total.
 
 ## Token usage dashboard
 

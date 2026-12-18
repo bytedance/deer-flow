@@ -395,6 +395,10 @@ async function* recoverStreamReplayGaps({
         "Stream replay gap does not match the active thread run.",
       );
     }
+    // Status polling can retire this reader while the next frame is in
+    // flight. A stale gap must not reset the successor's UI or reload state.
+    signal?.throwIfAborted();
+    if (completed?.has(runId)) return;
     if (recoveryAttempts >= MAX_STREAM_GAP_RECOVERIES) {
       throw new StreamReplayGapError(gap, recoveryAttempts);
     }
@@ -410,6 +414,9 @@ async function* recoverStreamReplayGaps({
       data: { type: "stream_replay_gap", ...gap },
     };
 
+    // The consumer may have yielded control to a status update.
+    signal?.throwIfAborted();
+    if (completed?.has(runId)) return;
     const durableState = await client.threads
       .getState(threadId, undefined, { signal })
       .catch((error: unknown) => {

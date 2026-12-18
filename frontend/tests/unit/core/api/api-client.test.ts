@@ -952,6 +952,10 @@ test.each([
   ["join", "the same run"],
   ["initial", "a successor after completion"],
   ["join", "a successor after completion"],
+  ["initial", "a successor before the gap"],
+  ["join", "a successor before the gap"],
+  ["initial", "a successor after the gap event"],
+  ["join", "a successor after the gap event"],
 ])(
   "handles %s stream gap recovery when %s claims the reconnect pointer",
   async (kind, claimant) => {
@@ -993,7 +997,9 @@ test.each([
           !new Headers(init?.headers).has("Last-Event-ID"))
       ) {
         return makeSSEResponse(
-          "event: gap\ndata: " + JSON.stringify(gap) + "\n\n",
+          "event: values\ndata: {}\n\nevent: gap\ndata: " +
+            JSON.stringify(gap) +
+            "\n\n",
           {
             "Content-Location": "/threads/" + threadId + "/runs/" + runId,
           },
@@ -1017,11 +1023,30 @@ test.each([
       kind === "initial"
         ? client.runs.stream(threadId, "lead_agent", {})
         : client.runs.joinStream(threadId, runId);
-    await expect(stream.next()).resolves.toEqual({
+    await expect(stream.next()).resolves.toMatchObject({
       done: false,
-      value: { event: "custom", data: { type: "stream_replay_gap", ...gap } },
+      value: { event: "values" },
     });
-    expect(sessionStorage.getItem(key)).toBeNull();
+    if (claimant !== "a successor before the gap") {
+      await expect(stream.next()).resolves.toEqual({
+        done: false,
+        value: { event: "custom", data: { type: "stream_replay_gap", ...gap } },
+      });
+      expect(sessionStorage.getItem(key)).toBeNull();
+    }
+    if (
+      claimant === "a successor before the gap" ||
+      claimant === "a successor after the gap event"
+    ) {
+      completed.add(runId);
+      sessionStorage.setItem(key, claimedRunId);
+      finishStateRead(Response.json({ values: {} }));
+      fetchFn.mockClear();
+      await expect(stream.next()).resolves.toMatchObject({ done: true });
+      expect(fetchFn).not.toHaveBeenCalled();
+      expect(sessionStorage.getItem(key)).toBe(claimedRunId);
+      return;
+    }
 
     const snapshot = stream.next();
     await stateReadStarted;

@@ -5393,7 +5393,10 @@ export function useThreadTokenUsage(
     threadId,
     tracking,
   ]);
-  return query;
+  // A failed refetch leaves React Query's last successful result in data.
+  // It may predate this turn. Fall back to visible messages until the next
+  // live read succeeds, without erasing the cached snapshot.
+  return live && query.isRefetchError ? { ...query, data: null } : query;
 }
 
 export function useBranchThread() {
