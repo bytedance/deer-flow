@@ -12,7 +12,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-from pydantic import ValidationError
+from pydantic import BaseModel, ValidationError
 
 from . import grade, plan, report, run
 from .bundle import EXPERIMENT_FILE, file_sha256, iter_trials, new_execution_id, read_experiment, read_json, write_json, write_text_atomic
@@ -57,8 +57,8 @@ def _load(name: str):
     return path, spec, load_tasks(spec.tasks)
 
 
-# A pydantic location part that may be shown: a field name or a list index.
-_PATH_PART = re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,63}|[0-9]{1,6}")
+_INDEX = re.compile(r"[0-9]{1,6}")
+_ERROR_TYPE = re.compile(r"[a-z_]{1,64}")
 _MAX_ERRORS = 8
 
 
@@ -87,20 +87,38 @@ def _drift(names: list[str]) -> Refusal:
     return Refusal(f"{', '.join(names)} drift")
 
 
-def _validation_detail(error: ValidationError) -> str:
-    """Field paths and error types only. A value, a message or a key that is no identifier stays out.
+def _field_names() -> frozenset[str]:
+    """Every field name that the benchmark's own models declare.
 
-    The last part of an ``extra_forbidden`` path is a key the author wrote, not
-    a field of the model, so it is never shown, even when it looks like an identifier.
+    A model of another package can be built at run time from text that came
+    from outside, so its field names are not counted.
     """
+    package = __package__.rpartition(".")[0] + "."
+    names: set[str] = set()
+    pending: list[type[BaseModel]] = [BaseModel]
+    while pending:
+        model = pending.pop()
+        pending.extend(model.__subclasses__())
+        if model.__module__.startswith(package):
+            names.update(model.model_fields)
+    return frozenset(names)
+
+
+def _validation_detail(error: ValidationError) -> str:
+    """Field paths and error types only: nothing the author of the input wrote.
+
+    A path part is shown when it is a list index or a field name declared by
+    one of the benchmark's models. Every other part is ``*``: a key of a
+    mapping, an unknown key, a name from another package. Values and messages
+    are dropped.
+    """
+    known = _field_names()
     items = []
     for item in error.errors(include_url=False, include_context=False, include_input=False):
+        parts = [str(part) for part in item.get("loc", ())]
+        path = ".".join(part if part in known or _INDEX.fullmatch(part) else "*" for part in parts) or "*"
         kind = item.get("type", "")
-        parts = [str(part) if _PATH_PART.fullmatch(str(part)) else "*" for part in item.get("loc", ())]
-        if kind == "extra_forbidden" and parts:
-            parts[-1] = "*"
-        path = ".".join(parts) or "*"
-        items.append(f"{path} {kind if _PATH_PART.fullmatch(kind) else '*'}")
+        items.append(f"{path} {kind if _ERROR_TYPE.fullmatch(kind) else '*'}")
     shown = items[:_MAX_ERRORS]
     if len(items) > len(shown):
         shown.append(f"and {len(items) - len(shown)} more")

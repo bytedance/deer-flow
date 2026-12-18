@@ -115,7 +115,7 @@ design:
 
 **宿主身份与漂移原因。** 宿主身份只覆盖代码，分 Gateway、扩展 API 和 Runner 三部分记录。Runner 部分是 `cli/`、`core/`、`runtime/` 及顶层 `*.py`。代码目录中除字节码外的文件都计入，包括非 Python 文件和点文件，因为代码可能读取它们。`tasks/`、`experiments/`、`environments/`、`scripted/`、`docs/` 和顶层非 Python 文件不计入，它们分别由任务摘要与暂存副本、脚本摘要、定义摘要、材料摘要和冻结环境记录约束。因此加入一个计划不使用的文件，冻结的 Plan 仍可执行。未声明的顶层目录按代码计入，测试要求每个顶层目录都声明为代码或数据。源码比较的 `Identity.host` 仍是一个字符串，由三部分摘要合成。
 
-执行前的拒绝只写入封闭集合中的原因：`definition`、`code.host.gateway`、`code.host.extension_api`、`code.host.runner`、`code.harness`、`code.dependencies`，以及冻结检查的 `definition or selection`、`environment`、`script`、`observer`、`turn schedule`、`task or evaluator`、`source`。事件的 `drift` 字段列出这些名称，`reason` 为 `<名称> drift`。旧版本写入的 Plan 事件只有一个宿主字符串，执行时报告 `code.host.runner drift`。其他异常只记录类名；校验错误另记字段路径和错误类型，路径中只保留标识符和下标，不记录值和异常文本。
+执行前的拒绝只写入封闭集合中的原因：`definition`、`code.host.gateway`、`code.host.extension_api`、`code.host.runner`、`code.harness`、`code.dependencies`，以及冻结检查的 `definition or selection`、`environment`、`script`、`observer`、`turn schedule`、`task or evaluator`、`source`。事件的 `drift` 字段列出这些名称，`reason` 为 `<名称> drift`。旧版本写入的 Plan 事件只有一个宿主字符串，执行时报告 `code.host.runner drift`。其他异常只记录类名；校验错误另记字段路径和错误类型，路径中只保留基准自身模型声明的字段名和下标，映射键、未知键等其余部分记为 `*`，不记录值和异常文本。
 
 ## 5. 证据驱动的观察能力
 

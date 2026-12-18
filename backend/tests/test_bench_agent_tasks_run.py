@@ -3675,9 +3675,10 @@ def test_a_validation_error_keeps_field_paths_and_types_but_no_value(tmp_path: P
     data = yaml.safe_load(resolve_experiment("smoke").read_text(encoding="utf-8"))
     data["trials"] = secret
     data[secret] = secret
-    # An unknown key is the author's text even when it looks like a field name.
+    # A key is the author's text even when it looks like a field name, whether it is unknown or names a mapping entry.
     named = "api_key_0123456789abcdef"
     data["environment"] = {"profile": "local-files-v1", named: secret}
+    data["arms"][named] = {"config": secret}
     path = tmp_path / "leaky.yaml"
     path.write_text(yaml.safe_dump(data), encoding="utf-8")
     root = tmp_path / "archive"
@@ -3686,7 +3687,7 @@ def test_a_validation_error_keeps_field_paths_and_types_but_no_value(tmp_path: P
     event = read_json(root / "index.json")["entries"][0]
     assert event["stage"] == "validate" and event["reason"].startswith("validate failed (ValidationError): ")
     assert "trials int_parsing" in event["reason"] and "* extra_forbidden" in event["reason"]
-    assert "environment.* extra_forbidden" in event["reason"]
+    assert "environment.* extra_forbidden" in event["reason"] and "arms.*.config dict_type" in event["reason"]
     directory = root / "events" / event["id"]
     for text in (*(directory / name for name in ("event.json", "stdout", "stderr")), root / "index.json", root / "index.md"):
         assert secret not in text.read_text(encoding="utf-8") and named not in text.read_text(encoding="utf-8")

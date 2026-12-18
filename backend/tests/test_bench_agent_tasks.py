@@ -328,6 +328,7 @@ def _write_profile(root: Path, base: str, **changes) -> Path:
         ("data-analysis-v1", {"capabilities": ["files"], "versions": {}}),
         ("data-analysis-v1", {"capabilities": ["shell"], "versions": {}}),
         ("data-analysis-v1", {"capabilities": ["files", "shell", "unknown"], "versions": {}}),
+        ("data-analysis-v1", {"capabilities": ["files", "shell", "python.duckdb"], "versions": {}}),
         ("data-analysis-v1", {"network": "none"}),
         ("data-analysis-v1", {"memory": None}),
         ("data-analysis-v1", {"image": None}),

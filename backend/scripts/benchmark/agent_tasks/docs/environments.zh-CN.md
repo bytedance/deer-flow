@@ -22,7 +22,7 @@ environment:
 注册表和新计划使用 `contract: 2`。Provider 决定 `sandbox`，能力列表去重后排序。离线读档无需注册表。缺少 `contract` 的环境按版本 1 校验原名称和能力顺序。
 
 - `local` 只提供 `files`，使用 `network: none`。`aio-docker` 至少提供 `files` 和 `shell`，需要隔离网络、两个镜像及 CPU 和内存限制。
-- 新增能力时，在 `core/environment.py` 登记名称和允许的 Provider，在 `runtime/environments/aio_docker.py` 加入对应探针并补充测试。已有 Python 能力包括 `python`、`python.duckdb`、`python.openpyxl` 和 `python.sqlite3`。
+- 新增能力时，在 `core/environment.py` 登记名称和允许的 Provider，在 `runtime/environments/aio_docker.py` 加入对应探针并补充测试。已有 Python 能力包括 `python`、`python.duckdb`、`python.openpyxl` 和 `python.sqlite3`。带点的能力必须和它的上级一起声明，例如 `python.duckdb` 需要 `python`。
 - 更换镜像时，提前构建或加载所需镜像，更新 Profile 的镜像引用、能力和可选的 `versions` 精确版本约束。SQLite 按 `sqlite3.sqlite_version` 核对。运行时不安装依赖。
 
 ## 复现 #9194

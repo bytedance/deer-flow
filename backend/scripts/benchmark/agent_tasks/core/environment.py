@@ -69,6 +69,9 @@ class FrozenEnvironment(EnvironmentSpec):
         for name in self.capabilities:
             if self.provider not in CAPABILITY_PROVIDERS.get(name, ()):
                 raise ValueError(f"unsupported capability for {self.provider}: {name}")
+            # ``python.duckdb`` is a part of ``python``: a task that requires only the whole must find it.
+            if "." in name and name.rpartition(".")[0] not in self.capabilities:
+                raise ValueError(f"capability {name} requires its parent")
         if not self.versions.keys() <= VERSIONED_CAPABILITIES.intersection(self.capabilities):
             raise ValueError("versions require a declared versioned capability")
         resources = (self.image, self.proxy_image, self.memory, self.cpus)

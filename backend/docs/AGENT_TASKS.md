@@ -281,9 +281,10 @@ The names are `definition`, `code.host.gateway`, `code.host.extension_api`,
 selection`, `environment`, `script`, `observer`, `turn schedule`, `task or
 evaluator` and `source`. A plan frozen by a version without host parts is
 refused as `code.host.runner drift`. Other failures record the exception
-class only. A validation error adds its field paths and error types; a path
-part that is not an identifier or an index is shown as `*`, as is the name of
-an unknown key, and values and messages are never recorded. A profile file
+class only. A validation error adds its field paths and error types. A path
+part is shown only when it is a list index or a field name that the
+benchmark's own models declare; every other part, such as a mapping key or an
+unknown key, is shown as `*`, and values and messages are never recorded. A profile file
 that changed or no longer loads after the plan was frozen is refused as
 `environment drift` before any other check.
 
