@@ -1469,6 +1469,21 @@ def offline_client(tmp_path, monkeypatch, reconciler):  # noqa: F811
         reset_app_config()
 
 
+@contextmanager
+def _stream_host(name, verified):
+    from deerflow.runtime.user_context import bind_authenticated_user, get_authenticated_user_id, get_current_user, reset_current_user, set_current_user
+
+    user = SimpleNamespace(id=name)
+    token = set_current_user(user)
+    try:
+        with bind_authenticated_user(verified):
+            yield
+            assert get_current_user() is user
+            assert get_authenticated_user_id() == verified
+    finally:
+        reset_current_user(token)
+
+
 class TestClientMcpSelection:
     @staticmethod
     def _install_personal_search(owner):
@@ -1678,7 +1693,7 @@ class TestClientMcpSelection:
         from deerflow.extensions import ExtensionRegistry
         from deerflow.knowledge import KnowledgeCapabilities, RetrievalResult
         from deerflow.knowledge.providers import GENERIC_KNOWLEDGE_TOOL
-        from deerflow.runtime.user_context import bind_authenticated_user, get_authenticated_user_id, get_current_user, reset_current_user, set_current_user
+        from deerflow.runtime.user_context import get_authenticated_user_id
 
         client, path = offline_client
         path.write_text("{}", encoding="utf-8", newline="\n")
@@ -1698,24 +1713,12 @@ class TestClientMcpSelection:
 
         monkeypatch.setattr("deerflow.client.create_chat_model", model)
 
-        @contextmanager
-        def host(name, verified):
-            user = SimpleNamespace(id=name)
-            token = set_current_user(user)
-            try:
-                with bind_authenticated_user(verified):
-                    yield
-                    assert get_current_user() is user
-                    assert get_authenticated_user_id() == verified
-            finally:
-                reset_current_user(token)
-
         stream = client.stream("lookup", **options)
         try:
-            with host("alice", proof):
+            with _stream_host("alice", proof):
                 next(stream)
                 provider.search_scoped.assert_not_awaited()
-            with host(resume_as, resume_as):
+            with _stream_host(resume_as, resume_as):
                 for _ in stream:
                     assert get_authenticated_user_id() == resume_as
         finally:
@@ -1726,10 +1729,15 @@ class TestClientMcpSelection:
         assert entry == [expected_proof]
 
     @pytest.mark.parametrize("exit_mode", ["close", "error"])
-    def test_stream_cleanup_uses_entry_identity(self, offline_client, monkeypatch, exit_mode):
+    @pytest.mark.parametrize(
+        ("entry", "options", "owner"),
+        [("alice", {}, "alice"), ("default", {}, "default"), ("default", {"user_id": None}, None)],
+        ids=["named", "named-default", "anonymous"],
+    )
+    def test_stream_cleanup_uses_entry_identity(self, offline_client, monkeypatch, exit_mode, entry, options, owner):
         from _agent_e2e_helpers import FakeToolCallingModel
 
-        from deerflow.runtime.user_context import bind_authenticated_user, get_authenticated_user_id, get_current_user
+        from deerflow.runtime.user_context import get_authenticated_user_id, get_current_user
         from deerflow.sandbox import lease
 
         client, path = offline_client
@@ -1739,16 +1747,16 @@ class TestClientMcpSelection:
         release = lease.release_sandbox_execution_lease
 
         def record_release(context):
-            cleanup.append((context["user_id"], get_authenticated_user_id()))
+            user = get_current_user()
+            cleanup.append((context["user_id"], user.id if user else None, get_authenticated_user_id()))
             release(context)
 
         monkeypatch.setattr(lease, "release_sandbox_execution_lease", record_release)
-        host = get_current_user()
-        stream = client.stream("hello")
+        stream = client.stream("hello", **options)
         try:
-            with bind_authenticated_user(host.id):
+            with _stream_host(entry, entry):
                 next(stream)
-            with bind_authenticated_user("other"):
+            with _stream_host("other", "other"):
                 if exit_mode == "close":
                     stream.close()
                 else:
@@ -1756,11 +1764,9 @@ class TestClientMcpSelection:
                     with pytest.raises(RuntimeError) as exc:
                         stream.throw(error)
                     assert exc.value is error
-                assert get_authenticated_user_id() == "other"
-                assert get_current_user() is host
         finally:
             stream.close()
-        assert cleanup == [(host.id, host.id)]
+        assert cleanup == [(owner, owner, owner)]
 
     def test_explicit_anonymous_discovery_ignores_ambient_user(self, offline_client, discovery_session, monkeypatch):
         from deerflow.tools.mcp_metadata import get_mcp_source
