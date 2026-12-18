@@ -145,3 +145,55 @@ async def test_web_fetch_returns_markdown_and_rejects_private_urls():
 
     assert out == "# Example Article\n\nHello from Context.dev"
     assert blocked == "Error: Hosted readers require a public URL"
+
+
+@pytest.mark.asyncio
+async def test_web_search_max_results_fallback_and_cap():
+    seen_limits = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen_limits.append(json.loads(request.content.decode())["limit"])
+        return httpx.Response(200, json={"results": [{"title": "T", "url": "https://example.com", "description": "D"}]})
+
+    with (
+        patch("deerflow.community.context.tools.get_app_config", return_value=_mock_app_config({"api_key": "ctxt-key"})),
+        patch("deerflow.community.context.tools.httpx", _make_offline_httpx(handler)),
+    ):
+        from deerflow.community.context.tools import web_search_tool
+
+        await web_search_tool.ainvoke({"query": "zero", "max_results": 0})
+        await web_search_tool.ainvoke({"query": "cap", "max_results": 101})
+
+    assert seen_limits == [5, 100]
+
+
+def test_doctor_checks_context_web_tools(monkeypatch, tmp_path):
+    import importlib.util
+    import pathlib
+
+    doctor_path = pathlib.Path(__file__).resolve().parent.parent / "scripts" / "doctor.py"
+    if not doctor_path.exists():
+        doctor_path = pathlib.Path(__file__).resolve().parent.parent.parent / "scripts" / "doctor.py"
+    spec = importlib.util.spec_from_file_location("_doctor_under_test", doctor_path)
+    doctor = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(doctor)
+
+    cfg = tmp_path / "config.yaml"
+    cfg.write_text(
+        "tools:\n  - name: web_search\n    group: web\n    use: deerflow.community.context.tools:web_search_tool\n  - name: web_fetch\n    group: web\n    use: deerflow.community.context.tools:web_fetch_tool\n",
+        encoding="utf-8",
+    )
+
+    monkeypatch.delenv("CONTEXT_DEV_API_KEY", raising=False)
+    monkeypatch.delenv("CONTEXT_API_KEY", raising=False)
+    assert doctor.check_web_tool(cfg, tool_name="web_search", label="web_search").status == "warn"
+    assert doctor.check_web_tool(cfg, tool_name="web_fetch", label="web_fetch").status == "warn"
+
+    monkeypatch.setenv("CONTEXT_API_KEY", "ctxt-alt")
+    assert doctor.check_web_tool(cfg, tool_name="web_search", label="web_search").status == "ok"
+    assert doctor.check_web_tool(cfg, tool_name="web_fetch", label="web_fetch").status == "ok"
+
+    monkeypatch.delenv("CONTEXT_API_KEY", raising=False)
+    monkeypatch.setenv("CONTEXT_DEV_API_KEY", "ctxt-main")
+    assert doctor.check_web_tool(cfg, tool_name="web_search", label="web_search").status == "ok"
+    assert doctor.check_web_tool(cfg, tool_name="web_fetch", label="web_fetch").status == "ok"

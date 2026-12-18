@@ -724,6 +724,7 @@ def check_web_tool(config_path: Path, *, tool_name: str, label: str) -> CheckRes
                 "tencent_wsa": "TENCENTCLOUD_WSA_APIKEY",
                 "webz": "WEBZ_API_KEY",
                 "groundroute": "GROUNDROUTE_API_KEY",
+                "context": "CONTEXT_DEV_API_KEY",
             },
             "web_fetch": {
                 "infoquest": "INFOQUEST_API_KEY",
@@ -734,6 +735,7 @@ def check_web_tool(config_path: Path, *, tool_name: str, label: str) -> CheckRes
                 "specstream": "SPECSTREAM_API_KEY",
                 "unbrowse": "UNBROWSE_API_KEY",
                 "groundroute": "GROUNDROUTE_API_KEY",
+                "context": "CONTEXT_DEV_API_KEY",
                 "browserless": "BROWSERLESS_TOKEN",
             },
             "image_search": {
@@ -765,6 +767,7 @@ def check_web_tool(config_path: Path, *, tool_name: str, label: str) -> CheckRes
         # they read an api_key field before the variable (Jina reads only the
         # variable).
         free_provider_keys = {"youcom": ("YDC_API_KEY", True), "jina_ai": ("JINA_API_KEY", False)}
+        fallback_env_vars = {"context": ("CONTEXT_API_KEY",)}
 
         def _is_placeholder(value: object) -> bool:
             # Ask the runtime's owner of the rule: providers drop an .env.example
@@ -794,7 +797,14 @@ def check_web_tool(config_path: Path, *, tool_name: str, label: str) -> CheckRes
             # falls back to its default variable. An unset $VAR reference never
             # gets here at runtime: config loading fails, which
             # check_config_loadable reports.
-            return ("ok", f"{default_var} set") if _real_key(os.environ.get(default_var)) else None
+            if _real_key(os.environ.get(default_var)):
+                return ("ok", f"{default_var} set")
+            for prov, alt_vars in fallback_env_vars.items():
+                if prov in str(tool.get("use", "")):
+                    for alt_var in alt_vars:
+                        if _real_key(os.environ.get(alt_var)):
+                            return ("ok", f"{alt_var} set")
+            return None
 
         def _config_source(tool: dict, key_field: str) -> tuple[str, object]:
             """The configured key's name in a message, and its value after a ``$VAR`` reference."""

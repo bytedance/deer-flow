@@ -96,16 +96,12 @@ async def web_search_tool(query: str, max_results: int | None = None) -> str:
 
     Args:
         query: Search keywords describing what you want to find. Be specific for better results.
-        max_results: Maximum number of search results to return. If omitted, uses the configured value (default 5). Clamped to 1-100.
+        max_results: Maximum number of search results to return. If omitted or non-positive, falls back to the configured/default value (default 5). Capped at 100.
     """
     api_key, configured_max_results = await asyncio.to_thread(_resolve_tool_settings, "web_search")
     if max_results is None:
         max_results = configured_max_results
-    count = (
-        DEFAULT_MAX_RESULTS
-        if max_results is None
-        else min(coerce_max_results(max_results, provider="Context.dev", logger=logger), _MAX_RESULTS_CAP)
-    )
+    count = DEFAULT_MAX_RESULTS if max_results is None else min(coerce_max_results(max_results, provider="Context.dev", logger=logger), _MAX_RESULTS_CAP)
 
     if not api_key:
         return _missing_key_error("web_search", query=query)
