@@ -13,7 +13,7 @@ def _output_directory(value: str) -> Path:
 
 GRADE_EPILOG = """examples:
   grade DIR              verdicts by arm and up to five failed or unscored trials
-  grade DIR --verbose    every failed or unscored trial with its check diagnostics
+  grade DIR --verbose    every failed or unscored trial with its failed check IDs and kinds
   grade DIR --json       the summary as one JSON document
   grade DIR --tasks T    grade with the tasks in T, for checks fixed after the run
 
@@ -93,7 +93,7 @@ def build_parser() -> argparse.ArgumentParser:
     grade.add_argument("out", type=_output_directory, metavar="DIR", help="The output directory of a run")
     modes = grade.add_mutually_exclusive_group()
     modes.add_argument("--json", action="store_true", help="Print one JSON summary without progress messages; with --archive, the archive events instead")
-    modes.add_argument("--verbose", action="store_true", help="List every failed or unscored trial, check diagnostics and changed grader digests")
+    modes.add_argument("--verbose", action="store_true", help="List every failed or unscored trial, its failed check IDs and kinds, and changed grader digests")
     grade.add_argument(
         "--tasks",
         type=_output_directory,
