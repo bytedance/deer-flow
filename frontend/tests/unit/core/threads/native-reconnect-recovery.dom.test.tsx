@@ -5,6 +5,10 @@ import { act, renderHook } from "@testing-library/react";
 import { createElement, type ReactNode, useState } from "react";
 
 import {
+  getChatInputStatus,
+  getInputSubmitAction,
+} from "@/components/workspace/input-box-helpers";
+import {
   getAPIClient,
   RunStreamEnded,
   RunStreamUnavailable,
@@ -1245,6 +1249,62 @@ test.each([
     } finally {
       if (any) Object.defineProperty(AbortSignal, "any", any);
       unmount();
+    }
+  },
+);
+
+test.each([false, true])(
+  "a successor keeps Stop after the previous history read (failed=%s)",
+  async (fail) => {
+    window.sessionStorage.setItem("lg:stream:thread-1", "run-active");
+    const finished = { ...ACTIVE_RUN, status: "success" } as Run;
+    const next = { ...ACTIVE_RUN, run_id: "next" } as Run;
+    clientMockState.getHistory.mockResolvedValueOnce([]);
+    if (fail)
+      clientMockState.getHistory.mockRejectedValueOnce(
+        Object.assign(new Error("history read failed"), { status: 503 }),
+      );
+    clientMockState.joinStream
+      .mockImplementationOnce(async function* () {
+        clientMockState.listRuns.mockResolvedValue([finished]);
+        yield {
+          event: "custom",
+          data: new RunStreamEnded("thread-1", "run-active"),
+        };
+        yield { event: "end", data: null };
+      })
+      .mockImplementationOnce(async function* () {
+        yield { event: "values", data: { messages: [] } };
+        await new Promise<void>(() => undefined);
+      });
+    const { result, unmount, queryClient } = renderThread();
+    try {
+      await flushFrames();
+      clientMockState.listRuns.mockResolvedValue([next, finished]);
+      await act(async () => {
+        await queryClient.invalidateQueries({
+          queryKey: ["thread", "thread-1"],
+          exact: true,
+        });
+      });
+      await flushFrames();
+      const { thread, activeRunId } = result.current;
+      expect(activeRunId).toBe("next");
+      expect(
+        clientMockState.joinStream.mock.calls.map((call) => call[1]),
+      ).toEqual(["run-active", "next"]);
+      if (fail) expect(thread.error).toMatchObject({ status: 503 });
+      const status = getChatInputStatus(thread);
+      expect(getInputSubmitAction({ text: "", fileCount: 0, status })).toEqual({
+        kind: "stop",
+      });
+      await act(async () => {
+        await thread.stop();
+      });
+      expect(clientMockState.cancel.mock.calls).toEqual([["thread-1", "next"]]);
+    } finally {
+      unmount();
+      queryClient.clear();
     }
   },
 );

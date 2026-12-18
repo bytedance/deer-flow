@@ -20,7 +20,8 @@ releases the stream queue after 45 seconds.
 These checks continue after stream retries run out, even with Run Inputs off.
 Stop targets the run in the current stream. While a new submission is
 waiting for its run ID, Stop aborts that request locally. It leaves other
-runs in the same chat alone.
+runs in the same chat alone. A failed history read from a previous run
+leaves Stop available for the current run.
 
 When the stream reports completion or the Gateway confirms that a run has
 ended, the header reads the recorded total immediately and checks once more

@@ -103,6 +103,8 @@ async function checkRecoveredRun(page: Page, chat: string) {
     return route.fulfill({
       json: {
         thread_id: MOCK_THREAD_ID,
+        total_input_tokens: live ? 90 : finished ? 110 : 70,
+        total_output_tokens: live ? 30 : finished ? 50 : 20,
         total_tokens: live ? 120 : finished ? 160 : 90,
       },
     });
@@ -162,6 +164,12 @@ async function checkRecoveredRun(page: Page, chat: string) {
   try {
     await page.goto(`/workspace/${chat}/${MOCK_THREAD_ID}`);
     await expect(header).toContainText("120");
+    await header.click();
+    const menu = page.getByRole("menu");
+    await expect(menu).toContainText("Input90");
+    await expect(menu).toContainText("Output30");
+    await expect(menu).toContainText("The header uses the Gateway total");
+    await page.keyboard.press("Escape");
     await expect(
       page.getByRole("button", { name: "Stop current task" }),
     ).toBeVisible();
@@ -181,4 +189,8 @@ async function checkRecoveredRun(page: Page, chat: string) {
   ).toHaveCount(0);
   expect(joins).toBe(3);
   await expect(header).toContainText("160");
+  await header.click();
+  const menu = page.getByRole("menu");
+  await expect(menu).toContainText("Input110");
+  await expect(menu).toContainText("Output50");
 }

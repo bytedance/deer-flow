@@ -1663,6 +1663,11 @@ test("refreshes equal totals and accepts a lower breakdown only after settling",
       total_output_tokens: 30,
       total_tokens: 120,
     });
+    expect(result.current.headerUsage).toEqual({
+      inputTokens: 90,
+      outputTokens: 30,
+      totalTokens: 120,
+    });
     await act(async () => {
       await rs.advanceTimersByTimeAsync(3001);
     });
@@ -1670,6 +1675,11 @@ test("refreshes equal totals and accepts a lower breakdown only after settling",
       total_input_tokens: 75,
       total_output_tokens: 25,
       total_tokens: 100,
+    });
+    expect(result.current.headerUsage).toEqual({
+      inputTokens: 75,
+      outputTokens: 25,
+      totalTokens: 100,
     });
     // A new submit starts but fails before the SDK receives run metadata.
     rerender({ active: true, tracking: true });

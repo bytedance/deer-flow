@@ -22,6 +22,7 @@ import {
   InputBox,
   type InputBoxSubmitOptions,
 } from "@/components/workspace/input-box";
+import { getChatInputStatus } from "@/components/workspace/input-box-helpers";
 import { KnowledgeScopeSelector } from "@/components/workspace/knowledge-scope-selector";
 import { MESSAGE_LIST_DEFAULT_PADDING_BOTTOM } from "@/components/workspace/messages";
 import { ThreadContext } from "@/components/workspace/messages/context";
@@ -763,13 +764,7 @@ export default function AgentChatPage() {
                       ) : undefined
                     }
                     autoFocus={isWelcomeMode}
-                    status={
-                      thread.error
-                        ? "error"
-                        : thread.isLoading
-                          ? "streaming"
-                          : "ready"
-                    }
+                    status={getChatInputStatus(thread)}
                     context={settings.context}
                     extraHeader={
                       isWelcomeMode &&
