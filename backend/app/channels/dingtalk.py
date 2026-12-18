@@ -202,6 +202,10 @@ def _robot_send_rejection(data: object, *, user_id: str | None = None) -> str | 
 def _adapt_markdown_for_dingtalk(text: str) -> str:
     """Adapt markdown for DingTalk's limited sampleMarkdown renderer."""
 
+    # The rules below match LF line boundaries only; normalize CRLF and lone
+    # CR first so CRLF code fences and horizontal rules are recognized.
+    text = text.replace("\r\n", "\n").replace("\r", "\n")
+
     def _code_block_to_quote(match: re.Match) -> str:
         lang = match.group(1)
         code = match.group(2).rstrip("\n")
