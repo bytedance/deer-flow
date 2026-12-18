@@ -33,7 +33,9 @@ PostgreSQL. Revocation takes effect on the next request.
 
 A CI pipeline can deploy agents, schedules, and managed subagents with their
 respective scopes. Set `agents_api.enabled` to `true` in `config.yaml` to use
-the agent management API. The PAT exception for admin operations applies only to
+the agent management API. Set `agents_api.self_update_enabled: false` to remove
+the in-chat `update_agent` tool and its prompt guidance while keeping the agent
+management API available. The PAT exception for admin operations applies only to
 managed-subagent writes and requires `subagents:write` from an admin token owner.
 [Deployment routes and required scopes](../../backend/docs/API.md#agent-configuration-by-pat)
 
