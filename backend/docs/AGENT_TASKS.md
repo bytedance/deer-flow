@@ -290,6 +290,12 @@ call published. To read an existing version without writing one, open
 `ROOT/grades/ID/grades.jsonl` or `ROOT/reports/ID/report.md`. An ordinary
 `grade` or `report` of `ROOT/runs/ID` is refused. It names the archive form
 and every Grade of that run with its report command, and it never picks one.
+A suggested grade command keeps the `--tasks` override of the call it
+continues. When the override itself is the fault, the output says so and
+offers no grade without it. A run that recorded no trial is never offered a
+grade: it leads to a new design. When a validate or plan stage keeps only an
+error class, the output names the ordinary preview `plan EXP`, which prints
+the refusal and writes nothing.
 
 A frozen design owns the execution ID in its experiment record. Its Run
 directory uses the design ID for the one-time claim. Run checks the original
