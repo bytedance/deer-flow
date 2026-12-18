@@ -5,6 +5,7 @@ from typing import Any
 
 from google.genai.types import Content, FunctionDeclaration, Tool
 from langchain_core.messages import AIMessage, BaseMessage, ToolMessage
+from langchain_core.utils.function_calling import convert_to_openai_tool
 from langchain_google_genai import ChatGoogleGenerativeAI
 
 from deerflow.sandbox.tools import str_replace_tool
@@ -33,6 +34,19 @@ def _is_str_replace_tool(tool: Any) -> bool:
     if not isinstance(name, str) and isinstance(function, dict):
         name = function.get("name")
     return name == str_replace_tool.name
+
+
+def _native_tool(tool: Any) -> Any:
+    if _is_str_replace_tool(tool):
+        return _str_replace_declaration()
+    # Gemini's OpenAPI conversion drops nullable on fields inside array items.
+    if getattr(tool, "name", None) == "anysearch_batch_search":
+        tool = convert_to_openai_tool(tool)
+    if isinstance(tool, dict):
+        function = tool.get("function", tool)
+        if isinstance(function, dict) and function.get("name") == "anysearch_batch_search" and "parameters" in function:
+            return Tool(function_declarations=[FunctionDeclaration(name=function["name"], description=function.get("description"), parameters_json_schema=function["parameters"])])
+    return tool
 
 
 def _restore_tool_call_ids(messages: list[BaseMessage], contents: list[Content]) -> None:
@@ -71,8 +85,8 @@ class GeminiChatModel(ChatGoogleGenerativeAI):
         return binding.bind(tools=[*binding.kwargs["tools"], _str_replace_declaration()])
 
     def _format_tools(self, tools=None, functions=None):
-        if tools and any(_is_str_replace_tool(tool) for tool in tools):
-            tools = [_str_replace_declaration() if _is_str_replace_tool(tool) else tool for tool in tools]
+        if tools:
+            tools = [_native_tool(tool) for tool in tools]
         return super()._format_tools(tools, functions)
 
 

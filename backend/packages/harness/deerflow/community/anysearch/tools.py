@@ -164,6 +164,8 @@ async def _request(
     try:
         response = await client.request(method, f"{_API_ROOT}{path}", json=payload, params=params, headers=headers)
         response.raise_for_status()
+    except UnicodeEncodeError as exc:
+        raise _AnySearchError("AnySearch request contains invalid Unicode") from exc
     except httpx.HTTPStatusError as exc:
         raise _AnySearchError(f"AnySearch API error: HTTP {exc.response.status_code}") from exc
     except httpx.TimeoutException as exc:

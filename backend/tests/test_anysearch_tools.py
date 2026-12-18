@@ -411,13 +411,18 @@ async def test_anysearch_schemas_survive_configured_model_adapters(monkeypatch, 
     binding = model.bind_tools(selected, **({"strict": True} if adapter in {"openai-chat", "openai-responses", "claude"} else {}))
     messages = [HumanMessage(content="Offline schema review")]
     if adapter == "gemini":
-        request = model._prepare_request(messages, **binding.kwargs)
-        declarations = request["config"].model_dump(mode="json", exclude_none=True)["tools"][0]["function_declarations"]
-        schemas = {entry["name"]: entry["parameters"] for entry in declarations}
-        search = schemas["web_search"]
-        item = schemas["anysearch_batch_search"]["properties"]["queries"]["items"]
-        assert search["properties"]["params"]["type"] == "STRING"
-        assert item["properties"]["params"]["type"] == "STRING"
+        for options in (binding.kwargs, {"tools": selected}):
+            request = model._prepare_request(messages, **options)
+            declarations = [entry for group in request["config"].model_dump(mode="json", exclude_none=True)["tools"] for entry in group["function_declarations"]]
+            schemas = {entry["name"]: entry.get("parameters_json_schema", entry.get("parameters")) for entry in declarations}
+            search = schemas["web_search"]
+            item = schemas["anysearch_batch_search"]["properties"]["queries"]["items"]
+            assert search["properties"]["params"]["type"] == "STRING"
+
+            assert set(item["required"]) == {"query", "max_results", "tag", "params"}
+            for field, kind in (("max_results", "integer"), ("tag", "string"), ("params", "string")):
+                assert item["properties"][field]["anyOf"] == [{"type": kind}, {"type": "null"}]
+            Draft202012Validator(schemas["anysearch_batch_search"]).validate({"queries": [{"query": "general", "max_results": None, "tag": None, "params": None}]})
     else:
         if adapter.startswith("openai"):
             declarations = model._get_request_payload(messages, **binding.kwargs)["tools"]
@@ -785,3 +790,21 @@ async def test_anysearch_batch_isolates_unparseable_nested_response(transport):
         {"index": 0, "query": "nested", "error": "AnySearch returned invalid JSON"},
         {"index": 1, "query": "ok", "results": []},
     ]
+
+
+async def test_anysearch_invalid_utf8_params_preserve_batch_sibling(transport):
+    def respond(request):
+        if request.method == "GET":
+            return _domain_response()
+        return httpx.Response(200, json={"code": 0, "data": {"results": []}})
+
+    calls = transport(respond)
+    invalid = {"query": "tagged", "tag": "synthetic.notes", "params": r'{"topic":"bad\ud800","region":""}'}
+    output = await advanced.anysearch_batch_search_tool.ainvoke({"queries": [invalid, {"query": "general"}]})
+    error = "AnySearch request contains invalid Unicode"
+    assert json.loads(output) == [
+        {"index": 0, "query": "tagged", "error": error},
+        {"index": 1, "query": "general", "results": []},
+    ]
+    assert json.loads(await anysearch.web_search_tool.ainvoke(invalid)) == {"error": error}
+    assert [json.loads(call.content)["query"] for call in calls if call.method == "POST"] == ["general"]
