@@ -229,6 +229,72 @@ def test_local_environment_never_invokes_docker_and_accepts_legacy_settings(tmp_
     assert "container_id" not in receipt
 
 
+def test_docker_probe_runs_only_selected_capabilities_and_passes_pins_as_data(tmp_path, monkeypatch):
+    import sqlite3
+
+    from scripts.benchmark.agent_tasks.core import environment
+    from scripts.benchmark.agent_tasks.core.spec import EnvironmentSpec
+    from scripts.benchmark.agent_tasks.runtime.environments import aio_docker
+
+    profile = environment.load_profile(EnvironmentSpec(profile="data-analysis-v1"))
+    assert profile.versions == {"python.duckdb": "1.5.2", "python.openpyxl": "3.1.5"}
+    assert aio_docker._PYTHON_PROBES.keys() == environment.VERSIONED_CAPABILITIES
+    monkeypatch.setattr(environment, "PROFILES_DIR", tmp_path)
+    data = profile.model_dump(exclude_none=True) | {"profile": "sqlite", "capabilities": ["files", "shell", "python", "python.sqlite3"], "versions": {"python.sqlite3": sqlite3.sqlite_version}}
+    path = tmp_path / "sqlite" / "profile.yaml"
+    path.parent.mkdir()
+    path.write_text(yaml.safe_dump(data), encoding="utf-8", newline="\n")
+    selected = environment.load_profile(EnvironmentSpec(profile="sqlite"))
+    *_, code, pins = aio_docker.probe_command(selected)
+    assert "duckdb" not in code and "openpyxl" not in code and "import sqlite3" in code
+    assert json.loads(pins) == selected.versions and sqlite3.sqlite_version not in code
+    subprocess.run([sys.executable, "-c", code, pins], check=True)
+    bad = selected.model_copy(update={"versions": {"python.sqlite3": "x'); raise Exception('injected') #"}})
+    *_, same_code, bad_pins = aio_docker.probe_command(bad)
+    assert same_code == code and json.loads(bad_pins) == bad.versions
+    result = subprocess.run([sys.executable, "-c", code, bad_pins], capture_output=True, text=True)
+    assert result.returncode != 0 and result.stdout.splitlines()[-1] == "python.sqlite3"
+    minimal = environment.FrozenEnvironment.model_validate(data | {"capabilities": ["files", "shell"], "versions": {}})
+    assert "python" not in " ".join(aio_docker.probe_command(minimal))
+
+
+def test_docker_preflight_uses_one_offline_probe_and_names_the_failure(monkeypatch):
+    from scripts.benchmark.agent_tasks.core.environment import load_profile
+    from scripts.benchmark.agent_tasks.core.spec import EnvironmentSpec
+    from scripts.benchmark.agent_tasks.runtime.environments import aio_docker
+
+    profile = load_profile(EnvironmentSpec(profile="data-analysis-small-v1"))
+    runs = []
+
+    def docker(endpoint, command, *args):
+        if command == "version":
+            return "28.0.0"
+        if command == "image":
+            return "sha256:" + ("a" if args[-1] == profile.image else "b") * 64
+        assert command == "run"
+        runs.append(args)
+        if len(runs) == 2:
+            raise subprocess.CalledProcessError(1, command, output="files\npython\npython.duckdb\n", stderr="private failure")
+        if len(runs) == 3:
+            raise subprocess.TimeoutExpired(command, 30, output=b"files\npython\npython.openpyxl\n")
+        return ""
+
+    monkeypatch.setattr(aio_docker, "_endpoint", lambda: "unix:///test")
+    monkeypatch.setattr(aio_docker, "_docker", docker)
+    adapter = aio_docker.AioDocker(profile)
+    frozen = adapter.preflight()
+    entrypoint, *args = aio_docker.probe_command(profile)
+    assert runs == [("--pull=never", "--network=none", "--rm", "--entrypoint", entrypoint, frozen.image_id, *args)]
+    assert frozen.proxy_image_id == "sha256:" + "b" * 64
+    env = aio_docker.AioDocker(frozen).worker_env("dfbench" + "0" * 32)
+    assert (env["DEER_FLOW_SANDBOX_CPUS"], env["DEER_FLOW_SANDBOX_MEMORY"]) == ("1", "2g")
+    with pytest.raises(PlanRefused, match=r"python\.duckdb") as error:
+        adapter.preflight()
+    assert len(runs) == 2 and "private" not in str(error.value)
+    with pytest.raises(PlanRefused, match=r"python\.openpyxl"):
+        adapter.preflight()
+
+
 def test_docker_attempt_fails_closed_on_foreign_daemon_or_generation(tmp_path, monkeypatch):
     from scripts.benchmark.agent_tasks.core.environment import load_profile
     from scripts.benchmark.agent_tasks.core.spec import EnvironmentSpec

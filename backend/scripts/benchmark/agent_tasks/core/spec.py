@@ -165,6 +165,7 @@ class TaskSpec(_Model):
     interaction: Literal["interactive", "autonomous"] = "interactive"
     # The selected environment must satisfy this task's sandbox requirement.
     sandbox: Literal["local", "docker"] = "local"
+    requires: list[str] = Field(default_factory=list, exclude_if=lambda v: not v)
     # One user message per turn. A later turn starts after the earlier run ends.
     turns: list[str | Turn] = Field(min_length=1)
     # Run-context keys and a config patch that belong to the scenario. They are
@@ -389,11 +390,7 @@ class EnvironmentSpec(_Model):
 
     model_config = ConfigDict(extra="forbid", frozen=True)
 
-    profile: Literal["local-files-v1", "data-analysis-v1"]
-
-    @property
-    def sandbox(self) -> Literal["local", "docker"]:
-        return "docker" if self.profile == "data-analysis-v1" else "local"
+    profile: str = Field(pattern=r"^[a-z0-9][a-z0-9-]{0,62}$")
 
 
 class ExperimentSpec(_Model):
@@ -476,7 +473,7 @@ def require_unique_tasks(tasks: list[TaskSpec]) -> None:
 
 
 # The fields of ``task.yaml`` that decide what the agent is given.
-_INPUT_FIELDS = frozenset({"id", "interaction", "sandbox", "turns", "context", "config", "budget"})
+_INPUT_FIELDS = frozenset({"id", "interaction", "sandbox", "requires", "turns", "context", "config", "budget"})
 
 
 def _digest(task: TaskSpec, fields: dict[str, Any], paths: Iterable[Path]) -> str:
@@ -506,7 +503,7 @@ def task_input_digest(task: TaskSpec) -> str:
     """SHA-256 over what the agent is given.
 
     It covers the turns, the scenario's context, config patch, budget,
-    interaction mode and sandbox, and per-turn materials plus the files of ``seed_uploads``: the same
+    interaction mode, sandbox and required capabilities, and per-turn materials plus the files of ``seed_uploads``: the same
     list the trial uploads, so a file is hashed exactly when the agent gets it.
     ``plan`` records the digest in ``experiment.json`` and stages the task
     (``stage_task``). ``run`` and ``grade`` check the staged copy against the

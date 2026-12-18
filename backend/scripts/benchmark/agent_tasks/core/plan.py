@@ -73,7 +73,7 @@ from .config import (
     trial_context,
     values_in_files,
 )
-from .environment import FrozenEnvironment, load_profile
+from .environment import CAPABILITY_PROVIDERS, FrozenEnvironment, load_profile
 from .evidence import EvidencePlan, EvidenceRequirement, native_providers, resolve_evidence
 from .interventions.base import check_lever, resolve_intervention
 from .interventions.config.rules import changed_paths as changed_paths
@@ -82,7 +82,7 @@ from .interventions.config.rules import patch_difference as patch_difference
 from .materials import FrozenMaterials, harness
 from .materials.git import tree
 from .progress import ProgressCallback, emit
-from .spec import SCRIPTS_DIR, EnvironmentSpec, ExperimentSpec, TaskSpec, require_unique_tasks, script_path, seed_name_problems, stage_task, task_grader_digest, task_input_digest
+from .spec import SCRIPTS_DIR, ExperimentSpec, TaskSpec, require_unique_tasks, script_path, seed_name_problems, stage_task, task_grader_digest, task_input_digest
 from .turns import schedule
 
 # Words in a key name that mark a credential. A string under such a key, or
@@ -212,7 +212,7 @@ def _config_fields() -> frozenset[str]:
     return frozenset(AppConfig.model_fields)
 
 
-def check_patches(spec: ExperimentSpec, tasks: list[TaskSpec]) -> None:
+def check_patches(spec: ExperimentSpec, tasks: list[TaskSpec], environment: FrozenEnvironment | None = None) -> None:
     """Refuse a task or arm patch that sets a runner-owned setting, names a class it may not, or sets a key ``AppConfig`` does not have.
 
     ``AppConfig`` keeps an unknown top-level key as an extra value without
@@ -222,13 +222,15 @@ def check_patches(spec: ExperimentSpec, tasks: list[TaskSpec]) -> None:
     difference between the arms. Nothing tells the two apart, so every key
     outside ``AppConfig``'s fields is refused.
     """
+    if environment is None:
+        environment = load_profile(spec.environment)
     fields = _config_fields()
     patches = [(f"arms.{arm}.config", arm_spec.config) for arm, arm_spec in spec.arms.items()] + [(f"tasks.{task.id}.config", task.config) for task in tasks]
     owned: list[str] = []
     unknown: list[str] = []
     classes: list[str] = []
     for where, patch in patches:
-        owned.extend(f"{where}.{key} (runner-owned by the Docker environment)" for key in environment_owned(spec) if key in patch)
+        owned.extend(f"{where}.{key} (runner-owned by the Docker environment)" for key in environment_owned(environment) if key in patch)
         for path in leaf_paths(patch):
             hit = owned_reason(path)
             if hit is not None:
@@ -284,15 +286,23 @@ def require_new_output(out: Path) -> None:
         raise PlanRefused(f"{out} {reason}. The output directory must be new or empty. Choose another path with --out.")
 
 
-def check_supported(tasks: list[TaskSpec], environment: EnvironmentSpec | None = None) -> None:
+def check_supported(tasks: list[TaskSpec], environment: FrozenEnvironment | None = None) -> None:
     autonomous = [task.id for task in tasks if task.interaction == "autonomous"]
-    required = environment.sandbox if environment else "local"
+    if environment is None:
+        environment = load_profile(None)
+    required = environment.sandbox
     incompatible = [f"{task.sandbox} ({task.id})" for task in tasks if task.sandbox != required]
     problems = []
     if autonomous:
         problems.append(f"interaction 'autonomous' needs the internal-caller token, which this runner does not hold: {', '.join(autonomous)}")
     if incompatible:
         problems.append(f"the selected environment requires sandbox: {required}, incompatible tasks: {', '.join(incompatible)}")
+    for task in tasks:
+        missing = set(task.requires).difference(environment.capabilities)
+        if unknown := missing - CAPABILITY_PROVIDERS.keys():
+            problems.append(f"{task.id} requires unknown capabilities: {', '.join(sorted(unknown))}")
+        if unavailable := missing & CAPABILITY_PROVIDERS.keys():
+            problems.append(f"{task.id} requires missing capabilities: {', '.join(sorted(unavailable))}")
     if problems:
         raise PlanRefused("unsupported tasks; " + "; ".join(problems))
 
@@ -409,12 +419,13 @@ def trial_references(spec: ExperimentSpec, tasks: list[TaskSpec]) -> set[str]:
     return references
 
 
-def check_experiment(spec: ExperimentSpec, tasks: list[TaskSpec], *, require_scripted: bool = False) -> dict[str, str]:
-    """Every refusal that needs no process. Returns the referenced values a run must redact."""
+def check_experiment(spec: ExperimentSpec, tasks: list[TaskSpec], *, require_scripted: bool = False) -> FrozenEnvironment:
+    """Check all process-free constraints and return the selected profile for preflight."""
     if not tasks:
         raise PlanRefused("the experiment selects no tasks")
     require_unique_tasks(tasks)
-    check_patches(spec, tasks)
+    selected = load_profile(spec.environment)
+    check_patches(spec, tasks, selected)
     if require_scripted:
         # Check every model after applying the task and arm overrides.
         models = merged_models(spec, tasks)
@@ -422,12 +433,12 @@ def check_experiment(spec: ExperimentSpec, tasks: list[TaskSpec], *, require_scr
         if providers:
             raise ValueError(f"these models call a provider; pass live=True (--live) to allow that: {', '.join(providers)}")
     check_credentials(spec, tasks)
-    check_supported(tasks, spec.environment)
+    check_supported(tasks, selected)
     check_seed_names(tasks)
     check_lever(spec)
     values = referenced_values(trial_references(spec, tasks))
     check_redactable(values)
-    return values
+    return selected
 
 
 def plan_experiment(spec: ExperimentSpec, tasks: list[TaskSpec], *, out: Path | None = None, scripts_dir: Path | None = None, progress: ProgressCallback | None = None) -> ExperimentRecord:
@@ -458,13 +469,13 @@ def prepare_plan(
     if out is not None:
         out = Path(out).absolute()
         require_new_output(out)
-    check_experiment(spec, tasks, require_scripted=purpose == "offline")
+    selected = check_experiment(spec, tasks, require_scripted=purpose == "offline")
     check_scripts(spec, tasks, scripts_dir)
     if out is not None:
         claim_output(out)
     if purpose != "preview":
         emit(progress, "planning")
-    return plan_claimed(spec, tasks, out=out, scripts_dir=scripts_dir, progress=progress)
+    return plan_claimed(spec, tasks, selected=selected, out=out, scripts_dir=scripts_dir, progress=progress)
 
 
 def stage_inputs(spec: ExperimentSpec, tasks: list[TaskSpec], root: Path, scripts_dir: Path) -> tuple[list[TaskSpec], dict[str, str]]:
@@ -514,11 +525,12 @@ def plan_evidence(spec: ExperimentSpec, tasks: list[TaskSpec]) -> EvidencePlan:
     return plan
 
 
-def freeze_environment(spec: ExperimentSpec) -> FrozenEnvironment:
+def freeze_environment(spec: ExperimentSpec, *, selected: FrozenEnvironment | None = None) -> FrozenEnvironment:
     """Resolve once for all arms. Only the physical image IDs may come from preflight."""
     from ..runtime.environments import preflight
 
-    selected = load_profile(spec.environment)
+    if selected is None:
+        selected = load_profile(spec.environment)
     environment = preflight(selected)
     environment.require_resolved()
     if environment.model_copy(update={"image_id": None, "proxy_image_id": None}) != selected:
@@ -526,13 +538,13 @@ def freeze_environment(spec: ExperimentSpec) -> FrozenEnvironment:
     return environment
 
 
-def plan_claimed(spec: ExperimentSpec, tasks: list[TaskSpec], *, out: Path | None, scripts_dir: Path | None = None, progress: ProgressCallback | None = None) -> ExperimentRecord:
+def plan_claimed(spec: ExperimentSpec, tasks: list[TaskSpec], *, selected: FrozenEnvironment, out: Path | None, scripts_dir: Path | None = None, progress: ProgressCallback | None = None) -> ExperimentRecord:
     """``plan_experiment`` for a caller that has run ``check_experiment`` and ``check_scripts`` and holds ``out``."""
     evidence = plan_evidence(spec, tasks)
     started_at = datetime.now(UTC).isoformat()
     from ..runtime import assembly, environments
 
-    environment = freeze_environment(spec)
+    environment = freeze_environment(spec, selected=selected)
 
     scripts_dir = Path(scripts_dir or SCRIPTS_DIR).absolute()
     references = trial_references(spec, tasks)
