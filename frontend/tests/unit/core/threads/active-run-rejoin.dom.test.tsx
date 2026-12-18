@@ -1471,8 +1471,8 @@ test.each([
   }
 });
 
-test.each([503, 404, 200])(
-  "selects the header independently of cached context across HTTP %i and disconnect",
+test.each([503, 404, 200, "timeout"] as const)(
+  "selects the header independently of cached context across %s and disconnect",
   async (status) => {
     const client = new QueryClient();
     const snapshot = (total_tokens: number) =>
@@ -1493,7 +1493,11 @@ test.each([503, 404, 200])(
       .fn()
       .mockResolvedValueOnce(snapshot(100))
       .mockResolvedValueOnce(
-        status === 200 ? snapshot(175) : new Response(null, { status }),
+        status === "timeout"
+          ? new Promise<Response>(() => undefined)
+          : status === 200
+            ? snapshot(175)
+            : new Response(null, { status }),
       )
       .mockReturnValueOnce(pending)
       .mockResolvedValueOnce(new Response(null, { status: 503 }))
@@ -1535,9 +1539,17 @@ test.each([503, 404, 200])(
       expect(String(request.mock.calls[1]?.[0])).toContain(
         "include_active=true",
       );
+      if (status === "timeout") {
+        const signal = request.mock.calls[1]?.[1].signal;
+        await advance(44900);
+        expect(signal.aborted).toBe(false);
+        expect(result.current).toMatchObject({ total: 100, percentage: 20 });
+        await advance(200);
+        expect(signal.aborted).toBe(true);
+      }
       const expected = {
         total: status === 200 ? 175 : 140,
-        percentage: status === 200 ? 35 : status === 503 ? 20 : undefined,
+        percentage: status === 200 ? 35 : status === 404 ? undefined : 20,
       };
       const live = result.current;
       rerender("disconnected");

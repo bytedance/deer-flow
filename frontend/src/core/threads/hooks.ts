@@ -2,6 +2,7 @@ import type { AIMessage, Message, Run } from "@langchain/langgraph-sdk";
 import type { ThreadsClient } from "@langchain/langgraph-sdk/client";
 import { useStream } from "@langchain/langgraph-sdk/react";
 import {
+  CancelledError,
   focusManager,
   type QueryClient,
   type InfiniteData,
@@ -533,11 +534,11 @@ function usePollingDeadline(
       exact: true,
     };
     const timer = setTimeout(() => {
-      // Let a timed-out list keep its data but report a failed refresh.
-      // A cached running row must not suppress the independent ID check.
-      void client.cancelQueries(filters, {
-        revert: kind !== "runs" || !!runId,
-      });
+      // Keep cached data but report a failed refresh for the list and live
+      // usage. A stale running row must allow the independent ID check, and
+      // a stale total must yield to visible messages. Detail reads retry
+      // independently and can retain their prior status.
+      void client.cancelQueries(filters, { revert: !!runId });
     }, POLLING_READ_TIMEOUT_MS);
     return () => clearTimeout(timer);
   }, [
@@ -5275,6 +5276,15 @@ const TOKEN_USAGE_RECHECK_MS = 3000;
 // query error, which survives mode changes and is cleared on success.
 class LiveUsageReadError extends Error {}
 
+function failedLiveUsageRead(error: unknown) {
+  // Only the active poll deadline cancels usage with revert: false.
+  // Navigation and run handoffs revert the query without recording a failure.
+  return (
+    error instanceof LiveUsageReadError ||
+    (error instanceof CancelledError && error.revert === false)
+  );
+}
+
 export function useThreadTokenUsage(
   threadId?: string | null,
   {
@@ -5313,10 +5323,7 @@ export function useThreadTokenUsage(
         signal,
       }).catch((error: unknown) => {
         if (signal.aborted) throw error;
-        if (
-          live ||
-          client.getQueryState(key)?.error instanceof LiveUsageReadError
-        )
+        if (live || failedLiveUsageRead(client.getQueryState(key)?.error))
           throw new LiveUsageReadError("Live usage unavailable", {
             cause: error,
           });
@@ -5412,10 +5419,9 @@ export function useThreadTokenUsage(
   // total until a successful read, even if the stream disconnects meanwhile.
   return {
     ...query,
-    headerUsage:
-      query.error instanceof LiveUsageReadError
-        ? null
-        : threadTokenUsageToTokenUsage(query.data),
+    headerUsage: failedLiveUsageRead(query.error)
+      ? null
+      : threadTokenUsageToTokenUsage(query.data),
   };
 }
 
