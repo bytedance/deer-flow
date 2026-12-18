@@ -3966,7 +3966,8 @@ class RunManager:
             self._drain_changed.clear()
             snapshot = self.drain_snapshot()
             late = [self._runs[run_id] for run_id in snapshot.active_run_ids if run_id not in seen]
-            if not snapshot.admitting_runs and not any(record.task is None for record in late):
+            awaiting_attachment = any(record.task is None and record.status == RunStatus.pending for record in late)
+            if not snapshot.admitting_runs and not awaiting_attachment:
                 break
             try:
                 async with asyncio.timeout_at(deadline):
