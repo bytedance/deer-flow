@@ -83,7 +83,7 @@ def _trial_main(directory: Path) -> int:
     status: TrialStatus = "completed"
     error: TrialError | None = None
     captured = Captured()
-    drained = False
+    gateway_exited = False
     sources = None
 
     def fail(exc: BaseException) -> None:
@@ -137,9 +137,10 @@ def _trial_main(directory: Path) -> int:
                         verify_turns(directory, [TurnPlan.model_validate(s) for s in inputs["turn_plan"]], progress.run_ids, completed=status == "completed")
             except Exception as exc:
                 fail(exc)
-        # Gateway shutdown bounds the wait for detached notifications. Even a
-        # clean exit needs independent counts and a check for callback gaps.
-        drained = True
+        # The Gateway shut down. Its wait for detached notifications is bounded
+        # and it reports no outcome, so this says only that no callback can
+        # still be delivered. The count is confirmed by other sources.
+        gateway_exited = True
     except Exception as exc:
         fail(exc)
 
@@ -154,7 +155,7 @@ def _trial_main(directory: Path) -> int:
         try:
             if status != "completed" or len(progress.run_ids) != len(inputs["turns"]):
                 collecting.note_gap(collector.COMPACTION, "the trial did not complete all turns")
-            collecting.close(progress.run_ids, thread_id=progress.thread_id, drained=drained, sources=sources)
+            collecting.close(progress.run_ids, thread_id=progress.thread_id, gateway_exited=gateway_exited, sources=sources)
             if progress.run_ids:
                 collecting.require_planned_observers()
                 if len(captured.lead) != len(progress.run_ids):

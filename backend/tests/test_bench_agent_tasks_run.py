@@ -3588,7 +3588,11 @@ def compaction_trial(tmp_path: Path, monkeypatch):
     store = ExtensionData("run")
     store.set(TaskInfo(task_id="run", run_id="run", thread_id="thread", kind="lead"))
     event = CompactionEvent("summarization", "2", (canonical_hash("source"),), canonical_hash("summary"), 1, 2, "run", "run", "thread")
-    journal = [{"event_type": "middleware:summarize", "run_id": "run", "thread_id": "thread", "content": {"action": "summary_result", "changes": {"summarized_message_count": 1}}}]
+    journal = [
+        # The message the compaction removed is in the journal before its pass.
+        {"event_type": "llm.human.input", "run_id": "run", "thread_id": "thread", "content": {"type": "human", "content": "source"}},
+        {"event_type": "middleware:summarize", "run_id": "run", "thread_id": "thread", "content": {"action": "summary_result", "changes": {"summarized_message_count": 1}}},
+    ]
     sources = compaction_sources(journal, {"values": {"summary_text": "summary"}})
     return SimpleNamespace(collector=collecting, extensions=extensions, observer=extensions.context_compaction_observers[0][1], store=store, event=event, sources=sources, binding=binding)
 
@@ -3681,7 +3685,7 @@ async def test_compaction_async_drain_requires_delivery_and_independent_confirma
     finally:
         release.set()
         await notify.drain_extension_notify_dispatches()
-    (entry,) = test.collector.close(["run"], thread_id="thread", drained=True, sources=test.sources).entries
+    (entry,) = test.collector.close(["run"], thread_id="thread", gateway_exited=True, sources=test.sources).entries
     assert entry.expected == 1
     if fault == "delay":
         assert (entry.status, entry.records) == ("complete", 1)
@@ -3708,7 +3712,7 @@ async def test_compaction_callback_refuses_forged_or_missing_host_identity_and_b
     detached.set(TaskInfo(task_id="run", run_id="run", thread_id="thread", kind="subagent"))
     await callback(test.extensions.app_store, detached, test.event)
     await callback(test.extensions.app_store, test.store, test.event)
-    (entry,) = test.collector.close(["run"], thread_id="thread", drained=True, sources=test.sources).entries
+    (entry,) = test.collector.close(["run"], thread_id="thread", gateway_exited=True, sources=test.sources).entries
     assert (entry.status, entry.expected, entry.records) == ("partial", 1, 1)
     assert "lead task" in entry.reason and "ValidationError" in entry.reason
 
@@ -3721,7 +3725,7 @@ def test_compaction_zero_requires_registration_drain_and_both_sources(compaction
     if missing != "registration":
         test.collector.check_app(test.extensions)
     sources = compaction_sources(None if missing == "journal" else [], None if missing == "state" else {"values": {"messages": []}})
-    (entry,) = test.collector.close(["run"], thread_id="thread", drained=missing != "drain", sources=sources).entries
+    (entry,) = test.collector.close(["run"], thread_id="thread", gateway_exited=missing != "drain", sources=sources).entries
     assert entry.status == ("missing" if missing == "registration" else "partial")
     assert entry.reason and entry.records == 0
     assert entry.expected == (None if missing in ("journal", "state") else 0)
@@ -3740,7 +3744,7 @@ async def test_compaction_late_callback_is_diagnosed_without_reopening_the_seal(
     state = {"values": {"messages": []}}
     directory = synthetic.write_trial(tmp_path, task_id=task.id, runs=[{"run_id": "run"}], state=state, seal=False)
     active.check_app(test.extensions)
-    active.close(["run"], thread_id=synthetic.THREAD_ID, drained=True, sources=compaction_sources([], state))
+    active.close(["run"], thread_id=synthetic.THREAD_ID, gateway_exited=True, sources=compaction_sources([], state))
     seal_trial(tmp_path, directory)
     before = {p: p.read_bytes() for p in directory.rglob("*") if p.is_file()}
     await test.observer.on_context_compacted(test.extensions.app_store, test.store, test.event)

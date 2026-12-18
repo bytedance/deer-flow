@@ -8,11 +8,17 @@ means:
 
 - the run journal writes one ``summary_result`` entry for each completed
   summarization pass, before the host dispatches the compaction;
-- the conversation state holds the summary the last pass produced.
+- the conversation state holds the summary the last pass produced;
+- the run journal holds the conversation's messages, so the content hash of
+  every message a compaction removed is there before its pass.
 
-``compaction_sources`` reads both from a trial's events and state.
+``compaction_sources`` reads them from a trial's events and state.
 ``reconcile_compactions`` compares the records with them and says what count
 the sources establish and why the records are not confirmed, if they are not.
+A record with the right count and wrong facts is unconfirmed too: its source
+hashes must be, in order, contents of journal messages written before the end
+of its pass's run. The kept count and the transform fields have no second
+source and are the observer's report.
 The trial worker uses the result to write the manifest entry, and offline
 verification derives it again from the sealed files, so a manifest cannot
 claim more than its own trial supports.
@@ -44,6 +50,8 @@ SUMMARY_TEXT = "conversation_state.v1:summary_text"
 
 _JOURNAL_EVENT = "middleware:summarize"
 _JOURNAL_ACTION = "summary_result"
+# The journal entries that hold one message of the conversation each.
+_MESSAGE_EVENTS = frozenset({"llm.human.input", "llm.ai.response", "llm.tool.result"})
 
 
 class CompactionPass(BaseModel):
@@ -55,6 +63,8 @@ class CompactionPass(BaseModel):
     thread_id: str | None = None
     # ``None`` when the entry does not carry the count.
     summarized_message_count: int | None = None
+    # How many of the journal's messages were written up to the end of this pass's run.
+    messages_until: int = 0
 
 
 class CompactionSources(BaseModel):
@@ -62,6 +72,8 @@ class CompactionSources(BaseModel):
 
     # In journal order.
     passes: tuple[CompactionPass, ...] = ()
+    # The canonical hash of each conversation message the journal holds, in journal order.
+    message_hashes: tuple[str, ...] = ()
     # The canonical hash of the state's ``summary_text``; ``None`` when the state holds none.
     summary_sha256: str | None = None
     # Why the sources cannot establish a count. Empty when they can.
@@ -93,23 +105,30 @@ def compaction_sources(events: Iterable[Mapping[str, Any]] | None, state: Mappin
     content of ``state.json``; pass ``None`` for a file the trial lacks.
     """
     unreadable = []
-    passes = []
+    found: list[dict[str, Any]] = []
+    messages: list[tuple[str, str]] = []
     if events is None:
         unreadable.append("the run events are missing")
     else:
         for event in events:
             content = event.get("content")
-            if event.get("event_type") != _JOURNAL_EVENT or not isinstance(content, Mapping) or content.get("action") != _JOURNAL_ACTION:
+            if not isinstance(content, Mapping):
+                continue
+            run_id = str(event.get("run_id") or "")
+            caller = (event.get("metadata") or {}).get("caller") if isinstance(event.get("metadata"), Mapping) else None
+            if event.get("event_type") in _MESSAGE_EVENTS and "content" in content and not str(caller or "").startswith("middleware:"):
+                messages.append((run_id, canonical_sha256(content["content"])))
+            if event.get("event_type") != _JOURNAL_EVENT or content.get("action") != _JOURNAL_ACTION:
                 continue
             changes = content.get("changes")
             thread = event.get("thread_id")
-            passes.append(
-                CompactionPass(
-                    run_id=str(event.get("run_id") or ""),
-                    thread_id=str(thread) if thread else None,
-                    summarized_message_count=_count(changes.get("summarized_message_count")) if isinstance(changes, Mapping) else None,
-                )
-            )
+            count = _count(changes.get("summarized_message_count")) if isinstance(changes, Mapping) else None
+            found.append({"run_id": run_id, "thread_id": str(thread) if thread else None, "summarized_message_count": count, "messages_until": len(messages)})
+    # A pass names messages written before it. A run's own request can reach
+    # the journal after the pass that removed it, so the window runs to the
+    # end of the pass's run.
+    last = {run_id: index + 1 for index, (run_id, _) in enumerate(messages)}
+    passes = [CompactionPass(**item | {"messages_until": max(item["messages_until"], last.get(item["run_id"], 0))}) for item in found]
     summary = None
     if state is None:
         unreadable.append("the conversation state is missing")
@@ -117,7 +136,13 @@ def compaction_sources(events: Iterable[Mapping[str, Any]] | None, state: Mappin
         values = state.get("values")
         text = (values if isinstance(values, Mapping) else state).get("summary_text")
         summary = canonical_sha256(text) if isinstance(text, str) else None
-    return CompactionSources(passes=tuple(passes), summary_sha256=summary, unreadable=tuple(unreadable))
+    return CompactionSources(passes=tuple(passes), message_hashes=tuple(digest for _, digest in messages), summary_sha256=summary, unreadable=tuple(unreadable))
+
+
+def _in_order(wanted: Sequence[str], available: Sequence[str]) -> bool:
+    """Whether ``wanted`` is a subsequence of ``available``."""
+    rest = iter(available)
+    return all(any(item == digest for item in rest) for digest in wanted)
 
 
 def reconcile_compactions(records: Sequence[ObservationRecord], sources: CompactionSources) -> CompactionReconciliation:
@@ -132,9 +157,12 @@ def reconcile_compactions(records: Sequence[ObservationRecord], sources: Compact
         if record.event is None or record.event.run_id != journal.run_id:
             reasons.append(f"record {index} names another run than compaction pass {index} of the run journal")
             continue
-        counted = CompactionFacts.model_validate(record.facts).compacted_message_count
+        facts = CompactionFacts.model_validate(record.facts)
+        counted = facts.compacted_message_count
         if journal.summarized_message_count is not None and counted != journal.summarized_message_count:
             reasons.append(f"record {index} counts {counted} compacted messages and the run journal counts {journal.summarized_message_count}")
+        if not _in_order(facts.source_content_hashes, sources.message_hashes[: journal.messages_until]):
+            reasons.append(f"record {index} names sources that are not, in order, messages the run journal holds up to its run")
     if expected == 0:
         if sources.summary_sha256 is not None:
             reasons.append("the conversation state holds a summary and the run journal reports no compaction pass")

@@ -1691,13 +1691,21 @@ def _summary_result(run_id: str = "run-2", count: int = 2) -> dict:
     return {"run_id": run_id, "thread_id": "thread-1", "event_type": "middleware:summarize", "content": {"action": "summary_result", "changes": {"summarized_message_count": count, "noop": False}}}
 
 
+def _message(run_id: str, kind: str, text, caller: str = "lead_agent") -> dict:
+    return {"run_id": run_id, "thread_id": "thread-1", "event_type": kind, "content": {"type": kind.split(".")[1], "content": text}, "metadata": {"caller": caller}}
+
+
 def test_compaction_records_are_complete_only_when_the_journal_and_the_state_agree():
     from scripts.benchmark.agent_tasks.core.evidence import SUMMARY_RESULT, SUMMARY_TEXT, compaction_sources, event_ownership_problems, reconcile_compactions
 
-    noise = [{"run_id": "run-1", "event_type": "llm.ai.response", "content": {"content": "First answer"}}, {"run_id": "run-2", "event_type": "middleware:summarize", "content": {"action": "other"}}]
+    # The journal holds the two messages the compaction removed, then the pass, then the run's own request.
+    noise = [_message("run-1", "llm.human.input", "first"), _message("run-1", "llm.ai.response", "second"), {"run_id": "run-2", "event_type": "middleware:summarize", "content": {"action": "other"}}]
     summarized = {"values": {"summary_text": "Fixed synthetic summary", "messages": []}}
-    one = compaction_sources([*noise, _summary_result()], summarized)
+    later = [_message("run-2", "llm.human.input", "third"), _message("run-2", "llm.ai.response", "fourth"), _message("run-3", "llm.human.input", "fifth")]
+    one = compaction_sources([*noise, _summary_result(), *later], summarized)
     assert [item.run_id for item in one.passes] == ["run-2"] and one.passes[0].summarized_message_count == 2 and not one.unreadable
+    # A pass may name the messages up to the end of its own run, and none of a later run.
+    assert len(one.message_hashes) == 5 and one.passes[0].messages_until == 4
 
     agreed = reconcile_compactions([_compaction_record()], one)
     assert agreed.complete and agreed.expected == 1 and agreed.basis == (SUMMARY_RESULT, SUMMARY_TEXT)
@@ -1711,13 +1719,24 @@ def test_compaction_records_are_complete_only_when_the_journal_and_the_state_agr
         "the same count with another output": reconcile_compactions([_compaction_record(output="Another summary")], one),
         "the same count from another run": reconcile_compactions([_compaction_record(run_id="run-1")], one),
         "another number of compacted messages": reconcile_compactions([_compaction_record(sources=("first",))], one),
-        "a pass that the state did not commit": reconcile_compactions([_compaction_record()], compaction_sources([_summary_result()], {"values": {}})),
+        "the same count with other sources": reconcile_compactions([_compaction_record(sources=("first", "forged"))], one),
+        "the same sources in another order": reconcile_compactions([_compaction_record(sources=("second", "first"))], one),
+        "a source that a later run wrote": reconcile_compactions([_compaction_record(sources=("first", "fifth"))], one),
+        "a source that only the summarizer wrote": reconcile_compactions(
+            [_compaction_record(sources=("first", "note"))], compaction_sources([*noise, _message("run-2", "llm.ai.response", "note", "middleware:summarize"), _summary_result()], summarized)
+        ),
+        "a pass that the state did not commit": reconcile_compactions([_compaction_record()], compaction_sources([*noise, _summary_result()], {"values": {}})),
         "a summary without a pass": reconcile_compactions([], compaction_sources(noise, summarized)),
     }
     for case, result in unconfirmed.items():
         assert not result.complete and result.unconfirmed and result.expected is not None, case
     # Without the state or the events there is no count at all.
-    for sources in (compaction_sources([_summary_result()], None), compaction_sources(None, summarized)):
+    # The run's own request reaches the journal after the pass and can still be a source of it.
+    assert reconcile_compactions([_compaction_record(sources=("second", "third"))], one).complete
+    # A multimodal content is hashed as the host hashes it.
+    blocks = [{"type": "text", "text": "a"}, {"b": 1, "a": 2}]
+    assert reconcile_compactions([_compaction_record(sources=(blocks, "second"))], compaction_sources([_message("run-1", "llm.human.input", blocks), *noise[1:], _summary_result()], summarized)).complete
+    for sources in (compaction_sources([*noise, _summary_result()], None), compaction_sources(None, summarized)):
         missing = reconcile_compactions([_compaction_record()], sources)
         assert missing.expected is None and not missing.complete and not missing.basis and missing.unconfirmed
 
@@ -1814,3 +1833,35 @@ def test_an_example_supplies_its_run_journal_in_evidence_json(tmp_path: Path):
     case = root / "negative" / "summary-from-elsewhere"
     override = [{"run_id": "run-9", "thread_id": "t", "event_type": "run.start", "category": "trace", "content": {}, "metadata": {}, "seq": 1}]
     assert _events_for_tree(task, case, events=override)[0] == override
+
+
+def test_a_compaction_trial_that_missed_its_scenario_is_an_evaluation_error(tmp_path: Path):
+    """The arms differ in the template only, so the number of compactions is a precondition and never a result."""
+    from scripts.benchmark.agent_tasks.core.checks import _events_for_tree, _FixtureReader, run_check
+
+    copies = iter(range(10))
+
+    def results(task_id: str, change) -> list:
+        root = _copy_of_task(tmp_path / str(next(copies)), task_id)
+        path = root / "reference" / "evidence.json"
+        data = json.loads(path.read_text(encoding="utf-8"))
+        path.write_text(json.dumps(change(data)), encoding="utf-8")
+        task = load_task(root)
+        events, runs = _events_for_tree(task, root / "reference")
+        found = []
+        for check in task.checks:
+            reader = _FixtureReader(root / "reference", task.id, check)
+            found.append(run_check(check, task=task, user_data=root / "reference", events=events, runs=runs, evidence=reader, state=reader.state))
+        return found
+
+    record = json.loads((load_tasks(["compaction-single"])[0].root / "reference" / "evidence.json").read_text(encoding="utf-8"))["context_compaction.v1"][0]
+    missed = {
+        "compaction-single": lambda data: data | {"context_compaction.v1": []},
+        "compaction-none": lambda data: data | {"context_compaction.v1": [record | {"trial": record["trial"] | {"task_id": "compaction-none"}}]},
+    }
+    for task_id, change in missed.items():
+        found = results(task_id, change)
+        assert found and all(result.passed is False and result.error and "the scenario was not reached" in result.error for result in found), task_id
+    # Two compactions miss the one-compaction task as well.
+    twice = results("compaction-single", lambda data: data | {"context_compaction.v1": [record, record | {"seq": 2}]})
+    assert all(result.error and "had 2 compactions" in result.error for result in twice)

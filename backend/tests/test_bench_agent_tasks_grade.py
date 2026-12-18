@@ -4825,9 +4825,13 @@ def _event_row(seq: int = 1, *, sources: tuple[str, ...] = ("U1", "A1", "U2", "A
     return {"record_version": 1, "evidence": _COMPACTION, "provider": _COMPACTION_PROVIDER, "seq": seq, "trial": _TRIAL.model_dump(mode="json"), "event": event, "facts": facts}
 
 
+_TURNS = (("run-01", "llm.human.input", "human", "U1"), ("run-01", "llm.ai.response", "ai", "A1"), ("run-02", "llm.human.input", "human", "U2"), ("run-02", "llm.ai.response", "ai", "A2"))
+
+
 def _journal(*passes: tuple[str, int]) -> list[dict[str, Any]]:
-    """A run journal with plain events for every run and one ``summary_result`` per ``(run, count)``."""
+    """A run journal with the first two runs' messages and one ``summary_result`` per ``(run, count)``."""
     rows = [{"run_id": run, "thread_id": _THREAD, "event_type": "run.start", "content": {}} for run in _RUNS]
+    rows += [{"run_id": run, "thread_id": _THREAD, "event_type": kind, "content": {"type": role, "content": text}} for run, kind, role, text in _TURNS]
     rows += [{"run_id": run, "thread_id": _THREAD, "event_type": "middleware:summarize", "content": {"action": "summary_result", "changes": {"summarized_message_count": count}}} for run, count in passes]
     return [{**row, "seq": seq} for seq, row in enumerate(rows, 1)]
 
@@ -4964,6 +4968,9 @@ def _compaction_events(*, compacted: bool) -> list[dict[str, Any]]:
     log = synthetic.EventLog()
     log.start("go")
     if compacted:
+        # The messages the compaction removed are in the journal before its pass.
+        for _, kind, role, text in _TURNS:
+            log.add(kind, "message", {"type": role, "content": text}, {"usage": {"input_tokens": 1, "output_tokens": 1, "total_tokens": 2}} if role == "ai" else None)
         log.add("middleware:summarize", "middleware", {"name": "DeerFlowSummarizationMiddleware", "hook": "before_model", "action": "summary_result", "changes": {"summarized_message_count": 4, "noop": False}})
     log.ai("Done.")
     log.finish(delivered=[])
@@ -5047,12 +5054,13 @@ def test_grade_and_report_tell_the_five_states_of_event_evidence_apart(tmp_path:
         "compacted": ("observed", 1, 1),
         "zero": ("no_events_confirmed", 0, 0),
         "missing": ("unobserved", None, None),
-        "partial": ("partial", None, 1),
+        # A partial row of event evidence shows its records next to the expected count.
+        "partial": ("partial", 0, 1),
         "forged": ("unverified", None, None),
     }
     assert rows[("control", 3)]["reason"] == lost and rows[("treatment", 2)]["reason"] == collector_module.NOT_LOADED and "reason" not in rows[("control", 2)]
     markdown = (out / REPORT_MD_FILE).read_text(encoding="utf-8")
-    assert "| Reason |" in markdown and f"| partial | n/a | {lost} |" in markdown
+    assert "| Reason |" in markdown and f"| partial | 0 | {lost} |" in markdown
     for verbose in (False, True):
         text = render_summary(report, out, None, None, verbose=verbose)
         assert "2 observed (2 compaction events)" in text and "1 with zero compaction events, confirmed" in text

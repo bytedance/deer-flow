@@ -288,6 +288,11 @@ field `template_markers`. No check judges it, because a check cannot know its
 arm, so both arms pass. Each arm's assembly also records its
 `summary_prompt_hash`.
 
+Whether the threshold fires does not depend on the arm. A trial with another
+number of compactions than its task is built for missed the scenario. Every
+check raises for it, so the trial is an evaluation error and stays out of
+both pass rates.
+
 #### Zero events and lost events
 
 The host dispatches the event without waiting for the observer. An observer
@@ -296,15 +301,26 @@ lost or cancelled while the trial ends cleanly. The collector calls the
 evidence complete only when all of these hold:
 
 - the fixture was registered once in the served Gateway application;
-- the collector closed after the Gateway shut down and drained its dispatches;
+- the collector closed after the Gateway shut down, so no callback can still
+  arrive. The Gateway's wait for pending callbacks is bounded and reports no
+  outcome, so the shutdown alone confirms nothing;
 - the record count agrees with two sources apart from the observer: the
   `summary_result` entries of the run journal, and `summary_text` of the
-  stored state.
+  stored state;
+- each record's source hashes are, in order, contents of messages that the
+  run journal holds up to the end of that pass's run.
 
 The manifest entry then holds the count as `expected` and the sources as
-`basis`. Grade derives both again from the sealed `events.jsonl` and
-`state.json`, and binds each record to the trial's runs and thread by the
-host's ids. Content hashes never attribute a record.
+`basis`. Grade derives the count, the run and the compacted count of each
+pass, the source hashes and the last output hash again from the sealed
+`events.jsonl` and `state.json`. It binds each record to the trial's runs and
+thread by the host's ids. Content hashes never attribute a record.
+
+The worker has further reasons for a partial entry that Grade does not derive
+again: a run that did not end successfully, a summarizer call that failed, a
+receipt that disagrees with its response, and a trial that did not complete
+its turns. A manifest that is edited from partial to complete and sealed
+again can overstate these.
 
 | State | Manifest and report | Checks |
 | --- | --- | --- |
@@ -318,7 +334,12 @@ host's ids. Content hashes never attribute a record.
 An unscored trial is an evaluation error. It stays out of both pass rates.
 A report names a zero of events as zero compaction events and never as zero
 model calls. A coverage row gets a `reason` only when it has one, so a report
-of older evidence is unchanged.
+of older evidence without a gap is unchanged. An older trial whose request
+evidence was partial, missing or not selected regrades with the reason added
+to its error text, and a partial entry gets the flag `partial_evidence` in
+place of `unobserved`. Its verdict, the pass rates and every digest stay the
+same. A partial row of event evidence shows its record count next to the
+expected count.
 
 #### Limits
 
@@ -328,16 +349,24 @@ of older evidence is unchanged.
 - The run journal entry is best-effort telemetry of the host. When the host
   cannot write it, the count stays unconfirmed and the entry is partial.
 - A callback that arrives after the collector closed is refused. It leaves a
-  warning in the worker's log and no record.
+  warning in the worker's log and no record. A callback that the Gateway cuts
+  off at shutdown never resumes. Only the Gateway's drain timeout in
+  `gateway.log` shows it, and the count check makes the entry partial.
 - The fixture records compactions of the lead agent. An event of another
   task is noted as a gap, so that trial's evidence is partial.
 - Completeness needs a completed scripted run with one scripted model for the
   lead and the summarizer. A run that failed, a summarizer call that failed
   or was abandoned, and a receipt that disagrees with its response leave the
   evidence partial.
-- Generic verification confirms the count, the runs and the output hash. The
-  source hashes have no second source in the sealed files: only the task's
-  own check compares them with its turns.
+- The kept count and the transform fields have no second source. They are
+  the host's report through the observer, and only the task's check compares
+  them with its expectation.
+- A source that the journal does not hold as a message, such as an injected
+  reminder, cannot be confirmed and leaves the entry partial. With several
+  compactions in one trial, only the last output hash has a second source.
+- Redaction that changes `summary_text` or a journal entry breaks the
+  reconciliation, and the trial fails verification. Synthetic input holds
+  nothing to redact.
 - The seal and the manifest are digests without a signature. They detect an
   accident and an inconsistent edit. They do not detect an editor who rewrites
   the journal, the state, the records, the manifest and the seal together.

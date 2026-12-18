@@ -20,6 +20,11 @@ which holds content hashes of the task's own turns and scripted answers.
 Every hash is SHA-256 of the content as sorted, compact JSON, which is the
 host's ``canonical_hash``. Evidence that is missing or incomplete raises, so
 the check is an evaluation error and never a pass or a failure of the arm.
+
+Whether the threshold fires does not depend on the arm: the arms differ in
+the summary template only. A trial with another number of compactions than
+one therefore missed the scenario. Every check raises for it, so the trial is
+an evaluation error and stays out of both pass rates.
 """
 
 from __future__ import annotations
@@ -49,9 +54,11 @@ def _records(ctx: Any) -> tuple[Any, ...]:
 
 
 def _compaction(ctx: Any) -> Any:
-    """The task's one compaction, or ``None`` when the trial did not have exactly one."""
+    """The task's one compaction. Raises when the trial did not have exactly one."""
     records = _records(ctx)
-    return records[0] if len(records) == 1 else None
+    if len(records) != 1:
+        raise RuntimeError(f"the scenario was not reached: the trial had {len(records)} compactions and the task is built for exactly one")
+    return records[0]
 
 
 def _values(ctx: Any) -> dict[str, Any]:
@@ -60,16 +67,9 @@ def _values(ctx: Any) -> dict[str, Any]:
     return ctx.state["values"]
 
 
-def _not_one(ctx: Any) -> dict[str, Any]:
-    count = len(_records(ctx))
-    return {"passed": False, "fields": {"compactions": count}, "detail": f"the trial had {count} compactions; the task is built for exactly one"}
-
-
 def sources(ctx: Any) -> dict[str, Any]:
     expected = _expected(ctx)
     record = _compaction(ctx)
-    if record is None:
-        return _not_one(ctx)
     facts = record.facts
     fields = {
         "compactions": 1,
@@ -96,8 +96,6 @@ def sources(ctx: Any) -> dict[str, Any]:
 def summary_committed(ctx: Any) -> dict[str, Any]:
     expected = _expected(ctx)
     record = _compaction(ctx)
-    if record is None:
-        return _not_one(ctx)
     text = _values(ctx).get("summary_text")
     output = record.facts["output_content_hash"]
     fields = {"output_is_scripted_summary": output == expected["summary"], "state_holds_output": isinstance(text, str) and _hash(text) == output}
@@ -112,8 +110,6 @@ def summary_committed(ctx: Any) -> dict[str, Any]:
 def current_kept(ctx: Any) -> dict[str, Any]:
     expected = _expected(ctx)
     record = _compaction(ctx)
-    if record is None:
-        return _not_one(ctx)
     messages = [message for message in _values(ctx).get("messages") or [] if isinstance(message, dict)]
     stored = [_hash(message.get("content")) for message in messages]
     current = sum(1 for message, digest in zip(messages, stored) if message.get("type") == "human" and digest == expected["current"])
@@ -129,8 +125,6 @@ def current_kept(ctx: Any) -> dict[str, Any]:
 
 def summary_request(ctx: Any) -> dict[str, Any]:
     record = _compaction(ctx)
-    if record is None:
-        return _not_one(ctx)
     calls = [event for event in ctx.events if event.get("event_type") == "llm.ai.response" and (event.get("metadata") or {}).get("caller") == SUMMARIZER and event.get("run_id") == record.event.run_id]
     elsewhere = sum(1 for event in ctx.events if (event.get("metadata") or {}).get("caller") == SUMMARIZER and event.get("run_id") != record.event.run_id)
     fields: dict[str, Any] = {"summary_calls": len(calls), "summary_calls_in_other_runs": elsewhere}

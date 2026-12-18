@@ -272,9 +272,11 @@ def grade_trial(
 def _evidence_gaps(requires: Sequence[str], reader: EvidenceReader, state: dict[str, Any] | None) -> list[tuple[str, str]]:
     """``(flag, text)`` for each required evidence that is not complete, with its reason.
 
-    Missing and unselected evidence keep the old ``unobserved`` flag and text;
-    partial evidence is told apart as ``partial_evidence``, so a reader can see
-    that records exist and their completeness was not confirmed.
+    Missing and unselected evidence keep the ``unobserved`` flag, and partial
+    evidence is told apart as ``partial_evidence``, so a reader can see that
+    records exist and their completeness was not confirmed. The reason follows
+    the text in brackets. This also holds for evidence written before reasons
+    existed: its trial was an evaluation error before and still is.
     """
     gaps = []
     for evidence in requires:

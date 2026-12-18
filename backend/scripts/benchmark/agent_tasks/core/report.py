@@ -128,6 +128,10 @@ def _coverage(entry: ResolvedEvidence, member: ManifestEntry | None, broken: boo
         status, reason = "unobserved", (member.reason if member else "") or "the collector wrote no records"
     elif member.status == "partial":
         status, reason = "partial", member.reason
+        # A partial entry of event evidence compares its records with ``expected``, so the row shows both.
+        # A partial entry of model calls keeps no count, as before.
+        if identity_kind(entry.evidence) == "event":
+            count = member.records
     else:
         count = member.records
         status = "observed" if count else ("no_events_confirmed" if identity_kind(entry.evidence) == "event" else "no_calls_observed")

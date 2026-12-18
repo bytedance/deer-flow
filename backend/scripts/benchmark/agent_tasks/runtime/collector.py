@@ -177,7 +177,7 @@ class ObservationCollector:
 
     # -- worker side -----------------------------------------------------
 
-    def close(self, run_ids: list[str] | None = None, *, thread_id: str | None = None, drained: bool = False, sources: CompactionSources | None = None) -> ObservationManifest | None:
+    def close(self, run_ids: list[str] | None = None, *, thread_id: str | None = None, gateway_exited: bool = False, sources: CompactionSources | None = None) -> ObservationManifest | None:
         """Fill in turns, write the manifest and return it. ``None`` when the plan observes nothing."""
         with self._lock:
             if self._closed:
@@ -192,8 +192,8 @@ class ObservationCollector:
                 if evidence == COMPACTION:
                     reconciliation = reconcile_compactions(records, sources or compaction_sources(None, None))
                     gaps = self._gaps.setdefault(evidence, [])
-                    if not drained:
-                        gaps.append("the Gateway did not finish draining extension notifications")
+                    if not gateway_exited:
+                        gaps.append("the collector closed before the Gateway shut down")
                     if not thread_id or not order:
                         gaps.append("the trial has no confirmed thread and run order")
                     gaps.extend(event_ownership_problems(records, run_ids=order, thread_id=thread_id))

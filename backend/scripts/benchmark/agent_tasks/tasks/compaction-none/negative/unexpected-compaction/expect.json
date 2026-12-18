@@ -1,7 +1,0 @@
-{
-  "fails": [
-    "no-compaction",
-    "history-intact",
-    "no-summary-call"
-  ]
-}
