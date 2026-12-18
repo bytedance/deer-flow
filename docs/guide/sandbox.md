@@ -506,7 +506,7 @@ The read-before-write gate ties each read mark to that `read_file` call's result
 
 For a single `str_replace` edit, use `read_file` on the current version first when read-before-write is enabled. After validating the arguments and path, the built-in tool takes the file lock, reads the file once, checks the read mark, and computes the replacement. If the read mark is missing or stale, read the current version before retrying, even if the old text still matches. The lock serializes writes that share the same sandbox and resolved path in one process. Shell commands, external writers and other processes can still change the file concurrently.
 
-With HarnessGuard syntax blocking enabled, a single edit to a valid Python or JSON file is checked against the complete candidate before writing. Single edits can repair files with existing syntax errors and can clear a JSON file. If parsing either the original Python file or the candidate reaches the parser's recursion limit, the single edit can proceed.
+With HarnessGuard syntax blocking enabled, a single edit to a valid Python or JSON file is checked against the complete candidate before writing. Single edits can repair files with existing syntax errors and can clear a JSON file. A single edit can proceed if parsing the original Python or JSON file reaches the parser's recursion limit, or if parsing a Python candidate reaches that limit. If the original JSON passes the syntax check and the candidate reaches the recursion limit, HarnessGuard blocks the edit.
 
 Use one `str_replace` call with `edits` to make several changes to an existing file.
 
