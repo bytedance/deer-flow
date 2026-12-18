@@ -542,12 +542,35 @@ def test_cli_reports_uneven_run_counts(tmp_path, benchmark_script):
 
     assert completed.returncode == 0, completed.stderr
     report = json.loads((tmp_path / "benchmark.json").read_text(encoding="utf-8"))
+    assert "skipped_runs_by_configuration" not in report["metadata"]
     assert report["metadata"]["runs_per_configuration"] is None
     assert report["metadata"]["run_counts_by_eval"] == {
         "1": {"with_skill": 2, "without_skill": 1}
     }
     markdown = (tmp_path / "benchmark.md").read_text(encoding="utf-8")
     assert "Eval 1: with_skill=2, without_skill=1" in markdown
+
+
+def test_cli_reports_skipped_runs_even_when_accepted_counts_are_uniform(
+    tmp_path, benchmark_script
+):
+    write_run(tmp_path)
+    write_run(tmp_path, config="without_skill")
+    invalid = write_run(tmp_path, run_number=2)
+    (invalid / "grading.json").write_text(
+        '{"summary": {"pass_rate": "0.9"}}', encoding="utf-8"
+    )
+
+    completed = run_cli(benchmark_script, tmp_path)
+
+    assert completed.returncode == 0, completed.stderr
+    report = json.loads((tmp_path / "benchmark.json").read_text(encoding="utf-8"))
+    assert report["metadata"]["runs_per_configuration"] == 1
+    assert report["metadata"]["skipped_runs_by_configuration"] == {"with_skill": 1}
+    assert len(report["runs"]) == 2
+    assert report["run_summary"]["delta"]["pass_rate"] == "+0.00"
+    markdown = (tmp_path / "benchmark.md").read_text(encoding="utf-8")
+    assert "**Skipped runs**: with_skill=1" in markdown
 
 
 @pytest.mark.parametrize("baseline_grading", [None, {}])
@@ -595,6 +618,7 @@ def test_cli_omits_delta_when_baseline_runs_have_no_grades(
     assert completed.returncode == 0, completed.stderr
     report = json.loads((tmp_path / "benchmark.json").read_text(encoding="utf-8"))
     assert str(baseline) in completed.stderr
+    assert report["metadata"]["skipped_runs_by_configuration"] == {"without_skill": 1}
     assert len(report["runs"]) == 1
     assert report["run_summary"]["delta"] == {}
     markdown = (tmp_path / "benchmark.md").read_text(encoding="utf-8")

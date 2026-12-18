@@ -290,6 +290,9 @@ on every platform, so the scanner checks the bytes that will be stored.
 The skill-creator benchmark accepts a run only when `grading.json` contains a numeric
 `summary.pass_rate` between 0 and 1 inclusive. In both flat and numbered run directories,
 the aggregator warns and skips invalid grades. A recorded zero still counts as a score.
+If any runs are skipped, the Markdown report lists their counts by configuration
+and the JSON report records them in `metadata.skipped_runs_by_configuration`.
+Only accepted runs contribute to the reported run counts and scores.
 
 Skill-creator benchmark aggregation uses recorded `timing.json` token counts even
 when `grading.json` already contains the run duration. Recorded zero counts are
