@@ -4705,3 +4705,60 @@ def test_fixture_observer_installs_as_a_plugin_and_the_preflight_stops_a_wrong_m
 
     with pytest.raises(ExtensionLoadError, match="failed to install"):
         load_extensions([spec.model_copy(update={"config": {"identity": {**plan.observers[0], "name": "fixture:other"}}})])
+
+
+def test_ordinary_grade_and_report_of_an_archived_run_name_the_archive_form_and_its_versions(tmp_path: Path, capsys):
+    import shlex
+
+    from scripts.benchmark.agent_tasks.cli import build_parser
+    from scripts.benchmark.agent_tasks.core.archive import VERSION
+
+    design, run_event, first, second, report = (uuid4().hex for _ in range(5))
+    # A path with a space and a quote must survive the copy into a shell.
+    root = tmp_path / "it's archived"
+    run = root / "runs" / design
+    synthetic.write_trial(run, task_id="t", arm="control")
+    entries = [
+        {"id": run_event, "stage": "run", "status": "partial", "exit": 1, "run": design, "recorded": 1, "completed": 1, "planned": 2},
+        {"id": first, "stage": "grade", "status": "complete", "exit": 0, "run": design, "grade": first, "passed": 1, "failed": 0, "unscored": 0},
+        {"id": report, "stage": "report", "status": "complete", "exit": 0, "run": design, "grade": first, "pairs": 0},
+        # A version can carry fields that the listing must not repeat.
+        {"id": second, "stage": "grade", "status": "complete", "exit": 0, "run": design, "grade": second, "passed": 0, "failed": 1, "unscored": 0, "reason": "sk-made-up-secret"},
+    ]
+    (root / "index.json").write_text(json.dumps({"version": VERSION, "entries": entries, "selected": {}}), encoding="utf-8")
+
+    def files():
+        return {path: path.read_bytes() for path in root.rglob("*") if path.is_file()}
+
+    before = files()
+
+    def commands(text: str) -> list[list[str]]:
+        found = [shlex.split(line.split("scripts.benchmark.agent_tasks ", 1)[1]) for line in text.splitlines() if "uv run python -m scripts.benchmark.agent_tasks " in line]
+        for argv in found:
+            build_parser().parse_args(argv)
+        return found
+
+    assert cli.main(["report", str(run)]) == 2
+    refused = capsys.readouterr()
+    # Several grades: each is named with the command that reports it, and none is chosen.
+    assert refused.out == "" and f"is a run of the archive {root}" in refused.err and "never picks one" in refused.err
+    assert commands(refused.err) == [["report", str(run), "--archive", str(root), "--grade-id", grade] for grade in (first, second)]
+    assert f"reports {report[:8]}" in refused.err and "no report yet" in refused.err and "sk-made-up" not in refused.err
+
+    assert cli.main(["grade", str(run)]) == 2
+    refused = capsys.readouterr()
+    assert "Reading experiment plan" not in refused.err and "sk-made-up" not in refused.err
+    assert commands(refused.err)[-1] == ["grade", str(run), "--archive", str(root)]
+    # The wrong archive is named with the right one.
+    other = tmp_path / "other"
+    other.mkdir()
+    assert cli.main(["grade", str(run), "--archive", str(other)]) == 2
+    assert commands(capsys.readouterr().err) == [["grade", str(run), "--archive", str(root)]]
+
+    # Without a complete grade, a report points to grading first.
+    (root / "index.json").write_text(json.dumps({"version": VERSION, "entries": entries[:1], "selected": {}}), encoding="utf-8")
+    before[root / "index.json"] = (root / "index.json").read_bytes()
+    assert cli.main(["report", str(run)]) == 2
+    refused = capsys.readouterr()
+    assert "no complete grade yet" in refused.err and commands(refused.err) == [["grade", str(run), "--archive", str(root)]]
+    assert files() == before and not (run / "grades.jsonl").exists() and not (run / "report.json").exists()

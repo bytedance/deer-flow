@@ -7,11 +7,22 @@ import json
 import re
 import shlex
 import time
+from contextlib import nullcontext
 from pathlib import Path
 
 from .. import core
 from ..core.bundle import GRADES_FILE, REPORT_JSON_FILE, REPORT_MD_FILE
 from .presentation.console import diagnostic
+
+
+def failure(prefix: str, error: BaseException) -> None:
+    """Report an error without input values, author-written keys or quoted file lines, and say where to look."""
+    from ..core.diagnostics import REASONS, controlled_reason, safe_message
+    from .presentation.formatting import plain
+
+    diagnostic(plain(f"{prefix}{safe_message(error)}"))
+    if (reason := controlled_reason(error)) is not None:
+        diagnostic(f"  {reason}: {REASONS[reason]}")
 
 
 def _load(experiment: str) -> tuple[core.ExperimentSpec, list[core.TaskSpec]]:
@@ -30,7 +41,7 @@ def plan(args: argparse.Namespace) -> int:
             spec, tasks = _load(args.experiment)
             record = core.plan_experiment(spec, tasks, out=args.out, progress=None if args.json else lambda event: display.show(plan_stage(event)))
     except (OSError, RuntimeError) as error:
-        diagnostic(f"error: plan failed: {error}")
+        failure("error: plan failed: ", error)
         return 1
     print(record.model_dump_json(indent=2) if args.json else plan_summary(record, spec, tasks, args.experiment, args.out))
     return 0
@@ -56,7 +67,7 @@ def run(args: argparse.Namespace) -> int:
         interrupted = True
         records = None
     except (OSError, RuntimeError) as error:
-        diagnostic(f"error: run failed: {error}")
+        failure("error: run failed: ", error)
         return 1
 
     elapsed = time.monotonic() - display.started
@@ -91,6 +102,22 @@ def _not_a_run(out: Path) -> str:
     return f"{out} is not a directory. Pass the output directory of a run (run EXPERIMENT --out DIR)."
 
 
+def _refuse_archived(out: Path, command: str) -> int | None:
+    """Point an ordinary ``grade`` or ``report`` of an archived run to the archive form, before anything is read."""
+    from .presentation.archive import archived_run_refusal
+    from .presentation.formatting import plain
+    from .presentation.locations import Locations
+
+    where = Locations.detect(out)
+    if not where.archived or where.root is None:
+        return None
+    message, lines = archived_run_refusal(out, where.root, command)
+    diagnostic(plain(f"error: {message}"))
+    for line in lines:
+        diagnostic(line)
+    return 2
+
+
 def _grade_file_id(path: Path) -> int:
     try:
         return path.lstat().st_ino
@@ -107,6 +134,8 @@ def grade(args: argparse.Namespace) -> int:
     # Refuse before the first stage is shown: nothing has been read yet.
     if not args.out.is_dir():
         return _refuse(_not_a_run(args.out))
+    if (refused := _refuse_archived(args.out, "grade")) is not None:
+        return refused
     if args.tasks is not None and not args.tasks.is_dir():
         return _refuse(f"--tasks {args.tasks} is not a directory. Pass a directory of tasks, or leave --tasks out to grade with the copies the plan staged.")
     path = args.out / GRADES_FILE
@@ -134,7 +163,7 @@ def grade(args: argparse.Namespace) -> int:
             diagnostic("Grade interrupted. grades.jsonl was written." if changed else "Grade interrupted. grades.jsonl was not changed.")
         return 130
     except (OSError, RuntimeError) as error:
-        diagnostic(plain(f"error: grade failed: {error}"))
+        failure("error: grade failed: ", error)
         return 1
 
 
@@ -142,7 +171,6 @@ def report(args: argparse.Namespace) -> int:
     if args.archive or args.grade_id:
         return archived(args)
     from ..core.report import planned_setting
-    from .presentation.formatting import plain
     from .presentation.progress import Progress
     from .presentation.report import FIRST_STAGE, ReportView, render_summary
 
@@ -150,6 +178,8 @@ def report(args: argparse.Namespace) -> int:
     # Refuse before build_report can read anything, so a wrong path changes nothing.
     if not out.is_dir():
         return _refuse(_not_a_run(out))
+    if (refused := _refuse_archived(out, "report")) is not None:
+        return refused
     if not (out / GRADES_FILE).is_file():
         return _refuse(f"{out} has no {GRADES_FILE}. Grade the trials first.", f"grade {shlex.quote(str(out))}")
     machine = args.json or args.markdown
@@ -175,7 +205,7 @@ def report(args: argparse.Namespace) -> int:
         return 130
     # A figure too large for a float stops the computation before anything is written.
     except (OSError, RuntimeError, ArithmeticError) as error:
-        diagnostic(plain(f"error: report failed: {error}"))
+        failure("error: report failed: ", error)
         return 1
     try:
         # Outside the failure handler: a closed stdout is not a failed report. Both files are written by now.
@@ -197,9 +227,33 @@ def validate_tasks(args: argparse.Namespace) -> int:
     return 1 if failed else 0
 
 
+def _archive_command(args: argparse.Namespace, batch: str | None, design: Path | None, directory: Path | None, grade_id: str | None) -> str:
+    """Reproducible archive-relative arguments for the event, never raw paths or invalid input."""
+    name = getattr(args, "experiment", "")
+    name = name if re.fullmatch("[a-z0-9][a-z0-9-]*", name) else "<definition>"
+    if args.command == "run":
+        key = design.name if re.fullmatch("[a-f0-9]{32}", design.name) else "<design>"
+        command = f"run {name} --from-plan designs/{key}"
+    elif args.command in ("grade", "report"):
+        key = directory.name if re.fullmatch("[a-f0-9]{32}", directory.name) else "<run>"
+        command = f"{args.command} runs/{key} --archive ."
+        if getattr(args, "tasks", None):
+            command += " --tasks <override>"
+        if grade_id and re.fullmatch("[a-f0-9]{32}", grade_id):
+            command += " --grade-id " + grade_id
+    else:
+        command = f"{args.command} {name} --archive . --batch {batch}"
+    if getattr(args, "live", False):
+        command += " --live"
+    if args.json:
+        command += " --json"
+    return command
+
+
 def archived(args: argparse.Namespace) -> int:
     from ..core.archive import Archive, Refusal
-    from .presentation.archive import present
+    from .presentation.archive import ArchiveView, Invocation, present
+    from .presentation.locations import Locations
 
     pipeline = args.command == "pipeline"
     root = args.from_plan.parent.parent if args.command == "run" else args.archive
@@ -208,10 +262,17 @@ def archived(args: argparse.Namespace) -> int:
     if args.command == "run" and (args.from_plan.parent.name != "designs" or not (root / "index.json").is_file()):
         return _refuse("use --from-plan ROOT/designs/ID")
     if args.command in ("grade", "report") and not (root / "index.json").is_file():
+        owner = Locations.detect(args.out)
+        if owner.archived and owner.root != root:
+            return _refuse(f"{args.out} belongs to the archive {owner.root}.", f"{args.command} {shlex.quote(str(args.out))} --archive {shlex.quote(str(owner.root))}")
         return _refuse("pass the existing archive of this run")
-    if getattr(args, "verbose", False) or getattr(args, "markdown", False):
-        return _refuse("use --json or read the saved version")
-    archive = Archive(root)
+    markdown = getattr(args, "markdown", False)
+    # --json and --markdown each print one document. Neither shows progress.
+    view = ArchiveView(
+        Invocation(root=root.resolve(), experiment=getattr(args, "experiment", None), batch=getattr(args, "batch", None), live=getattr(args, "live", False), verbose=getattr(args, "verbose", False), run=getattr(args, "out", None)),
+        human=not (args.json or markdown),
+    )
+    archive = Archive(root, progress=view.progress, observer=view.observe)
     batch = getattr(args, "batch", None)
     stages = ("validate", "plan", "run", "grade", "report") if pipeline else (args.command,)
     events = []
@@ -237,29 +298,14 @@ def archived(args: argparse.Namespace) -> int:
                             raise Refusal("specify --grade-id for this report")
                         archive.render(event, directory, grade_id)
 
-                # Keep reproducible archive-relative arguments, never raw paths or invalid input.
-                name = getattr(args, "experiment", "")
-                name = name if re.fullmatch("[a-z0-9][a-z0-9-]*", name) else "<definition>"
-                if args.command == "run":
-                    key = design.name if re.fullmatch("[a-f0-9]{32}", design.name) else "<design>"
-                    command = f"run {name} --from-plan designs/{key}"
-                elif args.command in ("grade", "report"):
-                    key = directory.name if re.fullmatch("[a-f0-9]{32}", directory.name) else "<run>"
-                    command = f"{args.command} runs/{key} --archive ."
-                    if getattr(args, "tasks", None):
-                        command += " --tasks <override>"
-                    if grade_id and re.fullmatch("[a-f0-9]{32}", grade_id):
-                        command += " --grade-id " + grade_id
-                else:
-                    command = f"{args.command} {name} --archive . --batch {batch}"
-                if getattr(args, "live", False):
-                    command += " --live"
-                if args.json:
-                    command += " --json"
-                event = archive.record(stage, command, None if failed else action, batch=batch, reason=f"skipped after {failed['stage']}" if failed else "")
+                command = _archive_command(args, batch, design, directory, grade_id)
+                with view.stage(stage) if not failed else nullcontext():
+                    event = archive.record(stage, command, None if failed else action, batch=batch, reason=f"skipped after {failed['stage']}" if failed else "")
                 events.append(event)
                 if event["exit"] and not failed:
                     failed = event
+                if event["status"] != "skipped":
+                    view.finished(event, last=stage == stages[-1] or bool(event["exit"]))
                 if stage == "plan":
                     design = root / "designs" / event["id"]
                     directory = root / "runs" / event["id"]
@@ -270,5 +316,13 @@ def archived(args: argparse.Namespace) -> int:
     except (ValueError, OSError, RuntimeError) as exc:
         diagnostic(f"archive error ({type(exc).__name__})")
         return 1
-    present(root, events, machine=args.json)
+    if markdown:
+        report = events[-1]
+        if report["status"] == "complete":
+            # The report that this call published, as written.
+            print((root / "reports" / report["id"] / REPORT_MD_FILE).read_text(encoding="utf-8"), end="")
+        elif report.get("reason"):
+            diagnostic(f"report {report['status']}: {report['reason']}")
+    else:
+        present(view.call, events, machine=args.json, view=view)
     return failed["exit"] if failed else 0
