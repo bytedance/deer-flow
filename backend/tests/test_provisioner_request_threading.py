@@ -1144,6 +1144,8 @@ def test_list_sandboxes_raises_on_invalid_capacity_metadata(
 
     assert exc_info.value.status_code == 500
     assert "invalid capacity" in exc_info.value.detail
+    assert exc_info.value.error_code == "pod_metadata_invalid"
+    assert exc_info.value.sandbox_id == "sandbox-listed"
 
 
 @pytest.mark.asyncio

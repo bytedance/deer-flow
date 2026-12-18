@@ -791,6 +791,14 @@ class AioSandboxProvider(WarmPoolLifecycleMixin[SandboxInfo], SandboxProvider):
         orphan; a timer inherited from the previous container would already be
         spent and this instance would adopt or destroy the new one in that
         window. A different generation therefore starts a fresh grace.
+
+        The binding needs an attested generation. A listing that reports none
+        (``generation`` is ``None``, for example a provisioner that does not
+        return a Pod UID, the Apple container runtime, or Docker inspect without
+        a container ``Id``) cannot be told apart from its predecessor, so a
+        successor under the same id inherits the elapsed time. Docker inspect
+        returns the container ``Id`` and the provisioner returns the Pod UID, so
+        those backends normally attest one.
         """
         if not self._ownership.supports_cross_process:
             # No peer can hold a lease this store would show us, so an unowned
@@ -800,27 +808,7 @@ class AioSandboxProvider(WarmPoolLifecycleMixin[SandboxInfo], SandboxProvider):
             # peers are invisible to each other's leases with or without it.
             return True
 
-        try:
-            current_owner = self._ownership.owner(info.sandbox_id)
-        except Exception as e:
-            # Unknown, not free: fail closed, same as _claim_ownership. Catch
-            # broadly because this runs inside the reconciliation loop, one
-            # container at a time: a store that fails in a way its contract does
-            # not name (a lease value that will not decode, say) must defer this
-            # container instead of aborting the sweep for all the others. Drop
-            # any timer instead of starting one at ``now``: this tick did not
-            # observe ownership, and the next tick may be a full checker
-            # interval away. Counting that interval would spend the grace
-            # across a store outage. The next confirmed absence starts it.
-            logger.warning("Could not read sandbox ownership for %s during reconciliation (deferring adoption): %s", info.sandbox_id, e)
-            self._unowned_since.pop(info.sandbox_id, None)
-            return False
-
-        if current_owner is not None:
-            # Owned — by a peer, or already by us. Either way not an orphan, and
-            # a live owner republishing must restart the grace rather than let a
-            # stale one expire over its lease.
-            self._unowned_since.pop(info.sandbox_id, None)
+        if not self._confirmed_unowned(info.sandbox_id, context="during reconciliation"):
             return False
 
         timer = self._unowned_since.get(info.sandbox_id)
@@ -828,6 +816,34 @@ class AioSandboxProvider(WarmPoolLifecycleMixin[SandboxInfo], SandboxProvider):
             self._unowned_since[info.sandbox_id] = (now, info.generation)
             return False
         return now - timer[0] >= compute_lease_ttl(self._ownership_config)
+
+    def _confirmed_unowned(self, sandbox_id: str, *, context: str) -> bool:
+        """Read the ownership store; drop the grace timer unless it shows no owner.
+
+        A held lease, by a peer or already by us, is not an orphan; a republished
+        lease clears the timer rather than let a stale one expire over it, and
+        the next confirmed absence starts a fresh grace. An unreadable store is
+        unknown, not free: fail closed, same as ``_claim_ownership``. Catch
+        broadly because this runs inside the reconciliation loop and the
+        failed-enumeration handler, one sandbox at a time: a store that fails
+        in a way its contract does not name must clear this timer instead of
+        aborting the sweep for all the others. Clearing rather than restarting
+        at ``now`` keeps an unobserved outage interval from counting toward the
+        grace; the next confirmed absence starts it.
+        *context* names the caller in the warning, because a sweep that could
+        not read the store and a sweep that never enumerated anything need
+        different operator follow-up.
+        """
+        try:
+            current_owner = self._ownership.owner(sandbox_id)
+        except Exception as e:
+            logger.warning("Could not read sandbox ownership for %s %s (clearing its grace): %s", sandbox_id, context, e)
+            self._unowned_since.pop(sandbox_id, None)
+            return False
+        if current_owner is not None:
+            self._unowned_since.pop(sandbox_id, None)
+            return False
+        return True
 
     def _refresh_grace_after_failed_enumeration(self) -> None:
         """Recheck grace timers before a failed enumeration tick returns.
@@ -843,25 +859,7 @@ class AioSandboxProvider(WarmPoolLifecycleMixin[SandboxInfo], SandboxProvider):
             return
 
         for sandbox_id in list(self._unowned_since):
-            try:
-                current_owner = self._ownership.owner(sandbox_id)
-            except Exception as e:
-                # The tick already failed; a store error here must not escape
-                # the handler. Drop the timer rather than restarting it: the
-                # outage can span the whole interval to the next checker tick,
-                # and the next confirmed absence must start the grace instead
-                # of inheriting that unobserved time.
-                logger.warning(
-                    "Could not read sandbox ownership for %s after a failed enumeration (clearing its grace): %s",
-                    sandbox_id,
-                    e,
-                )
-                self._unowned_since.pop(sandbox_id, None)
-                continue
-            if current_owner is not None:
-                # Owned — by a peer, or already by us. The grace must restart
-                # rather than expire over a lease the owner is still holding.
-                self._unowned_since.pop(sandbox_id, None)
+            self._confirmed_unowned(sandbox_id, context="after a failed enumeration")
 
     def _replace_incompatible_sandbox(self, info: SandboxInfo, now: float) -> bool:
         """Destroy an incompatible sandbox only after both ownership fences.

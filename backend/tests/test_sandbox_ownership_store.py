@@ -339,6 +339,23 @@ def test_owner_reports_an_unreadable_lease_as_a_backend_error(value):
         store.owner("s1")
 
 
+def test_owner_reports_a_decode_error_from_get_as_a_backend_error():
+    """With ``decode_responses=True`` redis-py decodes inside ``get()``.
+
+    A corrupt lease then fails before the value handling below is reached; the
+    error still has to surface as ``OwnershipBackendError`` so callers fail
+    closed instead of letting ``UnicodeDecodeError`` escape.
+    """
+    from deerflow.community.aio_sandbox.ownership.redis import RedisOwnershipStore
+
+    client = MagicMock()
+    client.get.side_effect = UnicodeDecodeError("utf-8", b"\xff", 0, 1, "invalid start byte")
+    store = RedisOwnershipStore(owner_id="A", redis_url="redis://unused", ttl_seconds=60, client=client)
+
+    with pytest.raises(OwnershipBackendError):
+        store.owner("s1")
+
+
 # ── Factory / config ────────────────────────────────────────────────────────
 
 

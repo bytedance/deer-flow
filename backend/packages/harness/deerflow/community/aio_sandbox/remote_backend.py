@@ -24,8 +24,9 @@ import posixpath
 import re
 import time
 from collections.abc import Mapping
+from html import escape as html_escape
 from pathlib import PurePosixPath
-from urllib.parse import quote, quote_plus, unquote, urlsplit
+from urllib.parse import unquote, urlsplit
 
 import httpx
 import requests
@@ -68,15 +69,59 @@ _RESERVED_SANDBOX_MOUNT_PATHS = (
 )
 
 _AIO_DEFAULT_MAX_SHELL_SESSIONS = 10
-# Upper bound on the provisioner error detail echoed into Gateway-side errors,
-# including the trailing ellipsis.
-_ERROR_DETAIL_SNIPPET_CHARS = 200
-_PERCENT_ESCAPE_RE = re.compile(r"%[0-9A-Fa-f]{2}")
+# Machine-readable ``error_code`` values the provisioner sends on a failed
+# GET /api/sandboxes. The Gateway copies an error code into its own error only
+# when it is one of these and the sandbox id has a conservative shape; the
+# free-form ``detail`` is never copied, because a proxy between the Gateway and
+# the provisioner can rewrite the body to echo request headers in any encoding.
+_PROVISIONER_LISTING_ERROR_CODES = frozenset(
+    {
+        "service_list_failed",
+        "service_missing_sandbox_id",
+        "service_without_endpoint",
+        "pod_inspect_failed",
+        "pod_metadata_invalid",
+    }
+)
+_PROVISIONER_ERROR_SANDBOX_ID_RE = re.compile(r"[A-Za-z0-9_-]{1,64}")
+_UNICODE_ESCAPE_RE = re.compile(r"\\u[0-9A-Fa-f]{4}")
 
 
-def _lower_percent_hex(value: str) -> str:
-    """Lowercase percent-escape hex digits without touching the rest of the value."""
-    return _PERCENT_ESCAPE_RE.sub(lambda match: match.group(0).lower(), value)
+def _hex_case_pattern(digits: str) -> str:
+    """Regex matching the hex *digits* with either case for alphabetic digits."""
+    return "".join(digit if digit.isdigit() else f"[{digit.lower()}{digit.upper()}]" for digit in digits)
+
+
+def _percent_encoded_pattern(value: str) -> str:
+    """Regex matching *value* with any characters percent-encoded.
+
+    A proxy error page may encode only some characters (including RFC 3986
+    unreserved ones such as ``-``), every byte, or mix hex case per digit, so
+    each character matches literally, as its UTF-8 percent escapes in any hex
+    case, and a space also as ``+``.
+    """
+    parts: list[str] = []
+    for char in value:
+        alternatives = [re.escape(char)]
+        if char == " ":
+            alternatives.append(r"\+")
+        encoded = "".join("%" + _hex_case_pattern(f"{byte:02X}") for byte in char.encode("utf-8"))
+        alternatives.append(encoded)
+        parts.append("(?:" + "|".join(alternatives) + ")")
+    return "".join(parts)
+
+
+def _unicode_escape_case_pattern(encoded: str) -> str:
+    """Regex matching *encoded* with any hex case in its ``\\uXXXX`` escapes."""
+    parts: list[str] = []
+    index = 0
+    for match in _UNICODE_ESCAPE_RE.finditer(encoded):
+        parts.append(re.escape(encoded[index : match.start()]))
+        parts.append(re.escape("\\u"))
+        parts.append(_hex_case_pattern(match.group(0)[2:]))
+        index = match.end()
+    parts.append(re.escape(encoded[index:]))
+    return "".join(parts)
 
 
 # ``sandbox.environment`` keys the provider composes itself and forwards through
@@ -315,45 +360,59 @@ class RemoteSandboxBackend(SandboxBackend):
         return {"X-API-Key": self._api_key} if self._api_key else {}
 
     def _safe_error_text(self, exc: object) -> str:
-        """Error text with the configured key scrubbed out.
+        """Error text with every spelling of the configured key scrubbed out.
 
-        Transport refusals quote the offending header value, and these
-        messages reach the error log and the model-visible tool result. The
-        key can appear raw, repr-escaped, or JSON-escaped (a quote inside a
-        quoted string), so scrub every spelling in one pass; sequential
-        replacements would rewrite the marker itself when the key is a
-        substring of it.
+        Transport errors from requests quote the offending header value, and
+        ``raise_for_status()`` splices the server- or proxy-chosen reason phrase
+        into its message, so the error text can echo the key in the encodings a
+        proxy or HTML error page uses: raw, repr- or JSON-escaped (including
+        ``\\/`` and ``\\uXXXX`` in any hex case), HTML-escaped, with any or all
+        characters percent-encoded in any hex case (including unreserved ones
+        and spaces as ``+``), or with whitespace collapsed to one line. These
+        messages reach the error log and the model-visible tool result, so
+        every such spelling is scrubbed in one pass; the marker itself is never
+        re-scanned when the key is a substring of it. The validated listing
+        field copied from an error body passes through here for the same
+        reason.
         """
         return self._redact_secrets(str(exc))
 
     def _redact_secrets(self, text: str) -> str:
-        """Replace every spelling of the configured key with the marker in one pass."""
+        """Replace every known spelling of the configured key with the marker.
+
+        All spellings are matched in a single regex pass, longest first, so a
+        replacement cannot create a new match and the marker is never rewritten.
+        """
         if not self._api_key:
             return text
         key = self._api_key
         variants = {
             key,
             repr(key)[1:-1],
-            json.dumps(key)[1:-1],
-            json.dumps(key, ensure_ascii=False)[1:-1],
+            html_escape(key),
+            html_escape(key, quote=False),
         }
-        # A proxy error page may percent-encode the header value instead of
-        # echoing it verbatim. Skip a spelling this key cannot produce (a lone
-        # surrogate from a bad config) rather than fail the error path itself.
-        for encoder in (quote, quote_plus):
-            try:
-                encoded = encoder(key, safe="")
-            except UnicodeEncodeError:
-                continue
-            variants.add(encoded)
-            # RFC 3986 permits lowercase hex; proxies differ.
-            variants.add(_lower_percent_hex(encoded))
+        json_spellings = {json.dumps(key)[1:-1], json.dumps(key, ensure_ascii=False)[1:-1]}
+        # Some JSON encoders escape ``/`` as ``\/``; include that spelling too.
+        json_spellings |= {dumped.replace("/", "\\/") for dumped in json_spellings if "/" in dumped}
+        variants |= json_spellings
         # A log line may have collapsed the key's interior whitespace already.
         # Include the normalized form of every spelling so an escaped variant
         # such as ``a\t  b`` cannot survive as ``a\t b``.
         variants |= {self._normalize_error_body(variant) for variant in variants}
         variants.discard("")
-        pattern = re.compile("|".join(re.escape(variant) for variant in sorted(variants, key=len, reverse=True)))
+        alternatives = [(variant, re.escape(variant)) for variant in variants]
+        # A proxy may percent-encode any subset of characters, in any hex case.
+        # Skip the pattern for a spelling this key cannot encode (a lone
+        # surrogate from a bad config) rather than fail the error path itself.
+        for variant in variants:
+            try:
+                alternatives.append((variant, _percent_encoded_pattern(variant)))
+            except UnicodeEncodeError:
+                continue
+        alternatives.extend((dumped, _unicode_escape_case_pattern(dumped)) for dumped in json_spellings if _UNICODE_ESCAPE_RE.search(dumped))
+        ordered = sorted(alternatives, key=lambda item: len(item[0]), reverse=True)
+        pattern = re.compile("|".join(alternative for _, alternative in ordered))
         return pattern.sub(REDACTION_MARKER, text)
 
     @staticmethod
@@ -362,31 +421,18 @@ class RemoteSandboxBackend(SandboxBackend):
         printable = "".join(ch if ch.isprintable() else " " for ch in text)
         return " ".join(printable.split())
 
-    def _error_detail_snippet(self, exc: BaseException) -> str:
-        """Bounded, redacted provisioner ``detail`` from a JSON error response.
+    def _provisioner_listing_error_fields(self, response: object) -> str:
+        """Validated machine-readable fields from a failed provisioner listing.
 
-        ``raise_for_status()`` turns a provisioner 500 into an ``HTTPError``
-        whose text keeps only the status line; the FastAPI ``{"detail": ...}``
-        body naming the offending sandbox is dropped before the Gateway sees
-        it. Fold that one string field back in so the reconciliation warning
-        names the sandbox to fix.
-
-        Only the structured ``detail`` is copied. The raw body can carry proxy
-        diagnostics or an HTML/URL-encoded echo of the request headers, and
-        copying it would put those beyond the transport redaction that already
-        scrubbed the error text. A body that is not a JSON object with a string
-        ``detail`` contributes nothing.
-
-        The detail is untrusted text on its way to a log line: non-printable
-        characters (ANSI escapes, NULs) become spaces and whitespace collapses.
-        Redaction runs after that normalization, because the detail may have
-        reflowed the key's interior whitespace, and before truncating, because
-        cutting inside the key would leave a prefix that exact-match redaction
-        no longer recognizes.
+        Only a known ``error_code`` and a conservatively shaped ``sandbox_id``
+        are copied. The free-form ``detail`` is not: a proxy in front of the
+        provisioner can rewrite the body to echo the request headers in any
+        encoding, and anticipating every echo is not tractable. The sandbox id
+        comes from that same untrusted body, and the characters it allows are
+        the ones a generated API key uses, so it is scrubbed of the configured
+        key before it is copied. The error code needs no scrubbing: it is
+        matched against a closed set.
         """
-        response = getattr(exc, "response", None)
-        if response is None:
-            return ""
         try:
             payload = response.json()
         except Exception:
@@ -395,22 +441,14 @@ class RemoteSandboxBackend(SandboxBackend):
             return ""
         if not isinstance(payload, dict):
             return ""
-        detail = payload.get("detail")
-        if not isinstance(detail, str) or not detail:
-            return ""
-        normalized = self._normalize_error_body(detail)
-        if not normalized:
-            return ""
-        text = self._redact_secrets(normalized)
-        if len(text) > _ERROR_DETAIL_SNIPPET_CHARS:
-            cut = _ERROR_DETAIL_SNIPPET_CHARS - 3
-            # Do not end on half a redaction marker; drop the partial marker.
-            for length in range(len(REDACTION_MARKER) - 1, 0, -1):
-                if text[:cut].endswith(REDACTION_MARKER[:length]):
-                    cut -= length
-                    break
-            text = text[:cut].rstrip() + "..."
-        return text
+        fields: list[str] = []
+        error_code = payload.get("error_code")
+        if isinstance(error_code, str) and error_code in _PROVISIONER_LISTING_ERROR_CODES:
+            fields.append(f"error_code={error_code}")
+        sandbox_id = payload.get("sandbox_id")
+        if isinstance(sandbox_id, str) and _PROVISIONER_ERROR_SANDBOX_ID_RE.fullmatch(sandbox_id):
+            fields.append(f"sandbox_id={self._safe_error_text(sandbox_id)}")
+        return ", ".join(fields)
 
     def _requires_shell_capacity_replacement(self, payload: dict[str, object]) -> bool:
         if self._required_shell_sessions == 0:
@@ -484,12 +522,15 @@ class RemoteSandboxBackend(SandboxBackend):
                 params={"pod_uid": info.generation},
                 headers=self._auth_headers(),
                 timeout=15,
+                allow_redirects=False,
             )
             if response.status_code == 404:
                 raise SandboxRecoveryDeferredError(info.sandbox_id, "requires an updated provisioner for generation-fenced recovery")
             if response.status_code == 409:
                 raise SandboxRecoveryDeferredError(info.sandbox_id, "Pod or Service identity changed during recovery")
             response.raise_for_status()
+            if not 200 <= response.status_code < 300:
+                raise RuntimeError(f"Provisioner recovery delete returned unconfirmed HTTP {response.status_code} for sandbox {info.sandbox_id}")
         except requests.RequestException as exc:
             raise RuntimeError(f"Provisioner recovery delete failed for {info.sandbox_id}: {self._safe_error_text(exc)}") from None
 
@@ -536,8 +577,11 @@ class RemoteSandboxBackend(SandboxBackend):
                 f"{self._provisioner_url}/api/sandboxes/{sandbox_id}/presence",
                 headers=self._auth_headers(),
                 timeout=10,
+                allow_redirects=False,
             )
             response.raise_for_status()
+            if response.status_code != 200:
+                raise RuntimeError(f"Provisioner presence check returned unconfirmed HTTP {response.status_code} for sandbox {sandbox_id}")
             payload = response.json()
             if not isinstance(payload, dict) or payload.get("sandbox_id") != sandbox_id or not isinstance(payload.get("exists"), bool):
                 raise RuntimeError(f"Provisioner did not attest Pod presence for sandbox {sandbox_id}")
@@ -583,16 +627,27 @@ class RemoteSandboxBackend(SandboxBackend):
     def _provisioner_list(self) -> list[SandboxInfo]:
         """GET /api/sandboxes → list running sandboxes.
 
-        Returns an empty list only when the provisioner answered with an empty
-        sandbox list. A transport failure, an unparseable body, an untrustworthy
-        top-level shape, or any unusable entry raises ``RuntimeError``; callers
+        Returns an empty list only when the provisioner confirmed an empty
+        sandbox list with HTTP 200. A transport failure, an unparseable body,
+        an untrustworthy top-level shape, a ``count`` that does not match the
+        returned entries, or any unusable entry raises ``RuntimeError``; callers
         must not read those as an empty fleet. A partial list is not a complete
         enumeration either: an entry that dropped out here would lose its
         reconciliation grace timer while its sibling kept the tick alive.
         """
         try:
-            resp = requests.get(f"{self._provisioner_url}/api/sandboxes", headers=self._auth_headers(), timeout=10)
+            # requests follows redirects by default and would forward the
+            # custom X-API-Key header to the redirect target; only a direct
+            # 200 from the provisioner confirms the listing.
+            resp = requests.get(
+                f"{self._provisioner_url}/api/sandboxes",
+                headers=self._auth_headers(),
+                timeout=10,
+                allow_redirects=False,
+            )
             resp.raise_for_status()
+            if resp.status_code != 200:
+                raise RuntimeError(f"Provisioner list_running returned HTTP {resp.status_code}, not a confirmed 200 listing")
             data = resp.json()
             if not isinstance(data, dict):
                 raise RuntimeError(f"Provisioner list_running returned non-dict payload: {type(data).__name__}")
@@ -602,6 +657,10 @@ class RemoteSandboxBackend(SandboxBackend):
             sandboxes = data["sandboxes"]
             if not isinstance(sandboxes, list):
                 raise RuntimeError(f"Provisioner list_running returned non-list sandboxes: {type(sandboxes).__name__}")
+            if "count" not in data:
+                raise RuntimeError("Provisioner list_running response has no count field")
+            if type(data["count"]) is not int or data["count"] != len(sandboxes):
+                raise RuntimeError("Provisioner list_running count does not match the sandboxes returned")
 
             infos: list[SandboxInfo] = []
             for index, sandbox in enumerate(sandboxes):
@@ -616,12 +675,22 @@ class RemoteSandboxBackend(SandboxBackend):
 
             logger.info("Provisioner list_running: %d sandbox(es) found", len(infos))
             return infos
-        except (requests.RequestException, ValueError) as exc:
-            message = f"Provisioner list_running failed: {self._safe_error_text(exc)}"
-            detail = self._error_detail_snippet(exc)
-            if detail:
-                message = f"{message} (provisioner detail: {detail})"
+        except requests.RequestException as exc:
+            response = getattr(exc, "response", None)
+            status_code = getattr(response, "status_code", None)
+            if status_code is not None and status_code != 200:
+                message = f"Provisioner list_running failed: HTTP {status_code}"
+                fields = self._provisioner_listing_error_fields(response)
+                if fields:
+                    message = f"{message} ({fields})"
+            else:
+                message = f"Provisioner list_running failed: {self._safe_error_text(exc)}"
             raise RuntimeError(message) from None
+        except ValueError as exc:
+            # A plain decode error carries no response object to classify; scrub
+            # the error text on its own. A requests JSONDecodeError arrives
+            # through the RequestException branch above with no status to use.
+            raise RuntimeError(f"Provisioner list_running failed: {self._safe_error_text(exc)}") from None
 
     def _provisioner_create(
         self,
@@ -667,6 +736,7 @@ class RemoteSandboxBackend(SandboxBackend):
                 json=payload,
                 headers=self._auth_headers(),
                 timeout=30,
+                allow_redirects=False,
             )
             resp.raise_for_status()
             # raise_for_status() accepts 1xx/3xx. A final response that is not
@@ -764,9 +834,12 @@ class RemoteSandboxBackend(SandboxBackend):
                 f"{self._provisioner_url}/api/sandboxes/{sandbox_id}",
                 headers=self._auth_headers(),
                 timeout=15,
+                allow_redirects=False,
             )
             if resp.status_code != 404:
                 resp.raise_for_status()
+                if not 200 <= resp.status_code < 300:
+                    raise RuntimeError(f"Provisioner destroy returned unconfirmed HTTP {resp.status_code} for sandbox {sandbox_id}")
             logger.info(f"Provisioner destroyed sandbox {sandbox_id}")
         except requests.RequestException as exc:
             raise RuntimeError(f"Provisioner destroy failed for {sandbox_id}: {self._safe_error_text(exc)}") from None
@@ -793,13 +866,14 @@ class RemoteSandboxBackend(SandboxBackend):
                 f"{self._provisioner_url}/api/sandboxes/{sandbox_id}",
                 headers=self._auth_headers(),
                 timeout=10,
+                allow_redirects=False,
             )
         except requests.RequestException as exc:
             raise RuntimeError(f"Provisioner health check failed for {sandbox_id}: {self._safe_error_text(exc)}") from None
 
         if resp.status_code == 404:
             return None
-        if not resp.ok:
+        if not 200 <= resp.status_code < 300:
             # The upstream body can echo request headers or proxy diagnostics,
             # and this error is logged by _check_tracked_sandbox_alive; report
             # the operation and status without copying it.
@@ -817,10 +891,14 @@ class RemoteSandboxBackend(SandboxBackend):
                 f"{self._provisioner_url}/api/sandboxes/{sandbox_id}",
                 headers=self._auth_headers(),
                 timeout=10,
+                allow_redirects=False,
             )
             if resp.status_code == 404:
                 return None
             resp.raise_for_status()
+            if not 200 <= resp.status_code < 300:
+                logger.debug(f"Provisioner discover returned unconfirmed HTTP {resp.status_code} for {sandbox_id}")
+                return None
             data = resp.json()
             return self._sandbox_info(data, sandbox_id)
         except requests.RequestException as exc:

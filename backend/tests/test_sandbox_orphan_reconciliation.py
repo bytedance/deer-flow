@@ -614,6 +614,38 @@ def test_reconcile_preserves_grace_when_enumeration_fails(monkeypatch):
     assert provider._warm_pool == {}
 
 
+def test_partial_remote_listing_keeps_grace_timers_for_both_siblings(monkeypatch):
+    """A malformed sibling fails the whole remote listing before any timer is pruned."""
+    import requests
+
+    from deerflow.community.aio_sandbox.remote_backend import RemoteSandboxBackend
+
+    aio_mod = importlib.import_module("deerflow.community.aio_sandbox.aio_sandbox_provider")
+    provider = _make_provider_for_reconciliation(worker_id="worker-a", store=_make_shared_ownership_store())
+    provider._backend = RemoteSandboxBackend("http://provisioner:8002")
+    response = MagicMock()
+    response.status_code = 200
+    response.raise_for_status.return_value = None
+    response.json.return_value = {
+        "sandboxes": [
+            {"sandbox_id": "keep01", "sandbox_url": "http://localhost:8080"},
+            {"sandbox_id": "keep02"},
+        ],
+        "count": 2,
+    }
+    monkeypatch.setattr(requests, "get", lambda *_args, **_kwargs: response)
+
+    now = time.time()
+    provider._unowned_since["keep01"] = (now - 100, None)
+    provider._unowned_since["keep02"] = (now - 100, None)
+
+    with patch.object(aio_mod.time, "time", return_value=now):
+        provider._reconcile_orphans()
+
+    assert set(provider._unowned_since) == {"keep01", "keep02"}
+    assert provider._warm_pool == {}
+
+
 def test_failed_enumeration_clears_grace_for_a_live_peers_lease():
     """A failed tick must not leave a spent grace timer over a live peer's lease.
 
@@ -699,7 +731,7 @@ def test_failed_enumeration_keeps_a_live_peers_replacement_deferred():
     assert "live03" not in worker_b._warm_pool
 
 
-def test_failed_enumeration_clears_grace_when_ownership_is_unreadable():
+def test_failed_enumeration_clears_grace_when_ownership_is_unreadable(caplog):
     """A failed tick that cannot read ownership must not carry a timer."""
     aio_mod = importlib.import_module("deerflow.community.aio_sandbox.aio_sandbox_provider")
     provider = _make_provider_for_reconciliation(worker_id="worker-a", store=_make_shared_ownership_store())
@@ -708,13 +740,18 @@ def test_failed_enumeration_clears_grace_when_ownership_is_unreadable():
     provider._ownership.owner = MagicMock(side_effect=OwnershipBackendError("ownership store down"))
 
     now = time.time()
-    with patch.object(aio_mod.time, "time", return_value=now):
-        provider._reconcile_orphans()
+    with caplog.at_level("WARNING", logger="deerflow.community.aio_sandbox.aio_sandbox_provider"):
+        with patch.object(aio_mod.time, "time", return_value=now):
+            provider._reconcile_orphans()
 
     assert "ghost" not in provider._unowned_since
+    # The two unreadable-store paths need different operator follow-up: this one
+    # never enumerated anything.
+    assert "for ghost after a failed enumeration" in caplog.text
+    assert "for ghost during reconciliation" not in caplog.text
 
 
-def test_successful_enumeration_clears_grace_when_ownership_is_unreadable():
+def test_successful_enumeration_clears_grace_when_ownership_is_unreadable(caplog):
     """A readable enumeration still observes nothing if the store cannot answer.
 
     Without this, a store outage can spend a timer that started while the
@@ -734,10 +771,13 @@ def test_successful_enumeration_clears_grace_when_ownership_is_unreadable():
     provider._ownership.owner = MagicMock(side_effect=OwnershipBackendError("ownership store down"))
 
     now = time.time()
-    with patch.object(aio_mod.time, "time", return_value=now):
-        provider._reconcile_orphans()
+    with caplog.at_level("WARNING", logger="deerflow.community.aio_sandbox.aio_sandbox_provider"):
+        with patch.object(aio_mod.time, "time", return_value=now):
+            provider._reconcile_orphans()
 
     assert info.sandbox_id not in provider._unowned_since
+    assert f"for {info.sandbox_id} during reconciliation" in caplog.text
+    assert f"for {info.sandbox_id} after a failed enumeration" not in caplog.text
 
     # Recovery must start a fresh grace from the first confirmed absence.
     provider._ownership.owner = MagicMock(return_value=None)
@@ -1822,15 +1862,6 @@ def test_adoption_grace_restarts_when_a_live_owner_republishes():
 
     # A republishes mid-grace (its renewal tick re-establishing a lapsed lease).
     worker_a._publish_ownership("live01")
-
-    # A failed enumeration during that lease must also clear B's timer: the
-    # tick observed no containers, but it proves nothing about this one.
-    worker_b._backend.list_running.side_effect = RuntimeError("daemon down")
-    with patch.object(aio_mod.time, "time", return_value=now + 30):
-        worker_b._reconcile_orphans()
-    assert "live01" not in worker_b._unowned_since, "a failed tick kept the pre-republish grace timer"
-    worker_b._backend.list_running.side_effect = None
-    worker_b._backend.list_running.return_value = [info]
 
     with patch.object(aio_mod.time, "time", return_value=now + ttl + 1):
         worker_b._reconcile_orphans()
