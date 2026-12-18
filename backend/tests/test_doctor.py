@@ -635,6 +635,19 @@ class TestCheckWebSearch:
         assert result.detail.startswith(f"WebRouter provider '{pinned}' is not valid: ")
         assert reason in result.detail
 
+    @pytest.mark.parametrize("resolved", ["exaa", "extract:exa:synthetic-token-credential-123456789"])
+    def test_webrouter_invalid_environment_id_hides_resolved_value(self, tmp_path, monkeypatch, resolved):
+        monkeypatch.setenv("WEBROUTER_VAR", resolved)
+        cfg = tmp_path / "config.yaml"
+        cfg.write_text("config_version: 5\ntools:\n  - name: web_fetch\n    use: deerflow.community.webrouter.tools:web_fetch_tool\n    provider: $WEBROUTER_VAR\n")
+
+        result = doctor.check_web_fetch(cfg)
+
+        assert result.status == "warn"
+        assert result.detail == "WebRouter provider reference '$WEBROUTER_VAR' resolved to an invalid provider ID (value hidden)"
+        assert resolved not in result.detail
+        assert "synthetic-token-credential-123456789" not in result.detail
+
     def test_webrouter_without_the_extra_warns(self, tmp_path, monkeypatch):
         monkeypatch.setattr(doctor, "find_spec", lambda name: None)
         cfg = tmp_path / "config.yaml"

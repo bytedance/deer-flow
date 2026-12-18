@@ -682,7 +682,7 @@ def _webrouter_route(tool: dict, tool_name: str) -> tuple[str, str]:
     (fetch only) sends each page to every configured backend at once. Any other
     id pins one backend, with no fallback, and may need an explicit tool key. WebRouter's own
     class lookup checks the whole id (case, ``[search|extract:]backend[:mode]``);
-    for an invalid id the first item is WebRouter's error message.
+    for an invalid route the first item is a warning safe to display.
     """
     import web_router
     from web_router import registry
@@ -690,6 +690,7 @@ def _webrouter_route(tool: dict, tool_name: str) -> tuple[str, str]:
     from deerflow.community.provider_credentials import resolve_api_key
     from deerflow.config.app_config import AppConfig
 
+    raw_provider = tool.get("provider")
     settings = AppConfig.resolve_env_variables({key: tool[key] for key in ("provider", "api_key") if key in tool})
     provider = settings.get("provider")
     provider = provider.strip() if isinstance(provider, str) and provider.strip() else "auto"
@@ -697,12 +698,15 @@ def _webrouter_route(tool: dict, tool_name: str) -> tuple[str, str]:
     try:
         lookup(provider)
     except (web_router.InvalidParameterError, web_router.ProviderNotFoundError) as e:
-        return str(e), "invalid"
+        if isinstance(raw_provider, str) and raw_provider.startswith("$"):
+            # SDK errors may quote the resolved value or only one of its parts.
+            return f"WebRouter provider reference '{raw_provider}' resolved to an invalid provider ID (value hidden)", "invalid"
+        return f"WebRouter provider '{raw_provider}' is not valid: {e}", "invalid"
     parts = provider.lower().split(":")
     backend = parts[1] if len(parts) > 1 and parts[0] in ("search", "extract") else parts[0]
     key = resolve_api_key(settings.get("api_key"))
     if key and backend in {"auto", "max"}:
-        return "Set 'provider' to one backend when configuring 'api_key'", "invalid"
+        return f"WebRouter provider '{raw_provider}' is not valid: Set 'provider' to one backend when configuring 'api_key'", "invalid"
     config = {backend: {"api_key": key}} if key else {}
     try:
         with web_router.WebRouter(provider, use_environment=False, provider_config=config) as router:
@@ -921,9 +925,7 @@ def check_web_tool(config_path: Path, *, tool_name: str, label: str) -> CheckRes
                             return CheckResult(label, "warn", "WebRouter is configured but the webrouter extra is not installed", fix="cd backend && uv sync --extra webrouter")
                         backend, route = _webrouter_route(tool, tool_name)
                         if route == "invalid":
-                            return CheckResult(
-                                label, "warn", f"WebRouter provider '{tool.get('provider')}' is not valid: {backend}", fix="Fix 'provider' to a WebRouter id such as 'exa' or 'exa:exa-instant', or remove it to route automatically"
-                            )
+                            return CheckResult(label, "warn", backend, fix="Fix 'provider' to a WebRouter id such as 'exa' or 'exa:exa-instant', or remove it to route automatically")
                         if route == "unconfigured":
                             return CheckResult(label, "warn", f"WebRouter is pinned to '{backend}', which is not configured here", fix="Set api_key on this tool for the pinned backend, or remove provider to use keyless routing")
                         if route == "parallel":
