@@ -2680,6 +2680,33 @@ class TestThreadQueries:
         assert checkpoints[2]["pending_writes"][0]["task_id"] == "task_1"
         assert checkpoints[2]["pending_writes"][0]["channel"] == "messages"
 
+    def test_get_thread_orders_goal_changes_with_the_same_timestamp(self, saver, tmp_path, monkeypatch):
+        from _replay_fixture import prepare_hermetic_extras
+
+        from deerflow.config import app_config
+
+        monkeypatch.setattr("deerflow.config.paths._paths", Paths(tmp_path))
+        monkeypatch.setenv("DEER_FLOW_EXTENSIONS_CONFIG_PATH", str(prepare_hermetic_extras(tmp_path)))
+        config = app_config.AppConfig(
+            models=[{"name": "fake", "model": "fake", "use": "langchain_core.language_models.fake_chat_models:FakeListChatModel", "responses": ["unused"]}],
+            sandbox={"use": "deerflow.sandbox.local:LocalSandboxProvider"},
+            skills={"path": str(tmp_path / "skills")},
+        )
+        monkeypatch.setattr(app_config, "_app_config", config)
+        monkeypatch.setattr(app_config, "_app_config_is_custom", True)
+        client = DeerFlowClient(checkpointer=saver)
+
+        client.set_goal("t1", "outline")
+        client.clear_goal("t1")
+        client.set_goal("t1", "review")
+
+        checkpoints = client.get_thread("t1")["checkpoints"]
+        assert len({cp["ts"] for cp in checkpoints}) == 1
+        objectives = [(cp["values"].get("goal") or {}).get("objective") for cp in checkpoints]
+        assert objectives == [None, "outline", None, "review"]
+        assert [cp["parent_checkpoint_id"] for cp in checkpoints[1:]] == [cp["checkpoint_id"] for cp in checkpoints[:-1]]
+        assert checkpoints[-1]["checkpoint_id"] == client.list_threads()["thread_list"][0]["latest_checkpoint_id"]
+
     def test_get_thread_uses_materialized_snapshot_values(self, client):
         mock_checkpointer = MagicMock()
         raw_checkpoint = self._make_mock_checkpoint_tuple(

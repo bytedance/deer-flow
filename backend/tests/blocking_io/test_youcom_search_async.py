@@ -23,7 +23,9 @@ The probes below assert the whole fix:
 """
 
 import asyncio
+import json
 import threading
+from collections.abc import Mapping
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -35,7 +37,7 @@ from deerflow.community.youcom import tools as youcom_tools
 pytestmark = pytest.mark.asyncio
 
 
-def _patch_transport(monkeypatch, request_threads: list[int], clients: list[str]) -> None:
+def _patch_transport(monkeypatch, request_threads: list[int], clients: list[str], *, web: list[dict] | None = None) -> None:
     """Answer every request locally and record the thread that served it.
 
     The provider's module holds the shared ``httpx`` module, so the reference
@@ -47,7 +49,7 @@ def _patch_transport(monkeypatch, request_threads: list[int], clients: list[str]
 
     def respond(request: httpx.Request) -> httpx.Response:
         request_threads.append(threading.get_ident())
-        return httpx.Response(200, json={"results": {"web": []}})
+        return httpx.Response(200, json={"results": {"web": web or []}})
 
     transport = httpx.MockTransport(respond)
 
@@ -94,28 +96,62 @@ async def test_youcom_search_request_runs_on_the_event_loop(monkeypatch) -> None
 
 
 async def test_youcom_config_lookup_does_not_block_loop(monkeypatch) -> None:
-    """The tool body runs on the loop, so the config file read must not."""
+    """Both config access and the first IDNA mapping can read files."""
     config_threads: list[int] = []
+    filter_threads: list[int] = []
     loop_thread = threading.get_ident()
+    parse_domains = youcom_tools.domain_list
+
+    def track_domains(extra: Mapping[str, object], name: str) -> list[str]:
+        filter_threads.append(threading.get_ident())
+        return parse_domains(extra, name)
 
     def load_config():
         # Keep a real file read in the lookup so the strict blocking-I/O gate
         # fails if the tool resolves config on the event loop.
         Path(__file__).read_text(encoding="utf-8")
         config_threads.append(threading.get_ident())
-        return SimpleNamespace(get_tool_config=lambda _name: SimpleNamespace(model_extra={"api_key": "synthetic-key"}))
+        extra = {"api_key": "synthetic-key", "include_domains": ["bücher.de"]}
+        return SimpleNamespace(get_tool_config=lambda _name: SimpleNamespace(model_extra=extra))
 
     request_threads: list[int] = []
     clients: list[str] = []
+    monkeypatch.setattr(youcom_tools, "domain_list", track_domains)
     _patch_transport(monkeypatch, request_threads, clients)
     _patch_config(monkeypatch, load_config)
 
     result = await youcom_tools.web_search_tool.ainvoke({"query": "vector databases"})
 
-    assert '"error": "No results found"' in result
+    assert json.loads(result) == []
     assert config_threads, "config lookup must run"
     assert all(thread != loop_thread for thread in config_threads)
+    assert filter_threads and loop_thread not in filter_threads
     assert clients == ["AsyncClient"], "the request must go out through the async client"
+
+
+async def test_youcom_result_domain_matching_runs_off_the_loop(monkeypatch) -> None:
+    """An ASCII filter leaves the first Punycode codec load to the result matcher."""
+    loop_thread = threading.get_ident()
+    match_threads: list[int] = []
+    match = youcom_tools.matches_domain_scope
+
+    def track_match(url: object, include: list[str], exclude: list[str]) -> bool:
+        match_threads.append(threading.get_ident())
+        return match(url, include, exclude)
+
+    def load_config() -> SimpleNamespace:
+        extra = {"api_key": "synthetic-key", "exclude_domains": ["example.com"]}
+        return SimpleNamespace(get_tool_config=lambda _name: SimpleNamespace(model_extra=extra))
+
+    url = "https://xn--bcher-kva.de/"
+    monkeypatch.setattr(youcom_tools, "matches_domain_scope", track_match)
+    _patch_config(monkeypatch, load_config)
+    _patch_transport(monkeypatch, [], [], web=[{"url": url}, {"url": "https://example.com/"}])
+
+    result = await youcom_tools.web_search_tool.ainvoke({"query": "books"})
+
+    assert [row["url"] for row in json.loads(result)] == [url]
+    assert match_threads and loop_thread not in match_threads
 
 
 async def test_youcom_user_agent_reads_metadata_off_the_loop_once(monkeypatch) -> None:

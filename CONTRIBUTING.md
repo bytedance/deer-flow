@@ -470,6 +470,11 @@ Pull requests trigger the following CI workflows:
 - **Frontend unit tests** — [.github/workflows/frontend-unit-tests.yml](.github/workflows/frontend-unit-tests.yml) (run when `frontend/` or a file it reads changes)
 - **Frontend E2E tests** — [.github/workflows/e2e-tests.yml](.github/workflows/e2e-tests.yml) (triggered only when `frontend/` files change)
 
+Workflows that skip draft PRs use a separate concurrency group for drafts.
+Approval can release a draft run after the PR is ready for review. Keeping
+those runs separate prevents a skipped draft from cancelling the ready checks.
+New commits to a ready PR still cancel superseded runs.
+
 [scripts/ci_changed_scopes.py](scripts/ci_changed_scopes.py) holds the path rules
 for the unit test and lint workflows. Pushes to `main` and changes under
 `.github/` run every scope. When a test starts reading a file outside its own
@@ -566,7 +571,7 @@ and writes the detailed result to `.next/performance-results.json`.
 ## Documentation
 
 - [Configuration Guide](backend/docs/CONFIGURATION.md) - Setup and configuration
-- [Architecture Overview](backend/CLAUDE.md) - Technical architecture
+- [Architecture Overview](docs/ARCHITECTURE.md) - Technical architecture
 - [MCP Setup Guide](backend/docs/MCP_SERVER.md) - Model Context Protocol configuration
 
 ## Troubleshooting Bundle

@@ -651,6 +651,62 @@ async def test_text_only_image_projection_is_transient_and_idempotent(block):
     assert collect_release_policies([middleware]) != collect_release_policies([ModelContentCompatibilityMiddleware(supports_vision=True)])
 
 
+async def test_fallback_model_uses_its_own_vision_capability():
+    from deerflow.models.fallbacks import ModelFallback
+
+    primary_model = FakeMessagesListChatModel(responses=[AIMessage(content="ok")])
+    backup_model = FakeMessagesListChatModel(responses=[AIMessage(content="ok")])
+    block = {"type": "image", "base64": "synthetic-image-payload", "mime_type": "image/png"}
+    message = _tool_message([{"type": "text", "text": "Image description"}, block])
+    middleware = ModelContentCompatibilityMiddleware(
+        supports_vision=True,
+        fallback_models=(ModelFallback("backup", backup_model, supports_vision=False),),
+    )
+
+    primary_prepared = await _run_async(middleware, _model_request([message], model=primary_model))
+    assert primary_prepared.messages[0].content[1] == block
+
+    backup_prepared = await _run_async(middleware, _model_request([message], model=backup_model))
+    assert backup_prepared.messages[0].content[0] == message.content[0]
+    assert backup_prepared.messages[0].content[1]["type"] == "text"
+    assert "synthetic-image-payload" not in str(backup_prepared.messages[0].content)
+    assert message.content[1] == block
+
+    reverse = ModelContentCompatibilityMiddleware(
+        supports_vision=False,
+        fallback_models=(ModelFallback("backup", backup_model, supports_vision=True),),
+    )
+    vision_prepared = await _run_async(reverse, _model_request([message], model=backup_model))
+    assert vision_prepared.messages[0].content[1] == block
+
+
+async def test_lead_and_subagent_chains_apply_fallback_vision_capability():
+    from deerflow.agents.lead_agent.agent import build_middlewares
+    from deerflow.agents.middlewares.tool_error_handling_middleware import build_subagent_runtime_middlewares
+    from deerflow.config.app_config import AppConfig
+    from deerflow.config.sandbox_config import SandboxConfig
+    from deerflow.models.fallbacks import ModelFallback
+
+    app_config = AppConfig(
+        models=[{"name": "configured", "use": "langchain_openai:ChatOpenAI", "model": "configured", "supports_vision": True}],
+        sandbox=SandboxConfig(use="test"),
+    )
+    backup_model = FakeMessagesListChatModel(responses=[AIMessage(content="ok")])
+    fallback = ModelFallback("backup", backup_model, supports_vision=False)
+    chains = (
+        build_middlewares(config={"configurable": {}}, model_name="configured", app_config=app_config, model_fallbacks=(fallback,)),
+        build_subagent_runtime_middlewares(app_config=app_config, model_name="configured", model_fallbacks=(fallback,)),
+    )
+    block = {"type": "image", "base64": "synthetic-image-payload", "mime_type": "image/png"}
+    message = _tool_message([{"type": "text", "text": "Image description"}, block])
+
+    for middlewares in chains:
+        compatibility = next(m for m in middlewares if isinstance(m, ModelContentCompatibilityMiddleware))
+        prepared = await _run_async(compatibility, _model_request([message], model=backup_model))
+        assert prepared.messages[0].content[1]["type"] == "text"
+        assert "synthetic-image-payload" not in str(prepared.messages[0].content)
+
+
 @pytest.mark.parametrize("chain", ["lead", "subagent"])
 @pytest.mark.parametrize("supports_vision", [False, True])
 @pytest.mark.parametrize("source", ["mcp", "native-responses"])
