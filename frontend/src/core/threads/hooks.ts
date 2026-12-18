@@ -511,9 +511,8 @@ function observedRunKey(threadId: string, runId: string) {
 
 // React Query shares a pending request across interval ticks. A stalled
 // request must release its slot before a later poll can reach the Gateway.
-function usePollingDeadline(
+function useRunPollingDeadline(
   threadId: string | null | undefined,
-  kind: "runs" | "usage",
   enabled: boolean,
   {
     isFetching,
@@ -526,18 +525,12 @@ function usePollingDeadline(
   useEffect(() => {
     if (!enabled || !threadId || !isFetching) return;
     const filters = {
-      queryKey: runId
-        ? observedRunKey(threadId, runId)
-        : kind === "runs"
-          ? ["thread", threadId]
-          : threadTokenUsageQueryKey(threadId),
+      queryKey: runId ? observedRunKey(threadId, runId) : ["thread", threadId],
       exact: true,
     };
     const timer = setTimeout(() => {
-      // Keep cached data but report a failed refresh for the list and live
-      // usage. A stale running row must allow the independent ID check, and
-      // a stale total must yield to visible messages. Detail reads retry
-      // independently and can retain their prior status.
+      // A stale running row must allow the independent ID check. Detail
+      // reads retry independently and can retain their prior status.
       void client.cancelQueries(filters, { revert: !!runId });
     }, POLLING_READ_TIMEOUT_MS);
     return () => clearTimeout(timer);
@@ -547,7 +540,6 @@ function usePollingDeadline(
     enabled,
     errorUpdatedAt,
     isFetching,
-    kind,
     runId,
     threadId,
   ]);
@@ -2517,7 +2509,7 @@ export function useThreadStream({
     refetchInterval: statusInterval,
     refetchOnWindowFocus: false,
   });
-  usePollingDeadline(onStreamThreadId, "runs", !!detailId, detail, detailId);
+  useRunPollingDeadline(onStreamThreadId, !!detailId, detail, detailId);
   const runs = useMemo(() => {
     const run = detail.data;
     return run
@@ -3588,9 +3580,8 @@ export function useThreadStream({
       ? observedId
       : undefined;
   const probeId = missingRunId ?? uncertainId;
-  usePollingDeadline(
+  useRunPollingDeadline(
     statusThreadId,
-    "runs",
     !!probeId || !!statusInterval,
     runsQuery,
   );
@@ -5318,17 +5309,36 @@ export function useThreadTokenUsage(
     queryFn: async ({ signal }) => {
       if (!threadId) return null;
       const key = threadTokenUsageQueryKey(threadId);
-      const usage = await fetchThreadTokenUsage(threadId, {
-        includeActive: live,
-        signal,
-      }).catch((error: unknown) => {
+      // Opening context can replace a live read without changing isFetching.
+      // Each request owns its deadline, including a manual replacement.
+      const deadline = live
+        ? setTimeout(() => {
+            if (!signal.aborted)
+              void client.cancelQueries(
+                { queryKey: key, exact: true },
+                { revert: false },
+              );
+          }, POLLING_READ_TIMEOUT_MS)
+        : undefined;
+      const clearDeadline = () => clearTimeout(deadline);
+      signal.addEventListener("abort", clearDeadline, { once: true });
+      let usage: ThreadTokenUsageResponse | null;
+      try {
+        usage = await fetchThreadTokenUsage(threadId, {
+          includeActive: live,
+          signal,
+        });
+      } catch (error) {
         if (signal.aborted) throw error;
         if (live || failedLiveUsageRead(client.getQueryState(key)?.error))
           throw new LiveUsageReadError("Live usage unavailable", {
             cause: error,
           });
         throw error;
-      });
+      } finally {
+        clearDeadline();
+        signal.removeEventListener("abort", clearDeadline);
+      }
       const cached = client.getQueryData<ThreadTokenUsageResponse | null>(key);
       // Retain the whole snapshot, including its input/output breakdown.
       // The final recheck may legitimately correct a provisional total down.
@@ -5349,7 +5359,6 @@ export function useThreadTokenUsage(
     placeholderData: (previous) =>
       retainThreadTokenUsagePlaceholder(previous, threadId),
   });
-  usePollingDeadline(threadId, "usage", live, query);
   useEffect(() => {
     const last = previous.current;
     const sameThread = last.threadId === threadId;

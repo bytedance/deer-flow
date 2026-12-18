@@ -894,11 +894,13 @@ test.each(["missing", "active", "detail"])(
   },
 );
 
-test.each(["same run", "new POST"])(
+test.each(["same run", "new POST", "manual refresh", "stalled refresh"])(
   "retires a stalled live total during %s",
   async (mode) => {
     const client = new QueryClient();
     let slowSignal: AbortSignal | null | undefined;
+    let refreshSignal: AbortSignal | null | undefined;
+    let refresh!: (response: Response) => void;
     let release!: (response: Response) => void;
     let count = 0;
     rs.stubGlobal(
@@ -909,6 +911,12 @@ test.each(["same run", "new POST"])(
           slowSignal = init?.signal;
           return new Promise<Response>((resolve) => {
             release = resolve;
+          });
+        }
+        if (count === 3 && mode !== "same run") {
+          refreshSignal = init?.signal;
+          return new Promise<Response>((resolve) => {
+            refresh = resolve;
           });
         }
         return Response.json({
@@ -932,6 +940,31 @@ test.each(["same run", "new POST"])(
         rerender(undefined);
         await advance(100);
         rerender("b");
+        await advance(100);
+        expect(refreshSignal?.aborted).toBe(false);
+        expect(result.current.headerUsage?.totalTokens).toBe(110);
+        refresh(Response.json({ thread_id: "thread-1", total_tokens: 180 }));
+        await advance(100);
+      } else if (mode.endsWith("refresh")) {
+        await advance(40000);
+        // Opening context replaces the request without an idle render.
+        void result.current.refetch();
+        await advance(10000);
+        expect(slowSignal?.aborted).toBe(true);
+        expect(refreshSignal?.aborted).toBe(false);
+        expect(result.current.headerUsage?.totalTokens).toBe(110);
+        if (mode === "stalled refresh") {
+          await advance(35100);
+          expect(refreshSignal?.aborted).toBe(true);
+          expect(result.current.headerUsage).toBeNull();
+          await advance(5100);
+        }
+        refresh(
+          Response.json({
+            thread_id: "thread-1",
+            total_tokens: mode === "manual refresh" ? 180 : 999,
+          }),
+        );
         await advance(100);
       } else {
         await advance(30000);
