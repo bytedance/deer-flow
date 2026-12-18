@@ -12,6 +12,7 @@ from fastapi import HTTPException
 from app.channels.connection_identity import feishu_private_binding
 from app.gateway.auth_disabled import AUTH_SOURCE_AUTH_DISABLED, AUTH_SOURCE_SESSION
 from app.gateway.deps import get_agent_runs
+from app.gateway.lifecycle import ServiceDrainingError
 from deerflow.agents.human_input import extract_unanswered_human_input_request
 from deerflow.coordination_runtime import background_tool_submission_key, is_text_clarification, summarize_pending_input
 from deerflow.persistence.coordination.model import WAITING_FOR_CLARIFICATION, TaskStatus
@@ -49,6 +50,11 @@ class CoordinationWorkers:
     def start_recovery(self):
         self._recovery = asyncio.create_task(self._recover())
 
+    def _ensure_accepting(self):
+        if self._host.app.state.run_manager.is_draining:
+            error = ServiceDrainingError()
+            raise AgentRunError(error.status_code, str(error.detail)) from error
+
     async def close(self):
         jobs = [*self._drivers.values(), *self._cancellations.values()]
         if self._recovery is not None:
@@ -70,12 +76,16 @@ class CoordinationWorkers:
         }
 
     async def dispatch(self, runs, owner, task_id, assistant_id, *, channel=None, background=False):
+        self._ensure_accepting()
         grant = await self._new_grant(runs.capture_authority(), channel=channel)
+        self._ensure_accepting()
         turn = await self.repo.prepare(owner, task_id, assistant_id, initial_grant=grant)
         return await self._dispatch_prepared(owner, task_id, turn, background=background)
 
     async def create_and_dispatch(self, runs, owner, assistant_id, *, channel=None, background=False, **fields):
+        self._ensure_accepting()
         grant = await self._new_grant(runs.capture_authority(), channel=channel)
+        self._ensure_accepting()
         task, turn = await self.repo.create_and_prepare(owner, assistant_id, initial_grant=grant, **fields)
         return await self._dispatch_prepared(owner, task["id"], turn, background=background)
 
@@ -276,11 +286,13 @@ class CoordinationWorkers:
             return None, None, reopen, reopen_grant
 
     async def submit_input(self, owner, task_id, *, request_id, content, runs=None, allow_reopen=True):
+        self._ensure_accepting()
         receipt = await self.repo.replay_input(owner, task_id, request_id=request_id, content=content)
         if receipt is not None:
             return receipt
         current = await self.repo.view(owner, task_id)
         authorized, grant_id, reopen, reopen_grant = await self._input_authority(owner, task_id, current, runs, allow_reopen=allow_reopen)
+        self._ensure_accepting()
         receipt = await self.repo.append_input(owner, task_id, request_id=request_id, content=content, allow_reopen=reopen, reopen_grant=reopen_grant)
         if reopen_grant is not None:
             authorized, grant_id = await self.authority(owner, task_id)
@@ -358,6 +370,7 @@ class CoordinationWorkers:
         return {**view, "authorization_required": required}
 
     async def resume_task(self, owner, task_id, *, request_id, value, expected_execution_id, expected_interrupt_id=None, clarification_only=False):
+        self._ensure_accepting()
         prefix = "resume:background:" if clarification_only else "resume:"
         key = prefix + sha256(request_id.encode()).hexdigest()
         content = value.strip() if isinstance(value, str) else None
@@ -406,6 +419,7 @@ class CoordinationWorkers:
                 raise AgentRunError(422, "Clarification requires a text response")
             if execution["status"] == "waiting_for_input":
                 # Pre-existing decision-based pauses have inbox receipts.
+                self._ensure_accepting()
                 await self.repo.append_clarification(owner, task_id, request_id=key, content=content, execution_id=expected_execution_id, interrupt_id=expected_interrupt_id)
                 self.watch(authorized, owner, task_id, grant_id)
                 return await self.view(owner, task_id)
@@ -417,6 +431,7 @@ class CoordinationWorkers:
                 if exc.status_code not in (409, 422) or (view := await replay()) is None:
                     raise
                 return view
+        self._ensure_accepting()
         turn = await self.repo.resume(owner, task_id, clarification=execution["status"] == WAITING_FOR_CLARIFICATION, **checkpoint_reply)
         if turn[1]["status"] == "admitting":
             await self._admit(authorized, owner, task_id, turn, grant_id)
@@ -427,6 +442,8 @@ class CoordinationWorkers:
         after = ""
         while page := await self.repo.recovery_page(after):
             for task_id, owner, status, epoch in page:
+                if status != TaskStatus.CANCELLING and self._host.app.state.run_manager.is_draining:
+                    continue
                 key = (owner, task_id)
                 jobs = self._cancellations if status == TaskStatus.CANCELLING else self._drivers
                 if (job := jobs.get(key)) is not None and not job.done():
@@ -444,6 +461,8 @@ class CoordinationWorkers:
             after = page[-1][0]
 
     async def recover_wakeups(self):
+        if self._host.app.state.run_manager.is_draining:
+            return
         after = ""
         while page := await self.repo.wakeup_page(after):
             for task_id, owner, state in page:
@@ -455,6 +474,8 @@ class CoordinationWorkers:
                         try:
                             await self._dispatch_wakeup(owner, task_id, event_key, state, attempt)
                         except AgentRunError as exc:
+                            if isinstance(exc.__cause__, ServiceDrainingError):
+                                return
                             if exc.status_code == 403 and (await self.repo.get(owner, task_id))["status"] in OPEN_TASK_STATUSES:
                                 continue
                             if exc.status_code in (400, 401, 403, 404, 422):
@@ -468,6 +489,7 @@ class CoordinationWorkers:
     async def _dispatch_wakeup(self, owner, task_id, event_key, state, attempt):
         from deerflow.knowledge_scope import KNOWLEDGE_SCOPE_KEY
 
+        self._ensure_accepting()
         event = await self.repo.wakeup_event(owner, task_id, event_key)
         if event is None:
             await self.repo.suppress_wakeup(owner, task_id, event_key, attempt)
@@ -525,6 +547,7 @@ class CoordinationWorkers:
                 pass
 
     async def _admit(self, runs, owner, task_id, turn, grant_id, *, preserve_on_rotated_grant=False):
+        self._ensure_accepting()
         worker, execution, project = turn
         thread = worker["thread_id"]
         if execution["run_id"] is None:
@@ -574,6 +597,8 @@ class CoordinationWorkers:
                             continue
                         raise
                 except AgentRunError as exc:
+                    if isinstance(exc.__cause__, ServiceDrainingError):
+                        return
                     if exc.status_code < 500:
                         raise
                     await asyncio.sleep(delay)
@@ -599,7 +624,7 @@ class CoordinationWorkers:
         return task
 
     async def _drive(self, runs, owner, task_id, grant_id):
-        while (turn := await self.repo.prepare(owner, task_id)) is not None:
+        while not self._host.app.state.run_manager.is_draining and (turn := await self.repo.prepare(owner, task_id)) is not None:
             worker, execution, _project = turn
             if execution["status"] in WAITING_EXECUTIONS:
                 return
@@ -699,6 +724,7 @@ class CoordinationWorkers:
         await self.repo.suppress_parent_thread(owner, thread_id, allow_cancel=allow_cancel)
 
     async def direct_chat(self, live_runs, owner, task_id, key, content):
+        self._ensure_accepting()
         view = await self.repo.view(owner, task_id)
         runs, grant_id, reopen, reopen_grant = await self._input_authority(owner, task_id, view, live_runs, allow_reopen=True)
         current = view["execution"]
@@ -717,6 +743,7 @@ class CoordinationWorkers:
                     await asyncio.sleep(0.25)
                 if driver.done():
                     driver.result()
+        self._ensure_accepting()
         turn, sequence = await self.repo.accept_chat(owner, task_id, key=key, content=content, question_execution=question_execution, allow_reopen=reopen, reopen_grant=reopen_grant)
         if reopen_grant is not None:
             # Replaying a settled chat returns its run without reopening the task.
@@ -817,6 +844,8 @@ def worker_error(exc):
     if isinstance(exc, TaskNotFound):
         return HTTPException(404, "Task not found")
     if isinstance(exc, AgentRunError):
+        if isinstance(exc.__cause__, ServiceDrainingError):
+            return ServiceDrainingError()
         return HTTPException(exc.status_code, str(exc) if exc.status_code < 500 else "Worker host unavailable")
     return HTTPException(409, str(exc))
 
@@ -853,6 +882,7 @@ async def direct_worker_run(request, task_id, body, key):
                 if current is None or current["status"] != "waiting_for_input":
                     raise TaskConflict("Worker has no pending interrupt")
                 await runs.validate_coordination_resume(thread_id=view["assignment"]["thread_id"], value=value)
+                service._ensure_accepting()
                 turn = await service.repo.resume(owner, task_id, key=resume_key, value=value, expected_execution_id=current["id"])
             run_id = await service._admit(runs, owner, task_id, turn, grant_id)
             service.watch(runs, owner, task_id, grant_id)

@@ -8,6 +8,7 @@ import inspect
 import logging
 import socket
 import sqlite3
+import threading
 import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
 from contextlib import AsyncExitStack, asynccontextmanager, suppress
@@ -187,6 +188,28 @@ class PersistenceRetryPolicy:
     initial_delay: float = 0.05
     max_delay: float = 1.0
     backoff_factor: float = 2.0
+
+
+class AdmissionState(StrEnum):
+    open = "open"
+    draining = "draining"
+    closed = "closed"
+
+
+class RunAdmissionClosedError(RuntimeError):
+    """The local worker is no longer accepting runs or interactive input."""
+
+
+@dataclass(frozen=True, slots=True)
+class RunDrainSnapshot:
+    admission_state: AdmissionState
+    drain_started_at: str | None
+    admitting_runs: int
+    active_run_ids: tuple[str, ...]
+
+    @property
+    def inflight_runs(self) -> int:
+        return self.admitting_runs + len(self.active_run_ids)
 
 
 class RunIdempotencyUnsupported(RuntimeError):
@@ -421,6 +444,13 @@ class RunManager:
         on_orphans_recovered: OrphanRecoveryCallback | None = None,
     ) -> None:
         self._runs: dict[str, RunRecord] = {}
+        self._state_lock = threading.Lock()
+        self._admission_state = AdmissionState.open
+        self._drain_started_at: str | None = None
+        self._inflight_admissions: set[object] = set()
+        self._active_run_ids: tuple[str, ...] = ()
+        self._shutdown_cancelling = False
+        self._drain_changed = asyncio.Event()
         # Secondary index: thread_id -> insertion-ordered run_id set (a dict is
         # used as an ordered set), maintained in lockstep with ``_runs`` so
         # per-thread queries avoid O(total in-memory runs) full scans while
@@ -454,16 +484,86 @@ class RunManager:
         # the loop cannot garbage-collect them before they drop the record.
         self._tail_evictions: set[asyncio.Task] = set()
 
+    @property
+    def is_draining(self) -> bool:
+        with self._state_lock:
+            return self._admission_state != AdmissionState.open
+
+    def ensure_accepting(self) -> None:
+        if self.is_draining:
+            raise RunAdmissionClosedError("Run admission is closed")
+
+    def drain_snapshot(self) -> RunDrainSnapshot:
+        with self._state_lock:
+            return RunDrainSnapshot(self._admission_state, self._drain_started_at, len(self._inflight_admissions), self._active_run_ids)
+
+    def begin_drain(self) -> RunDrainSnapshot:
+        """Stop new admissions on the owning event loop without cancelling workers."""
+        with self._state_lock:
+            if self._admission_state == AdmissionState.open:
+                self._admission_state = AdmissionState.draining
+                self._drain_started_at = _now_iso()
+        self._drain_changed.set()
+        return self.drain_snapshot()
+
+    async def wait_runs_drained(self, *, timeout: float | None = None) -> bool:
+        if not self.is_draining:
+            raise RuntimeError("begin_drain() must be called first")
+        try:
+            async with asyncio.timeout(timeout):
+                while self.drain_snapshot().inflight_runs:
+                    self._drain_changed.clear()
+                    await self._drain_changed.wait()
+        except TimeoutError:
+            return not self.drain_snapshot().inflight_runs
+        return True
+
+    def _sync_drain_run(self, run_id: str) -> None:
+        """Publish an immutable active-ID snapshot, excluding retained terminal history."""
+        record = self._runs.get(run_id)
+        active = (
+            record is not None
+            and record.operation_kind == ThreadOperationKind.run
+            and (record.status in (RunStatus.pending, RunStatus.running) or record.finalizing or record.scheduled_goal_cleanup_pending or (record.task is not None and not record.task.done()))
+        )
+        with self._state_lock:
+            if active and run_id not in self._active_run_ids:
+                self._active_run_ids += (run_id,)
+            elif not active and run_id in self._active_run_ids:
+                self._active_run_ids = tuple(current for current in self._active_run_ids if current != run_id)
+        self._drain_changed.set()
+
+    def attach_task(self, run_id: str, task: asyncio.Task[Any]) -> None:
+        record = self._runs[run_id]
+        record.task = task
+        task.add_done_callback(lambda _: self._sync_drain_run(run_id))
+        self._sync_drain_run(run_id)
+        if self._shutdown_cancelling:
+            record.abort_event.set()
+            task.cancel()
+
     @asynccontextmanager
-    async def _admission_scope(self, thread_id: str, run_id: str) -> AsyncIterator[None]:
+    async def _admission_scope(self, thread_id: str, run_id: str, *, operation_kind: ThreadOperationKind = ThreadOperationKind.run) -> AsyncIterator[object | None]:
         # Manager state is owned by one event loop. Register before the first
         # await so readers of a preallocated ID also wait for its publication.
         threads = self._pending_admissions.setdefault(run_id, {})
         threads[thread_id] = threads.get(thread_id, 0) + 1
+        ticket = None
         try:
             async with self._admission_locks.hold(thread_id):
-                yield
+                if operation_kind == ThreadOperationKind.run:
+                    async with self._lock:
+                        with self._state_lock:
+                            if self._admission_state != AdmissionState.open:
+                                raise RunAdmissionClosedError("Run admission is closed")
+                            ticket = object()
+                            self._inflight_admissions.add(ticket)
+                yield ticket
         finally:
+            if ticket is not None:
+                with self._state_lock:
+                    self._inflight_admissions.discard(ticket)
+                self._drain_changed.set()
             threads[thread_id] -= 1
             if not threads[thread_id]:
                 del threads[thread_id]
@@ -495,9 +595,19 @@ class RunManager:
         """Register *record* in the thread index. Caller must hold ``self._lock``."""
         self._runs_by_thread.setdefault(record.thread_id, {})[record.run_id] = None
 
+    def _publish_admission_locked(self, record: RunRecord, ticket: object | None) -> None:
+        self._runs[record.run_id] = record
+        self._index_run_locked(record)
+        if ticket is not None:
+            with self._state_lock:
+                self._active_run_ids += (record.run_id,)
+                self._inflight_admissions.remove(ticket)
+            self._drain_changed.set()
+
     def _unindex_run_locked(self, run_id: str, thread_id: str) -> None:
         """Drop *run_id* from the thread index. Caller must hold ``self._lock``."""
         self._clear_lease_deadline(run_id)
+        self._sync_drain_run(run_id)
         bucket = self._runs_by_thread.get(thread_id)
         if bucket is not None:
             bucket.pop(run_id, None)
@@ -766,6 +876,7 @@ class RunManager:
         authoritative = record.terminal_commit_proof
         if authoritative.status != RunStatus.interrupted or record.terminal_status_revision == staged_revision:
             record.status = authoritative.status
+            self._sync_drain_run(record.run_id)
             record.error = authoritative.error
             record.stop_reason = authoritative.stop_reason
             record.goal_verdict = copy.deepcopy(authoritative.goal_verdict)
@@ -1226,15 +1337,15 @@ class RunManager:
             evidence_origin=evidence_origin,
             evidence_agent_id=evidence_agent_id,
         )
-        async with self._admission_scope(thread_id, run_id):
+        self.ensure_accepting()
+        async with self._admission_scope(thread_id, run_id) as ticket:
             try:
                 await self._persist_new_run_to_store(record)
             except Exception:
                 logger.warning("Failed to create run %s; record was not registered", run_id, exc_info=True)
                 raise
             async with self._lock:
-                self._runs[run_id] = record
-                self._index_run_locked(record)
+                self._publish_admission_locked(record, ticket)
         logger.info("Run created: run_id=%s thread_id=%s", run_id, thread_id)
         return record
 
@@ -1529,6 +1640,7 @@ class RunManager:
                     async with self._run_registry_lock(run_id):
                         if record.status == RunStatus.pending:
                             record.status = RunStatus.interrupted
+                            self._sync_drain_run(run_id)
                             record.terminal_status_persisted = False
                             if winning_action is not None:
                                 record.abort_action = winning_action
@@ -1563,6 +1675,7 @@ class RunManager:
             if record is None or record.status != RunStatus.pending:
                 return False
             record.status = RunStatus.error
+            self._sync_drain_run(run_id)
             record.terminal_status_persisted = self._store is None
             record.error = error
             record.abort_event.set()
@@ -1657,6 +1770,7 @@ class RunManager:
                 logger.info("Skipped status change after acknowledged terminal outcome for run %s", run_id)
                 return
             record.status = status
+            self._sync_drain_run(run_id)
             record.updated_at = _now_iso()
             if status not in (RunStatus.pending, RunStatus.running):
                 record.terminal_status_revision += 1
@@ -1946,6 +2060,7 @@ class RunManager:
                 logger.warning("set_finalizing called for unknown run %s", run_id)
                 return
             record.finalizing = finalizing
+            self._sync_drain_run(run_id)
             record.updated_at = _now_iso()
 
     async def wait_for_prior_finalizing(
@@ -2284,6 +2399,7 @@ class RunManager:
                 if task_active and record.status == RunStatus.running:
                     record.task.cancel()
                 record.status = RunStatus.interrupted
+                self._sync_drain_run(run_id)
                 record.terminal_status_persisted = self._store is None
                 record.updated_at = _now_iso()
 
@@ -2463,6 +2579,7 @@ class RunManager:
         scheduled_launch_claim: ScheduledLaunchClaim | None = None,
     ) -> RunRecord:
         """Atomically admit a normal agent run for a thread."""
+        self.ensure_accepting()
 
         async def admit() -> RunRecord:
             return await self._admit_thread_operation(
@@ -2544,6 +2661,7 @@ class RunManager:
         async with self._run_registry_lock(record.run_id):
             if self._runs.get(record.run_id) is record:
                 record.status = stored_status
+                self._sync_drain_run(record.run_id)
                 record.terminal_status_persisted = stored_status not in (
                     RunStatus.pending,
                     RunStatus.running,
@@ -2627,7 +2745,7 @@ class RunManager:
             idempotency_request=idempotency_request,
         )
 
-        async with self._admission_scope(thread_id, run_id):
+        async with self._admission_scope(thread_id, run_id, operation_kind=operation_kind) as ticket:
             async with self._lock:
                 if idempotency_key is not None and execution_fence is None:
                     for existing in self._runs.values():
@@ -2791,8 +2909,7 @@ class RunManager:
                 # 3) Only now safe to register locally — store insert succeeded.
                 if self._store is not None:
                     self._bind_admitted_producer(record, admitted)
-                self._runs[run_id] = record
-                self._index_run_locked(record)
+                self._publish_admission_locked(record, ticket)
                 self._arm_lease_deadline(record)
 
                 # 4) Cancel local in-memory inflight (interrupt/rollback). The
@@ -2808,6 +2925,7 @@ class RunManager:
                         if task_active:
                             r.task.cancel()
                         r.status = RunStatus.interrupted
+                        self._sync_drain_run(r.run_id)
                         r.terminal_status_persisted = self._store is None
                         r.updated_at = now
                         interrupted_records.append(r)
@@ -3314,6 +3432,7 @@ class RunManager:
         record.terminal_commit_pending = False
         record.abort_event.set()
         record.status = RunStatus.error
+        self._sync_drain_run(record.run_id)
         record.error = reason
         record.updated_at = _now_iso()
         if record.task is not None and not record.task.done() and record.task is not asyncio.current_task():
@@ -3422,6 +3541,7 @@ class RunManager:
         while not record.ownership_lost:
             if self._has_final_terminal_ack(record):
                 record.scheduled_goal_cleanup_pending = False
+                self._sync_drain_run(record.run_id)
                 record.terminal_commit_pending = False
                 return True
             attempts = set(self._terminal_attempts.get(record.run_id, ()))
@@ -3750,6 +3870,12 @@ class RunManager:
         ``app.gateway.app._SHUTDOWN_HOOK_TIMEOUT_SECONDS``. Runs still active
         after ``timeout`` are logged and may still race teardown.
         """
+        with self._state_lock:
+            self._admission_state = AdmissionState.closed
+            self._shutdown_cancelling = True
+            self._drain_started_at = self._drain_started_at or _now_iso()
+        self._drain_changed.set()
+
         from deerflow.persistence.coordination.workers import RUN_GRANT_METADATA, WORKER_SHUTDOWN
 
         loop = asyncio.get_running_loop()
@@ -3835,11 +3961,34 @@ class RunManager:
 
         await self.stop_heartbeat(timeout=max(0.0, deadline - loop.time()))
 
+        seen = inflight_ids | finalizing_ids
+        while True:
+            self._drain_changed.clear()
+            snapshot = self.drain_snapshot()
+            late = [self._runs[run_id] for run_id in snapshot.active_run_ids if run_id not in seen]
+            if not snapshot.admitting_runs and not any(record.task is None for record in late):
+                break
+            try:
+                async with asyncio.timeout_at(deadline):
+                    await self._drain_changed.wait()
+            except TimeoutError:
+                logger.warning("Run drain budget exhausted waiting for admissions or worker attachment")
+                break
+        for record in late:
+            if record.status not in (RunStatus.pending, RunStatus.running):
+                finalizing_ids.add(record.run_id)
+            else:
+                record.abort_event.set()
+        inflight.extend(late)
+
         if not inflight:
             await self._drain_orphan_recovery_task(timeout=max(0.0, deadline - loop.time()))
             return
 
-        _, pending = await asyncio.wait([record.task for record in inflight], timeout=max(0.0, deadline - loop.time()))
+        tasks = [record.task for record in inflight if record.task is not None]
+        pending = set()
+        if tasks:
+            _, pending = await asyncio.wait(tasks, timeout=max(0.0, deadline - loop.time()))
 
         # Only mark/persist ``interrupted`` for runs that did not settle on their
         # own (still pending after the timeout, or ended cancelled). A run that
@@ -3848,7 +3997,7 @@ class RunManager:
         async with self._lock:
             for record in inflight:
                 task = record.task
-                if task not in pending and not task.cancelled():
+                if task is not None and task.done() and not task.cancelled():
                     # Completed on its own — retrieve any surfaced exception so it
                     # is not reported as "never retrieved", and keep its status.
                     error = task.exception()  # type: ignore[union-attr]  # done & not cancelled
@@ -3866,6 +4015,7 @@ class RunManager:
                     continue
                 if record.status in (RunStatus.pending, RunStatus.running):
                     record.status = RunStatus.interrupted
+                    self._sync_drain_run(record.run_id)
                     if record.coordination_shutdown:
                         record.stop_reason = WORKER_SHUTDOWN
                     record.terminal_status_persisted = self._store is None

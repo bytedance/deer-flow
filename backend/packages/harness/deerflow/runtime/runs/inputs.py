@@ -7,6 +7,7 @@ worker may acknowledge graph input; HTTP acceptance never writes a checkpoint.
 from __future__ import annotations
 
 import copy
+from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any, Literal
 from uuid import NAMESPACE_URL, uuid5
@@ -58,6 +59,7 @@ class RunInputs:
         context: dict | None = None,
         source: Literal["user", "extension"] = "user",
         attachment_stage: dict | None = None,
+        before_commit: Callable[[], None] | None = None,
     ) -> dict:
         if attachment_stage and mode != "queue":
             raise InputConflict("Attachments require queue mode")
@@ -68,6 +70,8 @@ class RunInputs:
         context = copy.deepcopy(context or {}) if mode == "queue" else {}
 
         def change(state, row):
+            if before_commit is not None:
+                before_commit()
             old = next((x for x in state["items"] if x["id"] == request_id), None)
             if old is not None:
                 if (old["text"], old["mode"], old.get("context", {}), old.get("source", "user")) != (text, mode, context, source):
@@ -215,6 +219,20 @@ class RunInputs:
 
         state = await self._change(change)
         return next(x for x in state["items"] if x["id"] == input_id)
+
+    async def unclaim_unadmitted(self, input_id: str, *, attempt: int = 0) -> dict:
+        """Restore only the outstanding attempt, never an admitted or publishing input."""
+
+        def change(state, row):
+            item = next(item for item in state["items"] if item["id"] == input_id)
+            stage = item.get("attachment_stage") or {}
+            if item["status"] != "dispatching" or item.get("run_id") is not None or item.get("attachment_attempt", 0) != attempt:
+                return
+            if not stage.get("published") and stage.get("publishing_attempt") != attempt:
+                item["status"] = "not_applied"
+
+        state = await self._change(change)
+        return next(item for item in state["items"] if item["id"] == input_id)
 
     async def cancel(self, input_id: str) -> dict:
         def change(state, row):

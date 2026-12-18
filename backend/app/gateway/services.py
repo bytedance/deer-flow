@@ -41,6 +41,7 @@ from app.gateway.internal_auth import (
     get_trusted_internal_owner_user_id,
 )
 from app.gateway.knowledge_scope_admission import admit_message_knowledge_scope
+from app.gateway.lifecycle import ServiceDrainingError
 from app.gateway.run_models import RunCreateRequest
 from app.gateway.run_origin import resolve_request_origin
 from app.gateway.utils import sanitize_log_param
@@ -77,6 +78,7 @@ from deerflow.runtime import (
     CheckpointStateAccessor,
     ConflictError,
     DisconnectMode,
+    RunAdmissionClosedError,
     RunContext,
     RunIdempotencyKeyMismatch,
     RunIdempotencyUnsupported,
@@ -2723,8 +2725,16 @@ async def start_run_reporting_reuse(
     idempotency_request = request_identity if idempotency_key and request_identity["kind"] == "resume" else None
 
     stream_modes = normalize_stream_modes(body.stream_mode)
-    bridge = get_stream_bridge(request)
+    is_internal_caller = getattr(getattr(request, "state", None), "auth_source", None) == AUTH_SOURCE_INTERNAL
+    # Validate even when resume takes precedence, so ignored input cannot
+    # appear to have been admitted or persist as unchecked run audit data.
+    normalized_input = normalize_input(body.input, trusted_internal=is_internal_caller)
     run_mgr = get_run_manager(request)
+    try:
+        run_mgr.ensure_accepting()
+    except RunAdmissionClosedError as exc:
+        raise ServiceDrainingError() from exc
+    bridge = get_stream_bridge(request)
     # Building the context loads the live AppConfig, which stats and hashes
     # config.yaml and reparses it after an edit, so it runs in a worker. The
     # rest of the run start reuses that snapshot.
@@ -2801,10 +2811,6 @@ async def start_run_reporting_reuse(
 
     owner_context_token = set_current_user(SimpleNamespace(id=owner_user_id)) if owner_user_id else None
     try:
-        is_internal_caller = getattr(getattr(request, "state", None), "auth_source", None) == AUTH_SOURCE_INTERNAL
-        # Validate even when resume takes precedence, so ignored input cannot
-        # appear to have been admitted or persist as unchecked run audit data.
-        normalized_input = normalize_input(body.input, trusted_internal=is_internal_caller)
         # Cold resolution imports the lead-agent stack. Use the assembly pool
         # so import-lock waiters cannot starve unrelated default-executor work.
         # Keep this before admission so import failures cannot create a run.
@@ -3342,10 +3348,17 @@ async def start_run_reporting_reuse(
                 from app.gateway.run_inputs import dispatch_queued_inputs, thread_awaiting_reply
                 from deerflow.runtime.runs.inputs import RunInputs
 
-                await dispatch_queued_inputs(RunInputs(run_mgr.input_store, record.run_id, record.user_id), agent_runs=execution_context.agent_runs, thread_id=thread_id, awaiting_reply=lambda: thread_awaiting_reply(request, thread_id))
+                await dispatch_queued_inputs(
+                    RunInputs(run_mgr.input_store, record.run_id, record.user_id),
+                    run_mgr=run_mgr,
+                    agent_runs=execution_context.agent_runs,
+                    thread_id=thread_id,
+                    awaiting_reply=lambda: thread_awaiting_reply(request, thread_id),
+                )
 
         try:
             async with goal_thread_lock(thread_id):
+                run_mgr.ensure_accepting()
                 await ensure_checkpoint_history_seeded(
                     request,
                     thread_id=thread_id,
@@ -3516,7 +3529,7 @@ async def start_run_reporting_reuse(
                     # The stream lease was established before durable admission.
                     # Once resume persistence succeeds, keep task attachment
                     # await-free so cancellation cannot strand a pending row.
-                    record.task = asyncio.create_task(worker)
+                    run_mgr.attach_task(record.run_id, asyncio.create_task(worker))
                     if producer_lease_started:
                         transfer_producer_lease = _declared_bridge_method(
                             bridge,
@@ -3551,6 +3564,8 @@ async def start_run_reporting_reuse(
 
                     await asyncio.shield(cleanup_failed_attachment())
                     raise
+        except RunAdmissionClosedError as exc:
+            raise ServiceDrainingError() from exc
         except ConflictError as exc:
             raise BusyThreadConflict(str(exc)) from exc
         except UnsupportedStrategyError as exc:
@@ -3598,6 +3613,7 @@ async def launch_scheduled_thread_run(
     ``SCHEDULED_ORIGIN_KEY`` metadata the run thread renders. ``title``
     pre-sets a fresh run thread's title, so no title is generated.
     """
+    background = request is None
     if request is None:
         if app is None:
             raise ValueError("launch_scheduled_thread_run requires request or app")
@@ -3679,6 +3695,8 @@ async def launch_scheduled_thread_run(
                 **({"scheduled_launch_claim": scheduled_launch_claim} if scheduled_launch_claim is not None else {}),
             )
         except HTTPException as exc:
+            if background and isinstance(exc, ServiceDrainingError):
+                raise ConflictError("Gateway is draining") from exc
             if isinstance(exc.detail, dict) and exc.detail.get("code") == "approval_pending":
                 # Skip-and-retry: an approval pause on the thread is temporary,
                 # not a permanent launch failure. The scheduler treats this as
