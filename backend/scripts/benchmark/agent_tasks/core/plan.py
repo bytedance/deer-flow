@@ -709,6 +709,16 @@ def check_frozen_plan(out: Path, record: ExperimentRecord, spec: ExperimentSpec,
         selected = load_profile(spec.environment)
         if record.environment is not None and record.environment.model_copy(update={"image_id": None, "proxy_image_id": None}) != selected:
             raise PlanRefused("environment drift")
+    # Compare each task with the record before any check that reads it: an
+    # edited task is a task drift, whichever later check it would also fail,
+    # and it never starts a preflight.
+    for task in tasks:
+        with _drift("turn schedule"):
+            if record.turn_plans.get(task.id, []) != schedule(task):
+                raise PlanRefused("turn schedule drift")
+        with _drift("task or evaluator"):
+            if record.tasks[task.id] != TaskDigests(input=task_input_digest(task), grader=task_grader_digest(task)):
+                raise PlanRefused("task or evaluator drift")
     try:
         check_experiment(spec, tasks, require_scripted=not live, selected=selected)
     except ValueError as error:
@@ -726,10 +736,6 @@ def check_frozen_plan(out: Path, record: ExperimentRecord, spec: ExperimentSpec,
         if plan_evidence(spec, tasks) != (record.evidence_plan or EvidencePlan()):
             raise PlanRefused("observer drift")
     for task in tasks:
-        if record.turn_plans.get(task.id, []) != schedule(task):
-            raise PlanRefused("turn schedule drift", drift="turn schedule")
-        if record.tasks[task.id] != TaskDigests(input=task_input_digest(task), grader=task_grader_digest(task)):
-            raise PlanRefused("task or evaluator drift", drift="task or evaluator")
         if task.id in record.scripts and file_sha256(script_path(task, SCRIPTS_DIR)) != record.scripts[task.id]:
             raise PlanRefused("script drift", drift="script")
     with _drift("source"):

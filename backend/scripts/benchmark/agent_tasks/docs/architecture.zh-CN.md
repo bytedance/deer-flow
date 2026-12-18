@@ -113,9 +113,11 @@ design:
 
 **运行身份。** 子进程第一次导入前选择对应的 Harness。预装配和执行必须采用相同启动描述。核对真正导入的包及目标模块来源，防范可编辑安装串组。不要强制提前导入懒加载模块来伪造触达。快照身份和实际模块加载记录分列，必要证明缺失时该结论不可验证。源码能力不自动执行陌生 PR，进程隔离和哈希不构成恶意代码沙箱。
 
-**宿主身份与漂移原因。** 宿主身份只覆盖代码，分 Gateway、扩展 API 和 Runner 三部分记录。Runner 部分是 `cli/`、`core/`、`runtime/` 及顶层 `*.py`。代码目录中除字节码外的文件都计入，包括非 Python 文件和点文件，因为代码可能读取它们。`tasks/`、`experiments/`、`environments/`、`scripted/`、`docs/` 和顶层非 Python 文件不计入，它们分别由任务摘要与暂存副本、脚本摘要、定义摘要、材料摘要和冻结环境记录约束。因此加入一个计划不使用的文件，冻结的 Plan 仍可执行。未声明的顶层目录按代码计入，测试要求每个顶层目录都声明为代码或数据。源码比较的 `Identity.host` 仍是一个字符串，由三部分摘要合成。
+**宿主身份与漂移原因。** 宿主身份只覆盖代码，分 Gateway、扩展 API 和 Runner 三部分记录。Runner 部分是 `cli/`、`core/`、`runtime/` 及顶层 `*.py`。代码目录中除字节码外的文件都计入，包括非 Python 文件和点文件，因为代码可能读取它们。编辑器或访达写入的文件（如 `.DS_Store`）同样计入，执行时报告 `code.host.runner drift`。`tasks/`、`experiments/`、`environments/`、`scripted/`、`docs/` 和顶层非 Python 文件不计入，它们分别由任务摘要与暂存副本、脚本摘要、定义摘要、材料摘要和冻结环境记录约束。因此加入一个计划不使用的文件，冻结的 Plan 仍可执行。未声明的顶层目录按代码计入，测试要求每个顶层目录都声明为代码或数据。源码比较的 `Identity.host` 仍是一个字符串，由三部分摘要合成。
 
 执行前的拒绝只写入封闭集合中的原因：`definition`、`code.host.gateway`、`code.host.extension_api`、`code.host.runner`、`code.harness`、`code.dependencies`，以及冻结检查的 `definition or selection`、`environment`、`script`、`observer`、`turn schedule`、`task or evaluator`、`source`。事件的 `drift` 字段列出这些名称，`reason` 为 `<名称> drift`。旧版本写入的 Plan 事件只有一个宿主字符串，执行时报告 `code.host.runner drift`。其他异常只记录类名；校验错误另记字段路径和错误类型，路径中只保留基准自身模型声明的字段名和下标，映射键、未知键等其余部分记为 `*`，不记录值和异常文本。
+
+检查顺序如下。执行时先比较定义摘要和代码各部分，再解析实验和任务，因此改动后无法解析、选择了不存在的任务或已被删除的定义报告 `definition drift`；所选任务无法加载报告 `task or evaluator drift`。随后改动或无法加载的环境配置报告 `environment drift`。接着逐个任务与计划比较，改动的任务报告 `turn schedule drift` 或 `task or evaluator drift`，早于读取任务的其他检查，也不会启动环境预检。
 
 ## 5. 证据驱动的观察能力
 

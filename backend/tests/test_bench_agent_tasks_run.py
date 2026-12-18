@@ -3670,6 +3670,77 @@ def test_each_frozen_plan_drift_reaches_the_archive_as_its_own_code(tmp_path: Pa
     assert not any(b"secret-" in f.read_bytes() for f in root.rglob("*") if f.is_file())
 
 
+@pytest.fixture
+def task_copy(tmp_path: Path, monkeypatch) -> Path:
+    """Let the archive load the selected tasks from a copy of ``tasks/``, so a test can edit them."""
+    from functools import partial
+
+    from scripts.benchmark.agent_tasks.core import archive as archive_module
+    from scripts.benchmark.agent_tasks.core.spec import TASKS_DIR
+
+    tasks = tmp_path / "tasks"
+    shutil.copytree(TASKS_DIR, tasks, ignore=shutil.ignore_patterns("__pycache__"))
+    monkeypatch.setattr(archive_module, "load_tasks", partial(load_tasks, tasks_dir=tasks))
+    return tasks
+
+
+@pytest.mark.parametrize(
+    ("change", "drift"),
+    [
+        ({"requires": ["python.duckdb"]}, "task or evaluator"),
+        ({"sandbox": "docker"}, "task or evaluator"),
+        ({"evidence": {"required": ["model_requests.v1"]}}, "task or evaluator"),
+        ({"config": {"models": [{"name": "live", "use": "langchain_openai:ChatOpenAI", "model": "offline-test-only"}]}}, "task or evaluator"),
+        ({"turns": [{"text": "Deliver the summary.", "snapshots": ["outputs/summary.json"]}]}, "turn schedule"),
+    ],
+)
+def test_an_edited_task_is_task_drift_before_any_check_that_reads_it(tmp_path: Path, monkeypatch, task_copy: Path, change: dict, drift: str):
+    from scripts.benchmark.agent_tasks.runtime import environments
+
+    _fake_assembly(monkeypatch)
+    root = tmp_path / "archive"
+    assert cli_main(["plan", "smoke", "--archive", str(root), "--batch", "smoke"]) == 0
+    design = next((root / "designs").iterdir())
+    task_file = task_copy / "deliver-csv-summary/task.yaml"
+    task_file.write_text(yaml.safe_dump(yaml.safe_load(task_file.read_text(encoding="utf-8")) | change), encoding="utf-8")
+    monkeypatch.setattr(environments, "preflight", lambda profile: pytest.fail("an edited task started a preflight"))
+    monkeypatch.setattr(process_module, "run_trial", lambda *a, **k: pytest.fail("drift reached a worker"))
+    assert cli_main(["run", "smoke", "--from-plan", str(design)]) == 2
+    event = read_json(root / "index.json")["entries"][-1]
+    assert (event["drift"], event["reason"]) == ([drift], f"{drift} drift")
+    assert not list((root / "runs").iterdir())
+
+
+@pytest.mark.parametrize(
+    ("mutation", "drift"),
+    [("trials", "definition"), ("unknown task", "definition"), ("deleted definition", "definition"), ("broken task", "task or evaluator"), ("removed task", "task or evaluator")],
+)
+def test_a_definition_or_task_that_no_longer_loads_is_drift(tmp_path: Path, monkeypatch, task_copy: Path, mutation: str, drift: str):
+    _fake_assembly(monkeypatch)
+    path = tmp_path / "exp.yaml"
+    shutil.copyfile(resolve_experiment("smoke"), path)
+    root = tmp_path / "archive"
+    assert cli_main(["plan", str(path), "--archive", str(root), "--batch", "smoke"]) == 0
+    design = next((root / "designs").iterdir())
+    data = yaml.safe_load(path.read_text(encoding="utf-8"))
+    if mutation == "trials":
+        path.write_text(yaml.safe_dump(data | {"trials": "not-an-int"}), encoding="utf-8")
+    elif mutation == "unknown task":
+        path.write_text(yaml.safe_dump(data | {"tasks": ["nonexistent-task"]}), encoding="utf-8")
+    elif mutation == "deleted definition":
+        path.unlink()
+    elif mutation == "broken task":
+        (task_copy / "deliver-csv-summary/task.yaml").write_text("turns: [unclosed-secret\n", encoding="utf-8")
+    else:
+        shutil.rmtree(task_copy / "deliver-csv-summary")
+    monkeypatch.setattr(process_module, "run_trial", lambda *a, **k: pytest.fail("drift reached a worker"))
+    assert cli_main(["run", str(path), "--from-plan", str(design)]) == 2
+    event = read_json(root / "index.json")["entries"][-1]
+    assert (event["drift"], event["reason"]) == ([drift], f"{drift} drift")
+    assert not list((root / "runs").iterdir())
+    assert not any(word in f.read_bytes() for f in (root / "events").rglob("*") if f.is_file() for word in (b"not-an-int", b"nonexistent-task", b"unclosed-secret"))
+
+
 def test_a_validation_error_keeps_field_paths_and_types_but_no_value(tmp_path: Path, monkeypatch, capsys):
     secret = "sk-made-up-0123456789abcdef"
     data = yaml.safe_load(resolve_experiment("smoke").read_text(encoding="utf-8"))

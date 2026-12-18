@@ -271,7 +271,9 @@ A second invocation cannot resume or replace a consumed design.
 The code check covers the Harness, the installed versions and the host in
 three parts: the Gateway, the extension API and the runner. The runner part
 is every file in `cli/`, `core/` and `runtime/` except bytecode, and the
-top-level `*.py` files of the benchmark. Tasks, experiments, environment
+top-level `*.py` files of the benchmark. Every file there counts, also one
+that an editor or the Finder wrote (`.DS_Store`), and such a file refuses
+the run as `code.host.runner drift`. Tasks, experiments, environment
 profiles, scripts, `docs/` and the README are bound by their own digests,
 so a file that the plan does not use can be added or edited without a new
 plan. A refused run names what drifted in the event's `drift` list and in
@@ -284,9 +286,16 @@ refused as `code.host.runner drift`. Other failures record the exception
 class only. A validation error adds its field paths and error types. A path
 part is shown only when it is a list index or a field name that the
 benchmark's own models declare; every other part, such as a mapping key or an
-unknown key, is shown as `*`, and values and messages are never recorded. A profile file
-that changed or no longer loads after the plan was frozen is refused as
-`environment drift` before any other check.
+unknown key, is shown as `*`, and values and messages are never recorded.
+
+The checks run in this order. Run compares the definition hash and the
+code parts before it parses the experiment or a task, so an edited
+definition that no longer parses, selects an unknown task or is gone is
+`definition drift`. A selected task that no longer loads is `task or
+evaluator drift`. A profile file that changed or no longer loads is then
+`environment drift`. Each task is then compared with the plan: an edited
+task is `turn schedule drift` or `task or evaluator drift`, before the
+checks that read the task and before any environment preflight.
 
 Run Grade again with the same explicit Run path to create a new version.
 Use `--tasks DIR` for a reviewed grader correction. The archive retains

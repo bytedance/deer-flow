@@ -277,11 +277,24 @@ class Archive:
         if dest.exists() or any(e["stage"] == "run" and e.get("run") == design.name and "execution_id" in e for e in self.entries):
             raise Refusal("this design has already been executed")
         _require_same(design, frozen["sha256"])
-        path, spec, tasks = _load(name)
-        drifted = (["definition"] if file_sha256(path) != frozen["definition_sha256"] else []) + code_drift(frozen.get("code"), plan.execution_code())
+        # Compare the hashes before parsing: an edited definition, or code that
+        # reads it differently, is drift even when the file no longer loads.
+        try:
+            path = resolve_experiment(name)
+            definition = file_sha256(path)
+        except (OSError, ValueError):
+            definition = None
+        drifted = (["definition"] if definition != frozen["definition_sha256"] else []) + code_drift(frozen.get("code"), plan.execution_code())
         if drifted:
             event["drift"] = drifted
             raise _drift(drifted)
+        spec = load_experiment(path)
+        try:
+            tasks = load_tasks(spec.tasks)
+        except (OSError, ValueError):
+            # A selected task whose file is broken or gone. The error text can quote the file.
+            event["drift"] = ["task or evaluator"]
+            raise _drift(event["drift"]) from None
         frozen_plan = read_experiment(design)
         if not frozen_plan or frozen_plan.execution_id != frozen["execution_id"] or frozen_plan.batch != frozen["batch"]:
             raise Refusal("execution identity mismatch")
