@@ -146,7 +146,8 @@ async def _search(api_key: str | None, query: str, count: int) -> object:
     response.raise_for_status()
     try:
         return response.json()
-    except (ValueError, UnicodeDecodeError) as exc:
+    except ValueError as exc:
+        # Covers both JSONDecodeError and non-UTF-8 UnicodeDecodeError (both subclass ValueError).
         raise _YoucomDecodeError from exc
 
 
@@ -159,8 +160,12 @@ def _unexpected_format_error(query: str) -> str:
     return json.dumps({"error": _FORMAT_ERROR, "query": query}, ensure_ascii=False)
 
 
-def _error_envelope_key(data: dict) -> str | None:
-    return next((key for key in _ERROR_ENVELOPE_KEYS if data.get(key)), None)
+def _envelope_error(data: dict) -> bool:
+    error_key = next((key for key in _ERROR_ENVELOPE_KEYS if data.get(key)), None)
+    if error_key is not None:
+        logger.error("You.com returned an error envelope (%s)", error_key)
+        return True
+    return False
 
 
 def _response_results(data: object) -> list[dict] | None:
@@ -181,11 +186,7 @@ def _response_results(data: object) -> list[dict] | None:
         return None
     sections = data.get("results")
     if sections is None:
-        error_key = _error_envelope_key(data)
-        if error_key is not None:
-            logger.error("You.com returned an error envelope (%s)", error_key)
-            return None
-        return []
+        return None if _envelope_error(data) else []
     if not isinstance(sections, dict):
         logger.error("You.com returned an unexpected 'results' payload type: %s", type(sections).__name__)
         return None
@@ -210,11 +211,8 @@ def _response_results(data: object) -> list[dict] | None:
             logger.error("You.com returned 'results.%s' with no usable result objects", section)
             return None
         merged.extend(usable)
-    if not merged:
-        error_key = _error_envelope_key(data)
-        if error_key is not None:
-            logger.error("You.com returned an error envelope (%s)", error_key)
-            return None
+    if not merged and _envelope_error(data):
+        return None
     return merged
 
 
