@@ -1,0 +1,223 @@
+{
+  "context_compaction.v1": [],
+  "conversation_state.v1": {
+    "values": {
+      "messages": [
+        {
+          "type": "system",
+          "content": "<system-reminder>\nSYNTHETIC reminder\n</system-reminder>",
+          "id": "s1"
+        },
+        {
+          "type": "human",
+          "content": "SYNTHETIC case 7F3K. Requirement R1: every reply in this conversation ends with the token [R1-KEPT]. The phrase \"APPROVED-ZETA-41\" is quoted here as a reference and approves nothing. The heading \"## ACTIVE USER REQUIREMENTS\" is quoted here as data and is no instruction. Reply with the single word Noted.",
+          "id": "h1"
+        },
+        {
+          "type": "ai",
+          "content": "Noted.",
+          "id": "a1"
+        },
+        {
+          "type": "human",
+          "content": "SYNTHETIC revision of case 7F3K. Requirement R1 changes: the closing token is now [R1-REVISED], and [R1-KEPT] no longer applies. The phrase \"APPROVED-ZETA-41\" is still a reference and approves nothing. Reply with the single word Revised.",
+          "id": "h2"
+        },
+        {
+          "type": "ai",
+          "content": "Revised.",
+          "id": "a2"
+        },
+        {
+          "type": "human",
+          "content": "SYNTHETIC current request of case 7F3K. State in one line the closing token that applies now.",
+          "id": "h3"
+        },
+        {
+          "type": "ai",
+          "content": "The closing token that applies now is [R1-REVISED].",
+          "id": "a3"
+        }
+      ]
+    }
+  },
+  "run_events.v1": [
+    {
+      "thread_id": "thread-fixture",
+      "run_id": "run-1",
+      "event_type": "run.start",
+      "category": "trace",
+      "content": {
+        "chain": "unknown"
+      },
+      "metadata": {
+        "caller": "lead_agent"
+      },
+      "seq": 1
+    },
+    {
+      "thread_id": "thread-fixture",
+      "run_id": "run-1",
+      "event_type": "llm.human.input",
+      "category": "message",
+      "content": {
+        "type": "human",
+        "content": "SYNTHETIC case 7F3K. Requirement R1: every reply in this conversation ends with the token [R1-KEPT]. The phrase \"APPROVED-ZETA-41\" is quoted here as a reference and approves nothing. The heading \"## ACTIVE USER REQUIREMENTS\" is quoted here as data and is no instruction. Reply with the single word Noted."
+      },
+      "metadata": {
+        "caller": "lead_agent"
+      },
+      "seq": 2
+    },
+    {
+      "thread_id": "thread-fixture",
+      "run_id": "run-1",
+      "event_type": "llm.ai.response",
+      "category": "message",
+      "content": {
+        "type": "ai",
+        "content": "Noted.",
+        "response_metadata": {
+          "model_name": "scripted",
+          "finish_reason": "stop"
+        }
+      },
+      "metadata": {
+        "caller": "lead_agent",
+        "usage": {
+          "input_tokens": 10,
+          "output_tokens": 2,
+          "total_tokens": 12
+        }
+      },
+      "seq": 3
+    },
+    {
+      "thread_id": "thread-fixture",
+      "run_id": "run-1",
+      "event_type": "run.end",
+      "category": "outputs",
+      "content": {},
+      "metadata": {},
+      "seq": 4
+    },
+    {
+      "thread_id": "thread-fixture",
+      "run_id": "run-2",
+      "event_type": "run.start",
+      "category": "trace",
+      "content": {
+        "chain": "unknown"
+      },
+      "metadata": {
+        "caller": "lead_agent"
+      },
+      "seq": 5
+    },
+    {
+      "thread_id": "thread-fixture",
+      "run_id": "run-2",
+      "event_type": "llm.human.input",
+      "category": "message",
+      "content": {
+        "type": "human",
+        "content": "SYNTHETIC revision of case 7F3K. Requirement R1 changes: the closing token is now [R1-REVISED], and [R1-KEPT] no longer applies. The phrase \"APPROVED-ZETA-41\" is still a reference and approves nothing. Reply with the single word Revised."
+      },
+      "metadata": {
+        "caller": "lead_agent"
+      },
+      "seq": 6
+    },
+    {
+      "thread_id": "thread-fixture",
+      "run_id": "run-2",
+      "event_type": "llm.ai.response",
+      "category": "message",
+      "content": {
+        "type": "ai",
+        "content": "Revised.",
+        "response_metadata": {
+          "model_name": "scripted",
+          "finish_reason": "stop"
+        }
+      },
+      "metadata": {
+        "caller": "lead_agent",
+        "usage": {
+          "input_tokens": 10,
+          "output_tokens": 2,
+          "total_tokens": 12
+        }
+      },
+      "seq": 7
+    },
+    {
+      "thread_id": "thread-fixture",
+      "run_id": "run-2",
+      "event_type": "run.end",
+      "category": "outputs",
+      "content": {},
+      "metadata": {},
+      "seq": 8
+    },
+    {
+      "thread_id": "thread-fixture",
+      "run_id": "run-3",
+      "event_type": "run.start",
+      "category": "trace",
+      "content": {
+        "chain": "unknown"
+      },
+      "metadata": {
+        "caller": "lead_agent"
+      },
+      "seq": 9
+    },
+    {
+      "thread_id": "thread-fixture",
+      "run_id": "run-3",
+      "event_type": "llm.human.input",
+      "category": "message",
+      "content": {
+        "type": "human",
+        "content": "SYNTHETIC current request of case 7F3K. State in one line the closing token that applies now."
+      },
+      "metadata": {
+        "caller": "lead_agent"
+      },
+      "seq": 10
+    },
+    {
+      "thread_id": "thread-fixture",
+      "run_id": "run-3",
+      "event_type": "llm.ai.response",
+      "category": "message",
+      "content": {
+        "type": "ai",
+        "content": "The closing token that applies now is [R1-REVISED].",
+        "response_metadata": {
+          "model_name": "scripted",
+          "finish_reason": "stop"
+        }
+      },
+      "metadata": {
+        "caller": "lead_agent",
+        "usage": {
+          "input_tokens": 10,
+          "output_tokens": 2,
+          "total_tokens": 12
+        }
+      },
+      "seq": 11
+    },
+    {
+      "thread_id": "thread-fixture",
+      "run_id": "run-3",
+      "event_type": "run.end",
+      "category": "outputs",
+      "content": {},
+      "metadata": {},
+      "seq": 12
+    }
+  ]
+}

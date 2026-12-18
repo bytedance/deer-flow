@@ -131,7 +131,10 @@ def test_every_committed_task_validates_and_each_negative_tree_fails_exact_check
             if delivered is None:
                 outputs = case_dir / "outputs"
                 delivered = sorted(p.relative_to(case_dir).as_posix() for p in outputs.rglob("*") if p.is_file()) if outputs.is_dir() else []
-            events = synthetic.delivery_events(task.turns[0], delivered)
+            # A tree whose checks read the run journal supplies it; any other tree is a clean delivery.
+            fixture = case_dir / "evidence.json"
+            journal = read_json(fixture).get("run_events.v1") if fixture.is_file() else None
+            events = journal or synthetic.delivery_events(task.turns[0], delivered)
             runs = [synthetic.run_record(events)]
             results = []
             for check in task.checks:

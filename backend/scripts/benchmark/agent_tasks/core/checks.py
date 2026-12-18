@@ -513,8 +513,13 @@ def _events_for_tree(
     delivered: list[str] | None = None,
     events: list[dict[str, Any]] | None = None,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
-    if events is not None:
-        ev = events
+    supplied = events if events is not None else _fixture_events(tree)
+    if supplied is not None:
+        ev = supplied
+        if events is None:
+            # The tree's own journal can hold several runs, in turn order.
+            run_ids = list(dict.fromkeys(event.get("run_id") for event in ev))
+            return ev, [synthetic.run_record([event for event in ev if event.get("run_id") == run_id]) for run_id in run_ids]
     else:
         output_paths = _output_paths_under(tree)
         if delivered is None:
@@ -533,6 +538,25 @@ def _events_for_tree(
             ev = log.events
     runs = [synthetic.run_record(ev)] if ev else []
     return ev, runs
+
+
+def _fixture_events(tree: Path) -> list[dict[str, Any]] | None:
+    """The run events an example supplies as ``run_events.v1`` in its ``evidence.json``, if it supplies any.
+
+    An example whose checks read the run journal needs events that a clean
+    delivery does not produce. ``ValueError`` when the entry is not a list of
+    events that name their run.
+    """
+    path = tree / "evidence.json"
+    if path.is_symlink() or not path.is_file():
+        return None
+    data = read_json(path)
+    if not isinstance(data, dict) or "run_events.v1" not in data:
+        return None
+    events = data["run_events.v1"]
+    if not isinstance(events, list) or not events or not all(isinstance(event, dict) and isinstance(event.get("run_id"), str) and isinstance(event.get("event_type"), str) for event in events):
+        raise ValueError("run_events.v1 in evidence.json is a non-empty list of events that name their run and type")
+    return events
 
 
 def _check_grade_roundtrip(task_id: str, results: list[CheckResult]) -> str | None:
@@ -628,7 +652,11 @@ def validate_task(task: TaskSpec) -> list[str]:
             trees.extend(sorted(path for path in positives.iterdir() if path.is_dir()))
         for tree in trees:
             label = tree.relative_to(task.root).as_posix()
-            ref_events, ref_runs = _events_for_tree(task, tree)
+            try:
+                ref_events, ref_runs = _events_for_tree(task, tree)
+            except (ValueError, KeyError, OSError, RecursionError) as exc:
+                problems.append(f"{label}: invalid run events in evidence.json: {exc}")
+                continue
             ref_results: list[CheckResult] = []
             for check in task.checks:
                 result = _validate_example(check, task, tree, ref_events, ref_runs, probe_module)
@@ -689,7 +717,11 @@ def validate_task(task: TaskSpec) -> list[str]:
             expected_failed = set(fails)
             covered_checks.update(expected_failed)
 
-            case_events, case_runs = _events_for_tree(task, case_dir, delivered=delivered_override, events=events_override)
+            try:
+                case_events, case_runs = _events_for_tree(task, case_dir, delivered=delivered_override, events=events_override)
+            except (ValueError, KeyError, OSError, RecursionError) as exc:
+                problems.append(f"negative/{case_dir.name}: invalid run events in evidence.json: {exc}")
+                continue
             results = [_validate_example(check, task, case_dir, case_events, case_runs, probe_module) for check in task.checks]
             errored = [result for result in results if result.error is not None]
             if errored:
