@@ -44,7 +44,7 @@ def _invalid_tc(name="write_file", tc_id="write_file:36", error="Failed to parse
 @pytest.mark.parametrize(
     "message",
     [
-        _ai_with_invalid_tool_calls([_invalid_tc("ask_clarification")]),
+        AIMessage(content="Which directory?", invalid_tool_calls=[_invalid_tc("ask_clarification")]),
         AIMessage(content="partial answer", invalid_tool_calls=[_invalid_tc()]),
         AIMessage(content="", tool_calls=[_tc()], invalid_tool_calls=[_invalid_tc()]),
     ],

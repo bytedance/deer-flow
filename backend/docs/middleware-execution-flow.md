@@ -25,7 +25,10 @@
 
 主代理和子代理收到只有解析失败的工具调用、没有可见文字的回复时，
 `DanglingToolCallMiddleware` 会在本轮结束前给出错误提示，保留原调用供下次请求补齐
-`ToolMessage`。解析失败的 `ask_clarification` 仍按原有的澄清流程结束。
+`ToolMessage`。启用澄清且模型调用了 `ask_clarification` 时，
+`ClarificationMiddleware` 会先移除同批的其他可执行工具。
+如果 `ask_clarification` 参数解析失败，且没有可执行的澄清调用和可见文字，
+本轮也会返回上述错误提示。
 
 ## 执行流程
 

@@ -32,7 +32,6 @@ from langchain.agents.middleware.types import ModelCallResult, ModelRequest, Mod
 from langchain_core.messages import AIMessage, ToolMessage
 from langgraph.runtime import Runtime
 
-from deerflow.agents.middlewares.clarification_middleware import ASK_CLARIFICATION_TOOL_NAME
 from deerflow.agents.middlewares.model_response import append_visible_text, has_visible_content
 
 logger = logging.getLogger(__name__)
@@ -664,8 +663,6 @@ class DanglingToolCallMiddleware(AgentMiddleware[AgentState]):
         messages = state.get("messages")
         last = messages[-1] if messages else None
         if not isinstance(last, AIMessage) or last.tool_calls or not last.invalid_tool_calls or has_visible_content(last):
-            return None
-        if any(call.get("name") == ASK_CLARIFICATION_TOOL_NAME for call in last.invalid_tool_calls):
             return None
 
         # Keep the invalid calls for the next request's synthetic ToolMessages.

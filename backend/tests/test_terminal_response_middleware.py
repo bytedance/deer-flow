@@ -62,11 +62,19 @@ def _runtime(run_id: str = "run-1"):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("lead", [True, False], ids=["lead", "subagent"])
-async def test_invalid_only_response_reports_failure_without_repeating_the_tool(lead):
+@pytest.mark.parametrize(
+    ("lead", "invalid_names"),
+    [
+        pytest.param(True, ["write_file"], id="lead"),
+        pytest.param(False, ["write_file"], id="subagent"),
+        pytest.param(True, ["ask_clarification"], id="invalid-clarification"),
+        pytest.param(True, ["ask_clarification", "write_file"], id="two-invalid-calls"),
+    ],
+)
+async def test_invalid_only_response_reports_failure_without_repeating_the_tool(lead, invalid_names):
     response = AIMessage(
         content="",
-        invalid_tool_calls=[{"id": "call-2", "name": "write_file", "args": "{", "error": "JSONDecodeError"}],
+        invalid_tool_calls=[{"id": f"call-{i}", "name": name, "args": "{", "error": "JSONDecodeError"} for i, name in enumerate(invalid_names, start=2)],
         response_metadata={"finish_reason": "tool_calls"},
     )
     model = _PostToolResponseModel(response=response)
@@ -80,6 +88,7 @@ async def test_invalid_only_response_reports_failure_without_repeating_the_tool(
     assert [m.tool_call_id for m in result["messages"] if isinstance(m, ToolMessage)] == ["call-1"]
     final = result["messages"][-1]
     assert final.content
+    assert final.additional_kwargs["error_reason"] == "invalid_tool_call"
     assert final.invalid_tool_calls == response.invalid_tool_calls
     if lead:
         assert _extract_llm_error_fallback_message(result)
