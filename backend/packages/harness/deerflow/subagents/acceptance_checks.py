@@ -78,12 +78,12 @@ import stat
 import time
 import unicodedata
 from collections.abc import Callable, Mapping
+from contextlib import nullcontext
 from typing import Any, Literal, TypedDict
 
 from markdown_it import MarkdownIt
 
 from deerflow.config.paths import VIRTUAL_PATH_PREFIX
-from deerflow.runtime.user_context import runtime_authorization_context
 from deerflow.subagents.report_contract import MAX_ACCEPTANCE_CRITERIA, normalize_acceptance_criteria
 
 CHECK_SOURCE = "acceptance_checklist"
@@ -603,6 +603,7 @@ def _read_bounded_file_content(
     the owning event loop; ``None`` rechecks the live grant here (sync path).
     """
     from deerflow.authz.sandbox_authz import authorize_sandbox_execution, safe_app_config
+    from deerflow.runtime.user_context import runtime_authorization_context
     from deerflow.sandbox.tools import _resolve_local_read_path, ensure_sandbox_initialized, is_local_sandbox
 
     if not is_local_sandbox(runtime):
@@ -920,6 +921,7 @@ def _check_file_leaf(
     local = is_local_sandbox(runtime)
     if local and admission_denied is None:
         from deerflow.authz.sandbox_authz import authorize_sandbox_execution, safe_app_config
+        from deerflow.runtime.user_context import runtime_authorization_context
 
         # Authorize before canonicalization or metadata probes.
         try:
@@ -2388,29 +2390,28 @@ async def check_acceptance_criteria_async(
     acquisition. Drain the checklist before the parent releases its sandbox.
     """
     from deerflow.authz.sandbox_authz import authorize_sandbox_execution_async, safe_app_config_async
+    from deerflow.runtime.user_context import runtime_authorization_context
     from deerflow.sandbox.exceptions import SandboxError
     from deerflow.sandbox.lease import run_sync_lifecycle_operation
-    from deerflow.sandbox.tools import _SANDBOX_AUTHORIZATION_CHECKED
+    from deerflow.sandbox.tools import _share_sandbox_grant
 
     criteria = normalize_acceptance_criteria(acceptance_criteria)
     if not criteria:
         return None
 
     admission_denied: bool | None = None
-    token = None
+    grant = nullcontext()
     if any(parse_file_criterion(criterion) is not None for criterion in criteria):
+        context = runtime_authorization_context(runtime)
         try:
-            await authorize_sandbox_execution_async(
-                context=runtime_authorization_context(runtime),
-                app_config=await safe_app_config_async(),
-            )
+            await authorize_sandbox_execution_async(context=context, app_config=await safe_app_config_async())
         except SandboxError:
             admission_denied = True
         else:
             admission_denied = False
-            token = _SANDBOX_AUTHORIZATION_CHECKED.set(True)
+            grant = _share_sandbox_grant(runtime, context["user_id"])
 
-    try:
+    with grant:
         return await run_sync_lifecycle_operation(
             check_acceptance_criteria,
             criteria,
@@ -2419,9 +2420,6 @@ async def check_acceptance_criteria_async(
             bash_executions=bash_executions,
             admission_denied=admission_denied,
         )
-    finally:
-        if token is not None:
-            _SANDBOX_AUTHORIZATION_CHECKED.reset(token)
 
 
 def validate_acceptance_verdict(value: object) -> AcceptanceVerdict | None:

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from contextlib import nullcontext
 from types import SimpleNamespace
 from typing import Any
 
@@ -31,7 +32,7 @@ async def check_batch_acceptance(
     from deerflow.authz.sandbox_authz import authorize_sandbox_execution_async
     from deerflow.sandbox.lease import SANDBOX_LEASE_OWNER_CONTEXT_KEY, acquire_sandbox_client_lease, run_sync_lifecycle_operation
     from deerflow.sandbox.sandbox_provider import get_sandbox_provider
-    from deerflow.sandbox.tools import _SANDBOX_AUTHORIZATION_CHECKED
+    from deerflow.sandbox.tools import _share_sandbox_grant
 
     criteria = await run_sync_lifecycle_operation(normalize_acceptance_criteria, criteria)
     if not criteria:
@@ -57,11 +58,8 @@ async def check_batch_acceptance(
         # it into the worker (context variables propagate into the offload) so
         # neither the leaf gate nor the content read's re-authorization
         # reconstructs a loop-affine provider off-loop.
-        token = _SANDBOX_AUTHORIZATION_CHECKED.set(True)
-        try:
+        with _share_sandbox_grant(runtime, user_id) if lease is not None else nullcontext():
             return await run_sync_lifecycle_operation(check_acceptance_criteria, criteria, runtime=runtime, thread_data=thread_data, bash_executions=bash_executions, admission_denied=False)
-        finally:
-            _SANDBOX_AUTHORIZATION_CHECKED.reset(token)
     finally:
         if lease is not None:
             await lease.release()
