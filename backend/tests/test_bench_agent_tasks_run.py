@@ -4073,7 +4073,7 @@ def test_archive_stages_show_the_ordinary_progress_summaries_and_next_commands(t
     assert cli_main(["plan", "smoke", "--archive", str(root), "--batch", "smoke"]) == 0
     planned = capsys.readouterr()
     assert "Checking smoke settings" in planned.err and "Assembling control agent" in planned.err
-    assert "Plan ready" in planned.out and "Scripted model" in planned.out and "Archive flow" in planned.out
+    assert "Plan ready" in planned.out and "Scripted (offline)" in planned.out and "Archive flow" in planned.out
     entries = read_json(root / "index.json")["entries"]
     design = root / "designs" / entries[-1]["id"]
     assert str(design / "experiment.json") in planned.out

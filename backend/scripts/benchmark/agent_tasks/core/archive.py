@@ -319,11 +319,13 @@ class Archive:
         event.update(execution_id=frozen_plan.execution_id)
         # The frozen plan was assembled once, when it was frozen: the run starts at ``planned``.
         notify(self.observer, "run", directory=dest, spec=spec, tasks=tuple(tasks), plan=frozen_plan)
+        # Resolved before the first trial: a failure here must not replace the error of a trial.
+        mode = model_info(spec, tasks)[1]
         try:
             run._execute_plan(spec, tasks, out=dest, progress=self.progress)
         finally:
             records = [trial.record for trial in iter_trials(dest)]
-            summary = summarize_run(dest, records, mode=model_info(spec, tasks)[1])
+            summary = summarize_run(dest, records, mode=mode)
             event.update(sha256=_fingerprint(dest), completed=summary.overall.completed, recorded=len(records), not_started=summary.not_started, usage_complete=summary.overall.usage_complete)
             if summary.overall.completed != summary.planned:
                 event.update(status="partial", exit=1, reason="one or more planned trials did not complete")

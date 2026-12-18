@@ -30,6 +30,11 @@ class StageResult:
     render: the frozen plan, the run summary, the grade summary and the report
     dict. An archive event keeps its own closed set of counters and reasons;
     nothing of this object is written to the archive.
+
+    A run hands its result twice: before its first trial, with the frozen plan
+    and ``run=None``, so that an observer follows the trials from the objects
+    the archive checked; and after its last trial, partial or not, with the
+    summary. Every other stage hands its result once, when it succeeded.
     """
 
     stage: Stage

@@ -385,7 +385,8 @@ def present(call: Invocation, events: list[dict[str, Any]], *, machine: bool, vi
     failed = any(event["exit"] for event in events if event["status"] != "skipped")
     if step.command and not (named and not failed) and next_command(step.command) not in named:
         lines.append(next_command(step.command))
-    elif not step.command and not named and failed:
+    elif not step.command and not named and failed and not any(_COMMAND_PREFIX.removeprefix("Next  ") in line for line in step.lines):
+        # The step may already list each version with its own command.
         lines.append("Next  No command applies from here.")
     print("\n".join(lines).rstrip())
 

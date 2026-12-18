@@ -1214,6 +1214,32 @@ def test_progress_opens_with_the_stage_of_its_command(monkeypatch: pytest.Monkey
     assert capsys.readouterr() == ("", "")
 
 
+def test_each_controlled_reason_is_tied_to_the_message_its_raise_site_composes():
+    """``controlled_reason`` matches the start of harness messages, so a reworded raise would lose its reason silently."""
+    from scripts.benchmark.agent_tasks.core.diagnostics import CLEANUP_UNCONFIRMED, PREFLIGHT_FAILED, controlled_reason
+    from scripts.benchmark.agent_tasks.core.spec import ROOT
+
+    def raised(relative: str) -> list[str]:
+        """The literal start of every message that the module raises."""
+        starts = []
+        for node in ast.walk(ast.parse((ROOT / relative).read_text(encoding="utf-8"))):
+            if isinstance(node, ast.Raise) and isinstance(node.exc, ast.Call) and node.exc.args:
+                first = node.exc.args[0]
+                while isinstance(first, ast.BinOp):
+                    first = first.left
+                if isinstance(first, ast.JoinedStr) and first.values and isinstance(first.values[0], ast.Constant):
+                    first = first.values[0]
+                if isinstance(first, ast.Constant) and isinstance(first.value, str):
+                    starts.append(first.value)
+        return starts
+
+    reasons = [controlled_reason(ValueError(start)) for start in raised("runtime/environments/aio_docker.py")]
+    # Two cleanup failures and three preflight failures of the Docker environment, and the stop between trials.
+    assert (reasons.count(CLEANUP_UNCONFIRMED), reasons.count(PREFLIGHT_FAILED)) == (2, 3)
+    assert [controlled_reason(ValueError(start)) for start in raised("runtime/process.py")].count(CLEANUP_UNCONFIRMED) == 1
+    assert any(start == "unsupported tasks; " for start in raised("core/plan.py"))
+
+
 @pytest.mark.parametrize(
     ("argv", "message"),
     [
