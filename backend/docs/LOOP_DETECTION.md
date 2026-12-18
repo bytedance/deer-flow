@@ -27,8 +27,8 @@ every retained run scope for that thread.
 The hard limit runs before dispatch, when only earlier results are known.
 Warnings can wait for the actual result. The model wrapper checks the latest
 batch against the stored messages before adding a warning to the request.
-When compaction removes the batch first, the lead and subagent builders
-use a pre-summarization hook to account for its results. Any warning
+When compaction removes the batch first, the lead, subagent and SDK
+feature builders use a pre-summarization hook to account for its results. Any warning
 stays queued until the model call. Custom chains that use both middlewares
 can register the same hook with
 `summarization.add_before_summarization_hook(loop.before_summarization)`.

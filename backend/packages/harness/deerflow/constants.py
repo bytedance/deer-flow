@@ -27,6 +27,8 @@ CONVERSATION_TOOL_USE = "deerflow.tools.conversation:read_conversation"
 # The Gateway sizes reader pages by this tool's tool-output budget entry.
 CONVERSATION_TOOL_NAME = "read_conversation"
 
+LIST_BACKGROUND_TASKS_TOOL_NAME = "list_background_tasks"
+
 # Only these tools' successful presentation paths count as verified delivery in
 # worker receipts and Gateway archive downloads. Keep the tuple ordered for
 # stable receipt projections.

@@ -652,7 +652,10 @@ def test_replayed_slash_skill_compacts_a_terminal_parallel_tool_batch_in_real_ag
 
 @pytest.mark.parametrize("asynchronous", [False, True])
 @pytest.mark.parametrize("progressing", [False, True])
-def test_loop_detection_survives_slash_skill_compaction(monkeypatch, tmp_path, asynchronous, progressing):
+@pytest.mark.parametrize("builder", ["lead", "sdk"])
+def test_loop_detection_survives_slash_skill_compaction(monkeypatch, tmp_path, asynchronous, progressing, builder):
+    from deerflow.agents.factory import create_deerflow_agent
+    from deerflow.agents.features import RuntimeFeatures
     from deerflow.agents.lead_agent import agent as lead
     from deerflow.agents.middlewares.loop_detection_middleware import LoopDetectionMiddleware
     from deerflow.agents.middlewares.summarization_middleware import DeerFlowSummarizationMiddleware
@@ -668,19 +671,26 @@ def test_loop_detection_survives_slash_skill_compaction(monkeypatch, tmp_path, a
         polls.append(len(polls))
         return str(polls[-1] if progressing else 0) * 30_000
 
+    compacted = []
     summary = DeerFlowSummarizationMiddleware(
+        before_summarization=[compacted.append],
         model=FakeMessagesListChatModel(responses=[AIMessage(content="Poll summary")]),
         trigger=("tokens", 32_000),
         keep=("messages", 10),
         token_counter=lambda messages: sum(len(str(message.content)) for message in messages),
     )
-    monkeypatch.setattr(lead, "_create_summarization_middleware", lambda **kwargs: summary)
-    cfg = AppConfig(sandbox=SandboxConfig(use="deerflow.sandbox.local:LocalSandboxProvider"))
-    chain = lead.build_middlewares({}, model_name=None, app_config=cfg, memory_enabled=False, available_skills={skill.name}, skill_storage=_make_storage(tmp_path, [skill]))
-    middlewares = [m for m in chain if isinstance(m, (SkillActivationMiddleware, DeerFlowSummarizationMiddleware, LoopDetectionMiddleware))]
     calls = [AIMessage(content="", tool_calls=[{"name": "poll", "args": {}, "id": "call-0"}]) for _ in range(6)]
     model = _WindowLimitedChatModel(responses=[*calls, AIMessage(content="Done.")])
-    graph = create_agent(model=model, tools=[poll], middleware=middlewares)
+    storage = _make_storage(tmp_path, [skill])
+    if builder == "sdk":
+        activation = SkillActivationMiddleware(slash_source_owner_token=_SLASH_SOURCE_OWNER_TOKEN, skill_storage=storage)
+        graph = create_deerflow_agent(model, tools=[poll], features=RuntimeFeatures(sandbox=False, summarization=summary), extra_middleware=[activation])
+    else:
+        monkeypatch.setattr(lead, "_create_summarization_middleware", lambda **kwargs: summary)
+        cfg = AppConfig(sandbox=SandboxConfig(use="deerflow.sandbox.local:LocalSandboxProvider"))
+        chain = lead.build_middlewares({}, model_name=None, app_config=cfg, memory_enabled=False, available_skills={skill.name}, skill_storage=storage)
+        middlewares = [m for m in chain if isinstance(m, (SkillActivationMiddleware, DeerFlowSummarizationMiddleware, LoopDetectionMiddleware))]
+        graph = create_agent(model=model, tools=[poll], middleware=middlewares)
     inputs = {"messages": [HumanMessage(content="/data-analysis check the job")]}
     context = {"thread_id": "job", "run_id": "poll"}
     config = {"recursion_limit": 100}
@@ -690,7 +700,10 @@ def test_loop_detection_survives_slash_skill_compaction(monkeypatch, tmp_path, a
         graph.invoke(inputs, context=context, config=config)
 
     assert len(polls) == (6 if progressing else 4)
-    assert summary.summary_call_count == len(polls)
+    assert summary.summary_call_count == len(compacted) == len(polls)
+    if builder == "sdk":
+        # Reusing the caller's summarizer must not retain this graph's guard.
+        assert summary._before_summarization_hooks == [compacted.append]
     assert all(not isinstance(m, ToolMessage) for request in model.seen_messages for m in request)
     assert [i for i, request in enumerate(model.seen_messages) for m in request if m.name == "loop_warning"] == ([] if progressing else [3])
     assert context.get("stop_reason") == (None if progressing else "loop_capped")

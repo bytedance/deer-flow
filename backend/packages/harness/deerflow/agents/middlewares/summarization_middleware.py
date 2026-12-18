@@ -125,6 +125,15 @@ class SummaryGenerationError(RuntimeError):
     """
 
 
+@dataclass
+class _SummaryCounters:
+    """Shallow middleware copies share the caller's telemetry and its lock."""
+
+    calls: int = 0
+    noops: int = 0
+    skips: int = 0
+
+
 @dataclass(frozen=True)
 class SummarizationEvent:
     """Context emitted before conversation history is summarized away."""
@@ -251,9 +260,7 @@ class DeerFlowSummarizationMiddleware(SummarizationMiddleware):
 
             extensions = get_agent_build_extensions()
         self._extensions = extensions
-        self.summary_call_count = 0
-        self.summary_noop_count = 0
-        self.summary_skip_count = 0
+        self._summary_counters = _SummaryCounters()
         self._summary_counters_lock = threading.Lock()
         # P1: exact prompt fingerprints whose summarizer output equalled the existing summary.
         self._noop_prompt_cache: OrderedDict[str, str] = OrderedDict()
@@ -263,6 +270,18 @@ class DeerFlowSummarizationMiddleware(SummarizationMiddleware):
         # this middleware instance; unlike the legacy path, it does not allow one
         # lazy rebuild of the explicit summary model at the first compaction.
         self._model_cache: dict[str | None, Any | None] = {name: None if model is None else self._tag_nostream(model) for name, model in (prebuilt_models or {}).items()}
+
+    @property
+    def summary_call_count(self) -> int:
+        return self._summary_counters.calls
+
+    @property
+    def summary_noop_count(self) -> int:
+        return self._summary_counters.noops
+
+    @property
+    def summary_skip_count(self) -> int:
+        return self._summary_counters.skips
 
     def release_policy_parameters(self) -> dict[str, object]:
         """Return the effective compaction policy used for release identity."""
@@ -1013,12 +1032,11 @@ class DeerFlowSummarizationMiddleware(SummarizationMiddleware):
         try:
             noop = previous_summary is not None and summary.encode("utf-8") == previous_summary.encode("utf-8")
             with self._summary_counters_lock:
-                self.summary_call_count += 1
-                self.summary_noop_count += int(noop)
-                self.summary_skip_count += int(llm_call_skipped)
-                call_count = self.summary_call_count
-                noop_count = self.summary_noop_count
-                skip_count = self.summary_skip_count
+                counts = self._summary_counters
+                counts.calls += 1
+                counts.noops += int(noop)
+                counts.skips += int(llm_call_skipped)
+                call_count, noop_count, skip_count = counts.calls, counts.noops, counts.skips
             if noop:
                 logger.info("Summarization no-op: result identical to existing summary_text (%d chars)", len(summary))
             context = getattr(runtime, "context", None)
@@ -1222,7 +1240,8 @@ class DeerFlowSummarizationMiddleware(SummarizationMiddleware):
 
     def add_before_summarization_hook(self, hook: BeforeSummarizationHook) -> None:
         """Register a consumer of compacted messages while assembling the agent."""
-        self._before_summarization_hooks.append(hook)
+        # A shallow copy made for a new SDK agent still shares the original list.
+        self._before_summarization_hooks = [*self._before_summarization_hooks, hook]
 
     def _fire_hooks(
         self,
