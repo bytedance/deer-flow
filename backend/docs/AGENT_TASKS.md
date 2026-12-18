@@ -364,7 +364,9 @@ An ordinary directory that merely has the shape `DIR/runs/ID` beside some
 `index.json` is not an archived run. Only an index that names the design
 redirects `grade` and `report` to their archive form. Evidence that a batch
 froze stays refused by the ordinary commands when its index is gone or
-damaged: the output then points to the index and offers no command. The archive admits one writer. Keep it local and trusted. Digest
+damaged, and no command is offered. Where the run has no `grades.jsonl`,
+`report` says that the index must be restored first; the restored history
+then says whether the run can be graded. The archive admits one writer. Keep it local and trusted. Digest
 checks detect drift and provide no protection against an operator replacing
 the entire archive. The original flat commands continue to use their
 original output layout.

@@ -1,9 +1,20 @@
 """Formatting for terminal summaries."""
 
+import unicodedata
+
+
+def _visible(char: str) -> bool:
+    """A printable character, or a space separator such as the ideographic space of a CJK path.
+
+    Control characters, line and paragraph separators and format characters
+    are not: they can move the cursor or reorder the line.
+    """
+    return char.isprintable() or unicodedata.category(char) == "Zs"
+
 
 def plain(text: str) -> str:
     """Keep paths and config-derived labels on a single terminal line."""
-    return "".join(char if char.isprintable() else "?" for char in text)
+    return "".join(char if _visible(char) else "?" for char in text)
 
 
 def fields(rows: list[tuple[str, str]]) -> str:
@@ -26,7 +37,7 @@ def table(headers: list[str], rows: list[list[str]], *, text: tuple[int, ...] = 
 
 
 def next_command(command: str) -> str:
-    if not command.isprintable():
+    if not all(_visible(char) for char in command):
         return "Next  Command omitted because a path or argument contains control characters."
     return f"Next  uv run python -m scripts.benchmark.agent_tasks {command}"
 

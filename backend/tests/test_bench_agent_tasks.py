@@ -1316,6 +1316,31 @@ def test_a_number_is_shown_only_as_the_index_of_a_declared_sequence(tmp_path: Pa
         shown = capsys.readouterr().err
         assert "is not an experiment record this version can read" in shown and "turn_plans.*.*: model_type" in shown and "materials.*.*: model_type" in shown
         assert "ReviewPrivate" not in shown
+    # A key can spell a word of the message, a part of the file name, an error type or nothing at all.
+    # Only the list of paths changes: the file and the words around it stay as the harness wrote them.
+    good = plan | {"turn_plans": {}, "materials": {}}
+    for key in ("experiment", "record", "a", "json", "extra_forbidden", "", "tasks"):
+        (record / "experiment.json").write_text(json.dumps(good | ({"tasks": {"experiment": 0}} if key == "tasks" else {key: "dummy"})), encoding="utf-8")
+        with pytest.raises(ValueError) as unreadable:
+            read_experiment(record)
+        raw, shown = str(unreadable.value), safe_message(unreadable.value)
+        before, _, rest = raw.partition(" (")
+        assert shown.startswith(before + " (") and shown.endswith(rest.rpartition(")")[2]) and str(record / "experiment.json") in shown, (key, shown)
+        assert shown.endswith("Plan and run the experiment again.")
+        assert ("tasks.*: " if key == "tasks" else "*: extra_forbidden") in shown, (key, shown)
+    # A message that lists no path passes unchanged, whatever the keys of the error behind it spell.
+    with pytest.raises(ValidationError) as cause:
+        ProbeContext.model_validate({"local": 1, "a": 2, "": 3, "environment": 4})
+    for words in ("invalid environment profile local-files-v1", "grades.jsonl line 2 is not a valid grade row"):
+        try:
+            raise ValueError(words) from cause.value
+        except ValueError as wrapper:
+            assert safe_message(wrapper) == words
+    # A position inside a declared list of tuples is a position. Below a list of mappings a number is a key.
+    wrong = good | {"comparison": {"version": 2, "kind": "config", "differences": ["a.b"], "order": [["task", "control", 0], ["task", "treatment", "not-an-ordinal"]]}}
+    (record / "experiment.json").write_text(json.dumps(wrong), encoding="utf-8")
+    assert cli.main(["grade", str(record)]) != 0
+    assert "comparison.order.1.2: int_parsing" in capsys.readouterr().err
 
 
 @pytest.mark.parametrize(

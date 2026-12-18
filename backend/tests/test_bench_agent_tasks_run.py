@@ -4495,6 +4495,15 @@ def test_a_refusal_never_passes_on_control_characters_or_a_grade_that_core_refus
         assert "\x1b" not in terminal.out + terminal.err and "missing-?[31mred" in terminal.out + terminal.err, argv
         # The reports of existing grades may be listed. No grade is offered without the override.
         assert not any(command[0] == "grade" for command in _commands_in(terminal.out + terminal.err))
+    # A space that is no control character stays as typed, in the words and in the command.
+    for space in ("\u3000", "\u00a0"):
+        spaced = tmp_path / f"資料{space}試験-tasks"
+        assert cli_main(["grade", str(run), "--tasks", str(spaced)]) == 2
+        assert f"資料{space}試験-tasks is not a directory" in capsys.readouterr().err
+        shutil.copytree(staged_tasks_dir(run), spaced)
+        assert cli_main(["grade", str(run), "--tasks", str(spaced)]) == 2
+        offered = capsys.readouterr().err
+        assert "Command omitted" not in offered and any(command[0] == "grade" and str(spaced) in command for command in _commands_in(offered)), offered
     # Evidence that a batch froze, beside an index that no longer names it: no flat grade, which core would refuse.
     entries = (root / "index.json").read_text(encoding="utf-8")
     before = {path: path.read_bytes() for path in run.rglob("*") if path.is_file()}
@@ -4506,6 +4515,8 @@ def test_a_refusal_never_passes_on_control_characters_or_a_grade_that_core_refus
         assert cli_main(["report", str(run)]) == 2
         refused = capsys.readouterr()
         assert "no archive index names it" in refused.err and not _commands_in(refused.out + refused.err)
+        # Whether the run can be graded is for the restored history to say: a run without records cannot.
+        assert "Restore index.json" in refused.err and "grade RUN" not in refused.err
         # The ordinary grade still meets the refusal of core, and nothing of the evidence changes.
         assert cli_main(["grade", str(run)]) == 2
         assert "--archive ROOT" in capsys.readouterr().err

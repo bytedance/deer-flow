@@ -19,6 +19,8 @@ from typing import Any, Union, get_args, get_origin
 import yaml
 from pydantic import BaseModel, ValidationError
 
+from .bundle import _unreadable
+
 _ERROR_TYPE = re.compile(r"[a-z_]{1,64}")
 _MAX_ERRORS = 8
 _YAML_SUFFIX = " is not valid YAML: "
@@ -45,8 +47,23 @@ def _holds(annotation: Any, kinds: tuple[type, ...]) -> bool:
     return isinstance(target, type) and issubclass(target, kinds) and not issubclass(target, str | bytes)
 
 
-def _field_names() -> tuple[set[str], set[str], set[str]]:
-    """Every field name that the benchmark's own models declare, and which of them hold a mapping or a sequence.
+def _nested(annotation: Any) -> bool:
+    """A sequence whose items are sequences and never mappings, such as a list of tuples."""
+    origin = get_origin(annotation)
+    if origin in (Union, types.UnionType):
+        members = [member for member in get_args(annotation) if member is not type(None)]
+        return bool(members) and all(_nested(member) for member in members)
+    if not _holds(annotation, (Sequence, Set)):
+        return False
+    items = [item for item in get_args(annotation) if item is not Ellipsis]
+    return bool(items) and all(_holds(item, (Sequence, Set)) and not _holds(item, (Mapping,)) for item in items)
+
+
+Names = tuple[set[str], set[str], set[str], set[str]]
+
+
+def _field_names() -> Names:
+    """Every field name that the benchmark's own models declare, and which of them hold a mapping, a sequence or a sequence of sequences.
 
     A model of another package can be built at run time from text that came
     from outside, so its field names are not counted.
@@ -55,28 +72,39 @@ def _field_names() -> tuple[set[str], set[str], set[str]]:
     names: set[str] = set()
     mappings: set[str] = set()
     sequences: set[str] = set()
+    nested: set[str] = set()
+    flat: set[str] = set()
     pending: list[type[BaseModel]] = [BaseModel]
     while pending:
         model = pending.pop()
         pending.extend(model.__subclasses__())
         if model.__module__.startswith(package):
             names.update(model.model_fields)
-            mappings.update(name for name, field in model.model_fields.items() if _holds(field.annotation, (Mapping,)))
-            sequences.update(name for name, field in model.model_fields.items() if _holds(field.annotation, (Sequence, Set)))
-    return names, mappings, sequences
+            for name, field in model.model_fields.items():
+                if _holds(field.annotation, (Mapping,)):
+                    mappings.add(name)
+                if _holds(field.annotation, (Sequence, Set)):
+                    sequences.add(name)
+                    (nested if _nested(field.annotation) else flat).add(name)
+    # One name can be declared twice. A second number is a position only when every declaration says so.
+    return names, mappings, sequences, nested - flat - mappings
 
 
-def _safe_path(loc: tuple[Any, ...], kind: str, names: tuple[set[str], set[str], set[str]]) -> str:
-    known, mappings, sequences = names
+def _safe_path(loc: tuple[Any, ...], kind: str, names: Names) -> str:
+    known, mappings, sequences, nested = names
     parts: list[str] = []
+    indexed = False
     for part in loc:
         # Mapping keys can look like a field name or a numeric list index.
         below_mapping = bool(parts) and parts[-1] in mappings
         if isinstance(part, int):
-            # Directly below a declared sequence only: the items of a list can be mappings with numeric keys.
-            safe = bool(parts) and not below_mapping and parts[-1] in sequences
+            # Directly below a declared sequence, or below its index when the items are sequences too.
+            # Anywhere else a number can be a key: the items of a list can be mappings.
+            safe = bool(parts) and not below_mapping and (parts[-1] in sequences or (indexed and len(parts) > 1 and parts[-2] in nested))
+            indexed = safe and parts[-1] in sequences
         else:
             safe = part in known and not below_mapping
+            indexed = False
         parts.append(str(part) if safe else "*")
     if kind in ("extra_forbidden", "invalid_key") and parts:
         # The last part is the key that the author wrote.
@@ -103,6 +131,13 @@ def validation_detail(error: ValidationError) -> str:
     if len(items) > len(shown):
         shown.append(f"and {len(items) - len(shown)} more")
     return "; ".join(shown)
+
+
+def _listed(error: ValidationError) -> str:
+    """The list that ``bundle._unreadable`` writes, with the keys in its paths masked."""
+    names = _field_names()
+    found = [f"{_safe_path(item['loc'], item['type'], names) if item['loc'] else 'record'}: {item['type']}" for item in error.errors(include_url=False, include_context=False, include_input=False)]
+    return ", ".join(found[:5]) + (f" and {len(found) - 5} more" if len(found) > 5 else "")
 
 
 def _chain(error: BaseException) -> list[BaseException]:
@@ -149,11 +184,12 @@ def safe_message(error: BaseException) -> str:
         if isinstance(link, ValidationError) and quoted:
             return f"invalid input (ValidationError): {validation_detail(link)}"
         if isinstance(link, ValidationError):
-            # A wrapper that names the file and lists the raw paths of the error: keep its words, mask the keys in its paths.
-            names = _field_names()
-            paths = {".".join(str(part) for part in item["loc"]): _safe_path(item["loc"], item.get("type", ""), names) for item in link.errors(include_url=False, include_context=False, include_input=False) if item.get("loc")}
-            for raw in sorted(paths, key=len, reverse=True):
-                message = message.replace(raw, paths[raw])
+            # ``bundle.read_experiment`` names the file and lists the raw paths of the error. Replace that list
+            # as a whole and nothing else: a key can spell any word of the message, the file name included.
+            head, listed, tail = message.rpartition(_unreadable(link))
+            if listed:
+                # The list follows the file name, so the last match is the list.
+                message = head + _listed(link) + tail
         if isinstance(link, yaml.YAMLError) and quoted:
             # ``spec._read_yaml`` prefixes the path of the file; the rest quotes its lines.
             where, found, _ = message.partition(_YAML_SUFFIX)
