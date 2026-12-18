@@ -265,6 +265,29 @@ class TestTriggerCriteria:
         assert result is not None
         assert result["messages"][0].tool_calls == []
 
+    def test_codex_refusal_with_tool_calls_suppresses_calls_and_keeps_explanation(self):
+        mw = SafetyFinishReasonMiddleware()
+        runtime = _runtime()
+        state = {
+            "messages": [
+                _ai(
+                    content="I cannot help with that request.",
+                    tool_calls=[_write_call()],
+                    response_metadata={"finish_reason": "refusal"},
+                    additional_kwargs={"refusal": "I cannot help with that request."},
+                )
+            ]
+        }
+
+        result = mw._apply(state, runtime)
+
+        assert result is not None
+        patched = result["messages"][0]
+        assert patched.tool_calls == []
+        assert patched.content.startswith("I cannot help with that request.")
+        assert patched.additional_kwargs["safety_termination"]["detector"] == "codex_refusal"
+        assert runtime.context["stop_reason"] == "safety_capped"
+
     def test_gemini_safety_with_tool_calls_triggers(self):
         mw = SafetyFinishReasonMiddleware()
         state = {
@@ -541,9 +564,9 @@ class TestDetectorWiring:
 class TestFromConfig:
     def test_default_config_uses_builtin_detectors(self):
         mw = SafetyFinishReasonMiddleware.from_config(SafetyFinishReasonConfig())
-        assert len(mw._detectors) == 4
+        assert len(mw._detectors) == 5
         names = {d.name for d in mw._detectors}
-        assert names == {"openai_compatible_content_filter", "openai_responses_content_filter", "anthropic_refusal", "gemini_safety"}
+        assert names == {"openai_compatible_content_filter", "openai_responses_content_filter", "anthropic_refusal", "codex_refusal", "gemini_safety"}
 
     def test_custom_detectors_loaded_via_reflection(self):
         cfg = SafetyFinishReasonConfig(
