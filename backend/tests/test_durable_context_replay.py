@@ -341,6 +341,107 @@ def test_responses_api_receives_changed_artifact_rows_while_the_checkpoint_keeps
     assert "art_00000001" in stored[-1] and "art_00000002" in stored[-1]
 
 
+def test_responses_api_keeps_chaining_across_successive_artifact_updates():
+    payloads = []
+
+    def respond(request):
+        assert request.url.path == "/v1/responses"
+        payloads.append(json.loads(request.content))
+        turn = len(payloads)
+        return httpx.Response(
+            200,
+            json={
+                "id": f"resp_{turn}",
+                "object": "response",
+                "model": "gpt-4.1",
+                "created_at": 0,
+                "status": "completed",
+                "output": [{"type": "message", "id": f"msg_{turn}", "role": "assistant", "status": "completed", "content": [{"type": "output_text", "text": "Done", "annotations": []}]}],
+            },
+        )
+
+    def artifact(handle, name):
+        return {
+            "handle": handle,
+            "display_name": name,
+            "artifact_type": "file",
+            "tool_name": "write_file",
+            "mime_type": "text/plain",
+            "real_ref": f"/mnt/user-data/outputs/{name}",
+        }
+
+    handles = [f"art_0000000{i}" for i in range(1, 5)]
+    names = ["a.txt", "b.txt", "c.txt", "d.txt"]
+    config = {"configurable": {"thread_id": "durable-artifact-chain"}}
+    saver = InMemorySaver()
+    with httpx.Client(transport=httpx.MockTransport(respond)) as client:
+        model = ChatOpenAI(model="gpt-4.1", api_key="test-key", http_client=client, use_responses_api=True, use_previous_response_id=True)
+        agent = create_agent(model, middleware=[DurableContextMiddleware(inject_tool_artifacts=True)], state_schema=ThreadState, checkpointer=saver)
+        entries = []
+        for turn, (handle, name) in enumerate(zip(handles, names, strict=True), start=1):
+            entries.append(artifact(handle, name))
+            agent.invoke({"messages": [HumanMessage(content=f"Turn {turn}")], "tool_artifacts": list(entries)}, config)
+
+    # Every continuation chains to the prior response instead of replaying the full
+    # history: reprojecting a stored full-list update into its delta is a stable
+    # rewrite the provider already holds, so it must not clear the response chain.
+    assert len(payloads) == len(handles)
+    for index in range(1, len(payloads)):
+        assert payloads[index]["previous_response_id"] == f"resp_{index}", index
+    # Each turn sends only the newly added handle; earlier handles stay in the chain.
+    for index in range(1, len(payloads)):
+        sent = json.dumps(payloads[index]["input"])
+        assert handles[index] in sent
+        assert handles[index - 1] not in sent
+
+
+def test_responses_api_replays_when_a_policy_change_alters_a_stored_delta():
+    payloads = []
+
+    def respond(request):
+        assert request.url.path == "/v1/responses"
+        payloads.append(json.loads(request.content))
+        turn = len(payloads)
+        return httpx.Response(
+            200,
+            json={
+                "id": f"resp_{turn}",
+                "object": "response",
+                "model": "gpt-4.1",
+                "created_at": 0,
+                "status": "completed",
+                "output": [{"type": "message", "id": f"msg_{turn}", "role": "assistant", "status": "completed", "content": [{"type": "output_text", "text": "Done", "annotations": []}]}],
+            },
+        )
+
+    def artifact(handle, name):
+        return {"handle": handle, "display_name": name, "artifact_type": "file", "tool_name": "write_file", "mime_type": "text/plain", "real_ref": f"/mnt/user-data/outputs/{name}"}
+
+    a = artifact("art_00000001", "a.txt")
+    b = artifact("art_00000002", "beta.person@example.test.txt")
+    c = artifact("art_00000003", "c.txt")
+    policy = PiiRedactionConfig(enabled=True, token_secret="synthetic-redaction-test-key")
+    config = {"configurable": {"thread_id": "durable-artifact-policy-chain"}}
+    saver = InMemorySaver()
+    with httpx.Client(transport=httpx.MockTransport(respond)) as client:
+        model = ChatOpenAI(model="gpt-4.1", api_key="test-key", http_client=client, use_responses_api=True, use_previous_response_id=True)
+        before = create_agent(model, middleware=[DurableContextMiddleware()], state_schema=ThreadState, checkpointer=saver)
+        before.invoke({"messages": [HumanMessage(content="Turn 1")], "tool_artifacts": [a]}, config)
+        before.invoke({"messages": [HumanMessage(content="Turn 2")], "tool_artifacts": [a, b]}, config)
+        after = create_agent(model, middleware=[DurableContextMiddleware(pii_redaction_config=policy)], state_schema=ThreadState, checkpointer=saver)
+        after.invoke({"messages": [HumanMessage(content="Turn 3")], "tool_artifacts": [a, b, c]}, config)
+
+    # The unchanged policy never broke the chain before the change...
+    assert payloads[1]["previous_response_id"] == "resp_1"
+    # ...but the resumed call repaints a stored delta under the new policy, so the
+    # stored bytes no longer match the provider's copy and the chain must drop.
+    replay = payloads[2]
+    assert "previous_response_id" not in replay
+    sent = json.dumps(replay["input"])
+    assert "beta.person@example.test" not in sent
+    assert redact_text(b["display_name"], policy) in sent
+
+
 @pytest.mark.parametrize("history_blocks", [False, True], ids=["text", "content-blocks"])
 def test_task_continuity_switch_filters_replayed_notes_without_rewriting_state(history_blocks):
     config = {"configurable": {"thread_id": f"task-notes-switch-{history_blocks}"}}

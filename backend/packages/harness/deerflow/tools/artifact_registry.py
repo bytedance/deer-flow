@@ -641,7 +641,10 @@ def render_artifact_registry_update(previous: str, current: str, *, max_chars: i
         return None
     if any(handle not in current_rows for handle in previous_rows):
         return None
-    if [handle for handle in current_rows if handle in previous_rows] != [handle for handle in previous_rows if handle in current_rows]:
+    # Every surviving previous handle is present in *current*, so the order of
+    # the surviving rows changed when *current* does not otherwise start with
+    # previous's rows in the same order.
+    if [handle for handle in current_rows if handle in previous_rows] != list(previous_rows):
         return None
     changed = [row for handle, row in current_rows.items() if previous_rows.get(handle) != row]
     if not changed:
