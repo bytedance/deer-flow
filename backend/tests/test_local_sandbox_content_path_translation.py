@@ -197,6 +197,21 @@ def test_download_file_leaves_non_utf8_binary_at_agent_path_identical(tmp_path):
     assert sandbox.download_file(virtual) == raw
 
 
+def test_agent_path_replaced_with_valid_utf8_is_returned_verbatim(tmp_path):
+    """A replacement at an agent-written path did not undergo translation (review P2)."""
+    sandbox = _sandbox(tmp_path)
+    virtual = "/mnt/user-data/workspace/run.sh"
+    sandbox.write_file(virtual, "#!/bin/sh\ncat /mnt/user-data/outputs/data.csv\n")
+    host = os.path.realpath(tmp_path).replace("\\", "/")
+    replacement = f"#!/bin/sh\ncat {host}/outputs/data.csv\n"
+    (tmp_path / "workspace" / "run.sh").write_text(replacement, encoding="utf-8")
+
+    # The current revision did not go through write_file's path translation, so
+    # neither route rewrites the host path back to a virtual one.
+    assert sandbox.read_file(virtual) == replacement
+    assert sandbox.download_file(virtual) == replacement.encode("utf-8")
+
+
 def test_download_file_does_not_reverse_resolve_non_agent_file(tmp_path):
     """User uploads and external output keep their bytes, matching read_file."""
     sandbox = _sandbox(tmp_path)

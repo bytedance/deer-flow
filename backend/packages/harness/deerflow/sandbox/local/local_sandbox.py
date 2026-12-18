@@ -534,9 +534,11 @@ class LocalSandbox(Sandbox):
         # startup error — instead of on the first command execution.
         _validate_extra_env(environment)
         self.environment: dict[str, str] = environment
-        # Track files written through write_file so read_file only
-        # reverse-resolves paths in agent-authored content.
-        self._agent_written_paths: set[str] = set()
+        # Track files written through write_file (path -> file revision) so
+        # read_file/download_file only reverse-resolves paths in the exact
+        # content this sandbox translated. A later external replacement at the
+        # same path has a different revision and is returned verbatim.
+        self._agent_written_paths: dict[str, tuple[int, int, int, int]] = {}
 
     # ``path_mappings`` is set once in ``__init__`` and never mutated, so the
     # sorted views and resolved roots below are stable for the sandbox's
@@ -780,13 +782,37 @@ class LocalSandbox(Sandbox):
 
         return result
 
+    @staticmethod
+    def _agent_written_revision(resolved_path: str) -> tuple[int, int, int, int] | None:
+        """Return the filesystem identity of the current file at ``resolved_path``."""
+        try:
+            st = os.stat(resolved_path)
+        except OSError:
+            return None
+        return (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns)
+
+    def _remember_agent_written_revision(self, resolved_path: str) -> None:
+        revision = self._agent_written_revision(resolved_path)
+        if revision is None:
+            self._agent_written_paths.pop(resolved_path, None)
+        else:
+            self._agent_written_paths[resolved_path] = revision
+
+    def _is_current_agent_written_revision(self, resolved_path: str) -> bool:
+        recorded = self._agent_written_paths.get(resolved_path)
+        if recorded is None:
+            return False
+        return self._agent_written_revision(resolved_path) == recorded
+
     def _reverse_resolve_agent_written_text(self, content: str, resolved_path: str) -> str:
         """Reverse-resolve host paths in text read from an agent-written file.
 
         Files the agent did not write keep their content verbatim: user uploads
-        and external tool output must never be rewritten (PR #1935).
+        and external tool output must never be rewritten (PR #1935). A file the
+        agent wrote but that was later replaced externally is also left alone:
+        its current revision did not undergo the sandbox's path translation.
         """
-        if resolved_path not in self._agent_written_paths:
+        if not self._is_current_agent_written_revision(resolved_path):
             return content
         return self._reverse_resolve_paths_in_output(content)
 
@@ -800,7 +826,7 @@ class LocalSandbox(Sandbox):
         bytes are not the text this sandbox translated. When no path changes,
         the original bytes object is returned unchanged as well.
         """
-        if resolved_path not in self._agent_written_paths:
+        if not self._is_current_agent_written_revision(resolved_path):
             return data
         try:
             content = data.decode("utf-8")
@@ -1477,10 +1503,10 @@ class LocalSandbox(Sandbox):
                     f.write(resolved_content)
             else:
                 _publish_file_revision(resolved_path, resolved_content)
-            # Track this path so read_file knows to reverse-resolve on read.
-            # Only agent-written files get reverse-resolved; user uploads and
-            # external tool output are left untouched.
-            self._agent_written_paths.add(resolved_path)
+            # Track this path's revision so read_file/download_file only
+            # reverse-resolve the exact content written here. User uploads,
+            # external tool output, and later replacements stay untouched.
+            self._remember_agent_written_revision(resolved_path)
         except OSError as e:
             # Re-raise with the original path for clearer error messages, hiding internal resolved paths
             raise type(e)(e.errno, e.strerror, path) from None
