@@ -2363,6 +2363,106 @@ def test_null_base_url_in_thinking_template_does_not_enable_responses_on_deepsee
     assert "base_url" not in captured
 
 
+@pytest.mark.parametrize(
+    "alias_kwargs",
+    [
+        {"when_thinking_disabled": {"base_url": None}},
+        {"base_url": ""},
+        {"openai_api_base": "   "},
+    ],
+    ids=["thinking_template_null_base_url", "empty_base_url", "whitespace_openai_api_base"],
+)
+def test_unset_alias_with_api_base_on_deepseek_emits_no_conflict_warning(monkeypatch, caplog, alias_kwargs):
+    """Unset (None/blank) base_url or openai_api_base alongside api_base must be popped without a conflict warning."""
+    import logging
+
+    from deerflow.models.patched_deepseek import PatchedChatDeepSeek
+
+    cfg = _make_app_config(
+        [
+            _make_model_with_extras(
+                "ds",
+                use="deerflow.models.patched_deepseek:PatchedChatDeepSeek",
+                api_base="https://api.moonshot.cn/v1",
+                **alias_kwargs,
+            )
+        ]
+    )
+    captured: dict = {}
+    _patch_factory(monkeypatch, cfg, model_class=_capturing_class(PatchedChatDeepSeek, captured))
+
+    with caplog.at_level(logging.WARNING, logger=factory_module.__name__):
+        factory_module.create_chat_model(name="ds", thinking_enabled=False)
+
+    assert captured.get("api_base") == "https://api.moonshot.cn/v1"
+    assert "base_url" not in captured
+    assert "openai_api_base" not in captured
+    assert not any("ignoring the alias" in rec.message for rec in caplog.records)
+
+
+@pytest.mark.parametrize(
+    "alias_kwargs",
+    [
+        {"when_thinking_disabled": {"api_base": None}},
+        {"api_base": ""},
+        {"api_base": "   "},
+    ],
+    ids=["thinking_template_null_api_base", "empty_api_base", "whitespace_api_base"],
+)
+def test_unset_api_base_with_base_url_on_chat_openai_emits_no_conflict_warning(monkeypatch, caplog, alias_kwargs):
+    """Unset (None/blank) api_base alongside base_url on ChatOpenAI must be popped without a conflict warning."""
+    import logging
+
+    from langchain_openai import ChatOpenAI
+
+    cfg = _make_app_config(
+        [
+            _make_model_with_extras(
+                "oai",
+                use="langchain_openai:ChatOpenAI",
+                base_url="https://proxy.example/v1",
+                **alias_kwargs,
+            )
+        ]
+    )
+    captured: dict = {}
+    _patch_factory(monkeypatch, cfg, model_class=_capturing_class(ChatOpenAI, captured))
+
+    with caplog.at_level(logging.WARNING, logger=factory_module.__name__):
+        factory_module.create_chat_model(name="oai", thinking_enabled=False)
+
+    assert captured.get("base_url") == "https://proxy.example/v1"
+    assert "api_base" not in captured
+    assert not any("ignoring 'api_base'" in rec.message for rec in caplog.records)
+
+
+def test_non_empty_api_base_with_base_url_on_chat_openai_still_warns(monkeypatch, caplog):
+    """A real non-empty api_base conflict alongside base_url on ChatOpenAI must still log a warning."""
+    import logging
+
+    from langchain_openai import ChatOpenAI
+
+    cfg = _make_app_config(
+        [
+            _make_model_with_extras(
+                "oai",
+                use="langchain_openai:ChatOpenAI",
+                base_url="https://proxy.example/v1",
+                api_base="https://ignored.example/v1",
+            )
+        ]
+    )
+    captured: dict = {}
+    _patch_factory(monkeypatch, cfg, model_class=_capturing_class(ChatOpenAI, captured))
+
+    with caplog.at_level(logging.WARNING, logger=factory_module.__name__):
+        factory_module.create_chat_model(name="oai")
+
+    assert captured.get("base_url") == "https://proxy.example/v1"
+    assert "api_base" not in captured
+    assert any("ignoring 'api_base'" in rec.message for rec in caplog.records)
+
+
 @pytest.mark.parametrize("alias_key", ["base_url", "openai_api_base"])
 def test_non_string_deepseek_endpoint_alias_still_fails_validation(monkeypatch, alias_key):
     """Malformed non-string base_url/openai_api_base must fail Pydantic validation instead of falling back to DEEPSEEK_API_BASE."""

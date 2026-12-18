@@ -349,7 +349,8 @@ def _normalize_openai_base_url(model_class: type, model_settings: dict) -> None:
         base_url = model_settings.pop("base_url", None)
         openai_api_base = model_settings.pop("openai_api_base", None)
         if "api_base" in model_settings:
-            logger.warning("Both 'api_base' and an endpoint alias (base_url/openai_api_base) were set; using 'api_base' and ignoring the alias.")
+            if not _is_unset_endpoint(base_url) or not _is_unset_endpoint(openai_api_base):
+                logger.warning("Both 'api_base' and an endpoint alias (base_url/openai_api_base) were set; using 'api_base' and ignoring the alias.")
             return
         # Match BaseChatOpenAI precedence (base_url wins over openai_api_base).
         # Only null or blank strings are treated as unset (preserving DEEPSEEK_API_BASE fallback);
@@ -365,8 +366,9 @@ def _normalize_openai_base_url(model_class: type, model_settings: dict) -> None:
         return
     if "base_url" in model_settings or "openai_api_base" in model_settings:
         # Canonical key already present; drop the alias to avoid a duplicate-intent kwarg.
-        model_settings.pop("api_base", None)
-        logger.warning("Both an endpoint key (base_url/openai_api_base) and 'api_base' were set; using the former and ignoring 'api_base'.")
+        api_base = model_settings.pop("api_base", None)
+        if not _is_unset_endpoint(api_base):
+            logger.warning("Both an endpoint key (base_url/openai_api_base) and 'api_base' were set; using the former and ignoring 'api_base'.")
         return
     model_settings["base_url"] = model_settings.pop("api_base")
     logger.debug("Normalized endpoint key 'api_base' -> 'base_url' for OpenAI-compatible client.")
