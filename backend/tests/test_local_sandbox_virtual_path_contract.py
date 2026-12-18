@@ -637,6 +637,15 @@ def test_local_sandbox_nested_readonly_mount_rejects_non_canonical_writes(tmp_pa
     assert sbx.read_file("/data/./protected/./readme.txt") == "from-ro"
     assert sbx.read_file("/data/sub/../protected/readme.txt") == "from-ro"
 
+    # Textual resolution (used for colon-truncated command/content paths) must
+    # resolve cross-mount ``..`` against the same nested read-only mount.
+    ro_root = os.path.realpath(str(host_ro))
+    rw_root = os.path.realpath(str(host_rw))
+    assert sbx._resolve_path_textually("/data/sub/../protected/cache") == f"{ro_root}/cache"
+    substituted_cmd = sbx._resolve_paths_in_command("cat /data/sub/../protected/cache:old.txt")
+    assert f"{ro_root}/cache:old.txt" in substituted_cmd
+    assert rw_root not in substituted_cmd
+
 
 def test_local_sandbox_dotdot_escape_from_mount_still_raises_eacces(tmp_path: Path):
     """Preserving ``..`` during prefix matching keeps mount-escape detection intact."""

@@ -689,21 +689,13 @@ class LocalSandbox(Sandbox):
             raise PermissionError(errno.EACCES, "Access denied: path escapes mounted directory", original_path)
         return ResolvedPath(resolved_path, mapping)
 
-    def _resolve_path_with_mapping(self, path: str) -> ResolvedPath:
-        """
-        Resolve container path to actual local path using mappings.
-
-        Args:
-            path: Path that might be a container path
-
-        Returns:
-            Resolved local path and the matched mapping, if any
-        """
+    def _resolve_effective_mapping(self, path: str) -> tuple[ResolvedPath, str] | None:
+        """Resolve ``path`` against the mount table, including cross-mount ``..`` re-resolution."""
         path_str = str(path)
 
         mapping_match = self._find_path_mapping(path_str)
         if mapping_match is None:
-            return ResolvedPath(path_str, None)
+            return None
 
         mapping, relative = mapping_match
         resolved = self._resolve_mapping_target(mapping, relative, path_str)
@@ -719,9 +711,25 @@ class LocalSandbox(Sandbox):
                 lexical = "/" + lexical.lstrip("/")
             normalized_match = self._find_path_mapping(lexical)
             if normalized_match is not None and normalized_match[0] != mapping:
-                return self._resolve_mapping_target(normalized_match[0], normalized_match[1], path_str)
+                re_mapping, re_relative = normalized_match
+                return self._resolve_mapping_target(re_mapping, re_relative, path_str), re_relative
 
-        return resolved
+        return resolved, relative
+
+    def _resolve_path_with_mapping(self, path: str) -> ResolvedPath:
+        """
+        Resolve container path to actual local path using mappings.
+
+        Args:
+            path: Path that might be a container path
+
+        Returns:
+            Resolved local path and the matched mapping, if any
+        """
+        effective = self._resolve_effective_mapping(path)
+        if effective is None:
+            return ResolvedPath(str(path), None)
+        return effective[0]
 
     def _resolve_path(self, path: str) -> str:
         return self._resolve_path_with_mapping(path).path
@@ -738,13 +746,14 @@ class LocalSandbox(Sandbox):
         """
         # The canonical resolution still runs so its containment check keeps
         # rejecting ``..`` escapes exactly like ``_resolve_path``; only its
-        # spelling is discarded.
-        self._resolve_path(path)
-        mapping_match = self._find_path_mapping(path)
-        if mapping_match is None:
+        # spelling is discarded, while reusing the authoritative mount match
+        # (including cross-mount ``..`` re-resolution).
+        effective = self._resolve_effective_mapping(path)
+        if effective is None:
             return path
-        mapping, relative = mapping_match
-        root = self._resolved_local_paths[mapping]
+        resolved, relative = effective
+        assert resolved.mapping is not None
+        root = self._resolved_local_paths[resolved.mapping]
         return f"{root}/{relative}" if relative else root
 
     def _is_resolved_path_read_only(self, resolved: ResolvedPath) -> bool:
