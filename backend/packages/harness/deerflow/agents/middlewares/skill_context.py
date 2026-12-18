@@ -14,6 +14,8 @@ from langchain_core.messages import AIMessage, AnyMessage, ToolMessage
 
 from deerflow.agents.thread_state import _SKILL_DESCRIPTION_MAX_CHARS, SkillEntry
 
+SKILL_CONTEXT_HEADING = "## Active skills (loaded earlier - re-read the file before applying its instructions)"
+
 _SKILL_FILE_NAME = "SKILL.md"
 # `\ufeff` is the UTF-8 byte-order mark a Windows-saved SKILL.md can carry. The loader and
 # validator already tolerate it (see `deerflow.skills.frontmatter._FRONTMATTER_RE`); without it
@@ -228,7 +230,7 @@ def render_skill_context(entries: list[SkillEntry]) -> str:
 
     return "\n".join(
         [
-            "## Active skills (loaded earlier - re-read the file before applying its instructions)",
+            SKILL_CONTEXT_HEADING,
             # Older blocks started the first bullet immediately after the heading
             # and could span lines. This blank marks the single-line format.
             "",
