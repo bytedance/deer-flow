@@ -44,7 +44,8 @@ import shutil
 import subprocess
 import tempfile
 import uuid
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
+from contextlib import contextmanager
 from datetime import UTC, datetime
 from itertools import product
 from pathlib import Path
@@ -646,31 +647,67 @@ def plan_claimed(spec: ExperimentSpec, tasks: list[TaskSpec], *, out: Path | Non
     return record
 
 
-def execution_code() -> dict[str, str]:
-    """Content and dependency pins for a separately confirmed execution."""
+def execution_code() -> dict[str, Any]:
+    """Content and dependency pins for a separately confirmed execution.
+
+    ``host`` holds one digest per part (``harness.HOST_PARTS``) so that a
+    refusal can name the part that drifted.
+    """
     return {
-        "host": harness.host_identity(),
+        "host": harness.host_parts(),
         "harness": _sha256_json(tree(BACKEND_DIR / "packages/harness/deerflow")),
         "dependencies": harness.dependencies(),
     }
 
 
+# What ``check_frozen_plan`` reports as drifted. The archive stores these names.
+FROZEN_DRIFTS = ("definition or selection", "environment", "script", "observer", "turn schedule", "task or evaluator", "source")
+
+
+@contextmanager
+def _drift(name: str) -> Iterator[None]:
+    """Tag a refusal of one check with what drifted; the message stays for a direct caller."""
+    try:
+        yield
+    except PlanRefused as error:
+        if error.drift is None:
+            error.drift = name
+        raise
+    except ValueError as error:
+        raise PlanRefused(str(error), drift=name) from error
+
+
 def check_frozen_plan(out: Path, record: ExperimentRecord, spec: ExperimentSpec, tasks: list[TaskSpec], *, live: bool) -> None:
-    """Refuse drift before claiming the run or starting a single worker."""
+    """Refuse drift before claiming the run or starting a single worker.
+
+    Every refusal is a ``PlanRefused`` whose ``drift`` is one of
+    ``FROZEN_DRIFTS``, except the plain ``ValueError`` of ``check_experiment``
+    that asks for ``live=True``.
+    """
     if not record.batch or not record.comparison or spec.model_dump(mode="json") != record.spec or list(record.tasks) != [t.id for t in tasks]:
-        raise PlanRefused("definition or selection drift")
-    check_experiment(spec, tasks, require_scripted=not live)
-    if (record.environment is not None or spec.environment is not None) and freeze_environment(spec) != record.environment:
-        raise PlanRefused("environment drift")
-    check_scripts(spec, tasks, SCRIPTS_DIR)
-    resolved = plan_evidence(spec, tasks)
-    if resolved != (record.evidence_plan or EvidencePlan()):
-        raise PlanRefused("observer drift")
+        raise PlanRefused("definition or selection drift", drift="definition or selection")
+    try:
+        check_experiment(spec, tasks, require_scripted=not live)
+    except ValueError as error:
+        if not isinstance(error, PlanRefused) and "pass live=True" in str(error):
+            raise
+        with _drift("definition or selection"):
+            raise
+    if record.environment is not None or spec.environment is not None:
+        with _drift("environment"):
+            if freeze_environment(spec) != record.environment:
+                raise PlanRefused("environment drift")
+    with _drift("script"):
+        check_scripts(spec, tasks, SCRIPTS_DIR)
+    with _drift("observer"):
+        if plan_evidence(spec, tasks) != (record.evidence_plan or EvidencePlan()):
+            raise PlanRefused("observer drift")
     for task in tasks:
         if record.turn_plans.get(task.id, []) != schedule(task):
-            raise PlanRefused("turn schedule drift")
+            raise PlanRefused("turn schedule drift", drift="turn schedule")
         if record.tasks[task.id] != TaskDigests(input=task_input_digest(task), grader=task_grader_digest(task)):
-            raise PlanRefused("task or evaluator drift")
+            raise PlanRefused("task or evaluator drift", drift="task or evaluator")
         if task.id in record.scripts and file_sha256(script_path(task, SCRIPTS_DIR)) != record.scripts[task.id]:
-            raise PlanRefused("script drift")
-    resolve_intervention(spec).verify(record, out)
+            raise PlanRefused("script drift", drift="script")
+    with _drift("source"):
+        resolve_intervention(spec).verify(record, out)

@@ -54,7 +54,16 @@ def is_task_id(value: Any) -> bool:
 
 
 class PlanRefused(ValueError):
-    """The experiment cannot run as written. The message says why."""
+    """The experiment cannot run as written. The message says why.
+
+    ``drift`` names, from a closed set, what a frozen plan no longer matches
+    (``plan.check_frozen_plan``). The archive keeps that name and never the
+    message, which can quote an input.
+    """
+
+    def __init__(self, message: str, *, drift: str | None = None):
+        super().__init__(message)
+        self.drift = drift
 
 
 class _Model(BaseModel):

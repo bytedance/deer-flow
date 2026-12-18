@@ -3499,6 +3499,130 @@ def test_archive_refuses_drift_before_any_trial(tmp_path: Path, monkeypatch, mut
     monkeypatch.setattr(process_module, "run_trial", lambda *a, **k: pytest.fail("drift reached a worker"))
     assert cli_main(["run", str(path), "--from-plan", str(design)]) == 2
     assert not list((root / "runs").iterdir())
+    reason = read_json(root / "index.json")["entries"][-1]["reason"]
+    expected = {"code": "code.host.runner, code.harness, code.dependencies drift", "definition": "definition drift", "staged": "recorded files changed"}
+    assert reason == expected[mutation]
+
+
+def _complete_trial(spec, task, arm, rep, *, order, out, planned_fingerprint, **kwargs):
+    directory = synthetic.write_trial(out, experiment=spec.name, task_id=task.id, arm=arm, rep=rep, order=order, fingerprint=planned_fingerprint, status="completed")
+    return TrialBundle(directory).record
+
+
+@pytest.mark.parametrize(
+    ("mutation", "drift"),
+    [
+        ("environments/unused-v1/profile.yaml", None),
+        ("docs/architecture.zh-CN.md", None),
+        ("tasks/unused-task/task.yaml", None),
+        ("experiments/unused.yaml", None),
+        ("README.md", None),
+        ("cli/commands.py", "code.host.runner"),
+        ("core/plan.py", "code.host.runner"),
+        ("runtime/worker.py", "code.host.runner"),
+        ("runtime/loaded-by-code.json", "code.host.runner"),
+        ("trial.py", "code.host.runner"),
+        ("gateway:app.py", "code.host.gateway"),
+    ],
+)
+def test_a_frozen_plan_survives_unused_data_and_names_drifted_code(tmp_path: Path, monkeypatch, benchmark_copy, mutation: str, drift: str | None):
+    _fake_assembly(monkeypatch)
+    benchmark, gateway = benchmark_copy
+    root = tmp_path / "archive"
+    assert cli_main(["plan", "smoke", "--archive", str(root), "--batch", "smoke"]) == 0
+    design = next((root / "designs").iterdir())
+    target = gateway / mutation.removeprefix("gateway:") if mutation.startswith("gateway:") else benchmark / mutation
+    target.parent.mkdir(parents=True, exist_ok=True)
+    with target.open("ab") as handle:
+        handle.write(b"\n# changed\n")
+    monkeypatch.setattr(process_module, "run_trial", _complete_trial if drift is None else lambda *a, **k: pytest.fail("drift reached a worker"))
+    exit_code = cli_main(["run", "smoke", "--from-plan", str(design)])
+    event = read_json(root / "index.json")["entries"][-1]
+    if drift is None:
+        assert (exit_code, event["status"], event["completed"]) == (0, "complete", 2)
+    else:
+        assert (exit_code, event["drift"], event["reason"]) == (2, [drift], f"{drift} drift")
+        assert not list((root / "runs").iterdir())
+
+
+def test_a_plan_event_written_before_the_host_had_parts_is_code_drift(tmp_path: Path, monkeypatch):
+    from scripts.benchmark.agent_tasks.core.materials import harness
+    from scripts.benchmark.agent_tasks.core.materials.git import tree
+
+    _fake_assembly(monkeypatch)
+    root = tmp_path / "archive"
+    current = plan_module.execution_code()
+    # The base commit hashed the whole benchmark into one host string.
+    old_host = harness._hash([tree(harness.GATEWAY), tree(harness.EXTENSION_API), tree(harness.ROOT)])
+    with monkeypatch.context() as scoped:
+        scoped.setattr(plan_module, "execution_code", lambda: current | {"host": old_host})
+        assert cli_main(["plan", "smoke", "--archive", str(root), "--batch", "smoke"]) == 0
+    design = next((root / "designs").iterdir())
+    assert read_json(root / "index.json")["entries"][-1]["code"]["host"] == old_host
+    monkeypatch.setattr(process_module, "run_trial", lambda *a, **k: pytest.fail("drift reached a worker"))
+    assert cli_main(["run", "smoke", "--from-plan", str(design)]) == 2
+    event = read_json(root / "index.json")["entries"][-1]
+    assert (event["status"], event["drift"], event["reason"]) == ("failed", ["code.host.runner"], "code.host.runner drift")
+
+
+def _frozen_drift(monkeypatch, name: str) -> None:
+    """Make exactly one check of ``check_frozen_plan`` see drift; a message carries a made-up secret."""
+
+    def refuse(*args, **kwargs):
+        raise ValueError("secret-drift-text")
+
+    if name == "definition or selection":
+        monkeypatch.setattr(plan_module, "check_experiment", lambda *a, **k: (_ for _ in ()).throw(PlanRefused("secret-drift-text")))
+    elif name == "environment":
+        frozen = plan_module.freeze_environment
+        monkeypatch.setattr(plan_module, "freeze_environment", lambda spec: frozen(spec).model_copy(update={"profile": "secret-drift-text"}))
+    elif name == "script":
+        monkeypatch.setattr(plan_module, "file_sha256", lambda path: "0" * 64)
+    elif name == "observer":
+        monkeypatch.setattr(plan_module, "plan_evidence", lambda spec, tasks: object())
+    elif name == "turn schedule":
+        monkeypatch.setattr(plan_module, "schedule", lambda task: ["secret-drift-text"])
+    elif name == "task or evaluator":
+        monkeypatch.setattr(plan_module, "task_input_digest", lambda task: "0" * 64)
+    else:
+        monkeypatch.setattr(plan_module, "resolve_intervention", lambda spec: SimpleNamespace(verify=refuse))
+
+
+@pytest.mark.parametrize("name", plan_module.FROZEN_DRIFTS)
+def test_each_frozen_plan_drift_reaches_the_archive_as_its_own_code(tmp_path: Path, monkeypatch, name: str):
+    _fake_assembly(monkeypatch)
+    root = tmp_path / "archive"
+    assert cli_main(["plan", "smoke", "--archive", str(root), "--batch", "smoke"]) == 0
+    design = next((root / "designs").iterdir())
+    _frozen_drift(monkeypatch, name)
+    monkeypatch.setattr(process_module, "run_trial", lambda *a, **k: pytest.fail("drift reached a worker"))
+    assert cli_main(["run", "smoke", "--from-plan", str(design), "--json"]) == 2
+    event = read_json(root / "index.json")["entries"][-1]
+    assert (event["drift"], event["reason"]) == ([name], f"{name} drift")
+    assert f"{name} drift" in (root / "index.md").read_text(encoding="utf-8")
+    assert not list((root / "runs").iterdir())
+    assert not any(b"secret-" in f.read_bytes() for f in root.rglob("*") if f.is_file())
+
+
+def test_a_validation_error_keeps_field_paths_and_types_but_no_value(tmp_path: Path, monkeypatch, capsys):
+    secret = "sk-made-up-0123456789abcdef"
+    data = yaml.safe_load(resolve_experiment("smoke").read_text(encoding="utf-8"))
+    data["trials"] = secret
+    data[secret] = secret
+    path = tmp_path / "leaky.yaml"
+    path.write_text(yaml.safe_dump(data), encoding="utf-8")
+    root = tmp_path / "archive"
+    assert cli_main(["pipeline", str(path), "--archive", str(root), "--batch", "smoke"]) == 2
+    terminal = capsys.readouterr()
+    event = read_json(root / "index.json")["entries"][0]
+    assert event["stage"] == "validate" and event["reason"].startswith("validate failed (ValidationError): ")
+    assert "trials int_parsing" in event["reason"] and "* extra_forbidden" in event["reason"]
+    directory = root / "events" / event["id"]
+    for text in (*(directory / name for name in ("event.json", "stdout", "stderr")), root / "index.json", root / "index.md"):
+        assert secret not in text.read_text(encoding="utf-8")
+    assert event["reason"] in (directory / "stderr").read_text(encoding="utf-8")
+    assert event["reason"] in (root / "index.md").read_text(encoding="utf-8")
+    assert secret not in terminal.out + terminal.err and event["reason"] in terminal.err
 
 
 def test_archive_validation_plan_failures_are_private_and_skip_all_dependants(tmp_path: Path, monkeypatch):

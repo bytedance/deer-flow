@@ -6,17 +6,20 @@ import hashlib
 import json
 import re
 import shutil
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+from pydantic import ValidationError
+
 from . import grade, plan, report, run
 from .bundle import EXPERIMENT_FILE, file_sha256, iter_trials, new_execution_id, read_experiment, read_json, write_json, write_text_atomic
 from .checks import validate_task
 from .materials.git import tree
-from .spec import ROOT, load_experiment, load_tasks, resolve_experiment, stage_task
+from .materials.harness import HOST_PARTS
+from .spec import ROOT, PlanRefused, load_experiment, load_tasks, resolve_experiment, stage_task
 from .summary import summarize_run
 
 VERSION = "agent-task-archive.v1"
@@ -52,6 +55,59 @@ def _load(name: str):
     path = resolve_experiment(name)
     spec = load_experiment(path)
     return path, spec, load_tasks(spec.tasks)
+
+
+# A pydantic location part that may be shown: a field name or a list index.
+_PATH_PART = re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,63}|[0-9]{1,6}")
+_MAX_ERRORS = 8
+
+
+def code_drift(frozen: Any, current: Mapping[str, Any]) -> list[str]:
+    """The parts of ``plan.execution_code()`` that differ from a frozen value.
+
+    The names are ``code.host.<part>`` for ``harness.HOST_PARTS``,
+    ``code.harness`` and ``code.dependencies``. With ``definition`` and
+    ``plan.FROZEN_DRIFTS`` they are the closed set a refusal may name.
+
+    A plan event written before the host had parts holds one host string. Its
+    gateway and extension-API parts cannot be compared, and the runner code
+    that computes the identity has changed since, so it is runner drift.
+    """
+    frozen = frozen if isinstance(frozen, Mapping) else {}
+    old, new = frozen.get("host"), current.get("host")
+    drifted = []
+    if isinstance(old, Mapping) and isinstance(new, Mapping) and set(old) == set(new) == set(HOST_PARTS):
+        drifted += [f"code.host.{part}" for part in HOST_PARTS if old[part] != new[part]]
+    elif old != new:
+        drifted.append("code.host.runner")
+    return drifted + [f"code.{key}" for key in ("harness", "dependencies") if frozen.get(key) != current.get(key)]
+
+
+def _drift(names: list[str]) -> Refusal:
+    return Refusal(f"{', '.join(names)} drift")
+
+
+def _validation_detail(error: ValidationError) -> str:
+    """Field paths and error types only. A value, a message or a key that is no identifier stays out."""
+    items = []
+    for item in error.errors(include_url=False, include_context=False, include_input=False):
+        path = ".".join(str(part) if _PATH_PART.fullmatch(str(part)) else "*" for part in item.get("loc", ())) or "*"
+        kind = item.get("type", "")
+        items.append(f"{path} {kind if _PATH_PART.fullmatch(kind) else '*'}")
+    shown = items[:_MAX_ERRORS]
+    if len(items) > len(shown):
+        shown.append(f"and {len(items) - len(shown)} more")
+    return "; ".join(shown)
+
+
+def _reason(stage: str, error: Exception) -> str:
+    if isinstance(error, Refusal):
+        return str(error)
+    # Free text can contain the entire input, including credentials: keep the class only.
+    reason = f"{stage} failed ({type(error).__name__})"
+    if isinstance(error, ValidationError):
+        reason += f": {_validation_detail(error)}"
+    return reason
 
 
 def _identifier(value: str) -> str:
@@ -146,9 +202,7 @@ class Archive:
         except KeyboardInterrupt:
             event.update(status="interrupted", exit=130, reason="interrupted by operator")
         except Exception as error:
-            # A parse error can contain the entire input, including credentials.
-            message = str(error) if isinstance(error, Refusal) else f"{stage} failed ({type(error).__name__})"
-            event.update(status="failed", exit=2 if isinstance(error, ValueError) else 1, reason=message)
+            event.update(status="failed", exit=2 if isinstance(error, ValueError) else 1, reason=_reason(stage, error))
         event["ended"] = _now()
         write_text_atomic(directory / "stdout", json.dumps(event, sort_keys=True) + "\n" if action else "")
         write_text_atomic(directory / "stderr", event["reason"] + "\n" if event.get("reason") else "")
@@ -175,8 +229,9 @@ class Archive:
         result = read_experiment(design)
         if result is None:
             raise Refusal("plan did not produce an experiment")
-        if source != file_sha256(path) or code != plan.execution_code():
-            raise Refusal("definition or code changed during planning")
+        changed = (["definition"] if source != file_sha256(path) else []) + code_drift(code, plan.execution_code())
+        if changed:
+            raise Refusal(f"{', '.join(changed)} changed during planning")
         result.batch = event["batch"]
         write_json(design / EXPERIMENT_FILE, result)
         event.update(experiment=spec.name, design=event["id"], execution_id=result.execution_id, definition_sha256=source, code=code, sha256=_fingerprint(design), planned=len(tasks) * 2 * spec.trials)
@@ -198,17 +253,24 @@ class Archive:
             raise Refusal("this design has already been executed")
         _require_same(design, frozen["sha256"])
         path, spec, tasks = _load(name)
-        if file_sha256(path) != frozen["definition_sha256"] or plan.execution_code() != frozen["code"]:
-            raise Refusal("definition or code drift")
+        drifted = (["definition"] if file_sha256(path) != frozen["definition_sha256"] else []) + code_drift(frozen.get("code"), plan.execution_code())
+        if drifted:
+            event["drift"] = drifted
+            raise _drift(drifted)
         frozen_plan = read_experiment(design)
         if not frozen_plan or frozen_plan.execution_id != frozen["execution_id"] or frozen_plan.batch != frozen["batch"]:
             raise Refusal("execution identity mismatch")
         try:
             plan.check_frozen_plan(design, frozen_plan, spec, tasks, live=live)
+        except PlanRefused as error:
+            if error.drift not in plan.FROZEN_DRIFTS:
+                raise Refusal("frozen plan check failed") from None
+            event["drift"] = [error.drift]
+            raise _drift([error.drift]) from None
         except ValueError as error:
             if "pass live=True" in str(error):
                 raise Refusal("a provider call needs explicit --live") from None
-            raise Refusal("task, script, observer or source validation failed") from None
+            raise Refusal("frozen plan check failed") from None
         shutil.copytree(design, dest, symlinks=True)
         _require_same(dest, frozen["sha256"])
         event.update(execution_id=frozen_plan.execution_id)

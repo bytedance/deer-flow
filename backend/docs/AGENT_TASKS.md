@@ -259,7 +259,16 @@ is every file in `cli/`, `core/` and `runtime/` except bytecode, and the
 top-level `*.py` files of the benchmark. Tasks, experiments, environment
 profiles, scripts, `docs/` and the README are bound by their own digests,
 so a file that the plan does not use can be added or edited without a new
-plan.
+plan. A refused run names what drifted in the event's `drift` list and in
+its reason, for example `code.host.runner drift` or `environment drift`.
+The names are `definition`, `code.host.gateway`, `code.host.extension_api`,
+`code.host.runner`, `code.harness`, `code.dependencies`, `definition or
+selection`, `environment`, `script`, `observer`, `turn schedule`, `task or
+evaluator` and `source`. A plan frozen by a version without host parts is
+refused as `code.host.runner drift`. Other failures record the exception
+class only. A validation error adds its field paths and error types; a path
+part that is not an identifier or an index is shown as `*`, and values and
+messages are never recorded.
 
 Run Grade again with the same explicit Run path to create a new version.
 Use `--tasks DIR` for a reviewed grader correction. The archive retains
