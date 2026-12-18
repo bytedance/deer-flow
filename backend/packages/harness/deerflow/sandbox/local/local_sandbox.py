@@ -780,6 +780,37 @@ class LocalSandbox(Sandbox):
 
         return result
 
+    def _reverse_resolve_agent_written_text(self, content: str, resolved_path: str) -> str:
+        """Reverse-resolve host paths in text read from an agent-written file.
+
+        Files the agent did not write keep their content verbatim: user uploads
+        and external tool output must never be rewritten (PR #1935).
+        """
+        if resolved_path not in self._agent_written_paths:
+            return content
+        return self._reverse_resolve_paths_in_output(content)
+
+    def _reverse_resolve_agent_written_bytes(self, data: bytes, resolved_path: str) -> bytes:
+        """Reverse-resolve host paths in bytes returned for an agent-written file.
+
+        ``read_file`` and ``download_file`` both go through this helper so the
+        model sees the same virtual paths whichever route it reads through.
+        Bytes that do not decode as UTF-8 are returned untouched: a binary
+        artifact must download byte-identical, and a failed decode means the
+        bytes are not the text this sandbox translated. When no path changes,
+        the original bytes object is returned unchanged as well.
+        """
+        if resolved_path not in self._agent_written_paths:
+            return data
+        try:
+            content = data.decode("utf-8")
+        except UnicodeDecodeError:
+            return data
+        restored = self._reverse_resolve_paths_in_output(content)
+        if restored == content:
+            return data
+        return restored.encode("utf-8")
+
     def _resolve_paths_in_command(self, command: str, *, shell: str | None = None) -> str:
         """
         Resolve container paths to local paths in a command string.
@@ -1383,18 +1414,12 @@ class LocalSandbox(Sandbox):
                         line_number += 1
                     # A short slice may end before the bytes appended by a writer.
                     check_size(os.fstat(f.fileno()).st_size)
-                    content = "\n".join(selected)
+                    content = self._reverse_resolve_agent_written_text("\n".join(selected), resolved_path)
                 else:
                     data = f.read(limit + 1)
                     check_size(len(data))
                     # Full reads preserve stored line endings for str_replace.
-                    content = data.decode("utf-8")
-            # Only reverse-resolve paths in files that were previously written
-            # by write_file (agent-authored content). User-uploaded files,
-            # external tool output, and other non-agent content should not be
-            # silently rewritten — see discussion on PR #1935.
-            if resolved_path in self._agent_written_paths:
-                content = self._reverse_resolve_paths_in_output(content)
+                    content = self._reverse_resolve_agent_written_bytes(data, resolved_path).decode("utf-8")
             return content
         except OSError as e:
             # Re-raise with the original path for clearer error messages, hiding internal resolved paths
@@ -1418,7 +1443,16 @@ class LocalSandbox(Sandbox):
                 data = f.read(max_download_size + 1)
             if len(data) > max_download_size:
                 raise OSError(errno.EFBIG, f"File exceeds maximum download size of {max_download_size} bytes", path)
-            return data
+            # Mirror read_file for agent-written files: restore the virtual
+            # paths the agent originally wrote instead of leaking host paths
+            # in the downloaded bytes (issue #8259). Non-agent files and
+            # non-UTF-8 content pass through untouched.
+            restored = self._reverse_resolve_agent_written_bytes(data, resolved_path)
+            # A short host path can stand in for a longer virtual path, so the
+            # caller's byte ceiling applies to the bytes actually returned.
+            if len(restored) > max_download_size:
+                raise OSError(errno.EFBIG, f"File exceeds maximum download size of {max_download_size} bytes", path)
+            return restored
         except OSError as e:
             # Re-raise with the original path for clearer error messages, hiding internal resolved paths
             raise type(e)(e.errno, e.strerror, path) from None

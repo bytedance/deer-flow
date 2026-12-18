@@ -11,6 +11,7 @@ stored verbatim; code files keep the translation.
 from __future__ import annotations
 
 import builtins
+import errno
 import os
 import shutil
 import threading
@@ -162,6 +163,83 @@ def test_append_does_not_read_the_destination_before_classifying(tmp_path, monke
     sandbox.write_file(virtual, "print('appended')\n", append=True)
 
     assert (tmp_path / "outputs" / "events.py").read_text(encoding="utf-8") == "print('ready')\nprint('appended')\n"
+
+
+def test_download_file_reverse_resolves_agent_written_script_like_read_file(tmp_path):
+    """Issue #8259 — download_file mirrors read_file for agent-written scripts."""
+    sandbox = _sandbox(tmp_path)
+    virtual = "/mnt/user-data/workspace/run.sh"
+    content = "#!/bin/sh\ncat /mnt/user-data/outputs/data.csv\n"
+    sandbox.write_file(virtual, content)
+
+    # Pin the bug: write_file stores the host path so the script can run, and
+    # read_file restores the virtual spelling while download_file used to leak it.
+    stored = (tmp_path / "workspace" / "run.sh").read_text(encoding="utf-8")
+    assert os.path.realpath(tmp_path).replace("\\", "/") in stored
+    assert "/mnt/user-data" not in stored
+
+    read_back = sandbox.read_file(virtual)
+    downloaded = sandbox.download_file(virtual)
+
+    assert read_back == content
+    assert downloaded == content.encode("utf-8")
+    assert os.path.realpath(tmp_path).encode() not in downloaded
+
+
+def test_download_file_leaves_non_utf8_binary_at_agent_path_identical(tmp_path):
+    """A tracked path can hold binary data; failed UTF-8 decoding means no rewrite."""
+    sandbox = _sandbox(tmp_path)
+    virtual = "/mnt/user-data/workspace/plot.png"
+    sandbox.write_file(virtual, "placeholder\n")
+    raw = b"\x89PNG\r\n\x1a\n" + os.path.realpath(tmp_path).encode("utf-8") + b"\x00\xff\xfe"
+    (tmp_path / "workspace" / "plot.png").write_bytes(raw)
+
+    assert sandbox.download_file(virtual) == raw
+
+
+def test_download_file_does_not_reverse_resolve_non_agent_file(tmp_path):
+    """User uploads and external output keep their bytes, matching read_file."""
+    sandbox = _sandbox(tmp_path)
+    virtual = "/mnt/user-data/outputs/config.yml"
+    raw = f"output_dir: {os.path.realpath(tmp_path)}/outputs\n".encode()
+    (tmp_path / "outputs" / "config.yml").write_bytes(raw)
+
+    assert sandbox.download_file(virtual) == raw
+
+
+def test_download_file_keeps_max_bytes_and_efbig_semantics(tmp_path):
+    """The existing byte ceiling still accepts an exact fit and rejects one over."""
+    sandbox = _sandbox(tmp_path)
+    virtual = "/mnt/user-data/outputs/report.txt"
+    sandbox.write_file(virtual, "x" * 16)
+
+    assert sandbox.download_file(virtual, max_bytes=16) == b"x" * 16
+    with pytest.raises(OSError) as raised:
+        sandbox.download_file(virtual, max_bytes=15)
+    assert raised.value.errno == errno.EFBIG
+    assert raised.value.filename == virtual
+
+
+def test_download_file_max_bytes_applies_to_restored_bytes(tmp_path):
+    """A longer virtual prefix can expand the payload past the caller's ceiling."""
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    virtual_prefix = "/mnt/user-data/" + "very-long-virtual-prefix" * 8
+    sandbox = LocalSandbox(
+        "test",
+        path_mappings=[PathMapping(container_path=virtual_prefix, local_path=str(workspace))],
+    )
+    virtual = f"{virtual_prefix}/run.sh"
+    sandbox.write_file(virtual, f"#!/bin/sh\ncat {virtual_prefix}/data.csv\n")
+
+    stored_size = (workspace / "run.sh").stat().st_size
+    restored_content = sandbox.read_file(virtual).encode("utf-8")
+    assert len(restored_content) > stored_size
+    assert sandbox.download_file(virtual, max_bytes=len(restored_content)) == restored_content
+
+    with pytest.raises(OSError) as raised:
+        sandbox.download_file(virtual, max_bytes=stored_size)
+    assert raised.value.errno == errno.EFBIG
 
 
 @pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="named pipes are a POSIX primitive")
