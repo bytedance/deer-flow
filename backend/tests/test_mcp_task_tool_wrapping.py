@@ -250,7 +250,8 @@ async def test_durable_submit_requires_owner_only_for_user_scoped_http(transport
         drivers.register(ORDINARY_MCP_TASK_DRIVER, OrdinaryMcpTaskDriver(McpTaskToolCaller(config)))
         service = McpTaskService(repository=repo, drivers=drivers, poll_interval_seconds=1, lease_seconds=120, max_concurrent_polls=3)
         monkeypatch.setattr("deerflow.mcp.tasks.runtime._submitter", service)
-        graph = tool_graph(await get_mcp_tools(config))
+        discovered = await get_mcp_tools(config)
+        graph = tool_graph(discovered)
         expected_rows = {}
         expected_calls = []
         owners = [None, "default", "alice", None]
@@ -300,7 +301,7 @@ async def test_durable_submit_requires_owner_only_for_user_scoped_http(transport
         if requires_owner:
             from langchain_core.runnables import RunnableLambda
 
-            from deerflow.runtime.user_context import bind_authenticated_user, get_authenticated_user_id
+            from deerflow.runtime.user_context import bind_authenticated_user, get_authenticated_user_id, get_current_user, reset_current_user, set_current_user
 
             expected_polls = sorted((remote, users.get(owner, static)) for owner, _, _, _, remote in expected_rows.values())
             await service.run_once(now=datetime.now(UTC) + timedelta(seconds=2))
@@ -320,6 +321,24 @@ async def test_durable_submit_requires_owner_only_for_user_scoped_http(transport
             for task_id, (owner, thread_id, incarnation, _, _) in expected_rows.items():
                 saved = await repo.get(task_id, user_id=owner, thread_id=thread_id, thread_incarnation=incarnation)
                 assert saved["status"] == "working"
+
+            # An explicit tool runtime also works outside an ambient LangGraph run.
+            # The inline request and the stored handle must agree on the caller.
+            submit = next(tool for tool in discovered if tool.name == "tickets_submit_job")
+            thread = await threads.create("direct", user_id="alice")
+            context = {"user_id": "alice", "thread_id": "direct", "thread_incarnation": thread["incarnation"]}
+            for host in ("alice", "default"):
+                runtime = SimpleNamespace(context=context, config={}, tool_call_id=f"direct-{host}")
+                user = SimpleNamespace(id=host)
+                token = set_current_user(user)
+                try:
+                    handle = await submit.coroutine(deerflow_runtime=runtime)
+                    assert get_current_user() is user
+                finally:
+                    reset_current_user(token)
+                saved = await repo.get(handle["task_id"], **context)
+                assert saved["remote_task_id"] == f"remote-{len(calls)}"
+                assert calls[-1] == ("submit_job", users["alice"])
     finally:
         await get_session_pool().close_all()
         await close_engine()
@@ -398,13 +417,14 @@ async def test_durable_stdio_keeps_the_callers_session_on_one_thread(tmp_path, m
         monkeypatch.setattr("deerflow.mcp.tasks.runtime._submitter", service)
         graph = tool_graph([*await get_mcp_tools(config), list_background_tasks, cancel_background_task])
 
-        async def invoke(owner, tool, **args):
+        async def invoke(owner, tool, *, incarnation=thread["incarnation"], **args):
             message = AIMessage(content="", tool_calls=[{"name": tool, "args": args, "id": f"{owner}-{tool}", "type": "tool_call"}])
-            result = await graph.ainvoke({"messages": [message]}, context={**storage, "user_id": owner})
+            result = await graph.ainvoke({"messages": [message]}, context={**storage, "user_id": owner, "thread_incarnation": incarnation})
             return result["messages"][-1].content
 
         await invoke("default", "reports_select_workspace", workspace="named")
         await invoke(None, "reports_select_workspace", workspace="guest")
+        await invoke(None, "reports_select_workspace", incarnation="other", workspace="other-generation")
         ids = [json.loads(await invoke(owner, "reports_submit_report"))["task_id"] for owner in (None, "default")]
         expected = [("job-0", "guest"), ("job-1", "named")]
         assert calls == [("submit_report", *pair) for pair in expected]

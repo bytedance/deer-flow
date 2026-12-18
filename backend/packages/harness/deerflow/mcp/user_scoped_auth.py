@@ -170,8 +170,8 @@ def build_user_scoped_auth_interceptor(extensions_config: ExtensionsConfig) -> A
         if user_auth is None:
             return await handler(request)
 
-        # Poll and cancel belong to the persisted owner even if another
-        # runnable drives the worker. Only live calls consult the runtime.
+        # Durable calls supply the owner captured at submission. Only
+        # ordinary tool calls need to resolve it from the runtime here.
         user_id = task_owner
         if user_id is None:
             runtime = getattr(request, "runtime", None)

@@ -206,7 +206,8 @@ class McpTaskToolCaller:
         if server_config is None:
             raise McpTaskConnectionUnavailableError(f"MCP task server {server_name!r} is missing or disabled in the startup configuration")
         # A restart can replace a static connection with a user-mapped one.
-        if user_id is None and (get_http_user_auth(server_config) is not None or server_config.agent_auth or server_config.uses_user_scoped_stdio_auth):
+        user_auth = get_http_user_auth(server_config)
+        if user_id is None and (user_auth is not None or server_config.agent_auth or server_config.uses_user_scoped_stdio_auth):
             raise McpTaskConnectionUnavailableError("Anonymous MCP tasks cannot use owner credentials")
         connection = build_server_params(server_name, server_config)
         transport = connection.get("transport", "stdio")
@@ -284,9 +285,10 @@ class McpTaskToolCaller:
                 connection.get("headers") or {},
                 {"Authorization": authorization},
             )
-        # Agent/user-auth background calls need the persisted owner's identity.
-        # Leave other custom-interceptor contexts unchanged.
-        user_auth = server_config.user_auth
+        # The wrapper has already resolved the execution owner. A direct
+        # submit may have no ambient graph runtime, or a different host user.
+        if user_auth is not None and self._user_auth is not None:
+            interceptors = [partial(item, task_owner=user_id) if item is self._user_auth else item for item in interceptors]
         return await self._invoke(
             session=None,
             pool=None,
@@ -295,7 +297,7 @@ class McpTaskToolCaller:
             server_name=server_name,
             tool_name=tool_name,
             arguments=arguments,
-            background_user_id=user_id if is_background_call and (server_config.agent_auth or (user_auth is not None and user_auth.enabled)) else None,
+            background_user_id=user_id if is_background_call and (server_config.agent_auth or user_auth is not None) else None,
             timeout_seconds=server_config.tool_call_timeout,
             session_init_timeout_seconds=server_config.session_init_timeout,
             persistent_session=False,
@@ -395,8 +397,6 @@ class McpTaskToolCaller:
 
         handler = execute
         for interceptor in reversed(interceptors):
-            if interceptor is self._user_auth and background_user_id is not None:
-                interceptor = partial(interceptor, task_owner=background_user_id)
             inner = handler
 
             async def wrapped(request: Any, _interceptor: Any = interceptor, _inner: Any = inner) -> Any:

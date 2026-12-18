@@ -580,9 +580,11 @@ Upgrade all workers together before accepting anonymous tasks.
 When `user_auth` is enabled on an HTTP/SSE server, submitting a durable
 task requires an identified caller, even with `on_missing: "passthrough"`.
 DeerFlow rejects anonymous submissions before contacting the remote tool.
-Background status and cancellation calls use the persisted task owner's
-configured credential, including after a Gateway restart. Driving a worker
-from another request does not transfer that request's authentication.
+Submission uses the execution owner's mapping even when a different host
+user invokes the tool with an explicit runtime. Background status and
+cancellation use that same owner's configured credential, including after
+a Gateway restart. Driving a worker from another request does not transfer
+that request's authentication.
 Only the user ID is carried from the task record; no request credential is stored.
 An unmapped owner remains denied unless `user_auth.on_missing` is `passthrough`.
 Request-scoped secrets from a particular Agent run are not durable task

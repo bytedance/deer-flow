@@ -195,8 +195,8 @@ async def test_static_stdio_sessions_separate_anonymous_and_default(discovery_se
     graph = tool_graph(await get_mcp_tools(config))
     discovery_session.opened.clear()
 
-    async def invoke(owner, thread_id="shared"):
-        context = {"user_id": owner, "thread_id": thread_id, "thread_incarnation": incarnation}
+    async def invoke(owner, thread_id="shared", generation=incarnation):
+        context = {"user_id": owner, "thread_id": thread_id, "thread_incarnation": generation}
         result = await graph.ainvoke(_call("shared_search"), context=context)
         assert result["messages"][-1].status == "success"
         return discovery_session.callers[-1]
@@ -208,11 +208,18 @@ async def test_static_stdio_sessions_separate_anonymous_and_default(discovery_se
         first, named, last = discovery_session.callers
         assert first is last and first is not named
 
+        # Recreating the thread must not expose either caller's previous session.
+        recreated = await invoke(None, generation="two")
+        assert recreated not in (first, named)
+        assert await invoke(None) is first
+        assert await invoke(None, generation="two") is recreated
+
         # Deletion knows the storage bucket, not which callers used the thread.
         neighbor = await invoke(None, "other")
         await get_session_pool().close_thread_scope(user_id="default", thread_id="shared")
         for owner in (None, "default"):
             assert await invoke(owner) not in (first, named, neighbor)
+        assert await invoke(None, generation="two") is not recreated
         assert await invoke(None, "other") is neighbor
     finally:
         await get_session_pool().close_all()
