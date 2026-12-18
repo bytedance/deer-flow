@@ -29,6 +29,7 @@ rs.mock("sonner", () => ({
 }));
 
 rs.mock("@/core/api", () => ({
+  cancelChatRun: clientMockState.cancel,
   getAPIClient: () => ({
     runs: {
       cancel: clientMockState.cancel,
@@ -82,6 +83,7 @@ async function flushFrames() {
 
 function renderThread(
   onFinish?: Parameters<typeof useThreadStream>[0]["onFinish"],
+  onStart?: Parameters<typeof useThreadStream>[0]["onStart"],
 ) {
   const queryClient = new QueryClient({
     defaultOptions: { queries: { retry: false } },
@@ -92,6 +94,7 @@ function renderThread(
         context: DEFAULT_LOCAL_SETTINGS.context,
         threadId: "thread-1",
         onFinish,
+        onStart,
       }),
     { wrapper: createWrapper(queryClient) },
   );
@@ -106,7 +109,7 @@ beforeEach(() => {
   clientMockState.joinStream.mockReset();
   clientMockState.stream.mockReset();
   clientMockState.cancel.mockReset();
-  clientMockState.cancel.mockResolvedValue(undefined);
+  clientMockState.cancel.mockResolvedValue(202);
   clientMockState.getHistory.mockReset();
   clientMockState.getHistory.mockResolvedValue([]);
   toastMockState.error.mockReset();
@@ -283,7 +286,7 @@ test("an early stop cancels the submitted run once and allows the next send afte
     expect(clientMockState.cancel).toHaveBeenCalledWith(
       "thread-1",
       "run-current",
-      true,
+      undefined,
     );
     expect(chat.result.current.thread.isLoading).toBe(true);
     await act(async () => {
@@ -321,3 +324,110 @@ test("an early stop cancels the submitted run once and allows the next send afte
     chat.unmount();
   }
 });
+
+test("an early Stop still cancels its run after leaving the chat", async () => {
+  clientMockState.listRuns.mockResolvedValue([]);
+  const receipt = streamGate();
+  clientMockState.stream.mockImplementationOnce(async function* (
+    threadId: string,
+    _assistant: string,
+    options: {
+      signal: AbortSignal;
+      onRunCreated: (meta: { thread_id: string; run_id: string }) => void;
+    },
+  ) {
+    await receipt.promise;
+    options.signal.throwIfAborted();
+    options.onRunCreated({ thread_id: threadId, run_id: "run-left" });
+    options.signal.throwIfAborted();
+    yield { event: "values", data: { messages: [] } };
+  });
+  const onStart = rs.fn();
+  const chat = renderThread(undefined, onStart);
+  try {
+    await act(async () => {
+      await chat.result.current.sendMessage("thread-1", {
+        files: [],
+        text: "Stop and leave",
+      });
+    });
+    await flushFrames();
+    expect(chat.result.current.thread.isLoading).toBe(true);
+    await act(async () => {
+      await chat.result.current.thread.stop();
+    });
+    chat.unmount();
+    act(receipt.resolve);
+    await flushFrames();
+    expect(clientMockState.cancel).toHaveBeenCalledWith(
+      "thread-1",
+      "run-left",
+      undefined,
+    );
+    expect(onStart).not.toHaveBeenCalled();
+    expect(window.sessionStorage.getItem("lg:stream:thread-1")).toBeNull();
+  } finally {
+    receipt.resolve();
+    chat.unmount();
+  }
+});
+
+test.each([202, 204])(
+  "early Stop handles cancel HTTP %i while the stream is open",
+  async (status) => {
+    clientMockState.listRuns.mockResolvedValue([]);
+    const receipt = streamGate();
+    const terminal = streamGate();
+    clientMockState.cancel.mockResolvedValueOnce(status);
+    clientMockState.stream.mockImplementationOnce(async function* (
+      threadId: string,
+      _assistant: string,
+      options: {
+        signal: AbortSignal;
+        onRunCreated: (meta: { thread_id: string; run_id: string }) => void;
+      },
+    ) {
+      await receipt.promise;
+      options.signal.throwIfAborted();
+      options.onRunCreated({ thread_id: threadId, run_id: "run-early" });
+      await Promise.race([
+        terminal.promise,
+        new Promise<void>((_, reject) => {
+          options.signal.addEventListener(
+            "abort",
+            () => reject(new DOMException("Stopped", "AbortError")),
+            { once: true },
+          );
+        }),
+      ]);
+    });
+    const chat = renderThread();
+    try {
+      await act(async () => {
+        await chat.result.current.sendMessage("thread-1", {
+          files: [],
+          text: "First",
+        });
+      });
+      await flushFrames();
+      expect(chat.result.current.thread.isLoading).toBe(true);
+      await act(async () => {
+        await chat.result.current.thread.stop();
+      });
+      act(receipt.resolve);
+      await flushFrames();
+      expect(clientMockState.cancel).toHaveBeenCalledTimes(1);
+      expect(chat.result.current.thread.isLoading).toBe(status === 202);
+      if (status === 204) {
+        expect(window.sessionStorage.getItem("lg:stream:thread-1")).toBeNull();
+      }
+      act(terminal.resolve);
+      await flushFrames();
+      expect(chat.result.current.thread.isLoading).toBe(false);
+    } finally {
+      receipt.resolve();
+      terminal.resolve();
+      chat.unmount();
+    }
+  },
+);

@@ -14,7 +14,12 @@ import {
 } from "../threads/static-demo";
 import type { AgentThreadState } from "../threads/types";
 
-import { isStateChangingMethod, readCsrfCookie } from "./fetcher";
+import { parseGatewayApiError } from "./errors";
+import {
+  fetch as gatewayFetch,
+  isStateChangingMethod,
+  readCsrfCookie,
+} from "./fetcher";
 import { forceChatRunStreamOptions } from "./stream-mode";
 
 /**
@@ -291,6 +296,28 @@ export function isInactiveRunStreamError(error: unknown): boolean {
  */
 export function isRunNotCancellableError(error: unknown): boolean {
   return isRunConflictError(error, "is not cancellable");
+}
+
+// The SDK discards the status of both 202 (accepted) and 204 (finished).
+export async function cancelChatRun(
+  threadId: string,
+  runId: string,
+  isMock?: boolean,
+): Promise<202 | 204> {
+  const base = getLangGraphBaseURL(isMock).replace(/\/$/, "");
+  const response = await gatewayFetch(
+    `${base}/threads/${encodeURIComponent(threadId)}/runs/${encodeURIComponent(runId)}/cancel?wait=1&action=interrupt`,
+    { method: "POST", signal: AbortSignal.timeout(30_000) },
+  );
+  if (response.status === 202 || response.status === 204)
+    return response.status;
+  const error = parseGatewayApiError(
+    await response.json().catch(() => null),
+    response.status,
+    "Run cancellation failed.",
+  );
+  if (isRunNotCancellableError(error)) return 204;
+  throw error;
 }
 
 /**
