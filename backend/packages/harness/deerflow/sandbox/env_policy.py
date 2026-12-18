@@ -16,6 +16,8 @@ from __future__ import annotations
 
 import fnmatch
 import os
+import re
+from urllib.parse import urlsplit
 
 # Case-insensitive wildcard patterns for secret-looking variable names. Matched
 # against the upper-cased variable name. Benign system vars (PATH, HOME, SHELL,
@@ -105,16 +107,62 @@ def is_blocked_env_name(name: str) -> bool:
     return any(fnmatch.fnmatchcase(upper, pattern) for pattern in _SECRET_NAME_PATTERNS)
 
 
+# ``user:password@host[:port][/path]`` with no scheme, as curl accepts for proxies.
+_SCHEMELESS_USERINFO_RE = re.compile(r"^[^\s/@:]+:[^\s/@]+@[A-Za-z0-9.\-]+(?::\d+)?(?:/\S*)?$")
+
+
+def is_blocked_env_value(value: str) -> bool:
+    """Return True if ``value`` embeds a URL that carries a password in its userinfo.
+
+    Name patterns cannot see credentials that live in the *value* of an
+    innocuously named variable. Package-index and proxy URLs are the common case:
+    ``pip`` reads ``PIP_INDEX_URL`` / ``PIP_EXTRA_INDEX_URL``, ``uv`` reads
+    ``UV_INDEX_URL``, and most HTTP clients read ``HTTPS_PROXY`` / ``ALL_PROXY``
+    straight from the environment, so ``https://user:pw@host`` in any of them
+    hands the password to every skill subprocess. This is the same
+    client-reads-it-with-no-flag leak class as ``MYSQL_PWD`` and ``SSH_AUTH_SOCK``
+    above, and the value-side twin of the ``DATABASE_URL``-style exact names.
+
+    Only a non-empty *password* triggers the block. A bare username
+    (``ssh://git@host``, ``https://user@host``) is left alone: it is common in
+    benign config, and treating it as a secret would strip working setups.
+
+    curl also takes a proxy with no scheme (``user:pw@proxy:3128`` is an HTTP
+    proxy) and reads the userinfo from it, so ``user:password@host[:port]`` with no
+    scheme is blocked too. Docker-style ``image:tag@sha256:...`` and scp-style
+    ``git@host:path`` do not match that shape and are left alone.
+
+    pip accepts several whitespace-separated URLs in one variable, so every token
+    is checked. A token that looks like a URL with userinfo but cannot be parsed
+    is blocked (fail-safe, matching the rest of this module).
+    """
+    for token in value.split():
+        if "@" not in token:
+            continue
+        if "://" not in token:
+            if _SCHEMELESS_USERINFO_RE.match(token):
+                return True
+            continue
+        try:
+            password = urlsplit(token).password
+        except ValueError:
+            return True
+        if password:
+            return True
+    return False
+
+
 def build_sandbox_env(injected: dict[str, str] | None = None) -> dict[str, str]:
     """Build the environment dict for a sandbox subprocess.
 
-    Inherits ``os.environ`` minus any secret-looking variables, then layers the
-    explicitly injected request-scoped secrets on top. An injected secret wins
+    Inherits ``os.environ`` minus any secret-looking variables (by name, or by a
+    URL password in the value), then layers the explicitly injected request-scoped
+    secrets on top. An injected secret wins
     even if its name matches a blocked pattern, because injection is authorized
     upstream (the skill declared it and the value came from the request, not from
     the host environment).
     """
-    env = {key: value for key, value in os.environ.items() if not is_blocked_env_name(key)}
+    env = {key: value for key, value in os.environ.items() if not is_blocked_env_name(key) and not is_blocked_env_value(value)}
     if injected:
         env.update(injected)
     return env

@@ -581,6 +581,75 @@ class TestEnvPolicy:
         env = build_sandbox_env()
         assert "ANTHROPIC_API_KEY" not in env
 
+    @pytest.mark.parametrize(
+        ("name", "value"),
+        [
+            ("PIP_INDEX_URL", "https://user:index-pw@pypi.example/simple"),
+            ("PIP_EXTRA_INDEX_URL", "https://pypi.org/simple https://__token__:index-pw@pypi.example/simple"),
+            ("UV_INDEX_URL", "https://user:index-pw@pypi.example/simple"),
+            ("HTTPS_PROXY", "http://user:proxy-pw@proxy.example:3128"),
+            ("https_proxy", "http://user:proxy-pw@proxy.example:3128"),
+            ("ALL_PROXY", "socks5://user:proxy-pw@proxy.example:1080"),
+            ("CELERY_BROKER_URL", "redis://:broker-pw@redis.example:6379/0"),
+            ("SOME_SERVICE_ENDPOINT", "http://user:pw@[::1"),  # unparsable userinfo URL: fail safe
+            ("HTTPS_PROXY", "user:proxy-pw@proxy.example:3128"),  # curl treats a scheme-less proxy as http://
+        ],
+    )
+    def test_url_password_in_value_does_not_reach_the_subprocess_env(self, monkeypatch, name, value):
+        """Names that match no pattern still leak when their value is ``scheme://user:pw@host``.
+
+        pip, uv and most HTTP clients read these variables with no flag, so the
+        password reaches any skill subprocess that runs them.
+        """
+        from deerflow.sandbox.env_policy import build_sandbox_env
+
+        monkeypatch.setenv(name, value)
+        assert name not in build_sandbox_env()
+
+    def test_is_blocked_env_value_flags_url_passwords(self):
+        from deerflow.sandbox.env_policy import is_blocked_env_value
+
+        assert is_blocked_env_value("https://user:pw@pypi.example/simple") is True
+        assert is_blocked_env_value("https://pypi.org/simple https://u:pw@pypi.example/simple") is True
+        assert is_blocked_env_value("http://user:pw@[::1") is True  # unparsable: fail safe
+        assert is_blocked_env_value("user:pw@proxy.example:3128") is True  # scheme-less proxy
+
+    @pytest.mark.parametrize(
+        "value",
+        [
+            "http://proxy.example:3128",
+            "https://pypi.org/simple",
+            "ssh://git@github.com/org/repo.git",  # username only: not a secret
+            "https://user@host.example/path",
+            "https://user:@host.example/",  # empty password
+            "dev@example.com",  # no scheme
+            "git@github.com:org/repo.git",  # scp-style: username only
+            "python:3.12@sha256:0123abcd",  # image digest, not userinfo
+            "user@proxy.example:3128",  # scheme-less, username only
+            "/home/user/project",
+            "",
+        ],
+    )
+    def test_values_without_url_password_are_inherited(self, monkeypatch, value):
+        from deerflow.sandbox.env_policy import build_sandbox_env, is_blocked_env_value
+
+        monkeypatch.setenv("DEERFLOW_PLAIN_VALUE", value)
+        assert is_blocked_env_value(value) is False
+        assert build_sandbox_env().get("DEERFLOW_PLAIN_VALUE") == value
+
+    def test_injected_url_with_password_still_wins(self, monkeypatch):
+        """The value check applies to the inherited environment only.
+
+        A request-scoped or operator-configured value is authorized upstream, so a
+        skill that declares ``PIP_INDEX_URL`` still receives it.
+        """
+        from deerflow.sandbox.env_policy import build_sandbox_env
+
+        monkeypatch.setenv("PIP_INDEX_URL", "https://user:host-pw@pypi.example/simple")
+        injected = {"PIP_INDEX_URL": "https://user:scoped-pw@pypi.example/simple"}
+        env = build_sandbox_env(injected=injected)
+        assert env["PIP_INDEX_URL"] == "https://user:scoped-pw@pypi.example/simple"
+
 
 class TestRequiredSecretsParsing:
     """SKILL.md ``required-secrets`` frontmatter parsing (Slice 2)."""
