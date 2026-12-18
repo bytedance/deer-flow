@@ -25,8 +25,10 @@ describe("MarkdownContent bounded streaming cadence", () => {
       void rs.advanceTimersByTime(1);
     });
     const firstCommitLength = container.textContent?.length ?? 0;
-    // Exactly the floor: 200 units over six commits is 34, so the 64-unit
-    // minimum decides. A reveal that over-adjusts would commit 65 here.
+    // Exactly the floor: fake timers also fake performance.now, so the first
+    // tick sees 50ms elapsed, 250ms remaining and five commits, i.e. 200 units
+    // over five commits is 40 - the 64-unit minimum decides. A reveal that
+    // over-adjusts would commit 65 here.
     expect(firstCommitLength).toBe(64);
     expect(firstCommitLength).toBeLessThan(200);
 
