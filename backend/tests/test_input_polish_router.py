@@ -41,9 +41,18 @@ def _config(
     )
 
 
-def test_clean_rewritten_text_removes_think_and_fence():
-    text = "<think>reasoning</think>\n```text\nrewrite this\n```"
+@pytest.mark.parametrize("fence", ["```", "~~~"])
+def test_clean_rewritten_text_removes_think_and_fence(fence: str):
+    text = f"<think>reasoning</think>\n{fence}text\nrewrite this\n{fence}"
     assert input_polish._clean_rewritten_text(text) == "rewrite this"
+
+
+def test_clean_rewritten_text_preserves_inner_and_multiple_code_blocks():
+    nested = "~~~markdown\nRewrite this:\n```python\nprint(1)\n```\n~~~"
+    assert input_polish._clean_rewritten_text(nested) == "Rewrite this:\n```python\nprint(1)\n```"
+
+    multi_block = "```python\nx = 1\n```\n\nand\n\n```python\nx = 2\n```"
+    assert input_polish._clean_rewritten_text(multi_block) == multi_block
 
 
 def test_clean_rewritten_text_keeps_literal_think_tag():
@@ -107,9 +116,10 @@ def test_polish_input_uses_default_model_when_config_model_is_missing(monkeypatc
     assert create_chat_model.call_args.kwargs["name"] is None
 
 
-def test_polish_input_preserves_unicode_separators_in_fenced_json():
+@pytest.mark.parametrize("fence", ["```", "~~~"])
+def test_polish_input_preserves_unicode_separators_in_fenced_json(fence: str):
     draft = json.dumps({"text": "first\u0085second\u2028third\u2029last"}, ensure_ascii=False)
-    content = f"```json\n{draft}\n```"
+    content = f"{fence}json\n{draft}\n{fence}"
     requests = []
 
     def respond(request):
