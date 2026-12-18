@@ -3963,6 +3963,87 @@ def test_report_summary_compares_included_pairs_and_cost_pairs_only(tmp_path: Pa
     assert stdout.startswith("Report has no included pair")
 
 
+def test_report_summary_uses_the_frozen_environment_and_distinguishes_absent_and_unavailable_observers(tmp_path, monkeypatch):
+    from scripts.benchmark.agent_tasks.cli.presentation.report import render_summary
+    from scripts.benchmark.agent_tasks.core import environment
+
+    out = tmp_path / "docker"
+    _sealed_docker_pair(out)
+    monkeypatch.setattr(environment, "PROFILES_DIR", tmp_path / "missing")
+    grade_output(out)
+    report = build_report(out)
+    short = render_summary(report, out, None, None)
+    full = render_summary(report, out, None, None, verbose=True)
+    assert "2 CPU" in short and "4g" in short and "python.duckdb==1.5.2" in short and "python.openpyxl==3.1.5" in short
+    assert "sha256:" not in short and "sha256:" + "a" * 64 in full and "isolated" in full
+    assert "model_requests.v1" not in short
+
+    for optional in (False, True):
+        out = tmp_path / ("optional" if optional else "native")
+        plan = synthetic.write_plan(out, load_tasks([SALES]))
+        requests = [_need("run_events.v1")]
+        if optional:
+            requests.append(_need("model_requests.v1", required=False))
+        plan.evidence_plan = evidence.resolve_evidence(requests, _catalog())
+        write_json(out / EXPERIMENT_FILE, plan)
+        synthetic.write_trial(out, task_id=SALES, events=synthetic.delivery_events("go", []))
+        grade_output(out)
+        summary = render_summary(build_report(out), out, None, None, verbose=True)
+        assert "Environment" not in summary and "zero calls" not in summary and evidence.MANIFEST_PATH not in summary
+        assert "run_events.v1" not in summary
+        if optional:
+            assert "model_requests.v1" in summary and "optional" in summary and "not selected" in summary and "no_provider" in summary
+        else:
+            assert "Observers" in summary and "none selected" in summary
+
+
+def test_report_summary_counts_observation_states_and_locates_gaps_without_request_content(tmp_path):
+    from scripts.benchmark.agent_tasks.cli.presentation.grade import render_grade
+    from scripts.benchmark.agent_tasks.cli.presentation.report import render_summary
+
+    out = tmp_path / "run"
+    plan = synthetic.write_plan(out, load_tasks([SALES]), trials=3)
+    plan.evidence_plan = _model_requests_plan(markers={"PRIVATE-PARAM": "PRIVATE-REQUEST"})
+    write_json(out / EXPERIMENT_FILE, plan)
+    manifests = {}
+    # One missing trial. A missing grade must not be counted as zero calls.
+    for index, status in enumerate(("observed", "no_calls_observed", "partial", "unobserved", "unverified")):
+        arm, rep = ("control", "treatment")[index % 2], 1 + index // 2
+        directory = synthetic.write_trial(out, task_id=SALES, arm=arm, rep=rep, events=synthetic.delivery_events("PRIVATE-REQUEST", []), seal=False)
+        identity = evidence.TrialIdentity(execution_id=plan.execution_id, task_id=SALES, arm=arm, rep=rep)
+        collector = collector_module.ObservationCollector(directory, identity, plan.evidence_plan)
+        if status != "unobserved":
+            collector.register(plan.evidence_plan.observers[0])
+        run_ids = TrialBundle(directory).record.run_ids
+        if status == "observed":
+            call = evidence.CallIdentity(run_id=run_ids[0], caller="lead", logical_call=1, attempt=1, placement="model_physical")
+            facts = evidence.model_request_facts([HumanMessage(content="PRIVATE-REQUEST")])
+            collector.record("model_requests.v1", observer_fixture.OBSERVER_NAME, call, facts.model_dump(mode="json"))
+        if status == "partial":
+            collector.note_gap("model_requests.v1", "PRIVATE-GAP")
+        collector.close(run_ids)
+        seal_trial(out, directory)
+        manifests[status] = directory / evidence.MANIFEST_PATH
+        if status == "unverified":
+            manifests[status].write_bytes(b"PRIVATE-DAMAGE")
+
+    _, summary = grade_module.grade_with_summary(out)
+    report = build_report(out)
+    assert {row["status"] for row in report["observations"]} == set(manifests)
+    grade = render_grade(summary, False)
+    assert "observations_broken" in grade and evidence.MANIFEST_PATH in grade
+    short = render_summary(report, out, None, None)
+    full = render_summary(report, out, None, None, verbose=True)
+    for text in (short, full):
+        assert "model_requests.v1" in text and observer_fixture.OBSERVER_NAME in text and "required" in text
+        assert "5/6 planned trials" in text and "1 observed" in text and "1 with zero calls observed" in text
+        assert "1 unobserved" in text and "1 partial" in text and "1 unverified" in text
+        assert "PRIVATE" not in text + grade and "run_events.v1" not in text
+    assert evidence.MANIFEST_PATH not in short and str(manifests["observed"]) not in full
+    for status in ("partial", "unobserved", "unverified"):
+        assert str(manifests[status]) in full
+
+
 def test_report_summary_lists_the_discordant_pairs_with_their_trial_directories(tmp_path: Path, capsys: pytest.CaptureFixture[str]):
     out = tmp_path / "out"
     synthetic.write_plan(out, load_tasks([SALES]), trials=3)

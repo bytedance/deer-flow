@@ -10,7 +10,7 @@ from ...core.interventions.config.rules import changed_paths, format_path
 from ...core.spec import ExperimentSpec, TaskSpec
 
 
-def _label(value: str) -> str:
+def safe_label(value: str) -> str:
     """Identifiers only. A stringified mapping or a reference is not a display name."""
     return value if re.fullmatch(r"[\w./:+-]{1,160}", value) else "(hidden)"
 
@@ -26,7 +26,7 @@ def setting(spec: ExperimentSpec) -> str:
         return "unknown"
     section = paths[0][0]
     keys = tuple(spec.declared_lever.removeprefix("context.").split("."))
-    name = _label(format_path(keys, "context" if section == "context" else ""))
+    name = safe_label(format_path(keys, "context" if section == "context" else ""))
     values = []
     for arm in ("control", "treatment"):
         value = getattr(spec.arms[arm], section)
@@ -52,7 +52,7 @@ def planned_size(count: int, repeats: int) -> str:
 
 def model_info(spec: ExperimentSpec, tasks: list[TaskSpec]) -> tuple[str, str]:
     names, mode = model_details(spec, tasks)
-    return preview([_label(name) for name in names]), mode
+    return preview([safe_label(name) for name in names]), mode
 
 
 def run_mode(models: str, mode: str, *, previewing: bool = False) -> str:
@@ -73,7 +73,7 @@ def environment_rows(environment: dict[str, Any] | None, *, verbose: bool = Fals
     rows = [("Environment", "  |  ".join(details))]
     capabilities = environment.get("capabilities", [])
     versions = environment.get("versions", {})
-    dependencies = [f"{name}=={_label(version)}" for name, version in versions.items()]
+    dependencies = [f"{name}=={safe_label(version)}" for name, version in versions.items()]
     dependencies.extend(name for name in capabilities if name.startswith("python.") and name not in versions)
     if dependencies:
         rows.append(("Dependencies", ", ".join(dependencies) if verbose else preview(dependencies)))
@@ -115,7 +115,7 @@ def design_rows(record: ExperimentRecord, spec: ExperimentSpec) -> list[tuple[st
         rows.append(("Changed", preview(comparison.differences)))
     elif comparison and len(comparison.differences) > 1:
         rows.append(("Changed", f"{len(comparison.differences)} paths under the declared setting"))
-    descriptors = preview([_label(path) for path in record.descriptor_diff])
+    descriptors = preview([safe_label(path) for path in record.descriptor_diff])
     rows.append(("Assembly", descriptors or "No descriptor changes recorded"))
     rows.append(("Fingerprints", _fingerprints(record)))
     if record.environment:
