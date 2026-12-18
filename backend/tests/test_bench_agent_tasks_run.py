@@ -4471,11 +4471,13 @@ def test_a_run_that_recorded_nothing_or_is_unknown_is_never_offered_a_grade(tmp_
         terminal = capsys.readouterr()
         assert "recorded no trial" in terminal.out + terminal.err
         assert _commands_in(terminal.out + terminal.err) == [new_design], argv
+    # An ID that the index does not know is said to be unknown, with no command. (An ordinary grade or
+    # report of such a directory treats it as an ordinary output: Locations.detect needs the index to know the run.)
     unknown = root / "runs" / ("a" * 32)
     unknown.mkdir()
-    for argv in (["grade", str(unknown)], ["report", str(unknown)]):
+    for argv in (["grade", str(unknown), "--archive", str(root)], ["report", str(unknown), "--archive", str(root)]):
         assert cli_main(argv) == 2
-        refused = capsys.readouterr().err
+        refused = capsys.readouterr().out
         assert f"has no run {'a' * 32}" in refused and not _commands_in(refused)
 
 
