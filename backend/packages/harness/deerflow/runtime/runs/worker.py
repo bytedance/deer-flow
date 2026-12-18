@@ -3089,6 +3089,16 @@ def _has_durable_goal_turn_receipt(checkpoint_tuple: Any, messages: list[Any]) -
     return False
 
 
+def _goal_turn_has_tool_result(messages: list[Any]) -> bool:
+    """A model may append an empty or thinking-only reply after a tool result."""
+    for message in reversed(messages):
+        if starts_goal_turn(message):
+            return False
+        if _message_type(message) == "tool":
+            return True
+    return False
+
+
 def _ends_on_human_input_request(messages: list[Any]) -> bool:
     """Return true when the turn ended on a Human Input Card the user has not answered.
 
@@ -3333,8 +3343,22 @@ async def _prepare_goal_continuation_input(
                 reason="No durable assistant end-of-turn receipt was available.",
                 evidence_summary="",
             )
+            stand_down_reason = "no_durable_end_of_turn"
+            # A tool-only batch wake can itself submit the next batch. Keep waiting
+            # for its result without evaluating a reply from before this wake.
+            previous = goal.get("last_evaluation") or {}
+            if (
+                goal.get("last_batch_wakeup_run_id") == run_id
+                and previous.get("blocker") == "external_wait"
+                and previous.get("stand_down_reason") == "blocked:external_wait"
+                and checkpoint_id_before is not None
+                and not getattr(checkpoint_tuple, "pending_writes", None)
+                and _goal_turn_has_tool_result(messages)
+            ):
+                evaluation["blocker"] = "external_wait"
+                stand_down_reason = "blocked:external_wait"
             no_progress_count = compute_no_progress_count(goal, evaluation, evidence_signature=evidence_signature, operation_progress=operation_progress)
-            await _persist(goal, evaluation, no_progress_count, stand_down_reason="no_durable_end_of_turn")
+            await _persist(goal, evaluation, no_progress_count, stand_down_reason=stand_down_reason)
             return None
 
         if abort_event is not None and abort_event.is_set():
