@@ -106,19 +106,22 @@ def controlled_reason(error: BaseException) -> str | None:
 def safe_message(error: BaseException) -> str:
     """The message of ``error`` for a terminal, without input values or author-written keys.
 
-    A validation error anywhere in the chain is shown as field paths and error
-    types, a YAML error as its kind and line. Any other message was composed by
-    the harness and is kept; ``controlled_reason`` says whether it is one of the
-    failures with a fixed reason.
+    A validation error is shown as field paths and error types, a YAML error as
+    its kind and line: the error itself, or one it was raised from when its
+    message quotes that error's text. A harness message that wraps such an
+    error without quoting it is kept, with the line or file it names. Any other
+    message was composed by the harness and is kept; ``controlled_reason`` says
+    whether it is one of the failures with a fixed reason.
     """
+    message = str(error)
     for link in _chain(error):
-        if isinstance(link, ValidationError):
+        quoted = link is error or str(link) in message
+        if isinstance(link, ValidationError) and quoted:
             return f"invalid input (ValidationError): {validation_detail(link)}"
-    for link in _chain(error):
-        if isinstance(link, yaml.YAMLError):
+        if isinstance(link, yaml.YAMLError) and quoted:
             # ``spec._read_yaml`` prefixes the path of the file; the rest quotes its lines.
-            where, found, _ = str(error).partition(_YAML_SUFFIX)
+            where, found, _ = message.partition(_YAML_SUFFIX)
             mark = getattr(link, "problem_mark", None)
             line = f" at line {mark.line + 1}" if mark is not None else ""
             return f"{where if found else 'a file'} is not valid YAML ({type(link).__name__}){line}"
-    return str(error)
+    return message

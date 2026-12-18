@@ -1181,6 +1181,11 @@ def test_ordinary_diagnostics_keep_field_paths_and_types_but_no_value(tmp_path: 
         raise ValueError(f"{caught.value}; the run stops here") from caught.value
     except ValueError as wrapped:
         assert safe_message(wrapped).startswith("invalid input (ValidationError): trials int_parsing")
+    # A harness message that names its file and line without quoting the error is kept.
+    try:
+        raise ValueError("grades.jsonl line 2 is not a valid grade row") from caught.value
+    except ValueError as named:
+        assert safe_message(named) == "grades.jsonl line 2 is not a valid grade row"
     with pytest.raises(ValueError) as unreadable:
         core.load_experiment(broken)
     assert safe_message(unreadable.value) == f"{broken} is not valid YAML (ParserError) at line 3"
