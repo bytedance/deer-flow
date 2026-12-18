@@ -1696,16 +1696,17 @@ def _message(run_id: str, kind: str, text, caller: str = "lead_agent") -> dict:
 
 
 def test_compaction_records_are_complete_only_when_the_journal_and_the_state_agree():
-    from scripts.benchmark.agent_tasks.core.evidence import SUMMARY_RESULT, SUMMARY_TEXT, compaction_sources, event_ownership_problems, reconcile_compactions
+    from scripts.benchmark.agent_tasks.core.evidence import SUMMARY_RESULT, SUMMARY_TEXT, canonical_sha256, compaction_sources, event_ownership_problems, reconcile_compactions
 
     # The journal holds the two messages the compaction removed, then the pass, then the run's own request.
     noise = [_message("run-1", "llm.human.input", "first"), _message("run-1", "llm.ai.response", "second"), {"run_id": "run-2", "event_type": "middleware:summarize", "content": {"action": "other"}}]
     summarized = {"values": {"summary_text": "Fixed synthetic summary", "messages": []}}
+    kept = {"values": {"summary_text": "Fixed synthetic summary", "messages": [{"type": "human", "content": "third"}, {"type": "ai", "content": "fourth"}]}}
     later = [_message("run-2", "llm.human.input", "third"), _message("run-2", "llm.ai.response", "fourth"), _message("run-3", "llm.human.input", "fifth")]
     one = compaction_sources([*noise, _summary_result(), *later], summarized)
     assert [item.run_id for item in one.passes] == ["run-2"] and one.passes[0].summarized_message_count == 2 and not one.unreadable
-    # A pass may name the messages up to the end of its own run, and none of a later run.
-    assert len(one.message_hashes) == 5 and one.passes[0].messages_until == 4
+    # A pass may name the messages written before it and its own run's request, which the journal writes later.
+    assert len(one.message_hashes) == 5 and one.passes[0].candidates == tuple(canonical_sha256(text) for text in ("first", "second", "third"))
 
     agreed = reconcile_compactions([_compaction_record()], one)
     assert agreed.complete and agreed.expected == 1 and agreed.basis == (SUMMARY_RESULT, SUMMARY_TEXT)
@@ -1722,6 +1723,9 @@ def test_compaction_records_are_complete_only_when_the_journal_and_the_state_agr
         "the same count with other sources": reconcile_compactions([_compaction_record(sources=("first", "forged"))], one),
         "the same sources in another order": reconcile_compactions([_compaction_record(sources=("second", "first"))], one),
         "a source that a later run wrote": reconcile_compactions([_compaction_record(sources=("first", "fifth"))], one),
+        "a reply that its own run wrote after the pass": reconcile_compactions([_compaction_record(sources=("first", "fourth"))], one),
+        "a message that the state still holds": reconcile_compactions([_compaction_record(sources=("second", "third"))], compaction_sources([*noise, _summary_result(), *later], kept)),
+        "one message named twice": reconcile_compactions([_compaction_record(sources=("first", "first"))], one),
         "a source that only the summarizer wrote": reconcile_compactions(
             [_compaction_record(sources=("first", "note"))], compaction_sources([*noise, _message("run-2", "llm.ai.response", "note", "middleware:summarize"), _summary_result()], summarized)
         ),
@@ -1733,6 +1737,10 @@ def test_compaction_records_are_complete_only_when_the_journal_and_the_state_agr
     # Without the state or the events there is no count at all.
     # The run's own request reaches the journal after the pass and can still be a source of it.
     assert reconcile_compactions([_compaction_record(sources=("second", "third"))], one).complete
+    # A message can repeat: one copy is removed and the journal holds another for the copy the state keeps.
+    repeated = compaction_sources([*noise, _message("run-1", "llm.ai.response", "first"), _summary_result(), *later], {"values": {"summary_text": "Fixed synthetic summary", "messages": [{"type": "ai", "content": "first"}]}})
+    assert reconcile_compactions([_compaction_record()], repeated).complete
+    assert not reconcile_compactions([_compaction_record(sources=("first", "first"))], repeated).complete
     # A multimodal content is hashed as the host hashes it.
     blocks = [{"type": "text", "text": "a"}, {"b": 1, "a": 2}]
     assert reconcile_compactions([_compaction_record(sources=(blocks, "second"))], compaction_sources([_message("run-1", "llm.human.input", blocks), *noise[1:], _summary_result()], summarized)).complete

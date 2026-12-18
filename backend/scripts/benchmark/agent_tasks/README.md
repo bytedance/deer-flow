@@ -626,9 +626,10 @@ to reproduce the source comparisons.
 - A record identifies a model call (`call`) or a host event (`event`), chosen
   by its evidence id. `context_compaction.v1` is event evidence: its observer
   has a `registration` instead of a placement. The host does not await the
-  event, so `core/evidence/compaction.py` confirms the record count and the
-  source hashes against the run journal and the stored state, in the worker
-  and again in Grade. An empty record file alone is never a zero. See
+  event, so `core/evidence/compaction.py` confirms the record count against
+  the run journal and the stored state, and that each source is a message the
+  conversation lost, in the worker and again in Grade. An empty record file
+  alone is never a zero. See
   [Compaction observation](../../../docs/AGENT_TASKS.md#compaction-observation).
 - A view of event evidence carries `expected` and `basis`, and `view.state` is
   `not_selected`, `missing`, `partial` or `complete`. A complete view without

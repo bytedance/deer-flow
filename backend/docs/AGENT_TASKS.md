@@ -308,7 +308,9 @@ evidence complete only when all of these hold:
   `summary_result` entries of the run journal, and `summary_text` of the
   stored state;
 - each record's source hashes are, in order, contents of messages that the
-  run journal holds up to the end of that pass's run.
+  run journal holds before that pass, or of its own run's requests. A journal
+  message is named once at most, and never while the stored state still holds
+  it.
 
 The manifest entry then holds the count as `expected` and the sources as
 `basis`. Grade derives the count, the run and the compacted count of each
@@ -361,9 +363,15 @@ expected count.
 - The kept count and the transform fields have no second source. They are
   the host's report through the observer, and only the task's check compares
   them with its expectation.
-- A source that the journal does not hold as a message, such as an injected
-  reminder, cannot be confirmed and leaves the entry partial. With several
-  compactions in one trial, only the last output hash has a second source.
+- The source check confirms that each source is a message the conversation
+  lost. It cannot say which pass removed it when something else removed
+  messages too.
+- A source that the journal does not hold with the same content cannot be
+  confirmed and leaves the entry partial. An injected reminder is one, and so
+  is a user message that carried uploads: the state holds it with a preamble
+  and the journal holds the original text. No committed task has such a turn.
+- With several compactions in one trial, only the last output hash has a
+  second source.
 - Redaction that changes `summary_text` or a journal entry breaks the
   reconciliation, and the trial fails verification. Synthetic input holds
   nothing to redact.
