@@ -9,7 +9,7 @@ from ...core.progress import ProgressEvent
 from ...core.run import trial_progress
 from ...core.spec import ExperimentSpec, TaskSpec
 from ...core.summary import RunSummary
-from .experiment import agent_diff, model_info, planned_size, setting
+from .experiment import design_rows, model_info, planned_size, preview, run_mode
 from .formatting import duration, fields, plain, tokens
 from .locations import Locations
 from .plan import plan_stage
@@ -30,7 +30,8 @@ class RunView:
         self.tasks = tasks
         self.summary = RunSummary(spec.name, out, len(tasks) * 2 * spec.trials)
         self.plan: ExperimentRecord | None = None
-        self.plan_started = self.trial_started = display.started
+        self.plan_started: float | None = None
+        self.trial_started = display.started
         self.trial_seconds = 0.0
         self.recent: deque[str] = deque(maxlen=4)
 
@@ -41,8 +42,14 @@ class RunView:
                 self._header()
             case "planned" if event.plan:
                 self.plan = event.plan
-                self.summary.plan_seconds = round(time.monotonic() - self.plan_started, 3)
-                self.display.log(fields([("Plan ready", f"{2 * len(self.plan.tasks)} assemblies in {duration(self.summary.plan_seconds)}"), ("Agent diff", agent_diff(self.plan))]) + "\n")
+                if self.plan_started is None:
+                    # A frozen design starts here, without another assembly.
+                    self._header()
+                    ready = ("Frozen plan", str(self.where.plan_file or "Loaded"))
+                else:
+                    self.summary.plan_seconds = round(time.monotonic() - self.plan_started, 3)
+                    ready = ("Plan ready", f"{2 * len(self.plan.tasks)} assemblies in {duration(self.summary.plan_seconds)}")
+                self.display.log(fields([ready, *design_rows(self.plan, self.spec)]) + "\n")
             case "trial_started":
                 self._start(event)
             case "finalizing":
@@ -65,12 +72,11 @@ class RunView:
 
     def _header(self) -> None:
         models, self.summary.mode = model_info(self.spec, self.tasks)
-        mode = "Scripted (offline)" if self.summary.mode == "scripted" else "LIVE (provider charges may apply)"
         rows = [
-            ("Run mode", f"{mode}  |  {models}"),
-            ("Setting", setting(self.spec)),
+            ("Run mode", run_mode(models, self.summary.mode)),
+            ("Tasks", preview([task.id for task in self.tasks])),
             ("Planned run", planned_size(len(self.tasks), self.spec.trials)),
-            ("Output", str(self.summary.out)),
+            ("Output", str(self.where.run or self.summary.out)),
         ]
         self.display.log(f"Agent tasks / Run / {plain(self.spec.name)}\n{fields(rows)}\n")
 

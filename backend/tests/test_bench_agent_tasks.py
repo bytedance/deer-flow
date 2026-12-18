@@ -1221,6 +1221,19 @@ def test_both_layouts_take_paths_and_next_commands_from_one_rule(tmp_path: Path)
     assert (short(design), short("../x"), short(None)) == ("aaaaaaaa", "?", "?")
 
 
+def test_summary_keeps_private_settings_and_dynamic_keys_out_of_the_terminal():
+    from scripts.benchmark.agent_tasks.cli.presentation.experiment import setting
+    from scripts.benchmark.agent_tasks.cli.presentation.formatting import next_command
+
+    for patch in ({"PRIVATE-HEADER": "PRIVATE-VALUE"}, "PRIVATE-VALUE"):
+        arms = {"control": {}, "treatment": {"context": {"options": patch}}}
+        spec = ExperimentSpec.model_validate(EXPERIMENT | {"declared_lever": "options", "arms": arms})
+        text = setting(spec)
+        assert "context.options" in text and "PRIVATE" not in text and "control=inherited" in text
+    # A command with a substituted control character would point somewhere else.
+    assert "agent_tasks" not in next_command("grade 'out\nsecond line'")
+
+
 def test_comparison_v1_round_trips_without_inventing_a_policy(tmp_path: Path):
     # This payload is independent of today's plan writer, including field order.
     data = {
