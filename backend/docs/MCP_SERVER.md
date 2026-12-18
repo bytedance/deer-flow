@@ -119,7 +119,11 @@ If your policy relied on the storage fallback, review its anonymous rules.
 Pass `user_id="default"` only for the named user.
 Plugin model tools require a named caller because their handlers receive
 a user principal. ACP workspaces use the same storage bucket as the sandbox
-in both standalone and embedded graphs. The SDK captures the caller and
+in both standalone and embedded graphs. The run context's thread takes
+precedence over checkpoint coordinates. Invalid graph workspace IDs stop
+the call before process launch.
+
+The SDK captures the caller and
 host authentication when the stream first advances. Knowledge providers
 receive a verified identity only if it matches that turn's non-anonymous
 caller. Resuming or closing the stream under another request cannot change
@@ -566,7 +570,7 @@ so a worker can select the correct session even when the storage owner is
 `default`. Older records keep their stored owner. A restart or another event
 loop opens a new session, so the server must still persist its task handles.
 If the server starts requiring owner credentials, outstanding anonymous tasks
-fail without using the named user's credentials. Check anonymous task results
+fail without using the named user's credentials. Check anonymous task status
 with `list_background_tasks` in an anonymous turn. Listing and cancellation
 separate anonymous and named tasks even on the same thread. The Gateway
 requires an owner to launch a notification run, so it marks anonymous

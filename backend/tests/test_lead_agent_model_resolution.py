@@ -215,6 +215,9 @@ async def test_standalone_sandbox_checks_server_owner(tmp_path, monkeypatch, sta
     monkeypatch.setattr(__name__ + ".Policy", Policy, raising=False)
     monkeypatch.setenv("DEER_FLOW_HOME", str(tmp_path))
     monkeypatch.setattr("deerflow.config.paths._paths", None)
+    extensions = tmp_path / "extensions_config.json"
+    extensions.write_text("{}", encoding="utf-8", newline="\n")
+    monkeypatch.setenv("DEER_FLOW_EXTENSIONS_CONFIG_PATH", str(extensions))
     app = AppConfig.model_validate(
         {
             **standalone_mcp_config.model_dump(),

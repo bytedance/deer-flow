@@ -185,10 +185,12 @@ async def test_empty_stdio_owner_skips_user_discovery(discovery_session, reconci
 @pytest.mark.no_auto_user
 @pytest.mark.asyncio
 @pytest.mark.parametrize("incarnation", [None, "one"])
-async def test_static_stdio_sessions_separate_anonymous_and_default(discovery_session, reconciler, incarnation):
+async def test_static_stdio_sessions_separate_anonymous_and_default(discovery_session, reconciler, incarnation, tmp_path, monkeypatch):
     from deerflow.mcp.session_pool import get_session_pool
     from deerflow.mcp.tools import get_mcp_tools
 
+    monkeypatch.setenv("DEER_FLOW_HOME", str(tmp_path))
+    monkeypatch.setattr("deerflow.config.paths._paths", None)
     config = ExtensionsConfig.model_validate({"mcpServers": {"shared": {"type": "stdio", "command": "fixture"}}})
     graph = tool_graph(await get_mcp_tools(config))
     discovery_session.opened.clear()

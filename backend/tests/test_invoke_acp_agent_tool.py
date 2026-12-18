@@ -431,7 +431,8 @@ async def test_invoke_acp_agent_uses_fixed_acp_workspace(monkeypatch, tmp_path):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(("server", "caller", "owner"), [(None, None, "default"), (None, "bob", "bob"), ("alice", "bob", "alice")])
-async def test_acp_process_and_session_use_graph_workspace(monkeypatch, tmp_path, server, caller, owner):
+@pytest.mark.parametrize(("configured", "thread"), [("same", None), (None, "same"), ("other", "same"), ("same", "invalid/thread")])
+async def test_acp_process_and_session_use_graph_workspace(monkeypatch, tmp_path, server, caller, owner, configured, thread):
     from langchain_core.messages import AIMessage
     from langgraph.graph import START, MessagesState, StateGraph
     from langgraph.prebuilt import ToolNode
@@ -441,6 +442,9 @@ async def test_acp_process_and_session_use_graph_workspace(monkeypatch, tmp_path
 
     monkeypatch.setenv("DEER_FLOW_HOME", str(tmp_path))
     monkeypatch.setattr("deerflow.config.paths._paths", None)
+    extensions = tmp_path / "extensions_config.json"
+    extensions.write_text("{}", encoding="utf-8", newline="\n")
+    monkeypatch.setenv("DEER_FLOW_EXTENSIONS_CONFIG_PATH", str(extensions))
     directories = []
 
     class Connection:
@@ -465,11 +469,17 @@ async def test_acp_process_and_session_use_graph_workspace(monkeypatch, tmp_path
     builder.add_node("tools", ToolNode([tool]))
     builder.add_edge(START, "tools")
     message = AIMessage(content="", tool_calls=[{"name": tool.name, "args": {"agent": "local", "prompt": "test"}, "id": "acp"}])
-    config = {"configurable": {"thread_id": "same", "langgraph_auth_user_id": server}}
+    config = {"configurable": {"langgraph_auth_user_id": server}}
+    if configured:
+        config["configurable"]["thread_id"] = configured
     token = set_current_user(SimpleNamespace(id="host"))
     try:
-        await builder.compile().ainvoke({"messages": [message]}, config=config, context={"user_id": caller})
-        assert directories == [str(get_paths().acp_workspace_dir("same", user_id=owner))] * 2
+        result = await builder.compile().ainvoke({"messages": [message]}, config=config, context={"user_id": caller, "thread_id": thread})
+        if thread == "invalid/thread":
+            assert directories == []
+            assert "Invalid ACP workspace" in result["messages"][-1].content
+        else:
+            assert directories == [str(get_paths().acp_workspace_dir("same", user_id=owner))] * 2
     finally:
         reset_current_user(token)
 
