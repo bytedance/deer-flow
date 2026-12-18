@@ -131,7 +131,8 @@ def _coverage(entry: ResolvedEvidence, member: ManifestEntry | None, broken: boo
     else:
         count = member.records
         status = "observed" if count else ("no_events_confirmed" if identity_kind(entry.evidence) == "event" else "no_calls_observed")
-    row: dict[str, Any] = {"evidence": entry.evidence, "status": status, "records": count, "reason": reason}
+    # A row without a reason is written as before reasons existed, so a report of old evidence stays byte-identical.
+    row: dict[str, Any] = {"evidence": entry.evidence, "status": status, "records": count} | ({"reason": reason} if reason else {})
     if member is not None and member.expected is not None and not broken:
         row["expected"] = member.expected
     return row
@@ -773,12 +774,17 @@ def render_markdown(report: dict[str, Any]) -> str:
         lines.append("")
 
     if report.get("observations"):
-        lines.extend(["## Observation coverage", "", "| Task | Arm | Rep | Evidence | Status | Records | Reason |", "| --- | --- | ---: | --- | --- | ---: | --- |"])
+        # The reason column appears only when a row has a reason, so a report of old evidence keeps its table.
+        reasons = any(row.get("reason") for row in report["observations"])
+        header, rule = "| Task | Arm | Rep | Evidence | Status | Records |", "| --- | --- | ---: | --- | --- | ---: |"
+        lines.extend(["## Observation coverage", "", header + (" Reason |" if reasons else ""), rule + (" --- |" if reasons else "")])
         for row in report["observations"]:
             count = row["records"] if row["records"] is not None else "n/a"
-            # Older reports have no reason; a reason is one table cell.
-            reason = " ".join(str(row.get("reason") or "").split()).replace("|", "\\|")
-            lines.append(f"| {row['task_id']} | {row['arm']} | {row['rep']} | {row['evidence']} | {row['status']} | {count} | {reason} |")
+            line = f"| {row['task_id']} | {row['arm']} | {row['rep']} | {row['evidence']} | {row['status']} | {count} |"
+            if reasons:
+                # A reason is one table cell.
+                line += " " + " ".join(str(row.get("reason") or "").split()).replace("|", "\\|") + " |"
+            lines.append(line)
         lines.append("")
     _append_comparison(lines, report, "Paired Comparison")
     if report.get("unclassified_model_errors"):

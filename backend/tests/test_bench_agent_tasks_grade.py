@@ -5047,7 +5047,7 @@ def test_grade_and_report_tell_the_five_states_of_event_evidence_apart(tmp_path:
         "partial": ("partial", None, 1),
         "forged": ("unverified", None, None),
     }
-    assert rows[("control", 3)]["reason"] == lost and rows[("treatment", 2)]["reason"] == collector_module.NOT_LOADED and rows[("control", 2)]["reason"] == ""
+    assert rows[("control", 3)]["reason"] == lost and rows[("treatment", 2)]["reason"] == collector_module.NOT_LOADED and "reason" not in rows[("control", 2)]
     markdown = (out / REPORT_MD_FILE).read_text(encoding="utf-8")
     assert "| Reason |" in markdown and f"| partial | n/a | {lost} |" in markdown
     for verbose in (False, True):
@@ -5056,6 +5056,38 @@ def test_grade_and_report_tell_the_five_states_of_event_evidence_apart(tmp_path:
         assert "1 unobserved" in text and "1 partial" in text and "1 unverified" in text
         # Zero compactions never read as zero model calls, and no manifest reason reaches the terminal.
         assert "calls" not in text and lost not in text
+
+
+def test_a_report_of_request_evidence_without_gaps_keeps_its_old_rows_and_table(tmp_path: Path):
+    """A coverage row gets a reason and the table a reason column only when a row has one, so old reports stay byte-identical."""
+    out = tmp_path / "run"
+    plan = synthetic.write_plan(out, load_tasks([SALES]))
+    plan.evidence_plan = _model_requests_plan()
+    write_json(out / EXPERIMENT_FILE, plan)
+    for arm in ("control", "treatment"):
+        directory = synthetic.write_trial(out, task_id=SALES, arm=arm, events=synthetic.delivery_events("go", []), seal=False)
+        identity = evidence.TrialIdentity(execution_id=plan.execution_id, task_id=SALES, arm=arm, rep=1)
+        collector = collector_module.ObservationCollector(directory, identity, plan.evidence_plan)
+        collector.register(plan.evidence_plan.observers[0])
+        call = evidence.CallIdentity(run_id=synthetic.RUN_ID, caller="lead", logical_call=1, attempt=1, placement="model_physical")
+        collector.record("model_requests.v1", observer_fixture.OBSERVER_NAME, call, evidence.model_request_facts([]).model_dump(mode="json"))
+        collector.close([synthetic.RUN_ID])
+        seal_trial(out, directory)
+    grade_output(out)
+    report = build_report(out)
+    assert report["observations"] == [{"task_id": SALES, "arm": arm, "rep": 1, "evidence": "model_requests.v1", "status": "observed", "records": 1} for arm in ("control", "treatment")]
+    table = [
+        "## Observation coverage",
+        "",
+        "| Task | Arm | Rep | Evidence | Status | Records |",
+        "| --- | --- | ---: | --- | --- | ---: |",
+        f"| {SALES} | control | 1 | model_requests.v1 | observed | 1 |",
+        f"| {SALES} | treatment | 1 | model_requests.v1 | observed | 1 |",
+        "",
+    ]
+    markdown = (out / REPORT_MD_FILE).read_text(encoding="utf-8").splitlines()
+    start = markdown.index(table[0])
+    assert markdown[start : start + len(table)] == table and "Reason" not in "\n".join(markdown)
 
 
 def test_request_and_event_evidence_share_a_trial_and_read_apart(tmp_path: Path):
