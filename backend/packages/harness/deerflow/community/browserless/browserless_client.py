@@ -1,7 +1,7 @@
 import asyncio
 import logging
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Self
 from urllib.parse import quote, quote_plus
 
 import httpx
@@ -15,6 +15,14 @@ class BrowserlessHTTPFailure(str):
     """Keep the client string contract while carrying the Browserless response status."""
 
     status_code: int
+
+    def __new__(cls, message: str, status_code: int) -> Self:
+        failure = super().__new__(cls, message)
+        failure.status_code = status_code
+        return failure
+
+    def __getnewargs__(self) -> tuple[str, int]:
+        return str(self), self.status_code
 
 
 @dataclass(frozen=True)
@@ -115,9 +123,8 @@ class BrowserlessClient:
         return text
 
     def _http_failure(self, response: httpx.Response) -> BrowserlessHTTPFailure:
-        failure = BrowserlessHTTPFailure(f"Error: Browserless HTTP {response.status_code}: {self.redact(response.text)[:200]}")
-        failure.status_code = response.status_code
-        return failure
+        message = f"Error: Browserless HTTP {response.status_code}: {self.redact(response.text)[:200]}"
+        return BrowserlessHTTPFailure(message, response.status_code)
 
     def _target_status_headers(self, headers: Any) -> tuple[str, str]:
         """Validate ``X-Response-Code`` and redact ``X-Response-Status`` at the client boundary."""

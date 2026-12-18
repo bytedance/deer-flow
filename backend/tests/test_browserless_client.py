@@ -3,6 +3,7 @@
 import ipaddress
 import json
 import logging
+from copy import deepcopy
 from functools import partial
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
@@ -13,7 +14,7 @@ import pytest
 
 from deerflow.agents.middlewares.tool_result_meta import TOOL_META_KEY, normalize_tool_result
 from deerflow.community.browserless import browserless_client, tools
-from deerflow.community.browserless.browserless_client import BrowserlessClient, BrowserlessFetchResult, BrowserlessScreenshotResult
+from deerflow.community.browserless.browserless_client import BrowserlessClient, BrowserlessFetchResult, BrowserlessHTTPFailure, BrowserlessScreenshotResult
 
 
 class AsyncMock(MagicMock):
@@ -21,6 +22,14 @@ class AsyncMock(MagicMock):
 
     async def __call__(self, *args, **kwargs):
         return super().__call__(*args, **kwargs)
+
+
+def test_http_failure_requires_status_and_preserves_it_when_copied():
+    with pytest.raises(TypeError):
+        BrowserlessHTTPFailure("upstream error")
+    failure = BrowserlessHTTPFailure("upstream error", 429)
+    assert failure == "upstream error"
+    assert deepcopy(failure).status_code == 429
 
 
 def test_web_fetch_tool_declares_content_and_artifact_return_contract():
@@ -597,7 +606,8 @@ class TestBrowserlessTools:
         with patch("deerflow.community.browserless.tools._validate_backend_base_url", return_value=None):
             yield
 
-    @pytest.mark.parametrize(("name", "status", "category"), [("web_fetch", 401, "auth"), ("web_fetch", 429, "rate_limited"), ("web_capture", 503, "transient")])
+    @pytest.mark.parametrize("name", ["web_fetch", "web_capture"])
+    @pytest.mark.parametrize(("status", "category"), [(401, "auth"), (429, "rate_limited"), (503, "transient")])
     async def test_browserless_http_failure_keeps_provider_status(self, monkeypatch, tmp_path, name, status, category):
         def respond(request):
             return httpx.Response(status, headers={"X-Response-Code": "404"}, text="upstream error")
