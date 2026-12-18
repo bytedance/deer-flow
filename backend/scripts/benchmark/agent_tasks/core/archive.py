@@ -88,11 +88,18 @@ def _drift(names: list[str]) -> Refusal:
 
 
 def _validation_detail(error: ValidationError) -> str:
-    """Field paths and error types only. A value, a message or a key that is no identifier stays out."""
+    """Field paths and error types only. A value, a message or a key that is no identifier stays out.
+
+    The last part of an ``extra_forbidden`` path is a key the author wrote, not
+    a field of the model, so it is never shown, even when it looks like an identifier.
+    """
     items = []
     for item in error.errors(include_url=False, include_context=False, include_input=False):
-        path = ".".join(str(part) if _PATH_PART.fullmatch(str(part)) else "*" for part in item.get("loc", ())) or "*"
         kind = item.get("type", "")
+        parts = [str(part) if _PATH_PART.fullmatch(str(part)) else "*" for part in item.get("loc", ())]
+        if kind == "extra_forbidden" and parts:
+            parts[-1] = "*"
+        path = ".".join(parts) or "*"
         items.append(f"{path} {kind if _PATH_PART.fullmatch(kind) else '*'}")
     shown = items[:_MAX_ERRORS]
     if len(items) > len(shown):

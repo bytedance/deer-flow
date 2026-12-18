@@ -419,12 +419,16 @@ def trial_references(spec: ExperimentSpec, tasks: list[TaskSpec]) -> set[str]:
     return references
 
 
-def check_experiment(spec: ExperimentSpec, tasks: list[TaskSpec], *, require_scripted: bool = False) -> FrozenEnvironment:
-    """Check all process-free constraints and return the selected profile for preflight."""
+def check_experiment(spec: ExperimentSpec, tasks: list[TaskSpec], *, require_scripted: bool = False, selected: FrozenEnvironment | None = None) -> FrozenEnvironment:
+    """Check all process-free constraints and return the selected profile for preflight.
+
+    ``selected`` is the profile a caller has already loaded, so the registry is read once.
+    """
     if not tasks:
         raise PlanRefused("the experiment selects no tasks")
     require_unique_tasks(tasks)
-    selected = load_profile(spec.environment)
+    if selected is None:
+        selected = load_profile(spec.environment)
     check_patches(spec, tasks, selected)
     if require_scripted:
         # Check every model after applying the task and arm overrides.
@@ -698,8 +702,15 @@ def check_frozen_plan(out: Path, record: ExperimentRecord, spec: ExperimentSpec,
     """
     if not record.batch or not record.comparison or spec.model_dump(mode="json") != record.spec or list(record.tasks) != [t.id for t in tasks]:
         raise PlanRefused("definition or selection drift", drift="definition or selection")
+    # Read the selected profile once, before the checks that depend on it. A
+    # profile file that no longer loads or no longer matches the record is an
+    # environment drift, whichever later check it would also fail.
+    with _drift("environment"):
+        selected = load_profile(spec.environment)
+        if record.environment is not None and record.environment.model_copy(update={"image_id": None, "proxy_image_id": None}) != selected:
+            raise PlanRefused("environment drift")
     try:
-        check_experiment(spec, tasks, require_scripted=not live)
+        check_experiment(spec, tasks, require_scripted=not live, selected=selected)
     except ValueError as error:
         if not isinstance(error, PlanRefused) and "pass live=True" in str(error):
             raise
@@ -707,7 +718,7 @@ def check_frozen_plan(out: Path, record: ExperimentRecord, spec: ExperimentSpec,
             raise
     if record.environment is not None or spec.environment is not None:
         with _drift("environment"):
-            if freeze_environment(spec) != record.environment:
+            if freeze_environment(spec, selected=selected) != record.environment:
                 raise PlanRefused("environment drift")
     with _drift("script"):
         check_scripts(spec, tasks, SCRIPTS_DIR)

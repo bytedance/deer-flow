@@ -282,8 +282,10 @@ selection`, `environment`, `script`, `observer`, `turn schedule`, `task or
 evaluator` and `source`. A plan frozen by a version without host parts is
 refused as `code.host.runner drift`. Other failures record the exception
 class only. A validation error adds its field paths and error types; a path
-part that is not an identifier or an index is shown as `*`, and values and
-messages are never recorded.
+part that is not an identifier or an index is shown as `*`, as is the name of
+an unknown key, and values and messages are never recorded. A profile file
+that changed or no longer loads after the plan was frozen is refused as
+`environment drift` before any other check.
 
 Run Grade again with the same explicit Run path to create a new version.
 Use `--tasks DIR` for a reviewed grader correction. The archive retains

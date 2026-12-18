@@ -406,6 +406,17 @@ def test_small_sql_experiment_only_changes_the_shared_limits():
     assert profile == load_profile(full.environment).model_copy(update={"profile": "data-analysis-small-v1", "cpus": 1, "memory": "2g"})
 
 
+def test_every_committed_profile_loads_and_docker_profiles_share_one_proxy():
+    from scripts.benchmark.agent_tasks.core.environment import PROFILES_DIR, load_profile
+    from scripts.benchmark.agent_tasks.core.spec import EnvironmentSpec
+
+    # The directory is the registry: a profile that does not load would only fail when an experiment selects it.
+    profiles = [load_profile(EnvironmentSpec(profile=path.name)) for path in sorted(PROFILES_DIR.iterdir()) if path.is_dir()]
+    assert {"local-files-v1", "data-analysis-v1", "data-analysis-small-v1"} <= {profile.profile for profile in profiles}
+    # The proxy image is part of the network boundary, so every Docker profile pins the same one.
+    assert len({profile.proxy_image for profile in profiles if profile.provider == "aio-docker"}) == 1
+
+
 def test_docker_plan_binds_images_across_arms_and_rejects_drift(tmp_path: Path, monkeypatch):
     from unittest.mock import Mock
 
@@ -465,11 +476,24 @@ def test_docker_plan_binds_images_across_arms_and_rejects_drift(tmp_path: Path, 
         with pytest.raises(ValidationError):
             ExperimentRecord.model_validate(data | {"environment": invalid})
     record.batch = "pilot"
+    load.reset_mock()
     plan.check_frozen_plan(out, record, spec, [task], live=True)
+    load.assert_called_once_with(spec.environment)
     ids["proxy_image_id"] = "sha256:" + "c" * 64
-    with pytest.raises(plan.PlanRefused, match="environment drift"):
+    with pytest.raises(plan.PlanRefused, match="environment drift") as refused:
         plan.check_frozen_plan(out, record, spec, [task], live=True)
+    assert refused.value.drift == "environment"
+    ids["proxy_image_id"] = record.environment.proxy_image_id
+    # A changed or missing profile file is an environment drift, before any other check or preflight.
+    monkeypatch.setattr(environments, "preflight", lambda _: pytest.fail("unexpected preflight"))
+    _write_profile(registry, "data-analysis-v1", profile="analysis-medium", cpus=4, memory="6g")
+    with pytest.raises(plan.PlanRefused, match="environment drift") as refused:
+        plan.check_frozen_plan(out, record, spec, [task], live=True)
+    assert refused.value.drift == "environment"
     path.unlink()
+    with pytest.raises(plan.PlanRefused, match="invalid environment profile") as refused:
+        plan.check_frozen_plan(out, record, spec, [task], live=True)
+    assert refused.value.drift == "environment"
     frozen = read_experiment(out).environment
     assert frozen == record.environment
     config = trial_config(spec, task, spec.arms["control"], tmp_path, environment=frozen, container_prefix=next(iter(prefixes)))
