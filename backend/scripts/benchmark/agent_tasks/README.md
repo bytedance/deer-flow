@@ -36,9 +36,25 @@ make test-benchmark
 
 `plan smoke` shows which task and arm the Gateway is assembling. In a terminal
 the progress line updates with elapsed time. In a log each stage gets its own
-line on stderr. The final summary on stdout compares the requested setting
-with the changes in the assembled agents. For example, the smoke experiment
-changes the deferred-tools policy but leaves the tool list unchanged.
+line on stderr. The final summary on stdout describes the comparison from the
+plan it froze:
+
+- `Setting` is the kind of intervention and the declared lever with the value
+  of each arm. A value that is not a number, a boolean or null is shown as
+  `(hidden)`, and an arm without an override as `inherited`.
+- `Changed` lists the files of a Harness source patch or of two Skill
+  revisions.
+- `Assembly` lists the descriptor paths that differ between the assembled
+  agents. The smoke experiment changes the deferred-tools policy.
+- `Fingerprints` compares the two arms' previews for each task. A source patch
+  can change Harness files and leave the assemblies equal when the frozen
+  policy allows it; the line then says so.
+- `Environment` is the frozen profile: its provider, the CPU and memory limits
+  of a Docker profile and its pinned dependencies. A plan without this record
+  shows no such line.
+- `Run mode` is scripted, live or mixed, from the models after the task and
+  arm overrides. A live or mixed plan can incur provider charges whatever the
+  batch is called.
 
 The progress counter covers one assembly per task and arm. The trial count
 also includes repetitions and describes a future `run`. No trial runs during
@@ -55,8 +71,10 @@ needs `run --live`.
 
 ### Follow a run
 
-`run` first checks the inputs, shows the model mode and requested setting,
-then stages the inputs and assembles each agent. The trial counter starts
+`run` first checks the inputs, shows the model mode, the tasks and the trial
+count, then stages the inputs and assembles each agent. When the plan is ready
+it shows the same setting, assembly, fingerprint and environment lines as
+`plan`. The trial counter starts
 after the plan is ready. For example, one task with two repetitions needs
 two assemblies and four trials.
 
@@ -69,9 +87,11 @@ Redirected stderr and `TERM=dumb` get plain stage messages instead of animation.
 
 The stdout summary compares each arm's execution counts, mean trial wall time
 and token totals. **Completed** means the harness collected evidence. Use the
-suggested `grade` command to check task outcomes. The summary also compares
-lead agent fingerprints to the plan and shows up to five issues with paths
-to their Gateway logs.
+suggested `grade` command to check task outcomes. The `Fingerprints` line of
+this summary counts the trials whose agent matched the preview of their own
+arm. That is a different fact from the plan's comparison between the arms. The
+summary shows up to five issues with paths to their Gateway logs, and the
+trials that did not start or left no record when the run is not complete.
 
 Tokens update when a trial finishes. Scripted counts are estimates. A
 `>=` prefix marks a lower bound and `N/A` means usage is unavailable.
@@ -104,9 +124,17 @@ The evidence line counts trials that passed seal and identity checks. A trial
 can pass both and still lack enough evidence to score. Without a plan the
 grader uses the task library and cannot verify the run.
 
+A check that failed in both arms of the same task is listed under `Checks
+failed in both arms`, across repetitions. This states a fact about both arms.
+It establishes neither a grader fault nor an effect of the setting.
+
 The summary points to the first five failed or unscored trials. Use
-`grade DIR --verbose` for every issue, the files to inspect, clipped check
-diagnostics and the planned and replacement grader digests when they differ.
+`grade DIR --verbose` for every issue, the files to inspect (the receipt or
+manifest that a flag such as `environment_reused` or `observations_broken`
+refers to), clipped check diagnostics and the planned and replacement grader
+digests when they differ. The diagnostics are text that a grader wrote: they
+appear only with `--verbose`, never in `--json`, and can quote what the agent
+produced, so keep that output private.
 Use `--tasks DIR` to supply corrected checks. Inspect any changes flagged
 beside the grader source before comparing the arms.
 
@@ -132,6 +160,32 @@ invalid `--tasks` directory leaves any prior grades intact. An interrupt exits
 with 130. Grades are replaced atomically at the end, so an interrupt before
 replacement leaves them unchanged. If you interrupt the summary, the command
 tells you that it wrote `grades.jsonl`.
+
+### Read a report
+
+`report DIR` pairs the graded trials by task and repetition and prints a
+one-screen summary. `Coverage` counts the planned pairs, the pairs with
+trials, the included pairs and the included pairs with complete usage. The
+`Environment` line and, with `--verbose`, the capabilities, network and image
+IDs come from the plan the report was built from.
+
+When the plan asked for observers, the summary shows the coverage of each
+evidence type over the planned trials. Zero calls observed, a missing
+observation, a partial capture and a failed verification are different
+states, and an optional observer that was unavailable was never selected.
+`--verbose` lists the manifests of the trials with a gap. A report of an old
+run without these records leaves the lines out.
+
+The reading notes keep the sample-size limits: fewer than three repetitions
+per task or a small paired difference is not evidence of a difference, and a
+single pair is exploratory.
+
+### Versioned archive
+
+`pipeline`, `plan --archive`, `run --from-plan`, `grade --archive` and
+`report --archive` print the same progress and summaries with the paths of
+the archive, followed by an `Archive flow` block and one next step. See
+[Versioned execution batches](../../../docs/AGENT_TASKS.md#versioned-execution-batches).
 
 ### Credentials and isolation
 

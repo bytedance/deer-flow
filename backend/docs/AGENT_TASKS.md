@@ -257,8 +257,8 @@ for that invocation. Use the test adapter with `pipeline` for the scripted
 observer cases. It always refuses live execution.
 
 To review a plan before starting its workers, use these commands instead.
-Read the design ID from the plan event. Use the grade ID printed by grade
-when producing a report.
+Each command prints the next one with the full IDs and shell-quoted paths,
+so the design ID and the grade ID can be copied from the terminal.
 
 ```sh
 PYTHONPATH=. uv run python -m scripts.benchmark.agent_tasks plan smoke --batch pilot --archive "$ARCHIVE"
@@ -266,6 +266,30 @@ PYTHONPATH=. uv run python -m scripts.benchmark.agent_tasks run smoke --from-pla
 PYTHONPATH=. uv run python -m scripts.benchmark.agent_tasks grade "$ARCHIVE/runs/$DESIGN_ID" --archive "$ARCHIVE"
 PYTHONPATH=. uv run python -m scripts.benchmark.agent_tasks report "$ARCHIVE/runs/$DESIGN_ID" --archive "$ARCHIVE" --grade-id "$GRADE_ID"
 ```
+
+Every archive command shows the same progress on stderr and the same
+summary on stdout as its ordinary form, with the paths of the archive. A
+frozen design is not assembled again: `run --from-plan` starts at the
+frozen plan and shows its setting, assembly difference and environment
+from the frozen record. After the summaries the command prints `Archive
+flow`: one line per stage, with the flow state (planned, recorded,
+completed, not started, usage coverage) apart from the task outcome
+(passed, failed, unscored, valid pairs), then the paths of the design, the
+evidence, the grade and the report, and one next step that the archive
+accepts. A report line names the Grade it was built from. Without a valid
+pair the output says that the arms' pass rates are not compared.
+
+`--json` prints the ordinary JSON document of each command, or
+`{"archive": ROOT, "events": [...]}` with `--archive`, `--from-plan` and
+`pipeline`, as one document without human progress. Through a pipe the
+output has no control sequence.
+
+`grade --archive` and `report --archive` always append a new version, also
+with `--verbose` and `--markdown`. `--markdown` prints the report that this
+call published. To read an existing version without writing one, open
+`ROOT/grades/ID/grades.jsonl` or `ROOT/reports/ID/report.md`. An ordinary
+`grade` or `report` of `ROOT/runs/ID` is refused. It names the archive form
+and every Grade of that run with its report command, and it never picks one.
 
 A frozen design owns the execution ID in its experiment record. Its Run
 directory uses the design ID for the one-time claim. Run checks the original
@@ -311,8 +335,16 @@ Run and retain earlier event references. Keep additional analysis in
 Each stage records its command with private paths replaced, UTC times,
 status, exit code and summary streams under `events/`. Skipped stages
 have a reason and no process exit code. An interrupted or partly executed
-batch retains its trials. Inspect the event before explicitly grading those
-records. The archive admits one writer. Keep it local and trusted. Digest
+batch retains its trials, and the flow says how many were recorded. Grade
+the recorded trials as a new version (`grade ROOT/runs/ID --archive ROOT`).
+To run the missing trials, freeze a new design: a design runs once, and the
+output never recommends running a consumed design again. After drift,
+freeze a new design from the current files. Three harness failures are
+recorded with a fixed reason and shown with a place to look: `environment
+cleanup unconfirmed`, `missing capability` and `environment preflight
+failed`. An error message of an ordinary command shows the field paths and
+error types of an invalid definition, and the line of a YAML fault, never
+the values. The archive admits one writer. Keep it local and trusted. Digest
 checks detect drift and provide no protection against an operator replacing
 the entire archive. The original flat commands continue to use their
 original output layout.
