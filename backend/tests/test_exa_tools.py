@@ -426,20 +426,22 @@ class TestBaseUrl:
 
 
 class TestWebSearchDomainFilters:
-    def _search_via_sdk(self, extra, results=(), query="search terms"):
-        from exa_py import Exa
-
+    def _search_via_http(self, extra, results=(), query="search terms"):
         from deerflow.community.exa.tools import web_search_tool
 
         sent: list[dict] = []
 
-        def fake_request(self, endpoint, data=None, *args, **kwargs):
-            sent.append({"endpoint": endpoint, "data": dict(data or {})})
-            return {"results": list(results), "requestId": "req"}
+        def fake_post(url, *, data=None, headers=None, **kwargs):
+            assert isinstance(data, str)
+            sent.append({"url": url, "data": json.loads(data), "headers": dict(headers or {})})
+            response = MagicMock()
+            response.status_code = 200
+            response.json.return_value = {"results": list(results), "requestId": "req"}
+            return response
 
         patcher = _patch_tool_config({"api_key": "test-key", **extra})
         try:
-            with patch.object(Exa, "request", fake_request):
+            with patch("exa_py.api.requests.post", side_effect=fake_post):
                 raw = web_search_tool.invoke({"query": query})
         finally:
             patcher.stop()
@@ -447,10 +449,11 @@ class TestWebSearchDomainFilters:
 
     @pytest.mark.parametrize("extra", [{}, {"include_domains": [], "exclude_domains": []}])
     def test_empty_domain_filters_preserve_request_and_results(self, extra):
-        raw, sent = self._search_via_sdk(extra, results=[{"title": "Raw", "url": "not a URL", "highlights": ["note"]}])
+        raw, sent = self._search_via_http(extra, results=[{"title": "Raw", "url": "not a URL", "highlights": ["note"]}])
         parsed = json.loads(raw)
         assert parsed == [{"title": "Raw", "url": "", "snippet": "note"}]
         assert len(sent) == 1
+        assert sent[0]["url"] == "https://api.exa.ai/search"
         assert "includeDomains" not in sent[0]["data"]
         assert "excludeDomains" not in sent[0]["data"]
 
@@ -465,13 +468,14 @@ class TestWebSearchDomainFilters:
             {"title": "IdnaAscii", "url": "https://xn--bcher-kva.de/item", "highlights": ["h7"]},
             {"title": "Outside", "url": "https://other.org/", "highlights": ["h8"]},
         ]
-        raw, sent = self._search_via_sdk(
+        raw, sent = self._search_via_http(
             {"include_domains": ["EXAMPLE.COM.", "bücher.de", "example.com"], "exclude_domains": ["ads.example.com"]},
             results=upstream,
         )
         parsed = json.loads(raw)
         assert [row["title"] for row in parsed] == ["Upper", "Guide", "IdnaUni", "IdnaAscii"]
         assert len(sent) == 1
+        assert sent[0]["url"] == "https://api.exa.ai/search"
         assert sent[0]["data"]["includeDomains"] == ["example.com", "xn--bcher-kva.de"]
         assert sent[0]["data"]["excludeDomains"] == ["ads.example.com"]
 
@@ -486,7 +490,7 @@ class TestWebSearchDomainFilters:
     )
     def test_domain_filters_match_original_hosts_before_url_screening(self, extra, expected):
         upstream = [{"title": host, "url": f"https://{host}/", "highlights": [host]} for host in ("example.com", "example.com.evil.test", "search.localhost")]
-        raw, sent = self._search_via_sdk(extra, results=upstream)
+        raw, sent = self._search_via_http(extra, results=upstream)
         parsed = json.loads(raw)
         assert [row["title"] for row in parsed] == expected
         assert [row["url"] for row in parsed] == ["" if host == "search.localhost" else f"https://{host}/" for host in expected]
@@ -497,7 +501,7 @@ class TestWebSearchDomainFilters:
             {"title": "Blocked", "url": "https://example.com/a", "highlights": ["a"]},
             {"title": "Allowed", "url": "https://docs.org/b", "highlights": ["b"]},
         ]
-        raw, sent = self._search_via_sdk(
+        raw, sent = self._search_via_http(
             {"include_domains": ["example.com", "docs.org"], "exclude_domains": ["example.com"]},
             results=upstream,
         )
@@ -514,12 +518,12 @@ class TestWebSearchDomainFilters:
         ],
     )
     def test_fully_shadowed_inclusion_returns_empty_without_request(self, extra):
-        raw, sent = self._search_via_sdk(extra, results=[{"title": "Blocked", "url": "https://example.com/", "highlights": ["x"]}])
+        raw, sent = self._search_via_http(extra, results=[{"title": "Blocked", "url": "https://example.com/", "highlights": ["x"]}])
         assert json.loads(raw) == []
         assert sent == []
 
     def test_fully_shadowed_inclusion_still_validates_endpoint_config(self):
-        raw, sent = self._search_via_sdk(
+        raw, sent = self._search_via_http(
             {"include_domains": ["example.com"], "exclude_domains": ["example.com"], "base_url": "ftp://invalid.example"},
         )
         assert raw.startswith("Error: Invalid Exa base_url/EXA_BASE_URL")
@@ -530,7 +534,7 @@ class TestWebSearchDomainFilters:
         [None, "", "ftp://example.com", "https://user@example.com", "https://example.com:99999", "https://example.com\\@evil.com"],
     )
     def test_malformed_result_urls_filtered_when_filter_active(self, url):
-        raw, sent = self._search_via_sdk({"exclude_domains": ["blocked.com"]}, results=[{"title": "Bad", "url": url, "highlights": ["x"]}])
+        raw, sent = self._search_via_http({"exclude_domains": ["blocked.com"]}, results=[{"title": "Bad", "url": url, "highlights": ["x"]}])
         assert json.loads(raw) == []
         assert len(sent) == 1
 
@@ -547,16 +551,23 @@ class TestWebSearchDomainFilters:
         ],
     )
     def test_invalid_domain_filters_fail_before_client_without_echoing_values(self, caplog, field, value):
+        from exa_py import Exa
+
         from deerflow.community.exa import tools
 
         patcher = _patch_tool_config({"api_key": "test-key", field: value})
         try:
-            with caplog.at_level(logging.ERROR, logger=tools.__name__), patch("deerflow.community.exa.tools.Exa") as mock_exa_cls:
+            with (
+                caplog.at_level(logging.ERROR, logger=tools.__name__),
+                patch("exa_py.api.requests.post") as mock_post,
+                patch("deerflow.community.exa.tools.Exa", wraps=Exa) as mock_exa_cls,
+            ):
                 raw = tools.web_search_tool.invoke({"query": "private-search-query"})
         finally:
             patcher.stop()
 
         mock_exa_cls.assert_not_called()
+        mock_post.assert_not_called()
         assert raw.startswith("Error:")
         assert field in raw
         assert "private.example" not in raw
@@ -573,9 +584,13 @@ class TestWebSearchDomainFilters:
         assert set(tools.web_search_tool.args_schema.model_json_schema()["properties"]) == {"query"}
         patcher = _patch_tool_config({"api_key": "test-key", "include_domains": "invalid"})
         try:
-            with patch("deerflow.community.exa.tools.Exa") as mock_exa_cls:
-                mock_exa_cls.return_value.get_contents.return_value = MagicMock(results=[MagicMock(title="Page", text="Body")])
+            with patch("exa_py.api.requests.post") as mock_post:
+                mock_post.return_value.status_code = 200
+                mock_post.return_value.json.return_value = {"results": [{"title": "Page", "url": "https://example.com", "text": "Body"}], "requestId": "req"}
                 result = tools.web_fetch_tool.invoke({"url": "https://example.com"})
         finally:
             patcher.stop()
         assert result == "# Page\n\nBody"
+        mock_post.assert_called_once()
+        assert mock_post.call_args.args[0] == "https://api.exa.ai/contents"
+        assert json.loads(mock_post.call_args.kwargs["data"])["urls"] == ["https://example.com"]
