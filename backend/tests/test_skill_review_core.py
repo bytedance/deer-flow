@@ -657,6 +657,47 @@ def test_archive_reader_rejects_traversal_and_records_symlinks(tmp_path):
     assert symlink["target"] == "../outside"
 
 
+def _has_stdlib_lzma() -> bool:
+    try:
+        import lzma
+    except ImportError:
+        return False
+    return hasattr(lzma, "LZMAError")
+
+
+@pytest.mark.parametrize(
+    ("compression", "payload_delta"),
+    [
+        pytest.param(zipfile.ZIP_DEFLATED, 1, id="deflate"),
+        pytest.param(
+            zipfile.ZIP_LZMA,
+            16,
+            id="lzma",
+            marks=pytest.mark.skipif(not _has_stdlib_lzma(), reason="requires stdlib lzma codec"),
+        ),
+    ],
+)
+def test_archive_reader_records_a_corrupt_compressed_member(tmp_path, compression, payload_delta):
+    """A damaged member is a reader error, not a traceback out of the review CLI."""
+    archive = tmp_path / "demo.skill"
+    with zipfile.ZipFile(archive, "w", compression=compression) as zf:
+        zf.writestr("SKILL.md", _valid_skill())
+        zf.writestr("references/guide.md", b"a" * 8192 + b"corruption-marker " * 100)
+    with zipfile.ZipFile(archive) as zf:
+        info = zf.getinfo("references/guide.md")
+    raw = bytearray(archive.read_bytes())
+    # LZMA keeps its properties in the first bytes of the member payload, so
+    # corrupt a byte past them; the deflate block header is corruptible at once.
+    payload_offset = info.header_offset + 30 + len(info.filename.encode("utf-8")) + len(info.extra) + payload_delta
+    raw[payload_offset] ^= 0xFF
+    archive.write_bytes(bytes(raw))
+
+    snapshot = ArchivePackageReader(archive).read()
+
+    assert any(error["code"] == "archive_member_read_failed" and error["path"] == "references/guide.md" for error in snapshot["reader_errors"])
+    assert next(entry for entry in snapshot["files"] if entry["path"] == "SKILL.md")["kind"] == "text"
+
+
 def test_archive_reader_caps_actual_decompressed_bytes(monkeypatch, tmp_path):
     class FakeInfo:
         filename = "SKILL.md"

@@ -14,9 +14,9 @@ import shutil
 import stat
 import unicodedata
 import zipfile
-import zlib
 from pathlib import Path, PurePosixPath, PureWindowsPath
 
+from deerflow.skills.archive_errors import ARCHIVE_EXTRACT_ERRORS as _ARCHIVE_EXTRACT_ERRORS
 from deerflow.skills.package_files import MAX_MODEL_BYTES, MAX_MODEL_FILE_BYTES, MAX_MODEL_FILES, is_code_path, is_executable_binary_prefix
 from deerflow.skills.permissions import make_skill_tree_sandbox_readable
 from deerflow.skills.security_scanner import scan_skill_content
@@ -159,35 +159,6 @@ def resolve_skill_dir_from_archive(temp_path: Path) -> Path:
     if len(items) == 1 and items[0].is_dir():
         return items[0]
     return temp_path
-
-
-def _load_archive_extract_errors() -> tuple[type[BaseException], ...]:
-    errors: list[type[BaseException]] = [
-        zipfile.BadZipFile,
-        zipfile.LargeZipFile,
-        zlib.error,
-        EOFError,
-        RuntimeError,
-    ]
-    # LZMA support is an optional extension on CPython builds. Import it
-    # lazily so a build without _lzma can still load the skills module and
-    # install archives that use the codecs that are available.
-    try:
-        import lzma
-    except ImportError:
-        pass
-    else:
-        errors.append(lzma.LZMAError)
-    try:
-        from compression.zstd import ZstdError
-    except ImportError:
-        pass
-    else:
-        errors.append(ZstdError)
-    return tuple(errors)
-
-
-_ARCHIVE_EXTRACT_ERRORS = _load_archive_extract_errors()
 
 
 def _archive_member_call(op, *args):
