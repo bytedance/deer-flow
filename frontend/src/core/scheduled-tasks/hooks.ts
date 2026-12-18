@@ -11,6 +11,7 @@ import { GatewayApiError } from "@/core/api/errors";
 import { useRenderActivity } from "@/core/dom/render-activity";
 import { useI18n } from "@/core/i18n/hooks";
 import type { Translations } from "@/core/i18n/locales/types";
+import { INFINITE_THREADS_QUERY_KEY_PREFIX } from "@/core/threads/hooks";
 
 import {
   createScheduledTask,
@@ -67,11 +68,18 @@ function isNotFound(error: unknown): boolean {
   return error instanceof GatewayApiError && error.status === 404;
 }
 
-export function useScheduledTasks() {
+export function useScheduledTasks({
+  enabled = true,
+  pollWhenEmpty = true,
+}: { enabled?: boolean; pollWhenEmpty?: boolean } = {}) {
   return useQuery({
     queryKey: SCHEDULED_TASKS_KEY,
     queryFn: fetchScheduledTasks,
-    refetchInterval: (query) => scheduledTasksRefetchInterval(query.state.data),
+    enabled,
+    refetchInterval: ({ state }) =>
+      pollWhenEmpty || state.data?.length
+        ? scheduledTasksRefetchInterval(state.data)
+        : false,
     refetchIntervalInBackground: false,
   });
 }
@@ -273,7 +281,15 @@ export function useTriggerScheduledTask() {
   const onError = useErrorToast("trigger");
   return useMutation({
     mutationFn: (taskId: string) => triggerScheduledTask(taskId),
-    onSuccess: () => invalidateScheduledTasks(queryClient),
+    onSuccess: (result) => {
+      invalidateScheduledTasks(queryClient);
+      if (result.outcome === "launched") {
+        // Don't wait for the activity-feed tick to show a short trial run.
+        void queryClient.invalidateQueries({
+          queryKey: INFINITE_THREADS_QUERY_KEY_PREFIX,
+        });
+      }
+    },
     onError,
   });
 }

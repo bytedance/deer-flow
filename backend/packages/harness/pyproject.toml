@@ -13,7 +13,7 @@ dependencies = [
     # the contract version it implements, extensions declare ranges. A range
     # here would let pip resolve a newer contract package than this harness
     # implements, making newer extensions look supported at runtime.
-    "deerflow-extension-api==0.2.13",
+    "deerflow-extension-api==0.2.15",
     "dotenv>=0.9.9",
     "exa-py>=1.0.0",
     "httpx>=0.28.0",
@@ -35,6 +35,7 @@ dependencies = [
     # Standalone Studio's pre-runtime persistence repair is validated against
     # the 0.30.0 store lifecycle and must not resolve an older implementation.
     "langgraph-runtime-inmem>=0.30.0",
+    "markdown-it-py>=4.2.0",
     "markdownify>=1.2.2",
     "markitdown[all,xlsx]>=0.0.1a2",
     "packaging>=24.2",

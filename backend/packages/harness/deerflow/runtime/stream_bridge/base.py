@@ -96,6 +96,10 @@ class StreamBridge(abc.ABC):
     async def publish_end(self, run_id: str) -> None:
         """Signal that no more events will be produced for *run_id*."""
 
+    def is_replay_cursor(self, event_id: str | None) -> bool:
+        """Return whether *event_id* has this bridge's replay cursor format."""
+        return False
+
     @abc.abstractmethod
     def subscribe(
         self,

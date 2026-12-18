@@ -40,10 +40,17 @@ def _supports_prewarm_provider(sandbox_use: object) -> bool:
 
 
 _CODE_FENCE_RE = re.compile(r"```")
-_URL_RE = re.compile(r"\b[a-zA-Z][a-zA-Z0-9+.-]*://[^\s<>]+")
+# These run on the event loop before every model call, over user text of any
+# length, so each must stay linear. A URL scheme starts at the first letter after
+# a word boundary within a run of scheme characters. Group 1 keeps the part of the
+# run before it, which the substitution puts back. The atomic group tries that
+# start only, instead of every later letter in a run that never reaches "://".
+_URL_RE = re.compile(r"(?<![a-zA-Z0-9+.-])(?>([a-zA-Z0-9+.-]*?)\b(?=[a-zA-Z]))[a-zA-Z0-9+.-]*+://[^\s<>]+")
 _PATH_RE = re.compile(r"(?:^|[\s`\"'(])(?:~/(?:[\w.-]+/)*[\w.-]+|/(?:[\w.-]+)(?:/[\w.-]+)*|[A-Za-z]:\\)")
 _COMMAND_RE = re.compile(
-    r"^\s*(?:\$\s+\S|python(?:3)?\s+(?:-[cmV]\b|\S+\.py\b)|"
+    # ``[^\S\n]*`` rather than ``\s*``: under MULTILINE, ``\s*`` would run on
+    # across blank lines from every line start. Each line start is tried anyway.
+    r"^[^\S\n]*(?:\$\s+\S|python(?:3)?\s+(?:-[cmV]\b|\S+\.py\b)|"
     r"(?:pip|pip3)\s+(?:install|list|show|freeze|check)\b|"
     r"git\s+(?:status|diff|log|show|clone|checkout|switch|fetch|pull|push|commit|add|branch)\b|"
     r"(?:npm|pnpm)\s+(?:run|install|test|build|exec|add)\b|"
@@ -52,7 +59,7 @@ _COMMAND_RE = re.compile(
     r"docker\s+(?:run|build|compose|ps|logs|exec|inspect)\b|kubectl\s+(?:get|describe|logs|exec|apply)\b)",
     re.MULTILINE,
 )
-_TRACEBACK_RE = re.compile(r"(?:Traceback \(most recent call last\)|^\s*File [\"'].+[\"'], line \d+)", re.MULTILINE)
+_TRACEBACK_RE = re.compile(r"(?:Traceback \(most recent call last\)|^[^\S\n]*File [\"'].+[\"'], line \d+)", re.MULTILINE)
 
 # Identity keyed and bounded by live speculative handles. A lock, rather than an
 # asyncio semaphore, also covers the isolated subagent loop. No provider IO runs
@@ -88,7 +95,7 @@ def should_prewarm_sandbox(state: dict[str, Any]) -> bool:
     message = next((item for item in reversed(messages) if isinstance(item, HumanMessage)), None)
     if message is None:
         return False
-    text = _URL_RE.sub("", _message_text(message))
+    text = _URL_RE.sub(r"\1", _message_text(message))
     return bool(_CODE_FENCE_RE.search(text) or _PATH_RE.search(text) or _COMMAND_RE.search(text) or _TRACEBACK_RE.search(text))
 
 

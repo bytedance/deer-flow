@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import asyncio
 import threading
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock
@@ -185,12 +186,14 @@ async def test_aafter_agent_offloads_release_off_the_event_loop(tmp_path, monkey
     runtime = Runtime(context={"thread_id": "thread-1", "user_id": "default"})
     owner = ensure_sandbox_lease_owner(runtime.context)
     manager = get_sandbox_lease_manager(provider)
-    try:
-        # A real execution binds its concrete client before terminal cleanup.
-        await manager.reuse_or_acquire_ref_async(owner, "sb-release", thread_id="thread-1", user_id="default")
-        await mw.aafter_agent(state, runtime)
-    finally:
-        discard_sandbox_lease_manager(provider)
+    with ThreadPoolExecutor(max_workers=1) as acquire_worker:
+        provider._acquire_worker_executor = acquire_worker
+        try:
+            # A real execution binds its concrete client before terminal cleanup.
+            await manager.reuse_or_acquire_ref_async(owner, "sb-release", thread_id="thread-1", user_id="default")
+            await mw.aafter_agent(state, runtime)
+        finally:
+            discard_sandbox_lease_manager(provider)
 
     # The release actually happened (parked in the warm pool), so the anchor is
     # exercising the real path, not a no-op.

@@ -16,7 +16,79 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  protect-linked-issues:
+    runs-on: ubuntu-latest
+    permissions:
+      issues: write
+      pull-requests: read
+    steps:
+      - name: Protect issues with recently active linked PRs
+        uses: actions/github-script@v8
+        env:
+          DRY_RUN: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run }}
+        with:
+          script: |
+            const { owner, repo } = context.repo;
+            const dryRun = process.env.DRY_RUN === 'true';
+            const cutoff = Date.now() - 30 * 24 * 60 * 60 * 1000;
+            let cursor = null;
+            do {
+              const result = await github.graphql(`
+                query($owner: String!, $repo: String!, $cursor: String) {
+                  repository(owner: $owner, name: $repo) {
+                    issues(states: OPEN, first: 100, after: $cursor,
+                           orderBy: {field: CREATED_AT, direction: ASC}) {
+                      pageInfo { hasNextPage endCursor }
+                      nodes {
+                        number
+                        labels(first: 100) {
+                          pageInfo { hasNextPage }
+                          nodes { name }
+                        }
+                        closedByPullRequestsReferences(first: 100) {
+                          pageInfo { hasNextPage }
+                          nodes { number state updatedAt }
+                        }
+                      }
+                    }
+                  }
+                }
+              `, { owner, repo, cursor });
+              const issues = result.repository.issues;
+              for (const issue of issues.nodes) {
+                if (issue.labels.pageInfo.hasNextPage ||
+                    issue.closedByPullRequestsReferences.pageInfo.hasNextPage) {
+                  throw new Error(`Incomplete labels or linked PRs for issue #${issue.number}`);
+                }
+                const labels = new Set(issue.labels.nodes.map(label => label.name));
+                const active = issue.closedByPullRequestsReferences.nodes.some(pr =>
+                  pr.state === 'OPEN' && Date.parse(pr.updatedAt) >= cutoff);
+                const add = active && !labels.has('active-pr');
+                const remove = !active && labels.has('active-pr');
+                const clearStale = active && labels.has('stale');
+                if (add || remove || clearStale) {
+                  core.info(`${dryRun ? '[dry-run] ' : ''}issue #${issue.number}: ` +
+                    `active-pr=${active}, clear-stale=${clearStale}`);
+                }
+                if (dryRun) continue;
+                if (add) {
+                  await github.rest.issues.addLabels({ owner, repo,
+                    issue_number: issue.number, labels: ['active-pr'] });
+                }
+                if (remove) {
+                  await github.rest.issues.removeLabel({ owner, repo,
+                    issue_number: issue.number, name: 'active-pr' });
+                }
+                if (clearStale) {
+                  await github.rest.issues.removeLabel({ owner, repo,
+                    issue_number: issue.number, name: 'stale' });
+                }
+              }
+              cursor = issues.pageInfo.hasNextPage ? issues.pageInfo.endCursor : null;
+            } while (cursor);
+
   stale:
+    needs: protect-linked-issues
     runs-on: ubuntu-latest
     permissions:
       # Replace the continuation cache when a sweep hits its operation limit.
@@ -52,7 +124,7 @@ jobs:
             please resolve any merge conflicts and reopen it. We would be happy
             to review it again.
           remove-stale-when-updated: true
-          exempt-issue-labels: keep-open,P0,P1
+          exempt-issue-labels: keep-open,P0,P1,active-pr
           exempt-pr-labels: keep-open,reviewing,P0,P1
           exempt-draft-pr: true
           operations-per-run: 100
