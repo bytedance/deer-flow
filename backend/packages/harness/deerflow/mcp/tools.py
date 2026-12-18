@@ -1019,6 +1019,7 @@ def _make_background_submit_tool(
             driver_name=ORDINARY_MCP_TASK_DRIVER,
             request=TaskSubmitRequest(
                 user_id=user_id,
+                submit_runtime=deerflow_runtime,
                 thread_id=thread_id,
                 thread_incarnation=thread_incarnation,
                 run_id=str(run_id) if run_id is not None else None,

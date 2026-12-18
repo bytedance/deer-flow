@@ -590,8 +590,10 @@ An unmapped owner remains denied unless `user_auth.on_missing` is `passthrough`.
 Request-scoped secrets from a particular Agent run are not durable task
 credentials and are unavailable to later background polls; use configured
 authentication for a task toolset. `headers_from_context` follows the same
-rule: submit is awaited inside the Agent run and carries the mapped headers,
-while status and cancel polls skip them and authenticate with the server's
+rule. Submit uses the explicit tool runtime's request headers, even if a
+different run invokes the tool. A missing key follows `on_missing` without
+borrowing a value from the outer run. Status and cancel polls skip those
+headers and authenticate with the server's
 static/OAuth credentials or the owner's configured `user_auth` credential — so
 `headers_from_context.on_missing: "deny"` guards the submit but not
 those polls. Declaring both on one server logs a warning at startup.

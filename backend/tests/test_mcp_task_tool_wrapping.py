@@ -346,6 +346,71 @@ async def test_durable_submit_requires_owner_only_for_user_scoped_http(transport
 
 @pytest.mark.no_auto_user
 @pytest.mark.asyncio
+@pytest.mark.parametrize("transport", ["http", "sse"])
+async def test_durable_submit_uses_only_the_explicit_runs_headers(transport, tmp_path, monkeypatch, reconciler, agent_mcp_transport):
+    from app.mcp_tasks import McpTaskService
+    from deerflow.config.database_config import DatabaseConfig
+    from deerflow.mcp.task_tool_caller import McpTaskToolCaller
+    from deerflow.mcp.tasks import ORDINARY_MCP_TASK_DRIVER, McpTaskDriverRegistry, OrdinaryMcpTaskDriver
+    from deerflow.persistence.engine import close_engine, get_session_factory, init_engine_from_config
+    from deerflow.persistence.mcp_tasks import McpTaskRepository
+    from deerflow.persistence.thread_meta import ThreadMetaRepository
+
+    owner_header = "Bearer research-client-alice"
+    run_header = "Bearer research-client-run"
+    host_header = "Bearer research-client-host"
+    server = McpServerConfig.model_validate(
+        {
+            "type": transport,
+            "url": f"https://mcp.example/{transport}",
+            "headers": {"Authorization": "Bearer discovery-secret"},
+            "task_toolsets": [{"name": "job", "submit_tool": "submit_job", "status_tool": "poll_job", "cancel_tool": "cancel_job"}],
+            "user_auth": {"users": {"alice": owner_header}},
+            "headers_from_context": {"headers": {"Authorization": "job_key"}},
+        }
+    )
+    config = ExtensionsConfig(mcpServers={"tickets": server})
+    set_mcp_task_config_snapshot(config)
+    try:
+        await init_engine_from_config(DatabaseConfig(backend="sqlite", sqlite_dir=str(tmp_path)))
+        sf = get_session_factory()
+        repo = McpTaskRepository(sf)
+        thread = await ThreadMetaRepository(sf).create("direct", user_id="alice")
+        context = {"user_id": "alice", "thread_id": "direct", "thread_incarnation": thread["incarnation"]}
+        drivers = McpTaskDriverRegistry()
+        drivers.register(ORDINARY_MCP_TASK_DRIVER, OrdinaryMcpTaskDriver(McpTaskToolCaller(config)))
+        service = McpTaskService(repository=repo, drivers=drivers, poll_interval_seconds=1, lease_seconds=120, max_concurrent_polls=2)
+        monkeypatch.setattr("deerflow.mcp.tasks.runtime._submitter", service)
+        submit = next(tool for tool in await get_mcp_tools(config) if tool.name == "tickets_submit_job")
+
+        async def dispatch(state):
+            secrets = {"job_key": run_header} if state["present"] else {}
+            runtime = SimpleNamespace(context={**context, "secrets": secrets}, config={}, tool_call_id="direct")
+            return await submit.coroutine(deerflow_runtime=runtime)
+
+        builder = StateGraph(dict, context_schema=dict)
+        builder.add_node("dispatch", dispatch)
+        builder.add_edge(START, "dispatch")
+        builder.add_edge("dispatch", END)
+        graph = builder.compile()
+        # Both runs belong to Alice. Only the request headers distinguish them.
+        host = {"user_id": "alice", "secrets": {"job_key": host_header}}
+        handle = await graph.ainvoke({"present": True}, context=host)
+        assert agent_mcp_transport.calls == [("submit_job", run_header)]
+        saved = await repo.get(handle["task_id"], **context)
+        assert saved["remote_task_id"] == "remote-1"
+        assert run_header not in json.dumps(saved["driver_data"])
+        with pytest.raises(ToolException, match="job_key"):
+            await graph.ainvoke({"present": False}, context=host)
+        assert agent_mcp_transport.calls == [("submit_job", run_header)]
+        await service.run_once(now=datetime.now(UTC) + timedelta(seconds=5))
+        assert agent_mcp_transport.polls == [("remote-1", owner_header)]
+    finally:
+        await close_engine()
+
+
+@pytest.mark.no_auto_user
+@pytest.mark.asyncio
 async def test_durable_stdio_keeps_the_callers_session_on_one_thread(tmp_path, monkeypatch, reconciler):
     from mcp.server import Server
     from mcp.types import Tool

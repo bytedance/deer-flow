@@ -99,15 +99,8 @@ class McpTaskToolCaller:
             user_auth_builder=lambda _config: self._user_auth,
             context_headers_builder=lambda _config: context_headers_interceptor,
         )
-        # Submitting a durable task is awaited inline inside the Agent's tool
-        # call, so ``config.context.secrets`` is still reachable through the
-        # ambient LangGraph runtime and the submit goes out under the caller's
-        # own credential. The later status/cancel polls are driven by the task
-        # runtime long after that run ended: there is no run context to read, so
-        # the fail-closed interceptor would deny every poll. Those keep using
-        # configured credentials, including user_auth for the persisted owner
-        # (see docs/MCP_SERVER.md), which is what
-        # ``build_context_headers_interceptor`` warns about at startup.
+        # Only inline submission has a live tool runtime. Status and cancel
+        # must use configured credentials even if another run drives the worker.
         if context_headers_interceptor is None:
             self._interceptors = self._submit_interceptors
         else:
@@ -123,6 +116,7 @@ class McpTaskToolCaller:
         thread_id: str,
         thread_incarnation: str | None = None,
         request_scoped_headers: bool = False,
+        submit_runtime: Any | None = None,
         connection_scope: Literal["deployment", "personal"] = "deployment",
         agent_auth: dict[str, Any] | None = None,
     ) -> Any:
@@ -161,6 +155,7 @@ class McpTaskToolCaller:
                     thread_id=thread_id,
                     thread_incarnation=thread_incarnation,
                     request_scoped_headers=request_scoped_headers,
+                    submit_runtime=submit_runtime if request_scoped_headers else None,
                     connection_scope=connection_scope,
                 )
         except McpAgentAuthorizationError as exc:
@@ -198,6 +193,7 @@ class McpTaskToolCaller:
         thread_id: str,
         thread_incarnation: str | None,
         request_scoped_headers: bool,
+        submit_runtime: Any | None,
         connection_scope: MCPPoolDomain,
     ) -> Any:
         is_background_call = not request_scoped_headers
@@ -275,6 +271,7 @@ class McpTaskToolCaller:
                 timeout_seconds=server_config.tool_call_timeout,
                 session_init_timeout_seconds=None,
                 persistent_session=True,
+                submit_runtime=submit_runtime,
                 interceptors=interceptors,
                 connection_scope=connection_scope,
             )
@@ -301,6 +298,7 @@ class McpTaskToolCaller:
             timeout_seconds=server_config.tool_call_timeout,
             session_init_timeout_seconds=server_config.session_init_timeout,
             persistent_session=False,
+            submit_runtime=submit_runtime,
             interceptors=interceptors,
             connection_scope=connection_scope,
         )
@@ -319,6 +317,7 @@ class McpTaskToolCaller:
         timeout_seconds: float | None,
         session_init_timeout_seconds: float | None,
         persistent_session: bool,
+        submit_runtime: Any | None,
         interceptors: list[Any],
         connection_scope: MCPPoolDomain,
     ) -> Any:
@@ -413,7 +412,7 @@ class McpTaskToolCaller:
                     name=tool_name,
                     args=arguments,
                     server_name=server_name,
-                    runtime=None,
+                    runtime=submit_runtime,
                 )
             )
         finally:
