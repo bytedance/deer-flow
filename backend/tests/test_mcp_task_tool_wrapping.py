@@ -294,8 +294,9 @@ async def test_durable_submit_requires_owner_only_for_user_scoped_http(transport
             await service.run_once(now=datetime.now(UTC) + timedelta(seconds=2))
             assert sorted(agent_mcp_transport.polls) == [("remote-2", users["default"]), ("remote-3", users["alice"])]
             for task_id, (owner, thread_id, incarnation, _, remote) in expected_rows.items():
-                saved = await repo.get(task_id, user_id=owner, thread_id=thread_id, thread_incarnation=incarnation)
-                assert saved["status"] == ("failed" if remote in {"remote-1", "remote-4"} else "working")
+                anonymous = remote in {"remote-1", "remote-4"}
+                saved = await repo.get(task_id, user_id=owner, thread_id=thread_id, thread_incarnation=incarnation, anonymous=anonymous)
+                assert saved["status"] == ("failed" if anonymous else "working")
         if requires_owner:
             from langchain_core.runnables import RunnableLambda
 
@@ -338,6 +339,7 @@ async def test_durable_stdio_keeps_the_callers_session_on_one_thread(tmp_path, m
     from deerflow.persistence.engine import close_engine, get_session_factory, init_engine_from_config
     from deerflow.persistence.mcp_tasks import McpTaskRepository
     from deerflow.persistence.thread_meta import ThreadMetaRepository
+    from deerflow.tools.builtins.background_tasks_tool import cancel_background_task, list_background_tasks
 
     calls = []
 
@@ -394,16 +396,16 @@ async def test_durable_stdio_keeps_the_callers_session_on_one_thread(tmp_path, m
             get_run=get_run,
         )
         monkeypatch.setattr("deerflow.mcp.tasks.runtime._submitter", service)
-        graph = tool_graph(await get_mcp_tools(config))
+        graph = tool_graph([*await get_mcp_tools(config), list_background_tasks, cancel_background_task])
 
         async def invoke(owner, tool, **args):
-            message = AIMessage(content="", tool_calls=[{"name": f"reports_{tool}", "args": args, "id": f"{owner}-{tool}", "type": "tool_call"}])
+            message = AIMessage(content="", tool_calls=[{"name": tool, "args": args, "id": f"{owner}-{tool}", "type": "tool_call"}])
             result = await graph.ainvoke({"messages": [message]}, context={**storage, "user_id": owner})
             return result["messages"][-1].content
 
-        await invoke("default", "select_workspace", workspace="named")
-        await invoke(None, "select_workspace", workspace="guest")
-        ids = [json.loads(await invoke(owner, "submit_report"))["task_id"] for owner in (None, "default")]
+        await invoke("default", "reports_select_workspace", workspace="named")
+        await invoke(None, "reports_select_workspace", workspace="guest")
+        ids = [json.loads(await invoke(owner, "reports_submit_report"))["task_id"] for owner in (None, "default")]
         expected = [("job-0", "guest"), ("job-1", "named")]
         assert calls == [("submit_report", *pair) for pair in expected]
 
@@ -411,14 +413,24 @@ async def test_durable_stdio_keeps_the_callers_session_on_one_thread(tmp_path, m
         now = datetime.now(UTC) + timedelta(seconds=2)
         await service.run_once(now=now)
         assert sorted(calls[2:]) == [("get_report_status", *pair) for pair in expected]
-        for task_id in ids:
-            assert await service.cancel_task(task_id=task_id, now=now, **storage)
+        guest, named = ids
+        for owner, own, other in [(None, guest, named), ("default", named, guest)]:
+            listed = json.loads(await invoke(owner, "list_background_tasks"))
+            assert [task["task_id"] for task in listed["tasks"]] == [own]
+            rejected = json.loads(await invoke(owner, "cancel_background_task", task=other))
+            assert not rejected["cancelled"] and "task" not in rejected
+            assert await repo.get(other, anonymous=owner is None, **storage) is None
+            assert await service.cancel_task(task_id=other, **{**storage, "user_id": owner}) is None
+            assert not (await repo.get(other, anonymous=owner is not None, **storage))["cancel_requested_at"]
+        for owner, task_id in zip((None, "default"), ids, strict=True):
+            requested = json.loads(await invoke(owner, "cancel_background_task"))
+            assert requested["task"]["task_id"] == task_id and requested["task"]["cancel_requested"]
         await service.run_once(now=now + timedelta(seconds=2))
         assert sorted(calls[4:]) == [("cancel_report", *pair) for pair in expected]
-        assert launches == [(ids[1], "default")]
-        assert (await repo.get(ids[0], **storage))["notification_status"] == "dead_letter"
-        for task_id in ids:
-            assert (await repo.get(task_id, **storage))["status"] == "cancelled"
+        assert launches == [(named, "default")]
+        guest_record = await repo.get(guest, anonymous=True, **storage)
+        assert guest_record["notification_status"] == "dead_letter"
+        assert guest_record["status"] == (await repo.get(named, **storage))["status"] == "cancelled"
     finally:
         await get_session_pool().close_all()
         await close_engine()

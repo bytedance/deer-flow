@@ -31,6 +31,7 @@ from deerflow.persistence.mcp_tasks import DuplicateMcpRemoteTaskError
 from deerflow.runtime.cancellation import wait_for_task_until
 from deerflow.runtime.runs.manager import ConflictError
 from deerflow.runtime.runs.schemas import RunStatus
+from deerflow.runtime.user_context import DEFAULT_USER_ID
 
 logger = logging.getLogger(__name__)
 
@@ -836,7 +837,7 @@ class McpTaskService:
         self,
         *,
         thread_id: str,
-        user_id: str,
+        user_id: str | None,
         thread_incarnation: str | None,
         limit: int = 50,
         active_only: bool = False,
@@ -844,7 +845,8 @@ class McpTaskService:
     ) -> list[dict[str, Any]]:
         return await self._repository.list_by_thread(
             thread_id,
-            user_id=user_id,
+            user_id=DEFAULT_USER_ID if user_id is None else user_id,
+            anonymous=user_id is None,
             thread_incarnation=thread_incarnation,
             limit=limit,
             active_only=active_only,
@@ -856,13 +858,14 @@ class McpTaskService:
         *,
         task_id: str,
         thread_id: str,
-        user_id: str,
+        user_id: str | None,
         thread_incarnation: str | None,
         now: datetime | None = None,
     ) -> dict[str, Any] | None:
         return await self._repository.request_cancel(
             task_id,
-            user_id=user_id,
+            user_id=DEFAULT_USER_ID if user_id is None else user_id,
+            anonymous=user_id is None,
             thread_id=thread_id,
             thread_incarnation=thread_incarnation,
             requested_at=now or datetime.now(UTC),
@@ -872,7 +875,7 @@ class McpTaskService:
         self,
         *,
         thread_id: str,
-        user_id: str,
+        user_id: str | None,
         thread_incarnation: str | None,
         task: str | None = None,
     ) -> dict[str, Any]:

@@ -182,6 +182,66 @@ def standalone_mcp_config():
     return app_config
 
 
+@pytest.mark.parametrize("asynchronous", [False, True])
+@pytest.mark.parametrize("allowed", ["default", "alice"])
+@pytest.mark.asyncio
+async def test_standalone_sandbox_checks_server_owner(tmp_path, monkeypatch, standalone_mcp_config, allowed, asynchronous):
+    import asyncio
+
+    from _agent_e2e_helpers import build_single_tool_call_model
+    from langchain_core.messages import ToolMessage
+
+    from deerflow.authz.provider import AuthzDecision
+    from deerflow.config.app_config import reset_app_config, set_app_config
+    from deerflow.sandbox.exceptions import SandboxAuthorizationError
+
+    observed = []
+
+    class Policy:
+        name = "sandbox-owner"
+
+        def filter_resources(self, principal, resource_type, candidates):
+            return candidates
+
+        def authorize(self, request):
+            if request.resource == "sandbox":
+                observed.append(request.principal.user_id)
+                return AuthzDecision(allow=request.principal.user_id == allowed)
+            return AuthzDecision(allow=True)
+
+        async def aauthorize(self, request):
+            return self.authorize(request)
+
+    monkeypatch.setattr(__name__ + ".Policy", Policy, raising=False)
+    monkeypatch.setenv("DEER_FLOW_HOME", str(tmp_path))
+    monkeypatch.setattr("deerflow.config.paths._paths", None)
+    app = AppConfig.model_validate(
+        {
+            **standalone_mcp_config.model_dump(),
+            "authorization": {"enabled": True, "provider": {"use": f"{__name__}:Policy"}},
+            "tools": [{"name": "ls", "group": "local", "use": "deerflow.sandbox.tools:ls_tool"}],
+        }
+    )
+    monkeypatch.setattr(lead_agent_module, "create_chat_model", lambda **kwargs: build_single_tool_call_model(tool_name="ls", tool_args={"path": "/mnt/user-data/workspace"}))
+    context = {"app_config": app, "thread_id": "scope", "user_id": "default"}
+    config = {"configurable": {"thread_id": "scope", "langgraph_auth_user_id": "alice"}, "context": context}
+    set_app_config(app)
+    try:
+        graph = await asyncio.to_thread(lead_agent_module.make_lead_agent, config)
+        state = {"messages": [HumanMessage(content="list")]}
+        run = graph.ainvoke(state, config=config, context=context) if asynchronous else asyncio.to_thread(graph.invoke, state, config=config, context=context)
+        if allowed == "alice":
+            result = await run
+            assert [(m.name, m.status) for m in result["messages"] if isinstance(m, ToolMessage)] == [("ls", "success")]
+        else:
+            with pytest.raises(SandboxAuthorizationError):
+                await run
+        assert set(observed) == {"alice"}
+        assert context["user_id"] == "default"
+    finally:
+        reset_app_config()
+
+
 @pytest.mark.no_auto_user
 @pytest.mark.parametrize(
     ("legacy", "caller", "bootstrap"),

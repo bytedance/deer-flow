@@ -62,13 +62,20 @@ def _get_work_dir(thread_id: str | None) -> str:
     Returns:
         An absolute physical filesystem path to use as the working directory.
     """
+    from langgraph.runtime import get_runtime
+
     from deerflow.config.paths import get_paths
-    from deerflow.runtime.user_context import get_effective_user_id
+    from deerflow.runtime.user_context import get_effective_user_id, resolve_runtime_user_id
 
     paths = get_paths()
     if thread_id:
         try:
-            work_dir = paths.acp_workspace_dir(thread_id, user_id=get_effective_user_id())
+            runtime = get_runtime()
+        except RuntimeError:  # Direct invocation outside LangGraph.
+            runtime = None
+        user_id = resolve_runtime_user_id(runtime) if runtime is not None else get_effective_user_id()
+        try:
+            work_dir = paths.acp_workspace_dir(thread_id, user_id=user_id)
         except ValueError:
             logger.warning("Invalid thread_id %r for ACP workspace, falling back to global", thread_id)
             work_dir = paths.base_dir / "acp-workspace"

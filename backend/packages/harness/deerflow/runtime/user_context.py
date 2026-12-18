@@ -37,7 +37,7 @@ from __future__ import annotations
 from collections.abc import Iterator, Mapping
 from contextlib import AbstractContextManager, contextmanager
 from contextvars import ContextVar, Token
-from typing import Final, Protocol, runtime_checkable
+from typing import Any, Final, Protocol, runtime_checkable
 
 
 @runtime_checkable
@@ -253,6 +253,14 @@ def resolve_runtime_owner(runtime: object | None) -> str | None:
     server_info = getattr(runtime, "server_info", None)
     server_user_id = _user_id_from_auth_user(getattr(server_info, "user", None))
     return server_user_id or resolve_context_owner(getattr(runtime, "context", None))
+
+
+def runtime_authorization_context(runtime: object) -> dict[str, Any]:
+    """Preserve policy inputs but authorize the execution owner, before storage fallback."""
+    context = getattr(runtime, "context", None)
+    result = dict(context) if isinstance(context, Mapping) else {}
+    result["user_id"] = resolve_runtime_owner(runtime)
+    return result
 
 
 def resolve_context_owner(context: object | None) -> str | None:

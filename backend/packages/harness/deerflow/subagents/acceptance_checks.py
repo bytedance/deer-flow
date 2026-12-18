@@ -83,6 +83,7 @@ from typing import Any, Literal, TypedDict
 from markdown_it import MarkdownIt
 
 from deerflow.config.paths import VIRTUAL_PATH_PREFIX
+from deerflow.runtime.user_context import runtime_authorization_context
 from deerflow.subagents.report_contract import MAX_ACCEPTANCE_CRITERIA, normalize_acceptance_criteria
 
 CHECK_SOURCE = "acceptance_checklist"
@@ -629,7 +630,7 @@ def _read_bounded_file_content(
         return payload[:-4] if payload.endswith(b"\n000") else None
     # Reuse live sandbox authorization; persisted local sandbox IDs cannot bypass revoked permissions.
     if admission_denied is None:
-        authorize_sandbox_execution(context=getattr(runtime, "context", None) or {}, app_config=safe_app_config())
+        authorize_sandbox_execution(context=runtime_authorization_context(runtime), app_config=safe_app_config())
     host_path = _resolve_local_read_path(resolved, thread_data)
     if host_path == resolved:
         return None
@@ -922,7 +923,7 @@ def _check_file_leaf(
 
         # Authorize before canonicalization or metadata probes.
         try:
-            authorize_sandbox_execution(context=getattr(runtime, "context", None) or {}, app_config=safe_app_config())
+            authorize_sandbox_execution(context=runtime_authorization_context(runtime), app_config=safe_app_config())
         except SandboxError:
             base["detail"] = "sandbox access denied; file unverified"
             return base
@@ -2400,7 +2401,7 @@ async def check_acceptance_criteria_async(
     if any(parse_file_criterion(criterion) is not None for criterion in criteria):
         try:
             await authorize_sandbox_execution_async(
-                context=getattr(runtime, "context", None) or {},
+                context=runtime_authorization_context(runtime),
                 app_config=await safe_app_config_async(),
             )
         except SandboxError:

@@ -35,7 +35,7 @@ from deerflow.config import get_app_config
 from deerflow.config.paths import VIRTUAL_PATH_PREFIX, SkillSandboxScope, thread_id_from_directory
 from deerflow.constants import DEFAULT_SKILLS_CONTAINER_PATH, READ_BEFORE_WRITE_ELISION_PLACEHOLDER_TEMPLATE, WRITE_ELISION_PLACEHOLDER_TEMPLATE
 from deerflow.runtime.secret_context import read_active_secrets
-from deerflow.runtime.user_context import resolve_runtime_user_id
+from deerflow.runtime.user_context import resolve_runtime_user_id, runtime_authorization_context
 from deerflow.sandbox.command_scope import command_owner
 from deerflow.sandbox.exceptions import (
     SandboxAuthorizationError,
@@ -2228,7 +2228,7 @@ def sandbox_authorization_scope(runtime: Runtime) -> Iterator[None]:
         return
 
     authorize_sandbox_execution(
-        context=runtime.context or {},
+        context=runtime_authorization_context(runtime),
         app_config=safe_app_config(),
     )
     token = _SANDBOX_AUTHORIZATION_CHECKED.set(True)
@@ -2246,7 +2246,7 @@ async def sandbox_authorization_scope_async(runtime: Runtime) -> AsyncIterator[N
         return
 
     await authorize_sandbox_execution_async(
-        context=runtime.context or {},
+        context=runtime_authorization_context(runtime),
         app_config=await safe_app_config_async(),
     )
     token = _SANDBOX_AUTHORIZATION_CHECKED.set(True)
@@ -2365,7 +2365,7 @@ def ensure_sandbox_initialized(runtime: Runtime | None = None) -> Sandbox:
     # change takes effect on the next sandbox-backed tool call.
     if not _SANDBOX_AUTHORIZATION_CHECKED.get():
         authorize_sandbox_execution(
-            context=runtime.context or {},
+            context=runtime_authorization_context(runtime),
             app_config=safe_app_config(),
         )
 
@@ -2466,7 +2466,7 @@ async def ensure_sandbox_initialized_async(runtime: Runtime | None = None) -> Sa
     # must not bypass a newly-revoked sandbox:execute grant.
     if not _SANDBOX_AUTHORIZATION_CHECKED.get():
         await authorize_sandbox_execution_async(
-            context=runtime.context or {},
+            context=runtime_authorization_context(runtime),
             app_config=await safe_app_config_async(),
         )
 

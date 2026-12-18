@@ -112,13 +112,14 @@ thread history and storage when serving unrelated callers.
 An omitted caller can inherit the current request identity. An explicit
 `user_id=None` in run context keeps the turn anonymous even on a reused
 worker. Authenticated Agent Server identity still takes precedence.
-Model selection (`model:use`), tool filtering and tool call checks pass
+Model selection (`model:use`), tool filtering, tool calls and sandbox checks pass
 `None` to authorization providers for anonymous callers, including when a
 direct Task selects a model.
 If your policy relied on the storage fallback, review its anonymous rules.
 Pass `user_id="default"` only for the named user.
-During an embedded turn, storage helpers such as the ACP workspace resolver
-use the same storage bucket as the sandbox. The SDK captures the caller and
+Plugin model tools require a named caller because their handlers receive
+a user principal. ACP workspaces use the same storage bucket as the sandbox
+in both standalone and embedded graphs. The SDK captures the caller and
 host authentication when the stream first advances. Knowledge providers
 receive a verified identity only if it matches that turn's non-anonymous
 caller. Resuming or closing the stream under another request cannot change
@@ -566,9 +567,11 @@ so a worker can select the correct session even when the storage owner is
 loop opens a new session, so the server must still persist its task handles.
 If the server starts requiring owner credentials, outstanding anonymous tasks
 fail without using the named user's credentials. Check anonymous task results
-in the thread's task list. The Gateway requires an owner to launch a notification
-run, so it marks anonymous notifications as `dead_letter` and leaves the task
-result intact. Upgrade all workers together before accepting anonymous tasks.
+with `list_background_tasks` in an anonymous turn. Listing and cancellation
+separate anonymous and named tasks even on the same thread. The Gateway
+requires an owner to launch a notification run, so it marks anonymous
+notifications as `dead_letter` and leaves the task result intact.
+Upgrade all workers together before accepting anonymous tasks.
 
 When `user_auth` is enabled on an HTTP/SSE server, submitting a durable
 task requires an identified caller, even with `on_missing: "passthrough"`.

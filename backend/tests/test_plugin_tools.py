@@ -46,11 +46,11 @@ async def test_real_tool_node_binds_identity_and_deployment_policy(installed):
     graph.add_edge("tools", END)
     agent = graph.compile()
 
-    async def invoke(args):
+    async def invoke(args, owner="trusted-user"):
         return (
             await agent.ainvoke(
                 {"messages": [AIMessage(content="", tool_calls=[{"id": "c", "name": tool.name, "args": args}])]},
-                context={"user_id": "trusted-user", "thread_id": "thread-a"},
+                context={"user_id": owner, "thread_id": "thread-a"},
             )
         )["messages"][-1]
 
@@ -60,7 +60,9 @@ async def test_real_tool_node_binds_identity_and_deployment_policy(installed):
     with pytest.raises(TypeError):
         calls[0].settings["enabled"] = False
     assert (await invoke({"query": "x", "user_id": "victim"})).status == "error"
+    assert (await invoke({"query": "hello"}, None)).status == "error"
     assert len(calls) == 1
+    assert json.loads((await invoke({"query": "hello"}, "default")).content)["user"] == "default"
     registry = ExtensionRegistry()
     with registry.attributed_to("test"):
         registry.plugin(replace(plugin, enabled=False))
