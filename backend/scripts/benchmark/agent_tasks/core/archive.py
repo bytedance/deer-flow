@@ -10,16 +10,20 @@ from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any, get_origin
+from typing import Any
 
-from pydantic import BaseModel, ValidationError
+from pydantic import ValidationError
 
 from . import grade, plan, report, run
 from .bundle import EXPERIMENT_FILE, file_sha256, iter_trials, new_execution_id, read_experiment, read_json, write_json, write_text_atomic
 from .checks import validate_task
+from .config import model_info
+from .diagnostics import controlled_reason, validation_detail
 from .materials.git import tree
 from .materials.harness import HOST_PARTS
+from .progress import ProgressCallback
 from .spec import ROOT, PlanRefused, load_experiment, load_tasks, resolve_experiment, stage_task
+from .stages import StageCallback, notify
 from .summary import summarize_run
 
 VERSION = "agent-task-archive.v1"
@@ -57,10 +61,6 @@ def _load(name: str):
     return path, spec, load_tasks(spec.tasks)
 
 
-_ERROR_TYPE = re.compile(r"[a-z_]{1,64}")
-_MAX_ERRORS = 8
-
-
 def code_drift(frozen: Any, current: Mapping[str, Any]) -> list[str]:
     """The parts of ``plan.execution_code()`` that differ from a frozen value.
 
@@ -86,59 +86,16 @@ def _drift(names: list[str]) -> Refusal:
     return Refusal(f"{', '.join(names)} drift")
 
 
-def _field_names() -> tuple[set[str], set[str]]:
-    """Every field name that the benchmark's own models declare.
-
-    A model of another package can be built at run time from text that came
-    from outside, so its field names are not counted.
-    """
-    package = __package__.rpartition(".")[0] + "."
-    names: set[str] = set()
-    mappings: set[str] = set()
-    pending: list[type[BaseModel]] = [BaseModel]
-    while pending:
-        model = pending.pop()
-        pending.extend(model.__subclasses__())
-        if model.__module__.startswith(package):
-            names.update(model.model_fields)
-            mappings.update(name for name, field in model.model_fields.items() if get_origin(field.annotation) is dict)
-    return names, mappings
-
-
-def _validation_detail(error: ValidationError) -> str:
-    """Field paths and error types only: nothing the author of the input wrote.
-
-    A path part is shown when it is a list index or a field name declared by
-    one of the benchmark's models. Every other part is ``*``: a key of a
-    mapping, an unknown key, a name from another package. Values and messages
-    are dropped.
-    """
-    known, mappings = _field_names()
-    items = []
-    for item in error.errors(include_url=False, include_context=False, include_input=False):
-        parts = []
-        for part in item.get("loc", ()):
-            # Mapping keys can look like a field name or a numeric list index.
-            safe = isinstance(part, int) or part in known
-            parts.append(str(part) if safe and not (parts and parts[-1] in mappings) else "*")
-        kind = item.get("type", "")
-        if kind == "extra_forbidden" and parts:
-            parts[-1] = "*"
-        path = ".".join(parts) or "*"
-        items.append(f"{path} {kind if _ERROR_TYPE.fullmatch(kind) else '*'}")
-    shown = items[:_MAX_ERRORS]
-    if len(items) > len(shown):
-        shown.append(f"and {len(items) - len(shown)} more")
-    return "; ".join(shown)
-
-
 def _reason(stage: str, error: Exception) -> str:
     if isinstance(error, Refusal):
         return str(error)
+    # A harness failure that a reader must recognize keeps its fixed reason and nothing else of its message.
+    if (known := controlled_reason(error)) is not None:
+        return f"{stage} failed: {known}"
     # Free text can contain the entire input, including credentials: keep the class only.
     reason = f"{stage} failed ({type(error).__name__})"
     if isinstance(error, ValidationError):
-        reason += f": {_validation_detail(error)}"
+        reason += f": {validation_detail(error)}"
     return reason
 
 
@@ -148,12 +105,51 @@ def _identifier(value: str) -> str:
     return value
 
 
-class Archive:
-    """One append-only stage history per archive, with one writer at a time."""
+# What ``versions`` passes on of an index entry: identifiers, a closed set of names and counters.
+_VERSION_FIELDS = ("id", "stage", "status", "batch", "run", "grade", "recorded", "completed", "planned", "not_started", "passed", "failed", "unscored", "grader_source", "pairs", "cost_pairs")
 
-    def __init__(self, root: Path):
+
+def versions(root: Path, run_id: str) -> list[dict[str, Any]]:
+    """The run, grade and report events of one archived run, oldest first, read without the writer lock.
+
+    For a reader that must name the versions instead of guessing one. An
+    unreadable or unknown index gives an empty list: the caller then names
+    no version at all.
+    """
+    if not re.fullmatch("[a-f0-9]{32}", run_id):
+        return []
+    try:
+        data = read_json(root / "index.json")
+    except (OSError, ValueError):
+        return []
+    if not isinstance(data, dict) or data.get("version") != VERSION or not isinstance(data.get("entries"), list):
+        return []
+    rows = []
+    for entry in data["entries"]:
+        if not isinstance(entry, dict) or entry.get("run") != run_id or entry.get("stage") not in ("run", "grade", "report"):
+            continue
+        if not re.fullmatch("[a-f0-9]{32}", str(entry.get("id"))):
+            continue
+        rows.append({key: entry[key] for key in _VERSION_FIELDS if key in entry and isinstance(entry[key], (str, int, type(None)))})
+    return rows
+
+
+class Archive:
+    """One append-only stage history per archive, with one writer at a time.
+
+    ``progress`` follows each stage as the ordinary commands follow theirs.
+    ``observer`` receives each stage's in-memory result (``stages.StageResult``):
+    the frozen plan, the run summary, the grade summary and the report. A run
+    hands its result twice: before its first trial, without a summary, and
+    after its last, partial or not. Neither callback can change an event or a
+    file of the archive.
+    """
+
+    def __init__(self, root: Path, *, progress: ProgressCallback | None = None, observer: StageCallback | None = None):
         self.root = root.resolve()
         self.entries: list[dict[str, Any]] = []
+        self.progress = progress
+        self.observer = observer
 
     @contextmanager
     def writer(self) -> Iterator[None]:
@@ -247,6 +243,7 @@ class Archive:
         _, spec, tasks = _load(name)
         failures = {task.id: len(issues) for task in tasks if (issues := validate_task(task))}
         event.update(experiment=spec.name, invalid_tasks=failures, tasks=len(tasks))
+        notify(self.observer, "validate", spec=spec, tasks=tuple(tasks))
         if failures:
             raise Refusal("validation failed for the listed tasks")
 
@@ -257,7 +254,7 @@ class Archive:
         design = self.root / "designs" / event["id"]
         code = plan.execution_code()
         source = file_sha256(path)
-        plan.plan_experiment(spec, tasks, out=design)
+        plan.plan_experiment(spec, tasks, out=design, progress=self.progress)
         result = read_experiment(design)
         if result is None:
             raise Refusal("plan did not produce an experiment")
@@ -267,6 +264,7 @@ class Archive:
         result.batch = event["batch"]
         write_json(design / EXPERIMENT_FILE, result)
         event.update(experiment=spec.name, design=event["id"], execution_id=result.execution_id, definition_sha256=source, code=code, sha256=_fingerprint(design), planned=len(tasks) * 2 * spec.trials)
+        notify(self.observer, "plan", directory=design, spec=spec, tasks=tuple(tasks), plan=result)
 
     def _entry(self, stage: str, identifier: str) -> dict:
         _identifier(identifier)
@@ -319,14 +317,17 @@ class Archive:
         shutil.copytree(design, dest, symlinks=True)
         _require_same(dest, frozen["sha256"])
         event.update(execution_id=frozen_plan.execution_id)
+        # The frozen plan was assembled once, when it was frozen: the run starts at ``planned``.
+        notify(self.observer, "run", directory=dest, spec=spec, tasks=tuple(tasks), plan=frozen_plan)
         try:
-            run._execute_plan(spec, tasks, out=dest)
+            run._execute_plan(spec, tasks, out=dest, progress=self.progress)
         finally:
             records = [trial.record for trial in iter_trials(dest)]
-            summary = summarize_run(dest, records)
+            summary = summarize_run(dest, records, mode=model_info(spec, tasks)[1])
             event.update(sha256=_fingerprint(dest), completed=summary.overall.completed, recorded=len(records), not_started=summary.not_started, usage_complete=summary.overall.usage_complete)
             if summary.overall.completed != summary.planned:
                 event.update(status="partial", exit=1, reason="one or more planned trials did not complete")
+            notify(self.observer, "run", directory=dest, spec=spec, tasks=tuple(tasks), plan=frozen_plan, run=summary)
 
     def _evidence(self, event: dict, directory: Path) -> str:
         key = _identifier(directory.name)
@@ -351,11 +352,12 @@ class Archive:
                 stage_task(task, target / "grader")
             tasks_dir = target / "grader"
         event["grader_code"] = plan._sha256_json(tree(ROOT / "core"))
-        _, summary = grade.grade_with_summary(directory, tasks_dir=tasks_dir, destination=target)
+        _, summary = grade.grade_with_summary(directory, tasks_dir=tasks_dir, destination=target, progress=self.progress)
         _require_same(directory, digest)
         if not summary.found:
             raise Refusal("no trials were graded")
         event.update(grade=event["id"], sha256=_fingerprint(target), passed=summary.passed, failed=summary.failed, unscored=summary.unscored, grader_source=summary.grader_source)
+        notify(self.observer, "grade", directory=target, grade=summary)
 
     def render(self, event: dict, directory: Path, grade_id: str) -> None:
         digest = self._evidence(event, directory)
@@ -368,7 +370,8 @@ class Archive:
         target.mkdir()
         event["report_code"] = plan._sha256_json(tree(ROOT / "core"))
         reference = {"report": event["id"], "grade": grade_id, "grade_sha256": graded["sha256"], "execution_id": event["execution_id"], "evidence_sha256": digest, "batch": event["batch"]}
-        result = report.build_report(directory, grade_dir=source, destination=target, archive_ref=reference)
+        result = report.build_report(directory, grade_dir=source, destination=target, archive_ref=reference, progress=self.progress)
         _require_same(directory, digest)
         _require_same(source, graded["sha256"])
         event.update(grade=grade_id, grade_sha256=graded["sha256"], sha256=_fingerprint(target), pairs=result["paired"]["pairs"], cost_pairs=result["paired"]["cost_pairs"])
+        notify(self.observer, "report", directory=target, report=result)

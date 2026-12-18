@@ -1130,6 +1130,77 @@ def test_cli_exposes_the_pipeline_stages():
     assert usage.value.code == 2
 
 
+def test_help_names_each_json_document_and_every_example_parses(capsys: pytest.CaptureFixture[str]):
+    import shlex
+
+    from scripts.benchmark.agent_tasks.cli.parser import GRADE_EPILOG, REPORT_EPILOG
+
+    parser = build_parser()
+    for command in ("plan", "run", "grade", "report", "pipeline"):
+        with pytest.raises(SystemExit):
+            parser.parse_args([command, "--help"])
+        text = " ".join(capsys.readouterr().out.split())
+        # Each mode keeps its own machine document, and the help says which one a flag prints.
+        assert "--json" in text and ("archive events" in text or '"events": [...]' in text), command
+    values = {"DIR": "out", "RUN": "root/runs/" + "a" * 32, "ROOT": "root", "G": "b" * 32, "T": "fixed"}
+    examples = [line.split("  ")[1] for line in (GRADE_EPILOG + REPORT_EPILOG).splitlines() if line.startswith(("  grade ", "  report "))]
+    assert len(examples) == 15
+    for example in examples:
+        parser.parse_args([values.get(word, word) for word in shlex.split(example)])
+    # Several machine or display modes at once are refused, as before.
+    for argv in (["report", "x", "--json", "--markdown"], ["report", "x", "--verbose", "--markdown"]):
+        with pytest.raises(SystemExit):
+            parser.parse_args(argv)
+    capsys.readouterr()
+
+
+def test_ordinary_diagnostics_keep_field_paths_and_types_but_no_value(tmp_path: Path, capsys: pytest.CaptureFixture[str]):
+    from scripts.benchmark.agent_tasks.core.diagnostics import CLEANUP_UNCONFIRMED, MISSING_CAPABILITY, PREFLIGHT_FAILED, controlled_reason, safe_message
+    from scripts.benchmark.agent_tasks.core.spec import PlanRefused
+
+    secret, named = "sk-made-up-0123456789abcdef", "api_key_0123456789abcdef"
+    data = yaml.safe_load(core.resolve_experiment("smoke").read_text(encoding="utf-8"))
+    data["trials"] = secret
+    data[named] = secret
+    data["arms"]["treatment"]["config"] = secret
+    leaky = tmp_path / "leaky.yaml"
+    leaky.write_text(yaml.safe_dump(data), encoding="utf-8")
+    broken = tmp_path / "broken.yaml"
+    broken.write_text(f"name: x\ntrials: [{secret}\n", encoding="utf-8")
+    for argv in (["plan", str(leaky)], ["run", str(leaky), "--out", str(tmp_path / "out")], ["plan", str(broken)]):
+        assert cli.main(argv) == 2
+        terminal = capsys.readouterr()
+        assert secret not in terminal.out + terminal.err and named not in terminal.out + terminal.err
+        assert "Traceback" not in terminal.err
+    assert not (tmp_path / "out").exists()
+    with pytest.raises(ValidationError) as caught:
+        core.load_experiment(leaky)
+    assert safe_message(caught.value) == "invalid input (ValidationError): trials int_parsing; arms.*.config dict_type; * extra_forbidden"
+    # A wrapping error keeps the safe form of the validation error it was raised from.
+    try:
+        raise ValueError(f"{caught.value}; the run stops here") from caught.value
+    except ValueError as wrapped:
+        assert safe_message(wrapped).startswith("invalid input (ValidationError): trials int_parsing")
+    # A harness message that names its file and line without quoting the error is kept.
+    try:
+        raise ValueError("grades.jsonl line 2 is not a valid grade row") from caught.value
+    except ValueError as named:
+        assert safe_message(named) == "grades.jsonl line 2 is not a valid grade row"
+    with pytest.raises(ValueError) as unreadable:
+        core.load_experiment(broken)
+    assert safe_message(unreadable.value) == f"{broken} is not valid YAML (ParserError) at line 3"
+    # Harness failures that a reader must recognize get a fixed reason, never the rest of their message.
+    cases = {
+        "environment cleanup unconfirmed, stopping before the next trial": CLEANUP_UNCONFIRMED,
+        "cannot confirm Docker probe cleanup for dfbench-x": CLEANUP_UNCONFIRMED,
+        "unsupported tasks; t requires missing capabilities: secret-cap": MISSING_CAPABILITY,
+        "Docker preflight failed for capability python": PREFLIGHT_FAILED,
+        "identical settings": None,
+    }
+    for message, reason in cases.items():
+        assert controlled_reason(PlanRefused(message)) == reason
+
+
 @pytest.mark.parametrize("first", [None, "Reading grades"])
 def test_progress_opens_with_the_stage_of_its_command(monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], first: str | None):
     from scripts.benchmark.agent_tasks.cli.presentation.progress import Progress

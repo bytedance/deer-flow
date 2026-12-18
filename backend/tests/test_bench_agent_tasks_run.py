@@ -3997,7 +3997,7 @@ def test_archive_preserves_partial_evidence_and_isolates_batches(tmp_path: Path,
     assert len(list((root / "runs").iterdir())) == 3
 
 
-def test_frozen_archive_never_infers_live_permission_from_formal_batch(tmp_path: Path, monkeypatch):
+def test_frozen_archive_never_infers_live_permission_from_formal_batch(tmp_path: Path, monkeypatch, capsys):
     _fake_assembly(monkeypatch)
     model = {"name": "external", "use": "langchain_openai:ChatOpenAI", "model": "offline-test-only"}
     spec = _spec(model=model, tasks=["deliver-csv-summary"])
@@ -4007,9 +4007,299 @@ def test_frozen_archive_never_infers_live_permission_from_formal_batch(tmp_path:
     assert cli_main(["plan", str(path), "--archive", str(root), "--batch", "formal"]) == 0
     design = next((root / "designs").iterdir())
     monkeypatch.setattr(process_module, "run_trial", lambda *a, **k: pytest.fail("a live call was attempted"))
+    capsys.readouterr()
     assert cli_main(["run", str(path), "--from-plan", str(design)]) == 2
     assert "--live" in read_json(root / "index.json")["entries"][-1]["reason"]
     assert not list((root / "runs").iterdir())
+    # Nothing ran, so the design is still unused: the next step asks for --live explicitly and warns of charges.
+    refused = capsys.readouterr().out
+    assert "charges may apply" in refused
+    assert _next_commands(refused) == [["run", str(path), "--from-plan", str(design), "--live"]]
+
+
+_NEXT = "Next  uv run python -m scripts.benchmark.agent_tasks "
+
+
+def _next_commands(text: str) -> list[list[str]]:
+    """Every command a summary or a flow block tells the reader to copy, split as a shell would."""
+    import shlex
+
+    from scripts.benchmark.agent_tasks.cli import build_parser
+
+    commands = []
+    for line in text.splitlines():
+        line = line.strip()
+        if line.startswith(_NEXT.strip()) or line.startswith("uv run python -m scripts.benchmark.agent_tasks "):
+            commands.append(shlex.split(line.split("scripts.benchmark.agent_tasks ", 1)[1]))
+    for argv in commands:
+        build_parser().parse_args(argv)
+    return commands
+
+
+def _scored_trial(spec, task, arm, rep, *, order, out, planned_fingerprint, **kwargs):
+    """A clean delivery of the task's reference outputs, with the receipt of the local environment, so that grade scores it."""
+    from scripts.benchmark.agent_tasks.runtime.environments.attempt import Attempt
+
+    plan = read_experiment(out)
+    # The staged copy holds the task's inputs; its reference outputs stay in the library.
+    reference = load_tasks([task.id])[0].reference_dir
+    delivered = sorted(path.relative_to(reference).as_posix() for path in (reference / "outputs").rglob("*") if path.is_file())
+    events = synthetic.delivery_events(task.turns[0], delivered)
+    directory = synthetic.write_trial(out, experiment=spec.name, task_id=task.id, arm=arm, rep=rep, order=order, fingerprint=planned_fingerprint, events=events, user_data=reference, seal=False)
+    Attempt(directory, plan.environment, {"experiment": plan.name, "execution_id": plan.execution_id, "task_id": task.id, "arm": arm, "rep": rep}).finish()
+    seal_trial(out, directory)
+    return TrialBundle(directory).record
+
+
+def _scripted_archive(monkeypatch, run_trial=None) -> list[int]:
+    """Plan without a process and record each trial as the synthetic writer does. Returns the assembly count."""
+    calls = []
+
+    def assemble(directory, config, context, *, text, salt, **kwargs):
+        calls.append(directory)
+        return {"fingerprint": Path(directory).name, "descriptor": {}, "resolved": Path(directory).name}
+
+    monkeypatch.setattr(assembly_module, "assemble_in_subprocess", assemble)
+    monkeypatch.setattr(process_module, "run_trial", run_trial or _scored_trial)
+    return calls
+
+
+def test_archive_stages_show_the_ordinary_progress_summaries_and_next_commands(tmp_path: Path, monkeypatch, capsys):
+    from scripts.benchmark.agent_tasks.cli import build_parser as parser
+
+    assemblies = _scripted_archive(monkeypatch)
+    # A path with a space and a quote must survive the copy into a shell.
+    root = tmp_path / "it's an archive"
+    assert cli_main(["plan", "smoke", "--archive", str(root), "--batch", "smoke"]) == 0
+    planned = capsys.readouterr()
+    assert "Checking smoke settings" in planned.err and "Assembling control agent" in planned.err
+    assert "Plan ready" in planned.out and "Scripted model" in planned.out and "Archive flow" in planned.out
+    entries = read_json(root / "index.json")["entries"]
+    design = root / "designs" / entries[-1]["id"]
+    assert str(design / "experiment.json") in planned.out
+    ((run_argv),) = _next_commands(planned.out)
+    assert parser().parse_args(run_argv).from_plan == design
+    built = len(assemblies)
+
+    assert cli_main(run_argv) == 0
+    ran = capsys.readouterr()
+    # A frozen design is never assembled again: the run starts at its plan.
+    assert len(assemblies) == built and "Assembling" not in ran.err and "Checking smoke settings" not in ran.err
+    assert "[1/2]" in ran.err and "[2/2]" in ran.err
+    assert "Run finished" in ran.out and "2/2 trials recorded" in ran.out and "Scripted tokens are estimates" in ran.out
+    assert "Recorded 2/2  |  Completed 2  |  Not started 0" in ran.out
+    ((grade_argv),) = _next_commands(ran.out)
+    assert grade_argv[:2] == ["grade", str(root / "runs" / design.name)] and grade_argv[2:] == ["--archive", str(root)]
+
+    assert cli_main([*grade_argv, "--verbose"]) == 0
+    graded = capsys.readouterr()
+    grade_id = read_json(root / "index.json")["entries"][-1]["id"]
+    assert "Found 2 trials" in graded.err and "Grade complete" in graded.out
+    assert str(root / "grades" / grade_id / "grades.jsonl") in graded.out and "Passed 2  |  Failed 0  |  Unscored 0" in graded.out
+    ((report_argv),) = _next_commands(graded.out)
+    assert report_argv[-2:] == ["--grade-id", grade_id]
+
+    assert cli_main([*report_argv, "--verbose"]) == 0
+    reported = capsys.readouterr()
+    report_id = read_json(root / "index.json")["entries"][-1]["id"]
+    assert "Pairing the arms" in reported.err and "Report ready" in reported.out and "By task" in reported.out
+    assert f"Grade {grade_id[:8]}  |  Valid pairs 1" in reported.out and str(root / "reports" / report_id / "report.md") in reported.out
+    assert not _next_commands(reported.out)
+    # --markdown prints the version that this call published, and nothing else.
+    assert cli_main([*report_argv, "--markdown"]) == 0
+    markdown = capsys.readouterr()
+    latest = read_json(root / "index.json")["entries"][-1]["id"]
+    assert latest != report_id and markdown.err == ""
+    assert markdown.out == (root / "reports" / latest / "report.md").read_text(encoding="utf-8")
+    for text in (planned, ran, graded, reported):
+        # A pipe gets plain lines: no control sequence on either stream.
+        assert "\x1b" not in text.out + text.err
+
+
+def test_a_pipeline_shows_each_stage_once_and_json_stays_one_document(tmp_path: Path, monkeypatch, capsys):
+    assemblies = _scripted_archive(monkeypatch)
+    root = tmp_path / "archive"
+    assert cli_main(["pipeline", "smoke", "--archive", str(root), "--batch", "pilot"]) == 0
+    terminal = capsys.readouterr()
+    assert len(assemblies) == 2
+    for title in ("Plan ready", "Run finished", "Grade complete", "Report ready", "Archive flow"):
+        assert terminal.out.count(title) == 1, title
+    for stage in ("Validating the selected tasks", "Assembling control agent", "[2/2]", "Found 2 trials", "Pairing the arms"):
+        assert stage in terminal.err
+    rows = [line.split()[:2] for line in terminal.out.split("Archive flow", 1)[1].splitlines()[1:6]]
+    assert rows == [[stage, "complete"] for stage in ("validate", "plan", "run", "grade", "report")]
+    # The stages that the pipeline ran itself have no command left to copy.
+    assert not _next_commands(terminal.out)
+    assert cli_main(["pipeline", "smoke", "--archive", str(root), "--batch", "formal", "--json"]) == 0
+    machine = capsys.readouterr()
+    document = json.loads(machine.out)
+    assert machine.err == "" and set(document) == {"archive", "events"} and [event["stage"] for event in document["events"]] == ["validate", "plan", "run", "grade", "report"]
+    assert document["events"] == read_json(root / "index.json")["entries"][-5:]
+
+
+@pytest.mark.skipif(os.name == "nt", reason="Windows uses plain stage messages")
+def test_a_narrow_terminal_gets_frames_on_stderr_and_plain_results_on_stdout(tmp_path: Path, monkeypatch, capsys):
+    import threading
+
+    _scripted_archive(monkeypatch)
+    monkeypatch.setattr(sys.stderr, "isatty", lambda: True)
+    monkeypatch.setattr(sys.stderr, "fileno", lambda: 2)
+    monkeypatch.setenv("TERM", "xterm")
+    monkeypatch.setattr(os, "get_terminal_size", lambda fd=1: os.terminal_size((30, 8)))
+    root = tmp_path / "archive"
+    assert cli_main(["pipeline", "smoke", "--archive", str(root), "--batch", "smoke"]) == 0
+    terminal = capsys.readouterr()
+    assert "\x1b[" in terminal.err and "\x1b" not in terminal.out
+    # The trial panel takes its narrow layout (no "Elapsed" label below 46 columns); the stages do not fail.
+    assert " ETA " in terminal.err and "Elapsed" not in terminal.err
+    assert "Archive flow" in terminal.out and str(root / "index.md") in terminal.out
+    assert [row["status"] for row in read_json(root / "index.json")["entries"]] == ["complete"] * 5
+    assert not any(thread.name == "agent-tasks-progress" for thread in threading.enumerate())
+
+
+def test_a_display_failure_changes_no_stage_of_the_archive(tmp_path: Path, monkeypatch, capsys):
+    from scripts.benchmark.agent_tasks.cli.presentation import grade as grade_view
+    from scripts.benchmark.agent_tasks.cli.presentation import run as run_view
+
+    _scripted_archive(monkeypatch)
+
+    def broken(*args, **kwargs):
+        raise RuntimeError("display broke")
+
+    monkeypatch.setattr(run_view.RunView, "__call__", broken)
+    monkeypatch.setattr(grade_view, "render_grade", broken)
+    root = tmp_path / "archive"
+    assert cli_main(["pipeline", "smoke", "--archive", str(root), "--batch", "smoke"]) == 0
+    terminal = capsys.readouterr()
+    assert [row["status"] for row in read_json(root / "index.json")["entries"]] == ["complete"] * 5
+    assert "grade: the summary could not be shown" in terminal.err and "Grade complete" not in terminal.out
+    assert "Report ready" in terminal.out and "Passed 2  |  Failed 0" in terminal.out
+
+
+@pytest.mark.parametrize("state", ["partial", "interrupted", "cleanup", "nothing recorded"])
+def test_an_unfinished_run_keeps_its_evidence_and_leads_to_a_new_grade(tmp_path: Path, monkeypatch, capsys, state):
+    def trial(spec, task, arm, rep, *, order, out, planned_fingerprint, **kwargs):
+        if order and state == "interrupted":
+            raise KeyboardInterrupt
+        if state == "nothing recorded" or (order and state == "cleanup"):
+            raise ValueError("environment cleanup unconfirmed, stopping before the next trial")
+        status = "timeout" if order and state == "partial" else "completed"
+        directory = synthetic.write_trial(out, experiment=spec.name, task_id=task.id, arm=arm, rep=rep, order=order, fingerprint=planned_fingerprint, status=status)
+        return TrialBundle(directory).record
+
+    _scripted_archive(monkeypatch, trial)
+    root = tmp_path / "archive"
+    code = cli_main(["pipeline", "smoke", "--archive", str(root), "--batch", "pilot"])
+    terminal = capsys.readouterr()
+    rows = read_json(root / "index.json")["entries"]
+    run = rows[2]
+    assert code == {"partial": 1, "interrupted": 130, "cleanup": 2, "nothing recorded": 2}[state] == run["exit"]
+    assert [row["status"] for row in rows[3:]] == ["skipped", "skipped"]
+    flow = terminal.out.split("Archive flow", 1)[1]
+    assert "grade     skipped" in flow and "report    skipped" in flow
+    # The run summary may already name the grade; the flow block does not repeat it.
+    commands = _next_commands(terminal.out)
+    # A consumed design never runs again: the only run-like command freezes a new design.
+    assert not any(argv[0] == "run" for argv in commands)
+    if state == "cleanup":
+        assert run["reason"] == "run failed: environment cleanup unconfirmed" and "environment.json and gateway.log" in flow
+    if state == "nothing recorded":
+        assert run["recorded"] == 0 and commands == [["plan", "smoke", "--archive", str(root), "--batch", "pilot"]]
+        return
+    assert f"Recorded {run['recorded']}/2  |  Completed 1" in flow
+    assert ["plan", "smoke", "--archive", str(root), "--batch", "pilot"] in commands
+    (grade,) = [argv for argv in commands if argv[0] == "grade"]
+    assert cli_main(grade) == 0
+    assert read_json(root / "index.json")["entries"][-1]["status"] == "complete"
+
+
+def test_each_refused_run_names_its_own_legal_next_step(tmp_path: Path, monkeypatch, capsys):
+    _scripted_archive(monkeypatch)
+    root = tmp_path / "archive"
+    path = tmp_path / "smoke.yaml"
+    shutil.copyfile(resolve_experiment("smoke"), path)
+    assert cli_main(["plan", str(path), "--archive", str(root), "--batch", "formal"]) == 0
+    design = root / "designs" / read_json(root / "index.json")["entries"][-1]["id"]
+    capsys.readouterr()
+
+    # Drift: the design never runs; the next step freezes a new one from the current files.
+    original = path.read_bytes()
+    path.write_bytes(original + b"\n# changed\n")
+    assert cli_main(["run", str(path), "--from-plan", str(design)]) == 2
+    drifted = capsys.readouterr()
+    assert "definition drift" in drifted.err and "no longer matches: definition" in drifted.out
+    assert _next_commands(drifted.out) == [["plan", str(path), "--archive", str(root), "--batch", "formal"]]
+    path.write_bytes(original)
+
+    # Consumed: a second run is refused, and the recorded trials lead to a new grade.
+    assert cli_main(["run", str(path), "--from-plan", str(design)]) == 0
+    capsys.readouterr()
+    assert cli_main(["run", str(path), "--from-plan", str(design)]) == 2
+    consumed = capsys.readouterr()
+    assert "has been consumed" in consumed.out
+    assert _next_commands(consumed.out) == [["grade", str(root / "runs" / design.name), "--archive", str(root)]]
+
+    # A report without a grade version names the versions and never picks one.
+    run = root / "runs" / design.name
+    for _ in range(2):
+        assert cli_main(["grade", str(run), "--archive", str(root), "--json"]) == 0
+    capsys.readouterr()
+    grades = [row["id"] for row in read_json(root / "index.json")["entries"] if row["stage"] == "grade"]
+    assert cli_main(["report", str(run), "--archive", str(root)]) == 2
+    unnamed = capsys.readouterr()
+    commands = _next_commands(unnamed.out)
+    assert [argv[-1] for argv in commands] == grades
+    assert not any((root / "reports").glob("*/report.md"))
+
+
+def test_a_missing_capability_has_a_controlled_reason_and_a_place_to_look(tmp_path: Path, monkeypatch, capsys):
+    _scripted_archive(monkeypatch)
+
+    def unsupported(tasks, environment=None):
+        raise PlanRefused("unsupported tasks; deliver-csv-summary requires unknown capabilities: secret-capability")
+
+    monkeypatch.setattr(plan_module, "check_supported", unsupported)
+    root = tmp_path / "archive"
+    assert cli_main(["pipeline", "smoke", "--archive", str(root), "--batch", "smoke"]) == 2
+    terminal = capsys.readouterr()
+    plan = read_json(root / "index.json")["entries"][1]
+    assert (plan["stage"], plan["reason"]) == ("plan", "plan failed: missing capability")
+    assert "Compare the task's requires with the profile" in terminal.out
+    assert _next_commands(terminal.out) == [["plan", "smoke", "--archive", str(root), "--batch", "smoke"]]
+    assert not any(b"secret-capability" in path.read_bytes() for path in root.rglob("*") if path.is_file())
+    assert "secret-capability" not in terminal.out + terminal.err
+    # The ordinary command keeps the harness message, which names the task, and adds the same place to look.
+    assert cli_main(["plan", "smoke"]) == 2
+    ordinary = capsys.readouterr().err
+    assert "missing capability: A task requires a capability" in ordinary and "deliver-csv-summary" in ordinary
+
+
+def test_an_offline_regrade_names_its_versions_and_leaves_the_old_ones_unchanged(tmp_path: Path, monkeypatch, capsys):
+    _scripted_archive(monkeypatch)
+    root = tmp_path / "archive"
+    assert cli_main(["pipeline", "smoke", "--archive", str(root), "--batch", "smoke", "--json"]) == 0
+    first = json.loads(capsys.readouterr().out)["events"]
+    run = root / "runs" / first[2]["run"]
+    old_grade, old_report = first[3]["id"], first[4]["id"]
+
+    def snapshot():
+        return {path: path.read_bytes() for section in ("runs", "grades", "reports") for path in sorted((root / section).rglob("*")) if path.is_file()}
+
+    before = snapshot()
+    assert cli_main(["grade", str(run), "--archive", str(root), "--tasks", str(staged_tasks_dir(run))]) == 0
+    graded = capsys.readouterr()
+    new_grade = read_json(root / "index.json")["entries"][-1]["id"]
+    # Both versions are listed with their reports; the next command reports the new one.
+    assert old_grade in graded.out and new_grade in graded.out and f"reports {old_report[:8]}" in graded.out
+    assert _next_commands(graded.out)[-1][-1] == new_grade
+    assert cli_main(["report", str(run), "--archive", str(root), "--grade-id", new_grade]) == 0
+    reported = capsys.readouterr()
+    new_report = read_json(root / "index.json")["entries"][-1]["id"]
+    assert f"Report {new_report[:8]} is a new version for grade {new_grade[:8]}" in reported.out
+    assert str(root / "reports" / new_report / "report.md") in reported.out and old_report not in reported.out
+    after = snapshot()
+    assert {path: data for path, data in after.items() if path in before} == before
+    assert read_json(root / "reports" / new_report / "report.json")["archive"]["grade"] == new_grade
 
 
 def _editing_scenario(tmp_path: Path, count: int):
