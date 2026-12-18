@@ -659,6 +659,8 @@ def observer_bindings(plan: EvidencePlan) -> list[ObserverBinding]:
         module, _, entry = binding.use.partition(":")
         if not module or not entry:
             raise ValueError("invalid observer entry point")
+        if binding.descriptor.registration and binding.middlewares:
+            raise ValueError("an event observer cannot claim a middleware mount")
         if binding.python_root:
             source = binding.python_root.joinpath(*module.split(".")).with_suffix(".py")
         else:
@@ -676,6 +678,13 @@ def observer_config(config: dict[str, Any], plan: EvidencePlan) -> dict[str, Any
     if not plan.observers:
         return config
     bindings = observer_bindings(plan)
+    # The offline summary fixture must never succeed by silently falling back
+    # from another configured summary model to the run's scripted model.
+    summary = config.get("summarization") or {}
+    if any(item.descriptor.registration == "context_compaction_observer" for item in bindings) and summary.get("enabled"):
+        models = config.get("models") or []
+        if len(models) != 1 or not is_scripted(models[0]) or summary.get("model_name") not in (None, models[0].get("name")):
+            raise ValueError("observed scripted compaction needs one scripted model shared by the lead and summarizer")
     return {**config, "plugins": [{"use": binding.use, "required": True, "config": {"identity": binding.descriptor.identity()}} for binding in bindings]}
 
 

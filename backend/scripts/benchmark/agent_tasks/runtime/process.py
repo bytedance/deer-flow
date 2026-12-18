@@ -397,15 +397,18 @@ def _finish(out: Path, directory: Path, values: dict[str, str], record: TrialRec
         plan = experiment.evidence_plan
         identity = TrialIdentity(execution_id=experiment.execution_id, task_id=record.task_id, arm=record.arm, rep=record.rep)
         observations = directory / OBSERVATIONS_DIR
+        # An interrupted event callback can have appended a record before the
+        # worker filled in its turn. Verify it against the parent's progress.
+        observed_runs = tuple(record.run_ids) if any(entry.evidence == collector.COMPACTION for entry in plan.observed()) else None
         try:
             if observations.is_symlink() or any(item.is_symlink() or not item.is_file() for item in observations.glob("*")):
                 raise ValueError("unexpected observation member")
             if not (directory / MANIFEST_PATH).is_file():
-                collector.salvage_manifest(directory, identity, plan)
+                collector.salvage_manifest(directory, identity, plan, run_ids=observed_runs)
             if any(observations in path.parents for path in touched):
                 changed = restamp_manifest(directory)
                 touched.extend(directory / name for name in changed if directory / name not in touched)
-            reason = verify_manifest(directory, identity, plan)
+            reason = verify_manifest(directory, identity, plan, run_ids=observed_runs, thread_id=record.thread_id)
             if reason:
                 raise ValueError(reason)
         except (OSError, ValueError):

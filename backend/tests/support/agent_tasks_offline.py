@@ -1,4 +1,4 @@
-"""Exercise the benchmark CLI with the synthetic request observer, offline only."""
+"""Exercise the benchmark CLI with synthetic request and compaction observers, offline only."""
 
 from __future__ import annotations
 
@@ -8,7 +8,7 @@ from unittest.mock import patch
 
 from scripts.benchmark.agent_tasks import cli
 from scripts.benchmark.agent_tasks.core import config
-from support import agent_tasks_observer
+from support import agent_tasks_compaction, agent_tasks_observer
 
 # Protocol markers the fixture observer counts in every request it sees. They
 # are fixed here, never chosen per experiment, so one approved identity serves
@@ -29,12 +29,16 @@ def binding(*, markers: dict[str, str] | None = MARKERS) -> config.ObserverBindi
     return config.ObserverBinding(descriptor, "support.agent_tasks_observer:install", source.parents[1], ("LogicalBoundary", "PhysicalObserver"))
 
 
+def compaction_binding() -> config.ObserverBinding:
+    return config.ObserverBinding(agent_tasks_compaction.descriptor(), "support.agent_tasks_compaction:install", Path(agent_tasks_compaction.__file__).parents[1])
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = cli.build_parser()
     args = parser.parse_args(argv)
     if args.command not in ("plan", "run", "pipeline") or getattr(args, "live", False):
         parser.error("the observer fixture supports offline plan, run and pipeline only")
-    with patch.object(config, "APPROVED_OBSERVERS", (binding(),)):
+    with patch.object(config, "APPROVED_OBSERVERS", (binding(), compaction_binding())):
         return cli.main(argv)
 
 

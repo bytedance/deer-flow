@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import inspect
 import json
 import os
 import subprocess
@@ -35,11 +36,40 @@ LEAD_TEMPLATE = "deerflow-lead-agent-v1"
 
 
 class MountedObservers(collector.ObservationCollector):
-    """Count installed lead stacks. A contributor can also be queried during discovery."""
+    """Count event observers per served app and middleware per lead stack."""
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
+        self.bindings = json.loads(os.environ["AGENT_TASKS_OBSERVER_BINDINGS"])
+        self.events = {item["name"]: item for item in self.plan.observers if item.get("registration") == "context_compaction_observer"}
+        self.extensions = None
         self.pending = {}
+
+    @staticmethod
+    def _check_implementation(use, identity):
+        module = sys.modules.get(use.split(":")[0])
+        filename = getattr(module, "__file__", None)
+        if not filename or Path(filename).is_symlink() or hashlib.sha256(Path(filename).read_bytes()).hexdigest() != identity["digest"]:
+            raise collector.ObserverPreflightError("wrong observer implementation")
+
+    def check_app(self, extensions):
+        # Importing the Gateway constructs a separate, unserved app. Only
+        # inspect the immutable snapshot of the app inside this TestClient.
+        if self.extensions is not None or list(self.bindings) != [item["name"] for item in self.plan.observers]:
+            raise collector.ObserverPreflightError("unexpected app or observer binding order")
+        self.extensions = extensions
+        registered = extensions.context_compaction_observers
+        sources = [source for source, _ in registered]
+        if sources != [self.bindings[name][0] for name in self.events]:
+            raise collector.ObserverPreflightError("missing, extra or duplicate compaction observer")
+        if any(source in sources for source, _ in extensions.middleware_contributors):
+            raise collector.ObserverPreflightError("event observer contributed middleware")
+        for (source, observer), identity in zip(registered, self.events.values(), strict=True):
+            self._check_implementation(source, identity)
+            callback = getattr(observer, "on_context_compacted", None)
+            if not inspect.iscoroutinefunction(callback) or callback.__module__ != source.partition(":")[0] or getattr(observer, "identity", None) != identity:
+                raise collector.ObserverPreflightError("wrong compaction observer implementation or identity")
+            super().register(identity, mounts=sources.count(source))
 
     def register(self, identity, *, mounts=1):
         name = identity.get("name")
@@ -47,21 +77,29 @@ class MountedObservers(collector.ObservationCollector):
             raise collector.ObserverPreflightError("inconsistent observer registration")
         self.pending[name] = dict(identity)
 
-    def confirm(self, descriptor):
-        bindings = json.loads(os.environ["AGENT_TASKS_OBSERVER_BINDINGS"])
-        if set(bindings) != set(self.pending):
+    def confirm(self, descriptor, extensions):
+        if extensions is not self.extensions:
+            raise collector.ObserverPreflightError("the lead did not use the served app's extensions")
+        if self.bindings.keys() - self.events.keys() != self.pending.keys():
             raise collector.ObserverPreflightError("missing or extra observer registration")
-        for name, (use, expected) in bindings.items():
+        for name, (use, expected) in self.bindings.items():
             actual = [m.name for m in descriptor.middlewares if m.extension == use]
-            module = sys.modules.get(use.split(":")[0])
-            filename = getattr(module, "__file__", None)
-            if not filename or hashlib.sha256(Path(filename).read_bytes()).hexdigest() != self.pending[name]["digest"]:
-                raise collector.ObserverPreflightError("wrong observer implementation")
+            if name in self.events:
+                if actual or expected:
+                    raise collector.ObserverPreflightError("event observer mounted as middleware")
+                continue
+            self._check_implementation(use, self.pending[name])
             if not actual or len(set(actual)) != len(actual) or (expected and sorted(actual) != sorted(expected)):
                 raise collector.ObserverPreflightError("missing or duplicate middleware on lead stack")
             super().register(self.pending[name])
         self.pending.clear()
         self.require_planned_observers()
+
+
+def check_app_observers(app: Any) -> None:
+    collecting = collector.active()
+    if isinstance(collecting, MountedObservers):
+        collecting.check_app(app.state.extensions)
 
 
 class Captured:
@@ -99,7 +137,9 @@ def capture_descriptors(*, stop: bool = False) -> Captured:
             return descriptor
         collecting = collector.active()
         if isinstance(collecting, MountedObservers):
-            collecting.confirm(descriptor)
+            from deerflow.extensions import get_agent_build_extensions
+
+            collecting.confirm(descriptor, get_agent_build_extensions())
         captured.lead.append(descriptor)
         if stop:
             raise AssemblyCaptured("plan stops the run at the end of assembly")
@@ -231,6 +271,7 @@ def assemble_main(directory: Path) -> int:
     from app.gateway.app import create_app
 
     with TestClient(create_app()) as client:
+        check_app_observers(client.app)
         environment = FrozenEnvironment.model_validate(inputs["environment"]) if "environment" in inputs else None
         check_pins(environment, inputs.get("container_prefix"))
         gateway = Gateway(client)

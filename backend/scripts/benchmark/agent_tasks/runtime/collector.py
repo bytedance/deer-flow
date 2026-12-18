@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import sys
 import threading
 from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
@@ -32,8 +33,10 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from ..core.evidence.compaction import EVIDENCE as COMPACTION
+from ..core.evidence.compaction import CompactionReconciliation, CompactionSources, compaction_sources, event_ownership_problems, reconcile_compactions
 from ..core.evidence.manifest import ManifestEntry, ObservationManifest, observations_dir, record_file_name, write_manifest
-from ..core.evidence.records import CallIdentity, ObservationRecord, TrialIdentity
+from ..core.evidence.records import CallIdentity, EventIdentity, ObservationRecord, TrialIdentity, identity_kind
 from ..core.evidence.resolve import EvidencePlan, LoadedObserver, check_loaded_observers
 
 NO_LOGICAL_BOUNDARY = "no MODEL_LOGICAL boundary was observed; each physical call was counted as its own logical call"
@@ -136,8 +139,16 @@ class ObservationCollector:
                 self._run_ids.append(run_id)
 
     def record(self, evidence: str, provider: str, call: CallIdentity, facts: Mapping[str, Any]) -> ObservationRecord:
+        return self._append(evidence, provider, facts, call=call)
+
+    def record_event(self, evidence: str, provider: str, event: EventIdentity, facts: Mapping[str, Any]) -> ObservationRecord:
+        return self._append(evidence, provider, facts, event=event)
+
+    def _append(self, evidence: str, provider: str, facts: Mapping[str, Any], *, call: CallIdentity | None = None, event: EventIdentity | None = None) -> ObservationRecord:
         with self._lock:
             if self._closed:
+                if event is not None:
+                    print("agent-tasks: late event refused after the collector closed", file=sys.stderr, flush=True)
                 raise RuntimeError("the collector is closed")
             if not self.persist:
                 raise RuntimeError("a preview collector records nothing; a preview makes no model call")
@@ -146,13 +157,15 @@ class ObservationCollector:
                 raise ValueError(f"{evidence} is not observed in this trial's evidence plan")
             if planned.provider != provider:
                 raise ValueError(f"{evidence} is planned from {planned.provider}, not {provider}")
-            if call.run_id is not None and call.turn is None and call.run_id in self._run_ids:
+            if call is not None and call.turn is None and call.run_id in self._run_ids:
                 call = call.model_copy(update={"turn": self._run_ids.index(call.run_id) + 1})
-            self._counts[evidence] += 1
-            record = ObservationRecord(evidence=evidence, provider=provider, seq=self._counts[evidence], trial=self.trial, call=call, facts=dict(facts))
+            if event is not None and event.caller not in planned.scope:
+                raise ValueError("the event caller is outside the planned scope")
+            record = ObservationRecord(evidence=evidence, provider=provider, seq=self._counts[evidence] + 1, trial=self.trial, call=call, event=event, facts=dict(facts))
             path = observations_dir(self.trial_directory) / record_file_name(evidence)
             with path.open("a", encoding="utf-8", newline="\n") as handle:
                 handle.write(json.dumps(record.model_dump(mode="json"), ensure_ascii=False) + "\n")
+            self._counts[evidence] = record.seq
             return record
 
     def note_gap(self, evidence: str, reason: str) -> None:
@@ -164,7 +177,7 @@ class ObservationCollector:
 
     # -- worker side -----------------------------------------------------
 
-    def close(self, run_ids: list[str] | None = None) -> ObservationManifest | None:
+    def close(self, run_ids: list[str] | None = None, *, thread_id: str | None = None, drained: bool = False, sources: CompactionSources | None = None) -> ObservationManifest | None:
         """Fill in turns, write the manifest and return it. ``None`` when the plan observes nothing."""
         with self._lock:
             if self._closed:
@@ -173,9 +186,19 @@ class ObservationCollector:
             if not self._observed or not self.persist:
                 return None
             order = list(run_ids) if run_ids is not None else list(self._run_ids)
+            reconciliation = None
             for evidence in self._observed:
-                self._fill_turns(evidence, order)
-            manifest = _manifest(self.trial_directory, self.trial, self.plan, self._loaded(), self._counts, self._gaps, order, reason_if_absent=NOT_LOADED)
+                records = self._fill_turns(evidence, order)
+                if evidence == COMPACTION:
+                    reconciliation = reconcile_compactions(records, sources or compaction_sources(None, None))
+                    gaps = self._gaps.setdefault(evidence, [])
+                    if not drained:
+                        gaps.append("the Gateway did not finish draining extension notifications")
+                    if not thread_id or not order:
+                        gaps.append("the trial has no confirmed thread and run order")
+                    gaps.extend(event_ownership_problems(records, run_ids=order, thread_id=thread_id))
+                    gaps.extend(reconciliation.unconfirmed)
+            manifest = _manifest(self.trial_directory, self.trial, self.plan, self._loaded(), self._counts, self._gaps, order, reason_if_absent=NOT_LOADED, reconciliation=reconciliation)
         write_manifest(self.trial_directory, manifest)
         return manifest
 
@@ -195,19 +218,21 @@ class ObservationCollector:
                 loaded.append(LoadedObserver(identity=items[0][0], assemblies=len(items), max_mounts=max(mounts for _, mounts in items)))
         return tuple(loaded)
 
-    def _fill_turns(self, evidence: str, order: list[str]) -> None:
+    def _fill_turns(self, evidence: str, order: list[str]) -> list[ObservationRecord]:
         path = observations_dir(self.trial_directory) / record_file_name(evidence)
         if not path.is_file():
-            return
+            return []
         lines = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line.strip()]
         changed = False
+        kind = identity_kind(evidence)
         for line in lines:
-            call = line["call"]
-            if call.get("turn") is None and call.get("run_id") in order:
-                call["turn"] = order.index(call["run_id"]) + 1
+            identity = line[kind]
+            if identity.get("turn") is None and identity.get("run_id") in order:
+                identity["turn"] = order.index(identity["run_id"]) + 1
                 changed = True
         if changed:
             path.write_text("".join(json.dumps(line, ensure_ascii=False) + "\n" for line in lines), encoding="utf-8", newline="\n")
+        return [ObservationRecord.model_validate(line) for line in lines] if kind == "event" else []
 
 
 def _manifest(
@@ -221,18 +246,21 @@ def _manifest(
     *,
     reason_if_absent: str,
     forced_gap: str | None = None,
+    reconciliation: CompactionReconciliation | None = None,
 ) -> ObservationManifest:
     registered = {str(item.identity.get("name")) for item in loaded}
     entries = []
     for planned in plan.observed():
         path = observations_dir(trial_directory) / record_file_name(planned.evidence)
         reasons = list(gaps.get(planned.evidence, []))
+        check = reconciliation if planned.evidence == COMPACTION else None
+        expected, basis = (check.expected, check.basis) if check else (None, ())
         if forced_gap:
             reasons.insert(0, forced_gap)
         if planned.provider not in registered:
             reasons.insert(0, reason_if_absent)
         if planned.provider not in registered and not counts.get(planned.evidence):
-            entries.append(ManifestEntry(evidence=planned.evidence, provider=str(planned.provider), status="missing", reason="; ".join(reasons), records=0))
+            entries.append(ManifestEntry(evidence=planned.evidence, provider=str(planned.provider), status="missing", reason="; ".join(reasons), records=0, expected=expected, basis=basis))
             path.unlink(missing_ok=True)
             continue
         if not path.is_file():
@@ -248,12 +276,14 @@ def _manifest(
                 file=path.name,
                 sha256=hashlib.sha256(content).hexdigest(),
                 bytes=len(content),
+                expected=expected,
+                basis=basis,
             )
         )
     return ObservationManifest(trial=trial, evidence_plan_sha256=plan.digest, observers=loaded, entries=tuple(entries), run_ids=tuple(run_ids))
 
 
-def salvage_manifest(trial_directory: Path, trial: TrialIdentity, plan: EvidencePlan, loaded: tuple[LoadedObserver, ...] = ()) -> ObservationManifest | None:
+def salvage_manifest(trial_directory: Path, trial: TrialIdentity, plan: EvidencePlan, loaded: tuple[LoadedObserver, ...] = (), *, run_ids: tuple[str, ...] | None = None) -> ObservationManifest | None:
     """Write a manifest for a trial whose process died before ``close``.
 
     The parent calls it when ``observations/`` has no manifest. Records that
@@ -280,7 +310,7 @@ def salvage_manifest(trial_directory: Path, trial: TrialIdentity, plan: Evidence
             path.write_text("".join(line + "\n" for line in kept), encoding="utf-8", newline="\n")
         counts[planned.evidence] = len(kept)
     observations_dir(trial_directory).mkdir(parents=True, exist_ok=True)
-    manifest = _manifest(trial_directory, trial, plan, loaded, counts, {}, [], reason_if_absent=NOT_CLOSED, forced_gap=NOT_CLOSED if loaded else None)
+    manifest = _manifest(trial_directory, trial, plan, loaded, counts, {}, list(run_ids or ()), reason_if_absent=NOT_CLOSED, forced_gap=NOT_CLOSED if loaded else None)
     write_manifest(trial_directory, manifest)
     return manifest
 

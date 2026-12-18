@@ -3539,7 +3539,7 @@ def test_offline_observer_adapter_refuses_live_and_restores_approval(tmp_path, m
     assert not (tmp_path / "out").exists()
 
     def inspect_binding(args):
-        assert config.APPROVED_OBSERVERS == (agent_tasks_offline.binding(),)
+        assert config.APPROVED_OBSERVERS == (agent_tasks_offline.binding(), agent_tasks_offline.compaction_binding())
         assert args == argv
         return 0
 
@@ -3548,18 +3548,316 @@ def test_offline_observer_adapter_refuses_live_and_restores_approval(tmp_path, m
     assert config.APPROVED_OBSERVERS is original
 
 
-def test_missing_required_evidence_precedes_assembly_and_optional_is_explicit(tmp_path: Path):
-    spec = _spec(evidence={"required": ["model_requests.v1"]})
+@pytest.mark.parametrize("evidence", ["model_requests.v1", "context_compaction.v1"])
+def test_missing_required_evidence_precedes_assembly_and_optional_is_explicit(tmp_path: Path, evidence):
+    spec = _spec(evidence={"required": [evidence]})
     tasks = load_tasks(["deliver-csv-summary"])
     events = []
     with pytest.raises(ValueError, match="no_provider"):
         run_experiment(spec, tasks, out=tmp_path / "out", progress=events.append)
     assert not (tmp_path / "out" / "trials").exists()
     assert all(event.phase != "assembling" for event in events)
-    optional = plan_module.plan_evidence(_spec(evidence={"optional": ["model_requests.v1"], "required": ["run_events.v1"]}), tasks)
+    optional = plan_module.plan_evidence(_spec(evidence={"optional": [evidence], "required": ["run_events.v1"]}), tasks)
     assert not optional.observers
-    assert optional.entry("model_requests.v1").status == "unavailable"
+    assert optional.entry(evidence).status == "unavailable"
     assert optional.entry("run_events.v1").provider_kind == "native"
+
+
+@pytest.fixture
+def compaction_trial(tmp_path: Path, monkeypatch):
+    from deerflow_extension_api import CompactionEvent, ExtensionData, TaskInfo, canonical_hash
+    from support import agent_tasks_compaction, agent_tasks_offline
+
+    from deerflow.extensions import ExtensionRegistry
+    from scripts.benchmark.agent_tasks.core import config
+    from scripts.benchmark.agent_tasks.core.evidence import TrialIdentity, compaction_sources
+    from scripts.benchmark.agent_tasks.runtime import collector
+
+    binding = agent_tasks_offline.compaction_binding()
+    monkeypatch.setattr(config, "APPROVED_OBSERVERS", (binding,))
+    plan = plan_module.plan_evidence(_spec(evidence={"required": [agent_tasks_compaction.EVIDENCE]}), [])
+    env = {"PYTHONPATH": ""}
+    config.observer_environment(env, plan)
+    monkeypatch.setenv("AGENT_TASKS_OBSERVER_BINDINGS", env["AGENT_TASKS_OBSERVER_BINDINGS"])
+    trial = TrialIdentity(execution_id="a" * 32, task_id="synthetic", arm="control", rep=1)
+    collecting = assembly_module.MountedObservers(trial_dir(tmp_path, trial.task_id, trial.arm, trial.rep), trial, plan)
+    registry = ExtensionRegistry()
+    with collector.activate(collecting), registry.attributed_to(binding.use):
+        agent_tasks_compaction.install(registry, config.observer_config({}, plan)["plugins"][0]["config"])
+    extensions = registry.build()
+    store = ExtensionData("run")
+    store.set(TaskInfo(task_id="run", run_id="run", thread_id="thread", kind="lead"))
+    event = CompactionEvent("summarization", "2", (canonical_hash("source"),), canonical_hash("summary"), 1, 2, "run", "run", "thread")
+    journal = [{"event_type": "middleware:summarize", "run_id": "run", "thread_id": "thread", "content": {"action": "summary_result", "changes": {"summarized_message_count": 1}}}]
+    sources = compaction_sources(journal, {"values": {"summary_text": "summary"}})
+    return SimpleNamespace(collector=collecting, extensions=extensions, observer=extensions.context_compaction_observers[0][1], store=store, event=event, sources=sources, binding=binding)
+
+
+def test_compaction_preflight_checks_served_registration_implementation_and_stack(compaction_trial, monkeypatch):
+    from dataclasses import replace
+
+    from scripts.benchmark.agent_tasks.core import config
+    from scripts.benchmark.agent_tasks.runtime.collector import ObserverPreflightError
+
+    test = compaction_trial
+    plan = test.collector.plan
+    registered = test.extensions.context_compaction_observers
+    for entries in ((), registered * 2, (("foreign:install", test.observer),), ((test.binding.use, object()),)):
+        preview = assembly_module.MountedObservers(None, test.collector.trial, plan, persist=False)
+        with pytest.raises(ObserverPreflightError):
+            preview.check_app(replace(test.extensions, context_compaction_observers=entries))
+    with monkeypatch.context() as changed:
+        changed.setattr(test.observer, "identity", {**test.observer.identity, "version": "2"})
+        with pytest.raises(ObserverPreflightError, match="identity"):
+            assembly_module.MountedObservers(None, test.collector.trial, plan, persist=False).check_app(test.extensions)
+    wrong = replace(test.binding, descriptor=test.binding.descriptor.model_copy(update={"digest": "0" * 64}))
+    with monkeypatch.context() as changed:
+        changed.setattr(config, "APPROVED_OBSERVERS", (wrong,))
+        with pytest.raises(ValueError, match="digest mismatch"):
+            config.observer_config({}, plan.model_copy(update={"observers": (wrong.descriptor.identity(),)}))
+    with pytest.raises(ValueError, match="shared by the lead"):
+        config.observer_config({"models": [SCRIPTED], "summarization": {"enabled": True, "model_name": "unknown"}}, plan)
+    preview = assembly_module.MountedObservers(None, test.collector.trial, plan, persist=False)
+    preview.check_app(test.extensions)
+    with pytest.raises(ObserverPreflightError, match="middleware"):
+        preview.confirm(SimpleNamespace(middlewares=[SimpleNamespace(name="Fake", extension=test.binding.use)]), test.extensions)
+    with pytest.raises(ObserverPreflightError, match="served app"):
+        preview.confirm(SimpleNamespace(middlewares=[]), replace(test.extensions))
+    preview.confirm(SimpleNamespace(middlewares=[]), test.extensions)
+    assert preview.close() is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fault", ["delay", "drop", "exception", "timeout"])
+async def test_compaction_async_drain_requires_delivery_and_independent_confirmation(compaction_trial, monkeypatch, fault):
+    import asyncio
+
+    from deerflow.extensions import notify
+
+    test = compaction_trial
+    test.collector.check_app(test.extensions)
+    loop = asyncio.get_running_loop()
+    monkeypatch.setattr(notify, "_notify_loop", loop)
+    monkeypatch.setattr(notify, "_pending_dispatches", set())
+    monkeypatch.setattr(notify, "_system_observations_enabled", True)
+    started, release, finished = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    observed = test.observer.on_context_compacted
+    failures = []
+
+    async def gated(*args):
+        started.set()
+        try:
+            await release.wait()
+            await observed(*args)
+        finally:
+            finished.set()
+
+    def fail_write(*args):
+        failures.append(True)
+        raise OSError("synthetic callback failure")
+
+    monkeypatch.setattr(test.observer, "on_context_compacted", gated)
+    if fault == "exception":
+        monkeypatch.setattr(test.collector, "record_event", fail_write)
+    if fault == "drop":
+        notify.suspend_extension_system_observations()
+    try:
+        notify.notify_context_compacted(test.event, extensions=test.extensions, task_store=test.store)
+        if fault != "drop":
+            await asyncio.wait_for(started.wait(), 5)
+            assert not finished.is_set()
+        else:
+            assert not notify._pending_dispatches and not started.is_set()
+        if fault != "timeout":
+            loop.call_soon(release.set)
+        await notify.drain_extension_notify_dispatches(timeout=0 if fault == "timeout" else 5)
+        if fault != "drop":
+            await asyncio.wait_for(finished.wait(), 5)
+        assert not notify._pending_dispatches
+        if fault == "exception":
+            assert failures == [True]
+        if fault == "timeout":
+            assert not release.is_set()
+    finally:
+        release.set()
+        await notify.drain_extension_notify_dispatches()
+    (entry,) = test.collector.close(["run"], thread_id="thread", drained=True, sources=test.sources).entries
+    assert entry.expected == 1
+    if fault == "delay":
+        assert (entry.status, entry.records) == ("complete", 1)
+    else:
+        assert (entry.status, entry.records) == ("partial", 0)
+        assert "observer recorded 0" in entry.reason
+        if fault == "exception":
+            assert "OSError" in entry.reason
+
+
+@pytest.mark.asyncio
+async def test_compaction_callback_refuses_forged_or_missing_host_identity_and_bad_counts(compaction_trial):
+    from dataclasses import replace
+
+    from deerflow_extension_api import ExtensionData, TaskInfo
+
+    test = compaction_trial
+    test.collector.check_app(test.extensions)
+    callback = test.observer.on_context_compacted
+    for change in ({"task_id": "synthetic"}, {"run_id": None}, {"thread_id": "foreign"}, {"compacted_message_count": 2}):
+        await callback(test.extensions.app_store, test.store, replace(test.event, **change))
+    detached = ExtensionData("run")
+    await callback(test.extensions.app_store, detached, test.event)
+    detached.set(TaskInfo(task_id="run", run_id="run", thread_id="thread", kind="subagent"))
+    await callback(test.extensions.app_store, detached, test.event)
+    await callback(test.extensions.app_store, test.store, test.event)
+    (entry,) = test.collector.close(["run"], thread_id="thread", drained=True, sources=test.sources).entries
+    assert (entry.status, entry.expected, entry.records) == ("partial", 1, 1)
+    assert "lead task" in entry.reason and "ValidationError" in entry.reason
+
+
+@pytest.mark.parametrize("missing", ["registration", "drain", "journal", "state"])
+def test_compaction_zero_requires_registration_drain_and_both_sources(compaction_trial, missing):
+    from scripts.benchmark.agent_tasks.core.evidence import compaction_sources
+
+    test = compaction_trial
+    if missing != "registration":
+        test.collector.check_app(test.extensions)
+    sources = compaction_sources(None if missing == "journal" else [], None if missing == "state" else {"values": {"messages": []}})
+    (entry,) = test.collector.close(["run"], thread_id="thread", drained=missing != "drain", sources=sources).entries
+    assert entry.status == ("missing" if missing == "registration" else "partial")
+    assert entry.reason and entry.records == 0
+    assert entry.expected == (None if missing in ("journal", "state") else 0)
+
+
+@pytest.mark.asyncio
+async def test_compaction_late_callback_is_diagnosed_without_reopening_the_seal(tmp_path, compaction_trial, capsys):
+    from scripts.benchmark.agent_tasks.core.bundle import write_json
+    from scripts.benchmark.agent_tasks.core.evidence import compaction_sources
+
+    test = compaction_trial
+    active = test.collector
+    task = load_task(_write_task(tmp_path / "tasks", active.trial.task_id))
+    plan = synthetic.write_plan(tmp_path, [task]).model_copy(update={"execution_id": active.trial.execution_id, "evidence_plan": active.plan})
+    write_json(tmp_path / EXPERIMENT_FILE, plan)
+    state = {"values": {"messages": []}}
+    directory = synthetic.write_trial(tmp_path, task_id=task.id, runs=[{"run_id": "run"}], state=state, seal=False)
+    active.check_app(test.extensions)
+    active.close(["run"], thread_id=synthetic.THREAD_ID, drained=True, sources=compaction_sources([], state))
+    seal_trial(tmp_path, directory)
+    before = {p: p.read_bytes() for p in directory.rglob("*") if p.is_file()}
+    await test.observer.on_context_compacted(test.extensions.app_store, test.store, test.event)
+    assert "late event refused" in capsys.readouterr().err
+    assert {p: p.read_bytes() for p in directory.rglob("*") if p.is_file()} == before
+    assert verify_seal(tmp_path, directory, plan) is None
+
+
+def test_compaction_checks_summary_receipts_without_counting_chunks_as_passes(tmp_path):
+    from deerflow_extension_api import canonical_hash
+
+    progress = gateway_module.TrialProgress(tmp_path)
+    progress.thread_id = synthetic.THREAD_ID
+    progress.run_ids = [synthetic.RUN_ID]
+    journal = synthetic.EventLog()
+    journal.start("test")
+    journal.finish()
+    start, terminal = journal.events[0], journal.events[-1]
+    assert trial_module._summary_journal_gap([start, terminal], progress) is None
+    journal.llm_error()
+    error = journal.events[-1]
+    error["metadata"]["caller"] = "middleware:summarize"
+    assert trial_module._summary_journal_gap([start, error, terminal], progress)
+    journal.ai("summary", caller="middleware:summarize")
+    reply = journal.events[-1]
+    journal.middleware("summarize", action="summary_result", hook="before_model")
+    result = journal.events[-1]
+    assert trial_module._summary_journal_gap([start, reply, result, terminal], progress)
+    reply["content"]["response_metadata"]["scripted_summary"] = {"output_sha256": canonical_hash("summary")}
+    assert trial_module._summary_journal_gap([start, reply, terminal], progress)
+    assert trial_module._summary_journal_gap([start, reply, reply, result, terminal], progress) is None
+    result["content"]["changes"]["llm_call_skipped"] = True
+    assert trial_module._summary_journal_gap([start, result, terminal], progress) is None
+
+
+def test_compaction_interrupted_process_never_salvages_complete_evidence(tmp_path, compaction_trial):
+    from scripts.benchmark.agent_tasks.core.bundle import write_json
+    from scripts.benchmark.agent_tasks.core.evidence import read_manifest
+    from scripts.benchmark.agent_tasks.runtime.collector import NOT_CLOSED
+
+    settings = {"enabled": True, "trigger": {"type": "messages", "value": 3}, "keep": {"type": "messages", "value": 1}}
+    task = load_task(_write_task(tmp_path / "tasks", "interrupted", turns=["One", "Two"], config={"summarization": settings}))
+    script = _write_script(tmp_path / "scripts", task.id, [[{"text": "First"}], [{"text": "Second"}]])
+    script.write_bytes(b"position: ledger\nsummary: {text: 'Fixed summary'}\n" + script.read_bytes())
+    out = tmp_path / "out"
+    staged, plan = _planned(out, task)
+    write_json(out / EXPERIMENT_FILE, plan.model_copy(update={"evidence_plan": compaction_trial.collector.plan}))
+    record = run_trial(_spec(), staged, "control", 1, order=0, out=out, planned_fingerprint=None, script=script, extra_env={FAULT_ENV: "collect:exit"})
+    directory = trial_dir(out, task.id, "control", 1)
+    assert "injected fault collect:exit" in _log(directory)
+    assert record.error.type == "TrialProcessExited" and len(record.run_ids) == 2
+    manifest = read_manifest(directory)
+    assert manifest.run_ids == tuple(record.run_ids)
+    (entry,) = manifest.entries
+    assert entry.status in ("missing", "partial") and NOT_CLOSED in entry.reason
+    assert entry.expected is None and not entry.basis
+    _sealed(directory)
+
+
+@pytest.mark.parametrize(("with_requests", "trigger"), [(False, 100), (True, 3)])
+def test_compaction_observer_mounts_once_per_served_app_and_confirms_the_journal(tmp_path: Path, monkeypatch, with_requests, trigger):
+    from deerflow_extension_api import canonical_hash
+    from support import agent_tasks_offline
+
+    from scripts.benchmark.agent_tasks.core import config
+    from scripts.benchmark.agent_tasks.core.evidence import SUMMARY_RESULT, SUMMARY_TEXT, read_manifest
+
+    binding = agent_tasks_offline.compaction_binding()
+    monkeypatch.setattr(config, "APPROVED_OBSERVERS", (agent_tasks_offline.binding(), binding))
+    event, request = "context_compaction.v1", "model_requests.v1"
+    spec = _spec(evidence={"required": [event, request] if with_requests else [event]})
+    settings = {"enabled": True, "trigger": {"type": "messages", "value": trigger}, "keep": {"type": "messages", "value": 1}}
+    task = load_task(_write_task(tmp_path / "tasks", "observe", turns=["Original requirement.", "Updated requirement."], config={"summarization": settings}))
+    script = _write_script(tmp_path / "scripts", task.id, [[{"text": "First answer."}], [{"text": "Second answer."}]])
+    script.write_bytes(b"position: ledger\nsummary: {text: 'Fixed summary.', markers: {heading: '## ACTIVE USER REQUIREMENTS'}}\n" + script.read_bytes())
+    out = tmp_path / "out"
+    records = run_experiment(spec, [task], out=out, scripts_dir=script.parent)
+    assert [record.status for record in records] == ["completed", "completed"]
+    assert not list((out / "arms").rglob("observations"))
+    plan = read_experiment(out)
+    assert plan.scripts[task.id] == hashlib.sha256(script.read_bytes()).hexdigest()
+    for trial in iter_trials(out):
+        assert verify_seal(out, trial.directory, plan) is None
+        manifest = read_manifest(trial.directory)
+        mounts = {item.identity["name"]: item for item in manifest.observers}
+        mounted = mounts[binding.descriptor.name]
+        assert mounted.identity == binding.descriptor.identity()
+        assert (mounted.assemblies, mounted.max_mounts) == (1, 1)
+        entries = {item.evidence: item for item in manifest.entries}
+        entry = entries[event]
+        expected = int(trigger == 3)
+        assert (entry.status, entry.expected, entry.records, entry.basis) == ("complete", expected, expected, (SUMMARY_RESULT, SUMMARY_TEXT))
+        observations = trial.directory / "observations"
+        raw = (observations / entry.file).read_text(encoding="utf-8")
+        assert "requirement" not in raw and "Fixed summary" not in raw
+        replies = [e for e in trial.events if e["event_type"] == "llm.ai.response" and e["metadata"]["caller"] == "middleware:summarize"]
+        assert len(replies) == expected
+        assert len((trial.directory / "script-progress.jsonl").read_bytes().splitlines()) == 2
+        if not expected:
+            assert not raw and "summary_text" not in trial.state["values"]
+        else:
+            row = json.loads(raw)
+            run_id = trial.record.run_ids[1]
+            assert row["seq"] == 1 and "call" not in row
+            assert row["event"] == {"run_id": run_id, "thread_id": trial.record.thread_id, "host_task_id": run_id, "turn": 2, "caller": "lead"}
+            assert row["facts"]["source_content_hashes"] == [canonical_hash("Original requirement."), canonical_hash("First answer.")]
+            assert (row["facts"]["compacted_message_count"], row["facts"]["kept_message_count"]) == (2, 2)
+            receipt = replies[0]["content"]["response_metadata"]["scripted_summary"]
+            assert receipt["markers"] == {"heading": 1}
+            assert row["facts"]["output_content_hash"] == receipt["output_sha256"] == canonical_hash(trial.state["values"]["summary_text"])
+        if with_requests:
+            assert mounts[entries[request].provider].assemblies == 2
+            calls = [json.loads(line) for line in (observations / entries[request].file).read_bytes().splitlines()]
+            assert [(c["seq"], c["call"]["turn"], c["call"]["caller"]) for c in calls] == [(1, 1, "lead"), (2, 2, "lead")]
+            assert calls[-1]["facts"]["markers"]["durable_context_data"] == 1
+        else:
+            assert request not in entries and len(mounts) == 1
 
 
 def test_observer_two_turns_retries_and_grade_use_the_sealed_manifest(tmp_path: Path, monkeypatch):

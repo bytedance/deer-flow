@@ -33,12 +33,12 @@ from ..core.bundle import (
 )
 from ..core.config import BACKEND_DIR, redact, redaction_values
 from ..core.environment import FrozenEnvironment
-from ..core.evidence import TrialIdentity, evidence_plan_from
+from ..core.evidence import CompactionSources, TrialIdentity, canonical_sha256, compaction_sources, evidence_plan_from
 from ..core.materials.harness import SUBJECT_FILE, Identity
 from ..core.spec import Budget
 from ..core.turns import TurnPlan, verify_turns
 from . import collector, worker
-from .assembly import Captured, MountedObservers, assemble_main, assembly_fingerprint, assembly_verdict, capture_descriptors, check_pins, descriptor_dict, write_assembly
+from .assembly import Captured, MountedObservers, assemble_main, assembly_fingerprint, assembly_verdict, capture_descriptors, check_app_observers, check_pins, descriptor_dict, write_assembly
 from .gateway import Gateway, TrialProgress, run_turns, upload_seeds
 from .worker import BUDGET_FROM_RUN_ENV, INPUT_FILE, inject_fault, now_utc
 
@@ -83,6 +83,8 @@ def _trial_main(directory: Path) -> int:
     status: TrialStatus = "completed"
     error: TrialError | None = None
     captured = Captured()
+    drained = False
+    sources = None
 
     def fail(exc: BaseException) -> None:
         """Record a harness failure.
@@ -111,6 +113,7 @@ def _trial_main(directory: Path) -> int:
         from app.gateway.app import create_app
 
         with TestClient(create_app()) as client:
+            check_app_observers(client.app)
             gateway = Gateway(client)
             try:
                 environment = FrozenEnvironment.model_validate(inputs["environment"]) if "environment" in inputs else None
@@ -129,11 +132,14 @@ def _trial_main(directory: Path) -> int:
             try:
                 progress.enter("collect")
                 if progress.thread_id is not None:
-                    _collect(gateway, directory, progress)
+                    sources = _collect(gateway, directory, progress)
                     if inputs.get("turn_plan"):
                         verify_turns(directory, [TurnPlan.model_validate(s) for s in inputs["turn_plan"]], progress.run_ids, completed=status == "completed")
             except Exception as exc:
                 fail(exc)
+        # Gateway shutdown bounds the wait for detached notifications. Even a
+        # clean exit needs independent counts and a check for callback gaps.
+        drained = True
     except Exception as exc:
         fail(exc)
 
@@ -146,7 +152,9 @@ def _trial_main(directory: Path) -> int:
     collecting = collector.active()
     if collecting:
         try:
-            collecting.close(progress.run_ids)
+            if status != "completed" or len(progress.run_ids) != len(inputs["turns"]):
+                collecting.note_gap(collector.COMPACTION, "the trial did not complete all turns")
+            collecting.close(progress.run_ids, thread_id=progress.thread_id, drained=drained, sources=sources)
             if progress.run_ids:
                 collecting.require_planned_observers()
                 if len(captured.lead) != len(progress.run_ids):
@@ -183,7 +191,7 @@ def _trial_main(directory: Path) -> int:
     return 0
 
 
-def _collect(gateway: Gateway, directory: Path, progress: TrialProgress) -> None:
+def _collect(gateway: Gateway, directory: Path, progress: TrialProgress) -> CompactionSources | None:
     """Write the evidence, the files first: they are what the grader needs most.
 
     ``state.json`` is optional in the bundle, so a failing state read is logged
@@ -200,12 +208,56 @@ def _collect(gateway: Gateway, directory: Path, progress: TrialProgress) -> None
     write_json(directory / RUNS_FILE, runs)
     events = [event for run_id in progress.run_ids for event in gateway.events(thread_id, run_id)]
     write_jsonl(directory / EVENTS_FILE, events)
+    state = None
     try:
         state = gateway.state(thread_id)
     except Exception as exc:
         print(f"agent-tasks: thread state not collected: {exc}", file=sys.stderr, flush=True)
     else:
         write_json(directory / STATE_FILE, state)
+    collecting = collector.active()
+    if collecting and any(entry.evidence == collector.COMPACTION for entry in collecting.plan.observed()):
+        if any(run.get("status") != "success" or run.get("stop_reason") for run in runs):
+            collecting.note_gap(collector.COMPACTION, "a run did not end successfully")
+        if reason := _summary_journal_gap(events, progress):
+            collecting.note_gap(collector.COMPACTION, reason)
+        return compaction_sources(events, state)
+    return None
+
+
+def _summary_journal_gap(events: list[dict], progress: TrialProgress) -> str | None:
+    """A failed or abandoned fold can leave a successful run with no summary.
+
+    One completed pass may consume several scripted responses or reuse a
+    cached result. Only summary_result counts passes.
+    """
+    pending = set()
+    terminal = []
+    for event in events:
+        run_id = event.get("run_id")
+        if run_id not in progress.run_ids or event.get("thread_id") != progress.thread_id:
+            return "the journal names a different run or thread"
+        kind = event.get("event_type")
+        content = event.get("content")
+        if kind == "run.terminal":
+            terminal.append(run_id)
+        elif kind == "middleware:summarize" and isinstance(content, dict) and content.get("action") == "summary_result":
+            if run_id not in pending and not (content.get("changes") or {}).get("llm_call_skipped"):
+                return "a compaction pass has no scripted summary receipt"
+            pending.discard(run_id)
+        elif (event.get("metadata") or {}).get("caller") == "middleware:summarize":
+            if kind == "llm.error":
+                return "the scripted summary call failed"
+            if kind == "llm.ai.response":
+                receipt = content.get("response_metadata", {}).get("scripted_summary") if isinstance(content, dict) else None
+                if not isinstance(receipt, dict) or receipt.get("output_sha256") != canonical_sha256(content.get("content")):
+                    return "the scripted summary receipt is missing or disagrees with its response"
+                pending.add(run_id)
+    if terminal != progress.run_ids:
+        return "the journal does not confirm every completed run"
+    if pending:
+        return "a scripted summary response has no completed compaction pass"
+    return None
 
 
 def main(argv: list[str] | None = None) -> int:
