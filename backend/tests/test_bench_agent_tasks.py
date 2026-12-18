@@ -301,12 +301,16 @@ def test_environment_selector_cannot_inject_execution_settings(tmp_path: Path):
         plan.check_experiment(local, [task])
     with pytest.raises(ValueError, match="frozen environment"):
         trial_config(docker, task, docker.arms["control"], tmp_path)
+    # With the frozen environment supplied, the only reason left to refuse is the patch itself.
+    frozen = load_profile(docker.environment).model_copy(update={"image_id": "sha256:" + "a" * 64, "proxy_image_id": "sha256:" + "b" * 64})
+    prefix = "dfbench" + "0" * 32
+    assert trial_config(docker, task, docker.arms["control"], tmp_path, environment=frozen, container_prefix=prefix)["sandbox"]["image"] == frozen.image_id
     for patch in ({"sandbox": {"image": "other"}}, {"tools": []}, {"tool_groups": []}, {"skills": {"container_path": "/other"}}):
         task.config = patch
         with pytest.raises(plan.PlanRefused, match="runner-owned"):
             plan.check_experiment(docker, [task])
-        with pytest.raises(ValueError):
-            trial_config(docker, task, docker.arms["control"], tmp_path)
+        with pytest.raises(ValueError, match="runner-owned"):
+            trial_config(docker, task, docker.arms["control"], tmp_path, environment=frozen, container_prefix=prefix)
 
 
 def _write_profile(root: Path, base: str, **changes) -> Path:
