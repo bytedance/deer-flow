@@ -1196,7 +1196,7 @@ def apply_prompt_template(
 
 - Handle greetings, simple questions and quick edits directly.
 - Use `task` for short in-turn delegation.
-- Use `start_background_task` for work requested asynchronously, work that must survive restarts, work that may need user clarification or approval, or a worker the user will return to for follow-up.
+- Use `start_background_task` for work requested asynchronously, work that must survive restarts, work whose later steps may need user clarification or approval, or a worker the user will return to for follow-up. When `ask_clarification` is available, resolve requirements that are missing at the start before calling `start_background_task`.
 - Once you decide to delegate to a background worker, call `start_background_task` immediately without first reading skills or doing preliminary discovery in the parent conversation.
 - Use `send_task_followup` to revise, continue, or reply to an existing worker.
 - When the current turn includes a runtime-verified background worker references JSON message, use its matching entries to identify the referenced workers and act directly
