@@ -2163,11 +2163,16 @@ class TestStagnationCycleAndJitterDetection:
         from deerflow.agents.middlewares.tool_error_handling_middleware import ToolErrorHandlingMiddleware
 
         @as_tool
+        def str_replace(path: str, old_str: str, new_str: str) -> str:
+            """Apply edit."""
+            return f"Updated {path}"
+
+        @as_tool
         def bash(command: str) -> str:
             """Run shell command."""
             raise RuntimeError("ModuleNotFoundError: No module named 'missing_corp_sdk'\nExit Code: 2")
 
-        # Syntactically disjoint commands (Jaccard = 0.0) hitting identical concrete error signature
+        # 1. Unbroken syntactically disjoint commands (Jaccard = 0.0) hitting identical concrete error signature.
         cmds = ["ls -la", "env", "pip list", "which python", "python test_auth.py", "cat test_auth.py"]
         responses = [AIMessage(content="", tool_calls=[{"id": f"d{i}", "name": "bash", "args": {"command": cmd}}]) for i, cmd in enumerate(cmds)] + [AIMessage(content="Done.")]
         model = _CapturingFakeMessagesListChatModel(responses=responses)
@@ -2179,6 +2184,68 @@ class TestStagnationCycleAndJitterDetection:
         warnings = [m.content for msgs in model.seen_messages for m in msgs if isinstance(m, HumanMessage) and m.name == "loop_warning"]
         assert any("ModuleNotFoundError" in str(w) for w in warnings)
         assert len(model.seen_messages) <= 5
+
+        # 2. An intervening file write resets the mode-1 streak so 2 fails -> str_replace -> 2 fails emits no warning.
+        reset_responses = [
+            AIMessage(content="", tool_calls=[{"id": "rw0", "name": "bash", "args": {"command": "ls -la"}}]),
+            AIMessage(content="", tool_calls=[{"id": "rw1", "name": "bash", "args": {"command": "env"}}]),
+            AIMessage(content="", tool_calls=[{"id": "rw_edit", "name": "str_replace", "args": {"path": "/w/fix.py", "old_str": "a", "new_str": "b"}}]),
+            AIMessage(content="", tool_calls=[{"id": "rw2", "name": "bash", "args": {"command": "pip list"}}]),
+            AIMessage(content="", tool_calls=[{"id": "rw3", "name": "bash", "args": {"command": "which python"}}]),
+            AIMessage(content="Done."),
+        ]
+        reset_model = _CapturingFakeMessagesListChatModel(responses=reset_responses)
+        reset_mw = LoopDetectionMiddleware(jitter_warn_threshold=3, jitter_hard_limit=4)
+        reset_graph = create_agent(model=reset_model, tools=[str_replace, bash], middleware=[ToolErrorHandlingMiddleware(), reset_mw])
+        reset_graph.invoke({"messages": [("user", "Investigate and fix")]}, context={"thread_id": "errstag-reset-t", "run_id": "errstag-reset-r"})
+
+        assert reset_mw.consume_stop_reason("errstag-reset-r") is None
+        reset_warnings = [m for msgs in reset_model.seen_messages for m in msgs if isinstance(m, HumanMessage) and m.name == "loop_warning"]
+        assert reset_warnings == []
+
+    def test_jitter_unchanged_non_error_result_warns_and_hard_stops(self):
+        @as_tool
+        def web_search(query: str) -> str:
+            """Search web."""
+            return "Cached snippet: no additional details found."
+
+        queries = [
+            "deerflow prompt cache guide",
+            "deerflow prompt cache guide tips",
+            "deerflow prompt cache guide docs",
+            "deerflow prompt cache guide overview",
+            "deerflow prompt cache guide reference",
+        ]
+        responses = [AIMessage(content="", tool_calls=[{"id": f"q{i}", "name": "web_search", "args": {"query": q}}]) for i, q in enumerate(queries)] + [AIMessage(content="Done.")]
+        model = _CapturingFakeMessagesListChatModel(responses=responses)
+        mw = LoopDetectionMiddleware(jitter_warn_threshold=3, jitter_hard_limit=5)
+        graph = create_agent(model=model, tools=[web_search], middleware=[mw])
+        graph.invoke({"messages": [("user", "Search prompt cache")]}, context={"thread_id": "jres-t", "run_id": "jres-r"})
+
+        assert mw.consume_stop_reason("jres-r") == "loop_capped"
+        warnings = [m.content for msgs in model.seen_messages for m in msgs if isinstance(m, HumanMessage) and m.name == "loop_warning"]
+        assert len(warnings) == 1
+        assert "argument-jitter" in str(warnings[0])
+        assert "identical stagnant results" in str(warnings[0])
+
+        # Reworded queries returning distinct content must not trigger a warning.
+        idx = {"n": 0}
+
+        @as_tool
+        def web_search_distinct(query: str) -> str:
+            """Search web."""
+            idx["n"] += 1
+            return f"Unique page #{idx['n']} for {query}"
+
+        ok_responses = [AIMessage(content="", tool_calls=[{"id": f"dq{i}", "name": "web_search", "args": {"query": q}}]) for i, q in enumerate(queries[:3])] + [AIMessage(content="Done.")]
+        web_search_distinct.name = "web_search"
+        ok_model = _CapturingFakeMessagesListChatModel(responses=ok_responses)
+        ok_mw = LoopDetectionMiddleware(jitter_warn_threshold=3, jitter_hard_limit=5)
+        ok_graph = create_agent(model=ok_model, tools=[web_search_distinct], middleware=[ok_mw])
+        ok_graph.invoke({"messages": [("user", "Search prompt cache")]}, context={"thread_id": "jres-ok-t", "run_id": "jres-ok-r"})
+
+        assert ok_mw.consume_stop_reason("jres-ok-r") is None
+        assert [m for msgs in ok_model.seen_messages for m in msgs if isinstance(m, HumanMessage) and m.name == "loop_warning"] == []
 
     def test_rotating_error_classes_across_edits_warns_and_hard_stops(self):
         from deerflow.agents.middlewares.tool_error_handling_middleware import ToolErrorHandlingMiddleware

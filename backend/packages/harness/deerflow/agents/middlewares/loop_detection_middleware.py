@@ -401,6 +401,7 @@ class _CallObservation:
     call_hash: str
     message_id: str | None
     result_hash: str | None = None
+    raw_result_hash: str | None = None
     written_paths: frozenset[str] = frozenset()
     tool_names: tuple[str, ...] = ()
     jitter_feature: tuple[str, frozenset[str]] | None = None
@@ -515,10 +516,12 @@ def _previous_observation(messages: Sequence, *, distinguish_error_signature: bo
                 if path is not None:
                     written_paths.add(path)
         result_hash = hashlib.sha256(json.dumps(sorted(outcomes)).encode()).hexdigest() if len(outcomes) == len(ids) else None
+        raw_result_hash = outcomes[0][1] if len(outcomes) == 1 and len(ids) == 1 else None
         merged_err_sig = ",".join(sorted(set(error_sigs))) if error_sigs else None
         return replace(
             observation,
             result_hash=result_hash,
+            raw_result_hash=raw_result_hash,
             written_paths=frozenset(written_paths),
             is_error=any_error,
             error_signature=merged_err_sig,
@@ -1021,8 +1024,8 @@ class LoopDetectionMiddleware(AgentMiddleware[AgentState]):
         for entry in similar_settled:
             if entry.is_error:
                 error_clusters[entry.error_signature or _ERROR_RESULT_HASH] += 1
-            elif entry.result_hash is not None:
-                same_result_clusters[entry.result_hash] += 1
+            elif entry.raw_result_hash is not None:
+                same_result_clusters[entry.raw_result_hash] += 1
 
         best_kind: str | None = None
         best_sig: str | None = None
