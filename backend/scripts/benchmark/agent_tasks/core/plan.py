@@ -73,7 +73,7 @@ from .config import (
     trial_context,
     values_in_files,
 )
-from .environment import CAPABILITY_PROVIDERS, FrozenEnvironment, load_profile
+from .environment import FrozenEnvironment, known_capability, load_profile
 from .evidence import EvidencePlan, EvidenceRequirement, native_providers, resolve_evidence
 from .interventions.base import check_lever, resolve_intervention
 from .interventions.config.rules import changed_paths as changed_paths
@@ -299,9 +299,10 @@ def check_supported(tasks: list[TaskSpec], environment: FrozenEnvironment | None
         problems.append(f"the selected environment requires sandbox: {required}, incompatible tasks: {', '.join(incompatible)}")
     for task in tasks:
         missing = set(task.requires).difference(environment.capabilities)
-        if unknown := missing - CAPABILITY_PROVIDERS.keys():
+        unknown = {name for name in missing if not known_capability(name)}
+        if unknown:
             problems.append(f"{task.id} requires unknown capabilities: {', '.join(sorted(unknown))}")
-        if unavailable := missing & CAPABILITY_PROVIDERS.keys():
+        if unavailable := missing - unknown:
             problems.append(f"{task.id} requires missing capabilities: {', '.join(sorted(unavailable))}")
     if problems:
         raise PlanRefused("unsupported tasks; " + "; ".join(problems))
@@ -537,7 +538,7 @@ def freeze_environment(spec: ExperimentSpec, *, selected: FrozenEnvironment | No
         selected = load_profile(spec.environment)
     environment = preflight(selected)
     environment.require_resolved()
-    if environment.model_copy(update={"image_id": None, "proxy_image_id": None}) != selected:
+    if selected.model_copy(update={"image_id": environment.image_id, "proxy_image_id": environment.proxy_image_id}) != environment:
         raise PlanRefused("environment preflight changed the selected profile")
     return environment
 
@@ -728,7 +729,9 @@ def check_frozen_plan(out: Path, record: ExperimentRecord, spec: ExperimentSpec,
             raise
     if record.environment is not None or spec.environment is not None:
         with _drift("environment"):
-            if freeze_environment(spec, selected=selected) != record.environment:
+            # Pass the frozen IDs to the adapter so it can reject a retagged image
+            # before starting a probe. Static profile equality was checked above.
+            if freeze_environment(spec, selected=record.environment or selected) != record.environment:
                 raise PlanRefused("environment drift")
     with _drift("script"):
         check_scripts(spec, tasks, SCRIPTS_DIR)

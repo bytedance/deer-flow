@@ -238,7 +238,6 @@ def test_docker_probe_runs_only_selected_capabilities_and_passes_pins_as_data(tm
 
     profile = environment.load_profile(EnvironmentSpec(profile="data-analysis-v1"))
     assert profile.versions == {"python.duckdb": "1.5.2", "python.openpyxl": "3.1.5"}
-    assert aio_docker._PYTHON_PROBES.keys() == environment.VERSIONED_CAPABILITIES
     monkeypatch.setattr(environment, "PROFILES_DIR", tmp_path)
     data = profile.model_dump(exclude_none=True) | {"profile": "sqlite", "capabilities": ["files", "shell", "python", "python.sqlite3"], "versions": {"python.sqlite3": sqlite3.sqlite_version}}
     path = tmp_path / "sqlite" / "profile.yaml"
@@ -246,16 +245,63 @@ def test_docker_probe_runs_only_selected_capabilities_and_passes_pins_as_data(tm
     path.write_text(yaml.safe_dump(data), encoding="utf-8", newline="\n")
     selected = environment.load_profile(EnvironmentSpec(profile="sqlite"))
     *_, code, pins = aio_docker.probe_command(selected)
-    assert "duckdb" not in code and "openpyxl" not in code and "import sqlite3" in code
-    assert json.loads(pins) == selected.versions and sqlite3.sqlite_version not in code
-    subprocess.run([sys.executable, "-c", code, pins], check=True)
+    assert json.loads(pins) == {"capabilities": ["python", "python.sqlite3"], "versions": selected.versions}
+    assert sqlite3.sqlite_version not in code
+    result = subprocess.run([sys.executable, "-B", "-c", code, pins], check=True, capture_output=True, text=True)
+    assert result.stdout.splitlines() == ["python", "python.sqlite3"]
     bad = selected.model_copy(update={"versions": {"python.sqlite3": "x'); raise Exception('injected') #"}})
     *_, same_code, bad_pins = aio_docker.probe_command(bad)
-    assert same_code == code and json.loads(bad_pins) == bad.versions
-    result = subprocess.run([sys.executable, "-c", code, bad_pins], capture_output=True, text=True)
+    assert same_code == code and json.loads(bad_pins)["versions"] == bad.versions
+    result = subprocess.run([sys.executable, "-B", "-c", code, bad_pins], capture_output=True, text=True)
     assert result.returncode != 0 and result.stdout.splitlines()[-1] == "python.sqlite3"
     minimal = environment.FrozenEnvironment.model_validate(data | {"capabilities": ["files", "shell"], "versions": {}})
     assert "python" not in " ".join(aio_docker.probe_command(minimal))
+
+
+def test_new_python_dependency_only_needs_a_profile(tmp_path, monkeypatch):
+    from importlib.metadata import version
+
+    from scripts.benchmark.agent_tasks.core import environment
+    from scripts.benchmark.agent_tasks.core.spec import EnvironmentSpec
+    from scripts.benchmark.agent_tasks.runtime.environments import aio_docker
+
+    # The PyYAML distribution has a different name from the import. The package
+    # is present in the test interpreter, which stands in for the image here.
+    base = environment.load_profile(EnvironmentSpec(profile="data-analysis-v1"))
+    data = base.model_dump(exclude_none=True) | {
+        "profile": "with-yaml",
+        "capabilities": ["shell", "python.yaml", "python", "files"],
+        "versions": {"python.yaml": version("PyYAML")},
+    }
+    path = tmp_path / "with-yaml/profile.yaml"
+    path.parent.mkdir()
+    path.write_text(yaml.safe_dump(data), encoding="utf-8", newline="\n")
+    monkeypatch.setattr(environment, "PROFILES_DIR", tmp_path)
+    profile = environment.load_profile(EnvironmentSpec(profile="with-yaml"))
+    task = load_tasks(["revenue-sql"])[0].model_copy(update={"requires": ["python.yaml"]})
+    check_supported([task], profile)
+    with pytest.raises(PlanRefused, match=r"missing capabilities: python\.yaml"):
+        check_supported([task], base)
+    assert environment.FrozenEnvironment.model_validate_json(profile.model_dump_json()) == profile
+
+    def probe(selected):
+        *_, code, payload = aio_docker.probe_command(selected)
+        return code, subprocess.run([sys.executable, "-B", "-c", code, payload], capture_output=True, text=True)
+
+    code, result = probe(profile)
+    assert result.returncode == 0 and result.stdout.splitlines() == ["python", "python.yaml"]
+    for changes, marker in [
+        ({"versions": {"python.yaml": "0'); print(123) #"}}, "python.yaml"),
+        ({"versions": {"python.json": "0"}, "capabilities": ["files", "shell", "python", "python.json"]}, "python.json"),
+        ({"versions": {}, "capabilities": ["files", "shell", "python", "python.nonexistent_bench_module"]}, "python.nonexistent_bench_module"),
+    ]:
+        other, result = probe(environment.FrozenEnvironment.model_validate(data | changes))
+        assert code == other and result.returncode != 0
+        assert result.stdout.splitlines() == ["python", marker]
+
+    for name in ("python.", "python.-bad", "python.from", "python._private", "python.a.b", "python.x/y", "python.a;exit()", "python.a\\b", "python.x\n", "shell.curl"):
+        with pytest.raises(ValueError):
+            environment.FrozenEnvironment.model_validate(data | {"capabilities": ["files", "shell", "python", name], "versions": {}})
 
 
 def test_docker_preflight_uses_one_offline_probe_and_names_the_failure(monkeypatch):
@@ -265,17 +311,28 @@ def test_docker_preflight_uses_one_offline_probe_and_names_the_failure(monkeypat
 
     profile = load_profile(EnvironmentSpec(profile="data-analysis-small-v1"))
     runs = []
+    removed = []
+    leaked = []
+    cid = "d" * 64
 
     def docker(endpoint, command, *args):
         if command == "version":
             return "28.0.0"
         if command == "image":
             return "sha256:" + ("a" if args[-1] == profile.image else "b") * 64
+        if command == "container":
+            if args[0] == "ls":
+                assert "label=" + runs[-1][runs[-1].index("--label") + 1] in args
+                return "\n".join(leaked)
+            assert args == ("rm", "--force", cid)
+            removed.append(leaked.pop())
+            return cid
         assert command == "run"
         runs.append(args)
         if len(runs) == 2:
             raise subprocess.CalledProcessError(1, command, output="files\npython\npython.duckdb\n", stderr="private failure")
         if len(runs) == 3:
+            leaked.append(cid)
             raise subprocess.TimeoutExpired(command, 30, output=b"files\npython\npython.openpyxl\n")
         return ""
 
@@ -284,7 +341,10 @@ def test_docker_preflight_uses_one_offline_probe_and_names_the_failure(monkeypat
     adapter = aio_docker.AioDocker(profile)
     frozen = adapter.preflight()
     entrypoint, *args = aio_docker.probe_command(profile)
-    assert runs == [("--pull=never", "--network=none", "--rm", "--entrypoint", entrypoint, frozen.image_id, *args)]
+    assert len(runs) == 1
+    command = runs[0]
+    assert {"--pull=never", "--network=none", "--rm"}.issubset(command)
+    assert command[command.index("--entrypoint") :] == ("--entrypoint", entrypoint, frozen.image_id, *args)
     assert frozen.proxy_image_id == "sha256:" + "b" * 64
     env = aio_docker.AioDocker(frozen).worker_env("dfbench" + "0" * 32)
     assert (env["DEER_FLOW_SANDBOX_CPUS"], env["DEER_FLOW_SANDBOX_MEMORY"]) == ("1", "2g")
@@ -293,6 +353,33 @@ def test_docker_preflight_uses_one_offline_probe_and_names_the_failure(monkeypat
     assert len(runs) == 2 and "private" not in str(error.value)
     with pytest.raises(PlanRefused, match=r"python\.openpyxl"):
         adapter.preflight()
+    assert removed == [cid] and not leaked
+    assert command[command.index("--cpus") + 1] == "1"
+    assert command[command.index("--memory") + 1] == "2g"
+    assert len({args[args.index("--label") + 1] for args in runs}) == len(runs)
+
+
+@pytest.mark.parametrize("changed", ["image", "proxy_image"])
+def test_replay_rejects_changed_image_before_running_probe(monkeypatch, changed):
+    from scripts.benchmark.agent_tasks.core.environment import load_profile
+    from scripts.benchmark.agent_tasks.core.spec import EnvironmentSpec
+    from scripts.benchmark.agent_tasks.runtime.environments import aio_docker
+
+    record = load_profile(EnvironmentSpec(profile="data-analysis-small-v1")).model_copy(update={"image_id": "sha256:" + "a" * 64, "proxy_image_id": "sha256:" + "b" * 64})
+
+    def docker(endpoint, command, *args):
+        if command == "version":
+            return "28.0.0"
+        if command == "image":
+            if args[-1] == getattr(record, changed):
+                return "sha256:" + "c" * 64
+            return record.image_id if args[-1] == record.image else record.proxy_image_id
+        pytest.fail(f"unexpected Docker operation before verifying both pinned IDs: {command}")
+
+    monkeypatch.setattr(aio_docker, "_endpoint", lambda: "unix:///test")
+    monkeypatch.setattr(aio_docker, "_docker", docker)
+    with pytest.raises(PlanRefused, match="environment drift"):
+        aio_docker.AioDocker(record).preflight()
 
 
 def test_docker_attempt_fails_closed_on_foreign_daemon_or_generation(tmp_path, monkeypatch):
@@ -3750,6 +3837,8 @@ def test_a_validation_error_keeps_field_paths_and_types_but_no_value(tmp_path: P
     named = "api_key_0123456789abcdef"
     data["environment"] = {"profile": "local-files-v1", named: secret}
     data["arms"][named] = {"config": secret}
+    data["arms"]["123456"] = {"config": secret}
+    data["arms"]["budget"] = {"config": secret}
     path = tmp_path / "leaky.yaml"
     path.write_text(yaml.safe_dump(data), encoding="utf-8")
     root = tmp_path / "archive"
@@ -3758,6 +3847,7 @@ def test_a_validation_error_keeps_field_paths_and_types_but_no_value(tmp_path: P
     event = read_json(root / "index.json")["entries"][0]
     assert event["stage"] == "validate" and event["reason"].startswith("validate failed (ValidationError): ")
     assert "trials int_parsing" in event["reason"] and "* extra_forbidden" in event["reason"]
+    assert "123456" not in event["reason"] and "arms.budget" not in event["reason"]
     assert "environment.* extra_forbidden" in event["reason"] and "arms.*.config dict_type" in event["reason"]
     directory = root / "events" / event["id"]
     for text in (*(directory / name for name in ("event.json", "stdout", "stderr")), root / "index.json", root / "index.md"):

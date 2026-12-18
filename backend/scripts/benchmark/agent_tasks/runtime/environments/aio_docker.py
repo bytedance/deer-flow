@@ -6,6 +6,7 @@ import json
 import os
 import re
 import subprocess
+import uuid
 from pathlib import Path
 
 from ...core.bundle import read_json
@@ -20,15 +21,6 @@ _ROLES = {
 }
 _ID = re.compile(r"[0-9a-f]{64}")
 
-# Only trusted imports and expressions enter the program. Pins travel in argv.
-# Each tuple names the module, the version expression and a smoke check.
-_PYTHON_PROBES = {
-    "python": ("platform", "platform.python_version()", "sys.version_info.major == 3"),
-    "python.duckdb": ("duckdb", "duckdb.__version__", "duckdb.sql('select 1').fetchone() == (1,)"),
-    "python.openpyxl": ("openpyxl", "openpyxl.__version__", "openpyxl.Workbook().active is not None"),
-    "python.sqlite3": ("sqlite3", "sqlite3.sqlite_version", "sqlite3.connect(':memory:').execute('select 1').fetchone() == (1,)"),
-}
-
 
 def probe_command(profile: FrozenEnvironment) -> list[str]:
     """One isolated process per preflight, including images with only files and shell."""
@@ -42,19 +34,11 @@ test "$value" = ok"""
     if not requested:
         return ["bash", "-c", shell]
 
-    code = ["import json, sys", "pins = json.loads(sys.argv[1])"]
-    for name in requested:
-        module, version, smoke = _PYTHON_PROBES[name]
-        code.extend(
-            [
-                f"print({name!r}, flush=True)",
-                f"import {module}",
-                f"if {name!r} in pins and {version} != pins[{name!r}]: sys.exit(1)",
-                f"if not ({smoke}): sys.exit(1)",
-            ]
-        )
-    shell += '\necho python\nexec python -c "$1" "$2"'
-    return ["bash", "-c", shell, "probe", "\n".join(code), json.dumps(profile.versions)]
+    # Keep both module names and version strings out of executable source.
+    code = Path(__file__).with_name("python_probe.py").read_text(encoding="utf-8")
+    payload = {"capabilities": requested, "versions": profile.versions}
+    shell += '\necho python\nexec python -B -c "$1" "$2"'
+    return ["bash", "-c", shell, "probe", code, json.dumps(payload)]
 
 
 def _docker(endpoint: str, *args: str) -> str:
@@ -115,6 +99,47 @@ def _endpoint() -> str:
     return endpoint
 
 
+def _run_probe(endpoint: str, profile: FrozenEnvironment) -> None:
+    """A client timeout does not stop the daemon's container, even with --rm."""
+    entrypoint, *args = probe_command(profile)
+    label = f"deerflow.bench_probe={uuid.uuid4().hex}"
+    try:
+        _docker(
+            endpoint,
+            "run",
+            "--pull=never",
+            "--network=none",
+            "--rm",
+            "--label",
+            label,
+            "--cpus",
+            str(profile.cpus),
+            "--memory",
+            str(profile.memory),
+            "--entrypoint",
+            entrypoint,
+            str(profile.image_id),
+            *args,
+        )
+    except BaseException:
+        # Never remove a container by name or by an ambiguous match.
+        query = ("container", "ls", "--all", "--no-trunc", "--filter", f"label={label}", "--format", "{{.ID}}")
+        try:
+            cid = _docker(endpoint, *query)
+            if cid:
+                if not _ID.fullmatch(cid):
+                    raise ValueError("ambiguous probe identity")
+                try:
+                    _docker(endpoint, "container", "rm", "--force", cid)
+                except subprocess.CalledProcessError:
+                    # Natural exit may win the race with explicit removal.
+                    if _docker(endpoint, *query):
+                        raise
+        except (OSError, ValueError, subprocess.SubprocessError) as failure:
+            raise PlanRefused(f"cannot confirm Docker probe cleanup for {label}") from failure
+        raise
+
+
 class AioDocker:
     def __init__(self, profile: FrozenEnvironment):
         self.profile = profile
@@ -128,10 +153,11 @@ class AioDocker:
             if int(version.split(".")[0]) < 28:
                 raise PlanRefused("isolated AIO needs Docker Engine 28 or newer")
             ids = {key + "_id": _docker(endpoint, "image", "inspect", "--format", "{{.Id}}", str(getattr(self.profile, key))) for key in ("image", "proxy_image")}
+            if self.profile.image_id is not None and any(getattr(self.profile, key) != value for key, value in ids.items()):
+                raise PlanRefused("environment drift")
             frozen = FrozenEnvironment.model_validate({**self.profile.model_dump(), **ids})
-            entrypoint, *args = probe_command(frozen)
             try:
-                _docker(endpoint, "run", "--pull=never", "--network=none", "--rm", "--entrypoint", entrypoint, ids["image_id"], *args)
+                _run_probe(endpoint, frozen)
             except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as exc:
                 # A probe prints each capability before trying it. Never relay Docker output.
                 if isinstance(exc, subprocess.CalledProcessError) and exc.returncode == 125:

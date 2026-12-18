@@ -10,7 +10,7 @@ from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, get_origin
 
 from pydantic import BaseModel, ValidationError
 
@@ -57,7 +57,6 @@ def _load(name: str):
     return path, spec, load_tasks(spec.tasks)
 
 
-_INDEX = re.compile(r"[0-9]{1,6}")
 _ERROR_TYPE = re.compile(r"[a-z_]{1,64}")
 _MAX_ERRORS = 8
 
@@ -87,7 +86,7 @@ def _drift(names: list[str]) -> Refusal:
     return Refusal(f"{', '.join(names)} drift")
 
 
-def _field_names() -> frozenset[str]:
+def _field_names() -> tuple[set[str], set[str]]:
     """Every field name that the benchmark's own models declare.
 
     A model of another package can be built at run time from text that came
@@ -95,13 +94,15 @@ def _field_names() -> frozenset[str]:
     """
     package = __package__.rpartition(".")[0] + "."
     names: set[str] = set()
+    mappings: set[str] = set()
     pending: list[type[BaseModel]] = [BaseModel]
     while pending:
         model = pending.pop()
         pending.extend(model.__subclasses__())
         if model.__module__.startswith(package):
             names.update(model.model_fields)
-    return frozenset(names)
+            mappings.update(name for name, field in model.model_fields.items() if get_origin(field.annotation) is dict)
+    return names, mappings
 
 
 def _validation_detail(error: ValidationError) -> str:
@@ -112,12 +113,18 @@ def _validation_detail(error: ValidationError) -> str:
     mapping, an unknown key, a name from another package. Values and messages
     are dropped.
     """
-    known = _field_names()
+    known, mappings = _field_names()
     items = []
     for item in error.errors(include_url=False, include_context=False, include_input=False):
-        parts = [str(part) for part in item.get("loc", ())]
-        path = ".".join(part if part in known or _INDEX.fullmatch(part) else "*" for part in parts) or "*"
+        parts = []
+        for part in item.get("loc", ()):
+            # Mapping keys can look like a field name or a numeric list index.
+            safe = isinstance(part, int) or part in known
+            parts.append(str(part) if safe and not (parts and parts[-1] in mappings) else "*")
         kind = item.get("type", "")
+        if kind == "extra_forbidden" and parts:
+            parts[-1] = "*"
+        path = ".".join(parts) or "*"
         items.append(f"{path} {kind if _ERROR_TYPE.fullmatch(kind) else '*'}")
     shown = items[:_MAX_ERRORS]
     if len(items) > len(shown):

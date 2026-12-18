@@ -385,7 +385,7 @@ def test_plan_checks_task_capabilities_before_preflight(tmp_path, monkeypatch):
 
     task = load_tasks(["revenue-sql"])[0]
     spec = load_experiment(resolve_experiment("data-dictionary-sql"))
-    assert task.requires == ["python.duckdb"]
+    assert set(task.requires) == {"python.duckdb", "python.openpyxl"}
     plan.check_experiment(spec, [task])
     monkeypatch.setattr(environment, "PROFILES_DIR", tmp_path)
     monkeypatch.setattr(environments, "preflight", lambda _: pytest.fail("unexpected preflight"))
@@ -394,10 +394,15 @@ def test_plan_checks_task_capabilities_before_preflight(tmp_path, monkeypatch):
     with pytest.raises(plan.PlanRefused, match=r"revenue-sql.*python\.duckdb"):
         plan.plan_experiment(sqlite, [task])
 
+    _write_profile(tmp_path, "data-analysis-v1", profile="no-excel", capabilities=["files", "shell", "python", "python.duckdb"], versions={})
+    no_excel = ExperimentSpec.model_validate(spec.model_dump() | {"environment": {"profile": "no-excel"}})
+    with pytest.raises(plan.PlanRefused, match=r"revenue-sql.*python\.openpyxl"):
+        plan.plan_experiment(no_excel, [task])
+
     # The staged task remains readable even if a requirement is unknown to today's runner.
-    other = TaskSpec.model_validate(task.model_dump() | {"id": "other", "requires": ["python.unknown"], "root": task.root})
+    other = TaskSpec.model_validate(task.model_dump() | {"id": "other", "requires": ["shell.curl", "python.unknown"], "root": task.root})
     staged = stage_task(other, tmp_path / "staged")
-    with pytest.raises(plan.PlanRefused, match=r"revenue-sql.*python\.duckdb.*other.*python\.unknown"):
+    with pytest.raises(plan.PlanRefused, match=r"revenue-sql.*python\.duckdb.*other.*unknown capabilities: shell\.curl.*other.*missing capabilities: python\.unknown"):
         plan.plan_experiment(sqlite, [task, staged])
 
 
@@ -484,10 +489,14 @@ def test_docker_plan_binds_images_across_arms_and_rejects_drift(tmp_path: Path, 
     load.reset_mock()
     plan.check_frozen_plan(out, record, spec, [task], live=True)
     load.assert_called_once_with(spec.environment)
+    # Replay carries both frozen IDs down to the adapter, before any probe is run.
+    checked = Mock(side_effect=lambda profile: profile.model_copy(update=ids))
+    monkeypatch.setattr(environments, "preflight", checked)
     ids["proxy_image_id"] = "sha256:" + "c" * 64
     with pytest.raises(plan.PlanRefused, match="environment drift") as refused:
         plan.check_frozen_plan(out, record, spec, [task], live=True)
     assert refused.value.drift == "environment"
+    checked.assert_called_once_with(record.environment)
     ids["proxy_image_id"] = record.environment.proxy_image_id
     # A changed or missing profile file is an environment drift, before any other check or preflight.
     monkeypatch.setattr(environments, "preflight", lambda _: pytest.fail("unexpected preflight"))

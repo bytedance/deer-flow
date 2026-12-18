@@ -1,6 +1,6 @@
 # Agent Environment
 
-环境是两组共享的实验条件。实验作者选择已审查的 Profile。任务用 `sandbox` 声明执行方式，用可选的 `requires` 列出所需能力。例如 [revenue-sql](../tasks/revenue-sql/task.yaml) 需要 `sandbox: docker` 和 `requires: [python.duckdb]`。Plan 在预检前拒绝执行方式不符、能力未知或能力不足的任务。
+环境是两组共享的实验条件。实验作者选择已审查的 Profile。任务用 `sandbox` 声明执行方式，用可选的 `requires` 列出所需能力。例如 [revenue-sql](../tasks/revenue-sql/task.yaml) 需要 `sandbox: docker` 和 `requires: [python.duckdb, python.openpyxl]`。Plan 在预检前拒绝执行方式不符、能力未知或能力不足的任务。
 
 | 实验 profile | 任务 sandbox | 运行方式 |
 | --- | --- | --- |
@@ -22,8 +22,20 @@ environment:
 注册表和新计划使用 `contract: 2`。Provider 决定 `sandbox`，能力列表去重后排序。离线读档无需注册表。缺少 `contract` 的环境按版本 1 校验原名称和能力顺序。
 
 - `local` 只提供 `files`，使用 `network: none`。`aio-docker` 至少提供 `files` 和 `shell`，需要隔离网络、两个镜像及 CPU 和内存限制。
-- 新增能力时，在 `core/environment.py` 登记名称和允许的 Provider，在 `runtime/environments/aio_docker.py` 加入对应探针并补充测试。已有 Python 能力包括 `python`、`python.duckdb`、`python.openpyxl` 和 `python.sqlite3`。带点的能力必须和它的上级一起声明，例如 `python.duckdb` 需要 `python`。
-- 更换镜像时，提前构建或加载所需镜像，更新 Profile 的镜像引用、能力和可选的 `versions` 精确版本约束。SQLite 按 `sqlite3.sqlite_version` 核对。运行时不安装依赖。
+- 在 AIO 镜像内预装依赖。复制小规格 Profile，改名后按需替换下面两项。任务只在 `requires` 里填写实际需要的能力。任务无法触发任意导入。
+
+```yaml
+capabilities: [files, shell, python, python.duckdb, python.openpyxl, python.PIL, python.et_xmlfile]
+versions: {python.duckdb: "1.5.2", python.openpyxl: "3.1.5", python.et_xmlfile: "2.0.0"}
+```
+
+`python.<模块名>` 使用区分大小写的公开顶层导入名，必须同时声明 `python`。模块名以英文字母开头，后面只接受英文字母、数字或下划线，最长 128 个字符，排除 Python 关键字。普通依赖只需修改 Profile。新增其他检测方式或功能性检查才需要扩展探针。
+
+预检在禁网、受 CPU 和内存限制的临时容器里调用镜像的 `python`。固定程序按声明导入，名称与版本作为数据传入。导入会执行包的初始化代码，请使用受信的镜像和 Profile。运行时不会安装依赖。只有 Profile 可以指定导入项，宿主和离线评分不会为检查依赖导入这些模块。
+
+- 省略版本时，普通模块能导入即可。指定版本时，普通模块需要 Python 3.10+ 提供的发行包元数据。比如 `python.PIL` 会检查 Pillow 的版本。没有对应发行包、多个发行包共同提供模块或版本不精确匹配时均拒绝。
+- `python` 核对解释器版本。DuckDB、OpenPyXL 和 SQLite 保留实际查询或新建工作簿的检查，SQLite 核对 `sqlite3.sqlite_version`。
+- 重放先核对两个镜像 ID，再执行探针。预检超时会按独立标签查找并回收容器。探针只验证依赖和基础命令。首次登记镜像时仍需跑一次完整的 AIO 任务，确认服务启动、工具及挂载都能工作。
 
 ## 复现 #9194
 

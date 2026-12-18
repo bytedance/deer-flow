@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import keyword
 import re
 from typing import Annotated, Any, Literal
 
@@ -14,14 +15,20 @@ from .spec import ROOT, EnvironmentSpec, PlanRefused
 PROFILES_DIR = ROOT / "environments"
 DEFAULT_PROFILE = "local-files-v1"
 PROFILE_CONTRACT = 2
-VERSIONED_CAPABILITIES = frozenset({"python", "python.duckdb", "python.openpyxl", "python.sqlite3"})
-CAPABILITY_PROVIDERS = {
-    "files": {"local", "aio-docker"},
-    "shell": {"aio-docker"},
-    **{name: {"aio-docker"} for name in VERSIONED_CAPABILITIES},
-}
 _ImageID = Annotated[str, Field(pattern=r"^sha256:[0-9a-f]{64}$")]
 _Image = Annotated[str, Field(pattern=r"^[a-z0-9][a-z0-9._:/-]*(?:@sha256:[a-f0-9]{64})?$")]
+
+
+def is_python_capability(name: str) -> bool:
+    """Profiles name one public import, never an import expression or a path."""
+    if name == "python":
+        return True
+    match = re.fullmatch(r"python\.([A-Za-z][A-Za-z0-9_]{0,127})", name)
+    return match is not None and not keyword.iskeyword(match[1])
+
+
+def known_capability(name: str) -> bool:
+    return name in {"files", "shell"} or is_python_capability(name)
 
 
 class FrozenEnvironment(EnvironmentSpec):
@@ -67,12 +74,11 @@ class FrozenEnvironment(EnvironmentSpec):
             return self._check_profile_v1()
 
         for name in self.capabilities:
-            if self.provider not in CAPABILITY_PROVIDERS.get(name, ()):
+            if not known_capability(name):
                 raise ValueError(f"unsupported capability for {self.provider}: {name}")
-            # ``python.duckdb`` is a part of ``python``: a task that requires only the whole must find it.
-            if "." in name and name.rpartition(".")[0] not in self.capabilities:
+            if name.startswith("python.") and "python" not in self.capabilities:
                 raise ValueError(f"capability {name} requires its parent")
-        if not self.versions.keys() <= VERSIONED_CAPABILITIES.intersection(self.capabilities):
+        if any(name not in self.capabilities or not is_python_capability(name) for name in self.versions):
             raise ValueError("versions require a declared versioned capability")
         resources = (self.image, self.proxy_image, self.memory, self.cpus)
         if self.provider == "local":

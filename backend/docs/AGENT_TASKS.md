@@ -128,9 +128,14 @@ Plan resolves the profile from the registry and freezes its settings and
 image IDs. Offline grading uses the archived record.
 
 A task declares its `sandbox` and optional `requires` list. For example,
-`revenue-sql` requires `python.duckdb`. Plan checks every task against the
+`revenue-sql` requires `python.duckdb` and `python.openpyxl`. Plan checks every task against the
 shared profile before preflight. AIO checks only the selected capabilities
 and exact `versions` pins in one temporary container with networking disabled.
+To check a preinstalled module, declare `python` and `python.<import_name>`
+in the reviewed profile. Ordinary imports require no runner changes. Generic
+version pins require Python 3.10+ and one unambiguous distribution per import.
+DuckDB, OpenPyXL and SQLite retain their functional checks. Run a full trial
+to verify AIO startup and tool access when registering a new image.
 
 ## Trusted local source comparisons
 
@@ -273,10 +278,9 @@ three parts: the Gateway, the extension API and the runner. The runner part
 is every file in `cli/`, `core/` and `runtime/` except bytecode, and the
 top-level `*.py` files of the benchmark. Every file there counts, also one
 that an editor or the Finder wrote (`.DS_Store`), and such a file refuses
-the run as `code.host.runner drift`. Tasks, experiments, environment
-profiles, scripts, `docs/` and the README are bound by their own digests,
-so a file that the plan does not use can be added or edited without a new
-plan. A refused run names what drifted in the event's `drift` list and in
+the run as `code.host.runner drift`. The plan separately binds the selected
+tasks, experiment, profile and scripts. Unused data and documentation can
+change without invalidating the plan. A refused run names what drifted in the event's `drift` list and in
 its reason, for example `code.host.runner drift` or `environment drift`.
 The names are `definition`, `code.host.gateway`, `code.host.extension_api`,
 `code.host.runner`, `code.harness`, `code.dependencies`, `definition or
