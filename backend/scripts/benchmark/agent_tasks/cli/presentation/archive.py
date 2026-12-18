@@ -14,6 +14,7 @@ from __future__ import annotations
 import json
 import os
 import shlex
+import sys
 import time
 from collections.abc import Iterator
 from contextlib import contextmanager
@@ -64,9 +65,11 @@ class Step:
 
 def _emit(text: str) -> bool:
     """Print a result to stdout. False when its reader is gone: that ends the output, never the archive."""
+    stream = sys.stdout
     try:
-        print(text, flush=True)
+        print(text, file=stream, flush=True)
     except (OSError, ValueError):
+        _discard(stream)
         return False
     return True
 

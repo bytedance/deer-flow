@@ -4195,8 +4195,8 @@ def test_a_reader_that_goes_away_changes_no_stage_of_the_archive(tmp_path: Path,
             assert "Found 2 trials" in terminal.err and "Pairing the arms" in terminal.err
         else:
             assert "Report ready" in terminal.out and "Archive flow" in terminal.out
-            # The stream now ends in the null device, so the flush at exit cannot fail and change the exit status.
-            stream.flush()
+        # The stream now ends in the null device, so the flush at exit cannot fail and change the exit status.
+        stream.flush()
     finally:
         with contextlib.suppress(OSError):
             stream.close()
