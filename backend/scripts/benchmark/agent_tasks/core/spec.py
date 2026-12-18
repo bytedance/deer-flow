@@ -380,11 +380,7 @@ class EnvironmentSpec(_Model):
 
     model_config = ConfigDict(extra="forbid", frozen=True)
 
-    profile: Literal["local-files-v1", "data-analysis-v1"]
-
-    @property
-    def sandbox(self) -> Literal["local", "docker"]:
-        return "docker" if self.profile == "data-analysis-v1" else "local"
+    profile: str = Field(pattern=r"^[a-z0-9][a-z0-9-]{0,62}$")
 
 
 class ExperimentSpec(_Model):

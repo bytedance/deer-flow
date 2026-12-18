@@ -6,12 +6,21 @@ import re
 from typing import Annotated, Any, Literal
 
 import yaml
-from pydantic import ConfigDict, Field, model_validator
+from pydantic import ConfigDict, Field, ValidationError, ValidationInfo, field_validator, model_validator
+from pydantic_core import PydanticCustomError
 
 from .spec import ROOT, EnvironmentSpec, PlanRefused
 
 PROFILES_DIR = ROOT / "environments"
 DEFAULT_PROFILE = "local-files-v1"
+PROFILE_CONTRACT = 2
+CAPABILITY_PROVIDERS = {
+    "files": {"local", "aio-docker"},
+    "shell": {"aio-docker"},
+    "python": {"aio-docker"},
+    "python.duckdb": {"aio-docker"},
+    "python.openpyxl": {"aio-docker"},
+}
 _ImageID = Annotated[str, Field(pattern=r"^sha256:[0-9a-f]{64}$")]
 _Image = Annotated[str, Field(pattern=r"^[a-z0-9][a-z0-9._:/-]*(?:@sha256:[a-f0-9]{64})?$")]
 
@@ -21,6 +30,7 @@ class FrozenEnvironment(EnvironmentSpec):
 
     model_config = ConfigDict(frozen=True, extra="forbid", strict=True)
 
+    contract: int = Field(default=1, ge=1, exclude_if=lambda v: v == 1)
     provider: Literal["local", "aio-docker"]
     network: Literal["none", "isolated"]
     capabilities: list[str]
@@ -31,8 +41,45 @@ class FrozenEnvironment(EnvironmentSpec):
     image_id: _ImageID | None = None
     proxy_image_id: _ImageID | None = None
 
+    @property
+    def sandbox(self) -> Literal["local", "docker"]:
+        return "docker" if self.provider == "aio-docker" else "local"
+
+    @field_validator("contract")
+    @classmethod
+    def supported_contract(cls, value: int) -> int:
+        if value > PROFILE_CONTRACT:
+            raise PydanticCustomError("runner_too_old", "runner is too old for this environment contract")
+        return value
+
+    @field_validator("capabilities")
+    @classmethod
+    def canonical_capabilities(cls, names: list[str], info: ValidationInfo) -> list[str]:
+        return sorted(set(names)) if info.data.get("contract") == 2 else names
+
     @model_validator(mode="after")
     def check_profile(self) -> FrozenEnvironment:
+        if self.contract == 1:
+            if self.profile not in {"local-files-v1", "data-analysis-v1"}:
+                raise ValueError("unknown contract 1 environment")
+            return self._check_profile_v1()
+
+        for name in self.capabilities:
+            if self.provider not in CAPABILITY_PROVIDERS.get(name, ()):
+                raise ValueError(f"unsupported capability for {self.provider}: {name}")
+        resources = (self.image, self.proxy_image, self.memory, self.cpus)
+        if self.provider == "local":
+            if self.network != "none" or self.capabilities != ["files"] or any((*resources, self.image_id, self.proxy_image_id)):
+                raise ValueError("local requires files only, with no network or Docker settings")
+        else:
+            if self.network != "isolated" or not all(resources) or not {"files", "shell"}.issubset(self.capabilities):
+                raise ValueError("AIO Docker requires isolated networking, both images, limits, files and shell")
+            if (self.image_id is None) != (self.proxy_image_id is None):
+                raise ValueError("both physical image IDs are required together")
+        return self
+
+    def _check_profile_v1(self) -> FrozenEnvironment:
+        """Preserve the two original profiles, including their capability order."""
         resources = (self.image, self.proxy_image, self.memory, self.cpus)
         if self.profile == DEFAULT_PROFILE:
             if self.provider != "local" or self.network != "none" or self.capabilities != ["files"] or any((*resources, self.image_id, self.proxy_image_id)):
@@ -59,9 +106,11 @@ def load_profile(selection: EnvironmentSpec | None) -> FrozenEnvironment:
         if path.is_symlink() or path.parent.is_symlink():
             raise ValueError("linked profile")
         profile = FrozenEnvironment.model_validate(yaml.safe_load(path.read_text(encoding="utf-8")))
-        if profile.profile != name or profile.image_id is not None:
-            raise ValueError("profile name or runtime IDs")
+        if profile.contract != PROFILE_CONTRACT or profile.profile != name or profile.image_id is not None:
+            raise ValueError("profile contract, name or runtime IDs")
     except (OSError, ValueError, yaml.YAMLError) as exc:
+        if isinstance(exc, ValidationError) and any(error["type"] == "runner_too_old" for error in exc.errors(include_input=False)):
+            raise PlanRefused("runner is too old for this environment contract") from exc
         raise PlanRefused(f"invalid environment profile {name}") from exc
     return profile
 

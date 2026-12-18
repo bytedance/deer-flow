@@ -592,7 +592,7 @@ signature remains unverified.
 ## Limits of this version
 
 - The default profile provides file tools. See [Agent environments](docs/environments.zh-CN.md)
-  for the opt-in AIO Docker profile, offline SQL regression and isolation checks.
+  for the opt-in AIO Docker profiles, offline SQL regression and isolation checks.
   The runner still refuses `interaction: autonomous`.
 - `budget.max_tokens` is checked after the trial, not enforced during it, and
   there is no spend cap. Watch a live run.

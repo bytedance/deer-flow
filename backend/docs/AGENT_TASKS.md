@@ -117,6 +117,16 @@ These checks exercise isolation and evidence collection. The example grants
 no shell access, executes no SQL and cannot measure how the guidance changes
 a model's decisions.
 
+## Shared agent environment
+
+An experiment selects a reviewed [environment profile](../scripts/benchmark/agent_tasks/docs/environments.zh-CN.md)
+for both arms using `environment: {profile: data-analysis-v1}`. The default
+`local-files-v1` provides file tools. The `data-dictionary-sql` and
+`data-dictionary-sql-small` experiments run the same SQL task on isolated
+AIO Docker with 2 CPUs and 4 GiB or 1 CPU and 2 GiB, respectively.
+Plan resolves the profile from the registry and freezes its settings and
+image IDs. Offline grading uses the archived record.
+
 ## Trusted local source comparisons
 
 Keep the usual model, tasks and trials. Replace the lever and arms with a

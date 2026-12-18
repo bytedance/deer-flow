@@ -14,6 +14,7 @@ from importlib.util import resolve_name
 from pathlib import Path
 
 import pytest
+import yaml
 from pydantic import ValidationError
 from support.symlinks import symlink_or_skip
 
@@ -263,10 +264,13 @@ def test_environment_selector_cannot_inject_execution_settings(tmp_path: Path):
 
     local = ExperimentSpec.model_validate(EXPERIMENT)
     assert "environment" not in local.model_dump() and load_profile(local.environment).provider == "local"
-    for invalid in ({"profile": "../bad"}, {"profile": "custom"}, {"profile": "data-analysis-v1", "image": "other"}):
+    for invalid in ({"profile": "../bad"}, {"profile": "a" * 64}, {"profile": "data-analysis-v1", "image": "other"}, {"profile": "custom", "provider": "local"}):
         with pytest.raises(ValidationError):
             ExperimentSpec.model_validate(EXPERIMENT | {"environment": invalid})
     task = load_tasks(["deliver-csv-summary"])[0]
+    unknown = ExperimentSpec.model_validate(EXPERIMENT | {"environment": {"profile": "custom"}})
+    with pytest.raises(plan.PlanRefused, match="environment profile custom"):
+        plan.check_experiment(unknown, [task])
     docker = ExperimentSpec.model_validate(EXPERIMENT | {"environment": {"profile": "data-analysis-v1"}})
     with pytest.raises(plan.PlanRefused, match="sandbox: docker"):
         plan.check_experiment(docker, [task])
@@ -283,16 +287,92 @@ def test_environment_selector_cannot_inject_execution_settings(tmp_path: Path):
             trial_config(docker, task, docker.arms["control"], tmp_path)
 
 
+def _write_profile(root: Path, base: str, **changes) -> Path:
+    from scripts.benchmark.agent_tasks.core.spec import ROOT
+
+    profile = yaml.safe_load((ROOT / "environments" / base / "profile.yaml").read_text(encoding="utf-8")) | changes
+    path = root / profile["profile"] / "profile.yaml"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(yaml.safe_dump(profile), encoding="utf-8", newline="\n")
+    return path
+
+
+@pytest.mark.parametrize(
+    "base,changes",
+    [
+        ("local-files-v1", {"capabilities": ["files", "shell"]}),
+        ("local-files-v1", {"cpus": 1}),
+        ("local-files-v1", {"network": "isolated"}),
+        ("data-analysis-v1", {"capabilities": ["files"]}),
+        ("data-analysis-v1", {"capabilities": ["shell"]}),
+        ("data-analysis-v1", {"capabilities": ["files", "shell", "unknown"]}),
+        ("data-analysis-v1", {"network": "none"}),
+        ("data-analysis-v1", {"memory": None}),
+        ("data-analysis-v1", {"image": None}),
+        ("data-analysis-v1", {"contract": 1}),
+        ("data-analysis-v1", {"contract": 3}),
+    ],
+)
+def test_registry_requires_current_contract_and_provider_capabilities(tmp_path, monkeypatch, base, changes):
+    from scripts.benchmark.agent_tasks.core import environment
+    from scripts.benchmark.agent_tasks.core.spec import EnvironmentSpec, PlanRefused
+
+    monkeypatch.setattr(environment, "PROFILES_DIR", tmp_path)
+    _write_profile(tmp_path, base, **changes)
+    with pytest.raises(PlanRefused, match="runner is too old" if changes.get("contract") == 3 else "invalid environment profile"):
+        environment.load_profile(EnvironmentSpec(profile=base))
+
+
+def test_registry_checks_directory_names_and_rejects_links(tmp_path, monkeypatch):
+    from scripts.benchmark.agent_tasks.core import environment
+    from scripts.benchmark.agent_tasks.core.spec import EnvironmentSpec, PlanRefused
+
+    monkeypatch.setattr(environment, "PROFILES_DIR", tmp_path)
+    selection = EnvironmentSpec(profile="other-local")
+    path = _write_profile(tmp_path, "local-files-v1", profile=selection.profile)
+    assert environment.load_profile(selection).sandbox == "local"
+    original = _write_profile(tmp_path, "local-files-v1")
+    original.write_text("profile: local-files-v1\nprovider: local\nnetwork: none\ncapabilities: [files]\n", encoding="utf-8", newline="\n")
+    with pytest.raises(PlanRefused):
+        environment.load_profile(None)
+    moved = path.parent.rename(tmp_path / "moved")
+    with pytest.raises(PlanRefused):
+        environment.load_profile(EnvironmentSpec(profile="moved"))
+    symlink_or_skip(path.parent, moved, target_is_directory=True)
+    with pytest.raises(PlanRefused):
+        environment.load_profile(selection)
+    original = _write_profile(tmp_path, "local-files-v1")
+    symlink_or_skip(original, original.rename(tmp_path / "linked.yaml"))
+    with pytest.raises(PlanRefused):
+        environment.load_profile(None)
+
+
+def test_small_sql_experiment_only_changes_the_shared_limits():
+    from scripts.benchmark.agent_tasks.core.environment import load_profile
+    from scripts.benchmark.agent_tasks.core.spec import resolve_experiment
+
+    full, small = (load_experiment(resolve_experiment(name)) for name in ("data-dictionary-sql", "data-dictionary-sql-small"))
+    assert small.model_dump(exclude={"name", "environment"}) == full.model_dump(exclude={"name", "environment"})
+    profile = load_profile(small.environment)
+    assert profile == load_profile(full.environment).model_copy(update={"profile": "data-analysis-small-v1", "cpus": 1, "memory": "2g"})
+
+
 def test_docker_plan_binds_images_across_arms_and_rejects_drift(tmp_path: Path, monkeypatch):
+    from unittest.mock import Mock
+
     from deerflow.config import app_config
-    from scripts.benchmark.agent_tasks.core import plan
+    from scripts.benchmark.agent_tasks.core import environment, plan
+    from scripts.benchmark.agent_tasks.core.config import trial_config
     from scripts.benchmark.agent_tasks.runtime import assembly, environments
 
+    registry = tmp_path / "registry"
+    monkeypatch.setattr(environment, "PROFILES_DIR", registry)
+    path = _write_profile(registry, "data-analysis-v1", profile="analysis-medium", cpus=3, memory="6g")
     root = tmp_path / "analysis"
     root.mkdir()
     (root / "task.yaml").write_text("type: skill_use\nsandbox: docker\nturns: [analyze]\nchecks: [{id: file, kind: file_exists, path: outputs/answer.sql}]\n", encoding="utf-8", newline="\n")
     task = load_task(root)
-    spec = ExperimentSpec.model_validate(EXPERIMENT | {"tasks": [task.id], "environment": {"profile": "data-analysis-v1"}})
+    spec = ExperimentSpec.model_validate(EXPERIMENT | {"tasks": [task.id], "environment": {"profile": "analysis-medium"}})
     ids = {"image_id": "sha256:" + "a" * 64, "proxy_image_id": "sha256:" + "b" * 64}
     monkeypatch.setattr(environments, "preflight", lambda profile: profile.model_copy(update=ids))
     prefixes = set()
@@ -313,10 +393,25 @@ def test_docker_plan_binds_images_across_arms_and_rejects_drift(tmp_path: Path, 
 
     monkeypatch.setattr(assembly, "assemble_in_subprocess", assemble)
     out = tmp_path / "out"
+    load = Mock(wraps=environment.load_profile)
+    monkeypatch.setattr(plan, "load_profile", load)
     record = plan.plan_experiment(spec, [task], out=out)
+    load.assert_called_once_with(spec.environment)
     assert len(prefixes) == 2 and record == read_experiment(out)
+    assert (record.environment.contract, record.environment.cpus, record.environment.memory) == (2, 3, "6g")
     assert record.environment.image_id == ids["image_id"] and record.environment.proxy_image_id == ids["proxy_image_id"]
+    caps = record.environment.capabilities
+    assert caps == sorted(set(caps))
+    _write_profile(registry, "data-analysis-v1", profile="analysis-medium", cpus=3, memory="6g", capabilities=[*reversed(caps), "shell"])
+    for key in ("tools", "tool_groups", "skills"):
+        patched = task.model_copy(update={"config": {key: []}})
+        with pytest.raises(plan.PlanRefused, match="runner-owned"):
+            plan.check_experiment(spec, [patched])
+        with pytest.raises(ValueError, match="runner-owned"):
+            trial_config(spec, patched, spec.arms["control"], tmp_path, environment=record.environment, container_prefix=next(iter(prefixes)))
     data = record.model_dump(mode="json")
+    with pytest.raises(ValidationError, match="runner is too old"):
+        ExperimentRecord.model_validate(data | {"environment": data["environment"] | {"contract": 3}})
     for invalid in (None, data["environment"] | {"image_id": None}, data["environment"] | {"network": "open"}, data["environment"] | {"provider": "local"}):
         with pytest.raises(ValidationError):
             ExperimentRecord.model_validate(data | {"environment": invalid})
@@ -325,6 +420,11 @@ def test_docker_plan_binds_images_across_arms_and_rejects_drift(tmp_path: Path, 
     ids["proxy_image_id"] = "sha256:" + "c" * 64
     with pytest.raises(plan.PlanRefused, match="environment drift"):
         plan.check_frozen_plan(out, record, spec, [task], live=True)
+    path.unlink()
+    frozen = read_experiment(out).environment
+    assert frozen == record.environment
+    config = trial_config(spec, task, spec.arms["control"], tmp_path, environment=frozen, container_prefix=next(iter(prefixes)))
+    assert config["sandbox"]["network"]["proxy_image"] == frozen.proxy_image_id
 
 
 @pytest.mark.parametrize("spelling", ["./deliver-csv-summary", "deliver-csv-summary/", "../tasks/deliver-csv-summary"])

@@ -3160,17 +3160,22 @@ def test_g7_strict_json_csv_and_absurd_values_are_wrong_answers_not_eval_errors(
 SALES = "deliver-csv-summary"
 
 
-def _sealed_docker_pair(out: Path) -> tuple[Path, Path]:
+def _sealed_docker_pair(out: Path, *, historical: dict | None = None) -> tuple[Path, Path]:
     """Synthetic resources for real task outputs. Grade must not need a live daemon."""
-    from scripts.benchmark.agent_tasks.core.environment import load_profile
+    from scripts.benchmark.agent_tasks.core.environment import FrozenEnvironment, load_profile
     from scripts.benchmark.agent_tasks.core.spec import EnvironmentSpec
 
     task = load_tasks(["revenue-sql"])[0]
+    if historical is not None:
+        task = task.model_copy(update={"requires": []})
     plan = synthetic.write_plan(out, [task])
     selection = EnvironmentSpec(profile="data-analysis-v1")
     plan.spec["environment"] = selection.model_dump()
     plan.spec_sha256 = hashlib.sha256(json.dumps(plan.spec, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
-    plan.environment = load_profile(selection).model_copy(update={"image_id": "sha256:" + "a" * 64, "proxy_image_id": "sha256:" + "b" * 64})
+    if historical is not None:
+        plan.environment = FrozenEnvironment.model_validate(historical)
+    else:
+        plan.environment = load_profile(selection).model_copy(update={"image_id": "sha256:" + "a" * 64, "proxy_image_id": "sha256:" + "b" * 64})
     write_json(out / EXPERIMENT_FILE, plan)
     events = synthetic.delivery_events(task.turns[0], ["outputs/answer.sql", "outputs/revenue.json"])
     directories = []
@@ -3195,6 +3200,46 @@ def _sealed_docker_pair(out: Path) -> tuple[Path, Path]:
         seal_trial(out, directory)
         directories.append(directory)
     return directories[0], directories[1]
+
+
+def test_base_environment_plans_and_grades_retain_their_bytes(tmp_path, monkeypatch):
+    from scripts.benchmark.agent_tasks.core import environment
+
+    # Environment and SHA-256s captured from bbed6641c6 using these synthetic pairs and a fixed execution ID.
+    monkeypatch.setattr(synthetic, "new_execution_id", lambda: "1" * 32)
+    monkeypatch.setattr(environment, "PROFILES_DIR", tmp_path / "absent")
+    historical = {
+        "profile": "data-analysis-v1",
+        "provider": "aio-docker",
+        "network": "isolated",
+        "capabilities": ["files", "shell", "python", "python.duckdb", "python.openpyxl"],
+        "image": "deerflow-bench-data-analysis:v1",
+        "proxy_image": "ghcr.io/bytedance/deer-flow-sandbox-network-proxy@sha256:62e4f80032be00ca6c5e98e9a4515c9ec41f9036cb1f103dccd3ac952e29cebf",
+        "cpus": 2,
+        "memory": "4g",
+        "image_id": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "proxy_image_id": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+    }
+    legacy = _make_valid_planned_output(tmp_path / "legacy")
+    docker = tmp_path / "docker"
+    _sealed_docker_pair(docker, historical=historical)
+    for out, plan_sha, grades_sha in (
+        (legacy, "9fa1f44d8f9c604c1e62d270b8eb45b2bceb3c411417dc9d23e957093ea0f76d", "106c3278f81a0c00f8860c6a53ba6e1e7297d9bf53938c22a4cfbede0763f0fd"),
+        (docker, "5a646375e48ea4593f136231796c7f66f98ca569292c50db906dc56e74f9ea05", "31ed535a284e1da3c2ee63c36cc1a285c4249a5a7c79315454762745746fbc2f"),
+    ):
+        assert hashlib.sha256((out / EXPERIMENT_FILE).read_bytes()).hexdigest() == plan_sha
+        assert read_experiment(out).model_dump(mode="json") == read_json(out / EXPERIMENT_FILE)
+        before = {p: p.read_bytes() for p in [out / EXPERIMENT_FILE, *out.rglob(SEAL_FILE)]}
+        assert [g.passed for g in grade_output(out)] == [True, True]
+        assert hashlib.sha256((out / GRADES_FILE).read_bytes()).hexdigest() == grades_sha
+        assert all(p.read_bytes() == data for p, data in before.items())
+
+    data = read_json(docker / EXPERIMENT_FILE)
+    assert data["environment"] == historical
+    assert read_experiment(docker).environment.contract == 1
+    for change in ({"capabilities": sorted(historical["capabilities"])}, {"profile": "another-name"}):
+        with pytest.raises(ValueError):
+            environment.FrozenEnvironment.model_validate(historical | change)
 
 
 def test_environment_receipts_are_required_only_for_plans_that_freeze_them(tmp_path: Path):

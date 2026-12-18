@@ -1,3 +1,4 @@
+contract: 2
 profile: data-analysis-v1
 provider: aio-docker
 image: deerflow-bench-data-analysis:v1

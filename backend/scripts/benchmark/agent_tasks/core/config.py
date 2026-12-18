@@ -207,9 +207,9 @@ def baseline_config(model: Mapping[str, Any], home: Path) -> dict[str, Any]:
     )
 
 
-def environment_owned(spec: ExperimentSpec) -> tuple[str, ...]:
+def environment_owned(environment: FrozenEnvironment | None) -> tuple[str, ...]:
     """Docker profiles provide a fixed command surface and a managed skill projection."""
-    return ("tools", "tool_groups", "skills") if spec.environment and spec.environment.sandbox == "docker" else ()
+    return ("tools", "tool_groups", "skills") if environment and environment.sandbox == "docker" else ()
 
 
 def merged_settings(spec: ExperimentSpec, task: TaskSpec, arm: ArmSpec, home: Path) -> dict[str, Any]:
@@ -219,8 +219,6 @@ def merged_settings(spec: ExperimentSpec, task: TaskSpec, arm: ArmSpec, home: Pa
     baseline = baseline_config(spec.model, home)
     merged = deep_merge(deep_merge(baseline, task.config), arm.config)
     check_owned(merged, baseline)
-    if any(key in patch for patch in (task.config, arm.config) for key in environment_owned(spec)):
-        raise ValueError("a patch changed runner-owned settings of the Docker environment")
     return merged
 
 
@@ -252,10 +250,12 @@ def trial_config(
     environment: FrozenEnvironment | None = None,
     container_prefix: str | None = None,
 ) -> dict[str, Any]:
-    merged = merged_settings(spec, task, arm, home)
     profile = spec.environment.profile if spec.environment else DEFAULT_PROFILE
     if profile != (environment.profile if environment else DEFAULT_PROFILE) or task.sandbox != (environment.sandbox if environment else "local"):
         raise ValueError("task sandbox and experiment must match the frozen environment")
+    if any(key in patch for patch in (task.config, arm.config) for key in environment_owned(environment)):
+        raise ValueError("a patch changed runner-owned settings of the Docker environment")
+    merged = merged_settings(spec, task, arm, home)
     if environment and environment.provider == "aio-docker":
         return deep_merge(merged, docker_pins(environment, container_prefix))
     return merged

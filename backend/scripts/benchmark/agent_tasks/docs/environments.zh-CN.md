@@ -5,7 +5,8 @@
 | 实验 profile | 任务 sandbox | 运行方式 |
 | --- | --- | --- |
 | `local-files-v1`（省略时默认） | `local` | LocalSandboxProvider，文件工具，无宿主机 Bash |
-| `data-analysis-v1` | `docker` | 本机 AIO Docker，文件工具、Bash、Python、DuckDB 1.5.2 和 OpenPyXL 3.1.5 |
+| `data-analysis-v1` | `docker` | 本机 AIO Docker，2 CPU、4 GiB，文件工具、Bash、Python、DuckDB 1.5.2 和 OpenPyXL 3.1.5 |
+| `data-analysis-small-v1` | `docker` | 与上行共用镜像和能力，1 CPU、2 GiB |
 
 ```yaml
 environment:
@@ -13,6 +14,12 @@ environment:
 ```
 
 两组共用相同的环境。实验 YAML 不能指定 Provider 类、挂载、镜像或容器前缀。一个实验内所有任务都必须匹配所选环境。Local 的 `network: none` 表示没有额外的容器网络资源，Gateway 所在进程仍可按运行模式访问模型服务。
+
+## 新增环境
+
+资源变体只需在 `environments/<名称>/profile.yaml` 写入完整配置，再由实验按名称选择。参见 [小规格环境](../environments/data-analysis-small-v1/profile.yaml) 和 [对应实验](../experiments/data-dictionary-sql-small.yaml)。名称须匹配 `^[a-z0-9][a-z0-9-]{0,62}$`。
+
+注册表和新计划使用 `contract: 2`。Provider 决定 `sandbox`，能力列表去重后排序。离线读档无需注册表。缺少 `contract` 的环境按版本 1 校验原名称和能力顺序。
 
 ## 复现 #9194
 
