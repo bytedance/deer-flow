@@ -21,6 +21,7 @@ from ...core.spec import ExperimentSpec
 from .console import title
 from .experiment import setting
 from .formatting import duration, fields, next_command, plain, table
+from .locations import Locations
 from .progress import Progress
 
 FIRST_STAGE = "Reading the plan and grades"
@@ -306,7 +307,9 @@ def _verbose(out: Path, report: dict[str, Any]) -> list[str]:
     return lines
 
 
-def render_summary(report: dict[str, Any], out: Path, spec: ExperimentSpec | None, mode: str | None, *, verbose: bool = False) -> str:
+def render_summary(report: dict[str, Any], out: Path, spec: ExperimentSpec | None, mode: str | None, *, verbose: bool = False, where: Locations | None = None) -> str:
+    """``out`` holds the trials. ``where`` names the layout: without it ``out`` is an ordinary output directory."""
+    where = where or Locations(out=out)
     paired = report["paired"]
     lines = [
         _title(report),
@@ -328,10 +331,13 @@ def render_summary(report: dict[str, Any], out: Path, spec: ExperimentSpec | Non
     if verbose:
         lines += _verbose(out, report)
     lines += _notes(report, mode)
-    lines += ["", fields([("Markdown", str(out / REPORT_MD_FILE)), ("JSON", str(out / REPORT_JSON_FILE))])]
+    lines += ["", fields([("Markdown", str(where.report_markdown or out / REPORT_MD_FILE)), ("JSON", str(where.report_json or out / REPORT_JSON_FILE))])]
     not_graded = sum(info.get("by_reason", {}).get("not_graded", 0) for info in (paired.get("excluded_trials_by_arm") or {}).values())
     if not_graded:
-        lines += ["", f"{not_graded} trial(s) have evidence that is not graded.", next_command(f"grade {shlex.quote(str(out))}")]
-    elif not verbose:
+        lines += ["", f"{not_graded} trial(s) have evidence that is not graded."]
+        if command := where.grade_command():
+            lines.append(next_command(command))
+    elif not verbose and not where.archived:
+        # In an archive a second report is a new version, not a wider view of this one.
         lines += ["", next_command(f"report {shlex.quote(str(out))} --verbose")]
     return "\n".join(lines)

@@ -1185,6 +1185,42 @@ def test_a_summary_table_keeps_labels_left_and_figures_right():
     ]
 
 
+def test_both_layouts_take_paths_and_next_commands_from_one_rule(tmp_path: Path):
+    from scripts.benchmark.agent_tasks.cli.presentation.locations import Locations, short
+
+    design, grade, report = "a" * 32, "b" * 32, "c" * 32
+    out = tmp_path / "it's an output"
+    ordinary = Locations.detect(out)
+    assert ordinary == Locations(out=out) and not ordinary.archived and ordinary.index is None
+    assert ordinary.design == ordinary.run == ordinary.grade == ordinary.report == out
+    assert (ordinary.plan_file, ordinary.grades_file, ordinary.report_markdown) == (out / "experiment.json", out / "grades.jsonl", out / "report.md")
+    # A path is quoted for a shell, and the experiment keeps the order that the old summary printed.
+    assert ordinary.run_command("smoke", live=True) == "run smoke --live --out NEW_DIR"
+    assert ordinary.grade_command() == """grade '""" + str(out).replace("'", """'"'"'""") + "'"
+    assert ordinary.report_command().startswith("report '")
+    assert Locations().grade_command() is None and Locations().plan_file is None
+
+    root = tmp_path / "archive"
+    run = root / "runs" / design
+    # Only an archive has an index. A directory that merely looks like one is an ordinary output.
+    assert Locations.detect(run) == Locations(out=run)
+    (root / "runs").mkdir(parents=True)
+    (root / "index.json").write_text("{}", encoding="utf-8")
+    assert Locations.detect(run) == Locations(root=root, design_id=design)
+    assert Locations.detect(root / "runs" / "not-an-id") == Locations(out=root / "runs" / "not-an-id")
+    where = Locations(root=root, design_id=design, grade_id=grade, report_id=report)
+    assert (where.design, where.run, where.index) == (root / "designs" / design, run, root / "index.md")
+    assert (where.grades_file, where.report_json) == (root / "grades" / grade / "grades.jsonl", root / "reports" / report / "report.json")
+    assert where.run_command("smoke") == f"run smoke --from-plan {root}/designs/{design}"
+    assert where.grade_command() == f"grade {run} --archive {root}"
+    assert where.report_command() == f"report {run} --archive {root} --grade-id {grade}"
+    # A step that the layout cannot name yet has no command; an invalid ID is never pasted into one.
+    unfinished = Locations(root=root, design_id=design, grade_id="../x")
+    assert unfinished.report_command() is None and unfinished.grade is None and unfinished.report is None
+    assert Locations(root=root).run_command("smoke") is None and Locations(root=root).grade_command() is None
+    assert (short(design), short("../x"), short(None)) == ("aaaaaaaa", "?", "?")
+
+
 def test_comparison_v1_round_trips_without_inventing_a_policy(tmp_path: Path):
     # This payload is independent of today's plan writer, including field order.
     data = {

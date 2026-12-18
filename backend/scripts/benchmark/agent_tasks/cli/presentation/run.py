@@ -11,6 +11,7 @@ from ...core.spec import ExperimentSpec, TaskSpec
 from ...core.summary import RunSummary
 from .experiment import agent_diff, model_info, planned_size, setting
 from .formatting import duration, fields, plain, tokens
+from .locations import Locations
 from .plan import plan_stage
 from .progress import Progress
 
@@ -22,8 +23,9 @@ def trial_stage(phase: str, turn: int, turns: int) -> str:
 
 
 class RunView:
-    def __init__(self, display: Progress, spec: ExperimentSpec, tasks: list[TaskSpec], out: Path):
+    def __init__(self, display: Progress, spec: ExperimentSpec, tasks: list[TaskSpec], out: Path, *, where: Locations | None = None):
         self.display = display
+        self.where = where or Locations(out=out)
         self.spec = spec
         self.tasks = tasks
         self.summary = RunSummary(spec.name, out, len(tasks) * 2 * spec.trials)

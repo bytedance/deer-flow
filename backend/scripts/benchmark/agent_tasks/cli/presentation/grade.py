@@ -8,6 +8,7 @@ from ...core.grade_summary import GradeIssue, GradeSummary
 from ...core.progress import ProgressEvent
 from .console import title
 from .formatting import fields, next_command, plain, table
+from .locations import Locations
 from .progress import Progress
 
 
@@ -87,7 +88,7 @@ def _describe(issue: GradeIssue, verbose: bool) -> str:
     return "\n".join(lines)
 
 
-def render_grade(summary: GradeSummary, verbose: bool) -> str:
+def render_grade(summary: GradeSummary, verbose: bool, *, where: Locations | None = None) -> str:
     name = plain(summary.experiment) if summary.experiment is not None else "No plan"
     planned = str(summary.planned) if summary.has_plan else "N/A"
     coverage = f"  Planned  {planned}  |  Found  {summary.found}"
@@ -113,9 +114,10 @@ def render_grade(summary: GradeSummary, verbose: bool) -> str:
         lines.extend(["", "Failed or unscored trials", *(_describe(issue, verbose) for issue in shown)])
         if len(shown) < len(summary.issues):
             lines.append(f"  ... and {len(summary.issues) - len(shown)} more. Use --verbose to list all.")
-    lines.extend(["", fields([("Grades", summary.grades_file)]), ""])
+    lines.extend(["", fields([("Grades", str(where.grades_file) if where is not None and where.grades_file else summary.grades_file)]), ""])
     if summary.passed + summary.failed:
-        lines.append(next_command(f"report {shlex.quote(summary.out)}"))
+        command = where.report_command() if where is not None else f"report {shlex.quote(summary.out)}"
+        lines.append(next_command(command) if command else "Next  No report command applies here.")
     else:
         lines.append("Next  No trials scored. Inspect the flagged trials above and their files before grading again.")
     return "\n".join(lines)

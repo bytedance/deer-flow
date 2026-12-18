@@ -1,10 +1,9 @@
 """Render raw execution counts and evidence locations on the terminal."""
 
-import shlex
-
 from ...core.summary import Issue, RunSummary, Totals
 from .console import title
 from .formatting import duration, fields, next_command, plain, tokens
+from .locations import Locations
 
 
 def _row(stats: Totals, name: str) -> str:
@@ -21,7 +20,8 @@ def _describe(issue: Issue) -> str:
     return f"{label}\n    {plain(issue.log)}"
 
 
-def render_summary(summary: RunSummary, elapsed: float, interrupted: bool) -> str:
+def render_summary(summary: RunSummary, elapsed: float, interrupted: bool, *, where: Locations | None = None) -> str:
+    where = where or Locations(out=summary.out)
     total = summary.overall
     if interrupted:
         state = "Run interrupted"
@@ -46,11 +46,13 @@ def render_summary(summary: RunSummary, elapsed: float, interrupted: bool) -> st
     if not total.usage_complete:
         lines.append("  Incomplete usage. >= marks a lower bound and N/A means unavailable.")
     fingerprints = ", ".join(f"{count} {label}" for label, count in summary.fingerprints.items() if count)
-    lines.append(fields([("Fingerprints", fingerprints or "N/A"), ("Evidence", str(summary.out))]))
+    lines.append(fields([("Fingerprints", fingerprints or "N/A"), ("Evidence", str(where.run or summary.out))]))
     if summary.issues:
         lines.extend(["", "Trial issues", *(_describe(issue) for issue in summary.issues[:5])])
         if len(summary.issues) > 5:
             lines.append(f"  ... and {len(summary.issues) - 5} more. See trials/ under the evidence directory.")
     if not interrupted and total.completed + total.timeout:
-        lines.extend(["", "Completed means evidence was collected. Run grade to check task outcomes.", next_command(f"grade {shlex.quote(str(summary.out))}")])
+        lines.extend(["", "Completed means evidence was collected. Run grade to check task outcomes."])
+        if command := where.grade_command():
+            lines.append(next_command(command))
     return "\n".join(lines)
