@@ -197,3 +197,14 @@ def test_doctor_checks_context_web_tools(monkeypatch, tmp_path):
     monkeypatch.setenv("CONTEXT_DEV_API_KEY", "ctxt-main")
     assert doctor.check_web_tool(cfg, tool_name="web_search", label="web_search").status == "ok"
     assert doctor.check_web_tool(cfg, tool_name="web_fetch", label="web_fetch").status == "ok"
+
+    # Unrelated custom modules whose names contain "context" must not match Context.dev
+    custom_cfg = tmp_path / "custom_config.yaml"
+    custom_cfg.write_text(
+        "tools:\n  - name: web_search\n    group: web\n    use: missing_contextual_search:web_search_tool\n",
+        encoding="utf-8",
+    )
+    monkeypatch.delenv("CONTEXT_DEV_API_KEY", raising=False)
+    monkeypatch.setenv("CONTEXT_API_KEY", "ctxt-alt")
+    custom_res = doctor.check_web_tool(custom_cfg, tool_name="web_search", label="web_search")
+    assert custom_res.status == "fail"
