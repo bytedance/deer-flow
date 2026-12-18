@@ -103,7 +103,7 @@ run; portable string assertions do not replace it.
 New third-party providers belong in independent external packages
 (`sandbox.use: pkg.mod:Class`), not `deerflow/community/`.
 
-Reuse shared pieces: `derive_sandbox_scope_token`, `AcquireSerializer`,
+In-tree providers reuse `derive_sandbox_scope_token`, `AcquireSerializer`,
 `WarmPoolLifecycleMixin` and the ownership store in
 [aio_sandbox](../community/aio_sandbox/AGENTS.md). Scoped command hooks default to
 pass-through, so a provider without server-side sessions needs no change.
