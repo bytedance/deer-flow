@@ -1,10 +1,8 @@
 # Gateway API (`app/gateway/`)
 
-The FastAPI application on port 8001. It serves the REST API, embeds the
-LangGraph-compatible agent runtime, and owns auth, CSRF, run admission and thread
-lifecycle. Route-level rules are in [routers/AGENTS.md](routers/AGENTS.md). The
-endpoint list is the OpenAPI schema at `/docs`; [API.md](../../docs/API.md)
-describes it for humans.
+The FastAPI Gateway (port 8001) owns auth, CSRF, run admission and thread
+lifecycle. See [router rules](routers/AGENTS.md), `/docs` and the
+[API guide](../../docs/API.md).
 
 ## Verify
 
@@ -86,6 +84,7 @@ replay, archive), [run event stream](../../docs/RUN_EVENT_STREAM.md),
 
 ## Lifecycle
 
+- Use `RunManager.attach_task()` to track late workers. Only shutdown closes memory.
 - **Probe file-backed managed subagent storage once during startup, off the
   event loop.** Probe failures warn operators before their first create request;
   atomic create stays fail-closed rather than falling back to an overwrite.

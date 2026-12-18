@@ -689,6 +689,82 @@ def _gateway_lifespan_patches(startup_config, *, pool=None, browser_manager=None
     return patches
 
 
+@pytest.mark.asyncio
+async def test_lifespan_stops_admission_before_workers_close():
+    from app.gateway.app import lifespan
+    from app.gateway.lifecycle import GatewayLifecycle
+    from deerflow.runtime import RunManager
+
+    config = SimpleNamespace(log_level="INFO", memory=SimpleNamespace(enabled=False, token_counting="char"))
+    app = FastAPI()
+    runs = RunManager()
+    app.state.lifecycle = GatewayLifecycle(runs, memory_enabled=False)
+    observed = []
+    with ExitStack() as stack:
+        for patcher in _gateway_lifespan_patches(config):
+            stack.enter_context(patcher)
+        async with lifespan(app):
+            assert not runs.is_draining
+            stack.enter_context(patch("app.gateway.app._shutdown_startup_trash_sweep", AsyncMock(side_effect=lambda _: observed.append(runs.is_draining))))
+    assert observed == [True]
+
+
+@pytest.mark.asyncio
+async def test_shutdown_joins_cancelled_waiters_memory_worker(monkeypatch):
+    from app.gateway.app import _shutdown_memory_backend
+    from app.gateway.lifecycle import GatewayLifecycle
+    from deerflow.agents.memory.manager import MemoryDrainReport, MemoryDrainSnapshot
+    from deerflow.runtime import RunManager
+
+    events = []
+    started = asyncio.Event()
+    joining = asyncio.Event()
+    release = threading.Event()
+    loop = asyncio.get_running_loop()
+
+    def drain_pending(timeout):
+        loop.call_soon_threadsafe(started.set)
+        assert release.wait(10)
+        events.append("online")
+        return MemoryDrainReport(completed=True)
+
+    manager = MagicMock()
+    manager.drain_snapshot.return_value = MemoryDrainSnapshot()
+    manager.drain_pending.side_effect = drain_pending
+    manager.shutdown_flush.side_effect = lambda timeout: events.append("shutdown") or True
+    manager.close.side_effect = lambda: events.append("close")
+    config = SimpleNamespace(memory=SimpleNamespace(enabled=True, shutdown_flush_timeout_seconds=5.0))
+    monkeypatch.setattr("app.gateway.app.get_app_config", lambda: config)
+    monkeypatch.setattr("app.gateway.lifecycle.peek_memory_manager", lambda: manager)
+    monkeypatch.setattr("deerflow.agents.memory.get_memory_manager", lambda: manager)
+    lifecycle = GatewayLifecycle(RunManager())
+    lifecycle.begin_drain()
+    join = lifecycle.join_memory_flush
+
+    async def observed_join(timeout):
+        joining.set()
+        return await join(timeout)
+
+    monkeypatch.setattr(lifecycle, "join_memory_flush", observed_join)
+    waiter = asyncio.create_task(lifecycle.wait_drained())
+    shutdown = None
+    try:
+        await asyncio.wait_for(started.wait(), 5)
+        waiter.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await waiter
+        shutdown = asyncio.create_task(_shutdown_memory_backend(retrieval_warm_finished=True, lifecycle=lifecycle))
+        await asyncio.wait_for(joining.wait(), 5)
+        assert not events
+    finally:
+        release.set()
+        await asyncio.gather(waiter, return_exceptions=True)
+        if shutdown is not None:
+            await shutdown
+    assert events == ["online", "shutdown", "close"]
+    assert 0 < manager.shutdown_flush.call_args.args[0] <= 5.0
+
+
 @asynccontextmanager
 async def _lifespan_with_run_drain(manager, events, *, finalize=None, enabled=True):
     from app.gateway.app import lifespan

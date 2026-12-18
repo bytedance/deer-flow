@@ -45,7 +45,7 @@ from typing import Any, ClassVar, Literal
 from pydantic import PrivateAttr
 
 # ABC contract -- the ONE allowed `from deerflow` import in this backend folder.
-from deerflow.agents.memory.manager import MemoryManager, MemoryManagerError, MemoryReadError
+from deerflow.agents.memory.manager import MemoryDrainReport, MemoryManager, MemoryManagerError, MemoryReadError
 
 from .client import MESSAGE_BATCH_SIZE, SOURCE_ID_KEY, HonchoClient
 from .config import HonchoConfig, sanitize_id
@@ -346,6 +346,9 @@ class HonchoMemoryManager(MemoryManager):
             "user": {"workContext": {"summary": representation.strip()[: self._config.max_injection_chars], "updatedAt": now}},
             "history": {},
         }
+
+    def drain_pending(self, timeout: float) -> MemoryDrainReport:
+        return MemoryDrainReport()
 
     def shutdown_flush(self, timeout: float) -> bool:
         """Writes are synchronous per-call; nothing is buffered locally."""

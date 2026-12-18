@@ -18,7 +18,7 @@ from typing import Any, ClassVar, Literal
 from pydantic import PrivateAttr
 
 # ABC contract -- the ONE allowed `from deerflow` import in this backend folder.
-from deerflow.agents.memory.manager import MemoryManager, MemoryManagerError, MemoryReadError
+from deerflow.agents.memory.manager import MemoryDrainReport, MemoryManager, MemoryManagerError, MemoryReadError
 
 from .client import Mem0APIError, Mem0Client
 from .config import Mem0Config
@@ -150,6 +150,9 @@ class Mem0Manager(MemoryManager):
         if mgr._config.startup_policy == "fail_fast":
             mgr._client.ping()
         return mgr
+
+    def drain_pending(self, timeout: float) -> MemoryDrainReport:
+        return MemoryDrainReport()
 
     def close(self) -> None:
         """Release the underlying HTTP connection pool."""

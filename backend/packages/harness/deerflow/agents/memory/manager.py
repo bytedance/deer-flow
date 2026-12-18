@@ -25,6 +25,7 @@ import sys
 import threading
 from abc import abstractmethod
 from collections.abc import Callable, Mapping
+from dataclasses import dataclass
 from pathlib import Path
 from types import ModuleType
 from typing import Any, ClassVar, Literal
@@ -127,6 +128,24 @@ class MemoryConflictError(MemoryManagerError):
 
 class MemoryCorruptionError(MemoryManagerError):
     """Persisted memory cannot be read safely."""
+
+
+@dataclass(frozen=True)
+class MemoryDrainSnapshot:
+    pending_updates: int = 0
+    processing_updates: int = 0
+    is_processing: bool = False
+    failed_since_drain: int = 0
+    last_error: str | None = None
+
+
+@dataclass(frozen=True)
+class MemoryDrainReport:
+    completed: bool = True
+    pending: int = 0
+    processing: int = 0
+    failed: int = 0
+    error: str | None = None
 
 
 class MemoryManager(BaseModel):
@@ -453,6 +472,17 @@ class MemoryManager(BaseModel):
         """Export the memory document for the bucket. Default: unsupported (dead
         contract -- zero callers; /memory/export routes via get_memory)."""
         raise NotImplementedError(f"export_memory not supported by {type(self).__name__}")
+
+    def begin_drain(self) -> None:
+        """Mark the failure baseline once without blocking new memory work."""
+
+    def drain_snapshot(self) -> MemoryDrainSnapshot:
+        """Read local counters without initializing resources or performing I/O."""
+        return MemoryDrainSnapshot()
+
+    def drain_pending(self, timeout: float) -> MemoryDrainReport:
+        """Wait for buffered work without closing resources. Run off the event loop."""
+        return MemoryDrainReport()
 
     def shutdown_flush(self, timeout: float) -> bool:
         """Best-effort bounded drain of pending updates on graceful shutdown.
@@ -1137,6 +1167,11 @@ def resolve_deermem_storage_path(backend_config: Mapping[str, Any]) -> str:
 
 
 # ── Singleton factory ─────────────────────────────────────────────────────
+def peek_memory_manager() -> MemoryManager | None:
+    """Read the published singleton without initialization or config refresh."""
+    return _memory_manager
+
+
 def get_memory_manager() -> MemoryManager:
     """Return the singleton :class:`MemoryManager` for the active config.
 

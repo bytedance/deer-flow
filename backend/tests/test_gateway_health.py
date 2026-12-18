@@ -897,6 +897,27 @@ def _ready_client(monkeypatch, *, stream_bridge, provisioner_url: str | None) ->
     return TestClient(app)
 
 
+@pytest.mark.asyncio
+async def test_draining_short_circuits_readiness_but_not_liveness(monkeypatch):
+    from app.gateway.lifecycle import GatewayLifecycle
+    from deerflow.runtime import RunManager
+
+    bridge = _FakeCrossProcessBridge(result=True)
+    app = _ready_client(monkeypatch, stream_bridge=bridge, provisioner_url=None).app
+    runs = RunManager()
+    app.state.lifecycle = GatewayLifecycle(runs, memory_enabled=False)
+    app.state.lifecycle.begin_drain()
+    monkeypatch.setattr(health_module, "get_engine", lambda: pytest.fail("drain must not probe the database"))
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+        for admission in ("draining", "closed"):
+            response = await client.get("/health/ready")
+            assert response.status_code == 503
+            assert response.json() == {"status": "draining", "service": "deer-flow-gateway", "admission": admission}
+            assert (await client.get("/health")).status_code == 200
+            await runs.shutdown()
+    assert bridge.ping_calls == 0
+
+
 def test_health_ready_route_reports_every_dependency(monkeypatch):
     _install_provisioner(monkeypatch, lambda request: httpx.Response(200, json={"status": "ok"}))
     client = _ready_client(monkeypatch, stream_bridge=_FakeCrossProcessBridge(result=True), provisioner_url="http://provisioner:8002")

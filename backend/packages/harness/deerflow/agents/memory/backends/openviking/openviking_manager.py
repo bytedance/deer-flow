@@ -21,7 +21,7 @@ from typing import Any, ClassVar, Literal
 import httpx
 from pydantic import PrivateAttr
 
-from deerflow.agents.memory.manager import MemoryManager, MemoryManagerError, MemoryReadError
+from deerflow.agents.memory.manager import MemoryDrainReport, MemoryDrainSnapshot, MemoryManager, MemoryManagerError, MemoryReadError
 
 from .config import OpenVikingConfig
 from .credentials import (
@@ -421,6 +421,26 @@ class OpenVikingMemoryManager(MemoryManager):
         except ValueError:
             return False
         return isinstance(payload, dict) and payload.get("status") == "ok"
+
+    def drain_snapshot(self) -> MemoryDrainSnapshot:
+        with self._lifecycle:
+            return MemoryDrainSnapshot(
+                processing_updates=self._active_operations,
+                is_processing=bool(self._active_operations),
+                last_error="Memory backend unavailable" if self._closed or self._cleanup_failed else None,
+            )
+
+    def drain_pending(self, timeout: float) -> MemoryDrainReport:
+        """Wait for quiescence without requesting client or provider shutdown."""
+        with self._lifecycle:
+            self._lifecycle.wait_for(lambda: not self._active_operations or self._closed, timeout=timeout)
+            snapshot = self.drain_snapshot()
+            return MemoryDrainReport(
+                completed=not snapshot.is_processing and not snapshot.last_error,
+                processing=snapshot.processing_updates,
+                failed=int(snapshot.last_error is not None),
+                error=snapshot.last_error,
+            )
 
     def shutdown_flush(self, timeout: float) -> bool:
         """Stop new work, drain accepted calls, and close owned resources."""

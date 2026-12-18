@@ -1146,6 +1146,47 @@ def test_shutdown_uses_existing_manager_lifecycle_contract(
     assert manager.shutdown_flush(1.0) is True
 
 
+def test_online_drain_preserves_active_and_future_operations(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    official_integration: None,
+) -> None:
+    manager = _manager(tmp_path, monkeypatch)
+    started = threading.Event()
+    release = threading.Event()
+    original_record = manager._recorder.record
+
+    def blocking_record(*args: Any, **kwargs: Any) -> object:
+        started.set()
+        assert release.wait(5)
+        return original_record(*args, **kwargs)
+
+    manager._recorder.record = blocking_record
+    writer = threading.Thread(target=manager.add, args=("thread-1", [HumanMessage("hello", id="h1")]), kwargs={"user_id": "alice", "agent_name": "research"})
+    writer.start()
+    try:
+        try:
+            assert started.wait(5)
+            manager.begin_drain()
+            assert manager.drain_snapshot().processing_updates == 1
+            report = manager.drain_pending(timeout=0)
+            assert not report.completed and report.processing == 1 and report.error is None
+            assert not manager._closed and not manager._close_requested
+        finally:
+            release.set()
+            writer.join(5)
+        assert not writer.is_alive()
+        assert manager.drain_pending(timeout=1).completed
+        assert not manager._recorder.closed and not manager._recorder.client.closed
+        assert manager.get_context("alice", agent_name="research", thread_id="thread-1")
+        manager.add("thread-1", [HumanMessage("again", id="h2")], user_id="alice", agent_name="research")
+        assert len(manager._recorder.calls) == 2
+    finally:
+        manager.close()
+    closed = manager.drain_pending(timeout=0)
+    assert not closed.completed and closed.failed and closed.error
+
+
 def test_shutdown_timeout_closes_resources_after_active_write_finishes(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,

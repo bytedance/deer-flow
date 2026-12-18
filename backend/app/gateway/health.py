@@ -489,6 +489,7 @@ async def _probe_provisioner(provisioner_url: str | None) -> str:
 async def readiness_payload(
     checkpointer_config: CheckpointerConfig | None = None,
     *,
+    admission: str = "open",
     stream_bridge: StreamBridge | None = None,
     provisioner_url: str | None = None,
 ) -> tuple[int, dict[str, str]]:
@@ -514,6 +515,9 @@ async def readiness_payload(
     independently of the others, so an unreachable verdict on any of them
     degrades the endpoint.
     """
+
+    if admission != "open":
+        return 503, {"status": "draining", "service": "deer-flow-gateway", "admission": admission}
 
     async def _probe_engine() -> str:
         return await check_database_health()

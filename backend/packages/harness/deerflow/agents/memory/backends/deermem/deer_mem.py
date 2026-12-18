@@ -25,6 +25,7 @@ from __future__ import annotations
 import copy
 import logging
 import threading
+from dataclasses import replace
 from typing import Any, ClassVar, Literal
 
 from pydantic import PrivateAttr
@@ -576,6 +577,24 @@ class DeerMem(MemoryManager):
         return _compat_document(imported)
 
     # ── Lifecycle ───────────────────────────────────────────────────────
+    def begin_drain(self) -> None:
+        self._queue.begin_drain()
+
+    def drain_snapshot(self):
+        return replace(super().drain_snapshot(), **self._queue.drain_snapshot())
+
+    def drain_pending(self, timeout: float):
+        finished = self._queue.flush_sync(timeout)
+        snapshot = self.drain_snapshot()
+        return replace(
+            super().drain_pending(timeout),
+            completed=finished and not snapshot.pending_updates and not snapshot.is_processing and not snapshot.last_error,
+            pending=snapshot.pending_updates,
+            processing=snapshot.processing_updates,
+            failed=snapshot.failed_since_drain,
+            error=snapshot.last_error,
+        )
+
     def shutdown_flush(self, timeout: float) -> bool:
         """Drain the debounce queue within ``timeout`` on graceful shutdown.
 

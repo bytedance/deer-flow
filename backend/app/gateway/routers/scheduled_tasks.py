@@ -26,6 +26,7 @@ from app.gateway.deps import (
     is_scheduler_running,
     require_admin_user,
 )
+from app.gateway.lifecycle import ServiceDrainingError
 from app.gateway.routers.auth import require_session_source
 from app.gateway.scheduled_task_errors import active_occurrence_error, active_occurrence_message, repository_error, scheduler_error
 from app.gateway.scheduled_task_validation import expected_schedule_for_update, prepare_resume_updates, validate_scheduled_task_create, validate_scheduled_task_update
@@ -524,6 +525,10 @@ async def trigger_scheduled_task(task_id: str, request: Request):
     task = await repo.get(task_id, user_id=str(user.id))
     if task is None:
         raise _task_not_found()
+    state = getattr(getattr(request, "app", None), "state", None)
+    manager = getattr(state, "run_manager", None)
+    if manager is not None and manager.is_draining:
+        raise ServiceDrainingError()
     result = await service.dispatch_task(task, now=datetime.now(UTC), trigger="manual")
     outcome = result.get("outcome")
     if outcome == "not_found":
