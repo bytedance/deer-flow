@@ -126,3 +126,39 @@ def test_windows_script_with_one_stray_byte_is_still_analyzed(tmp_path: Path, ma
     findings = sorted((finding["rule_id"], finding["severity"]) for finding in scan_skill_dir(root)["findings"] if finding["file"] == rel_path)
 
     assert findings == [("package-undecodable-script", "HIGH"), ("secret-env-assignment", "HIGH")]
+
+
+@pytest.mark.parametrize("module", ["package_files", "package_paths"])
+def test_package_classifiers_cold_import_without_model_or_network_clients(tmp_path, module):
+    import subprocess
+    import sys
+
+    harness = Path(__file__).resolve().parents[1] / "packages" / "harness"
+    probe = """
+import importlib
+import importlib.abc
+import sys
+sys.path.insert(0, sys.argv[1])
+class NoClients(importlib.abc.MetaPathFinder):
+    def find_spec(self, fullname, path=None, target=None):
+        if fullname.split('.')[0] in {'langchain', 'langchain_core', 'requests', 'urllib3'}:
+            raise AssertionError('File classifier imported ' + fullname)
+sys.meta_path.insert(0, NoClients())
+module = importlib.import_module('deerflow.skills.' + sys.argv[2])
+if sys.argv[2] == 'package_files':
+    assert module.is_code_path('script.py')
+    assert not module.is_code_path('report.md')
+else:
+    assert module.is_eval_fixture_path('evals/fixtures/sample.txt')
+"""
+    completed = subprocess.run([sys.executable, "-I", "-c", probe, str(harness), module], cwd=tmp_path, capture_output=True, text=True, timeout=30)
+    assert completed.returncode == 0, completed.stderr
+
+
+@pytest.mark.parametrize("name", ["SkillSearchSetup", "build_describe_skill_tool", "build_skill_search_setup"])
+def test_skill_tool_public_exports_keep_their_identity(name):
+    import deerflow.skills as skills
+    from deerflow.skills import describe
+
+    assert getattr(skills, name) is getattr(describe, name)
+    assert getattr(skills, name) is getattr(skills, name)
