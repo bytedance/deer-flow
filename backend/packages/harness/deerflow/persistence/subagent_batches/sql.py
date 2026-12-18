@@ -3,6 +3,7 @@ from __future__ import annotations
 import uuid
 from collections import Counter
 from datetime import UTC, datetime, timedelta
+from itertools import batched
 from typing import Any
 
 from sqlalchemy import func, or_, select, update
@@ -108,6 +109,9 @@ _USAGE_COUNTERS = ("input_tokens", "output_tokens", "total_tokens", "cache_read_
 # many: each chunk is one awaited statement, so other streams and timers run
 # between chunks instead of waiting for the whole batch.
 _ITEM_INSERT_CHUNK = 1000
+# Direct repository pages can exceed SQLite's bind limit. Keep the entire
+# HTTP page (at most 100 batches) in one count query.
+_BATCH_COUNT_CHUNK = 500
 
 
 def _item_insert_values(batch_id: str, items: list[BatchItemInput], now: datetime) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
@@ -383,9 +387,10 @@ class SubagentBatchRepository:
             # Aggregate only the owner-scoped page and preserve its order.
             counts = {row.id: Counter() for row in rows}
             item = SubagentBatchItemRow
-            grouped = await session.execute(select(item.batch_id, item.status, func.count()).where(item.batch_id.in_(counts.keys())).group_by(item.batch_id, item.status))
-            for batch_id, status, count in grouped:
-                counts[batch_id][status] = count
+            for ids in batched(counts, _BATCH_COUNT_CHUNK):
+                grouped = await session.execute(select(item.batch_id, item.status, func.count()).where(item.batch_id.in_(ids)).group_by(item.batch_id, item.status))
+                for batch_id, status, count in grouped:
+                    counts[batch_id][status] = count
             return [self._batch_dict(row, counts[row.id]) for row in rows]
 
     async def list_items(
