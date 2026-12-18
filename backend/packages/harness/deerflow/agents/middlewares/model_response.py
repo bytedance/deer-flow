@@ -88,13 +88,16 @@ def finish_reason(message: AIMessage) -> str | None:
     for metadata in (message.response_metadata, message.additional_kwargs):
         if not isinstance(metadata, dict):
             continue
-        for field in ("finish_reason", "stop_reason", "done_reason"):
+        for field in ("finish_reason", "stop_reason"):
             value = metadata.get(field)
             if isinstance(value, str) and value.strip():
                 return value.strip().lower()
+        done_reason = metadata.get("done_reason")
+        if isinstance(done_reason, str) and done_reason.strip().lower() in ("stop", "length"):
+            return done_reason.strip().lower()
         if metadata.get("status") == "incomplete":
             details = metadata.get("incomplete_details")
             reason = details.get("reason") if isinstance(details, dict) else None
-            if isinstance(reason, str) and reason.strip():
-                return reason.strip().lower()
+            if reason in ("max_output_tokens", "content_filter"):
+                return reason
     return None

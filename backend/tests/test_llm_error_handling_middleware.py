@@ -533,10 +533,15 @@ def test_unhashable_block_type_does_not_break_empty_response_classification(bloc
     [
         AIMessage(content=" ", response_metadata={"finish_reason": "stop"}),
         AIMessage(content=" ", response_metadata={"done_reason": "stop"}),
+        AIMessage(content="", response_metadata={"done_reason": "load"}),
         AIMessage(content="", additional_kwargs={"reasoning_content": "thinking"}, response_metadata={"finish_reason": "stop"}),
         AIMessage(content=[{"type": "thinking", "thinking": "thinking"}], response_metadata={"finish_reason": "stop"}),
         AIMessage(content=[{"type": "reasoning", "reasoning": "thinking"}], response_metadata={"finish_reason": "stop"}),
         AIMessage(content=[{"type": "reasoning", "id": "rs-empty", "summary": []}], response_metadata={"status": "completed"}),
+        AIMessage(
+            content=" ",
+            response_metadata={"status": "incomplete", "incomplete_details": {"reason": "MAX_OUTPUT_TOKENS"}},
+        ),
         AIMessage(
             content=" ",
             response_metadata={"status": "incomplete"},
