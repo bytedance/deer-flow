@@ -1,4 +1,4 @@
-"""Prevent an empty post-tool terminal response from becoming silent success."""
+"""Prevent empty post-tool or unhandled non-stop responses from becoming silent success."""
 
 from __future__ import annotations
 

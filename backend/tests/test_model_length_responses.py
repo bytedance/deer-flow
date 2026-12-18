@@ -365,6 +365,7 @@ def test_reasoning_only_responses_incomplete_is_not_retried_or_failed_over_as_em
 ):
     from deerflow.agents.middlewares.llm_error_handling_middleware import LLMErrorHandlingMiddleware
     from deerflow.agents.middlewares.safety_finish_reason_middleware import SafetyFinishReasonMiddleware
+    from deerflow.agents.middlewares.terminal_response_middleware import TerminalResponseMiddleware
     from deerflow.config.app_config import AppConfig
     from deerflow.config.sandbox_config import SandboxConfig
     from deerflow.models.fallbacks import ModelFallback
@@ -406,7 +407,7 @@ def test_reasoning_only_responses_incomplete_is_not_retried_or_failed_over_as_em
         graph = create_agent(
             primary,
             [],
-            middleware=[error_mw, ModelLengthFinishReasonMiddleware(), SafetyFinishReasonMiddleware()],
+            middleware=[error_mw, TerminalResponseMiddleware(), ModelLengthFinishReasonMiddleware(), SafetyFinishReasonMiddleware()],
         )
         result = graph.invoke({"messages": [HumanMessage("Solve the proof.")]}, context=context)
 
@@ -419,28 +420,38 @@ def test_reasoning_only_responses_incomplete_is_not_retried_or_failed_over_as_em
     assert expected_notice in last.text
 
 
-@pytest.mark.parametrize("chain_mode", ["app_config_chain", "terminal_guard_chain"])
 @pytest.mark.parametrize(
-    "output_items",
+    "scenario",
     [
-        [],
-        [{"type": "reasoning", "id": "rs-filtered", "summary": []}],
+        "safety_override_miss_empty",
+        "safety_override_miss_reasoning",
+        "custom_length_detector_miss",
+        "custom_safety_detector_hit_when_config_disabled",
     ],
-    ids=["empty", "reasoning_only"],
 )
-def test_responses_content_filter_with_detector_override_reports_terminal_fallback_without_retry(
+def test_responses_custom_detector_configurations_run_before_terminal_fallback(
     monkeypatch,
-    chain_mode,
-    output_items,
+    scenario,
 ):
     from deerflow.agents.middlewares.llm_error_handling_middleware import LLMErrorHandlingMiddleware
+    from deerflow.agents.middlewares.model_length_termination_detectors import OpenAICompatibleLengthDetector
     from deerflow.agents.middlewares.safety_finish_reason_middleware import SafetyFinishReasonMiddleware
+    from deerflow.agents.middlewares.safety_termination_detectors import SafetyTermination
     from deerflow.agents.middlewares.terminal_response_middleware import TerminalResponseMiddleware
     from deerflow.config.app_config import AppConfig
     from deerflow.config.safety_finish_reason_config import SafetyFinishReasonConfig
     from deerflow.config.sandbox_config import SandboxConfig
     from deerflow.models.fallbacks import ModelFallback
     from deerflow.runtime.runs.worker import _extract_llm_error_fallback_message
+
+    class CustomResponsesFilterDetector:
+        name = "custom_responses_filter"
+
+        def detect(self, message):
+            meta = message.response_metadata or {}
+            if meta.get("status") == "incomplete" and (meta.get("incomplete_details") or {}).get("reason") == "content_filter":
+                return SafetyTermination(detector=self.name, reason_field="incomplete_details.reason", reason_value="content_filter")
+            return None
 
     monkeypatch.setattr("time.sleep", lambda _delay: None)
     override_cfg = SafetyFinishReasonConfig.model_validate(
@@ -455,11 +466,10 @@ def test_responses_content_filter_with_detector_override_reports_terminal_fallba
             ]
         }
     )
+    reason = "max_output_tokens" if scenario == "custom_length_detector_miss" else "content_filter"
+    output_items = [] if scenario == "safety_override_miss_empty" else [{"type": "reasoning", "id": "rs-custom", "summary": []}]
+    payload = {**_response(status="incomplete", reason=reason), "output": output_items}
     requests = []
-    payload = {
-        **_response(status="incomplete", reason="content_filter"),
-        "output": output_items,
-    }
 
     def send(request):
         requests.append(json.loads(request.content))
@@ -472,41 +482,42 @@ def test_responses_content_filter_with_detector_override_reports_terminal_fallba
     ):
         primary = ChatOpenAI(model="gpt-6", api_key="offline-not-a-key", use_responses_api=True, http_client=primary_http, max_retries=0)
         backup = ChatOpenAI(model="gpt-6-mini", api_key="offline-not-a-key", use_responses_api=True, http_client=backup_http, max_retries=0)
-        if chain_mode == "app_config_chain":
-            app_config = AppConfig(sandbox=SandboxConfig(use="test"), safety_finish_reason=override_cfg)
-            middlewares = [
-                LLMErrorHandlingMiddleware(
-                    app_config=app_config,
-                    primary_model_name="primary",
-                    fallback_models=(ModelFallback(name="backup", model=backup),),
-                ),
-                ModelLengthFinishReasonMiddleware(),
-                SafetyFinishReasonMiddleware.from_config(override_cfg),
-            ]
+        if scenario == "custom_safety_detector_hit_when_config_disabled":
+            app_config = AppConfig(sandbox=SandboxConfig(use="test"), safety_finish_reason=SafetyFinishReasonConfig(enabled=False))
+            length_mw = ModelLengthFinishReasonMiddleware()
+            safety_mw = SafetyFinishReasonMiddleware(detectors=[CustomResponsesFilterDetector()])
+        elif scenario == "custom_length_detector_miss":
+            app_config = AppConfig(sandbox=SandboxConfig(use="test"))
+            length_mw = ModelLengthFinishReasonMiddleware(detectors=[OpenAICompatibleLengthDetector()])
+            safety_mw = SafetyFinishReasonMiddleware()
         else:
             app_config = AppConfig(sandbox=SandboxConfig(use="test"))
-            middlewares = [
-                LLMErrorHandlingMiddleware(
-                    app_config=app_config,
-                    primary_model_name="primary",
-                    fallback_models=(ModelFallback(name="backup", model=backup),),
-                ),
-                TerminalResponseMiddleware(),
-                ModelLengthFinishReasonMiddleware(),
-                SafetyFinishReasonMiddleware.from_config(override_cfg),
-            ]
-        context = {"thread_id": f"responses-override-{chain_mode}"}
-        graph = create_agent(primary, [], middleware=middlewares)
+            length_mw = ModelLengthFinishReasonMiddleware()
+            safety_mw = SafetyFinishReasonMiddleware.from_config(override_cfg)
+
+        error_mw = LLMErrorHandlingMiddleware(
+            app_config=app_config,
+            primary_model_name="primary",
+            fallback_models=(ModelFallback(name="backup", model=backup),),
+        )
+        context = {"thread_id": f"responses-{scenario}"}
+        graph = create_agent(primary, [], middleware=[error_mw, TerminalResponseMiddleware(), length_mw, safety_mw])
         result = graph.invoke({"messages": [HumanMessage("Solve the proof.")]}, context=context)
 
     assert len(requests) == 1
     assert backup_requests == []
     last = result["messages"][-1]
-    assert last.additional_kwargs["deerflow_error_fallback"] is True
-    assert last.additional_kwargs["error_reason"] == "content_filter"
-    assert "content_filter" in last.text
-    assert "returned no content" in last.text
-    if output_items:
-        assert any(isinstance(block, dict) and block.get("type") == "reasoning" for block in last.content)
-    extracted_error = _extract_llm_error_fallback_message(result)
-    assert extracted_error is not None and "content_filter" in extracted_error
+    if scenario == "custom_safety_detector_hit_when_config_disabled":
+        assert context["stop_reason"] == "safety_capped"
+        assert "deerflow_error_fallback" not in last.additional_kwargs
+        assert last.additional_kwargs["safety_termination"]["detector"] == "custom_responses_filter"
+        assert "safety-related signal" in last.text
+    else:
+        assert last.additional_kwargs["deerflow_error_fallback"] is True
+        assert last.additional_kwargs["error_reason"] == reason
+        assert reason in last.text
+        assert "returned no content" in last.text
+        if output_items:
+            assert any(isinstance(block, dict) and block.get("type") == "reasoning" for block in last.content)
+        extracted_error = _extract_llm_error_fallback_message(result)
+        assert extracted_error is not None and reason in extracted_error
