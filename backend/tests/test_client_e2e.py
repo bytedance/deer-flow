@@ -745,18 +745,22 @@ class TestConfigManagement:
         assert "mcp_servers" in result
         assert isinstance(result["mcp_servers"], dict)
 
-    def test_update_mcp_config_writes_and_invalidates(self, e2e_env, reconciler, tmp_path, monkeypatch):  # noqa: F811 - imported fixture
-        """update_mcp_config() writes extensions_config.json and invalidates the agent."""
-        # Set up a writable extensions_config.json
-        config_file = tmp_path / "extensions_config.json"
-        config_file.write_text(json.dumps({"mcpServers": {}, "skills": {}, "middlewares": ["pkg:Middleware"]}))
-        monkeypatch.setenv("DEER_FLOW_EXTENSIONS_CONFIG_PATH", str(config_file))
+    @pytest.fixture()
+    def config_file(self, tmp_path, monkeypatch):
+        from deerflow.config.extensions_config import reload_extensions_config, reset_extensions_config
 
-        # Force reload so the singleton picks up our test file
-        from deerflow.config.extensions_config import reload_extensions_config
-
+        path = tmp_path / "extensions_config.json"
+        path.write_text(json.dumps({"mcpServers": {}, "skills": {}, "middlewares": ["pkg:Middleware"]}))
+        monkeypatch.setenv("DEER_FLOW_EXTENSIONS_CONFIG_PATH", str(path))
         reload_extensions_config()
+        try:
+            yield path
+        finally:
+            # A missing file intentionally retains the last good config, including the fake middleware.
+            reset_extensions_config()
 
+    def test_update_mcp_config_writes_and_invalidates(self, e2e_env, reconciler, config_file):  # noqa: F811 - imported fixture
+        """update_mcp_config() writes extensions_config.json and invalidates the agent."""
         c = DeerFlowClient(checkpointer=None, thinking_enabled=False)
         # Simulate a cached agent
         c._agent_cache = _CachedAgent(("a", "b", "c", "d"), MagicMock(), None)
@@ -772,16 +776,8 @@ class TestConfigManagement:
         assert "test-server" in written["mcpServers"]
         assert written["middlewares"] == ["pkg:Middleware"]
 
-    def test_update_skill_writes_and_invalidates(self, e2e_env, tmp_path, monkeypatch):
+    def test_update_skill_writes_and_invalidates(self, e2e_env, config_file):
         """update_skill() writes extensions_config.json and invalidates the agent."""
-        config_file = tmp_path / "extensions_config.json"
-        config_file.write_text(json.dumps({"mcpServers": {}, "skills": {}, "middlewares": ["pkg:Middleware"]}))
-        monkeypatch.setenv("DEER_FLOW_EXTENSIONS_CONFIG_PATH", str(config_file))
-
-        from deerflow.config.extensions_config import reload_extensions_config
-
-        reload_extensions_config()
-
         c = DeerFlowClient(checkpointer=None, thinking_enabled=False)
         c._agent_cache = _CachedAgent(("a", "b", "c", "d"), MagicMock(), None)
 
@@ -800,16 +796,8 @@ class TestConfigManagement:
         # Agent should be invalidated
         assert c._agent_cache is None
 
-    def test_update_skill_nonexistent_raises(self, e2e_env, tmp_path, monkeypatch):
+    def test_update_skill_nonexistent_raises(self, e2e_env, config_file):
         """update_skill() raises ValueError for nonexistent skill."""
-        config_file = tmp_path / "extensions_config.json"
-        config_file.write_text(json.dumps({"mcpServers": {}, "skills": {}}))
-        monkeypatch.setenv("DEER_FLOW_EXTENSIONS_CONFIG_PATH", str(config_file))
-
-        from deerflow.config.extensions_config import reload_extensions_config
-
-        reload_extensions_config()
-
         c = DeerFlowClient(checkpointer=None, thinking_enabled=False)
         with pytest.raises(ValueError, match="not found"):
             c.update_skill("nonexistent-skill-xyz", enabled=True)
