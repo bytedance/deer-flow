@@ -1473,7 +1473,7 @@ def offline_client(tmp_path, monkeypatch, reconciler):  # noqa: F811
 def _stream_host(name, verified):
     from deerflow.runtime.user_context import bind_authenticated_user, get_authenticated_user_id, get_current_user, reset_current_user, set_current_user
 
-    user = SimpleNamespace(id=name)
+    user = SimpleNamespace(id=name) if name is not None else None
     token = set_current_user(user)
     try:
         with bind_authenticated_user(verified):
@@ -1674,19 +1674,8 @@ class TestClientMcpSelection:
         expected = options.get("user_id", host.id)
         assert observed == [(expected, get_paths().acp_workspace_dir("shared", user_id=expected or "default"))]
 
-    @pytest.mark.parametrize(
-        ("options", "proof", "resume_as", "expected_proof"),
-        [
-            ({"user_id": None}, "alice", "default", None),
-            ({"user_id": None}, "default", "alice", None),
-            ({"user_id": "default"}, "alice", "default", None),
-            ({}, "alice", "default", "alice"),
-            ({}, None, "alice", None),
-            ({}, "alice", "alice", "alice"),
-            ({"user_id": "default"}, "default", "alice", "default"),
-        ],
-    )
-    def test_stream_pins_knowledge_identity(self, offline_client, monkeypatch, options, proof, resume_as, expected_proof):
+    @pytest.fixture
+    def knowledge_client(self, offline_client, monkeypatch):
         from _agent_e2e_helpers import build_single_tool_call_model
 
         from deerflow.config.tool_config import ToolConfig
@@ -1713,28 +1702,90 @@ class TestClientMcpSelection:
 
         monkeypatch.setattr("deerflow.client.create_chat_model", model)
 
+        def assert_identity(storage_user, verified_user):
+            provider.search_scoped.assert_awaited_once()
+            context = provider.search_scoped.await_args.kwargs["context"]
+            assert (context.user_id, context.authenticated_user_id) == (storage_user, verified_user)
+            assert entry == [verified_user]
+
+        return client, provider.search_scoped, assert_identity
+
+    @pytest.mark.parametrize(
+        ("options", "proof", "resume_as", "expected_proof"),
+        [
+            ({"user_id": None}, "alice", "default", None),
+            ({"user_id": None}, "default", "alice", None),
+            ({"user_id": "default"}, "alice", "default", None),
+            ({}, "alice", "default", "alice"),
+            ({}, None, "alice", None),
+            ({}, "alice", "alice", "alice"),
+            ({"user_id": "default"}, "default", "alice", "default"),
+        ],
+    )
+    def test_stream_pins_knowledge_identity(self, knowledge_client, options, proof, resume_as, expected_proof):
+        from deerflow.runtime.user_context import get_authenticated_user_id
+
+        client, search, assert_identity = knowledge_client
         stream = client.stream("lookup", **options)
         try:
             with _stream_host("alice", proof):
                 next(stream)
-                provider.search_scoped.assert_not_awaited()
+                search.assert_not_awaited()
             with _stream_host(resume_as, resume_as):
                 for _ in stream:
                     assert get_authenticated_user_id() == resume_as
         finally:
             stream.close()
-        provider.search_scoped.assert_awaited_once()
-        context = provider.search_scoped.await_args.kwargs["context"]
-        assert (context.user_id, context.authenticated_user_id) == (options.get("user_id", "alice") or "default", expected_proof)
-        assert entry == [expected_proof]
+        assert_identity(options.get("user_id", "alice") or "default", expected_proof)
 
-    @pytest.mark.parametrize("exit_mode", ["close", "error"])
+    @pytest.mark.parametrize("options, expected_proof", [({}, "default"), ({"user_id": None}, None)])
+    def test_chat_keeps_knowledge_identity(self, knowledge_client, options, expected_proof):
+        client, _, assert_identity = knowledge_client
+        with _stream_host("default", "default"):
+            assert client.chat("lookup", **options) == "done"
+        assert_identity("default", expected_proof)
+
+    def test_stream_without_a_host_stays_anonymous_on_resume(self, knowledge_client):
+        client, search, assert_identity = knowledge_client
+        stream = client.stream("lookup")
+        try:
+            with _stream_host(None, None):
+                next(stream)
+                search.assert_not_awaited()
+            with _stream_host("default", "default"):
+                list(stream)
+        finally:
+            stream.close()
+        assert_identity("default", None)
+
+    def test_stream_keeps_server_identity_across_hosts(self, knowledge_client):
+        from langchain_core.runnables import RunnableLambda
+
+        client, search, assert_identity = knowledge_client
+        stream = client.stream("lookup", user_id="default")
+        try:
+            with _stream_host("alice", "alice"):
+                RunnableLambda(lambda _: next(stream)).invoke(None, config={"configurable": {"langgraph_auth_user_id": "alice"}})
+                search.assert_not_awaited()
+            with _stream_host("default", "default"):
+                RunnableLambda(lambda _: list(stream)).invoke(None, config={"configurable": {"langgraph_auth_user_id": "default"}})
+        finally:
+            stream.close()
+        assert_identity("alice", "alice")
+
+    @pytest.mark.parametrize("exit_mode", ["close", "error", "exhaust"])
     @pytest.mark.parametrize(
-        ("entry", "options", "owner"),
-        [("alice", {}, "alice"), ("default", {}, "default"), ("default", {"user_id": None}, None)],
-        ids=["named", "named-default", "anonymous"],
+        ("entry", "proof", "options", "expected"),
+        [
+            ("alice", "alice", {}, ("alice", "alice", "alice")),
+            ("alice", None, {}, ("alice", "alice", None)),
+            ("alice", "alice", {"user_id": "default"}, ("default", None, None)),
+            ("default", "default", {}, ("default", "default", "default")),
+            ("default", "default", {"user_id": None}, (None, None, None)),
+        ],
+        ids=["named", "unverified", "different-owner", "named-default", "anonymous"],
     )
-    def test_stream_cleanup_uses_entry_identity(self, offline_client, monkeypatch, exit_mode, entry, options, owner):
+    def test_stream_cleanup_uses_entry_identity(self, offline_client, monkeypatch, exit_mode, entry, proof, options, expected):
         from _agent_e2e_helpers import FakeToolCallingModel
 
         from deerflow.runtime.user_context import get_authenticated_user_id, get_current_user
@@ -1754,11 +1805,13 @@ class TestClientMcpSelection:
         monkeypatch.setattr(lease, "release_sandbox_execution_lease", record_release)
         stream = client.stream("hello", **options)
         try:
-            with _stream_host(entry, entry):
+            with _stream_host(entry, proof):
                 next(stream)
             with _stream_host("other", "other"):
                 if exit_mode == "close":
                     stream.close()
+                elif exit_mode == "exhaust":
+                    list(stream)
                 else:
                     error = RuntimeError("host stopped")
                     with pytest.raises(RuntimeError) as exc:
@@ -1766,7 +1819,7 @@ class TestClientMcpSelection:
                     assert exc.value is error
         finally:
             stream.close()
-        assert cleanup == [(owner, owner, owner)]
+        assert cleanup == [expected]
 
     def test_explicit_anonymous_discovery_ignores_ambient_user(self, offline_client, discovery_session, monkeypatch):
         from deerflow.tools.mcp_metadata import get_mcp_source
