@@ -2,7 +2,6 @@ import type { AIMessage, Message, Run } from "@langchain/langgraph-sdk";
 import type { ThreadsClient } from "@langchain/langgraph-sdk/client";
 import { useStream } from "@langchain/langgraph-sdk/react";
 import {
-  CancelledError,
   focusManager,
   type QueryClient,
   type InfiniteData,
@@ -5267,15 +5266,6 @@ const TOKEN_USAGE_RECHECK_MS = 3000;
 // query error, which survives mode changes and is cleared on success.
 class LiveUsageReadError extends Error {}
 
-function failedLiveUsageRead(error: unknown) {
-  // Only the active poll deadline cancels usage with revert: false.
-  // Navigation and run handoffs revert the query without recording a failure.
-  return (
-    error instanceof LiveUsageReadError ||
-    (error instanceof CancelledError && error.revert === false)
-  );
-}
-
 export function useThreadTokenUsage(
   threadId?: string | null,
   {
@@ -5309,28 +5299,35 @@ export function useThreadTokenUsage(
     queryFn: async ({ signal }) => {
       if (!threadId) return null;
       const key = threadTokenUsageQueryKey(threadId);
-      // Opening context can replace a live read without changing isFetching.
-      // Each request owns its deadline, including a manual replacement.
-      const deadline = live
-        ? setTimeout(() => {
-            if (!signal.aborted)
-              void client.cancelQueries(
-                { queryKey: key, exact: true },
-                { revert: false },
-              );
-          }, POLLING_READ_TIMEOUT_MS)
-        : undefined;
-      const clearDeadline = () => clearTimeout(deadline);
+      // Context refresh can replace a request without an idle render. Bound
+      // each read separately, including ordinary reads that a final batch
+      // update may be waiting on after the parent run has already ended.
+      const controller = new AbortController();
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const deadline = new Promise<never>((_, reject) => {
+        timer = setTimeout(() => {
+          reject(new Error("Thread usage request timed out"));
+          controller.abort();
+        }, POLLING_READ_TIMEOUT_MS);
+      });
+      const clearDeadline = () => clearTimeout(timer);
       signal.addEventListener("abort", clearDeadline, { once: true });
       let usage: ThreadTokenUsageResponse | null;
       try {
-        usage = await fetchThreadTokenUsage(threadId, {
-          includeActive: live,
-          signal,
-        });
+        // The timeout must release the query even if a transport ignores abort.
+        usage = await Promise.race([
+          fetchThreadTokenUsage(threadId, {
+            includeActive: live,
+            signal: AbortSignal.any([signal, controller.signal]),
+          }),
+          deadline,
+        ]);
       } catch (error) {
         if (signal.aborted) throw error;
-        if (live || failedLiveUsageRead(client.getQueryState(key)?.error))
+        if (
+          live ||
+          client.getQueryState(key)?.error instanceof LiveUsageReadError
+        )
           throw new LiveUsageReadError("Live usage unavailable", {
             cause: error,
           });
@@ -5428,9 +5425,10 @@ export function useThreadTokenUsage(
   // total until a successful read, even if the stream disconnects meanwhile.
   return {
     ...query,
-    headerUsage: failedLiveUsageRead(query.error)
-      ? null
-      : threadTokenUsageToTokenUsage(query.data),
+    headerUsage:
+      query.error instanceof LiveUsageReadError
+        ? null
+        : threadTokenUsageToTokenUsage(query.data),
   };
 }
 

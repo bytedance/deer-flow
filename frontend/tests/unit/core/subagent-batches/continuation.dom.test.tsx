@@ -128,7 +128,7 @@ test("thread usage is refetched when batch items finish without a follow-up", as
   expect(invalidate.mock.calls).toHaveLength(calls);
 });
 
-test.each(["live", "idle", "error", "handoff"])(
+test.each(["live", "idle", "error", "handoff", "idle stall"])(
   "batch progress coalesces usage reads during %s",
   async (mode) => {
     const client = new QueryClient();
@@ -159,12 +159,26 @@ test.each(["live", "idle", "error", "handoff"])(
           });
         }),
     );
+    rs.useFakeTimers({
+      toFake: [
+        "Date",
+        "setTimeout",
+        "clearTimeout",
+        "setInterval",
+        "clearInterval",
+      ],
+    });
+    const advance = async (ms = 10) => {
+      await act(async () => {
+        await rs.advanceTimersByTimeAsync(ms);
+      });
+    };
     try {
       const { result, rerender } = renderHook(
         (activeRunId: string) => {
           useSubagentBatches("thread", { polling: false });
           return useThreadTokenUsage("thread", {
-            active: mode !== "idle",
+            active: !mode.startsWith("idle"),
             activeRunId,
           });
         },
@@ -181,41 +195,50 @@ test.each(["live", "idle", "error", "handoff"])(
             queryKey: subagentBatchesKey("thread"),
           });
         });
-        await waitFor(() =>
-          expect(client.getQueryData(subagentBatchesKey("thread"))).toEqual(
-            api.batches,
-          ),
+        await advance();
+        expect(client.getQueryData(subagentBatchesKey("thread"))).toEqual(
+          api.batches,
         );
       };
-      const expectHeader = async (total: number) =>
-        waitFor(() =>
-          expect(result.current.headerUsage?.totalTokens).toBe(total),
-        );
+      const expectHeader = async (total: number) => {
+        await advance();
+        expect(result.current.headerUsage?.totalTokens).toBe(total);
+      };
       reads[0]!.finish(70);
       await expectHeader(70);
       await progress(1);
-      await waitFor(() => expect(reads).toHaveLength(2));
+      expect(reads).toHaveLength(2);
       await progress(2);
       await progress(3);
       expect(reads[1]!.signal.aborted).toBe(false);
-      if (mode === "handoff") {
+      if (mode === "idle stall") {
+        await advance(44000);
+        expect(reads[1]!.signal.aborted).toBe(false);
+        await advance(1100);
+        expect(reads[1]!.signal.aborted).toBe(true);
+        reads[1]!.finish(999);
+        await expectHeader(70);
+      } else if (mode === "handoff") {
         rerender("run-b");
-        await waitFor(() => expect(reads[1]!.signal.aborted).toBe(true));
+        await advance();
+        expect(reads[1]!.signal.aborted).toBe(true);
         reads[1]!.finish(999);
         await expectHeader(70);
       } else if (mode === "error") {
         reads[1]!.finish(null);
-        await waitFor(() => expect(result.current.headerUsage).toBeNull());
+        await advance();
+        expect(result.current.headerUsage).toBeNull();
       } else {
         reads[1]!.finish(160);
         await expectHeader(160);
       }
-      await waitFor(() => expect(reads).toHaveLength(3));
+      expect(reads).toHaveLength(3);
       expect(reads[2]!.signal.aborted).toBe(false);
       reads[2]!.finish(195);
       await expectHeader(195);
       expect(reads).toHaveLength(3);
     } finally {
+      rs.useRealTimers();
       rs.unstubAllGlobals();
     }
   },
