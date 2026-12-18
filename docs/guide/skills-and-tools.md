@@ -254,6 +254,8 @@ Its optional `is_instrumental` field accepts the JSON booleans `true` and `false
 If `MINIMAX_API_KEY` is missing, the CLI prints the error to stderr, exits with status 1, and preserves any existing output file.
 
 The bundled skill-creator trigger evaluator drains CLI output through EOF, so a completed subprocess does not turn a recorded skill trigger into a false negative.
+The skill-creator optimizer requires unique query text in `--eval-set` so the same prompt cannot appear in both training and held-out scores. Use `--runs-per-query` for repeated trials.
+
 The bundled skill-creator description optimizer reads YAML frontmatter consistently with skill validation, preserving quoted strings and multiline descriptions. Its scripts require PyYAML, as does the skill package validator. Invalid skill metadata is reported on stderr with a nonzero exit status rather than a traceback.
 
 Skills are loaded progressively — only when the task needs them, not all at once. This keeps the context window lean and makes DeerFlow work well even with token-sensitive models.
