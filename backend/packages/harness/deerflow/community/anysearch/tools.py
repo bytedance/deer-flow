@@ -4,7 +4,8 @@ import asyncio
 import json
 import logging
 import os
-from collections.abc import Sequence
+from collections.abc import AsyncIterator, Sequence
+from contextlib import asynccontextmanager
 from functools import cache
 from importlib.metadata import PackageNotFoundError, version
 from typing import Annotated
@@ -119,12 +120,13 @@ def _format_error(container: str, value: object) -> _AnySearchError:
     return _AnySearchError("AnySearch returned an unexpected response format")
 
 
-async def _new_client(timeout: float | httpx.Timeout = _TIMEOUT_SECONDS) -> httpx.AsyncClient:
+@asynccontextmanager
+async def _new_client(timeout: float | httpx.Timeout = _TIMEOUT_SECONDS) -> AsyncIterator[httpx.AsyncClient]:
     # TLS setup blocks. Own the worker so cancellation cannot abandon the
     # client it eventually creates before the caller enters its context.
     construction = asyncio.create_task(asyncio.to_thread(httpx.AsyncClient, timeout=timeout))
     try:
-        return await asyncio.shield(construction)
+        client = await asyncio.shield(construction)
     except asyncio.CancelledError:
 
         async def close_after_construction() -> None:
@@ -136,6 +138,13 @@ async def _new_client(timeout: float | httpx.Timeout = _TIMEOUT_SECONDS) -> http
 
         await await_drained(close_after_construction())
         raise
+
+    try:
+        yield client
+    finally:
+        # HTTPX marks the client closed before closing each connection. Own the
+        # first close through completion so cancellation cannot abandon sockets.
+        await await_drained(client.aclose())
 
 
 async def _request(
@@ -236,7 +245,7 @@ async def web_search_tool(query: str, max_results: int | None = None, tag: str |
 
     key, configured_count, client_name = await asyncio.to_thread(_settings, "web_search")
     try:
-        async with await _new_client() as client:
+        async with _new_client() as client:
             results = await _search(client, key, client_name, query, _result_count(max_results, configured_count), tag, params)
     except _AnySearchError as exc:
         return json.dumps({"error": str(exc)}, ensure_ascii=False)
@@ -258,7 +267,7 @@ async def web_fetch_tool(url: str) -> str:
 
     key, client_name, max_chars = await asyncio.to_thread(_fetch_settings)
     try:
-        async with await _new_client(timeout=_FETCH_TIMEOUT) as client:
+        async with _new_client(timeout=_FETCH_TIMEOUT) as client:
             data = await _request(client, "POST", "/v1/extract", key, client_name, payload={"url": url})
         title = _string(data.get("title"))
         content = data.get("content")

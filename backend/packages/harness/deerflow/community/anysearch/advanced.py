@@ -15,7 +15,9 @@ _MAX_DISCOVERY_DOMAINS = 5
 
 
 class _SearchItem(_SearchArguments):
-    model_config = ConfigDict(strict=True)
+    # Strict model APIs require nullable fields to be present in nested objects.
+    # Schema metadata preserves defaults for programmatic batch callers.
+    model_config = ConfigDict(strict=True, json_schema_extra={"required": list(_SearchArguments.model_fields)})
 
     query: str = Field(min_length=1, description="Search keywords describing the information to find.")
 
@@ -151,7 +153,7 @@ async def anysearch_capabilities_tool(domains: list[str] | None = None) -> str:
     """
     key, _, client_name = await asyncio.to_thread(_settings, "anysearch_capabilities")
     try:
-        async with await _new_client() as client:
+        async with _new_client() as client:
             catalog = await _catalog(client, key, client_name, domains)
     except _AnySearchError as exc:
         return json.dumps({"error": str(exc)}, ensure_ascii=False)
@@ -173,7 +175,7 @@ async def anysearch_batch_search_tool(queries: list[dict[str, JsonValue]]) -> st
 
     key, configured_count, client_name = await asyncio.to_thread(_settings, "anysearch_batch_search")
     catalog_tasks: dict[str, asyncio.Task[list[dict]]] = {}
-    async with await _new_client() as client:
+    async with _new_client() as client:
 
         async def run(index: int, raw: dict[str, JsonValue]) -> dict[str, object]:
             try:

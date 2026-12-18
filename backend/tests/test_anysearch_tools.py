@@ -357,15 +357,30 @@ async def test_anysearch_batch_decodes_params_and_isolates_invalid_items(transpo
 
 
 @pytest.mark.parametrize("adapter", ["openai-chat", "openai-responses", "claude", "codex", "gemini"])
-async def test_anysearch_schemas_survive_configured_model_adapters(monkeypatch, adapter):
+async def test_anysearch_schemas_survive_configured_model_adapters(monkeypatch, transport, adapter):
+    from deerflow_extension_api import ExtensionData
     from jsonschema import Draft202012Validator
     from langchain_core.messages import HumanMessage
 
     from deerflow.config.app_config import AppConfig
     from deerflow.config.model_config import ModelConfig
     from deerflow.config.sandbox_config import SandboxConfig
+    from deerflow.config.tool_config import ToolConfig
+    from deerflow.extensions.registry import LoadedExtensions
     from deerflow.models.factory import create_chat_model
     from deerflow.models.openai_codex_provider import CodexChatModel
+    from deerflow.tools.tools import get_available_tools
+
+    def assert_strict_objects(node):
+        if isinstance(node, dict):
+            if node.get("type") == "object":
+                assert set(node.get("required", [])) == set(node.get("properties", {}))
+                assert node.get("additionalProperties") is False
+            for value in node.values():
+                assert_strict_objects(value)
+        elif isinstance(node, list):
+            for value in node:
+                assert_strict_objects(value)
 
     # Build the actual configured adapters with synthetic credentials. Codex
     # must never consult a developer's CLI credential file during this test.
@@ -378,9 +393,19 @@ async def test_anysearch_schemas_survive_configured_model_adapters(monkeypatch, 
         "gemini": ("langchain_google_genai:ChatGoogleGenerativeAI", {"model": "gemini-2.5-flash", "google_api_key": "unused-offline", "vertexai": False}),
     }
     use, fields = profiles[adapter]
-    config = AppConfig(models=[ModelConfig(name="offline", use=use, **fields)], sandbox=SandboxConfig(use="deerflow.sandbox.local:LocalSandboxProvider"))
+    tool_uses = {
+        "web_search": "deerflow.community.anysearch.tools:web_search_tool",
+        "anysearch_batch_search": "deerflow.community.anysearch.advanced:anysearch_batch_search_tool",
+    }
+    config = AppConfig(
+        models=[ModelConfig(name="offline", use=use, **fields)],
+        sandbox=SandboxConfig(use="deerflow.sandbox.local:LocalSandboxProvider"),
+        tools=[ToolConfig(name=name, group="web", use=tool_use) for name, tool_use in tool_uses.items()],
+    )
     model = create_chat_model(app_config=config, attach_tracing=False)
-    selected = [anysearch.web_search_tool, advanced.anysearch_batch_search_tool]
+    available = get_available_tools(groups=["web"], include_mcp=False, app_config=config, extensions=LoadedExtensions(ExtensionData("test")))
+    selected = [tool for tool in available if tool.name in tool_uses]
+    assert {tool.name for tool in selected} == set(tool_uses)
     # Exercise strict conversion as well as the ordinary native Gemini/Codex
     # bindings; a free-form object silently becomes an empty object in strict mode.
     binding = model.bind_tools(selected, **({"strict": True} if adapter in {"openai-chat", "openai-responses", "claude"} else {}))
@@ -400,6 +425,12 @@ async def test_anysearch_schemas_survive_configured_model_adapters(monkeypatch, 
             declarations = binding.kwargs["tools"]
         functions = [entry.get("function", entry) for entry in declarations]
         schemas = {entry["name"]: entry.get("parameters", entry.get("input_schema")) for entry in functions}
+        if adapter.startswith("openai"):
+            assert all(function["strict"] is True for function in functions)
+            for schema in schemas.values():
+                # Generic JSON Schema validation does not enforce the model
+                # API's recursive strict-mode object constraints.
+                assert_strict_objects(schema)
         search = schemas["web_search"]
         item = schemas["anysearch_batch_search"]["properties"]["queries"]["items"]
         for schema in (search, item):
@@ -407,9 +438,21 @@ async def test_anysearch_schemas_survive_configured_model_adapters(monkeypatch, 
         valid = {"query": "Example", "max_results": None, "tag": "synthetic.notes", "params": '{"topic":"maths","region":""}'}
         Draft202012Validator(search).validate(valid)
         Draft202012Validator(schemas["anysearch_batch_search"]).validate({"queries": [valid]})
+        nullable = {"query": "Example", "max_results": None, "tag": None, "params": None}
+        Draft202012Validator(search).validate(nullable)
+        Draft202012Validator(schemas["anysearch_batch_search"]).validate({"queries": [nullable]})
         assert list(Draft202012Validator(schemas["anysearch_batch_search"]).iter_errors({"queries": [{}]}))
     assert set(item["properties"]) == {"query", "max_results", "tag", "params"}
     assert "query" in item["required"]
+
+    # Requiring nullable fields in the model schema must not remove runtime
+    # defaults or move item validation ahead of the batch's error boundary.
+    calls = transport(lambda request: httpx.Response(200, json={"code": 0, "data": {"results": []}}))
+    batch = next(tool for tool in selected if tool.name == "anysearch_batch_search")
+    result = json.loads(await batch.ainvoke({"queries": [{"query": "defaults"}, {"query": None}]}))
+    assert result == [{"index": 0, "query": "defaults", "results": []}, {"index": 1, "error": "Invalid AnySearch query object"}]
+    assert len(calls) == 1
+    assert json.loads(calls[0].content) == {"query": "defaults", "max_results": 3}
 
 
 @pytest.mark.parametrize(
@@ -623,3 +666,108 @@ async def test_anysearch_generated_config_invokes_all_full_tools(transport, monk
     assert json.loads(search_requests[0].content)["tag"] == tag
     assert len(calls) == 5
     assert all(request.headers["Authorization"] == "Bearer synthetic-config-token" for request in calls)
+
+
+@pytest.mark.parametrize("operation", ["search", "fetch", "capabilities", "batch", "batch-pending"])
+async def test_anysearch_drains_client_teardown_before_delivering_cancellation(operation, monkeypatch):
+    loop = asyncio.get_running_loop()
+    close_started = asyncio.Event()
+    release_close = asyncio.Event()
+    close_finished = asyncio.Event()
+    close_cancelled = asyncio.Event()
+    requests_started = asyncio.Event()
+    responses_finished = asyncio.Event()
+    release_request = asyncio.Event()
+    request_cancelled = asyncio.Event()
+    requests = []
+    responses = []
+    clients = []
+    completion_after_close = []
+    batch = operation.startswith("batch")
+    expected_requests = 3 if batch else 1
+    expected_responses = 2 if operation == "batch-pending" else expected_requests
+
+    async def respond(request):
+        query = json.loads(request.content).get("query") if request.method == "POST" else None
+        requests.append(request)
+        if len(requests) == expected_requests:
+            requests_started.set()
+        await requests_started.wait()
+        if query == "pending":
+            try:
+                await release_request.wait()
+            except asyncio.CancelledError:
+                request_cancelled.set()
+                raise
+        responses.append(request)
+        if len(responses) == expected_responses:
+            responses_finished.set()
+        data = {"results": [], "domains": [], "content": "Public text"}
+        return httpx.Response(200, json={"code": 0, "data": data})
+
+    class GatedTransport(httpx.MockTransport):
+        async def aclose(self):
+            assert asyncio.get_running_loop() is loop, "client teardown must stay on the event loop"
+            close_started.set()
+            try:
+                await release_close.wait()
+            except asyncio.CancelledError:
+                close_cancelled.set()
+                raise
+            await super().aclose()
+            close_finished.set()
+
+    network = GatedTransport(respond)
+
+    def construct(**kwargs):
+        client = httpx.AsyncClient(transport=network, trust_env=False, **kwargs)
+        clients.append(client)
+        return client
+
+    monkeypatch.setattr(
+        anysearch,
+        "httpx",
+        SimpleNamespace(AsyncClient=construct, HTTPStatusError=httpx.HTTPStatusError, TimeoutException=httpx.TimeoutException, RequestError=httpx.RequestError),
+    )
+    if batch:
+        queries = ["first", "second", "pending" if operation == "batch-pending" else "third"]
+        tool, args = advanced.anysearch_batch_search_tool, {"queries": [{"query": query} for query in queries]}
+    elif operation == "fetch":
+        tool, args = anysearch.web_fetch_tool, {"url": "https://example.com"}
+    elif operation == "capabilities":
+        tool, args = advanced.anysearch_capabilities_tool, {}
+    else:
+        tool, args = anysearch.web_search_tool, {"query": "first"}
+    pending = asyncio.create_task(tool.ainvoke(args))
+    pending.add_done_callback(lambda _: completion_after_close.append(close_finished.is_set()))
+    try:
+        await asyncio.wait_for(responses_finished.wait(), timeout=10)
+        if operation == "batch-pending":
+            assert pending.cancel(), "the pending request must receive cancellation"
+        await asyncio.wait_for(close_started.wait(), timeout=10)
+        if operation == "batch-pending":
+            assert request_cancelled.is_set(), "request cancellation must reach the transport"
+        for _ in range(2):
+            assert pending.cancel(), "teardown must still own the unfinished transport"
+            delivered = asyncio.Event()
+            loop.call_soon(delivered.set)
+            await delivered.wait()  # Let the cancellation reach its current await.
+            assert not close_cancelled.is_set(), "cancellation interrupted transport cleanup"
+            assert not pending.done(), "the tool finished before its transport closed"
+        release_close.set()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(pending, timeout=10)
+        assert close_finished.is_set()
+        assert completion_after_close == [True]
+        assert len(requests) == expected_requests
+        assert len(responses) == expected_responses
+        assert len(clients) == 1
+        assert clients[0].is_closed
+    finally:
+        release_request.set()
+        release_close.set()
+        pending.cancel()
+        await asyncio.gather(pending, return_exceptions=True)
+        await network.aclose()
+        for client in clients:
+            await client.aclose()
