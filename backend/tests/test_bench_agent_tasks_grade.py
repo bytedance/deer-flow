@@ -1003,6 +1003,63 @@ def test_grade_summary_counts_verdicts_and_preserves_the_grade_file(tmp_path: Pa
     assert (out / GRADES_FILE).read_bytes() == original
 
 
+def test_grade_summary_distinguishes_execution_from_a_shared_failed_check_and_pair_coverage(tmp_path: Path):
+    import shlex
+
+    from scripts.benchmark.agent_tasks.cli.presentation import report, run_summary
+    from scripts.benchmark.agent_tasks.cli.presentation.grade import render_grade
+    from scripts.benchmark.agent_tasks.cli.presentation.locations import Locations
+    from scripts.benchmark.agent_tasks.core.summary import summarize_run
+
+    where = Locations(root=tmp_path / "author's archive", design_id="a" * 32, grade_id="b" * 32, report_id="c" * 32)
+    checks = [{"id": event.replace(".", "-"), "kind": "event", "type": event} for event in ("run.start", "llm.ai.response", "run.terminal")]
+    checks.append({"id": "query-template", "kind": "delivered", "path": "outputs/query.sql"})
+    task = _make_task_dir(tmp_path / "tasks", "synthetic-query", checks=checks)
+    synthetic.write_plan(where.run, [task])
+    records = []
+    for arm in ("control", "treatment"):
+        trial = synthetic.write_trial(where.run, task_id=task.id, arm=arm, events=synthetic.delivery_events("PRIVATE-REQUEST", []))
+        records.append(TrialBundle(trial).record)
+    run = run_summary.render_summary(summarize_run(where.run, records), 25.0, False, where=where)
+    _, summary = grade_module.grade_with_summary(where.run, destination=where.grade)
+    grade = render_grade(summary, False, where=where)
+    result = build_report(where.run, grade_dir=where.grade, destination=where.report)
+    comparison = report.render_summary(result, where.run, None, None, where=where)
+    assert "2/2 trials recorded" in run and "2 matched" in run and "own plan" in run
+    assert shlex.split(run.splitlines()[-1])[-4:] == ["grade", str(where.run), "--archive", str(where.root)]
+    assert "0 passed  |  2 failed  |  0 unscored" in grade and "6/8 passed" in grade
+    assert "Staged with the plan" in grade and "failed in both arms" in grade
+    assert "synthetic-query  |  query-template" in grade and str(where.grades_file) in grade
+    assert shlex.split(grade.splitlines()[-1])[-6:] == ["report", str(where.run), "--archive", str(where.root), "--grade-id", where.grade_id]
+    assert "1/1 pairs included" in comparison and "1/1 included pairs with complete usage" in comparison
+    assert "1 both failed" in comparison and "exploratory only" in _flat(comparison)
+    assert str(where.report_json) in comparison and str(where.report_markdown) in comparison
+    assert str(where.grades_file) in comparison and "Next" not in comparison
+    assert "PRIVATE-REQUEST" not in run + grade + comparison
+
+
+def test_grade_summary_does_not_combine_check_names_across_tasks_or_unscored_trials(tmp_path: Path):
+    from scripts.benchmark.agent_tasks.cli.presentation.grade import render_grade
+
+    tasks = [_make_task_dir(tmp_path / "tasks", name, checks=[{"id": "delivery", "kind": "delivered", "path": "outputs/a.txt"}]) for name in ("one", "two")]
+    out = tmp_path / "run"
+    synthetic.write_plan(out, tasks)
+    for task, arm in zip(tasks, ("control", "treatment"), strict=True):
+        synthetic.write_trial(out, task_id=task.id, arm=arm, events=synthetic.delivery_events("go", []))
+    _, summary = grade_module.grade_with_summary(out)
+    assert summary.failed == 2 and "failed in both arms" not in render_grade(summary, True)
+
+    first, second = _sealed_docker_pair(tmp_path / "docker")
+    receipt = second / ENVIRONMENT_FILE
+    write_json(receipt, read_json(receipt) | {"network_id": read_json(first / ENVIRONMENT_FILE)["network_id"]})
+    seal_trial(tmp_path / "docker", second)
+    _, summary = grade_module.grade_with_summary(tmp_path / "docker")
+    for verbose in (False, True):
+        text = render_grade(summary, verbose)
+        assert "2 unscored" in text and "environment_reused" in text and ENVIRONMENT_FILE in text
+        assert "failed in both arms" not in text
+
+
 @pytest.mark.parametrize("task_id,arm,rep", [(None, "extra", 1), (None, "control", 2), ("other", "control", 1)])
 def test_grade_extra_directory_cannot_hide_a_missing_trial(tmp_path: Path, capsys: pytest.CaptureFixture[str], task_id: str | None, arm: str, rep: int):
     synthetic.write_plan(tmp_path, load_tasks([SALES]), trials=1)
@@ -1313,11 +1370,11 @@ def broken(ctx):
         output = capsys.readouterr().out
         assert "END" not in output and "custom" in output and "broken" in output
         if mode == ["--verbose"]:
-            assert "python" in output and "bad?probe" in output
+            assert "python" in output and "bad?probe" in output and "Grader text" in output
             detail = output.split("Detail  ", 1)[1].splitlines()[0]
             assert detail == "wrong?value".ljust(157, "x") + "..."
         else:
-            assert "wrong?value" not in output and "bad?probe" not in output and "x" * 100 not in output
+            assert "wrong?value" not in output and "bad?probe" not in output and "x" * 100 not in output and "Grader text" not in output
         if mode == ["--json"]:
             (grade,) = read_grades(tmp_path)
             assert grade.triage == "eval_error" and [c.passed for c in grade.checks] == [True, False, False]

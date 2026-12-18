@@ -8,7 +8,6 @@ trial, and the summary adds none.
 
 import math
 import re
-import shlex
 import textwrap
 from collections import Counter
 from pathlib import Path
@@ -241,7 +240,7 @@ def _coverage(paired: dict[str, Any]) -> str:
         f"{planned if planned is not None else NOT_AVAILABLE} planned",
         f"{paired.get('pairs_with_trials', 0)} {observed}",
         f"{paired['pairs']} included",
-        f"{paired['cost_pairs']} for cost",
+        f"{paired['cost_pairs']}/{paired['pairs']} included pairs with complete usage" if paired["pairs"] else "0 for cost",
     ]
     return "  |  ".join(parts) + ("  (no plan)" if planned is None else "")
 
@@ -331,7 +330,11 @@ def render_summary(report: dict[str, Any], out: Path, spec: ExperimentSpec | Non
     if verbose:
         lines += _verbose(out, report)
     lines += _notes(report, mode)
-    lines += ["", fields([("Markdown", str(where.report_markdown or out / REPORT_MD_FILE)), ("JSON", str(where.report_json or out / REPORT_JSON_FILE))])]
+    files = []
+    if where.archived and where.grades_file:
+        files.append(("Grades", str(where.grades_file)))
+    files.extend([("Markdown", str(where.report_markdown or out / REPORT_MD_FILE)), ("JSON", str(where.report_json or out / REPORT_JSON_FILE))])
+    lines += ["", fields(files)]
     not_graded = sum(info.get("by_reason", {}).get("not_graded", 0) for info in (paired.get("excluded_trials_by_arm") or {}).values())
     if not_graded:
         lines += ["", f"{not_graded} trial(s) have evidence that is not graded."]
@@ -339,5 +342,6 @@ def render_summary(report: dict[str, Any], out: Path, spec: ExperimentSpec | Non
             lines.append(next_command(command))
     elif not verbose and not where.archived:
         # In an archive a second report is a new version, not a wider view of this one.
-        lines += ["", next_command(f"report {shlex.quote(str(out))} --verbose")]
+        if command := where.report_command():
+            lines += ["", next_command(f"{command} --verbose")]
     return "\n".join(lines)
