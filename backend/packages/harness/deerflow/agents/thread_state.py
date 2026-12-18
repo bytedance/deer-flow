@@ -211,8 +211,8 @@ _DELEGATION_LEDGER_MAX_ENTRIES = 50
 class DelegationEntry(TypedDict):
     id: str
     run_id: NotRequired[str | None]
-    description: str
-    subagent_type: str
+    description: NotRequired[str]
+    subagent_type: NotRequired[str]
     status: str
     result_brief: NotRequired[str]
     result_sha256: NotRequired[str]

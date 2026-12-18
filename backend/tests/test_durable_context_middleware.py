@@ -1260,7 +1260,14 @@ class TestSkillContextInjection:
 class TestDurableContextInjection:
     @pytest.mark.parametrize(
         "legacy_fields",
-        [pytest.param({}, id="minimal"), pytest.param({"result_brief": 42}, id="non-text-result-brief")],
+        [
+            pytest.param({}, id="minimal"),
+            pytest.param({"description": None, "subagent_type": None}, id="null"),
+            pytest.param({"description": "", "subagent_type": ""}, id="empty"),
+            pytest.param({"description": "  ", "subagent_type": "\t"}, id="whitespace"),
+            pytest.param({"description": 42, "subagent_type": ["general"]}, id="non-text"),
+            pytest.param({"result_brief": 42}, id="non-text-result-brief"),
+        ],
     )
     def test_message_only_turn_renders_minimal_legacy_checkpoint_delegation(self, legacy_fields):
         model = RecordingFakeModel(responses=[AIMessage(content="ok")])
@@ -1273,7 +1280,7 @@ class TestDurableContextInjection:
 
         assert agent.get_state(config).values["delegations"] == [legacy]
         data = next(message.content for message in model.received[-1] if message.additional_kwargs.get("durable_context_data"))
-        assert "- [completed]" in data
+        assert "- [completed] Delegated task (via unknown sub-agent" in data
         assert " -> " not in data
 
     def test_message_only_turn_skips_malformed_checkpoint_delegations(self):
