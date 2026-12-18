@@ -21,9 +21,9 @@ hashes must be, in order, contents of journal messages written before its
 pass, or of its own run's requests. Across all records a journal message is
 named once at most, and never while the state still holds it. This confirms
 that each source is a message the conversation lost. It cannot confirm which
-pass removed a message when something else removed messages too. The kept
-count and the transform fields have no second source and are the observer's
-report.
+pass removed a message when a trial has several compactions, or when something
+else removed messages too. The kept count and the transform fields have no
+second source and are the observer's report.
 The trial worker uses the result to write the manifest entry, and offline
 verification derives it again from the sealed files, so a manifest cannot
 claim more than its own trial supports.
@@ -188,6 +188,7 @@ def reconcile_compactions(records: Sequence[ObservationRecord], sources: Compact
             reasons.append(f"record {index} names sources that are not, in order, messages the run journal holds before its pass")
         named.update(facts.source_content_hashes)
     # A removed message is gone from the state, and one journal message is removed once.
+    # A state message the journal never recorded counts too, so its twin among the sources is unconfirmed.
     held, remaining = Counter(sources.message_hashes), Counter(sources.remaining_hashes)
     surplus = sum(max(0, count + remaining[digest] - held[digest]) for digest, count in named.items() if held[digest])
     if surplus:

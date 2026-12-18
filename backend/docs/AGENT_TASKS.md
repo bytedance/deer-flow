@@ -364,12 +364,14 @@ expected count.
   the host's report through the observer, and only the task's check compares
   them with its expectation.
 - The source check confirms that each source is a message the conversation
-  lost. It cannot say which pass removed it when something else removed
-  messages too.
+  lost. It cannot say which pass removed a message when a trial has several
+  compactions, or when something else removed messages too.
 - A source that the journal does not hold with the same content cannot be
   confirmed and leaves the entry partial. An injected reminder is one, and so
   is a user message that carried uploads: the state holds it with a preamble
   and the journal holds the original text. No committed task has such a turn.
+  The entry is also partial when the stored state holds another message with
+  the content of a removed one and the journal never recorded that message.
 - With several compactions in one trial, only the last output hash has a
   second source.
 - Redaction that changes `summary_text` or a journal entry breaks the
