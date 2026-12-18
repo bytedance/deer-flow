@@ -643,6 +643,7 @@ def test_flush_sync_drains_items_arriving_during_shutdown_flush() -> None:
 def test_flush_sync_enforces_timeout_without_false_positive_on_followup() -> None:
     """flush_sync must loop to drain a follow-up item but still honor the hard
     timeout instead of reporting success while that item is still in flight."""
+    item1_done = threading.Event()
     item2_started = threading.Event()
     release_item2 = threading.Event()
     mock_updater = MagicMock()
@@ -651,6 +652,7 @@ def test_flush_sync_enforces_timeout_without_false_positive_on_followup() -> Non
     def _update_memory(*, thread_id: str, **_kwargs) -> bool:
         if thread_id == "thread-1":
             queue.add(thread_id="thread-2", messages=["slow-followup"])
+            item1_done.set()
             return True
         if thread_id == "thread-2":
             item2_started.set()
@@ -661,13 +663,39 @@ def test_flush_sync_enforces_timeout_without_false_positive_on_followup() -> Non
     mock_updater.update_memory.side_effect = _update_memory
     queue._items = [ConversationContext(thread_id="thread-1", messages=["conversation"], agent_name="lead_agent")]
 
+    timeout = 5.0
+    start_now = 100.0
+    deadline = start_now + timeout
+    spawned: list[threading.Thread] = []
+    real_thread = threading.Thread
+
+    class _HookedThread(real_thread):
+        def start(self) -> None:
+            # Decide before spawning: worker-1 can finish item-1 and set
+            # item1_done before this frame resumes on another core.
+            is_followup = self.name == "memory-shutdown-flush" and item1_done.is_set()
+            super().start()
+            spawned.append(self)
+            if is_followup:
+                # Park the follow-up drain until item-2 is actually in flight,
+                # then expire the deadline so done.wait(0.0) returns immediately.
+                assert item2_started.wait(timeout=5.0)
+                clock.return_value = deadline + 1.0
+
     try:
-        completed = queue.flush_sync(timeout=0.15)
+        with (
+            patch(_QUEUE_MODULE + ".time.monotonic", return_value=start_now) as clock,
+            patch(_QUEUE_MODULE + ".threading.Thread", _HookedThread),
+        ):
+            completed = queue.flush_sync(timeout=timeout)
         assert item2_started.is_set() is True
         assert completed is False
     finally:
         release_item2.set()
-        queue.flush_sync(timeout=2.0)
+        queue.flush_sync(timeout=timeout)
+        for worker in spawned:
+            worker.join(timeout=5.0)
+        queue.clear()
 
 
 def test_add_nowait_and_flush_nowait_defer_without_spawning_timer_while_processing() -> None:
