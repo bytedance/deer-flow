@@ -106,22 +106,28 @@ class OIDCService:
         # Built on first use: constructing httpx.AsyncClient loads the CA
         # bundle synchronously, so it must not run on the Gateway event loop.
         self._http: httpx.AsyncClient | None = None
+        self._http_lock = asyncio.Lock()
         self._closed = False
 
     async def _get_http(self) -> httpx.AsyncClient:
         """Return the HTTP client, loading TLS trust off the event loop once."""
         client = self._http
-        if client is None:
+        if client is not None:
+            return client
+        async with self._http_lock:
+            client = self._http
+            if client is not None:
+                return client
             if self._closed:
                 raise RuntimeError("OIDCService is closed")
             verify = await asyncio.to_thread(httpx.create_ssl_context)
-            client = self._http
-            if client is None:
-                if self._closed:
-                    raise RuntimeError("OIDCService is closed")
-                client = httpx.AsyncClient(timeout=httpx.Timeout(15.0), verify=verify)
-                self._http = client
-        return client
+            # close() can run while the worker loads TLS trust; never publish a
+            # client after the service has been closed.
+            if self._closed:
+                raise RuntimeError("OIDCService is closed")
+            client = httpx.AsyncClient(timeout=httpx.Timeout(15.0), verify=verify)
+            self._http = client
+            return client
 
     async def close(self) -> None:
         """Close the underlying HTTP client."""
