@@ -738,13 +738,15 @@ def test_bound_batch_tools_expose_a_sync_invocation_path(monkeypatch) -> None:
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("parent_skills", "subagent_skills", "expected_skills"),
+    ("parent_skills", "subagent_skills", "restricted_thread", "expected_skills"),
     [
-        (["safe-skill"], None, ["safe-skill"]),
-        (None, None, None),
-        (["safe-skill"], [], []),
-        (["safe-skill"], ["safe-skill", "other-skill"], ["safe-skill", "other-skill"]),
-        ([], ["specialist-skill"], ["specialist-skill"]),
+        (["safe-skill"], None, False, ["safe-skill"]),
+        (None, None, False, None),
+        (["safe-skill"], [], False, []),
+        (["safe-skill"], ["safe-skill", "other-skill"], False, ["safe-skill", "other-skill"]),
+        ([], ["specialist-skill"], False, ["specialist-skill"]),
+        (["safe-skill"], ["safe-skill", "other-skill"], True, ["safe-skill"]),
+        ([], ["specialist-skill"], True, []),
     ],
     ids=[
         "unset-inherits-restricted-parent",
@@ -752,12 +754,15 @@ def test_bound_batch_tools_expose_a_sync_invocation_path(monkeypatch) -> None:
         "explicit-empty-disables",
         "explicit-widens-beyond-parent",
         "empty-parent-specialist-subagent",
+        "thread-scope-narrows-explicit-skills",
+        "empty-thread-scope-disables-specialist-skills",
     ],
 )
 async def test_batch_task_resolves_subagent_skills_tri_state(
     monkeypatch,
     parent_skills,
     subagent_skills,
+    restricted_thread,
     expected_skills,
 ) -> None:
     submitter = _explicit_submitter()
@@ -779,6 +784,8 @@ async def test_batch_task_resolves_subagent_skills_tri_state(
 
     tool_call_id = "call-skills"
     runtime = _runtime(call_id=tool_call_id)
+    if restricted_thread:
+        runtime.config["metadata"].update(thread_restricts_skills=True, mcp_plugins=[])
     if parent_skills is not None:
         runtime.config["metadata"]["available_skills"] = parent_skills
     else:
@@ -795,6 +802,8 @@ async def test_batch_task_resolves_subagent_skills_tri_state(
     assert _message(command).status == "success"
     request = submitter.submit.await_args.args[0]
     assert request.execution_spec["subagent_config"]["skills"] == expected_skills
+    if restricted_thread:
+        assert request.execution_spec["mcp_plugins"] == []
 
 
 def _revision():

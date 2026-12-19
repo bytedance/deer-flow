@@ -9,6 +9,8 @@ import threading
 
 from langchain_core.tools import ToolException
 
+from deerflow.capabilities.runtime import combined_mcp_config, selected_mcp_server_names
+from deerflow.config.extensions_config import ExtensionsConfig
 from deerflow.mcp.personal_access import require_personal_mcp_access
 from deerflow.mcp.user_config import PersonalMcpConfigSnapshot, load_user_mcp_config, load_user_mcp_config_if_changed
 from deerflow.runtime.user_context import resolve_runtime_user_id
@@ -56,14 +58,14 @@ def _guard(tool, owner: str, server_name: str):
     return tool.model_copy(update={"coroutine": invoke, "func": make_sync_tool_wrapper(invoke, tool.name)})
 
 
-async def _load(owner: str, config):
+async def _load(owner: str, config: ExtensionsConfig):
     from deerflow.mcp.tools import get_mcp_tools
 
     tools = await get_mcp_tools(config, personal_user_id=owner)
     return [_guard(tool, owner, source["server_name"]) for tool in tools if (source := get_mcp_source(tool))]
 
 
-def get_user_mcp_tools():
+def get_user_mcp_tools(*, mcp_plugins: list[str] | None = None, deployment: ExtensionsConfig | None = None):
     """Discover from one literal snapshot, with an ownership check on every call.
 
     Deliberately keep personal discovery out of the deployment's singleton
@@ -71,7 +73,14 @@ def get_user_mcp_tools():
     """
     owner = resolve_runtime_user_id(None)
     config = load_user_mcp_config(owner)
-    if not config.get_enabled_mcp_servers():
+    discovery_config = config
+    if mcp_plugins is not None:
+        deployment_servers = deployment.mcp_servers if deployment is not None else {}
+        combined = combined_mcp_config(deployment, config) if deployment is not None else config
+        selected = selected_mcp_server_names(mcp_plugins, combined)
+        personal = {name: server for name, server in config.mcp_servers.items() if name in selected and name not in deployment_servers}
+        discovery_config = config.model_copy(update={"mcp_servers": personal})
+    if not discovery_config.get_enabled_mcp_servers():
         return [], config
-    tools = make_sync_tool_wrapper(_load, "personal MCP discovery")(owner, config)
+    tools = make_sync_tool_wrapper(_load, "personal MCP discovery")(owner, discovery_config)
     return tools, config

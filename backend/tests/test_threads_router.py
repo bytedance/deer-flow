@@ -2,6 +2,7 @@ import asyncio
 import logging
 import re
 import threading
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -5584,6 +5585,103 @@ def _archive_project(app: FastAPI, project_id: str, *, user_id: str = "user-a") 
 def _close_sql_engine_after_test():
     yield
     anyio.run(close_engine)
+
+
+def test_thread_capability_scope_round_trip_and_concurrent_updates(tmp_path, monkeypatch):
+    from app.gateway.routers import skills
+    from deerflow.capabilities.runtime import installation_id
+    from deerflow.capabilities.thread_scope import THREAD_SCOPE_METADATA_KEYS
+    from deerflow.config.extensions_config import ExtensionsConfig
+
+    config = ExtensionsConfig.model_validate({"mcpServers": {"reporting": {"enabled": True}, "disabled": {"enabled": False}}})
+    monkeypatch.setattr(ExtensionsConfig, "from_file", lambda: config)
+    monkeypatch.setattr("deerflow.mcp.user_config.load_user_mcp_config", lambda _: ExtensionsConfig())
+    monkeypatch.setattr(threads, "get_config", lambda: SimpleNamespace(authorization=SimpleNamespace(fail_closed=True)))
+    monkeypatch.setattr(skills, "_load_user_skills", lambda _config: [SimpleNamespace(name="research", enabled=True)])
+    monkeypatch.setattr(skills, "_skill_to_response", lambda skill: skills.SkillResponse(name=skill.name, description="", category="public", enabled=skill.enabled))
+
+    app = _build_project_threads_app(tmp_path)
+    mcp_id = installation_id("reporting", {})
+    forged_metadata = dict.fromkeys(THREAD_SCOPE_METADATA_KEYS, ["forged"])
+    with TestClient(app) as client:
+        created = client.post(
+            "/api/threads",
+            json={
+                "thread_id": "scoped",
+                "metadata": forged_metadata,
+                "capability_scope": {"skills": ["research", "research"], "mcp_servers": []},
+            },
+        )
+        assert created.status_code == 200, created.text
+        assert created.json()["capability_scope"] == {"skills": ["research"], "mcp_servers": []}
+        assert not THREAD_SCOPE_METADATA_KEYS.intersection(created.json()["metadata"])
+
+        url = "/api/threads/scoped"
+        assert client.patch(url, json={"capability_scope": {"skills": ["private"]}}).status_code == 422
+        assert client.patch(url, json={"capability_scope": {"mcp_servers": [installation_id("disabled", {})]}}).status_code == 422
+        assert client.patch(url, json={"capability_scope": {"skills": []}}, headers={"x-test-user": "another-user"}).status_code == 404
+        assert client.get(url).json()["capability_scope"] == created.json()["capability_scope"]
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            start = threading.Barrier(2)
+
+            def patch_scope(scope):
+                start.wait(timeout=5)
+                return client.patch(url, json={"capability_scope": scope, "metadata": forged_metadata})
+
+            skill_request = pool.submit(patch_scope, {"skills": []})
+            mcp_request = pool.submit(patch_scope, {"mcp_servers": [mcp_id]})
+            for response in (skill_request.result(), mcp_request.result()):
+                assert response.status_code == 200, response.text
+
+        reopened = client.get(url).json()
+        assert reopened["capability_scope"] == {"skills": [], "mcp_servers": [mcp_id]}
+        assert reopened["updated_at"] == created.json()["updated_at"]
+        assert not THREAD_SCOPE_METADATA_KEYS.intersection(reopened["metadata"])
+        reset = client.patch(url, json={"capability_scope": {"skills": None}})
+        assert reset.json()["capability_scope"] == {"skills": None, "mcp_servers": [mcp_id]}
+
+
+def test_thread_scope_config_validation_keeps_details_out_of_logs(monkeypatch, caplog):
+    from deerflow.config.extensions_config import ExtensionsConfig
+
+    def unavailable_config():
+        raise RuntimeError("configuration-detail-fixture")
+
+    monkeypatch.setattr(ExtensionsConfig, "from_file", unavailable_config)
+    app, _store, _checkpointer = _build_thread_app()
+    with TestClient(app) as client:
+        response = client.post("/api/threads", json={"capability_scope": {"mcp_servers": ["fixture-id"]}})
+
+    assert response.status_code == 500
+    assert response.json() == {"detail": "Failed to validate thread capability scope"}
+    event = next(record for record in caplog.records if record.name == threads.logger.name and "Failed to validate thread capability scope" in record.message)
+    assert event.exc_info is None
+    assert "configuration-detail-fixture" not in caplog.text
+
+
+def test_branch_copies_thread_capability_scope_and_can_change_it_independently():
+    app, _, checkpointer = _build_thread_app()
+    with TestClient(app) as client:
+        base = "/api/threads/source"
+        assert client.post("/api/threads", json={"thread_id": "source"}).status_code == 200
+        assert client.get(base).json()["capability_scope"] == {"skills": None, "mcp_servers": None}
+        _seed_branchable_thread(app, "source")
+        # Select after the target turn was written. The setting belongs to the
+        # current thread, so branching historical messages still copies it.
+        assert client.patch(base, json={"capability_scope": {"skills": [], "mcp_servers": []}}).status_code == 200
+        branch = client.post(f"{base}/branches", json={"message_id": "ai-1"})
+        assert branch.status_code == 200, branch.text
+        thread_id = branch.json()["thread_id"]
+        url = f"/api/threads/{thread_id}"
+        assert client.get(url).json()["capability_scope"] == {"skills": [], "mcp_servers": []}
+        checkpoint = asyncio.run(checkpointer.aget_tuple({"configurable": {"thread_id": thread_id, "checkpoint_ns": ""}}))
+        from deerflow.capabilities.thread_scope import THREAD_SCOPE_METADATA_KEYS
+
+        assert not THREAD_SCOPE_METADATA_KEYS.intersection(checkpoint.metadata)
+        assert client.patch(url, json={"capability_scope": {"mcp_servers": None}}).status_code == 200
+        assert client.get(url).json()["capability_scope"] == {"skills": [], "mcp_servers": None}
+        assert client.get(base).json()["capability_scope"] == {"skills": [], "mcp_servers": []}
 
 
 def test_create_thread_with_project_assigns(tmp_path):

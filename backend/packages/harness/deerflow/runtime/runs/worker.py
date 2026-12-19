@@ -44,6 +44,7 @@ from langgraph.types import Command, Overwrite, StateSnapshot
 from deerflow.agents.goal_state import GoalEvaluation, GoalState
 from deerflow.agents.interaction_policy import RunInteractionPolicy, resolve_run_interaction_policy
 from deerflow.agents.middlewares.input_sanitization_middleware import neutralize_untrusted_tags
+from deerflow.capabilities.thread_scope import CHECKPOINT_SCOPE_METADATA_KEY, THREAD_SCOPE_CONTEXT_KEY, ThreadCapabilityScope
 from deerflow.config.app_config import AppConfig, get_app_config
 from deerflow.config.database_config import CheckpointChannelMode
 from deerflow.constants import CONVERSATION_READER_CONTEXT_KEY, DELIVERY_PRESENTATION_TOOL_NAMES, TOOL_RESULTS_DIRNAME
@@ -710,6 +711,7 @@ _SERVER_OWNED_RUNTIME_CONTEXT_KEYS: Final[frozenset[str]] = (
             # admission (spec §7.1); a caller-supplied value in
             # ``config['context']`` must never be merged (§12).
             PROJECT_CONTEXT_KEY,
+            THREAD_SCOPE_CONTEXT_KEY,
             KNOWLEDGE_SCOPE_RUNTIME_KEY,
         }
     )
@@ -847,6 +849,7 @@ def _install_runtime_context(config: dict, runtime_context: dict[str, Any]) -> N
         configurable.pop(AGENT_RUNS_CONTEXT_KEY, None)
         configurable.pop(AGENT_AUTH_CONTEXT_KEY, None)
         configurable.pop(MCP_BROWSER_USER_CONTEXT_KEY, None)
+        configurable.pop(THREAD_SCOPE_CONTEXT_KEY, None)
     existing_context = config.get("context")
     if isinstance(existing_context, dict):
         existing_context.setdefault("thread_id", runtime_context["thread_id"])
@@ -1166,6 +1169,7 @@ async def run_agent(
     interrupt_before: list[str] | Literal["*"] | None = None,
     interrupt_after: list[str] | Literal["*"] | None = None,
     knowledge_scope: dict[str, Any] | None = None,
+    thread_capability_scope: ThreadCapabilityScope | None = None,
 ) -> None:
     """Execute an agent in the background, publishing events to *bridge*."""
 
@@ -1570,6 +1574,15 @@ async def run_agent(
             checkpoint_metadata = {}
             config["metadata"] = checkpoint_metadata
         checkpoint_metadata[CHECKPOINT_AGENT_NAME_METADATA_KEY] = DEFAULT_AGENT_NAME_METADATA_VALUE if checkpoint_agent_name is None else checkpoint_agent_name
+        if thread_capability_scope is not None:
+            scope = thread_capability_scope
+            if checkpointer is not None and _is_resume_command_input(graph_input):
+                paused = await checkpointer.aget_tuple(selected_checkpoint_config)
+                if paused is not None and CHECKPOINT_SCOPE_METADATA_KEY in paused.metadata:
+                    scope = ThreadCapabilityScope.from_checkpoint_value(paused.metadata[CHECKPOINT_SCOPE_METADATA_KEY])
+            runtime_ctx[THREAD_SCOPE_CONTEXT_KEY] = scope
+            # LangGraph only carries scalar config metadata into checkpoints.
+            checkpoint_metadata[CHECKPOINT_SCOPE_METADATA_KEY] = scope.model_dump_json()
         from deerflow.persistence.coordination.workers import RUN_GRANT_METADATA, WORKER_CHECKPOINT_RUN
 
         if (record.metadata or {}).get(RUN_GRANT_METADATA):
@@ -3819,7 +3832,7 @@ async def _linearize_delta_checkpoint_resume(
                 f"Run {run_id} cannot resume an older delta checkpoint {checkpoint_id}: the {location} checkpoint {inspected_id} has pending execution{pending_detail}. "
                 "Resume pending work from the latest checkpoint; to regenerate completed work, submit new input from the latest checkpoint."
             )
-    head_config["metadata"] = checkpoint_agent_binding_metadata(getattr(snapshot, "metadata", None))
+    head_config["metadata"] = _checkpoint_execution_metadata(getattr(snapshot, "metadata", None))
 
     # Write through the thread's effective schema so every application and
     # middleware channel can be restored. Reducer channels need Overwrite to
@@ -3844,6 +3857,15 @@ async def _linearize_delta_checkpoint_resume(
     configurable.pop("checkpoint_map", None)
     logger.info("Run %s linearized a delta-mode resume of checkpoint %s onto thread %s", run_id, checkpoint_id, thread_id)
     return list(messages)
+
+
+def _checkpoint_execution_metadata(metadata: Mapping[str, Any] | None) -> dict[str, str]:
+    """Keep the server-owned execution metadata when rewriting a checkpoint."""
+    preserved = checkpoint_agent_binding_metadata(metadata)
+    if metadata is not None and CHECKPOINT_SCOPE_METADATA_KEY in metadata:
+        scope = ThreadCapabilityScope.from_checkpoint_value(metadata[CHECKPOINT_SCOPE_METADATA_KEY])
+        preserved[CHECKPOINT_SCOPE_METADATA_KEY] = scope.model_dump_json()
+    return preserved
 
 
 async def _rollback_to_pre_run_checkpoint(
@@ -3917,7 +3939,7 @@ async def _rollback_to_pre_run_checkpoint(
         }
         replacement_values = {"messages": Overwrite(list(rollback_point.messages))}
 
-    restore_config["metadata"] = checkpoint_agent_binding_metadata(rollback_point.metadata)
+    restore_config["metadata"] = _checkpoint_execution_metadata(rollback_point.metadata)
 
     restored_config = await mutation_accessor.aupdate(
         restore_config,

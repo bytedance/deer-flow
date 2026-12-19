@@ -340,7 +340,11 @@ async def batch_task(
     interaction_policy = resolve_run_interaction_policy({"configurable": runtime.config.get("configurable", {}) if runtime is not None else {}, "context": context})
     config = interaction_policy.apply_to_subagent(config)
 
-    resolved_skills = resolve_subagent_skills(config, metadata.get("available_skills"))
+    resolved_skills = resolve_subagent_skills(
+        config,
+        metadata.get("available_skills"),
+        restrict_to_parent=metadata.get("thread_restricts_skills") is True,
+    )
     if resolved_skills != config.skills:
         config = replace(config, skills=resolved_skills)
 

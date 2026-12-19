@@ -20,6 +20,7 @@ from langgraph.graph.message import add_messages
 from langgraph.types import Command, Overwrite
 
 from deerflow.agents.thread_state import merge_artifacts, merge_message_writes
+from deerflow.capabilities.thread_scope import CHECKPOINT_SCOPE_METADATA_KEY, ThreadCapabilityScope
 from deerflow.config.run_ownership_config import RunOwnershipConfig
 from deerflow.runtime import context_compaction
 from deerflow.runtime.checkpoint_state import CheckpointStateAccessor, build_state_mutation_graph
@@ -2925,7 +2926,10 @@ async def test_rollback_preserves_agent_binding_for_manual_compaction(monkeypatc
     thread_config = {"configurable": {"thread_id": "thread-binding"}}
     seeded_config = {
         **thread_config,
-        "metadata": {CHECKPOINT_AGENT_NAME_METADATA_KEY: "stateless-worker"},
+        "metadata": {
+            CHECKPOINT_AGENT_NAME_METADATA_KEY: "stateless-worker",
+            CHECKPOINT_SCOPE_METADATA_KEY: ThreadCapabilityScope(skills=[], mcp_servers=["fixture"]).model_dump_json(),
+        },
     }
     original_messages = [
         HumanMessage(content="old question", id="h1"),
@@ -2938,7 +2942,7 @@ async def test_rollback_preserves_agent_binding_for_manual_compaction(monkeypatc
 
     await graph.ainvoke(
         {"messages": [AIMessage(content="cancelled answer", id="a2")]},
-        thread_config,
+        {**thread_config, "metadata": {CHECKPOINT_SCOPE_METADATA_KEY: ThreadCapabilityScope().model_dump_json()}},
     )
     await _rollback_to_pre_run_checkpoint(
         accessor=accessor,
@@ -2951,6 +2955,7 @@ async def test_rollback_preserves_agent_binding_for_manual_compaction(monkeypatc
 
     restored = await accessor.aget(thread_config)
     assert restored.metadata[CHECKPOINT_AGENT_NAME_METADATA_KEY] == "stateless-worker"
+    assert restored.metadata[CHECKPOINT_SCOPE_METADATA_KEY] == seeded_config["metadata"][CHECKPOINT_SCOPE_METADATA_KEY]
     assert [message.id for message in restored.values["messages"]] == ["h1", "a1", "h2"]
 
     config_reads: list[tuple[str, str | None]] = []

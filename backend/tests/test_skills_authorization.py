@@ -2454,6 +2454,42 @@ def _rendered_skill_names(prepared) -> set[str]:
     return {name for name in ("demo-skill", "ok-skill") if f"- {name}" in text}
 
 
+def test_thread_scope_filters_persisted_skill_references_without_an_auth_provider():
+    from langchain_core.messages import HumanMessage
+
+    from deerflow.agents.middlewares.durable_context_middleware import (
+        DurableContextMiddleware,
+        _render_data_block,
+        _render_durable_sections,
+        _section_digest,
+    )
+
+    class Request(SimpleNamespace):
+        def override(self, **kwargs):
+            return Request(**{**vars(self), **kwargs})
+
+    allowed_path = "/mnt/skills/public/ok-skill/SKILL.md"
+    entries = [
+        {"name": "demo-skill", "path": "/mnt/skills/public/demo-skill/SKILL.md", "description": "excluded marker"},
+        {"name": "ok-skill", "path": allowed_path, "description": "selected marker"},
+    ]
+    sections = _render_durable_sections("", [], entries)
+    content = _render_data_block(sections, replace=False)
+    history = HumanMessage(
+        content=content,
+        id="saved-skill-context",
+        additional_kwargs={"durable_context_data": True, "durable_context_sections": {name: _section_digest(text) for name, text in sections.items()}},
+    )
+    request = Request(messages=[history, HumanMessage(content="continue")], tools=[], state={"skill_context": entries}, runtime=SimpleNamespace(context={}))
+    middleware = DurableContextMiddleware(allowed_skill_paths=frozenset({allowed_path}))
+    prepared, _, _ = middleware._prepare_request(request)
+
+    assert _rendered_skill_names(prepared) == {"ok-skill"}
+    assert any("selected marker" in str(message.content) for message in prepared.messages)
+    assert all("excluded marker" not in str(message.content) for message in prepared.messages)
+    assert history.content == content
+
+
 def test_durable_render_hides_denied_entries_async(tmp_path, monkeypatch):
     """The model-visible 'Active skills' reminder stops advertising skills the
     provider denies (async chain): the activation middleware publishes the

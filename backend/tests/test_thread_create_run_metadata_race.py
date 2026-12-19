@@ -341,7 +341,7 @@ async def test_metadata_setup_budget_includes_create_admission(thread_store, mon
             if strict:
                 assert record.error == "Timed out verifying existing thread metadata"
             else:
-                assert "MCP access will fail closed" in caplog.text
+                assert "using an empty thread selection for Skills and MCP servers" in caplog.text
             assert "Timed out ensuring thread_meta" in caplog.text
             assert await thread_store.get(thread_id) == row
         assert not goal._goal_locks._entries_by_loop

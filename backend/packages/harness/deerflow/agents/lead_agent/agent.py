@@ -33,6 +33,7 @@ from typing import Any
 from langchain.agents import create_agent
 from langchain.agents.middleware import AgentMiddleware
 from langchain_core.runnables import RunnableConfig
+from langchain_core.tools import BaseTool
 
 from deerflow.agents.interaction_policy import resolve_run_interaction_policy
 from deerflow.agents.lead_agent.prompt import apply_prompt_template, has_bash_tool
@@ -492,6 +493,7 @@ def build_middlewares(
     available_skills: set[str] | None = None,
     memory_enabled: bool = True,
     owns_agent_skill_projection: bool = True,
+    allowed_skill_paths: frozenset[str] | None = None,
     app_config: AppConfig | None = None,
     skill_storage: SkillStorage | None = None,
     deferred_setup=None,
@@ -637,6 +639,7 @@ def build_middlewares(
             # middleware under the shared chain token.
             skill_authorization=skill_authorization,
             entry_decisions_owner_token=slash_source_owner_token,
+            allowed_skill_paths=allowed_skill_paths,
         )
     )
 
@@ -1075,6 +1078,12 @@ def _complete_assembly(
     return LeadAgentAssembly(graph=graph, descriptor=descriptor, effective_model=effective_model)
 
 
+def _delegable_mcp_installations(tools: list[BaseTool], installations: dict[str, str]) -> list[str]:
+    from deerflow.tools.mcp_metadata import get_mcp_source
+
+    return sorted({installations[source["server_name"]] for tool in tools if (source := get_mcp_source(tool)) and source["server_name"] in installations})
+
+
 def _assemble_lead_agent(
     config: RunnableConfig,
     *,
@@ -1085,6 +1094,7 @@ def _assemble_lead_agent(
     from deerflow_extension_api.agent_runs import AGENT_RUNS_CONTEXT_KEY
 
     from deerflow.agents.factory import coordination_task_tools
+    from deerflow.capabilities.thread_scope import THREAD_SCOPE_CONTEXT_KEY, ThreadCapabilityScope, narrow_selection
     from deerflow.coordination_runtime import is_coordination_worker_context
     from deerflow.runtime.run_origin import origin_kind_of
     from deerflow.tools import get_available_tools
@@ -1151,6 +1161,14 @@ def _assemble_lead_agent(
     if isinstance(config.get("context"), dict):
         config["context"]["subagent_enabled"] = subagent_enabled
     available_skills = _available_skill_names(agent_config, is_bootstrap)
+    mcp_plugins = getattr(agent_config, "mcp_plugins", None)
+    thread_scope = runtime_context.get(THREAD_SCOPE_CONTEXT_KEY) if isinstance(runtime_context, Mapping) else None
+    restrict_thread_skills = isinstance(thread_scope, ThreadCapabilityScope) and thread_scope.skills is not None
+    restrict_thread_mcp = isinstance(thread_scope, ThreadCapabilityScope) and thread_scope.mcp_servers is not None
+    if restrict_thread_skills:
+        available_skills = set(narrow_selection(available_skills, thread_scope.skills))
+    if restrict_thread_mcp:
+        mcp_plugins = narrow_selection(mcp_plugins, thread_scope.mcp_servers)
 
     # Phase 3: enforce skill authorization (Layer 1). Filter the skill
     # allowlist by the provider's "skill" policy so denied skills never
@@ -1286,7 +1304,8 @@ def _assemble_lead_agent(
             "is_plan_mode": is_plan_mode,
             "subagent_enabled": subagent_enabled,
             "tool_groups": agent_config.tool_groups if agent_config else None,
-            "mcp_plugins": getattr(agent_config, "mcp_plugins", None),
+            "mcp_plugins": mcp_plugins,
+            "thread_restricts_skills": restrict_thread_skills,
             "available_skills": sorted(available_skills) if available_skills is not None else None,
             "allowed_subagents": list(allowed_subagents) if allowed_subagents is not None else None,
             "memory_enabled": memory_enabled,
@@ -1313,12 +1332,20 @@ def _assemble_lead_agent(
         skill_storage=skill_storage,
     )
 
+    if restrict_thread_skills:
+        # Descendants cannot rediscover a selected Skill that was unavailable
+        # when the parent assembled. Keep the prompt, activation and mount in sync.
+        available_skills = {skill.name for skill in enabled_skills}
+        config["metadata"]["available_skills"] = sorted(available_skills)
+
     # Build skill search setup (deferred skill discovery).
     # Controlled by skills.deferred_discovery — independent from tool_search.enabled.
     from deerflow.skills.describe import build_skill_search_setup
 
     skill_search_enabled = resolved_app_config.skills.deferred_discovery
     container_base_path = resolved_app_config.skills.container_path
+    mcp_installations: dict[str, str] | None = {} if restrict_thread_mcp else None
+    mcp_scope_kwargs = {"mcp_installations": mcp_installations} if mcp_installations is not None else {}
 
     if is_bootstrap:
         # Special bootstrap agent with minimal prompt for initial custom agent creation flow
@@ -1332,7 +1359,16 @@ def _assemble_lead_agent(
             skill_authorization=skill_authorization,
         )
         chat_model = create_chat_model(name=model_name, thinking_enabled=thinking_enabled, app_config=resolved_app_config, attach_tracing=False)
-        raw_tools = get_available_tools(model_name=model_name, subagent_enabled=subagent_enabled, app_config=resolved_app_config, chat_model=chat_model, mcp_user_id=resolved_user_id, **batch_options) + [setup_agent]
+        raw_tools = get_available_tools(
+            model_name=model_name,
+            subagent_enabled=subagent_enabled,
+            app_config=resolved_app_config,
+            chat_model=chat_model,
+            mcp_user_id=resolved_user_id,
+            mcp_plugins=mcp_plugins,
+            **mcp_scope_kwargs,
+            **batch_options,
+        ) + [setup_agent]
         configured_tools = restrict_batch_continuation(raw_tools, available=batch_continuation_available)
         configured_tools = [tool for tool in configured_tools if tool.name not in interaction_policy.disabled_tool_names]
         authorization_candidates = [*configured_tools]
@@ -1348,6 +1384,8 @@ def _assemble_lead_agent(
             context=cfg,
             app_config=resolved_app_config,
         )
+        if mcp_installations is not None:
+            config["metadata"]["mcp_plugins"] = _delegable_mcp_installations(authorized_tools, mcp_installations)
         layer_one = layer_one_outcome(authorization_candidates, authorized_tools)
         configured_tools = [tool for tool in authorized_tools if id(tool) in configured_tool_ids]
         late_tools = [tool for tool in authorized_tools if id(tool) not in configured_tool_ids]
@@ -1491,7 +1529,8 @@ def _assemble_lead_agent(
         mcp_user_id=resolved_user_id,
         model_name=model_name,
         groups=agent_config.tool_groups if agent_config else None,
-        mcp_plugins=getattr(agent_config, "mcp_plugins", None),
+        mcp_plugins=mcp_plugins,
+        **mcp_scope_kwargs,
         subagent_enabled=subagent_enabled,
         include_conversation_reader=callable(cfg.get(CONVERSATION_READER_CONTEXT_KEY)) and not bool(cfg.get("is_subagent")),
         **({"mcp_browser_user": runtime_context[MCP_BROWSER_USER_CONTEXT_KEY]} if isinstance(runtime_context, Mapping) and runtime_context.get(MCP_BROWSER_USER_CONTEXT_KEY) and not cfg.get("is_subagent") else {}),
@@ -1528,6 +1567,8 @@ def _assemble_lead_agent(
         context=cfg,
         app_config=resolved_app_config,
     )
+    if mcp_installations is not None:
+        config["metadata"]["mcp_plugins"] = _delegable_mcp_installations(authorized_tools, mcp_installations)
     layer_one = layer_one_outcome(authorization_candidates, authorized_tools)
     configured_tools = [tool for tool in authorized_tools if id(tool) in configured_tool_ids]
     late_tools = [tool for tool in authorized_tools if id(tool) not in configured_tool_ids]
@@ -1559,6 +1600,7 @@ def _assemble_lead_agent(
         skill_authorization=skill_authorization,
         subagent_execution_capacity=subagent_execution_capacity,
         computer_takeover_registered=has_computer_takeover_tool,
+        allowed_skill_paths=frozenset(skill.get_container_file_path(container_base_path) for skill in enabled_skills) if restrict_thread_skills else None,
         model_fallbacks=model_fallbacks,
     )
     middlewares, declared_authorized = narrow_declared_tools(
@@ -1581,7 +1623,7 @@ def _assemble_lead_agent(
         deferred_names=setup.deferred_names,
         mcp_routing_hints_section=mcp_routing_hints_section,
         user_id=resolved_user_id,
-        skill_names=skill_setup.skill_names or None,
+        skill_names=skill_setup.skill_names if restrict_thread_skills and skill_search_enabled else (skill_setup.skill_names or None),
         allowed_subagents=allowed_subagents,
         subagent_execution_capacity=subagent_execution_capacity,
         interaction_policy=interaction_policy,

@@ -33,6 +33,11 @@ make test-blocking-io
 
 ## Checkpoints
 
+- Persist the run's Skill and MCP selection as scalar `deerflow_run_capability_scope`
+  metadata and preserve it during checkpoint rewrites. Resume uses the paused
+  selection with current authorization. An absent snapshot uses current thread
+  settings. An unreadable snapshot disables both categories. Agent assembly only
+  narrows the enabled, authorized catalog.
 - Channel mode is fixed for process lifetime; full readers reject delta state.
 - Use `CheckpointStateAccessor` with the effective thread schema; preserve mode,
   parentage and pending writes.

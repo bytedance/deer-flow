@@ -107,7 +107,11 @@ class MCPAdapter:
         else:
             servers = await asyncio.to_thread(mcp._load_raw_mcp_server_responses)
         result = []
-        ambiguous = ambiguous_installation_ids({name: server.model_dump() for name, server in servers.items()})
+        personal_owner_id = context.user_id if context.scope == "user" else None
+        ambiguous = ambiguous_installation_ids(
+            {name: server.model_dump() for name, server in servers.items()},
+            personal_owner_id=personal_owner_id,
+        )
         for name, server in servers.items():
             raw = server.model_dump()
             metadata = raw.get("capability") or {}
@@ -123,10 +127,10 @@ class MCPAdapter:
             icon = presentation.get("icon") if isinstance(presentation, dict) else None
             # Public discovery projects explicit safe fields, never connection
             # URLs, commands, env, OAuth configuration, or another user's IDs.
-            identity = installation_id(name, raw)
+            identity = installation_id(name, raw, personal_owner_id=personal_owner_id)
             result.append(
                 CapabilityInstallation(
-                    id=f"ambiguous:{installation_id(name, {})}" if identity in ambiguous else identity,
+                    id=f"ambiguous:{installation_id(name, {}, personal_owner_id=personal_owner_id)}" if identity in ambiguous else identity,
                     selectable=identity not in ambiguous,
                     health="ambiguous" if identity in ambiguous else "unknown",
                     plugin_id=metadata.get("plugin_id") if isinstance(metadata.get("plugin_id"), str) else None,

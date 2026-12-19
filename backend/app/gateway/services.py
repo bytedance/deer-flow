@@ -59,6 +59,7 @@ from deerflow.agents.middlewares.tool_output_budget_middleware import TOOL_OUTPU
 from deerflow.agents.middlewares.tool_receipt import TOOL_RECEIPT_KEY, TOOL_RECEIPT_LEDGER_KEY
 from deerflow.agents.middlewares.tool_transform_meta import TOOL_TRANSFORMS_KEY
 from deerflow.agents.middlewares.view_image_middleware import _IMAGE_CONTEXT_MESSAGE_MARKER_KEY
+from deerflow.capabilities.thread_scope import CHECKPOINT_SCOPE_METADATA_KEY, THREAD_SCOPE_CONTEXT_KEY, THREAD_SCOPE_METADATA_KEYS, ThreadCapabilityScope
 from deerflow.computer.middleware import COMPUTER_OBSERVATION_MARKER_KEY, COMPUTER_OBSERVATION_SNAPSHOT_ID_KEY
 from deerflow.config.agents_config import load_agent_config
 from deerflow.config.app_config import AppConfig, get_app_config
@@ -335,7 +336,7 @@ async def _ensure_thread_metadata_locked(
             # membership key: run admission never modifies project membership —
             # the column is written only by POST /api/threads and
             # /threads/{id}/move — so the key must not persist either.
-            if key not in (DEERFLOW_TRACE_METADATA_KEY, THREAD_PROJECT_METADATA_KEY)
+            if key not in (DEERFLOW_TRACE_METADATA_KEY, THREAD_PROJECT_METADATA_KEY, CHECKPOINT_SCOPE_METADATA_KEY) and key not in THREAD_SCOPE_METADATA_KEYS
         }
         # A run that names its thread in the input (a scheduled run) creates it
         # named: the worker copies the title to the thread list only when the
@@ -1296,6 +1297,7 @@ _SERVER_OWNED_RUNTIME_CONTEXT_KEYS: frozenset[str] = (
             # never survive in either run-config section.
             PROJECT_CONTEXT_KEY,
             COORDINATION_WORKER_CONTEXT_KEY,
+            THREAD_SCOPE_CONTEXT_KEY,
             AGENT_AUTH_CONTEXT_KEY,
             # Obsolete run field. Discard it even on internal requests.
             "github_token",
@@ -2880,6 +2882,8 @@ async def start_run_reporting_reuse(
         run_metadata.pop(WORKER_CHECKPOINT_RUN, None)
         run_metadata.pop(WAKEUP_PARENT_RUN_METADATA, None)
         run_metadata.pop(DEERFLOW_ORIGIN_KEY, None)
+        for key in THREAD_SCOPE_METADATA_KEYS | {CHECKPOINT_SCOPE_METADATA_KEY}:
+            run_metadata.pop(key, None)
         if origin is not None:
             run_metadata[DEERFLOW_ORIGIN_KEY] = origin
         run_metadata[DEERFLOW_TRACE_METADATA_KEY] = ensure_trace_id()
@@ -2895,6 +2899,8 @@ async def start_run_reporting_reuse(
             config["metadata"].pop(WORKER_CHECKPOINT_RUN, None)
             config["metadata"].pop(WAKEUP_PARENT_RUN_METADATA, None)
             config["metadata"].pop(DEERFLOW_ORIGIN_KEY, None)
+            for key in THREAD_SCOPE_METADATA_KEYS | {CHECKPOINT_SCOPE_METADATA_KEY}:
+                config["metadata"].pop(key, None)
             if origin is not None:
                 config["metadata"][DEERFLOW_ORIGIN_KEY] = origin
         await apply_checkpoint_to_run_config(config, body=body, thread_id=thread_id, request=request)
@@ -3216,7 +3222,7 @@ async def start_run_reporting_reuse(
             if metadata_record is None:
                 if not record.abort_event.is_set():
                     logger.warning(
-                        "Thread metadata for %s is unavailable; MCP access will fail closed",
+                        "Thread metadata for %s is unavailable; using an empty thread selection for Skills and MCP servers",
                         sanitize_log_param(thread_id),
                     )
             else:
@@ -3333,6 +3339,7 @@ async def start_run_reporting_reuse(
                     interrupt_before=body.interrupt_before,
                     interrupt_after=body.interrupt_after,
                     knowledge_scope=admitted_knowledge_scope,
+                    thread_capability_scope=(ThreadCapabilityScope.from_thread_metadata(metadata_record.get("metadata") or {}) if metadata_record is not None else ThreadCapabilityScope(skills=[], mcp_servers=[])),
                     **incarnation_kwargs,
                 )
             finally:
