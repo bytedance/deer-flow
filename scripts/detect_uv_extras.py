@@ -105,13 +105,24 @@ _PROVIDER_EXTRAS = {"langchain_ollama": "ollama"}
 
 
 def _strip_comment(line: str) -> str:
-    """Drop trailing `#` comments while preserving `#` inside quoted strings."""
+    """Drop trailing `#` comments while preserving `#` inside quoted strings.
+
+    A backslash escapes the following character inside a double-quoted scalar,
+    so `\"` is a literal quote rather than the end of the string. Tracking that
+    escape keeps a `#` after an escaped quote inside the string and stops the
+    quote state from leaking into the rest of the line.
+    """
     in_quote: str | None = None
+    escaped = False
     out: list[str] = []
     for ch in line:
         if in_quote is not None:
             out.append(ch)
-            if ch == in_quote:
+            if escaped:
+                escaped = False
+            elif ch == "\\" and in_quote == '"':
+                escaped = True
+            elif ch == in_quote:
                 in_quote = None
             continue
         if ch in ("'", '"'):
