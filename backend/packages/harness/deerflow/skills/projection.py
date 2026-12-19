@@ -747,13 +747,14 @@ def ensure_thread_skill_projection(
     allowed_skills: set[str] | None,
     *,
     projection_user_id: str | None = None,
+    materialize_unrestricted: bool = False,
 ) -> SkillProjectionPaths | None:
     from deerflow.skills.mutations.guard import managed_global_read, managed_read
 
     # Global -> owner -> thread. No fresh-view fast path bypasses recovery.
     with managed_global_read(storage):
         with managed_read(storage):
-            return _ensure_thread_skill_projection(storage, thread_id, allowed_skills, projection_user_id=projection_user_id)
+            return _ensure_thread_skill_projection(storage, thread_id, allowed_skills, projection_user_id=projection_user_id, materialize_unrestricted=materialize_unrestricted)
 
 
 def _ensure_thread_skill_projection(
@@ -762,6 +763,7 @@ def _ensure_thread_skill_projection(
     allowed_skills: set[str] | None,
     *,
     projection_user_id: str | None = None,
+    materialize_unrestricted: bool = False,
 ) -> SkillProjectionPaths | None:
     """Ensure the filesystem view for one run's effective Agent skill policy.
 
@@ -770,10 +772,11 @@ def _ensure_thread_skill_projection(
     runs rebuild that same stable mount with all enabled skills so switching
     agents cannot leave the thread accidentally restricted. An explicit
     projection owner selects the request catalog even without an allowlist.
+    Deployments can also request a view of all enabled skills on the first run.
     """
     paths = get_thread_skill_projection_paths(storage, thread_id, projection_user_id=projection_user_id)
     scope_root = paths.public.parent
-    if projection_user_id is None and allowed_skills is None and not extended_length_path(scope_root).exists():
+    if projection_user_id is None and allowed_skills is None and not materialize_unrestricted and not extended_length_path(scope_root).exists():
         return None
 
     try:
