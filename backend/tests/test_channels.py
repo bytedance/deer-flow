@@ -11744,7 +11744,10 @@ class TestTelegramSendRetry:
         from types import ModuleType
 
         from app.channels.commands import KNOWN_CHANNEL_COMMANDS
+        from app.channels import telegram as telegram_module
         from app.channels.telegram import TelegramChannel
+
+        monkeypatch.setattr(telegram_module._BoundedRetryAfterRequest, "build", lambda **kwargs: object())
 
         class FakeFilter:
             def __init__(self, expr: str):
@@ -11771,6 +11774,9 @@ class TestTelegramSendRetry:
         class FakeApplicationBuilder:
             def token(self, token):
                 assert token == "test-token"
+                return self
+
+            def request(self, request):
                 return self
 
             def build(self):
