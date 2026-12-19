@@ -2694,18 +2694,54 @@ def test_g3_plan_controls_report_unexpected_duplicates_digest_mismatch_not_grade
     assert any("uneven" in c.lower() and "selects the sample" in c.lower() for c in rep_uneven["caveats"])
 
 
-@pytest.mark.parametrize("source", ["receipt", "unbound", "run", "duplicate-id"])
-def test_only_the_trials_own_runs_can_supply_evidence(tmp_path: Path, source: str):
+@pytest.mark.parametrize(
+    "source,flag",
+    [
+        ("receipt", "run_id_mismatch"),
+        ("unbound", "run_id_mismatch"),
+        ("run", "run_id_mismatch"),
+        ("duplicate-id", "run_id_mismatch"),
+        ("duplicate-delivery", "duplicate_delivery_receipt"),
+        ("malformed-duplicate", "duplicate_delivery_receipt"),
+        ("duplicate-terminal", "duplicate_terminal_event"),
+        ("malformed-path", "missing_delivery_receipt"),
+        ("conflicting-status", "run_status_mismatch"),
+        ("absent-status", "run_status_mismatch"),
+        ("unfinished", "missing_terminal_event"),
+        ("blank-status", "missing_terminal_event"),
+    ],
+)
+def test_only_the_trials_own_runs_can_supply_evidence(tmp_path: Path, source: str, flag: str):
     out = _make_valid_planned_output(tmp_path / "out")
     directory = trial_dir(out, SALES, "treatment", 1)
     bundle = TrialBundle(directory)
-    if source in ("receipt", "unbound"):
+    if source in ("receipt", "unbound", "duplicate-delivery", "malformed-duplicate", "malformed-path"):
         events = bundle.events
         receipt = next(e for e in events if e["event_type"] == "run.delivery")
-        # Only a foreign event presents the good file. All expected run ids are still present.
-        events.append(receipt | {"run_id": "extra" if source == "receipt" else ""})
-        receipt["content"] = {"paths": []}
+        if source == "malformed-path":
+            receipt["content"]["paths"].append("  ")
+        else:
+            # The good file appears only in an extra receipt. A second receipt
+            # for this very run cannot supply credit either, even with a fresh event ID.
+            rid = {"receipt": "extra", "unbound": ""}.get(source, receipt["run_id"])
+            events.append(receipt | {"run_id": rid, "event_id": "extra-receipt"})
+            receipt["content"] = {} if source == "malformed-duplicate" else {"paths": []}
         write_jsonl(directory / EVENTS_FILE, events)
+    elif source in ("duplicate-terminal", "blank-status", "unfinished"):
+        events = bundle.events
+        terminal = next(e for e in events if e["event_type"] == "run.terminal")
+        if source == "duplicate-terminal":
+            events.append(terminal | {"event_id": "extra-terminal"})
+        else:
+            terminal["content"] = {"status": "running" if source == "unfinished" else " "}
+        write_jsonl(directory / EVENTS_FILE, events)
+    elif source in ("conflicting-status", "absent-status"):
+        runs = bundle.runs
+        if source == "conflicting-status":
+            runs[0]["status"] = "interrupted"
+        else:
+            del runs[0]["status"]
+        write_json(directory / RUNS_FILE, runs)
     elif source == "run":
         write_json(directory / RUNS_FILE, [*bundle.runs, bundle.runs[0] | {"run_id": "extra"}])
     else:
@@ -2714,7 +2750,7 @@ def test_only_the_trials_own_runs_can_supply_evidence(tmp_path: Path, source: st
     peer, grade = grade_output(out)
     assert peer.passed is True
     assert (grade.triage, grade.passed) == ("blocked", None)
-    assert {"incomplete_evidence", "run_id_mismatch"} <= set(grade.flags)
+    assert {"incomplete_evidence", flag} <= set(grade.flags)
     assert build_report(out)["paired"]["pairs"] == 0
 
 

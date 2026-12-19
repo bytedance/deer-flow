@@ -532,6 +532,10 @@ Start with the exact `reports/<report-id>/report.md`. The first table links
 each accepted grade to its own trial, indicates whether the pair counts,
 and lists failed checks and selected observations. It also links the exact
 grade version. Read the exclusions before interpreting the paired rates.
+Each run needs a single terminal event matching its recorded status and a
+single delivery receipt.
+A missing or duplicate receipt excludes the pair. One receipt listing no
+files counts as an observed failure for a required delivery.
 For a configuration change, scalar numbers, booleans and null are shown.
 Strings and objects are hidden. The assembly paths show what changed during
 setup. They cannot tell you whether the target behavior ran.
@@ -725,6 +729,38 @@ writes nothing. The archive admits one writer. Keep it local and trusted. Digest
 checks detect drift and provide no protection against an operator replacing
 the entire archive. The original flat commands continue to use their
 original output layout.
+
+### Regrade without another execution
+
+Continue in the shell that ran the staged `pilot` example above. The directory
+given to `--tasks` contains a folder for each selected task. Review any
+replacement checks and Python code before using them. This example starts
+with an unchanged copy, so both arms should still pass.
+
+```sh
+REVIEW=$(mktemp -d)
+cp -R scripts/benchmark/agent_tasks/tasks/deliver-csv-summary "$REVIEW/"
+RUN="$ARCHIVE/runs/$DESIGN_ID"
+PYTHONPATH=. uv run --offline python -m scripts.benchmark.agent_tasks grade "$RUN" --tasks "$REVIEW" --archive "$ARCHIVE" --json > "$WORK/regrade.json"
+NEW_GRADE_ID=$(uv run --offline python -c 'import json,sys; print(json.load(sys.stdin)["events"][-1]["grade"])' < "$WORK/regrade.json")
+PYTHONPATH=. uv run --offline python -m scripts.benchmark.agent_tasks report "$RUN" --archive "$ARCHIVE" --grade-id "$NEW_GRADE_ID" --json > "$WORK/reported.json"
+uv run --offline python - "$WORK" <<'PY'
+import json, sys
+from pathlib import Path
+work = Path(sys.argv[1])
+old, new, report = [json.loads((work / name).read_text())["events"][-1]
+                    for name in ("grade.json", "regrade.json", "reported.json")]
+assert old["grade"] != new["grade"] == report["grade"]
+assert old["evidence_sha256"] == new["evidence_sha256"] == report["evidence_sha256"]
+print(work / "archive" / "reports" / report["id"] / "report.md")
+PY
+```
+
+For an actual correction, update only the grading rules in the review copy
+and repeat Grade and Report. A changed grader digest adds `grader_changed`
+to the grade. Changing a prompt, upload or budget changes the input. It
+requires a fresh experiment and makes the old trial ineligible for that
+replacement task (`task_changed`). Keep the old report ID for comparisons.
 
 ## Per-turn uploads and snapshots
 

@@ -487,14 +487,15 @@ A `budget` trial is graded by its checks like any other, on the state it left
 behind. A trial with several turns stops after a turn that hit a limit or was
 interrupted, and that turn decides its class.
 
-A completed trial, and a trial stopped at the wall budget, needs for each of
-its runs a run record, a `run.terminal` event and a `run.delivery` event, all
-on the trial's own thread, and the copied user data must match its manifest.
-Otherwise the trial is `blocked` as incomplete evidence, with a flag that names
-what is missing. Every event and run record must belong to the declared
-run IDs. Foreign evidence and repeated IDs block the trial. A run stopped
-at the wall budget must match the same planned assembly and observation
-identities as a completed trial.
+Every completed trial or trial stopped by the wall budget needs exactly one
+run record, one `run.terminal` event with the same final status and one
+`run.delivery` event per run. All must belong to the trial's thread and
+declared run IDs. The copied user data must match its manifest. A missing
+or duplicate receipt blocks the trial even when one copy lists the expected
+file. A single receipt with an empty list is a valid observation of no
+delivery, so the delivery check fails normally. A run stopped at the wall
+budget must match the same planned assembly and observation identities
+as a completed trial.
 
 A failed model call is `blocked` when DeerFlow's own model error handling
 classified it as a provider failure: authentication, quota, rate limit, a

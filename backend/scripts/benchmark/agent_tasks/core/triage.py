@@ -728,7 +728,7 @@ def _check_required_evidence(
     # Checks and cost totals consume the whole bundle. A second run in the
     # same thread must never contribute its deliveries or usage to this trial.
     allowed = set(expected_run_ids)
-    if len(allowed) != len(record.run_ids) or any(not isinstance(item, Mapping) or item.get("run_id") not in allowed for rows in (runs, events) for item in rows):
+    if len(allowed) != len(record.run_ids) or any(not isinstance(item, Mapping) or not isinstance(item.get("run_id"), str) or item["run_id"] not in allowed for rows in (runs, events) for item in rows):
         _add_flag(missing_flags, "run_id_mismatch")
         problems.append("trial run IDs are repeated, missing or do not own every run and event")
 
@@ -763,8 +763,9 @@ def _check_required_evidence(
         _add_flag(missing_flags, "thread_id_mismatch")
         problems.append(f"runs.json thread_id mismatch on run(s): {', '.join(wrong_thread_runs)}")
 
-    terminal_runs: set[str] = set()
+    terminal_runs: dict[str, str] = {}
     delivery_runs: set[str] = set()
+    seen_receipts: set[tuple[str, str]] = set()
     wrong_thread_events = 0
     for event in events:
         if not isinstance(event, Mapping):
@@ -777,11 +778,27 @@ def _check_required_evidence(
         if not isinstance(ev_rid, str) or not ev_rid:
             continue
         ev_type = event.get("event_type")
+        if ev_type not in ("run.terminal", "run.delivery"):
+            continue
+        # The Gateway emits exactly one of each per run. Count even malformed
+        # copies before inspecting content so a second receipt can't grant credit.
+        key = ev_rid, ev_type
+        if key in seen_receipts:
+            _add_flag(missing_flags, "duplicate_terminal_event" if ev_type == "run.terminal" else "duplicate_delivery_receipt")
+            problems.append(f"duplicate {ev_type} for run: {ev_rid}")
+            continue
+        seen_receipts.add(key)
         content = event.get("content")
-        if ev_type == "run.terminal" and isinstance(content, Mapping) and isinstance(content.get("status"), str):
-            terminal_runs.add(ev_rid)
-        elif ev_type == "run.delivery" and isinstance(content, Mapping) and isinstance(content.get("paths"), list):
-            delivery_runs.add(ev_rid)
+        if not isinstance(content, Mapping):
+            continue
+        if ev_type == "run.terminal":
+            status = content.get("status")
+            if status in ("success", "error", "interrupted", "timeout", "waiting_for_input"):
+                terminal_runs[ev_rid] = status
+        else:
+            paths = content.get("paths")
+            if isinstance(paths, list) and all(isinstance(path, str) and path.strip() for path in paths):
+                delivery_runs.add(ev_rid)
 
     if wrong_thread_events:
         _add_flag(missing_flags, "thread_id_mismatch")
@@ -791,6 +808,11 @@ def _check_required_evidence(
     if missing_terminal:
         _add_flag(missing_flags, "missing_terminal_event")
         problems.append(f"missing run.terminal event for run(s): {', '.join(missing_terminal)}")
+
+    conflicts = [rid for rid, status in terminal_runs.items() if rid in runs_by_id and runs_by_id[rid][0].get("status") != status]
+    if conflicts:
+        _add_flag(missing_flags, "run_status_mismatch")
+        problems.append(f"runs.json and run.terminal disagree for run(s): {', '.join(conflicts)}")
 
     missing_delivery = [rid for rid in expected_run_ids if rid not in delivery_runs]
     if missing_delivery:

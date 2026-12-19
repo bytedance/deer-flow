@@ -23,7 +23,7 @@
 | --- | --- | --- | --- |
 | 提供方仍在重试时超时 | test_bench_agent_tasks_run.py | test_a_wall_budget_that_ends_during_a_retry_is_the_providers_failure_on_a_real_gateway | 507 或空响应进入重试，在预算到期时尚未恢复，标记 blocked |
 | 重试恢复 | test_bench_agent_tasks_run.py | test_a_two_turn_trial_recovers_from_a_provider_failure_on_a_real_gateway | 恢复后正常判分，不因早期失败排除 |
-| 交付事件归属 | test_bench_agent_tasks_grade.py | test_only_the_trials_own_runs_can_supply_evidence | 其他 Run 的回执或重复 ID 不可改变任务成绩 |
+| 交付事件归属 | test_bench_agent_tasks_grade.py | test_only_the_trials_own_runs_can_supply_evidence | 排除外来 Run、重复 ID、重复交付或终态、无效路径、非终态及状态冲突。单张回执明确空交付时正常判分 |
 | 执行与装配 | test_bench_agent_tasks_grade.py | test_sealed_record_must_match_planned_execution_and_assembly | 完成及运行中超时都核对本组计划 |
 | 按调用方计数 | test_bench_agent_tasks_grade.py | test_collector_numbers_logical_calls_and_attempts_and_reads_back_offline | 同时声明主 Agent 和子 Agent 后，分开计数逻辑调用与重试，离线读取结果一致 |
 | 越界采集 | test_bench_agent_tasks_grade.py | test_collector_refuses_records_outside_the_plan | 只声明主 Agent 时拒绝子 Agent 记录。物理请求位置不能换成逻辑位置 |
