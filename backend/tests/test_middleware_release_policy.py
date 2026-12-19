@@ -307,7 +307,7 @@ def test_middleware_release_policy_parameters_are_canonically_serialisable(impor
     canonical_hash(params)
 
 
-def _middleware_fingerprint(middleware):
+def _middleware_descriptor(middleware):
     from deerflow.agents.assembly_descriptor import build_assembly_descriptor
 
     return build_assembly_descriptor(
@@ -324,7 +324,51 @@ def _middleware_fingerprint(middleware):
         deferred_names=frozenset(),
         enabled_skills=[],
         effective_policies={},
-    ).fingerprint
+    )
+
+
+def _middleware_fingerprint(middleware):
+    return _middleware_descriptor(middleware).fingerprint
+
+
+@pytest.mark.parametrize("check", ["version", "syntax", "candidate-depth"])
+def test_single_str_replace_locked_checks_change_run_policy_version(check, monkeypatch):
+    from deerflow.agents.middlewares.harness_guard_middleware import HarnessGuardMiddleware
+    from deerflow.agents.middlewares.read_before_write_middleware import ReadBeforeWriteMiddleware
+    from deerflow.config.harness_guard_config import HarnessGuardConfig
+    from deerflow.runtime.assembly_evidence import project_assembly_evidence
+
+    if check == "version":
+        current = ReadBeforeWriteMiddleware()
+        previous = ReadBeforeWriteMiddleware()
+        params = previous.release_policy_parameters()
+        assert params.pop("single_str_replace_version_check") == "locked_snapshot"
+        monkeypatch.setattr(previous, "release_policy_parameters", lambda: params)
+        explicit_reader = ReadBeforeWriteMiddleware(content_reader=lambda runtime, path: "")
+        assert explicit_reader.release_policy_parameters()["single_str_replace_version_check"] == "preflight"
+    else:
+        config = HarnessGuardConfig(write_verify_syntax=True)
+        current = HarnessGuardMiddleware(config)
+        previous = HarnessGuardMiddleware(config)
+        params = current.release_policy_parameters()
+        assert params == {
+            "config": config.model_dump(mode="python"),
+            "single_str_replace_syntax_check": {
+                "source": "locked_snapshot",
+                "on_source_recursion_error": "allow_edit",
+                "on_candidate_recursion_error": "allow_edit",
+            },
+        }
+        if check == "candidate-depth":
+            del params["single_str_replace_syntax_check"]["on_candidate_recursion_error"]
+            monkeypatch.setattr(previous, "release_policy_parameters", lambda: params)
+        else:
+            # Before the lock change HarnessGuard did not declare a release policy.
+            monkeypatch.setattr(previous, "release_policy_parameters", None)
+
+    before = project_assembly_evidence(_middleware_descriptor(previous), thread_id="thread", run_id="run")
+    after = project_assembly_evidence(_middleware_descriptor(current), thread_id="thread", run_id="run")
+    assert before["policy_version"] != after["policy_version"]
 
 
 @pytest.mark.parametrize("factory", [_make_context_budget_middleware, _make_llm_error_handling_middleware])

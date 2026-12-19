@@ -64,13 +64,13 @@ from deerflow.constants import READ_BEFORE_WRITE_ELISION_PLACEHOLDER_TEMPLATE
 from deerflow.sandbox.exceptions import SandboxAuthorizationError
 from deerflow.sandbox.read_file_contract import READ_FILE_EMPTY, READ_FILE_NO_CONTENT_RESULTS, count_file_lines
 from deerflow.sandbox.tools import (
-    _BATCH_VERSION_CHECK,
-    _uses_locked_str_replace_batch,
+    _STR_REPLACE_VERSION_CHECK,
     elision_placeholder_error,
     read_current_file_content,
     read_result_reports_failure,
     sandbox_authorization_scope,
     sandbox_authorization_scope_async,
+    str_replace_tool,
 )
 
 logger = logging.getLogger(__name__)
@@ -227,6 +227,7 @@ class ReadBeforeWriteMiddleware(AgentMiddleware):
         config: ReadBeforeWriteConfig | None = None,
     ) -> None:
         super().__init__()
+        self._has_content_reader_override = content_reader is not None
         self._content_reader = content_reader or read_current_file_content
         self._config = config if config is not None else ReadBeforeWriteConfig()
 
@@ -235,6 +236,7 @@ class ReadBeforeWriteMiddleware(AgentMiddleware):
             "config": self._config.model_dump(mode="python"),
             # Behavior changed with the fail-closed unreadable-file policy.
             "unreadable_file_policy": "block",
+            "single_str_replace_version_check": "preflight" if self._has_content_reader_override else "locked_snapshot",
         }
 
     @override
@@ -251,8 +253,8 @@ class ReadBeforeWriteMiddleware(AgentMiddleware):
             try:
                 with sandbox_authorization_scope(request.runtime):
                     with self._lock_for(request, path):
-                        if _uses_locked_str_replace_batch(request.tool, request.tool_call.get("args")):
-                            with self._batch_version_check(request, path):
+                        if self._uses_locked_snapshot(request):
+                            with self._locked_version_check(request, path):
                                 return handler(request)
                         blocked = self._check_write_gate(request)
                         if blocked is not None:
@@ -292,8 +294,8 @@ class ReadBeforeWriteMiddleware(AgentMiddleware):
                     lock = self._lock_for(request, path)
                     await _acquire_gate_lock(lock)
                     try:
-                        if _uses_locked_str_replace_batch(request.tool, request.tool_call.get("args")):
-                            with self._batch_version_check(request, path):
+                        if self._uses_locked_snapshot(request):
+                            with self._locked_version_check(request, path):
                                 return await handler(request)
                         check_task = asyncio.create_task(asyncio.to_thread(self._check_write_gate, request))
                         blocked = await _await_off_thread(check_task)
@@ -363,14 +365,18 @@ class ReadBeforeWriteMiddleware(AgentMiddleware):
 
     # -- gate ----------------------------------------------------------
 
+    def _uses_locked_snapshot(self, request: ToolCallRequest) -> bool:
+        # An injected reader retains its preflight role for single edits.
+        return request.tool is str_replace_tool and (not self._has_content_reader_override or "edits" in request.tool_call["args"])
+
     @contextmanager
-    def _batch_version_check(self, request: ToolCallRequest, path: str) -> Iterator[None]:
-        check = partial(self._check_batch_snapshot, request, path)
-        token = _BATCH_VERSION_CHECK.set((request.tool_call.get("id"), path, check))
+    def _locked_version_check(self, request: ToolCallRequest, path: str) -> Iterator[None]:
+        check = partial(self._check_locked_snapshot, request, path)
+        token = _STR_REPLACE_VERSION_CHECK.set((request.tool_call.get("id"), path, check))
         try:
             yield
         finally:
-            _BATCH_VERSION_CHECK.reset(token)
+            _STR_REPLACE_VERSION_CHECK.reset(token)
 
     def _check_write_gate(self, request: ToolCallRequest) -> ToolMessage | None:
         tool_call = request.tool_call
@@ -402,14 +408,14 @@ class ReadBeforeWriteMiddleware(AgentMiddleware):
             return None
         return self._check_current_version(request, path, current)
 
-    def _check_batch_snapshot(self, request: ToolCallRequest, path: str, snapshot: str | OSError | UnicodeDecodeError) -> ToolMessage | None:
+    def _check_locked_snapshot(self, request: ToolCallRequest, path: str, snapshot: str | OSError | UnicodeDecodeError) -> ToolMessage | None:
         if isinstance(snapshot, str):
             return self._check_current_version(request, path, snapshot)
         return self._unreadable_file_block(request.tool_call, path, snapshot)
 
     def _unreadable_file_block(self, tool_call: dict[str, Any], path: str, exc: Exception) -> ToolMessage | None:
         # A file that cannot be read as text cannot get a read mark. Keep the
-        # same classification for the preflight and the locked batch snapshot.
+        # same classification for the preflight and the locked snapshot.
         tool_name = str(tool_call.get("name", "write"))
         if isinstance(exc, UnicodeDecodeError):
             return self._blocked_result(tool_call, path, _UNREADABLE_MESSAGE.format(tool_name=tool_name, path=path))
