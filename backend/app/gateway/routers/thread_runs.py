@@ -382,6 +382,7 @@ class RunResponse(BaseModel):
     middleware_tokens: int = 0
     message_count: int = 0
     stop_reason: str | None = None
+    error: str | None = Field(default=None, exclude_if=lambda value: value is None, description="Public failure summary for runs in error status.")
 
 
 class ThreadRunsPageResponse(BaseModel):
@@ -535,6 +536,21 @@ async def _raise_lease_valid_elsewhere(
     )
 
 
+def _public_run_error(record: RunRecord) -> str | None:
+    """Give polling clients a recovery hint without publishing raw exception text."""
+    if record.status != RunStatus.error:
+        return None
+    if record.stop_reason != "recursion_capped":
+        return "Run failed."
+
+    # The requested limit in kwargs may have been clamped. Only carry over
+    # the effective number from the worker's summary, never paths or details.
+    message = record.error if isinstance(record.error, str) else ""
+    match = re.match(r"The run stopped at its step limit \(recursion_limit=([0-9]{1,10})\) before finishing\.", message)
+    limit = f" (recursion_limit={match[1]})" if match else ""
+    return f"The run stopped at its step limit{limit} before finishing. Send a message to continue."
+
+
 def _record_to_response(record: RunRecord) -> RunResponse:
     kwargs = dict(record.kwargs or {})
     legacy_idempotency_request = kwargs.pop(_LEGACY_IDEMPOTENCY_REQUEST_KEY, None)
@@ -565,6 +581,7 @@ def _record_to_response(record: RunRecord) -> RunResponse:
         middleware_tokens=record.middleware_tokens,
         message_count=record.message_count,
         stop_reason=record.stop_reason,
+        error=_public_run_error(record),
     )
 
 
