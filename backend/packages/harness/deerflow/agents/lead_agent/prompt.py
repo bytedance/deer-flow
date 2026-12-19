@@ -439,7 +439,7 @@ If you used a skill and encountered issues not covered by it, patch it immediate
 Skills are NOT deliverables — they are persistent capabilities managed through `skill_manage`.
 The tool stores skills in the per-user skills directory automatically; you do NOT need to specify a path.
 
-Prefer patch over edit. Before creating a new skill, confirm with the user first.
+Prefer patch over edit. Before creating a new skill or deleting a skill, confirm with the user first.
 Skip simple one-off tasks.
 """
 
