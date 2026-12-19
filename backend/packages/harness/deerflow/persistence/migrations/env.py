@@ -27,6 +27,7 @@ from deerflow.persistence.migrations._env_filters import (
     include_object,
     register_configured_extension_table_prefixes,
 )
+from deerflow.persistence.postgres_url import with_asyncpg_options
 
 # Re-export under the module namespace for any consumer that addresses them
 # via ``env.LANGGRAPH_OWNED_TABLES`` / ``env.include_object``.
@@ -100,7 +101,7 @@ async def run_migrations_online() -> None:
 
         connect_args = build_asyncpg_connect_args(pg_schema)
 
-    connectable = create_async_engine(url, connect_args=connect_args)
+    connectable = create_async_engine(with_asyncpg_options(url), connect_args=connect_args)
 
     # Cross-process bootstrap safety for SQLite: every connection alembic
     # opens needs a wide ``busy_timeout`` so that when another process holds
