@@ -25,6 +25,9 @@
 | 重试恢复 | test_bench_agent_tasks_run.py | test_a_two_turn_trial_recovers_from_a_provider_failure_on_a_real_gateway | 恢复后正常判分，不因早期失败排除 |
 | 交付事件归属 | test_bench_agent_tasks_grade.py | test_only_the_trials_own_runs_can_supply_evidence | 其他 Run 的回执或重复 ID 不可改变任务成绩 |
 | 执行与装配 | test_bench_agent_tasks_grade.py | test_sealed_record_must_match_planned_execution_and_assembly | 完成及运行中超时都核对本组计划 |
+| 按调用方计数 | test_bench_agent_tasks_grade.py | test_collector_numbers_logical_calls_and_attempts_and_reads_back_offline | 同时声明主 Agent 和子 Agent 后，分开计数逻辑调用与重试，离线读取结果一致 |
+| 越界采集 | test_bench_agent_tasks_grade.py | test_collector_refuses_records_outside_the_plan | 只声明主 Agent 时拒绝子 Agent 记录。物理请求位置不能换成逻辑位置 |
+| 离线核对 | test_bench_agent_tasks_grade.py | test_manifest_verification_ties_records_to_the_trial_the_plan_and_the_observer | 校验试验身份、计划和观察器。重新封存不能让其他试验的记录生效 |
 | 未确认的压缩 | test_bench_agent_tasks_grade.py | test_unconfirmed_compaction_excludes_only_its_own_pair | 消息缺失、结构错误、事件类型或调用者异常只排除对应配对，保留另一对 |
 | 计费口径 | test_bench_agent_tasks_grade.py | test_metrics_extracts_tokens_cache_tool_errors_callers_and_handles_missing_keys | 对照实际 Journal 和子 Agent 计数，避免重复计算 |
 | 缓存覆盖 | test_bench_agent_tasks_grade.py | test_cache_coverage_distinguishes_omitted_partial_and_explicit_zero | 缺失或部分上报为未知，显式零可测 |

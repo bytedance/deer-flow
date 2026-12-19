@@ -22,7 +22,7 @@ from typing import Annotated, Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
-from .contract import CALLERS, ObserverPlacement, parse_evidence_id
+from .contract import Caller, ObserverPlacement, parse_evidence_id
 
 RECORD_VERSION = 1
 
@@ -43,6 +43,15 @@ class TrialIdentity(BaseModel):
     task_id: str = Field(min_length=1)
     arm: str = Field(min_length=1)
     rep: int = Field(ge=1)
+
+
+def caller_kind(caller: str) -> Caller | None:
+    """Identify a concrete caller before checking its scope against the plan."""
+    if caller == "lead":
+        return "lead"
+    if caller.startswith("subagent:") and caller.removeprefix("subagent:").strip():
+        return "subagent"
+    return None
 
 
 class CallIdentity(BaseModel):
@@ -67,8 +76,7 @@ class CallIdentity(BaseModel):
 
     @model_validator(mode="after")
     def _known_caller(self) -> CallIdentity:
-        kind = self.caller.split(":", 1)[0]
-        if kind not in CALLERS:
+        if caller_kind(self.caller) is None:
             raise ValueError(f"caller is lead or subagent:<name>; got {self.caller!r}")
         return self
 
@@ -94,8 +102,7 @@ class EventIdentity(BaseModel):
 
     @model_validator(mode="after")
     def _known_caller(self) -> EventIdentity:
-        kind = self.caller.split(":", 1)[0]
-        if kind not in CALLERS:
+        if caller_kind(self.caller) is None:
             raise ValueError(f"caller is lead or subagent:<name>; got {self.caller!r}")
         return self
 

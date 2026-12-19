@@ -305,7 +305,9 @@ Scripts using `position: ledger` also retain a sealed `script-progress.jsonl`
 for diagnostics. Its token estimates are independent of provider billing.
 
 The collector and the offline manifest reader both check the caller against
-the plan. Call records must also match the selected observer's placement.
+the plan. Each caller is `lead` or `subagent:<name>`. A plan requesting only
+`lead` excludes subagent observations. Call records must also match the
+selected observer's placement.
 A request observed before a transformation cannot substitute for the
 physical model request. If a sealed record contradicts the plan, Grade
 marks that trial unscorable and keeps the remaining valid pairs.

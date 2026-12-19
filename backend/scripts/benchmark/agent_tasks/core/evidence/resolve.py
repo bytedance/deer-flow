@@ -25,7 +25,7 @@ from typing import Any, Literal
 from pydantic import BaseModel, ConfigDict, Field
 
 from .contract import CALLERS, Caller, EvidenceRequirement, ProviderDescriptor, canonical_sha256, parse_evidence_id
-from .records import ObservationRecord
+from .records import ObservationRecord, caller_kind
 
 EVIDENCE_PLAN_VERSION = "evidence-plan.v1"
 
@@ -93,9 +93,7 @@ class EvidencePlan(BaseModel):
         identity = record.call or record.event
         if identity is None:
             return "an observation needs a caller"
-        caller = identity.caller
-        kind = "subagent" if caller.startswith("subagent:") and caller.removeprefix("subagent:") else caller
-        if kind not in entry.scope:
+        if caller_kind(identity.caller) not in entry.scope:
             return f"{entry.evidence} has a caller outside the planned scope"
         if record.call is not None:
             placement = next((item.get("placement") for item in self.observers if item["name"] == entry.provider), None)

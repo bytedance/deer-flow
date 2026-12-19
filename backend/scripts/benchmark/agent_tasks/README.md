@@ -651,7 +651,9 @@ to reproduce the source comparisons.
   within one, from the MODEL_LOGICAL and MODEL_PHYSICAL placements, and writes
   digests and counts, never message content.
 - `verify_manifest` refuses a record file that is missing, changed, added or
-  linked, a record of another trial, and an observer set that is not the plan's.
+  linked, a record of another trial, and an observer set that differs from the
+  plan. Collection and replay both enforce the requested callers (lead by
+  default) and the planned position of each model observation.
 - `open_evidence` reads only the evidence a check declared. A view is
   `available` (possibly with no records), `unobserved` with the reason, or
   `not_requested`; neither of the last two is an empty list.

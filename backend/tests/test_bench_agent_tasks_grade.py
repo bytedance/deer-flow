@@ -4770,7 +4770,8 @@ def _collect(tmp_path: Path, plan: evidence.EvidencePlan, calls: list[tuple[str,
 
 
 def test_collector_numbers_logical_calls_and_attempts_and_reads_back_offline(tmp_path: Path):
-    plan = _model_requests_plan()
+    callers = ("lead", "subagent")
+    plan = evidence.resolve_evidence([_need("model_requests.v1", scope=callers), _need("run_events.v1")], _catalog(observer_fixture.descriptor(scope=callers)))
     directory = _collect(tmp_path, plan, [("lead", 1), ("lead", 0), ("lead", 1), ("subagent:general", 1)])
     reader = evidence.open_evidence(directory, _TRIAL, plan, ["model_requests.v1"])
     view = reader.get("model_requests.v1")
@@ -4833,8 +4834,13 @@ def test_collector_refuses_records_outside_the_plan(tmp_path: Path):
     subagents = evidence.resolve_evidence([_need("model_requests.v1", scope=("subagent",))], _catalog(_observer(scope=("subagent",))))
     subcollector = collector_module.ObservationCollector(tmp_path / "subagent", _TRIAL, subagents)
     subcollector.record("model_requests.v1", observer_fixture.OBSERVER_NAME, call.model_copy(update={"caller": "subagent:research"}), evidence.model_request_facts([]).model_dump(mode="json"))
-    with pytest.raises(ValueError):
-        evidence.CallIdentity(caller="middleware:summary", logical_call=1, attempt=1, placement="model_physical")
+    for caller in ("middleware:summary", "lead:other", "subagent", "subagent:", "subagent: "):
+        with pytest.raises(ValueError):
+            evidence.CallIdentity(caller=caller, logical_call=1, attempt=1, placement="model_physical")
+        with pytest.raises(ValueError):
+            evidence.EventIdentity(caller=caller, run_id="run-01", thread_id="thread-01", host_task_id="run-01")
+        with pytest.raises(ValueError):
+            subcollector.record("model_requests.v1", observer_fixture.OBSERVER_NAME, call.model_copy(update={"caller": caller}), evidence.model_request_facts([]).model_dump(mode="json"))
     with collector_module.activate(collector):
         assert collector_module.active() is collector
         with pytest.raises(RuntimeError), collector_module.activate(collector):
