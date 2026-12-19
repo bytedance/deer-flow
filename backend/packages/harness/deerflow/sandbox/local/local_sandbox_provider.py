@@ -9,6 +9,7 @@ from deerflow.sandbox.exceptions import SandboxRuntimeError
 from deerflow.sandbox.local.local_sandbox import LocalSandbox, PathMapping
 from deerflow.sandbox.sandbox import Sandbox
 from deerflow.sandbox.sandbox_provider import SandboxProvider
+from deerflow.sandbox.search import collapse_sandbox_path_segments
 from deerflow.sandbox.security import is_host_bash_allowed
 
 logger = logging.getLogger(__name__)
@@ -140,8 +141,8 @@ class LocalSandboxProvider(SandboxProvider):
             from deerflow.config import get_app_config
 
             config = get_app_config()
-            container_path = config.skills.container_path
-            self._skills_container_path = container_path.rstrip("/")
+            container_path = collapse_sandbox_path_segments(config.skills.container_path)
+            self._skills_container_path = container_path
             projection = self._ensure_skills_projection()
 
             # Public skills: global, read-only — static, shared by all threads
@@ -186,7 +187,7 @@ class LocalSandboxProvider(SandboxProvider):
             if sandbox_config and sandbox_config.mounts:
                 for mount in sandbox_config.mounts:
                     host_path = Path(mount.host_path)
-                    container_path = mount.container_path.rstrip("/") or "/"
+                    container_path = collapse_sandbox_path_segments(mount.container_path)
 
                     if not host_path.is_absolute():
                         logger.warning(
@@ -196,7 +197,7 @@ class LocalSandboxProvider(SandboxProvider):
                         )
                         continue
 
-                    if not container_path.startswith("/"):
+                    if not container_path.startswith("/") or ".." in container_path.split("/"):
                         logger.warning(
                             "Mount container_path must be absolute, skipping: %s -> %s",
                             mount.host_path,
@@ -302,9 +303,9 @@ class LocalSandboxProvider(SandboxProvider):
         try:
             from deerflow.config import get_app_config
 
-            container_path = get_app_config().skills.container_path.rstrip("/")
+            container_path = collapse_sandbox_path_segments(get_app_config().skills.container_path)
             public_container_path = f"{container_path}/public"
-            if any(mapping.container_path.rstrip("/") == public_container_path for mapping in mappings):
+            if any(collapse_sandbox_path_segments(mapping.container_path) == public_container_path for mapping in mappings):
                 return
             mappings.append(
                 PathMapping(
@@ -447,7 +448,7 @@ class LocalSandboxProvider(SandboxProvider):
         managed_categories = tuple(f"{root}/{category}" for category in ("public", "custom", "legacy", "integrations"))
 
         def conflicts(mapping: PathMapping) -> bool:
-            path = mapping.container_path.rstrip("/")
+            path = collapse_sandbox_path_segments(mapping.container_path)
             if path == root:
                 return True
             prefixes = (root,) if policy_scoped else managed_categories

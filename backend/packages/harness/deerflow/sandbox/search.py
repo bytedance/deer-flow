@@ -12,6 +12,7 @@ from pathlib import Path, PurePosixPath
 import regex
 
 from deerflow.config.paths import VIRTUAL_PATH_PREFIX
+from deerflow.config.paths import collapse_sandbox_path_segments as collapse_sandbox_path_segments
 from deerflow.sandbox.exceptions import RegexSearchTimeoutError
 
 # Repository noise: version-control metadata, dependency trees, build output
