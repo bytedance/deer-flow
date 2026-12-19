@@ -932,11 +932,11 @@ export function InputBox({
     () => undefined,
   );
   const isCustomAgentChat = Boolean(draftAgentName);
-  // The shared context can contain another chat's automatic fallback. Only
-  // saved thread and user choices take precedence over an agent's default.
+  // The shared context can still contain the previous chat's automatic
+  // model. Only explicit choices take precedence over this chat's defaults.
   const threadModelName = useSyncExternalStore(
     subscribe,
-    () => (isCustomAgentChat ? getThreadModelSnapshot(threadId) : undefined),
+    () => getThreadModelSnapshot(threadId),
     () => undefined,
   );
   const savedModelName = useSyncExternalStore(
@@ -944,21 +944,15 @@ export function InputBox({
     getSavedModelSnapshot,
     () => undefined,
   );
-  const preferredModelName = isCustomAgentChat
-    ? threadModelName
-    : context.model_name;
   const selectedModel = useMemo(() => {
-    const current = models.find((model) => model.name === preferredModelName);
-    if (current) return current;
-    const saved = isCustomAgentChat
-      ? models.find((model) => model.name === savedModelName)
-      : undefined;
-    if (saved || agentSkillsLoading) return saved;
+    const preferred =
+      models.find((model) => model.name === threadModelName) ??
+      models.find((model) => model.name === savedModelName);
+    if (preferred || agentSkillsLoading) return preferred;
     return models.find((model) => model.name === defaultModelName) ?? models[0];
   }, [
     models,
-    preferredModelName,
-    isCustomAgentChat,
+    threadModelName,
     savedModelName,
     agentSkillsLoading,
     defaultModelName,

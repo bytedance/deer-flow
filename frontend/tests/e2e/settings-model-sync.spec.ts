@@ -244,7 +244,7 @@ async function openModelSyncChat(
         `deerflow.thread-model.${threadId}`,
         "retired-model",
       );
-    }, MOCK_THREAD_ID);
+    }, path.split("/").at(-1));
   }
   const patches: unknown[] = [];
   let reads = 0;
@@ -461,6 +461,27 @@ test("custom agent uses the account model after a thread model retires", async (
   expect(patches).toEqual([]);
 });
 
+test("regular chat uses the account model after a thread model retires", async ({
+  page,
+}) => {
+  const { allowModels, patches } = await openModelSyncChat(
+    page,
+    `/workspace/chats/${MOCK_THREAD_ID_2}`,
+    { hasRetiredThreadModel: true },
+  );
+  allowModels();
+  await expect(
+    page.getByRole("button", { name: "Account Model", exact: true }),
+  ).toBeVisible();
+  await page
+    .getByPlaceholder(/how can i assist you/i)
+    .fill("Continue the chat");
+  expect(await submitAndReadContext(page)).toMatchObject({
+    model_name: "account-model",
+  });
+  expect(patches).toEqual([]);
+});
+
 for (const source of ["account", "browser", "browser selection"] as const) {
   test(`custom agent uses only saved choices after navigation (${source})`, async ({
     page,
@@ -526,6 +547,63 @@ for (const source of ["account", "browser", "browser selection"] as const) {
       });
       expect(saved).toBe(explicit ? "account-model" : undefined);
     }
+  });
+}
+
+for (const returning of [false, true]) {
+  test(`regular chat uses its own model after leaving an Agent (${returning ? "return" : "first visit"})`, async ({
+    page,
+  }) => {
+    const regularPath = `/workspace/chats/${MOCK_THREAD_ID_2}`;
+    const agentPath = `/workspace/agents/researcher/chats/${MOCK_THREAD_ID}`;
+    const { allowAgent, allowModels } = await openModelSyncChat(
+      page,
+      returning ? regularPath : agentPath,
+      { browserOnly: true },
+    );
+    allowModels();
+    allowAgent();
+    const sidebar = page.locator("[data-sidebar='sidebar']");
+    const regularModel = page.getByRole("button", {
+      name: "First Model",
+      exact: true,
+    });
+    if (returning) {
+      await expect(regularModel).toBeVisible();
+      await chooseEffort(page, /^High/);
+      await expect(
+        page.getByRole("button", { name: "Reasoning Effort: High" }),
+      ).toBeVisible();
+      await sidebar.locator(`a[href='${agentPath}']`).click();
+    }
+    await expect(
+      page.getByRole("button", { name: "Agent Model", exact: true }),
+    ).toBeVisible();
+    await chooseEffort(page, /^Medium/);
+    await expect(
+      page.getByRole("button", { name: "Reasoning Effort: Medium" }),
+    ).toBeVisible();
+
+    // A full page load would discard the previous chat's in-memory model.
+    await sidebar.locator(`a[href='${regularPath}']`).click();
+    await page.waitForURL(regularPath);
+    await expect(regularModel).toBeVisible();
+    if (returning) {
+      await expect(
+        page.getByRole("button", { name: "Reasoning Effort: High" }),
+      ).toBeVisible();
+    }
+    await page
+      .getByPlaceholder(/how can i assist you/i)
+      .fill("Continue the chat");
+    const context = await submitAndReadContext(page);
+    expect(context).toMatchObject({
+      model_name: "first-model",
+      reasoning_effort: returning ? "high" : "medium",
+      mode_default_fields: returning
+        ? ["thinking_enabled"]
+        : ["thinking_enabled", "reasoning_effort"],
+    });
   });
 }
 
