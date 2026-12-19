@@ -77,8 +77,8 @@ def _sanitize_anthropic_tool(tool: Any) -> Any:
     return {**tool, "input_schema": cleaned_schema}
 
 
-def _sanitize_anthropic_tools(tools: list[Any]) -> list[Any]:
-    changed = False
+def _sanitize_anthropic_tools(tools: Sequence[Any]) -> list[Any]:
+    changed = not isinstance(tools, list)
     sanitized: list[Any] = []
     for tool in tools:
         cleaned = _sanitize_anthropic_tool(tool)
@@ -108,7 +108,7 @@ class GuardedChatAnthropic(ChatAnthropic):
             **kwargs,
         )
         bound_tools = binding.kwargs.get("tools")
-        if isinstance(bound_tools, list):
+        if isinstance(bound_tools, (list, tuple)):
             sanitized = _sanitize_anthropic_tools(bound_tools)
             if sanitized is not bound_tools:
                 return binding.bind(tools=sanitized)
@@ -123,7 +123,7 @@ class GuardedChatAnthropic(ChatAnthropic):
     ) -> dict:
         payload = super()._get_request_payload(input_, stop=stop, **kwargs)
         tools = payload.get("tools")
-        if isinstance(tools, list):
+        if isinstance(tools, (list, tuple)):
             payload["tools"] = _sanitize_anthropic_tools(tools)
         return payload
 
