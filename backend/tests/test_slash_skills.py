@@ -650,6 +650,65 @@ def test_replayed_slash_skill_compacts_a_terminal_parallel_tool_batch_in_real_ag
     assert SKILL_USAGE_KEY not in result["messages"][-1].additional_kwargs
 
 
+@pytest.mark.parametrize("asynchronous", [False, True])
+@pytest.mark.parametrize("progressing", [False, True])
+@pytest.mark.parametrize("builder", ["lead", "sdk"])
+def test_loop_detection_survives_slash_skill_compaction(monkeypatch, tmp_path, asynchronous, progressing, builder):
+    from deerflow.agents.factory import create_deerflow_agent
+    from deerflow.agents.features import RuntimeFeatures
+    from deerflow.agents.lead_agent import agent as lead
+    from deerflow.agents.middlewares.loop_detection_middleware import LoopDetectionMiddleware
+    from deerflow.agents.middlewares.summarization_middleware import DeerFlowSummarizationMiddleware
+    from deerflow.config.app_config import AppConfig
+    from deerflow.config.sandbox_config import SandboxConfig
+
+    skill = _make_skill(tmp_path, "data-analysis", content="Use pandas. " * 250)
+    polls = []
+
+    @as_tool
+    def poll() -> str:
+        """Return a result that fits until the slash skill is replayed."""
+        polls.append(len(polls))
+        return str(polls[-1] if progressing else 0) * 30_000
+
+    compacted = []
+    summary = DeerFlowSummarizationMiddleware(
+        before_summarization=[compacted.append],
+        model=FakeMessagesListChatModel(responses=[AIMessage(content="Poll summary")]),
+        trigger=("tokens", 32_000),
+        keep=("messages", 10),
+        token_counter=lambda messages: sum(len(str(message.content)) for message in messages),
+    )
+    calls = [AIMessage(content="", tool_calls=[{"name": "poll", "args": {}, "id": "call-0"}]) for _ in range(6)]
+    model = _WindowLimitedChatModel(responses=[*calls, AIMessage(content="Done.")])
+    storage = _make_storage(tmp_path, [skill])
+    if builder == "sdk":
+        activation = SkillActivationMiddleware(slash_source_owner_token=_SLASH_SOURCE_OWNER_TOKEN, skill_storage=storage)
+        graph = create_deerflow_agent(model, tools=[poll], features=RuntimeFeatures(sandbox=False, summarization=summary), extra_middleware=[activation])
+    else:
+        monkeypatch.setattr(lead, "_create_summarization_middleware", lambda **kwargs: summary)
+        cfg = AppConfig(sandbox=SandboxConfig(use="deerflow.sandbox.local:LocalSandboxProvider"))
+        chain = lead.build_middlewares({}, model_name=None, app_config=cfg, memory_enabled=False, available_skills={skill.name}, skill_storage=storage)
+        middlewares = [m for m in chain if isinstance(m, (SkillActivationMiddleware, DeerFlowSummarizationMiddleware, LoopDetectionMiddleware))]
+        graph = create_agent(model=model, tools=[poll], middleware=middlewares)
+    inputs = {"messages": [HumanMessage(content="/data-analysis check the job")]}
+    context = {"thread_id": "job", "run_id": "poll"}
+    config = {"recursion_limit": 100}
+    if asynchronous:
+        asyncio.run(graph.ainvoke(inputs, context=context, config=config))
+    else:
+        graph.invoke(inputs, context=context, config=config)
+
+    assert len(polls) == (6 if progressing else 4)
+    assert summary.summary_call_count == len(compacted) == len(polls)
+    if builder == "sdk":
+        # Reusing the caller's summarizer must not retain this graph's guard.
+        assert summary._before_summarization_hooks == [compacted.append]
+    assert all(not isinstance(m, ToolMessage) for request in model.seen_messages for m in request)
+    assert [i for i, request in enumerate(model.seen_messages) for m in request if m.name == "loop_warning"] == ([] if progressing else [3])
+    assert context.get("stop_reason") == (None if progressing else "loop_capped")
+
+
 def test_replay_reserve_cuts_after_a_parallel_tool_batch_when_its_start_is_too_large():
     # The budget search lands inside a parallel tool batch. The safe-cutoff helper
     # moves back to the AI message that issued the batch, which keeps the whole

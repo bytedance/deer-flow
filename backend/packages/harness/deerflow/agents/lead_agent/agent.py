@@ -757,7 +757,10 @@ def build_middlewares(
     # so loop observations use the same batch that reaches the tools node.
     loop_detection_config = resolved_app_config.loop_detection
     if loop_detection_config.enabled:
-        middlewares.append(LoopDetectionMiddleware.from_config(loop_detection_config))
+        loop_detection = LoopDetectionMiddleware.from_config(loop_detection_config)
+        if summarization_middleware is not None:
+            summarization_middleware.add_before_summarization_hook(loop_detection.before_summarization)
+        middlewares.append(loop_detection)
 
     # Add SubagentLimitMiddleware to truncate excess parallel task calls
     subagent_enabled = cfg.get("subagent_enabled", False)

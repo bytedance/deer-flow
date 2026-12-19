@@ -793,11 +793,13 @@ def build_subagent_runtime_middlewares(
     # docstring requires ("register after LoopDetection") and mirrors the lead
     # chain (``lead_agent/agent.py``). Phase 1 of #3875; a deterministic
     # turn/token budget with lead-visible stop reason is Phase 2.
+    loop_detection = None
     loop_detection_config = app_config.loop_detection
     if loop_detection_config.enabled:
         from deerflow.agents.middlewares.loop_detection_middleware import LoopDetectionMiddleware
 
-        middlewares.append(LoopDetectionMiddleware.from_config(loop_detection_config))
+        loop_detection = LoopDetectionMiddleware.from_config(loop_detection_config)
+        middlewares.append(loop_detection)
 
     # TokenBudgetMiddleware — subagents inherit none of the lead's cost backstops
     # today (#3875 Phase 2): a degenerate subagent can burn pathological token
@@ -921,6 +923,8 @@ def build_subagent_runtime_middlewares(
         extensions=resolved_extensions,
     )
     if summarization_middleware is not None:
+        if loop_detection is not None:
+            summarization_middleware.add_before_summarization_hook(loop_detection.before_summarization)
         middlewares.append(summarization_middleware)
 
     # ModelContentCompatibilityMiddleware — the subagent chain replays the
