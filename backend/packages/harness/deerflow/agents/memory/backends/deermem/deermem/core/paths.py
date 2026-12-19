@@ -155,6 +155,7 @@ def agent_watermark_path(memory_path: Path, agent_name: str) -> Path:
 
 
 PENDING_EXTRACTIONS_FILENAME = "pending-extractions.json"
+PENDING_EXTRACTIONS_STATE_FILENAME = ".pending-extractions.state"
 
 
 def agent_pending_extractions_path(memory_path: Path, agent_name: str) -> Path:
@@ -162,14 +163,24 @@ def agent_pending_extractions_path(memory_path: Path, agent_name: str) -> Path:
     return agent_metadata_directory(memory_path, agent_name) / PENDING_EXTRACTIONS_FILENAME
 
 
+def pending_extractions_state_path(sidecar: Path) -> Path:
+    """Return the cancellation-epoch file stored beside a scope's sidecar."""
+    return sidecar.with_name(PENDING_EXTRACTIONS_STATE_FILENAME)
+
+
+def _pending_sidecars_under(agents_dir: Path) -> list[Path]:
+    sidecars = set(agents_dir.glob(f"*/.metadata/{PENDING_EXTRACTIONS_FILENAME}"))
+    sidecars.update(path.with_name(PENDING_EXTRACTIONS_FILENAME) for path in agents_dir.glob(f"*/.metadata/{PENDING_EXTRACTIONS_STATE_FILENAME}"))
+    return sorted(sidecars)
+
+
 def iter_pending_extractions_paths(config: DeerMemConfig) -> list[Path]:
     """List every durable pre-compaction extraction sidecar under the data root."""
     root = Path(config.storage_path) if config.storage_path else _default_root()
-    patterns = (
-        f"users/*/agents/*/.metadata/{PENDING_EXTRACTIONS_FILENAME}",
-        f"agents/*/.metadata/{PENDING_EXTRACTIONS_FILENAME}",
-    )
-    return [path for pattern in patterns for path in sorted(root.glob(pattern))]
+    paths = set(_pending_sidecars_under(root / "agents"))
+    for user_dir in (root / "users").glob("*"):
+        paths.update(_pending_sidecars_under(user_dir / "agents"))
+    return sorted(paths)
 
 
 def iter_scope_pending_extractions_paths(
@@ -183,12 +194,14 @@ def iter_scope_pending_extractions_paths(
 
     A named agent resolves directly to its one sidecar, and ``all_agents``
     enumerates only the requested user's (or legacy root's) agents directory,
-    so cancelling one scope never waits on another user's file lock.
+    so cancelling one scope never waits on another user's file lock. A scope
+    with only its state file still maps to its sidecar path so an in-flight
+    fallback snapshot can be cancelled.
     """
     root = Path(config.storage_path) if config.storage_path else _default_root()
     bucket = root / "users" / safe_user_id(user_id) if user_id is not None else root
     if all_agents:
-        return sorted((bucket / "agents").glob(f"*/.metadata/{PENDING_EXTRACTIONS_FILENAME}"))
+        return _pending_sidecars_under(bucket / "agents")
     agent = agent_name or DEFAULT_AGENT_BUCKET
     return [agent_pending_extractions_path(bucket / "memory.json", agent)]
 
