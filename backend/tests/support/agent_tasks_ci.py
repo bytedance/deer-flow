@@ -69,8 +69,16 @@ def verify_pipeline(root: Path, document: dict, name: str, expected_head: str) -
     checks = data["trial_checks"]
     count = len(TASKS[name])
     _require(len(checks) == len(expected) == run["completed"] == plan["planned"] and {(r["task_id"], r["arm"], r["rep"]) for r in checks} == expected, "incomplete trial coverage")
-    _require(not data["unexpected_rows"] and all(pairs[key] == count for key in ("planned_pairs", "pairs", "cost_pairs")), "incomplete pair or usage coverage")
+    coverage = (report["pairs"], report["cost_pairs"], pairs["planned_pairs"], pairs["pairs_with_trials"], pairs["pairs"], pairs["cost_pairs"])
+    _require(not data["unexpected_rows"] and not pairs["excluded_pairs"] and pairs["cost_excluded_pairs"] == 0 and all(type(n) is int and n == count for n in coverage), "incomplete pair or usage coverage")
     _require(grade["passed"] == len(expected) and all(r["included"] and r["triage"] == "behavior" and r["passed"] is True for r in checks), "scripted outcome failed")
+    # These smoke tasks expect every row to pass. An internally consistent digest
+    # alone cannot catch an error in the report's aggregation.
+    for arm in ("control", "treatment"):
+        passes, rate = pairs[f"{arm}_passes"], pairs[f"{arm}_pass_rate"]
+        _require(type(passes) is int and passes == count and type(rate) in (int, float) and rate == 1, "inconsistent aggregate pass rate")
+    delta = pairs["pass_rate_delta_pp"]
+    _require(type(delta) in (int, float) and delta == 0, "inconsistent aggregate delta")
     summary = {"experiment": name, "report": report["id"], "pairs": pairs["pairs"], "cost_pairs": pairs["cost_pairs"]}
     if name == "compaction-observation":
         _compaction(data)

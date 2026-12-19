@@ -29,6 +29,8 @@
 | 越界采集 | test_bench_agent_tasks_grade.py | test_collector_refuses_records_outside_the_plan | 只声明主 Agent 时拒绝子 Agent 记录。物理请求位置不能换成逻辑位置 |
 | 离线核对 | test_bench_agent_tasks_grade.py | test_manifest_verification_ties_records_to_the_trial_the_plan_and_the_observer | 校验试验身份、计划和观察器。重新封存不能让其他试验的记录生效 |
 | 未确认的压缩 | test_bench_agent_tasks_grade.py | test_unconfirmed_compaction_excludes_only_its_own_pair | 消息缺失、结构错误、事件类型或调用者异常只排除对应配对，保留另一对 |
+| 自定义摘要模板 | test_bench_agent_tasks_run.py | test_scripted_summary_is_opt_in_and_independent_of_lead_retries | 直接插入历史时，旧摘要和用户引用的标题不能增加模板计数。边界未知时缺报 |
+| 模板方向 | test_bench_agent_tasks_run.py | test_compaction_observer_mounts_once_per_served_app_and_confirms_the_journal | 真实 Gateway 的内置模板计为 1，直接插入历史的短模板计为 0，未触发题没有摘要调用 |
 | 计费口径 | test_bench_agent_tasks_grade.py | test_metrics_extracts_tokens_cache_tool_errors_callers_and_handles_missing_keys | 对照实际 Journal 和子 Agent 计数，避免重复计算 |
 | 缓存覆盖 | test_bench_agent_tasks_grade.py | test_cache_coverage_distinguishes_omitted_partial_and_explicit_zero | 缺失或部分上报为未知，显式零可测 |
 | 当前源码与补丁 | test_bench_agent_tasks_run.py | test_public_source_comparisons_resolve_the_checkout_and_apply_the_control_patch | 从检出版本导出源码，两组树不同，补丁可应用 |

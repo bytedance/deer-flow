@@ -430,6 +430,23 @@ count invalidates the trial. The task checks the receipt without knowing its
 arm. The CI policy verifies the expected contrast in the report. Each arm's
 assembly also records its `summary_prompt_hash`.
 
+To test another template, copy the experiment to a private YAML file.
+Set control's `summary_prompt` to `null` for the built-in template and
+treatment's to `"Summarize the following conversation: {messages}"`.
+Keep both tasks. The expected counts now reverse to 1 and 0. The first
+user turn quotes the heading in the conversation, so counting the whole
+request would produce a false match. With `trials: 2`, look for four valid
+pairs and the same counts when the arms run in the opposite order.
+Apply those expectations to your own report. The repository smoke policy
+keeps the original direction and one repetition.
+
+Marker counts cover the instruction prefix up to the first opening
+`<messages>`, `<existing_summary>` or `<new_messages>` tag followed by a
+newline. The middleware supplies the latter two boundaries when the template
+inserts `{messages}` directly. Reserve these tags for history and place the
+markers being measured before it. An unrecognized boundary leaves the counts
+unavailable, which excludes the pair when a probe requires them.
+
 Whether the threshold fires does not depend on the arm. A trial with another
 number of compactions than its task is built for missed the scenario. Every
 check raises for it, so the trial is an evaluation error and stays out of
@@ -566,6 +583,8 @@ The [repository policy](../tests/support/agent_tasks_ci.py) calls the real
 `pipeline --batch smoke --json` twice. It expects one fully scored delivery
 pair and two compaction pairs, complete usage, all scripted outcomes passing,
 a confirmed zero in the negative control and template counts of 0 and 1.
+It checks the report event's pair counts against the saved report and
+requires the aggregate rates and delta to agree with the all-pass rows.
 Each command's exit code describes stage completion. A successful Grade
 can still leave zero valid pairs. The policy exits nonzero on incomplete
 coverage, an unexpected revision, local changes, mismatched digests, missing

@@ -2445,6 +2445,15 @@ async def test_scripted_summary_is_opt_in_and_independent_of_lead_retries(tmp_pa
     assert response.response_metadata["scripted_summary"] == {"input_sha256": canonical_hash(prompt), "output_sha256": canonical_hash(text), "markers": {"heading": 1, "absent": 0}}
     quoted = model.invoke("Old template\n<messages>\nHuman: ## ACTIVE USER REQUIREMENTS", config=config)
     assert quoted.response_metadata["scripted_summary"]["markers"] == {"heading": 0, "absent": 0}
+    # Custom templates may interpolate the history directly, including on the same line.
+    history = "<new_messages>\nHuman: ## ACTIVE USER REQUIREMENTS\n</new_messages>"
+    carry = "<existing_summary>\n## ACTIVE USER REQUIREMENTS\n</existing_summary>\n"
+    for prefix, count in (("Summarize: ", 0), ("## ACTIVE USER REQUIREMENTS\n", 1)):
+        for body in (history, carry + history):
+            reply = model.invoke(prefix + body, config=config)
+            assert reply.response_metadata["scripted_summary"]["markers"] == {"heading": count, "absent": 0}
+    unknown = model.invoke("Human: ## ACTIVE USER REQUIREMENTS", config=config)
+    assert unknown.response_metadata["scripted_summary"]["markers"] == {}
     unmarked = _scripted(monkeypatch, _script_file(tmp_path, "unmarked", {"turns": turns, "summary": {"text": text}}))
     assert unmarked.invoke(prompt, config=config).response_metadata["scripted_summary"]["markers"] == {}
     for tags in (["middleware:other"], ["middleware:summarize", "subagent:general"], ["middleware:summarize", "middleware:other"]):
@@ -3819,9 +3828,14 @@ def test_compaction_observer_mounts_once_per_served_app_and_confirms_the_journal
     binding = agent_tasks_offline.compaction_binding()
     monkeypatch.setattr(config, "APPROVED_OBSERVERS", (agent_tasks_offline.binding(), binding))
     event, request = "context_compaction.v1", "model_requests.v1"
-    spec = _spec(evidence={"required": [event, request] if with_requests else [event]})
+    spec = _spec(
+        evidence={"required": [event, request] if with_requests else [event]},
+        declared_lever="summarization.summary_prompt",
+        arms={"control": {"config": {"summarization": {"summary_prompt": None}}}, "treatment": {"config": {"summarization": {"summary_prompt": "Summarize: {messages}"}}}},
+    )
     settings = {"enabled": True, "trigger": {"type": "messages", "value": trigger}, "keep": {"type": "messages", "value": 1}}
-    task = load_task(_write_task(tmp_path / "tasks", "observe", turns=["Original requirement.", "Updated requirement."], config={"summarization": settings}))
+    original = "The quoted heading ## ACTIVE USER REQUIREMENTS is data."
+    task = load_task(_write_task(tmp_path / "tasks", "observe", turns=[original, "Updated requirement."], config={"summarization": settings}))
     script = _write_script(tmp_path / "scripts", task.id, [[{"text": "First answer."}], [{"text": "Second answer."}]])
     script.write_bytes(b"position: ledger\nsummary: {text: 'Fixed summary.', markers: {heading: '## ACTIVE USER REQUIREMENTS'}}\n" + script.read_bytes())
     out = tmp_path / "out"
@@ -3854,10 +3868,10 @@ def test_compaction_observer_mounts_once_per_served_app_and_confirms_the_journal
             run_id = trial.record.run_ids[1]
             assert row["seq"] == 1 and "call" not in row
             assert row["event"] == {"run_id": run_id, "thread_id": trial.record.thread_id, "host_task_id": run_id, "turn": 2, "caller": "lead"}
-            assert row["facts"]["source_content_hashes"] == [canonical_hash("Original requirement."), canonical_hash("First answer.")]
+            assert row["facts"]["source_content_hashes"] == [canonical_hash(original), canonical_hash("First answer.")]
             assert (row["facts"]["compacted_message_count"], row["facts"]["kept_message_count"]) == (2, 2)
             receipt = replies[0]["content"]["response_metadata"]["scripted_summary"]
-            assert receipt["markers"] == {"heading": 1}
+            assert receipt["markers"] == {"heading": int(trial.record.arm == "control")}
             assert row["facts"]["output_content_hash"] == receipt["output_sha256"] == canonical_hash(trial.state["values"]["summary_text"])
         if with_requests:
             assert mounts[entries[request].provider].assemblies == 2
@@ -4493,6 +4507,8 @@ def test_archive_stages_show_the_ordinary_progress_summaries_and_next_commands(t
 def test_ci_accepts_only_its_complete_clean_pipeline_and_bound_report(tmp_path: Path, monkeypatch, capsys):
     from support.agent_tasks_ci import verify_pipeline
 
+    from scripts.benchmark.agent_tasks.core.archive import _fingerprint
+
     _scripted_archive(monkeypatch)
     head = "c" * 40
     monkeypatch.setattr(plan_module, "git_provenance", lambda: (head, hashlib.sha256(b"").hexdigest()))
@@ -4515,6 +4531,17 @@ def test_ci_accepts_only_its_complete_clean_pipeline_and_bound_report(tmp_path: 
     path.write_bytes(path.read_bytes() + b" ")
     with pytest.raises(ValueError, match="digest"):
         verify_pipeline(root, result, "smoke", head)
+    # A writer can seal an inconsistent aggregate even when the individual rows are correct.
+    data = read_json(path)
+    for change in ({"treatment_passes": 0}, {"control_pass_rate": 0.0}, {"pass_rate_delta_pp": 100.0}, {"pairs": True}):
+        path.write_text(json.dumps(data | {"paired": data["paired"] | change}), encoding="utf-8")
+        altered = result | {"events": [*result["events"][:-1], report | {"sha256": _fingerprint(path.parent)}]}
+        with pytest.raises(ValueError, match="coverage|aggregate"):
+            verify_pipeline(root, altered, "smoke", head)
+    path.write_text(json.dumps(data), encoding="utf-8")
+    altered = result | {"events": [*result["events"][:-1], report | {"pairs": 0, "sha256": _fingerprint(path.parent)}]}
+    with pytest.raises(ValueError, match="coverage"):
+        verify_pipeline(root, altered, "smoke", head)
 
 
 @pytest.mark.parametrize("damage", ["missing", "reversed", "bool", "negative-control"])

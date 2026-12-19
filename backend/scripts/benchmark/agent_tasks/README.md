@@ -679,7 +679,11 @@ fixtures. A production observer ships as its own extension package, and
 records from a fixture do not show that one exists.
 
 A scripted task whose middleware under test can drop earlier messages sets
-`position: ledger` in its script; see `runtime/scripted_model.py`.
+`position: ledger` in its script. See `runtime/scripted_model.py`.
+For `summary.markers`, follow the [summary template example](../../../docs/AGENT_TASKS.md#compaction-observation).
+Counts stop at the history boundary. A missing count means the scripted
+model could not identify the instruction prefix. A measured zero means
+the prefix was identified and contained no match.
 
 The fixture observer counts a fixed set of protocol markers, `MARKERS` in
 `tests/support/agent_tasks_offline.py`, in every request. The adapter fixes

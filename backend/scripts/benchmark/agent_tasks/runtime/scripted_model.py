@@ -271,6 +271,18 @@ def _append_ledger(entry: dict[str, Any]) -> None:
             handle.write(json.dumps(entry, ensure_ascii=False) + "\n")
 
 
+def _summary_markers(prompt: str, markers: dict[str, str]) -> dict[str, int]:
+    """Count instruction markers only when the beginning of history is known."""
+    # The stock template wraps {messages}. A custom template can insert the
+    # middleware's escaped history directly, with a previous summary first.
+    boundaries = ("<messages>\n", "<existing_summary>\n", "<new_messages>\n")
+    start = min((pos for tag in boundaries if (pos := prompt.find(tag)) >= 0), default=None)
+    if start is None:
+        return {}
+    instructions = prompt[:start]
+    return {name: instructions.count(literal) for name, literal in markers.items()}
+
+
 class ScriptedChatModel(BaseChatModel):
     _script: list[list[dict[str, Any]]] | None = PrivateAttr(default=None)
     _summary: _Summary | None = PrivateAttr(default=None)
@@ -330,13 +342,10 @@ class ScriptedChatModel(BaseChatModel):
         if len(messages) != 1 or messages[0].type != "human" or not isinstance(messages[0].content, str):
             raise ScriptFault("middleware:summarize needs one rendered text prompt")
         prompt = messages[0].content
-        # Both pinned templates put the conversation after this delimiter.
-        # A quoted heading inside the conversation is not an instruction.
-        instructions = prompt.partition("\n<messages>\n")[0]
         receipt = {
             "input_sha256": canonical_hash(prompt),
             "output_sha256": canonical_hash(summary.text),
-            "markers": {name: instructions.count(literal) for name, literal in summary.markers.items()},
+            "markers": _summary_markers(prompt, summary.markers),
         }
         return self._result(messages, AIMessage(content=summary.text, response_metadata={"scripted_summary": receipt}))
 
