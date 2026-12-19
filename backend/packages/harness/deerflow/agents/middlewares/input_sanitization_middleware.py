@@ -142,9 +142,32 @@ _BLOCKED_TAG_NAMES: frozenset[str] = frozenset(
     }
 )
 
-# Matches a full blocked tag: <tag>, </tag>, <tag attrs>, <tag/>, bare <tag
+# Invisible characters a model may ignore but a reader cannot see: zero-width
+# space/joiner/non-joiner, word joiner, soft hyphen and BOM. Inside a blocked
+# tag or a boundary marker they must not break the match (issue #9522); in
+# ordinary text (emoji ZWJ sequences, CJK prose) they are left alone because
+# the patterns below only tolerate them within those control tokens.
+_INVISIBLE = "[\u200b\u200c\u200d\u2060\u00ad\ufeff]"
+_INVISIBLE_RE = re.compile(_INVISIBLE)
+
+# Fullwidth and small-form angle brackets render like < > and are read as
+# brackets, so a blocked tag written with them is still a blocked tag.
+_OPEN_BRACKETS = "<\uff1c\ufe64"
+_CLOSE_BRACKETS = ">\uff1e\ufe65"
+
+
+def _tolerating_invisibles(token: str) -> str:
+    """Regex for ``token`` allowing invisible characters between its characters."""
+    return (_INVISIBLE + "*").join(re.escape(char) for char in token)
+
+
+# Matches a full blocked tag: <tag>, </tag>, <tag attrs>, <tag/>, bare <tag,
+# including variants with invisible characters inside the tag name or
+# fullwidth/small-form brackets.
 _BLOCKED_TAG_PATTERN = re.compile(
-    r"<\s*/?\s*(?:" + "|".join(re.escape(t) for t in sorted(_BLOCKED_TAG_NAMES)) + r")\b[^>]*>?",
+    r"[" + _OPEN_BRACKETS + r"]" + _INVISIBLE + r"*\s*/?\s*"
+    r"(?:" + "|".join(_tolerating_invisibles(t) for t in sorted(_BLOCKED_TAG_NAMES)) + r")"
+    + _INVISIBLE + r"*\b[^" + _CLOSE_BRACKETS + r"]*[" + _CLOSE_BRACKETS + r"]?",
     re.IGNORECASE,
 )
 
@@ -167,21 +190,34 @@ _USER_INPUT_ENCODING_NOTE = (
 _NEUTRALIZED_BEGIN = "[BEGIN USER INPUT]"
 _NEUTRALIZED_END = "[END USER INPUT]"
 
-# Matches either boundary token as a standalone line or embedded in text.
+# Matches either boundary token as a standalone line or embedded in text, in
+# any letter case and with invisible characters interspersed (issue #9522).
 _BOUNDARY_TOKEN_RE = re.compile(
-    re.escape(_USER_INPUT_BEGIN) + r"|" + re.escape(_USER_INPUT_END),
+    _tolerating_invisibles(_USER_INPUT_BEGIN) + r"|" + _tolerating_invisibles(_USER_INPUT_END),
+    re.IGNORECASE,
 )
+
+# Numeric entities for the bracket variants, so one HTML decoding pass
+# restores the exact original characters (reversible user-payload encoding).
+_BRACKET_ENTITIES = {
+    "<": "&lt;",
+    ">": "&gt;",
+    "\uff1c": "&#65308;",
+    "\uff1e": "&#65310;",
+    "\ufe64": "&#65124;",
+    "\ufe65": "&#65125;",
+}
 
 
 def _escape_tag_match(match: re.Match) -> str:
-    """Escape < and > in a blocked-tag match so it renders as literal text."""
-    return match.group(0).replace("<", "&lt;").replace(">", "&gt;")
+    """Escape angle brackets in a blocked-tag match so it renders as literal text."""
+    return "".join(_BRACKET_ENTITIES.get(char, char) for char in match.group(0))
 
 
 def _neutralize_boundary_tokens(text: str) -> str:
     """Replace real BEGIN/END USER INPUT markers with look-alike inert forms."""
     return _BOUNDARY_TOKEN_RE.sub(
-        lambda m: _NEUTRALIZED_BEGIN if m.group(0) == _USER_INPUT_BEGIN else _NEUTRALIZED_END,
+        lambda m: _NEUTRALIZED_BEGIN if "BEGIN" in _INVISIBLE_RE.sub("", m.group(0)).upper() else _NEUTRALIZED_END,
         text,
     )
 
