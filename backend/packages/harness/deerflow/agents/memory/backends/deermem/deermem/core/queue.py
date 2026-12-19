@@ -86,6 +86,8 @@ class ConversationContext:
     due_at: float = 0.0
     # Durable sidecar entry id for an emergency snapshot (None when in-memory only).
     snapshot_id: str | None = None
+    # Only emergency snapshots whose durable handoff failed need a local guard.
+    cancelled: threading.Event | None = None
 
 
 class MemoryUpdateQueue:
@@ -106,6 +108,8 @@ class MemoryUpdateQueue:
         self._updater = updater
         self._pending_store = pending_store
         self._items: list[ConversationContext] = []
+        self._handoffs: dict[object, tuple[str | None, str | None]] = {}
+        self._active_fallbacks: list[ConversationContext] = []
         self._lock = threading.Lock()
         self._timer: threading.Timer | None = None
         self._timer_due_at: float | None = None
@@ -168,29 +172,48 @@ class MemoryUpdateQueue:
         """Add a conversation and start processing immediately in the background."""
         resolved_signals = frozenset(signals) if signals else frozenset()
         snapshot_id = None
-        if self._pending_store is not None and self._config.memory_enabled:
-            # Persist before enqueueing so a crash after the compacted checkpoint
-            # is saved can replay this snapshot on the next start.
-            snapshot_id = self._pending_store.persist(
-                thread_id=thread_id,
-                messages=messages,
-                agent_name=agent_name,
-                user_id=user_id,
-                trace_id=trace_id,
-                signals=resolved_signals,
-            )
+        store = self._pending_store if self._config.memory_enabled else None
+        token = object()
+        if store is not None:
+            # Register before I/O so a clear during a failed write also cancels
+            # the in-memory fallback. Never nest queue and sidecar locks.
+            with self._lock:
+                self._handoffs[token] = (agent_name, user_id)
+            try:
+                snapshot_id = store.persist(
+                    thread_id=thread_id,
+                    messages=messages,
+                    agent_name=agent_name,
+                    user_id=user_id,
+                    trace_id=trace_id,
+                    signals=resolved_signals,
+                )
+            except BaseException:
+                with self._lock:
+                    self._handoffs.pop(token, None)
+                raise
         with self._lock:
-            self._enqueue_locked(
-                thread_id=thread_id,
-                messages=messages,
-                agent_name=agent_name,
-                user_id=user_id,
-                trace_id=trace_id,
-                signals=resolved_signals,
-                bypass_watermark=True,
-                snapshot_id=snapshot_id,
-            )
-            self._schedule_timer(0)
+            cancelled = store is not None and self._handoffs.pop(token, None) is None
+            if not cancelled:
+                self._enqueue_locked(
+                    thread_id=thread_id,
+                    messages=messages,
+                    agent_name=agent_name,
+                    user_id=user_id,
+                    trace_id=trace_id,
+                    signals=resolved_signals,
+                    bypass_watermark=True,
+                    snapshot_id=snapshot_id,
+                )
+                self._schedule_timer(0)
+
+        if cancelled:
+            if store is not None and snapshot_id is not None:
+                try:
+                    store.acknowledge(snapshot_id, agent_name=agent_name, user_id=user_id)
+                except Exception:
+                    logger.warning("Failed to discard cancelled memory handoff for thread %s", thread_id, exc_info=True)
+            return
 
         logger.info("Memory update queued for immediate processing on thread %s, queue size: %d", thread_id, len(self._items))
 
@@ -249,6 +272,7 @@ class MemoryUpdateQueue:
             first_at=first_at,
             due_at=due_at,
             snapshot_id=snapshot_id,
+            cancelled=threading.Event() if bypass_watermark and self._pending_store is not None and self._config.memory_enabled and snapshot_id is None else None,
         )
         if existing is not None:
             self._items = [c for c in self._items if not (queue_key(c.thread_id, c.user_id, c.agent_name) == key and c.bypass_watermark == bypass_watermark)]
@@ -334,6 +358,7 @@ class MemoryUpdateQueue:
             if not contexts_to_process:
                 self._rearm_timer_locked()
                 return
+            self._active_fallbacks = [c for c in contexts_to_process if c.cancelled is not None]
             self._processing = True
             self._processing_thread = threading.current_thread()
             self._items = [c for c in self._items if due_only and c.due_at > now]
@@ -396,6 +421,7 @@ class MemoryUpdateQueue:
             if succeeded or failed:
                 logger.info("Memory update batch done: %d succeeded, %d failed", succeeded, failed)
             with self._lock:
+                self._active_fallbacks = []
                 self._processing = False
                 self._processing_thread = None
                 # Reschedule inside the lock: ``_schedule_timer`` read-cancels-
@@ -519,11 +545,8 @@ class MemoryUpdateQueue:
     ) -> int:
         """Drop pending contexts for a scope without processing them.
 
-        Matches ``(agent_name, user_id)`` against items still sitting in
-        ``_items``. Contexts already pulled out by an in-flight
-        :meth:`_process_queue` worker are deliberately left alone -- interrupting
-        mid-LLM-call belongs to a durable outbox, not this in-memory debounce
-        queue.
+        Ordinary in-flight updates are left alone. Emergency snapshots check
+        cancellation before extraction and again at the storage commit.
 
         Args:
             agent_name: Canonical agent bucket to cancel. Ignored when
@@ -548,6 +571,12 @@ class MemoryUpdateQueue:
                     return True
                 return context.user_id != user_id
 
+            for token, (agent, user) in list(self._handoffs.items()):
+                if user == user_id and (all_agents or agent == agent_name):
+                    del self._handoffs[token]
+            for context in self._active_fallbacks:
+                if context.cancelled is not None and not _keep(context):
+                    context.cancelled.set()
             self._items = [context for context in self._items if _keep(context)]
             removed = before - len(self._items)
             if removed and not self._items and self._timer is not None:
@@ -569,6 +598,10 @@ class MemoryUpdateQueue:
             if self._timer is not None:
                 self._timer.cancel()
                 self._timer = None
+            self._handoffs.clear()
+            for context in self._active_fallbacks:
+                if context.cancelled is not None:
+                    context.cancelled.set()
             self._items = []
             self._processing = False
             self._processing_thread = None
@@ -587,6 +620,8 @@ class MemoryUpdateQueue:
         the exact snapshot id under the scope lock when its turn arrives keeps
         a clear/cancel from being overwritten by a stale replay.
         """
+        if context.cancelled is not None:
+            return not context.cancelled.is_set()
         if self._pending_store is None or context.snapshot_id is None:
             return True
         try:
@@ -610,6 +645,9 @@ class MemoryUpdateQueue:
         (the same lock cancellation uses). The guard therefore reads the
         sidecar without re-acquiring the lock or the store mutex.
         """
+        if context.cancelled is not None:
+            cancelled = context.cancelled
+            return lambda: not cancelled.is_set()
         if self._pending_store is None or context.snapshot_id is None:
             return None
         snapshot_id = context.snapshot_id
