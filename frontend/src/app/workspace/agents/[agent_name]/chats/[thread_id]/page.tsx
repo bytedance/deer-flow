@@ -197,6 +197,7 @@ export default function AgentChatPage() {
     editAndRegenerateMessage,
     isUploading,
     isHistoryLoading,
+    isResolvingRun,
     hasMoreHistory,
     loadMoreHistory,
     approvalRequests,
@@ -290,7 +291,7 @@ export default function AgentChatPage() {
     () => () => {
       submissionEpochRef.current += 1;
     },
-    [agent_name, threadId, user?.id],
+    [agent_name, threadId, user?.id, isResolvingRun, activeRunId],
   );
 
   const handleSubmit = useCallback(
@@ -778,6 +779,7 @@ export default function AgentChatPage() {
                       isUploading ||
                       modelControl.busy ||
                       (selectorVisible && agent === null) ||
+                      isResolvingRun ||
                       (!isNewThread && isHistoryLoading) ||
                       hasPendingApproval
                     }

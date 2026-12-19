@@ -128,7 +128,7 @@ test("thread usage is refetched when batch items finish without a follow-up", as
   expect(invalidate.mock.calls).toHaveLength(calls);
 });
 
-test.each(["live", "idle", "error", "handoff", "idle stall"])(
+test.each(["live", "idle", "error", "handoff", "disconnected", "idle stall"])(
   "batch progress coalesces usage reads during %s",
   async (mode) => {
     const client = new QueryClient();
@@ -178,8 +178,9 @@ test.each(["live", "idle", "error", "handoff", "idle stall"])(
         (activeRunId: string) => {
           useSubagentBatches("thread", { polling: false });
           return useThreadTokenUsage("thread", {
-            active: !mode.startsWith("idle"),
-            activeRunId,
+            active: !mode.startsWith("idle") && !!activeRunId,
+            awaitingStatus: !activeRunId,
+            activeRunId: activeRunId || undefined,
           });
         },
         {
@@ -218,8 +219,8 @@ test.each(["live", "idle", "error", "handoff", "idle stall"])(
         expect(reads[1]!.signal.aborted).toBe(true);
         reads[1]!.finish(999);
         await expectHeader(70);
-      } else if (mode === "handoff") {
-        rerender("run-b");
+      } else if (mode === "handoff" || mode === "disconnected") {
+        rerender(mode === "handoff" ? "run-b" : "");
         await advance();
         expect(reads[1]!.signal.aborted).toBe(true);
         reads[1]!.finish(999);

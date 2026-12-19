@@ -834,6 +834,24 @@ test("passes AbortSignals through initial and directly-signalled join streams", 
   expect(joinSignal).toBe(joinController.signal);
 });
 
+test("rejects unsupported join modes before lookup or retirement", async () => {
+  const request = rs.fn(async () => Response.json({ status: "success" }));
+  rs.stubGlobal("fetch", request);
+  rs.stubGlobal("window", {
+    location: { origin: "http://localhost:2026" },
+    sessionStorage: makeSessionStorage(),
+  });
+  const { runs } = getAPIClient(true, new Set(["retired"]));
+  for (const id of ["current", "retired"]) {
+    await expect(
+      runs
+        .joinStream("thread-1", id, { streamMode: ["updates", "events"] })
+        .next(),
+    ).rejects.toThrow("Unsupported LangGraph stream mode");
+  }
+  expect(request).not.toHaveBeenCalled();
+});
+
 test.each(["initial", "join"])(
   "forwards parent cancellation to the scoped %s reader without AbortSignal.any",
   async (mode) => {
@@ -852,7 +870,12 @@ test.each(["initial", "join"])(
       });
     });
     const any = Object.getOwnPropertyDescriptor(AbortSignal, "any");
+    const check = Object.getOwnPropertyDescriptor(
+      AbortSignal.prototype,
+      "throwIfAborted",
+    );
     Reflect.deleteProperty(AbortSignal, "any");
+    Reflect.deleteProperty(AbortSignal.prototype, "throwIfAborted");
     try {
       const client = getAPIClient(true, new Set());
       const options = { signal: parent.signal };
@@ -871,6 +894,8 @@ test.each(["initial", "join"])(
       }
       expect(parent.signal.aborted).toBe(true);
     } finally {
+      if (check)
+        Object.defineProperty(AbortSignal.prototype, "throwIfAborted", check);
       if (any) Object.defineProperty(AbortSignal, "any", any);
     }
   },

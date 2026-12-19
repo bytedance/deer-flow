@@ -13,6 +13,7 @@ import {
 import type { ReactNode } from "react";
 import { toast } from "sonner";
 
+import AgentChatPage from "@/app/workspace/agents/[agent_name]/chats/[thread_id]/page";
 import { PromptInputProvider } from "@/components/ai-elements/prompt-input";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import ChatPage from "@/components/workspace/chats/chat-page";
@@ -60,6 +61,8 @@ const mocks = rs.hoisted(() => ({
   approvalRequests: [] as HitlApprovalRequest[],
   prepareModel: rs.fn(async () => undefined),
   streaming: false,
+  resolvingRun: false,
+  agentName: undefined as string | undefined,
   threadId: "",
   permissions: ["runs:read", "runs:create"],
   search: new URLSearchParams(),
@@ -67,7 +70,7 @@ const mocks = rs.hoisted(() => ({
 }));
 
 rs.mock("next/navigation", () => ({
-  useParams: () => ({ thread_id: mocks.threadId }),
+  useParams: () => ({ thread_id: mocks.threadId, agent_name: mocks.agentName }),
   usePathname: () => `/workspace/chats/${mocks.threadId}`,
   useSearchParams: () => mocks.search,
   useRouter: () => ({ replace: mocks.replace }),
@@ -97,6 +100,9 @@ rs.mock("@/core/models/hooks", () => ({
 rs.mock("@/core/models/use-model-control", () => ({
   useModelControl: () => ({ busy: false, prepare: mocks.prepareModel }),
 }));
+rs.mock("@/core/agents", () => ({
+  useAgent: () => ({ agent: { name: mocks.agentName }, isLoading: false }),
+}));
 rs.mock("@/core/scheduled-tasks/events", () => ({
   useThreadScheduledTaskEvents: () => ({ data: [] }),
 }));
@@ -124,6 +130,7 @@ rs.mock("@/core/threads/hooks", () => {
         submitHitlApproval: mocks.submitHitlApproval,
         hasPendingApproval: mocks.approvalRequests.length > 0,
         isStreamActive: mocks.streaming,
+        isResolvingRun: mocks.resolvingRun,
         runInputs: [],
         canSendInput: mocks.streaming,
         sendMessage: mocks.sendMessage,
@@ -235,6 +242,8 @@ afterEach(() => {
   mocks.messages = undefined;
   mocks.approvalRequests = [];
   mocks.streaming = false;
+  mocks.resolvingRun = false;
+  mocks.agentName = undefined;
   mocks.permissions = ["runs:read", "runs:create"];
   mocks.tasks = [];
 });
@@ -246,18 +255,58 @@ function showChat(
   }),
 ) {
   mocks.threadId = threadId;
-  return render(
+  return render(chatView(client));
+}
+
+function chatView(client: QueryClient) {
+  const Page = mocks.agentName ? AgentChatPage : ChatPage;
+  return (
     <QueryClientProvider client={client}>
       <I18nProvider initialLocale="en-US">
         <TooltipProvider>
           <PromptInputProvider>
-            <ChatPage />
+            <Page />
           </PromptInputProvider>
         </TooltipProvider>
       </I18nProvider>
-    </QueryClientProvider>,
+    </QueryClientProvider>
   );
 }
+
+it.each(["chat", "agent"])(
+  "retains the %s draft if run recovery starts during model selection",
+  async (kind) => {
+    if (kind === "agent") mocks.agentName = "test-agent";
+    let release!: () => void;
+    mocks.prepareModel.mockImplementationOnce(async () => {
+      await new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      return undefined;
+    });
+    const client = new QueryClient();
+    const view = showChat("thread-1", client);
+    const text = "Please use this model";
+    const input = await screen.findByPlaceholderText<HTMLTextAreaElement>(
+      enUS.inputBox.placeholder,
+    );
+    fireEvent.change(input, { target: { value: text } });
+    fireEvent.click(send());
+    await waitFor(() => expect(mocks.prepareModel).toHaveBeenCalledOnce());
+    mocks.resolvingRun = true;
+    view.rerender(chatView(client));
+    expect(input.disabled).toBe(true);
+    await act(async () => release());
+    expect(input.value).toBe(text);
+    expect(mocks.sendMessage).not.toHaveBeenCalled();
+    mocks.resolvingRun = false;
+    view.rerender(chatView(client));
+    expect(send().disabled).toBe(false);
+    fireEvent.click(send());
+    await waitFor(() => expect(mocks.sendMessage).toHaveBeenCalledOnce());
+    expect(mocks.sendMessage.mock.lastCall?.[1]).toMatchObject({ text });
+  },
+);
 
 function task(
   threadId: string,

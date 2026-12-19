@@ -1,6 +1,11 @@
 import { expect, type Page, test } from "@playwright/test";
 
-import { mockLangGraphAPI, MOCK_THREAD_ID } from "./utils/mock-api";
+import {
+  mockLangGraphAPI,
+  MOCK_THREAD_ID,
+  runStreamThreadId,
+  visibleRunInputMessages,
+} from "./utils/mock-api";
 
 for (const { status, body, message } of [
   {
@@ -46,6 +51,84 @@ for (const { status, body, message } of [
     expect(streamWarnings).toEqual(
       status === 502 ? [`Chat stream request failed: HTTP 502: ${body}`] : [],
     );
+  });
+}
+
+for (const outcome of [
+  "run rejected",
+  "run pending",
+  "thread creation pending",
+]) {
+  test(`sends in a fresh chat after leaving a project with ${outcome}`, async ({
+    page,
+  }) => {
+    const creating = outcome === "thread creation pending";
+    const threads: string[] = [];
+    const targets: string[] = [];
+    const messages: unknown[] = [];
+    const cancellations: string[] = [];
+    page.on("request", (request) => {
+      if (new URL(request.url()).pathname.endsWith("/cancel"))
+        cancellations.push(request.url());
+    });
+    let release!: () => void;
+    const held = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    mockLangGraphAPI(page, {
+      honorRequestedThreadId: true,
+      runStreamHandler: async (route) => {
+        const id = runStreamThreadId(route);
+        targets.push(id);
+        messages.push(visibleRunInputMessages(route).at(-1));
+        if (!creating && targets.length === 1) {
+          if (outcome === "run pending") await held;
+          return route.fulfill({ status: 409, json: { detail: "Rejected" } });
+        }
+        return route.fulfill({
+          contentType: "text/event-stream",
+          headers: { "Content-Location": `/threads/${id}/runs/fresh` },
+          body: "event: end\ndata: {}\n\n",
+        });
+      },
+    });
+    await page.route("**/api/langgraph/threads/*/runs/fresh", (route) =>
+      route.fulfill({
+        json: { thread_id: threads[1], run_id: "fresh", status: "success" },
+      }),
+    );
+    await page.route("**/api/langgraph/threads", async (route) => {
+      const body = route.request().postDataJSON() as { thread_id: string };
+      threads.push(body.thread_id);
+      if (creating && threads.length === 1) await held;
+      return route.fallback();
+    });
+    await page.goto("/workspace/chats/new?project=proj-1");
+    const composer = page.getByPlaceholder(/how can i assist you/i);
+    await composer.fill("Project message");
+    await composer.press("Enter");
+    await expect.poll(() => (creating ? threads : targets).length).toBe(1);
+    if (outcome === "run rejected")
+      await expect(page.locator("[data-sonner-toast]").last()).toContainText(
+        "Rejected",
+      );
+
+    try {
+      await page.getByRole("link", { name: "New chat", exact: true }).click();
+      await expect(page).toHaveURL(/\/workspace\/chats\/new$/);
+      await composer.fill("Fresh message");
+      await composer.press("Enter");
+      await expect.poll(() => threads.length).toBe(2);
+      expect(threads[1]).not.toBe(threads[0]);
+      await expect(page).toHaveURL(`/workspace/chats/${threads[1]}`);
+      expect(targets).toEqual(creating ? [threads[1]] : threads);
+      expect(messages.at(-1)).toMatchObject({
+        content: [{ text: "Fresh message" }],
+      });
+      expect(cancellations).toEqual([]);
+    } finally {
+      release();
+    }
   });
 }
 

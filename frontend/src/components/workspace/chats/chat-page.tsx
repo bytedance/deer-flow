@@ -283,6 +283,7 @@ export default function ChatPage() {
     editAndRegenerateMessage,
     isUploading,
     isHistoryLoading,
+    isResolvingRun,
     isStreamActive,
     hasMoreHistory,
     loadMoreHistory,
@@ -454,13 +455,14 @@ export default function ChatPage() {
   // a navigation during that await must not let the stale continuation
   // start a run for the abandoned conversation: its onStart would rewrite
   // the newly selected conversation's URL and its completion would clear
-  // the new composer.
+  // the new composer. Recovery can also claim this thread while a model
+  // choice is pending. Reject that submission before PromptInput clears it.
   const submissionEpochRef = useRef(0);
   useEffect(() => {
     return () => {
       submissionEpochRef.current += 1;
     };
-  }, [threadId, projectParam]);
+  }, [threadId, projectParam, isResolvingRun, activeRunId]);
 
   const [workerReplyBusy, setWorkerReplyBusy] = useState(false);
   const workerReplyAttempts = useRef(
@@ -1167,6 +1169,7 @@ export default function ChatPage() {
                             env.NEXT_PUBLIC_STATIC_WEBSITE_ONLY === "true" ||
                             isUploading ||
                             (!isManagedWorkerThread && modelControl.busy) ||
+                            isResolvingRun ||
                             (!isNewThread && isHistoryLoading) ||
                             hasPendingApproval
                           }

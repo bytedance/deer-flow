@@ -100,6 +100,11 @@ type ReconnectInputSnapshot = Record<string, unknown> & {
   messages: unknown[];
 };
 
+function checkStreamAbort(signal?: AbortSignal) {
+  if (signal?.aborted)
+    throw signal.reason ?? new DOMException("Aborted", "AbortError");
+}
+
 function streamOptionSignal(options: unknown): AbortSignal | undefined {
   if (typeof AbortSignal === "undefined") {
     return undefined;
@@ -398,7 +403,7 @@ async function* recoverStreamReplayGaps({
     }
     // Status polling can retire this reader while the next frame is in
     // flight. A stale gap must not reset the successor's UI or reload state.
-    signal?.throwIfAborted();
+    checkStreamAbort(signal);
     if (completed?.has(runId)) return;
     if (recoveryAttempts >= MAX_STREAM_GAP_RECOVERIES) {
       throw new StreamReplayGapError(gap, recoveryAttempts);
@@ -416,7 +421,7 @@ async function* recoverStreamReplayGaps({
     };
 
     // The consumer may have yielded control to a status update.
-    signal?.throwIfAborted();
+    checkStreamAbort(signal);
     if (completed?.has(runId)) return;
     const durableState = await client.threads
       .getState(threadId, undefined, { signal })
@@ -426,7 +431,7 @@ async function* recoverStreamReplayGaps({
         }
         throw new StreamReplayGapError(gap, recoveryAttempts, error);
       });
-    signal?.throwIfAborted();
+    checkStreamAbort(signal);
     if (completed?.has(runId)) return;
     if (durableState.values != null) {
       // A gap can arrive after the initial hydration frame but before the
@@ -444,7 +449,7 @@ async function* recoverStreamReplayGaps({
               submittedInput,
             )
           : undefined;
-      signal?.throwIfAborted();
+      checkStreamAbort(signal);
       if (completed?.has(runId)) return;
       yield {
         event: "values",
@@ -454,7 +459,7 @@ async function* recoverStreamReplayGaps({
 
     // A status read may have completed this run while its pointer was
     // absent. Neither a cancelled nor a completed stream may reclaim it.
-    signal?.throwIfAborted();
+    checkStreamAbort(signal);
     if (completed?.has(runId)) return;
     rememberReconnectRun(threadId, runId);
     stream = resume(runId, gap.latest_available_event_id ?? undefined);
@@ -482,10 +487,12 @@ export class RunStreamUnavailable {
   constructor(
     readonly thread_id: string,
     readonly run_id: string,
+    readonly created_at?: string,
   ) {}
 }
 
 async function* handleInactiveRunStream({
+  createdAt,
   completed,
   threadId,
   expectedRunId,
@@ -494,6 +501,7 @@ async function* handleInactiveRunStream({
   threadId: string | null | undefined;
   expectedRunId: () => string | undefined;
   stream: AsyncIterable<StreamPart>;
+  createdAt?: string;
   completed?: ReadonlySet<string>;
 }): AsyncGenerator<StreamPart> {
   let ended = false;
@@ -519,7 +527,10 @@ async function* handleInactiveRunStream({
   const runId = expectedRunId();
   if (runId && threadId && !completed?.has(runId)) {
     clearReconnectRun(threadId, runId);
-    yield { event: "custom", data: new RunStreamUnavailable(threadId, runId) };
+    yield {
+      event: "custom",
+      data: new RunStreamUnavailable(threadId, runId, createdAt),
+    };
   }
 }
 
@@ -690,6 +701,7 @@ function createCompatibleClient(
     // reload after the backend's stream bridge is reaped blocks forever on a
     // drained condition variable, pinning ``isLoading`` true so the first
     // post-reload message is routed to ``stop`` instead of ``submit``.
+    const sanitizedOptions = forceChatRunStreamOptions(options);
     const reconnectSignal = streamOptionSignal(options);
     if (completed?.has(runId)) return;
     const reconnectRun = threadId
@@ -697,7 +709,7 @@ function createCompatibleClient(
       : undefined;
     // The preflight and optional input snapshot can both finish after a
     // newer status read has already retired this stream.
-    reconnectSignal?.throwIfAborted();
+    checkStreamAbort(reconnectSignal);
     if (
       completed?.has(runId) ||
       (reconnectRun && TERMINAL_RUN_STATUSES.has(reconnectRun.status))
@@ -716,7 +728,7 @@ function createCompatibleClient(
         undefined,
         reconnectSignal,
       );
-      reconnectSignal?.throwIfAborted();
+      checkStreamAbort(reconnectSignal);
       if (completed?.has(runId)) return;
       if (reconnectSnapshot) {
         // This is an internal hydration frame. The requested network stream
@@ -727,10 +739,14 @@ function createCompatibleClient(
       }
     }
     if (completed?.has(runId)) return;
-    const sanitizedOptions = forceChatRunStreamOptions(options);
     yield* handleInactiveRunStream({
       threadId,
       expectedRunId: () => runId,
+      // The list may never contain the run we just rejoined.
+      createdAt:
+        reconnectRun?.thread_id === threadId && reconnectRun?.run_id === runId
+          ? reconnectRun.created_at
+          : undefined,
       completed,
       stream: recoverStreamReplayGaps({
         client,

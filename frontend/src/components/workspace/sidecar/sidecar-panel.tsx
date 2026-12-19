@@ -183,6 +183,7 @@ export function SidecarPanel({ className }: { className?: string }) {
   const {
     thread,
     sendMessage,
+    isResolvingRun,
     isUploading,
     isHistoryLoading,
     hasMoreHistory,
@@ -226,6 +227,7 @@ export function SidecarPanel({ className }: { className?: string }) {
   const disabled =
     (!hasSidecarThread && !hasPendingReferences) ||
     thread.isLoading ||
+    isResolvingRun ||
     creatingThread ||
     Boolean(queuedSubmit) ||
     isUploading ||
@@ -383,6 +385,7 @@ export function SidecarPanel({ className }: { className?: string }) {
       if (artifactEdit) {
         hiddenContextPrompt = `${hiddenContextPrompt ?? ""}\n\nRewrite only the first referenced passage (the artifact selection) according to the user's request. Other references provide context. Return the replacement text itself, without explanations or an enclosing code fence. Preserve surrounding Markdown structure when relevant. The user will review the replacement and apply it to the original file's draft; do not write or recreate that file in this side chat.`;
       }
+      let sent = false;
       await sendMessage(threadId, message, undefined, {
         additionalInputMessages: hiddenContextPrompt
           ? [
@@ -400,10 +403,21 @@ export function SidecarPanel({ className }: { className?: string }) {
             : {}),
           ...additionalKwargs,
         },
-        onSent,
+        onSent() {
+          sent = true;
+          onSent?.();
+        },
       });
+      // PromptInput clears the draft on fulfillment, even if a concurrent
+      // run prevented the hook from dispatching this message.
+      if (!sent) throw new Error(t.inputBox.runInputUnavailable);
     },
-    [parentThread.messages, sendMessage, sidecar.parentThreadId],
+    [
+      parentThread.messages,
+      sendMessage,
+      sidecar.parentThreadId,
+      t.inputBox.runInputUnavailable,
+    ],
   );
 
   const handleSubmitHumanInput = useCallback(
@@ -483,6 +497,7 @@ export function SidecarPanel({ className }: { className?: string }) {
     async (message: PromptInputMessage, event: FormEvent<HTMLFormElement>) => {
       const text = message.text.trim();
       const files = promptMessageFiles(message);
+      if (isResolvingRun) throw new Error(t.inputBox.runInputUnavailable);
       if ((!text && message.files.length === 0) || disabled) {
         return;
       }
@@ -536,6 +551,8 @@ export function SidecarPanel({ className }: { className?: string }) {
     },
     [
       disabled,
+      isResolvingRun,
+      t.inputBox.runInputUnavailable,
       ensureSidecarThread,
       reportUploadLimitViolations,
       sidecar,

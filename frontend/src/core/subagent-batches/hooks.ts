@@ -1,5 +1,4 @@
 import {
-  isCancelledError,
   useInfiniteQuery,
   useMutation,
   useQuery,
@@ -82,9 +81,9 @@ export function useSubagentBatches(
             if (current.promise === pending && current.isActive())
               void queryClient.invalidateQueries(filters);
           };
-          void pending.then(refresh, (error: unknown) => {
-            if (!isCancelledError(error)) refresh();
-          });
+          // A disconnect can cancel the live read without replacing it.
+          // The promise and observer guards still exclude handoff and unmount.
+          void pending.then(refresh, refresh);
         } else {
           void queryClient.invalidateQueries(filters);
         }
