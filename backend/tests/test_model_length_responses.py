@@ -343,3 +343,181 @@ def test_length_cleanup_clears_every_tool_surface_and_preserves_non_call_blocks(
     assert middleware.after_model({"messages": [replacement]}, SimpleNamespace(context={})) is None
     completed = message.model_copy(update={"response_metadata": {"status": "completed"}})
     assert middleware.after_model({"messages": [completed]}, SimpleNamespace(context={})) is None
+
+
+@pytest.mark.parametrize(
+    ("reason", "expected_stop_reason", "marker_key", "expected_detector", "expected_notice"),
+    [
+        ("max_output_tokens", MODEL_LENGTH_CAPPED_STOP_REASON, "model_length_termination", "openai_responses_length", "output limit"),
+        ("content_filter", "safety_capped", "safety_termination", "openai_responses_content_filter", "safety-related signal"),
+    ],
+    ids=["length_cap", "content_filter"],
+)
+@pytest.mark.parametrize("streaming", [False, True], ids=["non_streaming", "streaming"])
+def test_reasoning_only_responses_incomplete_is_not_retried_or_failed_over_as_empty(
+    monkeypatch,
+    streaming,
+    reason,
+    expected_stop_reason,
+    marker_key,
+    expected_detector,
+    expected_notice,
+):
+    from deerflow.agents.middlewares.llm_error_handling_middleware import LLMErrorHandlingMiddleware
+    from deerflow.agents.middlewares.safety_finish_reason_middleware import SafetyFinishReasonMiddleware
+    from deerflow.agents.middlewares.terminal_response_middleware import TerminalResponseMiddleware
+    from deerflow.config.app_config import AppConfig
+    from deerflow.config.sandbox_config import SandboxConfig
+    from deerflow.models.fallbacks import ModelFallback
+
+    monkeypatch.setattr("time.sleep", lambda _delay: None)
+    requests = []
+    payload = {
+        **_response(status="incomplete", reason=reason),
+        "output": [{"type": "reasoning", "id": "rs-only", "summary": []}],
+    }
+
+    def send(request):
+        body = json.loads(request.content)
+        requests.append(body)
+        if body.get("stream"):
+            events = [
+                {"type": "response.created", "sequence_number": 0, "response": {**payload, "status": "in_progress", "incomplete_details": None, "output": [], "usage": None}},
+                {"type": "response.output_item.added", "sequence_number": 1, "output_index": 0, "item": payload["output"][0]},
+                {"type": "response.output_item.done", "sequence_number": 2, "output_index": 0, "item": payload["output"][0]},
+                {"type": "response.incomplete", "sequence_number": 3, "response": payload},
+            ]
+            return httpx.Response(200, headers={"content-type": "text/event-stream"}, content="".join(f"data: {json.dumps(event)}\n\n" for event in events))
+        return httpx.Response(200, json=payload)
+
+    backup_requests = []
+    with (
+        httpx.Client(transport=httpx.MockTransport(send)) as primary_http,
+        httpx.Client(transport=httpx.MockTransport(lambda req: (backup_requests.append(req), httpx.Response(500))[1])) as backup_http,
+    ):
+        primary = ChatOpenAI(model="gpt-6", api_key="offline-not-a-key", use_responses_api=True, streaming=streaming, http_client=primary_http, max_retries=0, max_tokens=8)
+        backup = ChatOpenAI(model="gpt-6-mini", api_key="offline-not-a-key", use_responses_api=True, http_client=backup_http, max_retries=0)
+        app_config = AppConfig(sandbox=SandboxConfig(use="test"))
+        error_mw = LLMErrorHandlingMiddleware(
+            app_config=app_config,
+            primary_model_name="primary",
+            fallback_models=(ModelFallback(name="backup", model=backup),),
+        )
+        context = {"thread_id": f"responses-{reason}-regression"}
+        graph = create_agent(
+            primary,
+            [],
+            middleware=[error_mw, TerminalResponseMiddleware(), ModelLengthFinishReasonMiddleware(), SafetyFinishReasonMiddleware()],
+        )
+        result = graph.invoke({"messages": [HumanMessage("Solve the proof.")]}, context=context)
+
+    assert len(requests) == 1
+    assert backup_requests == []
+    last = result["messages"][-1]
+    assert context["stop_reason"] == expected_stop_reason
+    assert "deerflow_error_fallback" not in last.additional_kwargs
+    assert last.additional_kwargs[marker_key]["detector"] == expected_detector
+    assert expected_notice in last.text
+
+
+@pytest.mark.parametrize(
+    "scenario",
+    [
+        "safety_override_miss_empty",
+        "safety_override_miss_reasoning",
+        "custom_length_detector_miss",
+        "custom_safety_detector_hit_when_config_disabled",
+    ],
+)
+def test_responses_custom_detector_configurations_run_before_terminal_fallback(
+    monkeypatch,
+    scenario,
+):
+    from deerflow.agents.middlewares.llm_error_handling_middleware import LLMErrorHandlingMiddleware
+    from deerflow.agents.middlewares.model_length_termination_detectors import OpenAICompatibleLengthDetector
+    from deerflow.agents.middlewares.safety_finish_reason_middleware import SafetyFinishReasonMiddleware
+    from deerflow.agents.middlewares.safety_termination_detectors import SafetyTermination
+    from deerflow.agents.middlewares.terminal_response_middleware import TerminalResponseMiddleware
+    from deerflow.config.app_config import AppConfig
+    from deerflow.config.safety_finish_reason_config import SafetyFinishReasonConfig
+    from deerflow.config.sandbox_config import SandboxConfig
+    from deerflow.models.fallbacks import ModelFallback
+    from deerflow.runtime.runs.worker import _extract_llm_error_fallback_message
+
+    class CustomResponsesFilterDetector:
+        name = "custom_responses_filter"
+
+        def detect(self, message):
+            meta = message.response_metadata or {}
+            if meta.get("status") == "incomplete" and (meta.get("incomplete_details") or {}).get("reason") == "content_filter":
+                return SafetyTermination(detector=self.name, reason_field="incomplete_details.reason", reason_value="content_filter")
+            return None
+
+    monkeypatch.setattr("time.sleep", lambda _delay: None)
+    override_cfg = SafetyFinishReasonConfig.model_validate(
+        {
+            "detectors": [
+                {
+                    "use": "deerflow.agents.middlewares.safety_termination_detectors:OpenAICompatibleContentFilterDetector",
+                    "config": {"finish_reasons": ["content_filter", "sensitive", "risk_control"]},
+                },
+                {"use": "deerflow.agents.middlewares.safety_termination_detectors:AnthropicRefusalDetector"},
+                {"use": "deerflow.agents.middlewares.safety_termination_detectors:GeminiSafetyDetector"},
+            ]
+        }
+    )
+    reason = "max_output_tokens" if scenario == "custom_length_detector_miss" else "content_filter"
+    output_items = [] if scenario == "safety_override_miss_empty" else [{"type": "reasoning", "id": "rs-custom", "summary": []}]
+    payload = {**_response(status="incomplete", reason=reason), "output": output_items}
+    requests = []
+
+    def send(request):
+        requests.append(json.loads(request.content))
+        return httpx.Response(200, json=payload)
+
+    backup_requests = []
+    with (
+        httpx.Client(transport=httpx.MockTransport(send)) as primary_http,
+        httpx.Client(transport=httpx.MockTransport(lambda req: (backup_requests.append(req), httpx.Response(500))[1])) as backup_http,
+    ):
+        primary = ChatOpenAI(model="gpt-6", api_key="offline-not-a-key", use_responses_api=True, http_client=primary_http, max_retries=0)
+        backup = ChatOpenAI(model="gpt-6-mini", api_key="offline-not-a-key", use_responses_api=True, http_client=backup_http, max_retries=0)
+        if scenario == "custom_safety_detector_hit_when_config_disabled":
+            app_config = AppConfig(sandbox=SandboxConfig(use="test"), safety_finish_reason=SafetyFinishReasonConfig(enabled=False))
+            length_mw = ModelLengthFinishReasonMiddleware()
+            safety_mw = SafetyFinishReasonMiddleware(detectors=[CustomResponsesFilterDetector()])
+        elif scenario == "custom_length_detector_miss":
+            app_config = AppConfig(sandbox=SandboxConfig(use="test"))
+            length_mw = ModelLengthFinishReasonMiddleware(detectors=[OpenAICompatibleLengthDetector()])
+            safety_mw = SafetyFinishReasonMiddleware()
+        else:
+            app_config = AppConfig(sandbox=SandboxConfig(use="test"))
+            length_mw = ModelLengthFinishReasonMiddleware()
+            safety_mw = SafetyFinishReasonMiddleware.from_config(override_cfg)
+
+        error_mw = LLMErrorHandlingMiddleware(
+            app_config=app_config,
+            primary_model_name="primary",
+            fallback_models=(ModelFallback(name="backup", model=backup),),
+        )
+        context = {"thread_id": f"responses-{scenario}"}
+        graph = create_agent(primary, [], middleware=[error_mw, TerminalResponseMiddleware(), length_mw, safety_mw])
+        result = graph.invoke({"messages": [HumanMessage("Solve the proof.")]}, context=context)
+
+    assert len(requests) == 1
+    assert backup_requests == []
+    last = result["messages"][-1]
+    if scenario == "custom_safety_detector_hit_when_config_disabled":
+        assert context["stop_reason"] == "safety_capped"
+        assert "deerflow_error_fallback" not in last.additional_kwargs
+        assert last.additional_kwargs["safety_termination"]["detector"] == "custom_responses_filter"
+        assert "safety-related signal" in last.text
+    else:
+        assert last.additional_kwargs["deerflow_error_fallback"] is True
+        assert last.additional_kwargs["error_reason"] == reason
+        assert reason in last.text
+        assert "returned no content" in last.text
+        if output_items:
+            assert any(isinstance(block, dict) and block.get("type") == "reasoning" for block in last.content)
+        extracted_error = _extract_llm_error_fallback_message(result)
+        assert extracted_error is not None and reason in extracted_error

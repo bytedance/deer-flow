@@ -157,6 +157,26 @@ def test_empty_response_without_tool_result_is_not_handled_by_terminal_guard():
     assert middleware.after_model(state, _runtime()) is None
 
 
+def test_unhandled_first_turn_filtered_response_becomes_terminal_fallback():
+    middleware = TerminalResponseMiddleware()
+    message = AIMessage(
+        id="filtered-1",
+        content=[{"type": "reasoning", "id": "rs-1", "summary": []}],
+        response_metadata={"status": "incomplete", "incomplete_details": {"reason": "content_filter"}},
+    )
+    state = {"messages": [HumanMessage(content="Hello"), message]}
+
+    result = middleware.after_model(state, _runtime())
+
+    assert result is not None
+    replacement = result["messages"][0]
+    assert replacement.id == "filtered-1"
+    assert replacement.additional_kwargs["deerflow_error_fallback"] is True
+    assert replacement.additional_kwargs["error_reason"] == "content_filter"
+    assert "content_filter" in replacement.text
+    assert _extract_llm_error_fallback_message(result) == "Model response stopped with content_filter and no visible content"
+
+
 def test_tool_call_is_not_treated_as_empty_terminal():
     middleware = TerminalResponseMiddleware()
     message = AIMessage(
@@ -226,3 +246,83 @@ def test_thinking_blocks_are_preserved_when_terminal_fallback_is_appended():
     assert content[0] == thinking_block
     assert content[-1]["type"] == "text"
     assert "returned no final response" in content[-1]["text"]
+
+
+@pytest.mark.asyncio
+async def test_subagent_unhandled_empty_non_stop_response_fails_instead_of_completing(monkeypatch, tmp_path):
+    import importlib.util
+    import sys
+    from pathlib import Path
+
+    from langchain_core.language_models.fake_chat_models import GenericFakeChatModel
+
+    from deerflow.config.app_config import AppConfig
+    from deerflow.subagents.config import SubagentConfig
+
+    path = Path(__file__).parents[1] / "packages/harness/deerflow/subagents/executor.py"
+    spec = importlib.util.spec_from_file_location("_subagent_terminal_response_executor", path)
+    assert spec is not None and spec.loader is not None
+    executor_module = importlib.util.module_from_spec(spec)
+    monkeypatch.setitem(sys.modules, spec.name, executor_module)
+    spec.loader.exec_module(executor_module)
+    monkeypatch.setenv("DEER_FLOW_HOME", str(tmp_path))
+
+    calls = 0
+
+    class ScriptedSubagentModel(GenericFakeChatModel):
+        def bind_tools(self, tools, **kwargs):
+            return self
+
+        def _generate(self, messages, stop=None, run_manager=None, **kwargs):
+            nonlocal calls
+            calls += 1
+            return super()._generate(messages, stop=stop, run_manager=run_manager, **kwargs)
+
+    try:
+        model = ScriptedSubagentModel(
+            messages=iter(
+                [
+                    AIMessage(
+                        content=[{"type": "reasoning", "id": "rs-subagent", "summary": []}],
+                        response_metadata={"status": "incomplete", "incomplete_details": {"reason": "content_filter"}},
+                    )
+                ]
+            )
+        )
+        monkeypatch.setattr(executor_module, "create_chat_model", lambda **kwargs: model)
+        app_config = AppConfig.model_validate(
+            {
+                "models": [{"name": "offline", "use": "langchain_openai:ChatOpenAI", "model": "offline"}],
+                "sandbox": {"use": "deerflow.sandbox.local:LocalSandboxProvider"},
+                "summarization": {"enabled": False},
+                "safety_finish_reason": {
+                    "detectors": [
+                        {
+                            "use": "deerflow.agents.middlewares.safety_termination_detectors:OpenAICompatibleContentFilterDetector",
+                            "config": {"finish_reasons": ["content_filter", "sensitive", "risk_control"]},
+                        },
+                        {"use": "deerflow.agents.middlewares.safety_termination_detectors:AnthropicRefusalDetector"},
+                        {"use": "deerflow.agents.middlewares.safety_termination_detectors:GeminiSafetyDetector"},
+                    ]
+                },
+            }
+        )
+        executor = executor_module.SubagentExecutor(
+            config=SubagentConfig(name="writer", description="Offline writer", skills=[]),
+            tools=[],
+            parent_model="offline",
+            app_config=app_config,
+            thread_id="subagent-terminal-thread",
+            user_id="subagent-terminal-user",
+        )
+
+        result = await executor._aexecute("Solve the proof")
+
+        assert calls == 1
+        assert result.status == executor_module.SubagentStatus.FAILED
+        assert result.provider_outage is False
+        assert result.error is not None
+        assert "content_filter" in result.error
+        assert "returned no content" in result.error
+    finally:
+        executor_module._shutdown_isolated_subagent_loop()

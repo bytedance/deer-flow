@@ -481,6 +481,19 @@ async def test_async_empty_stop_retries_once(monkeypatch: pytest.MonkeyPatch) ->
             response_metadata={"finish_reason": "tool_calls"},
         ),
         AIMessage(content="", response_metadata={"finish_reason": "length"}),
+        AIMessage(content="", response_metadata={"done_reason": "length"}),
+        AIMessage(
+            content=[{"type": "reasoning", "id": "rs-capped", "summary": []}],
+            response_metadata={"status": "incomplete", "incomplete_details": {"reason": "max_output_tokens"}},
+        ),
+        AIMessage(
+            content=[{"type": "reasoning", "id": "rs-capped", "summary": []}],
+            additional_kwargs={"status": "incomplete", "incomplete_details": {"reason": "max_output_tokens"}},
+        ),
+        AIMessage(
+            content="",
+            response_metadata={"status": "incomplete", "incomplete_details": {"reason": "content_filter"}},
+        ),
     ],
 )
 def test_nonempty_or_non_stop_response_is_not_classified_as_empty(message: AIMessage) -> None:
@@ -523,9 +536,21 @@ def test_unhashable_block_type_does_not_break_empty_response_classification(bloc
     "message",
     [
         AIMessage(content=" ", response_metadata={"finish_reason": "stop"}),
+        AIMessage(content=" ", response_metadata={"done_reason": "stop"}),
+        AIMessage(content="", response_metadata={"done_reason": "load"}),
         AIMessage(content="", additional_kwargs={"reasoning_content": "thinking"}, response_metadata={"finish_reason": "stop"}),
         AIMessage(content=[{"type": "thinking", "thinking": "thinking"}], response_metadata={"finish_reason": "stop"}),
         AIMessage(content=[{"type": "reasoning", "reasoning": "thinking"}], response_metadata={"finish_reason": "stop"}),
+        AIMessage(content=[{"type": "reasoning", "id": "rs-empty", "summary": []}], response_metadata={"status": "completed"}),
+        AIMessage(
+            content=" ",
+            response_metadata={"status": "incomplete", "incomplete_details": {"reason": "MAX_OUTPUT_TOKENS"}},
+        ),
+        AIMessage(
+            content=" ",
+            response_metadata={"status": "incomplete"},
+            additional_kwargs={"incomplete_details": {"reason": "max_output_tokens"}},
+        ),
     ],
 )
 def test_nonvisible_stop_response_retries_then_returns_marked_fallback(
