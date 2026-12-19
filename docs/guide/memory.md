@@ -60,7 +60,9 @@ Hand-edited DeerMem summaries and fact Markdown files may have a leading UTF-8
 BOM; reads accept it, while writes remain BOM-free UTF-8.
 
 Gateway shutdown drains memory updates before closing the backend, even when
-shutdown is cancelled. Config reload failures are logged without aborting runtime
+shutdown is cancelled. Before flushing, the Gateway cancels active runs and
+waits up to five seconds for run tasks to finish. Later updates are best-effort.
+Config reload failures are logged without aborting runtime
 teardown. For Kubernetes, budget `terminationGracePeriodSeconds` for all shutdown
 hooks, config/backend resolution, `memory.shutdown_flush_timeout_seconds`, and
 backend close plus a safety margin. The flush timeout does not bound `close()`:
