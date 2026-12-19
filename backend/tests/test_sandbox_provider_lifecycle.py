@@ -95,7 +95,7 @@ class ShutdownSandboxProvider(SlowSandboxProvider):
 
 
 class _SandboxConfig:
-    use = "SlowSandboxProvider"
+    use = "tests.test_sandbox_provider_lifecycle:SlowSandboxProvider"
 
 
 class _AppConfig:
@@ -369,3 +369,31 @@ def test_sandbox_shutdown_ownership_nests_and_is_released_on_error():
                 raise RuntimeError("startup failed")
         assert sandbox_provider.host_owns_sandbox_shutdown() is True
     assert sandbox_provider.host_owns_sandbox_shutdown() is False
+
+
+def test_get_sandbox_provider_resolves_local_short_id(monkeypatch):
+    sandbox_provider.reset_sandbox_provider()
+    monkeypatch.setattr(
+        sandbox_provider,
+        "get_app_config",
+        lambda: type("_Cfg", (), {"sandbox": type("_Sb", (), {"use": "local"})()})(),
+    )
+    try:
+        provider = sandbox_provider.get_sandbox_provider()
+        assert isinstance(provider, LocalSandboxProvider)
+    finally:
+        sandbox_provider.reset_sandbox_provider()
+
+
+def test_get_sandbox_provider_rejects_unknown_short_id(monkeypatch):
+    sandbox_provider.reset_sandbox_provider()
+    monkeypatch.setattr(
+        sandbox_provider,
+        "get_app_config",
+        lambda: type("_Cfg", (), {"sandbox": type("_Sb", (), {"use": "does-not-exist"})()})(),
+    )
+    try:
+        with pytest.raises(ValueError, match="Unknown sandbox provider"):
+            sandbox_provider.get_sandbox_provider()
+    finally:
+        sandbox_provider.reset_sandbox_provider()

@@ -260,3 +260,34 @@ async def test_task_tool_sandbox_policy_resolves_off_loop(monkeypatch, tmp_path)
     assert "Task Succeeded" in messages[0].content
     assert observed_threads, "the sandbox-policy read must be invoked"
     assert all(thread is not threading.main_thread() for thread in observed_threads)
+
+
+async def test_is_host_bash_allowed_with_config_stays_nonblocking_on_loop(monkeypatch, tmp_path):
+    """Explicit-config capability gating stays pure and in-memory on the event loop."""
+    import sys
+    from types import ModuleType
+
+    from deerflow.sandbox import catalog, sandbox_provider
+    from deerflow.sandbox.security import is_host_bash_allowed
+
+    probe_file = tmp_path / "pep562-probe.txt"
+    probe_file.write_text("probe", encoding="utf-8")
+
+    lazy_mod_name = "_deerflow_test_pep562_lazy_provider_mod"
+    lazy_mod = ModuleType(lazy_mod_name)
+
+    def _blocking_getattr(name: str):
+        probe_file.read_text(encoding="utf-8")
+        raise ImportError(f"optional dependency missing for {name}")
+
+    lazy_mod.__getattr__ = _blocking_getattr  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, lazy_mod_name, lazy_mod)
+
+    sandbox_provider.reset_sandbox_provider()
+    monkeypatch.setattr(catalog, "_UNREGISTERED_PROVIDER_WARNED", set())
+
+    assert is_host_bash_allowed(SimpleNamespace(sandbox=SimpleNamespace(use="local"))) is False
+    assert is_host_bash_allowed(SimpleNamespace(sandbox=SimpleNamespace(use="aio"))) is True
+    assert is_host_bash_allowed(SimpleNamespace(sandbox=SimpleNamespace(use="typo"))) is False
+    assert is_host_bash_allowed(SimpleNamespace(sandbox=SimpleNamespace(use="acme.nonexistent:CustomProvider"))) is True
+    assert is_host_bash_allowed(SimpleNamespace(sandbox=SimpleNamespace(use=f"{lazy_mod_name}:LazyProvider"))) is True

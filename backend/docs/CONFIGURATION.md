@@ -2178,6 +2178,20 @@ The local provider serves workspace file operations. To run shell commands, set
 `sandbox.use` to an isolated provider such as `AioSandboxProvider`. Existing
 configurations can still contain the deprecated `allow_host_bash` setting. The
 local provider ignores it and logs migration guidance when it is set to `true`.
+The Python provider loader resolves both canonical `pkg.mod:Class` paths and the
+8 built-in short IDs (`local`, `aio`, `vefaas`, `opensandbox`, `e2b`, `boxlite`,
+`boxd`, `tenki`), though helper scripts (such as `scripts/sandbox-mode.sh`,
+`scripts/doctor.py`, and `scripts/setup_wizard.py`), sandbox prewarm, `lark-cli`
+runtime detection, and provisioner startup checks still expect full
+`pkg.mod:Class` paths during the staged rollout. Blank, unknown, or malformed `sandbox.use` values — and any
+class path inside the `deerflow.sandbox.local` namespace — fail closed for Bash
+gating;
+unregistered external `pkg.mod:Class` providers should set `supports_isolated_bash`
+(`True` or `False`) on their `SandboxProvider` subclass (capability checks never
+import modules on the event loop, so the declaration takes effect once the
+module is loaded or the provider is initialized; before first load or when
+undeclared, external providers log a transitional warning once per `sandbox.use`
+value).
 
 When `LocalSandboxProvider` runs under `make up`, it runs inside the `deer-flow-gateway` container. In that mode, `sandbox.mounts[].host_path` is resolved from the gateway container's filesystem, not from your Docker host. If you need a local-sandbox custom mount in production Docker, bind the host directory into the gateway service first, then use the in-container path in `config.yaml`:
 

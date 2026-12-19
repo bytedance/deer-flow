@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING
 
 from deerflow.config import get_app_config
 from deerflow.reflection import resolve_class
+from deerflow.sandbox.catalog import resolve_sandbox_factory_path
 from deerflow.sandbox.exceptions import SandboxRuntimeError
 from deerflow.sandbox.lease import run_sync_lifecycle_operation
 from deerflow.sandbox.recovery import SandboxFailureEvidence, SandboxInstanceRef
@@ -23,6 +24,9 @@ class SandboxProvider(ABC):
     uses_thread_data_mounts: bool = False
     supports_instance_recovery: bool = False
     needs_upload_permission_adjustment: bool = True
+    # Optional isolation declaration for unregistered external providers during
+    # transition. Registered providers use their catalog descriptor instead.
+    supports_isolated_bash: bool | None = None
     # Capability for enforcing a lead Agent's physical skill view across the
     # provider's current Agent-accessible tool surface. Host-backed providers
     # must return False whenever shell access can bypass managed path mappings.
@@ -347,7 +351,8 @@ def get_sandbox_provider(**kwargs) -> SandboxProvider:
     # provider constructor are plugin code and must not run under a non-reentrant
     # lock. The construction may race another caller; we reconcile under the lock.
     config = get_app_config()
-    cls = resolve_class(config.sandbox.use, SandboxProvider)
+    factory_path = resolve_sandbox_factory_path(config.sandbox.use)
+    cls = resolve_class(factory_path, SandboxProvider)
     provider = cls(**kwargs)
 
     with _provider_lock:
