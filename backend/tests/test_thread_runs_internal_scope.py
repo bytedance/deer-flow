@@ -35,6 +35,7 @@ from deerflow.persistence.run.sql import RunRepository
 from deerflow.persistence.thread_meta.memory import MemoryThreadMetaStore
 from deerflow.runtime.events.store.db import DbRunEventStore
 from deerflow.runtime.events.store.memory import MemoryRunEventStore
+from deerflow.runtime.runs.inputs import RunInputs
 from deerflow.runtime.runs.manager import RunManager, RunStatus
 from deerflow.runtime.runs.store.memory import MemoryRunStore
 from deerflow.runtime.stream_bridge import MemoryStreamBridge
@@ -684,6 +685,55 @@ def test_helper_fallback_paths_resolve_internal_caller_runs() -> None:
         )
     assert exc2.value.status_code == 409
     assert store.list_by_thread_user_ids and store.list_by_thread_user_ids[-1] == OWNER_RAW
+
+
+@pytest.mark.no_auto_user
+@pytest.mark.asyncio
+@pytest.mark.parametrize("ownership", ["missing_meta", "null_owner"])
+async def test_ownerless_internal_replay_resolves_legacy_runs_only_within_scope(ownership: str) -> None:
+    store = MemoryRunStore()
+    request = _helper_request(user=_internal_user(None), auth_source=AUTH_SOURCE_INTERNAL, run_store=store, event_store=MemoryRunEventStore())
+    request.app.state.thread_store = MemoryThreadMetaStore(InMemoryStore())
+    if ownership == "null_owner":
+        await request.app.state.thread_store.create(THREAD_ID, assistant_id=None, user_id=None)
+    manager = request.app.state.run_manager
+    legacy = await manager.create(THREAD_ID, user_id=None)
+    legacy.last_ai_message = "answer"
+    await manager.set_status(legacy.run_id, RunStatus.success)
+    await store.put("partial", thread_id=THREAD_ID, user_id=None, status="interrupted")
+    await store.put(RUN_OWNER, thread_id=THREAD_ID, user_id=OWNER_RAW, status="success")
+
+    assert await thread_runs._find_target_run_id(THREAD_ID, "ai", {"content": "answer"}, {}, request) == legacy.run_id
+    source = await thread_runs._require_successful_source_run(THREAD_ID, legacy.run_id, request)
+    assert source.run_id == legacy.run_id
+    assert await thread_runs._find_interrupted_target_run_id(THREAD_ID, {"additional_kwargs": {"run_id": "partial"}}, request) == "partial"
+    with pytest.raises(HTTPException) as exc:
+        await thread_runs._require_successful_source_run(THREAD_ID, RUN_OWNER, request)
+    assert exc.value.status_code == 409
+
+    # An explicit owner named "default" has the same user id but no legacy access.
+    request.headers[INTERNAL_OWNER_USER_ID_HEADER_NAME] = "default"
+    with pytest.raises(HTTPException) as exc:
+        await thread_runs._find_target_run_id(THREAD_ID, "ai", {"content": "answer"}, {}, request)
+    assert exc.value.status_code == 409
+    with pytest.raises(HTTPException) as exc:
+        await thread_runs._require_successful_source_run(THREAD_ID, legacy.run_id, request)
+    assert exc.value.status_code == 409
+    assert await thread_runs._find_interrupted_target_run_id(THREAD_ID, {"additional_kwargs": {"run_id": "partial"}}, request) is None
+
+
+@pytest.mark.no_auto_user
+@pytest.mark.asyncio
+async def test_legacy_replay_still_rejects_steered_runs() -> None:
+    store = MemoryRunStore()
+    request = _helper_request(user=_internal_user(None), auth_source=AUTH_SOURCE_INTERNAL, run_store=store, event_store=MemoryRunEventStore())
+    await store.put("steered", thread_id=THREAD_ID, user_id=None, status="running")
+    await RunInputs(store, "steered", user_id=None).submit("extra", "change direction", "steer")
+    with pytest.raises(HTTPException) as exc:
+        await thread_runs._reject_multi_input_replay("steered", request, user_id="default")
+    assert exc.value.status_code == 409
+    request.headers[INTERNAL_OWNER_USER_ID_HEADER_NAME] = "default"
+    await thread_runs._reject_multi_input_replay("steered", request, user_id="default")
 
 
 def test_helper_fallback_paths_keep_per_user_filter_for_browser_sessions() -> None:

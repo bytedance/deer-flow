@@ -730,7 +730,7 @@ async def _find_target_run_id(
         return source_run_id
 
     run_mgr = get_run_manager(request)
-    records = await run_mgr.list_by_thread(thread_id, user_id=user_id, limit=10)
+    records = await run_mgr.list_by_thread(thread_id, user_id=user_id, allow_legacy_default=_allows_legacy_default_owner(request), limit=10)
     fallback_record = next(
         (record for record in records if record.status == RunStatus.success and _run_last_ai_matches_message(record, target_message)),
         None,
@@ -823,15 +823,20 @@ def _run_status_value(record: Any) -> str | None:
     return str(status) if status is not None else None
 
 
-async def _require_successful_source_run(thread_id: str, run_id: str, request: Request) -> RunRecord:
+async def _get_replay_source_run(thread_id: str, run_id: str, request: Request, *, user_id: str | None) -> RunRecord | None:
     run_mgr = get_run_manager(request)
+    allow_legacy_default = _allows_legacy_default_owner(request)
+    record = await _get_scoped_run(run_mgr, run_id, user_id=user_id, allow_legacy_default=allow_legacy_default)
+    if record is not None:
+        return record
+    # Cover recent in-memory/store hydration gaps without widening the caller's scope.
+    records = await run_mgr.list_by_thread(thread_id, user_id=user_id, allow_legacy_default=allow_legacy_default, limit=20)
+    return next((candidate for candidate in records if getattr(candidate, "run_id", None) == run_id), None)
+
+
+async def _require_successful_source_run(thread_id: str, run_id: str, request: Request) -> RunRecord:
     user_id = await _run_scope_user_id(request, thread_id)
-    record = await run_mgr.get(run_id, user_id=user_id)
-    if record is None:
-        # The run-event journal is the authoritative lookup above. This fallback
-        # only covers recent in-memory/store hydration gaps for the latest turn.
-        records = await run_mgr.list_by_thread(thread_id, user_id=user_id, limit=20)
-        record = next((candidate for candidate in records if getattr(candidate, "run_id", None) == run_id), None)
+    record = await _get_replay_source_run(thread_id, run_id, request, user_id=user_id)
     if record is None:
         raise HTTPException(status_code=409, detail="Could not find source run for assistant message")
     record_thread_id = getattr(record, "thread_id", None)
@@ -847,7 +852,7 @@ async def _reject_multi_input_replay(run_id: str, request: Request, *, user_id=N
     store = getattr(get_run_manager(request), "input_store", None)
     if getattr(store, "supports_run_inputs", False) is not True:
         return
-    row = await store.get(run_id, user_id=user_id)
+    row = await store.get(run_id, user_id=user_id, allow_legacy_default=_allows_legacy_default_owner(request))
     if row is not None and any(entry.get("mode") == "steer" and entry.get("status") != "cancelled" for entry in (row.get("run_inputs") or {}).get("items", [])):
         raise HTTPException(409, "This Run was adjusted while working; send a new message instead of replaying part of it")
 
@@ -861,15 +866,8 @@ async def _find_interrupted_target_run_id(
     if not isinstance(source_run_id, str) or not source_run_id:
         return None
 
-    run_mgr = get_run_manager(request)
     user_id = await _run_scope_user_id(request, thread_id)
-    record = await run_mgr.get(source_run_id, user_id=user_id)
-    if record is None:
-        records = await run_mgr.list_by_thread(thread_id, user_id=user_id, limit=20)
-        record = next(
-            (candidate for candidate in records if getattr(candidate, "run_id", None) == source_run_id),
-            None,
-        )
+    record = await _get_replay_source_run(thread_id, source_run_id, request, user_id=user_id)
     if record is None:
         return None
     if getattr(record, "thread_id", None) != thread_id:
