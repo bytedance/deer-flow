@@ -693,6 +693,23 @@ LLM_PROVIDERS: list[LLMProvider] = [
         auth_hint="Uses Claude Code OAuth credentials from your local machine",
     ),
     LLMProvider(
+        name="sparkmaas",
+        display_name="iFLYTEK SparkMaaS",
+        description="Spark X2.6 and X2.6-4B via Chat Completions",
+        use="langchain_openai:ChatOpenAI",
+        models=["spark-x2.6", "spark-x2.6-4b"],
+        default_model="spark-x2.6",
+        env_var="SPARKMAAS_API_KEY",
+        package="langchain-openai",
+        extra_config={
+            "base_url": "https://maas-api.cn-huabei-1.xf-yun.com/v2",
+            "request_timeout": 600.0,
+            "max_retries": 2,
+            "supports_vision": False,
+            **OPENAI_COMPAT_THINKING_CONFIG,
+        },
+    ),
+    LLMProvider(
         name="other",
         display_name="Other OpenAI-compatible",
         description="Custom gateway with base_url and model name",
