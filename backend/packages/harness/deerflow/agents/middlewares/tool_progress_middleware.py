@@ -53,10 +53,12 @@ from __future__ import annotations
 import logging
 import re
 import threading
+import uuid
 from collections import OrderedDict, defaultdict
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Literal, override
+from weakref import WeakValueDictionary
 
 from langchain.agents import AgentState
 from langchain.agents.middleware import AgentMiddleware
@@ -120,13 +122,25 @@ def _audit_recoverable(value: object) -> bool | None:
 # State data structures
 
 
-@dataclass(slots=True)
+# Only an opaque generation ID crosses the message boundary. The registry
+# never owns a tool state or keeps a discarded middleware instance alive.
+_live_blocks: WeakValueDictionary[str, ToolPhaseState] = WeakValueDictionary()
+_block_lock = threading.Lock()
+
+
+def is_live_progress_block(block_id: str) -> bool:
+    with _block_lock:
+        return block_id in _live_blocks
+
+
+@dataclass(slots=True, weakref_slot=True)
 class ToolPhaseState:
     """Per (thread_id, tool_name) tracking state."""
 
     phase: Literal["active", "warned", "blocked"] = "active"
     consecutive_problems: int = 0
     block_reason: str | None = None
+    block_id: str | None = field(default=None, compare=False, repr=False)
     # Immutable tuple so that dataclasses.replace() calls that omit recent_word_sets
     # (problem paths) cannot accidentally share a mutable list between the old and new
     # state objects and cause silent cross-state corruption via .append().
@@ -388,7 +402,11 @@ class ToolProgressMiddleware(AgentMiddleware[AgentState]):
         if thread_id not in self._phase_states:
             self._phase_states[thread_id] = {}
             while len(self._phase_states) > self._max_tracked_threads:
-                evicted_thread, _ = self._phase_states.popitem(last=False)
+                evicted_thread, evicted = self._phase_states.popitem(last=False)
+                with _block_lock:
+                    for previous in evicted.values():
+                        if previous.block_id:
+                            _live_blocks.pop(previous.block_id, None)
                 # Evict pending hints for the evicted thread to prevent unbounded growth.
                 for key in [k for k in self._pending if k[0] == evicted_thread]:
                     del self._pending[key]
@@ -399,6 +417,10 @@ class ToolProgressMiddleware(AgentMiddleware[AgentState]):
         self._phase_states[thread_id][tool_name] = state
 
     def _get_block_reason(self, runtime: Runtime, tool_name: str) -> str | None:
+        block = self._active_block(runtime, tool_name)
+        return block.block_reason if block else None
+
+    def _active_block(self, runtime: Runtime, tool_name: str) -> ToolPhaseState | None:
         thread_id = self._thread_id(runtime)
         with self._lock:
             thread_tools = self._phase_states.get(thread_id)
@@ -408,9 +430,15 @@ class ToolProgressMiddleware(AgentMiddleware[AgentState]):
             # would keep blocked threads permanently warm in the LRU, preventing healthy active
             # threads from occupying those slots. Recency is updated only on _get_state writes.
             tool_state = thread_tools.get(tool_name)
-            return tool_state.block_reason if tool_state is not None and tool_state.phase == "blocked" else None
+            if tool_state is None or tool_state.phase != "blocked" or not tool_state.block_reason:
+                return None
+            if tool_state.block_id is None:
+                tool_state.block_id = uuid.uuid4().hex
+                with _block_lock:
+                    _live_blocks[tool_state.block_id] = tool_state
+            return tool_state
 
-    def _make_blocked_message(self, request: ToolCallRequest, tool_name: str, block_reason: str) -> ToolMessage:
+    def _make_blocked_message(self, request: ToolCallRequest, tool_name: str, block_reason: str, block_id: str | None = None) -> ToolMessage:
         return ToolMessage(
             content=f"[TOOL_BLOCKED] {block_reason}",
             tool_call_id=str(request.tool_call.get("id", "")),
@@ -420,6 +448,7 @@ class ToolProgressMiddleware(AgentMiddleware[AgentState]):
                 TOOL_META_KEY: {
                     "status": "error",
                     "error_type": PROGRESS_GUARD_ERROR_TYPE,
+                    "progress_block_id": block_id,
                     "recoverable_by_model": True,
                     "recommended_next_action": "summarize",
                     "source": "progress_middleware",
@@ -667,11 +696,15 @@ class ToolProgressMiddleware(AgentMiddleware[AgentState]):
             if thread_tools is None:
                 return
             for tool_name, tool_state in list(thread_tools.items()):
+                if tool_state.block_id:
+                    with _block_lock:
+                        _live_blocks.pop(tool_state.block_id, None)
                 new_state = replace(
                     tool_state,
                     phase="active",
                     consecutive_problems=0,
                     block_reason=None,
+                    block_id=None,
                     recent_word_sets=(),
                 )
                 thread_tools[tool_name] = new_state
@@ -705,15 +738,16 @@ class ToolProgressMiddleware(AgentMiddleware[AgentState]):
         if runtime is None:
             return handler(request)
         entry_epoch = self._entry_epoch(runtime)
-        block_reason = self._get_block_reason(runtime, tool_name)
-        if block_reason:
+        block = self._active_block(runtime, tool_name)
+        if block and block.block_reason:
+            block_reason = block.block_reason
             logger.info(
                 "tool_progress: %s/%s call intercepted (blocked): %s",
                 self._thread_id(runtime),
                 tool_name,
                 block_reason,
             )
-            return self._make_blocked_message(request, tool_name, block_reason)
+            return self._make_blocked_message(request, tool_name, block_reason, block.block_id)
         return self._update_state_from_result(
             handler(request),
             tool_name,
@@ -736,15 +770,16 @@ class ToolProgressMiddleware(AgentMiddleware[AgentState]):
         if runtime is None:
             return await handler(request)
         entry_epoch = self._entry_epoch(runtime)
-        block_reason = self._get_block_reason(runtime, tool_name)
-        if block_reason:
+        block = self._active_block(runtime, tool_name)
+        if block and block.block_reason:
+            block_reason = block.block_reason
             logger.info(
                 "tool_progress: %s/%s call intercepted (blocked): %s",
                 self._thread_id(runtime),
                 tool_name,
                 block_reason,
             )
-            return self._make_blocked_message(request, tool_name, block_reason)
+            return self._make_blocked_message(request, tool_name, block_reason, block.block_id)
         return self._update_state_from_result(
             await handler(request),
             tool_name,
