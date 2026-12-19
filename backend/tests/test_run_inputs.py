@@ -312,6 +312,36 @@ async def test_dispatch_and_remove_serialize_and_recovery_retains_the_same_key(i
 
 
 @pytest.mark.asyncio
+async def test_only_the_last_definite_dispatch_rejection_reopens_an_input():
+    store = MemoryRunStore()
+    await store.put("run", thread_id="thread", user_id=USER_ID, status="running")
+    inputs = RunInputs(store, "run", USER_ID)
+    for key in ("remove", "retry", "bound"):
+        await inputs.submit(key, "Follow up", "queue")
+    await store.update_status("run", "success")
+
+    # The first rejection cannot resolve the other caller's admission.
+    await inputs.claim("remove")
+    await inputs.claim("remove", retry=True)
+    await inputs.reject_dispatch("remove", attempt=0)
+    with pytest.raises(InputConflict):
+        await inputs.cancel("remove")
+    await inputs.reject_dispatch("remove", attempt=0)
+    assert (await inputs.cancel("remove"))["status"] == "cancelled"
+
+    await inputs.claim("retry")
+    await inputs.reject_dispatch("retry", attempt=0)
+    assert (await inputs.read())["items"][1]["status"] == "not_applied"
+    assert (await inputs.claim("retry", retry=True)).get("attachment_attempt", 0) == 0
+
+    await inputs.claim("bound")
+    await inputs.claim("bound", retry=True)
+    await inputs.dispatched("bound", "next-run")
+    await inputs.reject_dispatch("bound", attempt=0)
+    assert (await inputs.claim("bound", retry=True))["run_id"] == "next-run"
+
+
+@pytest.mark.asyncio
 async def test_attachment_publication_failure_ignores_a_late_dispatch_receipt(run_lease_clock, input_store):
     inputs = RunInputs(input_store, "run", USER_ID, "worker")
     await inputs.reopen()
