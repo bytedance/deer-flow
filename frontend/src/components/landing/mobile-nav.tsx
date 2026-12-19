@@ -73,9 +73,18 @@ export function MobileNav({
     return () => window.removeEventListener("hashchange", close);
   }, [open]);
 
-  const getStartedLabel = activeLocale === "zh-CN" ? "开始使用" : "Get Started";
+  const getStartedLabel =
+    activeLocale === "zh-CN"
+      ? "开始使用"
+      : activeLocale === "tr-TR"
+        ? "Başlayın"
+        : "Get Started";
   const githubLabel =
-    activeLocale === "zh-CN" ? "访问 GitHub" : "Star on GitHub";
+    activeLocale === "zh-CN"
+      ? "访问 GitHub"
+      : activeLocale === "tr-TR"
+        ? "GitHub’da yıldız ver"
+        : "Star on GitHub";
 
   const renderLink = (link: MobileNavLink) => {
     const linkClassName =

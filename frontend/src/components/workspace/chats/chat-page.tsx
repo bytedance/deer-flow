@@ -552,11 +552,7 @@ export default function ChatPage() {
       if (choice?.model_name) {
         if (choice.scope === "task") {
           if (settings.context.mode !== "ultra") {
-            toast.error(
-              locale.startsWith("zh")
-                ? "当前未启用子任务，请先启用 Ultra 模式。"
-                : "Subtasks are disabled. Enable Ultra mode first.",
-            );
+            toast.error(t.modelPicker.disabledSubtasks);
             throw new Error("subtasks-disabled");
           }
           runModelContext.subagent_model_name = choice.model_name;
@@ -589,27 +585,17 @@ export default function ChatPage() {
           try {
             selectThreadModel(threadId, choice.model_name);
           } catch (error) {
-            toast.error(
-              locale.startsWith("zh")
-                ? "无法在浏览器保存本对话的默认模型，请检查存储权限。"
-                : "Unable to save this conversation's default model. Check browser storage permissions.",
-            );
+            toast.error(t.modelPicker.storageFailed);
             throw error;
           }
         const label =
           choice.candidates.find((item) => item.name === choice.model_name)
             ?.label ?? choice.model_name;
-        const scopeLabel = locale.startsWith("zh")
-          ? ({
-              task: "本次子任务",
-              turn: "仅本次主任务",
-              conversation: "本对话默认模型",
-            } as const)
-          : ({
-              task: "This subtask",
-              turn: "This turn only",
-              conversation: "Conversation default",
-            } as const);
+        const scopeLabel = {
+          task: t.modelPicker.task,
+          turn: t.modelPicker.turn,
+          conversation: t.modelPicker.conversationDefault,
+        };
         setModelChoiceSummary(`${scopeLabel[choice.scope!]} · ${label}`);
       } else setModelChoiceSummary("");
       const scopedOptions =
@@ -627,11 +613,7 @@ export default function ChatPage() {
         !modelInput.text &&
         message.files.length === 0
       ) {
-        toast.info(
-          locale.startsWith("zh")
-            ? "请补充这次需要处理的任务。"
-            : "Please include the task to run with this model.",
-        );
+        toast.info(t.modelPicker.missingTask);
         throw new Error("model-task-missing");
       }
       if (
@@ -645,11 +627,7 @@ export default function ChatPage() {
           setIsNewThread(false);
         }
         options?.onSent?.();
-        toast.success(
-          locale.startsWith("zh")
-            ? "已设置本对话的默认模型。"
-            : "Conversation default model saved.",
-        );
+        toast.success(t.modelPicker.savedDefault);
         return;
       }
       const executionOptions = {
@@ -681,7 +659,7 @@ export default function ChatPage() {
       ensureProjectThread,
       prepareModelControl,
       settings.context.mode,
-      locale,
+      t.modelPicker,
       isNewThread,
       projectParam,
       setThreadId,

@@ -479,6 +479,23 @@ export interface Translations {
   };
 
   modelPicker: {
+    delegate: string;
+    mainTask: string;
+    conversationDefault: string;
+    choose: string;
+    scopeQuestion: string;
+    missingModel: (query: string) => string;
+    ambiguousModel: (query: string) => string;
+    waitForChoice: string;
+    cancel: string;
+    unclear: string;
+    checkFailed: string;
+    disabledSubtasks: string;
+    storageFailed: string;
+    missingTask: string;
+    savedDefault: string;
+    task: string;
+    turn: string;
     search: string;
     provider: string;
     allProviders: string;

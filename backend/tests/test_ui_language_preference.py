@@ -43,7 +43,7 @@ def test_ui_languages_match_shared_contract():
     assert UI_LANGUAGES == contract["languages"]
 
 
-@pytest.mark.parametrize("locale", ["zh-CN", "en-US", None, "fr-FR", [], {}])
+@pytest.mark.parametrize("locale", [*UI_LANGUAGES, None, "fr-FR", [], {}])
 def test_gateway_forwards_only_supported_locale_to_worker_runtime(locale):
     from app.gateway.services import merge_run_context_overrides
     from deerflow.runtime.runs.worker import _build_runtime_context
@@ -52,7 +52,7 @@ def test_gateway_forwards_only_supported_locale_to_worker_runtime(locale):
     merge_run_context_overrides(config, {"locale": locale})
     assert "locale" not in config["configurable"]
     context = _build_runtime_context("thread-1", "run-1", config["context"])
-    if isinstance(locale, str) and locale in ("zh-CN", "en-US"):
+    if isinstance(locale, str) and locale in UI_LANGUAGES:
         assert context["locale"] == locale
         captured = []
         DynamicContextMiddleware().wrap_model_call(_Request([HumanMessage("Hello")], context), lambda request: captured.extend(request.messages))

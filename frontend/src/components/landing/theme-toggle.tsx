@@ -30,13 +30,17 @@ export function ThemeToggle({ className, locale }: ThemeToggleProps) {
 
   const isDark = mounted && resolvedTheme === "dark";
   const label =
-    activeLocale === "zh-CN"
+    activeLocale === "tr-TR"
       ? isDark
-        ? "切换至浅色主题"
-        : "切换至深色主题"
-      : isDark
-        ? "Switch to light theme"
-        : "Switch to dark theme";
+        ? "Açık temaya geç"
+        : "Koyu temaya geç"
+      : activeLocale === "zh-CN"
+        ? isDark
+          ? "切换至浅色主题"
+          : "切换至深色主题"
+        : isDark
+          ? "Switch to light theme"
+          : "Switch to dark theme";
 
   return (
     <button

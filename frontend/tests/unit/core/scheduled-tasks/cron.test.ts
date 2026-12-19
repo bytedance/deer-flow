@@ -16,6 +16,30 @@ import {
   type CronParts,
 } from "@/core/scheduled-tasks/cron";
 
+test("describes Turkish intervals and weekday schedules", () => {
+  expect(
+    describeSchedule(
+      {
+        scheduleType: "interval",
+        intervalAmount: 3,
+        intervalUnit: "hours",
+        timezone: "UTC",
+      },
+      "tr",
+    ),
+  ).toBe("3 saatte bir");
+  expect(
+    describeTaskSchedule(
+      {
+        schedule_type: "cron",
+        schedule_spec: { cron: "0 9 * * 1-5" },
+        timezone: "Europe/Istanbul",
+      },
+      "tr-TR",
+    ).text,
+  ).toBe("Hafta içi 09:00 (Europe/Istanbul)");
+});
+
 describe("serializeCron", () => {
   test("hourly emits minute + star fields", () => {
     expect(serializeCron("hourly", { minute: 30 } as CronParts)).toBe(

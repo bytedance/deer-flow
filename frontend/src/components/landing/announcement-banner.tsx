@@ -31,6 +31,12 @@ const BANNER_COPY: Record<
     ctaLabel: "Read the Quick Start",
     dismissLabel: "Dismiss announcement",
   },
+  "tr-TR": {
+    badge: "DeerFlow 2.0",
+    text: "Yalıtılmış ortamlar, bellek ve aşamalı yüklenen becerilerle açık kaynaklı ajan altyapısı.",
+    ctaLabel: "Hızlı başlangıcı oku",
+    dismissLabel: "Duyuruyu kapat",
+  },
   "zh-CN": {
     badge: "DeerFlow 2.0",
     text: "开源超级智能体 Harness，集成隔离沙箱、长期记忆与渐进式技能系统。",

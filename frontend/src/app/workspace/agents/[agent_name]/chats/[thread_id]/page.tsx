@@ -314,11 +314,7 @@ export default function AgentChatPage() {
       if (choice?.model_name) {
         if (choice.scope === "task") {
           if (settings.context.mode !== "ultra") {
-            toast.error(
-              locale.startsWith("zh")
-                ? "当前未启用子任务，请先启用 Ultra 模式。"
-                : "Subtasks are disabled. Enable Ultra mode first.",
-            );
+            toast.error(t.modelPicker.disabledSubtasks);
             throw new Error("subtasks-disabled");
           }
           runContext.subagent_model_name = choice.model_name;
@@ -330,11 +326,7 @@ export default function AgentChatPage() {
           try {
             selectThreadModel(threadId, choice.model_name);
           } catch (error) {
-            toast.error(
-              locale.startsWith("zh")
-                ? "无法在浏览器保存本对话的默认模型，请检查存储权限。"
-                : "Unable to save this conversation's default model. Check browser storage permissions.",
-            );
+            toast.error(t.modelPicker.storageFailed);
             throw error;
           }
       }
@@ -352,11 +344,7 @@ export default function AgentChatPage() {
         !modelInput.text &&
         message.files.length === 0
       ) {
-        toast.info(
-          locale.startsWith("zh")
-            ? "请补充这次需要处理的任务。"
-            : "Please include the task to run with this model.",
-        );
+        toast.info(t.modelPicker.missingTask);
         throw new Error("model-task-missing");
       }
       if (
@@ -374,11 +362,7 @@ export default function AgentChatPage() {
           setIsNewThread(false);
         }
         options?.onSent?.();
-        toast.success(
-          locale.startsWith("zh")
-            ? "已设置本对话的默认模型。"
-            : "Conversation default model saved.",
-        );
+        toast.success(t.modelPicker.savedDefault);
         return;
       }
       const executionOptions = {
@@ -417,7 +401,7 @@ export default function AgentChatPage() {
       agent_name,
       prepareModelControl,
       settings.context.mode,
-      locale,
+      t.modelPicker,
       isNewThread,
       setThreadId,
       setIsNewThread,

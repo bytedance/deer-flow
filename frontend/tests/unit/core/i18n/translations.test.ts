@@ -1,8 +1,25 @@
 import { describe, expect, it } from "@rstest/core";
 
+import { clientTranslations } from "@/core/i18n/client-translations";
+import { getLocaleByLang, normalizeLocale } from "@/core/i18n/locale";
 import { loadTranslations } from "@/core/i18n/translations";
 
 describe("core copy loading", () => {
+  it("uses Turkish for Turkish browser tags and saved preferences", async () => {
+    for (const tag of ["tr", "tr-TR", "TR-tr", "tr-CY"]) {
+      expect(normalizeLocale(tag)).toBe("tr-TR");
+    }
+    expect(normalizeLocale("trial")).toBe("en-US");
+    expect(getLocaleByLang("tr")).toBe("tr-TR");
+    const turkish = await loadTranslations("tr-TR");
+    expect(turkish).toBe(clientTranslations["tr-TR"]);
+    expect(turkish.locale.localName).toBe("Türkçe");
+    expect(turkish.citations.sourcesSummary(2)).toBe("2 kaynak kullanıldı");
+    expect(turkish.workspaceChanges.badge(3, 7, 2)).toBe(
+      "3 dosya değişti +7 -2",
+    );
+  });
+
   it("loads only the requested overseas and domestic copy", async () => {
     const [english, chinese] = await Promise.all([
       loadTranslations("en-US"),

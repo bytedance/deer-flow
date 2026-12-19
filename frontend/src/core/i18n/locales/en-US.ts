@@ -561,6 +561,27 @@ export const enUS: Translations = {
   },
 
   modelPicker: {
+    delegate: "Delegate this task",
+    mainTask: "Main task, this turn",
+    conversationDefault: "Conversation default",
+    choose: "Choose a model",
+    scopeQuestion: "Where should this choice apply?",
+    missingModel: (query) =>
+      `No available model matches “${query}”. Enter a configured name, or cancel.`,
+    ambiguousModel: (query) =>
+      `Which configured model do you mean by “${query}”?`,
+    waitForChoice:
+      "Execution waits for your choice. Other conversations are unchanged.",
+    cancel: "Cancel this operation",
+    unclear: "The model is still unclear. Please rephrase.",
+    checkFailed: "Unable to check the model selection. Please retry.",
+    disabledSubtasks: "Subtasks are disabled. Enable Ultra mode first.",
+    storageFailed:
+      "Unable to save this conversation's default model. Check browser storage permissions.",
+    missingTask: "Please include the task to run with this model.",
+    savedDefault: "Conversation default model saved.",
+    task: "This subtask",
+    turn: "This turn only",
     search: "Search models…",
     provider: "Provider",
     allProviders: "All providers",

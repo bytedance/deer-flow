@@ -1,4 +1,4 @@
-export const SUPPORTED_LOCALES = ["en-US", "zh-CN"] as const;
+export const SUPPORTED_LOCALES = ["en-US", "zh-CN", "tr-TR"] as const;
 export type Locale = (typeof SUPPORTED_LOCALES)[number];
 export const DEFAULT_LOCALE: Locale = "en-US";
 
@@ -9,7 +9,7 @@ export function isLocale(value: string): value is Locale {
 export function getLocaleByLang(lang: string): Locale {
   const normalizedLang = lang.toLowerCase();
   for (const locale of SUPPORTED_LOCALES) {
-    if (locale.startsWith(normalizedLang)) {
+    if (locale.toLowerCase().startsWith(normalizedLang)) {
       return locale;
     }
   }
@@ -32,6 +32,8 @@ export function normalizeLocale(locale: string | null | undefined): Locale {
   if (isLocale(locale)) {
     return locale;
   }
+
+  if (/^tr(?:[-_]|$)/i.test(locale)) return "tr-TR";
 
   if (locale.toLowerCase().startsWith("zh")) {
     return "zh-CN";

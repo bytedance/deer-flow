@@ -18,6 +18,12 @@ const SKILLS_COPY: Record<Locale, SkillsCopy> = {
     subtitle:
       "DeerFlow scans lightweight skill manifests up front and loads full Markdown instructions and scripts only when a task matches — keeping context focused and fast.",
   },
+  "tr-TR": {
+    eyebrow: "Aşamalı bağlam",
+    title: "Ajan becerileri",
+    subtitle:
+      "DeerFlow önce kısa beceri tanımlarını tarar. Markdown talimatlarının ve betiklerin tamamını yalnızca görev eşleştiğinde yükleyerek bağlamı küçük tutar ve hızlı çalışır.",
+  },
   "zh-CN": {
     eyebrow: "渐进式上下文",
     title: "智能体技能（Agent Skills）",

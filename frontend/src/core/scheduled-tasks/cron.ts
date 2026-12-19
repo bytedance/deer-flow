@@ -165,7 +165,7 @@ export function hasScheduleSpec(spec: ScheduleSpec): boolean {
   return typeof spec.every_seconds === "number" && spec.every_seconds > 0;
 }
 
-export type ScheduleLocale = "en" | "zh";
+export type ScheduleLocale = "en" | "zh" | "tr";
 
 export const WEEKDAYS: Weekday[] = [
   "mon",
@@ -196,6 +196,16 @@ const CRON_TO_WEEKDAY: Record<string, Weekday> = {
   "5": "fri",
   "6": "sat",
   "7": "sun",
+};
+
+const TR_WEEKDAY: Record<Weekday, string> = {
+  mon: "Pzt",
+  tue: "Sal",
+  wed: "Çar",
+  thu: "Per",
+  fri: "Cum",
+  sat: "Cmt",
+  sun: "Paz",
 };
 
 const EN_WEEKDAY: Record<Weekday, string> = {
@@ -353,12 +363,23 @@ export function describeSchedule(
 
   if (state.scheduleType === "once") {
     const runAt = (state.runAtLocal ?? "").replace("T", " ");
+    if (locale === "tr") return `Bir kez, ${runAt} (${tz})`;
     return zh ? `单次 ${runAt} (${tz})` : `Once at ${runAt} (${tz})`;
   }
 
   if (state.scheduleType === "interval") {
     const amount = state.intervalAmount ?? 1;
     const unit = state.intervalUnit ?? "minutes";
+    if (locale === "tr") {
+      const suffix = {
+        seconds: "saniyede",
+        minutes: "dakikada",
+        hours: "saatte",
+      }[unit];
+      return amount === 1
+        ? "Her " + { seconds: "saniye", minutes: "dakika", hours: "saat" }[unit]
+        : `${amount} ${suffix} bir`;
+    }
     if (zh) {
       // "每分钟" / "每小时", never "每 1 分钟".
       if (unit === "hours") {
@@ -381,6 +402,27 @@ export function describeSchedule(
   const parts = state.parts ?? {};
   const hhmm = `${pad2(parts.hour ?? 0)}:${pad2(parts.minute ?? 0)}`;
 
+  if (locale === "tr") {
+    const at = `${hhmm} (${tz})`;
+    switch (state.preset) {
+      case "hourly":
+        return parts.minute
+          ? `Her saatin ${parts.minute}. dakikasında (${tz})`
+          : `Her saat başı (${tz})`;
+      case "daily":
+        return `Her gün ${at}`;
+      case "weekly": {
+        const names = orderedWeekdays(parts.weekdays)
+          .map((day) => TR_WEEKDAY[day])
+          .join(", ");
+        return `${names || "Her gün"} ${at}`;
+      }
+      case "monthly":
+        return `Her ayın ${parts.dayOfMonth ?? 1}. günü ${at}`;
+      default:
+        return `Özel: ${parts.raw ?? ""} (${tz})`;
+    }
+  }
   switch (state.preset) {
     case "hourly": {
       const minute = parts.minute ?? 0;
@@ -497,13 +539,23 @@ export function describeTaskSchedule(
   locale: string,
   options: { time?: TaskTimeLabels; now?: Date } = {},
 ): TaskScheduleDescription {
-  const lang: ScheduleLocale = locale.toLowerCase().startsWith("zh")
-    ? "zh"
-    : "en";
+  const lang: ScheduleLocale = /^tr(?:[-_]|$)/i.test(locale)
+    ? "tr"
+    : locale.toLowerCase().startsWith("zh")
+      ? "zh"
+      : "en";
   const zh = lang === "zh";
   const spec = storedScheduleSpec(task);
   if (!hasScheduleSpec(spec)) {
-    return { text: zh ? "无效的执行计划" : "Invalid schedule", raw: null };
+    return {
+      text:
+        lang === "tr"
+          ? "Geçersiz zamanlama"
+          : zh
+            ? "无效的执行计划"
+            : "Invalid schedule",
+      raw: null,
+    };
   }
   const timezone = displayTimeZone(task);
 
@@ -513,6 +565,11 @@ export function describeTaskSchedule(
     if (Number.isInteger(seconds) && seconds > 0 && seconds % 86400 === 0) {
       // Whole days read as days ("每天", "Every 2 days"), not "每 24 小时".
       const days = seconds / 86400;
+      if (lang === "tr")
+        return {
+          text: days === 1 ? "Her gün" : `${days} günde bir`,
+          raw: null,
+        };
       let text = days === 1 ? "Every day" : `Every ${days} days`;
       if (zh) {
         text = days === 1 ? "每天" : `每 ${days} 天`;
@@ -552,7 +609,12 @@ export function describeTaskSchedule(
           now: options.now,
         });
     return {
-      text: zh ? `单次，${when} (${timezone})` : `Once, ${when} (${timezone})`,
+      text:
+        lang === "tr"
+          ? `Bir kez, ${when} (${timezone})`
+          : zh
+            ? `单次，${when} (${timezone})`
+            : `Once, ${when} (${timezone})`,
       raw: null,
     };
   }
@@ -561,16 +623,24 @@ export function describeTaskSchedule(
   const { preset, parts } = parseDisplayCron(cron);
   if (preset === "custom") {
     return {
-      text: zh ? `自定义时间 (${timezone})` : `Custom schedule (${timezone})`,
+      text:
+        lang === "tr"
+          ? `Özel zamanlama (${timezone})`
+          : zh
+            ? `自定义时间 (${timezone})`
+            : `Custom schedule (${timezone})`,
       raw: cron,
     };
   }
   if (preset === "weekly" && isWeekdays(parts.weekdays)) {
     const hhmm = `${pad2(parts.hour ?? 0)}:${pad2(parts.minute ?? 0)}`;
     return {
-      text: zh
-        ? `工作日 ${hhmm} (${timezone})`
-        : `Weekdays at ${hhmm} (${timezone})`,
+      text:
+        lang === "tr"
+          ? `Hafta içi ${hhmm} (${timezone})`
+          : zh
+            ? `工作日 ${hhmm} (${timezone})`
+            : `Weekdays at ${hhmm} (${timezone})`,
       raw: cron,
     };
   }

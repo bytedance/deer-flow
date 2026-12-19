@@ -2,11 +2,7 @@ import { GitHubLogoIcon } from "@radix-ui/react-icons";
 import { ArrowRight, BookOpen, MessageSquare } from "lucide-react";
 import Link from "next/link";
 
-import {
-  DEFAULT_LOCALE,
-  getLangByLocale,
-  type Locale,
-} from "@/core/i18n/locale";
+import { DEFAULT_LOCALE, type Locale } from "@/core/i18n/locale";
 
 import { Section } from "../section";
 
@@ -55,6 +51,35 @@ const COMMUNITY_COPY: Record<Locale, CommunityCopy> = {
       },
     ],
   },
+  "tr-TR": {
+    eyebrow: "Açık kaynak topluluğu",
+    title: "Açık ajan altyapısını birlikte geliştirelim.",
+    pitch:
+      "Beceriler, yalıtılmış ortam bağdaştırıcıları, MCP entegrasyonları ve eklentilerle katkıda bulunun. DeerFlow’u şeffaf, kendi sunucularında çalıştırabilecekleri bir ajan altyapısı isteyen geliştiricilerle birlikte açık olarak geliştiriyoruz.",
+    primaryCta: "GitHub’da katılın",
+    discussionsCta: "Tartışmalar",
+    docsCta: "Belgeler",
+    workspaceCta: "Çalışma alanını aç",
+    specs: [
+      {
+        label: "Lisans",
+        value: "MIT açık kaynak lisansı",
+        detail:
+          "Kendi sunucunuzda tam denetimle ve sağlayıcıya bağımlı kalmadan çalıştırın.",
+      },
+      {
+        label: "Mimari",
+        value: "LangGraph ve genişletilebilir kancalar",
+        detail: "Modüler altyapı, kalıcı bellek ve takılabilir eklentiler.",
+      },
+      {
+        label: "Kanallar",
+        value: "Web · Lark · Slack · Telegram",
+        detail:
+          "Tarayıcı çalışma alanları ve mesajlaşma iş akışları için tek ağ geçidi.",
+      },
+    ],
+  },
   "zh-CN": {
     eyebrow: "开源社区",
     title: "共建开源智能体基础设施",
@@ -92,7 +117,7 @@ export function CommunitySection({
   locale?: Locale;
 }) {
   const copy = COMMUNITY_COPY[locale] ?? COMMUNITY_COPY["en-US"];
-  const lang = getLangByLocale(locale);
+  const lang = locale === "zh-CN" ? "zh" : "en";
 
   return (
     <Section id="community" variant="soft" className={className}>

@@ -13,7 +13,7 @@ from deerflow.persistence.scheduled_task_runs.sql import run_summary
 TASK_ID = "task-0f3c9a7d5b2e4c1a"
 OCCURRENCE_ID = "task-run-6a1d0c4e9b7f2a35"
 RUN_ID = "3f2b8c1e-6d4a-4b9e-9a7c-0e5d1f2a3b4c"
-CLOSING = {"en-US": "Open DeerFlow → Scheduled tasks for details.", "zh-CN": "在 DeerFlow 的定时任务页查看详情。"}
+CLOSING = {"tr-TR": "Ayrıntılar için DeerFlow → Zamanlanmış görevler bölümünü açın.", "en-US": "Open DeerFlow → Scheduled tasks for details.", "zh-CN": "在 DeerFlow 的定时任务页查看详情。"}
 _CJK = re.compile(r"[一-鿿]")
 # Stems of every English sentence; none may leak into the Chinese text.
 _EN_STEMS = ("Scheduled task", "Finished", "A run failed", "Ran, but", "Paused", "Result:", "Open DeerFlow", "The last run", "Goal met", "Untitled")
@@ -157,9 +157,10 @@ def test_generic_reason_never_repeats_the_sentence(locale, code, event, reason_c
     assert "：。" not in line and ": ." not in line and "原因" not in line
 
 
-def test_every_reason_code_exists_in_both_locales():
+def test_every_reason_code_exists_in_all_locales():
     assert set(_GOAL_REASON_TEXT) == set(NOTIFICATION_LOCALES)
-    assert set(_GOAL_REASON_TEXT["en-US"]) == set(_GOAL_REASON_TEXT["zh-CN"])
+    for locale in NOTIFICATION_LOCALES:
+        assert set(_GOAL_REASON_TEXT["en-US"]) == set(_GOAL_REASON_TEXT[locale])
     assert _GOAL_REASON_TEXT["en-US"]["unknown"] == "no reason was recorded"
     for code, text in _GOAL_REASON_TEXT["zh-CN"].items():
         assert _CJK.search(text), code
@@ -170,7 +171,7 @@ def test_unknown_reason_is_never_forwarded(locale):
     text = render_notification_text(notice("run_unmet", locale=locale, reason_code="provider said: secret", run_status="unmet"))
     assert "secret" not in text
     # An unrecognized code says nothing more than "the goal wasn't met".
-    assert text.splitlines()[1] == {"en-US": "Ran, but the goal wasn't met.", "zh-CN": "已运行，但目标未达成。"}[locale]
+    assert text.splitlines()[1] == {"tr-TR": "Çalıştırıldı ancak hedefe ulaşılamadı.", "en-US": "Ran, but the goal wasn't met.", "zh-CN": "已运行，但目标未达成。"}[locale]
 
 
 @pytest.mark.parametrize("status", ["success", "unmet"])
@@ -462,6 +463,24 @@ def test_runtime_notices_render_localized_without_ids_or_links(locale):
             "Waiting for your input in the conversation.",
             "Question: Which target branch should we tag?",
             "Open DeerFlow → Conversations to continue.",
+        ]
+    elif locale == "tr-TR":
+        assert completed.splitlines() == [
+            "Görev “Ship release notes”",
+            "Tamamlandı. Bir varsayımla hedefe ulaşıldı.",
+            "Sonuç: Drafted the changelog and verified links.",
+            "Ayrıntılar için DeerFlow → Konuşmalar bölümünü açın.",
+        ]
+        assert failed.splitlines() == [
+            "Görev “Ship release notes”",
+            "Tamamlanamadı.",
+            "Ayrıntılar için DeerFlow → Konuşmalar bölümünü açın.",
+        ]
+        assert input_needed.splitlines() == [
+            "Görev “Ship release notes”",
+            "Konuşmada yanıtınız bekleniyor.",
+            "Soru: Which target branch should we tag?",
+            "Devam etmek için DeerFlow → Konuşmalar bölümünü açın.",
         ]
     else:
         assert completed.splitlines() == [

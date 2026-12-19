@@ -71,6 +71,7 @@ _PROVIDER_NAMES: dict[str, dict[str, str]] = {
         "wechat": "WeChat",
         "wecom": "WeCom",
     },
+    "tr-TR": {},
     "zh-CN": {"dingtalk": "钉钉", "feishu": "飞书", "wechat": "微信", "wecom": "企业微信"},
 }
 
@@ -84,6 +85,14 @@ CONNECT_REPLY_TEXT: dict[str, dict[str, str]] = {
         "invalid_link": "{provider} connection link is invalid or expired.",
         "incomplete": "{provider} connection could not be completed from this message.",
         "private_chat_only": "Please send the connection code in a private chat with the bot.",
+    },
+    "tr-TR": {
+        "connected": "{provider} DeerFlow’a bağlandı.",
+        "already_processed": "{provider} bağlantı isteği zaten işlendi.",
+        "invalid_code": "{provider} bağlantı kodu geçersiz veya süresi dolmuş.",
+        "invalid_link": "{provider} bağlantısı geçersiz veya süresi dolmuş.",
+        "incomplete": "Bu mesajla {provider} bağlantısı tamamlanamadı.",
+        "private_chat_only": "Bağlantı kodunu botla özel sohbet üzerinden gönderin.",
     },
     "zh-CN": {
         "connected": "{provider} 已连接到 DeerFlow。",

@@ -13,11 +13,7 @@ import {
 import Link from "next/link";
 import { type KeyboardEvent, useId, useRef, useState } from "react";
 
-import {
-  DEFAULT_LOCALE,
-  getLangByLocale,
-  type Locale,
-} from "@/core/i18n/locale";
+import { DEFAULT_LOCALE, type Locale } from "@/core/i18n/locale";
 import { cn } from "@/lib/utils";
 
 import { Section } from "../section";
@@ -160,6 +156,50 @@ const SANDBOX_COPY: Record<Locale, SandboxCopy> = {
     terminalAriaLabel: "Sandbox terminal examples",
     statusIsolated: "exit 0 · isolated fs",
   },
+  "tr-TR": {
+    eyebrow: "Yalıtılmış ortam",
+    title: "Ajan çalışma ortamı",
+    subtitle:
+      "Her konuşmaya ayrı bir bilgisayar sunun. Bağlı dizinler, kabuk komutları, tarayıcı otomasyonu ve uzun derlemeler her oturumda yalıtılır.",
+    topologyTitle: "Konuşmaya bağlı dizinler",
+    containerBadge: "konuşmaya özel",
+    mounts: [
+      {
+        path: "/mnt/user-data/workspace",
+        mode: "rw",
+        note: "Çalışma dizini, kod ve ara betikler",
+      },
+      {
+        path: "/mnt/user-data/uploads",
+        mode: "ro",
+        note: "Kullanıcının eklediği veri kümeleri, belgeler ve dosyalar",
+      },
+      {
+        path: "/mnt/user-data/outputs",
+        mode: "rw",
+        note: "Raporlar, grafikler ve indirilebilir çıktılar",
+      },
+    ],
+    backendsHeading: "Çalışma altyapıları",
+    backends: [
+      { id: "local", label: "Yerel" },
+      { id: "docker", label: "Docker" },
+      { id: "k8s", label: "Kubernetes" },
+      { id: "vefaas", label: "BytePlus veFaaS" },
+    ],
+    runtimePrefix: "Önerilen konteyner: ",
+    runtimeLinkText: "All-in-One Sandbox",
+    runtimeSuffix:
+      " ile tarayıcı, kabuk, dosya, MCP ve VSCode Server tek imajda.",
+    cloudPrefix:
+      "Docker veya Kubernetes yönetmeden sunucusuz dağıtım için aynı AIO Sandbox ortamını ",
+    cloudLinkText: "BytePlus veFaaS Cloud Sandbox",
+    cloudSuffix:
+      " üzerinde ön ısıtma, duraklatma, sürdürme ve konuşma anlık görüntüleriyle çalıştırın.",
+    docsLink: "Yalıtılmış ortam belgeleri",
+    terminalAriaLabel: "Yalıtılmış terminal örnekleri",
+    statusIsolated: "exit 0 · yalıtılmış dosya sistemi",
+  },
   "zh-CN": {
     eyebrow: "隔离运行时",
     title: "智能体运行时沙箱",
@@ -227,7 +267,7 @@ export function SandboxSection({
   const panelId = `${idPrefix}-panel`;
   const tabRefs = useRef<Array<HTMLButtonElement | null>>([]);
   const copy = SANDBOX_COPY[locale] ?? SANDBOX_COPY["en-US"];
-  const lang = getLangByLocale(locale);
+  const lang = locale === "zh-CN" ? "zh" : "en";
   const [activeSceneId, setActiveSceneId] = useState(TERMINAL_SCENES[0]!.id);
   const activeScene =
     TERMINAL_SCENES.find((scene) => scene.id === activeSceneId) ??

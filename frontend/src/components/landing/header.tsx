@@ -104,50 +104,69 @@ function DeerFlowMark({ className }: { className?: string }) {
 }
 
 function getHeaderCopy(locale: LandingLocale, docsLang: LandingDocsLang) {
+  const isTr = locale === "tr-TR";
   const isZh = locale === "zh-CN";
   const groups: HeaderNavGroup[] = [
     {
       id: "product",
-      label: isZh ? "产品" : "Product",
-      eyebrow: isZh ? "核心架构" : "SUPERAGENT HARNESS",
+      label: isTr ? "Ürün" : isZh ? "产品" : "Product",
+      eyebrow: isTr
+        ? "AJAN ALTYAPISI"
+        : isZh
+          ? "核心架构"
+          : "SUPERAGENT HARNESS",
       items: [
         {
-          title: isZh ? "架构总览" : "Architecture",
-          description: isZh
-            ? "沙箱、记忆、技能与子智能体协同运行"
-            : "Sandboxes, memory, skills, and subagents in one harness",
+          title: isTr ? "Mimari" : isZh ? "架构总览" : "Architecture",
+          description: isTr
+            ? "Yalıtılmış ortamlar, bellek, beceriler ve alt ajanlar bir arada"
+            : isZh
+              ? "沙箱、记忆、技能与子智能体协同运行"
+              : "Sandboxes, memory, skills, and subagents in one harness",
           href: "/#architecture",
           icon: Layers,
         },
         {
-          title: isZh ? "精选案例" : "Case Studies",
-          description: isZh
-            ? "浏览真实可交互的 DeerFlow 演示会话"
-            : "Explore live interactive DeerFlow showcase threads",
+          title: isTr
+            ? "Kullanım örnekleri"
+            : isZh
+              ? "精选案例"
+              : "Case Studies",
+          description: isTr
+            ? "Etkileşimli DeerFlow örneklerini keşfedin"
+            : isZh
+              ? "浏览真实可交互的 DeerFlow 演示会话"
+              : "Explore live interactive DeerFlow showcase threads",
           href: "/#case-studies",
           icon: Sparkles,
         },
         {
-          title: isZh ? "技能系统" : "Skills",
-          description: isZh
-            ? "按需渐进加载的 Markdown 领域工作流"
-            : "Progressive markdown workflows loaded on demand",
+          title: isTr ? "Beceriler" : isZh ? "技能系统" : "Skills",
+          description: isTr
+            ? "Gerektiğinde yüklenen Markdown iş akışları"
+            : isZh
+              ? "按需渐进加载的 Markdown 领域工作流"
+              : "Progressive markdown workflows loaded on demand",
           href: "/#skills",
           icon: Workflow,
         },
         {
-          title: isZh ? "隔离沙箱" : "Sandbox",
-          description: isZh
-            ? "按线程隔离的文件系统与命令执行环境"
-            : "Thread-isolated filesystem and bash execution",
+          title: isTr ? "Yalıtılmış ortam" : isZh ? "隔离沙箱" : "Sandbox",
+          description: isTr
+            ? "Konuşmaya özel dosya sistemi ve bash komutları"
+            : isZh
+              ? "按线程隔离的文件系统与命令执行环境"
+              : "Thread-isolated filesystem and bash execution",
           href: "/#sandbox",
           icon: Box,
         },
         {
-          title: isZh ? "最新特性" : "What's New",
-          description: isZh
-            ? "子智能体调度、上下文工程与最新进展"
-            : "Subagents, context compaction, and harness updates",
+          title: isTr ? "Yenilikler" : isZh ? "最新特性" : "What's New",
+          description: isTr
+            ? "Alt ajanlar, bağlam sıkıştırma ve altyapı güncellemeleri"
+            : isZh
+              ? "子智能体调度、上下文工程与最新进展"
+              : "Subagents, context compaction, and harness updates",
           href: "/#whats-new",
           icon: Terminal,
         },
@@ -155,46 +174,76 @@ function getHeaderCopy(locale: LandingLocale, docsLang: LandingDocsLang) {
     },
     {
       id: "integrations",
-      label: isZh ? "生态集成" : "Integrations",
-      eyebrow: isZh ? "工具与渠道" : "ECOSYSTEM & CHANNELS",
+      label: isTr ? "Entegrasyonlar" : isZh ? "生态集成" : "Integrations",
+      eyebrow: isTr
+        ? "EKOSİSTEM VE KANALLAR"
+        : isZh
+          ? "工具与渠道"
+          : "ECOSYSTEM & CHANNELS",
       items: [
         {
-          title: isZh ? "模型与服务商" : "Models & Providers",
-          description: isZh
-            ? "兼容 OpenAI、Claude、DeepSeek 与方舟模型"
-            : "Route across OpenAI, Anthropic, DeepSeek, and Ark",
+          title: isTr
+            ? "Modeller ve sağlayıcılar"
+            : isZh
+              ? "模型与服务商"
+              : "Models & Providers",
+          description: isTr
+            ? "OpenAI, Anthropic, DeepSeek ve Ark arasında yönlendirme"
+            : isZh
+              ? "兼容 OpenAI、Claude、DeepSeek 与方舟模型"
+              : "Route across OpenAI, Anthropic, DeepSeek, and Ark",
           href: `/${docsLang}/docs/reference/model-providers`,
           icon: Cpu,
         },
         {
-          title: isZh ? "MCP 工具" : "MCP Tools",
-          description: isZh
-            ? "标准 Model Context Protocol 工具服务器接入"
-            : "Connect external Model Context Protocol servers",
+          title: isTr ? "MCP araçları" : isZh ? "MCP 工具" : "MCP Tools",
+          description: isTr
+            ? "Harici Model Context Protocol sunucularını bağlayın"
+            : isZh
+              ? "标准 Model Context Protocol 工具服务器接入"
+              : "Connect external Model Context Protocol servers",
           href: `/${docsLang}/docs/harness/mcp`,
           icon: Plug,
         },
         {
-          title: isZh ? "技能生态" : "Skills Ecosystem",
-          description: isZh
-            ? "内置研究、文档与自定义团队工作流技能"
-            : "Built-in and custom domain workflows in markdown",
+          title: isTr
+            ? "Beceri ekosistemi"
+            : isZh
+              ? "技能生态"
+              : "Skills Ecosystem",
+          description: isTr
+            ? "Markdown ile yerleşik ve özel iş akışları"
+            : isZh
+              ? "内置研究、文档与自定义团队工作流技能"
+              : "Built-in and custom domain workflows in markdown",
           href: `/${docsLang}/docs/harness/skills`,
           icon: BookOpen,
         },
         {
-          title: isZh ? "扩展与插件" : "Extensions & Plugins",
-          description: isZh
-            ? "面向运维可控的中间件与运行时扩展点"
-            : "Operator-controlled hooks, routes, and plugins",
+          title: isTr
+            ? "Eklentiler"
+            : isZh
+              ? "扩展与插件"
+              : "Extensions & Plugins",
+          description: isTr
+            ? "Yönetici denetimindeki kancalar, yollar ve eklentiler"
+            : isZh
+              ? "面向运维可控的中间件与运行时扩展点"
+              : "Operator-controlled hooks, routes, and plugins",
           href: `/${docsLang}/docs/harness/extensions`,
           icon: Puzzle,
         },
         {
-          title: isZh ? "IM 渠道" : "IM Channels",
-          description: isZh
-            ? "通过 Gateway 接入飞书、Slack 与 Telegram"
-            : "Connect Lark, Slack, and Telegram via Gateway",
+          title: isTr
+            ? "Mesajlaşma kanalları"
+            : isZh
+              ? "IM 渠道"
+              : "IM Channels",
+          description: isTr
+            ? "Ağ geçidiyle Lark, Slack ve Telegram’ı bağlayın"
+            : isZh
+              ? "通过 Gateway 接入飞书、Slack 与 Telegram"
+              : "Connect Lark, Slack, and Telegram via Gateway",
           href: `/${docsLang}/docs/application/configuration`,
           icon: MessageCircle,
         },
@@ -202,47 +251,61 @@ function getHeaderCopy(locale: LandingLocale, docsLang: LandingDocsLang) {
     },
     {
       id: "developers",
-      label: isZh ? "开发者" : "Developers",
-      eyebrow: isZh ? "文档与开源" : "DOCS & OPEN SOURCE",
+      label: isTr ? "Geliştiriciler" : isZh ? "开发者" : "Developers",
+      eyebrow: isTr
+        ? "BELGELER VE AÇIK KAYNAK"
+        : isZh
+          ? "文档与开源"
+          : "DOCS & OPEN SOURCE",
       items: [
         {
-          title: isZh ? "快速开始" : "Quick Start",
-          description: isZh
-            ? "几分钟内完成本地或 Docker 启动"
-            : "Install and run DeerFlow locally or with Docker",
+          title: isTr ? "Hızlı başlangıç" : isZh ? "快速开始" : "Quick Start",
+          description: isTr
+            ? "DeerFlow’u yerel olarak veya Docker ile kurup çalıştırın"
+            : isZh
+              ? "几分钟内完成本地或 Docker 启动"
+              : "Install and run DeerFlow locally or with Docker",
           href: `/${docsLang}/docs/application/quick-start`,
           icon: Rocket,
         },
         {
-          title: isZh ? "完整文档" : "Documentation",
-          description: isZh
-            ? "Harness 架构、配置指南与部署参考"
-            : "Harness architecture, guides, and API reference",
+          title: isTr ? "Belgeler" : isZh ? "完整文档" : "Documentation",
+          description: isTr
+            ? "Mimari, kılavuzlar ve API başvuru belgeleri"
+            : isZh
+              ? "Harness 架构、配置指南与部署参考"
+              : "Harness architecture, guides, and API reference",
           href: `/${docsLang}/docs`,
           icon: FileText,
         },
         {
-          title: isZh ? "技术博客" : "Blog",
-          description: isZh
-            ? "版本发布日志与工程架构深度文章"
-            : "Release notes and engineering deep dives",
+          title: isTr ? "Blog" : isZh ? "技术博客" : "Blog",
+          description: isTr
+            ? "Sürüm notları ve teknik incelemeler"
+            : isZh
+              ? "版本发布日志与工程架构深度文章"
+              : "Release notes and engineering deep dives",
           href: "/blog/posts",
           icon: PenLine,
         },
         {
           title: "GitHub",
-          description: isZh
-            ? "查看源代码、提交 Issue 或参与贡献"
-            : "Source code, releases, and issue tracker",
+          description: isTr
+            ? "Kaynak kodu, sürümler ve sorun takibi"
+            : isZh
+              ? "查看源代码、提交 Issue 或参与贡献"
+              : "Source code, releases, and issue tracker",
           href: "https://github.com/bytedance/deer-flow",
           icon: GitHubLogoIcon,
           external: true,
         },
         {
-          title: isZh ? "开源社区" : "Community",
-          description: isZh
-            ? "与开发者交流工作流与最佳实践"
-            : "Join contributors and open-source discussions",
+          title: isTr ? "Topluluk" : isZh ? "开源社区" : "Community",
+          description: isTr
+            ? "Katkıda bulunun ve tartışmalara katılın"
+            : isZh
+              ? "与开发者交流工作流与最佳实践"
+              : "Join contributors and open-source discussions",
           href: "/#community",
           icon: Users,
         },
@@ -253,10 +316,13 @@ function getHeaderCopy(locale: LandingLocale, docsLang: LandingDocsLang) {
   const mobileLinks: MobileNavLink[] = [
     {
       href: `/${docsLang}/docs/application/quick-start`,
-      label: isZh ? "快速开始" : "Quick Start",
+      label: isTr ? "Hızlı başlangıç" : isZh ? "快速开始" : "Quick Start",
     },
-    { href: `/${docsLang}/docs`, label: isZh ? "文档" : "Docs" },
-    { href: "/blog/posts", label: isZh ? "博客" : "Blog" },
+    {
+      href: `/${docsLang}/docs`,
+      label: isTr ? "Belgeler" : isZh ? "文档" : "Docs",
+    },
+    { href: "/blog/posts", label: isTr ? "Blog" : isZh ? "博客" : "Blog" },
   ];
 
   const mobileGroups: MobileNavGroup[] = groups.map((group) => ({
@@ -272,11 +338,13 @@ function getHeaderCopy(locale: LandingLocale, docsLang: LandingDocsLang) {
     groups,
     mobileLinks,
     mobileGroups,
-    getStarted: isZh ? "开始使用" : "Get Started",
-    githubAriaLabel: isZh
-      ? "在 GitHub 查看 DeerFlow 仓库"
-      : "DeerFlow on GitHub",
-    navAriaLabel: isZh ? "主导航" : "Main navigation",
+    getStarted: isTr ? "Başlayın" : isZh ? "开始使用" : "Get Started",
+    githubAriaLabel: isTr
+      ? "GitHub’da DeerFlow"
+      : isZh
+        ? "在 GitHub 查看 DeerFlow 仓库"
+        : "DeerFlow on GitHub",
+    navAriaLabel: isTr ? "Ana menü" : isZh ? "主导航" : "Main navigation",
   };
 }
 

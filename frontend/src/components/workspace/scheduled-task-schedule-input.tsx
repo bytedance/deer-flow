@@ -103,7 +103,8 @@ export function ScheduledTaskScheduleInput({
   minIntervalSeconds?: number;
 }) {
   const { t, locale } = useI18n();
-  const schedLocale: ScheduleLocale = locale.startsWith("zh") ? "zh" : "en";
+  const schedLocale: ScheduleLocale =
+    locale === "tr-TR" ? "tr" : locale.startsWith("zh") ? "zh" : "en";
   const labels = t.scheduledTasks;
 
   const [scheduleType, setScheduleType] = useState<ScheduleType>(
