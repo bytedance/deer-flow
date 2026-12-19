@@ -17,7 +17,7 @@ import logging
 import re
 import uuid
 from collections import Counter
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from copy import deepcopy
 from datetime import UTC, datetime
 from typing import Annotated, Any, Literal
@@ -86,7 +86,7 @@ from deerflow.agents.middlewares.dynamic_context_middleware import strip_injecte
 from deerflow.authz.sandbox_authz import safe_app_config_async
 from deerflow.config.paths import get_paths, make_safe_user_id
 from deerflow.constants import DELIVERY_PRESENTATION_TOOL_NAMES
-from deerflow.coordination_references import MAX_WORKER_REFERENCES
+from deerflow.coordination_references import MAX_WORKER_REFERENCES, read_worker_mention_spans, read_worker_references, utf16_offsets
 from deerflow.knowledge_scope import KNOWLEDGE_SCOPE_KEY
 from deerflow.runtime import CancelOutcome, ConflictError, RunManager, RunRecord, RunStatus, ThreadOperationKind
 from deerflow.runtime.goal import is_active_goal
@@ -722,11 +722,21 @@ def _clean_human_message_for_regenerate(message: Any) -> dict[str, Any]:
     return clean_message
 
 
-def _mentioned_labels(text: str, labels: list[str]) -> Counter[str]:
+def _worker_mention_spans(refs: Any, text: str) -> list[tuple[int, int]]:
+    worker_refs = read_worker_references(refs)
+    if not worker_refs:
+        return []
+    indices = {offset: index for index, offset in enumerate(utf16_offsets(text))}
+    return [span for ref in worker_refs for span in read_worker_mention_spans(ref, text, indices)]
+
+
+def _mentioned_labels(text: str, labels: list[str], *, excluded_spans: Sequence[tuple[int, int]] = ()) -> Counter[str]:
     """Count the "@label" spans in text, matching the longest label first.
 
     Like restoreReferenceLabels in the composer, each span counts once, so
-    "@Alice Chen" is not also a mention of "Alice".
+    "@Alice Chen" is not also a mention of "Alice". Spans already claimed by
+    background worker references are excluded so a surviving worker mention
+    cannot keep a removed skill or extension with the same or shorter label.
     """
     found: Counter[str] = Counter()
     position = 0
@@ -736,13 +746,21 @@ def _mentioned_labels(text: str, labels: list[str]) -> Counter[str]:
         for label in labels:
             end = at + 1 + len(label)
             if text.startswith(label, at + 1) and ends_mention_label(text, end, opening):
+                if any(at < span_end and end > span_start for span_start, span_end in excluded_spans):
+                    break
                 found[label] += 1
                 position = end
                 break
     return found
 
 
-def _edited_mention_metadata(source_kwargs: dict[str, Any], source_text: str, replacement_text: str) -> dict[str, Any]:
+def _edited_mention_metadata(
+    source_kwargs: dict[str, Any],
+    source_text: str,
+    replacement_text: str,
+    *,
+    kept_worker_references: Sequence[Mapping[str, Any]] = (),
+) -> dict[str, Any]:
     """Keep the @ selections whose "@label" text survived the edit.
 
     The composer sends each @ selection as metadata and replaces its token
@@ -762,8 +780,16 @@ def _edited_mention_metadata(source_kwargs: dict[str, Any], source_text: str, re
         return {}
     shared = Counter(label for _, label, _ in selections)
     labels = sorted(shared, key=len, reverse=True)
-    before = _mentioned_labels(source_text, labels)
-    after = _mentioned_labels(replacement_text, labels)
+    source_worker_spans = _worker_mention_spans(source_kwargs.get("worker_references"), source_text)
+    kept_worker_spans = _worker_mention_spans(kept_worker_references, replacement_text)
+    before = _mentioned_labels(source_text, labels, excluded_spans=source_worker_spans)
+    after = _mentioned_labels(replacement_text, labels, excluded_spans=kept_worker_spans)
+    if kept_worker_references:
+        kept_indices = {offset: index for index, offset in enumerate(utf16_offsets(replacement_text))}
+        for ref in read_worker_references(kept_worker_references):
+            title = ref.get("title")
+            if title and title in shared and not read_worker_mention_spans(ref, replacement_text, kept_indices) and before[title] > shared[title]:
+                shared[title] += 1
     kept: dict[str, Any] = {}
     for key, label, value in selections:
         if after[label] and (shared[label] == 1 or after[label] >= max(before[label], shared[label])):
@@ -786,14 +812,14 @@ def _clean_human_message_for_edit(
     if preserve_unchanged_context:
         context_keys += ("skill_references", "extension_mentions", KNOWLEDGE_SCOPE_KEY)
     additional_kwargs = {key: deepcopy(source_kwargs[key]) for key in context_keys if key in source_kwargs}
-    if not preserve_unchanged_context:
-        additional_kwargs.update(_edited_mention_metadata(source_kwargs, _message_text(message), edited_text))
 
     _, original_text = _replay_source(message)
     try:
         kept = resolve_edit_worker_references(source_kwargs.get("worker_references"), original_text, replacement_text, worker_references, replay_text=edited_text)
     except AmbiguousWorkerMentions as exc:
         raise HTTPException(status_code=409, detail="Edited worker mentions are ambiguous; reselect the referenced workers before rerunning.") from exc
+    if not preserve_unchanged_context:
+        additional_kwargs.update(_edited_mention_metadata(source_kwargs, original_text, edited_text, kept_worker_references=kept))
     if kept:
         additional_kwargs["worker_references"] = kept
 
