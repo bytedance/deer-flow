@@ -159,9 +159,9 @@ class ObservationCollector:
                 raise ValueError(f"{evidence} is planned from {planned.provider}, not {provider}")
             if call is not None and call.turn is None and call.run_id in self._run_ids:
                 call = call.model_copy(update={"turn": self._run_ids.index(call.run_id) + 1})
-            if event is not None and event.caller not in planned.scope:
-                raise ValueError("the event caller is outside the planned scope")
             record = ObservationRecord(evidence=evidence, provider=provider, seq=self._counts[evidence] + 1, trial=self.trial, call=call, event=event, facts=dict(facts))
+            if problem := self.plan.origin_error(planned, record):
+                raise ValueError(problem)
             path = observations_dir(self.trial_directory) / record_file_name(evidence)
             with path.open("a", encoding="utf-8", newline="\n") as handle:
                 handle.write(json.dumps(record.model_dump(mode="json"), ensure_ascii=False) + "\n")

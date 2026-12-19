@@ -4827,6 +4827,12 @@ def test_collector_refuses_records_outside_the_plan(tmp_path: Path):
         collector.record("context_budget.v1", observer_fixture.OBSERVER_NAME, call, {})
     with pytest.raises(ValueError, match="planned from"):
         collector.record("model_requests.v1", "fixture:other", call, evidence.model_request_facts([]).model_dump(mode="json"))
+    for change in ({"caller": "subagent:other"}, {"placement": "model_logical"}):
+        with pytest.raises(ValueError, match="planned"):
+            collector.record("model_requests.v1", observer_fixture.OBSERVER_NAME, call.model_copy(update=change), evidence.model_request_facts([]).model_dump(mode="json"))
+    subagents = evidence.resolve_evidence([_need("model_requests.v1", scope=("subagent",))], _catalog(_observer(scope=("subagent",))))
+    subcollector = collector_module.ObservationCollector(tmp_path / "subagent", _TRIAL, subagents)
+    subcollector.record("model_requests.v1", observer_fixture.OBSERVER_NAME, call.model_copy(update={"caller": "subagent:research"}), evidence.model_request_facts([]).model_dump(mode="json"))
     with pytest.raises(ValueError):
         evidence.CallIdentity(caller="middleware:summary", logical_call=1, attempt=1, placement="model_physical")
     with collector_module.activate(collector):
@@ -5062,11 +5068,13 @@ def _write_observations(directory: Path, trial: evidence.TrialIdentity, plan: ev
         ("budget-exact", "system", "current-kept"),
         ("budget-exact", "active", "current-kept"),
         ("budget-exact", "drift", "scenario"),
+        ("budget-exact", "wrong-layer", None),
+        ("budget-exact", "wrong-caller", None),
         ("system-stable-tool-result", "receipt", "tool-result-seen"),
         ("system-stable-first-durable", "receipt", "tool-result-seen"),
     ],
 )
-def test_source_tasks_bind_the_request_and_exclude_missed_scenarios(tmp_path: Path, task_id: str, damage: str, failed: str):
+def test_source_tasks_bind_the_request_and_exclude_missed_scenarios(tmp_path: Path, task_id: str, damage: str, failed: str | None):
     task = load_tasks([task_id])[0]
     plan = synthetic.write_plan(tmp_path, [task])
     plan.evidence_plan = _model_requests_plan()
@@ -5076,7 +5084,11 @@ def test_source_tasks_bind_the_request_and_exclude_missed_scenarios(tmp_path: Pa
         rows = example["model_requests.v1"]
         if arm == "treatment":
             facts = rows[-1]["facts"]
-            if damage == "system":
+            if damage == "wrong-layer":
+                rows[-1]["call"]["placement"] = "model_logical"
+            elif damage == "wrong-caller":
+                rows[0]["call"]["caller"] = "subagent:other"
+            elif damage == "system":
                 facts["system_sha256"] = "a" * 64
             elif damage == "active":
                 facts["messages"][-1]["sha256"] = "b" * 64
@@ -5103,8 +5115,12 @@ def test_source_tasks_bind_the_request_and_exclude_missed_scenarios(tmp_path: Pa
         seal_trial(tmp_path, directory)
     control, treatment = grade_output(tmp_path)
     assert control.passed is True
-    assert failed in [c.id for c in treatment.checks if not c.passed]
     paired = build_report(tmp_path)["paired"]
+    if failed is None:
+        assert treatment.triage == "eval_error" and treatment.passed is None and "observations_broken" in treatment.flags
+        assert paired["pairs"] == 0 and paired["pass_rate_delta_pp"] is None
+        return
+    assert failed in [c.id for c in treatment.checks if not c.passed]
     if damage == "drift":
         assert treatment.triage == "eval_error" and treatment.passed is None and "scenario_missed" in treatment.flags
         assert paired["pairs"] == 0 and paired["pass_rate_delta_pp"] is None

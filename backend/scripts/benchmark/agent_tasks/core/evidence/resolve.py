@@ -25,6 +25,7 @@ from typing import Any, Literal
 from pydantic import BaseModel, ConfigDict, Field
 
 from .contract import CALLERS, Caller, EvidenceRequirement, ProviderDescriptor, canonical_sha256, parse_evidence_id
+from .records import ObservationRecord
 
 EVIDENCE_PLAN_VERSION = "evidence-plan.v1"
 
@@ -86,6 +87,21 @@ class EvidencePlan(BaseModel):
 
     def entry(self, evidence: str) -> ResolvedEvidence | None:
         return next((item for item in self.entries if item.evidence == evidence), None)
+
+    def origin_error(self, entry: ResolvedEvidence, record: ObservationRecord) -> str | None:
+        """Bind records to the frozen scope and observer position at collection and offline."""
+        identity = record.call or record.event
+        if identity is None:
+            return "an observation needs a caller"
+        caller = identity.caller
+        kind = "subagent" if caller.startswith("subagent:") and caller.removeprefix("subagent:") else caller
+        if kind not in entry.scope:
+            return f"{entry.evidence} has a caller outside the planned scope"
+        if record.call is not None:
+            placement = next((item.get("placement") for item in self.observers if item["name"] == entry.provider), None)
+            if record.call.placement != placement:
+                return f"{entry.evidence} disagrees with the planned observer placement"
+        return None
 
     def observed(self) -> list[ResolvedEvidence]:
         """The selected entries an observer provides, the ones a trial's manifest must account for."""

@@ -304,6 +304,12 @@ the seal and the observations manifest, including all record members.
 Scripts using `position: ledger` also retain a sealed `script-progress.jsonl`
 for diagnostics. Its token estimates are independent of provider billing.
 
+The collector and the offline manifest reader both check the caller against
+the plan. Call records must also match the selected observer's placement.
+A request observed before a transformation cannot substitute for the
+physical model request. If a sealed record contradicts the plan, Grade
+marks that trial unscorable and keeps the remaining valid pairs.
+
 ### Running a scripted experiment with the test observer
 
 From `backend/`, use the test adapter for Plan and Run. It approves the

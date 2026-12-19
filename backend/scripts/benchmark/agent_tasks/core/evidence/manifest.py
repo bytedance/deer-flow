@@ -210,9 +210,10 @@ def verify_manifest(trial_directory: Path, trial: TrialIdentity, plan: EvidenceP
         reason, records = _verify_records(directory / entry.file, entry, trial, run_ids if entry.status == "complete" else None)
         if reason:
             return reason
+        for record in records:
+            if problem := plan.origin_error(observed[evidence], record):
+                return problem
         if identity_kind(evidence) == "event":
-            if any(record.event is not None and record.event.caller not in observed[evidence].scope for record in records):
-                return f"{evidence} has an event caller outside the planned scope"
             reason = _verify_events(Path(trial_directory), entry, records, run_ids if run_ids is not None else manifest.run_ids, thread_id)
             if reason:
                 return reason
