@@ -17,7 +17,7 @@ from __future__ import annotations
 import fnmatch
 import os
 import re
-from urllib.parse import urlsplit
+from urllib.parse import unquote, urlsplit
 
 # Case-insensitive wildcard patterns for secret-looking variable names. Matched
 # against the upper-cased variable name. Benign system vars (PATH, HOME, SHELL,
@@ -110,15 +110,23 @@ def is_blocked_env_name(name: str) -> bool:
 # Where a URL's authority ends: the first ``/``, ``?`` or ``#`` after ``://``.
 _AUTHORITY_END_RE = re.compile(r"[/?#]")
 
+# A value that starts with a URL scheme. Any other value of a proxy variable is
+# read as a scheme-less proxy, even when a URL appears later in it.
+_SCHEME_PREFIX_RE = re.compile(r"[A-Za-z][A-Za-z0-9+.-]*://")
+
 
 def _carries_password(url: str) -> bool:
     """True when ``url`` parses with a password slot in its userinfo.
 
     An empty password counts: ``https://TOKEN:@host`` puts the credential in the
-    username and marks the slot as used. Unparsable input fails safe.
+    username and marks the slot as used. So does a percent-encoded colon in the
+    username (``https://user%3Asecret@host``): ``urlsplit`` reports no password,
+    but clients unquote the userinfo and send ``user:secret``. Unparsable input
+    fails safe.
     """
     try:
-        return urlsplit(url).password is not None
+        parts = urlsplit(url)
+        return parts.password is not None or ":" in unquote(parts.username or "")
     except ValueError:
         return True
 
@@ -145,8 +153,9 @@ def is_blocked_env_value(value: str, *, name: str = "") -> bool:
     above, and the value-side twin of the ``DATABASE_URL``-style exact names.
 
     Every ``://`` is parsed from where it occurs, so a URL is found anywhere in
-    the value: pip's whitespace-separated list, uv's ``name=https://...`` index
-    form, a quoted value, an ``--index-url=https://...`` option. The authority
+    the value: ``PIP_EXTRA_INDEX_URL``'s whitespace-separated list, uv's
+    ``name=https://...`` index form and, as fail-safe coverage of forms pip itself
+    rejects, a quoted value or an ``--index-url=https://...`` option. The authority
     runs to the first ``/``, ``?`` or ``#``, as HTTP clients read it, so a
     password containing a space is still seen. The cost of that is a value whose
     text happens to read as ``host:x y@z`` across a space is scrubbed too: this
@@ -157,9 +166,11 @@ def is_blocked_env_value(value: str, *, name: str = "") -> bool:
     (``ssh://git@host``, ``https://user@host``) is left alone: it is common in
     benign config, and treating it as a secret would strip working setups.
 
-    A proxy variable (a name ending in ``_PROXY``, any case) is also read with no
-    scheme at all: common clients treat ``user:pw@proxy:3128`` as an HTTP proxy.
-    Only there is a scheme-less value parsed as ``http://``. Elsewhere the same
+    A proxy variable (a name ending in ``_PROXY``, any case, except ``NO_PROXY``,
+    which lists hosts) is also read with no scheme at all: common clients treat
+    ``user:pw@proxy:3128`` as an HTTP proxy. Only there is a value that does not
+    *start* with a scheme parsed as ``http://``, even when a URL appears later in
+    it (``user:pw@proxy:3128?u=https://x``). Elsewhere the same
     shape is a Windows path (``C:\\proj\\node_modules\\@types``), a ``mailto:``
     address, an image digest or a build coordinate, which nothing reads as a
     credential.
@@ -168,7 +179,8 @@ def is_blocked_env_value(value: str, *, name: str = "") -> bool:
         return False
     if any(_carries_password(url) for url in _authorities(value)):
         return True
-    if name.upper().endswith("_PROXY") and "://" not in value:
+    upper = name.upper()
+    if upper.endswith("_PROXY") and upper != "NO_PROXY" and not _SCHEME_PREFIX_RE.match(value.strip()):
         return _carries_password("http://" + value.strip())
     return False
 

@@ -591,7 +591,8 @@ class TestEnvPolicy:
             ("https_proxy", "http://user:proxy-pw@proxy.example:3128"),
             ("ALL_PROXY", "socks5://user:proxy-pw@proxy.example:1080"),
             ("CELERY_BROKER_URL", "redis://:broker-pw@redis.example:6379/0"),
-            # uv's current index form, and the same URL behind an option or quotes.
+            # uv's current index form; behind an option or quotes is fail-safe
+            # coverage (pip itself rejects those forms).
             ("UV_INDEX", "private=https://u:idx-pw@pypi.example/simple"),
             ("PIP_INDEX_URL", "--index-url=https://u:index-pw@pypi.example/simple"),
             ("PIP_INDEX_URL", '"https://u:index-pw@pypi.example/simple"'),
@@ -603,6 +604,14 @@ class TestEnvPolicy:
             ("HTTPS_PROXY", "user:proxy-pw@proxy_host:3128"),
             ("HTTPS_PROXY", "user:proxy-pw@[::1]:3128"),
             ("https_proxy", "user:proxy-pw@proxy.example:3128?q=1"),
+            # A URL later in a scheme-less proxy value: query, fragment, path, space tail.
+            ("HTTPS_PROXY", "user:proxy-pw@proxy.example:3128?q=https://x.example"),
+            ("HTTPS_PROXY", "user:proxy-pw@proxy.example:3128#https://x.example"),
+            ("HTTPS_PROXY", "user:proxy-pw@proxy.example:3128/pac?url=https://wpad.example"),
+            ("HTTPS_PROXY", "user:proxy-pw@proxy.example:3128 https://ok.example"),
+            # A percent-encoded colon: clients unquote the userinfo and send user:pw.
+            ("PIP_INDEX_URL", "https://user%3Aindex-pw@pypi.example/simple"),
+            ("HTTPS_PROXY", "user%3Aproxy-pw@proxy.example:3128"),
             ("SOME_SERVICE_ENDPOINT", "http://user:pw@[::1"),  # unparsable userinfo URL: fail safe
             ("HTTPS_PROXY", "user:proxy-pw@proxy.example:3128"),  # curl treats a scheme-less proxy as http://
         ],
@@ -629,6 +638,9 @@ class TestEnvPolicy:
         assert is_blocked_env_value("user:pw@proxy.example:3128", name="HTTPS_PROXY") is True  # scheme-less proxy
         assert is_blocked_env_value("user:pw@proxy.example:3128") is False  # same shape, not a proxy variable
         assert is_blocked_env_value("https://TOKEN:@pypi.example/simple") is True  # empty password slot
+        assert is_blocked_env_value("https://user%3Apw@pypi.example/simple") is True  # encoded colon
+        assert is_blocked_env_value("user:pw@proxy.example:3128?u=https://x", name="HTTPS_PROXY") is True
+        assert is_blocked_env_value("user:pw@internal.example", name="NO_PROXY") is False  # lists hosts
 
     @pytest.mark.parametrize(
         "value",
@@ -637,6 +649,7 @@ class TestEnvPolicy:
             "https://pypi.org/simple",
             "ssh://git@github.com/org/repo.git",  # username only: not a secret
             "https://user@host.example/path",
+            "https://user%40example.com@host.example/path",  # encoded @, still username only
             "dev@example.com",  # no scheme
             "git@github.com:org/repo.git",  # scp-style: username only
             "python:3.12@sha256:0123abcd",  # image digest, not userinfo
