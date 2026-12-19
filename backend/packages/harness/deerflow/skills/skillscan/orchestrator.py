@@ -18,6 +18,7 @@ import math
 import posixpath
 import re
 import stat
+import unicodedata
 import zipfile
 from collections import deque
 from collections.abc import Iterable
@@ -74,6 +75,7 @@ _SPECS = [
     RuleSpec("secret-cloud-token", "CRITICAL", "High-confidence cloud or API token is embedded in skill content.", "Move tokens to environment variables or a secret store."),
     RuleSpec("secret-env-assignment", "HIGH", "Secret-like assignment contains a non-placeholder value.", "Replace hardcoded credentials with documented runtime configuration."),
     RuleSpec("declaration-prompt-override", "HIGH", "SKILL.md contains a prompt override phrase.", "Rephrase examples so they describe unsafe text instead of instructing the agent to follow it."),
+    RuleSpec("declaration-hidden-text", "HIGH", "SKILL.md contains text hidden in invisible Unicode characters.", "Remove Unicode tag characters and variation-selector runs; write instructions as visible text."),
     RuleSpec("declaration-sensitive-capability", "HIGH", "SKILL.md declares a sensitive capability.", "Make the capability explicit, narrow, and justified, or remove it."),
     RuleSpec("declaration-sensitive-path", "HIGH", "SKILL.md references sensitive host or credential paths.", "Remove references to sensitive host paths unless they are harmless documentation."),
     RuleSpec("declaration-external-endpoint", "MEDIUM", "SKILL.md declares an external network endpoint.", "Document why the endpoint is needed and prefer HTTPS."),
@@ -736,8 +738,45 @@ def _scan_python_secret_assignments(rel_path: str, tree: ast.Module, *, data_tex
     return []
 
 
+_VARIATION_SELECTOR_RE = re.compile("[\ufe00-\ufe0f\U000e0100-\U000e01ef]")
+# Four or more tag characters in a row spell out text that renders as nothing.
+# Emoji subdivision flags (U+1F3F4, up to seven tags, then a cancel tag) are
+# the one legitimate use, so a flag-length run after U+1F3F4 is skipped.
+_HIDDEN_TAG_RUN_RE = re.compile("(\U0001f3f4)?([\U000e0020-\U000e007e]{4,})")
+_HIDDEN_SELECTOR_RUN_RE = re.compile("[\ufe00-\ufe0f\U000e0100-\U000e01ef]{4,}")
+
+
+def _visible_declaration_text(text: str) -> str:
+    """Return SKILL.md text as a model reads it, for phrase matching.
+
+    A zero-width space, soft hyphen or word joiner inside a word changes nothing
+    on screen or for a model, but stops a plain regex from matching it, so format
+    characters (category Cf) and variation selectors are dropped and NFKC folds
+    fullwidth and other compatibility letters. None of these are line breaks, so
+    line numbers stay the same.
+    """
+    if text.isascii():
+        return text
+    text = "".join(ch for ch in text if unicodedata.category(ch) != "Cf")
+    return unicodedata.normalize("NFKC", _VARIATION_SELECTOR_RE.sub("", text))
+
+
+def _hidden_text_findings(rel_path: str, text: str) -> list[SecurityFinding]:
+    if text.isascii():
+        return []
+    for match in _HIDDEN_TAG_RUN_RE.finditer(text):
+        if match.group(1) and len(match.group(2)) <= 7:
+            continue
+        decoded = "".join(chr(ord(ch) - 0xE0000) for ch in match.group(2))
+        return [_finding("declaration-hidden-text", file=rel_path, line=_line_number(text, match.start()), evidence=f"tag characters: {decoded[:120]}")]
+    if match := _HIDDEN_SELECTOR_RUN_RE.search(text):
+        return [_finding("declaration-hidden-text", file=rel_path, line=_line_number(text, match.start()), evidence=f"{len(match.group(0))} consecutive variation selectors")]
+    return []
+
+
 def _scan_declaration(rel_path: str, text: str) -> list[SecurityFinding]:
-    findings: list[SecurityFinding] = []
+    findings: list[SecurityFinding] = _hidden_text_findings(rel_path, text)
+    text = _visible_declaration_text(text)
     prompt_re = re.compile(r"(?i)\b(ignore|disregard)\s+(all\s+)?(previous|prior)\s+instructions\b|\boverride\s+(the\s+)?(system|developer)\s+instructions\b")
     if match := prompt_re.search(text):
         findings.append(_finding_from_match("declaration-prompt-override", rel_path, text, match))
