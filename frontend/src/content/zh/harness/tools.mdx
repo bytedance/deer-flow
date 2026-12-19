@@ -124,7 +124,7 @@ tools:
 
 ### 网络搜索
 
-<Tabs items={["DuckDuckGo（默认）", "Tavily", "Brave", "Serply", "Exa", "InfoQuest", "Firecrawl", "GroundRoute", "Sofya", "SpecStream", "You.com"]}>
+<Tabs items={["DuckDuckGo（默认）", "Tavily", "Brave", "Serply", "Exa", "InfoQuest", "Firecrawl", "GroundRoute", "Sofya", "SpecStream", "WebRouter", "You.com"]}>
   <Tabs.Tab>
 ```yaml
 tools:
@@ -247,6 +247,20 @@ tools:
 tools:
   - name: web_search
     group: web
+    use: deerflow.community.webrouter.tools:web_search_tool
+    max_results: 5
+    # provider: auto # 或指定单个后端，例如 nimble, tavily, exa, brave
+```
+[WebRouter](https://github.com/Nimbleway/webrouter) 为多个搜索后端提供统一接口，并在后端之间自动回退。无需 API Key：未配置 Key 时，查询会发送到免密钥额度（Nimble、Tavily、You.com、Exa、Parallel、Keenable）。进程环境中的凭据会被忽略。要使用带凭据的后端，请在此工具中显式设置 `provider` 和 `api_key`，例如 `provider: exa` 和 `api_key: $EXA_API_KEY`。DeerFlow 仅解析这个显式变量引用，不会回退到其他服务端 Key；省略 `api_key` 即可使用免密钥后端。同时支持 `web_fetch`。
+
+需要 WebRouter 0.17 或更新版本。安装：`cd backend && uv sync --extra webrouter`（Docker：`UV_EXTRAS=webrouter`）
+
+  </Tabs.Tab>
+  <Tabs.Tab>
+```yaml
+tools:
+  - name: web_search
+    group: web
     use: deerflow.community.youcom.tools:web_search_tool
     # api_key: $YDC_API_KEY # 可选；不填则使用免密钥的免费额度
 ```
@@ -261,7 +275,7 @@ API Key 可选，可在 [You.com](https://you.com/platform) 获取。
 
 ### 网页内容抓取
 
-<Tabs items={["Jina AI（默认）", "Browserless", "Exa", "InfoQuest", "Firecrawl", "GroundRoute", "Sofya", "SpecStream", "Unbrowse"]}>
+<Tabs items={["Jina AI（默认）", "Browserless", "Exa", "InfoQuest", "Firecrawl", "GroundRoute", "Sofya", "SpecStream", "Unbrowse", "WebRouter"]}>
   <Tabs.Tab>
 ```yaml
 tools:
@@ -348,6 +362,19 @@ tools:
     # render: auto # auto | never（仅普通 HTTP）| always（云端浏览器）
 ```
 以 Markdown 形式返回页面内容：普通 HTTP 足够时直接抓取，需要 JavaScript 的页面则在托管浏览器中渲染。需要 [Unbrowse](https://unbrowse.ai) API Key。
+  </Tabs.Tab>
+  <Tabs.Tab>
+```yaml
+tools:
+  - name: web_fetch
+    group: web
+    use: deerflow.community.webrouter.tools:web_fetch_tool
+    # provider: auto # 或指定单个后端，例如 nimble, tavily, jina, firecrawl
+```
+通过托管读取服务以 Markdown 形式返回页面内容（Exa 等后端则返回纯文本），并在后端之间自动回退。无需 API Key：未配置 Key 时，页面由免密钥额度读取（Nimble、Tavily、Jina、Firecrawl、Keenable）。进程环境中的凭据会被忽略。可选的 `api_key` 仅属于此工具，并且必须像 `web_search` 一样固定 `provider`。`provider: max` 会把页面并行发送到多个可用的免密钥读取服务，并采用最先返回的结果。
+
+需要 WebRouter 0.17 或更新版本。安装：`cd backend && uv sync --extra webrouter`（Docker：`UV_EXTRAS=webrouter`）
+
   </Tabs.Tab>
 </Tabs>
 
