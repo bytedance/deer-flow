@@ -262,6 +262,36 @@ class TestDiversify:
         picked = diversify(scored, similarity_weight=0.0)
         assert [f["content"] for f in picked] == [f["content"] for f in ranked]
 
+    def test_single_pick_skips_tokenization_and_preserves_ties_and_nonfinite(self, monkeypatch):
+        from deerflow.agents.memory.backends.deermem.deermem.core import relevance
+
+        calls = []
+        original = relevance.tokenize
+        monkeypatch.setattr(relevance, "tokenize", lambda text: (calls.append(text), original(text))[1])
+        scored = [
+            (0.5, _make_fact("alpha beta")),
+            (0.9, _make_fact("alpha gamma")),
+            (0.9, _make_fact("delta epsilon")),
+        ]
+        assert diversify(scored, similarity_weight=0.5, limit=1) == [scored[1][1]]
+        assert calls == []
+
+        tied = [
+            (0.8, _make_fact("shared token one")),
+            (0.8, {"id": "empty", "content": ""}),
+            (0.8, {"id": "none", "content": None}),
+            (0.8, _make_fact("shared token two")),
+        ]
+        assert [f["id"] for f in diversify(tied, similarity_weight=0.5)] == [tied[0][1]["id"], "empty", "none", tied[3][1]["id"]]
+
+        nonfinite = [
+            (float("nan"), _make_fact("alpha")),
+            (float("inf"), _make_fact("beta")),
+            (float("-inf"), _make_fact("gamma")),
+        ]
+        assert [f["content"] for f in diversify(nonfinite, similarity_weight=0.5)] == ["beta", "alpha", "gamma"]
+        assert [f["content"] for f in diversify(scored, similarity_weight=float("inf"))] == [f["content"] for _, f in scored]
+
 
 # ---------------------------------------------------------------------------
 # Config defaults
