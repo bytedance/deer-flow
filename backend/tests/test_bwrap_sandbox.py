@@ -287,8 +287,11 @@ def test_bwrap_missing_writable_bind_fails_closed(tmp_path) -> None:
         bwrap_path="/usr/bin/bwrap",
     )
 
-    with pytest.raises(SandboxRuntimeError, match="bind source is missing"):
+    with pytest.raises(SandboxRuntimeError, match="bind source is missing") as exc_info:
         sandbox.execute_command("echo hi")
+
+    assert "/mnt/user-data/workspace" in str(exc_info.value)
+    assert str(tmp_path / "missing") not in str(exc_info.value)
 
 
 def test_bwrap_cgroup_preserves_cpu_period(tmp_path, monkeypatch) -> None:
