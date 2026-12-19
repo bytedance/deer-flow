@@ -110,7 +110,7 @@ import {
   useStagedProjectAttachments,
 } from "@/core/projects/composer-attach";
 import {
-  getSavedModelSnapshot,
+  getSavedContextSnapshot,
   getThreadEffortOverride,
   getThreadModelSnapshot,
   reconcileThreadEffort,
@@ -939,11 +939,12 @@ export function InputBox({
     () => getThreadModelSnapshot(threadId),
     () => undefined,
   );
-  const savedModelName = useSyncExternalStore(
+  const savedContext = useSyncExternalStore(
     subscribe,
-    getSavedModelSnapshot,
+    getSavedContextSnapshot,
     () => undefined,
   );
+  const savedModelName = savedContext?.model_name;
   const selectedModel = useMemo(() => {
     const preferred =
       models.find((model) => model.name === threadModelName) ??
@@ -960,45 +961,38 @@ export function InputBox({
   const agentModelUnavailable =
     !managedWorkerMode && isCustomAgentChat && !selectedModel;
 
-  useEffect(() => {
+  // Resolve from the user's choices, never from the previous model's limits.
+  // The effect and an early submit must apply the same mode and effort.
+  const pendingSelection = useMemo(() => {
     if (managedWorkerMode || !selectedModel) return;
-    if (threadEffort) reconcileThreadEffort(threadId, selectedModel);
-    const nextModelName = selectedModel.name;
-    const nextMode = getResolvedMode(context.mode, selectedModel);
-    // A remembered effort may not exist in this model's contract (issue #5073);
-    // map it through the aliases / default instead of sending it verbatim.
-    const nextEffort = resolveReasoningEffort(
+    const mode = getResolvedMode(savedContext?.mode, selectedModel);
+    const effort = resolveReasoningEffort(
       selectedModel,
-      context.reasoning_effort,
+      savedContext?.reasoning_effort,
     );
-
     if (
-      context.model_name === nextModelName &&
-      context.mode === nextMode &&
-      context.reasoning_effort === nextEffort
+      context.model_name === selectedModel.name &&
+      context.mode === mode &&
+      context.reasoning_effort === effort
     ) {
       return;
     }
+    return { model_name: selectedModel.name, mode, reasoning_effort: effort };
+  }, [context, managedWorkerMode, savedContext, selectedModel]);
 
-    onContextChange?.(
-      {
-        ...context,
-        model_name: nextModelName,
-        mode: nextMode,
-        reasoning_effort: nextEffort,
-      },
-      { automatic: true },
-    );
+  useEffect(() => {
+    if (managedWorkerMode || !selectedModel) return;
+    if (threadEffort) reconcileThreadEffort(threadId, selectedModel);
+    if (pendingSelection)
+      onContextChange?.(pendingSelection, { automatic: true });
   }, [
-    context,
-    selectedModel,
     managedWorkerMode,
     onContextChange,
+    pendingSelection,
+    selectedModel,
     threadId,
     threadEffort,
   ]);
-
-  const resolvedModelName = selectedModel?.name;
 
   const supportThinking = useMemo(
     () => modelSupportsThinking(selectedModel),
@@ -1433,25 +1427,12 @@ export function InputBox({
       if (disabled || polishingInput) {
         return;
       }
-      const model = models.find((m) => m.name === model_name);
-      if (!model) {
-        return;
-      }
-      const mode = getResolvedMode(context.mode, model);
-      const reasoning_effort = resolveReasoningEffort(
-        model,
-        context.reasoning_effort,
-      );
-      onContextChange?.({
-        model_name,
-        ...(mode !== context.mode ? { mode } : {}),
-        ...(reasoning_effort !== context.reasoning_effort
-          ? { reasoning_effort }
-          : {}),
-      });
+      if (!models.some((model) => model.name === model_name)) return;
+      // The selected model's limits apply only to the resolved run context.
+      onContextChange?.({ model_name });
       setModelDialogOpen(false);
     },
-    [disabled, onContextChange, context, models, polishingInput],
+    [disabled, onContextChange, models, polishingInput],
   );
 
   const handleModeSelect = useCallback(
@@ -1828,21 +1809,9 @@ export function InputBox({
       };
       const submit = () => onSubmit?.(message, submitOptions);
 
-      // Guard against submitting before the initial model auto-selection
-      // effect has flushed thread settings to storage/state.
-      if (
-        !managedWorkerMode &&
-        resolvedModelName &&
-        context.model_name !== resolvedModelName
-      ) {
-        onContextChange?.(
-          {
-            ...context,
-            model_name: resolvedModelName,
-            mode: getResolvedMode(context.mode, selectedModel),
-          },
-          { automatic: true },
-        );
+      // Enter can precede the effect that updates the run context.
+      if (pendingSelection) {
+        onContextChange?.(pendingSelection, { automatic: true });
         return new Promise<void>((resolve, reject) => {
           setTimeout(() => {
             Promise.resolve(submit()).then(resolve).catch(reject);
@@ -1853,11 +1822,9 @@ export function InputBox({
       return submit();
     },
     [
-      context,
       textInput.value,
       conversationReferences,
       draftKey,
-      managedWorkerMode,
       attachmentUploads,
       invalidateDraftSaveTimer,
       onContextChange,
@@ -1865,8 +1832,7 @@ export function InputBox({
       projectAttachments,
       setProjectAttachments,
       reportUploadLimitViolations,
-      resolvedModelName,
-      selectedModel,
+      pendingSelection,
       sidecar,
       t.inputBox.mentionMultipleSkills,
       t.inputBox.mentionExtensionsLimit,
