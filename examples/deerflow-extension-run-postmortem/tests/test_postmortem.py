@@ -103,6 +103,26 @@ def test_payloads_are_bounded_and_truncation_is_reported():
     assert postmortem.timeline[0].summary.endswith("…")
 
 
+def test_partial_message_previews_keep_the_event_role():
+    events = [
+        CompletedRunEvent(seq=1, event_type="llm.ai.response", category="message", content_json='"partial assistant payload"', truncated=True),
+        CompletedRunEvent(seq=2, event_type="llm.tool.result", category="message", content_json='"partial tool payload"', truncated=True),
+    ]
+    report = build_postmortem(snapshot(event_count=2), events)
+    assert [entry.summary for entry in report.timeline] == ["assistant: partial assistant payload", "tool ?: partial tool payload"]
+    assert all(entry.truncated for entry in report.timeline)
+
+
+def test_block_list_messages_keep_the_event_role():
+    blocks = [{"type": "text", "text": "hello"}, {"type": "text", "text": "world"}]
+    events = [event(1, "llm.ai.response", "message", blocks), event(2, "llm.tool.result", "message", blocks)]
+    report = build_postmortem(snapshot(event_count=2), events)
+    assert [(entry.summary, entry.truncated) for entry in report.timeline] == [
+        ("assistant: hello world", False),
+        ("tool ?: hello world", False),
+    ]
+
+
 def test_markdown_escapes_table_cells_and_lists_the_caveats():
     events = [event(1, "llm.human.input", "message", {"content": "a | b"}), event(2, "run.delivery", "outputs", {"satisfied": False, "presented": 0, "produced_paths": ["x"]})]
     markdown = render_markdown(build_postmortem(snapshot(status="error", event_count=2), events))
