@@ -216,9 +216,18 @@ def _adapt_markdown_for_dingtalk(text: str) -> str:
             code = code[1:-1]
         return f"**{code}**"
 
-    text = _FENCED_CODE_BLOCK_RE.sub(_code_block_to_quote, text)
-    text = _INLINE_CODE_RE.sub(_inline_code_to_bold, text)
-    text = _convert_markdown_table(text)
+    # Code stays literal: code spans are converted only between fenced blocks,
+    # so backticks inside a block (a template literal, a shell substitution)
+    # are not turned into bold. Quoted block lines never match the table and
+    # rule patterns below.
+    parts: list[str] = []
+    cursor = 0
+    for block in _FENCED_CODE_BLOCK_RE.finditer(text):
+        parts.append(_INLINE_CODE_RE.sub(_inline_code_to_bold, text[cursor : block.start()]))
+        parts.append(_code_block_to_quote(block))
+        cursor = block.end()
+    parts.append(_INLINE_CODE_RE.sub(_inline_code_to_bold, text[cursor:]))
+    text = _convert_markdown_table("".join(parts))
     text = _HORIZONTAL_RULE_RE.sub("───────────", text)
     return text
 
