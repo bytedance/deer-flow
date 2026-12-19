@@ -8,6 +8,10 @@ results and their limits are in `VALIDATION.md`.
 cd backend && python -m pytest tests -q -k "lightrag"
 ```
 
+At the hit limit, distinguish omitted evidence from absent retrieved evidence.
+Numeric settings reject YAML booleans before Pydantic coercion; keep this guard
+on every added numeric field so `true` cannot silently become a short timeout or
+one-result limit.
 Responses in these tests are synthetic. The opt-in live checks need fixtures
 that are already indexed, and the model loop needs `KNOWLEDGE_RUN_MODEL_TEST=1`.
 A live test never uploads data and never enables API usage on its own.
