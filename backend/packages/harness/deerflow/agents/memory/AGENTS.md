@@ -56,7 +56,11 @@ client or the real storage, because the payload shape is the contract.
   per-scope sidecar before the handoff returns and replayed when a fresh queue
   starts; compaction already removed their messages, so nothing else can re-feed
   them. Delivery is at-least-once, and clearing a scope removes its pending
-  snapshots so replay cannot restore cleared facts.
+  snapshots so replay cannot restore cleared facts. While `memory.enabled` is
+  false, startup replay stays dormant and leaves pending data untouched for a
+  later enabled start. Cancelling a scope visits only its own sidecar(s), and
+  each snapshot is re-checked before its extraction turn so a scope cleared
+  while an earlier batch is running is skipped.
 
 ## DeerMem storage
 

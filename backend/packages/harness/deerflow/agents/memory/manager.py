@@ -1202,7 +1202,7 @@ def _host_default_extraction_callback(payload: Any) -> None:
         logger.info("Memory pre-screen skip vetoed by a model signal (thread=%s)", thread_id)
 
 
-def _collect_host_hooks(*, extensions: LoadedExtensions | None = None, weak_extensions: bool = False) -> dict[str, Any]:
+def _collect_host_hooks(*, extensions: LoadedExtensions | None = None, weak_extensions: bool = False, memory_enabled: bool | None = None) -> dict[str, Any]:
     """Provide host hook callables for backends to consume in ``from_config``.
 
     The factory is a hook *provider*; each backend's ``from_config`` is the
@@ -1218,13 +1218,18 @@ def _collect_host_hooks(*, extensions: LoadedExtensions | None = None, weak_exte
     extraction path byte-identical to a deployment without the feature. A
     configured-but-unusable judge fails *here* (agent build time) rather than
     silently degrading on the first batch: it can decide whether a call happens,
-    so a half-configured one must not run.
+    so a half-configured one must not run. ``memory_enabled`` mirrors the host
+    ``memory.enabled`` gate so backends with durable startup work (DeerMem's
+    pending pre-compaction replay) keep it dormant while disabled.
     """
     from deerflow.projects.memory import prepare_project_extraction
     from deerflow.projects.rule_proposals import merge_project_captures
     from deerflow.trace_context import ensure_trace_context
 
+    if memory_enabled is None:
+        memory_enabled = get_memory_config().enabled
     return {
+        "memory_enabled": memory_enabled,
         "project_memory": prepare_project_extraction,
         "merge_queue_messages": merge_project_captures,
         "callbacks": LangfuseMemoryCallbacks(extensions=extensions, weak_extensions=True) if weak_extensions and extensions is not None else LangfuseMemoryCallbacks(extensions=extensions),
@@ -1454,7 +1459,7 @@ def get_memory_manager(*, extensions: LoadedExtensions | None = None) -> MemoryM
                     # built-in process singletons leave extensions=None so callbacks observe
                     # deferred Gateway extension publication dynamically once startup commits.
                     callback_extensions = target_extensions if (is_isolated_snapshot or ext_source is not None) else None
-                    host_hooks = _collect_host_hooks(extensions=callback_extensions, weak_extensions=is_isolated_snapshot)
+                    host_hooks = _collect_host_hooks(extensions=callback_extensions, weak_extensions=is_isolated_snapshot, memory_enabled=cfg.enabled)
                     # ``mode`` mirrors host MemoryConfig.mode so the invariant validator
                     # (mode=="tool" requires search) can fire on the factory path too.
                     if ext_source is not None:

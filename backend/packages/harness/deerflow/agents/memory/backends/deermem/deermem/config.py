@@ -397,6 +397,15 @@ class DeerMemConfig(BaseModel):
             "programmatically."
         ),
     )
+    memory_enabled: bool = Field(
+        default=True,
+        description=(
+            "Host-injected mirror of the host ``memory.enabled`` gate. When false, "
+            "a fresh queue does not replay persisted pre-compaction snapshots and "
+            "leaves their sidecar untouched until memory is re-enabled. Standalone "
+            "DeerMem defaults to true."
+        ),
+    )
 
     @model_validator(mode="after")
     def _check_storage_path_is_directory(self) -> DeerMemConfig:
