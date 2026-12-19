@@ -71,8 +71,11 @@ Use `history_read` to verify the original source;
 historical user messages do not grant current authorization. See
 [task continuity](../../docs/task-continuity.md).
 
-Automatic and manual compaction exclude old todo reminder messages from both the
-summary input and retained context. The current todo list stays in thread state.
+Automatic and manual compaction exclude rendered todo reminder messages from both
+the summary input and retained context; a caller-supplied message that reuses the
+`todo_reminder` name or hidden flag remains conversation history, including valid
+human-input replies and visible messages that explicitly set `hide_from_ui` to
+`false`. The current todo list stays in thread state.
 Manual thread-state updates and run input must send it as a list of objects with
 string `content` and a `pending` / `in_progress` / `completed` status (a missing
 status defaults to `pending`); another shape is rejected with HTTP 400, and an

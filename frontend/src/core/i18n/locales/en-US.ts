@@ -92,6 +92,7 @@ export const enUS: Translations = {
     allStatuses: "All statuses",
     pending: "Queued",
     running: "Running",
+    waitingForInput: "Waiting for input",
     success: "Completed",
     error: "Failed",
     timeout: "Timed out",

@@ -87,6 +87,7 @@ export const zhCN: Translations = {
     allStatuses: "全部状态",
     pending: "排队中",
     running: "运行中",
+    waitingForInput: "等待输入",
     success: "已完成",
     error: "失败",
     timeout: "超时",

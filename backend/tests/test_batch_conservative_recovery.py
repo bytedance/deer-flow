@@ -149,7 +149,10 @@ async def test_dispatched_expiry_stays_unknown_and_blocks_dependencies_and_follo
     assert unknown["attempt"] == 1 and unknown["dispatch_started_at"] is not None
     assert unknown["completed_at"] is None
     assert dependent["status"] == "pending" and dependent["attempt"] == 0
-    assert (await repo.get_batch("batch", user_id="owner"))["counts"]["outcome_unknown"] == 1
+    batch = await repo.get_batch("batch", user_id="owner")
+    assert batch["counts"]["outcome_unknown"] == 1
+    assert batch["recovery_policy"] == "conservative"
+    assert await repo.list_by_thread("thread", user_id="owner") == [batch]
     assert await repo.claim_continuations(now=now + timedelta(seconds=11), lease_owner="followup", lease_seconds=10) == []
     assert await repo.retry_item("batch", item["id"], user_id="owner") is None
     assert not await finish(repo, item, now + timedelta(seconds=12))
