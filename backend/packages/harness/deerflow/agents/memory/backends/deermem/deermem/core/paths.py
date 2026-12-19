@@ -154,6 +154,24 @@ def agent_watermark_path(memory_path: Path, agent_name: str) -> Path:
     return agent_metadata_directory(memory_path, agent_name) / "watermarks.json"
 
 
+PENDING_EXTRACTIONS_FILENAME = "pending-extractions.json"
+
+
+def agent_pending_extractions_path(memory_path: Path, agent_name: str) -> Path:
+    """Return the durable pre-compaction extraction sidecar path for one agent."""
+    return agent_metadata_directory(memory_path, agent_name) / PENDING_EXTRACTIONS_FILENAME
+
+
+def iter_pending_extractions_paths(config: DeerMemConfig) -> list[Path]:
+    """List every durable pre-compaction extraction sidecar under the data root."""
+    root = Path(config.storage_path) if config.storage_path else _default_root()
+    patterns = (
+        f"users/*/agents/*/.metadata/{PENDING_EXTRACTIONS_FILENAME}",
+        f"agents/*/.metadata/{PENDING_EXTRACTIONS_FILENAME}",
+    )
+    return [path for pattern in patterns for path in sorted(root.glob(pattern))]
+
+
 def fact_file_path(memory_path: Path, fact_id: str, *, agent_name: str) -> Path:
     """Return the sharded Markdown path for one agent-owned fact."""
     if not fact_id or not re.fullmatch(r"[A-Za-z0-9_-]+", fact_id):

@@ -41,6 +41,7 @@ from .deermem.core.message_processing import (
     load_patterns,
 )
 from .deermem.core.paths import DEFAULT_AGENT_BUCKET
+from .deermem.core.pending_extractions import PendingExtractionStore
 from .deermem.core.prompt import format_memory_for_injection, load_prompt, load_prompt_messages, warm_tiktoken_cache
 from .deermem.core.queue import MemoryUpdateQueue, QueueFull
 from .deermem.core.relevance import build_idf, order_facts_for_query, tokenize, warm_tokenizer
@@ -154,7 +155,9 @@ class DeerMem(MemoryManager):
             load_prompt("staleness_review", prompts_dir=self._config.prompts_dir).format(stale_facts="")
             load_prompt("consolidation", prompts_dir=self._config.prompts_dir).format(consolidation_groups="", max_groups=1)
             load_prompt_messages("memory_update", _dummy_vars, prompts_dir=self._config.prompts_dir)
-        self._queue = MemoryUpdateQueue(self._config, self._updater)
+        # Pre-compaction snapshots are durable: persist them before the handoff
+        # returns and replay them when a fresh process starts.
+        self._queue = MemoryUpdateQueue(self._config, self._updater, pending_store=PendingExtractionStore(self._config))
 
     @classmethod
     def from_config(
