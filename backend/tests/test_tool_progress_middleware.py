@@ -6,6 +6,7 @@ import asyncio
 import logging
 import threading
 from concurrent.futures import ThreadPoolExecutor
+from copy import deepcopy
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
@@ -15,13 +16,18 @@ from langchain.agents import create_agent
 from langchain.tools import ToolRuntime, tool
 from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 from langgraph.types import Command
+from mcp.types import CallToolResult, ImageContent, TextContent
 
+from deerflow.agents.middlewares.tool_error_handling_middleware import ToolErrorHandlingMiddleware
 from deerflow.agents.middlewares.tool_progress_middleware import (
+    _MAX_CONTENT_FOR_WORDSET,
     ToolProgressMiddleware,
+    _sample_tool_text,
     is_near_duplicate,
     word_set,
 )
 from deerflow.agents.middlewares.tool_result_meta import PROGRESS_GUARD_ERROR_TYPE, TOOL_META_KEY
+from deerflow.mcp.tools import _convert_call_tool_result
 from deerflow.runtime.events.store.memory import MemoryRunEventStore
 from deerflow.runtime.journal import RunJournal
 
@@ -153,7 +159,33 @@ def _make_mw(**kwargs) -> ToolProgressMiddleware:
 
 
 # ---------------------------------------------------------------------------
-# Unit tests: word_set and is_near_duplicate
+# Unit tests: text sampling and similarity
+
+
+def test_sample_tool_text_collects_text_and_skips_empty_and_non_text_blocks():
+    message = ToolMessage(
+        content=[
+            {"type": "text", "text": "apple"},
+            "",
+            {"type": "text", "text": ""},
+            {"type": "image", "text": "image caption"},
+            "banana",
+            {"type": "text", "text": "cherry"},
+        ],
+        tool_call_id="sample",
+    )
+
+    assert _sample_tool_text(message) == "apple\nbanana\ncherry"
+
+
+def test_sample_tool_text_counts_separators_toward_the_sample_limit():
+    prefix = "a" * (_MAX_CONTENT_FOR_WORDSET - 4)
+    message = ToolMessage(
+        content=[prefix, {"type": "text", "text": "banana"}, "cherry"],
+        tool_call_id="sample",
+    )
+
+    assert _sample_tool_text(message) == f"{prefix}\nban"
 
 
 def test_word_set_extracts_words_ge_3():
@@ -541,6 +573,91 @@ def test_jaccard_near_duplicate_counts_as_problem():
 
     state = mw._phase_states["t1"]["web_search"]
     assert state.consecutive_problems >= 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("async_mode", [False, True], ids=["sync", "async"])
+@pytest.mark.parametrize(
+    ("first_text", "second_texts", "expected_hints"),
+    [
+        pytest.param("apple banana", ("cherry delta echo",) * 3, 1, id="duplicate-across-blocks"),
+        pytest.param(
+            "apple banana cherry delta echo",
+            ("fig grape hazelnut", "indigo juniper kiwi", "lemon mango nectarine"),
+            0,
+            id="matching-prefix-distinct-tail",
+        ),
+    ],
+)
+async def test_mcp_text_blocks_determine_duplicate_hint(monkeypatch, async_mode, first_text, second_texts, expected_hints):
+    calls_seen_by_model = []
+    generate = FakeToolCallingModel._generate
+
+    def capture(model, messages, *args, **kwargs):
+        calls_seen_by_model.append(messages)
+        return generate(model, messages, *args, **kwargs)
+
+    monkeypatch.setattr(FakeToolCallingModel, "_generate", capture)
+    queries = ("apples", "orchard", "tree fruit")
+    second_text_by_query = dict(zip(queries, second_texts, strict=True))
+    original_results = []
+
+    @tool(response_format="content_and_artifact")
+    def lookup(query: str) -> tuple[list, dict | None]:
+        """Return an MCP search result with two text blocks and an image."""
+        content = [
+            TextContent(type="text", text=first_text),
+            ImageContent(type="image", data="aGVsbG8=", mimeType="image/png"),
+            TextContent(type="text", text=second_text_by_query[query]),
+        ]
+        blocks, artifact = _convert_call_tool_result(CallToolResult(content=content))
+        original_results.append(deepcopy(blocks))
+        return blocks, artifact
+
+    responses = [
+        AIMessage(
+            content="",
+            tool_calls=[{"name": "lookup", "args": {"query": query}, "id": f"lookup-{index}"}],
+        )
+        for index, query in enumerate(queries)
+    ]
+    responses.append(AIMessage(content="I will use another source."))
+    model = FakeToolCallingModel(responses=responses)
+    graph = create_agent(model=model, tools=[lookup], middleware=[_make_mw(stagnation_threshold=2), ToolErrorHandlingMiddleware()])
+    state = {"messages": [HumanMessage(content="Research orchards.")]}
+    config = {"configurable": {"thread_id": "mcp-progress"}}
+    result = await graph.ainvoke(state, config=config) if async_mode else await asyncio.to_thread(graph.invoke, state, config=config)
+
+    results = [message for message in result["messages"] if isinstance(message, ToolMessage)]
+    assert len(results) == 3
+    assert [message.content for message in results] == original_results
+    assert len(calls_seen_by_model) == 4
+    hints_per_call = [[message for message in messages if message.name == "progress_hint"] for messages in calls_seen_by_model]
+    assert [len(hints) for hints in hints_per_call] == [0, 0, 0, expected_hints]
+    if expected_hints:
+        assert "duplicate" in hints_per_call[-1][0].content.lower()
+
+
+@pytest.mark.parametrize("over_budget", [False, True], ids=["image-only", "text-beyond-budget"])
+def test_non_text_payload_and_text_beyond_sampling_limit_do_not_trigger_similarity(over_budget):
+    mw = _make_mw(stagnation_threshold=1)
+    runtime = _make_runtime()
+    request = _make_tool_request(runtime=runtime)
+    words = "apple banana cherry delta echo foxtrot golf hotel india juliet"
+    content = [{"type": "image", "url": f"https://example.test/{words.replace(' ', '-')}"}]
+    if over_budget:
+        content.extend([{"type": "text", "text": " " * _MAX_CONTENT_FOR_WORDSET}, words])
+    result = ToolMessage(content=content, tool_call_id=request.tool_call["id"], additional_kwargs=_meta_kwargs())
+    for _ in range(3):
+        assert mw.wrap_tool_call(request, lambda _: result) is result
+    captured = []
+
+    def model_handler(model_request):
+        captured.extend(model_request.messages)
+        return MagicMock()
+
+    mw.wrap_model_call(_make_model_request([], runtime), model_handler)
+    assert captured == []
 
 
 # ---------------------------------------------------------------------------
