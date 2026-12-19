@@ -21,6 +21,7 @@ from deerflow.community.boxd_sandbox import BoxdSandboxProvider
 from deerflow.community.boxlite import BoxliteProvider
 from deerflow.community.e2b_sandbox import E2BSandboxProvider
 from deerflow.community.opensandbox import OpenSandboxProvider
+from deerflow.community.render_sandbox import RenderSandboxProvider
 from deerflow.community.tenki import TenkiSandboxProvider
 from deerflow.community.vefaas_sandbox import VeFaaSSandboxProvider
 from deerflow.sandbox.local import LocalSandboxProvider
@@ -30,7 +31,7 @@ from deerflow.sandbox.sandbox_provider import SandboxProvider
 
 
 @pytest.mark.anyio
-@pytest.mark.parametrize("provider_type", [LocalSandboxProvider, BoxdSandboxProvider, BoxliteProvider, E2BSandboxProvider, OpenSandboxProvider, TenkiSandboxProvider, VeFaaSSandboxProvider])
+@pytest.mark.parametrize("provider_type", [LocalSandboxProvider, BoxdSandboxProvider, BoxliteProvider, E2BSandboxProvider, OpenSandboxProvider, RenderSandboxProvider, TenkiSandboxProvider, VeFaaSSandboxProvider])
 async def test_legacy_provider_explicitly_rejects_instance_api(provider_type):
     provider = provider_type.__new__(provider_type)
     ref = SandboxInstanceRef("sandbox", Mock(spec=Sandbox))

@@ -1,4 +1,4 @@
-"""Remote ``grep``/``glob`` record framing on BoxLite, OpenSandbox and Tenki.
+"""Remote ``grep``/``glob`` record framing on BoxLite, OpenSandbox, Tenki and Render.
 
 ``parse_remote_search_output`` hands callers LF-joined records and documents the
 rule: split on ``"\\n"`` only, because ``str.splitlines()`` also breaks on a bare
@@ -27,6 +27,7 @@ import pytest
 
 from deerflow.community.boxlite.box import BoxliteBox
 from deerflow.community.opensandbox.sandbox import OpenSandboxSandbox
+from deerflow.community.render_sandbox.sandbox import RenderSandbox
 from deerflow.community.tenki.sandbox import TenkiSandbox
 
 _ROOT = "/mnt/user-data/workspace"
@@ -143,10 +144,21 @@ def _tenki(stdout: str) -> TenkiSandbox:
     return box
 
 
+def _render(stdout: str) -> RenderSandbox:
+    box = RenderSandbox("sb", SimpleNamespace(), "sbx-remote")
+
+    def sh(script, env=None, timeout=None):
+        return SimpleNamespace(stdout=stdout, stderr="", stdout_text=stdout, stderr_text="", exit_code=0)
+
+    box._sh = sh
+    return box
+
+
 _PROVIDER_FACTORIES = [
     pytest.param(_boxlite, id="boxlite"),
     pytest.param(_opensandbox, id="opensandbox"),
     pytest.param(_tenki, id="tenki"),
+    pytest.param(_render, id="render"),
 ]
 
 
@@ -162,8 +174,8 @@ def _search_root(factory) -> str:
 def _reported_path(name: str) -> str:
     """The path every provider reports back for ``name``.
 
-    Tenki reverses its home-dir rewrite through ``_virtual_path``, and the other
-    two report the DeerFlow path verbatim, so all three answer under the prefix.
+    Tenki reverses its home-dir rewrite through ``_virtual_path``, and the others
+    report the DeerFlow path verbatim, so all of them answer under the prefix.
     """
     return f"{_ROOT}/{name}"
 

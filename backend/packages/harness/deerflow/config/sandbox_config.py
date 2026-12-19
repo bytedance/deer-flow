@@ -453,7 +453,7 @@ class SandboxConfig(BaseModel):
             "`hard_timeout`; the frozen legacy `all-in-one-sandbox:latest` image "
             "only gets the bounded host-side request. `bash_command_timeout` is "
             "forwarded to each provider's command API. LocalSandbox, AioSandbox, "
-            "OpenSandbox, E2B, BoxLite, Tenki, and boxd apply it to bash commands; "
+            "OpenSandbox, E2B, BoxLite, Tenki, boxd, and Render apply it to bash commands; "
             "providers without per-command timeout support retain their own "
             "defaults."
         ),

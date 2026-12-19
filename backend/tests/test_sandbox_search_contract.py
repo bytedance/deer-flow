@@ -25,9 +25,9 @@ import pytest
 from deerflow.config.paths import VIRTUAL_PATH_PREFIX
 from deerflow.sandbox.local.local_sandbox import LocalSandbox, PathMapping
 
-PROVIDERS = ("local", "aio", "e2b", "boxlite", "tenki", "opensandbox", "boxd")
+PROVIDERS = ("local", "aio", "e2b", "boxlite", "tenki", "opensandbox", "boxd", "render")
 REMOTE_PROVIDERS = tuple(name for name in PROVIDERS if name != "local")
-SHELL_SEARCH_PROVIDERS = ("e2b", "boxlite", "tenki", "opensandbox", "boxd")
+SHELL_SEARCH_PROVIDERS = ("e2b", "boxlite", "tenki", "opensandbox", "boxd", "render")
 # Providers whose _resolve_path rewrites VIRTUAL_PATH_PREFIX under a home dir.
 HOME_REWRITE_PROVIDERS = ("e2b", "tenki")
 pytestmark = pytest.mark.skipif(
@@ -195,6 +195,11 @@ def provider(request, tmp_path, monkeypatch):
 
         sandbox = BoxdSandbox("search-contract", SimpleNamespace(), "machine-id")
         monkeypatch.setattr(sandbox, "run_shell", transport.shell)
+    elif name == "render":
+        from deerflow.community.render_sandbox.sandbox import RenderSandbox
+
+        sandbox = RenderSandbox("search-contract", SimpleNamespace(), "sbx-search-contract")
+        monkeypatch.setattr(sandbox, "_sh", transport.shell)
     else:
         raise AssertionError(f"Unregistered contract provider: {name}")
     return SimpleNamespace(name=name, sandbox=sandbox, transport=transport)
@@ -455,7 +460,7 @@ def user_data_tree(provider, tmp_path, monkeypatch):
 
     name = provider.name
     virtual_uploads = f"{VIRTUAL_PATH_PREFIX}/uploads"
-    if name in ("aio", "boxlite", "opensandbox", "boxd"):
+    if name in ("aio", "boxlite", "opensandbox", "boxd", "render"):
         uploads = build_uploads(tmp_path / "user-data")
         checkout = build_checkout(tmp_path)
         provider.transport.path_map[virtual_uploads] = str(uploads)

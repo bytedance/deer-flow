@@ -26,7 +26,7 @@ from deerflow.sandbox.tools import _truncate_read_file_output
 # Four lines by the "\n"-only rule; splitlines() sees eight.
 _CONTENT = "progress 10%\rprogress 100%\npage one\fpage two\nhead\u2028tail\r\nnext\x85line\n"
 _RANGES = [(None, None), (2, 3), (3, None), (None, 2), (4, 4), (5, None)]
-REMOTE_PROVIDERS = ("e2b", "boxlite", "tenki", "opensandbox")
+REMOTE_PROVIDERS = ("e2b", "boxlite", "tenki", "opensandbox", "render")
 _CONTINUE = re.compile(r"Continue with start_line=(\d+)")
 
 
@@ -66,6 +66,12 @@ def _remote_sandbox(name: str, monkeypatch: pytest.MonkeyPatch, remote_files: di
 
         sandbox = OpenSandboxSandbox("line-contract", SimpleNamespace(), run_command_opts_cls=SimpleNamespace)
         monkeypatch.setattr(sandbox, "_file_op", lambda operation, **_kwargs: operation(SimpleNamespace(read_file=lambda path, **_kwargs: read_text(path))))
+        return sandbox
+    if name == "render":
+        from deerflow.community.render_sandbox.sandbox import RenderSandbox
+
+        sandbox = RenderSandbox("line-contract", SimpleNamespace(), "sbx-line-contract")
+        monkeypatch.setattr(sandbox, "_read_bytes", read_bytes)
         return sandbox
     raise AssertionError(f"Unregistered provider: {name}")
 
