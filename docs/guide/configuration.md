@@ -378,7 +378,7 @@ fences, including unclosed fences, in complete and streamed replies.
 
    [API Route](https://www.api-route.com) is also available in the setup wizard. It saves your key as `API_ROUTE_API_KEY` and uses the Chat Completions endpoint above. Model availability depends on your key's group and permissions; check the authenticated `GET https://global.api-route.com/v1/models` catalog before replacing the model in `config.yaml`, and use its returned ID unchanged without an upstream provider prefix.
 
-   For **iFLYTEK SparkMaaS**, select `spark-x2.6` (default) or `spark-x2.6-4b` in the setup wizard and enter your [MaaS](https://maas.xfyun.cn/) API key. The wizard saves it as `SPARKMAAS_API_KEY` in `.env` and configures Chat Completions with the China region base URL `https://maas-api.cn-huabei-1.xf-yun.com/v2`. Both models support the thinking toggle.
+   For **SparkMaaS**, select `spark-x2.6` (default) or `spark-x2.6-4b` in the setup wizard and enter your [MaaS](https://maas.xfyun.cn/) API key. The wizard saves it as `SPARKMAAS_API_KEY` in `.env` and configures Chat Completions with the China region base URL `https://maas-api.cn-huabei-1.xf-yun.com/v2`. Both models support the thinking toggle.
 
    The `write_file` tool's output-budget hint uses the active model's effective `max_tokens`. Missing or unusable limits, including YAML `.inf`, `-.inf`, `.nan`, and values too large for the character estimate, omit this hint without failing tool assembly; provider-specific model validation still applies.
 

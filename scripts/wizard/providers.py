@@ -694,7 +694,7 @@ LLM_PROVIDERS: list[LLMProvider] = [
     ),
     LLMProvider(
         name="sparkmaas",
-        display_name="iFLYTEK SparkMaaS",
+        display_name="SparkMaaS",
         description="Spark X2.6 and X2.6-4B via Chat Completions",
         use="langchain_openai:ChatOpenAI",
         models=["spark-x2.6", "spark-x2.6-4b"],
