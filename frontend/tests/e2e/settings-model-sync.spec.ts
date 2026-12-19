@@ -220,8 +220,10 @@ async function openModelSyncChat(
     agentModel = "agent-model",
     hasRetiredThreadModel = false,
     catalog = "available",
+    browserOnly = false,
   }: AgentModelOptions & {
     catalog?: "available" | "empty" | "unavailable";
+    browserOnly?: boolean;
   } = {},
 ) {
   mockLangGraphAPI(page, {
@@ -290,7 +292,7 @@ async function openModelSyncChat(
   await page.route("**/api/v1/auth/me", (route) =>
     route.fulfill({
       json: {
-        id: "00000000-0000-0000-0000-000000000027",
+        id: browserOnly ? "default" : "00000000-0000-0000-0000-000000000027",
         email: "agent@example.com",
         system_role: "admin",
         needs_setup: false,
@@ -315,15 +317,17 @@ async function openModelSyncChat(
     }
   });
   await page.goto(path);
-  await page
-    .locator("[data-sidebar='sidebar']")
-    .getByRole("button", { name: /Settings and more/ })
-    .click();
-  await page.keyboard.press("Escape");
-  await page.evaluate(() =>
-    document.dispatchEvent(new Event("visibilitychange")),
-  );
-  await expect.poll(() => reads).toBe(1);
+  if (!browserOnly) {
+    await page
+      .locator("[data-sidebar='sidebar']")
+      .getByRole("button", { name: /Settings and more/ })
+      .click();
+    await page.keyboard.press("Escape");
+    await page.evaluate(() =>
+      document.dispatchEvent(new Event("visibilitychange")),
+    );
+    await expect.poll(() => reads).toBe(1);
+  }
   return { allowAgent, allowModels, patches, reads: () => reads };
 }
 
@@ -446,36 +450,73 @@ test("custom agent uses the account model after a thread model retires", async (
   expect(patches).toEqual([]);
 });
 
-test("custom agent ignores a regular chat's automatic model after navigation", async ({
-  page,
-}) => {
-  const { allowAgent, allowModels, patches } = await openModelSyncChat(
+for (const source of ["account", "browser", "browser selection"] as const) {
+  test(`custom agent uses only saved choices after navigation (${source})`, async ({
     page,
-    "/workspace/chats/new",
-  );
-  allowModels();
-  await expect(
-    page.getByRole("button", { name: "First Model", exact: true }),
-  ).toBeVisible();
-  await page
-    .locator("[data-sidebar='sidebar'] a[href='/workspace/agents']")
-    .click();
-  await page.getByRole("button", { name: "Chat", exact: true }).click();
-  await page.waitForURL("**/workspace/agents/researcher/chats/new");
-  await expect(
-    page.getByRole("button", { name: "Send", exact: true }),
-  ).toBeDisabled();
-  allowAgent();
-  await expect(
-    page.getByRole("button", { name: "Agent Model", exact: true }),
-  ).toBeVisible();
-  await page.getByPlaceholder(/how can i assist you/i).fill("Check this task");
-  expect(await submitAndReadContext(page)).toMatchObject({
-    agent_name: "researcher",
-    model_name: "agent-model",
+  }) => {
+    const browserOnly = source !== "account";
+    const explicit = source === "browser selection";
+    const { allowAgent, allowModels, patches } = await openModelSyncChat(
+      page,
+      "/workspace/chats/new",
+      { browserOnly },
+    );
+    allowModels();
+    const first = page.getByRole("button", {
+      name: "First Model",
+      exact: true,
+    });
+    await expect(first).toBeVisible();
+    if (explicit) {
+      await first.click();
+      await page
+        .getByRole("button", {
+          name: "Account Model (account-model)",
+          exact: true,
+        })
+        .click();
+      await expect(
+        page.getByRole("button", { name: "Account Model", exact: true }),
+      ).toBeVisible();
+    }
+    await page
+      .locator("[data-sidebar='sidebar'] a[href='/workspace/agents']")
+      .click();
+    await page.getByRole("button", { name: "Chat", exact: true }).click();
+    await page.waitForURL("**/workspace/agents/researcher/chats/new");
+    if (!explicit)
+      await expect(
+        page.getByRole("button", { name: "Send", exact: true }),
+      ).toBeDisabled();
+    allowAgent();
+    await expect(
+      page.getByText("Research agent", { exact: true }),
+    ).toBeVisible();
+    await expect(
+      page.getByRole("button", {
+        name: explicit ? "Account Model" : "Agent Model",
+        exact: true,
+      }),
+    ).toBeVisible();
+    await page
+      .getByPlaceholder(/how can i assist you/i)
+      .fill("Check this task");
+    expect(await submitAndReadContext(page)).toMatchObject({
+      agent_name: "researcher",
+      model_name: explicit ? "account-model" : "agent-model",
+    });
+    expect(patches).toEqual([]);
+    if (browserOnly) {
+      const saved = await page.evaluate(() => {
+        const settings = JSON.parse(
+          localStorage.getItem("deerflow.local-settings") ?? "{}",
+        ) as { context?: { model_name?: string } };
+        return settings.context?.model_name;
+      });
+      expect(saved).toBe(explicit ? "account-model" : undefined);
+    }
   });
-  expect(patches).toEqual([]);
-});
+}
 
 for (const catalog of ["empty", "unavailable"] as const) {
   test(`custom agent keeps the draft when the model catalog is ${catalog}`, async ({

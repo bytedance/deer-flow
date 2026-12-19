@@ -29,6 +29,7 @@ const threadEfforts = new Map<string, string | undefined>();
 
 let baseSettings: LocalSettings = DEFAULT_LOCAL_SETTINGS;
 let accountModelName: string | undefined;
+let browserModelName: string | undefined;
 let baseSettingsLoaded = false;
 let storageListenerRegistered = false;
 let preferenceEdit:
@@ -77,7 +78,11 @@ function emitChange() {
 
 function persistLocalOnlySettings() {
   if (!preferenceEdit) {
-    saveLocalSettings(baseSettings);
+    // An unrelated edit must not persist the active chat's automatic model.
+    saveLocalSettings({
+      ...baseSettings,
+      context: { ...baseSettings.context, model_name: browserModelName },
+    });
     return;
   }
   // Account preferences never leak back into the legacy shared-origin key.
@@ -100,6 +105,7 @@ function ensureBaseSettingsLoaded() {
   }
 
   baseSettings = getLocalSettings();
+  browserModelName = baseSettings.context.model_name;
   baseSettingsLoaded = true;
 }
 
@@ -140,6 +146,7 @@ function mergeSettingsSection<K extends keyof LocalSettings>(
 
 function readSharedSettings(): LocalSettings {
   const local = getLocalSettings();
+  browserModelName = local.context.model_name;
   if (!preferenceEdit) return local;
   // Device-local fields still follow other tabs, including key removal and
   // storage.clear(). The legacy key must never replace account preferences.
@@ -210,9 +217,10 @@ export function getBaseSettingsSnapshot(): LocalSettings {
   return baseSettings;
 }
 
-/** The synced account choice, before local model resolution or thread overrides. */
-export function getAccountModelSnapshot(): string | undefined {
-  return accountModelName;
+/** The saved preference, before automatic model resolution or thread overrides. */
+export function getSavedModelSnapshot(): string | undefined {
+  ensureBaseSettingsLoaded();
+  return preferenceEdit ? accountModelName : browserModelName;
 }
 
 export function getThreadModelSnapshot(threadId: string): string | undefined {
@@ -267,14 +275,25 @@ export function reconcileThreadEffort(
   }
 }
 
-export const updateLocalSettings: LocalSettingsSetter = (key, value) => {
+const applySettingsEdit: LocalSettingsSetter = (key, value) => {
   ensureBaseSettingsLoaded();
   ensureStorageListenerRegistered();
 
   const previous = baseSettings;
   baseSettings = mergeSettingsSection(baseSettings, key, value);
+  if (
+    !preferenceEdit &&
+    key === "context" &&
+    Object.prototype.hasOwnProperty.call(value, "model_name")
+  ) {
+    browserModelName = baseSettings.context.model_name;
+  }
   persistLocalOnlySettings();
   preferenceEdit?.(previous, baseSettings);
+};
+
+export const updateLocalSettings: LocalSettingsSetter = (key, value) => {
+  applySettingsEdit(key, value);
   emitChange();
 };
 
@@ -299,13 +318,8 @@ export function updateThreadSettings<K extends keyof LocalSettings>(
   threadId: string,
   key: K,
   value: Partial<LocalSettings[K]>,
-  automatic = false,
 ) {
-  ensureBaseSettingsLoaded();
-  ensureStorageListenerRegistered();
-
-  const previous = baseSettings;
-  if (key === "context" && !automatic) {
+  if (key === "context") {
     const edit = value as Partial<LocalSettings["context"]>;
     if ("mode" in edit || "model_name" in edit) {
       rememberThreadEffortChoice(threadId, undefined);
@@ -313,10 +327,7 @@ export function updateThreadSettings<K extends keyof LocalSettings>(
       rememberThreadEffortChoice(threadId, edit.reasoning_effort);
     }
   }
-  const nextBaseSettings = mergeSettingsSection(baseSettings, key, value);
-  baseSettings = nextBaseSettings;
-  persistLocalOnlySettings();
-  preferenceEdit?.(previous, baseSettings);
+  applySettingsEdit(key, value);
 
   if (
     key === "context" &&
@@ -331,15 +342,13 @@ export function updateThreadSettings<K extends keyof LocalSettings>(
   emitChange();
 }
 
-/** Model availability/default resolution is not an explicit account edit. */
+/** A resolved fallback is run context, never a saved model choice. */
 export function resolveThreadContext(
   threadId: string,
   context: Partial<LocalSettings["context"]>,
 ) {
-  if (!preferenceEdit) {
-    updateThreadSettings(threadId, "context", context, true);
-    return;
-  }
+  ensureBaseSettingsLoaded();
+  ensureStorageListenerRegistered();
   baseSettings = mergeSettingsSection(baseSettings, "context", context);
   // A catalog fallback can replace a retired override for this render. Drop
   // the retired override so a later account response can still take precedence.

@@ -110,7 +110,7 @@ import {
   useStagedProjectAttachments,
 } from "@/core/projects/composer-attach";
 import {
-  getAccountModelSnapshot,
+  getSavedModelSnapshot,
   getThreadEffortOverride,
   getThreadModelSnapshot,
   reconcileThreadEffort,
@@ -932,15 +932,15 @@ export function InputBox({
   );
   const isCustomAgentChat = Boolean(draftAgentName);
   // The shared context can contain another chat's automatic fallback. Only
-  // saved thread and account choices take precedence over an agent's default.
+  // saved thread and user choices take precedence over an agent's default.
   const threadModelName = useSyncExternalStore(
     subscribe,
     () => (isCustomAgentChat ? getThreadModelSnapshot(threadId) : undefined),
     () => undefined,
   );
-  const accountModelName = useSyncExternalStore(
+  const savedModelName = useSyncExternalStore(
     subscribe,
-    getAccountModelSnapshot,
+    getSavedModelSnapshot,
     () => undefined,
   );
   const preferredModelName = isCustomAgentChat
@@ -949,16 +949,16 @@ export function InputBox({
   const selectedModel = useMemo(() => {
     const current = models.find((model) => model.name === preferredModelName);
     if (current) return current;
-    const account = isCustomAgentChat
-      ? models.find((model) => model.name === accountModelName)
+    const saved = isCustomAgentChat
+      ? models.find((model) => model.name === savedModelName)
       : undefined;
-    if (account || agentSkillsLoading) return account;
+    if (saved || agentSkillsLoading) return saved;
     return models.find((model) => model.name === defaultModelName) ?? models[0];
   }, [
     models,
     preferredModelName,
     isCustomAgentChat,
-    accountModelName,
+    savedModelName,
     agentSkillsLoading,
     defaultModelName,
   ]);

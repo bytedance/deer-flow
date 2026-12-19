@@ -10,7 +10,7 @@ import {
   LOCAL_SETTINGS_KEY,
 } from "@/core/settings/local";
 import {
-  getAccountModelSnapshot,
+  getSavedModelSnapshot,
   getBaseSettingsSnapshot,
   getThreadModelSnapshot,
   resolveThreadContext,
@@ -192,10 +192,10 @@ describe("authenticated workspace preferences", () => {
         sessionStorage.getItem("deerflow.preferences.alice.pending"),
       ).toBeNull();
       expect(getThreadModelSnapshot(threadId)).toBeUndefined();
-      expect(getAccountModelSnapshot()).toBeUndefined();
+      expect(getSavedModelSnapshot()).toBeUndefined();
       finish(Response.json({ model_name: "server-choice", mode: "ultra" }));
       await screen.findByText("true:server-choice:ultra");
-      expect(getAccountModelSnapshot()).toBe("server-choice");
+      expect(getSavedModelSnapshot()).toBe("server-choice");
       expect(mocks.fetch).toHaveBeenCalledTimes(1);
     },
   );

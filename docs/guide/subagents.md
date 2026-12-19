@@ -182,9 +182,10 @@ are shown explicitly so they can be replaced with Inherit or a supported value.
 
 In a custom Agent chat, the composer waits for the model catalog before
 starting a run. It uses an available conversation model first, then the saved
-account model. Otherwise it waits for the Agent's configuration and uses its
-model if available, or the first available model. An automatic fallback from
-another chat does not override the Agent's default or change account preferences.
+account model (or your saved browser choice when authentication is disabled).
+Otherwise it waits for the Agent's configuration and uses its model if
+available, or the first available model. Automatic choices stay in the current
+session and do not replace your saved model or another Agent's default.
 If the catalog is empty or fails to load, the composer keeps your draft and
 disables sending until a model is available.
 

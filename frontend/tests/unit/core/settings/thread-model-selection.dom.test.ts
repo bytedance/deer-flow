@@ -1,6 +1,6 @@
 import { afterEach, expect, it, rs } from "@rstest/core";
 
-import { safeLocalStorage } from "@/core/settings/local";
+import { getLocalSettings, safeLocalStorage } from "@/core/settings/local";
 import {
   getBaseSettingsSnapshot,
   getThreadModelSnapshot,
@@ -48,6 +48,10 @@ it("drops an unsupported effort even when another chat has already resolved the 
     model_name: "legacy",
     reasoning_effort: "medium",
   });
+  // An unrelated save must not promote the automatic fallback to a browser choice.
+  updateLocalSettings("notification", { enabled: false });
+  expect(getLocalSettings().context.model_name).toBe("extended");
+  expect(getThreadModelSnapshot("other-chat")).toBeUndefined();
   const settings = getBaseSettingsSnapshot().context;
   reconcileThreadEffort("old-chat", settings.model_name, {
     name: "legacy",
