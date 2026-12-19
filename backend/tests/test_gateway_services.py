@@ -876,12 +876,14 @@ def test_normalize_input_preserves_trusted_internal_delegation_verdict():
         {"__overwrite__": []},
         ["oops"],
         [{"description": "write report", "subagent_type": "general", "status": "completed"}],
-        [{"id": "call-1", "subagent_type": "general", "status": "completed"}],
-        [{"id": "call-1", "description": "write report", "status": "completed"}],
+        [{"id": "call-1", "description": 0, "subagent_type": "general", "status": "completed"}],
+        [{"id": "call-1", "description": "write report", "subagent_type": [], "status": "completed"}],
         [{"id": "", "description": "write report", "subagent_type": "general", "status": "completed"}],
         [{"id": "call-1", "description": "write report", "subagent_type": "general", "status": 3}],
         [{"id": "call-1", "description": "write report", "subagent_type": "general", "status": "steering"}],
         [{"id": "call-1", "description": "write report", "subagent_type": "general", "status": "completed", "run_id": ["unhashable"]}],
+        [{"id": "call-1", "description": "write report", "subagent_type": "general", "status": "completed", "dispatch_message_id": ["msg-1"]}],
+        [{"id": "call-1", "description": "write report", "subagent_type": "general", "status": "completed", "dispatch_message_id": 0}],
         [{"id": "call-1", "description": "write report", "subagent_type": "general", "status": "completed", "result_brief": 3}],
         [{"id": "call-1", "description": "write report", "subagent_type": "general", "status": "completed", "stop_reason": "nope"}],
     ],
@@ -890,12 +892,14 @@ def test_normalize_input_preserves_trusted_internal_delegation_verdict():
         "overwrite-marker",
         "non-object-entry",
         "missing-id",
-        "missing-description",
-        "missing-subagent-type",
+        "non-string-description",
+        "non-string-subagent-type",
         "empty-id",
         "non-string-status",
         "unknown-status",
         "unhashable-run-id",
+        "unhashable-dispatch-message-id",
+        "numeric-dispatch-message-id",
         "non-string-result-brief",
         "unknown-stop-reason",
     ],
@@ -918,22 +922,48 @@ def test_external_delegations_rejected_at_both_boundaries(delegations):
     assert state_error.value.status_code == 400
 
 
+@pytest.mark.parametrize(
+    ("fields", "expected"),
+    [
+        pytest.param({}, {}, id="minimal"),
+        pytest.param({"description": None, "subagent_type": "general"}, {"subagent_type": "general"}, id="null-description"),
+        pytest.param({"description": "research", "subagent_type": None}, {"description": "research"}, id="null-subagent-type"),
+        pytest.param({"description": "", "subagent_type": " "}, {"description": "", "subagent_type": " "}, id="blank"),
+    ],
+)
+def test_external_delegations_round_trip_legacy_display_fields(fields, expected):
+    from app.gateway.services import normalize_input, strip_server_owned_state_metadata
+    from deerflow.runtime.serialization import serialize_channel_values_for_api
+
+    legacy = {"id": "legacy", "status": "completed"}
+    values = serialize_channel_values_for_api({"delegations": [{**legacy, **fields}]})
+    normalized = {"delegations": [{**legacy, **expected}]}
+
+    assert normalize_input(values) == normalized
+    assert strip_server_owned_state_metadata(values) == normalized
+    assert values["delegations"] == [{**legacy, **fields}]
+
+
 def test_external_delegations_accept_the_runtime_shapes():
     from app.gateway.services import normalize_input, strip_server_owned_state_metadata
 
-    entry = {
+    minimal = {
         "id": "call-1",
         "description": "write report",
         "subagent_type": "general",
         "status": "in_progress",
+    }
+    entry = {
+        **minimal,
         "created_at": "1970-01-01T00:00:00+00:00",
         "run_id": "run-1",
+        "dispatch_message_id": "msg-1",
         "result_brief": "partial",
         "stop_reason": "token_capped",
     }
-
-    assert normalize_input({"delegations": [entry]})["delegations"] == [entry]
-    assert strip_server_owned_state_metadata({"delegations": [entry]}) == {"delegations": [entry]}
+    entries = [minimal, {**minimal, "run_id": None, "dispatch_message_id": None}, entry]
+    assert normalize_input({"delegations": entries})["delegations"] == entries
+    assert strip_server_owned_state_metadata({"delegations": entries}) == {"delegations": entries}
 
 
 def test_normalize_input_preserves_trusted_internal_original_user_content():
