@@ -48,9 +48,13 @@ _SYNTHETIC_TOOL_CALL_ID_PREFIX = "deerflow_synthetic_tool_call_"
 
 # Middleware producers spell an absent provider ID differently: "" is the canonical
 # spelling, but ``str(tool_call.get("id", ""))`` yields "None" once the key is present
-# with a null value, and the artifact/deferred/knowledge middlewares fall back to
-# "missing_tool_call_id". They all answer the same call, so pairing treats them alike.
-_ABSENT_TOOL_CALL_ID_SPELLINGS = frozenset({"None", "missing_tool_call_id"})
+# with a null value, and producers fall back to their own sentinel otherwise:
+# "missing_tool_call_id" (artifact/deferred/knowledge/tool-error), "missing_id"
+# (sandbox-audit, guardrail), "missing-tool-call-id" (read-before-write) and
+# "missing-id" (harness-guard). They all answer the same call, so pairing treats them
+# alike. tests/test_null_tool_result_pairing.py scans producers so a new spelling
+# cannot drift out of this set unnoticed.
+_ABSENT_TOOL_CALL_ID_SPELLINGS = frozenset({"None", "missing_tool_call_id", "missing_id", "missing-tool-call-id", "missing-id"})
 
 
 def _canonical_tool_call_id(tool_call_id: object) -> object:
@@ -130,7 +134,7 @@ def _relabel_tool_call_ids(tool_calls: list, msg_index: int, source: str) -> tup
     return relabeled, assigned, changed
 
 
-def _unnamed_result_slots(messages: list, start: int, calls: list[dict]) -> Counter[str] | None:
+def _unnamed_result_slots(messages: list, start: int, calls: list[dict], reserved: set[int]) -> Counter[str] | None:
     """Reserve calls for named results. Only a complete turn can use position to break ties."""
     slots = Counter(call["name"] for call in calls)
     count = 0
@@ -138,7 +142,7 @@ def _unnamed_result_slots(messages: list, start: int, calls: list[dict]) -> Coun
         msg = messages[index]
         if getattr(msg, "type", None) == "ai":
             break
-        if isinstance(msg, ToolMessage) and _absent_tool_call_id(msg.tool_call_id):
+        if index not in reserved and isinstance(msg, ToolMessage) and _absent_tool_call_id(msg.tool_call_id):
             count += 1
             if _valid_tool_name(msg.name):
                 # Match the same way as _claim_synthetic_id: exact name first,
@@ -452,6 +456,7 @@ class DanglingToolCallMiddleware(AgentMiddleware[AgentState]):
         # turn that issued it: a result never answers a call from an earlier turn, so
         # an earlier dangling call must not consume a later turn's result.
         open_calls: list[dict] = []
+        reserved: set[int] = set()
         slots: Counter[str] | None = None
 
         for index, msg in enumerate(messages):
@@ -483,15 +488,17 @@ class DanglingToolCallMiddleware(AgentMiddleware[AgentState]):
                     update[field] = {**additional_kwargs, "tool_calls": relabeled} if field == "additional_kwargs" else relabeled
 
                 open_calls = assigned
-                slots = _unnamed_result_slots(messages, index, assigned) if assigned else None
+                if assigned:
+                    reserved = DanglingToolCallMiddleware._explicit_sentinel_results(messages, index)
+                    slots = _unnamed_result_slots(messages, index, assigned, reserved)
                 if update:
                     rewritten[index] = msg.model_copy(update=update)
                 continue
 
             # Re-point an already-paired result at its call's new id so the pairing
-            # below keeps it instead of dropping it as an orphan. Results carrying a
-            # producer sentinel are still unpaired — the sentinel is not the call's id.
-            if not open_calls or not isinstance(msg, ToolMessage) or not _absent_tool_call_id(msg.tool_call_id):
+            # below keeps it instead of dropping it as an orphan. Leave results
+            # reserved for an explicit ID with that ID.
+            if not open_calls or index in reserved or not isinstance(msg, ToolMessage) or not _absent_tool_call_id(msg.tool_call_id):
                 continue
             synthetic = _claim_synthetic_id(open_calls, msg, slots)
             if synthetic is not None:
@@ -506,6 +513,35 @@ class DanglingToolCallMiddleware(AgentMiddleware[AgentState]):
         """Return the tool name a result reports, or None when it names no tool."""
         name = getattr(msg, "name", None)
         return name.strip() if _valid_tool_name(name) else None
+
+    @classmethod
+    def _explicit_sentinel_results(cls, messages: list, start: int) -> set[int]:
+        """Reserve results for this turn's explicit IDs that double as producer fallbacks.
+
+        Use the same named-first assignment as the final pairing pass so an unnamed
+        result cannot take a later named match. Only the rest can answer ID-less calls.
+        """
+        calls: dict[str, list[_IssuedCall]] = defaultdict(list)
+        for position, call in enumerate(cls._message_tool_calls(messages[start])):
+            call_id = call.get("id")
+            if isinstance(call_id, str) and call_id in _ABSENT_TOOL_CALL_ID_SPELLINGS:
+                name = None if call.get("invalid_tool_name") else call.get("name")
+                calls[call_id].append(_IssuedCall(start, position, name))
+        if not calls:
+            return set()
+
+        stored: dict[str, list[tuple[int, str | None]]] = defaultdict(list)
+        for index in range(start + 1, len(messages)):
+            msg = messages[index]
+            if getattr(msg, "type", None) == "ai":
+                break
+            if isinstance(msg, ToolMessage) and isinstance(msg.tool_call_id, str) and msg.tool_call_id in calls:
+                stored[msg.tool_call_id].append((index, cls._result_tool_name(msg)))
+
+        reserved = set()
+        for call_id, results in stored.items():
+            reserved.update(index for index, _ in cls._assign_reused_id_results(calls[call_id], results))
+        return reserved
 
     @staticmethod
     def _assign_reused_id_results(calls: list[_IssuedCall], stored: list[tuple[int, str | None]]) -> list[tuple[int, _IssuedCall]]:
