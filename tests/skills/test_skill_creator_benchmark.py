@@ -517,12 +517,13 @@ def test_cli_flat_comparison_puts_current_skill_first(tmp_path, benchmark_script
 
 
 @pytest.mark.parametrize("grading", [{}, {"summary": {}}, {"summary": []}, []])
-def test_cli_flat_grade_without_usable_summary_fails(
-    tmp_path, benchmark_script, grading
+@pytest.mark.parametrize("layout", ["with_skill", "with_skill/run-1"])
+def test_cli_grade_without_usable_summary_fails(
+    tmp_path, benchmark_script, grading, layout
 ):
-    config_dir = tmp_path / "eval-1" / "with_skill"
-    config_dir.mkdir(parents=True)
-    (config_dir / "grading.json").write_text(json.dumps(grading), encoding="utf-8")
+    run_dir = tmp_path / "eval-1" / layout
+    run_dir.mkdir(parents=True)
+    (run_dir / "grading.json").write_text(json.dumps(grading), encoding="utf-8")
 
     completed = run_cli(benchmark_script, tmp_path)
 
@@ -541,12 +542,35 @@ def test_cli_reports_uneven_run_counts(tmp_path, benchmark_script):
 
     assert completed.returncode == 0, completed.stderr
     report = json.loads((tmp_path / "benchmark.json").read_text(encoding="utf-8"))
+    assert "skipped_runs_by_configuration" not in report["metadata"]
     assert report["metadata"]["runs_per_configuration"] is None
     assert report["metadata"]["run_counts_by_eval"] == {
         "1": {"with_skill": 2, "without_skill": 1}
     }
     markdown = (tmp_path / "benchmark.md").read_text(encoding="utf-8")
     assert "Eval 1: with_skill=2, without_skill=1" in markdown
+
+
+def test_cli_reports_skipped_runs_even_when_accepted_counts_are_uniform(
+    tmp_path, benchmark_script
+):
+    write_run(tmp_path)
+    write_run(tmp_path, config="without_skill")
+    invalid = write_run(tmp_path, run_number=2)
+    (invalid / "grading.json").write_text(
+        '{"summary": {"pass_rate": "0.9"}}', encoding="utf-8"
+    )
+
+    completed = run_cli(benchmark_script, tmp_path)
+
+    assert completed.returncode == 0, completed.stderr
+    report = json.loads((tmp_path / "benchmark.json").read_text(encoding="utf-8"))
+    assert report["metadata"]["runs_per_configuration"] == 1
+    assert report["metadata"]["skipped_runs_by_configuration"] == {"with_skill": 1}
+    assert len(report["runs"]) == 2
+    assert report["run_summary"]["delta"]["pass_rate"] == "+0.00"
+    markdown = (tmp_path / "benchmark.md").read_text(encoding="utf-8")
+    assert "**Skipped runs**: with_skill=1" in markdown
 
 
 @pytest.mark.parametrize("baseline_grading", [None, {}])
@@ -576,14 +600,26 @@ def test_cli_omits_delta_without_measured_baseline(
     assert "| Pass Rate | 75% ± 0% | — | — |" in markdown
 
 
-def test_cli_omits_delta_when_baseline_runs_have_no_grades(tmp_path, benchmark_script):
+@pytest.mark.parametrize(
+    "grading",
+    [None, {}, {"summary": {"pass_rate": True}}, {"summary": {"pass_rate": 1.5}}],
+)
+def test_cli_omits_delta_when_baseline_runs_have_no_grades(
+    tmp_path, benchmark_script, grading
+):
     write_run(tmp_path)
-    (tmp_path / "eval-1" / "without_skill" / "run-1").mkdir(parents=True)
+    baseline = tmp_path / "eval-1" / "without_skill" / "run-1"
+    baseline.mkdir(parents=True)
+    if grading is not None:
+        (baseline / "grading.json").write_text(json.dumps(grading), encoding="utf-8")
 
     completed = run_cli(benchmark_script, tmp_path)
 
     assert completed.returncode == 0, completed.stderr
     report = json.loads((tmp_path / "benchmark.json").read_text(encoding="utf-8"))
+    assert str(baseline) in completed.stderr
+    assert report["metadata"]["skipped_runs_by_configuration"] == {"without_skill": 1}
+    assert len(report["runs"]) == 1
     assert report["run_summary"]["delta"] == {}
     markdown = (tmp_path / "benchmark.md").read_text(encoding="utf-8")
     assert "| Pass Rate | 100% ± 0% | — | — |" in markdown

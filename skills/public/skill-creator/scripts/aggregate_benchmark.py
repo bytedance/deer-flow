@@ -84,13 +84,16 @@ def _read_timing_number(timing_data: dict, key: str, timing_file: Path) -> int |
     return value
 
 
-def load_run_results(benchmark_dir: Path) -> dict:
+def load_run_results(benchmark_dir: Path, *, skipped_runs: Counter | None = None) -> dict:
     """
     Load all run results from a benchmark directory.
 
     Returns dict keyed by config name (e.g. "with_skill"/"without_skill",
     or "new_skill"/"old_skill"), each containing a list of run results.
     """
+    if skipped_runs is None:
+        skipped_runs = Counter()
+
     # Support both layouts: eval dirs directly under benchmark_dir, or under runs/
     runs_dir = benchmark_dir / "runs"
     if runs_dir.exists() and list(runs_dir.glob("eval-*")):
@@ -140,6 +143,7 @@ def load_run_results(benchmark_dir: Path) -> dict:
 
                 if not grading_file.exists():
                     print(f"Warning: grading.json not found in {run_dir}", file=sys.stderr)
+                    skipped_runs[config] += 1
                     continue
 
                 try:
@@ -147,21 +151,23 @@ def load_run_results(benchmark_dir: Path) -> dict:
                         grading = json.load(f)
                 except json.JSONDecodeError as e:
                     print(f"Warning: Invalid JSON in {grading_file}: {e}", file=sys.stderr)
+                    skipped_runs[config] += 1
                     continue
 
                 summary = grading.get("summary", {}) if isinstance(grading, dict) else {}
+                pass_rate = summary.get("pass_rate") if isinstance(summary, dict) else None
+                if type(pass_rate) not in (int, float) or not 0 <= pass_rate <= 1:
+                    print(f"Warning: Missing or invalid grading summary in {grading_file}", file=sys.stderr)
+                    skipped_runs[config] += 1
+                    continue
                 if is_flat:
-                    pass_rate = summary.get("pass_rate") if isinstance(summary, dict) else None
-                    if type(pass_rate) not in (int, float) or not 0 <= pass_rate <= 1:
-                        print(f"Warning: Missing or invalid grading summary in {grading_file}", file=sys.stderr)
-                        continue
                     has_flat_runs = True
 
                 # Extract metrics
                 result = {
                     "eval_id": eval_id,
                     "run_number": run_number,
-                    "pass_rate": summary.get("pass_rate", 0.0),
+                    "pass_rate": pass_rate,
                     "passed": summary.get("passed", 0),
                     "failed": summary.get("failed", 0),
                     "total": summary.get("total", 0),
@@ -286,7 +292,8 @@ def generate_benchmark(benchmark_dir: Path, skill_name: str = "", skill_path: st
     """
     Generate complete benchmark.json from run results.
     """
-    results = load_run_results(benchmark_dir)
+    skipped_runs = Counter()
+    results = load_run_results(benchmark_dir, skipped_runs=skipped_runs)
     run_summary = aggregate_results(results)
 
     # Build runs array for benchmark.json
@@ -333,6 +340,7 @@ def generate_benchmark(benchmark_dir: Path, skill_name: str = "", skill_path: st
             "timestamp": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
             "evals_run": eval_ids,
             "runs_per_configuration": uniform_count,
+            **({"skipped_runs_by_configuration": dict(skipped_runs)} if skipped_runs else {}),
             "delta_method": DELTA_METHOD,
             **({"run_counts_by_eval": counts_by_eval} if len(observed_counts) > 1 else {}),
             **({"delta_eval_ids": delta_eval_ids} if delta_eval_ids else {}),
@@ -372,6 +380,11 @@ def generate_markdown(benchmark: dict) -> str:
         for eval_id, counts in counts_by_eval.items():
             breakdown = ", ".join(f"{config}={count}" for config, count in counts.items())
             evals += f"\n- Eval {eval_id}: {breakdown}"
+
+    skipped = metadata.get("skipped_runs_by_configuration")
+    if skipped:
+        breakdown = ", ".join(f"{config}={count}" for config, count in skipped.items())
+        evals += f"\n\n**Skipped runs**: {breakdown}. Only accepted runs contribute to the results."
 
     lines = [
         f"# Skill Benchmark: {metadata['skill_name']}",
