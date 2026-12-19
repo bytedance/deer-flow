@@ -30,6 +30,7 @@ from typing import TYPE_CHECKING, Any
 
 from pydantic import TypeAdapter
 
+from deerflow.community.provider_credentials import resolve_api_key
 from deerflow.config import get_app_config
 from deerflow.sandbox.acquire_serialization import AcquireSerializer
 from deerflow.sandbox.identity import derive_sandbox_scope_token
@@ -153,7 +154,7 @@ class TenkiSandboxProvider(WarmPoolLifecycleMixin[TenkiSandbox], SandboxProvider
         def _opt(name: str, default: Any = None) -> Any:
             return getattr(sandbox_config, name, default)
 
-        api_key = _opt("api_key")
+        api_key = resolve_api_key(_opt("api_key"))
         replicas = _opt("replicas")
         idle_timeout = _opt("idle_timeout")
         max_duration = _opt("max_duration")
