@@ -142,6 +142,7 @@ import {
   type ComposerDraft,
   writeComposerDraft,
 } from "@/core/threads/composer-draft";
+import type { SendMessageOptions } from "@/core/threads/hooks";
 import type { RunInputMode } from "@/core/threads/run-inputs";
 import {
   threadTokenUsageQueryKey,
@@ -290,14 +291,7 @@ function escapeXmlAttribute(value: string) {
     .replace(/>/g, "&gt;");
 }
 
-export type InputBoxSubmitOptions = {
-  attachmentUploads?: AttachmentUploadSession;
-  additionalKwargs?: Record<string, unknown>;
-  additionalInputMessages?: Message[];
-  /** Thread IDs attached through the conversation picker; sent as run context. */
-  conversationReferences?: string[];
-  onSent?: () => void;
-};
+export type InputBoxSubmitOptions = SendMessageOptions;
 
 function buildHiddenConversationQuoteMessage({
   contexts,
@@ -1755,6 +1749,8 @@ export function InputBox({
       };
       const submitOptions: InputBoxSubmitOptions = {
         attachmentUploads,
+        // Enter can precede the effect that updates the chat's run context.
+        resolvedSelection: pendingSelection,
         ...(Object.keys(additionalKwargs).length ? { additionalKwargs } : {}),
         ...(quotes.length
           ? {
@@ -1807,19 +1803,7 @@ export function InputBox({
           );
         },
       };
-      const submit = () => onSubmit?.(message, submitOptions);
-
-      // Enter can precede the effect that updates the run context.
-      if (pendingSelection) {
-        onContextChange?.(pendingSelection, { automatic: true });
-        return new Promise<void>((resolve, reject) => {
-          setTimeout(() => {
-            Promise.resolve(submit()).then(resolve).catch(reject);
-          }, 0);
-        });
-      }
-
-      return submit();
+      return onSubmit?.(message, submitOptions);
     },
     [
       textInput.value,
@@ -1827,7 +1811,6 @@ export function InputBox({
       draftKey,
       attachmentUploads,
       invalidateDraftSaveTimer,
-      onContextChange,
       onSubmit,
       projectAttachments,
       setProjectAttachments,
