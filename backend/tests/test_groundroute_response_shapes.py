@@ -1,11 +1,16 @@
-"""GroundRoute web_search/web_fetch must contain malformed HTTP-success payloads."""
+"""GroundRoute web_search/web_fetch response shapes and HTTP failure metadata."""
 
 import json
 import logging
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import httpx
 import pytest
+from langchain_core.messages import ToolMessage
+from langgraph.prebuilt.tool_node import ToolCallRequest
+
+from deerflow.agents.middlewares.tool_error_handling_middleware import ToolErrorHandlingMiddleware
 
 _LOGGER_NAME = "deerflow.community.groundroute.tools"
 _FORMAT_ERROR = "GroundRoute returned an unexpected response format"
@@ -27,30 +32,43 @@ def _invoker(monkeypatch, tool_name):
     """Patch the provider's httpx reference with a local MockTransport client factory."""
     from deerflow.community.groundroute import tools
 
-    config = SimpleNamespace(get_tool_config=lambda _: SimpleNamespace(model_extra={"api_key": "synthetic-test-key"}))
-    monkeypatch.setattr(tools, "get_app_config", lambda: config)
-    real_client = httpx.AsyncClient
+    tool = tools.web_search_tool if tool_name == "web_search" else tools.web_fetch_tool
+    monkeypatch.delenv("GROUNDROUTE_API_KEY", raising=False)
 
-    async def invoke(payload, *, status_code=200, url=_FETCH_URL, expected_requests=1):
+    async def invoke(payload, *, status_code=200, url=_FETCH_URL, expected_requests=1, tool_call=False, configured=True):
+        settings = {"api_key": "synthetic-test-key"} if configured else {}
+        config = Mock(return_value=SimpleNamespace(get_tool_config=lambda _: SimpleNamespace(model_extra=settings)))
+        monkeypatch.setattr(tools, "get_app_config", config)
         requests = []
+        clients = []
 
         def respond(request):
             requests.append(request)
+            if isinstance(payload, Exception):
+                raise payload
             return httpx.Response(status_code, content=json.dumps(payload).encode("utf-8"), headers={"Content-Type": "application/json"})
 
-        transport = httpx.MockTransport(respond)
-        monkeypatch.setattr(
-            tools,
-            "httpx",
-            SimpleNamespace(AsyncClient=lambda **kwargs: real_client(transport=transport, **kwargs), HTTPStatusError=httpx.HTTPStatusError),
-        )
-        if tool_name == "web_search":
-            result = await tools.web_search_tool.ainvoke({"query": _SEARCH_QUERY})
+        def async_client(**kwargs):
+            client = httpx.AsyncClient(transport=httpx.MockTransport(respond), **kwargs)
+            clients.append(client)
+            return client
+
+        monkeypatch.setattr(tools, "httpx", SimpleNamespace(AsyncClient=async_client, HTTPStatusError=httpx.HTTPStatusError))
+        args = {"query": _SEARCH_QUERY} if tool_name == "web_search" else {"url": url}
+        if tool_call:
+            call = {"type": "tool_call", "name": tool_name, "args": args, "id": "gr-call"}
+            request = ToolCallRequest(tool_call=call, tool=tool, state={}, runtime=None)
+            result = await ToolErrorHandlingMiddleware().awrap_tool_call(request, lambda req: tool.ainvoke(req.tool_call))
+            assert isinstance(result, ToolMessage)
+            assert (result.tool_call_id, result.name, result.status) == ("gr-call", tool_name, "success")
         else:
-            result = await tools.web_fetch_tool.ainvoke({"url": url})
-            for request in requests:
-                assert json.loads(request.content)["query"] == url
-        assert len(requests) == expected_requests
+            result = await tool.ainvoke(args)
+            assert isinstance(result, str)
+        assert len(requests) == len(clients) == expected_requests
+        assert all(client.is_closed for client in clients)
+        assert config.call_count == (1 if expected_requests or not configured else 0)
+        for request in requests:
+            assert json.loads(request.content)["query"] == (_SEARCH_QUERY if tool_name == "web_search" else url)
         return result
 
     return invoke
@@ -155,6 +173,9 @@ async def test_fetch_rejects_private_url_before_any_request(invoke_fetch, caplog
     marker = "private-fetch-marker"
     result = await invoke_fetch({"results": []}, url=f"https://127.0.0.1/{marker}", expected_requests=0)
     assert result.startswith("Error:")
+    message = await invoke_fetch(None, url=f"https://127.0.0.1/{marker}", expected_requests=0, tool_call=True)
+    assert message.content == result and message.artifact is None
+    assert message.additional_kwargs["deerflow_tool_meta"]["error_type"] == "unknown"
     assert marker not in result and marker not in caplog.text
 
 
@@ -188,3 +209,45 @@ async def test_search_http_error_keeps_existing_structured_response(invoke_searc
 
 async def test_fetch_http_error_keeps_existing_error_string(invoke_fetch):
     assert await invoke_fetch({"error": "synthetic-denial"}, status_code=402) == "Error: GroundRoute API error: HTTP 402"
+
+
+@pytest.mark.parametrize("tool_name", ["web_search", "web_fetch"])
+@pytest.mark.parametrize(("code", "category"), [(401, "auth"), (403, "auth"), (404, "not_found"), (429, "rate_limited"), (503, "transient"), (402, "unknown"), (302, "unknown")])
+async def test_http_failure_metadata(monkeypatch, tool_name, code, category, caplog):
+    invoke = _invoker(monkeypatch, tool_name)
+    payload = {"error": "provider-private-payload"}
+    direct = await invoke(payload, status_code=code)
+    error = f"GroundRoute API error: HTTP {code}"
+    if tool_name == "web_search":
+        assert json.loads(direct) == {"error": error, "query": _SEARCH_QUERY}
+    else:
+        assert direct == f"Error: {error}"
+
+    message = await invoke(payload, status_code=code, tool_call=True)
+    assert message.content == direct
+    meta = message.additional_kwargs["deerflow_tool_meta"]
+    assert (meta["status"], meta["source"], meta["error_type"]) == ("error", "tool_return", category)
+    assert message.artifact == ({"deerflow_http_response": {"status_code": code}} if code >= 400 else None)
+    _assert_no_payload_values_leaked(caplog)
+
+
+@pytest.mark.parametrize("tool_name", ["web_search", "web_fetch"])
+@pytest.mark.parametrize("payload", [{"results": []}, {"results": False}, httpx.ReadTimeout("HTTP 429"), {"results": [{"snippet": "HTTP 429"}]}])
+async def test_no_http_failure_from_text_or_missing_status(monkeypatch, tool_name, payload):
+    invoke = _invoker(monkeypatch, tool_name)
+    message = await invoke(payload, tool_call=True)
+    assert message.artifact is None
+    assert message.content == await invoke(payload)
+    meta = message.additional_kwargs["deerflow_tool_meta"]
+    if isinstance(payload, dict) and payload["results"]:
+        assert "HTTP 429" in message.content
+        assert (meta["status"], meta["error_type"]) == ("success", None)
+    else:
+        assert (meta["status"], meta["error_type"]) == ("error", "unknown")
+
+
+@pytest.mark.parametrize("tool_name", ["web_search", "web_fetch"])
+async def test_missing_key_has_no_http_status(monkeypatch, tool_name):
+    message = await _invoker(monkeypatch, tool_name)(None, configured=False, tool_call=True, expected_requests=0)
+    assert message.artifact is None
+    assert message.additional_kwargs["deerflow_tool_meta"]["error_type"] == "unknown"
