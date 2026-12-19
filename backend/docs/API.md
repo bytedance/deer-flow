@@ -1528,6 +1528,8 @@ Automatic Office/PDF-to-Markdown conversion is disabled by default. To enable
 host-side parsing in a trusted deployment, set
 `uploads.auto_convert_documents: true` in `config.yaml`. See
 [document conversion configuration](FILE_UPLOAD.md#支持的文档格式).
+The same setting gates formats converted by an extension that registers a
+document converter.
 
 ```http
 POST /api/threads/{thread_id}/uploads
