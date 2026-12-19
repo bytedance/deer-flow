@@ -31,8 +31,8 @@ _HANDLE_LENGTH = 8
 _SANDBOX_PATH_PREFIX = "/mnt/user-data/"
 _SANDBOX_PATH_PATTERN = re.compile(r"/mnt/user-data/\S+")
 
-# Delimiters a tool result may wrap a path in. A delimited span is one value, so a
-# filename inside it keeps its spaces; the bare token scan below keeps its
+# Delimiters a tool result may wrap a reference in. A delimited span is one value, so a
+# sandbox filename inside it keeps its spaces; the bare token scan below keeps its
 # whitespace boundary, because nothing tells it where such a name would end.
 _REF_QUOTE_DELIMITERS = {'"': '"', "'": "'", "`": "`", "“": "”", "‘": "’", "「": "」", "『": "』"}
 _REF_LINE_BOUNDARY_PATTERN = re.compile(r"[\r\n\v\f\x1c-\x1e\x85\u2028\u2029]")
@@ -211,9 +211,9 @@ def _is_referenceable_sandbox_path(raw: str) -> bool:
         return False
 
 
-def _remote_url_spans(text: str) -> list[tuple[int, int]]:
+def _remote_url_spans(text: str) -> list[tuple[int, int, str]]:
     """Find complete URL tokens without swallowing an adjacent quoted or Markdown reference."""
-    spans: list[tuple[int, int]] = []
+    spans: list[tuple[int, int, str]] = []
     cursor = 0
     context_cursor = 0
     label_depth = 0
@@ -258,7 +258,8 @@ def _remote_url_spans(text: str) -> list[tuple[int, int]]:
                             end = index
                             break
                         depth -= 1
-        spans.append((start, end))
+        # Even a malformed quoted URL masks embedded sandbox paths.
+        spans.append((start, end, kind))
         cursor = end
     return spans
 
@@ -269,11 +270,11 @@ def _detect_refs_in_text(text: str) -> list[dict[str, str]]:
     seen: set[str] = set()
     url_spans = _remote_url_spans(text)
     remaining_urls = iter(url_spans)
-    url_start, url_end = next(remaining_urls, (len(text), len(text)))
+    url_start, url_end, _ = next(remaining_urls, (len(text), len(text), _SPAN_BARE))
     cursor = 0
     while (start := text.find(_SANDBOX_PATH_PREFIX, cursor)) != -1:
         while url_end <= start:
-            url_start, url_end = next(remaining_urls, (len(text), len(text)))
+            url_start, url_end, _ = next(remaining_urls, (len(text), len(text), _SPAN_BARE))
         if url_start <= start < url_end:
             # A path inside a remote URL is not a separate sandbox reference,
             # including URLs that do not qualify as file artifacts themselves.
@@ -305,8 +306,12 @@ def _detect_refs_in_text(text: str) -> list[dict[str, str]]:
                 "display": _display_name_for_ref(raw),
             }
         )
-    for start, end in url_spans:
-        raw = _strip_ref_trailing_noise(text[start:end])
+    for start, end, kind in url_spans:
+        if kind == _SPAN_UNTERMINATED:
+            continue
+        raw = text[start:end]
+        if kind == _SPAN_BARE:
+            raw = _strip_ref_trailing_noise(raw)
         if raw in seen or not raw.startswith(_HTTP_URL_PREFIXES) or not _is_referenceable_url(raw):
             continue
         if not _REMOTE_FILE_EXTENSION_PATTERN.search(urlsplit(raw).path):
