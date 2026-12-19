@@ -114,6 +114,10 @@ _AUTHORITY_END_RE = re.compile(r"[/?#]")
 # read as a scheme-less proxy, even when a URL appears later in it.
 _SCHEME_PREFIX_RE = re.compile(r"[A-Za-z][A-Za-z0-9+.-]*://")
 
+# urllib.request's notion of a proxy scheme: anything up to the first colon that
+# is followed by a slash (``--index-url=http:`` counts).
+_STDLIB_PROXY_SCHEME_RE = re.compile(r"[^/:]+:(?=/)")
+
 
 def _carries_password(url: str) -> bool:
     """True when ``url`` parses with a password slot in its userinfo.
@@ -138,6 +142,26 @@ def _authorities(value: str):
         end = _AUTHORITY_END_RE.search(value, start + 3)
         yield "http://" + value[start + 3 : end.start() if end else len(value)]
         start = value.find("://", start + 3)
+
+
+def _stdlib_proxy_userinfo(value: str) -> str:
+    """Return the userinfo ``urllib.request`` reads from a proxy value.
+
+    Its proxy parser ends the authority at the first ``/`` *after* the first
+    ``@``, not at the first ``/``, and reads a value with no scheme as all
+    authority. So an ``@`` later in the value moves the userinfo boundary: in
+    ``https://a.example/x u:pw@proxy:3128`` it takes ``a.example/x u`` as the
+    user and ``pw`` as the password, and sends both to ``proxy:3128``.
+    """
+    scheme = _STDLIB_PROXY_SCHEME_RE.match(value)
+    rest = value[scheme.end() :] if scheme else value
+    if scheme and not rest.startswith("//"):
+        return ""  # rejected as a proxy
+    at = rest.find("@")
+    if at == -1:
+        return ""
+    end = rest.find("/", at) if scheme else -1
+    return (rest[:end] if end != -1 else rest).rpartition("@")[0]
 
 
 def is_blocked_env_value(value: str, *, name: str = "") -> bool:
@@ -170,7 +194,11 @@ def is_blocked_env_value(value: str, *, name: str = "") -> bool:
     which lists hosts) is also read with no scheme at all: common clients treat
     ``user:pw@proxy:3128`` as an HTTP proxy. Only there is a value that does not
     *start* with a scheme parsed as ``http://``, even when a URL appears later in
-    it (``user:pw@proxy:3128?u=https://x``). Elsewhere the same
+    it (``user:pw@proxy:3128?u=https://x``). A proxy value is also read the way
+    ``urllib.request`` reads it (see :func:`_stdlib_proxy_userinfo`), which
+    finds a password after a later ``@`` that the ``http://`` reading does not;
+    a proxy value with ``@`` in its path is scrubbed by that reading as well,
+    the fail-safe direction again. Elsewhere the same
     shape is a Windows path (``C:\\proj\\node_modules\\@types``), a ``mailto:``
     address, an image digest or a build coordinate, which nothing reads as a
     credential.
@@ -180,9 +208,12 @@ def is_blocked_env_value(value: str, *, name: str = "") -> bool:
     if any(_carries_password(url) for url in _authorities(value)):
         return True
     upper = name.upper()
-    if upper.endswith("_PROXY") and upper != "NO_PROXY" and not _SCHEME_PREFIX_RE.match(value.strip()):
-        return _carries_password("http://" + value.strip())
-    return False
+    if not upper.endswith("_PROXY") or upper == "NO_PROXY":
+        return False
+    stripped = value.strip()
+    if not _SCHEME_PREFIX_RE.match(stripped) and _carries_password("http://" + stripped):
+        return True
+    return ":" in unquote(_stdlib_proxy_userinfo(stripped))
 
 
 def build_sandbox_env(injected: dict[str, str] | None = None) -> dict[str, str]:

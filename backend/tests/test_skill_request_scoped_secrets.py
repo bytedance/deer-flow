@@ -612,6 +612,10 @@ class TestEnvPolicy:
             # A percent-encoded colon: clients unquote the userinfo and send user:pw.
             ("PIP_INDEX_URL", "https://user%3Aindex-pw@pypi.example/simple"),
             ("HTTPS_PROXY", "user%3Aproxy-pw@proxy.example:3128"),
+            # urllib.request ends the authority at the first / after the first @,
+            # so a later @ moves the userinfo boundary and it sends a password.
+            ("HTTPS_PROXY", "https://mirror.example/simple user:proxy-pw@proxy.example:3128"),
+            ("ALL_PROXY", "https://mirror.example/simple http://TOKEN@proxy.example:3128"),
             ("SOME_SERVICE_ENDPOINT", "http://user:pw@[::1"),  # unparsable userinfo URL: fail safe
             ("HTTPS_PROXY", "user:proxy-pw@proxy.example:3128"),  # curl treats a scheme-less proxy as http://
         ],
@@ -641,6 +645,8 @@ class TestEnvPolicy:
         assert is_blocked_env_value("https://user%3Apw@pypi.example/simple") is True  # encoded colon
         assert is_blocked_env_value("user:pw@proxy.example:3128?u=https://x", name="HTTPS_PROXY") is True
         assert is_blocked_env_value("user:pw@internal.example", name="NO_PROXY") is False  # lists hosts
+        assert is_blocked_env_value("http://proxy.example:3128", name="HTTPS_PROXY") is False
+        assert is_blocked_env_value("https://user@proxy.example:3128", name="HTTPS_PROXY") is False  # username only
 
     @pytest.mark.parametrize(
         "value",
