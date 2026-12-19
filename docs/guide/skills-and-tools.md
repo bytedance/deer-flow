@@ -633,6 +633,13 @@ with or without an API key. See
 [You.com source filters](../../backend/docs/CONFIGURATION.md#youcom-source-filters)
 for limits and empty results.
 
+Exa `web_search` also supports deployment-level `include_domains` and
+`exclude_domains` in `config.yaml`. Normalized domains are forwarded to Exa and
+enforced locally against returned URL hosts (including subdomains), with
+exclusion taking precedence. Model arguments and Exa `web_fetch` are unchanged.
+See [Exa source filters](../../backend/docs/CONFIGURATION.md#exa-source-filters)
+for validation and empty-result behavior.
+
 Serper web and image search can use another Serper-compatible provider through
 `SERPER_BASE_URL` and that provider's `SERPER_API_KEY`. Each tool can instead set
 its own `base_url` and `api_key` in `config.yaml`; each request reads them from

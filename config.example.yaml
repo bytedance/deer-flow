@@ -1109,6 +1109,8 @@ tools:
   #   max_results: 5
   #   search_type: auto  # Options: auto, neural, keyword
   #   contents_max_characters: 1000
+  #   # include_domains: [example.com]     # Optional domain filter forwarded to Exa and checked locally
+  #   # exclude_domains: [ads.example.com] # Exclusion wins, including for subdomains
   #   # api_key: $EXA_API_KEY
   #   # base_url: https://api.exa.ai  # Exa-compatible endpoint; overrides EXA_BASE_URL
 
