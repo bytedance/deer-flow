@@ -77,8 +77,10 @@ import {
 } from "./api";
 import {
   dedupeMessagesByIdentity,
+  groupCheckpointTaskResults,
   insertByTrustedSeq,
   isStaleTaskPlaceholder,
+  isUnmarkedTaskInput,
   isValidMessageSeq,
   MESSAGE_SEQ_KEY,
   mergeMessages,
@@ -1220,6 +1222,8 @@ export function restoreLocalTurnMessageOrder(
  */
 export function restoreReconnectedTurnMessageOrder(
   messages: Message[],
+  checkpoint = messages,
+  activeRunId?: string,
 ): Message[] {
   let humanIndex = -1;
   for (let index = messages.length - 1; index >= 0; index--) {
@@ -1232,6 +1236,31 @@ export function restoreReconnectedTurnMessageOrder(
   if (humanIndex <= 0) {
     return messages;
   }
+
+  // Steer is input within the running turn. Older snapshots may only
+  // identify it by the pending task slot immediately before that input.
+  // Check the original slot before history replaces it with a result.
+  const human = messages[humanIndex]!;
+  if (
+    human.additional_kwargs?.run_input_id ||
+    isUnmarkedTaskInput(
+      activeRunId,
+      messages[humanIndex - 2],
+      messages[humanIndex - 1],
+      human,
+    )
+  )
+    return messages;
+  if (
+    human.id &&
+    checkpoint.some(
+      (m, index) =>
+        m.type === "human" &&
+        m.id === human.id &&
+        checkpoint[index - 1]?.additional_kwargs?.subagent_pending === true,
+    )
+  )
+    return messages;
 
   // Only the segment since the previous visible human can belong to the
   // active turn; older turns are anchored by their own human message.
@@ -3967,6 +3996,7 @@ export function useThreadStream({
     }
   }, [persistedMessages, threadId]);
 
+  const streamingRunId = thread.isLoading ? knownActiveRunId : undefined;
   // The transient-bridge refs mutate in lockstep with stream/history updates
   // already captured by these deps, and resolveTransientHistoryBridge is
   // idempotent for entries canonical history has absorbed, so memoizing on the
@@ -4028,7 +4058,11 @@ export function useThreadStream({
       }
     }
     return localTurnAnchor === null
-      ? restoreReconnectedTurnMessageOrder(merged)
+      ? restoreReconnectedTurnMessageOrder(
+          merged,
+          renderMessages,
+          streamingRunId,
+        )
       : restoreLocalTurnMessageOrder(
           merged,
           localTurnAnchor.baselineIdentities,
@@ -4041,6 +4075,7 @@ export function useThreadStream({
     currentViewThreadId,
     previouslyRenderedOrder,
     renderMessages,
+    streamingRunId,
     threadId,
     transientHistoryOrder,
     visibleHistory,
@@ -4138,6 +4173,14 @@ export function useThreadStream({
     ],
   );
 
+  const displayMessages = useMemo(
+    () =>
+      hasMoreHistory
+        ? groupCheckpointTaskResults(mergedMessages, renderMessages)
+        : mergedMessages,
+    [hasMoreHistory, mergedMessages, renderMessages],
+  );
+
   // Merge history, live stream, and optimistic messages for display
   // History messages may overlap with thread.messages; thread.messages take precedence
   const mergedThread = {
@@ -4149,7 +4192,7 @@ export function useThreadStream({
         !completedRunIdsRef.current.has(knownActiveRunId)),
     stop: stopThread,
     values: hasVisibleStreamState ? thread.values : EMPTY_THREAD_VALUES,
-    messages: mergedMessages,
+    messages: displayMessages,
   } as typeof thread;
 
   return {

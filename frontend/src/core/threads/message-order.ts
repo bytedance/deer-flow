@@ -28,7 +28,9 @@
 import type { Message } from "@langchain/langgraph-sdk";
 
 import { getMessageRunId } from "../messages/run-duration";
-import { isHiddenFromUIMessage } from "../messages/utils";
+import { getToolCalls } from "../messages/tool-calls";
+import { indexToolResults } from "../messages/tool-result";
+import { hasSubagent, isHiddenFromUIMessage } from "../messages/utils";
 import { SKILL_USAGES_KEY } from "../skills/usage";
 import { parseSubtaskResult } from "../tasks/subtask-result";
 
@@ -70,9 +72,34 @@ export function trustedMessageSeq(message: Message): number | undefined {
   return isValidMessageSeq(seq) ? seq : undefined;
 }
 
-function taskRunId(message: Message): string | undefined {
+export function taskRunId(message: Message): string | undefined {
   const raw = getMessageRunId(message) ?? message.additional_kwargs?.run_id;
   return typeof raw === "string" && raw.length > 0 ? raw : undefined;
+}
+
+// If both the pending slot and Steer metadata are missing, only preserve
+// the adjacent live task when REST anchors its prompt to the active run.
+// This is display evidence only, never a run ID for fetching task steps.
+export function isUnmarkedTaskInput(
+  activeRunId: string | undefined,
+  prompt: Message | undefined,
+  dispatch: Message | undefined,
+  input: Message | undefined,
+): boolean {
+  return (
+    !!activeRunId &&
+    prompt?.type === "human" &&
+    getMessageRunId(prompt) === activeRunId &&
+    trustedMessageSeq(prompt) !== undefined &&
+    dispatch?.type === "ai" &&
+    !taskRunId(dispatch) &&
+    trustedMessageSeq(dispatch) === undefined &&
+    hasSubagent(dispatch) &&
+    input?.type === "human" &&
+    !input.additional_kwargs?.run_input_id &&
+    !taskRunId(input) &&
+    trustedMessageSeq(input) === undefined
+  );
 }
 
 // A checkpoint can retain the pending tool message even after the feed
@@ -96,6 +123,94 @@ export function isStaleTaskPlaceholder(
     resultRunId === candidateRunId &&
     parseSubtaskResult("", result.additional_kwargs).status !== "in_progress"
   );
+}
+
+/**
+ * A page may start with results interleaved with later calls, while only
+ * the checkpoint still has the dispatch and its pending slots. Project
+ * results into those slots for display without changing the seq ledger.
+ */
+export function groupCheckpointTaskResults(
+  merged: Message[],
+  checkpoint: Message[],
+): Message[] {
+  if (
+    !checkpoint.some(
+      (m) =>
+        m.additional_kwargs?.subagent_pending === true ||
+        m.additional_kwargs?.run_input_id,
+    )
+  ) {
+    return merged;
+  }
+  const byId = new Map(merged.map((m) => [m.id, m]));
+  const groups = new Map<Message, Message[]>();
+  const moved = new Set<Message>();
+  for (const [index, tools] of indexToolResults(checkpoint)) {
+    const source = checkpoint[index]!;
+    const dispatch = source.id && byId.get(source.id);
+    if (
+      !dispatch ||
+      dispatch.type !== "ai" ||
+      trustedMessageSeq(dispatch) !== undefined
+    )
+      continue;
+    let next = index + 1;
+    while (checkpoint[next]?.type === "tool") next++;
+    const input = checkpoint[next];
+    const steer = input?.type === "human" && input.id && byId.get(input.id);
+    if (
+      !input?.additional_kwargs?.run_input_id &&
+      !tools.some((slot) => slot.additional_kwargs?.subagent_pending === true)
+    )
+      continue;
+    const taskIds = new Set(
+      getToolCalls(dispatch)
+        .filter((call) => call.name === "task")
+        .map((call) => call.id),
+    );
+    const run = taskRunId(dispatch);
+    const results: Message[] = [];
+    for (const slot of tools) {
+      if (slot.type !== "tool" || !slot.id || !taskIds.has(slot.tool_call_id))
+        continue;
+      const result = byId.get(slot.id);
+      if (
+        !result ||
+        moved.has(result) ||
+        result.type !== "tool" ||
+        result.tool_call_id !== slot.tool_call_id
+      )
+        continue;
+      if (
+        slot.additional_kwargs?.subagent_pending === true &&
+        result.additional_kwargs?.subagent_pending !== true &&
+        !isStaleTaskPlaceholder(result, slot)
+      )
+        continue;
+      if (taskRunId(slot) && taskRunId(slot) !== taskRunId(result)) continue;
+      if (run && run !== taskRunId(result)) continue;
+      results.push(result);
+      moved.add(result);
+    }
+    if (!results.length) continue;
+    // The first result can arrive after Steer or next to an unrelated
+    // result reusing the call ID. End the exact checkpoint group at Steer.
+    const anchor =
+      steer && steer.type === "human" && !isHiddenFromUIMessage(steer)
+        ? steer
+        : dispatch;
+    groups.set(anchor, [dispatch, ...results]);
+    moved.add(dispatch);
+  }
+  if (!moved.size) return merged;
+  const display: Message[] = [];
+  for (const message of merged) {
+    const group = groups.get(message);
+    if (group) display.push(...group);
+    if (!moved.has(message)) display.push(message);
+  }
+  return display;
 }
 
 export function dedupeMessagesByIdentity(messages: Message[]): Message[] {

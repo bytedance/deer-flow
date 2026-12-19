@@ -23,7 +23,6 @@ import {
   collectRenderedSubtasks,
   getSubtaskKey,
   resolveRenderedSubtask,
-  findSubtaskResultMessage,
 } from "@/core/tasks/subtask-render";
 import type { Subtask } from "@/core/tasks/types";
 
@@ -80,7 +79,7 @@ function setup(history = false, { allowLive = true, rejoining = false } = {}) {
               ],
             },
           ],
-          () => !rejoining,
+          { isLoading: !rejoining },
           "Subtask failed",
           "Subtask",
         ),
@@ -120,7 +119,7 @@ function setup(history = false, { allowLive = true, rejoining = false } = {}) {
         threadId={history ? "thread-1" : undefined}
         runId={history && !ambiguous ? "run-1" : undefined}
         isLoading={!result && !rejoining}
-        fallbackTask={rendered.tasks.get(key)!}
+        fallbackTask={rendered.byGroup.get(0)!.get("task-1")!.task}
         resultMessage={result}
       />
     );
@@ -331,7 +330,16 @@ describe("SubtaskCard message synchronization", () => {
                     status: completed ? "completed" : "in_progress",
                     result: completed ? report : undefined,
                   }}
-                  resultMessage={findSubtaskResultMessage(group, "task-1")}
+                  resultMessage={
+                    collectRenderedSubtasks(
+                      [group],
+                      { isLoading: !completed },
+                      "failed",
+                      "Subtask",
+                    )
+                      .byGroup.get(0)
+                      ?.get("task-1")?.resultMessage
+                  }
                 />
               </SubtasksProvider>
             </I18nContext.Provider>

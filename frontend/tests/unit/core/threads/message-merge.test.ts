@@ -646,17 +646,15 @@ test("parallel results arriving after Steer stay with their calls across history
       additional_kwargs: { run_id: "run-1", subagent_pending: true },
     }),
   );
+  const steer: Message = {
+    type: "human",
+    id: "steer",
+    content: "Ask me first",
+  };
   const older = [
     { ...runMessage(12), content: invocation },
     ...pending.map((content, i) => ({ ...runMessage(14 + i), content })),
-    {
-      ...runMessage(17),
-      content: {
-        type: "human",
-        id: "steer",
-        content: "Ask me first",
-      } as Message,
-    },
+    { ...runMessage(17), content: steer },
   ];
   const newer = pending.map((message, i) => ({
     ...runMessage(19 + i),
@@ -679,15 +677,19 @@ test("parallel results arriving after Steer stay with their calls across history
     pending,
     [],
   );
-  const { tasks: running } = collectRenderedSubtasks(
-    getMessageGroups(active, { isCurrentTurnLoading: true }),
-    () => true,
-    "Failed",
-    "Task",
-  );
-  expect(
-    ids.map((id) => running.get(JSON.stringify(["invoke", id]))?.status),
-  ).toEqual(["completed", "in_progress", "in_progress"]);
+  function rendered(messages: Message[], loading: boolean) {
+    return collectRenderedSubtasks(
+      getMessageGroups(messages, { isCurrentTurnLoading: loading }),
+      { isLoading: loading, activeRunId: "run-1" },
+      "Failed",
+      "Task",
+    ).updates;
+  }
+  expect(rendered(active, true).map((task) => task.status)).toEqual([
+    "completed",
+    "in_progress",
+    "in_progress",
+  ]);
 
   const rows = flattenThreadHistoryPages([
     { data: newer, has_more: true, next_before_seq: 19 },
@@ -705,14 +707,10 @@ test("parallel results arriving after Steer stay with their calls across history
     expect(merged.map((m) => m.additional_kwargs?.deerflow_seq)).toEqual([
       12, 14, 15, 16, 17,
     ]);
-    const { tasks } = collectRenderedSubtasks(
-      getMessageGroups(merged),
-      () => false,
-      "Failed",
-      "Task",
-    );
+    const tasks = rendered(merged, false);
     ids.forEach((id, i) => {
-      expect(tasks.get(JSON.stringify(["invoke", id]))).toMatchObject({
+      expect(tasks[i]).toMatchObject({
+        id: JSON.stringify(["invoke", id]),
         status: "completed",
         usage: { totalTokens: 11 + i },
       });

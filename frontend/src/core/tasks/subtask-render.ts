@@ -4,6 +4,11 @@ import { getMessageRunId } from "@/core/messages/run-duration";
 import { getToolCalls } from "@/core/messages/tool-calls";
 
 import { extractTextFromMessage, type MessageGroup } from "../messages/utils";
+import {
+  isUnmarkedTaskInput,
+  taskRunId,
+  trustedMessageSeq,
+} from "../threads/message-order";
 
 import { resolveSubtaskDescription } from "./presentation";
 import { mergeSteps } from "./steps";
@@ -25,41 +30,20 @@ export function getSubtaskKey(
   return JSON.stringify([dispatchId, taskId]);
 }
 
+interface SubtaskCardData {
+  task: Subtask;
+  resultMessage?: Message;
+  awaitingHistory?: boolean;
+}
+
 export interface RenderedSubtasks {
   canUseLive: (taskId: string) => boolean;
   backfillRunId: (
     runId: string | undefined,
     taskId: string,
   ) => string | undefined;
-  tasks: Map<string, Subtask>;
-  updates: Array<Partial<Subtask> & { id: string }>;
-}
-
-/** Only this group's matching result after the task invocation supplies evidence. */
-export function findSubtaskResultMessage(
-  group: MessageGroup,
-  taskId: string,
-): Message | undefined {
-  if (group.type !== "assistant:subagent") return undefined;
-  let invoked = false;
-  for (const message of group.messages) {
-    if (
-      message.type === "ai" &&
-      getToolCalls(message).some(
-        (call) => call.name === "task" && call.id === taskId,
-      )
-    )
-      invoked = true;
-    if (
-      invoked &&
-      message.type === "tool" &&
-      (!message.name || message.name === "task") &&
-      message.additional_kwargs?.subagent_pending !== true &&
-      message.tool_call_id === taskId
-    )
-      return message;
-  }
-  return undefined;
+  byGroup: Map<number, Map<string, SubtaskCardData>>;
+  updates: Subtask[];
 }
 
 export function resolveRenderedSubtask(
@@ -100,24 +84,52 @@ export function resolveRenderedSubtask(
 
 export function collectRenderedSubtasks(
   groups: MessageGroup[],
-  isGroupLoading: (groupIndex: number) => boolean,
+  {
+    isLoading,
+    activeRunId,
+    hasMoreHistory,
+  }: { isLoading: boolean; activeRunId?: string; hasMoreHistory?: boolean },
   failedLabel: string,
   subtaskLabel: string,
 ): RenderedSubtasks {
-  const tasks = new Map<string, Subtask>();
+  const byGroup: RenderedSubtasks["byGroup"] = new Map();
   // SSE only identifies the call. Persisted steps also identify the run.
   const liveCounts = new Map<string, number>();
   const historyCounts = new Map<string, number>();
-  const updates: Array<Partial<Subtask> & { id: string }> = [];
+  const updates: Subtask[] = [];
 
   for (const [groupIndex, group] of groups.entries()) {
     if (group.type !== "assistant:subagent") {
       continue;
     }
 
-    const groupIsLoading = isGroupLoading(groupIndex);
+    const dispatch = group.messages[0];
+    if (!dispatch) continue;
+    const input = groups[groupIndex + 1]?.messages[0];
+    const steer =
+      input?.type === "human" && input.additional_kwargs?.run_input_id
+        ? input
+        : undefined;
+    // A reconnect can omit every pending slot. Use the adjacent Steer
+    // only when the dispatch and its tools have no run of their own.
+    const owner =
+      group.messages.map(taskRunId).find(Boolean) ??
+      (steer && taskRunId(steer));
+    const groupIsLoading =
+      isLoading &&
+      (groupIndex === groups.length - 1 ||
+        (!!activeRunId && owner === activeRunId) ||
+        (group.messages.length === 1 &&
+          isUnmarkedTaskInput(
+            activeRunId,
+            groups[groupIndex - 1]?.messages.at(-1),
+            dispatch,
+            input,
+          )));
+
     // getMessageGroups opens a separate group for every task dispatch.
-    const calls = new Map<string, string>();
+    const calls = new Map<string, SubtaskCardData>();
+    byGroup.set(groupIndex, calls);
 
     for (const message of group.messages) {
       if (message.type === "ai") {
@@ -128,7 +140,6 @@ export function collectRenderedSubtasks(
           }
           const taskId = toolCall.id;
           const key = getSubtaskKey(message.id, group.id, groupIndex, taskId);
-          calls.set(taskId, key);
           liveCounts.set(taskId, (liveCounts.get(taskId) ?? 0) + 1);
           const historyKey = JSON.stringify([runId, taskId]);
           historyCounts.set(
@@ -154,31 +165,50 @@ export function collectRenderedSubtasks(
             status,
             ...(status === "failed" ? { error: failedLabel } : {}),
           };
-          tasks.set(key, task);
-          updates.push(task);
+          calls.set(taskId, { task });
         }
         continue;
       }
 
-      if (message.type === "tool" && message.tool_call_id) {
-        if (message.additional_kwargs?.subagent_pending === true) continue;
-        const key = calls.get(message.tool_call_id);
-        if (!key || (message.name && message.name !== "task")) continue;
-        const update = {
-          id: key,
-          ...parseSubtaskResult(
-            extractTextFromMessage(message),
-            message.additional_kwargs,
-          ),
-        };
-        tasks.set(key, { ...tasks.get(key)!, ...update });
-        updates.push(update);
+      if (
+        message.type !== "tool" ||
+        (message.name && message.name !== "task") ||
+        message.additional_kwargs?.subagent_pending === true
+      )
+        continue;
+      const card = calls.get(message.tool_call_id);
+      if (!card) continue;
+      card.resultMessage = message;
+      card.task = {
+        ...card.task,
+        ...parseSubtaskResult(
+          extractTextFromMessage(message),
+          message.additional_kwargs,
+        ),
+      };
+    }
+
+    // A missing result may still be on an older page. Only publish a
+    // failure if the tool itself reported it.
+    const partialHistory =
+      hasMoreHistory &&
+      trustedMessageSeq(dispatch) === undefined &&
+      (!!steer ||
+        Array.from(calls.values()).some(
+          ({ resultMessage }) =>
+            resultMessage && trustedMessageSeq(resultMessage) !== undefined,
+        ));
+    for (const card of calls.values()) {
+      if (card.resultMessage || card.task.status !== "failed") {
+        updates.push(card.task);
+      } else if (partialHistory) {
+        card.awaitingHistory = true;
       }
     }
   }
 
   return {
-    tasks,
+    byGroup,
     updates,
     canUseLive: (taskId) => liveCounts.get(taskId) === 1,
     backfillRunId: (runId, taskId) =>

@@ -32,7 +32,11 @@ const messages = [
   },
 ];
 
-async function startSubtaskStream(page: Page, messages: unknown[]) {
+async function startSubtaskStream(
+  page: Page,
+  messages: unknown[],
+  history = messages,
+) {
   let response: ServerResponse | undefined;
   const send = (event: string, data: unknown) => {
     if (!response) throw new Error("The observer stream has not joined");
@@ -65,7 +69,11 @@ async function startSubtaskStream(page: Page, messages: unknown[]) {
   };
   mockLangGraphAPI(page, {
     threads: [
-      { thread_id: MOCK_THREAD_ID, title: "Subtask backfill", messages },
+      {
+        thread_id: MOCK_THREAD_ID,
+        title: "Subtask backfill",
+        messages: history,
+      },
     ],
   });
   await page.route(
@@ -237,3 +245,225 @@ test("refreshes steps after rejoining a run that reuses a task ID", async ({
     await stream.close();
   }
 });
+
+const steer = {
+  type: "human",
+  id: "steer",
+  content: "Change the report format",
+  additional_kwargs: { run_input_id: "input", run_id: MOCK_RUN_ID },
+};
+const nextCall = {
+  type: "ai",
+  id: "next",
+  content: "",
+  tool_calls: [{ name: "read_file", id: "read", args: { path: "report.md" } }],
+};
+
+function parallelTasks(ids: string[]) {
+  const dispatch = {
+    type: "ai",
+    id: "dispatch",
+    content: "",
+    tool_calls: ids.map((id) => ({
+      name: "task",
+      id,
+      args: { description: id, prompt: id },
+    })),
+  };
+  const pending = ids.map((id) => ({
+    type: "tool",
+    name: "task",
+    id: "result-" + id,
+    tool_call_id: id,
+    content: "Waiting for " + id,
+    additional_kwargs: { run_id: MOCK_RUN_ID, subagent_pending: true },
+  }));
+  return { dispatch, pending };
+}
+
+function historyPage(rows: unknown[], start: number) {
+  return {
+    data: rows.map((content, index) => ({
+      content,
+      seq: start + index,
+      run_id: MOCK_RUN_ID,
+      metadata: { caller: "lead_agent" },
+      created_at: "2026-01-01T00:00:00Z",
+    })),
+    has_more: start > 1,
+    next_before_seq: start > 1 ? start : null,
+  };
+}
+
+for (const [prefix, hasPending] of [
+  [0, true],
+  [1, true],
+  [2, true],
+  [0, false],
+  [1, false],
+] as const) {
+  test(`keeps a task running across Steer (REST rows ${prefix}, pending ${hasPending})`, async ({
+    page,
+  }) => {
+    const { dispatch, pending } = parallelTasks(["Spring essay"]);
+    // With one REST row the original prompt still identifies the active run,
+    // even if the next input lost its Steer marker.
+    const input = prefix === 1 ? { ...steer, additional_kwargs: {} } : steer;
+    const snapshot = [
+      messages[0],
+      dispatch,
+      ...(hasPending ? pending : []),
+      input,
+      nextCall,
+    ];
+    const stream = await startSubtaskStream(page, snapshot, []);
+    await page.route("**/messages/page*", (route) =>
+      route.fulfill({ json: historyPage(snapshot.slice(0, prefix), 1) }),
+    );
+    try {
+      await page.goto(`/workspace/chats/${MOCK_THREAD_ID}`);
+      await expect.poll(stream.joined).toBe(true);
+      await expect(page.getByText("report.md", { exact: true })).toBeVisible();
+      await expect(
+        page.getByRole("button", { name: /Spring essay/ }),
+      ).toContainText("Running subtask");
+      await expect(page.locator("body")).toContainText(
+        /Spring essay.*Running subtask.*Change the report format/s,
+      );
+      await expect(page.getByText("Waiting for Spring essay")).toHaveCount(0);
+    } finally {
+      await stream.close();
+    }
+  });
+}
+
+for (const layout of [
+  "consecutive",
+  "interleaved",
+  "partial checkpoint",
+  "no slots",
+  "steps first",
+  "second first",
+  "reused ID",
+  "paged Steer",
+]) {
+  test(`keeps results across Steer between history pages (${layout})`, async ({
+    page,
+  }) => {
+    const ids = ["Spring essay", "Summer essay", "Autumn essay"];
+    const { dispatch, pending } = parallelTasks(ids);
+    const older = [messages[0], dispatch, ...pending, steer];
+    const slots =
+      layout === "no slots"
+        ? []
+        : layout === "partial checkpoint"
+          ? pending.slice(0, 1)
+          : pending;
+    const results = pending.map((slot) => ({
+      ...slot,
+      content: "Finished " + slot.tool_call_id,
+      additional_kwargs: {
+        subagent_status: "completed",
+        subagent_token_usage: {
+          input_tokens: 90,
+          output_tokens: 10,
+          total_tokens: 100,
+        },
+      },
+    }));
+    const steps = [
+      nextCall,
+      ...Array.from({ length: 46 }, (_, i) => ({
+        ...nextCall,
+        id: "pad-" + i,
+        tool_calls: [
+          { name: "read_file", id: "read-" + i, args: { path: "file-" + i } },
+        ],
+      })),
+    ];
+    let latest: unknown[] = [results[0], ...steps, ...results.slice(1)];
+    if (layout === "consecutive") latest = [...results, ...steps];
+    if (layout === "steps first") latest = [...steps, ...results];
+    if (layout === "second first")
+      latest = [results[1], ...steps, results[0], results[2]];
+    if (layout === "paged Steer") {
+      older.pop();
+      latest = [steer, nextCall, ...steps.slice(2), ...results];
+    }
+    if (layout === "reused ID") {
+      // The other dispatch is still on the older page. Its result is
+      // adjacent to Spring's but must not overwrite Summer's own result.
+      const other = parallelTasks(["Other task"]).dispatch;
+      other.tool_calls[0]!.id = ids[1]!;
+      older.push({ ...other, id: "other" });
+      const failure = {
+        ...pending[1],
+        id: "other-result",
+        additional_kwargs: {
+          subagent_status: "failed",
+          subagent_error: "Other error",
+        },
+      };
+      latest = [
+        results[0],
+        failure,
+        nextCall,
+        ...steps.slice(2),
+        ...results.slice(1),
+      ];
+    }
+    const errors: string[] = [];
+    page.on("pageerror", (error) => errors.push(error.message));
+    mockLangGraphAPI(page, {
+      threads: [
+        {
+          thread_id: MOCK_THREAD_ID,
+          title: "Parallel tasks",
+          // The original prompt appears only once the older page is rendered.
+          messages: [dispatch, ...slots, steer, nextCall],
+        },
+      ],
+    });
+    let checkpoint: Route | undefined;
+    let previous: Route | undefined;
+    await page.route("**/history", (route) => {
+      checkpoint = route;
+    });
+    await page.route("**/messages/page*", async (route) => {
+      if (route.request().url().includes("before_seq=")) previous = route;
+      else await route.fulfill({ json: historyPage(latest, older.length + 1) });
+    });
+    await page.goto(`/workspace/chats/${MOCK_THREAD_ID}`);
+    await expect(page.getByText("file-45", { exact: true })).toBeVisible();
+    await expect.poll(() => !!checkpoint).toBe(true);
+    await checkpoint!.fallback();
+    const completedBeforeSteer =
+      /Spring essay.*Subtask completed.*Summer essay.*Subtask completed.*Autumn essay.*Subtask completed.*Change the report format/s;
+    await expect.poll(() => !!previous).toBe(true);
+    const body = page.locator("body");
+    if (layout === "partial checkpoint" || layout === "no slots") {
+      await expect(body).toContainText(
+        layout === "partial checkpoint"
+          ? /Spring essay.*Subtask completed.*Summer essay.*Loading\.\.\..*Autumn essay.*Loading\.\.\..*Change the report format/s
+          : /Spring essay.*Loading\.\.\..*Summer essay.*Loading\.\.\..*Autumn essay.*Loading\.\.\..*Change the report format/s,
+      );
+      await expect(page.getByText("Subtask failed")).toHaveCount(0);
+      await expect(page.getByRole("button", { name: /essay/ })).toHaveCount(
+        slots.length,
+      );
+    } else {
+      await expect(body).toContainText(completedBeforeSteer);
+    }
+    await previous!.fulfill({ json: historyPage(older, 1) });
+    await expect(
+      page.getByText("Continue the research", { exact: true }),
+    ).toBeVisible();
+    await expect(body).toContainText(completedBeforeSteer);
+    if (layout === "reused ID") {
+      await expect(
+        page.getByRole("button", { name: /Other task/ }),
+      ).toContainText("Subtask failed");
+    }
+    expect(errors).toEqual([]);
+  });
+}

@@ -12,6 +12,7 @@ import {
 } from "@/core/threads/hooks";
 import {
   dedupeMessagesByIdentity,
+  groupCheckpointTaskResults,
   insertByTrustedSeq,
   MESSAGE_SEQ_KEY,
   mergeMessages as mergeMessagesFromModule,
@@ -75,6 +76,45 @@ function idsOf(messages: Message[]): (string | undefined)[] {
   return messages.map((message) => message.id);
 }
 
+test("only matching checkpoint slots can display a result on a live dispatch", () => {
+  const dispatch = msg("dispatch", "ai", "", undefined, {
+    tool_calls: [{ name: "task", id: "call_0", args: {} }],
+  });
+  const pending = withKwargs(
+    msg("result", "tool", "", undefined, { tool_call_id: "call_0" }),
+    { run_id: "r", subagent_pending: true },
+  );
+  const result = withKwargs(
+    msg("result", "tool", "done", 19, { tool_call_id: "call_0" }),
+    { run_id: "r", subagent_status: "completed" },
+  );
+  const steer = msg("steer", "human", "Change format");
+  const merged = [dispatch, steer, result];
+  const checkpoint = [dispatch, pending, steer];
+  expect(groupCheckpointTaskResults(merged, checkpoint)).toEqual([
+    dispatch,
+    result,
+    steer,
+  ]);
+  expect(merged).toEqual([dispatch, steer, result]);
+  expect(trustedMessageSeq(result)).toBe(19);
+  for (const mismatch of [
+    { ...pending, id: "other" },
+    withKwargs(pending, { run_id: "different" }),
+    { ...pending, tool_call_id: "other" },
+  ]) {
+    expect(
+      groupCheckpointTaskResults(merged, [dispatch, mismatch, steer]),
+    ).toBe(merged);
+  }
+  const anchored = [withKwargs(dispatch, { deerflow_seq: 12 }), steer, result];
+  expect(groupCheckpointTaskResults(anchored, checkpoint)).toBe(anchored);
+});
+
+function taskResult(seq?: number) {
+  return msg("result", "tool", "", seq, { name: "task", tool_call_id: "call" });
+}
+
 test("a pending checkpoint copy cannot replace the same Run's completed task result", () => {
   const completed = withKwargs(
     {
@@ -105,10 +145,7 @@ test("a pending checkpoint copy cannot replace the same Run's completed task res
 });
 
 test("a matching terminal task wins when both copies lack a run ID", () => {
-  const task = msg("result", "tool", "", 14, {
-    name: "task",
-    tool_call_id: "call",
-  });
+  const task = taskResult(14);
   const terminal = withKwargs(task, { subagent_status: "completed" });
   const pending = withKwargs(task, { subagent_pending: true });
   expect(dedupeMessagesByIdentity([terminal, pending])).toEqual([terminal]);
@@ -118,10 +155,7 @@ test("a matching terminal task wins when both copies lack a run ID", () => {
 });
 
 test("a stale live placeholder cannot replace a terminal result from the same run", () => {
-  const task = msg("result", "tool", "", 14, {
-    name: "task",
-    tool_call_id: "call",
-  });
+  const task = taskResult(14);
   const pending = withKwargs(task, { run_id: "run-1", subagent_pending: true });
   for (const status of [
     "completed",
@@ -144,10 +178,7 @@ test("a stale live placeholder cannot replace a terminal result from the same ru
 });
 
 test("partial history refresh cannot revert an anchored task to pending", () => {
-  const task = msg("result", "tool", "", undefined, {
-    name: "task",
-    tool_call_id: "call",
-  });
+  const task = taskResult();
   const pending = row("run", 14, withKwargs(task, { subagent_pending: true }));
   const completed = row(
     "run",
