@@ -1146,6 +1146,8 @@ export const zhCN: Translations = {
     viewItems: "查看条目",
     hideItems: "收起条目",
     itemsFailed: "无法加载批处理条目",
+    moreItemsFailed: "无法加载更多批处理条目",
+    refreshFailed: "无法刷新批处理条目",
     progress: (completed, total) => `${completed}/${total} 已结束`,
     limits: (live, running) => `存活 ${live} · 运行 ${running}`,
     status: {

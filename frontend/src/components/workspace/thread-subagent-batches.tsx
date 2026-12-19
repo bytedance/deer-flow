@@ -12,7 +12,7 @@ import {
   LoaderCircleIcon,
   RotateCcwIcon,
 } from "lucide-react";
-import { useMemo, useState } from "react";
+import { useMemo, useRef, useState } from "react";
 
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -290,6 +290,24 @@ function BatchItems({
     polling: workerRunning,
   });
   const retry = useRetrySubagentBatchItem(threadId, batch.id);
+  const nextPageInFlight = useRef(false);
+  // A batch refresh can replace the page request before its promise settles.
+  const [loadingMore, setLoadingMore] = useState(false);
+  const pagePending = loadingMore || query.isFetchingNextPage;
+
+  async function loadNextPage() {
+    // A second click can arrive before the query observer disables the button.
+    if (nextPageInFlight.current) return;
+    nextPageInFlight.current = true;
+    setLoadingMore(true);
+    try {
+      await query.fetchNextPage();
+    } finally {
+      nextPageInFlight.current = false;
+      setLoadingMore(false);
+    }
+  }
+
   if (query.isLoading) {
     return (
       <div className="text-muted-foreground mt-3 border-t pt-3 text-xs">
@@ -297,9 +315,9 @@ function BatchItems({
       </div>
     );
   }
-  if (query.isError) {
+  if (query.isError && !query.data) {
     return (
-      <div className="text-destructive mt-3 border-t pt-3 text-xs">
+      <div role="alert" className="text-destructive mt-3 border-t pt-3 text-xs">
         {t.subagentBatches.itemsFailed}: {query.error.message}
       </div>
     );
@@ -318,18 +336,24 @@ function BatchItems({
           onRetry={() => retry.mutate(item.id)}
         />
       ))}
+      {query.isError && query.fetchStatus === "idle" && (
+        <p role="alert" className="text-destructive text-sm">
+          {query.isFetchNextPageError
+            ? t.subagentBatches.moreItemsFailed
+            : t.subagentBatches.refreshFailed}
+          : {query.error.message}
+        </p>
+      )}
       {query.hasNextPage && (
         <Button
           type="button"
           size="sm"
           variant="outline"
           className="w-full"
-          disabled={query.isFetchingNextPage}
-          onClick={() => void query.fetchNextPage()}
+          disabled={pagePending}
+          onClick={() => void loadNextPage()}
         >
-          {query.isFetchingNextPage && (
-            <LoaderCircleIcon className="animate-spin" />
-          )}
+          {pagePending && <LoaderCircleIcon className="animate-spin" />}
           {t.common.loadMore}
         </Button>
       )}
