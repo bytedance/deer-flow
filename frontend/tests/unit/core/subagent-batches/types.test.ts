@@ -3,6 +3,7 @@ import { describe, expect, it } from "@rstest/core";
 import {
   completedSubagentBatchItems,
   isActiveSubagentBatch,
+  summarizeBatchChecks,
   subagentBatchProgress,
   type SubagentBatch,
 } from "@/core/subagent-batches/types";
@@ -29,6 +30,44 @@ const BATCH: SubagentBatch = {
   updated_at: "2026-08-24T00:01:00Z",
   completed_at: null,
 };
+
+describe("batch item acceptance checks", () => {
+  it("counts only matching checks with explicit boolean outcomes", () => {
+    expect(
+      summarizeBatchChecks({
+        acceptance_criteria: ["a", "b", "c", "d", "e", "f", "g", "h"],
+        acceptance_verdict: {
+          leaves: [
+            { criterion: "a", checked: true, holds: true },
+            { criterion: "b", checked: true, holds: false },
+            { criterion: "c", checked: "true", holds: true },
+            { criterion: "d", checked: true },
+            { criterion: "other", checked: true, holds: true },
+            { criterion: "f", checked: false, holds: true },
+            null,
+          ],
+          all_hold: true,
+        },
+      }),
+    ).toEqual({ passed: 1, failed: 1, unverified: 6 });
+  });
+
+  it("distinguishes no criteria from malformed verdicts", () => {
+    expect(summarizeBatchChecks({ acceptance_criteria: [] })).toBe("none");
+    expect(
+      summarizeBatchChecks({
+        acceptance_criteria: ["a"],
+        acceptance_verdict: { leaves: "not an array" },
+      }),
+    ).toEqual({ passed: 0, failed: 0, unverified: 1 });
+    expect(
+      summarizeBatchChecks({
+        acceptance_criteria: ["a"],
+        acceptance_verdict: { leaves: [{}, {}] },
+      }),
+    ).toBe("unavailable");
+  });
+});
 
 describe("subagent batch progress", () => {
   it("keeps a completed batch observable while its requested follow-up is pending", () => {

@@ -1016,6 +1016,12 @@ export interface Translations {
     evidence: string;
     noEvidence: string;
     acceptance: string;
+    subagentReport: string;
+    acceptanceChecks: string;
+    checksHint: string;
+    noChecks: string;
+    checksUnavailable: string;
+    checkCounts: (passed: number, failed: number, unverified: number) => string;
     noReport: string;
     loadResultFailed: string;
     truncated: string;
