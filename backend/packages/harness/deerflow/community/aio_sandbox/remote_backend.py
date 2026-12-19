@@ -31,7 +31,6 @@ from urllib.parse import unquote, urlsplit
 import httpx
 import requests
 
-from deerflow.community.provider_credentials import REDACTION_MARKER
 from deerflow.config.paths import sandbox_data_thread_id
 from deerflow.constants import DEFAULT_SKILLS_CONTAINER_PATH
 from deerflow.integrations.lark_cli import (
@@ -42,6 +41,7 @@ from deerflow.integrations.lark_cli import (
 from deerflow.runtime.user_context import get_effective_user_id
 from deerflow.sandbox.exceptions import SandboxRecoveryDeferredError
 from deerflow.skills.storage import user_should_see_legacy_skills
+from deerflow.utils.provider_credentials import REDACTION_MARKER
 
 from .backend import InstanceProbe, SandboxBackend, SandboxCreationError, compare_generation, probe_endpoint
 from .sandbox_info import SandboxInfo
