@@ -1,9 +1,96 @@
 # Agent Tasks paired experiments
 
-Run the [benchmark commands](../scripts/benchmark/agent_tasks/README.md) from backend.
-The [offline coverage matrix](../scripts/benchmark/agent_tasks/docs/regression.zh-CN.md) links the behaviors to the owning tests.
+Use Agent Tasks v0.1 to compare one change to a configuration setting,
+request context, public Skill body or Harness source file set. Run the same
+tasks on control and treatment, inspect what the Gateway actually did, then
+compare pass rates and cost on matched trials. A scripted model makes the
+public examples repeatable without API keys. They demonstrate mechanisms,
+execution and delivery. They give no estimate of live model quality.
 
-Configuration experiments still use `declared_lever` and two `arms`.
+## First run
+
+From the repository root, use Python 3.12, Git and uv. Initial dependency
+installation may need the package registry. Both commands below use the
+local Gateway and a synthetic model. No running web stack, Docker, provider
+credentials or PostgreSQL service is needed for them. The first command
+uses the ordinary runner. The second explicitly enables test observers.
+
+```sh
+cd backend
+uv sync --locked --group dev --extra postgres
+ARCHIVE=$(mktemp -d)
+PYTHONPATH=. uv run --offline python -m scripts.benchmark.agent_tasks pipeline smoke --batch smoke --archive "$ARCHIVE"
+PYTHONPATH=.:tests uv run --offline python -m support.agent_tasks_offline pipeline compaction-observation --batch smoke --archive "$ARCHIVE"
+printf '%s\n' "$ARCHIVE/index.md"
+```
+
+Open the printed index and follow each report link. Expect one valid pair
+for delivery and two for compaction. In the latter report, look for one
+compaction in each `compaction-single` trial and the marker
+`active_user_requirements` changing from 0 to 1. The `compaction-none`
+trials should have zero compactions and `no_events_confirmed`. A missing
+record cannot establish zero. Check the valid and cost pair counts before
+reading a delta. A blocked or unscorable trial removes both sides of its
+pair. Start with [CI and report interpretation](#read-a-result-and-use-it-in-ci)
+for automation.
+
+## Pick a public experiment
+
+Run subsequent commands from `backend/`. Use the two command forms above,
+replacing the experiment name. All eight examples are scripted. A pair is
+one task and repetition with a valid trial on each arm. The last column
+counts passing trials on each arm under the shipped scripts.
+
+| Experiment | Entry point | Additional prerequisites | Valid pairs | Control / treatment |
+| --- | --- | --- | ---: | ---: |
+| `smoke` | ordinary | none | 1 | 1 / 1 |
+| [compaction-observation](#compaction-observation) | test observers | none | 2 | 2 / 2 |
+| [context-budget-calibration](#context-budget-boundary) | test observers | clean Harness at HEAD | 1 | 1 / 1 |
+| [context-budget-boundary](#context-budget-boundary) | test observers | same HEAD and verified calibration | 3 | 2 / 3 |
+| [system-prompt-stability](#system-prompt-stability) | test observers | clean Harness at HEAD | 2 | 0 / 2 |
+| [data-dictionary-guidance](#compare-the-body-of-a-public-skill) | ordinary | two local Skill commits | 2 | 2 / 2 |
+| [data-dictionary-sql](#shared-agent-environment) | ordinary | both commits, Docker and images | 2 | 2 / 2 |
+| [data-dictionary-sql-small](#shared-agent-environment) | ordinary | same, smaller container | 2 | 2 / 2 |
+
+The source comparisons deliberately restore an earlier behavior on control.
+A failing control at the expected checkpoint shows that the task can expose
+that behavior. The [CLI reference](../scripts/benchmark/agent_tasks/README.md)
+and [offline coverage matrix](../scripts/benchmark/agent_tasks/docs/regression.zh-CN.md)
+list the contracts and regression tests.
+
+## Compare one context switch
+
+Start from a shipped example or use a private YAML file. The following
+switch changes the subagent policy and available tools. The scripted task
+uses the same CSV inputs in each arm and exercises delivery. Inspect the
+assembly changes to confirm that the switch took effect. To measure
+delegation, choose a task that requires a subagent and checks the call.
+
+```sh
+CASE=$(mktemp -d)
+cat > "$CASE/context-toggle.yaml" <<'YAML'
+name: context-toggle
+declared_lever: context.subagent_enabled
+model: {name: scripted, display_name: Scripted, model: scripted, use: "scripts.benchmark.agent_tasks.scripted_model:ScriptedChatModel"}
+trials: 1
+tasks: [deliver-csv-summary]
+arms:
+  control: {context: {subagent_enabled: false}}
+  treatment: {context: {subagent_enabled: true}}
+YAML
+PYTHONPATH=. uv run --offline python -m scripts.benchmark.agent_tasks pipeline "$CASE/context-toggle.yaml" --batch smoke --archive "$CASE/archive"
+```
+
+For a setting in the application configuration, use a nested `config` patch
+on each arm and its path as the lever, as in
+[smoke.yaml](../scripts/benchmark/agent_tasks/experiments/smoke.yaml).
+For a middleware code change, use [source patches](#trusted-local-source-comparisons).
+To add a scenario, define the initial files, turns, trigger, negative
+control, required observations and checks in [a task](../scripts/benchmark/agent_tasks/README.md#add-a-task).
+The task judges outcomes independently of arm names. The experiment and
+its CI policy specify which cross-arm difference to expect.
+
+Configuration experiments use `declared_lever` and two `arms`.
 The plan records comparison version 2, the changed paths and the exact sequence of
 task, arm and repetition. Odd repetitions start with control. Even ones start
 with treatment. A plan needs the assembly fingerprint for each arm of each task.
@@ -69,8 +156,15 @@ needs evidence from the trial and an appropriate check.
 
 The [data dictionary example](../scripts/benchmark/agent_tasks/experiments/data-dictionary-guidance.yaml)
 uses the two commits on either side of [#9194](https://github.com/bytedance/deer-flow/pull/9194).
-Both Git objects must already be available locally. Plan reads trusted blobs
+Both Git objects must already be available locally. Check the two commits
+before running any data-dictionary example. A shallow checkout can lack them.
+Fetch the required upstream history during setup. Plan reads trusted blobs
 directly without a checkout, network fetch or working-tree fallback.
+
+```sh
+git cat-file -e '56c5587d97642e2adecab7acf131454703cdf5c1^{commit}'
+git cat-file -e '460ff9870b84d72bc22dcb0e7c239617b27a6444^{commit}'
+```
 
 ```yaml
 intervention:
@@ -103,7 +197,8 @@ Availability alone does not show that a skill was invoked.
 Run this offline example from `backend/` with a fresh archive directory.
 
 ```sh
-PYTHONPATH=. uv run python -m scripts.benchmark.agent_tasks pipeline data-dictionary-guidance --batch smoke --archive "$ARCHIVE"
+ARCHIVE=$(mktemp -d)
+PYTHONPATH=. uv run --offline python -m scripts.benchmark.agent_tasks pipeline data-dictionary-guidance --batch smoke --archive "$ARCHIVE"
 ```
 
 The [revenue task](../scripts/benchmark/agent_tasks/tasks/revenue-definition/task.yaml)
@@ -124,8 +219,12 @@ for both arms using `environment: {profile: data-analysis-v1}`. The default
 `local-files-v1` provides file tools. The `data-dictionary-sql` and
 `data-dictionary-sql-small` experiments run the same SQL task on isolated
 AIO Docker with 2 CPUs and 4 GiB or 1 CPU and 2 GiB, respectively.
-Plan resolves the profile from the registry and freezes its settings and
-image IDs. Offline grading uses the archived record.
+Follow the [image setup and SQL commands](../scripts/benchmark/agent_tasks/docs/environments.zh-CN.md#复现-9194).
+Image preparation can need registry access. Trials use the resolved local
+images with isolated networking. Grade checks the query template without
+executing submitted SQL. It accepts `100`, `100.0` or `100.00` as the
+divisor and verifies the two exported rows separately. Plan freezes the
+profile and image IDs for offline grading.
 
 A task declares its `sandbox` and optional `requires` list. For example,
 `revenue-sql` requires `python.duckdb` and `python.openpyxl`. Plan checks every task against the
@@ -212,6 +311,8 @@ fixture only for that invocation and refuses live execution. Grade and
 Report use the ordinary offline entry point, without the fixture.
 
 ```sh
+EXPERIMENT=compaction-observation
+NEW_DIR=$(mktemp -d)
 PYTHONPATH=.:tests uv run python -m support.agent_tasks_offline plan "$EXPERIMENT" --out "$NEW_DIR/preview"
 PYTHONPATH=.:tests uv run python -m support.agent_tasks_offline run "$EXPERIMENT" --out "$NEW_DIR/run"
 PYTHONPATH=. uv run python -m scripts.benchmark.agent_tasks grade "$NEW_DIR/run"
@@ -285,6 +386,7 @@ from langchain 1.3.14. The treatment arm sets null, which selects the built-in
 template. A test compares both template hashes with the installed packages.
 
 ```sh
+NEW_DIR=$(mktemp -d)
 PYTHONPATH=.:tests uv run --offline python -m support.agent_tasks_offline pipeline compaction-observation --batch smoke --archive "$NEW_DIR"
 ```
 
@@ -481,6 +583,7 @@ the following command validates the selected tasks, freezes one plan, runs
 it once, grades the recorded trials and publishes a report.
 
 ```sh
+ARCHIVE=$(mktemp -d)
 PYTHONPATH=. uv run python -m scripts.benchmark.agent_tasks pipeline smoke --batch smoke --archive "$ARCHIVE" --json
 ```
 

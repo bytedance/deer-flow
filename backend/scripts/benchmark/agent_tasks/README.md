@@ -1,34 +1,36 @@
 # Agent task evals
 
-This benchmark runs the lead agent end to end on small tasks and checks what it
-delivered. Its purpose is a controlled comparison: the same tasks run under two
-configurations that differ in one harness lever, and the report shows whether
-the pass rate and the token cost changed.
+This benchmark runs matched tasks through the real Gateway, including its
+journal and middleware. Compare one configuration or context setting,
+two versions of one public Skill body, or a reviewed Harness patch. Inspect
+delivery, stored state and declared observations alongside paired success
+rates, token use and elapsed time. The public examples use scripted model
+responses and synthetic inputs.
 
-Every trial goes through the real Gateway app, so the run journal, the run event
-store and the full middleware chain take part. Only the model can be replaced:
-the scripted model makes the whole pipeline run offline for tests.
+Start with the [v0.1 A/B guide](../../../docs/AGENT_TASKS.md) for setup, a
+context example, all eight experiments and the no-provider CI job.
 
 ## Concepts
 
-- A **task** is the exam question: a prompt, seed files, the checks that grade
-  the result, and the scenario it needs. It does not know which variants will be
-  compared. Tasks live in `tasks/<id>/`.
-- An **experiment** is one comparison: the lever it declares, a config patch for
-  the `control` arm and one for the `treatment` arm, the tasks, the repetitions
-  and the model. Experiments live in `experiments/<name>.yaml`.
-- A **trial** is one `(task, arm, repetition)`.
+- A **task** defines the input, turns, checks and evidence for one scenario.
+  It lives in `tasks/<id>/` and judges both arms by the same rules.
+- An **experiment** selects the change, shared environment, tasks, model and
+  repetitions. The examples live in `experiments/<name>.yaml`.
+- A **trial** runs one task on one arm for one repetition. A **pair** compares
+  control and treatment for that same task and repetition. If either trial
+  is blocked or unscorable, both leave the comparison.
 
 ## Run
 
 From `backend/`:
 
 ```bash
+OUT=$(mktemp -d)
 PYTHONPATH=. uv run python -m scripts.benchmark.agent_tasks validate-tasks
 PYTHONPATH=. uv run python -m scripts.benchmark.agent_tasks plan smoke
-PYTHONPATH=. uv run python -m scripts.benchmark.agent_tasks run smoke --out /tmp/agent-tasks-smoke
-PYTHONPATH=. uv run python -m scripts.benchmark.agent_tasks grade /tmp/agent-tasks-smoke
-PYTHONPATH=. uv run python -m scripts.benchmark.agent_tasks report /tmp/agent-tasks-smoke
+PYTHONPATH=. uv run python -m scripts.benchmark.agent_tasks run smoke --out "$OUT/smoke"
+PYTHONPATH=. uv run python -m scripts.benchmark.agent_tasks grade "$OUT/smoke"
+PYTHONPATH=. uv run python -m scripts.benchmark.agent_tasks report "$OUT/smoke"
 make test-benchmark
 ```
 
@@ -331,7 +333,7 @@ digests.
 | Stage | What it does | Calls a model |
 | --- | --- | --- |
 | `validate-tasks` | Runs each task's checks over its `reference/` and `positive/` trees, which must pass, and its `negative/` trees, which must fail the checks they name; every check must be named by at least one negative tree; reports a seed file the Gateway would not store | no |
-| `plan` | Refuses a patch that sets a setting the runner owns, a seed file the Gateway would not store and a script that cannot be played; assembles both arms as a run would, records what each arm built, and refuses when the arms differ outside the declared lever or assemble to the same agent; with `--out`, stages the tasks and scripts | no |
+| `plan` | Refuses a patch that sets a setting the runner owns, a seed file the Gateway would not store and a script that cannot be played; previews each arm and checks the differences under the selected intervention policy. Configuration requires distinct assemblies. A source experiment may have equal assemblies if its verified source trees differ. With `--out`, stages the tasks and scripts | no |
 | `run` | Plans, then runs the trials one at a time, each in its own process with its own home, config and database; checks that the Gateway stored each seed file as it was staged and that each trial ran the agent `plan` assembled; collects the evidence and seals it | yes |
 | `grade` | Checks each trial's seal, then triage, checks and metrics from the evidence alone, with the staged copy of the task; a trial whose seal does not hold or whose evidence cannot be read is left out, and the others are graded | no |
 | `report` | Pairs the arms by task and repetition, as the plan lists them, counts the grades that still name the plan and the seal, and compares them | no |
@@ -366,6 +368,13 @@ gets the Gateway's default of 100 graph steps, which a real model spends in
 about six calls.
 
 ## Reading a report
+
+For a planned run, `report.md` shows the declared values, changed assembly
+paths, included pairs, failed checks and selected numeric observations.
+Follow the trial and grade links to inspect the underlying private files.
+See [CI policy and fields](../../../docs/AGENT_TASKS.md#read-a-result-and-use-it-in-ci)
+for the machine-readable `trial_checks` rows and verification of a specific
+version. A successful stage can still leave zero valid pairs.
 
 `report <dir>` writes `report.json` and `report.md` into the output directory
 and prints a one-screen summary on stdout. Progress goes to stderr: in a
@@ -553,6 +562,13 @@ test.
 
 ## Add a task
 
+Choose the checks and evidence that answer the experiment question. Use
+`precondition: true` for a check whose failure means a planned scenario
+was missed. The grader marks it `eval_error` with `scenario_missed`.
+Use an ordinary check for a behavior that should count as a failure. A check
+can name numeric and boolean observations in `report_fields`, using dotted
+paths within its `fields`. Missing readings are reported as `n/a`.
+
 ```
 tasks/<id>/
   task.yaml          prompt, checks, budget (see spec.py)
@@ -574,9 +590,10 @@ raising. It compares an identifier as it is written, without trimming, and a
 number in plain decimal digits: `1_0` and a padded value are wrong. A value
 that the seed data gives exactly is compared exactly, so `1400` and `1400.0`
 pass and `1400.0000000005` does not. A byte order mark is encoding and not
-content. Give every task at least a wrong value, a malformed file and a missing
-file among its negative cases, name every check in at least one of them, and
-put a right answer in an unusual form under `positive/`. Run `validate-tasks`,
+content. Cover each check in at least one negative case. For deliveries,
+include wrong, malformed and missing files. For observation tasks include
+wrong behavior with valid evidence and a missed scenario where relevant.
+Put valid alternatives under `positive/`. Run `validate-tasks`,
 which also reports a file under `seed/` that is not uploaded and a seed file
 whose name the Gateway would not store. Label synthetic data as synthetic. To
 run a task with the scripted model, add `scripted/<id>.yaml`. A script step can
@@ -584,7 +601,15 @@ also fail the way a provider does; `runtime/scripted_model.py` lists the forms.
 
 ## Add an experiment
 
-Name the lever, patch it in both arms and nowhere else. A lever is a path of
+Choose one intervention. A [Skill comparison](../../../docs/AGENT_TASKS.md#compare-the-body-of-a-public-skill)
+changes the body of one public `SKILL.md` with identical supporting files.
+A [source comparison](../../../docs/AGENT_TASKS.md#trusted-local-source-comparisons)
+uses a local baseline and one patch per arm, with null selecting the
+unchanged tree. YAML `subject.harness.revision: HEAD` resolves to a full
+commit before planning. In both modes the frozen fingerprints still bind
+each trial to its own preview.
+
+For configuration or context, name the lever and patch that path in the two arms. A lever is a path of
 keys, so write a nested setting as nested keys; `plan` refuses a top-level key
 that `config.yaml` does not have. `plan` shows the resulting difference between
 the assembled agents in `descriptor_diff`; read it before a paid run. The
@@ -659,7 +684,8 @@ them for both arms. For `system-prompt-stability` (PR 9171), the control arm
 applies the reverse of `71d6e30ca` and the treatment runs the fixed harness.
 `system-stable-tool-result` covers an ordinary tool result and a retried call,
 and `system-stable-first-durable` covers a tool result that creates the
-thread's first durable field. Each check needs a non-empty system digest and
+thread's first durable field. The matching tool call and successful receipt
+must share an invocation ID in state and in the observed follow-up request. Each check needs a non-empty system digest and
 every contract counted once before it compares digests, and a scenario check
 reports a run that missed its case. The lead always binds tools, so requests
 without tools are left to the component tests of PR 9171. An offline pass
@@ -676,9 +702,9 @@ signature remains unverified.
 - The three original artifact deliveries use synthetic inputs and may
   saturate. Source comparisons target specific regressions. The context
   budget cases run two turns through the Gateway.
-- The scripted model plays only the lead agent. The suite checks subagent
-  usage with DeerFlow's collector and journal classes. It does not run a
-  subagent through the Gateway.
+- The scripted model plays the lead and can supply a synthetic summary.
+  Subagent accounting is covered through the collector and journal.
+  A scripted delivery with subagents enabled does not demonstrate delegation.
 - No experiment can add an MCP server, an extension or a tool class other than
   the file tools, because the runner owns those settings. A lever whose effect
   depends on MCP tools, such as tool search, changes only a policy entry of the
@@ -689,8 +715,9 @@ signature remains unverified.
   only between repetitions. With a provider that caches prompts the arm that
   runs first pays for the cold cache, so an odd number of repetitions leaves
   the arms' costs slightly uneven.
-- The system prompt carries the current date, so the two arms of a pair that
-  runs across midnight differ in it.
+- The system prompt normally carries the current date. The paired
+  [budget fixtures](../../../docs/AGENT_TASKS.md#context-budget-boundary) pin
+  the date in both source trees. Other runs may cross midnight.
 - The runner owns the settings that build a model outside `models:`. Any other
   setting that names a class to load runs that class's code, and the runner
   does not check what it does.
@@ -705,12 +732,9 @@ signature remains unverified.
   who edits the evidence, its seal and the plan together.
 - A token total cannot be shown to be complete: a subagent or middleware call
   without usage is invisible in the run record the Gateway serves over HTTP.
-- The provider-failure triage is tested on failures the scripted model raises
-  through the real Gateway. The live runs so far, 40 trials on one provider
-  and one model, met no provider failure, so no real provider's error has
-  passed through it. The provider's prompt cache was cold only for the very
-  first of those trials, before the table of cache hits by position existed,
-  so that table has not yet shown a cold first arm.
+- Provider-failure triage is exercised through the real Gateway with
+  scripted faults. Live provider behavior and prompt-cache savings require
+  their own measurements.
 - A config must not reference a variable named like one of the runner's own
   control variables (`AGENT_TASKS_*`): the trial process would read the host's
   value as an instruction to the runner.

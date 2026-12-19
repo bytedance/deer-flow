@@ -39,21 +39,45 @@ versions: {python.duckdb: "1.5.2", python.openpyxl: "3.1.5", python.et_xmlfile: 
 
 ## 复现 #9194
 
-从 `backend/` 运行。使用本地 Unix socket 连接 Docker Engine 28 或以上版本，允许 Docker Desktop 共享归档所在目录。准备好两个 Git 提交 `56c5587d97642e2adecab7acf131454703cdf5c1` 和 `460ff9870b84d72bc22dcb0e7c239617b27a6444`。预装依赖不需要模型密钥。以下命令在准备镜像时需要访问镜像仓库和 PyPI。
+从 `backend/` 运行。三个案例共用 [#9194](../experiments/data-dictionary-guidance.yaml) 的两个 Skill 提交。首次准备可能需要获取完整 Git 历史，执行和重评不会自动下载代码。先确认当前仓库已经包含两个提交对象。
+
+```bash
+git cat-file -e '56c5587d97642e2adecab7acf131454703cdf5c1^{commit}'
+git cat-file -e '460ff9870b84d72bc22dcb0e7c239617b27a6444^{commit}'
+ARCHIVE=$(mktemp -d)
+PYTHONPATH=. uv run --offline python -m scripts.benchmark.agent_tasks pipeline data-dictionary-guidance --batch smoke --archive "$ARCHIVE"
+```
+
+`data-dictionary-guidance` 只走文件工具，核验交付与答案。两个 SQL 实验还实际执行挂载的 Skill 脚本，分别验证标准和小规格环境下的隔离与交付。每个实验内部固定资源，只改变 Skill 正文。三次实验各有 2 对，脚本预期两组均通过 2 次。不能把两个独立实验间的耗时差解释成 Skill 的效果。
+
+**首次准备镜像**　使用 Docker Engine 28 或以上版本的本地 Unix socket，并允许 Docker Desktop 共享临时目录。已有镜像时可直接执行下一段的检查。缺少镜像时，以下命令会访问镜像仓库和 PyPI。
 
 ```bash
 env_dir=scripts/benchmark/agent_tasks/environments/data-analysis-v1
 proxy=$(awk '$1 == "proxy_image:" {print $2}' "$env_dir/profile.yaml")
 docker pull "$proxy"
 docker build -t deerflow-bench-data-analysis:v1 "$env_dir"
-PYTHONPATH=. uv run python -m scripts.benchmark.agent_tasks pipeline data-dictionary-sql --batch smoke --archive bench-9194.local/sql
+```
+
+**离线执行**　先确认两个本地镜像可用。执行预检还会核对模块版本和实际能力，缺失时先修复环境。已安装 Python 依赖、预置镜像和 Git 对象的机器无需模型密钥。
+
+```bash
+env_dir=scripts/benchmark/agent_tasks/environments/data-analysis-v1
+proxy=$(awk '$1 == "proxy_image:" {print $2}' "$env_dir/profile.yaml")
+docker version --format '{{.Server.Version}}'
+docker image inspect --format '{{.Id}}' deerflow-bench-data-analysis:v1 "$proxy"
+SQL_ARCHIVE=$(mktemp -d)
+PYTHONPATH=. uv run --offline python -m scripts.benchmark.agent_tasks pipeline data-dictionary-sql --batch smoke --archive "$SQL_ARCHIVE"
+PYTHONPATH=. uv run --offline python -m scripts.benchmark.agent_tasks pipeline data-dictionary-sql-small --batch smoke --archive "$SQL_ARCHIVE"
 ```
 
 如需断网构建，先缓存基础镜像和代理镜像。将 Dockerfile、requirements.lock 及与锁文件哈希匹配的 CPython 3.10 Linux wheel 一起放入单独的临时构建目录，再运行 `docker build --network none`。只有镜像构建阶段使用安装包。运行时使用预检解析的本地镜像 ID。
 
 运行 `pipeline` 会追加设计、试验、评分、报告和阶段事件。打开归档中的 `index.md` 查看各阶段。报告按冻结记录列出资源限制、能力和固定版本，旧记录只显示已有信息。部分失败时保留原证据，后续步骤若被跳过，可在归档上单独追加 grade 和 report。重新执行需要新的设计 ID。
 
-实验使用合成订单。脚本读取各自的 `SKILL.md`，执行挂载的 `scripts/analyze.py` 检查表结构，读取字典，写出 SQL 并由 DuckDB 导出 JSON。脚本在第一次 Shell 调用时独占创建临时目录，第二次要求能看到该目录和非空的表结构记录。校验两个文件的实际交付、查询模板和两笔净收入，分别为 192 元、144 元，合计 336 元。两组的工具调用和 SQL 由脚本指定，分数只说明运行路径和产物是否满足预期。脚本上报的 token 是模拟计数。
+实验使用合成订单。脚本读取各自的 `SKILL.md`，执行挂载的 `scripts/analyze.py` 检查表结构，读取字典，写出 SQL 并由 DuckDB 导出 JSON。脚本在第一次 Shell 调用时独占创建临时目录，第二次要求能看到该目录和非空的表结构记录。校验两个文件的实际交付、查询模板和两笔净收入，分别为 192 元、144 元，合计 336 元。评分时只比对模板与导出的行，接受除数 `100`、`100.0` 和 `100.00`，不会在宿主执行提交的 SQL。错误列、过滤条件或金额应判失败。两组的工具调用和 SQL 由脚本指定，分数只说明执行路径和产物是否满足预期。脚本上报的 token 是模拟计数。
+
+**判读环境问题**　缺少 Git 对象、无法连接 Docker 或缺少镜像可能在 Plan 就停止。若已产生试验，检查对应的 `environment.json`，核对 `isolation_verified`、`cleanup.status` 和 `cleanup.recovered`。清理失败或使用错误环境的试验不能计入正常比较，保留归档诊断后再开始新设计。
 
 ## 生命周期和证据
 

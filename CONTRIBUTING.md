@@ -401,6 +401,11 @@ cd frontend
 make test-e2e
 ```
 
+For changes to the Harness, middleware or agent configuration, see the
+[Agent Tasks A/B guide](backend/docs/AGENT_TASKS.md). It includes a
+no-key quickstart, a context switch example, evidence checks and the
+scripted CI policy.
+
 If a host-configured uv package mirror blocks dependencies while running the
 config upgrade tests, run `make test-config-version` from the repository root.
 That command uses public PyPI for this suite and its subprocesses without
