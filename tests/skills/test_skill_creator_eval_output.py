@@ -88,6 +88,54 @@ def test_missing_claude_cli_fails_eval(monkeypatch, tmp_path):
     assert not list((tmp_path / ".claude/commands").glob("*.md"))
 
 
+@pytest.mark.skipif(os.name == "nt", reason="The evaluator currently uses POSIX select on subprocess pipes")
+def test_mid_run_io_error_is_not_a_launch_failure(evaluator, monkeypatch, tmp_path):
+    real_popen = subprocess.Popen
+
+    def failing_read(fd, n):
+        raise OSError(28, "No space left on device")
+
+    def completed_child(cmd, **kwargs):
+        child = real_popen([sys.executable, "-c", "import sys; sys.stdout.write('x')"], **kwargs)
+        child.wait(timeout=5)
+        # Arm the failure only after spawn: Popen itself reads its error
+        # pipe with os.read, and that read must stay a launch-path read.
+        monkeypatch.setattr(evaluator.os, "read", failing_read)
+        return child
+
+    monkeypatch.setattr(evaluator.subprocess, "Popen", completed_child)
+    # A mid-run IO error must not be reclassified as a launch failure:
+    # run_eval scores it as a failed query instead of aborting the eval.
+    with pytest.raises(OSError) as excinfo:
+        evaluator.run_single_query("query", "example", "description", 5, str(tmp_path))
+    assert not isinstance(excinfo.value, evaluator.EvalLaunchError)
+
+
+def test_run_loop_main_reports_launch_failure_cleanly(monkeypatch, tmp_path, capsys):
+    monkeypatch.syspath_prepend(str(SKILL_ROOT))
+    import scripts.run_loop as loop
+
+    skill_dir = tmp_path / "skill"
+    skill_dir.mkdir()
+    (skill_dir / "SKILL.md").write_text("---\nname: example\ndescription: test skill\n---\n\nBody.\n", encoding="utf-8")
+    eval_set = tmp_path / "eval.json"
+    eval_set.write_text(json.dumps([{"query": "q", "should_trigger": False}]), encoding="utf-8")
+
+    def launch_failure(**kwargs):
+        raise loop.EvalLaunchError("Failed to start the evaluator worker: missing")
+
+    monkeypatch.setattr(loop, "run_loop", launch_failure)
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["run_loop", "--eval-set", str(eval_set), "--skill-path", str(skill_dir), "--model", "test", "--report", "none"],
+    )
+    with pytest.raises(SystemExit) as excinfo:
+        loop.main()
+    assert excinfo.value.code == 1
+    assert "Error: Failed to start the evaluator worker: missing" in capsys.readouterr().err
+
+
 def test_evaluator_import_preserves_bytecode_setting(monkeypatch, tmp_path):
     isolated = tmp_path / "skill"
     shutil.copytree(SKILL_ROOT, isolated, ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
