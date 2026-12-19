@@ -192,12 +192,12 @@ export function collectRenderedSubtasks(
     // failure if the tool itself reported it.
     const partialHistory =
       hasMoreHistory &&
-      trustedMessageSeq(dispatch) === undefined &&
       (!!steer ||
-        Array.from(calls.values()).some(
-          ({ resultMessage }) =>
-            resultMessage && trustedMessageSeq(resultMessage) !== undefined,
-        ));
+        (trustedMessageSeq(dispatch) === undefined &&
+          Array.from(calls.values()).some(
+            ({ resultMessage }) =>
+              resultMessage && trustedMessageSeq(resultMessage) !== undefined,
+          )));
     for (const card of calls.values()) {
       if (card.resultMessage || card.task.status !== "failed") {
         updates.push(card.task);

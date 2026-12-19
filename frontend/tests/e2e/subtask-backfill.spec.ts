@@ -341,6 +341,7 @@ for (const layout of [
   "consecutive",
   "interleaved",
   "partial checkpoint",
+  "sequenced partial checkpoint",
   "no slots",
   "steps first",
   "second first",
@@ -353,12 +354,17 @@ for (const layout of [
     const ids = ["Spring essay", "Summer essay", "Autumn essay"];
     const { dispatch, pending } = parallelTasks(ids);
     const older = [messages[0], dispatch, ...pending, steer];
+    const sequenced = layout === "sequenced partial checkpoint";
+    const partialCheckpoint = sequenced || layout === "partial checkpoint";
     const slots =
       layout === "no slots"
         ? []
-        : layout === "partial checkpoint"
+        : partialCheckpoint
           ? pending.slice(0, 1)
           : pending;
+    const checkpointDispatch = sequenced
+      ? { ...dispatch, additional_kwargs: { deerflow_seq: 2 } }
+      : dispatch;
     const results = pending.map((slot) => ({
       ...slot,
       content: "Finished " + slot.tool_call_id,
@@ -420,7 +426,7 @@ for (const layout of [
           thread_id: MOCK_THREAD_ID,
           title: "Parallel tasks",
           // The original prompt appears only once the older page is rendered.
-          messages: [dispatch, ...slots, steer, nextCall],
+          messages: [checkpointDispatch, ...slots, steer, nextCall],
         },
       ],
     });
@@ -441,9 +447,9 @@ for (const layout of [
       /Spring essay.*Subtask completed.*Summer essay.*Subtask completed.*Autumn essay.*Subtask completed.*Change the report format/s;
     await expect.poll(() => !!previous).toBe(true);
     const body = page.locator("body");
-    if (layout === "partial checkpoint" || layout === "no slots") {
+    if (partialCheckpoint || layout === "no slots") {
       await expect(body).toContainText(
-        layout === "partial checkpoint"
+        partialCheckpoint
           ? /Spring essay.*Subtask completed.*Summer essay.*Loading\.\.\..*Autumn essay.*Loading\.\.\..*Change the report format/s
           : /Spring essay.*Loading\.\.\..*Summer essay.*Loading\.\.\..*Autumn essay.*Loading\.\.\..*Change the report format/s,
       );
