@@ -43,6 +43,7 @@ ENV_TEMPLATE_PLACEHOLDERS = frozenset(
         "your-byteplus-agentplan-api-key",
         "your-byteplus-secret-access-key",
         "your-claude-code-oauth-token",
+        "your-cloro-api-key",
         "your-deepseek-api-key",
         "your-dingtalk-client-id",
         "your-dingtalk-client-secret",
