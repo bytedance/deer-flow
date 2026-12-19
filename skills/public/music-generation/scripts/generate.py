@@ -33,10 +33,15 @@ def generate_music(prompt_file: str, output_file: str) -> str:
     with open(prompt_file, "r", encoding="utf-8") as f:
         spec = json.load(f)
 
-    prompt = (spec.get("prompt") or "").strip()
+    prompt = spec.get("prompt", "")
+    if not isinstance(prompt, str):
+        raise TypeError("`prompt` must be a string")
+    prompt = prompt.strip()
     if not prompt:
         raise ValueError("`prompt` is required in the music spec")
-    lyrics = spec.get("lyrics") or None  # treat empty string the same as absent
+    lyrics = spec.get("lyrics")
+    if lyrics is not None and not isinstance(lyrics, str):
+        raise TypeError("`lyrics` must be a string")
     is_instrumental = spec.get("is_instrumental", False)
     if not isinstance(is_instrumental, bool):
         raise TypeError("`is_instrumental` must be a JSON boolean (true or false)")
