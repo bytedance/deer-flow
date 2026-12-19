@@ -54,6 +54,25 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
+_WINDOWS_MAX_PATH = 260
+_IS_WINDOWS = os.name == "nt"
+
+
+def _windows_path_length(path: os.PathLike[str] | str) -> int:
+    """Return the number of UTF-16 code units in a Windows path."""
+    return len(os.fspath(path).encode("utf-16-le")) // 2
+
+
+def _validate_windows_upload_path(uploads_dir: Path, filename: str) -> None:
+    """Reject upload destinations that exceed the legacy Windows path limit."""
+    if not _IS_WINDOWS:
+        return
+
+    destination = uploads_dir / filename
+    # MAX_PATH includes the terminating NUL, leaving at most 259 path units.
+    if _windows_path_length(destination) >= _WINDOWS_MAX_PATH:
+        raise HTTPException(status_code=400, detail="Upload destination exceeds the Windows MAX_PATH limit")
+
 
 def _close_fd(fd: int | None) -> None:
     """Close a conversion-source descriptor, tolerating an already-closed one."""
@@ -294,6 +313,7 @@ class ThreadUploadIngestionService:
         except ValueError as exc:
             raise UnsafeFilenameError(str(exc)) from exc
         safe_filename = uploads.claim_unique_filename(original_filename, self._seen_filenames)
+        _validate_windows_upload_path(self._uploads_dir, safe_filename)
 
         file_size = 0
         upload_temp = None
@@ -318,6 +338,7 @@ class ThreadUploadIngestionService:
                     break
                 except FileExistsError:
                     safe_filename = uploads.claim_unique_filename(safe_filename, self._seen_filenames)
+                    _validate_windows_upload_path(self._uploads_dir, safe_filename)
             self._written_paths.append(path)
             if convert_source_fd is not None:
                 deferred_staged_path = upload_temp.temp_path
