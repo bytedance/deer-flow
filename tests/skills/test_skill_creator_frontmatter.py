@@ -8,6 +8,7 @@ import sys
 from pathlib import Path
 
 import pytest
+import yaml
 
 SKILL_ROOT = Path(__file__).resolve().parents[2] / "skills/public/skill-creator"
 
@@ -121,3 +122,49 @@ def test_cli_reports_invalid_frontmatter_without_traceback(tmp_path, command, me
     assert result.stderr.startswith("Error: ")
     assert "Traceback" not in result.stderr
     assert result.stdout == ""
+
+
+# The runtime loader (backend/packages/harness/deerflow/skills/frontmatter.py)
+# rejects duplicate keys, so the scripts must not accept a skill it refuses.
+@pytest.mark.parametrize(
+    ("frontmatter", "duplicate"),
+    [
+        ("name: example\ndescription: Old summary.\ndescription: New summary.", "description"),
+        ("name: example\ndescription: text\nmetadata:\n  owner: a\n  owner: b", "owner"),
+        ("name: example\ndescription: text\nmetadata:\n  a: &a {x: 1}\n  b: &b {y: 2}\n  m:\n    <<: *a\n    <<: *b", "<<"),
+        ("name: example\ndescription: text\nmetadata:\n  m:\n    <<: {owner: a, owner: b}", "owner"),
+    ],
+    ids=["top-level", "nested", "merge-key", "merge-source"],
+)
+def test_scripts_reject_duplicate_frontmatter_keys(tmp_path, frontmatter, duplicate):
+    (tmp_path / "SKILL.md").write_text("---\n" + frontmatter + "\n---\n# Body\n", encoding="utf-8")
+    valid, message = load_script("quick_validate").validate_skill(tmp_path)
+    assert valid is False
+    assert f"found duplicate key '{duplicate}'" in message
+    with pytest.raises(ValueError, match=f"found duplicate key '{duplicate}'"):
+        load_script("utils").parse_skill_md(tmp_path)
+
+
+def test_scripts_reject_recursive_merge_without_traceback(tmp_path):
+    (tmp_path / "SKILL.md").write_text("---\nname: example\ndescription: text\nmetadata:\n  p: &p\n    <<: *p\n---\n", encoding="utf-8")
+    valid, message = load_script("quick_validate").validate_skill(tmp_path)
+    assert valid is False
+    assert "found recursive merge reference" in message
+    with pytest.raises(ValueError, match="found recursive merge reference"):
+        load_script("utils").parse_skill_md(tmp_path)
+
+
+def test_scripts_keep_merge_key_overrides(tmp_path):
+    metadata = "metadata:\n  base: &base\n    owner: team\n  inherited:\n    <<: &profile\n      <<: *base\n      owner: local\n  reuse: *profile\n  =: equals"
+    (tmp_path / "SKILL.md").write_text("---\nname: example\ndescription: text\n" + metadata + "\n---\n", encoding="utf-8")
+    assert load_script("quick_validate").validate_skill(tmp_path)[0]
+    assert load_script("utils").parse_skill_md(tmp_path)[:2] == ("example", "text")
+    # Merge expansion must still yield the values, not only a document that parses.
+    for name in ("quick_validate", "utils"):
+        loaded = yaml.load(  # noqa: S506 - SafeLoader subclass
+            "\n".join(metadata.splitlines()), Loader=load_script(name).UniqueKeySafeLoader
+        )["metadata"]
+        assert loaded["inherited"]["owner"] == "local"  # explicit key overrides merged `owner: team`
+        assert loaded["reuse"]["owner"] == "local"
+        assert loaded["base"]["owner"] == "team"
+        assert loaded["="] == "equals"
