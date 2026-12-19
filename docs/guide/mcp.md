@@ -84,6 +84,8 @@ downloading a partial transcript. Public demos export their bundled messages.
 
 Capability Center groups plugins by office collaboration, documents and knowledge, search and research, business and data, and development and operations. The directory includes setup references alongside existing MCP configurations and Lark. Recommended integrations and built-in support do not imply an installed or verified connection; the Installed filter shows configured MCP entries and installed Lark only.
 
+For [Baizhi Cloud Browser (CapyBrowser)](https://capybrowser.app.baizhi.cloud/docs/installation.md), open **Capability Center → Plugins**, search for **Baizhi Cloud Browser**, and add its HTTP MCP URL `https://capybrowser.app.baizhi.cloud/mcp` in your personal connection. Enter only `Bearer <your API Key>` in the Authorization password field; DeerFlow supplies the `Authorization` header name. This connection manages cloud browser Sessions; page navigation, clicks, and input require a separate CDP client. Check pricing before starting a Session and explicitly end it when the task is done. Adding the directory entry or disconnecting the MCP client does not stop a Session.
+
 Personal MCP connections configured in the web interface are persisted per user.
 Personal MCP HTTP/SSE connections admitted under the public-network policy load TLS trust off the Gateway event loop, while retaining public-address checks, certificate verification and per-origin connection isolation.
 Unexpected failures when changing deployment or personal MCP configuration return fixed error messages; exception details stay in server logs.
