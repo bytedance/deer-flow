@@ -966,21 +966,30 @@ class TestTitleMiddlewareCoreLogic:
         assert middleware._should_generate_title(state, allow_partial_exchange=True) is True
         assert middleware._generate_title_result(state, allow_partial_exchange=True) == {"title": "请帮我写测试"}
 
-    def test_generate_title_async_strips_think_tags_in_response(self, monkeypatch):
-        """Async title generation strips <think> blocks from the model response."""
-        _set_test_title_config(max_chars=50, model_name="title-model")
-        middleware = TitleMiddleware()
-        model = MagicMock()
-        model.ainvoke = AsyncMock(return_value=AIMessage(content="<think>用户想研究贵阳。</think>贵阳发展研究"))
-        monkeypatch.setattr(title_middleware_module, "create_chat_model", MagicMock(return_value=model))
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("answer", "response", "expected"),
+        [
+            ("好的", "<think>用户想研究贵阳。</think>贵阳发展研究", "贵阳发展研究"),
+            ("好的", "<THINK>unfinished", "请帮我研究贵阳近5年发展情况"),
+            ("<think>unfinished", None, "请帮我研究贵阳近5年发展情况"),
+            ("    <think>unfinished", None, "请帮我研究贵阳近5年发展情况"),
+            ("好的", "\t<think>unfinished", "请帮我研究贵阳近5年发展情况"),
+            ("<think>r</think>  ", None, "请帮我研究贵阳近5年发展情况"),
+            ("好的", "<think>r</think>  ", "请帮我研究贵阳近5年发展情况"),
+            ("好的", "    <think>done</think>Useful title", "Useful title"),
+            ("Example:\n    <think>literal", "XML example", "XML example"),
+            ("好的", "Using <think> in XML", "Using <think> in XML"),
+        ],
+    )
+    async def test_generate_title_async_strips_think_tags_in_response(self, monkeypatch, answer, response, expected):
+        middleware = TitleMiddleware(title_config=TitleConfig(model_name="title-model"))
+        title_model = AsyncMock(return_value=AIMessage(content=response or "Unexpected title"))
+        monkeypatch.setattr(title_middleware_module, "create_chat_model", lambda **_: SimpleNamespace(ainvoke=title_model))
+        state = {"messages": [HumanMessage(content="请帮我研究贵阳近5年发展情况"), AIMessage(content=answer)]}
 
-        state = {
-            "messages": [
-                HumanMessage(content="请帮我研究贵阳近5年发展情况"),
-                AIMessage(content="好的"),
-            ]
-        }
-        result = asyncio.run(middleware._agenerate_title_result(state))
-        assert result is not None
-        assert "<think>" not in result["title"]
-        assert result["title"] == "贵阳发展研究"
+        assert await middleware.aafter_agent(state, MagicMock()) == {"title": expected}
+        if response is None:
+            title_model.assert_not_awaited()
+        else:
+            title_model.assert_awaited_once()

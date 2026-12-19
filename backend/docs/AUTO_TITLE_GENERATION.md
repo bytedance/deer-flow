@@ -14,6 +14,8 @@
 
 TitleMiddleware 会先把 LangChain message content 里的结构化 block/list 内容归一化为纯文本，再拼到 title prompt 里，避免把 Python/JSON 的原始 repr 泄漏到标题生成模型。
 
+显式配置标题模型时，如果助手的回复只有未闭合的 `<think>` 推理块，系统会跳过标题模型，使用本地标题。如果标题模型本身只返回了未闭合的推理块，系统也会回退到本地标题。
+
 如果直接返回的工具结束了图执行，没有最终的助手回复，`after_agent` 使用首条用户消息或已验证的附件生成本地标题。
 
 首轮运行被中断或达到步数上限时，若线程还没有标题，Gateway 会从首条用户消息或已验证的附件生成本地标题。`full` 和 `delta` 两种 checkpoint 模式都支持这一回退。
