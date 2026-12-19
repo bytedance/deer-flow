@@ -343,6 +343,13 @@ class MemoryUpdateQueue:
         failed = 0
         try:
             for context in contexts_to_process:
+                if not self._snapshot_is_pending(context):
+                    logger.info(
+                        "Skipping cleared or already acknowledged pre-compaction memory snapshot for thread %s (trace_id=%s)",
+                        context.thread_id,
+                        context.trace_id,
+                    )
+                    continue
                 try:
                     logger.info("Updating memory for thread %s (trace_id=%s)", context.thread_id, context.trace_id)
                     success = self._updater.update_memory(
@@ -566,6 +573,30 @@ class MemoryUpdateQueue:
                 self._pending_store.clear()
             except Exception:
                 logger.warning("Failed to clear persisted memory snapshots", exc_info=True)
+
+    def _snapshot_is_pending(self, context: ConversationContext) -> bool:
+        """Verify a persisted snapshot is still live before spending an extraction call.
+
+        A batch pulled out of ``_items`` before a scope was cleared or deleted
+        still holds contexts whose durable sidecar entry is gone. Re-checking
+        the exact snapshot id under the scope lock when its turn arrives keeps
+        a clear/cancel from being overwritten by a stale replay.
+        """
+        if self._pending_store is None or context.snapshot_id is None:
+            return True
+        try:
+            return self._pending_store.is_pending(
+                context.snapshot_id,
+                agent_name=context.agent_name,
+                user_id=context.user_id,
+            )
+        except Exception:
+            logger.warning(
+                "Failed to verify persisted memory snapshot for thread %s; skipping replay",
+                context.thread_id,
+                exc_info=True,
+            )
+            return False
 
     def _acknowledge_persisted(self, context: ConversationContext) -> None:
         """Drop a snapshot from the durable sidecar after extraction succeeded."""

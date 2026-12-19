@@ -676,3 +676,110 @@ def test_pre_compaction_snapshot_is_extracted_on_startup_after_crash(tmp_path: P
     facts = restarted.get_memory(agent_name="researcher", user_id="alice")["facts"]
     assert [stored["content"] for stored in facts] == [fact]
     assert not _pending_sidecar(tmp_path, "alice", "researcher").exists()
+
+
+def test_disabled_restart_leaves_pending_snapshot_unreplayed(tmp_path: Path, monkeypatch) -> None:
+    from deerflow.agents.memory.manager import get_memory_manager, reset_memory_manager
+    from deerflow.config.memory_config import MemoryConfig, get_memory_config, set_memory_config
+
+    backend_config = {"storage_path": str(tmp_path), "retrieval_adapter": "", "token_counting": "char"}
+    monkeypatch.setattr(MemoryUpdateQueue, "_schedule_timer", lambda self, delay: None)
+    seeder = DeerMem(backend_config=backend_config)
+    seeder.add_nowait("thread-1", _snapshot_messages(), agent_name="researcher", user_id="alice")
+    sidecar = _pending_sidecar(tmp_path, "alice", "researcher")
+    assert sidecar.is_file()
+
+    fact = "My favorite beverage is oolong tea."
+    fake = _FakeExtractionLLM(_extraction_payload(fact))
+    monkeypatch.setattr("deerflow.agents.memory.manager._host_default_llm", lambda: fake)
+    previous = get_memory_config()
+    reset_memory_manager()
+    try:
+        set_memory_config(MemoryConfig(enabled=False, manager_class="deermem", backend_config=backend_config))
+        disabled = get_memory_manager()
+        disabled._queue._process_queue(skip_inter_item_delay=True)
+
+        assert disabled._queue.pending_count == 0
+        assert fake.calls == 0
+        assert sidecar.is_file()
+        assert disabled.get_memory(agent_name="researcher", user_id="alice")["facts"] == []
+
+        reset_memory_manager()
+        set_memory_config(MemoryConfig(enabled=True, manager_class="deermem", backend_config=backend_config))
+        enabled = get_memory_manager()
+        assert enabled._queue.pending_count == 1
+        enabled._queue._process_queue(skip_inter_item_delay=True)
+
+        assert fake.calls == 1
+        facts = enabled.get_memory(agent_name="researcher", user_id="alice")["facts"]
+        assert [stored["content"] for stored in facts] == [fact]
+        assert not sidecar.exists()
+    finally:
+        set_memory_config(previous)
+        reset_memory_manager()
+
+
+def test_restored_snapshot_cleared_during_earlier_extraction_is_skipped(tmp_path: Path, monkeypatch) -> None:
+    config = _durable_config(tmp_path)
+    monkeypatch.setattr(MemoryUpdateQueue, "_schedule_timer", lambda self, delay: None)
+    seeder = MemoryUpdateQueue(config, MagicMock(), pending_store=PendingExtractionStore(config))
+    seeder.add_nowait("thread-a", _snapshot_messages(), agent_name="researcher", user_id="alice")
+    seeder.add_nowait("thread-b", _snapshot_messages(), agent_name="researcher", user_id="bob")
+
+    seen: list[str] = []
+    updater = MagicMock()
+
+    def _update(messages, **kwargs):
+        del messages
+        if kwargs["user_id"] == "alice":
+            seen.append("alice")
+            restarted.cancel_by_agent("researcher", user_id="bob")
+        else:
+            seen.append(str(kwargs["user_id"]))
+        return True
+
+    updater.update_memory.side_effect = _update
+    restarted = MemoryUpdateQueue(config, updater, pending_store=PendingExtractionStore(config))
+    assert [context.user_id for context in restarted._items] == ["alice", "bob"]
+
+    restarted._process_queue(skip_inter_item_delay=True)
+
+    assert seen == ["alice"]
+    assert updater.update_memory.call_count == 1
+    assert not _pending_sidecar(tmp_path, "alice", "researcher").exists()
+    assert not _pending_sidecar(tmp_path, "bob", "researcher").exists()
+    after_restart = MemoryUpdateQueue(config, MagicMock(), pending_store=PendingExtractionStore(config))
+    assert after_restart.pending_count == 0
+
+
+def test_cancel_does_not_wait_on_unrelated_user_scope_lock(tmp_path: Path, monkeypatch) -> None:
+    from deerflow.agents.memory.backends.deermem.deermem.core.storage import _process_file_lock
+
+    config = DeerMemConfig(storage_path=str(tmp_path), retrieval_adapter="", token_counting="char", file_lock_timeout_seconds=1)
+    monkeypatch.setattr(MemoryUpdateQueue, "_schedule_timer", lambda self, delay: None)
+    queue = MemoryUpdateQueue(config, MagicMock(), pending_store=PendingExtractionStore(config))
+    queue.add_nowait("thread-alice", _snapshot_messages(), agent_name="researcher", user_id="alice")
+    queue.add_nowait("thread-bob", _snapshot_messages(), agent_name="researcher", user_id="bob")
+
+    alice_lock = tmp_path / "users" / "alice" / ".memory.lock"
+    acquired = threading.Event()
+    release = threading.Event()
+
+    def _hold() -> None:
+        with _process_file_lock(alice_lock, 2):
+            acquired.set()
+            release.wait(5)
+
+    holder = threading.Thread(target=_hold, daemon=True)
+    holder.start()
+    assert acquired.wait(2)
+    try:
+        assert queue.cancel_by_agent("researcher", user_id="bob") == 1
+        assert not _pending_sidecar(tmp_path, "bob", "researcher").exists()
+        assert _pending_sidecar(tmp_path, "alice", "researcher").is_file()
+
+        restarted = MemoryUpdateQueue(config, MagicMock(), pending_store=PendingExtractionStore(config))
+        assert [context.user_id for context in restarted._items] == ["alice"]
+    finally:
+        release.set()
+        holder.join(timeout=2)

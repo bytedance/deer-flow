@@ -29,6 +29,7 @@ from .paths import (
     DEFAULT_AGENT_BUCKET,
     agent_pending_extractions_path,
     iter_pending_extractions_paths,
+    iter_scope_pending_extractions_paths,
     memory_file_path,
 )
 from .storage import _atomic_write, _process_file_lock
@@ -113,6 +114,18 @@ class PendingExtractionStore:
             return None
         return snapshot_id
 
+    def is_pending(self, snapshot_id: str, *, agent_name: str | None, user_id: str | None) -> bool:
+        """Return True while ``snapshot_id`` still belongs to its scope sidecar.
+
+        The check runs under the scope file lock so a concurrent cancellation
+        (which removes the entry under the same lock) cannot race a replay.
+        """
+        sidecar, lock_path = self._sidecar(agent_name, user_id)
+        if not sidecar.exists():
+            return False
+        with self._lock, _process_file_lock(lock_path, self._lock_timeout()):
+            return any(entry["id"] == snapshot_id for entry in self._read_entries(sidecar))
+
     def acknowledge(self, snapshot_id: str, *, agent_name: str | None, user_id: str | None) -> bool:
         """Remove a snapshot after its extraction succeeded."""
         sidecar, lock_path = self._sidecar(agent_name, user_id)
@@ -125,9 +138,22 @@ class PendingExtractionStore:
             return True
 
     def discard_scope(self, *, agent_name: str | None, user_id: str | None, all_agents: bool) -> int:
-        """Drop snapshots for a cleared or deleted scope so replay cannot restore them."""
+        """Drop snapshots for a cleared or deleted scope so replay cannot restore them.
+
+        Only the requested scope's sidecar(s) are visited: a named agent maps
+        to one sidecar directly, and ``all_agents`` enumerates only the
+        requested user's root. An unrelated scope holding its file lock must
+        not delay or fail this cancellation.
+        """
         removed = 0
-        for sidecar in iter_pending_extractions_paths(self._config):
+        for sidecar in iter_scope_pending_extractions_paths(
+            self._config,
+            agent_name=agent_name,
+            user_id=user_id,
+            all_agents=all_agents,
+        ):
+            if not sidecar.exists():
+                continue
             lock_path = self._lock_path_for(sidecar)
             with self._lock, _process_file_lock(lock_path, self._lock_timeout()):
                 entries = self._read_entries(sidecar)

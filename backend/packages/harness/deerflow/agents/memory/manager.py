@@ -983,7 +983,7 @@ def _host_default_extraction_callback(payload: Any) -> None:
         logger.info("Memory pre-screen skip vetoed by a model signal (thread=%s)", thread_id)
 
 
-def _collect_host_hooks() -> dict[str, Any]:
+def _collect_host_hooks(*, memory_enabled: bool | None = None) -> dict[str, Any]:
     """Provide host hook callables for backends to consume in ``from_config``.
 
     The factory is a hook *provider*; each backend's ``from_config`` is the
@@ -999,13 +999,18 @@ def _collect_host_hooks() -> dict[str, Any]:
     extraction path byte-identical to a deployment without the feature. A
     configured-but-unusable judge fails *here* (agent build time) rather than
     silently degrading on the first batch: it can decide whether a call happens,
-    so a half-configured one must not run.
+    so a half-configured one must not run. ``memory_enabled`` mirrors the host
+    ``memory.enabled`` gate so backends with durable startup work (DeerMem's
+    pending pre-compaction replay) keep it dormant while disabled.
     """
     from deerflow.projects.memory import prepare_project_extraction
     from deerflow.projects.rule_proposals import merge_project_captures
     from deerflow.trace_context import ensure_trace_context
 
+    if memory_enabled is None:
+        memory_enabled = get_memory_config().enabled
     return {
+        "memory_enabled": memory_enabled,
         "project_memory": prepare_project_extraction,
         "merge_queue_messages": merge_project_captures,
         "callbacks": LangfuseMemoryCallbacks(),
@@ -1179,7 +1184,7 @@ def get_memory_manager() -> MemoryManager:
         # backend-agnostic -- it no longer knows which hooks a backend needs).
         # An explicit value in backend_config still wins (from_config's merge
         # skips keys already present).
-        host_hooks = _collect_host_hooks()
+        host_hooks = _collect_host_hooks(memory_enabled=cfg.enabled)
         # ``mode`` mirrors host MemoryConfig.mode so the invariant validator
         # (mode=="tool" requires search) can fire on the factory path too.
         _memory_manager = cls.from_config(backend_config, mode=cfg.mode, **host_hooks)

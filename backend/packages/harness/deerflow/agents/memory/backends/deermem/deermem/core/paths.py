@@ -172,6 +172,27 @@ def iter_pending_extractions_paths(config: DeerMemConfig) -> list[Path]:
     return [path for pattern in patterns for path in sorted(root.glob(pattern))]
 
 
+def iter_scope_pending_extractions_paths(
+    config: DeerMemConfig,
+    *,
+    agent_name: str | None,
+    user_id: str | None,
+    all_agents: bool,
+) -> list[Path]:
+    """List the extraction sidecars belonging to one cancellation scope.
+
+    A named agent resolves directly to its one sidecar, and ``all_agents``
+    enumerates only the requested user's (or legacy root's) agents directory,
+    so cancelling one scope never waits on another user's file lock.
+    """
+    root = Path(config.storage_path) if config.storage_path else _default_root()
+    bucket = root / "users" / safe_user_id(user_id) if user_id is not None else root
+    if all_agents:
+        return sorted((bucket / "agents").glob(f"*/.metadata/{PENDING_EXTRACTIONS_FILENAME}"))
+    agent = agent_name or DEFAULT_AGENT_BUCKET
+    return [agent_pending_extractions_path(bucket / "memory.json", agent)]
+
+
 def fact_file_path(memory_path: Path, fact_id: str, *, agent_name: str) -> Path:
     """Return the sharded Markdown path for one agent-owned fact."""
     if not fact_id or not re.fullmatch(r"[A-Za-z0-9_-]+", fact_id):
