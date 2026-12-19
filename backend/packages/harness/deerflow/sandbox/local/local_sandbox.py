@@ -1,5 +1,6 @@
 import ctypes
 import errno
+import hashlib
 import locale
 import logging
 import ntpath
@@ -302,6 +303,11 @@ class ResolvedPath(NamedTuple):
     mapping: PathMapping | None
 
 
+class _AgentWrittenRevision(NamedTuple):
+    identity: tuple[int, int, int, int]
+    digest: bytes | None
+
+
 _POWERSHELL_QUOTE_TRANSLATION = str.maketrans("\u2018\u2019\u201c\u201d", "''\"\"")
 
 
@@ -534,9 +540,11 @@ class LocalSandbox(Sandbox):
         # startup error — instead of on the first command execution.
         _validate_extra_env(environment)
         self.environment: dict[str, str] = environment
-        # Track files written through write_file so read_file only
-        # reverse-resolves paths in agent-authored content.
-        self._agent_written_paths: set[str] = set()
+        # Track files written through write_file (path -> file revision) so
+        # read_file/download_file only reverse-resolves paths in the exact
+        # content this sandbox translated. A later external replacement at the
+        # same path has a different revision and is returned verbatim.
+        self._agent_written_paths: dict[str, _AgentWrittenRevision] = {}
 
     # ``path_mappings`` is set once in ``__init__`` and never mutated, so the
     # sorted views and resolved roots below are stable for the sandbox's
@@ -779,6 +787,76 @@ class LocalSandbox(Sandbox):
             )
 
         return result
+
+    @staticmethod
+    def _agent_written_identity(resolved_path: str) -> tuple[int, int, int, int] | None:
+        """Return the filesystem identity of the current file at ``resolved_path``."""
+        try:
+            st = os.stat(resolved_path)
+        except OSError:
+            return None
+        return (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns)
+
+    @staticmethod
+    def _file_digest(resolved_path: str) -> bytes | None:
+        """Return a SHA-256 digest of the current file bytes, or ``None``."""
+        try:
+            digest = hashlib.sha256()
+            with open(resolved_path, "rb", opener=_open_regular_file) as f:
+                for chunk in iter(lambda: f.read(1024 * 1024), b""):
+                    digest.update(chunk)
+            return digest.digest()
+        except OSError:
+            return None
+
+    def _remember_agent_written_revision(self, resolved_path: str, digest: bytes | None = None) -> None:
+        identity = self._agent_written_identity(resolved_path)
+        if identity is None:
+            self._agent_written_paths.pop(resolved_path, None)
+        else:
+            self._agent_written_paths[resolved_path] = _AgentWrittenRevision(identity, digest)
+
+    def _is_current_agent_written_revision(self, resolved_path: str, data: bytes | None = None) -> bool:
+        recorded = self._agent_written_paths.get(resolved_path)
+        if recorded is None:
+            return False
+        if recorded.digest is None:
+            return self._agent_written_identity(resolved_path) == recorded.identity
+        current = hashlib.sha256(data).digest() if data is not None else self._file_digest(resolved_path)
+        return current == recorded.digest
+
+    def _reverse_resolve_agent_written_text(self, content: str, resolved_path: str) -> str:
+        """Reverse-resolve host paths in text read from an agent-written file.
+
+        Files the agent did not write keep their content verbatim: user uploads
+        and external tool output must never be rewritten (PR #1935). A file the
+        agent wrote but that was later replaced externally is also left alone:
+        its current revision did not undergo the sandbox's path translation.
+        """
+        if not self._is_current_agent_written_revision(resolved_path):
+            return content
+        return self._reverse_resolve_paths_in_output(content)
+
+    def _reverse_resolve_agent_written_bytes(self, data: bytes, resolved_path: str) -> bytes:
+        """Reverse-resolve host paths in bytes returned for an agent-written file.
+
+        ``read_file`` and ``download_file`` both go through this helper so the
+        model sees the same virtual paths whichever route it reads through.
+        Bytes that do not decode as UTF-8 are returned untouched: a binary
+        artifact must download byte-identical, and a failed decode means the
+        bytes are not the text this sandbox translated. When no path changes,
+        the original bytes object is returned unchanged as well.
+        """
+        if not self._is_current_agent_written_revision(resolved_path, data):
+            return data
+        try:
+            content = data.decode("utf-8")
+        except UnicodeDecodeError:
+            return data
+        restored = self._reverse_resolve_paths_in_output(content)
+        if restored == content:
+            return data
+        return restored.encode("utf-8")
 
     def _resolve_paths_in_command(self, command: str, *, shell: str | None = None) -> str:
         """
@@ -1383,18 +1461,12 @@ class LocalSandbox(Sandbox):
                         line_number += 1
                     # A short slice may end before the bytes appended by a writer.
                     check_size(os.fstat(f.fileno()).st_size)
-                    content = "\n".join(selected)
+                    content = self._reverse_resolve_agent_written_text("\n".join(selected), resolved_path)
                 else:
                     data = f.read(limit + 1)
                     check_size(len(data))
                     # Full reads preserve stored line endings for str_replace.
-                    content = data.decode("utf-8")
-            # Only reverse-resolve paths in files that were previously written
-            # by write_file (agent-authored content). User-uploaded files,
-            # external tool output, and other non-agent content should not be
-            # silently rewritten — see discussion on PR #1935.
-            if resolved_path in self._agent_written_paths:
-                content = self._reverse_resolve_paths_in_output(content)
+                    content = self._reverse_resolve_agent_written_bytes(data, resolved_path).decode("utf-8")
             return content
         except OSError as e:
             # Re-raise with the original path for clearer error messages, hiding internal resolved paths
@@ -1418,7 +1490,16 @@ class LocalSandbox(Sandbox):
                 data = f.read(max_download_size + 1)
             if len(data) > max_download_size:
                 raise OSError(errno.EFBIG, f"File exceeds maximum download size of {max_download_size} bytes", path)
-            return data
+            # Mirror read_file for agent-written files: restore the virtual
+            # paths the agent originally wrote instead of leaking host paths
+            # in the downloaded bytes (issue #8259). Non-agent files and
+            # non-UTF-8 content pass through untouched.
+            restored = self._reverse_resolve_agent_written_bytes(data, resolved_path)
+            # A short host path can stand in for a longer virtual path, so the
+            # caller's byte ceiling applies to the bytes actually returned.
+            if len(restored) > max_download_size:
+                raise OSError(errno.EFBIG, f"File exceeds maximum download size of {max_download_size} bytes", path)
+            return restored
         except OSError as e:
             # Re-raise with the original path for clearer error messages, hiding internal resolved paths
             raise type(e)(e.errno, e.strerror, path) from None
@@ -1443,10 +1524,13 @@ class LocalSandbox(Sandbox):
                     f.write(resolved_content)
             else:
                 _publish_file_revision(resolved_path, resolved_content)
-            # Track this path so read_file knows to reverse-resolve on read.
-            # Only agent-written files get reverse-resolved; user uploads and
-            # external tool output are left untouched.
-            self._agent_written_paths.add(resolved_path)
+            # Track this path's revision so read_file/download_file only
+            # reverse-resolve the exact content written here. User uploads,
+            # external tool output, and later replacements stay untouched.
+            self._remember_agent_written_revision(
+                resolved_path,
+                None if append else hashlib.sha256(resolved_content.encode("utf-8")).digest(),
+            )
         except OSError as e:
             # Re-raise with the original path for clearer error messages, hiding internal resolved paths
             raise type(e)(e.errno, e.strerror, path) from None
