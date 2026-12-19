@@ -108,9 +108,9 @@ class TestCodexRefusalDetector:
         )
         assert hit is not None
         assert hit.detector == "codex_refusal"
-        assert hit.reason_field == "refusal"
+        assert hit.reason_field == "finish_reason"
         assert hit.reason_value == "refusal"
-        assert hit.extras["refusal"] == "I cannot help with that request."
+        assert hit.extras == {}
 
     def test_missing_blank_or_malformed_refusal_passes_through(self):
         d = CodexRefusalDetector()

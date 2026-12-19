@@ -183,9 +183,8 @@ class CodexRefusalDetector:
             return None
         return SafetyTermination(
             detector=self.name,
-            reason_field="refusal",
-            reason_value="refusal",
-            extras={"refusal": refusal},
+            reason_field="finish_reason",
+            reason_value=finish_reason,
         )
 
 
