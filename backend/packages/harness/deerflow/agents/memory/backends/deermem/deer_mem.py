@@ -186,7 +186,7 @@ class DeerMem(MemoryManager):
         # A backend override can opt out, but must never re-enable a disabled host.
         if host_hooks.get("memory_enabled") is False:
             config_dict["memory_enabled"] = False
-        for key in ("should_keep_hidden_message", "trace_context_manager", "extraction_callback", "judge", "project_memory", "merge_queue_messages"):
+        for key in ("should_keep_hidden_message", "trace_context_manager", "extraction_callback", "judge", "project_memory", "merge_queue_messages", "export_queue_capture", "restore_queue_capture"):
             if key not in config_dict and key in host_hooks:
                 config_dict[key] = host_hooks[key]
         if "host_llm" not in config_dict:
@@ -215,6 +215,11 @@ class DeerMem(MemoryManager):
         now off) disables judging on the next batch.
         """
         self._config.judge = judge
+
+    def refresh_memory_enabled(self, enabled: bool) -> None:
+        """Apply a hot-reloaded host memory gate and resume pending replay."""
+        self._config.memory_enabled = enabled
+        self._queue.refresh_memory_enabled(enabled)
 
     # ── Write ────────────────────────────────────────────────────────────
     def add(

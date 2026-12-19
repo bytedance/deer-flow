@@ -45,9 +45,14 @@ discards the requested scope. Clearing or deleting a scope removes only that
 scope's pending snapshots so replay cannot restore cleared facts. Each handoff
 captures the scope cancellation epoch; a clear during handoff, in-memory
 fallback extraction, or commit advances it and blocks a late write, so a scope
-cleared mid-extraction cannot restore its facts. Malformed sidecars are copied
-to a content-addressed `.corrupt` backup before a non-clear rewrite. A backlog
-warning identifies the conversation,
+cleared mid-extraction cannot restore its facts. An emergency fallback that
+could not acquire a cancellation epoch fails closed instead of committing.
+Host-verified project queue captures are persisted separately and revalidated
+through a host hook on replay. Malformed sidecars are copied to a
+content-addressed `.corrupt` backup before a non-clear rewrite, and an
+unreadable sidecar is skipped without blocking healthy scopes. Re-enabling
+memory without a restart refreshes the cached gate and resumes pending replay.
+A backlog warning identifies the conversation,
 user, and agent at 32 pending emergency snapshots and each doubling. These
 snapshots remain admitted beyond `queue_max_depth` until processing. Check
 extraction latency when warnings appear.

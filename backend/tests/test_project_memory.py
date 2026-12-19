@@ -1410,3 +1410,36 @@ async def test_inaccessible_secondary_match_cannot_veto_an_active_fact(monkeypat
     snapshot = {"project_id": "p1", "memory": {"facts": [active], "rule_versions": {"archived": archived}}}
     await project_rules.pin_project_rules(snapshot, [HumanMessage(content="Warehouse correction")], SimpleNamespace(state=SimpleNamespace(auth=auth)), "u1")
     assert snapshot == {"project_id": "p1", "memory": {"facts": [active]}}
+
+
+def test_pending_snapshot_replay_preserves_verified_project_capture(repo, tmp_path, monkeypatch):
+    from unittest.mock import MagicMock
+
+    from deerflow.agents.memory.backends.deermem.deermem.config import DeerMemConfig
+    from deerflow.agents.memory.backends.deermem.deermem.core.pending_extractions import PendingExtractionStore
+    from deerflow.agents.memory.backends.deermem.deermem.core.queue import MemoryUpdateQueue
+    from deerflow.projects.memory import prepare_project_extraction, with_project_memory
+    from deerflow.projects.rule_proposals import export_queue_capture, restore_queue_capture
+    from deerflow.runtime.context_keys import PROJECT_CONTEXT_KEY
+
+    state = repo.get("p1", "u1")
+    messages = with_project_memory(
+        [HumanMessage(content="Reports exclude tax", id="h1"), AIMessage(content="Understood", id="a1")],
+        {PROJECT_CONTEXT_KEY: {"project_id": "p1", "memory": state}},
+    )
+    config = DeerMemConfig(
+        storage_path=str(tmp_path / "memory"),
+        retrieval_adapter="",
+        token_counting="char",
+        export_queue_capture=export_queue_capture,
+        restore_queue_capture=restore_queue_capture,
+        project_memory=lambda feed, thread_id, user_id: prepare_project_extraction(feed, thread_id, user_id, repo=repo),
+    )
+    monkeypatch.setattr(MemoryUpdateQueue, "_schedule_timer", lambda self, delay: None)
+    queue = MemoryUpdateQueue(config, MagicMock(), pending_store=PendingExtractionStore(config))
+    queue.add_nowait("t1", messages, agent_name="researcher", user_id="u1")
+
+    restored = MemoryUpdateQueue(config, MagicMock(), pending_store=PendingExtractionStore(config))
+    project = prepare_project_extraction(restored._items[0].messages, "t1", "u1", repo=repo)
+    assert project is not None
+    assert project["context"].startswith("Project memory")
