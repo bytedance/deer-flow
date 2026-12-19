@@ -174,7 +174,9 @@ def _setup_executor_classes():
     sandbox_overwrite_module = importlib.import_module("deerflow.sandbox.overwrite")
     sandbox_prewarm_module = importlib.import_module("deerflow.sandbox.prewarm")
     for module_name in (
-        # Compaction imports this leaf lazily after its parent package is stubbed.
+        # The executor and compaction import these modules lazily after their parents are stubbed.
+        "deerflow.agents.lead_agent.agent",
+        "deerflow.agents.middlewares.run_input_middleware",
         "deerflow.agents.middlewares.skill_activation_middleware",
         "deerflow.agents.middlewares.tool_call_args",
         "deerflow.agents.middlewares.tool_error_handling_middleware",
