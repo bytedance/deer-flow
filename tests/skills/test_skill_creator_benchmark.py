@@ -732,3 +732,22 @@ def test_viewer_labels_only_the_declared_delta_method(metadata, delta, heading):
     )
     assert f"<th>{heading}</th>" in html
     assert f">{delta}</td>" in html
+
+
+def test_bom_prefixed_run_files_are_read(tmp_path, benchmark_script):
+    run_dir = write_run(
+        tmp_path,
+        timing={"total_duration_seconds": 25.0, "total_tokens": 84852},
+    )
+    for name in ("grading.json", "timing.json"):
+        path = run_dir / name
+        path.write_bytes(b"\xef\xbb\xbf" + path.read_bytes())
+    (tmp_path / "eval-1" / "eval_metadata.json").write_text(
+        json.dumps({"eval_id": 7}), encoding="utf-8-sig"
+    )
+
+    benchmark = benchmark_script["generate_benchmark"](tmp_path)
+
+    assert [run["eval_id"] for run in benchmark["runs"]] == [7]
+    assert benchmark["runs"][0]["result"]["tokens"] == 84852
+    assert benchmark["runs"][0]["result"]["time_seconds"] == 25.0
