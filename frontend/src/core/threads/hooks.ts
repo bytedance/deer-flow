@@ -1698,35 +1698,67 @@ export function countHumanMessagesExcludingSuperseded(
   ).length;
 }
 
+/**
+ * Render-path gate mirroring the optimistic-clear effect: the optimistic
+ * bubble is withdrawn from the merged view exactly when the render snapshot
+ * itself holds the positioned visible copy that confirms it, so confirmation
+ * and replacement land in the same frame the user sees (#7332).
+ */
 export function getVisibleOptimisticMessages(
   optimisticMessages: Message[],
-  previousHumanMessageCount: number,
-  currentHumanMessageCount: number,
+  renderMessages: Message[],
+  streamSettled = false,
 ): Message[] {
   if (
     optimisticMessages.some((message) => message.type === "human") &&
-    currentHumanMessageCount > previousHumanMessageCount
+    areOptimisticMessagesConfirmed(optimisticMessages, renderMessages, {
+      streamSettled,
+    })
   ) {
     return [];
   }
   return optimisticMessages;
 }
 
+/**
+ * A render-snapshot copy confirms an optimistic message only when it is both
+ * visible and positioned. DynamicContextMiddleware re-keys the submitted human
+ * into a hidden SystemMessage(id=X) plus the visible HumanMessage(id=X__user);
+ * both normalize onto the optimistic identity, but the hidden control copy is
+ * never rendered, so it must never withdraw the input (#7332). And a visible
+ * copy without a trusted `deerflow_seq` has no guaranteed turn position: a
+ * checkpoint window can drop it again before the REST page confirms the turn,
+ * which used to leave the answer streaming under the previous question while
+ * the user's own input was gone (#7332).
+ */
 export function areOptimisticMessagesConfirmed(
   optimisticMessages: Message[],
   persistedMessages: Message[],
+  options?: { streamSettled?: boolean },
 ): boolean {
-  const optimisticIdentities = optimisticMessages
+  const optimisticHumanIdentities = optimisticMessages
+    .filter((message) => message.type === "human")
     .map(messageIdentity)
     .filter(isNonEmptyString);
-  if (optimisticIdentities.length === 0) {
+  if (optimisticHumanIdentities.length === 0) {
     return false;
   }
-  const persistedIdentities = new Set(
-    persistedMessages.map(messageIdentity).filter(isNonEmptyString),
+  // Once the run has settled the snapshot can no longer roll the copy away,
+  // so any visible copy confirms; while streaming, only a positioned copy
+  // (server-stamped `deerflow_seq`) does.
+  const requireTrustedSeq = options?.streamSettled !== true;
+  const confirmedIdentities = new Set(
+    persistedMessages
+      .filter(
+        (message) =>
+          !isHiddenFromUIMessage(message) &&
+          (!requireTrustedSeq || trustedMessageSeq(message) !== undefined),
+      )
+      .map(messageIdentity)
+      .filter(isNonEmptyString),
   );
-  return optimisticIdentities.every((identity) =>
-    persistedIdentities.has(identity),
+  return optimisticHumanIdentities.every((identity) =>
+    confirmedIdentities.has(identity),
   );
 }
 
@@ -3098,10 +3130,6 @@ export function useThreadStream({
     persistedMessages,
     thread.isLoading,
   );
-  const humanMessageCount = renderMessages.filter(
-    (m) => m.type === "human",
-  ).length;
-  const latestMessageCountsRef = useRef({ humanMessageCount });
   const sendInFlightRef = useRef(false);
   const messagesRef = useRef<Message[]>([]);
   // Non-null only after a turn submitted by this mounted client. Keep it after
@@ -3133,13 +3161,7 @@ export function useThreadStream({
     order: EMPTY_MESSAGE_IDENTITIES,
   });
   const summarizedRef = useRef<Set<string>>(null);
-  // Track human message count before sending to prevent clearing optimistic
-  // messages before the server's human message arrives (e.g. when AI messages
-  // from "messages-tuple" events arrive before the input human message from
-  // "values" events).
-  const prevHumanMsgCountRef = useRef(humanMessageCount);
 
-  latestMessageCountsRef.current = { humanMessageCount };
   summarizedRef.current ??= new Set<string>();
 
   // Reset thread-local pending UI state when switching between threads so
@@ -3162,8 +3184,6 @@ export function useThreadStream({
     pendingPreparedReplayRef.current = null;
     setPendingSupersededRunIds(new Set());
     setPendingSupersededMessageIds(new Set());
-    prevHumanMsgCountRef.current =
-      latestMessageCountsRef.current.humanMessageCount;
     return () => settlePendingApproval(false);
   }, [settlePendingApproval, threadId]);
 
@@ -3213,35 +3233,38 @@ export function useThreadStream({
     }
   }, [persistedMessages, thread.isLoading]);
 
-  // Clear optimistic when server messages arrive.
-  // For messages with a human optimistic message, wait until the server's
-  // human message has arrived in the RENDER SNAPSHOT — identity match first,
-  // human-count growth of the rendered frames as fallback for runtime-re-keyed
-  // first turns — never in the unthrottled per-chunk array, which would
-  // withdraw the local input one coalesce interval before the user can see
-  // its confirmed copy.
+  // Clear optimistic state once the server confirms the submitted input.
+  // A human optimistic message is withdrawn only when the RENDER SNAPSHOT
+  // holds its confirmed copy and that copy is both visible and positioned
+  // (server-stamped `deerflow_seq`). Identity-sharing hidden control copies
+  // and bare human-count growth of the rendered frames must never withdraw
+  // the local input: an unpositioned copy can be dropped again by a rolling
+  // checkpoint window before the REST page confirms the turn, which used to
+  // leave the user's question gone while the answer kept streaming under the
+  // previous turn (#7332). Never judge from the unthrottled per-chunk array —
+  // that would withdraw the local input one coalesce interval before the user
+  // can see its confirmed copy.
   const optimisticMessageCount = optimisticMessages.length;
   const hasHumanOptimistic = optimisticMessages.some((m) => m.type === "human");
   useEffect(() => {
     if (optimisticMessageCount === 0) return;
 
-    const newHumanMsgArrived = humanMessageCount > prevHumanMsgCountRef.current;
-
-    if (!hasHumanOptimistic || newHumanMsgArrived) {
-      setOptimisticMessages([]);
-      setOptimisticThreadId(null);
-    }
-  }, [hasHumanOptimistic, humanMessageCount, optimisticMessageCount]);
-
-  useEffect(() => {
     if (
-      optimisticMessageCount > 0 &&
-      areOptimisticMessagesConfirmed(optimisticMessages, renderMessages)
+      !hasHumanOptimistic ||
+      areOptimisticMessagesConfirmed(optimisticMessages, renderMessages, {
+        streamSettled: !thread.isLoading,
+      })
     ) {
       setOptimisticMessages([]);
       setOptimisticThreadId(null);
     }
-  }, [optimisticMessageCount, optimisticMessages, renderMessages]);
+  }, [
+    hasHumanOptimistic,
+    optimisticMessageCount,
+    optimisticMessages,
+    renderMessages,
+    thread.isLoading,
+  ]);
 
   const sendMessage = useCallback(
     async (
@@ -3271,9 +3294,6 @@ export function useThreadStream({
         };
       }
 
-      // Capture the current human message count before showing optimistic
-      // messages so we can wait for the server's copy of the user input.
-      prevHumanMsgCountRef.current = humanMessageCount;
       pendingUsageBaselineMessageIdsRef.current = new Set(
         persistedMessages
           .map(messageIdentity)
@@ -3386,7 +3406,12 @@ export function useThreadStream({
                 status: "uploaded" as const,
               }));
 
-              // Update optimistic human message with uploaded status + paths
+              // Update optimistic human message with uploaded status + paths.
+              // The upload-status AI placeholder retires here: uploading has
+              // finished, so "Uploading files, please wait..." must not linger
+              // until the human turn itself confirms — the visible echo can
+              // arrive without a feed sequence for the whole run, and the
+              // placeholder has no reason to outlive its own upload.
               setOptimisticMessages((messages) => {
                 if (messages.length > 1 && messages[0]) {
                   const humanMessage: Message = messages[0];
@@ -3398,7 +3423,6 @@ export function useThreadStream({
                         uploadedFiles,
                       ),
                     },
-                    ...messages.slice(1),
                   ];
                 }
                 return messages;
@@ -3483,7 +3507,6 @@ export function useThreadStream({
       locale,
       context,
       queryClient,
-      humanMessageCount,
       persistedMessages,
       visibleHistory,
     ],
@@ -3663,7 +3686,6 @@ export function useThreadStream({
         return false;
       }
       sendInFlightRef.current = true;
-      prevHumanMsgCountRef.current = humanMessageCount;
       pendingUsageBaselineMessageIdsRef.current = new Set(
         persistedMessages
           .map(messageIdentity)
@@ -3699,10 +3721,6 @@ export function useThreadStream({
         const prepared = await prepare();
         preparedSupersededRunId = prepared.target_run_id;
         preparedSupersededMessageIds = getSupersededMessageIds(prepared);
-        prevHumanMsgCountRef.current = countHumanMessagesExcludingSuperseded(
-          persistedMessages,
-          preparedSupersededMessageIds,
-        );
         const replacementHumanMessageId =
           "replacement_human_message_id" in prepared &&
           typeof prepared.replacement_human_message_id === "string"
@@ -3794,7 +3812,6 @@ export function useThreadStream({
     [
       context,
       locale,
-      humanMessageCount,
       persistedMessages,
       queryClient,
       t,
@@ -3908,8 +3925,8 @@ export function useThreadStream({
 
   const rawVisibleOptimisticMessages = getVisibleOptimisticMessages(
     optimisticThreadId === currentViewThreadId ? optimisticMessages : [],
-    prevHumanMsgCountRef.current,
-    humanMessageCount,
+    renderMessages,
+    !thread.isLoading,
   );
   const visibleOptimisticMessages =
     rawVisibleOptimisticMessages.length === 0
