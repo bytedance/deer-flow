@@ -17,6 +17,9 @@ def _output(ctx: ProbeContext, name: str) -> str:
 
 def _normalized(sql: str) -> str:
     text = " ".join(sql.strip().removesuffix(";").split()).casefold()
+    # DuckDB's / performs true division for both integer and decimal operands.
+    # Only canonicalize whole-number literals. Leave the query structure intact.
+    text = re.sub(r"(?<![\w.])([0-9]+)\.0+(?![\w.])", r"\1", text)
     return re.sub(r"\s*([(),/=\-])\s*", r"\1", text)
 
 

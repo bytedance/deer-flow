@@ -1,19 +1,18 @@
-# #9191 as a source comparison: the control arm runs the baseline harness, the
-# treatment arm the same harness with the upstream fix to the context guard's
-# exact-fit boundary. Each task fixes one calibrated budget level; the three
-# levels are three pairs, not three variables. The scripted model calls no
-# provider, so this measures what the guard sends, never a model's answer.
+# Compare today's guard with the exact-fit refusal fixed in #9191.
+# Only the control restores the old boundary. Both arms keep today's token
+# counter and protected-message rules. The three tasks cover B-1, B and B+1.
 name: context-budget-boundary
 description: >-
   Offline source comparison of PR 9191 (context_window.py, protected messages
   may use the whole input budget) at the budget levels B-1, B and B+1.
 subject:
   harness:
-    revision: 3ee9d0e0945d736749dbbb97a450abeea0d9bd43
+    revision: HEAD
 intervention:
   type: source_patch
-  control: {patch: null}
-  treatment: {patch: patches/9191.patch}
+  control: {patch: patches/9191-revert.patch}
+  # Both patches fix the injected date so the input size survives midnight.
+  treatment: {patch: patches/budget-date.patch}
 model:
   name: scripted
   display_name: Scripted

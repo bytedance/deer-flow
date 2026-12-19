@@ -59,11 +59,23 @@ def tool_result_seen(ctx: Any) -> dict[str, Any]:
     tool = ctx.params["tool"]
     calls = [call for message in _messages(ctx) if message.get("type") == "ai" for call in message.get("tool_calls") or [] if call.get("name") == tool]
     results = [message for message in _messages(ctx) if message.get("type") == "tool" and message.get("name") == tool]
-    ok = [message for message in results if message.get("status", "success") != "error" and message.get("tool_call_id") in {call.get("id") for call in calls}]
+    ids = {call["id"] for call in calls if call.get("id")}
+    ok = [message for message in results if message.get("status", "success") != "error" and message.get("tool_call_id") in ids]
+    succeeded = {message["tool_call_id"] for message in ok}
     records = _requests(ctx)
-    carried = [record.call.logical_call for record in records if any(message["role"] == "tool" and message.get("tool_call_ids") for message in record.facts["messages"])]
     envelopes = _counts(records, "tool_result_envelope")
-    passed = bool(calls) and bool(ok) and bool(carried) and max(envelopes) >= 1
+    carried = []
+    for record, count in zip(records, envelopes, strict=True):
+        # Match the same invocation in state and in this physical request.
+        # A retry or an unrelated tool message cannot stand in for its result.
+        seen = set()
+        for message in record.facts["messages"]:
+            if message["role"] == "ai":
+                seen.update(message["tool_call_ids"])
+            if message["role"] == "tool" and count and seen.intersection(succeeded, message["tool_call_ids"]):
+                carried.append(record.call.logical_call)
+                break
+    passed = bool(carried)
     return {
         "passed": passed,
         "fields": {"tool": tool, "calls": len(calls), "results": len(results), "ok_results": len(ok), "requests_with_result": carried, "envelopes": envelopes},

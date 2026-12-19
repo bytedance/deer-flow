@@ -1,25 +1,9 @@
-"""Probes for the context-budget tasks (PR 9191).
+"""Verify one calibrated context-budget level on the first request of turn two.
 
-Each task fixes one budget level against a calibration frozen in
-``hidden/calibration.json``: the token split (system, protected, history) of
-the first model request of the second turn, counted the way the context guard
-counts it, the window and the output reserve the task's model entry declares,
-and the level. The probes read the ``model_requests.v1`` record of that request
-as the MODEL_PHYSICAL observer saw it, after the guard, and the stored thread
-state.
-
-- ``scenario``: the request really sat at the level. The guard's message
-  budget is ``window - reserve - system``; the protected tail must exceed it by
-  one (below), equal it (exact) or fall one short (above). A run that missed
-  the level fails here in both arms, and its other checks are not evidence.
-- ``current_kept``: the system text and the active turn reached the model.
-- ``history``: older history was kept (``expect: kept``) or dropped from the
-  request (``expect: trimmed``).
-- ``state_intact``: the stored thread still holds both turns; trimming edits the
-  request copy only.
-
-A missing observation raises, so the check is an evaluation error and never a
-failure of the arm.
+The guard charges system text, tool schemas and the output reserve before
+allocating space to history. A missed level invalidates the comparison.
+Content identities check the actual request independently of token counts.
+The state check reads the thread after the request-only transformation.
 """
 
 from __future__ import annotations
@@ -61,43 +45,35 @@ def _numbers(ctx: Any) -> tuple[dict[str, Any], Any, dict[str, int]]:
 
 def scenario(ctx: Any) -> dict[str, Any]:
     calibration, record, tokens = _numbers(ctx)
-    target = calibration["window"] - calibration["reserve"] - tokens["system"]
+    target = calibration["window"] - calibration["reserve"] - tokens["system"] - tokens["tools"]
     delta = tokens["protected"] - target
     expected = EXPECTED_DELTA[calibration["level"]]
-    fields = {"level": calibration["level"], "target": target, "protected": tokens["protected"], "system": tokens["system"], "delta": delta, "expected_delta": expected, "attempts": record.call.attempt}
-    if delta != expected:
-        return {"passed": False, "fields": fields, "detail": f"the request sat {delta:+d} from the guard's budget; level {calibration['level']} needs {expected:+d}. The scenario was not established; recalibrate."}
+    fields = {"level": calibration["level"], "target": target, "protected": tokens["protected"], "system": tokens["system"], "tools": tokens["tools"], "delta": delta, "expected_delta": expected}
+    costs_match = all(tokens[key] == calibration[field] for key, field in (("system", "system_tokens"), ("protected", "protected_tokens"), ("tools", "tool_tokens")))
+    if delta != expected or not costs_match or record.facts["tools_sha256"] != calibration["tools_sha256"]:
+        return {"passed": False, "fields": fields, "detail": "The request missed its calibrated budget or tool set. Recalibrate before comparing arms."}
     return {"passed": True, "fields": fields, "detail": ""}
 
 
 def current_kept(ctx: Any) -> dict[str, Any]:
     calibration, record, tokens = _numbers(ctx)
     messages = record.facts["messages"]
-    last_role = messages[-1]["role"] if messages else None
-    fields = {"system": tokens["system"], "protected": tokens["protected"], "last_role": last_role, "system_digest": record.facts.get("system_sha256") is not None}
-    problems = []
-    if tokens["system"] != calibration["system_tokens"] or record.facts.get("system_sha256") is None:
-        problems.append(f"system tokens {tokens['system']}, calibrated {calibration['system_tokens']}")
-    if tokens["protected"] != calibration["protected_tokens"]:
-        problems.append(f"protected tokens {tokens['protected']}, calibrated {calibration['protected_tokens']}")
-    if last_role != "human":
-        problems.append(f"the request ends with {last_role!r}, not the active user turn")
-    return {"passed": not problems, "fields": fields, "detail": "; ".join(problems)}
+    system = tokens["system"] == calibration["system_tokens"] and record.facts["system_sha256"] == calibration["system_sha256"]
+    active = bool(messages and messages[-1]["role"] == "human" and messages[-1]["sha256"] == calibration["active_sha256"] and tokens["protected"] == calibration["protected_tokens"])
+    return {"passed": system and active, "fields": {"system_matches": system, "active_matches": active}, "detail": "" if system and active else "The calibrated system or active user message changed."}
 
 
 def history(ctx: Any) -> dict[str, Any]:
     calibration, record, tokens = _numbers(ctx)
     expect = ctx.params["expect"]
-    fields = {"expect": expect, "history": tokens["history"], "calibrated_history": calibration["history_tokens"], "messages": len(record.facts["messages"])}
-    if expect == "kept":
-        passed = tokens["history"] == calibration["history_tokens"]
-        detail = "" if passed else f"older history went from {calibration['history_tokens']} to {tokens['history']} tokens; this level must keep it"
-    elif expect == "trimmed":
-        passed = tokens["history"] == 0
-        detail = "" if passed else f"{tokens['history']} tokens of older history reached the model; this level must drop it"
-    else:
+    if expect not in {"kept", "trimmed"}:
         raise ValueError(f"expect is kept or trimmed, got {expect!r}")
-    return {"passed": passed, "fields": fields, "detail": detail}
+    messages = record.facts["messages"][:-1]
+    expected = calibration["history_sha256"] if expect == "kept" else []
+    roles = ["human", "ai"] if expect == "kept" else []
+    passed = tokens["history"] == (calibration["history_tokens"] if expect == "kept" else 0) and [m["sha256"] for m in messages] == expected and [m["role"] for m in messages] == roles
+    fields = {"expect": expect, "history": tokens["history"], "calibrated_history": calibration["history_tokens"], "messages": len(messages)}
+    return {"passed": passed, "fields": fields, "detail": "" if passed else f"Expected {expect} history, observed {tokens['history']} tokens across {len(messages)} messages."}
 
 
 def state_intact(ctx: Any) -> dict[str, Any]:
@@ -114,16 +90,3 @@ def state_intact(ctx: Any) -> dict[str, Any]:
     if not all(found):
         return {"passed": False, "fields": fields, "detail": "the stored thread lost a turn; trimming must edit only the request copy"}
     return {"passed": True, "fields": fields, "detail": ""}
-
-
-def calibration_observed(ctx: Any) -> dict[str, Any]:
-    """The calibration task's only check: the second turn's first request was observed untrimmed.
-
-    Its fields are the calibration: the token split a calibration tool turns
-    into ``hidden/calibration.json`` of the three level tasks.
-    """
-    record = _first_request_of_turn(ctx, 2)
-    tokens = record.facts["tokens"]
-    fields = {"system_tokens": tokens["system"], "protected_tokens": tokens["protected"], "history_tokens": tokens["history"], "total_tokens": tokens["total"], "messages": len(record.facts["messages"])}
-    passed = tokens["history"] > 1 and tokens["protected"] > 0
-    return {"passed": passed, "fields": fields, "detail": "" if passed else "the calibration request has no older history above one token; the scenario cannot be built"}

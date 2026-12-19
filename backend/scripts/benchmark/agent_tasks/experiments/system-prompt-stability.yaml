@@ -8,7 +8,7 @@ name: system-prompt-stability
 description: PR 9171, system prompt identical across the model calls of a tool-using turn.
 subject:
   harness:
-    revision: f26c857bbfe47d0c47d0f011ab0dadbcfd2692db
+    revision: HEAD
 intervention:
   type: source_patch
   control: {patch: patches/9171-revert.patch}

@@ -3993,6 +3993,27 @@ def test_physical_observation_preserves_model_inputs_tool_arguments_and_delivery
         assert inputs[True, arm] == inputs[False, arm]
 
 
+@pytest.mark.parametrize("name", ["context-budget-boundary", "system-prompt-stability"])
+def test_public_source_comparisons_resolve_the_checkout_and_apply_the_control_patch(tmp_path: Path, name: str):
+    from scripts.benchmark.agent_tasks.core.materials import harness
+
+    path = resolve_experiment(name)
+    spec = load_experiment(path)
+    head = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=BACKEND_DIR, text=True).strip()
+    assert spec.subject.harness.revision == head
+    patch = harness.read_patch(path.parent, spec.intervention.control.patch)
+    treatment = spec.intervention.treatment.patch
+    other = harness.read_patch(path.parent, treatment) if treatment else None
+    sources = harness.prepare(tmp_path, head, {"control": patch, "treatment": other})
+    if name == "context-budget-boundary":
+        assert set(sources["control"].targets) == {"agents/middlewares/context_window.py"}
+        assert other and patch.startswith(other)
+    else:
+        assert sources["treatment"].tree == sources["control"].baseline
+    assert sources["control"].tree != sources["treatment"].tree
+    assert sources["control"].patch == hashlib.sha256(patch).hexdigest()
+
+
 def test_context_budget_levels_pin_the_same_input_and_one_reserve():
     calibration = load_experiment(resolve_experiment("context-budget-calibration"))
     path = resolve_experiment("context-budget-boundary")
@@ -4000,9 +4021,12 @@ def test_context_budget_levels_pin_the_same_input_and_one_reserve():
     assert spec.model == calibration.model
     assert spec.subject == calibration.subject
     assert spec.intervention == calibration.intervention
-    assert spec.intervention.control.patch is None
-    patch = path.parent / spec.intervention.treatment.patch
-    assert hashlib.sha256(patch.read_bytes()).hexdigest() == "ef2799de238ae1ab1115035de4a6b2795ed505f2d84d4408427408cecbfe592b"
+    common = (path.parent / spec.intervention.treatment.patch).read_text(encoding="utf-8")
+    patch = (path.parent / spec.intervention.control.patch).read_text(encoding="utf-8").removeprefix(common)
+    assert [line for line in patch.splitlines() if line.startswith(("- ", "+ "))] == [
+        "-    if token_counter(undroppable) > target_tokens:",
+        "+    if token_counter(undroppable) >= target_tokens:",
+    ]
     assert spec.trials == calibration.trials == 1
     (reference,) = load_tasks(calibration.tasks)
     levels = load_tasks(spec.tasks)
@@ -4020,7 +4044,7 @@ def test_context_budget_levels_pin_the_same_input_and_one_reserve():
         model = task.config["models"][0]
         assert model["max_tokens"] == frozen["reserve"]
         assert model["context_window"] == frozen["window"]
-        assert frozen["window"] - frozen["reserve"] - frozen["system_tokens"] == frozen["protected_tokens"] + delta
+        assert frozen["window"] - frozen["reserve"] - frozen["system_tokens"] - frozen["tool_tokens"] == frozen["protected_tokens"] + delta
     assert sources[0] == sources[1] == sources[2]
     assert sources[0]["arm"] == "control"
     changed = spec.model_dump()

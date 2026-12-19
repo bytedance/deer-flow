@@ -16,7 +16,7 @@ index f82567e88..609a73282 100644
  superseding the fields they restate. Consecutive model requests then share the whole previous
  request as a prefix. Updates never re-key an existing message: the identity,
  injection-guard and artifact-occurrence consumers key on message ids, and the
-@@ -27,9 +24,8 @@ tool-message ordering contract forbids inserting between an assistant tool-call
+@@ -27,7 +24,6 @@ tool-message ordering contract forbids inserting between an assistant tool-call
  message and its results. The authority contract itself stays a request-time
  SystemMessage: it is text-stable across calls, and SystemMessages are coalesced
  into the leading prompt, so a persisted one would move the whole system block
@@ -26,8 +26,6 @@ index f82567e88..609a73282 100644
 +whenever it changed. It is only sent once any durable block exists, so threads
 +that never use durable state keep their original prompt.
  """
- 
- from __future__ import annotations
 @@ -768,11 +764,10 @@ class DurableContextMiddleware(AgentMiddleware[AgentState]):
          The frozen block is rendered once per session, then projected under the
          current PII and skill-visibility policy after the system prompt. With a
@@ -88,12 +86,10 @@ index 3121d19c7..9e194e132 100644
              return request
          system = request.system_message
          if system is None:
-@@ -129,8 +125,6 @@ class ToolErrorHandlingMiddleware(AgentMiddleware[AgentState]):
+@@ -129,6 +125,4 @@ class ToolErrorHandlingMiddleware(AgentMiddleware[AgentState]):
          elif not system.additional_kwargs.get(_TOOL_RESULT_CONTRACT_KEY):
              content = system.content + "\n\n" + _TOOL_RESULT_CONTRACT if isinstance(system.content, str) else [*system.content, {"type": "text", "text": _TOOL_RESULT_CONTRACT}]
              system = system.model_copy(update={"content": content, "additional_kwargs": {**system.additional_kwargs, _TOOL_RESULT_CONTRACT_KEY: True}})
 -        elif not messages_changed:
 -            return request
          return request.override(messages=messages, system_message=system)
- 
-     @override

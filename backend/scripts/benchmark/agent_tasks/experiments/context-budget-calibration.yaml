@@ -6,11 +6,12 @@ name: context-budget-calibration
 description: Offline calibration run of the PR 9191 budget tasks; measures, decides nothing.
 subject:
   harness:
-    revision: 3ee9d0e0945d736749dbbb97a450abeea0d9bd43
+    revision: HEAD
 intervention:
   type: source_patch
-  control: {patch: null}
-  treatment: {patch: patches/9191.patch}
+  control: {patch: patches/9191-revert.patch}
+  # Both patches fix the injected date so the input size survives midnight.
+  treatment: {patch: patches/budget-date.patch}
 model:
   name: scripted
   display_name: Scripted

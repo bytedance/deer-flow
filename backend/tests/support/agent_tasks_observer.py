@@ -17,6 +17,7 @@ recording is noted as a gap and the call proceeds.
 from __future__ import annotations
 
 from collections.abc import Mapping
+from functools import partial
 from typing import Any
 
 from deerflow_extension_api import AgentScope, MiddlewarePlacement, Placement
@@ -89,16 +90,24 @@ class PhysicalObserver(AgentMiddleware):
             logical, attempt, _ = active.next_attempt(self.caller)
             system = [request.system_message.content] if getattr(request, "system_message", None) is not None else []
             system_message = getattr(request, "system_message", None)
+            tools = list(request.tools or [])
+            count = partial(count_tokens_approximately, use_usage_metadata_scaling=True)
             facts = model_request_facts(
                 request.messages,
                 system=system,
-                tools=list(request.tools or []),
+                tools=tools,
                 markers=self.markers,
                 system_messages=[system_message] if system_message is not None else [],
-                token_counter=count_tokens_approximately,
+                token_counter=count,
             )
+            # ContextBudgetMiddleware charges tool schemas separately. Scaling
+            # applies to the whole message list, not the sum of its slices.
+            data = facts.model_dump(mode="json")
+            tokens = data["tokens"]
+            tokens["tools"] = count_tokens_approximately([], tools=tools) if tools else 0
+            tokens["guard_total"] = count(request.messages) + (count([system_message]) if system_message else 0) + tokens["tools"]
             call = CallIdentity(run_id=_run_id(request), caller=self.caller, logical_call=logical, attempt=attempt, placement="model_physical")
-            active.record(EVIDENCE, OBSERVER_NAME, call, facts.model_dump(mode="json"))
+            active.record(EVIDENCE, OBSERVER_NAME, call, data)
         except Exception as error:  # noqa: BLE001 - an observer never fails the call it observes
             active.note_gap(EVIDENCE, f"observer failed: {type(error).__name__}")
 

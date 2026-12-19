@@ -96,7 +96,7 @@ class EvidenceRequests(_Model):
 
 
 class CheckSpec(BaseModel):
-    """One check. Fields other than ``id`` and ``kind`` are the kind's parameters.
+    """One check. The kind owns parameters beyond identity, evidence and precondition.
 
     - ``delivered``: ``path`` must be listed by a ``run.delivery`` event.
     - ``file_exists``: ``path`` must exist in the collected user data.
@@ -113,6 +113,8 @@ class CheckSpec(BaseModel):
     id: str = Field(min_length=1, pattern=r"^[a-z0-9][a-z0-9_-]*$")
     kind: CheckKind
     requires: list[str] = Field(default_factory=list, exclude_if=lambda v: not v)
+    # A missed precondition means this trial cannot answer the question.
+    precondition: bool = Field(default=False, strict=True, exclude_if=lambda v: not v)
 
     @property
     def params(self) -> dict[str, Any]:
@@ -640,6 +642,15 @@ def load_experiment(path: Path) -> ExperimentSpec:
     """Load an experiment file. The file stem is the experiment name."""
     data = _read_yaml(path)
     data.setdefault("name", path.stem)
+    # HEAD is a convenience for local Harness YAML only. Resolve it before
+    # validation so every API, frozen spec and replay still uses a commit ID.
+    subject = data.get("subject")
+    harness = subject.get("harness") if isinstance(subject, dict) else None
+    if isinstance(harness, dict) and harness.get("revision") == "HEAD":
+        from .materials.git import BACKEND, run_git
+
+        revision = run_git(BACKEND, "rev-parse", "--verify", "HEAD^{commit}").decode("ascii").strip()
+        data["subject"] = {**subject, "harness": {**harness, "revision": revision}}
     spec = ExperimentSpec.model_validate(data)
     if spec.intervention is not None:
         spec._materials = path.absolute().parent

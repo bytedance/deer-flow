@@ -347,6 +347,29 @@ def check_value(ctx):
     assert {"no_delivery", "missing_file", "invalid_json", "missing_event", "wrong_value"}.issubset(set(g_fail.flags))
 
 
+@pytest.mark.parametrize(
+    "original,replacement,valid",
+    [
+        ("100.0", "100", True),
+        ("100.0", "100.00", True),
+        ("100.0", "1000", False),
+        ("100.0", "100.01", False),
+        ("amount - freight", "amount - tax", False),
+        ("status = 7", "status = 5", False),
+    ],
+)
+def test_revenue_sql_template_numeric_literals(tmp_path: Path, original: str, replacement: str, valid: bool):
+    task = load_tasks(["revenue-sql"])[0]
+    check = next(item for item in task.checks if item.id == "query-template")
+    shutil.copytree(task.reference_dir, tmp_path, dirs_exist_ok=True)
+    sql = tmp_path / "outputs" / "answer.sql"
+    text = sql.read_text(encoding="utf-8")
+    assert original in text
+    sql.write_text(text.replace(original, replacement), encoding="utf-8")
+    result = run_check(check, task=task, user_data=tmp_path, events=[], runs=[])
+    assert result.error is None and result.passed is valid
+
+
 def test_probes_are_tolerant_of_formatting_and_grade_final_state_not_path(tmp_path: Path):
     out = tmp_path / "out"
     # Route A: clean single write with float values and reordered JSON keys.
@@ -3249,7 +3272,11 @@ def _sealed_docker_pair(out: Path, *, historical: dict | None = None) -> tuple[P
 
     task = load_tasks(["revenue-sql"])[0]
     if historical is not None:
-        task = task.model_copy(update={"requires": []})
+        # Keep the grader frozen with the environment. Changing today's SQL
+        # checker must not alter the recorded plan or its offline grades.
+        root = shutil.copytree(task.root, out.parent / "historical" / task.id)
+        shutil.copyfile(Path(__file__).parent / "fixtures/revenue-sql-v1.probe.txt", root / "probe.py")
+        task = load_task(root).model_copy(update={"requires": []})
     plan = synthetic.write_plan(out, [task])
     selection = EnvironmentSpec(profile="data-analysis-v1")
     plan.spec["environment"] = selection.model_dump()
@@ -5023,6 +5050,63 @@ def _write_observations(directory: Path, trial: evidence.TrialIdentity, plan: ev
     evidence_manifest.write_manifest(directory, manifest)
 
 
+@pytest.mark.parametrize(
+    "task_id,damage,failed",
+    [
+        ("budget-exact", "system", "current-kept"),
+        ("budget-exact", "active", "current-kept"),
+        ("budget-exact", "drift", "scenario"),
+        ("system-stable-tool-result", "receipt", "tool-result-seen"),
+        ("system-stable-first-durable", "receipt", "tool-result-seen"),
+    ],
+)
+def test_source_tasks_bind_the_request_and_exclude_missed_scenarios(tmp_path: Path, task_id: str, damage: str, failed: str):
+    task = load_tasks([task_id])[0]
+    plan = synthetic.write_plan(tmp_path, [task])
+    plan.evidence_plan = _model_requests_plan()
+    write_json(tmp_path / EXPERIMENT_FILE, plan)
+    for arm in ("control", "treatment"):
+        example = read_json(task.reference_dir / "evidence.json")
+        rows = example["model_requests.v1"]
+        if arm == "treatment":
+            facts = rows[-1]["facts"]
+            if damage == "system":
+                facts["system_sha256"] = "a" * 64
+            elif damage == "active":
+                facts["messages"][-1]["sha256"] = "b" * 64
+            elif damage == "drift":
+                facts["tokens"]["system"] -= 1
+                facts["tokens"]["total"] -= 1
+            else:
+                for row in rows:
+                    for message in row["facts"]["messages"]:
+                        if message["role"] == "tool":
+                            message["tool_call_ids"] = ["other-call"]
+        run_ids = tuple(dict.fromkeys(row["call"]["run_id"] for row in rows))
+        events, runs = [], []
+        for run_id in run_ids:
+            log = synthetic.EventLog(run_id=run_id)
+            log.start("go")
+            log.ai("done")
+            log.finish()
+            events.extend(log.events)
+            runs.append(synthetic.run_record(log.events))
+        directory = synthetic.write_trial(tmp_path, task_id=task.id, arm=arm, events=events, runs=runs, state=example["conversation_state.v1"], seal=False)
+        trial = evidence.TrialIdentity(execution_id=plan.execution_id, task_id=task.id, arm=arm, rep=1)
+        _write_observations(directory, trial, plan.evidence_plan, {"model_requests.v1": {"rows": rows}}, run_ids=run_ids)
+        seal_trial(tmp_path, directory)
+    control, treatment = grade_output(tmp_path)
+    assert control.passed is True
+    assert failed in [c.id for c in treatment.checks if not c.passed]
+    paired = build_report(tmp_path)["paired"]
+    if damage == "drift":
+        assert treatment.triage == "eval_error" and treatment.passed is None and "scenario_missed" in treatment.flags
+        assert paired["pairs"] == 0 and paired["pass_rate_delta_pp"] is None
+    else:
+        assert treatment.triage == "behavior" and treatment.passed is False
+        assert paired["pairs"] == 1 and paired["pass_rate_delta_pp"] == -100
+
+
 def _compaction_events(*, compacted: bool) -> list[dict[str, Any]]:
     log = synthetic.EventLog()
     log.start("go")
@@ -5343,6 +5427,8 @@ def test_fixture_observer_mounts_through_the_extension_api_and_records_each_retr
         "history": 0,
         "protected": count_tokens_approximately(messages),
         "total": count_tokens_approximately([SystemMessage(content="System."), *messages]),
+        "tools": 0,
+        "guard_total": count_tokens_approximately([SystemMessage(content="System.")]) + count_tokens_approximately(messages),
     }
     assert evidence.model_request_facts(messages).tokens is None
 

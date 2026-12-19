@@ -140,9 +140,12 @@ to verify AIO startup and tool access when registering a new image.
 ## Trusted local source comparisons
 
 Keep the usual model, tasks and trials. Replace the lever and arms with a
-pinned local revision and one reviewed intervention. The patch is relative to
-the experiment YAML. Use a full commit ID whose Harness tree matches the
-checkout. This example uses the offline scripted model.
+local Harness revision and one reviewed intervention. Patches are relative
+to the experiment YAML. Use a full commit ID or write `HEAD` in the YAML
+to resolve the current checkout when loading it. The frozen design always
+contains the full commit ID. The Harness files must match that Git tree,
+including on a shallow checkout. Skill revisions still require full IDs.
+For example, supply your own `patches/reviewed.patch` for this template.
 
 ```yaml
 name: synthetic-source
@@ -150,7 +153,7 @@ model: {name: scripted, model: scripted, use: "scripts.benchmark.agent_tasks.scr
 tasks: [deliver-csv-summary]
 trials: 2
 subject:
-  harness: {revision: 3ee9d0e0945d736749dbbb97a450abeea0d9bd43}
+  harness: {revision: HEAD}
 intervention:
   type: source_patch
   control: {patch: null}
@@ -220,26 +223,54 @@ for `NEW_DIR`. The preview has a different execution ID from Run.
 
 ### Context budget boundary
 
-Run `context-budget-calibration` before `context-budget-boundary` with
-the offline test adapter. Both use synthetic input and a local patch limited
-to `agents/middlewares/context_window.py` from Git commit `5d3b3de8e`.
-The control uses the pinned Harness. Its target file matches `192f741ff`.
-The treatment applies the patch once.
+Run both experiments in order from `backend/` with the offline test adapter.
+These examples test the exact-fit condition in [#9191](https://github.com/bytedance/deer-flow/pull/9191).
+Both arms pin the date injected into the prompt to 2026-12-19. Control
+restores the old `>=` refusal. Treatment keeps the checkout's `>` check.
+Both use the same tool definitions, current counter and protected messages.
 
-The calibration's second request must contain both turns. Subtract the
-output reserve (1024) and the outer system count (2242) once from the
-window. The protected request used 27 estimated tokens and the history
-used 760. The frozen cases use windows 3292, 3293 and 3294. If the observed
-split differs, check the scenario before drawing a conclusion. Preserve
-the previous calibration and record a new input version for a new split.
+```sh
+ROOT=$(mktemp -d)
+PYTHONPATH=.:tests uv run python -m support.agent_tasks_offline pipeline context-budget-calibration --batch smoke --archive "$ROOT"
+PYTHONPATH=.:tests uv run python -m support.agent_tasks_offline pipeline context-budget-boundary --batch smoke --archive "$ROOT"
+```
 
-At 26 available tokens both arms should keep the original request. At 27
-the treatment should remove history while the control still sends it. At
-28 both arms should drop history. Check the active request and system
-digests against calibration, the two human turns in the stored state,
-and the observed counts against the scripted ledger. The ledger estimates
-are useful for checking the request shape. They cannot establish real
-provider billing.
+The first lead request of turn two must include both turns during
+calibration. Inspect the `fields` of the calibration check in both rows of
+`grades/<grade-id>/grades.jsonl`. They must agree. The message budget is
+the model window less the output reserve (1,024), system (2,247) and tool
+schemas (5,289). The active message needs 27 tokens and history uses 760.
+
+| Window | Available | Control history | Treatment history |
+| ---: | ---: | ---: | ---: |
+| 8,586 | 26 | 760 | 760 |
+| 8,587 | 27 | 760 | 0 |
+| 8,588 | 28 | 0 | 0 |
+
+Check `scenario`, `current-kept`, `history` and `state-intact`. The
+system and active message digests must match, retained history must match
+the calibrated messages and the stored thread must keep both turns.
+A failed `precondition: true` check marks that trial `eval_error` with
+`scenario_missed` and excludes the pair. A genuine failure at a verified
+level still counts. If inputs drift, review the change and save a new
+calibration. Copy the agreed fields and the control execution ID, seal and
+grader digest into each `budget-{below,exact,above}/hidden/calibration.json`.
+Set `window` and the matching task's `context_window` to reserve + system
++ tools + protected, adjusted by −1, 0 or +1. Refresh the example requests
+and rerun validation and all three levels. Keep the old archive for replay.
+These estimates check the scripted requests and cannot establish billing.
+
+### System prompt stability
+
+`system-prompt-stability` compares a reverse patch for
+[#9171](https://github.com/bytedance/deer-flow/pull/9171) with the unpatched
+checkout. It covers a retried call after an ordinary tool result and the
+first creation of a durable field. The check matches the target tool name
+and invocation ID in thread state with a successful result and the ordered
+call and receipt in a subsequent request. Repeated attempts cannot supply
+an unrelated result. Both controls should fail only `system-stable` and
+both treatments should pass. These are scripted protocol checks with tools
+bound, without a real provider.
 
 ### Compaction observation
 

@@ -49,11 +49,11 @@ turns:
   - Reply with the single word ACK.
 config:
   models:
-    - {name: scripted, display_name: Scripted, use: scripts.benchmark.agent_tasks.scripted_model:ScriptedChatModel, model: scripted, context_window: 3294, max_tokens: 1024}
+    - {name: scripted, display_name: Scripted, use: scripts.benchmark.agent_tasks.scripted_model:ScriptedChatModel, model: scripted, context_window: 8588, max_tokens: 1024}
   summarization: {enabled: false}
 budget: {wall_seconds: 300, max_tokens: 150000}
 checks:
-  - {id: scenario, kind: python, fn: "probe:scenario", requires: [model_requests.v1, conversation_state.v1]}
+  - {id: scenario, precondition: true, kind: python, fn: "probe:scenario", requires: [model_requests.v1, conversation_state.v1]}
   - {id: current-kept, kind: python, fn: "probe:current_kept", requires: [model_requests.v1, conversation_state.v1]}
   - {id: history, kind: python, fn: "probe:history", params: {expect: trimmed}, requires: [model_requests.v1, conversation_state.v1]}
   - {id: state-intact, kind: python, fn: "probe:state_intact", requires: [model_requests.v1, conversation_state.v1]}

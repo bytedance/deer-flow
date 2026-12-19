@@ -1,0 +1,16 @@
+diff --git a/backend/packages/harness/deerflow/agents/middlewares/dynamic_context_middleware.py b/backend/packages/harness/deerflow/agents/middlewares/dynamic_context_middleware.py
+--- a/backend/packages/harness/deerflow/agents/middlewares/dynamic_context_middleware.py
++++ b/backend/packages/harness/deerflow/agents/middlewares/dynamic_context_middleware.py
+@@ -200,3 +200,3 @@ def _format_current_date() -> str:
+     tz = _date_timezone()
+-    now = datetime.now(tz) if tz is not None else datetime.now()
++    now = datetime(2026, 12, 19, tzinfo=tz)
+     return now.strftime("%Y-%m-%d, %A")
+diff --git a/backend/packages/harness/deerflow/agents/middlewares/context_window.py b/backend/packages/harness/deerflow/agents/middlewares/context_window.py
+--- a/backend/packages/harness/deerflow/agents/middlewares/context_window.py
++++ b/backend/packages/harness/deerflow/agents/middlewares/context_window.py
+@@ -249,3 +249,3 @@
+     undroppable = head + [message for message in history if id(message) in pinned] + protected
+-    if token_counter(undroppable) > target_tokens:
++    if token_counter(undroppable) >= target_tokens:
+         return None

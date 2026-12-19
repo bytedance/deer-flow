@@ -417,7 +417,11 @@ def _score_trial(
                 results.append(CheckResult(id=check.id, kind=check.kind, passed=False, error="; ".join(text for _, text in gaps)))
                 extra_flags = _merge_flags(extra_flags, sorted({flag for flag, _ in gaps}))
                 continue
-        results.append(run_check(check, task=task, user_data=bundle.user_data, events=events, runs=runs, probe_module=compiled_probe, evidence=reader, state=state if "conversation_state.v1" in check.requires else None))
+        result = run_check(check, task=task, user_data=bundle.user_data, events=events, runs=runs, probe_module=compiled_probe, evidence=reader, state=state if "conversation_state.v1" in check.requires else None)
+        if check.precondition and not result.passed and result.error is None:
+            result.error = f"scenario not established: {result.detail}"[:512]
+            extra_flags = _merge_flags(extra_flags, ["scenario_missed"])
+        results.append(result)
     decision = triage_trial(record, runs, events, metrics, results, state=state, gateway_log=log)
     passed: bool | None = None if decision.triage in {"blocked", "eval_error"} else all(result.passed for result in results)
     return GradeRecord(

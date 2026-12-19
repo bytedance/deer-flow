@@ -24,21 +24,37 @@
           {
             "index": 0,
             "role": "human",
-            "chars": 40,
-            "sha256": "c4d628146aa6fa9f35b0b8b85832898c035a40ef15ad46e49939ad030b97ba79",
+            "chars": 2984,
+            "sha256": "b077ccaddd57a0b54d723cb51b9a887ad55cd347408c7ae69e85b61648dcacb4",
             "tool_call_ids": []
           }
         ],
-        "system_sha256": "bbc5e661e106c6dcd8dc6dd186454c2fcba3c710fb4d8e71a60c93eaf077f073",
+        "system_sha256": "022a56693795c472a996c7b0edbba14b2387b6e13717d896b4eaa4d27e0ea1a5",
         "system_blocks": 1,
-        "tools_sha256": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
-        "tool_names": [],
+        "tools_sha256": "3570e7aa4fa0f2ad79c30bb9c7965da35d5edb2eb21500098e09aba581372947",
+        "tool_names": [
+          "ask_clarification",
+          "glob",
+          "grep",
+          "inspect_run_status",
+          "list_uploaded_files",
+          "ls",
+          "manage_current_work",
+          "present_files",
+          "present_shared_artifact",
+          "read_file",
+          "review_skill_package",
+          "str_replace",
+          "write_file"
+        ],
         "markers": {},
         "tokens": {
-          "system": 2242,
+          "system": 2247,
           "history": 0,
-          "protected": 760,
-          "total": 3002
+          "protected": 753,
+          "total": 3000,
+          "tools": 5289,
+          "guard_total": 8289
         }
       }
     },
@@ -66,21 +82,37 @@
           {
             "index": 0,
             "role": "human",
-            "chars": 40,
-            "sha256": "c4d628146aa6fa9f35b0b8b85832898c035a40ef15ad46e49939ad030b97ba79",
+            "chars": 79,
+            "sha256": "220b4ab2b3c0204923070c55321d326618bb15d0eb5ef6c87ab6d3dd3a743c6e",
             "tool_call_ids": []
           }
         ],
-        "system_sha256": "bbc5e661e106c6dcd8dc6dd186454c2fcba3c710fb4d8e71a60c93eaf077f073",
+        "system_sha256": "022a56693795c472a996c7b0edbba14b2387b6e13717d896b4eaa4d27e0ea1a5",
         "system_blocks": 1,
-        "tools_sha256": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
-        "tool_names": [],
+        "tools_sha256": "3570e7aa4fa0f2ad79c30bb9c7965da35d5edb2eb21500098e09aba581372947",
+        "tool_names": [
+          "ask_clarification",
+          "glob",
+          "grep",
+          "inspect_run_status",
+          "list_uploaded_files",
+          "ls",
+          "manage_current_work",
+          "present_files",
+          "present_shared_artifact",
+          "read_file",
+          "review_skill_package",
+          "str_replace",
+          "write_file"
+        ],
         "markers": {},
         "tokens": {
-          "system": 2242,
+          "system": 2247,
           "history": 0,
           "protected": 27,
-          "total": 2269
+          "total": 2274,
+          "tools": 5289,
+          "guard_total": 7563
         }
       }
     }

@@ -38,7 +38,9 @@
           "system": 3000,
           "history": 0,
           "protected": 900,
-          "total": 3900
+          "total": 3900,
+          "tools": 0,
+          "guard_total": 3900
         }
       }
     },
@@ -80,7 +82,9 @@
           "system": 3000,
           "history": 0,
           "protected": 20,
-          "total": 3020
+          "total": 3020,
+          "tools": 0,
+          "guard_total": 3020
         }
       }
     }
