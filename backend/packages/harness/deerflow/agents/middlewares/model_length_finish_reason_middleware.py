@@ -48,6 +48,7 @@ from deerflow.agents.middlewares.model_length_termination_detectors import (
 )
 from deerflow.agents.middlewares.model_response import append_visible_text, has_tool_call_intent, has_visible_content
 from deerflow.agents.middlewares.tool_call_metadata import clone_ai_message_with_tool_calls
+from deerflow.runtime.runs.schemas import should_stamp_stop_reason
 
 MODEL_LENGTH_CAPPED_STOP_REASON = "model_length_capped"
 MODEL_STREAM_INTERRUPTED_STOP_REASON = "model_stream_interrupted"
@@ -159,16 +160,14 @@ class ModelLengthFinishReasonMiddleware(AgentMiddleware[AgentState]):
         if isinstance(ctx, dict) and "run_id" in ctx:
             with self._lock:
                 self._stop_reason[run_id] = stop_reason
-        if isinstance(ctx, dict):
-            # Preserve any earlier cap reason carried across hidden continuation turns.
-            if "stop_reason" not in ctx:
-                # One literal write per reason: TodoMiddleware's source
-                # inventory classifies every stop_reason writer.
-                if interrupted:
-                    ctx["stop_reason"] = MODEL_STREAM_INTERRUPTED_STOP_REASON
-                else:
-                    ctx["stop_reason"] = MODEL_LENGTH_CAPPED_STOP_REASON
-                stamped_stop_reason = True
+        if should_stamp_stop_reason(ctx, stop_reason):
+            # One literal write per reason: TodoMiddleware's source
+            # inventory classifies every stop_reason writer.
+            if interrupted:
+                ctx["stop_reason"] = MODEL_STREAM_INTERRUPTED_STOP_REASON
+            else:
+                ctx["stop_reason"] = MODEL_LENGTH_CAPPED_STOP_REASON
+            stamped_stop_reason = True
         logger.info(
             "Model stream interrupted" if interrupted else "Provider model length cap detected",
             extra={

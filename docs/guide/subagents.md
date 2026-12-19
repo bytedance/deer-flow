@@ -109,6 +109,10 @@ Web chats accept direct model choices such as “ask MODEL to handle this”, �
 
 When a sub-agent ends with `return_direct=True` tools, including tools contributed by extension middleware, their outputs are returned in tool-call order. A failed tool marks the task as failed while preserving the batch outputs.
 
+If a provider safety filter stops a subagent response, the task reports
+`subagent_stop_reason="safety_capped"`. A task that returns usable partial
+output keeps the `completed` status and carries the stop reason alongside it.
+
 After its stream closes, a cancelled sub-agent keeps its execution slot until
 sandbox cleanup and extension task-stop notifications finish under their existing
 error and timeout policies. Repeated cancellation does not abandon this cleanup.

@@ -174,7 +174,9 @@ def _setup_executor_classes():
     sandbox_overwrite_module = importlib.import_module("deerflow.sandbox.overwrite")
     sandbox_prewarm_module = importlib.import_module("deerflow.sandbox.prewarm")
     for module_name in (
-        # Compaction imports this leaf lazily after its parent package is stubbed.
+        # The executor and compaction import these modules lazily after their parents are stubbed.
+        "deerflow.agents.lead_agent.agent",
+        "deerflow.agents.middlewares.run_input_middleware",
         "deerflow.agents.middlewares.skill_activation_middleware",
         "deerflow.agents.middlewares.tool_call_args",
         "deerflow.agents.middlewares.tool_error_handling_middleware",
@@ -2572,15 +2574,9 @@ class TestAsyncExecutionPath:
         assert result.completed_at is not None
 
     @pytest.mark.anyio
-    async def test_aexecute_recursion_error_prefers_guard_stop_reason_over_turn_capped(self, classes, base_config, mock_agent, msg):
-        """If a guard (token budget / loop) already hard-stopped this run and
-        set its stop reason, and ``GraphRecursionError`` then trips on the next
-        super-step before the forced final answer lands, the exception handler
-        surfaces the guard's reason (the binding constraint) instead of blindly
-        falling back to ``turn_capped``. Keeps the exception path consistent
-        with the normal-completion path (both consult
-        ``_consume_guard_stop_reason``) and pops the reason so it is not
-        orphaned in the guard's bounded dict."""
+    @pytest.mark.parametrize(("cached_reason", "expected"), [("token_capped", "token_capped"), ("model_length_capped", "turn_capped")])
+    async def test_aexecute_recursion_error_checks_latest_response(self, classes, base_config, mock_agent, msg, cached_reason, expected):
+        """A run-level stop survives a later reply, but a prior response's length cap does not."""
         from langgraph.errors import GraphRecursionError
 
         SubagentStatus = classes["SubagentStatus"]
@@ -2590,20 +2586,18 @@ class TestAsyncExecutionPath:
 
         async def mock_astream(*args, **kwargs):
             yield partial_state
-            raise GraphRecursionError("Recursion limit reached after the token budget fired")
+            raise GraphRecursionError("Recursion limit reached after the latest reply")
 
         mock_agent.astream = mock_astream
 
         executor = _make_executor(classes, base_config)
-        # A guard fired earlier this run and stamped token_capped.
-        executor._stop_reason_middlewares = [SimpleNamespace(consume_stop_reason=lambda _run_id: "token_capped")]
+        executor._stop_reason_middlewares = [SimpleNamespace(consume_stop_reason=lambda _run_id: cached_reason)]
 
         with patch.object(executor, "_create_agent", return_value=mock_agent):
             result = await executor._aexecute("Task")
 
         assert result.status == SubagentStatus.COMPLETED
-        # Guard reason wins; not the turn_capped fallback.
-        assert result.stop_reason == "token_capped"
+        assert result.stop_reason == expected
         assert result.result == "Found 3 of 5 sources; still working"
 
     @pytest.mark.anyio
@@ -2733,6 +2727,103 @@ class TestAsyncExecutionPath:
         assert result.status == SubagentStatus.COMPLETED
         assert result.result == "partial final answer"
         assert result.stop_reason == "loop_capped"
+
+    @pytest.mark.anyio
+    @pytest.mark.parametrize(
+        ("cached_reason", "expected_reason"),
+        [(None, "safety_capped"), ("model_length_capped", "safety_capped"), ("token_capped", "token_capped")],
+        ids=["context-only", "same-tier", "higher-tier"],
+    )
+    async def test_aexecute_surfaces_safety_stop_reason_from_graph_context(self, classes, base_config, cached_reason, expected_reason):
+        from _agent_e2e_helpers import FakeToolCallingModel
+        from langchain.agents import create_agent
+
+        from deerflow.agents.middlewares.safety_finish_reason_middleware import SafetyFinishReasonMiddleware
+        from deerflow.subagents.status_contract import make_subagent_additional_kwargs, read_subagent_result_metadata
+
+        response = classes["AIMessage"](content="partial answer", response_metadata={"finish_reason": "content_filter"})
+        graph = create_agent(
+            model=FakeToolCallingModel(responses=[response]),
+            middleware=[SafetyFinishReasonMiddleware()],
+            context_schema=dict,
+        )
+        executor = classes["SubagentExecutor"](config=base_config, tools=[], thread_id="test-thread")
+        consume = MagicMock(return_value=cached_reason)
+        if cached_reason is not None:
+            executor._stop_reason_middlewares = [SimpleNamespace(consume_stop_reason=consume)]
+        with patch.object(executor, "_create_agent", side_effect=_async_create_agent_double(graph)):
+            result = await executor._aexecute("Task")
+
+        assert result.status == classes["SubagentStatus"].COMPLETED
+        assert result.result == "partial answer"
+        assert result.stop_reason == expected_reason
+        if cached_reason is not None:
+            consume.assert_called_once_with(executor.run_id)
+        metadata = make_subagent_additional_kwargs("completed", result=result.result, stop_reason=result.stop_reason)
+        assert read_subagent_result_metadata(metadata)["stop_reason"] == expected_reason
+
+    @pytest.mark.anyio
+    @pytest.mark.parametrize(("finish", "expected"), [("stop", None), ("length", "model_length_capped")])
+    async def test_steer_reports_only_terminal_provider_cap(self, classes, base_config, finish, expected):
+        from _agent_e2e_helpers import FakeToolCallingModel
+        from langchain.agents import create_agent
+
+        from deerflow.agents.middlewares.model_length_finish_reason_middleware import ModelLengthFinishReasonMiddleware
+        from deerflow.agents.middlewares.run_input_middleware import ChildInputContinuationMiddleware
+        from deerflow.agents.middlewares.safety_finish_reason_middleware import SafetyFinishReasonMiddleware
+        from deerflow.runtime.runs.input_control import ChildInputGate
+
+        gate = ChildInputGate()
+        assert gate.release("What is two plus two?")
+        length = ModelLengthFinishReasonMiddleware()
+        responses = [
+            classes["AIMessage"](content="partial", response_metadata={"finish_reason": "content_filter"}),
+            classes["AIMessage"](content="4", response_metadata={"finish_reason": finish}),
+        ]
+        graph = create_agent(model=FakeToolCallingModel(responses=responses), middleware=[SafetyFinishReasonMiddleware(), length, ChildInputContinuationMiddleware(gate)], context_schema=dict)
+        executor = classes["SubagentExecutor"](config=base_config, tools=[], thread_id="steer-thread")
+        executor._stop_reason_middlewares = [length]
+        with patch.object(executor, "_create_agent", side_effect=_async_create_agent_double(graph)):
+            result = await executor._aexecute("Task")
+
+        assert gate.closed
+        assert result.status == classes["SubagentStatus"].COMPLETED
+        assert result.result == "4"
+        assert result.stop_reason == expected
+        assert length.consume_stop_reason(executor.run_id) is None
+
+    @pytest.mark.anyio
+    async def test_aexecute_consumes_all_guards_and_prefers_higher_priority_stop_reason(self, classes, base_config, mock_agent, msg):
+        """When multiple guards fire in one run, every guard is drained and the
+        higher-severity cap (e.g. token_capped over model_length_capped) wins."""
+        SubagentExecutor = classes["SubagentExecutor"]
+        SubagentStatus = classes["SubagentStatus"]
+
+        final_state = {"messages": [msg.human("Task"), msg.ai("partial final answer", "msg-1")]}
+        mock_agent.astream = lambda *args, **kwargs: async_iterator([final_state])
+
+        consumed: list[str] = []
+
+        def _make_guard(name: str, reason: str | None):
+            def _consume(_run_id):
+                consumed.append(name)
+                return reason
+
+            return SimpleNamespace(consume_stop_reason=_consume)
+
+        executor = SubagentExecutor(config=base_config, tools=[], thread_id="test-thread")
+        executor._stop_reason_middlewares = [
+            _make_guard("length", "model_length_capped"),
+            _make_guard("token", "token_capped"),
+            _make_guard("loop", "loop_capped"),
+        ]
+
+        with patch.object(executor, "_create_agent", return_value=mock_agent):
+            result = await executor._aexecute("Task")
+
+        assert result.status == SubagentStatus.COMPLETED
+        assert result.stop_reason == "token_capped"
+        assert consumed == ["length", "token", "loop"]
 
     @pytest.mark.anyio
     async def test_aexecute_no_final_state(self, classes, base_config, mock_agent):
