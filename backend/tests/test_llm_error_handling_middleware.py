@@ -3901,6 +3901,119 @@ def test_overflow_retry_still_shrinks_when_the_estimate_contradicts_the_limit(de
     assert seen[1][-1] == messages[-1]
 
 
+def test_raise_on_error_re_raises_sync_after_retries_exhausted(monkeypatch: pytest.MonkeyPatch) -> None:
+    app_config = AppConfig(
+        sandbox=SandboxConfig(use="test"),
+        llm_call=LlmCallConfig(retry_max_attempts=3, retry_base_delay_ms=1, retry_cap_delay_ms=1),
+    )
+    middleware = LLMErrorHandlingMiddleware(app_config=app_config, raise_on_error=True)
+    monkeypatch.setattr("time.sleep", lambda _delay: None)
+
+    attempts = 0
+    original = FakeError("upstream 503", status_code=503)
+
+    def handler(_request) -> AIMessage:
+        nonlocal attempts
+        attempts += 1
+        raise original
+
+    with pytest.raises(FakeError) as exc_info:
+        middleware.wrap_model_call(SimpleNamespace(), handler)
+
+    assert exc_info.value is original
+    assert attempts == 3
+    assert middleware._circuit_failure_count == 1
+
+
+def test_raise_on_error_re_raises_async_after_retries_exhausted(monkeypatch: pytest.MonkeyPatch) -> None:
+    app_config = AppConfig(
+        sandbox=SandboxConfig(use="test"),
+        llm_call=LlmCallConfig(retry_max_attempts=2, retry_base_delay_ms=1, retry_cap_delay_ms=1),
+    )
+    middleware = LLMErrorHandlingMiddleware(app_config=app_config, raise_on_error=True)
+
+    async def _no_sleep(_delay: float) -> None:
+        return None
+
+    monkeypatch.setattr("asyncio.sleep", _no_sleep)
+
+    attempts = 0
+    original = FakeError("auth failed", status_code=401)
+
+    async def handler(_request) -> AIMessage:
+        nonlocal attempts
+        attempts += 1
+        raise original
+
+    with pytest.raises(FakeError) as exc_info:
+        asyncio.run(middleware.awrap_model_call(SimpleNamespace(), handler))
+
+    assert exc_info.value is original
+    assert attempts == 1
+
+
+def test_raise_on_error_raises_on_open_circuit_sync_and_async() -> None:
+    from deerflow.agents.middlewares.llm_error_handling_middleware import LLMCircuitBreakerOpenError
+
+    app_config = AppConfig(sandbox=SandboxConfig(use="test"))
+    middleware = LLMErrorHandlingMiddleware(app_config=app_config, raise_on_error=True)
+    middleware._circuit_state = "open"
+    middleware._circuit_open_until = middleware._circuit_clock() + 60.0
+
+    with pytest.raises(LLMCircuitBreakerOpenError, match="Circuit breaker is engaged"):
+        middleware.wrap_model_call(SimpleNamespace(), lambda _req: AIMessage(content="unreachable"))
+
+    async def async_handler(_req) -> AIMessage:
+        return AIMessage(content="unreachable")
+
+    with pytest.raises(LLMCircuitBreakerOpenError, match="Circuit breaker is engaged"):
+        asyncio.run(middleware.awrap_model_call(SimpleNamespace(), async_handler))
+
+
+def test_raise_on_error_changes_release_policy_parameters() -> None:
+    from deerflow_extension_api import canonical_hash
+
+    default_mw = LLMErrorHandlingMiddleware(app_config=_make_app_config())
+    raising_mw = LLMErrorHandlingMiddleware(app_config=_make_app_config(), raise_on_error=True)
+
+    assert "raise_on_error" not in default_mw.release_policy_parameters()
+    assert raising_mw.release_policy_parameters()["raise_on_error"] is True
+    assert canonical_hash(default_mw.release_policy_parameters()) != canonical_hash(raising_mw.release_policy_parameters())
+
+
+def test_raise_on_error_advances_fallback_chain_before_raising() -> None:
+    from deerflow.models.fallbacks import ModelFallback
+
+    middleware = _build_middleware(retry_max_attempts=1)
+    middleware.raise_on_error = True
+    middleware.primary_model_name = "primary"
+    middleware.fallback_models = (ModelFallback("backup", _FallbackModel("backup")),)
+
+    seen: list[str] = []
+
+    def fallback_succeeds(request: _FallbackRequest) -> AIMessage:
+        seen.append(request.model.model_name)
+        if request.model.model_name == "primary":
+            raise FakeError("primary down", status_code=503)
+        return AIMessage(content="backup ok")
+
+    result = middleware.wrap_model_call(_FallbackRequest(model=_FallbackModel("primary"), runtime=SimpleNamespace(context={})), fallback_succeeds)
+    assert result.content == "backup ok"
+    assert seen == ["primary", "backup"]
+
+    seen.clear()
+    final_error = FakeError("backup down too", status_code=503)
+
+    def all_fail(request: _FallbackRequest) -> AIMessage:
+        seen.append(request.model.model_name)
+        raise final_error
+
+    with pytest.raises(FakeError) as exc_info:
+        middleware.wrap_model_call(_FallbackRequest(model=_FallbackModel("primary"), runtime=SimpleNamespace(context={})), all_fail)
+    assert exc_info.value is final_error
+    assert seen == ["primary", "backup"]
+
+
 # --- Model fallback chain ---------------------------------------------------
 
 

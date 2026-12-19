@@ -1514,9 +1514,13 @@ class AioSandbox(Sandbox):
 
         stripped_path = normalised.lstrip("/")
         allowed_prefix = VIRTUAL_PATH_PREFIX.lstrip("/")
-        if stripped_path != allowed_prefix and not stripped_path.startswith(f"{allowed_prefix}/"):
-            logger.error("Refused download outside allowed directory: path=%s, allowed_prefix=%s", path, VIRTUAL_PATH_PREFIX)
-            raise PermissionError(f"Access denied: path must be under '{VIRTUAL_PATH_PREFIX}': '{path}'")
+        in_user_data = stripped_path == allowed_prefix or stripped_path.startswith(f"{allowed_prefix}/")
+        if not in_user_data:
+            from deerflow.sandbox.tools import is_custom_mount_virtual_path
+
+            if not is_custom_mount_virtual_path(normalised, require_host_exists=False):
+                logger.error("Refused download outside allowed directory: path=%s, allowed_prefix=%s", path, VIRTUAL_PATH_PREFIX)
+                raise PermissionError(f"Access denied: path must be under '{VIRTUAL_PATH_PREFIX}': '{path}'")
 
         # Keep the lock through iteration and stream cleanup: the SDK iterator
         # opens its HTTP response lazily, and close() detaches this client under

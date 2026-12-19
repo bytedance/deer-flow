@@ -1400,12 +1400,25 @@ class LocalSandbox(Sandbox):
             # Re-raise with the original path for clearer error messages, hiding internal resolved paths
             raise type(e)(e.errno, e.strerror, path) from None
 
+    def _is_allowed_custom_mount_download(self, normalised_path: str) -> bool:
+        """Return True when *normalised_path* targets a configured custom mount on this sandbox."""
+        if not hasattr(self, "path_mappings"):
+            return False
+        if ".." in normalised_path.split("/"):
+            return False
+        if self._find_path_mapping(normalised_path) is None:
+            return False
+        from deerflow.sandbox.tools import is_custom_mount_virtual_path
+
+        return is_custom_mount_virtual_path(normalised_path, require_host_exists=True)
+
     def download_file(self, path: str, *, max_bytes: int | None = None) -> bytes:
         max_download_size = download_limit(max_bytes, DEFAULT_DOWNLOAD_LIMIT)
         normalised = path.replace("\\", "/")
         stripped_path = normalised.lstrip("/")
         allowed_prefix = VIRTUAL_PATH_PREFIX.lstrip("/")
-        if stripped_path != allowed_prefix and not stripped_path.startswith(f"{allowed_prefix}/"):
+        in_user_data = stripped_path == allowed_prefix or stripped_path.startswith(f"{allowed_prefix}/")
+        if not in_user_data and not self._is_allowed_custom_mount_download(normalised):
             logger.error("Refused download outside allowed directory: path=%s, allowed_prefix=%s", path, VIRTUAL_PATH_PREFIX)
             raise PermissionError(errno.EACCES, f"Access denied: path must be under '{VIRTUAL_PATH_PREFIX}'", path)
 

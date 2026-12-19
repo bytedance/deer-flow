@@ -519,6 +519,48 @@ class TestDownloadFileMappings:
 
         assert result == b"weights"
 
+    def test_allows_configured_custom_mount_download(self, tmp_path, monkeypatch):
+        """Configured read-only custom mounts mapped on LocalSandbox may be downloaded."""
+        from deerflow.config.sandbox_config import VolumeMountConfig
+
+        media_dir = tmp_path / "media"
+        media_dir.mkdir()
+        (media_dir / "photo.bin").write_bytes(b"\x89PNG")
+
+        mounts = [VolumeMountConfig(host_path=str(media_dir), container_path="/mnt/superagent-media", read_only=True)]
+        monkeypatch.setattr("deerflow.sandbox.tools._get_custom_mounts", lambda: mounts)
+
+        sandbox = LocalSandbox(
+            "test",
+            [PathMapping(container_path="/mnt/superagent-media", local_path=str(media_dir), read_only=True)],
+        )
+
+        assert sandbox.download_file("/mnt/superagent-media/photo.bin") == b"\x89PNG"
+
+    def test_blocks_symlink_escape_from_custom_mount_download(self, tmp_path, monkeypatch):
+        """Symlink escapes inside a configured custom mount remain blocked by download_file."""
+        from deerflow.config.sandbox_config import VolumeMountConfig
+
+        media_dir = tmp_path / "media"
+        media_dir.mkdir()
+        outside_dir = tmp_path / "outside"
+        outside_dir.mkdir()
+        (outside_dir / "secret.bin").write_bytes(b"secret")
+        _symlink_to(outside_dir, media_dir / "escape", target_is_directory=True)
+
+        mounts = [VolumeMountConfig(host_path=str(media_dir), container_path="/mnt/superagent-media", read_only=True)]
+        monkeypatch.setattr("deerflow.sandbox.tools._get_custom_mounts", lambda: mounts)
+
+        sandbox = LocalSandbox(
+            "test",
+            [PathMapping(container_path="/mnt/superagent-media", local_path=str(media_dir), read_only=True)],
+        )
+
+        with pytest.raises(PermissionError) as exc_info:
+            sandbox.download_file("/mnt/superagent-media/escape/secret.bin")
+
+        assert exc_info.value.errno == errno.EACCES
+
 
 class TestMultipleMounts:
     def test_multiple_read_write_mounts(self, tmp_path):

@@ -511,27 +511,7 @@ class ViewImageMiddleware(AgentMiddleware[ViewImageMiddlewareState]):
         return isinstance(value, str) and len(value) == 64 and all(ch in "0123456789abcdef" for ch in value)
 
     @classmethod
-    def _expected_host_path_for_request(cls, request: ModelRequest, image_path: str) -> tuple[str, str, tuple[str, ...], Path] | None:
-        """Resolve the host copy this run owns for one virtual image path.
-
-        Returns ``(user_id, thread_id, relative_parts, expected_path)`` or None
-        when the path is not an image path this run may read. The expected path
-        is always inside this user's and thread's own mount root, so a caller
-        can never be pointed at another thread's mount.
-        """
-        from deerflow.config.paths import get_paths
-        from deerflow.runtime.user_context import resolve_runtime_user_id
-        from deerflow.sandbox.tools import resolve_and_validate_user_data_path, validate_local_tool_path
-        from deerflow.tools.builtins.view_image_tool import _is_allowed_image_virtual_path
-
-        if not isinstance(image_path, str) or not _is_allowed_image_virtual_path(image_path):
-            return None
-
-        relative = image_path.removeprefix(f"{VIRTUAL_PATH_PREFIX}/")
-        relative_parts = tuple(relative.split("/"))
-        if len(relative_parts) < 2 or any(part in {"", ".", ".."} for part in relative_parts):
-            return None
-
+    def _request_thread_id(cls, request: ModelRequest) -> str | None:
         from langgraph.config import get_config
 
         context_thread_id = cls._authorization_context(request).get("thread_id")
@@ -543,7 +523,35 @@ class ViewImageMiddleware(AgentMiddleware[ViewImageMiddlewareState]):
         if configured_thread_id and context_thread_id and configured_thread_id != context_thread_id:
             return None
         thread_id = configured_thread_id or context_thread_id
-        if not isinstance(thread_id, str) or not thread_id:
+        return thread_id if isinstance(thread_id, str) and thread_id else None
+
+    @classmethod
+    def _expected_host_path_for_request(cls, request: ModelRequest, image_path: str) -> tuple[str, str, tuple[str, ...], Path] | None:
+        """Resolve the host copy this run owns for one ``/mnt/user-data`` image path.
+
+        Returns ``(user_id, thread_id, relative_parts, expected_path)`` or None
+        when the path is not an image path this run may read. The expected path
+        is always inside this user's and thread's own mount root, so a caller
+        can never be pointed at another thread's mount.
+        """
+        from deerflow.config.paths import get_paths
+        from deerflow.runtime.user_context import resolve_runtime_user_id
+        from deerflow.sandbox.tools import (
+            resolve_and_validate_user_data_path,
+            validate_local_tool_path,
+        )
+        from deerflow.tools.builtins.view_image_tool import _is_user_data_image_virtual_path
+
+        if not isinstance(image_path, str) or not _is_user_data_image_virtual_path(image_path):
+            return None
+
+        relative = image_path.removeprefix(f"{VIRTUAL_PATH_PREFIX}/")
+        relative_parts = tuple(relative.split("/"))
+        if len(relative_parts) < 2 or any(part in {"", ".", ".."} for part in relative_parts):
+            return None
+
+        thread_id = cls._request_thread_id(request)
+        if thread_id is None:
             return None
 
         try:
@@ -584,9 +592,11 @@ class ViewImageMiddleware(AgentMiddleware[ViewImageMiddlewareState]):
         """Return the host path this request may read for one viewed image.
 
         The stored ``actual_path`` is bound to the current run's user, thread and
-        mount root. A branch/fork inherits ``viewed_images`` from its parent
-        thread, so the recorded path names the parent's copy of the same virtual
-        path; that copy is rebound to the branch's own copy -- but only when the
+        mount root (or, for configured read-only custom mounts, strictly to the
+        resolved custom-mount host file with no cross-thread rebind). A
+        branch/fork inherits ``viewed_images`` from its parent thread, so the
+        recorded path names the parent's copy of the same virtual path; that
+        copy is rebound to the branch's own copy -- but only when the
         checkpoint recorded a digest, which the read then verifies byte for byte.
         Legacy metadata without a digest keeps its no-fallback invariant.
 
@@ -594,8 +604,24 @@ class ViewImageMiddleware(AgentMiddleware[ViewImageMiddlewareState]):
         the caller opens this thread's own file and can never be steered into
         another thread's or user's copy.
         """
-        if not isinstance(actual_path, str) or not actual_path:
+        from deerflow.sandbox.tools import resolve_and_validate_custom_mount_path
+        from deerflow.tools.builtins.view_image_tool import (
+            _is_allowed_image_virtual_path,
+            _is_user_data_image_virtual_path,
+        )
+
+        if not isinstance(image_path, str) or not isinstance(actual_path, str) or not actual_path or not _is_allowed_image_virtual_path(image_path):
             return None
+
+        if not _is_user_data_image_virtual_path(image_path):
+            if cls._request_thread_id(request) is None:
+                return None
+            try:
+                expected_path = Path(resolve_and_validate_custom_mount_path(image_path))
+                stored_path = Path(actual_path).resolve()
+            except (OSError, PermissionError, RuntimeError, TypeError, ValueError):
+                return None
+            return str(expected_path) if stored_path == expected_path else None
 
         expected = cls._expected_host_path_for_request(request, image_path)
         if expected is None:
