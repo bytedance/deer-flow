@@ -1731,3 +1731,33 @@ def test_internal_make_lead_agent_applies_the_required_thinking_contract(monkeyp
     assert captured == {"thinking_enabled": True, "reasoning_effort": "low"}
     assert config["metadata"]["thinking_enabled"] is True
     assert config["metadata"]["reasoning_effort"] == "low"
+
+
+@pytest.mark.parametrize("is_bootstrap", [False, True])
+def test_lead_agent_publishes_the_factory_finalized_effort(monkeypatch, is_bootstrap):
+    import deerflow.tools as tools_module
+    from deerflow.runtime.assembly_evidence import capture_assembly
+
+    profile = ModelConfig(
+        name="legacy",
+        model="legacy",
+        use="langchain_openai:ChatOpenAI",
+        api_key="test-key",
+        supports_thinking=True,
+        supports_reasoning_effort=True,
+        when_thinking_enabled={"reasoning_effort": "medium"},
+    )
+    app_config = _make_app_config([profile])
+    monkeypatch.setattr(tools_module, "get_available_tools", lambda **kwargs: [])
+    monkeypatch.setattr(lead_agent_module, "build_middlewares", lambda *args, **kwargs: [])
+    monkeypatch.setattr(lead_agent_module, "create_agent", lambda **kwargs: kwargs)
+
+    config = {"configurable": {"model_name": "legacy", "thinking_enabled": True, "reasoning_effort": "high", "is_bootstrap": is_bootstrap}}
+    with capture_assembly():
+        assembly = lead_agent_module._assemble_lead_agent(config, app_config=app_config)
+
+    effective_effort = assembly.graph["model"].reasoning_effort
+    assert effective_effort == "medium"
+    assert config["metadata"]["reasoning_effort"] == effective_effort
+    assert assembly.descriptor is not None
+    assert assembly.descriptor.reasoning_effort == effective_effort

@@ -1510,7 +1510,9 @@ class TestClientMcpSelection:
             config["metadata"] = {"existing": "preserved", "mcp_plugins": ["installation-B"]}
             client._ensure_agent(config)
             keys.append(client._agent_cache.key)
-            assert config["metadata"] == {"existing": "preserved", "mcp_plugins": selection, "tool_groups": None}
+            assert config["metadata"]["existing"] == "preserved"
+            assert config["metadata"]["mcp_plugins"] == selection
+            assert config["metadata"]["tool_groups"] is None
 
             # Changing the saved config takes effect only after reset_agent().
             mcp_client.load_config.return_value = AgentConfig(name="researcher", mcp_plugins=["installation-B"])
@@ -1524,6 +1526,81 @@ class TestClientMcpSelection:
 
 
 class TestEnsureAgent:
+    @pytest.mark.parametrize(
+        ("profile", "thinking", "expected_thinking", "expected_effort", "child_effort"),
+        [
+            pytest.param(
+                {"reasoning": {"thinking": "required", "dialect": "none", "effort": {"values": ["low", "xhigh"], "aliases": {"high": "xhigh"}}}},
+                False,
+                True,
+                "xhigh",
+                "deep",
+                id="required-thinking-and-agent-effort-alias",
+            ),
+            pytest.param(
+                {"supports_thinking": True, "supports_reasoning_effort": True, "when_thinking_enabled": {"reasoning_effort": "medium"}},
+                True,
+                True,
+                "medium",
+                "lite",
+                id="factory-template-overrides-agent-effort",
+            ),
+            pytest.param({"reasoning": {"thinking": "unsupported"}}, True, False, None, None, id="unsupported-reasoning"),
+        ],
+    )
+    def test_stream_publishes_effective_reasoning_on_graph_cache_hit(self, client, profile, thinking, expected_thinking, expected_effort, child_effort):
+        from deerflow.config.app_config import AppConfig
+        from deerflow.config.model_config import ModelConfig
+        from deerflow.config.sandbox_config import SandboxConfig
+        from deerflow.subagents.config import SubagentConfig
+        from deerflow.subagents.reasoning import resolve_subagent_reasoning
+
+        child = ModelConfig(
+            name="child",
+            model="offline",
+            use="langchain_openai:ChatOpenAI",
+            reasoning={"thinking": "optional", "effort": {"values": ["lite", "deep"], "aliases": {"medium": "lite", "high": "deep"}}},
+        )
+        client._app_config = AppConfig(
+            models=[{"name": "parent", "model": "offline", "use": "langchain_openai:ChatOpenAI", "api_key": "test-key", **profile}],
+            sandbox=SandboxConfig(use="deerflow.sandbox.local:LocalSandboxProvider"),
+        )
+        client._app_config.tool_search.enabled = False
+        client._agent_name = "researcher"
+        agent = AgentConfig(name="researcher", model="parent", reasoning_effort="high")
+        graph = MagicMock()
+        graph.stream.return_value = []
+        with (
+            patch("deerflow.client.load_agent_config", return_value=agent),
+            patch("deerflow.client.create_agent", return_value=graph) as create_agent,
+            patch("deerflow.client.build_middlewares", return_value=[]),
+            patch("deerflow.client.apply_prompt_template", return_value="prompt"),
+            patch("deerflow.client.get_enabled_skills_for_config", return_value=[]),
+            patch.object(client, "_get_tools", return_value=[]),
+            patch("deerflow.runtime.checkpointer.get_checkpointer", return_value=None),
+        ):
+            for thread_id in ("first", "cached"):
+                list(client.stream("hello", thread_id=thread_id, thinking_enabled=thinking, subagent_enabled=True))
+                metadata = graph.stream.call_args.kwargs["config"]["metadata"]
+                assert metadata["model_name"] == "parent"
+                assert metadata["thinking_enabled"] is expected_thinking
+                assert metadata["reasoning_effort"] == expected_effort
+                inherited = resolve_subagent_reasoning(
+                    SubagentConfig(name="worker", description="Work"),
+                    child,
+                    parent_model_name=metadata["model_name"],
+                    parent_thinking_enabled=metadata["thinking_enabled"],
+                    parent_reasoning_effort=metadata["reasoning_effort"],
+                    parent_effort_aliases=metadata["reasoning_effort_aliases"],
+                )
+                assert inherited.thinking_enabled is expected_thinking
+                assert inherited.reasoning_effort == child_effort
+                # A tool changing its own metadata must not alter the next run's aliases.
+                metadata["reasoning_effort_aliases"]["high"] = "mutated"
+
+        create_agent.assert_called_once()
+        assert graph.stream.call_count == 2
+
     @pytest.mark.parametrize("saved_effort", [None, "high"])
     def test_reasoning_effort_reaches_provider(self, client, tmp_path, monkeypatch, saved_effort):
         import httpx
