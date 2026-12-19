@@ -84,6 +84,7 @@ ENV_TEMPLATE_PLACEHOLDERS = frozenset(
         "your-webz-api-key",
         "your-wecom-bot-id",
         "your-wecom-bot-secret",
+        "your-worldrouter-api-key",
     }
 )
 
