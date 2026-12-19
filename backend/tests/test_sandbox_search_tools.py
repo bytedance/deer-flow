@@ -15,7 +15,7 @@ from deerflow.config.paths import Paths
 from deerflow.sandbox.exceptions import RegexSearchTimeoutError
 from deerflow.sandbox.local.local_sandbox import LocalSandbox, PathMapping
 from deerflow.sandbox.search import GrepMatch, find_glob_matches, find_grep_matches
-from deerflow.sandbox.tools import glob_tool, grep_tool, ls_tool
+from deerflow.sandbox.tools import glob_tool, grep_tool, ls_tool, str_replace_tool
 
 
 def _make_runtime(tmp_path):
@@ -132,6 +132,120 @@ def test_grep_tool_accepts_single_file_path(tmp_path, monkeypatch) -> None:
 
 def _remote_search_runtime():
     return SimpleNamespace(state={"sandbox": {"sandbox_id": "remote-1"}}, context={"thread_id": "thread-1"})
+
+
+@pytest.mark.parametrize(
+    ("tool", "arguments", "action"),
+    [
+        (ls_tool, {}, "listing directory"),
+        (glob_tool, {"pattern": "**/*.py"}, "searching paths"),
+        (grep_tool, {"pattern": "needle"}, "searching file contents"),
+    ],
+    ids=["ls", "glob", "grep"],
+)
+@pytest.mark.parametrize(
+    ("exception", "error_name"),
+    [
+        (FileNotFoundError, "FileNotFoundError"),
+        (PermissionError, "PermissionError"),
+    ],
+    ids=["file-not-found", "permission-denied"],
+)
+def test_search_tools_report_sandbox_setup_failure(monkeypatch, tool, arguments, action, exception, error_name) -> None:
+    """A sandbox setup failure must not be reported as a missing search target."""
+
+    def _raise(runtime):
+        raise exception("sandbox root is unavailable")
+
+    monkeypatch.setattr("deerflow.sandbox.tools.ensure_sandbox_initialized", _raise)
+
+    result = tool.func(
+        runtime=_remote_search_runtime(),
+        description="scoped search",
+        path="/mnt/user-data/workspace",
+        **arguments,
+    )
+
+    assert result == f"Error: Sandbox initialization failed before {action}: {error_name}: sandbox root is unavailable"
+
+
+@pytest.mark.parametrize(
+    ("exception", "error_name"),
+    [
+        (FileNotFoundError, "FileNotFoundError"),
+        (PermissionError, "PermissionError"),
+    ],
+    ids=["file-not-found", "permission-denied"],
+)
+def test_str_replace_tool_reports_sandbox_setup_failure(monkeypatch, exception, error_name) -> None:
+    """``str_replace`` must not report setup failures as a missing target file."""
+
+    def _raise(runtime):
+        raise exception("sandbox root is unavailable")
+
+    monkeypatch.setattr("deerflow.sandbox.tools.ensure_sandbox_initialized", _raise)
+
+    result = str_replace_tool.func(
+        runtime=_remote_search_runtime(),
+        description="edit file",
+        path="/mnt/user-data/workspace/report.txt",
+        old_str="a",
+        new_str="b",
+    )
+
+    assert result == f"Error: Sandbox initialization failed before replacing text in file: {error_name}: sandbox root is unavailable"
+
+
+def test_str_replace_tool_reports_thread_directory_setup_failure(monkeypatch) -> None:
+    sandbox = SimpleNamespace(read_file=lambda path: "content")
+
+    def _raise_permission(runtime):
+        raise PermissionError(13, "Permission denied", "/mnt/user-data/uploads")
+
+    monkeypatch.setattr("deerflow.sandbox.tools.ensure_sandbox_initialized", lambda runtime: sandbox)
+    monkeypatch.setattr("deerflow.sandbox.tools.ensure_thread_directories_exist", _raise_permission)
+
+    result = str_replace_tool.func(
+        runtime=_remote_search_runtime(),
+        description="edit file",
+        path="/mnt/user-data/workspace/report.txt",
+        old_str="a",
+        new_str="b",
+    )
+
+    assert result.startswith("Error: Sandbox initialization failed before replacing text in file: PermissionError:")
+    assert "Permission denied accessing file" not in result
+    assert "File not found" not in result
+
+
+def test_ls_tool_keeps_target_specific_file_errors(monkeypatch) -> None:
+    def _list_missing(path):
+        raise FileNotFoundError("missing")
+
+    sandbox = SimpleNamespace(list_dir=_list_missing)
+    monkeypatch.setattr("deerflow.sandbox.tools.ensure_sandbox_initialized", lambda runtime: sandbox)
+
+    result = ls_tool.func(runtime=_remote_search_runtime(), path="/mnt/user-data/workspace", description="list")
+
+    assert result == "Error: Directory not found: /mnt/user-data/workspace"
+
+
+def test_str_replace_tool_keeps_target_specific_file_errors(monkeypatch) -> None:
+    def _read_missing(path):
+        raise FileNotFoundError("missing")
+
+    sandbox = SimpleNamespace(read_file=_read_missing)
+    monkeypatch.setattr("deerflow.sandbox.tools.ensure_sandbox_initialized", lambda runtime: sandbox)
+
+    result = str_replace_tool.func(
+        runtime=_remote_search_runtime(),
+        description="edit file",
+        path="/mnt/user-data/workspace/report.txt",
+        old_str="a",
+        new_str="b",
+    )
+
+    assert result == "Error: File not found: /mnt/user-data/workspace/report.txt"
 
 
 @pytest.mark.parametrize(
