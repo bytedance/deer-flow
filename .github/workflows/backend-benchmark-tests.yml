@@ -14,6 +14,7 @@ on:
     types: [opened, synchronize, reopened, ready_for_review]
     paths:
       - 'backend/scripts/benchmark/**'
+      - 'backend/docs/AGENT_TASKS.md'
       - 'backend/packages/harness/deerflow/agents/middlewares/context_window.py'
       - 'backend/packages/harness/deerflow/agents/middlewares/durable_context_middleware.py'
       - 'backend/packages/harness/deerflow/agents/middlewares/dynamic_context_middleware.py'
@@ -31,6 +32,7 @@ on:
     branches: [main, "*-dev"]
     paths:
       - 'backend/scripts/benchmark/**'
+      - 'backend/docs/AGENT_TASKS.md'
       - 'backend/packages/harness/deerflow/agents/middlewares/context_window.py'
       - 'backend/packages/harness/deerflow/agents/middlewares/durable_context_middleware.py'
       - 'backend/packages/harness/deerflow/agents/middlewares/dynamic_context_middleware.py'
@@ -89,7 +91,8 @@ jobs:
   backend-benchmark-tests:
     if: github.event_name != 'pull_request' || github.event.pull_request.draft == false
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    # The full suite also provisions Postgres and starts multiple real Gateways.
+    timeout-minutes: 20
 
     services:
       postgres:
@@ -108,6 +111,7 @@ jobs:
 
     env:
       TEST_POSTGRES_URI: postgresql://deerflow:deerflow@localhost:5432/deerflow_test?sslmode=disable
+      PYTEST_ADDOPTS: "--durations=15"
 
     steps:
       - uses: actions/checkout@v6

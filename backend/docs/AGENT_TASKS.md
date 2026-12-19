@@ -600,18 +600,26 @@ repetition count or model. A provider run still requires explicit `--live`
 for that invocation. Use the test adapter with `pipeline` for the scripted
 observer cases. It always refuses live execution.
 
-To review a plan before starting its workers, use these commands instead.
-Each command prints the next one with the full IDs and shell-quoted paths,
-so the design ID and the grade ID can be copied from the terminal.
+To review a plan before starting its workers, run the stages separately.
+The example extracts the design and grade IDs from this invocation's JSON.
+Inspect the frozen `experiment.json` before executing the Run line.
 
 ```sh
-PYTHONPATH=. uv run python -m scripts.benchmark.agent_tasks plan smoke --batch pilot --archive "$ARCHIVE"
+WORK=$(mktemp -d)
+ARCHIVE="$WORK/archive"
+PYTHONPATH=. uv run python -m scripts.benchmark.agent_tasks plan smoke --batch pilot --archive "$ARCHIVE" --json > "$WORK/plan.json"
+DESIGN_ID=$(uv run python -c 'import json,sys; print(json.load(sys.stdin)["events"][-1]["design"])' < "$WORK/plan.json")
+printf '%s\n' "$ARCHIVE/designs/$DESIGN_ID/experiment.json"
 PYTHONPATH=. uv run python -m scripts.benchmark.agent_tasks run smoke --from-plan "$ARCHIVE/designs/$DESIGN_ID"
-PYTHONPATH=. uv run python -m scripts.benchmark.agent_tasks grade "$ARCHIVE/runs/$DESIGN_ID" --archive "$ARCHIVE"
+PYTHONPATH=. uv run python -m scripts.benchmark.agent_tasks grade "$ARCHIVE/runs/$DESIGN_ID" --archive "$ARCHIVE" --json > "$WORK/grade.json"
+GRADE_ID=$(uv run python -c 'import json,sys; print(json.load(sys.stdin)["events"][-1]["grade"])' < "$WORK/grade.json")
 PYTHONPATH=. uv run python -m scripts.benchmark.agent_tasks report "$ARCHIVE/runs/$DESIGN_ID" --archive "$ARCHIVE" --grade-id "$GRADE_ID"
 ```
 
-Every archive command shows the same progress on stderr and the same
+Write redirected output outside a new archive. The shell creates that file
+before the command runs, and a new archive must start empty.
+
+Without `--json`, each archive command shows the same progress on stderr and the same
 summary on stdout as its ordinary form, with the paths of the archive. A
 frozen design is not assembled again: `run --from-plan` starts at the
 frozen plan and shows its setting, assembly difference and environment

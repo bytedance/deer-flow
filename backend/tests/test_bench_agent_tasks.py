@@ -1150,6 +1150,17 @@ def test_help_names_each_json_document_and_every_example_parses(capsys: pytest.C
     assert len(examples) == 15
     for example in examples:
         parser.parse_args([values.get(word, word) for word in shlex.split(example)])
+    # Exercise the published commands with the real parser, without executing any of them.
+    backend = Path(__file__).resolve().parents[1]
+    for doc in (backend / "docs/AGENT_TASKS.md", backend / "scripts/benchmark/agent_tasks/README.md"):
+        for line in doc.read_text(encoding="utf-8").splitlines():
+            if not line.startswith("PYTHONPATH=") or " python -m " not in line:
+                continue
+            module, *args = shlex.split(line.split(" python -m ", 1)[1].split(" > ", 1)[0])
+            if module in {"scripts.benchmark.agent_tasks", "support.agent_tasks_offline"}:
+                parsed = parser.parse_args(args)
+                if parsed.command == "pipeline":
+                    assert parsed.batch and parsed.archive, line
     # Several machine or display modes at once are refused, as before.
     for argv in (["report", "x", "--json", "--markdown"], ["report", "x", "--verbose", "--markdown"]):
         with pytest.raises(SystemExit):
