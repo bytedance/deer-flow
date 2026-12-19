@@ -94,6 +94,37 @@ If you are using a self-hosted Langfuse instance, set `LANGFUSE_BASE_URL` to you
 
 These are injected into `RunnableConfig.metadata` at the graph invocation root for both the gateway path (`runtime/runs/worker.py::run_agent`) and the embedded path (`client.py::DeerFlowClient.stream`), so any LangChain-compatible callback can read them. Set `DEER_FLOW_ENV` (or `ENVIRONMENT`) to tag traces by deployment environment.
 
+## OpenTelemetry Tracing (GenAI semantic conventions)
+
+DeerFlow can export every agent run as OTLP/HTTP spans that follow the [OpenTelemetry GenAI semantic conventions](https://opentelemetry.io/docs/specs/semconv/gen-ai/), so any OTLP-compatible backend (Grafana Tempo, Arize Phoenix, Langfuse's OTLP ingest, a collector pipeline) sees model, tool and token usage without a vendor-specific callback.
+
+Install the optional exporter extra:
+
+```bash
+uv sync --extra otel    # or: pip install 'deerflow-harness[otel]'
+```
+
+Then add the following to your `.env` file:
+
+```bash
+OTEL_TRACING=true
+OTEL_EXPORTER_OTLP_ENDPOINT=http://localhost:4318   # /v1/traces is appended
+# Or pin the traces URL directly:
+# OTEL_EXPORTER_OTLP_TRACES_ENDPOINT=http://localhost:4318/v1/traces
+# OTEL_EXPORTER_OTLP_HEADERS=authorization=Bearer your-token,x-tenant=team-a
+# OTEL_SERVICE_NAME=deer-flow
+```
+
+Only OTLP over HTTP with protobuf payloads (`http/protobuf`, the default) is supported. If your deployment sets `OTEL_EXPORTER_OTLP_PROTOCOL` (or `OTEL_EXPORTER_OTLP_TRACES_PROTOCOL`) globally, set it to `http/protobuf`. Enabling `OTEL_TRACING` without an endpoint fails fast and names the missing variable.
+
+Each graph invocation exports one trace with three span shapes:
+
+- `invoke_agent <agent name>` (`gen_ai.operation.name=invoke_agent`) — the graph root, carrying `gen_ai.agent.name`, `gen_ai.conversation.id` (the thread id), the summed `gen_ai.usage.input_tokens` / `gen_ai.usage.output_tokens` for the run, `deerflow.model_name` and the `deerflow.trace_id` correlation id.
+- `chat <model>` (`gen_ai.operation.name=chat`, client span) — one per model call, carrying `gen_ai.provider.name`, `gen_ai.request.model`, `gen_ai.response.model`, `gen_ai.response.id`, `gen_ai.response.finish_reasons` and `gen_ai.usage.input_tokens` / `gen_ai.usage.output_tokens` from provider usage metadata.
+- `execute_tool <tool name>` (`gen_ai.operation.name=execute_tool`) — one per built-in or MCP tool call, carrying `gen_ai.tool.name`, `gen_ai.tool.type=function` and `gen_ai.tool.call.id` when the runtime provides it.
+
+Failed model, tool and graph calls record the exception event and set the span status to error. Spans carry structural metadata and token counts only — prompt text, tool arguments and tool results are never attached, so enabling this does not copy conversation content to the collector. The exporter owns its own `TracerProvider` instead of installing the process-global one, so it can run alongside LangSmith, Langfuse and Monocle without displacing their provider. Auxiliary model calls (goal evaluation, memory updates, prompt polish and security scans) emit `chat` spans without an enclosing `invoke_agent` span.
+
 ## Monocle Tracing
 
 DeerFlow also supports [Monocle](https://github.com/monocle2ai/monocle), an OpenTelemetry-based tracer for agentic applications. It records each run end-to-end: LLM calls, agent steps, and tool and MCP invocations, with their inputs, outputs, timings, and token counts.

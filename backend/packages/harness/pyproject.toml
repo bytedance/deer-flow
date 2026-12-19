@@ -106,6 +106,14 @@ boxd = ["boxd>=0.3.2"]
 # Agent observability (Monocle). Optional so a default install stays free of the
 # OpenTelemetry stack; only pulled in when MONOCLE_TRACING is used.
 monocle = ["monocle_apptrace>=0.8.8"]
+# Agent observability (OpenTelemetry GenAI semantic conventions over OTLP/HTTP).
+# Optional so a default install stays free of the exporter stack; only pulled
+# in when OTEL_TRACING is used.
+otel = [
+    "opentelemetry-api>=1.41.1",
+    "opentelemetry-exporter-otlp-proto-http>=1.41.1",
+    "opentelemetry-sdk>=1.41.1",
+]
 # Agentic browser control (browser_navigate/click/type/... tool group). Optional
 # so the core harness install stays lean; import is lazy inside the private
 # Playwright loop. After install, run `playwright install chromium` once.

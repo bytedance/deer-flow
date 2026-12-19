@@ -933,6 +933,9 @@ ollama = [
 opensandbox = [
     { name = "deerflow-harness", extra = ["opensandbox"] },
 ]
+otel = [
+    { name = "deerflow-harness", extra = ["otel"] },
+]
 postgres = [
     { name = "deerflow-harness", extra = ["postgres"] },
 ]
@@ -973,6 +976,7 @@ requires-dist = [
     { name = "deerflow-harness", extras = ["monocle"], marker = "extra == 'monocle'", editable = "packages/harness" },
     { name = "deerflow-harness", extras = ["ollama"], marker = "extra == 'ollama'", editable = "packages/harness" },
     { name = "deerflow-harness", extras = ["opensandbox"], marker = "extra == 'opensandbox'", editable = "packages/harness" },
+    { name = "deerflow-harness", extras = ["otel"], marker = "extra == 'otel'", editable = "packages/harness" },
     { name = "deerflow-harness", extras = ["postgres"], marker = "extra == 'postgres'", editable = "packages/harness" },
     { name = "deerflow-harness", extras = ["redis"], marker = "extra == 'redis'", editable = "packages/harness" },
     { name = "deerflow-harness", extras = ["tenki"], marker = "extra == 'tenki'", editable = "packages/harness" },
@@ -995,7 +999,7 @@ requires-dist = [
     { name = "websockets", specifier = ">=16.0,<17" },
     { name = "wecom-aibot-python-sdk", specifier = ">=0.1.6" },
 ]
-provides-extras = ["postgres", "redis", "discord", "buzz", "monocle", "ollama", "browser", "memory-zh", "opensandbox", "boxd", "tenki"]
+provides-extras = ["postgres", "redis", "discord", "buzz", "monocle", "otel", "ollama", "browser", "memory-zh", "opensandbox", "boxd", "tenki"]
 
 [package.metadata.requires-dev]
 dev = [
@@ -1095,6 +1099,11 @@ ollama = [
 opensandbox = [
     { name = "opensandbox" },
 ]
+otel = [
+    { name = "opentelemetry-api" },
+    { name = "opentelemetry-exporter-otlp-proto-http" },
+    { name = "opentelemetry-sdk" },
+]
 postgres = [
     { name = "asyncpg" },
     { name = "langgraph-checkpoint-postgres" },
@@ -1160,6 +1169,9 @@ requires-dist = [
     { name = "markitdown", extras = ["all", "xlsx"], specifier = ">=0.0.1a2" },
     { name = "monocle-apptrace", marker = "extra == 'monocle'", specifier = ">=0.8.8" },
     { name = "opensandbox", marker = "extra == 'opensandbox'", specifier = ">=1.1.0,<2.0.0" },
+    { name = "opentelemetry-api", marker = "extra == 'otel'", specifier = ">=1.41.1" },
+    { name = "opentelemetry-exporter-otlp-proto-http", marker = "extra == 'otel'", specifier = ">=1.41.1" },
+    { name = "opentelemetry-sdk", marker = "extra == 'otel'", specifier = ">=1.41.1" },
     { name = "packaging", specifier = ">=24.2" },
     { name = "playwright", marker = "extra == 'browser'", specifier = ">=1.40" },
     { name = "psycopg", extras = ["binary"], marker = "extra == 'postgres'", specifier = ">=3.3.3" },
@@ -1177,7 +1189,7 @@ requires-dist = [
     { name = "tiktoken", specifier = ">=0.8.0" },
     { name = "tzdata", specifier = ">=2025.1" },
 ]
-provides-extras = ["tui", "groundroute", "ollama", "postgres", "redis", "pymupdf", "boxlite", "tenki", "opensandbox", "boxd", "monocle", "browser", "memory-zh"]
+provides-extras = ["tui", "groundroute", "ollama", "postgres", "redis", "pymupdf", "boxlite", "tenki", "opensandbox", "boxd", "monocle", "otel", "browser", "memory-zh"]
 
 [[package]]
 name = "defusedxml"
