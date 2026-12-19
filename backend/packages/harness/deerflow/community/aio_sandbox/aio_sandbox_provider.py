@@ -278,9 +278,10 @@ class AioSandboxProvider(WarmPoolLifecycleMixin[SandboxInfo], SandboxProvider):
         self._warm_pool: dict[str, tuple[SandboxInfo, float]] = {}
         self._active_sandbox_identity: dict[str, tuple[str, str] | None] = {}
         self._warm_pool_identity: dict[str, tuple[str, str] | None] = {}
-        # sandbox_id -> when reconciliation first saw it running with no lease.
-        # Gates adoption behind a recovery grace (see _grace_decision).
-        self._unowned_since: dict[str, float] = {}
+        # sandbox_id -> (first unowned observation, container generation).
+        # Gates adoption behind a recovery grace (see _grace_decision);
+        # the generation restarts the timer when the id outlives its container.
+        self._unowned_since: dict[str, tuple[float, str | None]] = {}
         # Grace decisions span store round trips, so a reset must invalidate
         # decisions already in flight. Epochs fence stale decisions, inflight
         # serializes concurrent decisions for one id, and the counter hands out
@@ -817,8 +818,8 @@ class AioSandboxProvider(WarmPoolLifecycleMixin[SandboxInfo], SandboxProvider):
         return epochs.get(sandbox_id) == grace_epoch
 
     @contextlib.contextmanager
-    def _grace_decision(self, sandbox_id: str, now: float):
-        """Fence an orphan decision behind the recovery grace for *sandbox_id*.
+    def _grace_decision(self, info: SandboxInfo, now: float):
+        """Fence an orphan decision behind the recovery grace for *info*'s sandbox.
 
         Yields ``(adoptable, grace_epoch)``. When ``adoptable`` is true the
         caller must re-check ``_grace_decision_is_valid_locked`` under
@@ -842,6 +843,23 @@ class AioSandboxProvider(WarmPoolLifecycleMixin[SandboxInfo], SandboxProvider):
         the TTL by construction (``ttl_multiplier >= 2``), so only a container
         whose owner is really gone stays unowned across the whole grace.
 
+        The timer is bound to the container generation. A sandbox id outlives
+        the container that carried it: a peer or an earlier lifecycle can
+        destroy one container and create its successor while this instance is
+        counting. The successor's creator publishes its lease only after the
+        container exists, so for a moment it is indistinguishable from an
+        orphan; a timer inherited from the previous container would already be
+        spent and this instance would adopt or destroy the new one in that
+        window. A different generation therefore starts a fresh grace.
+
+        The binding needs an attested generation. A listing that reports none
+        (``generation`` is ``None``, for example a provisioner that does not
+        return a Pod UID, the Apple container runtime, or Docker inspect without
+        a container ``Id``) cannot be told apart from its predecessor, so a
+        successor under the same id inherits the elapsed time. Docker inspect
+        returns the container ``Id`` and the provisioner returns the Pod UID, so
+        those backends normally attest one.
+
         Only one caller holds the active decision for an id, and a reset observed
         while its ownership read was in flight cancels the decision instead of
         re-seeding the timer from a stale observation.
@@ -857,47 +875,40 @@ class AioSandboxProvider(WarmPoolLifecycleMixin[SandboxInfo], SandboxProvider):
 
         with self._lock:
             epochs, _ = self._grace_maps_locked()
-            epoch_before = epochs.get(sandbox_id)
+            epoch_before = epochs.get(info.sandbox_id)
 
-        try:
-            current_owner = self._ownership.owner(sandbox_id)
-        except OwnershipBackendError as e:
-            # Unknown, not free: fail closed, same as _claim_ownership.
-            logger.warning("Could not read sandbox ownership for %s during reconciliation (deferring adoption): %s", sandbox_id, e)
-            yield False, None
-            return
-
-        if current_owner is not None:
-            # Owned — by a peer, or already by us. Either way not an orphan, and
-            # a live owner republishing must restart the grace rather than let a
-            # stale one expire over its lease. Clear unconditionally so any
-            # decision already in flight is fenced.
-            with self._lock:
-                self._clear_grace_locked(sandbox_id)
+        if not self._confirmed_unowned(info.sandbox_id, context="during reconciliation"):
             yield False, None
             return
 
         with self._lock:
             epochs, inflight = self._grace_maps_locked()
-            current_epoch = epochs.get(sandbox_id)
+            current_epoch = epochs.get(info.sandbox_id)
             acquired = False
             grace_epoch: int | None = None
             if epoch_before is not None and current_epoch != epoch_before:
                 # A reset happened while owner() was in flight; this observation
                 # is stale, so do not re-seed the timer from it.
                 pass
-            elif sandbox_id in inflight:
+            elif info.sandbox_id in inflight:
                 # Another caller already holds the active decision for this id;
                 # leave it undisturbed so its own re-check decides.
                 pass
             else:
-                first_seen = self._unowned_since.setdefault(sandbox_id, now)
+                timer = self._unowned_since.get(info.sandbox_id)
+                if timer is None or timer[1] != info.generation:
+                    # A successor under the same id must not inherit the
+                    # predecessor's elapsed time; its grace starts now.
+                    self._unowned_since[info.sandbox_id] = (now, info.generation)
+                    first_seen = now
+                else:
+                    first_seen = timer[0]
                 if current_epoch is None:
                     self._grace_epoch_counter += 1
                     current_epoch = self._grace_epoch_counter
-                    epochs[sandbox_id] = current_epoch
+                    epochs[info.sandbox_id] = current_epoch
                 if now - first_seen >= compute_lease_ttl(self._ownership_config):
-                    inflight[sandbox_id] = current_epoch
+                    inflight[info.sandbox_id] = current_epoch
                     grace_epoch = current_epoch
                     acquired = True
 
@@ -910,9 +921,56 @@ class AioSandboxProvider(WarmPoolLifecycleMixin[SandboxInfo], SandboxProvider):
         finally:
             with self._lock:
                 _, inflight = self._grace_maps_locked()
-                if inflight.get(sandbox_id) == grace_epoch:
-                    inflight.pop(sandbox_id, None)
-                self._clear_grace_locked(sandbox_id, expected_epoch=grace_epoch)
+                if inflight.get(info.sandbox_id) == grace_epoch:
+                    inflight.pop(info.sandbox_id, None)
+                self._clear_grace_locked(info.sandbox_id, expected_epoch=grace_epoch)
+
+    def _confirmed_unowned(self, sandbox_id: str, *, context: str) -> bool:
+        """Read the ownership store; drop the grace timer unless it shows no owner.
+
+        A held lease, by a peer or already by us, is not an orphan; a republished
+        lease clears the timer rather than let a stale one expire over it, and
+        the next confirmed absence starts a fresh grace. An unreadable store is
+        unknown, not free: fail closed, same as ``_claim_ownership``. Catch
+        broadly because this runs inside the reconciliation loop and the
+        failed-enumeration handler, one sandbox at a time: a store that fails
+        in a way its contract does not name must clear this timer instead of
+        aborting the sweep for all the others. Clearing rather than restarting
+        at ``now`` keeps an unobserved outage interval from counting toward the
+        grace; the next confirmed absence starts it. Clearing is unconditional
+        so any grace decision already in flight is fenced.
+        *context* names the caller in the warning, because a sweep that could
+        not read the store and a sweep that never enumerated anything need
+        different operator follow-up.
+        """
+        try:
+            current_owner = self._ownership.owner(sandbox_id)
+        except Exception as e:
+            logger.warning("Could not read sandbox ownership for %s %s (clearing its grace): %s", sandbox_id, context, e)
+            with self._lock:
+                self._clear_grace_locked(sandbox_id)
+            return False
+        if current_owner is not None:
+            with self._lock:
+                self._clear_grace_locked(sandbox_id)
+            return False
+        return True
+
+    def _refresh_grace_after_failed_enumeration(self) -> None:
+        """Recheck grace timers before a failed enumeration tick returns.
+
+        A failed enumeration is not evidence that any container disappeared.
+        Leaving the timers untouched could let one survive while a live peer
+        holds the lease: once that peer's lease lapses, the stale timer would be
+        already spent and this instance would adopt a container the peer is
+        still serving (#4206). An unreadable ownership store is equally no
+        evidence, so its unobserved interval must not count toward the grace.
+        """
+        if not self._ownership.supports_cross_process:
+            return
+
+        for sandbox_id in list(self._unowned_since):
+            self._confirmed_unowned(sandbox_id, context="after a failed enumeration")
 
     def _replace_incompatible_sandbox(self, info: SandboxInfo, now: float) -> bool:
         """Destroy an incompatible sandbox only after both ownership fences.
@@ -927,7 +985,7 @@ class AioSandboxProvider(WarmPoolLifecycleMixin[SandboxInfo], SandboxProvider):
         """
         if not info.requires_replacement:
             return False
-        with self._grace_decision(info.sandbox_id, now) as (adoptable, grace_epoch):
+        with self._grace_decision(info, now) as (adoptable, grace_epoch):
             if not adoptable:
                 return False
             if not self._reserve_local_teardown(
@@ -972,12 +1030,15 @@ class AioSandboxProvider(WarmPoolLifecycleMixin[SandboxInfo], SandboxProvider):
         try:
             running = self._backend.list_running()
         except Exception as e:
-            logger.warning(f"Failed to enumerate running containers during startup reconciliation: {e}")
+            logger.warning(f"Failed to enumerate running containers during reconciliation: {e}")
+            self._refresh_grace_after_failed_enumeration()
             return
 
         # Forget grace timers for containers that no longer exist, so a
         # long-lived instance does not accumulate an entry per destroyed
         # container. Runs before the empty-list return so it also drains.
+        # Only a successful enumeration reaches this point: a failed one raises
+        # above, and must not be read as proof that every container is gone.
         running_ids = {info.sandbox_id for info in running}
         with self._lock:
             epochs, _ = self._grace_maps_locked()
@@ -998,7 +1059,7 @@ class AioSandboxProvider(WarmPoolLifecycleMixin[SandboxInfo], SandboxProvider):
             try:
                 targets = self._pending_docker_teardowns(info.sandbox_id)
                 if any(not info.container_id or target.container_id == info.container_id for target in targets):
-                    with self._grace_decision(info.sandbox_id, current_time) as (adoptable, grace_epoch):
+                    with self._grace_decision(info, current_time) as (adoptable, grace_epoch):
                         if adoptable:
                             with self._lock:
                                 if not self._grace_decision_is_valid_locked(info.sandbox_id, grace_epoch):
@@ -1022,7 +1083,7 @@ class AioSandboxProvider(WarmPoolLifecycleMixin[SandboxInfo], SandboxProvider):
                     )
                 continue
 
-            with self._grace_decision(info.sandbox_id, current_time) as (adoptable, grace_epoch):
+            with self._grace_decision(info, current_time) as (adoptable, grace_epoch):
                 if not adoptable:
                     deferred += 1
                     logger.debug("Deferring container %s during reconciliation: owned, or not yet past the recovery grace", info.sandbox_id)

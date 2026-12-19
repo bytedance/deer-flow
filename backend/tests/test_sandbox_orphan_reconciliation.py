@@ -11,6 +11,7 @@ Covers:
 import importlib
 import json
 import signal
+import subprocess
 import threading
 import time
 from datetime import UTC, datetime
@@ -22,14 +23,14 @@ from deerflow.community.aio_sandbox.aio_sandbox_provider import (
     SandboxBeingDestroyedError,
     SandboxPolicyReplacementDeferredError,
 )
-from deerflow.community.aio_sandbox.ownership import compute_lease_ttl
+from deerflow.community.aio_sandbox.ownership import OwnershipBackendError, compute_lease_ttl
 from deerflow.community.aio_sandbox.sandbox_info import SandboxInfo
 
 # ── SandboxBackend.list_running() default ────────────────────────────────────
 
 
 def test_backend_list_running_default_returns_empty():
-    """Base SandboxBackend.list_running() returns empty list (backward compat for RemoteSandboxBackend)."""
+    """Base SandboxBackend.list_running() returns empty for backends with nothing to enumerate."""
     from deerflow.community.aio_sandbox.backend import SandboxBackend
 
     class StubBackend(SandboxBackend):
@@ -80,7 +81,6 @@ def _make_inspect_entry(name: str, created: str, host_port: str | None = None) -
 
 def _mock_ps_and_inspect(monkeypatch, ps_output: str, inspect_payload: list | None):
     """Patch subprocess.run to serve fixed ps + inspect responses."""
-    import subprocess
 
     def mock_run(cmd, **kwargs):
         result = MagicMock()
@@ -181,12 +181,10 @@ def test_list_running_includes_containers_without_port(monkeypatch):
     assert infos[0].requires_replacement is True
 
 
-def test_list_running_handles_docker_failure(monkeypatch):
-    """list_running should return empty list when docker ps fails."""
+def test_list_running_raises_when_docker_ps_fails(monkeypatch):
+    """A failed docker ps is not an empty fleet; enumeration must raise."""
     backend = _make_local_backend()
     monkeypatch.setattr(backend, "_runtime", "docker")
-
-    import subprocess
 
     def mock_run(cmd, **kwargs):
         result = MagicMock()
@@ -197,11 +195,12 @@ def test_list_running_handles_docker_failure(monkeypatch):
 
     monkeypatch.setattr(subprocess, "run", mock_run)
 
-    assert backend.list_running() == []
+    with pytest.raises(RuntimeError, match="docker ps"):
+        backend.list_running()
 
 
-def test_list_running_handles_inspect_failure(monkeypatch):
-    """list_running should return empty list when batch inspect fails."""
+def test_list_running_raises_when_inspect_fails(monkeypatch):
+    """A failed batch inspect is not an empty fleet; enumeration must raise."""
     backend = _make_local_backend()
     monkeypatch.setattr(backend, "_runtime", "docker")
 
@@ -211,15 +210,14 @@ def test_list_running_handles_inspect_failure(monkeypatch):
         inspect_payload=None,  # Signals inspect failure
     )
 
-    assert backend.list_running() == []
+    with pytest.raises(RuntimeError, match="inspect"):
+        backend.list_running()
 
 
-def test_list_running_handles_malformed_inspect_json(monkeypatch):
-    """list_running should return empty list when docker inspect emits invalid JSON."""
+def test_list_running_raises_when_inspect_json_is_malformed(monkeypatch):
+    """Malformed docker inspect output is a failed enumeration, not an empty one."""
     backend = _make_local_backend()
     monkeypatch.setattr(backend, "_runtime", "docker")
-
-    import subprocess
 
     def mock_run(cmd, **kwargs):
         result = MagicMock()
@@ -235,7 +233,27 @@ def test_list_running_handles_malformed_inspect_json(monkeypatch):
 
     monkeypatch.setattr(subprocess, "run", mock_run)
 
-    assert backend.list_running() == []
+    with pytest.raises(RuntimeError, match="inspect"):
+        backend.list_running()
+
+
+@pytest.mark.parametrize(
+    "error",
+    [subprocess.TimeoutExpired("docker", 10), FileNotFoundError("docker"), OSError("socket failed")],
+    ids=["timeout", "not-found", "os-error"],
+)
+def test_list_running_raises_when_runtime_call_fails(monkeypatch, error):
+    """Timeouts and a missing runtime are enumeration failures, not empty fleets."""
+    backend = _make_local_backend()
+    monkeypatch.setattr(backend, "_runtime", "docker")
+
+    def mock_run(cmd, **kwargs):
+        raise error
+
+    monkeypatch.setattr(subprocess, "run", mock_run)
+
+    with pytest.raises(RuntimeError, match="Failed to list running containers"):
+        backend.list_running()
 
 
 def test_list_running_uses_single_batch_inspect_call(monkeypatch):
@@ -244,8 +262,6 @@ def test_list_running_uses_single_batch_inspect_call(monkeypatch):
     monkeypatch.setattr(backend, "_runtime", "docker")
 
     inspect_call_count = {"count": 0}
-
-    import subprocess
 
     def mock_run(cmd, **kwargs):
         result = MagicMock()
@@ -570,15 +586,360 @@ def test_reconcile_handles_backend_failure(tmp_path):
     assert provider._warm_pool == {}
 
 
+def test_reconcile_preserves_grace_when_enumeration_fails(monkeypatch):
+    """A failed enumeration must not be read as proof that every container is gone.
+
+    Regression: ``list_running`` used to return ``[]`` when the runtime was
+    unreachable. ``_reconcile_orphans`` treats an empty list as "no containers
+    exist" and drains ``_unowned_since``, so one transient daemon failure reset
+    the recovery grace and delayed adoption of a real orphan.
+    """
+    shared = _make_shared_ownership_store()
+    provider = _make_provider_for_reconciliation(worker_id="worker-a", store=shared)
+    provider._backend = _make_local_backend()
+    monkeypatch.setattr(provider._backend, "_runtime", "docker")
+
+    def mock_run(cmd, **kwargs):
+        result = MagicMock()
+        result.returncode = 1
+        result.stdout = ""
+        result.stderr = "daemon not running"
+        return result
+
+    monkeypatch.setattr(subprocess, "run", mock_run)
+
+    first_seen = time.time() - 100
+    provider._unowned_since["ghost"] = (first_seen, None)
+
+    provider._reconcile_orphans()
+
+    assert provider._unowned_since == {"ghost": (first_seen, None)}
+    assert provider._warm_pool == {}
+
+
+def test_partial_remote_listing_keeps_grace_timers_for_both_siblings(monkeypatch):
+    """A malformed sibling fails the whole remote listing before any timer is pruned."""
+    import requests
+
+    from deerflow.community.aio_sandbox.remote_backend import RemoteSandboxBackend
+
+    aio_mod = importlib.import_module("deerflow.community.aio_sandbox.aio_sandbox_provider")
+    provider = _make_provider_for_reconciliation(worker_id="worker-a", store=_make_shared_ownership_store())
+    provider._backend = RemoteSandboxBackend("http://provisioner:8002")
+    response = MagicMock()
+    response.status_code = 200
+    response.raise_for_status.return_value = None
+    response.json.return_value = {
+        "sandboxes": [
+            {"sandbox_id": "keep01", "sandbox_url": "http://localhost:8080"},
+            {"sandbox_id": "keep02"},
+        ],
+        "count": 2,
+    }
+    monkeypatch.setattr(requests, "get", lambda *_args, **_kwargs: response)
+
+    now = time.time()
+    provider._unowned_since["keep01"] = (now - 100, None)
+    provider._unowned_since["keep02"] = (now - 100, None)
+
+    with patch.object(aio_mod.time, "time", return_value=now):
+        provider._reconcile_orphans()
+
+    assert set(provider._unowned_since) == {"keep01", "keep02"}
+    assert provider._warm_pool == {}
+
+
+def test_failed_enumeration_clears_grace_for_a_live_peers_lease():
+    """A failed tick must not leave a spent grace timer over a live peer's lease.
+
+    The timer starts while the container looks unowned, a peer republishes the
+    lease, and the next enumeration fails. Without the ownership recheck that
+    timer survives; when the store later loses the key, it is already spent and
+    this instance adopts a container the peer is still serving (#4206).
+    """
+    aio_mod = importlib.import_module("deerflow.community.aio_sandbox.aio_sandbox_provider")
+    shared = _make_shared_ownership_store()
+    worker_a = _make_provider_for_reconciliation(worker_id="worker-a", store=shared)
+    worker_b = _make_provider_for_reconciliation(worker_id="worker-b", store=shared)
+    info = SandboxInfo(
+        sandbox_id="live02",
+        sandbox_url="http://localhost:8080",
+        container_name="deer-flow-sandbox-live02",
+        created_at=time.time(),
+    )
+    worker_b._backend.list_running.return_value = [info]
+
+    now = time.time()
+    with patch.object(aio_mod.time, "time", return_value=now):
+        worker_b._reconcile_orphans()
+    assert "live02" in worker_b._unowned_since
+
+    worker_a._publish_ownership("live02")
+    worker_b._backend.list_running.side_effect = RuntimeError("daemon down")
+    with patch.object(aio_mod.time, "time", return_value=now + 60):
+        worker_b._reconcile_orphans()
+
+    assert "live02" not in worker_b._unowned_since, "a failed tick kept a grace timer over a live peer's lease"
+
+    # The store now loses every key. A timer left over from before the failed
+    # tick would already be spent and B would adopt A's live container here.
+    shared._leases.clear()
+    worker_b._backend.list_running.side_effect = None
+    worker_b._backend.list_running.return_value = [info]
+    ttl = compute_lease_ttl(worker_b._ownership_config)
+    with patch.object(aio_mod.time, "time", return_value=now + ttl + 1):
+        worker_b._reconcile_orphans()
+
+    assert "live02" not in worker_b._warm_pool, "a stale timer adopted a container whose lease the store had lost"
+
+
+def test_failed_enumeration_keeps_a_live_peers_replacement_deferred():
+    """The replacement path reads the same timer and must stay fenced too.
+
+    A stale timer would let this instance destroy a peer's live Pod on a policy
+    mismatch, which is the destructive half of the same #4206 window.
+    """
+    aio_mod = importlib.import_module("deerflow.community.aio_sandbox.aio_sandbox_provider")
+    shared = _make_shared_ownership_store()
+    worker_a = _make_provider_for_reconciliation(worker_id="worker-a", store=shared)
+    worker_b = _make_provider_for_reconciliation(worker_id="worker-b", store=shared)
+    info = SandboxInfo(
+        sandbox_id="live03",
+        sandbox_url="http://localhost:8080",
+        container_name="deer-flow-sandbox-live03",
+        created_at=time.time(),
+        requires_replacement=True,
+    )
+    worker_b._backend.list_running.return_value = [info]
+
+    now = time.time()
+    with patch.object(aio_mod.time, "time", return_value=now):
+        worker_b._reconcile_orphans()
+    assert "live03" in worker_b._unowned_since
+    worker_b._backend.destroy.assert_not_called()
+
+    worker_a._publish_ownership("live03")
+    worker_b._backend.list_running.side_effect = RuntimeError("daemon down")
+    with patch.object(aio_mod.time, "time", return_value=now + 60):
+        worker_b._reconcile_orphans()
+
+    shared._leases.clear()
+    worker_b._backend.list_running.side_effect = None
+    worker_b._backend.list_running.return_value = [info]
+    ttl = compute_lease_ttl(worker_b._ownership_config)
+    with patch.object(aio_mod.time, "time", return_value=now + ttl + 1):
+        worker_b._reconcile_orphans()
+
+    worker_b._backend.destroy.assert_not_called()
+    assert "live03" not in worker_b._warm_pool
+
+
+def test_failed_enumeration_clears_grace_when_ownership_is_unreadable(caplog):
+    """A failed tick that cannot read ownership must not carry a timer."""
+    aio_mod = importlib.import_module("deerflow.community.aio_sandbox.aio_sandbox_provider")
+    provider = _make_provider_for_reconciliation(worker_id="worker-a", store=_make_shared_ownership_store())
+    provider._backend.list_running.side_effect = RuntimeError("daemon down")
+    provider._unowned_since["ghost"] = (time.time() - 100, None)
+    provider._ownership.owner = MagicMock(side_effect=OwnershipBackendError("ownership store down"))
+
+    now = time.time()
+    with caplog.at_level("WARNING", logger="deerflow.community.aio_sandbox.aio_sandbox_provider"):
+        with patch.object(aio_mod.time, "time", return_value=now):
+            provider._reconcile_orphans()
+
+    assert "ghost" not in provider._unowned_since
+    # The two unreadable-store paths need different operator follow-up: this one
+    # never enumerated anything.
+    assert "for ghost after a failed enumeration" in caplog.text
+    assert "for ghost during reconciliation" not in caplog.text
+
+
+def test_successful_enumeration_clears_grace_when_ownership_is_unreadable(caplog):
+    """A readable enumeration still observes nothing if the store cannot answer.
+
+    Without this, a store outage can spend a timer that started while the
+    container was truly unowned. When the store recovers empty, the next tick
+    sees a spent timer and adopts a container whose live owner could not renew.
+    """
+    aio_mod = importlib.import_module("deerflow.community.aio_sandbox.aio_sandbox_provider")
+    provider = _make_provider_for_reconciliation(worker_id="worker-a", store=_make_shared_ownership_store())
+    info = SandboxInfo(
+        sandbox_id="unknown3",
+        sandbox_url="http://localhost:8080",
+        container_name="deer-flow-sandbox-unknown3",
+        created_at=time.time(),
+    )
+    provider._backend.list_running.return_value = [info]
+    provider._unowned_since[info.sandbox_id] = (time.time() - 100, info.generation)
+    provider._ownership.owner = MagicMock(side_effect=OwnershipBackendError("ownership store down"))
+
+    now = time.time()
+    with caplog.at_level("WARNING", logger="deerflow.community.aio_sandbox.aio_sandbox_provider"):
+        with patch.object(aio_mod.time, "time", return_value=now):
+            provider._reconcile_orphans()
+
+    assert info.sandbox_id not in provider._unowned_since
+    assert f"for {info.sandbox_id} during reconciliation" in caplog.text
+    assert f"for {info.sandbox_id} after a failed enumeration" not in caplog.text
+
+    # Recovery must start a fresh grace from the first confirmed absence.
+    provider._ownership.owner = MagicMock(return_value=None)
+    ttl = compute_lease_ttl(provider._ownership_config)
+    with patch.object(aio_mod.time, "time", return_value=now + ttl):
+        provider._reconcile_orphans()
+
+    assert provider._unowned_since == {info.sandbox_id: (now + ttl, info.generation)}
+    assert info.sandbox_id not in provider._warm_pool
+
+
+@pytest.mark.parametrize("requires_replacement", [False, True], ids=["adopt", "replace"])
+def test_store_outage_does_not_count_toward_grace(requires_replacement):
+    """The first unreadable observation must not start a grace timer.
+
+    The next checker tick can be a full interval away. Starting the timer at
+    the failed read would count that unobserved interval and let the first
+    successful empty read adopt or delete a Pod whose live owner could not
+    renew during the outage.
+    """
+    aio_mod = importlib.import_module("deerflow.community.aio_sandbox.aio_sandbox_provider")
+    provider = _make_provider_for_reconciliation(worker_id="worker-b", store=_make_shared_ownership_store())
+    info = SandboxInfo(
+        sandbox_id="outage01",
+        sandbox_url="http://localhost:8080",
+        container_name="deer-flow-sandbox-outage01",
+        created_at=time.time(),
+        requires_replacement=requires_replacement,
+    )
+    provider._backend.list_running.return_value = [info]
+    provider._ownership.owner = MagicMock(side_effect=OwnershipBackendError("ownership store down"))
+    ttl = compute_lease_ttl(provider._ownership_config)
+
+    now = time.time()
+    with patch.object(aio_mod.time, "time", return_value=now):
+        provider._reconcile_orphans()
+
+    assert info.sandbox_id not in provider._unowned_since
+    assert info.sandbox_id not in provider._warm_pool
+    provider._backend.destroy.assert_not_called()
+
+    # The store recovers empty one full checker interval later; the owner's
+    # lease expired during the outage. This first confirmed absence starts it.
+    provider._ownership.owner = MagicMock(return_value=None)
+    with patch.object(aio_mod.time, "time", return_value=now + ttl):
+        provider._reconcile_orphans()
+
+    assert provider._unowned_since == {info.sandbox_id: (now + ttl, info.generation)}
+    assert info.sandbox_id not in provider._warm_pool
+    provider._backend.destroy.assert_not_called()
+
+    # One full grace after the confirmed absence, adoption or replacement runs.
+    with patch.object(aio_mod.time, "time", return_value=now + 2 * ttl):
+        provider._reconcile_orphans()
+
+    if requires_replacement:
+        provider._backend.destroy.assert_called_once_with(info)
+        assert info.sandbox_id not in provider._warm_pool
+    else:
+        assert info.sandbox_id in provider._warm_pool
+
+
+@pytest.mark.parametrize("requires_replacement", [False, True], ids=["adopt", "replace"])
+def test_grace_restarts_when_the_container_generation_changes(requires_replacement):
+    """A spent timer belongs to the container that carried the id, not the id.
+
+    A sandbox id outlives its container: one can be destroyed and recreated
+    under the same id while this instance is counting. The successor's creator
+    publishes the lease only once the container exists, so the new container
+    looks unowned for a moment. Inheriting the predecessor's elapsed time would
+    adopt or destroy it inside that window.
+    """
+    aio_mod = importlib.import_module("deerflow.community.aio_sandbox.aio_sandbox_provider")
+    provider = _make_provider_for_reconciliation(worker_id="worker-a", store=_make_shared_ownership_store())
+    info = SandboxInfo(
+        sandbox_id="recreated01",
+        sandbox_url="http://localhost:8080",
+        container_name="deer-flow-sandbox-recreated01",
+        container_id="new-generation",
+        created_at=time.time(),
+        requires_replacement=requires_replacement,
+    )
+    provider._backend.list_running.return_value = [info]
+    provider._ownership.owner = MagicMock(return_value=None)
+    ttl = compute_lease_ttl(provider._ownership_config)
+
+    # The previous container with this id had already looked unowned past the
+    # grace when it disappeared.
+    now = time.time()
+    provider._unowned_since[info.sandbox_id] = (now - 2 * ttl, "old-generation")
+
+    with patch.object(aio_mod.time, "time", return_value=now):
+        provider._reconcile_orphans()
+
+    assert provider._unowned_since == {info.sandbox_id: (now, "new-generation")}
+    assert info.sandbox_id not in provider._warm_pool
+    provider._backend.destroy.assert_not_called()
+
+    # The successor gets its own full grace.
+    with patch.object(aio_mod.time, "time", return_value=now + ttl):
+        provider._reconcile_orphans()
+
+    if requires_replacement:
+        provider._backend.destroy.assert_called_once_with(info)
+        assert info.sandbox_id not in provider._warm_pool
+    else:
+        assert info.sandbox_id in provider._warm_pool
+
+
+def test_unexpected_ownership_error_defers_one_container_without_aborting_the_sweep():
+    """A store failure its contract does not name must not end reconciliation.
+
+    ``owner()`` is documented to raise ``OwnershipBackendError``, but a lease
+    value that will not decode escapes as ``UnicodeDecodeError`` — a
+    ``ValueError``. That is unknown ownership for the one container: pop its
+    timer, adopt nothing, and keep sweeping the rest.
+    """
+    provider = _make_provider_for_reconciliation(worker_id="worker-a", store=_make_shared_ownership_store())
+    broken = SandboxInfo(
+        sandbox_id="corrupt01",
+        sandbox_url="http://localhost:8080",
+        container_name="deer-flow-sandbox-corrupt01",
+        created_at=time.time(),
+    )
+    healthy = SandboxInfo(
+        sandbox_id="healthy01",
+        sandbox_url="http://localhost:8080",
+        container_name="deer-flow-sandbox-healthy01",
+        created_at=time.time(),
+    )
+    provider._backend.list_running.return_value = [broken, healthy]
+
+    def read_owner(sandbox_id):
+        if sandbox_id == broken.sandbox_id:
+            raise UnicodeDecodeError("utf-8", b"\xff", 0, 1, "invalid start byte")
+        return None
+
+    provider._ownership.owner = MagicMock(side_effect=read_owner)
+    provider._unowned_since[broken.sandbox_id] = (time.time() - 100, broken.generation)
+
+    provider._reconcile_orphans()
+
+    assert broken.sandbox_id not in provider._unowned_since
+    assert broken.sandbox_id not in provider._warm_pool
+    assert healthy.sandbox_id in provider._unowned_since, "one unreadable container aborted the sweep"
+    assert provider._unowned_since[healthy.sandbox_id][1] == healthy.generation
+
+
 def test_reconcile_no_running_containers(tmp_path):
-    """Reconciliation with no running containers is a no-op."""
+    """A successful empty enumeration is still allowed to drain grace timers."""
     provider = _make_provider_for_reconciliation(tmp_path)
     provider._backend.list_running.return_value = []
+    provider._unowned_since["ghost"] = (time.time() - 100, None)
 
     provider._reconcile_orphans()
 
     provider._backend.destroy.assert_not_called()
     assert provider._warm_pool == {}
+    assert provider._unowned_since == {}
 
 
 def test_reconcile_skips_container_owned_by_peer():
