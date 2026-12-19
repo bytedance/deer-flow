@@ -325,16 +325,18 @@ def test_failed_shutdown_remains_reachable_with_its_execution_manager():
 
     provider = ShutdownSandboxProvider()
     provider.shutdown = Mock(side_effect=[RuntimeError("cleanup failed"), None])
-    sandbox_provider.set_sandbox_provider(provider)
+    sandbox_provider.set_sandbox_provider(provider, factory_path="acme.mod:ShutdownProvider")
     manager = get_sandbox_lease_manager(provider)
     try:
         with pytest.raises(RuntimeError, match="cleanup failed"):
             sandbox_provider.shutdown_sandbox_provider()
         assert sandbox_provider.get_initialized_sandbox_provider() is provider
+        assert sandbox_provider.get_initialized_sandbox_provider_with_factory() == (provider, "acme.mod:ShutdownProvider")
         assert get_sandbox_lease_manager(provider) is manager
         sandbox_provider.shutdown_sandbox_provider()
         assert provider.shutdown.call_count == 2
         assert sandbox_provider.get_initialized_sandbox_provider() is None
+        assert sandbox_provider.get_initialized_sandbox_provider_with_factory() == (None, None)
     finally:
         sandbox_provider.reset_sandbox_provider()
 
@@ -345,15 +347,16 @@ def test_failed_shutdown_does_not_replace_a_concurrently_installed_provider():
     old, replacement = ShutdownSandboxProvider(), ShutdownSandboxProvider()
 
     def stop():
-        sandbox_provider.set_sandbox_provider(replacement)
+        sandbox_provider.set_sandbox_provider(replacement, factory_path="acme.mod:ReplacementProvider")
         raise RuntimeError("old cleanup failed")
 
     old.shutdown = Mock(side_effect=stop)
-    sandbox_provider.set_sandbox_provider(old)
+    sandbox_provider.set_sandbox_provider(old, factory_path="acme.mod:OldProvider")
     try:
         with pytest.raises(RuntimeError, match="old cleanup failed"):
             sandbox_provider.shutdown_sandbox_provider()
         assert sandbox_provider.get_initialized_sandbox_provider() is replacement
+        assert sandbox_provider.get_initialized_sandbox_provider_with_factory() == (replacement, "acme.mod:ReplacementProvider")
     finally:
         sandbox_provider.reset_sandbox_provider()
         discard_sandbox_lease_manager(old)

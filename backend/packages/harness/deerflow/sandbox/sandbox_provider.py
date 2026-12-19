@@ -277,7 +277,9 @@ class SandboxProvider(ABC):
 
 
 _default_sandbox_provider: SandboxProvider | None = None
-# Guards every read and write of `_default_sandbox_provider`. The singleton is
+_default_sandbox_factory_path: str | None = None
+# Guards every read and write of `(_default_sandbox_provider, _default_sandbox_factory_path)`
+# as a single atomic pair. The singleton is
 # reachable from more than one OS thread (e.g. the main event loop and the Feishu
 # channel thread, which runs its own loop), so a bare check-then-create can double
 # initialize the provider, and an unsynchronized reset/shutdown racing a get can
@@ -331,6 +333,12 @@ def get_initialized_sandbox_provider() -> SandboxProvider | None:
         return _default_sandbox_provider
 
 
+def get_initialized_sandbox_provider_with_factory() -> tuple[SandboxProvider | None, str | None]:
+    """Return the initialized provider together with the factory path that constructed it."""
+    with _provider_lock:
+        return _default_sandbox_provider, _default_sandbox_factory_path
+
+
 def get_sandbox_provider(**kwargs) -> SandboxProvider:
     """Get the sandbox provider singleton.
 
@@ -340,7 +348,7 @@ def get_sandbox_provider(**kwargs) -> SandboxProvider:
     Returns:
         A sandbox provider instance.
     """
-    global _default_sandbox_provider
+    global _default_sandbox_provider, _default_sandbox_factory_path
     # Fast path: a single locked read so a concurrent reset/shutdown can't null
     # the global between the check and the return.
     with _provider_lock:
@@ -358,6 +366,7 @@ def get_sandbox_provider(**kwargs) -> SandboxProvider:
     with _provider_lock:
         if _default_sandbox_provider is None:
             _default_sandbox_provider = provider
+            _default_sandbox_factory_path = factory_path
             return provider
         # We lost the install race: another thread got there first. `winner` is
         # read under the same lock, so it is always a live instance, never None.
@@ -388,12 +397,13 @@ def reset_sandbox_provider() -> None:
     Do not reuse the detached provider after reset.
     Use `shutdown_sandbox_provider()` for proper cleanup.
     """
-    global _default_sandbox_provider
+    global _default_sandbox_provider, _default_sandbox_factory_path
     # Detach the reference under the lock, then run the provider's `reset()`
     # callback outside it (see the `_provider_lock` note).
     with _provider_lock:
         provider = _default_sandbox_provider
         _default_sandbox_provider = None
+        _default_sandbox_factory_path = None
     if provider is not None:
         from deerflow.sandbox.lease import discard_sandbox_lease_manager
 
@@ -408,12 +418,14 @@ def shutdown_sandbox_provider() -> None:
     Provider callbacks run outside the registry lock; discard execution leases
     only after successful shutdown.
     """
-    global _default_sandbox_provider
+    global _default_sandbox_provider, _default_sandbox_factory_path
     # Detach the reference under the lock, then run the (potentially slow)
     # `shutdown()` callback outside it (see the `_provider_lock` note).
     with _provider_lock:
         provider = _default_sandbox_provider
+        factory_path = _default_sandbox_factory_path
         _default_sandbox_provider = None
+        _default_sandbox_factory_path = None
     if provider is not None and hasattr(provider, "shutdown"):
         from deerflow.sandbox.lease import discard_sandbox_lease_manager
 
@@ -425,12 +437,13 @@ def shutdown_sandbox_provider() -> None:
             with _provider_lock:
                 if _default_sandbox_provider is None:
                     _default_sandbox_provider = provider
+                    _default_sandbox_factory_path = factory_path
             raise
         else:
             discard_sandbox_lease_manager(provider)
 
 
-def set_sandbox_provider(provider: SandboxProvider) -> None:
+def set_sandbox_provider(provider: SandboxProvider, *, factory_path: str | None = None) -> None:
     """Set a custom sandbox provider instance.
 
     This allows injecting a custom or mock provider for testing purposes.
@@ -440,11 +453,13 @@ def set_sandbox_provider(provider: SandboxProvider) -> None:
 
     Args:
         provider: The SandboxProvider instance to use.
+        factory_path: Optional ``pkg.mod:Class`` path associated with ``provider``.
     """
-    global _default_sandbox_provider
+    global _default_sandbox_provider, _default_sandbox_factory_path
     with _provider_lock:
         previous = _default_sandbox_provider
         _default_sandbox_provider = provider
+        _default_sandbox_factory_path = factory_path
     if previous is not None and previous is not provider:
         from deerflow.sandbox.lease import discard_sandbox_lease_manager
 

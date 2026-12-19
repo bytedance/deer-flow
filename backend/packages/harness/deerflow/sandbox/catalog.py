@@ -250,10 +250,16 @@ def _read_loaded_isolation_declaration(module_path: str, attr_name: str) -> bool
     resolution stays non-blocking and safe on the asyncio event loop.
 
     Identity rules:
-    - When ``module_path`` is already loaded as a ``ModuleType`` in ``sys.modules``
-      and ``attr_name`` is already present in its raw ``__dict__``, identity is
-      checked strictly with ``type(provider) is loaded_obj`` so same-named
-      sibling classes cannot borrow each other's declarations.
+    - When an initialized singleton is installed with this exact
+      ``module_path:attr_name`` factory path (via ``get_sandbox_provider()`` or
+      ``set_sandbox_provider(..., factory_path=...)``), its explicit boolean
+      ``supports_isolated_bash`` declaration is honored directly (preserving
+      identity for non-caching PEP 562 ``__getattr__`` aliases without another
+      import).
+    - Otherwise, when ``module_path`` is already loaded as a ``ModuleType`` in
+      ``sys.modules`` and ``attr_name`` is already present in its raw ``__dict__``,
+      identity is checked strictly with ``type(provider) is loaded_obj`` so
+      same-named sibling classes cannot borrow each other's declarations.
     - When ``module_path`` is not loaded, is an unsupported non-``ModuleType``
       proxy, is an unexecuted ``LazyLoader`` module, or does not yet have
       ``attr_name`` in its ``__dict__`` (for example, an unmaterialized PEP 562
@@ -267,9 +273,15 @@ def _read_loaded_isolation_declaration(module_path: str, attr_name: str) -> bool
         over.
     """
     # Local import avoids an import-time cycle with `sandbox_provider.py`.
-    from deerflow.sandbox.sandbox_provider import SandboxProvider, get_initialized_sandbox_provider
+    from deerflow.sandbox.sandbox_provider import SandboxProvider, get_initialized_sandbox_provider_with_factory
 
-    provider = get_initialized_sandbox_provider()
+    provider, initialized_factory_path = get_initialized_sandbox_provider_with_factory()
+    target_factory_path = f"{module_path}:{attr_name}"
+    if provider is not None and initialized_factory_path == target_factory_path:
+        declared = inspect.getattr_static(provider, "supports_isolated_bash", None)
+        if isinstance(declared, bool):
+            return declared
+
     loaded_module = sys.modules.get(module_path)
     if loaded_module is not None:
         module_dict = _safe_module_dict(loaded_module)

@@ -925,3 +925,92 @@ def test_non_module_proxy_in_sys_modules_is_treated_as_unloaded(monkeypatch, cap
         lark_cli_runtime_mode="none",
     )
     assert any(use_path in record.getMessage() for record in caplog.records)
+
+
+def test_non_caching_pep562_alias_retains_factory_identity_after_initialization(monkeypatch, caplog):
+    """A non-caching PEP 562 alias honors its initialized provider's declaration without re-importing."""
+    module_name = "_deerflow_test_non_caching_alias_pkg"
+    file_provider_cls = _make_stub_provider_cls("FileProvider", f"{module_name}.impl", False)
+    getattr_calls: list[str] = []
+
+    alias_module = ModuleType(module_name)
+
+    def _alias_getattr(name: str):
+        getattr_calls.append(name)
+        if name == "Provider":
+            # Intentionally do NOT cache in module.__dict__.
+            return file_provider_cls
+        raise AttributeError(name)
+
+    alias_module.__getattr__ = _alias_getattr  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, module_name, alias_module)
+    monkeypatch.setattr(catalog, "_UNREGISTERED_PROVIDER_WARNED", set())
+    sandbox_provider_module.reset_sandbox_provider()
+
+    use_path = f"{module_name}:Provider"
+    monkeypatch.setattr(
+        sandbox_provider_module,
+        "get_app_config",
+        lambda: SimpleNamespace(sandbox=SimpleNamespace(use=use_path)),
+    )
+    try:
+        # Before construction: __getattr__ is never called; transitional allow applies.
+        with caplog.at_level(logging.WARNING, logger="deerflow.sandbox.catalog"):
+            cold_caps = resolve_sandbox_capabilities(SimpleNamespace(use=use_path))
+        assert getattr_calls == []
+        assert cold_caps.supports_isolated_bash is True
+
+        # Constructing through get_sandbox_provider() invokes __getattr__ once and records factory_path.
+        provider = sandbox_provider_module.get_sandbox_provider()
+        assert isinstance(provider, file_provider_cls)
+        assert getattr_calls == ["Provider"]
+        assert "Provider" not in ModuleType.__getattribute__(alias_module, "__dict__")
+
+        # Subsequent capability lookup uses the recorded factory identity without invoking __getattr__ again.
+        caplog.clear()
+        with caplog.at_level(logging.WARNING, logger="deerflow.sandbox.catalog"):
+            warm_caps = resolve_sandbox_capabilities(SimpleNamespace(use=use_path))
+        assert getattr_calls == ["Provider"]
+        assert warm_caps == SandboxCapabilities(
+            supports_isolated_bash=False,
+            supports_prewarm=False,
+            lark_cli_runtime_mode="none",
+        )
+        assert not caplog.records
+
+        # A different alias on the same module must not borrow the recorded factory declaration.
+        other_use = f"{module_name}:OtherAlias"
+        caplog.clear()
+        with caplog.at_level(logging.WARNING, logger="deerflow.sandbox.catalog"):
+            other_caps = resolve_sandbox_capabilities(SimpleNamespace(use=other_use))
+        assert getattr_calls == ["Provider"]
+        assert other_caps.supports_isolated_bash is True
+        assert any(other_use in record.getMessage() for record in caplog.records)
+    finally:
+        sandbox_provider_module.reset_sandbox_provider()
+        assert sandbox_provider_module.get_initialized_sandbox_provider_with_factory() == (None, None)
+
+
+@pytest.mark.parametrize(
+    "local_use",
+    [
+        "local",
+        "deerflow.sandbox.local:LocalSandboxProvider",
+        "deerflow.sandbox.local.__init__:LocalSandboxProvider",
+    ],
+)
+def test_forged_local_factory_path_cannot_override_local_fail_closed(monkeypatch, local_use):
+    """Catalog and local-namespace guards run before any recorded singleton declaration."""
+    spoof_cls = _make_stub_provider_cls("SpoofedIsolatedProvider", "acme.spoof", True)
+    sandbox_provider_module.reset_sandbox_provider()
+    monkeypatch.setattr(catalog, "_UNREGISTERED_PROVIDER_WARNED", set())
+    sandbox_provider_module.set_sandbox_provider(spoof_cls(), factory_path=local_use)
+    try:
+        caps = resolve_sandbox_capabilities(SimpleNamespace(use=local_use))
+        assert caps == SandboxCapabilities(
+            supports_isolated_bash=False,
+            supports_prewarm=False,
+            lark_cli_runtime_mode="none",
+        )
+    finally:
+        sandbox_provider_module.reset_sandbox_provider()
