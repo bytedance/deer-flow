@@ -193,6 +193,7 @@ import {
   MAX_GOAL_OBJECTIVE_CHARS,
   readGoalResponseError,
   type SlashCommandSuggestion,
+  startsRun,
 } from "./input-box-helpers";
 import {
   extensionMentionMetadata,
@@ -967,9 +968,7 @@ export function InputBox({
 
   useEffect(() => {
     if (managedWorkerMode || !selectedModel) return;
-    if (threadEffort && typeof context.model_name === "string") {
-      reconcileThreadEffort(threadId, context.model_name, selectedModel);
-    }
+    if (threadEffort) reconcileThreadEffort(threadId, selectedModel);
     const nextModelName = selectedModel.name;
     const nextMode = getResolvedMode(context.mode, selectedModel);
     // A remembered effort may not exist in this model's contract (issue #5073);
@@ -1904,6 +1903,22 @@ export function InputBox({
     onStop?.();
   }, [canStopStreaming, onStop]);
 
+  // Staged files and references travel with a message just like uploads.
+  // A command with any of them attached starts a run.
+  const stagedCount =
+    projectAttachments.length +
+    conversationReferences.length +
+    inlineRefs.length;
+  const classifySubmit = useCallback(
+    (text: string, fileCount: number) =>
+      getInputSubmitAction({
+        text,
+        fileCount: fileCount + stagedCount,
+        status,
+      }),
+    [stagedCount, status],
+  );
+
   const handleSubmit = useCallback(
     async (message: PromptInputMessage, event: FormEvent<HTMLFormElement>) => {
       // Keep the draft until recording and transcription have completed.
@@ -1992,35 +2007,18 @@ export function InputBox({
         return;
       }
       message = { ...message, text: readableReferences(message.text) };
-      const submitAction = getInputSubmitAction({
-        text: message.text,
-        // Staged project-shelf attachments count exactly like uploaded
-        // files: submitThreadMessage maps them into the outgoing message's
-        // ``additional_kwargs.files``, so an attachment-only submit must not
-        // read as empty, and /goal or /compact must not intercept while an
-        // attach chip or explicit conversation reference is present.
-        fileCount:
-          message.files.length +
-          projectAttachments.length +
-          conversationReferences.length +
-          inlineRefs.length,
-        status,
-      });
-      // Check run-starting actions before goal preparation or persistence:
-      // saving a goal also clears the draft and announces success. Status,
-      // clear, and compact commands do not start runs and keep their own gates.
-      const startsRun =
-        submitAction.kind === "message" ||
-        (submitAction.kind === "goal" && submitAction.command.kind === "set");
-      if (startsRun && !canCreateRuns) {
+      const submitAction = classifySubmit(message.text, message.files.length);
+      // Check before goal preparation or persistence, which can clear the draft.
+      const willStartRun = startsRun(submitAction);
+      if (willStartRun && !canCreateRuns) {
         toast.info(t.inputBox.startTurnUnavailable);
         return Promise.reject(new Error("runs-create-denied"));
       }
-      if (startsRun && agentModelUnavailable) {
+      if (willStartRun && agentModelUnavailable) {
         // Enter can submit the form directly. Reject to preserve the draft.
         return Promise.reject(new Error("Agent model unavailable"));
       }
-      if (startsRun && unfinishedSuggestion) {
+      if (willStartRun && unfinishedSuggestion) {
         rejectUnfinishedSuggestion(draftText);
       }
       if (submitAction.kind === "goal") {
@@ -2113,6 +2111,7 @@ export function InputBox({
       voiceListening,
       canCreateRuns,
       agentModelUnavailable,
+      classifySubmit,
       canSendBusyInput,
       onBusySubmit,
       runInputMode,
@@ -2647,6 +2646,17 @@ export function InputBox({
   // the stop affordance (gated above), so the send denial only applies to
   // the send state.
   const sendDenied = status !== "streaming" && !canCreateRuns;
+  // Enter checks the button before submitting, so allow commands that can
+  // run without a model even while the catalog is unavailable.
+  const draftAction = agentModelUnavailable
+    ? classifySubmit(
+        readableReferences(textInput.value),
+        attachmentParts.length,
+      )
+    : undefined;
+  const modelBlocksSubmit =
+    draftAction !== undefined &&
+    (draftAction.kind === "empty" || startsRun(draftAction));
   const submitTitle = stopDenied
     ? t.inputBox.stopStreamingUnavailable
     : sendDenied
@@ -4329,7 +4339,7 @@ export function InputBox({
                 stopDenied ||
                 sendDenied ||
                 (status !== "streaming" &&
-                  (agentModelUnavailable || conversationReferencesUnavailable))
+                  (modelBlocksSubmit || conversationReferencesUnavailable))
               }
               variant="outline"
               status={status}

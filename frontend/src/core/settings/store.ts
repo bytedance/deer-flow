@@ -233,45 +233,69 @@ export function getThreadModelSnapshot(threadId: string): string | undefined {
   return threadModelNames.get(threadId);
 }
 
+type ThreadEffortChoice = { effort: string; modelName?: string };
+
+function readThreadEffortChoice(
+  threadId: string,
+): ThreadEffortChoice | undefined {
+  const value = threadEfforts.has(threadId)
+    ? threadEfforts.get(threadId)
+    : safeLocalStorage.getItem(THREAD_EFFORT_KEY_PREFIX + threadId);
+  if (!value) return undefined;
+  // Older clients stored the effort alone. Only a saved thread model can
+  // identify its owner when returning from another chat.
+  if (!value.startsWith("{"))
+    return { effort: value, modelName: getThreadModelSnapshot(threadId) };
+  try {
+    const choice = JSON.parse(value) as Partial<ThreadEffortChoice>;
+    if (
+      typeof choice.effort === "string" &&
+      typeof choice.modelName === "string"
+    ) {
+      return { effort: choice.effort, modelName: choice.modelName };
+    }
+  } catch {
+    // Ignore a malformed browser entry.
+  }
+  return undefined;
+}
+
 export function getThreadEffortOverride(
   threadId?: string | null,
 ): string | undefined {
-  if (!threadId) return undefined;
-  const effort = threadEfforts.has(threadId)
-    ? threadEfforts.get(threadId)
-    : safeLocalStorage.getItem(THREAD_EFFORT_KEY_PREFIX + threadId);
-  return effort?.length ? effort : undefined;
+  return threadId ? readThreadEffortChoice(threadId)?.effort : undefined;
 }
 
 function rememberThreadEffortChoice(
   threadId: string,
   effort: string | undefined,
+  modelName?: string,
 ) {
   const key = THREAD_EFFORT_KEY_PREFIX + threadId;
+  const value =
+    effort && modelName ? JSON.stringify({ effort, modelName }) : effort;
   const saved =
-    effort === undefined
+    value === undefined
       ? safeLocalStorage.removeItem(key)
-      : safeLocalStorage.setItem(key, effort);
+      : safeLocalStorage.setItem(key, value);
   if (saved) threadEfforts.delete(threadId);
-  else threadEfforts.set(threadId, effort);
+  else threadEfforts.set(threadId, value);
 }
 
-/** Another chat may have resolved the shared model before this one sees the catalog. */
-export function reconcileThreadEffort(
-  threadId: string,
-  previousModel: string | undefined,
-  model: Model,
-) {
-  if (!previousModel) return;
-  const effort = getThreadEffortOverride(threadId);
-  if (!effort) return;
+/** The shared context may still describe the chat we just left. */
+export function reconcileThreadEffort(threadId: string, model: Model) {
+  const choice = readThreadEffortChoice(threadId);
+  if (!choice) return;
+  const { effort, modelName } = choice;
   const options = getReasoningCapabilities(model).effort;
   const supported =
     options &&
     (options.values.includes(effort) || Object.hasOwn(options.aliases, effort));
-  if (previousModel !== model.name || !supported) {
+  if ((modelName && modelName !== model.name) || !supported) {
     rememberThreadEffortChoice(threadId, undefined);
     emitChange();
+  } else if (!modelName) {
+    rememberThreadEffortChoice(threadId, effort, model.name);
   }
 }
 
@@ -324,7 +348,13 @@ export function updateThreadSettings<K extends keyof LocalSettings>(
     if ("mode" in edit || "model_name" in edit) {
       rememberThreadEffortChoice(threadId, undefined);
     } else if ("reasoning_effort" in edit) {
-      rememberThreadEffortChoice(threadId, edit.reasoning_effort);
+      // Capture the active model when the user picks the effort. An automatic
+      // model must not become a saved conversation or account preference.
+      rememberThreadEffortChoice(
+        threadId,
+        edit.reasoning_effort,
+        getThreadModelSnapshot(threadId) ?? baseSettings.context.model_name,
+      );
     }
   }
   applySettingsEdit(key, value);

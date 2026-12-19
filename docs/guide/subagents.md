@@ -187,7 +187,9 @@ Otherwise it waits for the Agent's configuration and uses its model if
 available, or the first available model. Automatic choices stay in the current
 session and do not replace your saved model or another Agent's default.
 If the catalog is empty or fails to load, the composer keeps your draft and
-disables sending until a model is available.
+waits for a model before sending a message or starting a new goal. In an
+existing chat you can still use `/goal`, `/goal clear` and `/context compact`
+without attachments.
 
 In web chats, an Agent's thinking and effort settings take precedence over the
 mode preset. A dispatch-only Agent can turn thinking off and still delegate in

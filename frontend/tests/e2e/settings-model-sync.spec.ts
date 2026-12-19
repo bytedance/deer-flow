@@ -18,6 +18,12 @@ async function submitAndReadContext(page: Page) {
   return (await submitted).postDataJSON().context as Record<string, unknown>;
 }
 
+async function chooseEffort(page: Page, label: RegExp) {
+  await page.getByRole("button", { name: /^Reasoning Effort:/ }).click();
+  await page.getByRole("menuitem").filter({ hasText: label }).click();
+  await page.keyboard.press("Escape");
+}
+
 for (const agent of [false, true]) {
   for (const field of ["effort", "mode"] as const) {
     const removeModel = !agent && field === "effort";
@@ -128,11 +134,6 @@ for (const agent of [false, true]) {
         );
         await expect.poll(() => reads).toBeGreaterThan(previousReads);
       };
-      const chooseEffort = async (label: RegExp) => {
-        await page.getByRole("button", { name: /^Reasoning Effort:/ }).click();
-        await page.getByRole("menuitem").filter({ hasText: label }).click();
-        await page.keyboard.press("Escape");
-      };
       await openChat(MOCK_THREAD_ID);
       await expect(
         page.getByRole("button", { name: "Thread Model", exact: true }),
@@ -144,7 +145,7 @@ for (const agent of [false, true]) {
         }),
       ).toBeVisible();
       if (field === "effort") {
-        await chooseEffort(removeModel ? /^Max/ : /^High/);
+        await chooseEffort(page, removeModel ? /^Max/ : /^High/);
       } else {
         await page.getByRole("button", { name: "Pro", exact: true }).click();
         await page
@@ -167,11 +168,11 @@ for (const agent of [false, true]) {
       if (agent || removeModel) {
         if (field === "mode") {
           // The account saved high for Ultra, but the agent's own default is low.
-          await chooseEffort(/^High/);
+          await chooseEffort(page, /^High/);
         }
         if (field === "mode" || removeModel) {
           await openChat(MOCK_THREAD_ID_2);
-          await chooseEffort(/^Medium/);
+          await chooseEffort(page, /^Medium/);
           await expect.poll(() => server.reasoning_effort).toBe("medium");
           await openChat(MOCK_THREAD_ID);
         }
@@ -228,7 +229,14 @@ async function openModelSyncChat(
 ) {
   mockLangGraphAPI(page, {
     agents: [{ name: "researcher", description: "Research agent" }],
-    threads: [{ thread_id: MOCK_THREAD_ID, agent_name: "researcher" }],
+    threads: [
+      {
+        thread_id: MOCK_THREAD_ID,
+        agent_name: "researcher",
+        title: "Research",
+      },
+      { thread_id: MOCK_THREAD_ID_2, title: "Regular chat" },
+    ],
   });
   if (hasRetiredThreadModel) {
     await page.addInitScript((threadId) => {
@@ -255,6 +263,7 @@ async function openModelSyncChat(
         name: "researcher",
         description: "Research agent",
         model: agentModel,
+        reasoning_effort: "low",
         system_prompt: "Research",
         tools: [],
         skills: [],
@@ -274,11 +283,13 @@ async function openModelSyncChat(
             name: "first-model",
             display_name: "First Model",
             supports_thinking: true,
+            supports_reasoning_effort: true,
           },
           {
             name: "agent-model",
             display_name: "Agent Model",
             supports_thinking: true,
+            supports_reasoning_effort: true,
           },
           {
             name: "account-model",
@@ -518,12 +529,60 @@ for (const source of ["account", "browser", "browser selection"] as const) {
   });
 }
 
+test("agent effort survives a different model in a regular chat", async ({
+  page,
+}) => {
+  const agentPath = `/workspace/agents/researcher/chats/${MOCK_THREAD_ID}`;
+  const { allowAgent, allowModels } = await openModelSyncChat(page, agentPath, {
+    browserOnly: true,
+  });
+  allowModels();
+  allowAgent();
+  const sidebar = page.locator("[data-sidebar='sidebar']");
+  const agentModel = page.getByRole("button", {
+    name: "Agent Model",
+    exact: true,
+  });
+  await expect(agentModel).toBeVisible();
+  await chooseEffort(page, /^High/);
+  await expect(
+    page.getByRole("button", { name: "Reasoning Effort: High" }),
+  ).toBeVisible();
+
+  await page.goto(`/workspace/chats/${MOCK_THREAD_ID_2}`);
+  await expect(
+    page.getByRole("button", { name: "First Model", exact: true }),
+  ).toBeVisible();
+  await chooseEffort(page, /^Medium/);
+  await expect(
+    page.getByRole("button", { name: "Reasoning Effort: Medium" }),
+  ).toBeVisible();
+
+  await sidebar.locator(`a[href='${agentPath}']`).click();
+  await expect(agentModel).toBeVisible();
+  await page
+    .getByPlaceholder(/how can i assist you/i)
+    .fill("Continue research");
+  await expect
+    .soft(page.getByRole("button", { name: "Reasoning Effort: High" }))
+    .toBeVisible();
+  expect(await submitAndReadContext(page)).toMatchObject({
+    model_name: "agent-model",
+    reasoning_effort: "high",
+    mode_default_fields: ["thinking_enabled"],
+  });
+});
+
 for (const catalog of ["empty", "unavailable"] as const) {
   test(`custom agent keeps the draft when the model catalog is ${catalog}`, async ({
     page,
   }) => {
     const runs: unknown[] = [];
+    const goalWrites: string[] = [];
     page.on("request", (request) => {
+      if (request.method() === "PUT" && request.url().endsWith("/goal")) {
+        goalWrites.push(request.url());
+      }
       if (
         request.method() === "POST" &&
         request.url().endsWith("/runs/stream")
@@ -545,15 +604,38 @@ for (const catalog of ["empty", "unavailable"] as const) {
       await expect(page.getByText(/Models couldn't be loaded/)).toBeVisible();
     }
     const input = page.getByPlaceholder(/how can i assist you/i);
+    await page.route("**/api/threads/*/compact", (route) =>
+      route.fulfill({ json: { compacted: true } }),
+    );
+    const send = page.getByRole("button", { name: "Send", exact: true });
+    for (const [command, method, endpoint] of [
+      ["/goal ", "GET", "goal"],
+      ["/goal clear", "DELETE", "goal"],
+      ["/context compact", "POST", "compact"],
+    ] as const) {
+      await input.fill(command);
+      await expect(send).toBeEnabled();
+      const request = page.waitForRequest(
+        (req) =>
+          req.method() === method &&
+          req.url().endsWith(`/threads/${MOCK_THREAD_ID}/${endpoint}`),
+      );
+      await input.press("Enter");
+      await request;
+      await expect(input).toHaveValue("");
+    }
+    await input.fill("/goal Start a new run");
+    await expect(send).toBeDisabled();
+    await input.press("Enter");
+    await expect(input).toHaveValue("/goal Start a new run");
     await input.fill("Keep this draft");
     await input.press("Enter");
     await page.evaluate(() => window.dispatchEvent(new Event("focus")));
     await expect.poll(reads).toBe(2);
     expect(runs).toEqual([]);
+    expect(goalWrites).toEqual([]);
     await expect(input).toHaveValue("Keep this draft");
-    await expect(
-      page.getByRole("button", { name: "Send", exact: true }),
-    ).toBeDisabled();
+    await expect(send).toBeDisabled();
     if (catalog === "unavailable") {
       await page.route("**/api/models", (route) =>
         route.fulfill({
