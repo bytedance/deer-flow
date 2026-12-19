@@ -1,9 +1,9 @@
 # Tracing (`deerflow/tracing/`)
 
-Wires LangSmith, Langfuse and Monocle. The providers are enabled by environment
-variables; the variable names and the Langfuse field mapping are in
-`tracing/` and `config/`. The request correlation ID is covered in the
-[harness guide](../AGENTS.md).
+Wires LangSmith, Langfuse, Monocle and OpenTelemetry GenAI tracing. The
+providers are enabled by environment variables; the variable names and the
+provider field mappings are in `tracing/` and `config/`. The request
+correlation ID is covered in the [harness guide](../AGENTS.md).
 
 ## Verify
 
@@ -25,11 +25,19 @@ python -m pytest tests -q -k "tracing or langfuse or monocle"
 - **`build_langfuse_trace_metadata()` returns `{}` when Langfuse is off.** A
   LangSmith-only deployment is unaffected.
 
+## OpenTelemetry
+
+- **The OTLP exporter owns a separate `TracerProvider`**, never the global one,
+  because Monocle and Langfuse already share it.
+- **`inject_langfuse_metadata()` also injects the OTel trace metadata** (thread,
+  agent, model); a new graph entry point still calls it after model selection.
+- **Spans carry metadata and token counts only**; never attach prompt text,
+  tool arguments, or tool results.
+
 ## Monocle
 
 - **Monocle is not a callback.** Its setup installs a process-global OpenTelemetry
-  `TracerProvider` and instruments the clients, once per process.
-- **The Gateway lifespan is the only call site.** Importing `deerflow.agents` must
+  `TracerProvider` and instruments the clients, once per process.- **The Gateway lifespan is the only call site.** Importing `deerflow.agents` must
   not start tracing, and `build_tracing_callbacks()` does not call the setup.
 - **The embedded client and the TUI are not instrumented.** An embedded user who
   wants Monocle traces calls `setup_monocle_tracing_if_enabled()` before the run.
