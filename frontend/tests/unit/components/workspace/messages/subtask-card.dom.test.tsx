@@ -21,6 +21,8 @@ import {
 } from "@/core/tasks/context";
 import {
   collectRenderedSubtasks,
+  getSubtaskKey,
+  resolveRenderedSubtask,
   findSubtaskResultMessage,
 } from "@/core/tasks/subtask-render";
 import type { Subtask } from "@/core/tasks/types";
@@ -41,10 +43,13 @@ afterEach(() => {
 });
 
 function setup(history = false) {
+  const key = getSubtaskKey("message-1", "task-1");
+  let markAmbiguous: () => void;
   let completeArguments: () => void;
   let publish: ReturnType<typeof useUpdateSubtask>;
   let readTask: () => Subtask;
   function Messages() {
+    const [ambiguous, setAmbiguous] = useState(false);
     const [args, setArgs] = useState({ description: "Res", prompt: "" });
     const update = useUpdateSubtask();
     const { tasksRef } = useSubtaskContext();
@@ -81,8 +86,13 @@ function setup(history = false) {
       for (const task of rendered.updates) update(task);
     }, [rendered, update]);
     useEffect(() => {
+      markAmbiguous = () => setAmbiguous(true);
       publish = update;
-      readTask = () => tasksRef.current["task-1"]!;
+      readTask = () =>
+        resolveRenderedSubtask(
+          tasksRef.current["task-1"],
+          tasksRef.current[key],
+        )!;
       completeArguments = () => {
         update({ id: "task-1", modelName: "test-model" });
         setArgs({
@@ -94,10 +104,11 @@ function setup(history = false) {
     return (
       <SubtaskCard
         taskId="task-1"
+        allowLive={!ambiguous}
         threadId={history ? "thread-1" : undefined}
-        runId={history ? "run-1" : undefined}
+        runId={history && !ambiguous ? "run-1" : undefined}
         isLoading
-        fallbackTask={rendered.tasks.get("task-1")!}
+        fallbackTask={rendered.tasks.get(key)!}
       />
     );
   }
@@ -121,6 +132,7 @@ function setup(history = false) {
   );
   return {
     ...view,
+    markAmbiguous: () => markAmbiguous(),
     complete: () => completeArguments!(),
     publish: (task: Partial<Subtask> & { id: string }) => publish!(task),
     read: () => readTask!(),
@@ -128,6 +140,31 @@ function setup(history = false) {
 }
 
 describe("SubtaskCard message synchronization", () => {
+  it("drops raw events and a pending backfill when another dispatch reuses the ID", async () => {
+    let finish!: (steps: NonNullable<Subtask["steps"]>) => void;
+    rs.mocked(fetchSubtaskSteps).mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          finish = resolve;
+        }),
+    );
+    const view = setup(true);
+    const button = screen.getByRole("button");
+    fireEvent.click(button);
+    fireEvent.click(button);
+    act(() => view.complete());
+    expect(button.textContent).toContain("test-model");
+    act(() => view.markAmbiguous());
+    expect(button.textContent).not.toContain("test-model");
+    await act(async () =>
+      finish([{ kind: "ai", message_index: 1, text: "ambiguous" }]),
+    );
+    expect(view.read().steps).toBeUndefined();
+    fireEvent.click(button);
+    expect(fetchSubtaskSteps).toHaveBeenCalledTimes(1);
+    expect(view.container.textContent).not.toContain("ambiguous");
+  });
+
   // The collapsed header explains the subagent's latest tool call from the
   // live `task_running` message. Its args are the subagent model's output, so
   // a non-string description must fall back instead of reaching JSX.

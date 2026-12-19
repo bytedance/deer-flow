@@ -20,6 +20,8 @@ function baseTask(overrides: Partial<Subtask> = {}): Subtask {
   };
 }
 
+const groupTaskKey = JSON.stringify(["group-1", "task-1"]);
+
 function subagentGroup(messages: Message[]) {
   return {
     id: "group-1",
@@ -101,8 +103,8 @@ describe("collectRenderedSubtasks", () => {
       "Subtask",
     );
 
-    expect(rendered.tasks.get("task-1")).toMatchObject({
-      id: "task-1",
+    expect(rendered.tasks.get(groupTaskKey)).toMatchObject({
+      id: groupTaskKey,
       status: "in_progress",
       subagent_type: "researcher",
     });
@@ -130,8 +132,8 @@ describe("collectRenderedSubtasks", () => {
         "Subtask",
       );
 
-      expect(rendered.tasks.get("task-1")).toMatchObject({
-        id: "task-1",
+      expect(rendered.tasks.get(groupTaskKey)).toMatchObject({
+        id: groupTaskKey,
         status: "in_progress",
         description: "Subtask",
       });
@@ -166,18 +168,43 @@ describe("collectRenderedSubtasks", () => {
       "Subtask",
     );
 
-    expect(rendered.tasks.get("task-1")).toMatchObject({
-      id: "task-1",
+    expect(rendered.tasks.get(groupTaskKey)).toMatchObject({
+      id: groupTaskKey,
       status: "failed",
       error: "Subtask failed",
     });
   });
 
-  it("merges a tool result into the fallback task snapshot", () => {
+  it("isolates a successful result from a failed call with the same ID in an earlier run", () => {
     const groups = [
       subagentGroup([
         {
           type: "ai",
+          id: "first",
+          run_id: "run-1",
+          content: "",
+          tool_calls: [{ id: "task-1", name: "task", args: {} }],
+        } as Message,
+        {
+          type: "tool",
+          tool_call_id: "task-1",
+          content: "",
+          additional_kwargs: {
+            subagent_status: "failed",
+            subagent_error: "timeout",
+            subagent_token_usage: {
+              input_tokens: 80,
+              output_tokens: 20,
+              total_tokens: 100,
+            },
+          },
+        },
+      ]),
+      subagentGroup([
+        {
+          type: "ai",
+          id: "second",
+          run_id: "run-2",
           tool_calls: [
             {
               id: "task-1",
@@ -210,12 +237,29 @@ describe("collectRenderedSubtasks", () => {
       "Subtask",
     );
 
-    expect(rendered.tasks.get("task-1")).toMatchObject({
-      id: "task-1",
+    const first = JSON.stringify(["first", "task-1"]);
+    const second = JSON.stringify(["second", "task-1"]);
+    expect(rendered.updates.map((u) => u.id)).toEqual([
+      first,
+      first,
+      second,
+      second,
+    ]);
+    expect(rendered.tasks.get(first)).toMatchObject({
+      status: "failed",
+      error: "timeout",
+      usage: { totalTokens: 100 },
+    });
+    const task = rendered.tasks.get(second)!;
+    expect(task).toMatchObject({
+      id: second,
       status: "completed",
       result: "done",
     });
-    expect(rendered.updates).toHaveLength(2);
+    expect(task.error).toBeUndefined();
+    expect(task.usage).toBeUndefined();
+    expect(rendered.canUseLive("task-1")).toBe(false);
+    expect(rendered.backfillRunId("run-2", "task-1")).toBe("run-2");
   });
 });
 
@@ -247,7 +291,7 @@ describe("collectRenderedSubtasks description fallback", () => {
         "failed",
         "Localized subtask",
       );
-      expect(rendered.tasks.get("task-1")?.description).toBe(expected);
+      expect(rendered.tasks.get(groupTaskKey)?.description).toBe(expected);
     },
   );
 });

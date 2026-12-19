@@ -101,11 +101,11 @@ import {
   getSkillUsageByGroupIndex,
   type SkillUsage,
 } from "@/core/skills/usage";
-import type { Subtask } from "@/core/tasks";
 import { useUpdateSubtask } from "@/core/tasks/context";
 import {
   collectRenderedSubtasks,
   findSubtaskResultMessage,
+  getSubtaskKey,
 } from "@/core/tasks/subtask-render";
 import type { AgentThreadState } from "@/core/threads";
 import { LOCAL_HUMAN_MESSAGE_ID_PREFIX } from "@/core/threads/hooks";
@@ -1721,17 +1721,14 @@ export function MessageList({
                   </div>,
                 );
               } else if (group.type === "assistant:subagent") {
-                const tasks = new Set<Subtask>();
+                const tasks = new Set<string>();
                 for (const message of group.messages) {
                   if (message.type !== "ai") {
                     continue;
                   }
                   for (const toolCall of getToolCalls(message)) {
-                    const task = toolCall.id
-                      ? renderedSubtasks.tasks.get(toolCall.id)
-                      : undefined;
-                    if (toolCall.name === "task" && task) {
-                      tasks.add(task);
+                    if (toolCall.name === "task" && toolCall.id) {
+                      tasks.add(toolCall.id);
                     }
                   }
                 }
@@ -1782,20 +1779,26 @@ export function MessageList({
                       ? [toolCall.id]
                       : [],
                   );
-                  for (const taskId of taskIds ?? []) {
-                    const fallbackTask = renderedSubtasks.tasks.get(taskId);
+                  const runId = getMessageRunId(message);
+                  for (const taskId of taskIds) {
+                    const taskKey = getSubtaskKey(
+                      message.id ?? group.id ?? groupIndex,
+                      taskId,
+                    );
+                    const fallbackTask = renderedSubtasks.tasks.get(taskKey);
                     if (!fallbackTask) {
                       continue;
                     }
                     results.push(
                       <MessageArtifactPathsContext.Provider
-                        key={"task-group-" + taskId}
+                        key={"task-group-" + taskKey}
                         value={artifactPaths}
                       >
                         <SubtaskCard
                           taskId={taskId}
                           threadId={threadId}
-                          runId={(message as { run_id?: string }).run_id}
+                          runId={renderedSubtasks.backfillRunId(runId, taskId)}
+                          allowLive={renderedSubtasks.canUseLive(taskId)}
                           isLoading={groupIsLoading}
                           fallbackTask={fallbackTask}
                           resultMessage={findSubtaskResultMessage(

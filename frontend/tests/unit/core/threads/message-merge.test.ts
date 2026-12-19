@@ -685,11 +685,9 @@ test("parallel results arriving after Steer stay with their calls across history
     "Failed",
     "Task",
   );
-  expect(ids.map((id) => running.get(id)?.status)).toEqual([
-    "completed",
-    "in_progress",
-    "in_progress",
-  ]);
+  expect(
+    ids.map((id) => running.get(JSON.stringify(["invoke", id]))?.status),
+  ).toEqual(["completed", "in_progress", "in_progress"]);
 
   const rows = flattenThreadHistoryPages([
     { data: newer, has_more: true, next_before_seq: 19 },
@@ -714,7 +712,7 @@ test("parallel results arriving after Steer stay with their calls across history
       "Task",
     );
     ids.forEach((id, i) => {
-      expect(tasks.get(id)).toMatchObject({
+      expect(tasks.get(JSON.stringify(["invoke", id]))).toMatchObject({
         status: "completed",
         usage: { totalTokens: 11 + i },
       });
