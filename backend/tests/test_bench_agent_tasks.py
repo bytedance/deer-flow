@@ -1133,6 +1133,41 @@ def test_cli_exposes_the_pipeline_stages():
     assert usage.value.code == 2
 
 
+def test_agent_task_guides_are_paired_and_reachable():
+    backend = Path(__file__).resolve().parents[1]
+    root = backend / "scripts/benchmark/agent_tasks"
+    docs = root / "docs"
+    english = {path.name for path in (docs / "en").glob("*.md")}
+    chinese = {path.name for path in (docs / "cn").glob("*.md")}
+    assert {"arch.md", "quick-start.md"} <= english == chinese
+
+    def links(path: Path) -> set[Path]:
+        targets = set()
+        for href in re.findall(r"\]\(([^()\s]+)\)", path.read_text(encoding="utf-8")):
+            if href.startswith(("#", "https://", "http://", "mailto:")):
+                continue
+            target = (path.parent / href.split("#", 1)[0]).resolve()
+            assert target.is_relative_to(backend.parent) and target.exists(), (path, href)
+            targets.add(target)
+        return targets
+
+    def examples(path: Path) -> list[tuple[str, str]]:
+        return re.findall(r"^```(sh|bash|python|json|yaml)\n(.*?)^```$", path.read_text(encoding="utf-8"), re.M | re.S)
+
+    index = root / "README.md"
+    topics = links(index)
+    assert index in links(backend / "docs/AGENT_TASKS.md")
+    for name in sorted(english):
+        en, cn = docs / "en" / name, docs / "cn" / name
+        assert {en, cn} <= topics, name
+        assert {index, cn} <= links(en), en
+        assert {index, en} <= links(cn), cn
+        assert examples(en) == examples(cn), name
+
+    for guide in root.rglob("AGENTS.md"):
+        links(guide)
+
+
 def test_help_names_each_json_document_and_every_example_parses(capsys: pytest.CaptureFixture[str]):
     import shlex
 
@@ -1152,15 +1187,24 @@ def test_help_names_each_json_document_and_every_example_parses(capsys: pytest.C
         parser.parse_args([values.get(word, word) for word in shlex.split(example)])
     # Exercise the published commands with the real parser, without executing any of them.
     backend = Path(__file__).resolve().parents[1]
-    for doc in (backend / "docs/AGENT_TASKS.md", backend / "scripts/benchmark/agent_tasks/README.md"):
+    root = backend / "scripts/benchmark/agent_tasks"
+    commands = set()
+    for doc in (backend / "docs/AGENT_TASKS.md", root / "README.md", *sorted((root / "docs").glob("*/*.md"))):
         for line in doc.read_text(encoding="utf-8").splitlines():
             if not line.startswith("PYTHONPATH=") or " python -m " not in line:
                 continue
             module, *args = shlex.split(line.split(" python -m ", 1)[1].split(" > ", 1)[0])
             if module in {"scripts.benchmark.agent_tasks", "support.agent_tasks_offline"}:
+                if "--help" in args:
+                    with pytest.raises(SystemExit) as help_exit:
+                        parser.parse_args(args)
+                    assert help_exit.value.code == 0, line
+                    continue
                 parsed = parser.parse_args(args)
+                commands.add(parsed.command)
                 if parsed.command == "pipeline":
                     assert parsed.batch and parsed.archive, line
+    assert {"validate-tasks", "plan", "run", "grade", "report", "pipeline"} <= commands
     # Several machine or display modes at once are refused, as before.
     for argv in (["report", "x", "--json", "--markdown"], ["report", "x", "--verbose", "--markdown"]):
         with pytest.raises(SystemExit):

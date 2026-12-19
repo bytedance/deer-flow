@@ -3421,7 +3421,7 @@ def benchmark_copy(tmp_path: Path, monkeypatch) -> tuple[Path, Path]:
 
 @pytest.mark.parametrize(
     ("mutation", "refused"),
-    [("docs/architecture.zh-CN.md", False), ("environments/unused-v1/profile.yaml", False), ("tasks/unused-task/task.yaml", False), ("core/grade.py", True), ("checks.py", True)],
+    [("docs/en/arch.md", False), ("environments/unused-v1/profile.yaml", False), ("tasks/unused-task/task.yaml", False), ("core/grade.py", True), ("checks.py", True)],
 )
 def test_source_host_identity_covers_runner_code_and_not_benchmark_data(tmp_path: Path, benchmark_copy, mutation: str, refused: bool):
     from scripts.benchmark.agent_tasks.core.materials import harness
@@ -4147,10 +4147,12 @@ def _complete_trial(spec, task, arm, rep, *, order, out, planned_fingerprint, **
     ("mutation", "drift"),
     [
         ("environments/unused-v1/profile.yaml", None),
-        ("docs/architecture.zh-CN.md", None),
+        ("docs/cn/arch.md", None),
         ("tasks/unused-task/task.yaml", None),
         ("experiments/unused.yaml", None),
         ("README.md", None),
+        ("AGENTS.md", None),
+        ("core/AGENTS.md", "code.host.runner"),
         ("cli/commands.py", "code.host.runner"),
         ("core/plan.py", "code.host.runner"),
         ("runtime/worker.py", "code.host.runner"),
