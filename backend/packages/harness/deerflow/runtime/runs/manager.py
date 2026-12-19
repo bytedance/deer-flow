@@ -2642,7 +2642,7 @@ class RunManager:
                 await self._release_completed_thread_operations(thread_id)
             async with self._lock:
 
-                def reuse_idempotent_run(conflict: RunIdempotencyConflict) -> RunRecord:
+                def reuse_idempotent_run(row: dict[str, Any]) -> RunRecord:
                     # A locally held record for this key already returned above, so
                     # the conflicting row belongs to a peer or to a run this worker
                     # has cleaned up. Return a store-only handle without registering
@@ -2650,9 +2650,9 @@ class RunManager:
                     # registered copy would keep its admission-time status, reject
                     # later admissions for the thread, and shadow the durable row
                     # for get(), cancel(), and orphan reconciliation.
-                    existing = self._record_from_store(conflict.existing)
+                    existing = self._record_from_store(row)
                     if existing.thread_id != thread_id or existing.user_id != user_id:
-                        raise RunIdempotencyKeyMismatch("Run idempotency key resolved to a different thread or user") from conflict
+                        raise RunIdempotencyKeyMismatch("Run idempotency key resolved to a different thread or user")
                     existing.idempotency_reused = True
                     return existing
 
@@ -2666,9 +2666,6 @@ class RunManager:
                 if multitask_strategy in ("interrupt", "rollback") and any(record.operation_kind != ThreadOperationKind.run for record in local_inflight):
                     raise ConflictError(f"Thread {thread_id} has an active checkpoint write")
 
-                if multitask_strategy == "reject" and local_inflight:
-                    raise ConflictError(f"Thread {thread_id} already has an active run")
-
                 if multitask_strategy in ("interrupt", "rollback") and local_inflight:
                     logger.info(
                         "Preparing to cancel %d inflight run(s) on thread %s (strategy=%s)",
@@ -2676,6 +2673,21 @@ class RunManager:
                         thread_id,
                         multitask_strategy,
                     )
+
+            if multitask_strategy == "reject" and local_inflight:
+                # A completed key can outlive the local cache. Keep the thread
+                # gate, but release the registry lock for the read. Never try
+                # an insert here: the local worker may still be finalizing.
+                lookup = getattr(self._store, "find_idempotent_run", None)
+                if idempotency_key is not None and execution_fence is None and callable(lookup):
+                    row = await self._call_store_with_retry(
+                        "find_idempotent_run",
+                        run_id,
+                        lambda: lookup(idempotency_key, thread_id=thread_id, user_id=user_id),
+                    )
+                    if row is not None:
+                        return reuse_idempotent_run(row)
+                raise ConflictError(f"Thread {thread_id} already has an active run")
 
             # 2) Persist with only the same-thread admission gate held. The
             #    store is the source of truth for cross-process atomicity.
@@ -2723,7 +2735,7 @@ class RunManager:
                             lambda: self._store.create_thread_operation_atomic(**create_kwargs),
                         )
                     except RunIdempotencyConflict as exc:
-                        return reuse_idempotent_run(exc)
+                        return reuse_idempotent_run(exc.existing)
                     except ConflictError:
                         raise
                     except Exception as exc:
@@ -2771,7 +2783,7 @@ class RunManager:
                             )
                             break
                         except RunIdempotencyConflict as exc:
-                            return reuse_idempotent_run(exc)
+                            return reuse_idempotent_run(exc.existing)
                         except Exception as exc:
                             is_unique = _is_unique_violation(exc)
                             if is_unique and attempt + 1 < max_retries:
