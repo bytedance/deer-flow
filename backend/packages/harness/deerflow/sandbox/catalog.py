@@ -15,6 +15,7 @@ import sys
 import threading
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
+from types import ModuleType
 from typing import TYPE_CHECKING, Any, Literal
 
 if TYPE_CHECKING:
@@ -224,10 +225,19 @@ def _split_valid_class_path(value: str) -> tuple[str, str] | None:
 
 
 def _safe_module_dict(module: object) -> Mapping[str, Any] | None:
-    """Return a loaded module's ``__dict__`` without triggering PEP 562 ``__getattr__``."""
+    """Return a loaded module's ``__dict__`` without triggering lazy loaders or ``__getattr__``.
+
+    Uses ``issubclass(type(module), ModuleType)`` (avoiding ``isinstance``'s
+    ``__class__`` attribute lookup on proxy objects) and
+    ``ModuleType.__getattribute__`` directly so ``importlib.util.LazyLoader``
+    (``_LazyModule``) stays unexecuted. Non-``ModuleType`` proxies registered in
+    ``sys.modules`` are treated as unloaded.
+    """
+    if not issubclass(type(module), ModuleType):
+        return None
     try:
-        module_dict = vars(module)
-    except TypeError:
+        module_dict = ModuleType.__getattribute__(module, "__dict__")
+    except AttributeError:
         return None
     return module_dict if isinstance(module_dict, Mapping) else None
 
@@ -235,18 +245,19 @@ def _safe_module_dict(module: object) -> Mapping[str, Any] | None:
 def _read_loaded_isolation_declaration(module_path: str, attr_name: str) -> bool | None:
     """Inspect an already-loaded class or matching initialized provider without importing.
 
-    Never calls ``importlib.import_module`` or triggers PEP 562 module
-    ``__getattr__`` hooks, so capability resolution stays non-blocking and safe
-    on the asyncio event loop.
+    Never calls ``importlib.import_module``, executes ``importlib.util.LazyLoader``
+    modules, or triggers PEP 562 module ``__getattr__`` hooks, so capability
+    resolution stays non-blocking and safe on the asyncio event loop.
 
     Identity rules:
-    - When ``module_path`` is already loaded in ``sys.modules`` and ``attr_name``
-      is already present in its ``__dict__``, identity is checked strictly with
-      ``type(provider) is loaded_obj`` so same-named sibling classes cannot
-      borrow each other's declarations.
-    - When ``module_path`` is not loaded, or ``attr_name`` is not yet in its
-      ``__dict__`` (for example, an unmaterialized PEP 562 lazy export or a
-      partially initialized module):
+    - When ``module_path`` is already loaded as a ``ModuleType`` in ``sys.modules``
+      and ``attr_name`` is already present in its raw ``__dict__``, identity is
+      checked strictly with ``type(provider) is loaded_obj`` so same-named
+      sibling classes cannot borrow each other's declarations.
+    - When ``module_path`` is not loaded, is an unsupported non-``ModuleType``
+      proxy, is an unexecuted ``LazyLoader`` module, or does not yet have
+      ``attr_name`` in its ``__dict__`` (for example, an unmaterialized PEP 562
+      lazy export or a partially initialized module):
       - An exact ``cls.__module__ == module_path`` and ``cls.__name__ == attr_name``
         match honors either explicit boolean (``True`` or ``False``).
       - A package-prefix match (``cls.__module__.startswith(f"{module_path}.")``)

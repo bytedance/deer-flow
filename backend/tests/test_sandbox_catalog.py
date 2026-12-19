@@ -848,3 +848,80 @@ def test_loaded_provider_class_with_non_bool_declaration_and_matching_singleton_
         assert any(use_path in record.getMessage() for record in caplog.records)
     finally:
         sandbox_provider_module.reset_sandbox_provider()
+
+
+def test_lazy_loader_module_is_never_executed_during_capability_lookup(monkeypatch, caplog):
+    """``importlib.util.LazyLoader`` modules in ``sys.modules`` must stay unexecuted on capability lookup."""
+    import importlib.abc
+    import importlib.util
+
+    exec_calls: list[str] = []
+    module_name = "_deerflow_test_lazy_loader_provider_mod"
+
+    class _RecordingLoader(importlib.abc.Loader):
+        def create_module(self, spec):
+            return None
+
+        def exec_module(self, module):
+            exec_calls.append(module.__name__)
+            module.LazyProvider = _make_stub_provider_cls("LazyProvider", module.__name__, False)
+
+    spec = importlib.util.spec_from_loader(module_name, importlib.util.LazyLoader(_RecordingLoader()))
+    assert spec is not None
+    lazy_module = importlib.util.module_from_spec(spec)
+    assert spec.loader is not None
+    spec.loader.exec_module(lazy_module)
+
+    monkeypatch.setitem(sys.modules, module_name, lazy_module)
+    monkeypatch.setattr(catalog, "_UNREGISTERED_PROVIDER_WARNED", set())
+    sandbox_provider_module.reset_sandbox_provider()
+
+    use_path = f"{module_name}:LazyProvider"
+    with caplog.at_level(logging.WARNING, logger="deerflow.sandbox.catalog"):
+        caps = resolve_sandbox_capabilities(SimpleNamespace(use=use_path))
+
+    assert exec_calls == []
+    assert isinstance(sys.modules[module_name], importlib.util._LazyModule)
+    assert caps == SandboxCapabilities(
+        supports_isolated_bash=True,
+        supports_prewarm=False,
+        lark_cli_runtime_mode="none",
+    )
+    assert any(use_path in record.getMessage() for record in caplog.records)
+
+    # Once the lazy module is genuinely materialized, capability lookup reads its declaration.
+    assert getattr(lazy_module, "LazyProvider").supports_isolated_bash is False
+    assert exec_calls == [module_name]
+    caplog.clear()
+    with caplog.at_level(logging.WARNING, logger="deerflow.sandbox.catalog"):
+        warm_caps = resolve_sandbox_capabilities(SimpleNamespace(use=use_path))
+    assert warm_caps == SandboxCapabilities(
+        supports_isolated_bash=False,
+        supports_prewarm=False,
+        lark_cli_runtime_mode="none",
+    )
+    assert not caplog.records
+
+
+def test_non_module_proxy_in_sys_modules_is_treated_as_unloaded(monkeypatch, caplog):
+    """Non-``ModuleType`` proxies in ``sys.modules`` must never have attributes accessed."""
+
+    class _ExplodingProxy:
+        def __getattribute__(self, name: str):
+            raise AssertionError(f"proxy __getattribute__ must not be called for {name!r}")
+
+    module_name = "_deerflow_test_non_module_proxy"
+    monkeypatch.setitem(sys.modules, module_name, _ExplodingProxy())
+    monkeypatch.setattr(catalog, "_UNREGISTERED_PROVIDER_WARNED", set())
+    sandbox_provider_module.reset_sandbox_provider()
+
+    use_path = f"{module_name}:ProxyProvider"
+    with caplog.at_level(logging.WARNING, logger="deerflow.sandbox.catalog"):
+        caps = resolve_sandbox_capabilities(SimpleNamespace(use=use_path))
+
+    assert caps == SandboxCapabilities(
+        supports_isolated_bash=True,
+        supports_prewarm=False,
+        lark_cli_runtime_mode="none",
+    )
+    assert any(use_path in record.getMessage() for record in caplog.records)
