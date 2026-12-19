@@ -4,6 +4,9 @@ import json
 import logging
 from types import SimpleNamespace
 
+from langchain_core.utils.function_calling import convert_to_openai_tool
+
+from deerflow.constants import MCP_RESOURCE_READER_USE
 from deerflow.tools.tools import get_available_tools
 
 
@@ -50,6 +53,17 @@ def _make_config():
         tool_search=SimpleNamespace(enabled=False),
         get_model_config=lambda name: None,
     )
+
+
+def test_configured_resource_reader_requires_lead_runtime_capability():
+    config = _make_config()
+    config.tools = [SimpleNamespace(name="read_mcp_resource", group="mcp", use=MCP_RESOURCE_READER_USE)]
+    assert "read_mcp_resource" not in {tool.name for tool in get_available_tools(include_mcp=False, app_config=config)}
+    tools = get_available_tools(include_mcp=False, app_config=config, include_mcp_resource_reader=True)
+    reader = next(tool for tool in tools if tool.name == "read_mcp_resource")
+    parameters = convert_to_openai_tool(reader)["function"]["parameters"]
+    assert set(parameters["properties"]) == {"handle"}
+    assert parameters["required"] == ["handle"]
 
 
 def test_tool_assembly_refreshes_cache_when_no_server_is_enabled(monkeypatch):

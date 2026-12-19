@@ -63,6 +63,48 @@ def test_same_binding_is_idempotent_and_same_name_domains_are_independent():
 
 
 @pytest.mark.asyncio
+async def test_resource_read_checks_binding_and_original_session_at_admission(monkeypatch):
+    from pydantic import AnyUrl
+
+    from deerflow.mcp.session_pool import StaleMCPSessionError, read_pooled_session_resource
+
+    pool = MCPSessionPool()
+    binding = pool.ensure_binding("A", "same")
+    original_cm, replacement_cm = _GatedSessionCm(), _GatedSessionCm()
+    original_cm.session.read_resource = AsyncMock()
+    replacement_cm.session.read_resource = AsyncMock()
+    monkeypatch.setattr("langchain_mcp_adapters.sessions.create_session", MagicMock(side_effect=[original_cm, replacement_cm]))
+    try:
+        original = await pool.get_session("A", "owner:thread", _CONNECTION, binding=binding)
+        await pool.close_session("A", "owner:thread")
+        await pool.get_session("A", "owner:thread", _CONNECTION, binding=binding)
+        read_kwargs = {"scope_key": "owner:thread", "uri": AnyUrl("docs://shared/document")}
+        with pytest.raises(StaleMCPSessionError):
+            await read_pooled_session_resource(original, pool, binding=binding, **read_kwargs)
+
+        verified, proceed = asyncio.Event(), asyncio.Event()
+
+        async def call_after_verification():
+            verified.set()
+            await proceed.wait()
+            return await read_pooled_session_resource(replacement_cm.session, pool, binding=binding, **read_kwargs)
+
+        call = asyncio.create_task(call_after_verification())
+        try:
+            await verified.wait()
+            pool.reconcile_bindings({}, {"A"})
+            pool.reconcile_bindings({"A": "same"}, ())
+        finally:
+            proceed.set()
+            with pytest.raises(StaleMCPBindingError):
+                await call
+        original_cm.session.read_resource.assert_not_awaited()
+        replacement_cm.session.read_resource.assert_not_awaited()
+    finally:
+        await pool.close_all()
+
+
+@pytest.mark.asyncio
 async def test_remove_readd_same_fingerprint_never_reauthorizes_old_binding():
     pool = MCPSessionPool()
     old = pool.ensure_binding("A", "same-fp")

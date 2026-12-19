@@ -48,15 +48,18 @@ import json
 import logging
 import threading
 from collections import OrderedDict
-from collections.abc import Collection, Iterator, Mapping
+from collections.abc import Awaitable, Callable, Collection, Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass, field
+from http import HTTPStatus
 from typing import Any, Literal
+from weakref import WeakKeyDictionary
 
 import anyio
 from mcp import ClientSession
 from mcp.shared.exceptions import McpError
-from mcp.types import CONNECTION_CLOSED
+from mcp.types import CONNECTION_CLOSED, CallToolResult, ReadResourceResult, ResourceLink
+from pydantic import AnyUrl
 
 from deerflow.mcp_scope import mcp_scope_belongs_to_thread
 
@@ -109,6 +112,54 @@ class StaleMCPBindingError(RuntimeError):
     def __init__(self, server_name: str) -> None:
         super().__init__(f"MCP server '{server_name}' configuration changed; rebuild the MCP tools before calling it again")
         self.server_name = server_name
+
+
+class StaleMCPSessionError(RuntimeError):
+    """The session that issued a call is no longer available."""
+
+
+class MCPResourceSession:
+    """Track native links in wire order on a session with an active reader."""
+
+    def __init__(self) -> None:
+        self.lock = asyncio.Lock()
+        self.revision = 0
+        self.closed = False
+        self.uncertain = False
+        self._links: OrderedDict[str, int] = OrderedDict()
+
+    def close(self) -> None:
+        self.closed = True
+        self._links.clear()
+
+    def owns_link(self, uri: AnyUrl, revision: int) -> bool:
+        return self._links.get(str(uri)) == revision
+
+    async def call_tool[T](self, invoke: Callable[[], Awaitable[T]]) -> T:
+        async with self.lock:
+            if self.uncertain:
+                raise StaleMCPSessionError("MCP tool call was interrupted; acquire a new session")
+            try:
+                result = await invoke()
+            except (Exception, asyncio.CancelledError) as error:
+                self._links.clear()
+                # A cancelled or timed-out request may still mutate URI contents.
+                self.uncertain = isinstance(error, (asyncio.CancelledError, TimeoutError)) or isinstance(error, McpError) and error.error.code == HTTPStatus.REQUEST_TIMEOUT
+                raise
+            if self.closed or self.uncertain:
+                return result
+            self.revision += 1
+            if not isinstance(result, CallToolResult) or result.isError:
+                self._links.clear()
+                return result
+            for item in result.content:
+                if isinstance(item, ResourceLink):
+                    uri = str(item.uri)
+                    self._links[uri] = self.revision
+                    self._links.move_to_end(uri)
+                    if len(self._links) > 64:
+                        self._links.popitem(last=False)
+            return result
 
 
 _MCP_CLOSED_STREAM_ERRORS = (
@@ -194,11 +245,41 @@ async def call_pooled_session_tool(
     domain: MCPPoolDomain = "deployment",
 ) -> Any:
     """Protect a pooled tool call from LRU eviction and retire on disconnect."""
-    with pool._session_call(server_name, scope_key, session, domain=domain):
+    return await _call_pooled_session(session, pool, server_name, scope_key, lambda: session.call_tool(tool_name, arguments, **call_kwargs), domain=domain)
+
+
+async def read_pooled_session_resource(
+    session: ClientSession,
+    pool: MCPSessionPool,
+    *,
+    binding: ServerBinding,
+    scope_key: str,
+    uri: AnyUrl,
+) -> ReadResourceResult:
+    """Read on the issuing session without acquiring or opening another one."""
+    return await _call_pooled_session(session, pool, binding.server_name, scope_key, lambda: session.read_resource(uri), domain=binding.domain, binding=binding)
+
+
+async def _call_pooled_session[T](
+    session: ClientSession,
+    pool: MCPSessionPool,
+    server_name: str,
+    scope_key: str,
+    invoke: Callable[[], Awaitable[T]],
+    *,
+    domain: MCPPoolDomain,
+    binding: ServerBinding | None = None,
+) -> T:
+    binding_kwargs = {"binding": binding} if binding is not None else {}
+    with pool._session_call(server_name, scope_key, session, domain=domain, **binding_kwargs) as resources:
         try:
-            return await session.call_tool(tool_name, arguments, **call_kwargs)
-        except Exception as error:
-            if _is_mcp_transport_disconnect(error):
+            if binding is None and isinstance(resources, MCPResourceSession):
+                return await resources.call_tool(invoke)
+            return await invoke()
+        except (Exception, asyncio.CancelledError) as error:
+            if binding is None and isinstance(resources, MCPResourceSession) and resources.uncertain:
+                pool._retire_session_if_current(server_name, scope_key, session, domain=domain)
+            elif isinstance(error, Exception) and _is_mcp_transport_disconnect(error):
                 cleanup_call = pool.close_session_if_current(server_name, scope_key, session) if domain == "deployment" else pool.close_session_if_current(server_name, scope_key, session, domain=domain)
                 cleanup = asyncio.create_task(cleanup_call, name=f"mcp-disconnect-cleanup:{server_name}")
                 pool._track_owner_teardown(cleanup)
@@ -249,6 +330,7 @@ class MCPSessionPool:
         # Counts follow owner identity, not the reusable server/scope key.
         # Explicit retirement may detach an owner while its calls unwind.
         self._active_calls: dict[asyncio.Task[Any], int] = {}
+        self._resource_sessions: WeakKeyDictionary[asyncio.Task[Any], MCPResourceSession] = WeakKeyDictionary()
         # Strong references to detached teardown reaper tasks. The event loop
         # only keeps weak references to tasks, so an unheld reaper — and with
         # it the owner it is awaiting, mid-__aexit__ — could be
@@ -413,6 +495,31 @@ class MCPSessionPool:
     # Session owner task
     # ------------------------------------------------------------------
 
+    def is_resource_session_current(self, binding: ServerBinding, scope_key: str, session: ClientSession) -> bool:
+        key = (binding.server_name, scope_key, asyncio.get_running_loop(), binding.domain)
+        with self._lock:
+            entry = self._entries.get(key)
+            return not self._retired and self._bindings.get((binding.domain, binding.server_name)) is binding and entry is not None and entry[0] is session and not entry[2].done()
+
+    def track_resource_session(self, binding: ServerBinding, scope_key: str, session: ClientSession) -> MCPResourceSession | None:
+        key = (binding.server_name, scope_key, asyncio.get_running_loop(), binding.domain)
+        with self._lock:
+            entry = self._entries.get(key)
+            if entry is None or entry[0] is not session or entry[2].done():
+                return None
+            owner = entry[2]
+            resources = self._resource_sessions.get(owner)
+            if resources is not None and resources.uncertain:
+                return None
+            if resources is not None and not resources.closed:
+                return resources
+            # Calls admitted before tracking cannot be put in wire order.
+            if self._active_calls.get(owner):
+                return None
+            resources = MCPResourceSession()
+            self._resource_sessions[owner] = resources
+            return resources
+
     @contextmanager
     def _session_call(
         self,
@@ -421,17 +528,21 @@ class MCPSessionPool:
         session: ClientSession,
         *,
         domain: MCPPoolDomain,
-    ) -> Iterator[None]:
+        binding: ServerBinding | None = None,
+    ) -> Iterator[MCPResourceSession | None]:
         """Protect a tool call from capacity eviction, but not explicit close."""
         key = (server_name, scope_key, asyncio.get_running_loop(), domain)
         with self._lock:
+            if binding is not None and (self._retired or self._bindings.get((domain, server_name)) is not binding):
+                raise StaleMCPBindingError(server_name)
             entry = self._entries.get(key)
             if entry is None or entry[0] is not session or entry[2].done():
-                raise RuntimeError(f"MCP session for '{server_name}' is no longer pooled; acquire a new session")
+                raise StaleMCPSessionError(f"MCP session for '{server_name}' is no longer pooled; acquire a new session")
             owner = entry[2]
             self._active_calls[owner] = self._active_calls.get(owner, 0) + 1
+            resources = self._resource_sessions.get(owner)
         try:
-            yield
+            yield resources if resources is not None and not resources.closed else None
         finally:
             with self._lock:
                 remaining = self._active_calls[owner] - 1
@@ -966,17 +1077,28 @@ class MCPSessionPool:
         domain: MCPPoolDomain = "deployment",
     ) -> bool:
         """Close *session* only if it is current in the requested ownership domain."""
+        entry = self._detach_session_if_current(server_name, scope_key, session, domain=domain)
+        if entry is None:
+            return False
+        _session, loop, task, close_evt = entry
+        await self._shutdown_entry(loop, task, close_evt)
+        return True
+
+    def _retire_session_if_current(self, server_name: str, scope_key: str, session: ClientSession, *, domain: MCPPoolDomain) -> None:
+        """Detach before a retry can acquire the old session, even on cancellation."""
+        entry = self._detach_session_if_current(server_name, scope_key, session, domain=domain)
+        if entry is not None:
+            _session, loop, task, close_evt = entry
+            self._track_detached_owner(loop, task)
+            self._signal_close(loop, close_evt)
+
+    def _detach_session_if_current(self, server_name: str, scope_key: str, session: ClientSession, *, domain: MCPPoolDomain) -> tuple[ClientSession, asyncio.AbstractEventLoop, asyncio.Task[Any], asyncio.Event] | None:
         with self._lock:
             key = next(
                 (k for k, entry in self._entries.items() if k[:2] == (server_name, scope_key) and k[3] == domain and entry[0] is session),
                 None,
             )
-            if key is None:
-                return False
-            entry = self._entries.pop(key)
-        _session, loop, task, close_evt = entry
-        await self._shutdown_entry(loop, task, close_evt)
-        return True
+            return self._entries.pop(key) if key is not None else None
 
     async def close_server(self, server_name: str, *, domain: MCPPoolDomain = "deployment") -> None:
         """Close one ownership domain's sessions for a given server."""
