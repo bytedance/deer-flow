@@ -66,6 +66,7 @@ ENV_TEMPLATE_PLACEHOLDERS = frozenset(
         "your-openai-api-key",
         "your-openviking-user-api-key",
         "your-opper-api-key",
+        "your-piloterr-api-key",
         "your-provisioner-api-key",
         "your-serper-api-key",
         "your-serply-api-key",
