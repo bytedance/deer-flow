@@ -135,6 +135,8 @@ export interface Translations {
       failedHint: string;
       noPageHint: string;
       guideHint: string;
+      registryMatch: string;
+      registryMatchHint: string;
       technicalDetails: string;
       category: string;
       package: string;
@@ -170,26 +172,9 @@ export interface Translations {
         other: string;
       };
     };
+    registryUnavailable: string;
     catalog: Record<
-      | "officePreview"
-      | "workspaceSearch"
-      | "workflows"
-      | "reportSections"
-      | "agentTeams"
-      | "bookmarks"
-      | "context"
-      | "classify"
-      | "screening"
-      | "retrieval"
-      | "knowledge"
-      | "knowledgeManagement"
-      | "knowledgePlatform"
-      | "knowledgeCenter"
-      | "skillEvolution"
-      | "runPostmortem"
-      | "weknora"
-      | "lightrag"
-      | "example",
+      "bookmarks" | "example",
       {
         title: string;
         description: string;
