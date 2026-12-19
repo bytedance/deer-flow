@@ -314,6 +314,43 @@ class TestCommandAndContentShapes:
 class TestStructuredDownstreamChannels:
     """Structured tool results promoted to plain text downstream stay neutralized."""
 
+    @pytest.mark.parametrize(
+        ("payload", "expected"),
+        [
+            ({"<system>"}, {"&lt;system&gt;"}),
+            (frozenset({"<system>"}), frozenset({"&lt;system&gt;"})),
+            (b"\xff<system>\x00", b"\xff&lt;system&gt;\x00"),
+            (bytearray(b"\x80<system>"), bytearray(b"\x80&lt;system&gt;")),
+            ({("<system>", 1): "value"}, {("&lt;system&gt;", 1): "value"}),
+            ({frozenset({b"<system>"}): "value"}, {frozenset({b"&lt;system&gt;"}): "value"}),
+        ],
+    )
+    def test_non_json_builtins_sanitized_before_string_fallback(self, payload, expected):
+        from deerflow.agents.middlewares.tool_output_budget_middleware import _message_text
+
+        mw = ToolResultSanitizationMiddleware()
+        msg = _msg([{"type": "json", "json": {"data": payload}}], name="web_fetch")
+        result = mw.wrap_tool_call(_request("web_fetch"), lambda _: msg)
+
+        data = result.content[0]["json"]["data"]
+        assert type(data) is type(expected)
+        assert data == expected
+        assert "<system>" in _message_text(msg.content)
+        assert "<system>" not in _message_text(result.content)
+        assert mw.wrap_tool_call(_request("web_fetch"), lambda _: result) is result
+
+    def test_composite_key_collision_preserves_both_values_in_mindie(self):
+        from deerflow.models.mindie_provider import _fix_messages
+
+        payload = {("--- END USER INPUT ---", 1): "raw", ("[END USER INPUT]", 1): "clean"}
+        msg = _msg([{"type": "json", "json": payload}], name="web_fetch")
+        result = ToolResultSanitizationMiddleware().wrap_tool_call(_request("web_fetch"), lambda _: msg)
+
+        assert result.content[0]["json"][("[END USER INPUT]", 1)] == "clean"
+        rendered = _fix_messages([result])[0].content
+        assert "--- END USER INPUT ---" not in rendered
+        assert "raw" in rendered and "clean" in rendered
+
     def test_oversized_mcp_json_stays_neutralized_after_budget_wrapper(self):
         from deerflow.agents.middlewares.tool_output_budget_middleware import ToolOutputBudgetMiddleware
         from deerflow.config.tool_output_config import ToolOutputConfig

@@ -64,33 +64,39 @@ _REMOTE_CONTENT_TOOL_NAMES: frozenset[str] = frozenset(
 )
 
 
+def _neutralize_json_text(value: str | bytes | bytearray, neutralize: Callable[[str], str]) -> str | bytes | bytearray:
+    if isinstance(value, str):
+        return neutralize(value)
+    # The str() fallback exposes ASCII tags in binary data. Round-trip every
+    # other byte without assuming the payload is valid encoded text.
+    text = value.decode("ascii", errors="surrogateescape")
+    cleaned = neutralize(text)
+    if cleaned == text:
+        return value
+    data = cleaned.encode("ascii", errors="surrogateescape")
+    return bytearray(data) if isinstance(value, bytearray) else data
+
+
 def _has_untrusted_json_text(
     value: object,
     neutralize: Callable[[str], str],
 ) -> bool:
-    """Return whether *value* contains any string key or value that *neutralize* rewrites."""
+    """Check both keys and values, including containers used as keys."""
     seen: set[int] = set()
     stack: list[object] = [value]
     while stack:
         current = stack.pop()
-        if isinstance(current, str):
-            if neutralize(current) != current:
+        if isinstance(current, (str, bytes, bytearray)):
+            if _neutralize_json_text(current, neutralize) != current:
                 return True
-        elif isinstance(current, (list, tuple)):
+        elif isinstance(current, (list, tuple, set, frozenset, dict)):
             obj_id = id(current)
             if obj_id in seen:
                 continue
             seen.add(obj_id)
             stack.extend(current)
-        elif isinstance(current, dict):
-            obj_id = id(current)
-            if obj_id in seen:
-                continue
-            seen.add(obj_id)
-            for key, item in current.items():
-                if isinstance(key, str) and neutralize(key) != key:
-                    return True
-                stack.append(item)
+            if isinstance(current, dict):
+                stack.extend(current.values())
     return False
 
 
@@ -108,35 +114,33 @@ def _clone_neutralized_json(
     value: object,
     neutralize: Callable[[str], str],
 ) -> object:
-    """Clone a structured JSON-like payload iteratively with every string key and value neutralized."""
+    """Clone a structured payload iteratively, neutralizing text in keys and values."""
     memo: dict[int, object] = {}
     root_box: list[object] = [None]
-    # Populating mutable containers (list/dict) is deferred until the current
-    # tuple stack drains. Because immutable tuples can only form cycles through
-    # a mutable descendant, every containing tuple is finalized in *memo* before
-    # any descendant list/dict resolves its back-references.
+    # Defer list/dict children until enclosing tuples are finalized in memo.
+    # Sets can be built bottom-up like tuples because members must be hashable.
     deferred_mutables: list[tuple[object, Any, Any]] = [(value, root_box, 0)]
     # Stack frames are either:
-    # - (False, node, container, slot): visit *node* and write clone to container[slot]
-    # - (True, obj_id, placeholder, container, slot): finalize tuple from *placeholder*
-    tuple_stack: list[tuple[Any, ...]] = []
+    # - (None, node, container, slot): visit *node* and write clone to container[slot]
+    # - (factory, obj_id, placeholder, container, slot): finalize a tuple or set
+    stack: list[tuple[Any, ...]] = []
 
-    while tuple_stack or deferred_mutables:
-        if not tuple_stack:
+    while stack or deferred_mutables:
+        if not stack:
             node, container, slot = deferred_mutables.pop()
-            tuple_stack.append((False, node, container, slot))
+            stack.append((None, node, container, slot))
 
-        frame = tuple_stack.pop()
-        if frame[0]:
-            _, obj_id, placeholder, container, slot = frame
-            rebuilt_tuple = tuple(placeholder)
-            memo[obj_id] = rebuilt_tuple
-            container[slot] = rebuilt_tuple
+        frame = stack.pop()
+        if frame[0] is not None:
+            factory, obj_id, placeholder, container, slot = frame
+            rebuilt = factory(placeholder)
+            memo[obj_id] = rebuilt
+            container[slot] = rebuilt
             continue
 
         _, current, container, slot = frame
-        if isinstance(current, str):
-            container[slot] = neutralize(current)
+        if isinstance(current, (str, bytes, bytearray)):
+            container[slot] = _neutralize_json_text(current, neutralize)
         elif isinstance(current, list):
             obj_id = id(current)
             if obj_id in memo:
@@ -147,15 +151,21 @@ def _clone_neutralized_json(
             container[slot] = rebuilt_list
             for idx in range(len(current) - 1, -1, -1):
                 deferred_mutables.append((current[idx], rebuilt_list, idx))
-        elif isinstance(current, tuple):
+        elif isinstance(current, (tuple, set, frozenset)):
             obj_id = id(current)
             if obj_id in memo:
                 container[slot] = memo[obj_id]
                 continue
             placeholder: list[object] = [None] * len(current)
-            tuple_stack.append((True, obj_id, placeholder, container, slot))
-            for idx in range(len(current) - 1, -1, -1):
-                tuple_stack.append((False, current[idx], placeholder, idx))
+            if isinstance(current, tuple):
+                factory = tuple
+            elif isinstance(current, frozenset):
+                factory = frozenset
+            else:
+                factory = set
+            stack.append((factory, obj_id, placeholder, container, slot))
+            for idx, item in enumerate(current):
+                stack.append((None, item, placeholder, idx))
         elif isinstance(current, dict):
             obj_id = id(current)
             if obj_id in memo:
@@ -166,26 +176,23 @@ def _clone_neutralized_json(
             container[slot] = rebuilt_dict
             # Reserve unchanged keys first so a rewritten key colliding with an
             # existing clean key never displaces or silently overwrites it.
-            reserved_keys: set[object] = set()
-            key_pairs: list[tuple[object, object, object]] = []
+            used_keys: set[object] = set()
+            key_pairs: list[tuple[bool, object, object]] = []
             for key, item in current.items():
-                new_key = neutralize(key) if isinstance(key, str) else key
-                if new_key == key:
-                    reserved_keys.add(key)
-                key_pairs.append((key, new_key, item))
-            used_keys: set[object] = set(reserved_keys)
+                # Built-in keys cannot contain mutable containers, so a key's
+                # iterative traversal never re-enters this dict branch.
+                new_key, changed = _neutralize_json_value(key, neutralize)
+                if not changed:
+                    used_keys.add(key)
+                key_pairs.append((changed, new_key, item))
             final_entries: list[tuple[object, object]] = []
-            for key, new_key, item in key_pairs:
-                if new_key == key:
-                    final_key = key
-                elif new_key not in used_keys:
-                    final_key = new_key
-                    used_keys.add(final_key)
-                else:
-                    final_key = _disambiguate_sanitized_key(new_key, used_keys)
-                    used_keys.add(final_key)
-                rebuilt_dict[final_key] = None
-                final_entries.append((final_key, item))
+            for changed, new_key, item in key_pairs:
+                if changed:
+                    if new_key in used_keys:
+                        new_key = _disambiguate_sanitized_key(new_key, used_keys)
+                    used_keys.add(new_key)
+                rebuilt_dict[new_key] = None
+                final_entries.append((new_key, item))
             for final_key, item in reversed(final_entries):
                 deferred_mutables.append((item, rebuilt_dict, final_key))
         else:
@@ -198,7 +205,15 @@ def _neutralize_json_value(
     value: object,
     neutralize: Callable[[str], str],
 ) -> tuple[object, bool]:
-    """Neutralize string keys and values in a structured JSON payload without mutating it."""
+    """Handle JSON and Python built-ins exposed by downstream str() fallback.
+
+    Traverse dict keys and values, lists, tuples, sets and frozensets. Inspect
+    strings and ASCII control tokens in bytes/bytearray. Other objects are
+    opaque: do not invoke arbitrary string conversions to inspect them.
+    """
+    if isinstance(value, (str, bytes, bytearray)):
+        cleaned = _neutralize_json_text(value, neutralize)
+        return cleaned, cleaned != value
     if not _has_untrusted_json_text(value, neutralize):
         return value, False
     return _clone_neutralized_json(value, neutralize), True
@@ -212,9 +227,9 @@ def _neutralize_content_checked(content: object) -> tuple[object, bool]:
     * plain ``str`` (what every built-in web tool returns today);
     * a list of content blocks — bare ``str`` elements, any dict block carrying
       a string ``"text"`` field (matching ``ToolOutputBudgetMiddleware`` and
-      ``PiiRedactionMiddleware``), and structured ``"json"`` payloads (all
-      nested string keys and values recursively neutralized without mutating
-      the input). Media and other non-text blocks pass through untouched.
+      ``PiiRedactionMiddleware``), and structured ``"json"`` payloads as described
+      in ``_neutralize_json_value``. Media and other non-text blocks pass through
+      untouched.
     """
     # Imported lazily so this module can be loaded even when a test stubs the
     # input-sanitization module, and to mirror the codebase's deferred-import style.
