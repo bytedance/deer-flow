@@ -367,6 +367,29 @@ def test_zero_missing_usage_marker_keeps_legacy_and_cache_pricing():
 
 
 class TestPricing:
+    @pytest.mark.parametrize("batch", [False, True], ids=["runs", "batch-attempts"])
+    def test_rounds_only_after_aggregating_costs(self, client, session_factory, monkeypatch, batch):
+        # At 0.1 per million cached tokens each item costs 0.0000004.
+        # Rounding the two charges separately would erase both.
+        model = "cached-model"
+        pricing = {"input_per_million": 1, "input_cache_hit_per_million": 0.1}
+        monkeypatch.setattr(console, "get_app_config", lambda: SimpleNamespace(models=[SimpleNamespace(name=model, pricing=pricing)]))
+        usage = {"input_tokens": 4, "cache_read_tokens": 4, "output_tokens": 0, "total_tokens": 4}
+        if batch:
+            at = NOW - timedelta(minutes=10)
+            attempts = [{"at": (at + timedelta(seconds=i)).isoformat(), "by_model": {model: usage}} for i in range(2)]
+            _insert_user_c_item(session_factory, {"input_tokens": 8, "total_tokens": 8, "attempts": attempts}, model_name=model, completed_at=NOW, updated_at=NOW)
+        else:
+            for i in range(2):
+                _insert_usage_row(session_factory, f"cached-{i}", {model: usage})
+
+        report = client.get("/api/console/usage").json()
+        assert report["by_model"][model]["cache_read_tokens"] == 8
+        assert report["by_model"][model]["cost"] == 0.000001
+        assert report["days"][-1]["cost"] == 0.000001
+        assert report["total_cost"] == 0.000001
+        assert client.get("/api/console/stats").json()["total_cost"] == 0.000001
+
     @pytest.mark.parametrize("run_id", ["r1", "r2"])
     def test_missing_usage_keeps_same_day_model_and_totals_unpriced_in_any_row_order(self, client, session_factory, monkeypatch, run_id):
         monkeypatch.setattr(console, "get_app_config", lambda: _priced_config())
