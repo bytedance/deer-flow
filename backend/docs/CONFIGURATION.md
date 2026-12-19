@@ -950,6 +950,24 @@ Notes:
 - IM channels: the gate refuses `channels.leader_lease.enabled: false` while a provider other than GitHub is enabled (under `channels.*`, or connectable from the web UI through `channel_connections.<provider>.enabled`), because every instance would otherwise open the platform connection with the same bot credentials. With `auto` (the default) or `true` the instances share each provider's connection through the `channel_leases` table; see [IM channel leader lease](#im-channel-leader-lease-channelsleader_lease).
 - Restart-required: the gate runs once at startup. Restart all Gateway instances together after changing it.
 
+#### Redis Cluster for the stream bridge
+
+Use this configuration on every Gateway when the Redis endpoint is a native
+cluster. A standalone Redis server or a proxy that routes keys itself needs
+no change.
+
+```yaml
+stream_bridge:
+  type: redis
+  redis_mode: cluster
+  redis_url: rediss://redis-a:6379/0
+  redis_cluster_nodes: ["redis-b:6379", "redis-c:6379"]  # optional additional seeds
+```
+
+- Supply a `redis://` or `rediss://` seed URL in YAML, `DEER_FLOW_STREAM_BRIDGE_REDIS_URL`, or `REDIS_URL` (in that order). Cluster mode supports database 0 only. Additional seeds use `host:port` or `[IPv6]:port` and share the seed URL's credentials and TLS settings. Every Gateway must be able to reach the addresses advertised by the cluster. `max_connections` applies per node.
+- When sandbox ownership is inferred from the bridge endpoint, it inherits the cluster topology. Configure `sandbox.ownership` explicitly to use a different backend.
+- **Switching modes:** drain active runs and allow old replay windows to expire before restarting all Gateways together. Standalone mode (the default) keeps `deerflow:stream_bridge:<run_id>`. Cluster mode uses `deerflow:stream_bridge:{<run_id>}` so the stream and both producer keys share one hash slot. Modes cannot replay or clean up each other's keys. If TTL is disabled, clean up old buffers explicitly.
+
 #### Local two-Gateway harness
 
 `scripts/dev_multi_instance.sh` (also `make dev-multi`, `make dev-multi-check`, `make dev-multi-down`) runs this topology on one machine, so cross-instance behavior can be checked without a cluster:

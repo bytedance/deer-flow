@@ -908,15 +908,18 @@ async def test_lifespan_drain_runs_once_across_memory_shutdown_outcomes(case, ca
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("redis_mode", ["cluster", "standalone"])
-async def test_lifespan_warms_cluster_sandbox_provider_off_loop(monkeypatch, redis_mode):
+@pytest.mark.parametrize("infer_ownership", [False, True])
+async def test_lifespan_warms_cluster_sandbox_provider_off_loop(monkeypatch, redis_mode, infer_ownership):
     from app.gateway.app import lifespan
     from deerflow.config.sandbox_config import SandboxOwnershipConfig
+    from deerflow.config.stream_bridge_config import StreamBridgeConfig
     from deerflow.sandbox import sandbox_provider
 
     config = MagicMock()
     config.log_level = "INFO"
     config.memory.enabled = False
-    config.sandbox.ownership = SandboxOwnershipConfig(type="redis", redis_mode=redis_mode)
+    config.sandbox.ownership = None if infer_ownership else SandboxOwnershipConfig(type="redis", redis_mode=redis_mode)
+    config.stream_bridge = StreamBridgeConfig(type="redis", redis_mode=redis_mode if infer_ownership else "cluster")
     loop_thread = threading.get_ident()
     construction_threads = []
     provider = MagicMock()

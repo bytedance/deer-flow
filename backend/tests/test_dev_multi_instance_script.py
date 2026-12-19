@@ -187,8 +187,9 @@ def test_overlay_drops_a_postgres_checkpointer_pointing_at_the_developers_databa
     assert any("checkpointer" in note for note in notes)
 
 
-def test_overlay_points_explicit_sandbox_ownership_at_the_harness_redis():
+def test_overlay_points_cluster_backends_at_the_standalone_harness_redis():
     base = {
+        "stream_bridge": {"type": "redis", "redis_mode": "cluster", "redis_cluster_nodes": ["prod-backup:6379"], "queue_maxsize": 32},
         "sandbox": {
             "use": "deerflow.sandbox.local:LocalSandboxProvider",
             "ownership": {
@@ -199,11 +200,12 @@ def test_overlay_points_explicit_sandbox_ownership_at_the_harness_redis():
                 "renewal_interval_seconds": 7.5,
                 "ttl_multiplier": 3,
             },
-        }
+        },
     }
 
     config, notes = _overlay(base)
 
+    assert config["stream_bridge"] == {"type": "redis", "redis_url": REDIS_URL, "queue_maxsize": 32}
     assert config["sandbox"]["ownership"] == {"type": "redis", "redis_url": REDIS_URL, "renewal_interval_seconds": 7.5, "ttl_multiplier": 3}
     assert any("sandbox.ownership" in note for note in notes)
     assert all("example-password" not in note for note in notes)

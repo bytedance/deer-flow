@@ -1,13 +1,12 @@
 import ipaddress
 import logging
 import math
-import re
 from typing import Literal
-from urllib.parse import parse_qs, urlsplit
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationInfo, field_validator, model_validator
 
 from deerflow.config._boolean_guards import reject_boolean
+from deerflow.config.redis_config import RedisTopologyConfig
 
 logger = logging.getLogger(__name__)
 
@@ -109,29 +108,7 @@ class SandboxNetworkConfig(BaseModel):
         return normalized
 
 
-def parse_cluster_node(address: str) -> tuple[str, int]:
-    match = re.fullmatch(r"(\[[0-9a-fA-F:.]+\]|[a-zA-Z0-9._-]+):([0-9]{1,5})", address)
-    if not match or not 1 <= int(match[2]) <= 65535:
-        raise ValueError("redis_cluster_nodes entries must be host:port or [IPv6]:port")
-    host = match[1]
-    if host.startswith("["):
-        host = str(ipaddress.IPv6Address(host[1:-1]))
-    return host, int(match[2])
-
-
-def validate_cluster_redis_url(url: str) -> None:
-    seed = urlsplit(url)
-    if seed.scheme not in {"redis", "rediss"} or not seed.hostname or seed.port == 0 or seed.fragment:
-        raise ValueError("cluster redis_url requires a redis:// or rediss:// seed host")
-    options = parse_qs(seed.query, keep_blank_values=True)
-    if seed.path not in {"", "/", "/0"} or any(db != "0" for db in options.get("db", [])):
-        raise ValueError("Redis Cluster supports database 0 only")
-    # redis-py gives URL query parameters precedence over client kwargs.
-    if options.keys() & {"decode_responses", "socket_timeout", "socket_connect_timeout", "read_from_replicas", "load_balancing_strategy"}:
-        raise ValueError("cluster redis_url cannot override ownership read routing, decoding or socket timeouts")
-
-
-class SandboxOwnershipConfig(BaseModel):
+class SandboxOwnershipConfig(RedisTopologyConfig):
     """Configuration for cross-instance sandbox container ownership (#4206).
 
     Gateway instances share sandbox containers but each keeps its own in-memory
@@ -151,8 +128,6 @@ class SandboxOwnershipConfig(BaseModel):
         default=None,
         description="Redis endpoint or cluster seed URL. Falls back to DEER_FLOW_SANDBOX_OWNERSHIP_REDIS_URL, DEER_FLOW_STREAM_BRIDGE_REDIS_URL, then REDIS_URL. Standalone also defaults to redis://localhost:6379/0.",
     )
-    redis_mode: Literal["standalone", "cluster"] = Field(default="standalone", description="startup-only: Redis topology for sandbox ownership and E2B capacity.")
-    redis_cluster_nodes: list[str] = Field(default_factory=list, description="startup-only: Additional Redis Cluster discovery seeds (host:port or [IPv6]:port).")
 
     renewal_interval_seconds: float = Field(
         default=30.0,
@@ -179,24 +154,6 @@ class SandboxOwnershipConfig(BaseModel):
         default="deerflow:sandbox:owner",
         description="Redis key prefix for ownership leases. Only applies to the redis ownership type.",
     )
-
-    @model_validator(mode="after")
-    def validate_redis_topology(self) -> "SandboxOwnershipConfig":
-        if self.redis_mode == "cluster":
-            if self.type != "redis":
-                raise ValueError("redis_mode: cluster requires sandbox.ownership.type: redis")
-            if self.redis_url is not None:
-                validate_cluster_redis_url(self.redis_url)
-            for node in self.redis_cluster_nodes:
-                parse_cluster_node(node)
-        elif self.redis_cluster_nodes:
-            raise ValueError("redis_cluster_nodes requires redis_mode: cluster")
-        return self
-
-    @property
-    def cluster_nodes(self) -> list[str] | None:
-        """An empty list enables cluster discovery from the seed URL alone."""
-        return self.redis_cluster_nodes if self.redis_mode == "cluster" else None
 
     @model_validator(mode="after")
     def validate_lease_ttl(self) -> "SandboxOwnershipConfig":

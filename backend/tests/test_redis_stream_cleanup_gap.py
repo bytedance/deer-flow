@@ -2,6 +2,8 @@
 
 import asyncio
 import json
+import os
+import uuid
 
 import anyio
 import httpx
@@ -130,12 +132,13 @@ class _MissingThenTailBridge(_TailAfterExpiredHeartbeatBridge):
 
 @pytest.fixture
 async def cleanup_bridge(request):
-    real = request.param == "redis"
+    cluster = request.param == "cluster"
     bridge = RedisStreamBridge(
-        redis_url=REDIS_TEST_URL if real else "redis://fake",
-        key_prefix="test-cleanup-gap",
+        redis_url=os.environ["TEST_REDIS_CLUSTER_URL"] if cluster else REDIS_TEST_URL,
+        cluster_nodes=[] if cluster else None,
+        key_prefix=f"test-cleanup-gap:{uuid.uuid4().hex}",
         heartbeat_interval=0.01,
-        client=None if real else _FakeRedis(),
+        client=_FakeRedis() if request.param == "fake" else None,
     )
     try:
         yield bridge
@@ -144,7 +147,11 @@ async def cleanup_bridge(request):
         await bridge.close()
 
 
-BACKENDS = ["fake", pytest.param("redis", marks=[pytest.mark.integration, requires_redis])]
+BACKENDS = [
+    "fake",
+    pytest.param("redis", marks=[pytest.mark.integration, requires_redis]),
+    pytest.param("cluster", marks=[pytest.mark.integration, pytest.mark.skipif(not os.getenv("TEST_REDIS_CLUSTER_URL"), reason="TEST_REDIS_CLUSTER_URL is unset")]),
+]
 
 
 @pytest.mark.anyio

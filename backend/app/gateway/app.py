@@ -649,6 +649,11 @@ async def _runtime_with_mcp_pool_shutdown(app: FastAPI, startup_config: AppConfi
     signal_handlers = ExitStack()
     try:
         ownership = getattr(getattr(startup_config, "sandbox", None), "ownership", None)
+        bridge = getattr(startup_config, "stream_bridge", None)
+        if ownership is None and getattr(bridge, "redis_mode", None) == "cluster":
+            from deerflow.community.aio_sandbox.ownership import resolve_ownership_config
+
+            ownership = resolve_ownership_config(None, stream_bridge=bridge)
         if ownership is not None and ownership.redis_mode == "cluster":
             # Discover Redis slots before async request handlers can cold-start the provider.
             provider = await await_drained(asyncio.to_thread(get_sandbox_provider))
