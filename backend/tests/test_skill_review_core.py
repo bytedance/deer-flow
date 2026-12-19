@@ -9,6 +9,7 @@ from pathlib import Path
 
 import pytest
 from jsonschema import Draft202012Validator
+from support.symlinks import symlink_or_skip
 
 from deerflow.skills.review import LocalDirectoryReader, analyze_skill_package, stable_json_dumps
 from deerflow.skills.review.cli import main as review_cli_main
@@ -655,6 +656,71 @@ def test_archive_reader_rejects_traversal_and_records_symlinks(tmp_path):
     assert symlink["kind"] == "symlink"
     assert symlink["size"] == 0
     assert symlink["target"] == "../outside"
+
+
+def test_archive_reader_does_not_count_directory_entries_toward_max_files(tmp_path):
+    archive = tmp_path / "demo.skill"
+    with zipfile.ZipFile(archive, "w") as zf:
+        for directory in ("nested/", "nested/sub/", "scripts/"):
+            zf.writestr(directory, "")
+        zf.writestr("SKILL.md", _valid_skill())
+        zf.writestr("scripts/helper.py", "print('ok')\n")
+
+    snapshot = ArchivePackageReader(archive, limits=PackageLimits(max_files=2)).read()
+
+    assert snapshot["truncated"] is False
+    assert snapshot["reader_errors"] == []
+    assert [entry["path"] for entry in snapshot["files"]] == ["SKILL.md", "scripts/helper.py"]
+
+
+def test_archive_reader_enforces_max_files_only_on_non_directory_entries(tmp_path):
+    archive = tmp_path / "demo.skill"
+    with zipfile.ZipFile(archive, "w") as zf:
+        for directory in ("nested/", "nested/sub/", "scripts/"):
+            zf.writestr(directory, "")
+        zf.writestr("SKILL.md", _valid_skill())
+        zf.writestr("scripts/a.py", "print('a')\n")
+        zf.writestr("scripts/b.py", "print('b')\n")
+
+    snapshot = ArchivePackageReader(archive, limits=PackageLimits(max_files=2)).read()
+
+    assert snapshot["truncated"] is True
+    assert [error["code"] for error in snapshot["reader_errors"]] == ["too_many_files"]
+    assert [entry["path"] for entry in snapshot["files"]] == ["SKILL.md", "scripts/a.py"]
+
+
+def test_local_directory_reader_stops_immediately_when_symlinks_exceed_max_files(tmp_path):
+    targets = tmp_path / "targets"
+    target_dir = targets / "dir"
+    target_dir.mkdir(parents=True)
+    target_file = targets / "file.txt"
+    _write(target_file, "target")
+
+    mixed = tmp_path / "mixed"
+    mixed.mkdir()
+    _write(mixed / "SKILL.md", _valid_skill())
+    for index in range(3):
+        symlink_or_skip(mixed / f"dir-link-{index}", target_dir, target_is_directory=True)
+    for index in range(3):
+        symlink_or_skip(mixed / f"file-link-{index}.txt", target_file)
+
+    mixed_snapshot = LocalDirectoryReader(mixed, limits=PackageLimits(max_files=2)).read()
+
+    assert mixed_snapshot["truncated"] is True
+    assert [error["code"] for error in mixed_snapshot["reader_errors"]] == ["too_many_files"]
+    assert len(mixed_snapshot["files"]) == 2
+
+    file_links = tmp_path / "file-links"
+    file_links.mkdir()
+    _write(file_links / "SKILL.md", _valid_skill())
+    for index in range(3):
+        symlink_or_skip(file_links / f"file-link-{index}.txt", target_file)
+
+    file_snapshot = LocalDirectoryReader(file_links, limits=PackageLimits(max_files=2)).read()
+
+    assert file_snapshot["truncated"] is True
+    assert [error["code"] for error in file_snapshot["reader_errors"]] == ["too_many_files"]
+    assert len(file_snapshot["files"]) == 2
 
 
 def test_archive_reader_caps_actual_decompressed_bytes(monkeypatch, tmp_path):

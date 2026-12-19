@@ -367,11 +367,7 @@ class E2BSandboxProvider(SandboxProvider):
         self._owner_id = generate_owner_id()
 
         self._config = self._load_config()
-        acquire_workers = max(4, min(32, self._capacity_limit() + 1))
-        self._acquire_executor = ThreadPoolExecutor(
-            max_workers=acquire_workers,
-            thread_name_prefix="e2b-sandbox-acquire",
-        )
+        self._start_executors()
         self._ownership_config = resolve_ownership_config(
             self._config.get("ownership"),
             stream_bridge=self._config.get("stream_bridge"),
@@ -395,6 +391,23 @@ class E2BSandboxProvider(SandboxProvider):
         atexit.register(self._shutdown_at_exit)
         self._register_or_defer_signal_handlers()
         self._start_maintenance_threads()
+
+    def _start_executors(self) -> None:
+        """Create the pools that run blocking acquires off the event loop.
+
+        A cold caller parked in the capacity wait keeps its worker until a slot
+        frees, so reuse gets its own pool: a thread that already owns a live VM
+        must never queue behind callers waiting for capacity.
+        """
+        acquire_workers = max(4, min(32, self._capacity_limit() + 1))
+        self._acquire_executor = ThreadPoolExecutor(
+            max_workers=acquire_workers,
+            thread_name_prefix="e2b-sandbox-acquire",
+        )
+        self._reuse_executor = ThreadPoolExecutor(
+            max_workers=max(2, min(8, acquire_workers)),
+            thread_name_prefix="e2b-sandbox-reuse",
+        )
 
     def _load_config(self) -> dict[str, Any]:
         """Read e2b options off ``SandboxConfig`` (``extra="allow"``)."""
@@ -633,6 +646,11 @@ class E2BSandboxProvider(SandboxProvider):
     async def acquire_async(self, thread_id: str | None = None, *, user_id: str | None = None) -> str:
         effective_user_id = self._effective_acquire_user_id(user_id)
         loop = asyncio.get_running_loop()
+        if thread_id:
+            reuse = partial(self._reuse_existing_sandbox, thread_id, user_id=effective_user_id)
+            reused = await loop.run_in_executor(self._reuse_executor, reuse)
+            if reused is not None:
+                return reused
         acquire = partial(self.acquire, thread_id, user_id=effective_user_id)
         return await loop.run_in_executor(self._acquire_executor, acquire)
 
@@ -641,20 +659,37 @@ class E2BSandboxProvider(SandboxProvider):
         # Recheck admission after the wait and before any cache/reclaim path.
         self._raise_if_shutting_down()
         if thread_id:
-            cached = self._reuse_in_process_sandbox(thread_id, user_id=user_id)
-            if cached is not None:
-                return cached
+            reused = self._reuse_locked(thread_id, user_id=user_id)
+            if reused is not None:
+                return reused
 
-        if thread_id:
-            reclaimed = self._reclaim_warm_pool_sandbox(thread_id, user_id=user_id)
-            if reclaimed is not None:
-                return reclaimed
-
-        if thread_id:
             discovered = self._discover_remote_sandbox(thread_id, user_id=user_id)
             if discovered is not None:
                 return discovered
         return self._create_sandbox(thread_id, user_id=user_id)
+
+    def _reuse_locked(self, thread_id: str, *, user_id: str) -> str | None:
+        """Reuse a live or warm VM; the caller holds the thread's serializer."""
+        cached = self._reuse_in_process_sandbox(thread_id, user_id=user_id)
+        if cached is not None:
+            return cached
+        return self._reclaim_warm_pool_sandbox(thread_id, user_id=user_id)
+
+    def _reuse_existing_sandbox(self, thread_id: str, *, user_id: str) -> str | None:
+        """Serve this thread from a live or warm VM, or report that it has none.
+
+        Runs on the reuse pool, so it never waits for a cold caller's capacity
+        slot.  The probe does not wait for the thread's serializer either: a
+        cold acquire for the same key holds it through its capacity wait, and
+        queueing reuse callers behind that wait would fill the reuse pool and
+        starve unrelated threads.  A busy key therefore reports no reuse, and
+        its caller joins the normal acquire queue.
+        """
+        with self._acquire_serializer.try_hold(self._thread_key(thread_id, user_id)) as held:
+            if not held:
+                return None
+            self._raise_if_shutting_down()
+            return self._reuse_locked(thread_id, user_id=user_id)
 
     def _reuse_in_process_sandbox(self, thread_id: str, *, user_id: str) -> str | None:
         key = self._thread_key(thread_id, user_id)
@@ -3154,9 +3189,10 @@ class E2BSandboxProvider(SandboxProvider):
             self._transitioning_slots = 0
             self._capacity_cond.notify_all()
 
-        executor = getattr(self, "_acquire_executor", None)
-        if executor is not None:
-            executor.shutdown(wait=False, cancel_futures=True)
+        for name in ("_acquire_executor", "_reuse_executor"):
+            executor = getattr(self, name, None)
+            if executor is not None:
+                executor.shutdown(wait=False, cancel_futures=True)
 
         logger.info(
             "Shutting down E2BSandboxProvider: %d active + %d warm sandboxes",

@@ -23,7 +23,7 @@ from deerflow.agents.middlewares.input_sanitization_middleware import (
 )
 from deerflow.agents.middlewares.message_utils import is_genuine_user_message, requires_input_sanitization
 from deerflow.models.claude_provider import ClaudeChatModel
-from deerflow.utils.messages import ORIGINAL_USER_CONTENT_KEY, UNTRUSTED_INPUT_KEY
+from deerflow.utils.messages import ORIGINAL_USER_CONTENT_KEY, UNTRUSTED_INPUT_KEY, is_real_user_message
 
 
 def _make_middleware() -> InputSanitizationMiddleware:
@@ -451,6 +451,29 @@ def test_genuine_user_message_true_for_hidden_human_input_response():
 def test_genuine_user_message_false_for_legacy_summary_message():
     msg = HumanMessage(content="Here is a summary of the conversation", name="summary")
     assert not is_genuine_user_message(msg)
+
+
+@pytest.mark.parametrize("hint_name", ["progress_hint", "loop_warning", "budget_warning"])
+def test_genuine_user_message_false_for_transient_synthetic_hint(hint_name):
+    msg = HumanMessage(content="framework hint", name=hint_name)
+    assert not is_genuine_user_message(msg)
+    assert not is_real_user_message(msg)
+
+
+@pytest.mark.parametrize("hint_name", ["progress_hint", "loop_warning", "budget_warning"])
+@pytest.mark.parametrize(
+    "additional_kwargs",
+    [
+        {UNTRUSTED_INPUT_KEY: True},
+        {UNTRUSTED_INPUT_KEY: 1},
+        {ORIGINAL_USER_CONTENT_KEY: "caller text"},
+    ],
+)
+def test_genuine_user_message_keeps_caller_message_with_hint_name(hint_name, additional_kwargs):
+    msg = HumanMessage(content="caller text", name=hint_name, additional_kwargs=additional_kwargs)
+    assert is_genuine_user_message(msg)
+    assert is_real_user_message(msg)
+    assert requires_input_sanitization(msg)
 
 
 # ---------------------------------------------------------------------------

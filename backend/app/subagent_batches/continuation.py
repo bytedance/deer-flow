@@ -104,6 +104,9 @@ class BatchContinuations:
             from deerflow.knowledge_scope import KNOWLEDGE_SCOPE_KEY
 
             metadata = {"hide_from_ui": True, "untrusted_input": True}
+            if goal_wakeup is not None:
+                # A tool-only wake-up must not reuse the source turn's assistant reply.
+                metadata["deerflow_goal_continuation"] = True
             if continuation.get("knowledge_scope") is not None:
                 metadata[KNOWLEDGE_SCOPE_KEY] = continuation["knowledge_scope"]
             result = await runs.start_batch_followup(

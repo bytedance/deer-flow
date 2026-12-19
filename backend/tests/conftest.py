@@ -41,6 +41,53 @@ sys.modules["deerflow.subagents.executor"] = _executor_mock
 
 
 @pytest.fixture
+def run_lease_clock(monkeypatch):
+    """Control run and lease timestamps without changing SQLite or PostgreSQL server time."""
+    import asyncio
+    from datetime import UTC, datetime, timedelta
+
+    from deerflow.persistence.run import model as run_model
+    from deerflow.persistence.run import sql as run_sql
+    from deerflow.runtime.runs import manager as run_manager
+    from deerflow.runtime.runs.store import memory
+    from deerflow.utils import time as runtime_time
+
+    class ClockType(type):
+        def __instancecheck__(cls, instance):
+            return isinstance(instance, datetime)
+
+    # Preserve ordinary datetimes when serializing rows and binding SQL values.
+    class Clock(datetime, metaclass=ClockType):
+        current = datetime.now(UTC)
+        fromisoformat = staticmethod(datetime.fromisoformat)
+
+        @classmethod
+        def now(cls, tz=None):
+            return cls.current.replace(tzinfo=None) if tz is None else cls.current.astimezone(tz)
+
+        @classmethod
+        def track_loop(cls):
+            # Opt in only for deadline tests. Real time keeps ticking so a stalled
+            # worker still times out, even when the test stops advancing the clock.
+            loop = asyncio.get_running_loop()
+            real_time = loop.time
+            start = cls.current
+            monkeypatch.setattr(loop, "time", lambda: real_time() + (cls.current - start).total_seconds())
+
+        @classmethod
+        async def advance_past(cls, deadline):
+            cls.current = deadline + timedelta(milliseconds=50)
+            # Queue behind all timers due at the original deadline.
+            elapsed = asyncio.Event()
+            asyncio.get_running_loop().call_later(0, elapsed.set)
+            await elapsed.wait()
+
+    for module in (run_manager, memory, run_model, run_sql, runtime_time):
+        monkeypatch.setattr(module, "datetime", Clock)
+    return Clock
+
+
+@pytest.fixture
 def set_launch_db_time(monkeypatch):
     """Advance the database clock for launch leases independently of the poll timestamp."""
     from datetime import timedelta
@@ -79,6 +126,22 @@ def provisioner_module():
             sys.modules.pop(spec.name, None)
         else:
             sys.modules[spec.name] = previous_module
+
+
+@pytest.fixture
+def isolated_extensions_config(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """Keep each test's extensions file and last-known-good cache together."""
+    from deerflow.config.extensions_config import reset_extensions_config
+
+    path = tmp_path / "extensions_config.json"
+    path.write_text("{}", encoding="utf-8", newline="\n")
+    monkeypatch.setenv("DEER_FLOW_EXTENSIONS_CONFIG_PATH", str(path))
+    # Restoring the environment alone leaves the last loaded middleware cached.
+    reset_extensions_config()
+    try:
+        yield path
+    finally:
+        reset_extensions_config()
 
 
 # ---------------------------------------------------------------------------
@@ -213,3 +276,66 @@ def _auto_user_context(request):
         yield
     finally:
         reset_current_user(token)
+
+
+@pytest.fixture
+def load_document_converter():
+    """Install one extension document converter as the process's loaded extensions."""
+    from deerflow_extension_api import DocumentConverterRegistry, require_capability
+
+    from deerflow.extensions import ExtensionRegistry, reset_loaded_extensions, set_loaded_extensions
+
+    def load(convert, suffixes=(".hwp",), name="demo") -> None:
+        registry = ExtensionRegistry()
+        with registry.attributed_to("ext-a"):
+            require_capability(registry, DocumentConverterRegistry).document_converter(name, suffixes, convert)
+        set_loaded_extensions(registry.build())
+
+    yield load
+    reset_loaded_extensions()
+
+
+@pytest.fixture(scope="session")
+def ci_pytest_markers() -> dict[str, str]:
+    """Check the expanded selectors, including targets that share Make variables."""
+    import shlex
+    import shutil
+    import subprocess
+
+    if not shutil.which("make"):
+        pytest.skip("checking expanded test targets requires make")
+    backend = Path(__file__).resolve().parents[1]
+    markers = {}
+    for target in ("test-shard", "test-shard-durations", "test-shard-manifest", "test-shard-sample", "test-benchmark", "test-bundled-extensions"):
+        output = subprocess.check_output(["make", "-n", target], cwd=backend, text=True)
+        (command,) = [line for line in output.splitlines() if "uv run pytest" in line]
+        args = shlex.split(command)
+        assert args.count("-m") == 1, target
+        markers[target] = args[args.index("-m") + 1]
+        if target.startswith("test-shard"):
+            assert markers[target] == markers["test-shard"], target
+    return markers
+
+
+@pytest.fixture(scope="session")
+def ci_marked_modules() -> dict[str, set[str]]:
+    """Discover both CI selections in one pass per pytest session."""
+    import ast
+    import unicodedata
+
+    tests_dir = Path(__file__).resolve().parent
+    marked = {"benchmark": set(), "bundled_extension": set()}
+    for path in tests_dir.rglob("test_*.py"):
+        source = path.read_text(encoding="utf-8")
+        # CI can run the checks in separate processes. Skip parsing non-candidates
+        # in each one, accounting for Python's NFKC normalization of identifiers.
+        if "pytestmark" not in unicodedata.normalize("NFKC", source):
+            continue
+        for node in ast.parse(source, filename=str(path)).body:
+            if isinstance(node, ast.Assign) and any(isinstance(target, ast.Name) and target.id == "pytestmark" for target in node.targets):
+                # Check only the pytestmark value so marker names in unrelated strings don't count.
+                value = ast.dump(node.value)
+                for marker, modules in marked.items():
+                    if marker in value:
+                        modules.add(path.relative_to(tests_dir).as_posix())
+    return marked

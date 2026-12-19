@@ -131,6 +131,13 @@ async def finalize_occurrence(
     # Copy and validate JSON before committing an evaluator result. Do not let
     # mutable in-memory evidence rewrite an already recorded occurrence.
     verdict = json.loads(json.dumps(goal_verdict)) if goal_verdict is not None else None
+    # The persisted verdict is a JSON column; a manual or legacy write can hold a
+    # non-object. A verdict the evaluator could not have produced is not a
+    # verdict: treat it as absent so recovery can still finalize the occurrence
+    # instead of failing on every pass. ``None`` below routes to the existing
+    # "no verdict" outcome.
+    if verdict is not None and not isinstance(verdict, dict):
+        verdict = None
     if status == "success" and occurrence.goal_objective is not None and (verdict is None or verdict.get("satisfied") is not True):
         status = "unmet"
         error = (verdict or {}).get("stand_down_reason") or "no_verdict"
