@@ -72,10 +72,14 @@ _COMMAND_POSITION_PREFIX = rf"(?:{_EXEC_WRAPPERS}\s+|\w+=\S*\s+){{0,8}}"
 # that takes a value (``-u user``) hides the shell from this heuristic, the same
 # documented gap as ``_STDIN_SCRIPT_FLAGS``. No part crosses whitespace or a
 # ``|``/``;``/``&`` and every repetition is possessive or bounded, so each pipe
-# is tried once and a long run stays linear.
-_PIPE_PATH = r"(?:[^\s|;&/]*+/)*+"
+# is tried once and a long run stays linear. A directory part also stops at
+# ``<``, ``>`` and ``=``, so a redirect is not read as a directory
+# (``| sh>out`` is a shell, ``| cat>/tmp/sh`` is not) and an assignment value
+# is not read as the executable (``| SHELL=/bin/sh cat``). A ``|`` right after
+# ``|`` or ``>`` is ``||`` or ``>|``, not a pipe.
+_PIPE_PATH = r"(?:[^\s|;&/<>=]*+/)*+"
 _PIPE_WRAPPER = rf"(?:{_PIPE_PATH}{_EXEC_WRAPPERS}\s++|\w++=[^\s|;&]*+\s++)"
-_PIPE_TO_SHELL = rf"\|&?\s*+{_PIPE_WRAPPER}{{0,8}}{_PIPE_PATH}(?:ba|da|k|z)?sh(?![\w.-])"
+_PIPE_TO_SHELL = rf"(?<![|>])\|&?\s*+{_PIPE_WRAPPER}{{0,8}}{_PIPE_PATH}(?:ba|da|k|z)?sh(?![\w.-])"
 
 # Each pattern is compiled once at import time. They run on the event loop for
 # every bash call, over commands of up to 10,000 characters. A rule that scans to

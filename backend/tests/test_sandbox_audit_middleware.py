@@ -461,6 +461,9 @@ class TestClassifyCommand:
             "cat payload.sh | exec /bin/zsh",
             "cat payload.sh | FOO=1 sh",
             "cat payload.sh | nohup env FOO=1 /usr/local/bin/bash",
+            # A redirect right after the shell name still runs the piped program.
+            "cat payload.sh | sh>/tmp/out",
+            "cat payload.sh | bash>>/tmp/out",
         ],
     )
     def test_pipe_to_any_shell_spelling_classified_as_block(self, cmd):
@@ -483,6 +486,12 @@ class TestClassifyCommand:
             "cat file | tee /tmp/sh",
             "echo $SHELL | tr a b",
             "cat file | wc -l",
+            # A redirect target or an assignment value that names a shell, and
+            # `||` / `>|`, which are not pipes.
+            "printf data | cat>/tmp/sh",
+            "cat file | SHELL=/bin/sh cat",
+            "make || /bin/bash fallback.sh",
+            "echo x >| /tmp/sh",
         ],
     )
     def test_pipe_to_shell_lookalikes_classified_as_pass(self, cmd):
@@ -601,6 +610,8 @@ class TestClassifyCommand:
             pytest.param(r"\|&?\s*+", lambda n: "| " + "x/" * 10 * n + "x", id="pipe-shell-path-run"),
             pytest.param(r"\|&?\s*+", lambda n: "| env env env env env env env env env x " * n, id="pipe-wrapper-runs"),
             pytest.param(r"\|&?\s*+", lambda n: "| " + "a" * 10 * n + "=", id="pipe-assignment-word-run"),
+            pytest.param(r"\|&?\s*+", lambda n: "| " + "a>" * 10 * n, id="pipe-redirect-run"),
+            pytest.param(r"\|&?\s*+", lambda n: ">|" * 10 * n, id="pipe-clobber-run"),
         ],
     )
     def test_run_sensitive_rules_are_linear_in_long_runs(self, fragment, make):
