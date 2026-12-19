@@ -411,21 +411,23 @@ class CuaRemoteBackend(CuaDriverBackend):
                     if not isinstance(mime, str):
                         mime = block.get("mime_type")
                     if isinstance(b64, str):
+                        compact = b64 if ("\n" not in b64 and "\r" not in b64 and " " not in b64 and "\t" not in b64) else "".join(b64.split())
                         if viewer:
-                            compact = b64 if ("\n" not in b64 and "\r" not in b64 and " " not in b64 and "\t" not in b64) else "".join(b64.split())
                             if len(compact) > _MAX_FRAME_B64_CHARS:
                                 raise ComputerError(ComputerErrorCode.BACKEND_ERROR)
                             try:
-                                decoded = base64.b64decode(compact)
+                                decoded = base64.b64decode(compact, validate=True)
                             except ValueError:
                                 continue
-                            if len(decoded) > MAX_FRAME_BYTES:
+                            if not decoded or len(decoded) > MAX_FRAME_BYTES:
                                 raise ComputerError(ComputerErrorCode.BACKEND_ERROR)
                         else:
                             try:
-                                decoded = base64.b64decode(b64)
+                                decoded = base64.b64decode(compact, validate=True)
                             except ValueError:
-                                continue
+                                raise ComputerError(ComputerErrorCode.BACKEND_ERROR) from None
+                            if not decoded:
+                                raise ComputerError(ComputerErrorCode.BACKEND_ERROR)
                         images.append(Frame(data=decoded, mime_type=mime if isinstance(mime, str) and mime else "image/png"))
 
         structured = result.get("structuredContent")
