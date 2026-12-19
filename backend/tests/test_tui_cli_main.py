@@ -3,6 +3,7 @@
 import json
 import os
 from contextlib import suppress
+from io import StringIO
 from types import SimpleNamespace
 
 import pytest
@@ -37,6 +38,49 @@ def test_main_print_outputs_final_ai_answer(monkeypatch, capsys):
     rc = cli.main(["--print", "hello"])
     assert rc == 0
     assert capsys.readouterr().out == "hi\n"
+
+
+@pytest.mark.parametrize("mode", ["--print", "--json", "--cli"])
+def test_piped_message_preserves_indentation_and_trims_trailing_whitespace(monkeypatch, tmp_path, mode):
+    from _agent_e2e_helpers import FakeToolCallingModel
+    from _replay_fixture import prepare_hermetic_extras
+    from langchain_core.messages import AIMessage
+    from langgraph.checkpoint.memory import InMemorySaver
+
+    from deerflow.agents.middlewares.input_sanitization_middleware import frame_untrusted_text
+    from deerflow.config import app_config
+
+    prompts = []
+
+    class RecordingModel(FakeToolCallingModel):
+        def _generate(self, messages, *args, **kwargs):
+            prompts.append(messages[-1].content)
+            return super()._generate(messages, *args, **kwargs)
+
+    monkeypatch.setenv("DEER_FLOW_HOME", str(tmp_path))
+    monkeypatch.setenv("DEER_FLOW_EXTENSIONS_CONFIG_PATH", str(prepare_hermetic_extras(tmp_path)))
+    config = app_config.AppConfig(
+        models=[{"name": "offline", "model": "offline", "use": "langchain_openai:ChatOpenAI"}],
+        sandbox={"use": "deerflow.sandbox.local:LocalSandboxProvider"},
+        skills={"path": str(tmp_path / "skills")},
+        memory={"enabled": False, "injection_enabled": False},
+        database={"backend": "memory"},
+    )
+    # The skills loader also reads the config from a background thread.
+    monkeypatch.setattr(app_config, "_app_config", config)
+    monkeypatch.setattr(app_config, "_app_config_is_custom", True)
+    monkeypatch.setattr("deerflow.runtime.checkpointer.provider.get_checkpointer", InMemorySaver)
+    monkeypatch.setattr("deerflow.client.create_chat_model", lambda **kwargs: RecordingModel(responses=[AIMessage(content="ok")]))
+    monkeypatch.setattr(cli.sys, "stdin", StringIO("  - apple\n  - banana\n\n   \n"))
+    assert cli.main([mode]) == 0
+    assert prompts == [frame_untrusted_text("  - apple\n  - banana")]
+
+
+@pytest.mark.parametrize("mode", ["--print", "--json", "--cli"])
+def test_whitespace_only_piped_message_is_rejected(monkeypatch, capsys, mode):
+    monkeypatch.setattr(cli.sys, "stdin", StringIO(" \t\n"))
+    assert cli.main([mode]) == 2
+    assert "No message provided." in capsys.readouterr().err
 
 
 def test_main_print_passes_explicit_recursion_limit(monkeypatch, capsys):

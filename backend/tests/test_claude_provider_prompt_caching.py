@@ -520,3 +520,121 @@ def test_wizard_anthropic_preset_marks_cache_without_adding_a_thinking_budget(mo
     assert isinstance(model, ClaudeChatModel)
     assert model._is_oauth is False
     assert provider.use == "deerflow.models.claude_provider:ClaudeChatModel"
+
+
+@pytest.mark.parametrize(
+    "use",
+    [
+        "deerflow.models.claude_provider:ClaudeChatModel",
+        "langchain_anthropic:ChatAnthropic",
+        "langchain_anthropic.chat_models:ChatAnthropic",
+    ],
+    ids=[
+        "claude_chat_model",
+        "langchain_chat_anthropic",
+        "langchain_chat_models_chat_anthropic",
+    ],
+)
+@pytest.mark.parametrize(
+    "mode",
+    ["bound-raw", "bound-openai-dict", "bound-anthropic-dict", "request-anthropic-dict"],
+)
+def test_anthropic_models_strip_top_level_oneof_from_str_replace_schema(use, mode):
+    """Anthropic rejects root-level oneOf/anyOf/allOf/not on tools[].input_schema with HTTP 400."""
+    from langchain_anthropic.chat_models import convert_to_anthropic_tool
+    from langchain_core.utils.function_calling import convert_to_openai_tool
+
+    from deerflow.config.app_config import AppConfig
+    from deerflow.models.factory import create_chat_model
+    from deerflow.sandbox.tools import read_file_tool, str_replace_tool
+
+    app_config = AppConfig.model_validate(
+        {
+            "sandbox": {"use": "test"},
+            "models": [
+                {
+                    "name": "claude-test",
+                    "use": use,
+                    "model": "claude-sonnet-4-6",
+                    "api_key": "sk-ant-api03-offline-test",
+                    "max_tokens": 4096,
+                }
+            ],
+        }
+    )
+    model = create_chat_model("claude-test", app_config=app_config, attach_tracing=False)
+    caller_anthropic_tool = dict(convert_to_anthropic_tool(str_replace_tool))
+    original_caller_tool = copy.deepcopy(caller_anthropic_tool)
+    assert "oneOf" in original_caller_tool["input_schema"]
+
+    requests: list[dict] = []
+
+    def handle_request(request):
+        body = json.loads(request.content)
+        requests.append(body)
+        for index, tool_def in enumerate(body.get("tools", [])):
+            schema = tool_def.get("input_schema")
+            if isinstance(schema, dict) and not {"oneOf", "anyOf", "allOf", "not"}.isdisjoint(schema):
+                return httpx.Response(
+                    400,
+                    json={
+                        "type": "error",
+                        "error": {
+                            "type": "invalid_request_error",
+                            "message": f"tools.{index}.custom.input_schema: input_schema does not support oneOf, allOf, or anyOf at the top level",
+                        },
+                    },
+                )
+        return httpx.Response(
+            200,
+            json={
+                "id": "msg-str-replace",
+                "type": "message",
+                "role": "assistant",
+                "model": "claude-sonnet-4-6",
+                "content": [{"type": "text", "text": "Edited."}],
+                "stop_reason": "end_turn",
+                "stop_sequence": None,
+                "usage": {"input_tokens": 12, "output_tokens": 2},
+            },
+        )
+
+    server_tool = {"type": "web_search_20250305", "name": "web_search"}
+    with anthropic.Anthropic(
+        api_key="sk-ant-api03-offline-test",
+        max_retries=0,
+        http_client=httpx.Client(transport=httpx.MockTransport(handle_request)),
+    ) as client:
+        model._client = client
+        if mode == "bound-raw":
+            caller = model.bind_tools([server_tool, read_file_tool, str_replace_tool])
+            result = caller.invoke([HumanMessage(content="Edit app.py")])
+        elif mode == "bound-openai-dict":
+            caller = model.bind_tools([read_file_tool, convert_to_openai_tool(str_replace_tool)])
+            result = caller.invoke([HumanMessage(content="Edit app.py")])
+        elif mode == "bound-anthropic-dict":
+            caller = model.bind_tools([read_file_tool, caller_anthropic_tool])
+            result = caller.invoke([HumanMessage(content="Edit app.py")])
+        else:
+            result = model.invoke(
+                [HumanMessage(content="Edit app.py")],
+                tools=[dict(convert_to_anthropic_tool(read_file_tool)), caller_anthropic_tool],
+            )
+
+    assert result.text == "Edited."
+    assert len(requests) == 1
+    payload = requests[0]
+    tools_by_name = {tool_def["name"]: tool_def for tool_def in payload["tools"]}
+    str_replace_schema = tools_by_name["str_replace"]["input_schema"]
+    assert str_replace_schema["type"] == "object"
+    assert str_replace_schema["required"] == ["path"]
+    assert str_replace_schema["additionalProperties"] is False
+    assert set(str_replace_schema["properties"]) == {"path", "old_str", "new_str", "description", "replace_all", "edits"}
+    assert {"oneOf", "anyOf", "allOf", "not"}.isdisjoint(str_replace_schema)
+    assert "not" in str_replace_schema["properties"]["new_str"]
+    assert "not" in str_replace_schema["properties"]["edits"]["items"]["properties"]["new_str"]
+    anthropic.transform_schema(str_replace_schema)
+    assert caller_anthropic_tool == original_caller_tool
+    assert "oneOf" in str_replace_tool.tool_call_schema.model_json_schema()
+    if isinstance(model, ClaudeChatModel):
+        assert payload["tools"][-1]["cache_control"] == {"type": "ephemeral"}

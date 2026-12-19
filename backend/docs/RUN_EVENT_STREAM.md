@@ -81,10 +81,13 @@ event retains its original marker. The marker describes evidence origin and
 grants no publication authority. Field definitions remain in the
 [JSON contract](../../contracts/run_event_stream_contract.json).
 
-`run.start` and `run.end` retain their root-invocation producers, counts,
-categories, callback timing, and opaque output contract. A Run may produce
-several `run.end` events with success metadata before its business outcome
-becomes error. Use `run.terminal` for the confirmed Run outcome.
+`run.start` retains its root-invocation producer, timing, and metadata. `run.end`
+is published at most once by the owning Worker's finalization, after the RunRow
+terminal commit and the Journal drain, so its `metadata.status` mirrors the
+confirmed outcome (`success`, `error`, `interrupted`, or `timeout`). A paused
+(`waiting_for_input`) run publishes no `run.end`; the resumed run publishes the
+end when it terminates. Content is the latest captured root graph output and
+remains opaque. Use `run.terminal` for the confirmed Run outcome singleton.
 
 ### Publication Authority
 
@@ -172,6 +175,24 @@ coverage contract. Consumers claiming this protocol must validate the event
 inside the captured boundary; a code upgrade or Seal state alone is insufficient.
 Later recovery appends do not silently upgrade that historical coverage.
 
+`run_events.backend` names one of the built-in stores (`memory`, `db`,
+`jsonl`) or a store an enabled extension registers with
+`ExtensionRegistry.run_event_store(name, factory)`. Config load checks only the
+name's syntax (`^[a-z][a-z0-9_-]{0,63}$`), because extensions load after config.
+The Gateway resolves the name against its own loaded extensions at startup and
+stops when none provides it, naming the backend, the extension-provided
+backends and any extension that failed to load. It never falls back to another
+backend. `producer_fencing: strict` still requires `db`.
+
+For maintainers: the registry only collects factories. `make_run_event_store`
+resolves against the extension snapshot it is passed, never a process-global
+one. `run_event_store()` raises `ValueError` for a built-in name, a duplicate
+or a name that fails the syntax check, so the registering extension fails to
+load with a diagnostic; `False` is reserved for a host without support. A
+factory that raises stops startup with an error naming its extension. The built-in names
+and the name pattern live only in `deerflow/constants.py`
+(`BUILTIN_RUN_EVENT_BACKENDS`, `RUN_EVENTS_BACKEND_PATTERN`).
+
 Confirmation is limited to the Store's declared failure and concurrency model:
 
 | Backend | Guarantee boundary |
@@ -180,6 +201,7 @@ Confirmation is limited to the Store's declared failure and concurrency model:
 | JSONL | File-backed within the declared single-process mutation boundary; no multi-process guarantee. |
 | SQLite | Database-backed confirmation with per-thread in-process serialization; this does not establish PostgreSQL or multi-Gateway concurrency semantics. |
 | PostgreSQL | Database-backed confirmation with per-thread transaction advisory locking across independent connections/processes; concurrency validation requires real sessions. |
+| Extension-provided | Defined by the extension that registers the store; the core guarantees only that the name resolves to that extension's `RunEventStore` at Gateway startup, or startup stops. |
 
 Singleton insertion and RunRow terminal commit are separate transactions.
 `RecoveryTerminalPublisher` backfills an error terminal only after a successful
@@ -199,14 +221,17 @@ not gate SSE recovery.
 | Event type | Category | Producer |
 | --- | --- | --- |
 | `run.start` | `trace` | Root `on_chain_start()` |
-| `run.end` | `outputs` | Root `on_chain_end()` |
 | `run.error` | `error` | `on_chain_error()` |
-| `llm.human.input` | `message` | First persisted lead-agent human input |
+| `llm.human.input` | `message` | First eligible human prompt admitted to this run, plus each Steer update once in the run that received it. A run paused before its first model call records the prompt when it pauses. Hidden wakeups and continuations skip earlier prompts. |
 | `llm.ai.response` | `message` | `on_llm_end()` |
 | `llm.tool.result` | `message` | `on_tool_end()` |
 | `llm.error` | `trace` | `on_llm_error()` |
 | `context:memory` | `context` | `record_memory_context()` |
 | `middleware:{tag}` | `middleware` | `record_middleware()` |
+
+`run.end` is not a Journal callback: the Run worker publishes it during
+finalization, after the terminal commit, through the same idempotent singleton
+switch as `run.terminal`.
 
 Current middleware tags are `guardrail`, `loop_detection`,
 `safety_termination`, `skill_activation`, `skill_secrets`, `tool_promotion`,
@@ -286,10 +311,13 @@ nested representation is not currently identical across storage backends:
   `json.dumps(default=str)`, so nested values that are not directly JSON
   serializable are read back as strings.
 
-Consumers may use `run.end` as root-invocation completion evidence, but must
-not infer the final Run outcome or depend on backend-identical nested output
-values. Normalizing those values would be a separate runtime compatibility
-change rather than part of this current-state contract.
+Consumers may read `run.end` as the run's terminal frame and its
+`metadata.status` as the confirmed outcome. The content is only the latest
+captured root output: an empty object means none was captured, and a nil or
+absent content does not mean the graph succeeded. Consumers must not depend on
+backend-identical nested output values. Normalizing those values would be a
+separate runtime compatibility change rather than part of this current-state
+contract.
 
 `subagents/step_events.py::subagent_run_event()` maps streamed `task_*` chunks
 to persisted events. The worker batches them through `put_batch()`:
@@ -364,9 +392,9 @@ be used by new producers.
 - Tool-call intent is embedded in `llm.ai.response.content.tool_calls`; it is
   not a first-class event. A missing or timed-out result may have no dedicated
   outcome event.
-- `run.end.metadata.status` is only a root graph completion marker and is
-  always `success`. `RunRow.status` remains authoritative for lifecycle state,
-  and worker loss may leave no terminal event.
+- `run.end` mirrors the confirmed RunRow outcome, but it is publication, not
+  proof: a fenced worker, a crash before finalization, or a paused run can leave
+  no terminal frame. `RunRow.status` remains authoritative for lifecycle state.
 - Nested non-JSON values in `run.end.content` have backend-dependent
   representations: memory retains Python values, while JSONL and database
   stores read them back as strings.

@@ -164,6 +164,7 @@ describe("ProjectPage instructions limit", () => {
     mocks.project = makeProject("x".repeat(101));
     openInstructionsTab();
     expect(screen.getByText("101 / 100 bytes")).toBeDefined();
+    expect(screen.queryByRole("tab", { name: "Tasks" })).toBeNull();
     // Over the configured cap: the guard fires and the save is blocked,
     // even though 101 bytes is far below the 8192-byte default.
     expect(screen.getByText(/over the 100-byte limit/)).toBeDefined();

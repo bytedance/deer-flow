@@ -37,7 +37,6 @@ from support.vefaas_sandbox import (
     make_vefaas_app_config as _make_app_config,
 )
 
-from deerflow.community.aio_sandbox.ownership import MemoryOwnershipStore, OwnershipBackendError, RenewOutcome
 from deerflow.community.provider_credentials import REDACTION_MARKER
 from deerflow.community.vefaas_sandbox import (
     VeFaaSApiError,
@@ -52,6 +51,7 @@ from deerflow.community.vefaas_sandbox import (
 )
 from deerflow.community.vefaas_sandbox import provider as provider_mod
 from deerflow.sandbox.identity import derive_sandbox_scope_token
+from deerflow.sandbox.ownership import MemoryOwnershipStore, OwnershipBackendError, RenewOutcome
 
 # ── 1. SigV4 Signing ─────────────────────────────────────────────────────
 
@@ -1545,8 +1545,8 @@ class TestVeFaaSSandboxProviderLifecycle:
             provider_b.shutdown()
 
     def test_concurrent_second_worker_does_not_restore_over_live_files(self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
-        from deerflow.community.aio_sandbox.ownership import MemoryOwnershipStore
         from deerflow.config.paths import get_paths
+        from deerflow.sandbox.ownership import MemoryOwnershipStore
 
         def _make_shared_remote_ctor(remote_files: dict[str, bytes], marker_holder: dict[str, bytes | None]) -> Callable[..., Any]:
             class _SharedRemoteAioSandbox(_FakeAioSandbox):

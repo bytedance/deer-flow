@@ -143,11 +143,14 @@ def pair_tool_call_results(messages: Sequence[Any]) -> list[ToolCallOccurrence]:
 
     Walks ``messages`` in document order. Each AIMessage opens its own calls,
     and a ToolMessage answers the still-open call with its id from the *most
-    recent preceding* AIMessage only — the rule ``DanglingToolCallMiddleware``
-    applies: a result never answers a call from an earlier turn. So ids that
-    repeat across turns pair per occurrence, an interrupted call whose id a
-    later turn reused stays unanswered instead of inheriting that turn's result
-    (review on #5374), and stray or duplicate results are ignored. ``index`` is
+    recent preceding* AIMessage only: a result never answers a call from an
+    earlier turn. So ids that repeat across turns pair per occurrence, an
+    interrupted call whose id a later turn reused stays unanswered instead of
+    inheriting that turn's result (review on #5374), and stray or duplicate
+    results are ignored. ``DanglingToolCallMiddleware`` gives a reused id to the
+    latest turn the same way, but on the model request it also pairs a result
+    delayed past a later turn that did not reuse its id, and a result stored
+    before its call. Here both stay unanswered. ``index`` is
     the AIMessage's position in ``messages``, so callers can order events
     across turns; the calls of one AIMessage share an index because they ran
     concurrently, in no fixed order.
@@ -176,11 +179,20 @@ def pair_tool_call_results(messages: Sequence[Any]) -> list[ToolCallOccurrence]:
 
 def without_response_chain_id(message: Any) -> Any:
     """Drop an OpenAI ``resp_`` response id so the adapter replays history instead of chaining to it."""
+    return sanitize_response_metadata(message, clear_chain_id=True)
+
+
+def sanitize_response_metadata(message: Any, *, clear_chain_id: bool) -> Any:
+    """Keep valid prefix IDs and make the adapter's backwards scan safe for legacy metadata."""
     if not isinstance(message, AIMessage):
         return message
-    response_metadata = message.response_metadata or {}
+    response_metadata = message.response_metadata
+    if not isinstance(response_metadata, Mapping):
+        return message.model_copy(update={"response_metadata": {}})
     response_id = response_metadata.get("id")
-    if not (isinstance(response_id, str) and response_id.startswith("resp_")):
+    if response_id is None:
+        return message
+    if isinstance(response_id, str) and (not clear_chain_id or not response_id.startswith("resp_")):
         return message
     return message.model_copy(update={"response_metadata": {key: value for key, value in response_metadata.items() if key != "id"}})
 

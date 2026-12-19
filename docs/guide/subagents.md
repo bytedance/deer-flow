@@ -180,6 +180,20 @@ Saving a model switch waits until the selected model is available; unrelated
 edits remain saveable without the catalog. Incompatible saved reasoning values
 are shown explicitly so they can be replaced with Inherit or a supported value.
 
+Regular and custom Agent chats first use the model you chose for the
+conversation if it is still available. Next they try your saved account model
+(or your saved browser choice when authentication is disabled). If neither
+is available, a regular chat uses the first available model. A custom Agent
+chat waits for the Agent's configuration and uses its model if available,
+then falls back to the first available model. Automatic choices do not change
+your saved preference or carry over when you switch chats.
+
+In a custom Agent chat, the composer waits for the model catalog before
+starting a run. If the catalog is empty or fails to load, the composer keeps
+your draft and waits for a model before sending a message or starting a new
+goal. In an existing chat you can still use `/goal`, `/goal clear` and
+`/context compact` without attachments.
+
 In web chats, an Agent's thinking and effort settings take precedence over the
 mode preset. A dispatch-only Agent can turn thinking off and still delegate in
 Ultra. If you switch to a model that requires thinking, it runs with thinking
@@ -285,7 +299,15 @@ from the live stream with truncated previews.
 Sub-agent cards keep unrecognized structured task statuses in progress. Accompanying
 result text does not turn an unknown status into success or failure.
 
-Cancelled or timed-out background sub-agent executions retain provider-reported token usage from completed model calls, including responses received before their next progress update. Final usage delivery to the parent run does not count earlier progress snapshots twice.
+With token tracking enabled, the parent run's `llm_call_count` includes each
+completed model call by a `task` sub-agent, even when the provider omits token
+usage. If usage is still missing when the task ends, the parent increments
+`missing_usage_calls` for that model and the run's cost stays unknown.
+An explicit zero counts as a call without marking usage as missing.
+
+The parent retains completed calls even if the sub-agent is cancelled or
+times out before its next progress update. The parent counts each call and
+its tokens once, even if the final report repeats a progress snapshot.
 
 For `tests_passed:go test ./...`, packages marked `[no test files]` or `[no tests to run]` do not veto a passing summary from another package. Runs with only zero-test package summaries remain `UNVERIFIED`; failures still take precedence. Under `-v`, a record whose per-case lines are all `--- SKIP` also remains `UNVERIFIED`: Go exits 0 and prints the same `ok` banner, so nothing ran to pass. Non-verbose output cannot separate an all-skipped package from a passing one and stays trusted as recorded. This checks recorded execution evidence, not claim correctness.
 
@@ -468,9 +490,17 @@ Snapshots preserve whole excerpts, not freshly fetched provider content. They in
 
 Explicitly enabled nested `task` delegation propagates omitted opaque source IDs in its captured artifact. Each outer report filters and deduplicates those IDs, and independently captured evidence can restore an omitted source. The durable snapshot publishes only the final count. Legacy task artifacts without omission IDs cannot reconstruct earlier forwarding losses; unknown prose citations are not treated as captured evidence.
 
+During a graceful shutdown, the worker returns claimed items that have not started to the queue without using a retry, provided it still owns their leases. Items that already started keep their attempts.
+
 If an item's final lease expires after exhausting the retry budget, the batch reaches a terminal state once all items are terminal: `failed` when none succeeded, or `completed` when at least one succeeded. The item remains `failed` in both cases so partial results stay visible.
 
 Paused batches also reconcile expired attempts after a worker exits. Retryable items remain queued without starting new work until you explicitly resume the batch; exhausted attempts become failed and can be retried individually.
+
+When a provider outage or rate limit delays a retry, the item returns to
+`pending` so another ready item can run. After the delay, it still needs a
+free slot in `max_live_items`. An attempt counts toward `max_attempts` if a
+tool ran, even if the tool raised an error after writing data. A call rejected
+before execution leaves the attempt refundable.
 
 Durable batches also pause automatically after three consecutive item attempts
 end with a framework-classified provider-unavailable error (transient, busy, or

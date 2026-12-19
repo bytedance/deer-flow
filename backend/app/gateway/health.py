@@ -303,9 +303,9 @@ def resolve_provisioner_url(startup_config: AppConfig) -> str | None:
 
     ``sandbox`` is a startup-only section (the provider singleton is built
     once), so the probe target is pinned at startup like the checkpointer
-    snapshot. ``provisioner_url`` is an ``extra="allow"`` key on
-    ``SandboxConfig`` that only ``AioSandboxProvider`` consumes, not a declared
-    field, hence the ``getattr`` access. Blank values mean "no provisioner".
+    snapshot. ``provisioner_url`` is a declared ``SandboxConfig`` field; the
+    ``getattr`` access keeps working for ``SimpleNamespace`` test doubles.
+    Blank values mean "no provisioner".
     """
     sandbox = getattr(startup_config, "sandbox", None)
     url = getattr(sandbox, "provisioner_url", None) if sandbox is not None else None
