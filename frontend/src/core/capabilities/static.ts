@@ -9,6 +9,9 @@ export async function staticCapabilityInstallations(
   origin: string,
   init?: RequestInit,
 ): Promise<Response> {
+  if (adapter === "computer_use") {
+    return Response.json({ items: [], can_manage: false });
+  }
   const paths: Record<string, string> = {
     mcp: "mcp/config",
     business: "mcp/config",

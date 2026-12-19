@@ -6,14 +6,26 @@ Editing a one-time task's title or prompt preserves its original execution time,
 
 An unchanged one-time execution time can still be saved within `scheduler.min_once_delay_seconds` of its run. New execution times and reactivated finished tasks must satisfy that minimum delay.
 
-One-time local timestamps saved through chat or the API retain their seconds
-and fractional seconds when the Web UI resolves them in the task's timezone.
-This includes stored timestamps such as `2026-12-07T09:00.5`, which the
-scheduler interprets as `09:00:00.5` in that timezone.
+For one-time tasks, the Gateway returns `schedule_spec.run_at` in calendar
+date and time format, including seconds and any fractional seconds. A value
+with an explicit offset is stored and returned in UTC. A value without an
+offset stays a local time in the task's timezone, so changing just the
+timezone keeps the same wall-clock time. Older tasks use the same response
+format, including after their last run.
+
+Stored timestamps with an explicit hour-only UTC offset (for example,
+`2026-12-12T09:30:00+08`) display the same time as `+08:00` in the summary and
+editor. This also covers comma fractions and omitted seconds, such as
+`2026-12-12T09:30:00,5+08` and `2026-12-12T09:30.5+08`; both denote
+`2026-12-12T01:30:00.5Z`. Opening the editor preserves the original stored
+timestamp spelling. The date/time separator may also be lowercase `t`. Hour-precision times
+such as `2026-12-12T09+08` use zero minutes and seconds and retain their
+original spelling when only the title is edited.
 
 Current MVP capabilities:
 
 - Manage tasks at `/workspace/scheduled-tasks`
+- A saved task with a missing schedule definition appears as “Invalid schedule”. Open Edit in the task details to enter a replacement. Saving the repair keeps a paused task paused.
 - One-time task forms reject local times skipped by daylight-saving transitions; select another time before creating or saving the task.
 - Existing one-time tasks display the scheduler's execution time even when a conversation or API saved a local time skipped by daylight saving. Local times without an explicit offset use the first occurrence of a repeated hour.
 - Choose whether each scheduled task reuses a thread and its conversation history or creates a fresh thread per run
@@ -27,7 +39,7 @@ Current MVP capabilities:
 - Retrying a busy scheduled task keeps its execution slot while an earlier recovery pass is still in progress.
 - A scheduled run whose completion hook fails is finalized from its durable terminal run on the next scheduler poll instead of staying `running` until a restart.
 - A storage or bookkeeping error on one occurrence during queue cleanup or dispatch is logged without stopping the remaining occurrences and healthy due tasks in that poll. The affected occurrence remains subject to normal queue and lease recovery; persistent storage failures can delay its recovery. A run that has exceeded `scheduler.queue_timeout_seconds` never starts while cleanup is retried, and expired rows do not consume capacity or fair-queue slots from healthy waiting work; they stay queued until a later timeout sweep records the skip.
-- A recurring task whose saved schedule can no longer be computed (for example, its timezone is missing from the time zone database after an upgrade) is paused with the reason as its last error, and every other task keeps running. Resuming it reports the problem until you fix the schedule.
+- A recurring task whose saved schedule can no longer be computed (for example, its timezone is missing from the time zone database after an upgrade) is paused with the reason as its last error, and every other task keeps running. Resuming it reports the problem until you fix the schedule. If an unusable timezone prevents a manual trial from starting, the trial reports `Unknown timezone` and the task keeps its current schedule.
 - A late failure or busy-thread retry from a recovered scheduled launch no longer releases the execution slot of the newer claim that replaced it.
 - Share execution slots fairly between task owners: one owner may have at most `scheduler.max_concurrent_runs_per_user` scheduled runs starting or running at a time (default 2, never more than `max_concurrent_runs`; `0` turns the per-owner cap off), and the waiting queue is drained owner by owner, so one owner's backlog never holds back another owner's run. A run that waits longer than `scheduler.queue_timeout_seconds` is skipped, and its history reads "Skipped: it waited too long for a free slot"
 - Freeze a task's definition while an occurrence is `queued`, `launching`, or `running`, so a durable occurrence cannot silently pick up a different prompt, thread, or schedule; transitioning a task to paused or deleting it cancels an existing waiting occurrence, while `launching`/`running` work must finish before those mutations are retried and an explicit manual trigger may still wait and run without resuming a paused schedule
@@ -182,6 +194,8 @@ provides a source reference, not an automatic summary or a post-back into the
 originating chat.
 
 To start a trial, use the task card's **Run once now** button or the corresponding action on `/workspace/scheduled-tasks`. A request in chat can bring up the card, but its wording alone does not dispatch a run. The action uses the existing authenticated, owner-checked endpoint; an already waiting run is not duplicated. A trial does not count toward `max_runs`.
+
+Automatic runs and manual trials both use the unattended tool policy. Native subagents inherit its clarification restriction and unattended guidance, including when a durable batch resumes after a restart. Set `subagent_enabled: true` through the [Scheduled Tasks API](../../backend/docs/API.md#scheduled-tasks) to allow delegation on a schedule. With durable batches also enabled, the run can submit batch work and inspect results. Automatic batch follow-ups require an originating interactive session with follow-up authority.
 
 A goal occurrence can use up to nine agent turns, with an evaluator request after
 each. Evaluator requests and provider-reported tokens are included in run usage;

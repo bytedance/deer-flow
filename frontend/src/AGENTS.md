@@ -22,12 +22,16 @@ pnpm test:e2e                    # Playwright, for anything that depends on a re
 - **Creating a run is not retried.** Only the first `POST /runs/stream` has retries
   off, because a retry after an ambiguous failure creates a second run. Stream
   reads keep the SDK retry budget.
+- **Every LangGraph SDK client takes `withGatewaySession` as `onRequest`.** The
+  SDK leaves fetch at the browser's `same-origin` credentials. A client without
+  the hook sends no session cookie to a directly configured Gateway, so its
+  requests return 401 while REST calls through `fetcher.ts` still work.
 - **A stream gap is not the end of a run.** When the server reports a replay gap,
   reload durable state and rejoin. Do not finish the turn and do not cancel the
   backend run.
-- **Do not rejoin a completed run.** Recovery for a reopened chat lists active
-  runs, and that read can be stale. Run IDs that the mounted hook has seen complete
-  stay excluded.
+- **Do not rejoin a completed run.** Recovery's runs read can be stale, so run IDs
+  the mounted hook has seen complete stay excluded. A run no stream follows gets
+  no `onFinish`; poll that read for its end.
 - **Unsupported stream modes fail before the request.** Forwarding part of the
   list, or defaulting to `values`, hides a caller bug.
 - **Stream updates use the SDK `throttle: true` mode.** A numeric delay changes
@@ -35,6 +39,10 @@ pnpm test:e2e                    # Playwright, for anything that depends on a re
   switch.
 - **No timers during render.** Streamed tool updates re-render often. Schedule
   timers in an effect with cleanup.
+- **`onFinish` runs inside the SDK's stream `try`.** A throw from it reports
+  the finished run as a stream error, so `useThreadStream` contains its page
+  listener. Browser APIs such as `new Notification()` can throw even after
+  feature detection, so keep their failures inside the caller.
 - **Queue and Steer.** Release a rejected attempt only after an HTTP 409 with no
   recovered receipt. After an uncertain failure keep its run, request ID and
   draft, because the server may have accepted the input.
@@ -52,6 +60,10 @@ pnpm test:e2e                    # Playwright, for anything that depends on a re
   anchor in `core/messages` and render it once.
 - **Tool failures come from structured status.** Use `core/messages/tool-error.ts`.
   Classifying result text marks normal output as an error.
+- **Tool-call args are model output.** A tool schema can make `description` an
+  object, and a malformed call can carry anything. Read display text with
+  `stringArg` from `core/tools/utils.ts`, because an object rendered as a React
+  child throws and no error boundary keeps it from replacing the page.
 - **Exports read every persisted page.** The loaded window and the compacted
   checkpoint both omit messages.
 

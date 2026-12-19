@@ -1,4 +1,5 @@
 import json
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
@@ -50,3 +51,27 @@ async def test_image_search_reports_when_all_urls_are_unsafe() -> None:
 )
 def test_image_search_rejects_local_result_url_spellings(url: str) -> None:
     assert safe_public_result_url(url) == ""
+
+
+@pytest.mark.asyncio
+async def test_image_search_does_not_read_web_search_domain_filters() -> None:
+    rows = [
+        {
+            "title": "Outside web scope",
+            "image": "https://images.example/outside.jpg",
+            "thumbnail": "https://images.example/outside-thumb.jpg",
+            "url": "https://outside.example/page",
+        }
+    ]
+    configs = {
+        "web_search": SimpleNamespace(model_extra={"include_domains": ["only.example"]}),
+        "image_search": SimpleNamespace(model_extra={"max_results": 1}),
+    }
+    with patch.object(tools, "_search_images", return_value=rows) as search, patch.object(tools, "get_app_config") as config:
+        config.return_value.get_tool_config.side_effect = lambda name: configs[name]
+        result = json.loads(await tools.image_search_tool.ainvoke({"query": "reference", "max_results": 4}))
+
+    config.return_value.get_tool_config.assert_called_once_with("image_search")
+    search.assert_called_once_with(query="reference", max_results=1, size=None, color=None, type_image=None, layout=None, license_image=None)
+    assert result["total_results"] == 1
+    assert result["results"][0]["source_url"] == "https://outside.example/page"

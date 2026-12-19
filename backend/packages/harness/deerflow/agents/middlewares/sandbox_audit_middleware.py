@@ -59,14 +59,22 @@ _STDIN_SCRIPT_FLAGS = r"(?:--?[-\w]*\s+){0,4}"
 # The repetition is bounded to keep the alternation from backtracking on long input.
 _COMMAND_POSITION_PREFIX = r"(?:(?:env|command|builtin|exec|nohup|time|sudo|doas)\s+|\w+=\S*\s+){0,8}"
 
-# Each pattern is compiled once at import time.
+# Each pattern is compiled once at import time. They run on the event loop for
+# every bash call, over commands of up to 10,000 characters. A rule that scans to
+# the end of the command again from every character of a long run (`>>>>`,
+# `rm -rrrr`, repeated `base64 -d`) holds the loop for seconds at that length.
+# The comments on those rules say how each one avoids that.
 _HIGH_RISK_PATTERNS: list[re.Pattern[str]] = [
     # --- original rules (retained) ---
-    re.compile(r"rm\s+-[^\s]*r[^\s]*\s+(/\*?|~/?\*?|/home\b|/root\b)\s*$"),
+    # The flag word is one token that contains an `r`. The lookahead finds the
+    # `r` once instead of trying every split of a long token around one.
+    re.compile(r"rm\s+-(?=\S*r)\S*+\s+(/\*?|~/?\*?|/home\b|/root\b)\s*$"),
     re.compile(r"dd\s+if="),
     re.compile(r"mkfs"),
     re.compile(r"cat\s+/etc/shadow"),
-    re.compile(r">+\s*/etc/"),
+    # A redirect target is tried from the first `>` of a run only; every later
+    # `>` of the run would reach the same target.
+    re.compile(r"(?<!>)>+\s*/etc/"),
     # --- pipe to sh/bash (generalised, replaces old curl|sh rule) ---
     re.compile(r"\|\s*(ba)?sh\b"),
     # --- eval/source execute a substitution regardless of its position. The `.`
@@ -80,12 +88,17 @@ _HIGH_RISK_PATTERNS: list[re.Pattern[str]] = [
     # --- an interpreter's code-string flag is an execution context too ---
     re.compile(rf"\b{_CODE_STRING_INTERPRETERS}\s+{_LEADING_FLAGS}-[cepr]\s+[\"']?{_RISKY_SUBSTITUTION}"),
     re.compile(rf"\b{_CODE_STRING_INTERPRETERS}\s+{_LEADING_FLAGS}<<<\s*[\"']?{_RISKY_SUBSTITUTION}"),
-    # --- base64 decode piped to execution ---
-    re.compile(r"base64\s+.*-d.*\|"),
+    # --- base64 decode piped to execution: `base64`, whitespace, then `-d` and a
+    # later `|` on the line where that whitespace ends. The first `base64` of a
+    # line leaves the most of that line to search, so it is the only one tried
+    # from the line start; the second branch takes a `base64` whose whitespace
+    # crosses a newline. The atomic groups keep the first `-d` and the first `|`
+    # after it, so a failed line is not searched again. ---
+    re.compile(r"(?m)^(?>[^\n]*?base64\s++)(?>.*?-d)(?>.*?\|)|base64[^\S\n]*+\n\s*+(?>.*?-d)(?>.*?\|)"),
     # --- overwrite system binaries ---
-    re.compile(r">+\s*(/usr/bin/|/bin/|/sbin/)"),
+    re.compile(r"(?<!>)>+\s*(/usr/bin/|/bin/|/sbin/)"),
     # --- overwrite shell startup files ---
-    re.compile(r">+\s*~/?\.(bashrc|profile|zshrc|bash_profile)"),
+    re.compile(r"(?<!>)>+\s*~/?\.(bashrc|profile|zshrc|bash_profile)"),
     # --- process environment leakage ---
     re.compile(r"/proc/[^/]+/environ"),
     # --- dynamic linker hijack (one-step escalation) ---

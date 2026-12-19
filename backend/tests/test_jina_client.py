@@ -575,3 +575,29 @@ def test_coerce_timeout(value, default, expected):
 def test_coerce_proxy(value, expected):
     """_coerce_proxy trims strings and treats empty/non-string values as None."""
     assert _coerce_proxy(value) == expected
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("max_chars_cfg", "expected_cap"),
+    [
+        (None, 4096),
+        (6000, 6000),
+        ("6000", 6000),
+        pytest.param("６０００", 6000, id="fullwidth-decimal"),
+        (0, 4096),
+        (True, 4096),
+        pytest.param("²", 4096, id="nondecimal-digit"),
+    ],
+)
+async def test_web_fetch_tool_truncates_to_max_chars_consistently(install_jina_fetch_transport, monkeypatch, max_chars_cfg, expected_cap):
+    """Jina web_fetch shares Crawl4AI's max_chars parsing (including Unicode decimals) and truncation note."""
+    body = "Sentence for cap regression test. " * 260  # > 8000 chars
+    html = f"<html><body><article><p>{body}</p></article></body></html>"
+    monkeypatch.setattr("deerflow.utils.readability._readability_js_available", lambda: False)
+    extras = {} if max_chars_cfg is None else {"max_chars": max_chars_cfg}
+    install_jina_fetch_transport(lambda request: httpx.Response(200, text=html, request=request), **extras)
+
+    message = await web_fetch_tool.ainvoke({"type": "tool_call", "name": "web_fetch", "id": "fetch-cap", "args": {"url": "https://example.com/long"}})
+    assert f"[web_fetch: truncated to the first {expected_cap} of " in message.content
+    assert message.artifact["deerflow_fetch_signals"]["retained_chars"] == expected_cap

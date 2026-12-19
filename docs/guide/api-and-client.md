@@ -8,6 +8,44 @@ Existing-run SSE joins are observation-only on `GET`: supplying
 contract exposes `action` and `wait` only on `POST`; the `GET` operation exposes
 only its path parameters.
 
+## Cancel Actions on a Cancelled Run
+
+Cancel idempotency is scoped to what the request asks for. An
+`action=interrupt` request on any already-cancelled run stays a no-op success
+— including a run whose accepted cancellation was a rollback. A rollback
+retry while that rollback is still finalizing also keeps its acceptance, but
+only while the owning worker can still finish it: once that worker's lease
+has lapsed, a cancelled run is never reclaimed, so the retry returns `409`
+rather than reporting an acceptance nobody can execute. When the serving
+worker can read the durable row and confirm that lease has lapsed, that
+`409` says the accepted rollback's executor is no longer alive; a run
+cancelled without a recorded rollback keeps the distinct "without an
+accepted rollback" detail. A
+`action=rollback` request on a run cancelled without an accepted rollback is
+a different request, not a retry: the pre-run rollback point no longer
+exists, so both `POST /cancel` and the `POST` stream join return `409`
+instead of silently accepting a rollback that would never run.
+
+The success response form depends on whether the serving worker can observe
+the run. On the worker that owns the run, `POST /cancel` returns `202`, or
+`204` with `wait=true` once the worker task has stopped, and the `POST`
+stream join streams the shutdown as SSE. When the request lands on another
+worker and its stream bridge cannot observe the owner's stream, both
+endpoints return an empty `202` instead: the cancellation is accepted, but
+that worker can neither stream the shutdown nor confirm completion, so
+`wait=true` does not block. Read the run record or the thread state to
+observe the outcome in that case.
+
+You can manually restore selected writable fields if you know their pre-run
+values. `POST /api/threads/{thread_id}/state` applies the supplied `values`
+in a new checkpoint. Use `POST /api/threads/{thread_id}/history` for the fields
+it exposes. Older history entries include only limited state, such as the title.
+A manual update to the current head is a partial recovery. Omitted state,
+such as artifact references or extension channels, can still reflect the
+run. The update leaves sandbox files as they are. On delta threads, target
+the current head as described in
+[resume and rollback](../../frontend/src/content/en/harness/checkpoints/resume-and-rollback.mdx).
+
 ## Personal Access Tokens
 
 Non-interactive clients (CI pipelines, scripts, server-to-server integrations)
@@ -84,6 +122,27 @@ The HTTP Gateway exposes `DELETE /api/threads/{thread_id}` to remove a thread's
 files, checkpoints, and metadata. If checkpoint deletion fails, the Gateway
 returns 500 and retains the owner record for retry.
 [Thread cleanup API](../../backend/docs/API.md#thread-cleanup)
+
+User-scoped attachment directories distinguish thread ID casing on every filesystem.
+Lowercase IDs keep their directory name. IDs containing uppercase letters use
+`~` followed by the hex-encoded ID. Clients use the original ID in requests and links.
+
+Stop Gateway workers and sandboxes before upgrading. On startup with a persistent database, the Gateway moves
+directories whose spelling and owner match the thread records. It logs and preserves
+unmatched or shared files under `users/<owner>/threads/.attachment-recovery/` for
+manual recovery. The check uses the source filesystem’s case behavior, so perform
+the upgrade before transferring old data to a volume with different case behavior.
+Restart sandboxes after migration to refresh their mounts.
+
+With `database.backend: memory`, the Gateway skips the upgrade because it has no
+persisted ownership records. To migrate these files offline, or for standalone deployments, run the helpers in `deerflow.persistence.thread_meta.directory_upgrade`
+with writers stopped. Use `upgrade_user_thread_root(data_root, rows)` with all original
+`(thread_id, owner)` pairs for a user data volume. For a provisioner hostPath, including
+`THREADS_HOST_PATH`, use `upgrade_thread_bucket(host_path, thread_ids, user_data_only=True)`
+with all thread IDs on the volume. It moves the sandbox’s `user-data` subtree and records completion
+on that volume so later runs leave new attachments in place. If the hostPath also serves
+as the legacy thread root, run the hostPath upgrade before running
+`migrate_user_isolation.py`. The importer skips that tree once the hostPath upgrade begins.
 
 An embedded `DeerFlowClient(config_path="custom/config.yaml")` keeps the process
 config singleton on that file, even after a working-directory change. Later edits

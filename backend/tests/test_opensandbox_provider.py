@@ -31,15 +31,19 @@ from typing import Any
 import httpx
 import pytest
 from langgraph.runtime import Runtime
+from support.remote_search import RemoteSearchContract, remote_search_env, requires_search_tools
 
 from deerflow.community.opensandbox.provider import OpenSandboxProvider, _import_sdk, _SkillUploadError
 from deerflow.community.opensandbox.sandbox import OpenSandboxSandbox
 from deerflow.config import ExtensionsConfig, SkillsConfig
 from deerflow.config.extensions_config import SkillStateConfig
-from deerflow.config.paths import Paths
-from deerflow.sandbox.exceptions import SandboxCapacityExceededError
+from deerflow.config.paths import Paths, SkillSandboxScope
+from deerflow.sandbox.exceptions import SandboxCapacityExceededError, SandboxRuntimeError
+from deerflow.sandbox.identity import derive_sandbox_scope_token
 from deerflow.sandbox.middleware import SandboxMiddleware
+from deerflow.sandbox.read_failure import ReadFailureText
 from deerflow.sandbox.sandbox_provider import reset_sandbox_provider, set_sandbox_provider
+from deerflow.sandbox.skill_view import SHARED_THREAD_SKILL_VIEW_STATE_KEY
 from deerflow.skills.projection import get_thread_skill_projection_paths
 from deerflow.skills.storage import get_or_new_user_skill_storage
 
@@ -658,11 +662,495 @@ def test_create_forwards_resource_limits_and_requests(monkeypatch: pytest.Monkey
 @pytest.mark.parametrize("name", ["resource", "resource_requests"])
 @pytest.mark.parametrize(
     "value",
-    ["2", ["cpu"], {"cpu": True}, {"cpu": None}, {1: "2"}, {"": "1"}, {" ": "1"}, {"cpu": ""}, {"cpu": "  "}, {"cpu": 0}, {"cpu": -1}, {"cpu": float("nan")}, {"cpu": float("inf")}],
+    [
+        "2",
+        ["cpu"],
+        {"cpu": True},
+        {"cpu": None},
+        {1: "2"},
+        {"": "1"},
+        {" ": "1"},
+        {"cpu": ""},
+        {"cpu": "  "},
+        {"cpu": 0},
+        {"cpu": -1},
+        {"cpu": "0"},
+        {"memory": "0Gi"},
+        {"memory": "-1Gi"},
+        {"cpu": "two"},
+        {"cpu": float("nan")},
+        {"cpu": float("inf")},
+    ],
 )
 def test_provider_rejects_invalid_resources(monkeypatch: pytest.MonkeyPatch, name: str, value: Any) -> None:
     with pytest.raises(ValueError, match=f"sandbox.{name} must map resource names to positive quantities"):
         _install(monkeypatch, config={name: value})
+
+
+def test_create_passes_no_volume_without_thread_workspace(monkeypatch: pytest.MonkeyPatch) -> None:
+    provider, sdk = _install(monkeypatch)
+
+    provider.acquire("thread-1", user_id="user-1")
+
+    assert sdk.create_calls[0]["volumes"] is None
+    provider.shutdown()
+
+
+# ── thread_workspace against the real SDK (offline HTTPX transport) ──────────
+
+
+class _FakeOpenSandboxServer:
+    """OpenSandbox lifecycle + execd API behind ``httpx.MockTransport``.
+
+    Each workspace claim is a directory under ``root`` that outlives every
+    sandbox, like a PVC. Commands run in a real ``sh`` with ``/mnt/user-data``
+    pointed at the mounted claim (or at the sandbox's own directory).
+    """
+
+    def __init__(self, root: Path) -> None:
+        self.root = root
+        self.sandboxes: dict[str, dict[str, Any]] = {}
+        self.requests: list[tuple[str, str]] = []
+        self.create_bodies: list[dict[str, Any]] = []
+        self.commands: list[str] = []
+        # Polls a killed sandbox answers "Stopping" before it is gone (None: never).
+        self.stopping_polls: int | None = 0
+        self.transport = httpx.MockTransport(self._handle)
+        self._count = 0
+
+    def add_running(self, metadata: dict[str, str]) -> str:
+        self._count += 1
+        sandbox_id = f"old-{self._count}"
+        self.sandboxes[sandbox_id] = {"metadata": metadata, "state": "Running", "data": self.root / sandbox_id, "polls": 0}
+        return sandbox_id
+
+    def claim_dir(self, claim: str) -> Path:
+        return self.root / "claims" / claim
+
+    @staticmethod
+    def _sandbox_json(sandbox_id: str, sandbox: dict[str, Any]) -> dict[str, Any]:
+        return {"id": sandbox_id, "status": {"state": sandbox["state"]}, "entrypoint": ["tail"], "createdAt": "2026-11-29T00:00:00Z", "metadata": sandbox["metadata"]}
+
+    def _handle(self, request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        self.requests.append((request.method, path))
+        if request.url.host == "execd.test":
+            return self._execd(request)
+        parts = path.split("/")
+        if request.method == "POST" and path == "/v1/sandboxes":
+            body = json.loads(request.read())
+            self.create_bodies.append(body)
+            self._count += 1
+            sandbox_id = f"sbx-{self._count}"
+            volumes = body.get("volumes") or []
+            data = self.claim_dir(volumes[0]["pvc"]["claimName"]) if volumes else self.root / sandbox_id
+            # deleteOnSandboxTermination applies only to a claim this create makes.
+            owns_claim = bool(volumes) and not data.exists() and volumes[0]["pvc"]["deleteOnSandboxTermination"]
+            data.mkdir(parents=True, exist_ok=True)
+            self.sandboxes[sandbox_id] = {"metadata": body.get("metadata") or {}, "state": "Running", "data": data, "polls": 0, "owns_claim": owns_claim}
+            return httpx.Response(202, json=self._sandbox_json(sandbox_id, self.sandboxes[sandbox_id]))
+        if request.method == "GET" and path == "/v1/sandboxes":
+            wanted = dict(item.split("=", 1) for item in request.url.params.get("metadata", "").split("&") if item)
+            items = [self._sandbox_json(key, value) for key, value in self.sandboxes.items() if all(value["metadata"].get(k) == v for k, v in wanted.items())]
+            return httpx.Response(200, json={"items": items, "pagination": {"page": 1, "pageSize": 50, "totalItems": len(items), "totalPages": 1, "hasNextPage": False}})
+        if len(parts) >= 4 and parts[4:5] == ["endpoints"]:
+            return httpx.Response(200, json={"endpoint": "execd.test", "headers": {"x-test-sandbox": parts[3]}})
+        sandbox_id = parts[3] if len(parts) > 3 else ""
+        sandbox = self.sandboxes.get(sandbox_id)
+        if sandbox is None:
+            return httpx.Response(404, json={"code": "NOT_FOUND", "message": "sandbox not found"})
+        if request.method == "POST" and parts[4:] == ["renew-expiration"]:
+            return httpx.Response(200, json={"expiresAt": "2026-11-30T00:00:00Z"})
+        if request.method == "DELETE":
+            if sandbox.get("owns_claim"):
+                shutil.rmtree(sandbox["data"])
+            sandbox["state"] = "Stopping"
+            if self.stopping_polls == 0:
+                del self.sandboxes[sandbox_id]
+            return httpx.Response(204)
+        if request.method == "GET" and len(parts) == 4:
+            if sandbox["state"] == "Stopping" and self.stopping_polls is not None:
+                sandbox["polls"] += 1
+                if sandbox["polls"] > self.stopping_polls:
+                    del self.sandboxes[sandbox_id]
+                    return httpx.Response(404, json={"code": "NOT_FOUND", "message": "sandbox not found"})
+            return httpx.Response(200, json=self._sandbox_json(sandbox_id, sandbox))
+        return httpx.Response(404, json={"code": "UNEXPECTED", "message": f"{request.method} {path}"})
+
+    def _execd(self, request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/ping":
+            return httpx.Response(200)
+        sandbox = self.sandboxes[request.headers["x-test-sandbox"]]
+        if request.url.path != "/command":
+            return httpx.Response(404, json={"code": "UNEXPECTED", "message": request.url.path})
+        command = json.loads(request.read())["command"]
+        self.commands.append(command)
+        completed = subprocess.run(["sh", "-c", command.replace("/mnt/user-data", str(sandbox["data"]))], capture_output=True, text=True, timeout=30)
+        events = [{"type": "stdout", "text": completed.stdout, "timestamp": 1}] if completed.stdout else []
+        if completed.returncode == 0:
+            events.append({"type": "execution_complete", "timestamp": 2})
+        else:
+            events.append({"type": "error", "timestamp": 2, "error": {"ename": "CommandExecError", "evalue": str(completed.returncode), "traceback": []}})
+        body = "".join(f"data: {json.dumps(event)}\n\n" for event in events)
+        return httpx.Response(200, headers={"content-type": "text/event-stream"}, content=body.encode())
+
+
+@pytest.fixture
+def opensandbox_server(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
+    """Run the provider on the real SDK against ``_FakeOpenSandboxServer``."""
+    pytest.importorskip("opensandbox")
+    if shutil.which("sh") is None:
+        pytest.skip("POSIX sh required for the fake execd")
+    from functools import partial
+
+    from opensandbox.config.connection_sync import ConnectionConfigSync
+    from opensandbox.models.execd import RunCommandOpts
+    from opensandbox.sync import SandboxSync
+
+    server = _FakeOpenSandboxServer(tmp_path / "server")
+    paths = Paths(base_dir=tmp_path / "gateway")
+    monkeypatch.setattr("deerflow.config.paths.get_paths", lambda: paths)
+    monkeypatch.setattr("deerflow.community.opensandbox.provider._HANDOFF_POLL_SECONDS", 0)
+    monkeypatch.setattr(OpenSandboxProvider, "_prepare_new_skill_view", lambda *a, **kw: None)
+    monkeypatch.setattr(
+        "deerflow.community.opensandbox.provider._import_sdk",
+        lambda: (SandboxSync, partial(ConnectionConfigSync, transport=server.transport), RunCommandOpts),
+    )
+    providers: list[OpenSandboxProvider] = []
+
+    def make(config: dict[str, Any] | None = None) -> OpenSandboxProvider:
+        settings = {"domain": "opensandbox.test", "protocol": "http", "ready_timeout": 5, **(config or {})}
+        monkeypatch.setattr("deerflow.community.opensandbox.provider.get_app_config", lambda: _stub_config(settings))
+        provider = OpenSandboxProvider()
+        providers.append(provider)
+        return provider
+
+    yield types.SimpleNamespace(server=server, paths=paths, make=make)
+    for provider in providers:
+        provider.shutdown()
+
+
+def _claim(user_id: str, thread_id: str, prefix: str = "deerflow-ws-") -> str:
+    return prefix + derive_sandbox_scope_token(user_id=user_id, thread_id=thread_id)
+
+
+def test_thread_workspace_create_request_mounts_a_claim_per_user_and_thread(opensandbox_server) -> None:
+    provider = opensandbox_server.make({"thread_workspace": {"size": " 2Gi "}})
+
+    provider.acquire("thread-1", user_id="user-1")
+    provider.acquire("thread-1", user_id="user-2")
+    provider.acquire(None)
+
+    first, second, unscoped = opensandbox_server.server.create_bodies
+    assert first["volumes"] == [
+        {
+            "name": "user-data",
+            "pvc": {"claimName": _claim("user-1", "thread-1"), "createIfNotExists": True, "deleteOnSandboxTermination": False, "storageClass": None, "storage": "2Gi", "accessModes": ["ReadWriteOnce"]},
+            "mountPath": "/mnt/user-data",
+            "readOnly": False,
+        }
+    ]
+    assert first["metadata"]["deer_flow_workspace"] == _claim("user-1", "thread-1")
+    # Another user's thread with the same id never shares the claim.
+    assert second["volumes"][0]["pvc"]["claimName"] == _claim("user-2", "thread-1")
+    # A sandbox without a thread keeps no workspace.
+    assert "volumes" not in unscoped and "deer_flow_workspace" not in unscoped["metadata"]
+
+
+def test_thread_workspace_create_request_honors_storage_class_and_claim_prefix(opensandbox_server) -> None:
+    provider = opensandbox_server.make({"thread_workspace": {"size": "5Gi", "storage_class": "fast", "claim_prefix": "dfws-"}})
+
+    provider.acquire("thread-1", user_id="user-1")
+
+    pvc = opensandbox_server.server.create_bodies[0]["volumes"][0]["pvc"]
+    assert (pvc["claimName"], pvc["storage"], pvc["storageClass"]) == (_claim("user-1", "thread-1", "dfws-"), "5Gi", "fast")
+
+
+def test_thread_workspace_create_request_has_no_volume_when_off(opensandbox_server) -> None:
+    provider = opensandbox_server.make()
+
+    provider.acquire("thread-1", user_id="user-1")
+
+    body = opensandbox_server.server.create_bodies[0]
+    assert "volumes" not in body and "deer_flow_workspace" not in body["metadata"]
+    assert ("GET", "/v1/sandboxes") not in opensandbox_server.server.requests
+
+
+def test_thread_workspace_hands_off_the_claim_from_an_earlier_process(opensandbox_server) -> None:
+    server = opensandbox_server.server
+    claim = _claim("user-1", "thread-1")
+    stale = server.add_running({"deer_flow_workspace": claim})
+    other = server.add_running({"deer_flow_workspace": _claim("user-2", "thread-1")})
+    server.stopping_polls = 2
+    provider = opensandbox_server.make({"thread_workspace": {"size": "2Gi"}})
+
+    provider.acquire("thread-1", user_id="user-1")
+
+    kill = server.requests.index(("DELETE", f"/v1/sandboxes/{stale}"))
+    gone = max(i for i, request in enumerate(server.requests) if request == ("GET", f"/v1/sandboxes/{stale}"))
+    create = server.requests.index(("POST", "/v1/sandboxes"))
+    assert kill < gone < create
+    assert stale not in server.sandboxes
+    # A sandbox holding another scope's claim is left alone.
+    assert server.sandboxes[other]["state"] == "Running"
+
+
+def test_thread_workspace_does_not_create_beside_a_claim_that_stays_held(opensandbox_server) -> None:
+    server = opensandbox_server.server
+    server.add_running({"deer_flow_workspace": _claim("user-1", "thread-1")})
+    server.stopping_polls = None
+    provider = opensandbox_server.make({"thread_workspace": {"size": "2Gi"}, "ready_timeout": 0.05})
+
+    with pytest.raises(RuntimeError, match="still hold workspace claim"):
+        provider.acquire("thread-1", user_id="user-1")
+
+    assert server.create_bodies == []
+
+
+def test_deleted_upload_stays_deleted_after_the_sandbox_is_recreated(opensandbox_server) -> None:
+    server = opensandbox_server.server
+    gateway_uploads = opensandbox_server.paths.sandbox_uploads_dir("thread-1", user_id="user-1")
+    gateway_uploads.mkdir(parents=True)
+    claim = server.claim_dir(_claim("user-1", "thread-1"))
+    (claim / "uploads").mkdir(parents=True)
+    (claim / "workspace").mkdir()
+    for name in ("live.txt", "later.txt", "kept file.txt", "-dash.txt"):
+        (gateway_uploads / name).write_text(name)
+        (claim / "uploads" / name).write_text(name)
+    (claim / "workspace" / "notes.md").write_text("agent work")
+    provider = opensandbox_server.make({"thread_workspace": {"size": "2Gi"}})
+    provider.acquire("thread-1", user_id="user-1")
+
+    # Deleted while a sandbox is live: its copy goes at once.
+    (gateway_uploads / "live.txt").unlink()
+    provider.delete_thread_upload("thread-1", "live.txt", user_id="user-1")
+    assert not (claim / "uploads" / "live.txt").exists()
+
+    # Deleted while no sandbox runs: the next sandbox drops the claim's copy.
+    provider.shutdown()
+    (gateway_uploads / "later.txt").unlink()
+    restarted = opensandbox_server.make({"thread_workspace": {"size": "2Gi"}})
+    restarted.delete_thread_upload("thread-1", "later.txt", user_id="user-1")
+    restarted.acquire("thread-1", user_id="user-1")
+
+    assert sorted(entry.name for entry in (claim / "uploads").iterdir()) == ["-dash.txt", "kept file.txt"]
+    assert (claim / "workspace" / "notes.md").read_text() == "agent work"
+    # Applied deletions are not replayed on later sandboxes.
+    assert list(restarted._upload_deletions_dir("thread-1", "user-1").iterdir()) == []
+
+
+def test_fresh_gateway_uploads_dir_keeps_retained_uploads(opensandbox_server) -> None:
+    # The Gateway's thread data was lost or restored while the claim survived.
+    claim = opensandbox_server.server.claim_dir(_claim("user-1", "thread-1"))
+    (claim / "uploads").mkdir(parents=True)
+    (claim / "uploads" / "report.pdf").write_text("pdf")
+    opensandbox_server.paths.sandbox_uploads_dir("thread-1", user_id="user-1").mkdir(parents=True)
+    provider = opensandbox_server.make({"thread_workspace": {"size": "2Gi"}})
+
+    provider.acquire("thread-1", user_id="user-1")
+
+    assert (claim / "uploads" / "report.pdf").read_text() == "pdf"
+
+
+def test_upload_deleted_then_uploaded_again_stays(opensandbox_server) -> None:
+    gateway_uploads = opensandbox_server.paths.sandbox_uploads_dir("thread-1", user_id="user-1")
+    gateway_uploads.mkdir(parents=True)
+    claim = opensandbox_server.server.claim_dir(_claim("user-1", "thread-1"))
+    (claim / "uploads").mkdir(parents=True)
+    (claim / "uploads" / "data.csv").write_text("new")
+    provider = opensandbox_server.make({"thread_workspace": {"size": "2Gi"}})
+    provider.delete_thread_upload("thread-1", "data.csv", user_id="user-1")
+    (gateway_uploads / "data.csv").write_text("new")
+
+    provider.acquire("thread-1", user_id="user-1")
+
+    assert (claim / "uploads" / "data.csv").read_text() == "new"
+    assert list(provider._upload_deletions_dir("thread-1", "user-1").iterdir()) == []
+
+
+def test_upload_deletion_waits_for_an_in_flight_acquire(opensandbox_server, monkeypatch: pytest.MonkeyPatch) -> None:
+    gateway_uploads = opensandbox_server.paths.sandbox_uploads_dir("thread-1", user_id="user-1")
+    gateway_uploads.mkdir(parents=True)
+    (gateway_uploads / "old.txt").write_text("old")
+    claim = opensandbox_server.server.claim_dir(_claim("user-1", "thread-1"))
+    (claim / "uploads").mkdir(parents=True)
+    (claim / "uploads" / "old.txt").write_text("old")
+    provider = opensandbox_server.make({"thread_workspace": {"size": "2Gi"}})
+    preparing, resume = threading.Event(), threading.Event()
+
+    def slow_skill_view(*args, **kwargs) -> None:
+        preparing.set()
+        assert resume.wait(5)
+
+    monkeypatch.setattr(OpenSandboxProvider, "_prepare_new_skill_view", slow_skill_view)
+    acquiring = threading.Thread(target=provider.acquire, args=("thread-1",), kwargs={"user_id": "user-1"})
+    acquiring.start()
+    assert preparing.wait(5)
+    # The new remote has reconciled the claim but is not published yet.
+    (gateway_uploads / "old.txt").unlink()
+    deleting = threading.Thread(target=provider.delete_thread_upload, args=("thread-1", "old.txt"), kwargs={"user_id": "user-1"})
+    deleting.start()
+    deleting.join(0.2)
+    assert deleting.is_alive()
+
+    resume.set()
+    acquiring.join(5)
+    deleting.join(5)
+
+    assert not deleting.is_alive()
+    assert not (claim / "uploads" / "old.txt").exists()
+
+
+def test_failed_live_upload_deletion_retires_the_remote(opensandbox_server, monkeypatch: pytest.MonkeyPatch) -> None:
+    server = opensandbox_server.server
+    gateway_uploads = opensandbox_server.paths.sandbox_uploads_dir("thread-1", user_id="user-1")
+    gateway_uploads.mkdir(parents=True)
+    claim = server.claim_dir(_claim("user-1", "thread-1"))
+    (claim / "uploads").mkdir(parents=True)
+    (claim / "uploads" / "secret.txt").write_text("x")
+    provider = opensandbox_server.make({"thread_workspace": {"size": "2Gi"}})
+    sandbox_id = provider.acquire("thread-1", user_id="user-1")
+    provider.release(sandbox_id)
+    real_run_strict = OpenSandboxProvider._run_strict
+
+    def failing_rm(sandbox, command: str, *, failure: str) -> None:
+        if command.startswith("rm "):
+            raise RuntimeError(failure)
+        real_run_strict(sandbox, command, failure=failure)
+
+    monkeypatch.setattr(OpenSandboxProvider, "_run_strict", staticmethod(failing_rm))
+
+    provider.delete_thread_upload("thread-1", "secret.txt", user_id="user-1")
+
+    # The warm remote that still holds the copy is never reused.
+    assert provider._warm_pool == {} and provider._sandboxes == {} and server.sandboxes == {}
+    assert provider._retiring == {}
+    provider.acquire("thread-1", user_id="user-1")
+    assert len(server.create_bodies) == 2
+    assert not (claim / "uploads" / "secret.txt").exists()
+
+
+@pytest.mark.parametrize("destroy_fails", [False, True])
+def test_thread_deletion_keeps_the_slot_counted_until_the_remote_is_gone(opensandbox_server, monkeypatch: pytest.MonkeyPatch, destroy_fails: bool) -> None:
+    provider = opensandbox_server.make({"thread_workspace": {"size": "2Gi"}, "replicas": 1, "overflow_policy": "reject", "sandbox_timeout": 3600})
+    provider.acquire("thread-1", user_id="user-1")
+    real_run_strict = OpenSandboxProvider._run_strict
+    blocked: list[Exception] = []
+
+    def cleanup_while_another_thread_acquires(sandbox, command: str, *, failure: str) -> None:
+        with pytest.raises(SandboxCapacityExceededError) as caught:
+            provider.acquire("thread-2", user_id="user-1")
+        blocked.append(caught.value)
+        real_run_strict(sandbox, command, failure=failure)
+
+    monkeypatch.setattr(OpenSandboxProvider, "_run_strict", staticmethod(cleanup_while_another_thread_acquires))
+    if destroy_fails:
+        monkeypatch.setattr(OpenSandboxSandbox, "destroy", lambda self: (_ for _ in ()).throw(RuntimeError("server unavailable")))
+
+    provider.delete_thread_storage("thread-1", user_id="user-1")
+
+    assert len(blocked) == 1
+    assert provider._sandboxes == {} and provider._warm_pool == {} and provider._reserved_creates == set()
+    # A remote whose deletion is unconfirmed keeps its slot until its lifetime ends.
+    assert len(provider._retiring) == (1 if destroy_fails else 0)
+
+
+def test_reused_workspace_keeps_uploads_without_a_gateway_uploads_dir(opensandbox_server) -> None:
+    claim = opensandbox_server.server.claim_dir(_claim("user-1", "thread-1"))
+    (claim / "uploads").mkdir(parents=True)
+    (claim / "uploads" / "report.pdf").write_text("pdf")
+    provider = opensandbox_server.make({"thread_workspace": {"size": "2Gi"}})
+
+    provider.acquire("thread-1", user_id="user-1")
+
+    assert (claim / "uploads" / "report.pdf").exists()
+
+
+def test_thread_deletion_empties_the_claim_and_destroys_its_sandbox(opensandbox_server) -> None:
+    server = opensandbox_server.server
+    claim = server.claim_dir(_claim("user-1", "thread-1"))
+    (claim / "workspace" / "deep").mkdir(parents=True)
+    (claim / "workspace" / "deep" / "data.csv").write_text("rows")
+    (claim / ".hidden").write_text("x")
+    provider = opensandbox_server.make({"thread_workspace": {"size": "2Gi"}})
+
+    provider.delete_thread_storage("thread-1", user_id="user-1")
+
+    # The existing claim is emptied and kept for the operator's retention job.
+    assert list(claim.iterdir()) == []
+    assert server.create_bodies[0]["volumes"][0]["pvc"]["deleteOnSandboxTermination"] is True
+    assert server.sandboxes == {}
+    assert provider._sandboxes == {} and provider._thread_sandboxes == {} and provider._warm_pool == {}
+    assert provider._reserved_creates == set()
+
+
+def test_thread_deletion_leaves_no_claim_for_a_thread_that_never_had_one(opensandbox_server) -> None:
+    server = opensandbox_server.server
+    provider = opensandbox_server.make({"thread_workspace": {"size": "2Gi"}})
+
+    provider.delete_thread_storage("thread-1", user_id="user-1")
+
+    assert not server.claim_dir(_claim("user-1", "thread-1")).exists()
+    assert server.sandboxes == {}
+
+
+@pytest.mark.parametrize("released", [False, True])
+def test_thread_deletion_uses_the_live_sandbox(opensandbox_server, released: bool) -> None:
+    server = opensandbox_server.server
+    provider = opensandbox_server.make({"thread_workspace": {"size": "2Gi"}})
+    sandbox_id = provider.acquire("thread-1", user_id="user-1")
+    claim = server.claim_dir(_claim("user-1", "thread-1"))
+    (claim / "workspace" / "out.txt").write_text("result")
+    if released:
+        provider.release(sandbox_id)
+
+    provider.delete_thread_storage("thread-1", user_id="user-1")
+
+    assert len(server.create_bodies) == 1
+    assert list(claim.iterdir()) == []
+    assert server.sandboxes == {}
+    assert provider._sandboxes == {} and provider._thread_sandboxes == {} and provider._warm_pool == {}
+
+
+def test_thread_deletion_without_workspace_starts_no_sandbox(opensandbox_server) -> None:
+    provider = opensandbox_server.make()
+
+    provider.delete_thread_storage("thread-1", user_id="user-1")
+
+    assert opensandbox_server.server.requests == []
+
+
+@pytest.mark.parametrize("filename", ["", ".", "..", "a/b"])
+def test_delete_thread_upload_rejects_paths(monkeypatch: pytest.MonkeyPatch, filename: str) -> None:
+    provider, _ = _install(monkeypatch)
+
+    with pytest.raises(ValueError, match="Invalid upload filename"):
+        provider.delete_thread_upload("thread-1", filename, user_id="user-1")
+    provider.shutdown()
+
+
+@pytest.mark.parametrize(
+    ("value", "message"),
+    [
+        ("2Gi", "must be a mapping"),
+        ({}, "size must be a positive quantity"),
+        ({"size": " "}, "size must be a positive quantity"),
+        ({"size": 0}, "size must be a positive quantity"),
+        ({"size": "0"}, "size must be a positive quantity"),
+        ({"size": "0Gi"}, "size must be a positive quantity"),
+        ({"size": "-1Gi"}, "size must be a positive quantity"),
+        ({"size": "2 Gi"}, "size must be a positive quantity"),
+        ({"size": "lots"}, "size must be a positive quantity"),
+        ({"size": "2Gi", "storage_class": 1}, "storage_class must be a string"),
+        ({"size": "2Gi", "claim_prefix": "WS-"}, "claim_prefix must start with a lowercase letter"),
+        ({"size": "2Gi", "claim_prefix": "-ws"}, "claim_prefix must start with a lowercase letter"),
+        ({"size": "2Gi", "claim_prefix": "w" * 42}, "claim_prefix must start with a lowercase letter"),
+        ({"size": "2Gi", "mount_path": "/data"}, "unknown keys: mount_path"),
+    ],
+)
+def test_provider_rejects_invalid_thread_workspace(monkeypatch: pytest.MonkeyPatch, value: Any, message: str) -> None:
+    with pytest.raises(ValueError, match=f"sandbox.thread_workspace.*{message}"):
+        _install(monkeypatch, config={"thread_workspace": value})
 
 
 @pytest.mark.parametrize("value", ["true", "false", 1, 0])
@@ -776,6 +1264,61 @@ def test_release_and_same_scope_warm_reclaim(monkeypatch: pytest.MonkeyPatch) ->
     provider.shutdown()
 
 
+def test_scoped_thread_metadata_is_a_valid_label(monkeypatch):
+    provider, sdk = _install(monkeypatch)
+    try:
+        first = SkillSandboxScope("thread-1", {"skill-a"})
+        second = SkillSandboxScope("thread-1", {"skill-b"})
+        assert provider.acquire(first, user_id="user-1") != provider.acquire(second, user_id="user-1")
+        labels = [call["metadata"]["deer_flow_thread"] for call in sdk.create_calls]
+        assert len(set(labels)) == 2
+        assert all(re.fullmatch(r"[a-z0-9][a-z0-9_.-]{0,61}[a-z0-9]", label) for label in labels)
+    finally:
+        provider.shutdown()
+
+
+@pytest.mark.anyio
+async def test_deferred_skill_view_rejects_unshared_workspace_before_acquiring(monkeypatch):
+    from deerflow.sandbox import tools
+
+    provider, sdk = _install(monkeypatch)
+    set_sandbox_provider(provider)
+    try:
+        lead_runtime = Runtime(context={"thread_id": "thread-1", "user_id": "user-1"})
+        lead_middleware = SandboxMiddleware(available_skills=None)
+        await lead_middleware.abefore_agent({}, lead_runtime)
+        lead_state: dict[str, Any] = {}
+        lead_tool_runtime = types.SimpleNamespace(context=lead_runtime.context, state=lead_state, config={})
+        async with tools.sandbox_authorization_scope_async(lead_tool_runtime):
+            lead_sandbox = await tools.ensure_sandbox_initialized_async(lead_tool_runtime)
+            lead_sandbox.write_file("/mnt/user-data/workspace/handoff.txt", "handoff payload")
+
+        shared_child_runtime = Runtime(context={"thread_id": "thread-1", "user_id": "user-1", "is_subagent": True})
+        shared_child_mw = SandboxMiddleware(owns_agent_skill_projection=False)
+        await shared_child_mw.abefore_agent(dict(lead_state), shared_child_runtime)
+        shared_child_tool_runtime = types.SimpleNamespace(context=shared_child_runtime.context, state=dict(lead_state), config={})
+        async with tools.sandbox_authorization_scope_async(shared_child_tool_runtime):
+            shared_child_sandbox = await tools.ensure_sandbox_initialized_async(shared_child_tool_runtime)
+            assert shared_child_sandbox.read_file("/mnt/user-data/workspace/handoff.txt") == "handoff payload"
+        assert len(sdk.create_calls) == 1
+
+        runtime = Runtime(context={"thread_id": "thread-1", "user_id": "user-1", "is_subagent": True})
+        middleware = SandboxMiddleware(available_skills={"specialist"}, owns_agent_skill_projection=False, isolate_skill_files=True)
+        state_update = await middleware.abefore_agent(dict(lead_state), runtime)
+        tool_state = {**lead_state, **(state_update or {})}
+        tool_runtime = types.SimpleNamespace(context=runtime.context, state=tool_state, config={})
+        async with tools.sandbox_authorization_scope_async(tool_runtime):
+            with pytest.raises(SandboxRuntimeError, match="cannot share the thread workspace") as error:
+                await tools.ensure_sandbox_initialized_async(tool_runtime)
+        assert "using the default shared skill catalog, configure an explicit matching skills list" in str(error.value)
+        assert "For request-scoped skill storage or separate skill views, use a provider with shared thread storage." in str(error.value)
+        assert "sandbox_id" not in runtime.context
+        assert len(sdk.create_calls) == 1
+    finally:
+        reset_sandbox_provider()
+        provider.shutdown()
+
+
 @pytest.fixture
 def opensandbox_skill_view(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
     shell = shutil.which("sh")
@@ -836,10 +1379,241 @@ def opensandbox_skill_view(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
     finally:
         reset_sandbox_provider()
         provider.shutdown()
+        _make_tree_writable(remote_roots)
+
+
+def _make_tree_writable(root: Path) -> None:
+    if not root.exists():
+        return
+    for dirpath, _dirnames, filenames in os.walk(root):
+        try:
+            os.chmod(dirpath, os.stat(dirpath).st_mode | 0o200)
+        except OSError:
+            pass
+        for fname in filenames:
+            target = Path(dirpath) / fname
+            if not target.is_symlink():
+                try:
+                    os.chmod(target, target.stat().st_mode | 0o200)
+                except OSError:
+                    pass
 
 
 def _remote_skills(remote):
     return {item.parent.name for item in remote.skill_root.rglob("SKILL.md")}
+
+
+def test_opensandbox_vouches_only_for_the_thread_view_its_remote_holds(opensandbox_skill_view):
+    from deerflow.skills.projection import read_published_thread_skill_view
+
+    env = opensandbox_skill_view
+    env.skill("alpha")
+    env.skill("beta")
+    storage = get_or_new_user_skill_storage("alice", app_config=env.config)
+    paths = get_thread_skill_projection_paths(storage, "thread")
+
+    def prepare(allowlist):
+        runtime = Runtime(context={"thread_id": "thread", "user_id": "alice"})
+        SandboxMiddleware(lazy_init=True, available_skills=allowlist).before_agent({}, runtime)
+        return read_published_thread_skill_view(paths, allowlist)[1].view_signature
+
+    def preserves(signature):
+        return env.provider.can_preserve_skill_view("thread", user_id="alice", view_signature=signature)
+
+    alpha = prepare({"alpha"})
+    # No remote yet: the next acquire installs the host view.
+    assert preserves(alpha)
+    sandbox_id = env.provider.acquire("thread", user_id="alice")
+    remote = env.sdk.remotes[0]
+    assert _remote_skills(remote) == {"alpha"}
+    assert env.provider.get(sandbox_id).skill_view_signature == alpha
+    assert preserves(alpha)
+    assert not preserves("0" * 64)
+
+    # Another run syncs a different view into the active remote.
+    both = prepare({"alpha", "beta"})
+    assert _remote_skills(remote) == {"alpha", "beta"}
+    assert not preserves(alpha)
+    assert preserves(both)
+
+    # A parked remote is given the host view again when it is reclaimed.
+    env.provider.release(sandbox_id)
+    assert preserves(both)
+    assert env.provider.acquire("thread", user_id="alice") == sandbox_id
+    assert env.sdk.remotes == [remote]
+    assert _remote_skills(remote) == {"alpha", "beta"}
+    assert env.provider.get(sandbox_id).skill_view_signature == both
+
+
+def test_opensandbox_vouches_for_a_sync_that_has_not_captured_yet(opensandbox_skill_view, monkeypatch):
+    from deerflow.skills.projection import ensure_thread_skill_projection, read_published_thread_skill_view
+
+    env = opensandbox_skill_view
+    env.skill("alpha")
+    env.skill("beta")
+    storage = get_or_new_user_skill_storage("alice", app_config=env.config)
+    paths = get_thread_skill_projection_paths(storage, "thread")
+
+    def prepare(allowlist):
+        runtime = Runtime(context={"thread_id": "thread", "user_id": "alice"})
+        SandboxMiddleware(lazy_init=True, available_skills=allowlist).before_agent({}, runtime)
+        return read_published_thread_skill_view(paths, allowlist)[1].view_signature
+
+    def preserves(signature):
+        return env.provider.can_preserve_skill_view("thread", user_id="alice", view_signature=signature)
+
+    prepare({"alpha"})
+    sandbox_id = env.provider.acquire("thread", user_id="alice")
+    # The host view the next sync will install.
+    ensure_thread_skill_projection(storage, "thread", {"alpha", "beta"})
+    current = read_published_thread_skill_view(paths, {"alpha", "beta"})[1].view_signature
+    upload = env.provider._upload_skill_projection
+    seen = []
+
+    def ask_then_upload(*args, **kwargs):
+        # A lead turn re-syncs the active remote; a pin taken before this
+        # upload captures under the projection lock gets that view anyway.
+        seen.append((env.provider.get(sandbox_id).skill_view_signature, preserves(current)))
+        return upload(*args, **kwargs)
+
+    monkeypatch.setattr(env.provider, "_upload_skill_projection", ask_then_upload)
+    assert prepare({"alpha", "beta"}) == current
+
+    assert seen == [(None, True)]
+    assert env.provider.get(sandbox_id).skill_view_signature == current
+    assert env.provider._installing_skill_views == {}
+
+
+def test_opensandbox_vouches_for_a_new_remote_by_its_capture_until_registered(opensandbox_skill_view, monkeypatch):
+    from deerflow.skills.projection import ensure_thread_skill_projection, read_published_thread_skill_view
+
+    env = opensandbox_skill_view
+    env.skill("alpha")
+    env.skill("beta")
+    storage = get_or_new_user_skill_storage("alice", app_config=env.config)
+    paths = get_thread_skill_projection_paths(storage, "thread")
+    runtime = Runtime(context={"thread_id": "thread", "user_id": "alice"})
+    SandboxMiddleware(lazy_init=True, available_skills={"alpha"}).before_agent({}, runtime)
+    alpha = read_published_thread_skill_view(paths, {"alpha"})[1].view_signature
+
+    def preserves(signature):
+        return env.provider.can_preserve_skill_view("thread", user_id="alice", view_signature=signature)
+
+    prepare_view = env.provider._prepare_new_skill_view
+    seen = []
+
+    def install_then_rebuild_the_host_view(sandbox, **kwargs):
+        prepare_view(sandbox, **kwargs)
+        # Installed, not yet registered; the host view changes meanwhile.
+        ensure_thread_skill_projection(storage, "thread", {"alpha", "beta"})
+        both = read_published_thread_skill_view(paths, {"alpha", "beta"})[1].view_signature
+        seen.append((preserves(alpha), preserves(both)))
+
+    monkeypatch.setattr(env.provider, "_prepare_new_skill_view", install_then_rebuild_the_host_view)
+    sandbox_id = env.provider.acquire("thread", user_id="alice")
+
+    assert seen == [(True, False)]
+    assert _remote_skills(env.sdk.remotes[0]) == {"alpha"}
+    assert env.provider.get(sandbox_id).skill_view_signature == alpha
+    assert env.provider._installing_skill_views == {}
+
+
+def test_opensandbox_remote_keeps_a_pinned_view_until_the_pin_is_released(opensandbox_skill_view):
+    from deerflow.sandbox.exceptions import SandboxRuntimeError
+    from deerflow.skills.projection import pin_thread_skill_view, read_published_thread_skill_view
+
+    env = opensandbox_skill_view
+    env.skill("alpha")
+    beta = env.skill("beta")
+    storage = get_or_new_user_skill_storage("alice", app_config=env.config)
+    paths = get_thread_skill_projection_paths(storage, "thread")
+
+    def lead_run(allowlist):
+        runtime = Runtime(context={"thread_id": "thread", "user_id": "alice"})
+        SandboxMiddleware(lazy_init=True, available_skills=allowlist).before_agent({}, runtime)
+        return read_published_thread_skill_view(paths, allowlist)[1]
+
+    revision = lead_run({"alpha"})
+    pin = pin_thread_skill_view(
+        storage,
+        "thread",
+        revision,
+        skills=("alpha",),
+        owner="item-1:worker",
+        holder="batch b-1",
+        ttl_seconds=60,
+        preserves=lambda signature: env.provider.can_preserve_skill_view("thread", user_id="alice", view_signature=signature),
+    )
+    assert pin is not None
+
+    # The batch item's acquire installs the pinned view on a new remote.
+    sandbox_id = env.provider.acquire("thread", user_id="alice")
+    remote = env.sdk.remotes[0]
+    assert _remote_skills(remote) == {"alpha"}
+    assert env.provider.get(sandbox_id).skill_view_signature == revision.view_signature
+
+    # A lead run of another skill view fails and leaves the remote alone; one
+    # of the same view keeps working after an unrelated skill changed.
+    with pytest.raises(SandboxRuntimeError, match="batch b-1"):
+        lead_run({"alpha", "beta"})
+    (beta / "SKILL.md").write_text("---\nname: beta\ndescription: Edited\n---\n\nbeta v2\n", encoding="utf-8")
+    assert lead_run({"alpha"}) == revision
+    assert _remote_skills(remote) == {"alpha"}
+    assert env.provider.get(sandbox_id).skill_view_signature == revision.view_signature
+    assert pin.refresh() is True
+
+    pin.release()
+    both = lead_run({"alpha", "beta"})
+    assert _remote_skills(remote) == {"alpha", "beta"}
+    assert env.provider.get(sandbox_id).skill_view_signature == both.view_signature
+
+
+def test_opensandbox_vouches_for_an_install_in_flight_by_what_it_captured(opensandbox_skill_view, monkeypatch):
+    from deerflow.skills.projection import read_published_thread_skill_view
+
+    env = opensandbox_skill_view
+    env.skill("alpha")
+    env.skill("beta")
+    storage = get_or_new_user_skill_storage("alice", app_config=env.config)
+    paths = get_thread_skill_projection_paths(storage, "thread")
+
+    def prepare(allowlist):
+        runtime = Runtime(context={"thread_id": "thread", "user_id": "alice"})
+        SandboxMiddleware(lazy_init=True, available_skills=allowlist).before_agent({}, runtime)
+        return read_published_thread_skill_view(paths, allowlist)[1].view_signature
+
+    def preserves(signature):
+        return env.provider.can_preserve_skill_view("thread", user_id="alice", view_signature=signature)
+
+    alpha = prepare({"alpha"})
+    sandbox_id = env.provider.acquire("thread", user_id="alice")
+    sandbox = env.provider.get(sandbox_id)
+    upload = env.provider._upload_skill_projection
+    seen = []
+    failing = False
+
+    def upload_and_ask(*args, **kwargs):
+        captured = upload(*args, **kwargs)
+        # Captured, not yet moved in place; the scope's serializer is held.
+        assert env.provider._acquire_serializer.has_pending(sandbox_id)
+        seen.append((preserves(captured), preserves(alpha)))
+        if failing:
+            raise OSError("upload interrupted")
+        return captured
+
+    monkeypatch.setattr(env.provider, "_upload_skill_projection", upload_and_ask)
+    both = prepare({"alpha", "beta"})
+    assert seen == [(True, False)]
+    assert sandbox.skill_view_signature == both
+    assert env.provider._installing_skill_views == {}
+
+    # A failed install vouches for nothing, and leaves no capture behind.
+    failing = True
+    with pytest.raises(RuntimeError, match="synchronize"):
+        prepare({"alpha"})
+    assert seen[-1] == (True, True)
+    assert sandbox.skill_view_signature is None
+    assert env.provider._installing_skill_views == {}
 
 
 def test_opensandbox_skill_views_replace_on_warm_reuse(opensandbox_skill_view):
@@ -873,8 +1647,12 @@ def test_opensandbox_skill_views_replace_on_warm_reuse(opensandbox_skill_view):
     for allowlist, expected in [({"alpha"}, {"alpha"}), (set(), set()), (None, {"alpha", "beta", "alice-only"})]:
         runtime = Runtime(context={"thread_id": "thread", "user_id": "alice"})
         # A fresh run defers acquisition; the first sandbox tool's acquire
-        # reclaims the warm remote with the run's scoped view.
-        assert SandboxMiddleware(lazy_init=True, available_skills=allowlist).before_agent({}, runtime) is None
+        # reclaims the warm remote with the run's scoped view. The prepared
+        # view is checkpointed, not acquired.
+        update = SandboxMiddleware(lazy_init=True, available_skills=allowlist).before_agent({}, runtime)
+        assert (update is None) == (allowlist is None)
+        if update is not None:
+            assert update[SHARED_THREAD_SKILL_VIEW_STATE_KEY] == tuple(sorted(allowlist))
         assert "sandbox_id" not in runtime.context
         assert env.provider.acquire("thread", user_id="alice") == alice_id
         assert _remote_skills(alice) == expected
@@ -884,12 +1662,35 @@ def test_opensandbox_skill_views_replace_on_warm_reuse(opensandbox_skill_view):
     assert _remote_skills(bob) == {"alpha", "beta", "bob-only"}
 
 
+def test_opensandbox_skill_projection_locks_readonly_and_unlocks_before_replace(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    paths = Paths(base_dir=tmp_path / "host")
+    monkeypatch.setattr("deerflow.config.paths.get_paths", lambda: paths)
+    provider, sdk = _install(monkeypatch)
+    projection = get_thread_skill_projection_paths(get_or_new_user_skill_storage("alice", app_config=_stub_config()), "thread-ro")
+    for category_dir in (projection.public, projection.custom, projection.legacy, projection.integrations):
+        category_dir.mkdir(parents=True, exist_ok=True)
+    (projection.public / "demo").mkdir()
+    (projection.public / "demo" / "SKILL.md").write_text("---\nname: demo\n---\n", encoding="utf-8")
+    try:
+        sandbox_id = provider.acquire("thread-ro", user_id="alice")
+        provider.sync_agent_skills(sandbox_id, thread_id="thread-ro", user_id="alice", projection=projection)
+        commands = [cmd for cmd, _ in sdk.remotes[0].commands.calls]
+        stage_cmds = [cmd for cmd in commands if "mkdir -m 700 --" in cmd]
+        swap_cmds = [cmd for cmd in commands if "mv --" in cmd and "rmdir --" in cmd]
+        assert stage_cmds and "chmod -R -- u+w" in stage_cmds[-1]
+        assert swap_cmds
+        assert "chmod -R -- u+w" in swap_cmds[-1]
+        assert "chmod -R -- a-w" in swap_cmds[-1]
+    finally:
+        provider.shutdown()
+
+
 def test_opensandbox_policy_run_without_sandbox_tool_creates_no_remote(opensandbox_skill_view):
     env = opensandbox_skill_view
     env.skill("alpha")
     runtime = Runtime(context={"thread_id": "fresh", "user_id": "alice"})
 
-    assert SandboxMiddleware(lazy_init=True, available_skills=set()).before_agent({}, runtime) is None
+    assert SandboxMiddleware(lazy_init=True, available_skills=set()).before_agent({}, runtime)[SHARED_THREAD_SKILL_VIEW_STATE_KEY] == ()
     assert env.sdk.remotes == []
     assert "sandbox_id" not in runtime.context
 
@@ -913,7 +1714,8 @@ def test_opensandbox_policy_run_syncs_a_remote_an_upload_holds(opensandbox_skill
 
     # The active remote would be reused without the run's view: stay eager.
     update = SandboxMiddleware(lazy_init=True, available_skills={"alpha", "beta"}).before_agent({}, runtime)
-    assert update == {"sandbox": {"sandbox_id": sandbox_id}}
+    assert update["sandbox"] == {"sandbox_id": sandbox_id}
+    assert update[SHARED_THREAD_SKILL_VIEW_STATE_KEY] == ("alpha", "beta")
     assert env.sdk.remotes == [remote]
     assert _remote_skills(remote) == {"alpha", "beta"}
     assert env.provider.acquire("thread", user_id="alice") == sandbox_id
@@ -961,7 +1763,7 @@ def test_opensandbox_policy_run_syncs_a_remote_an_upload_is_initializing(opensan
             env.skill("beta")
             # Another user's run on the same thread ID can still stay lazy.
             other_user = Runtime(context={"thread_id": "thread", "user_id": "bob"})
-            assert SandboxMiddleware(lazy_init=True, available_skills={"alpha"}).before_agent({}, other_user) is None
+            assert SandboxMiddleware(lazy_init=True, available_skills={"alpha"}).before_agent({}, other_user)[SHARED_THREAD_SKILL_VIEW_STATE_KEY] == ("alpha",)
             run = executor.submit(middleware.before_agent, {}, runtime)
             assert decision_made.wait(10)
         finally:
@@ -973,7 +1775,8 @@ def test_opensandbox_policy_run_syncs_a_remote_an_upload_is_initializing(opensan
     assert env.provider.acquire("thread", user_id="alice") == sandbox_id
     assert env.sdk.remotes == [remote]
     assert _remote_skills(remote) == {"alpha", "beta"}
-    assert update == {"sandbox": {"sandbox_id": sandbox_id}}
+    assert update["sandbox"] == {"sandbox_id": sandbox_id}
+    assert update[SHARED_THREAD_SKILL_VIEW_STATE_KEY] == ("alpha", "beta")
 
 
 @pytest.mark.parametrize("restricted", [False, True])
@@ -1008,7 +1811,10 @@ def test_opensandbox_skill_partial_upload_preserves_warm_workspace(opensandbox_s
     assert remote.destroy_calls == 0
     assert (remote.skill_root / "custom" / "allowed").exists() is not restricted
 
-    assert middleware.before_agent({}, runtime) == {"sandbox": {"sandbox_id": sandbox_id}}
+    update = middleware.before_agent({}, runtime)
+    assert update["sandbox"] == {"sandbox_id": sandbox_id}
+    if restricted:
+        assert update[SHARED_THREAD_SKILL_VIEW_STATE_KEY] == ("allowed",)
     assert len(env.sdk.remotes) == 1
     assert env.provider.get(sandbox_id).read_file(draft) == "unsaved work"
     assert _remote_skills(remote) == ({"allowed"} if restricted else {"alpha", "beta", "allowed"})
@@ -1033,7 +1839,7 @@ def test_opensandbox_skill_upload_preserves_package_links(opensandbox_skill_view
     (package / "empty link").symlink_to("assets/empty", target_is_directory=True)
 
     runtime = Runtime(context={"thread_id": "thread", "user_id": "alice"})
-    assert SandboxMiddleware(lazy_init=True, available_skills={"allowed"}).before_agent({}, runtime) is None
+    assert SandboxMiddleware(lazy_init=True, available_skills={"allowed"}).before_agent({}, runtime)[SHARED_THREAD_SKILL_VIEW_STATE_KEY] == ("allowed",)
     env.provider.acquire("thread", user_id="alice")
     uploaded = env.sdk.remotes[0].skill_root / "custom" / "allowed"
     assert (uploaded / "file link").is_symlink()
@@ -1088,6 +1894,7 @@ def test_opensandbox_skill_sync_refuses_symlinked_remote_root(opensandbox_skill_
     sandbox_id = env.provider.acquire("thread", user_id="alice")
     remote = env.sdk.remotes[0]
     env.provider.release(sandbox_id)
+    _make_tree_writable(remote.skill_root)
     shutil.rmtree(remote.skill_root)
     destination = tmp_path / "unmanaged"
     destination.mkdir()
@@ -1814,13 +2621,45 @@ def test_execute_command_other_missing_exit_codes_are_not_timeouts(error_value: 
 
 @pytest.mark.parametrize("exit_code", [-1, 7, 124])
 def test_execute_command_numeric_error_events_keep_their_exit_code(exit_code: int) -> None:
-    # execd sends ordinary nonzero exits through CommandExecError too. In
-    # particular, -1 only proves signal termination, not a command deadline.
+    # execd sends ordinary nonzero exits through CommandExecError too. A signal
+    # kill is only a deadline when the call lasted as long as the timeout.
     remote = _FakeRemote("remote")
     remote.commands.run = lambda command, opts=None: _command_error_execution(error_value=str(exit_code), exit_code=exit_code, stdout=("partial output",))  # type: ignore[method-assign]
     box = _box(remote, sandbox_timeout=timedelta(seconds=60), default_command_timeout=120)
 
     assert box.execute_command("exit-or-signal", timeout=5) == f"partial output\nCommandExecError: {exit_code}\nExit Code: {exit_code}"
+
+
+def test_execute_command_signal_kill_at_the_deadline_reports_a_command_timeout(monkeypatch: pytest.MonkeyPatch) -> None:
+    # execd release 1.2.1 reports a command deadline as CommandExecError: -1
+    # without a cause. The call's own duration is the missing evidence.
+    remote = _FakeRemote("remote")
+    remote.commands.run = lambda command, opts=None: _command_error_execution(error_value="-1", exit_code=-1, stdout=("partial output",))  # type: ignore[method-assign]
+    box = _box(remote, sandbox_timeout=timedelta(seconds=60), default_command_timeout=120)
+    monkeypatch.setattr("deerflow.community.opensandbox.sandbox.time", types.SimpleNamespace(monotonic=iter([0.0, 120.4]).__next__))
+
+    assert box.execute_command("sleep 400") == "partial output\nError: command timed out\nExit Code: 124"
+
+
+def test_execute_command_signal_kill_before_the_deadline_keeps_its_exit_code(monkeypatch: pytest.MonkeyPatch) -> None:
+    remote = _FakeRemote("remote")
+    remote.commands.run = lambda command, opts=None: _command_error_execution(error_value="-1", exit_code=-1, stdout=("partial output",))  # type: ignore[method-assign]
+    box = _box(remote, sandbox_timeout=timedelta(seconds=60), default_command_timeout=120)
+    monkeypatch.setattr("deerflow.community.opensandbox.sandbox.time", types.SimpleNamespace(monotonic=iter([0.0, 0.2]).__next__))
+
+    assert box.execute_command("exit-or-signal", timeout=5) == "partial output\nCommandExecError: -1\nExit Code: -1"
+
+
+def test_execute_command_command_timeout_error_reports_a_command_timeout(monkeypatch: pytest.MonkeyPatch) -> None:
+    # execd release 1.3.0-rc.2 names the deadline: CommandTimeout with -1.
+    # The name is the cause, so a call that lasted well under the limit still
+    # reports 124 (the SDK's own rounding must not turn it into a signal).
+    remote = _FakeRemote("remote")
+    remote.commands.run = lambda command, opts=None: _command_error_execution(error_value="-1", exit_code=-1, error_name="CommandTimeout", stdout=("partial output",))  # type: ignore[method-assign]
+    box = _box(remote, sandbox_timeout=timedelta(seconds=60), default_command_timeout=120)
+    monkeypatch.setattr("deerflow.community.opensandbox.sandbox.time", types.SimpleNamespace(monotonic=iter([0.0, 0.2]).__next__))
+
+    assert box.execute_command("sleep 400", timeout=5) == "partial output\nError: command timed out\nExit Code: 124"
 
 
 @pytest.mark.parametrize("exit_code", [None, 7])
@@ -2054,7 +2893,9 @@ def test_unreadable_file_still_returns_the_error_string(caplog: pytest.LogCaptur
     remote.file_error = _TerminalApiError("internal error", status_code=500)
     box = _box(remote)
     with caplog.at_level(logging.ERROR):
-        assert box.read_file("/mnt/user-data/workspace/x.txt").startswith("Error:")
+        content = box.read_file("/mnt/user-data/workspace/x.txt")
+    assert content.startswith("Error:")
+    assert isinstance(content, ReadFailureText)
     assert any("Failed to read OpenSandbox file" in record.getMessage() for record in caplog.records)
 
 
@@ -2294,27 +3135,10 @@ def test_list_dir_and_glob_preserve_trailing_space_in_filename() -> None:
 
 # ── Remote grep/glob failure contract against a real POSIX sh (#5376) ─────────
 
-_RS_POSIX = pytest.mark.skipif(
-    os.name == "nt" or any(shutil.which(tool) is None for tool in ("sh", "head", "grep", "find")),
-    reason="POSIX sh, head, grep and find required",
-)
-
-
-def _rs_env(tmp_path, failing: str | None = None) -> dict[str, str]:
-    env = os.environ.copy()
-    if failing is not None:
-        bin_dir = tmp_path / "fake-bin"
-        bin_dir.mkdir()
-        fake = bin_dir / failing
-        fake.write_text("#!/bin/sh\nexit 127\n", encoding="utf-8")
-        fake.chmod(0o755)
-        env["PATH"] = str(bin_dir) + os.pathsep + env.get("PATH", "")
-    return env
-
 
 def _rs_box(tmp_path, monkeypatch, failing: str | None = None) -> OpenSandboxSandbox:
     box = _box(_FakeRemote("remote"))
-    shell_env = _rs_env(tmp_path, failing)
+    shell_env = remote_search_env(tmp_path, failing)
 
     def run(command: str, *, env=None, timeout=None) -> _Execution:
         # ``sh -c`` (not ``-lc``) keeps a login profile from overriding the fake PATH.
@@ -2325,80 +3149,11 @@ def _rs_box(tmp_path, monkeypatch, failing: str | None = None) -> OpenSandboxSan
     return box
 
 
-def _rs_search(box, op: str, root: str):
-    return box.grep(root, "needle") if op == "grep" else box.glob(root, "**/*.py")
+class TestRemoteSearch(RemoteSearchContract):
+    make_sandbox = staticmethod(_rs_box)
 
 
-@_RS_POSIX
-@pytest.mark.parametrize("op", ["grep", "glob"])
-def test_remote_search_missing_root_raises_file_not_found(tmp_path, monkeypatch, op) -> None:
-    with pytest.raises(FileNotFoundError):
-        _rs_search(_rs_box(tmp_path, monkeypatch), op, str(tmp_path / "missing"))
-
-
-@_RS_POSIX
-@pytest.mark.parametrize(("op", "binary"), [("grep", "grep"), ("glob", "find")])
-def test_remote_search_missing_binary_raises_instead_of_no_matches(tmp_path, monkeypatch, op, binary) -> None:
-    with pytest.raises(OSError, match="exited with code 127"):
-        _rs_search(_rs_box(tmp_path, monkeypatch, failing=binary), op, str(tmp_path))
-
-
-@_RS_POSIX
-def test_remote_search_keeps_real_matches_and_genuine_no_match(tmp_path, monkeypatch) -> None:
-    (tmp_path / "src").mkdir()
-    (tmp_path / "src" / "app.py").write_text("def needle():\n", encoding="utf-8")
-    box = _rs_box(tmp_path, monkeypatch)
-
-    matches, _ = box.grep(str(tmp_path), "needle")
-    assert [(os.path.basename(m.path), m.line_number) for m in matches] == [("app.py", 1)]
-    assert box.grep(str(tmp_path), "zzz_nothing") == ([], False)
-    found, _ = box.glob(str(tmp_path), "**/*.py")
-    assert [os.path.basename(path) for path in found] == ["app.py"]
-    assert box.glob(str(tmp_path), "*.md") == ([], False)
-
-
-@_RS_POSIX
-@pytest.mark.parametrize(("op", "entries", "truncated"), [("grep", 51, False), ("grep", 52, True), ("glob", 51, False), ("glob", 52, True)])
-def test_remote_search_reports_truncation_when_the_cap_hides_filtered_results(tmp_path, monkeypatch, op, entries, truncated) -> None:
-    # max_results=1 caps the raw stream at 51 lines, and every line falls outside
-    # the glob, so nothing survives the Python-side filter. Only the cap decides
-    # whether that empty result is complete; reporting it as such reads as "no
-    # matches" while an in-scope file may sit past the cap.
-    (tmp_path / "other").mkdir()
-    for index in range(entries):
-        (tmp_path / "other" / f"f{index}.js").write_text("needle\n", encoding="utf-8")
-    box = _rs_box(tmp_path, monkeypatch)
-
-    if op == "grep":
-        result = box.grep(str(tmp_path), "needle", glob="src/*.js", max_results=1)
-    else:
-        result = box.glob(str(tmp_path), "src/*.js", max_results=1)
-
-    assert result == ([], truncated)
-
-
-@_RS_POSIX
-@pytest.mark.parametrize(("op", "entries", "truncated"), [("grep", 1, False), ("grep", 2, True), ("glob", 1, False), ("glob", 2, True)])
-def test_remote_search_exactly_full_is_not_truncated(tmp_path, monkeypatch, op, entries, truncated) -> None:
-    # max_results=1 over a tree holding one in-scope match is a complete result:
-    # the Python-side loop used to return on the max-th match without looking for
-    # one more, so an exhausted search over a one-match tree read as cut off. A
-    # second match keeps that report honest.
-    (tmp_path / "src").mkdir()
-    for index in range(entries):
-        (tmp_path / "src" / f"f{index}.js").write_text("needle\n", encoding="utf-8")
-    box = _rs_box(tmp_path, monkeypatch)
-
-    if op == "grep":
-        matches, reported = box.grep(str(tmp_path), "needle", glob="src/*.js", max_results=1)
-    else:
-        matches, reported = box.glob(str(tmp_path), "src/*.js", max_results=1)
-
-    assert len(matches) == 1
-    assert reported is truncated
-
-
-@_RS_POSIX
+@requires_search_tools
 @pytest.mark.parametrize(("entries", "truncated"), [(50, False), (51, True)])
 def test_remote_grep_reports_single_file_overflow(tmp_path, monkeypatch, entries, truncated) -> None:
     # The shell command must retain one more match per file than the caller's

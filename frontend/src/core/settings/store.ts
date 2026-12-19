@@ -1,3 +1,6 @@
+import { getReasoningCapabilities } from "@/core/models/reasoning";
+import type { Model } from "@/core/models/types";
+
 import {
   DEFAULT_LOCAL_SETTINGS,
   LOCAL_SETTINGS_KEY,
@@ -6,6 +9,7 @@ import {
   getThreadModelName,
   safeLocalStorage,
   saveLocalSettings,
+  saveNavLayoutCookie,
   saveThreadModelName,
   type LocalSettings,
 } from "./local";
@@ -20,8 +24,12 @@ export type LocalSettingsSetter = <K extends keyof LocalSettings>(
 
 const listeners = new Set<Listener>();
 const threadModelNames = new Map<string, string | undefined>();
+const THREAD_EFFORT_KEY_PREFIX = "deerflow.thread-reasoning-effort.";
+const threadEfforts = new Map<string, string | undefined>();
 
 let baseSettings: LocalSettings = DEFAULT_LOCAL_SETTINGS;
+let accountModelName: string | undefined;
+let browserModelName: string | undefined;
 let baseSettingsLoaded = false;
 let storageListenerRegistered = false;
 let preferenceEdit:
@@ -37,12 +45,13 @@ export function activatePreferences(
   preferenceEdit = edit;
   const apply = (value: Preferences) => {
     if (preferenceEdit !== edit) return;
+    accountModelName = value.model_name ?? undefined;
     baseSettings = {
       ...baseSettings,
       notification: { enabled: value.notification_enabled ?? true },
       context: {
         ...baseSettings.context,
-        model_name: value.model_name ?? undefined,
+        model_name: accountModelName,
         mode: value.mode ?? undefined,
         reasoning_effort: value.reasoning_effort ?? undefined,
       },
@@ -69,7 +78,11 @@ function emitChange() {
 
 function persistLocalOnlySettings() {
   if (!preferenceEdit) {
-    saveLocalSettings(baseSettings);
+    // An unrelated edit must not persist the active chat's automatic model.
+    saveLocalSettings({
+      ...baseSettings,
+      context: { ...baseSettings.context, model_name: browserModelName },
+    });
     return;
   }
   // Account preferences never leak back into the legacy shared-origin key.
@@ -92,6 +105,7 @@ function ensureBaseSettingsLoaded() {
   }
 
   baseSettings = getLocalSettings();
+  browserModelName = baseSettings.context.model_name;
   baseSettingsLoaded = true;
 }
 
@@ -132,6 +146,7 @@ function mergeSettingsSection<K extends keyof LocalSettings>(
 
 function readSharedSettings(): LocalSettings {
   const local = getLocalSettings();
+  browserModelName = local.context.model_name;
   if (!preferenceEdit) return local;
   // Device-local fields still follow other tabs, including key removal and
   // storage.clear(). The legacy key must never replace account preferences.
@@ -156,17 +171,25 @@ function handleStorage(event: StorageEvent) {
 
   if (event.key === null) {
     baseSettings = readSharedSettings();
+    saveNavLayoutCookie(baseSettings.navLayout);
     threadModelNames.clear();
+    threadEfforts.clear();
     emitChange();
     return;
   }
 
   if (event.key === LOCAL_SETTINGS_KEY) {
     baseSettings = readSharedSettings();
+    saveNavLayoutCookie(baseSettings.navLayout);
     emitChange();
     return;
   }
 
+  if (event.key.startsWith(THREAD_EFFORT_KEY_PREFIX)) {
+    threadEfforts.delete(event.key.slice(THREAD_EFFORT_KEY_PREFIX.length));
+    emitChange();
+    return;
+  }
   if (!event.key.startsWith(THREAD_MODEL_KEY_PREFIX)) {
     return;
   }
@@ -179,6 +202,9 @@ function handleStorage(event: StorageEvent) {
 export function subscribe(listener: Listener): () => void {
   ensureBaseSettingsLoaded();
   ensureStorageListenerRegistered();
+  // Write the cookie on first mount so a layout saved before the cookie
+  // existed still reaches the server on the next load.
+  saveNavLayoutCookie(baseSettings.navLayout);
   listeners.add(listener);
 
   return () => {
@@ -191,6 +217,12 @@ export function getBaseSettingsSnapshot(): LocalSettings {
   return baseSettings;
 }
 
+/** The saved preference, before automatic model resolution or thread overrides. */
+export function getSavedModelSnapshot(): string | undefined {
+  ensureBaseSettingsLoaded();
+  return preferenceEdit ? accountModelName : browserModelName;
+}
+
 export function getThreadModelSnapshot(threadId: string): string | undefined {
   ensureBaseSettingsLoaded();
 
@@ -201,14 +233,91 @@ export function getThreadModelSnapshot(threadId: string): string | undefined {
   return threadModelNames.get(threadId);
 }
 
-export const updateLocalSettings: LocalSettingsSetter = (key, value) => {
+type ThreadEffortChoice = { effort: string; modelName?: string };
+
+function readThreadEffortChoice(
+  threadId: string,
+): ThreadEffortChoice | undefined {
+  const value = threadEfforts.has(threadId)
+    ? threadEfforts.get(threadId)
+    : safeLocalStorage.getItem(THREAD_EFFORT_KEY_PREFIX + threadId);
+  if (!value) return undefined;
+  // Older clients stored the effort alone. Only a saved thread model can
+  // identify its owner when returning from another chat.
+  if (!value.startsWith("{"))
+    return { effort: value, modelName: getThreadModelSnapshot(threadId) };
+  try {
+    const choice = JSON.parse(value) as Partial<ThreadEffortChoice>;
+    if (
+      typeof choice.effort === "string" &&
+      typeof choice.modelName === "string"
+    ) {
+      return { effort: choice.effort, modelName: choice.modelName };
+    }
+  } catch {
+    // Ignore a malformed browser entry.
+  }
+  return undefined;
+}
+
+export function getThreadEffortOverride(
+  threadId?: string | null,
+): string | undefined {
+  return threadId ? readThreadEffortChoice(threadId)?.effort : undefined;
+}
+
+function rememberThreadEffortChoice(
+  threadId: string,
+  effort: string | undefined,
+  modelName?: string,
+) {
+  const key = THREAD_EFFORT_KEY_PREFIX + threadId;
+  const value =
+    effort && modelName ? JSON.stringify({ effort, modelName }) : effort;
+  const saved =
+    value === undefined
+      ? safeLocalStorage.removeItem(key)
+      : safeLocalStorage.setItem(key, value);
+  if (saved) threadEfforts.delete(threadId);
+  else threadEfforts.set(threadId, value);
+}
+
+/** The shared context may still describe the chat we just left. */
+export function reconcileThreadEffort(threadId: string, model: Model) {
+  const choice = readThreadEffortChoice(threadId);
+  if (!choice) return;
+  const { effort, modelName } = choice;
+  const options = getReasoningCapabilities(model).effort;
+  const supported =
+    options &&
+    (options.values.includes(effort) || Object.hasOwn(options.aliases, effort));
+  if ((modelName && modelName !== model.name) || !supported) {
+    rememberThreadEffortChoice(threadId, undefined);
+    emitChange();
+  } else if (!modelName) {
+    rememberThreadEffortChoice(threadId, effort, model.name);
+  }
+}
+
+const applySettingsEdit: LocalSettingsSetter = (key, value) => {
   ensureBaseSettingsLoaded();
   ensureStorageListenerRegistered();
 
   const previous = baseSettings;
   baseSettings = mergeSettingsSection(baseSettings, key, value);
+  if (
+    !preferenceEdit &&
+    key === "context" &&
+    Object.prototype.hasOwnProperty.call(value, "model_name")
+  ) {
+    browserModelName = baseSettings.context.model_name;
+  }
   persistLocalOnlySettings();
   preferenceEdit?.(previous, baseSettings);
+};
+
+export const updateLocalSettings: LocalSettingsSetter = (key, value) => {
+  applySettingsEdit(key, value);
   emitChange();
 };
 
@@ -224,6 +333,7 @@ export function selectThreadModel(threadId: string, modelName: string) {
   ) {
     throw new Error("Unable to save the conversation model in this browser.");
   }
+  rememberThreadEffortChoice(threadId, undefined);
   threadModelNames.set(threadId, modelName);
   emitChange();
 }
@@ -233,14 +343,21 @@ export function updateThreadSettings<K extends keyof LocalSettings>(
   key: K,
   value: Partial<LocalSettings[K]>,
 ) {
-  ensureBaseSettingsLoaded();
-  ensureStorageListenerRegistered();
-
-  const previous = baseSettings;
-  const nextBaseSettings = mergeSettingsSection(baseSettings, key, value);
-  baseSettings = nextBaseSettings;
-  persistLocalOnlySettings();
-  preferenceEdit?.(previous, baseSettings);
+  if (key === "context") {
+    const edit = value as Partial<LocalSettings["context"]>;
+    if ("mode" in edit || "model_name" in edit) {
+      rememberThreadEffortChoice(threadId, undefined);
+    } else if ("reasoning_effort" in edit) {
+      // Capture the active model when the user picks the effort. An automatic
+      // model must not become a saved conversation or account preference.
+      rememberThreadEffortChoice(
+        threadId,
+        edit.reasoning_effort,
+        getThreadModelSnapshot(threadId) ?? baseSettings.context.model_name,
+      );
+    }
+  }
+  applySettingsEdit(key, value);
 
   if (
     key === "context" &&
@@ -255,21 +372,24 @@ export function updateThreadSettings<K extends keyof LocalSettings>(
   emitChange();
 }
 
-/** Model availability/default resolution is not an explicit account edit. */
+/** A resolved fallback is run context, never a saved model choice. */
 export function resolveThreadContext(
   threadId: string,
   context: Partial<LocalSettings["context"]>,
 ) {
-  if (!preferenceEdit) {
-    updateThreadSettings(threadId, "context", context);
-    return;
-  }
+  ensureBaseSettingsLoaded();
+  ensureStorageListenerRegistered();
   baseSettings = mergeSettingsSection(baseSettings, "context", context);
-  // Preserve explicit thread overrides, but do not create one from a temporary
-  // fallback: it would mask the account model when a slow GET finally arrives.
-  if (getThreadModelSnapshot(threadId) && "model_name" in context) {
-    threadModelNames.set(threadId, context.model_name);
-    saveThreadModelName(threadId, context.model_name);
+  // A catalog fallback can replace a retired override for this render. Drop
+  // the retired override so a later account response can still take precedence.
+  const threadModelName = getThreadModelSnapshot(threadId);
+  if (
+    threadModelName &&
+    "model_name" in context &&
+    threadModelName !== context.model_name
+  ) {
+    threadModelNames.set(threadId, undefined);
+    saveThreadModelName(threadId, undefined);
   }
   emitChange();
 }

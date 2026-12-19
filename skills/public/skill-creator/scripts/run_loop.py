@@ -271,6 +271,10 @@ def main():
         print(f"Error: {exc}", file=sys.stderr)
         sys.exit(1)
 
+    # Results are keyed by query text, including when we separate held-out scores.
+    if len({item["query"] for item in eval_set}) != len(eval_set):
+        parser.error("duplicate query in --eval-set; use --runs-per-query for repeated trials")
+
     # Set up live report path
     if args.report != "none":
         if args.report == "auto":

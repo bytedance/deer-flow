@@ -20,7 +20,7 @@ These tests pin three things the extraction must not silently give back:
    marker, the userinfo rejection, or the ``SecretStr`` unwrap. It is a
    source-pattern gate over provider code, not a repo-wide proof about
    arbitrary credential code. Two neighbours are out of scope on purpose:
-   ``community/serper/tools.py::_matches_domain_scope`` also inspects URL
+   ``community/search_filters.py::matches_domain_scope`` also inspects URL
    userinfo, but it is source selection that declines a match, not a
    configuration rule that refuses to load; and model-layer ``get_secret_value``
    readers (``config/managed_models.py``, ``models/claude_provider.py``) unwrap

@@ -1,10 +1,9 @@
 # Agent middlewares (`deerflow/agents/middlewares/`)
 
-Every model call and tool call of the lead agent and of subagents passes through
-this chain. The order is defined in code:
-`tool_error_handling_middleware.py::_build_runtime_middlewares` builds the base
-that lead and subagents share, and `../lead_agent/agent.py::build_middlewares`
-appends the lead-only part. Read those two functions for the current list.
+Every model and tool call of lead and subagents passes through this chain. Order
+lives in code: `tool_error_handling_middleware.py::_build_runtime_middlewares`
+builds the shared base; `../lead_agent/agent.py::build_middlewares` appends the
+lead-only part. Read those functions.
 Background: [execution flow](../../../../../docs/middleware-execution-flow.md),
 [summarization](../../../../../docs/summarization.md),
 [guardrails](../../../../../docs/GUARDRAILS.md),
@@ -37,6 +36,9 @@ make test-blocking-io
   that raised and a call that returned an empty stop response
   (`model_response.is_empty_stop_response`). A wrap that takes a queued hint for
   one call puts it back in both cases, or the retry goes out without it.
+- **A model fallback is only for provider outages.** Overflow, auth, quota and
+  generic errors never switch; progress is run-scoped, the breaker is keyed per
+  model, and a switch applies the backup's window and vision capability.
 
 ## Rules for a middleware that changes messages
 
@@ -53,9 +55,10 @@ make test-blocking-io
 - **State and UI keep the raw result.** The model-facing projection of a tool
   result (metadata envelope, shortening) is built per request. Receipt hashes and
   the UI read the stored value.
-- **Content compatibility rewrites replay Responses history.** Clear OpenAI
-  response chain IDs from the model request copy so the provider sees the
-  projected messages. Checkpoints retain the original content and IDs.
+- **Replay rewritten history on the Responses API.** When middleware changes
+  model-bound history, including budget trims and overflow retries, clear response
+  chain IDs on the request copy so OpenAI cannot resume the old history.
+  Checkpoints retain the original content and IDs.
 - **Persisted metadata is untrusted.** Checkpoints written by older versions and
   by direct integrations contain malformed values. Every history reader validates
   what it reads, and a bad value must not abort compaction or a model call.
@@ -93,6 +96,10 @@ make test-blocking-io
 - Durable context (delegations, loaded skill names) is captured before compaction
   and re-enters through the durable-context channel. Recalled memory enters
   through the dynamic-context channel. Summaries do not carry either.
+- A durable-context update is persisted as a hidden message right before the
+  reply that follows a tool batch. It is not a turn boundary, so code that walks
+  back from a new AIMessage to its tool results steps over it with
+  `is_durable_context_data`.
 - Fraction-based triggers follow the model that runs the turn. A separate summary
   model only generates the summary.
 - Superseded-write elision is opt-in, because it rewrites earlier request prefixes.

@@ -1,7 +1,7 @@
 """Regression: subagent registry reads resolve off the event loop.
 
-``_managed_definitions`` sweeps the managed-definition store for its cache
-signature on every TTL miss (one second): the file store globs and stats the
+``_managed_definitions`` reads a managed-definition store snapshot on every TTL
+miss (one second): the file store globs and reads the
 definitions directory, the SQL store runs a per-row query, and
 ``get_available_subagent_names`` may additionally read config files through
 ``is_host_bash_allowed``. The ``task`` and ``batch_task`` tools run on the
@@ -24,7 +24,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
-from langchain_core.messages import ToolMessage
+from langchain_core.messages import AIMessage, ToolMessage
 
 from deerflow.config.subagents_config import SubagentsAppConfig
 from deerflow.persistence.managed_subagents import ManagedSubagentDefinition
@@ -61,15 +61,11 @@ def _managed_definition_payload() -> str:
 
 def _observe_file_store(observed_threads: list) -> FileManagedSubagentStore:
     class _ObservingFileStore(FileManagedSubagentStore):
-        def signature(self):
+        def snapshot(self):
             observed_threads.append(threading.current_thread())
-            # Real production blocking read (glob + stat inside a deerflow
+            # Real production blocking read (glob + file reads inside a deerflow
             # frame): trips the strict gate when it runs on the loop.
-            return super().signature()
-
-        def list(self):
-            observed_threads.append(threading.current_thread())
-            return super().list()
+            return super().snapshot()
 
     return _ObservingFileStore()
 
@@ -152,7 +148,7 @@ async def test_task_tool_registry_reads_resolve_off_loop(monkeypatch, tmp_path):
     assert len(messages) == 1
     assert isinstance(messages[0], ToolMessage)
     assert "Task Succeeded" in messages[0].content
-    assert observed_threads, "the managed-definition signature sweep must be invoked"
+    assert observed_threads, "the managed-definition snapshot read must be invoked"
     assert all(thread is not threading.main_thread() for thread in observed_threads)
 
 
@@ -179,27 +175,29 @@ async def test_batch_task_registry_reads_resolve_off_loop(monkeypatch, tmp_path)
     tool = batch_task_tool_module.batch_task
     invoke = getattr(tool, "coroutine", None) or getattr(tool, "func", None)
     assert invoke is not None
+    call_id = "tc-batch-registry-offloop"
+    dispatch = AIMessage(content="", id="ai-batch-registry-offloop", tool_calls=[{"name": "batch_task", "id": call_id, "args": {}}])
     result = await invoke(
         runtime=SimpleNamespace(
-            state={},
+            state={"messages": [dispatch]},
             context={},
             config={"configurable": {"thread_id": "thread-1"}},
         ),
         title="batch",
         items=[BatchTaskItem(key="k1", prompt="p")],
         subagent_type="researcher",
-        tool_call_id="tc-batch-registry-offloop",
+        tool_call_id=call_id,
     )
 
     messages = result.update["messages"]
     assert len(messages) == 1
     assert "Batch submission failed" in messages[0].content
-    assert observed_threads, "the managed-definition signature sweep must be invoked"
+    assert observed_threads, "the managed-definition snapshot read must be invoked"
     assert all(thread is not threading.main_thread() for thread in observed_threads)
 
 
-async def test_registry_signature_sweep_trips_the_gate(monkeypatch, tmp_path):
-    """Meta-check: the real file-store signature sweep called on the loop must
+async def test_registry_snapshot_read_trips_the_gate(monkeypatch, tmp_path):
+    """Meta-check: the real file-store snapshot read called on the loop must
     raise BlockingError, so the anchors above cannot go vacuously green."""
     from blockbuster import BlockingError
 
@@ -207,7 +205,7 @@ async def test_registry_signature_sweep_trips_the_gate(monkeypatch, tmp_path):
     store = _install_real_file_store(monkeypatch, tmp_path, observed_threads)
 
     with pytest.raises(BlockingError):
-        store.signature()
+        store.snapshot()
     assert observed_threads == [threading.main_thread()]
 
 

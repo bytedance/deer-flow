@@ -8,6 +8,7 @@ and unhappy paths / edge cases for all auth boundaries.
 import os
 import secrets
 from datetime import UTC, datetime, timedelta
+from http.cookies import SimpleCookie
 from unittest.mock import patch
 
 import jwt as pyjwt
@@ -32,15 +33,9 @@ from app.gateway.csrf_middleware import (
 _TEST_SECRET = "test-secret-for-auth-type-system-tests-min32"
 
 
-@pytest.fixture(autouse=True)
-def _persistence_engine(tmp_path):
-    """Initialise a per-test SQLite engine + reset cached provider singletons.
-
-    The auth tests call real HTTP handlers that go through
-    ``SQLiteUserRepository`` → ``get_session_factory``. Each test gets
-    a fresh DB plus a clean ``deps._cached_*`` so the cached provider
-    does not hold a dangling reference to the previous test's engine.
-    """
+@pytest.fixture
+def make_auth_client(tmp_path):
+    """Give each Gateway test a fresh SQLite database, shared by its clients."""
     import asyncio
 
     from app.gateway import deps
@@ -50,8 +45,15 @@ def _persistence_engine(tmp_path):
     asyncio.run(init_engine("sqlite", url=url, sqlite_dir=str(tmp_path)))
     deps._cached_local_provider = None
     deps._cached_repo = None
+
+    def make_client(**kwargs) -> TestClient:
+        # Create the app after the test configures auth and the environment.
+        from app.gateway.app import create_app
+
+        return TestClient(create_app(), **kwargs)
+
     try:
-        yield
+        yield make_client
     finally:
         deps._cached_local_provider = None
         deps._cached_repo = None
@@ -382,23 +384,20 @@ def test_auth_config_token_expiry_boundary_30_ok():
     assert config.token_expiry_days == 30
 
 
-def test_get_auth_config_missing_env_var_generates_ephemeral(caplog):
-    """get_auth_config() auto-generates ephemeral secret when AUTH_JWT_SECRET is unset."""
+def test_get_auth_config_missing_env_var_generates_local_secret(tmp_path, monkeypatch, caplog):
+    """Exercise first-run secret creation even when the checkout already has one."""
     import logging
 
     import app.gateway.auth.config as cfg
 
-    old = cfg._auth_config
-    cfg._auth_config = None
-    try:
-        with patch.dict(os.environ, {}, clear=True):
-            os.environ.pop("AUTH_JWT_SECRET", None)
-            with caplog.at_level(logging.WARNING):
-                config = cfg.get_auth_config()
-            assert config.jwt_secret
-            assert any("AUTH_JWT_SECRET" in msg for msg in caplog.messages)
-    finally:
-        cfg._auth_config = old
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(cfg, "_auth_config", None)
+    with patch.dict(os.environ, {"PYTHON_DOTENV_DISABLED": "1"}, clear=True), caplog.at_level(logging.WARNING):
+        config = cfg.get_auth_config()
+
+    assert config.jwt_secret
+    assert (tmp_path / ".deer-flow" / ".jwt_secret").read_text().strip() == config.jwt_secret
+    assert any("AUTH_JWT_SECRET" in msg for msg in caplog.messages)
 
 
 # ── CSRF middleware integration (unhappy paths) ──────────────────────
@@ -513,22 +512,10 @@ def test_user_response_empty_string_role_rejected():
 # ══════════════════════════════════════════════════════════════════════
 
 
-def _make_auth_app():
-    """Create FastAPI app with auth routes for contract testing."""
-    from app.gateway.app import create_app
-
-    return create_app()
-
-
-def _get_auth_client():
-    """Get TestClient for auth API contract tests."""
-    return TestClient(_make_auth_app())
-
-
-def test_api_auth_me_no_cookie_returns_structured_401():
+def test_api_auth_me_no_cookie_returns_structured_401(make_auth_client):
     """/api/v1/auth/me without cookie → 401 with {code: 'not_authenticated'}."""
     _setup_config()
-    client = _get_auth_client()
+    client = make_auth_client()
     resp = client.get("/api/v1/auth/me")
     assert resp.status_code == 401
     body = resp.json()
@@ -536,10 +523,10 @@ def test_api_auth_me_no_cookie_returns_structured_401():
     assert "message" in body["detail"]
 
 
-def test_api_auth_me_auth_disabled_returns_synthetic_user(monkeypatch):
+def test_api_auth_me_auth_disabled_returns_synthetic_user(make_auth_client, monkeypatch):
     _setup_config()
     monkeypatch.setenv("DEER_FLOW_AUTH_DISABLED", "1")
-    client = _get_auth_client()
+    client = make_auth_client()
 
     resp = client.get("/api/v1/auth/me")
 
@@ -551,13 +538,13 @@ def test_api_auth_me_auth_disabled_returns_synthetic_user(monkeypatch):
     assert body["oauth_provider"] is None
 
 
-def test_api_auth_me_expired_token_returns_structured_401():
+def test_api_auth_me_expired_token_returns_structured_401(make_auth_client):
     """/api/v1/auth/me with expired token → 401 with {code: 'token_expired'}."""
     _setup_config()
     expired = {"sub": "u1", "exp": datetime.now(UTC) - timedelta(hours=1), "iat": datetime.now(UTC)}
     token = pyjwt.encode(expired, _TEST_SECRET, algorithm="HS256")
 
-    client = _get_auth_client()
+    client = make_auth_client()
     client.cookies.set("access_token", token)
     resp = client.get("/api/v1/auth/me")
     assert resp.status_code == 401
@@ -565,13 +552,13 @@ def test_api_auth_me_expired_token_returns_structured_401():
     assert body["detail"]["code"] == "token_expired"
 
 
-def test_api_auth_me_invalid_sig_returns_structured_401():
+def test_api_auth_me_invalid_sig_returns_structured_401(make_auth_client):
     """/api/v1/auth/me with bad signature → 401 with {code: 'token_invalid'}."""
     _setup_config()
     payload = {"sub": "u1", "exp": datetime.now(UTC) + timedelta(hours=1), "iat": datetime.now(UTC)}
     token = pyjwt.encode(payload, "wrong-key", algorithm="HS256")
 
-    client = _get_auth_client()
+    client = make_auth_client()
     client.cookies.set("access_token", token)
     resp = client.get("/api/v1/auth/me")
     assert resp.status_code == 401
@@ -579,10 +566,10 @@ def test_api_auth_me_invalid_sig_returns_structured_401():
     assert body["detail"]["code"] == "token_invalid"
 
 
-def test_api_login_bad_credentials_returns_structured_401():
+def test_api_login_bad_credentials_returns_structured_401(make_auth_client):
     """Login with wrong password → 401 with {code: 'invalid_credentials'}."""
     _setup_config()
-    client = _get_auth_client()
+    client = make_auth_client()
     resp = client.post(
         "/api/v1/auth/login/local",
         data={"username": "nonexistent@test.com", "password": "wrongpassword"},
@@ -592,10 +579,10 @@ def test_api_login_bad_credentials_returns_structured_401():
     assert body["detail"]["code"] == "invalid_credentials"
 
 
-def test_api_login_success_no_token_in_body():
+def test_api_login_success_no_token_in_body(make_auth_client):
     """Successful login → response body has expires_in but NOT access_token."""
     _setup_config()
-    client = _get_auth_client()
+    client = make_auth_client()
     # Register first
     client.post(
         "/api/v1/auth/register",
@@ -614,10 +601,10 @@ def test_api_login_success_no_token_in_body():
     assert "access_token" in resp.cookies
 
 
-def test_api_register_duplicate_returns_structured_400():
+def test_api_register_duplicate_returns_structured_400(make_auth_client):
     """Register with duplicate email → 400 with {code: 'email_already_exists'}."""
     _setup_config()
-    client = _get_auth_client()
+    client = make_auth_client()
     email = "dup-contract-test@test.com"
     # First register
     client.post("/api/v1/auth/register", json={"email": email, "password": "Tr0ub4dor3a"})
@@ -765,41 +752,56 @@ def test_session_cookie_policy_allows_operator_opt_in_for_public_http(monkeypatc
     assert policy.max_age == 7 * 24 * 3600
 
 
-def test_register_http_cookie_httponly_true_secure_false():
-    """HTTP register → access_token cookie is httponly=True, secure=False, no max_age."""
+def _auth_cookies(resp) -> SimpleCookie:
+    cookies = SimpleCookie()
+    for header in _get_set_cookie_headers(resp):
+        cookies.load(header)
+    # Report cookie names without exposing token values in assertion output.
+    names = sorted(cookies)
+    for name in ("access_token", "csrf_token"):
+        assert name in names, f"{name} cookie missing from Set-Cookie headers for {resp.request.url.path}"
+    assert cookies["access_token"]["httponly"]
+    assert not cookies["csrf_token"]["httponly"]
+    return cookies
+
+
+def test_register_http_cookie_httponly_true_secure_false(make_auth_client):
+    """Public HTTP keeps both registration cookies session-only."""
     _setup_config()
-    client = _get_auth_client()
+    client = make_auth_client()
     resp = client.post(
         "/api/v1/auth/register",
         json={"email": _unique_email("http-cookie"), "password": "Tr0ub4dor3a"},
     )
     assert resp.status_code == 201
-    cookie_header = resp.headers.get("set-cookie", "")
-    assert "access_token=" in cookie_header
-    assert "httponly" in cookie_header.lower()
-    assert "secure" not in cookie_header.lower().replace("samesite", "")
+    cookies = _auth_cookies(resp)
+    assert not any(cookie["secure"] for cookie in cookies.values())
+    assert not cookies["access_token"]["max-age"]
+    assert not cookies["csrf_token"]["max-age"]
 
 
-def test_register_https_cookie_httponly_true_secure_true():
-    """HTTPS register (x-forwarded-proto) → access_token cookie is httponly=True, secure=True, has max_age."""
+def test_register_https_cookie_httponly_true_secure_true(make_auth_client):
+    """Forwarded HTTPS makes both registration cookies secure and persistent."""
     _setup_config()
-    client = _get_auth_client()
+    client = make_auth_client()
     resp = client.post(
         "/api/v1/auth/register",
         json={"email": _unique_email("https-cookie"), "password": "Tr0ub4dor3a"},
         headers={"x-forwarded-proto": "https"},
     )
     assert resp.status_code == 201
-    cookie_header = resp.headers.get("set-cookie", "")
-    assert "access_token=" in cookie_header
-    assert "httponly" in cookie_header.lower()
-    assert "secure" in cookie_header.lower()
-    assert "max-age" in cookie_header.lower()
+    cookies = _auth_cookies(resp)
+    access, csrf = cookies["access_token"], cookies["csrf_token"]
+    assert access["secure"] and csrf["secure"]
+    # iOS may discard session cookies when a home-screen PWA exits. Both
+    # cookies must survive together or the first write after reopening fails.
+    assert int(access["max-age"]) > 0
+    assert csrf["max-age"] == access["max-age"]
 
 
-def test_register_remember_me_false_keeps_access_and_csrf_session_only():
+def test_register_remember_me_false_keeps_access_and_csrf_session_only(make_auth_client):
     _setup_config()
-    client = TestClient(_make_auth_app(), base_url="https://deerflow.example")
+    client = make_auth_client(base_url="https://deerflow.example")
 
     resp = client.post(
         "/api/v1/auth/register",
@@ -819,10 +821,10 @@ def test_register_remember_me_false_keeps_access_and_csrf_session_only():
     assert "deerflow_session_persistent=0" in preference_cookies[0].lower()
 
 
-def test_login_https_sets_secure_cookie():
-    """HTTPS login → access_token cookie has secure flag."""
+def test_login_https_sets_secure_cookie(make_auth_client):
+    """Forwarded HTTPS sets Secure on both login cookies."""
     _setup_config()
-    client = _get_auth_client()
+    client = make_auth_client()
     email = _unique_email("https-login")
     client.post("/api/v1/auth/register", json={"email": email, "password": "Tr0ub4dor3a"})
     resp = client.post(
@@ -831,16 +833,15 @@ def test_login_https_sets_secure_cookie():
         headers={"x-forwarded-proto": "https"},
     )
     assert resp.status_code == 200
-    cookie_header = resp.headers.get("set-cookie", "")
-    assert "access_token=" in cookie_header
-    assert "httponly" in cookie_header.lower()
-    assert "secure" in cookie_header.lower()
+    cookies = _auth_cookies(resp)
+    assert cookies["access_token"]["secure"]
+    assert cookies["csrf_token"]["secure"]
 
 
-def test_login_remember_me_false_keeps_access_and_csrf_session_only():
+def test_login_remember_me_false_keeps_access_and_csrf_session_only(make_auth_client):
     """remember_me=false should make both access_token and csrf_token session cookies."""
     _setup_config()
-    client = TestClient(_make_auth_app(), base_url="http://localhost:2026")
+    client = make_auth_client(base_url="http://localhost:2026")
     email = _unique_email("remember-false")
     client.post("/api/v1/auth/register", json={"email": email, "password": "Tr0ub4dor3a"})
 
@@ -859,9 +860,9 @@ def test_login_remember_me_false_keeps_access_and_csrf_session_only():
     assert "max-age" not in csrf_cookies[0].lower()
 
 
-def test_login_remember_me_false_over_https_keeps_csrf_session_only():
+def test_login_remember_me_false_over_https_keeps_csrf_session_only(make_auth_client):
     _setup_config()
-    client = TestClient(_make_auth_app(), base_url="https://deerflow.example")
+    client = make_auth_client(base_url="https://deerflow.example")
     email = _unique_email("remember-false-https")
     client.post("/api/v1/auth/register", json={"email": email, "password": "Tr0ub4dor3a"})
 
@@ -881,9 +882,9 @@ def test_login_remember_me_false_over_https_keeps_csrf_session_only():
     assert "max-age" not in csrf_cookies[0].lower()
 
 
-def test_login_failure_uses_csrf_fallback_cookie_lifetime_on_https():
+def test_login_failure_uses_csrf_fallback_cookie_lifetime_on_https(make_auth_client):
     _setup_config()
-    client = TestClient(_make_auth_app(), base_url="https://deerflow.example")
+    client = make_auth_client(base_url="https://deerflow.example")
 
     resp = client.post(
         "/api/v1/auth/login/local",
@@ -897,10 +898,10 @@ def test_login_failure_uses_csrf_fallback_cookie_lifetime_on_https():
     assert "max-age=604800" in csrf_cookies[0].lower()
 
 
-def test_login_remember_me_true_keeps_access_and_csrf_max_age_in_lockstep_on_localhost():
+def test_login_remember_me_true_keeps_access_and_csrf_max_age_in_lockstep_on_localhost(make_auth_client):
     """localhost HTTP can persist, but access_token and csrf_token must share the same max_age."""
     _setup_config()
-    client = TestClient(_make_auth_app(), base_url="http://localhost:2026")
+    client = make_auth_client(base_url="http://localhost:2026")
     email = _unique_email("remember-true")
     client.post("/api/v1/auth/register", json={"email": email, "password": "Tr0ub4dor3a"})
 
@@ -918,9 +919,9 @@ def test_login_remember_me_true_keeps_access_and_csrf_max_age_in_lockstep_on_loc
     assert "max-age=604800" in csrf_cookies[0].lower()
 
 
-def test_change_password_preserves_session_only_preference():
+def test_change_password_preserves_session_only_preference(make_auth_client):
     _setup_config()
-    client = TestClient(_make_auth_app(), base_url="https://deerflow.example")
+    client = make_auth_client(base_url="https://deerflow.example")
     email = _unique_email("change-password-session")
     client.post("/api/v1/auth/register", json={"email": email, "password": "Tr0ub4dor3a"})
     client.post(
@@ -944,9 +945,9 @@ def test_change_password_preserves_session_only_preference():
     assert "deerflow_session_persistent=0" in preference_cookies[0].lower()
 
 
-def test_change_password_reissues_access_and_csrf_in_lockstep_when_preference_changes():
+def test_change_password_reissues_access_and_csrf_in_lockstep_when_preference_changes(make_auth_client):
     _setup_config()
-    client = TestClient(_make_auth_app(), base_url="https://deerflow.example")
+    client = make_auth_client(base_url="https://deerflow.example")
     email = _unique_email("change-password-persistent")
     client.post("/api/v1/auth/register", json={"email": email, "password": "Tr0ub4dor3a"})
     client.post(
@@ -976,7 +977,7 @@ def test_change_password_reissues_access_and_csrf_in_lockstep_when_preference_ch
     assert "max-age=604800" in csrf_cookies[0]
 
 
-def test_change_password_new_email_registered_after_the_precheck_is_400(monkeypatch):
+def test_change_password_new_email_registered_after_the_precheck_is_400(make_auth_client, monkeypatch):
     """An address registered between the uniqueness pre-check and the write is a 400, not a 500.
 
     The route checks the new email, then hashes the password before it writes,
@@ -986,7 +987,7 @@ def test_change_password_new_email_registered_after_the_precheck_is_400(monkeypa
     from app.gateway.deps import get_local_provider
 
     _setup_config()
-    client = TestClient(_make_auth_app(), base_url="https://deerflow.example")
+    client = make_auth_client(base_url="https://deerflow.example")
     email = _unique_email("change-password-race")
     new_email = _unique_email("change-password-race-target")
     client.post("/api/v1/auth/register", json={"email": email, "password": "Tr0ub4dor3a"})
@@ -1019,14 +1020,14 @@ def test_change_password_new_email_registered_after_the_precheck_is_400(monkeypa
     me = client.get("/api/v1/auth/me")
     assert me.status_code == 200
     assert me.json()["email"] == email
-    fresh = TestClient(_make_auth_app(), base_url="https://deerflow.example")
+    fresh = make_auth_client(base_url="https://deerflow.example")
     assert fresh.post("/api/v1/auth/login/local", data={"username": email, "password": "Tr0ub4dor3a"}).status_code == 200
     assert fresh.post("/api/v1/auth/login/local", data={"username": email, "password": "An0therStrongPwd!"}).status_code == 401
 
 
-def test_initialize_remember_me_false_keeps_access_and_csrf_session_only():
+def test_initialize_remember_me_false_keeps_access_and_csrf_session_only(make_auth_client):
     _setup_config()
-    client = TestClient(_make_auth_app(), base_url="https://deerflow.example")
+    client = make_auth_client(base_url="https://deerflow.example")
 
     resp = client.post(
         "/api/v1/auth/initialize",
@@ -1046,9 +1047,9 @@ def test_initialize_remember_me_false_keeps_access_and_csrf_session_only():
     assert "deerflow_session_persistent=0" in preference_cookies[0].lower()
 
 
-def test_logout_clears_access_and_csrf_without_reissuing_csrf():
+def test_logout_clears_access_and_csrf_without_reissuing_csrf(make_auth_client):
     _setup_config()
-    client = TestClient(_make_auth_app(), base_url="https://deerflow.example")
+    client = make_auth_client(base_url="https://deerflow.example")
     client.post(
         "/api/v1/auth/register",
         json={"email": _unique_email("logout-clear"), "password": "Tr0ub4dor3a"},
@@ -1064,86 +1065,6 @@ def test_logout_clears_access_and_csrf_without_reissuing_csrf():
     assert access_cookies and "max-age=0" in access_cookies[0].lower()
     assert csrf_cookies and "max-age=0" in csrf_cookies[0].lower()
     assert preference_cookies and "max-age=0" in preference_cookies[0].lower()
-
-
-def test_csrf_cookie_secure_on_https():
-    """HTTPS register → csrf_token cookie has secure flag but NOT httponly."""
-    _setup_config()
-    client = _get_auth_client()
-    resp = client.post(
-        "/api/v1/auth/register",
-        json={"email": _unique_email("csrf-https"), "password": "Tr0ub4dor3a"},
-        headers={"x-forwarded-proto": "https"},
-    )
-    assert resp.status_code == 201
-    csrf_cookies = [h for h in _get_set_cookie_headers(resp) if "csrf_token=" in h]
-    assert csrf_cookies, "csrf_token cookie not set on HTTPS register"
-    csrf_header = csrf_cookies[0]
-    assert "secure" in csrf_header.lower()
-    assert "httponly" not in csrf_header.lower()
-
-
-def test_csrf_cookie_not_secure_on_http():
-    """HTTP register → csrf_token cookie does NOT have secure flag."""
-    _setup_config()
-    client = _get_auth_client()
-    resp = client.post(
-        "/api/v1/auth/register",
-        json={"email": _unique_email("csrf-http"), "password": "Tr0ub4dor3a"},
-    )
-    assert resp.status_code == 201
-    csrf_cookies = [h for h in _get_set_cookie_headers(resp) if "csrf_token=" in h]
-    assert csrf_cookies, "csrf_token cookie not set on HTTP register"
-    csrf_header = csrf_cookies[0]
-    assert "secure" not in csrf_header.lower().replace("samesite", "")
-
-
-def test_csrf_cookie_persistent_on_https():
-    """HTTPS register → csrf_token cookie is persistent (has max_age), like access_token.
-
-    Regression for iOS Safari home-screen PWAs. When iOS terminates a
-    standalone web app it evicts *session* cookies but keeps *persistent*
-    ones. The access_token cookie is persistent over HTTPS (carries
-    max_age), so the user still appears logged in after reopening — but a
-    session-only csrf_token cookie is dropped, so the first state-changing
-    request fails with 403 "CSRF token missing. Include X-CSRF-Token
-    header." The two cookies represent one session and must share a lifetime.
-    """
-    _setup_config()
-    client = _get_auth_client()
-    resp = client.post(
-        "/api/v1/auth/register",
-        json={"email": _unique_email("csrf-persist"), "password": "Tr0ub4dor3a"},
-        headers={"x-forwarded-proto": "https"},
-    )
-    assert resp.status_code == 201
-    set_cookies = _get_set_cookie_headers(resp)
-    csrf_cookies = [h for h in set_cookies if "csrf_token=" in h]
-    assert csrf_cookies, "csrf_token cookie not set on HTTPS register"
-    assert "max-age" in csrf_cookies[0].lower(), "csrf_token must be persistent over HTTPS so iOS PWAs don't drop it as a session cookie"
-    # It must pair with the access_token's lifetime: both persistent on HTTPS.
-    access_cookies = [h for h in set_cookies if "access_token=" in h]
-    assert access_cookies and "max-age" in access_cookies[0].lower()
-
-
-def test_csrf_cookie_session_only_on_http():
-    """HTTP register → csrf_token cookie has NO max_age (session cookie).
-
-    Mirrors the access_token's ``... if is_https else None`` guard so the
-    pair stays symmetric: persistent together over HTTPS, session-only
-    together over plain HTTP (local dev). Keeping them in lockstep is what
-    avoids the "logged in but csrf_token gone" state.
-    """
-    _setup_config()
-    client = _get_auth_client()
-    resp = client.post(
-        "/api/v1/auth/register",
-        json={"email": _unique_email("csrf-session"), "password": "Tr0ub4dor3a"},
-    )
-    assert resp.status_code == 201
-    csrf_cookies = [h for h in _get_set_cookie_headers(resp) if "csrf_token=" in h]
-    assert csrf_cookies, "csrf_token cookie not set on HTTP register"
-    assert "max-age" not in csrf_cookies[0].lower()
 
 
 def test_oidc_callback_access_and_csrf_cookie_lifetime_match_on_https():
