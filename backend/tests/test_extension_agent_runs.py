@@ -4729,6 +4729,114 @@ async def test_failed_sandbox_cleanup_leaves_parent_workers_and_wakeups_intact(w
 
 
 @pytest.mark.asyncio
+async def test_parent_thread_delete_fences_worker_reopen_and_creation_during_sandbox_cleanup(worker_gateway, runtime, monkeypatch):
+    import asyncio
+    import threading
+    from unittest.mock import Mock
+
+    from deerflow.coordination_runtime import BackgroundTaskRequest
+    from deerflow.persistence.coordination.sql import TaskConflict
+    from deerflow.persistence.thread_meta.sql import ThreadMetaRepository
+    from deerflow.sandbox.exceptions import SandboxCapacityExceededError
+
+    client, runs, state, parent_entered, owner = worker_gateway
+    _, _, request, _, _ = runtime
+    service = state.coordination_workers
+    state.thread_store = ThreadMetaRepository(service.repo._sessions)
+    parent = await runs.create_thread(thread_id="delete-parent-reopen-fence")
+    source = await runs.start(thread_id=parent, input={"messages": [{"role": "user", "content": "wait"}]})
+    await asyncio.wait_for(parent_entered.wait(), 5)
+    incarnation = (await state.thread_store.get(parent, user_id=owner))["incarnation"]
+
+    finished_view = await service.start_background(BackgroundTaskRequest(owner, parent, source.run_id, "completed", "assistant-completed", "Completed", "First turn", "lead_agent", runs, incarnation, {}, {}, None))
+    finished_id = finished_view["task"]["id"]
+    worker_thread_id = finished_view["assignment"]["thread_id"]
+    await service.recover_once()
+    await _wait_for_worker(client, finished_id, "task", "status", "succeeded")
+    state.release_worker.set()
+    parent_run = await state.run_manager.get(source.run_id, user_id=owner)
+    await asyncio.wait_for(asyncio.shield(parent_run.task), 5)
+
+    loop = asyncio.get_running_loop()
+    cleanup_entered = asyncio.Event()
+    release_cleanup = threading.Event()
+    provider = Mock()
+
+    def hold_sandbox_cleanup(thread_id, *, user_id=None):
+        loop.call_soon_threadsafe(cleanup_entered.set)
+        assert release_cleanup.wait(timeout=5)
+
+    provider.delete_thread_storage.side_effect = hold_sandbox_cleanup
+    monkeypatch.setattr("deerflow.sandbox.sandbox_provider.get_initialized_sandbox_provider", lambda: provider)
+
+    original_permissions = list(request.state.auth.permissions)
+    # Delete lacks runs:cancel; the worker is already completed, so sandbox cleanup begins.
+    request.state.auth.permissions = ["threads:delete"]
+    delete_task = asyncio.create_task(client.delete(f"/api/threads/{parent}"))
+    await asyncio.wait_for(cleanup_entered.wait(), 5)
+
+    # Restore owner permissions for concurrent requests attempting to reactivate or attach workers.
+    request.state.auth.permissions = original_permissions
+    try:
+        reopen_input = await client.post(
+            f"/api/coordination/tasks/{finished_id}/inputs",
+            json={"request_id": "reopen-during-delete", "content": "Follow up during delete"},
+        )
+        assert reopen_input.status_code == 409, reopen_input.text
+
+        reopen_chat = await client.post(
+            f"/api/threads/{worker_thread_id}/runs",
+            json={"assistant_id": "lead_agent", "input": {"messages": [{"role": "user", "content": "Chat during delete"}]}},
+        )
+        assert reopen_chat.status_code == 409, reopen_chat.text
+
+        with pytest.raises(TaskConflict, match="Parent conversation is being deleted"):
+            await service.repo.create(
+                owner,
+                request_id="new-child-during-delete",
+                objective="New worker during delete",
+                parent_thread_id=parent,
+            )
+    finally:
+        # Restore the delete request's original permission set before it resumes.
+        request.state.auth.permissions = ["threads:delete"]
+        release_cleanup.set()
+
+    deleted = await asyncio.wait_for(delete_task, 5)
+    assert deleted.is_success, deleted.text
+    assert await state.thread_store.get(parent, user_id=owner) is None
+    assert (await service.repo.get(owner, finished_id))["status"] == "succeeded"
+
+    # Bidirectional check: a failed retryable delete releases its reservation so reopening still works.
+    request.state.auth.permissions = original_permissions
+    parent2 = await runs.create_thread(thread_id="delete-parent-reopen-after-fail")
+    parent_entered.clear()
+    state.release_worker.clear()
+    source2 = await runs.start(thread_id=parent2, input={"messages": [{"role": "user", "content": "wait"}]})
+    await asyncio.wait_for(parent_entered.wait(), 5)
+    incarnation2 = (await state.thread_store.get(parent2, user_id=owner))["incarnation"]
+    finished2_id = (await service.start_background(BackgroundTaskRequest(owner, parent2, source2.run_id, "completed-2", "assistant-completed-2", "Completed 2", "First turn", "lead_agent", runs, incarnation2, {}, {}, None)))["task"]["id"]
+    await service.recover_once()
+    await _wait_for_worker(client, finished2_id, "task", "status", "succeeded")
+    state.release_worker.set()
+    parent_run2 = await state.run_manager.get(source2.run_id, user_id=owner)
+    await asyncio.wait_for(asyncio.shield(parent_run2.task), 5)
+
+    provider.delete_thread_storage.side_effect = SandboxCapacityExceededError()
+    request.state.auth.permissions = ["threads:delete"]
+    failed_delete = await client.delete(f"/api/threads/{parent2}")
+    assert failed_delete.status_code == 503
+
+    request.state.auth.permissions = original_permissions
+    reopened = await client.post(
+        f"/api/coordination/tasks/{finished2_id}/inputs",
+        json={"request_id": "reopen-after-failed-delete", "content": "Follow up after 503"},
+    )
+    assert reopened.is_success, reopened.text
+    await _wait_for_worker(client, finished2_id, "task", "status", "succeeded")
+
+
+@pytest.mark.asyncio
 async def test_worker_receipt_and_wakeup_metadata_cannot_be_forged(worker_gateway):
     from langgraph.config import get_config
 
