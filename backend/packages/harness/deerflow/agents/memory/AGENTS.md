@@ -52,6 +52,11 @@ client or the real storage, because the payload shape is the contract.
 - **Emergency snapshots and normal updates stay separate.** Normal updates for one
   conversation coalesce. Snapshots taken before compaction do not, because
   successive compactions remove different messages.
+- **Pre-compaction snapshots survive a restart.** They are persisted to a
+  per-scope sidecar before the handoff returns and replayed when a fresh queue
+  starts; compaction already removed their messages, so nothing else can re-feed
+  them. Delivery is at-least-once, and clearing a scope removes its pending
+  snapshots so replay cannot restore cleared facts.
 
 ## DeerMem storage
 

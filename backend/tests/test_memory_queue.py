@@ -1,8 +1,14 @@
+import json
 import threading
 import time
+from pathlib import Path
 from unittest.mock import MagicMock, call, patch
 
+from langchain_core.messages import AIMessage, HumanMessage
+
+from deerflow.agents.memory.backends.deermem.deer_mem import DeerMem
 from deerflow.agents.memory.backends.deermem.deermem.config import DeerMemConfig
+from deerflow.agents.memory.backends.deermem.deermem.core.pending_extractions import PendingExtractionStore
 from deerflow.agents.memory.backends.deermem.deermem.core.queue import ConversationContext, MemoryUpdateQueue
 
 
@@ -509,3 +515,164 @@ def test_cancel_by_agent_does_not_touch_in_flight_batch() -> None:
         judge=True,
     )
     mock_updater.update_memory.assert_called_once()
+
+
+# ── Durable pre-compaction snapshots (#9464) ─────────────────────────────
+
+
+def _pending_sidecar(root: Path, user_id: str, agent_name: str) -> Path:
+    return root / "users" / user_id / "agents" / agent_name / ".metadata" / "pending-extractions.json"
+
+
+def _durable_config(root: Path) -> DeerMemConfig:
+    return DeerMemConfig(storage_path=str(root), retrieval_adapter="", token_counting="char")
+
+
+def _snapshot_messages() -> list[HumanMessage | AIMessage]:
+    return [HumanMessage(content="My favorite beverage is oolong tea.", id="h1"), AIMessage(content="Noted.", id="a1")]
+
+
+class _FakeExtractionLLM:
+    def __init__(self, payload: str) -> None:
+        self._payload = payload
+        self.calls = 0
+
+    def invoke(self, prompt, config=None):
+        del prompt, config
+        self.calls += 1
+        return type("Response", (), {"content": self._payload})()
+
+
+def _extraction_payload(fact: str) -> str:
+    return json.dumps(
+        {
+            "user": {},
+            "history": {},
+            "newFacts": [
+                {
+                    "content": fact,
+                    "category": "preference",
+                    "confidence": 0.9,
+                    "scope": "user",
+                    "durability": "durable",
+                    "authority": "descriptive",
+                }
+            ],
+            "factsToRemove": [],
+        }
+    )
+
+
+def test_add_nowait_persists_snapshot_and_fresh_queue_replays_it(tmp_path: Path, monkeypatch) -> None:
+    config = _durable_config(tmp_path)
+    messages = _snapshot_messages()
+    monkeypatch.setattr(MemoryUpdateQueue, "_schedule_timer", lambda self, delay: None)
+
+    first_updater = MagicMock(update_memory=MagicMock(return_value=True))
+    queue = MemoryUpdateQueue(config, first_updater, pending_store=PendingExtractionStore(config))
+    queue.add_nowait("thread-1", messages, agent_name="researcher", user_id="alice", trace_id="trace-1", signals=frozenset({"preference"}))
+
+    sidecar = _pending_sidecar(tmp_path, "alice", "researcher")
+    assert sidecar.is_file()
+    # Simulate a process crash before background extraction commits: the first
+    # queue never processed its item and never ran a shutdown drain.
+    restarted_updater = MagicMock(update_memory=MagicMock(return_value=True))
+    restarted = MemoryUpdateQueue(config, restarted_updater, pending_store=PendingExtractionStore(config))
+
+    assert restarted.pending_count == 1
+    context = restarted._items[0]
+    assert context.messages == messages
+    assert (context.thread_id, context.user_id, context.agent_name, context.trace_id) == ("thread-1", "alice", "researcher", "trace-1")
+    assert context.signals == frozenset({"preference"})
+    assert context.bypass_watermark is True
+    assert context.snapshot_id is not None
+
+    restarted._process_queue()
+
+    restarted_updater.update_memory.assert_called_once()
+    kwargs = restarted_updater.update_memory.call_args.kwargs
+    assert kwargs["messages"] == messages
+    assert kwargs["bypass_watermark"] is True
+    assert restarted.pending_count == 0
+    assert not sidecar.exists()
+
+
+def test_failed_extraction_keeps_snapshot_for_next_restart(tmp_path: Path, monkeypatch) -> None:
+    config = _durable_config(tmp_path)
+    monkeypatch.setattr(MemoryUpdateQueue, "_schedule_timer", lambda self, delay: None)
+    failing_updater = MagicMock(update_memory=MagicMock(return_value=False))
+    queue = MemoryUpdateQueue(config, failing_updater, pending_store=PendingExtractionStore(config))
+    queue.add_nowait("thread-1", _snapshot_messages(), agent_name="researcher", user_id="alice")
+
+    queue._process_queue()
+
+    sidecar = _pending_sidecar(tmp_path, "alice", "researcher")
+    assert sidecar.is_file()
+
+    restarted_updater = MagicMock(update_memory=MagicMock(return_value=True))
+    restarted = MemoryUpdateQueue(config, restarted_updater, pending_store=PendingExtractionStore(config))
+    assert restarted.pending_count == 1
+    restarted._process_queue()
+    assert restarted_updater.update_memory.call_count == 1
+    assert not sidecar.exists()
+
+
+def test_cancel_by_agent_discards_persisted_snapshots_only_for_its_scope(tmp_path: Path, monkeypatch) -> None:
+    config = _durable_config(tmp_path)
+    monkeypatch.setattr(MemoryUpdateQueue, "_schedule_timer", lambda self, delay: None)
+    queue = MemoryUpdateQueue(config, MagicMock(), pending_store=PendingExtractionStore(config))
+    queue.add_nowait("t1", _snapshot_messages(), agent_name="researcher", user_id="alice")
+    queue.add_nowait("t2", _snapshot_messages(), agent_name="researcher", user_id="bob")
+    queue.add_nowait("t3", _snapshot_messages(), agent_name="writer", user_id="bob")
+
+    assert queue.cancel_by_agent("researcher", user_id="alice") == 1
+    assert not _pending_sidecar(tmp_path, "alice", "researcher").exists()
+    assert _pending_sidecar(tmp_path, "bob", "researcher").is_file()
+
+    restarted = MemoryUpdateQueue(config, MagicMock(), pending_store=PendingExtractionStore(config))
+    assert sorted((context.user_id, context.agent_name) for context in restarted._items) == [("bob", "researcher"), ("bob", "writer")]
+
+    assert queue.cancel_by_agent(user_id="bob", all_agents=True) == 2
+    assert not _pending_sidecar(tmp_path, "bob", "researcher").exists()
+    assert not _pending_sidecar(tmp_path, "bob", "writer").exists()
+    after_clear = MemoryUpdateQueue(config, MagicMock(), pending_store=PendingExtractionStore(config))
+    assert after_clear.pending_count == 0
+
+
+def test_clear_memory_discards_persisted_snapshot_so_restart_cannot_restore_facts(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setattr(MemoryUpdateQueue, "_schedule_timer", lambda self, delay: None)
+    manager = DeerMem(backend_config={"storage_path": str(tmp_path), "retrieval_adapter": "", "token_counting": "char"})
+    manager.add_nowait("thread-1", _snapshot_messages(), agent_name="researcher", user_id="alice")
+    sidecar = _pending_sidecar(tmp_path, "alice", "researcher")
+    assert sidecar.is_file()
+
+    manager.clear_memory(agent_name="researcher", user_id="alice")
+
+    assert not sidecar.exists()
+    restarted = DeerMem(backend_config={"storage_path": str(tmp_path), "retrieval_adapter": "", "token_counting": "char"})
+    assert restarted._queue.pending_count == 0
+
+
+def test_pre_compaction_snapshot_is_extracted_on_startup_after_crash(tmp_path: Path, monkeypatch) -> None:
+    config = {"storage_path": str(tmp_path), "retrieval_adapter": "", "token_counting": "char"}
+    fact = "My favorite beverage is oolong tea."
+    monkeypatch.setattr(MemoryUpdateQueue, "_schedule_timer", lambda self, delay: None)
+
+    first = DeerMem(backend_config=config)
+    first._llm = _FakeExtractionLLM(_extraction_payload(fact))
+    first._updater._llm = first._llm
+    first.add_nowait("thread-1", _snapshot_messages(), agent_name="researcher", user_id="alice")
+    # Crash: the process exits before the background extraction commits.
+
+    restarted = DeerMem(backend_config=config)
+    fake = _FakeExtractionLLM(_extraction_payload(fact))
+    restarted._llm = fake
+    restarted._updater._llm = fake
+
+    assert restarted._queue.pending_count == 1
+    restarted._queue._process_queue(skip_inter_item_delay=True)
+
+    assert fake.calls == 1
+    facts = restarted.get_memory(agent_name="researcher", user_id="alice")["facts"]
+    assert [stored["content"] for stored in facts] == [fact]
+    assert not _pending_sidecar(tmp_path, "alice", "researcher").exists()
