@@ -7,6 +7,7 @@ import pytest
 from deerflow_extension_api import ContentKind, provenance_kwargs
 from langchain_core.messages import AIMessage, HumanMessage, SystemMessage, ToolMessage
 from langchain_core.messages.utils import count_tokens_approximately
+from langchain_core.tools import tool
 
 from deerflow.agents.middlewares.context_budget_middleware import ContextBudgetMiddleware
 
@@ -34,7 +35,7 @@ def _run(middleware: ContextBudgetMiddleware, messages: list) -> tuple[list[list
         seen.append(list(request.messages))
         return AIMessage(content="ok")
 
-    request = SimpleNamespace(messages=messages, system_message=None, model=None)
+    request = SimpleNamespace(messages=messages, system_message=None, model=None, tools=[])
     asyncio.run(middleware.awrap_model_call(request, handler))
     return seen, request
 
@@ -99,7 +100,7 @@ def test_profile_limit_is_used_when_constructor_has_no_window() -> None:
         seen.append(list(request.messages))
         return AIMessage(content="ok")
 
-    request = SimpleNamespace(messages=messages, system_message=None, model=SimpleNamespace(profile={"max_input_tokens": 900}))
+    request = SimpleNamespace(messages=messages, system_message=None, model=SimpleNamespace(profile={"max_input_tokens": 900}), tools=[])
     asyncio.run(middleware.awrap_model_call(request, handler))
 
     assert len(seen[0]) < len(messages)
@@ -116,7 +117,7 @@ def test_static_system_message_counts_toward_the_budget() -> None:
         return AIMessage(content="ok")
 
     system_message = SystemMessage(content="system " + "s" * 1_000)
-    request = SimpleNamespace(messages=messages, system_message=system_message, model=None)
+    request = SimpleNamespace(messages=messages, system_message=system_message, model=None, tools=[])
     asyncio.run(middleware.awrap_model_call(request, handler))
 
     delivered_tokens = count_tokens_approximately(seen[0]) + count_tokens_approximately([system_message])
@@ -158,7 +159,7 @@ def test_sync_and_async_agree_on_the_trimmed_request() -> None:
         captured["async"] = list(request.messages)
         return AIMessage(content="ok")
 
-    request = SimpleNamespace(messages=messages, system_message=None, model=None)
+    request = SimpleNamespace(messages=messages, system_message=None, model=None, tools=[])
     middleware.wrap_model_call(request, sync_handler)
     asyncio.run(middleware.awrap_model_call(request, async_handler))
 
@@ -267,7 +268,7 @@ def test_exact_fit_keeps_active_turn_and_drops_older_history() -> None:
     original = [m.model_dump() for m in messages]
     budget = count_tokens_approximately([system]) + count_tokens_approximately([current])
     middleware = ContextBudgetMiddleware(budget + 128, output_reserve_tokens=128)
-    request = SimpleNamespace(messages=messages, system_message=system, model=None)
+    request = SimpleNamespace(messages=messages, system_message=system, model=None, tools=[])
     seen = []
 
     def handler(outbound):
@@ -384,3 +385,116 @@ def test_caller_message_using_a_hint_name_still_starts_a_new_turn_after_sanitiza
     seen, _ = _run(ContextBudgetMiddleware(1_000, output_reserve_tokens=200), messages)
 
     assert seen == [[caller]]
+
+
+def test_usage_metadata_scaling_trims_when_the_raw_estimate_fits() -> None:
+    # A prior AI reply carries the provider's real usage. The calibrated counter
+    # scales the estimate up (clamped to 1.25x) and the guard trims even though
+    # the raw estimate would have passed the budget untouched. The tool-call unit
+    # (AI + ToolMessage) is the smallest multi-message slice where scaling still
+    # fires, so the trim loop sees the same inflated count and digests the
+    # oversized tool output. The same content without provider usage stays
+    # untouched, pinning the cause to calibration.
+    def build(use_usage: bool) -> list:
+        ai = AIMessage(
+            content="",
+            tool_calls=[{"id": "call-1", "name": "read_file", "args": {}}],
+            usage_metadata=({"input_tokens": 900, "output_tokens": 200, "total_tokens": 1100} if use_usage else None),
+            response_metadata={"model_provider": "openai"},
+        )
+        tool = ToolMessage(content="x" * 2000, tool_call_id="call-1", name="read_file")
+        return [HumanMessage(content="q" * 100), ai, tool, HumanMessage(content="latest question")]
+
+    raw = count_tokens_approximately(build(True))
+    # budget == raw: the raw estimate fits exactly, so an unscaled guard no-ops.
+    middleware = ContextBudgetMiddleware(raw + 1, output_reserve_tokens=1)
+
+    # _run snapshots the messages the handler actually receives, i.e. after the
+    # middleware has (or has not) trimmed the request copy it passes downstream.
+    seen_with_usage, _ = _run(middleware, build(True))
+    seen_plain, _ = _run(middleware, build(False))
+
+    delivered_with = seen_with_usage[0]
+    delivered_plain = seen_plain[0]
+    assert count_tokens_approximately(build(True)) == raw
+    # With provider usage the counter scales the estimate up, the guard sees an
+    # overrun and trims: the oversized tool output at index 2 is digested down.
+    assert len(delivered_with[2].content) < 2000
+    # Without provider usage there is no calibration, the raw estimate fits, and
+    # the guard passes the request through untouched.
+    assert len(delivered_plain[2].content) == 2000
+
+
+def test_usage_metadata_scaling_trims_singleton_history_without_tool_calls() -> None:
+    # Reviewer scenario: a history AI carries provider usage but makes no tool
+    # call, so message_units splits every message into a singleton unit. A
+    # usage_metadata-scaled counter only scales when a slice is longer than one
+    # message, so summing per-unit counts (the old trim loop) stayed at the raw
+    # estimate even though the guard's whole-list scaled count was over budget.
+    # The guard would then flag an overrun the trim loop could not see and
+    # forward the oversized request untouched. Counting the whole surviving
+    # list after each drop keeps the two sides consistent.
+    def build(use_usage: bool) -> list:
+        ai = AIMessage(
+            content="reply",
+            usage_metadata=({"input_tokens": 900, "output_tokens": 200, "total_tokens": 1100} if use_usage else None),
+            response_metadata={"model_provider": "openai"},
+        )
+        return [HumanMessage(content="x" * 2000), ai, HumanMessage(content="latest question")]
+
+    raw = count_tokens_approximately(build(True))
+    middleware = ContextBudgetMiddleware(raw + 1, output_reserve_tokens=1)
+
+    seen_with_usage, _ = _run(middleware, build(True))
+    seen_plain, _ = _run(middleware, build(False))
+
+    delivered_with = seen_with_usage[0]
+    delivered_plain = seen_plain[0]
+    # With provider usage the whole-list scaled count exceeds the budget; the
+    # oldest singleton unit (the oversized question) is dropped and the active
+    # question stays last.
+    assert len(delivered_with) == 2
+    assert delivered_with[-1].content == "latest question"
+    assert "x" * 2000 not in " ".join(str(message.content) for message in delivered_with)
+    # Without provider usage there is no calibration, the raw estimate fits, and
+    # the request is passed through untouched.
+    assert len(delivered_plain) == 3
+    assert "x" * 2000 in str(delivered_plain[0].content)
+
+
+def test_plain_callable_counter_does_not_crash_when_request_carries_tools() -> None:
+    # Reviewer: _count_tools routed tool-schema counting through the injected
+    # token_counter using langchain-core's tools= keyword. The repo convention
+    # is a plain callable (DeerFlowSummarizationMiddleware(token_counter=len)
+    # in 40+ tests); such callables accept no keywords and raised
+    # TypeError: len() takes no keyword arguments on the first request that
+    # carried tools. Tool-schema counting now always uses count_tokens_approximately,
+    # so a plain message counter must not break the tool path, whether the
+    # request passes through or is trimmed.
+    @tool
+    def read_file() -> str:
+        """Read a file."""
+        return ""
+
+    async def deliver(middleware: ContextBudgetMiddleware, messages: list) -> list:
+        seen: list[list] = []
+
+        async def handler(request) -> AIMessage:
+            seen.append(list(request.messages))
+            return AIMessage(content="ok")
+
+        request = SimpleNamespace(messages=messages, system_message=None, model=None, tools=[read_file])
+        await middleware.awrap_model_call(request, handler)
+        return seen[0]
+
+    # Pass-through: within budget, tools present, no TypeError.
+    passthrough = asyncio.run(deliver(ContextBudgetMiddleware(100_000, token_counter=len), [HumanMessage(content="hi")]))
+    assert [message.content for message in passthrough] == ["hi"]
+
+    # Trim path: budget leaves room for the tool schemas but the message count
+    # (len is the injected counter) still overflows, so the guard trims while
+    # tools remain attached. The trim loop calls the plain counter on whole
+    # surviving lists and must not crash.
+    tool_tokens = count_tokens_approximately([], tools=[read_file])
+    over_budget = asyncio.run(deliver(ContextBudgetMiddleware(tool_tokens + 6, output_reserve_tokens=1, token_counter=len), _history(turns=4)))
+    assert len(over_budget) < len(_history(turns=4))

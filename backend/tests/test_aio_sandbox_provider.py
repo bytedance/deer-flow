@@ -189,7 +189,7 @@ def test_backend_checks_runtime_minimum_without_overriding_image_default(monkeyp
         payload = {"sandbox_id": "example", "sandbox_url": "http://sandbox:8080", "max_shell_sessions": persisted_capacity, "max_bash_sessions": 50}
 
         def get(url, **_kwargs):
-            data = {"sandboxes": [payload]} if url.endswith("/api/sandboxes") else payload
+            data = {"sandboxes": [payload], "count": 1} if url.endswith("/api/sandboxes") else payload
             return SimpleNamespace(status_code=200, raise_for_status=lambda: None, json=lambda: data)
 
         monkeypatch.setattr(remote_mod.requests, "get", get)
@@ -1914,7 +1914,7 @@ def test_remote_backend_create_forwards_effective_user_id(monkeypatch):
         def json(self):
             return {"sandbox_url": "http://sandbox.local"}
 
-    def _post(url, json, timeout, headers=None):  # noqa: A002 - mirrors requests.post kwarg
+    def _post(url, json, timeout, headers=None, **_kwargs):  # noqa: A002 - mirrors requests.post kwarg
         posted.update({"url": url, "json": json, "timeout": timeout})
         return _Response()
 
@@ -1953,7 +1953,7 @@ def test_remote_backend_create_prefers_explicit_user_id(monkeypatch):
         def json(self):
             return {"sandbox_url": "http://sandbox.local"}
 
-    def _post(url, json, timeout, headers=None):  # noqa: A002 - mirrors requests.post kwarg
+    def _post(url, json, timeout, headers=None, **_kwargs):  # noqa: A002 - mirrors requests.post kwarg
         posted.update({"url": url, "json": json, "timeout": timeout})
         return _Response()
 
@@ -1984,7 +1984,7 @@ def test_remote_backend_forwards_shell_capacity_to_provisioner(monkeypatch):
         def json(self):
             return {"sandbox_url": "http://sandbox.local", "max_shell_sessions": 13}
 
-    def _post(url, json, timeout, headers=None):  # noqa: A002 - mirrors requests.post kwarg
+    def _post(url, json, timeout, headers=None, **_kwargs):  # noqa: A002 - mirrors requests.post kwarg
         posted.update({"url": url, "json": json, "timeout": timeout})
         return _Response()
 

@@ -866,6 +866,10 @@ class TestLarkCliInitContainer:
         assert len(pod.spec.init_containers) == 1
         init = pod.spec.init_containers[0]
         assert init.image == "deer-flow/lark-cli-init:v1.0.65"
+        assert init.security_context.privileged is False
+        assert init.security_context.allow_privilege_escalation is False
+        init_capabilities = init.security_context.capabilities
+        assert init_capabilities is None or (init_capabilities.drop == ["ALL"] and not init_capabilities.add)
         init_mount = init.volume_mounts[0]
         assert init_mount.name == provisioner_module.LARK_CLI_RUNTIME_VOLUME_NAME
         assert init_mount.mount_path == provisioner_module.LARK_CLI_RUNTIME_CONTAINER_PATH
@@ -985,6 +989,13 @@ class TestLarkCliBrokerSidecar:
         assert init.name == "lark-cli-shim-init"
         assert init.image == "deer-flow/lark-cli-broker:v1.0.65"
         assert init.args == ["install-shim", provisioner_module.LARK_CLI_RUNTIME_CONTAINER_PATH]
+        assert init.security_context.privileged is False
+        assert init.security_context.allow_privilege_escalation is False
+        # The sandbox capability set must not leak onto the trusted Lark
+        # containers; tightening them to drop ALL without adding anything is
+        # still fine.
+        init_capabilities = init.security_context.capabilities
+        assert init_capabilities is None or (init_capabilities.drop == ["ALL"] and not init_capabilities.add)
 
         # Broker sidecar alongside the sandbox container.
         sidecars = [c for c in pod.spec.containers if c.name == "lark-cli-broker"]
@@ -992,6 +1003,10 @@ class TestLarkCliBrokerSidecar:
         sidecar = sidecars[0]
         assert sidecar.image == "deer-flow/lark-cli-broker:v1.0.65"
         assert sidecar.args == ["serve"]
+        assert sidecar.security_context.privileged is False
+        assert sidecar.security_context.allow_privilege_escalation is False
+        sidecar_capabilities = sidecar.security_context.capabilities
+        assert sidecar_capabilities is None or (sidecar_capabilities.drop == ["ALL"] and not sidecar_capabilities.add)
         # Credentials mounted into the sidecar only.
         sidecar_mount_order = [m.mount_path for m in sidecar.volume_mounts]
         sidecar_mounts = {m.mount_path: m for m in sidecar.volume_mounts}

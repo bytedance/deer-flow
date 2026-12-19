@@ -254,6 +254,8 @@ Its optional `is_instrumental` field accepts the JSON booleans `true` and `false
 If `MINIMAX_API_KEY` is missing, the CLI prints the error to stderr, exits with status 1, and preserves any existing output file.
 
 The bundled skill-creator trigger evaluator drains CLI output through EOF, so a completed subprocess does not turn a recorded skill trigger into a false negative.
+The skill-creator optimizer requires unique query text in `--eval-set` so the same prompt cannot appear in both training and held-out scores. Use `--runs-per-query` for repeated trials.
+
 The bundled skill-creator description optimizer reads YAML frontmatter consistently with skill validation, preserving quoted strings and multiline descriptions. Its scripts require PyYAML, as does the skill package validator. Invalid skill metadata is reported on stderr with a nonzero exit status rather than a traceback.
 
 Skills are loaded progressively — only when the task needs them, not all at once. This keeps the context window lean and makes DeerFlow work well even with token-sensitive models.
@@ -461,14 +463,41 @@ host, every archive member passes structural safety guards, and a content hash
 of the effective installed skill tree (including DeerFlow's injected shared
 guidance) is recorded so content changes are auditable across reinstalls.
 
-When `sandbox.use` selects the AIO provider, the same install also downloads the
+The Gateway serializes installs across workers. It stages the managed CLI,
+skill pack and any required local AIO runtime before publishing the skill
+manifest last. If preparation fails, the old installation stays in place.
+If publication fails, the installer rolls back earlier changes. Separate
+renames do not protect against a process or machine crash. An offline skill
+archive leaves the Gateway CLI under operator control.
+
+When `sandbox.use` selects the local AIO provider, the same install also downloads the
 official Linux amd64 and arm64 CLI release archives, verifies their published
 SHA-256 checksums, safely extracts one executable per architecture, and mounts
 the resulting runtime read-only at `/mnt/integrations/lark-cli/runtime`. An
 architecture-selecting launcher in that mount makes `lark-cli` available in the
 sandbox `PATH`. Air-gapped AIO deployments can pre-stage a symlink-free runtime
 tree containing `bin/lark-cli` plus both `linux-{amd64,arm64}/lark-cli` files and
-set `DEER_FLOW_LARK_CLI_SANDBOX_RUNTIME_DIR` to that directory.
+set `DEER_FLOW_LARK_CLI_SANDBOX_RUNTIME_DIR` to that directory. The source
+can be read-only. On POSIX the Gateway temporarily grants owner write access
+to its managed directories during the update and restores their permissions
+after success or rollback. The source tree and the sandbox's read-only
+mount remain unchanged.
+
+Local AIO sandboxes that already mount the runtime can use an upgraded or
+downgraded CLI without restarting. The installer keeps the mounted directory
+in place and replaces each executable atomically. A running CLI process can
+finish on its original binary. The files switch individually, so concurrent
+commands can see different versions during an upgrade.
+
+If the first install fails during publication, the installer can leave an
+empty mount point. The runtime reports that it is unavailable until a retry
+succeeds. Sandboxes that mounted the directory during the failed install
+pick up the CLI on retry.
+
+If an older Gateway version left a sandbox with an empty mount after a
+successful upgrade, wait for active tasks to finish and restart that Docker
+container. Recreate sandboxes that started before the runtime directory
+existed so they can mount it.
 
 > **Sandbox trust boundary:** the browser never receives the Lark app secret, but
 > agent conversations run `lark-cli` inside the sandbox, so the per-user
