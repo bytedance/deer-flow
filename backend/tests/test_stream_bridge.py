@@ -5,6 +5,7 @@ import os
 import re
 import uuid
 from collections import defaultdict
+from contextlib import aclosing
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
@@ -536,13 +537,16 @@ async def test_evicted_last_event_id_yields_gap_before_partial_replay():
     bridge = MemoryStreamBridge(queue_maxsize=2)
     run_id = "run-evicted-cursor"
     await bridge.publish(run_id, "e1", {"step": 1})
+    async with aclosing(bridge.subscribe(run_id)) as initial:
+        e1_id = (await anext(initial)).id
     await bridge.publish(run_id, "e2", {"step": 2})
-
-    stream = bridge._streams[run_id]
-    e1_id = stream.events[0].id
     await bridge.publish(run_id, "e3", {"step": 3})  # trims e1
     await bridge.publish(run_id, "e4", {"step": 4})  # trims the unread e2
+    await bridge.publish(run_id, "e5", {"step": 5})  # physical slots now hold e5, e4
     await bridge.publish_end(run_id)
+    first, last, end = [entry async for entry in bridge.subscribe(run_id)]
+    assert [first.event, last.event] == ["e4", "e5"]
+    assert end is END_SENTINEL
 
     received = []
     async for entry in bridge.subscribe(
@@ -555,8 +559,8 @@ async def test_evicted_last_event_id_yields_gap_before_partial_replay():
     assert received == [
         StreamGap(
             requested_event_id=e1_id,
-            earliest_available_event_id=stream.events[0].id,
-            latest_available_event_id=stream.events[-1].id,
+            earliest_available_event_id=first.id,
+            latest_available_event_id=last.id,
         )
     ]
 
@@ -576,11 +580,13 @@ async def test_slow_subscriber_yields_gap_after_buffer_trim():
     await bridge.publish(run_id, "e3", {"step": 3})
     await bridge.publish(run_id, "e4", {"step": 4})
 
-    stream = bridge._streams[run_id]
+    async with aclosing(bridge.subscribe(run_id)) as replay:
+        earliest, latest = await anext(replay), await anext(replay)
+        assert [earliest.event, latest.event] == ["e3", "e4"]
     assert await anext(subscriber) == StreamGap(
         requested_event_id=first.id,
-        earliest_available_event_id=stream.events[0].id,
-        latest_available_event_id=stream.events[-1].id,
+        earliest_available_event_id=earliest.id,
+        latest_available_event_id=latest.id,
     )
     with pytest.raises(StopAsyncIteration):
         await anext(subscriber)
@@ -2266,14 +2272,14 @@ async def test_make_stream_bridge_passes_memory_heartbeat():
 # ---------------------------------------------------------------------------
 
 
-def _linear_resolve(stream, last_event_id):
+def _linear_resolve(start_offset, ids, last_event_id):
     """The original linear-scan resolver, kept as a parity reference."""
     if last_event_id is None:
-        return stream.start_offset
-    for index, entry in enumerate(stream.events):
-        if entry.id == last_event_id:
-            return stream.start_offset + index + 1
-    return stream.start_offset
+        return start_offset
+    for index, event_id in enumerate(ids, start=start_offset):
+        if event_id == last_event_id:
+            return index + 1
+    return start_offset
 
 
 @pytest.mark.parametrize(
@@ -2349,25 +2355,27 @@ async def test_resolve_start_offset_matches_linear_scan():
     bridge = MemoryStreamBridge(queue_maxsize=4)
     run_id = "run-parity"
     ids = []
+    live = bridge.subscribe(run_id)
     for i in range(10):
         await bridge.publish(run_id, f"e{i}", {"i": i})
-        ids.append(bridge._streams[run_id].events[-1].id)  # includes ids that later evict
+        ids.append((await anext(live)).id)
+    await live.aclose()
     stream = bridge._streams[run_id]
     assert stream.start_offset == 6  # 10 published, buffer of 4 retains seq 6..9
 
     # A foreign id: a retained event's seq but a different timestamp -> must NOT match.
-    ts, _, seq_text = stream.events[0].id.rpartition("-")
+    ts, _, seq_text = ids[6].rpartition("-")
     foreign_id = f"{int(ts) + 1}-{seq_text}"
 
     candidates = [None, "garbage", "1718000000000-x", "999999-999999", foreign_id, *ids[5:]]
     for eid in candidates:
-        assert bridge._resolve_start_offset(stream, eid) == _linear_resolve(stream, eid), eid
+        assert bridge._resolve_start_offset(stream, eid) == _linear_resolve(stream.start_offset, ids[6:], eid), eid
 
     for evicted_id in ids[:5]:
         assert bridge._resolve_start_offset(stream, evicted_id) == StreamGap(
             requested_event_id=evicted_id,
-            earliest_available_event_id=stream.events[0].id,
-            latest_available_event_id=stream.events[-1].id,
+            earliest_available_event_id=ids[6],
+            latest_available_event_id=ids[9],
         )
 
 
@@ -2380,13 +2388,16 @@ async def test_memory_low_numeric_foreign_cursor_conservatively_yields_gap():
         await bridge.publish(run_id, f"e{index}", {"index": index})
 
     stream = bridge._streams[run_id]
-    timestamp, _, _sequence = stream.events[0].id.rpartition("-")
+    await bridge.publish_end(run_id)
+    first, last, end = [entry async for entry in bridge.subscribe(run_id)]
+    assert end is END_SENTINEL
+    timestamp, _, _sequence = first.id.rpartition("-")
     foreign_evicted_id = f"{int(timestamp) + 1}-0"
 
     assert bridge._resolve_start_offset(stream, foreign_evicted_id) == StreamGap(
         requested_event_id=foreign_evicted_id,
-        earliest_available_event_id=stream.events[0].id,
-        latest_available_event_id=stream.events[-1].id,
+        earliest_available_event_id=first.id,
+        latest_available_event_id=last.id,
     )
 
 
