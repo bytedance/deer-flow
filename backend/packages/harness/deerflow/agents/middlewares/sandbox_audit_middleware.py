@@ -1,5 +1,6 @@
 """SandboxAuditMiddleware - bash command security auditing."""
 
+import bisect
 import json
 import logging
 import re
@@ -58,28 +59,9 @@ _STDIN_SCRIPT_FLAGS = r"(?:--?[-\w]*\s+){0,4}"
 # between the assignment and the substitution, so value position stays allowed.
 # The repetition is bounded to keep the alternation from backtracking on long input.
 # The exec wrappers that keep what follows in command position, shared by
-# ``_COMMAND_POSITION_PREFIX`` and ``_PIPE_TO_SHELL`` so the two lists never drift.
+# ``_COMMAND_POSITION_PREFIX`` and ``_pipes_into_shell`` so the two lists never drift.
 _EXEC_WRAPPERS = r"(?:env|command|builtin|exec|nohup|time|sudo|doas)"
 _COMMAND_POSITION_PREFIX = rf"(?:{_EXEC_WRAPPERS}\s+|\w+=\S*\s+){{0,8}}"
-
-# A shell after a pipe reads the piped bytes as its program, however it is
-# spelled: any member of the shell family this module already counts
-# (``_SHELL_INTERPRETER_RE``), with or without a directory (``| /bin/sh``), and
-# behind the same exec wrappers and assignments as a command position
-# (``| env sh``, ``| /usr/bin/env bash``, ``| command bash``, ``| FOO=1 sh``).
-# ``|&`` pipes stderr as well. A name that only starts like a shell
-# (``| shellcheck``, ``| sha256sum``, ``| ./sh.py``) is not one. A wrapper flag
-# that takes a value (``-u user``) hides the shell from this heuristic, the same
-# documented gap as ``_STDIN_SCRIPT_FLAGS``. No part crosses whitespace or a
-# ``|``/``;``/``&`` and every repetition is possessive or bounded, so each pipe
-# is tried once and a long run stays linear. A directory part also stops at
-# ``<``, ``>`` and ``=``, so a redirect is not read as a directory
-# (``| sh>out`` is a shell, ``| cat>/tmp/sh`` is not) and an assignment value
-# is not read as the executable (``| SHELL=/bin/sh cat``). A ``|`` right after
-# ``|`` or ``>`` is ``||`` or ``>|``, not a pipe.
-_PIPE_PATH = r"(?:[^\s|;&/<>=]*+/)*+"
-_PIPE_WRAPPER = rf"(?:{_PIPE_PATH}{_EXEC_WRAPPERS}\s++|\w++=[^\s|;&]*+\s++)"
-_PIPE_TO_SHELL = rf"(?<![|>])\|&?\s*+{_PIPE_WRAPPER}{{0,8}}{_PIPE_PATH}(?:ba|da|k|z)?sh(?![\w.-])"
 
 # Each pattern is compiled once at import time. They run on the event loop for
 # every bash call, over commands of up to 10,000 characters. A rule that scans to
@@ -97,8 +79,8 @@ _HIGH_RISK_PATTERNS: list[re.Pattern[str]] = [
     # A redirect target is tried from the first `>` of a run only; every later
     # `>` of the run would reach the same target.
     re.compile(r"(?<!>)>+\s*/etc/"),
-    # --- pipe to a shell: any family member, any directory, behind exec wrappers ---
-    re.compile(_PIPE_TO_SHELL),
+    # --- pipe to sh/bash (generalised, replaces old curl|sh rule) ---
+    re.compile(r"\|\s*(ba)?sh\b"),
     # --- eval/source execute a substitution regardless of its position. The `.`
     # spelling is deliberately *not* here: as a path argument (`du -sh . $(curl u)`)
     # a dot is value position, so it is matched in command position only, below. ---
@@ -407,6 +389,528 @@ def _split_compound_command(command: str, *, split_pipes: bool = False) -> list[
     return parts if parts else [command]
 
 
+# The text rule in ``_HIGH_RISK_PATTERNS`` catches ``| sh`` and ``| bash``.
+# Every other spelling of a pipe into a shell is decided here, on the command
+# as bash would lex it, not by a pattern over the raw text: a pattern cannot
+# tell a quoted ``|`` (``grep -E 'zsh|ksh'``), an escaped operator (``\>|zsh``
+# is a word and a pipe) or a quoted assignment (``FOO='a b' zsh``) from the
+# real thing.
+# The command is lexed once: quotes, escapes, comments and here-document bodies
+# are honoured, every simple command is cut at the control operators, and a
+# stack of open groups records which of them read a pipe, so a command inside a
+# piped group, process substitution or command substitution reads the pipe too.
+# The command word is found by skipping reserved words, redirections,
+# assignments, exec wrappers with their flags and runners with their operands.
+# A shell reads its program from that stdin only when nothing else supplies it:
+# ``-c`` hands it a string (checked in turn, with the same stdin), a script
+# operand names a file, ``-n`` / ``-o noexec`` only parse, and a ``<`` / ``<<``
+# / ``<<<`` redirection replaces stdin. ``-s``, ``-`` and ``/dev/stdin`` keep
+# it. A ``-c`` string and the words of ``eval`` are checked wherever they
+# appear, and ``source`` / ``.`` of ``/dev/stdin`` reads the pipe as a script. A command word or shell argument
+# known only at run time (``| $SHELL``, ``| sh $FLAGS``) is out of reach of a
+# static check; an argument that may expand to ``-s`` is treated as one, and a
+# command substitution that reads the pipe is code when ``eval``, ``-c``,
+# ``source`` or a shell operand takes it (``eval "$(cat)"``).
+_EXEC_WRAPPER_NAMES = frozenset(_EXEC_WRAPPERS[3:-1].split("|"))
+_WRAPPER_VALUE_FLAGS = {"env": frozenset({"-u", "--unset", "-C", "--chdir"}), "exec": frozenset({"-a"})}
+# Programs that run their operand command with the stdin they were given.
+_PIPE_RUNNERS = frozenset({"nice", "ionice", "stdbuf", "timeout", "setsid", "taskset", "chrt", "xargs", "flock", "chroot", "busybox"})
+_RUNNER_POSITIONAL = frozenset({"flock", "chroot"})  # one operand before the command
+_RUNNER_SKIP_RE = re.compile(r"^(?:[0-9.]+[smhd]?|0x[0-9a-fA-F]+|[A-Z]+|\{\})$")
+_STAGE_REDIRECT_RE = re.compile(r"^(\d+|&)?(<<<|<<|<>|<&|>&|>>|>\||<|>)(.*)$", re.S)
+_STDIN_REDIRECTS = frozenset({"<", "<>", "<&", "<<", "<<<"})
+_STAGE_ASSIGNMENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*\+?=")
+_GROUP_OPEN_WORDS = frozenset({"{", "if", "while", "until", "for", "select"})
+_GROUP_CLOSE_WORDS = frozenset({"}", "fi", "done"})
+_RESERVED_PREFIX_WORDS = frozenset({"!", "then", "do", "else", "elif"})
+_RESERVED_WORDS = _GROUP_OPEN_WORDS | _GROUP_CLOSE_WORDS | _RESERVED_PREFIX_WORDS
+_LOOP_HEADER_WORDS = frozenset({"for", "select"})  # their words name a variable, not a command
+# A path that may be the stdin a command was given: ``/dev/stdin`` or a descriptor
+# (``3<&0 ... /dev/fd/3`` duplicates it), for ``source`` / ``.`` and a shell operand.
+_STDIN_PATH_RE = re.compile(r"^/(?:dev/stdin|dev/fd/\d+|proc/(?:self|\d+)/fd/\d+)$")
+# Marks a word that holds a command substitution whose commands read the pipe:
+# ``eval "$(cat)"`` and ``sh -c "$(cat)"`` run the piped bytes as code.
+_PIPE_FED = "\x00"
+_SHELL_VALUE_LONG_OPTIONS = frozenset({"--rcfile", "--init-file"})
+_SHELL_NO_RUN_LONG_OPTIONS = frozenset({"--version", "--help"})
+_HEREDOC_DELIMITER_END = frozenset(" \t\n|&;<>()")
+# ``sh -c 'sh -c "..."'`` nests; past this depth the command is blocked unread.
+_MAX_NESTED_SHELLS = 4
+
+
+def _is_shell_word(word: str) -> bool:
+    if "$" in word or "`" in word:
+        return False
+    return bool(_SHELL_INTERPRETER_RE.match(word.rsplit("/", 1)[-1]))
+
+
+def _heredoc_delimiter(command: str, index: int) -> tuple[int, str]:
+    """Read the delimiter word of a ``<<`` redirection starting at ``index``; returns (end, delimiter)."""
+    length = len(command)
+    if index < length and command[index] == "-":
+        index += 1
+    while index < length and command[index] in " \t":
+        index += 1
+    delimiter: list[str] = []
+    while index < length and command[index] not in _HEREDOC_DELIMITER_END:
+        char = command[index]
+        if char in "'\"":
+            end = command.find(char, index + 1)
+            if end == -1:
+                return length, ""
+            delimiter.append(command[index + 1 : end])
+            index = end + 1
+        elif char == "\\" and index + 1 < length:
+            delimiter.append(command[index + 1])
+            index += 2
+        else:
+            delimiter.append(char)
+            index += 1
+    return index, "".join(delimiter)
+
+
+def _shell_tokens(command: str) -> list[tuple[str, str]]:
+    """Lex ``command`` into ("word", raw) and ("op", operator) tokens.
+
+    One pass, quote-aware. ``(``, ``$(``, a backquote, ``<(`` and ``>(`` open a
+    group and ``)`` closes it, also from inside double quotes, where the lexer
+    returns to the quoted word afterwards. A word holding a substitution is
+    marked with ``$`` so it never reads as a literal command name. The body of a
+    here-document is skipped when its delimiter line is found. bash runs the
+    complete lines before an unclosed quote and rejects the rest, so only the
+    tokens of those lines are returned then.
+    """
+    tokens: list[tuple[str, str]] = []
+    word: list[str] = []
+    saved_words: list[list[str]] = []
+    closes_into_quote: list[bool] = []
+    paren_depths: list[int] = []  # plain ( ... ) open inside each substitution
+    heredocs: list[tuple[str, bool]] = []  # (delimiter, strip tabs) whose body follows the next newline
+    lines: dict[tuple[str, bool], list[int]] | None = None  # line text -> offsets after each such line
+    in_double = False
+    line_start = 0  # tokens of the complete lines before the current one
+    quote_line_start = 0
+    arithmetic_end = -1  # ``<<`` before this offset is a shift inside (( ... ))
+    index = 0
+    length = len(command)
+
+    def flush() -> None:
+        if word:
+            tokens.append(("word", "".join(word)))
+            word.clear()
+
+    while index < length:
+        char = command[index]
+        if char == "\\":
+            if command.startswith("\\\n", index):
+                index += 2  # a line continuation joins the lines
+                continue
+            word.append(command[index : index + 2])
+            index += 2
+            continue
+        if char == "$" and command.startswith("$'", index) and not in_double:
+            # ANSI-C quoting: backslash escapes, including \', end at the next bare '.
+            end = index + 2
+            while end < length and command[end] != "'":
+                end += 2 if command[end] == "\\" else 1
+            if end >= length:
+                return tokens[:line_start]
+            word.append(command[index : end + 1])
+            index = end + 1
+            continue
+        if char in "($" and command.startswith("((", index + (char == "$")) and index >= arithmetic_end:
+            depth, scan = 0, index + (char == "$")
+            while scan < length:
+                depth += {"(": 1, ")": -1}.get(command[scan], 0)
+                if depth == 0:
+                    break
+                scan += 1
+            arithmetic_end = scan
+        if char == "$" and command.startswith("$(", index) or char == "`":
+            # A substitution is a group of its own inside the current word.
+            word.append("$")
+            saved_words.append(word)
+            word = []
+            closes_into_quote.append(in_double)
+            paren_depths.append(0)
+            in_double = False
+            tokens.append(("op", "$("))
+            index += 1 if char == "`" else 2
+            if char == "`":
+                end = command.find("`", index)
+                if end == -1:
+                    return tokens[:line_start]
+                tokens.extend(_shell_tokens(command[index:end]))
+                tokens.append(("op", ")"))
+                in_double = closes_into_quote.pop()
+                paren_depths.pop()
+                word = saved_words.pop()
+                index = end + 1
+            continue
+        if in_double:
+            if char == '"':
+                in_double = False
+            word.append(char)
+            index += 1
+            continue
+        if char == '"':
+            in_double = True
+            quote_line_start = line_start
+            word.append(char)
+            index += 1
+            continue
+        if char == "'":
+            end = command.find("'", index + 1)
+            if end == -1:
+                return tokens[:line_start]
+            word.append(command[index : end + 1])
+            index = end + 1
+            continue
+        if char in " \t":
+            flush()
+            index += 1
+            continue
+        if char == "#" and not word:
+            end = command.find("\n", index)
+            index = length if end == -1 else end
+            continue
+        if char in "<>" and command.startswith("(", index + 1):
+            word.append("$")  # the substitution is a /dev/fd path known at run time
+            saved_words.append(word)
+            word = []
+            closes_into_quote.append(False)
+            paren_depths.append(0)
+            tokens.append(("op", "$("))
+            index += 2
+            continue
+        if command.startswith("<<", index) and not command.startswith("<<<", index) and index >= arithmetic_end:
+            end, delimiter = _heredoc_delimiter(command, index + 2)
+            if delimiter:
+                heredocs.append((delimiter, command.startswith("<<-", index)))
+            # An unquoted delimiter expands $(...) in the body, which may read the pipe.
+            quoted = any(mark in command[index + 2 : end] for mark in "'\"\\")
+            word.append(command[index:end] if quoted else command[index:end] + "$")
+            index = end
+            continue
+        if char in "<>":
+            # A redirection stays in the word, with a following & or | (>&, <&, >|).
+            word.append(char)
+            index += 1
+            if index < length and command[index] in "&|":
+                word.append(command[index])
+                index += 1
+            continue
+        if char == "&" and command.startswith("&>", index):
+            word.append("&>")
+            index += 2
+            continue
+        if char in "|&;\n()":
+            flush()
+            if char == "(" and paren_depths:
+                paren_depths[-1] += 1
+            elif char == ")" and paren_depths and paren_depths[-1]:
+                paren_depths[-1] -= 1
+            elif char == ")" and closes_into_quote:
+                tokens.append(("op", ")"))
+                in_double = closes_into_quote.pop()
+                paren_depths.pop()
+                word = saved_words.pop()
+                index += 1
+                continue
+            two = command[index : index + 2]
+            op = two if two in ("||", "|&", "&&", ";;") else char
+            tokens.append(("op", op))
+            index += len(op)
+            if op == "\n":
+                if heredocs:
+                    if lines is None:
+                        lines = {}
+                        offset = 0
+                        for text in command.split("\n"):
+                            offset += len(text) + 1
+                            lines.setdefault((text, False), []).append(offset)
+                            lines.setdefault((text.lstrip("\t"), True), []).append(offset)
+                    for delimiter, strip in heredocs:
+                        after = lines.get((delimiter, strip), [])
+                        found = bisect.bisect_right(after, index)
+                        if found < len(after):
+                            index = after[found]  # bash reads the body as data, not commands
+                    heredocs.clear()
+                line_start = len(tokens)
+            continue
+        word.append(char)
+        index += 1
+    if in_double:
+        return tokens[:quote_line_start]
+    flush()
+    return tokens
+
+
+def _dequote(word: str) -> str:
+    try:
+        return "".join(shlex.split(word))
+    except ValueError:
+        return word
+
+
+def _redirect_span(words: list[str], index: int) -> tuple[int, bool] | None:
+    """(words it spans, whether it replaces stdin) for a redirection at ``words[index]``, else None."""
+    match = _STAGE_REDIRECT_RE.match(words[index])
+    if match is None:
+        return None
+    fd, operator, target = match.groups()
+    width = 1
+    if not target:
+        target = words[index + 1] if index + 1 < len(words) else ""
+        width = 2
+    if operator not in _STDIN_REDIRECTS or fd not in (None, "0"):
+        return width, False
+    if operator == "<&":
+        return width, target == "-"  # ``<&3`` may be a copy of the pipe (``3<&0``)
+    return width, not (_STDIN_PATH_RE.match(target) or "$" in target or "`" in target)
+
+
+def _shell_runs_stdin(args: list[str], stdin_replaced: bool, depth: int) -> bool:
+    """True when a shell started with ``args`` runs the program on its stdin, or runs a ``-c`` string that does."""
+    options: list[str] = []
+    index = 0
+    while index < len(args):  # redirections may sit anywhere among the arguments
+        redirect = _redirect_span(args, index)
+        if redirect:
+            stdin_replaced = stdin_replaced or redirect[1]
+            index += redirect[0]
+            continue
+        options.append(args[index])
+        index += 1
+    command_string = from_stdin = noexec = False
+    index = 0
+    while index < len(options):
+        arg = options[index]
+        if _PIPE_FED in arg:
+            return True
+        if ("$" in arg or "`" in arg) and not command_string:
+            return not stdin_replaced  # an expansion may be ``-s`` or nothing at all
+        if arg in ("-", "--"):
+            index += 1
+            break
+        if arg in _SHELL_NO_RUN_LONG_OPTIONS:
+            return False
+        if arg.startswith("--"):
+            index += 2 if arg in _SHELL_VALUE_LONG_OPTIONS else 1
+            continue
+        if len(arg) < 2 or arg[0] not in "-+":
+            break
+        index += 1
+        for letter in arg[1:]:
+            if letter in "oO":
+                noexec = noexec or (arg[0] == "-" and index < len(options) and options[index] == "noexec")
+                index += 1
+            elif arg[0] == "-":
+                command_string = command_string or letter == "c"
+                from_stdin = from_stdin or letter == "s"
+                noexec = noexec or letter == "n"
+    if noexec:
+        return False
+    operands = options[index:]
+    if command_string:
+        return bool(operands) and _pipes_into_shell(operands[0], reads_pipe=not stdin_replaced, depth=depth + 1)
+    if stdin_replaced:
+        return False
+    return from_stdin or not operands or bool(_STDIN_PATH_RE.match(operands[0]))
+
+
+def _stage_runs_shell(words: list[str], depth: int = 0, reads: bool = True) -> bool:
+    """True when one simple command runs a pipe as a shell program.
+
+    ``reads`` says whether its stdin is a pipe; either way a ``-c`` string or
+    the words of ``eval`` are checked for a pipe of their own.
+    """
+    stdin_replaced = not reads
+    via_xargs = False
+    index = 0
+    while index < len(words):
+        word = words[index]
+        if not word:
+            index += 1
+            continue
+        redirect = _redirect_span(words, index)
+        if redirect:
+            stdin_replaced = stdin_replaced or redirect[1]
+            index += redirect[0]
+            continue
+        if _STAGE_ASSIGNMENT_RE.match(word):
+            index += 1
+            continue
+        head = re.split(r"[<>]", word, maxsplit=1)[0]  # ``sh<file``: the word ends at the redirection
+        args = ([word[len(head) :]] if head != word else []) + words[index + 1 :]
+        name = head.rsplit("/", 1)[-1]
+        if name in ("source", ".") and args:
+            return _PIPE_FED in args[0] or (bool(_STDIN_PATH_RE.match(args[0])) and not stdin_replaced)
+        if "$" in head and args and _is_shell_word(args[0]):
+            return _shell_runs_stdin(args[1:], stdin_replaced, depth)  # ``$( : ) sh``: an empty expansion
+        if name == "eval":
+            if any(_PIPE_FED in arg for arg in args):
+                return True
+            return _pipes_into_shell(" ".join(args), reads_pipe=not stdin_replaced, depth=depth + 1)
+        if name in _PIPE_RUNNERS:
+            via_xargs = via_xargs or name == "xargs"
+            index += 1
+            positional = name in _RUNNER_POSITIONAL
+            while index < len(words) and (words[index].startswith("-") or _RUNNER_SKIP_RE.match(words[index]) or positional):
+                if not words[index].startswith("-") and not _RUNNER_SKIP_RE.match(words[index]):
+                    positional = False
+                index += 1
+            continue
+        if name not in _EXEC_WRAPPER_NAMES:
+            # ``xargs sh -c '{}'`` runs what the pipe carries as arguments.
+            return _is_shell_word(head) and ((via_xargs and not stdin_replaced) or _shell_runs_stdin(args, stdin_replaced, depth))
+        index += 1
+        value_flags = _WRAPPER_VALUE_FLAGS.get(name, frozenset())
+        while index < len(words) and words[index].startswith("-") and words[index] != "-":
+            flag = words[index]
+            index += 1
+            if flag == "--":
+                break
+            if name == "command" and flag in ("-v", "-V"):
+                return False
+            if name == "env" and (flag.startswith(("-S", "--split-string")) and flag not in ("-S", "--split-string")):
+                split = flag.split("=", 1)[1] if flag.startswith("--") else flag[2:]
+                words = words[:index] + split.split() + words[index:]  # ``env -S'sh -s'``
+                continue
+            if name == "env" and flag in ("-S", "--split-string") and index < len(words):
+                words = words[:index] + words[index].split() + words[index + 1 :]  # ``env -S 'sh -s'``
+                continue
+            if flag in value_flags:
+                index += 1
+            elif name not in _WRAPPER_VALUE_FLAGS and index < len(words) and not words[index].startswith("-"):
+                if _is_shell_word(words[index]):
+                    return _shell_runs_stdin(words[index + 1 :], stdin_replaced, depth)
+                if index + 1 < len(words) and _is_shell_word(words[index + 1]):
+                    return _shell_runs_stdin(words[index + 2 :], stdin_replaced, depth)
+    return False
+
+
+def _redirected_groups(tokens: list[tuple[str, str]]) -> set[int]:
+    """Offsets of the ``(`` / ``{`` / ``if`` ... tokens whose group has its stdin redirected.
+
+    ``( sh ) <file`` and ``{ sh; } <<<x``: the redirection after the close
+    replaces the stdin of everything inside, so the group does not read a pipe.
+    """
+    replaced: set[int] = set()
+    stack: list[int | None] = []
+    closed: int | None = None  # the group just closed, while its redirections follow
+    after_close: list[str] = []
+    at_start = True
+
+    def settle() -> None:
+        index = 0
+        while closed is not None and index < len(after_close):
+            redirect = _redirect_span(after_close, index)
+            if redirect is None:
+                return
+            if redirect[1]:
+                replaced.add(closed)
+                return
+            index += redirect[0]
+
+    for offset, (kind, text) in enumerate(tokens):
+        if kind == "op":
+            settle()
+            closed, after_close, at_start = None, [], True
+            if text in ("(", "$("):
+                stack.append(offset if text == "(" else None)
+            elif text == ")" and stack:
+                closed = stack.pop()
+            continue
+        if closed is not None:
+            after_close.append(_dequote(text))
+        elif at_start and text in _GROUP_OPEN_WORDS:
+            stack.append(offset)
+        elif at_start and text in _GROUP_CLOSE_WORDS and stack:
+            closed = stack.pop()
+        elif not (at_start and text in _RESERVED_PREFIX_WORDS):
+            at_start = False
+    settle()
+    return replaced
+
+
+def _pipes_into_shell(command: str, reads_pipe: bool = False, depth: int = 0) -> bool:
+    """True when a command that reads a pipe, directly or from a piped group, runs it as a shell program.
+
+    ``reads_pipe`` says the whole of ``command`` already reads one, as the
+    string of ``sh -c`` or the words of ``eval`` do.
+    """
+    if depth > _MAX_NESTED_SHELLS:
+        return True
+    tokens = _shell_tokens(command)
+    redirected = _redirected_groups(tokens)
+    # Each open group: [reads a pipe, after_pipe, outer words, a command inside read the pipe].
+    groups: list[list] = []
+    words: list[tuple[int, str]] = []  # (token offset, raw word)
+    after_pipe = False
+    pipe_pending_newline = False
+    mark_next = False  # the next word holds a substitution that read the pipe
+
+    def close_group() -> list:
+        group = groups.pop()
+        if group[3] and groups:
+            groups[-1][3] = True
+        return group
+
+    def inside() -> bool:
+        return groups[-1][0] if groups else reads_pipe
+
+    def run(current: list[tuple[int, str]]) -> bool:
+        start = 0
+        reads = after_pipe or inside()
+        while start < len(current) and current[start][1] in _RESERVED_WORDS:
+            offset, reserved = current[start]
+            if reserved in _GROUP_OPEN_WORDS:
+                groups.append([reads and offset not in redirected, False, None, False])
+                reads = inside()  # what follows in this command is inside the group
+            elif reserved in _GROUP_CLOSE_WORDS and groups:
+                close_group()
+                reads = inside()
+            start += 1
+            if reserved in _LOOP_HEADER_WORDS:
+                return False
+        rest = current[start:]
+        if not rest:
+            return False
+        if reads and groups:
+            groups[-1][3] = True
+        return _stage_runs_shell([_dequote(word) for _, word in rest], depth, reads)
+
+    for offset, (kind, text) in enumerate(tokens):
+        if kind == "word":
+            words.append((offset, _PIPE_FED + text if mark_next else text))
+            mark_next = pipe_pending_newline = False
+            continue
+        if text == "\n" and pipe_pending_newline:
+            continue  # a newline right after a pipe continues the pipeline
+        if text in ("(", "$("):
+            if text == "(" and run(words):
+                return True
+            reads = (after_pipe or inside()) and offset not in redirected
+            groups.append([reads, after_pipe, words if text == "$(" else None, False])
+            words = []
+            after_pipe = False
+            continue
+        if run(words):
+            return True
+        words = []
+        if text == ")":
+            if groups:
+                _, after_pipe, outer, fed = close_group()
+                if outer is not None:
+                    words = outer
+                    mark_next = fed
+            continue
+        after_pipe = text in ("|", "|&")
+        pipe_pending_newline = after_pipe
+    return run(words)
+
+
 def _matches_high_risk(candidate: str) -> bool:
     """Return True if *candidate* (one sub-command) matches any high-risk rule."""
     if any(pattern.search(candidate) for pattern in _HIGH_RISK_PATTERNS):
@@ -462,6 +966,8 @@ def _classify_command(command: str) -> str:
     for pattern in _HIGH_RISK_PATTERNS:
         if pattern.search(normalized):
             return "block"
+    if _pipes_into_shell(command):
+        return "block"
 
     # Pass 2: per-sub-command classification. Pipes split here too, because the
     # word after a pipe starts a new command position (``echo hi | $(curl ...)``).
