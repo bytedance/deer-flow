@@ -644,6 +644,25 @@ test("flattenThreadHistoryPages prepends backward pages in global seq order", ()
   ).toEqual([1, 2, 3, 4, 5, 6]);
 });
 
+test("flattenThreadHistoryPages preserves both rows for a same-run message updated across pages", () => {
+  const original: RunMessage = {
+    ...runMessage(1),
+    content: { id: "ai-1", type: "ai", content: "Draft" },
+  };
+  const updated: RunMessage = {
+    ...original,
+    seq: 2,
+    content: { ...original.content, content: "Final answer" },
+  };
+
+  expect(
+    flattenThreadHistoryPages([
+      { data: [updated], has_more: true, next_before_seq: 2 },
+      { data: [original], has_more: false, next_before_seq: null },
+    ]),
+  ).toEqual([original, updated]);
+});
+
 test("flattenThreadHistoryPages retains backward pages when the latest page refreshes", () => {
   const olderPage = {
     data: [runMessage(1), runMessage(2)],
