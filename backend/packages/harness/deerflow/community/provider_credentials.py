@@ -63,6 +63,7 @@ ENV_TEMPLATE_PLACEHOLDERS = frozenset(
         "your-minimax-api-key",
         "your-nvidia-api-key",
         "your-novita-api-key",
+        "your-olostep-api-key",
         "your-openai-api-key",
         "your-openviking-user-api-key",
         "your-opper-api-key",
