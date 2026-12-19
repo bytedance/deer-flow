@@ -592,3 +592,181 @@ def test_multi_process_deployment_is_the_gate_signal(monkeypatch):
     assert multi_process_deployment(SimpleNamespace(deployment=SimpleNamespace(multi_instance=True))) is True
     monkeypatch.setenv("GATEWAY_WORKERS", "2")
     assert multi_process_deployment(single) is True
+
+
+async def test_stop_drains_preempted_lease_action_before_returning(engine, tmp_path):
+    a = _service(engine, "A", tmp_path, channels={"telegram": {"enabled": True}})
+    await a.start()
+
+    action1_entered = asyncio.Event()
+    action1_cancelled = asyncio.Event()
+    release_action1 = asyncio.Event()
+    action2_ran = False
+    action1_cancel_count = 0
+
+    async def action1() -> None:
+        nonlocal action1_cancel_count
+        action1_entered.set()
+        try:
+            await asyncio.Future()
+        except asyncio.CancelledError:
+            action1_cancel_count += 1
+            action1_cancelled.set()
+            try:
+                await asyncio.shield(release_action1.wait())
+            except asyncio.CancelledError:
+                action1_cancel_count += 1
+                await release_action1.wait()
+            raise
+
+    async def action2() -> None:
+        nonlocal action2_ran
+        action2_ran = True
+
+    stop_task: asyncio.Task | None = None
+    try:
+        a._schedule_lease_action("telegram", action1, preempt=False)
+        action1_task = a._lease_actions["telegram"]
+        await asyncio.wait_for(action1_entered.wait(), timeout=2)
+
+        # Preempting overwrites _lease_actions["telegram"] while action1 is still unwinding.
+        a._schedule_lease_action("telegram", action2, preempt=True)
+        action2_task = a._lease_actions["telegram"]
+        await asyncio.wait_for(action1_cancelled.wait(), timeout=2)
+
+        stop_task = asyncio.create_task(a.stop())
+        for _ in range(5):
+            await asyncio.sleep(0)
+
+        assert not stop_task.done(), "ChannelService.stop() returned while a preempted lease action was still unwinding"
+        assert not action1_task.done()
+        assert action1_cancel_count == 1
+    finally:
+        release_action1.set()
+        if stop_task is not None:
+            await asyncio.wait_for(stop_task, timeout=2)
+        else:
+            await a.stop()
+
+    assert action1_task.done()
+    assert action2_task.done()
+    assert action2_ran is False
+    assert action1_cancel_count == 1
+    assert a._lease_actions == {}
+
+
+@pytest.mark.parametrize("path", ["ensure_channel_ready", "restart_channel"])
+async def test_stop_during_late_claim_transport_releases_leader_lease_for_peer(engine, tmp_path, monkeypatch, path):
+    repo_a = _repo(engine)
+    real_acquire = repo_a.acquire
+    acquire_committed = asyncio.Event()
+    release_acquire = asyncio.Event()
+    arm_acquire = False
+
+    async def delayed_acquire(*args, **kwargs):
+        grant = await real_acquire(*args, **kwargs)
+        if arm_acquire:
+            acquire_committed.set()
+            await release_acquire.wait()
+        return grant
+
+    monkeypatch.setattr(repo_a, "acquire", delayed_acquire)
+
+    a = _service(engine, "A", tmp_path, repo=repo_a, channels={"telegram": {"enabled": False}})
+    b = _service(engine, "B", tmp_path, channels={"telegram": {"enabled": True, "bot_token": "b-1"}})
+    start_call: asyncio.Task | None = None
+    await a.start()
+    try:
+        a._config["telegram"] = {"enabled": True, "bot_token": "a-1"}
+        arm_acquire = True
+        if path == "ensure_channel_ready":
+            start_call = asyncio.create_task(a.ensure_channel_ready("telegram"))
+        else:
+            start_call = asyncio.create_task(a.restart_channel("telegram", reload_config=False))
+
+        await asyncio.wait_for(acquire_committed.wait(), timeout=2)
+        await a.stop()
+        release_acquire.set()
+
+        assert await asyncio.wait_for(start_call, timeout=2) is False
+        assert "telegram" not in a._channels
+        assert not a._leadership.has_record("telegram")
+        row = await _lease(engine, "telegram")
+        assert row is not None and row.lease_expires_at == 0.0
+
+        await b.start()
+        assert "telegram" in _running(b)
+        assert (await _lease(engine, "telegram")).owner_id == "B"
+    finally:
+        release_acquire.set()
+        if start_call is not None and not start_call.done():
+            await asyncio.wait_for(start_call, timeout=2)
+        await a.stop()
+        await b.stop()
+
+
+@pytest.mark.parametrize("stop_fails", [False, True], ids=["discard-succeeds", "discard-times-out"])
+async def test_stop_during_late_channel_start_releases_lease_only_when_discarded(engine, tmp_path, monkeypatch, stop_fails):
+    a = _service(engine, "A", tmp_path, channels={"telegram": {"enabled": False}})
+    await a.start()
+
+    gate = asyncio.Event()
+    start_entered = asyncio.Event()
+
+    class GatedTransport(FakeTransport):
+        async def start(self) -> None:
+            start_entered.set()
+            await gate.wait()
+            await super().start()
+
+    monkeypatch.setattr(reflection, "resolve_class", lambda *_args, **_kwargs: GatedTransport)
+    ensure_task: asyncio.Task | None = None
+    try:
+        a._config["telegram"] = {"enabled": True, "bot_token": "a-1"}
+        ensure_task = asyncio.create_task(a.ensure_channel_ready("telegram"))
+        await asyncio.wait_for(start_entered.wait(), timeout=2)
+
+        # Simulate a stop() that races ahead of late channel publication/start:
+        # mark service stopped/stopping without removing the lease yet, then let
+        # channel.start() return and observe the late-start cleanup path.
+        a._shutdown_generation += 1
+        a._running = False
+        a._stopping = False
+        if stop_fails:
+            FakeTransport.stop_error = ChannelStopTimeout("still open")
+        gate.set()
+
+        assert await asyncio.wait_for(ensure_task, timeout=2) is False
+        row = await _lease(engine, "telegram")
+        assert row is not None
+        if stop_fails:
+            assert "telegram" in a._channels
+            assert a._leadership.has_record("telegram")
+            assert row.lease_expires_at > 0
+        else:
+            assert "telegram" not in a._channels
+            assert not a._leadership.has_record("telegram")
+            assert row.lease_expires_at == 0.0
+    finally:
+        FakeTransport.stop_error = None
+        gate.set()
+        if ensure_task is not None and not ensure_task.done():
+            await asyncio.wait_for(ensure_task, timeout=2)
+        await a.stop()
+
+
+async def test_schedule_lease_action_ignores_work_when_stopped(engine, tmp_path):
+    a = _service(engine, "A", tmp_path, channels={"telegram": {"enabled": True}})
+    await a.start()
+    await a.stop()
+
+    ran = False
+
+    async def late_action() -> None:
+        nonlocal ran
+        ran = True
+
+    a._schedule_lease_action("telegram", late_action, preempt=True)
+    await asyncio.sleep(0)
+    assert ran is False
+    assert a._lease_actions == {}
