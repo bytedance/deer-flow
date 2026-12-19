@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import sqlite3
 from concurrent.futures import ThreadPoolExecutor
+from datetime import UTC, datetime, timedelta, timezone
 from pathlib import Path
 from unittest.mock import MagicMock
 
@@ -96,6 +97,37 @@ def test_score_time_decay_and_advanced_phrase_query(tmp_path: Path) -> None:
         assert engine.search('"alpha beta"', scope_user='"alice"', scope_agent='"agent-a"')
     finally:
         engine.close()
+
+
+@pytest.mark.parametrize("variant", ["naive", "Z", "utc", "plus08", "invalid", "recent"])
+@pytest.mark.parametrize("reverse", [False, True])
+def test_fts5_time_decay_ranks_equivalent_timestamps(tmp_path: Path, variant: str, reverse: bool) -> None:
+    now = datetime.now(UTC)
+    old = now - timedelta(days=365, minutes=2)
+    timestamps = {
+        "naive": old.replace(tzinfo=None).isoformat(),
+        "Z": old.isoformat().replace("+00:00", "Z"),
+        "utc": old.isoformat(),
+        "plus08": old.astimezone(timezone(timedelta(hours=8))).isoformat(),
+        "invalid": "not-a-date",
+        "recent": (now - timedelta(days=10, minutes=2)).isoformat(),
+    }
+    facts = [
+        {**_fact("old", "Python Python"), "confidence": 0.5, "createdAt": timestamps[variant]},
+        {**_fact("new", "Python deployment"), "confidence": 0.5, "createdAt": (now - timedelta(days=1, minutes=2)).isoformat()},
+    ]
+    adapter = FTS5RetrievalAdapter(tmp_path / "decay.sqlite3")
+    scope = {"userId": "alice", "agentName": "agent-a"}
+    try:
+        for fact in reversed(facts) if reverse else facts:
+            adapter.upsert(fact, scope=scope, path="")
+        results = adapter.search("Python", scopes=[scope], top_k=2, mode="fts5", filters=None)
+        expected = ["old", "new"] if variant in ("invalid", "recent") else ["new", "old"]
+        assert [item["fact"]["id"] for item in results] == expected
+        top = adapter.search("Python", scopes=[scope], top_k=1, mode="fts5", filters=None)
+        assert [item["fact"]["id"] for item in top] == expected[:1]
+    finally:
+        adapter.close()
 
 
 @pytest.mark.parametrize("failure", ["insert", "serialization"])
