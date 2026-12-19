@@ -170,7 +170,7 @@ async def submit_run_input(
 
 
 def _input_receipt(item: dict, run_id: str) -> dict:
-    receipt = {key: value for key, value in item.items() if key not in ("attachment_stage", "attachment_attempt")}
+    receipt = {key: value for key, value in item.items() if key not in ("attachment_stage", "attachment_attempt", "dispatch_claims")}
     stage = item.get("attachment_stage")
     if stage is not None and item["status"] != "cancelled":
         receipt["files"] = [{"filename": file["filename"], "size": file["size"]} for file in stage["files"]]
@@ -325,7 +325,7 @@ async def dispatch_one_input(thread_id, run_id, input_id, request, *, retry=Fals
 
     from app.gateway.routers.thread_runs import create_run, get_run
     from app.gateway.run_models import RunCreateRequest
-    from app.gateway.services import resolve_thread_assistant_id
+    from app.gateway.services import BusyThreadConflict, ModelNotConfigured, resolve_thread_assistant_id
 
     user_id = await get_current_user(request)
     if user_id is None:
@@ -379,7 +379,13 @@ async def dispatch_one_input(thread_id, run_id, input_id, request, *, retry=Fals
     body = RunCreateRequest(assistant_id=await resolve_thread_assistant_id(request, thread_id, fail_closed=True), input={"messages": [message]}, context=context, config=config, on_disconnect="continue")
     # A new key is safe only when the earlier run failed before entering the graph.
     key = f"run-input-retry:{run_id}:{attempt}:{input_id}" if attempt else f"run-input:{run_id}:{input_id}"
-    run = await create_run(thread_id, body, request, idempotency_key=key)
+    try:
+        run = await create_run(thread_id, body, request, idempotency_key=key)
+    except (BusyThreadConflict, ModelNotConfigured):
+        # Only these pre-admission failures establish that this caller
+        # started no run. An uncertain outcome needs same-key reconciliation.
+        await await_drained(inputs.reject_dispatch(input_id, attempt=attempt))
+        raise
     await inputs.dispatched(input_id, run.run_id, attempt=attempt)
     return AgentRun(thread_id, run.run_id, run.status, run.assistant_id, run.stop_reason)
 
