@@ -108,6 +108,53 @@ def test_generate_podcast_minimax_end_to_end(monkeypatch, tmp_path):
     assert "Successfully generated podcast" in msg
 
 
+@pytest.mark.parametrize("encoding", ["utf-8", "utf-8-sig"])
+def test_accepts_script_with_and_without_bom(monkeypatch, tmp_path, encoding):
+    """A script saved by Windows PowerShell `Set-Content -Encoding UTF8` carries a
+    leading BOM; `json.load` on a plain `utf-8` read rejects it before the first
+    TTS call. The generator accepts both forms and produces the same audio."""
+    monkeypatch.setenv("MINIMAX_API_KEY", "m")
+
+    def fake_post(url, headers=None, json=None, **kw):
+        return FakeResp({"data": {"audio": b"chunk".hex(), "status": 2},
+                         "base_resp": {"status_code": 0}})
+
+    monkeypatch.setattr(pod.requests, "post", fake_post)
+    script = tmp_path / "s.json"
+    script.write_text(
+        '{"title":"T","locale":"en","lines":[{"speaker":"male","paragraph":"a"},'
+        '{"speaker":"female","paragraph":"b"}]}',
+        encoding=encoding,
+    )
+    out = tmp_path / "o.mp3"
+
+    msg = pod.generate_podcast(str(script), str(out), None)
+
+    assert out.read_bytes() == b"chunkchunk"
+    assert "Successfully generated podcast" in msg
+
+
+def test_bom_script_does_not_leak_ufeff_into_first_paragraph(monkeypatch, tmp_path):
+    """The BOM must be consumed by the decoder, not carried into the script body."""
+    monkeypatch.setenv("MINIMAX_API_KEY", "m")
+    captured = {}
+
+    def fake_post(url, headers=None, json=None, **kw):
+        captured["json"] = json
+        return FakeResp({"data": {"audio": b"chunk".hex(), "status": 2},
+                         "base_resp": {"status_code": 0}})
+
+    monkeypatch.setattr(pod.requests, "post", fake_post)
+    script = tmp_path / "s.json"
+    script.write_text(
+        '{"lines":[{"speaker":"male","paragraph":"a"}]}', encoding="utf-8-sig"
+    )
+
+    pod.generate_podcast(str(script), str(tmp_path / "o.mp3"), None)
+
+    assert "\ufeff" not in captured["json"]["text"]
+
+
 def test_volcengine_tts_decodes_base64(monkeypatch):
     import base64
     monkeypatch.setenv("VOLCENGINE_TTS_APPID", "a")
