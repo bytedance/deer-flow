@@ -1,9 +1,14 @@
 """Risk-separated native ``computer_*`` tools for DeerFlow Computer Use.
 
-Data-handling invariant:
+Data-handling invariants:
 - Screen pixels, accessibility text, window titles, app names, and upstream snapshot ids
   never enter ``ToolMessage`` content or ``ThreadState``. Observations are kept in
   process-local session memory and injected transiently during model calls only.
+- ``computer_type_secret`` takes only an operator-configured reference name. The secret
+  value is read from the Gateway environment inside the tool call and handed straight to
+  the backend, so it never appears in tool arguments, approval cards, guardrail input,
+  ``ToolMessage`` content, checkpoints, traces, or logs. Exact occurrences of configured
+  secret values are redacted from later accessibility-tree observations.
 """
 
 from __future__ import annotations
@@ -12,6 +17,8 @@ import asyncio
 import json
 import logging
 import math
+import os
+import unicodedata
 from collections.abc import Callable
 from typing import Annotated, Any, Literal
 
@@ -47,6 +54,8 @@ logger = logging.getLogger(__name__)
 MAX_FRAME_BYTES = 8 * 1024 * 1024
 
 _LOCAL_REFUSAL_CODES = frozenset({"LOCAL_PRODUCTION", "LOCAL_MULTI_USER", "MULTI_PROCESS"})
+MAX_TYPED_TEXT_CHARS = 2000
+SECRET_REDACTION_MARKER = "[redacted secret]"
 _ACTION_OUTCOME_UNKNOWN_MESSAGE = (
     "The desktop backend timed out or became unavailable while performing the action, "
     "so its outcome is unknown and it may have already been applied. "
@@ -69,6 +78,53 @@ def _error_json(err: ComputerError, *, outcome_unknown: bool = False) -> str:
 
 def _internal_error_json() -> str:
     return _error_json(ComputerError(ComputerErrorCode.INTERNAL))
+
+
+def _unknown_secret_ref_error(secret_ref: str) -> ComputerError:
+    return ComputerError(ComputerErrorCode.SECRET_REF_UNKNOWN, f"Secret reference {secret_ref!r} is not configured.")
+
+
+def _resolve_secret_value(cfg: ComputerUseConfig, secret_ref: str) -> str:
+    """Return the current environment value for ``secret_ref``.
+
+    Errors name only the reference: never the environment variable or the value.
+    """
+    env_name = cfg.secrets.get(secret_ref)
+    if env_name is None:
+        raise _unknown_secret_ref_error(secret_ref)
+    value = os.environ.get(env_name)
+    if not value:
+        raise ComputerError(
+            ComputerErrorCode.SECRET_UNAVAILABLE,
+            f"Secret reference {secret_ref!r} has no value in the Gateway environment. Ask the operator to set it, or call computer_request_takeover.",
+        )
+    if len(value) > MAX_TYPED_TEXT_CHARS:
+        raise ComputerError(
+            ComputerErrorCode.SECRET_UNAVAILABLE,
+            f"Secret reference {secret_ref!r} cannot be typed because its value exceeds {MAX_TYPED_TEXT_CHARS} characters.",
+        )
+    # A value loaded from a file often ends with a newline; typing it would press
+    # Enter and submit the form early, so refuse every control character.
+    if any(unicodedata.category(char) == "Cc" for char in value):
+        raise ComputerError(
+            ComputerErrorCode.SECRET_UNAVAILABLE,
+            f"Secret reference {secret_ref!r} cannot be typed because its value contains a control character such as a newline.",
+        )
+    return value
+
+
+def redact_secret_values(text: str, cfg: ComputerUseConfig) -> str:
+    """Replace exact occurrences of currently configured secret values in ``text``.
+
+    Longer values are replaced first so a secret that contains another one is
+    removed whole. Partial, escaped, or reformatted renderings are not matched.
+    """
+    if not text or not cfg.secrets:
+        return text
+    values = {value for env_name in cfg.secrets.values() if (value := os.environ.get(env_name))}
+    for value in sorted(values, key=len, reverse=True):
+        text = text.replace(value, SECRET_REDACTION_MARKER)
+    return text
 
 
 def _check_not_subagent(runtime: Runtime) -> dict[str, Any]:
@@ -260,7 +316,8 @@ def build_computer_tools(
                         max_image_dimension=cfg.observation.max_image_dimension,
                     )
                 )
-                sanitized_text = neutralize_untrusted_tags(observation.text)
+                # Redact before tag neutralization rewrites the text, so exact matches still hit.
+                sanitized_text = neutralize_untrusted_tags(redact_secret_values(observation.text, cfg))
                 truncated = observation.truncated
                 if len(sanitized_text) > cfg.observation.max_text_chars:
                     sanitized_text = sanitized_text[: cfg.observation.max_text_chars]
@@ -327,7 +384,17 @@ def build_computer_tools(
         runtime: Runtime,
         snapshot_id: str,
         build_request: Callable[[StoredObservation], ActionRequest],
+        *,
+        sensitive: bool = False,
     ) -> str:
+        def _log_unexpected(exc: Exception) -> None:
+            # A sensitive request carries a resolved secret; an exception message or
+            # traceback from the backend stack could echo it, so log the type only.
+            if sensitive:
+                logger.error("computer action failed unexpectedly: %s", type(exc).__name__)
+            else:
+                logger.exception("computer action failed unexpectedly")
+
         try:
             _check_interactive(runtime)
             key = session_key_from_context(runtime)
@@ -350,9 +417,9 @@ def build_computer_tools(
                             outcome_unknown=True,
                         )
                     raise
-                except Exception:
+                except Exception as exc:
                     session.controller.invalidate()
-                    logger.exception("computer action failed unexpectedly")
+                    _log_unexpected(exc)
                     return _error_json(
                         ComputerError(ComputerErrorCode.INTERNAL, _ACTION_OUTCOME_UNKNOWN_MESSAGE),
                         outcome_unknown=True,
@@ -370,8 +437,8 @@ def build_computer_tools(
                 )
         except ComputerError as err:
             return _error_json(err)
-        except Exception:
-            logger.exception("computer action failed unexpectedly")
+        except Exception as exc:
+            _log_unexpected(exc)
             return _internal_error_json()
 
     @tool("computer_click", parse_docstring=True)
@@ -427,10 +494,10 @@ def build_computer_tools(
     async def computer_type_tool(
         runtime: Runtime,
         snapshot_id: str,
-        text: Annotated[str, Field(min_length=1, max_length=2000)],
+        text: Annotated[str, Field(min_length=1, max_length=MAX_TYPED_TEXT_CHARS)],
         element_index: Annotated[int | None, Field(ge=0)] = None,
     ) -> str:
-        """Type text into the observed window or a specific element. Call computer tools one at a time. Never type passwords or other secrets; call computer_request_takeover instead.
+        """Type text into the observed window or a specific element. Call computer tools one at a time. Never type passwords or other secrets; use computer_type_secret when it is available, otherwise call computer_request_takeover.
 
         Args:
             snapshot_id: Snapshot id returned by the latest computer_observe window call.
@@ -602,6 +669,50 @@ def build_computer_tools(
         computer_observe_tool,
         computer_click_tool,
         computer_type_tool,
+    ]
+
+    if cfg.secrets:
+
+        @tool("computer_type_secret", parse_docstring=True)
+        async def computer_type_secret_tool(
+            runtime: Runtime,
+            snapshot_id: str,
+            secret_ref: Annotated[str, Field(min_length=1, max_length=64)],
+            element_index: Annotated[int | None, Field(ge=0)] = None,
+        ) -> str:
+            """Type an operator-configured secret, such as a password, by reference name. Every call needs human approval and the value is never shown to you. Call computer tools one at a time.
+
+            Args:
+                snapshot_id: Snapshot id returned by the latest computer_observe window call.
+                secret_ref: Name of a configured secret reference; never the secret itself.
+                element_index: Optional element index [N] of the field to type into, preferably a password field.
+            """
+            try:
+                _check_interactive(runtime)
+                if secret_ref not in cfg.secrets:
+                    raise _unknown_secret_ref_error(secret_ref)
+            except ComputerError as err:
+                return _error_json(err)
+
+            def _build(snap: StoredObservation) -> ActionRequest:
+                if element_index is not None and snap.backend_ref is None:
+                    raise ComputerError(ComputerErrorCode.ELEMENTS_UNAVAILABLE)
+                assert snap.window_id is not None
+                # Read the environment only after lease, controller, and snapshot checks passed.
+                return ActionRequest(
+                    kind="type",
+                    window_id=snap.window_id,
+                    backend_ref=snap.backend_ref,
+                    element_index=element_index,
+                    text=_resolve_secret_value(cfg, secret_ref),
+                )
+
+            return await _run_action(runtime, snapshot_id, _build, sensitive=True)
+
+        computer_type_secret_tool.description = f"{computer_type_secret_tool.description} Configured secret references: {', '.join(sorted(cfg.secrets))}."
+        tools.append(computer_type_secret_tool)
+
+    tools += [
         computer_key_tool,
         computer_scroll_tool,
         computer_drag_tool,
