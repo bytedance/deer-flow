@@ -2,7 +2,9 @@
 
 from typing import Literal
 
-from pydantic import BaseModel, Field, field_validator, model_validator
+from pydantic import BaseModel, Field, ValidationInfo, field_validator, model_validator
+
+from deerflow.config._boolean_guards import reject_boolean
 
 
 class HitlApprovalConfig(BaseModel):
@@ -46,6 +48,34 @@ class HitlApprovalConfig(BaseModel):
         if set(self.allow_tools) & (set(self.deny_tools) | set(self.always_ask_tools)):
             raise ValueError("hitl_approval allow rules conflict with mandatory deny/ask rules")
         return self
+
+    @field_validator(
+        "max_actions",
+        "reviewer_max_input_bytes",
+        "max_payload_bytes",
+        mode="before",
+    )
+    @classmethod
+    def _reject_boolean_hitl_integers(cls, value: object, info: ValidationInfo) -> object:
+        """A boolean here is a typo, not a count: ``false`` would coerce to 0.
+
+        ``max_actions: false`` silently disables the per-batch count limit, and
+        ``true`` silently caps a batch at one action — both pass ``ge=0``, so
+        nothing else catches the coercion. The two byte budgets only fail by
+        accident (the coerced 1 falls below ``ge=1024``) but are guarded too.
+        """
+        return reject_boolean(value, info, kind="an integer")
+
+    @field_validator("reviewer_timeout_seconds", "child_approval_timeout_seconds", mode="before")
+    @classmethod
+    def _reject_boolean_hitl_timeouts(cls, value: object, info: ValidationInfo) -> object:
+        """A boolean here is a typo, not a duration: ``true`` would coerce to 1.0.
+
+        Both bounds are exclusive (``gt=0``), so a boolean currently slips through
+        as one second — a reviewer timeout of 1s fails every review, and a 1s
+        child-approval timeout fails every child run.
+        """
+        return reject_boolean(value, info, kind="a number")
 
     @field_validator("tools")
     @classmethod
