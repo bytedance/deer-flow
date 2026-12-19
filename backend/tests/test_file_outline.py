@@ -583,7 +583,8 @@ def test_getting_started_outline_range_reads_heading(tmp_path: Path) -> None:
 
 # Once the outline hits MAX_OUTLINE_ENTRIES the scan stops, so undecodable
 # bytes well past the limit must not wipe the truncated outline (#8743):
-# the old f.read() decoded the whole file up front and returned [].
+# the scan is streaming — bytes past the heading limit are never decoded,
+# so undecodable filler cannot wipe the truncated outline.
 def test_invalid_utf8_past_heading_limit_keeps_truncated_outline(tmp_path: Path) -> None:
     document = tmp_path / "big.md"
     headings = b"".join(b"# Heading %d\n" % i for i in range(MAX_OUTLINE_ENTRIES + 1))
