@@ -800,22 +800,16 @@ class _BlockingExtractionLLM(_FakeExtractionLLM):
         return super().invoke(prompt, config=config)
 
 
-@pytest.mark.parametrize("handoff", ["restart", "write_error", "serialization_error"])
-def test_clear_while_extraction_is_in_flight_does_not_write_fact(tmp_path: Path, monkeypatch, handoff) -> None:
+def test_clear_while_replayed_extraction_is_in_flight_does_not_write_fact(tmp_path: Path, monkeypatch) -> None:
     backend_config = {"storage_path": str(tmp_path), "retrieval_adapter": "", "token_counting": "char"}
     monkeypatch.setattr(MemoryUpdateQueue, "_schedule_timer", lambda self, delay: None)
     seeded = DeerMem(backend_config=backend_config)
-    messages = _snapshot_messages()
-    if handoff == "write_error":
-        monkeypatch.setattr(seeded._queue._pending_store, "_write_entries", MagicMock(side_effect=OSError("disk full")))
-    elif handoff == "serialization_error":
-        messages[0].additional_kwargs["opaque"] = object()
-    seeded.add_nowait("thread-1", messages, agent_name="researcher", user_id="alice")
+    seeded.add_nowait("thread-1", _snapshot_messages(), agent_name="researcher", user_id="alice")
     sidecar = _pending_sidecar(tmp_path, "alice", "researcher")
-    assert sidecar.is_file() == (handoff == "restart")
+    assert sidecar.is_file()
 
     fact = "My favorite beverage is oolong tea."
-    restarted = DeerMem(backend_config=backend_config) if handoff == "restart" else seeded
+    restarted = DeerMem(backend_config=backend_config)
     fake = _BlockingExtractionLLM(_extraction_payload(fact))
     restarted._llm = fake
     restarted._updater._llm = fake
@@ -934,6 +928,126 @@ def test_retrieval_callback_can_enqueue_during_snapshot_commit(tmp_path: Path, m
     assert [item.thread_id for item in manager._queue._pending_store.load_all()] == ["second"]
 
 
+@pytest.mark.parametrize("handoff", ["write_error", "serialization_error"])
+def test_clear_while_fallback_extraction_is_in_flight_does_not_write_fact(tmp_path: Path, monkeypatch, handoff) -> None:
+    backend_config = {"storage_path": str(tmp_path), "retrieval_adapter": "", "token_counting": "char"}
+    monkeypatch.setattr(MemoryUpdateQueue, "_schedule_timer", lambda self, delay: None)
+    manager = DeerMem(backend_config=backend_config)
+    messages = _snapshot_messages()
+    if handoff == "write_error":
+        monkeypatch.setattr(manager._queue._pending_store, "_write_entries", MagicMock(side_effect=OSError("disk full")))
+    else:
+        messages[0].additional_kwargs["opaque"] = object()
+    manager.add_nowait("thread-1", messages, agent_name="researcher", user_id="alice")
+    sidecar = _pending_sidecar(tmp_path, "alice", "researcher")
+    assert not sidecar.exists()
+    assert manager._queue.pending_count == 1
+
+    fact = "My favorite beverage is oolong tea."
+    fake = _BlockingExtractionLLM(_extraction_payload(fact))
+    manager._llm = fake
+    manager._updater._llm = fake
+    worker = threading.Thread(
+        target=manager._queue._process_queue,
+        kwargs={"skip_inter_item_delay": True},
+        daemon=True,
+    )
+    worker.start()
+    try:
+        assert fake.started.wait(10)
+        manager.clear_memory(agent_name="researcher", user_id="alice")
+    finally:
+        fake.release.set()
+        worker.join(timeout=10)
+    assert not worker.is_alive()
+
+    assert fake.calls == 1
+    assert manager.get_memory(agent_name="researcher", user_id="alice")["facts"] == []
+    fresh = DeerMem(backend_config=backend_config)
+    assert fresh.get_memory(agent_name="researcher", user_id="alice")["facts"] == []
+    assert not sidecar.exists()
+
+
+def test_cross_instance_clear_cancels_in_flight_fallback_commit(tmp_path: Path, monkeypatch) -> None:
+    backend_config = {"storage_path": str(tmp_path), "retrieval_adapter": "", "token_counting": "char"}
+    monkeypatch.setattr(MemoryUpdateQueue, "_schedule_timer", lambda self, delay: None)
+    manager_a = DeerMem(backend_config=backend_config)
+    monkeypatch.setattr(manager_a._queue._pending_store, "persist", lambda **kwargs: None)
+    manager_a.add_nowait("thread-1", _snapshot_messages(), agent_name="researcher", user_id="alice")
+    assert manager_a._queue.pending_count == 1
+
+    fact = "My favorite beverage is oolong tea."
+    fake = _BlockingExtractionLLM(_extraction_payload(fact))
+    manager_a._llm = fake
+    manager_a._updater._llm = fake
+    worker = threading.Thread(
+        target=manager_a._queue._process_queue,
+        kwargs={"skip_inter_item_delay": True},
+        daemon=True,
+    )
+    worker.start()
+    try:
+        assert fake.started.wait(10)
+        manager_b = DeerMem(backend_config=backend_config)
+        manager_b.clear_memory(agent_name="researcher", user_id="alice")
+    finally:
+        fake.release.set()
+        worker.join(timeout=10)
+    assert not worker.is_alive()
+
+    assert fake.calls == 1
+    assert manager_a.get_memory(agent_name="researcher", user_id="alice")["facts"] == []
+    fresh = DeerMem(backend_config=backend_config)
+    assert fresh.get_memory(agent_name="researcher", user_id="alice")["facts"] == []
+
+
+@pytest.mark.parametrize("write_succeeds", [True, False])
+def test_cancel_during_snapshot_handoff(tmp_path: Path, monkeypatch, write_succeeds) -> None:
+    config = _durable_config(tmp_path)
+    monkeypatch.setattr(MemoryUpdateQueue, "_schedule_timer", lambda self, delay: None)
+    store = PendingExtractionStore(config)
+    queue = MemoryUpdateQueue(config, MagicMock(), pending_store=store)
+    persist = store.persist
+
+    def cancel_before_write(**kwargs):
+        queue.cancel_by_agent("researcher", user_id="alice")
+        return persist(**kwargs) if write_succeeds else None
+
+    monkeypatch.setattr(store, "persist", cancel_before_write)
+    queue.add_nowait("first", _snapshot_messages(), agent_name="researcher", user_id="alice")
+    assert queue.pending_count == 0
+    assert store.load_all() == []
+    fresh = MemoryUpdateQueue(config, MagicMock(), pending_store=PendingExtractionStore(config))
+    assert fresh.pending_count == 0
+
+
+def test_persist_tracks_snapshot_when_replace_succeeds_but_sync_fails(tmp_path: Path, monkeypatch) -> None:
+    import deerflow.agents.memory.backends.deermem.deermem.core.pending_extractions as pending_module
+
+    config = _durable_config(tmp_path)
+    monkeypatch.setattr(MemoryUpdateQueue, "_schedule_timer", lambda self, delay: None)
+    real_atomic_write = pending_module._atomic_write
+
+    def fail_after_replace(path: Path, raw: bytes) -> None:
+        if path.name == "pending-extractions.json":
+            path.write_bytes(raw)
+            raise OSError("directory fsync failed")
+        real_atomic_write(path, raw)
+
+    monkeypatch.setattr(pending_module, "_atomic_write", fail_after_replace)
+    store = PendingExtractionStore(config)
+    queue = MemoryUpdateQueue(config, MagicMock(), pending_store=store)
+    queue.add_nowait("first", _snapshot_messages(), agent_name="researcher", user_id="alice")
+    sidecar = _pending_sidecar(tmp_path, "alice", "researcher")
+    assert sidecar.is_file()
+    assert queue.pending_count == 1
+    context = queue._items[0]
+    assert context.snapshot_id is not None
+    assert context.handoff_epoch is not None
+    restarted = MemoryUpdateQueue(config, MagicMock(), pending_store=PendingExtractionStore(config))
+    assert restarted.pending_count == 1
+
+
 @pytest.mark.parametrize("damaged", [b'{"entries":[', b"[]", b'{"entries":[{}]}', b"\xff"])
 def test_append_preserves_damaged_sidecar(tmp_path: Path, monkeypatch, damaged) -> None:
     monkeypatch.setattr(MemoryUpdateQueue, "_schedule_timer", lambda self, delay: None)
@@ -951,19 +1065,41 @@ def test_append_preserves_damaged_sidecar(tmp_path: Path, monkeypatch, damaged) 
     assert not list(sidecar.parent.glob("pending-extractions.json.*.corrupt"))
 
 
-@pytest.mark.parametrize("write_succeeds", [True, False])
-def test_cancel_during_snapshot_handoff(tmp_path: Path, monkeypatch, write_succeeds) -> None:
-    monkeypatch.setattr(MemoryUpdateQueue, "_schedule_timer", lambda self, delay: None)
+def test_repeated_failed_write_reuses_damaged_backup(tmp_path: Path, monkeypatch) -> None:
+    import deerflow.agents.memory.backends.deermem.deermem.core.pending_extractions as pending_module
+
     config = _durable_config(tmp_path)
     store = PendingExtractionStore(config)
-    queue = MemoryUpdateQueue(config, MagicMock(), pending_store=store)
-    persist = store.persist
+    sidecar = _pending_sidecar(tmp_path, "alice", "researcher")
+    sidecar.parent.mkdir(parents=True)
+    damaged = b'{"entries":['
+    sidecar.write_bytes(damaged)
+    real_atomic_write = pending_module._atomic_write
 
-    def cancel_before_write(**kwargs):
-        queue.cancel_by_agent("researcher", user_id="alice")
-        return persist(**kwargs) if write_succeeds else None
+    def fail_sidecar_replace(path: Path, raw: bytes) -> None:
+        if path.name == "pending-extractions.json":
+            raise OSError("disk full")
+        real_atomic_write(path, raw)
 
-    monkeypatch.setattr(store, "persist", cancel_before_write)
-    queue.add_nowait("first", _snapshot_messages(), agent_name="researcher", user_id="alice")
-    assert queue.pending_count == 0
-    assert store.load_all() == []
+    monkeypatch.setattr(pending_module, "_atomic_write", fail_sidecar_replace)
+    for _ in range(3):
+        assert store.persist(thread_id="t", messages=_snapshot_messages(), agent_name="researcher", user_id="alice", trace_id=None, signals=frozenset()) is None
+    backups = list(sidecar.parent.glob("pending-extractions.json.*.corrupt"))
+    assert len(backups) == 1
+    assert backups[0].read_bytes() == damaged
+    assert sidecar.read_bytes() == damaged
+
+
+def test_acknowledge_preserves_malformed_entries_before_rewrite(tmp_path: Path) -> None:
+    config = _durable_config(tmp_path)
+    store = PendingExtractionStore(config)
+    sidecar = _pending_sidecar(tmp_path, "alice", "researcher")
+    sidecar.parent.mkdir(parents=True)
+    damaged = json.dumps({"version": 1, "entries": [{"id": "snap-1"}, {"oops": True}]}).encode()
+    sidecar.write_bytes(damaged)
+
+    assert store.acknowledge("snap-1", agent_name="researcher", user_id="alice") is True
+    backups = list(sidecar.parent.glob("pending-extractions.json.*.corrupt"))
+    assert len(backups) == 1
+    assert backups[0].read_bytes() == damaged
+    assert not sidecar.exists()

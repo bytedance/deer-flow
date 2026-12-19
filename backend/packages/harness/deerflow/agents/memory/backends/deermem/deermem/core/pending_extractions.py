@@ -14,6 +14,7 @@ but before the acknowledgement replays the snapshot on the next start.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import threading
@@ -31,6 +32,7 @@ from .paths import (
     iter_pending_extractions_paths,
     iter_scope_pending_extractions_paths,
     memory_file_path,
+    pending_extractions_state_path,
 )
 from .storage import _atomic_write, _process_file_lock
 
@@ -54,6 +56,7 @@ class PendingExtraction:
     trace_id: str | None
     signals: frozenset[str]
     timestamp: datetime
+    epoch: str | None = None
 
 
 class PendingExtractionStore:
@@ -62,6 +65,38 @@ class PendingExtractionStore:
     def __init__(self, config: DeerMemConfig):
         self._config = config
         self._lock = threading.Lock()
+
+    def begin_handoff(self, *, agent_name: str | None, user_id: str | None) -> str | None:
+        """Capture the scope's cancellation epoch before persisting a snapshot.
+
+        The epoch is shared by all scopes/instances through the metadata
+        directory. Cancellation advances it under the scope lock so a handoff
+        that started before the clear cannot later publish a replayable entry,
+        and a failed sidecar write can still carry an epoch for the in-memory
+        fallback commit guard.
+        """
+        sidecar, lock_path = self._sidecar(agent_name, user_id)
+        state_path = pending_extractions_state_path(sidecar)
+        try:
+            with self._lock, _process_file_lock(lock_path, self._lock_timeout()):
+                current = self._read_epoch(state_path)
+                if current is not None:
+                    return current
+                epoch = uuid.uuid4().hex
+                self._write_epoch(state_path, epoch)
+                return epoch
+        except Exception:
+            logger.warning("Could not record memory snapshot handoff epoch; keeping snapshot in memory only", exc_info=True)
+            return None
+
+    def is_epoch_current(self, epoch: str | None, *, agent_name: str | None, user_id: str | None) -> bool:
+        """Return whether ``epoch`` is still the scope's active epoch."""
+        if epoch is None:
+            return True
+        sidecar, lock_path = self._sidecar(agent_name, user_id)
+        state_path = pending_extractions_state_path(sidecar)
+        with self._lock, _process_file_lock(lock_path, self._lock_timeout()):
+            return self._read_epoch(state_path) == epoch
 
     def persist(
         self,
@@ -72,13 +107,15 @@ class PendingExtractionStore:
         user_id: str | None,
         trace_id: str | None,
         signals: frozenset[str],
+        expected_epoch: str | None = None,
     ) -> str | None:
         """Append one snapshot to its scope sidecar before it is queued.
 
         Returns the snapshot id, or ``None`` when serialization or the durable
         write failed. Persistence is best-effort: compaction must not fail
         because a snapshot could not be written; the in-memory queue still
-        receives the snapshot either way.
+        receives the snapshot either way. A handoff whose scope epoch moved
+        while it was being written is cancelled instead of published.
         """
         snapshot_id = uuid.uuid4().hex
         try:
@@ -92,6 +129,8 @@ class PendingExtractionStore:
                 "timestamp": datetime.now(UTC).isoformat(),
                 "messages": messages_to_dict(messages),
             }
+            if expected_epoch is not None:
+                entry["epoch"] = expected_epoch
         except Exception:
             logger.warning(
                 "Could not serialize pre-compaction memory snapshot for thread %s; keeping it in memory only",
@@ -101,10 +140,28 @@ class PendingExtractionStore:
             return None
         try:
             sidecar, lock_path = self._sidecar(agent_name, user_id)
+            state_path = pending_extractions_state_path(sidecar)
             with self._lock, _process_file_lock(lock_path, self._lock_timeout()):
+                if expected_epoch is not None and self._read_epoch(state_path) != expected_epoch:
+                    logger.info("Skipping cancelled pre-compaction memory snapshot handoff for thread %s", thread_id)
+                    return None
                 entries = self._read_entries(sidecar, preserve_damage=True)
                 entries.append(entry)
-                self._write_entries(sidecar, entries)
+                try:
+                    self._write_entries(sidecar, entries)
+                except Exception:
+                    # The atomic replace can succeed and a later directory
+                    # fsync can fail. If the entry is already present the
+                    # write is durable enough to track normally instead of
+                    # leaving an orphan replayable sidecar next to a fallback.
+                    if self._entry_present(sidecar, snapshot_id):
+                        logger.warning(
+                            "Persisted memory snapshot %s despite a post-replace sync failure; tracking it normally",
+                            snapshot_id,
+                            exc_info=True,
+                        )
+                        return snapshot_id
+                    raise
         except Exception:
             logger.warning(
                 "Could not persist pre-compaction memory snapshot for thread %s; keeping it in memory only",
@@ -114,28 +171,63 @@ class PendingExtractionStore:
             return None
         return snapshot_id
 
-    def is_pending(self, snapshot_id: str, *, agent_name: str | None, user_id: str | None) -> bool:
-        """Return True while ``snapshot_id`` still belongs to its scope sidecar.
+    def is_pending(
+        self,
+        snapshot_id: str | None,
+        *,
+        epoch: str | None = None,
+        agent_name: str | None,
+        user_id: str | None,
+    ) -> bool:
+        """Return True while ``snapshot_id`` and/or ``epoch`` is still live.
 
         The check runs under the scope file lock so a concurrent cancellation
-        (which removes the entry under the same lock) cannot race a replay.
+        (which removes the entry and advances the epoch under the same lock)
+        cannot race a replay.
         """
+        if snapshot_id is None and epoch is None:
+            return True
         sidecar, lock_path = self._sidecar(agent_name, user_id)
-        if not sidecar.exists():
+        state_path = pending_extractions_state_path(sidecar)
+        if not sidecar.exists() and not state_path.exists():
             return False
         with self._lock, _process_file_lock(lock_path, self._lock_timeout()):
-            return self._entry_present(sidecar, snapshot_id)
+            return self._pending_under_lock(snapshot_id, epoch, sidecar, state_path)
 
-    def is_pending_under_scope_lock(self, snapshot_id: str, *, agent_name: str | None, user_id: str | None) -> bool:
-        """Return whether ``snapshot_id`` is still present without taking a lock.
+    def is_pending_under_scope_lock(
+        self,
+        snapshot_id: str | None,
+        *,
+        epoch: str | None = None,
+        agent_name: str | None,
+        user_id: str | None,
+    ) -> bool:
+        """Return whether ``snapshot_id``/``epoch`` are live without taking a lock.
 
         Callers must already hold this scope's ``.memory.lock`` (the same lock
         cancellation uses). The storage commit path uses this guard while its
         lock is held, so it must not re-acquire the file lock or the store
         mutex (a cancellation waiting on the scope lock may hold the mutex).
         """
+        if snapshot_id is None and epoch is None:
+            return True
         sidecar, _ = self._sidecar(agent_name, user_id)
-        return self._entry_present(sidecar, snapshot_id)
+        state_path = pending_extractions_state_path(sidecar)
+        return self._pending_under_lock(snapshot_id, epoch, sidecar, state_path)
+
+    @classmethod
+    def _pending_under_lock(
+        cls,
+        snapshot_id: str | None,
+        epoch: str | None,
+        sidecar: Path,
+        state_path: Path,
+    ) -> bool:
+        if epoch is not None and cls._read_epoch(state_path) != epoch:
+            return False
+        if snapshot_id is not None and not cls._entry_present(sidecar, snapshot_id):
+            return False
+        return True
 
     @classmethod
     def _entry_present(cls, sidecar: Path, snapshot_id: str) -> bool:
@@ -145,7 +237,7 @@ class PendingExtractionStore:
         """Remove a snapshot after its extraction succeeded."""
         sidecar, lock_path = self._sidecar(agent_name, user_id)
         with self._lock, _process_file_lock(lock_path, self._lock_timeout()):
-            entries = self._read_entries(sidecar)
+            entries = self._read_entries(sidecar, preserve_damage=True)
             remaining = [entry for entry in entries if entry["id"] != snapshot_id]
             if len(remaining) == len(entries):
                 return False
@@ -167,7 +259,8 @@ class PendingExtractionStore:
             user_id=user_id,
             all_agents=all_agents,
         ):
-            if not sidecar.exists():
+            state_path = pending_extractions_state_path(sidecar)
+            if not sidecar.exists() and not state_path.exists():
                 continue
             lock_path = self._lock_path_for(sidecar)
             with self._lock, _process_file_lock(lock_path, self._lock_timeout()):
@@ -176,17 +269,25 @@ class PendingExtractionStore:
                 if len(kept) != len(entries):
                     removed += len(entries) - len(kept)
                     self._write_entries(sidecar, kept)
+                if state_path.exists():
+                    self._write_epoch(state_path, uuid.uuid4().hex)
         return removed
 
     def clear(self) -> int:
         """Drop every durable pending snapshot."""
         removed = 0
         for sidecar in iter_pending_extractions_paths(self._config):
+            state_path = pending_extractions_state_path(sidecar)
+            if not sidecar.exists() and not state_path.exists():
+                continue
             lock_path = self._lock_path_for(sidecar)
             with self._lock, _process_file_lock(lock_path, self._lock_timeout()):
                 entries = self._read_entries(sidecar)
                 removed += len(entries)
-                self._write_entries(sidecar, [])
+                if entries or sidecar.exists():
+                    self._write_entries(sidecar, [])
+                if state_path.exists():
+                    self._write_epoch(state_path, uuid.uuid4().hex)
         return removed
 
     def load_all(self) -> list[PendingExtraction]:
@@ -214,27 +315,51 @@ class PendingExtractionStore:
         return sidecar.parents[3] / ".memory.lock"
 
     @staticmethod
-    def _read_entries(path: Path, *, preserve_damage: bool = False) -> list[dict[str, Any]]:
+    def _read_epoch(path: Path) -> str | None:
+        try:
+            raw = path.read_text(encoding="utf-8").strip()
+        except FileNotFoundError:
+            return None
+        except (OSError, UnicodeDecodeError):
+            logger.warning("Could not read DeerMem pending-extraction state %s", path, exc_info=True)
+            return None
+        return raw or None
+
+    @staticmethod
+    def _write_epoch(path: Path, epoch: str) -> None:
+        _atomic_write(path, epoch.encode("utf-8"))
+
+    @classmethod
+    def _read_entries(cls, path: Path, *, preserve_damage: bool = False) -> list[dict[str, Any]]:
         try:
             raw = path.read_bytes()
         except FileNotFoundError:
             return []
         try:
             data = json.loads(raw.decode("utf-8"))
-        except ValueError:
+        except (UnicodeDecodeError, ValueError):
             data = None
         entries = data.get("entries") if isinstance(data, dict) else None
-        valid = []
+        valid: list[dict[str, Any]] = []
+        malformed = False
         if isinstance(entries, list):
             valid = [entry for entry in entries if isinstance(entry, dict) and isinstance(entry.get("id"), str)]
-            if len(valid) == len(entries):
-                return valid
-        logger.warning("Malformed DeerMem pending-extraction sidecar %s", path)
-        if preserve_damage:
-            # Only the writer holding the scope lock may preserve a damaged file.
-            # If this fails, persist falls back to RAM without replacing the original.
-            _atomic_write(path.with_name(f"{path.name}.{uuid.uuid4().hex}.corrupt"), raw)
+            malformed = len(valid) != len(entries)
+        else:
+            malformed = True
+        if malformed:
+            logger.warning("Malformed DeerMem pending-extraction sidecar %s", path)
+            if preserve_damage:
+                cls._preserve_damaged_sidecar(path, raw)
         return valid
+
+    @staticmethod
+    def _preserve_damaged_sidecar(path: Path, raw: bytes) -> None:
+        digest = hashlib.sha256(raw).hexdigest()[:16]
+        backup = path.with_name(f"{path.name}.{digest}.corrupt")
+        if backup.exists():
+            return
+        _atomic_write(backup, raw)
 
     @staticmethod
     def _write_entries(path: Path, entries: list[dict[str, Any]]) -> None:
@@ -284,6 +409,7 @@ def _decode_entry(entry: dict[str, Any]) -> PendingExtraction | None:
         agent_name = entry.get("agentName")
         user_id = entry.get("userId")
         trace_id = entry.get("traceId")
+        epoch = entry.get("epoch")
         return PendingExtraction(
             id=entry["id"],
             thread_id=thread_id,
@@ -293,6 +419,7 @@ def _decode_entry(entry: dict[str, Any]) -> PendingExtraction | None:
             trace_id=trace_id if isinstance(trace_id, str) else None,
             signals=signals,
             timestamp=timestamp,
+            epoch=epoch if isinstance(epoch, str) and epoch else None,
         )
     except Exception:
         logger.warning("Ignoring malformed pending pre-compaction memory snapshot entry", exc_info=True)
