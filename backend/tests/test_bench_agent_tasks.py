@@ -86,7 +86,7 @@ def test_imports_follow_the_execution_layers_even_inside_functions():
     package = "scripts.benchmark.agent_tasks"
     # The declared-evidence modules are contracts too: plan resolves them, the
     # worker's collector writes them and grade reads them.
-    contracts = {"core.turns", "core.spec", "core.environment", "core.comparison", "core.materials", "core.config", "core.bundle", "core.progress"}
+    contracts = {"core.repository", "core.turns", "core.spec", "core.environment", "core.comparison", "core.materials", "core.config", "core.bundle", "core.progress"}
     contracts |= {f"core.materials.{name}" for name in ("prepared", "git", "harness", "skill")}
     contracts |= {f"core.evidence.{name}" for name in ("compaction", "contract", "records", "resolve", "manifest", "reader")} | {"core.evidence"}
     # Only pure per-kind packages and rules belong to the archive contract.

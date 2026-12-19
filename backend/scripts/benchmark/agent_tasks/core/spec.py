@@ -21,7 +21,9 @@ from typing import Annotated, Any, Literal
 import yaml
 from pydantic import AfterValidator, BaseModel, ConfigDict, Field, PrivateAttr, field_validator, model_validator
 
-ROOT = Path(__file__).resolve().parents[1]
+from .repository import ROOT as ROOT
+from .repository import checkout_revision
+
 SCRIPTS_DIR = ROOT / "scripted"
 TASKS_DIR = ROOT / "tasks"
 EXPERIMENTS_DIR = ROOT / "experiments"
@@ -647,10 +649,7 @@ def load_experiment(path: Path) -> ExperimentSpec:
     subject = data.get("subject")
     harness = subject.get("harness") if isinstance(subject, dict) else None
     if isinstance(harness, dict) and harness.get("revision") == "HEAD":
-        from .materials.git import BACKEND, run_git
-
-        revision = run_git(BACKEND, "rev-parse", "--verify", "HEAD^{commit}").decode("ascii").strip()
-        data["subject"] = {**subject, "harness": {**harness, "revision": revision}}
+        data["subject"] = {**subject, "harness": {**harness, "revision": checkout_revision()}}
     spec = ExperimentSpec.model_validate(data)
     if spec.intervention is not None:
         spec._materials = path.absolute().parent

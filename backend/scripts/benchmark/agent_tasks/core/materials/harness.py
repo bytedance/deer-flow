@@ -12,8 +12,8 @@ from typing import Literal
 
 from pydantic import BaseModel, ConfigDict
 
-from ..spec import ROOT
-from .git import digest, export_tree, run_git, tree
+from ..repository import ROOT, run_git
+from .git import digest, export_tree, tree
 
 BACKEND = ROOT.parents[2]
 PACKAGE = "backend/packages/harness/deerflow"

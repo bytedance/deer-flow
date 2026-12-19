@@ -1,14 +1,10 @@
 """Read pinned local Git objects and hash file trees without a checkout."""
 
 import hashlib
-import os
 import re
-import subprocess
 from pathlib import Path
 
-from ..spec import ROOT
-
-BACKEND = ROOT.parents[2]
+from ..repository import BACKEND, run_git
 
 
 def digest(data: bytes) -> str:
@@ -31,16 +27,6 @@ def tree(root: Path, *, snapshot: bool = False) -> dict[str, str]:
             raise ValueError("unexpected source member")
         files[rel.as_posix()] = digest(path.read_bytes())
     return files
-
-
-def run_git(cwd: Path, *args: str, data: bytes | None = None) -> bytes:
-    env = {**os.environ, "GIT_NO_LAZY_FETCH": "1", "GIT_NO_REPLACE_OBJECTS": "1"}
-    if args[0] == "apply":
-        env["GIT_CEILING_DIRECTORIES"] = str(cwd.parent.resolve())
-    result = subprocess.run(["git", *args], cwd=cwd, input=data, env=env, capture_output=True)
-    if result.returncode:
-        raise ValueError("source patch cannot apply" if args[0] == "apply" else "missing local Git revision")
-    return result.stdout
 
 
 def export_tree(revision: str, root: Path, package: str) -> dict[str, str]:
