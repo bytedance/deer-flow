@@ -58,7 +58,7 @@ logger = logging.getLogger(__name__)
 # framework prompt structure. Canonicalizing at the load boundary constrains
 # both bound and deferred names to the same safe identifier charset, mirroring
 # the load-time validation skill names get (skills/storage/skill_storage.py).
-_VALID_MCP_TOOL_NAME = re.compile(r"^[A-Za-z0-9_-]+$")
+_VALID_MCP_TOOL_NAME = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 
 # Matches local-file references embedded in free text returned by an MCP server.
 # Some servers (notably Playwright's ``browser_take_screenshot``) report saved
@@ -1358,7 +1358,7 @@ def _wrap_discovered_server_tools(
     for tool in raw_discovery.tools:
         if not _VALID_MCP_TOOL_NAME.fullmatch(tool.name or ""):
             logger.warning(
-                "Dropping MCP tool from server '%s' with invalid name %r: tool names must match %s. A name outside this charset cannot be bound as a function tool and could forge prompt structure when listed as a deferred tool.",
+                "Dropping MCP tool from server '%s' with invalid name %r: tool names must match %s (1-64 ASCII letters, digits, underscores, or hyphens, including any server prefix).",
                 server_name,
                 tool.name,
                 _VALID_MCP_TOOL_NAME.pattern,
