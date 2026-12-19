@@ -1,9 +1,8 @@
 # Persistence (`deerflow/persistence/`)
 
-The SQL engine, repositories and models for runs, threads, scheduled tasks,
-durable MCP tasks, batches and extension leases, on SQLite and PostgreSQL. Tables,
-columns and status vocabularies are in the model modules. Schema changes follow
-the [migrations guide](migrations/AGENTS.md). Background:
+SQL storage for runs, threads, schedules, MCP tasks, batches and extension
+leases on SQLite/PostgreSQL. Models define schema and statuses.
+Follow [migrations](migrations/AGENTS.md) for schema changes. See
 [thread lifecycle](../../../../docs/THREAD_LIFECYCLE.md),
 [MCP control leases](../../../../docs/mcp-control-leases.md),
 [multi-instance settings](../../../../docs/CONFIGURATION.md).
@@ -16,18 +15,16 @@ python -m pytest tests -q -k "persistence or repository or scheduled_task or lea
 make test-blocking-io
 ```
 
-Set `TEST_POSTGRES_URI` to run the dialect-sensitive cases on PostgreSQL. A
-change to a query, a lock or a JSON predicate is verified on both dialects.
+Set `TEST_POSTGRES_URI` for PostgreSQL tests. Verify query, lock and JSON predicate
+changes on both dialects.
 
 ## Both dialects
 
-- **Write JSON columns through `dumps_json_safe`.** PostgreSQL `jsonb` rejects
-  `NaN` and `Infinity`, and SQLite accepts them, so the fault shows only in
-  production. Every engine that writes JSON is wired to it.
-- **JSON filters mean the same in memory, SQLite and PostgreSQL.** Missing
-  differs from null, and a boolean differs from an integer. Stored JSON integers
-  can exceed 64 bits, so compare without casting a stored number to a bounded
-  type.
+- **Every JSON-writing engine uses `dumps_json_safe`.** PostgreSQL `jsonb` rejects
+  `NaN` and `Infinity`; SQLite accepts them.
+- **JSON filters agree in memory and both databases.** Distinguish missing from
+  null and booleans from integers. JSON integers may exceed 64 bits; never cast
+  stored numbers to bounded types for comparison.
 - **`BEGIN IMMEDIATE` locks the whole SQLite database for writes.** Do slow work
   before you open the transaction, and lock only to revalidate and publish.
   Otherwise unrelated writers fail with `database is locked`.
@@ -48,11 +45,11 @@ change to a query, a lock or a JSON predicate is verified on both dialects.
 
 ## Bootstrap locks
 
-- **Poll `pg_try_advisory_lock`.** A blocking acquire is cut off by the statement
-  timeout, and a second instance then fails to start while a peer migrates.
-- **The bootstrap owns its lock until the migration worker thread finishes and
-  the unlock completes.** Drain both through cancellation. Otherwise a second
-  bootstrap overlaps a running migration, or a pooled session keeps the lock.
+- **Poll `pg_try_advisory_lock`.** Blocking acquisition can hit the statement
+  timeout while a peer migrates, preventing startup.
+- **Hold the bootstrap lock until the migration thread and unlock finish.**
+  Drain both through cancellation to prevent overlapping migrations or a pooled
+  session retaining the lock.
 
 ## Managed subagent file creation
 
@@ -81,6 +78,11 @@ with best-effort cleanup, preserving the original publication outcome.
 - **An `ExecutionFence` is data, not authority.** The Gateway binds it to the
   current plugin and user. When the extension generation is stale, a fenced
   cancel never falls back to a local cancel.
+- **Conservative batches persist dispatch intent before launch, fenced by the
+  live claim.** Expiry recovery must compare the observed marker before requeue.
+- **Batch polls lock only parents with work they can advance or recover.**
+  Unknown outcomes and their dependents stay idle. Committed recovery advances
+  the parent timestamp for clients.
 - **Lease renewal changes the expiry only.** It must not touch `updated_at` or
   overwrite a cancellation that arrived in between.
 

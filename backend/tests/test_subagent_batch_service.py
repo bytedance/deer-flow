@@ -930,20 +930,15 @@ async def test_executor_admission_failure_requeues_instead_of_finalizing(monkeyp
         (429, "rate_limit_exceeded", False, True),
     ],
 )
+@pytest.mark.parametrize(
+    ("policy", "terminal_status", "expected_status"),
+    [("retry", FakeStatus.FAILED, "pending"), ("conservative", FakeStatus.FAILED, "failed"), ("conservative", FakeStatus.TIMED_OUT, "outcome_unknown")],
+)
 @pytest.mark.asyncio
-async def test_executor_provider_outage_waits_instead_of_spending_the_attempt(monkeypatch, status_code, error_code, pauses_batch, tool_executed) -> None:
-    """A provider outage is requeued with a wait, not finalized as a failure.
-
-    The item did nothing wrong: the shared endpoint was down. Finalizing it
-    would charge the outage against the item's attempts, which is how #8972
-    lost 66 items in 11 minutes.
-
-    A rate limit is the same for the item and different for the batch: this
-    item should wait, but the endpoint answered, so the other items keep their
-    turn. ``pauses_batch`` carries that split to the write that records it.
-    """
+async def test_executor_provider_outage_respects_recovery_policy(batch_repository, monkeypatch, status_code, error_code, pauses_batch, tool_executed, policy, terminal_status, expected_status) -> None:
+    """Only retry batches replay outages; conservative timeouts stay unknown."""
     result = SimpleNamespace(
-        status=FakeStatus.FAILED,
+        status=terminal_status,
         result=None,
         error="The configured LLM provider is temporarily unavailable after multiple retries.",
         stop_reason=None,
@@ -964,47 +959,17 @@ async def test_executor_provider_outage_waits_instead_of_spending_the_attempt(mo
         tool_executed=tool_executed,
     )
 
-    class Repository:
-        def __init__(self) -> None:
-            self.requeued = None
-            self.finalized = False
-
-        async def claim_items(self, **_kwargs):
-            return [
-                {
-                    "id": "item-1",
-                    "item_key": "record-1",
-                    "prompt": "Process record 1",
-                    "batch": {
-                        "id": "batch-1",
-                        "thread_id": "thread-1",
-                        "user_id": "user-1",
-                        "run_id": "run-1",
-                        "execution_spec": _request().execution_spec,
-                    },
-                }
-            ]
-
-        async def renew_item_lease(self, *_args, **_kwargs):
-            return {"valid": True, "cancel_requested": False}
-
-        async def requeue_item_after_provider_outage(self, item_id, **kwargs):
-            self.requeued = (item_id, kwargs)
-            return True
-
-        async def finalize_item(self, *_args, **_kwargs):
-            self.finalized = True
-            return True
-
     class Executor:
         def __init__(self, **_kwargs) -> None:
             pass
 
         def execute_async(self, _prompt, task_id=None):
-            assert task_id == "item-1"
+            assert task_id is not None
             return "execution-1"
 
-    repository = Repository()
+    repository = batch_repository
+    requeue = AsyncMock(wraps=repository.requeue_item_after_provider_outage)
+    monkeypatch.setattr(repository, "requeue_item_after_provider_outage", requeue)
     monkeypatch.setattr(service_module, "get_app_config", lambda: SimpleNamespace())
     monkeypatch.setattr(service_module, "resolve_subagent_model_name", lambda *_args, **_kwargs: "model-a")
     monkeypatch.setattr(service_module, "SubagentExecutor", Executor)
@@ -1014,24 +979,37 @@ async def test_executor_provider_outage_waits_instead_of_spending_the_attempt(mo
     monkeypatch.setattr("deerflow.tools.get_available_tools", lambda **_kwargs: [])
     service = SubagentBatchService(
         repository=repository,
-        config=SubagentBatchesConfig(),
+        config=SubagentBatchesConfig(recovery_policy=policy),
         runtime_config=SubagentRuntimeConfig(max_running=1),
     )
-
+    batch = await service.submit(_request())
     await service.run_once(now=service_module.datetime.now(service_module.UTC))
     await asyncio.gather(*list(service._executions.values()))
 
-    assert repository.requeued is not None
-    assert repository.requeued[0] == "item-1"
-    assert repository.requeued[1]["error"] == result.error
-    assert repository.requeued[1]["pauses_batch"] is pauses_batch
-    # Handing the attempt back is only honest while nothing has run.
-    assert repository.requeued[1]["refund_attempt"] is not tool_executed
-    # The turn that did run before the outage spent real tokens; handing the
-    # attempt back must not lose them from the usage views.
-    assert repository.requeued[1]["token_usage"]["input_tokens"] == 13
-    assert repository.requeued[1]["token_usage"]["output_tokens"] == 7
-    assert repository.finalized is False
+    (item,) = await repository.list_items(batch["id"], user_id="user-1")
+    state = await item_state(repository._sf, item["id"])
+    assert state["status"] == expected_status
+    if policy == "retry":
+        requeue.assert_awaited_once()
+        assert requeue.await_args.kwargs["pauses_batch"] is pauses_batch
+        assert requeue.await_args.kwargs["refund_attempt"] is not tool_executed
+        assert state["attempt"] == int(tool_executed)
+        assert state["not_before"] is not None
+        assert state["provider_retries"] == 1
+        assert state["attempt_id"] is None and state["dispatch_started_at"] is None
+    else:
+        requeue.assert_not_awaited()
+        assert state["attempt"] == 1
+        assert state["not_before"] is None and state["provider_retries"] == 0
+        assert state["attempt_id"] and state["dispatch_started_at"] is not None
+        # Neither known failure nor timeout may be automatically claimed again.
+        assert await repository.claim_items(now=datetime.now(UTC) + timedelta(hours=1), lease_owner="replacement", lease_seconds=60, limit=1) == []
+    if expected_status != "outcome_unknown":
+        assert state["error"] == result.error
+    # Every policy retains the tokens spent before the outage or timeout.
+    usage = await repository.list_item_token_usage(user_id="user-1")
+    assert [(entry["input_tokens"], entry["output_tokens"], entry["total_tokens"]) for entry in usage] == [(13, 7, 20)]
+    assert usage[0]["model_name"] == "model-a"
 
 
 @pytest.mark.asyncio
@@ -2188,7 +2166,7 @@ def recorded_launches(monkeypatch):
 
         def execute_async(self, _prompt, *, task_id):
             launched.append(task_id)
-            pytest.fail("executor launched after shutdown")
+            pytest.fail("executor launched after cancellation or shutdown")
 
     async def fake_run_assembly(fn, *args, **kwargs):
         return [] if fn.__name__ == "get_available_tools" else None
@@ -2196,6 +2174,59 @@ def recorded_launches(monkeypatch):
     monkeypatch.setattr(service_module, "run_assembly", fake_run_assembly)
     monkeypatch.setattr(service_module, "SubagentExecutor", RecordingExecutor)
     return launched
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("batch_repository", ["sqlite"], indirect=True)
+@pytest.mark.parametrize("renew_before_acknowledgement", [False, True], ids=["unobserved-cancellation", "lease-already-invalid"])
+async def test_cancel_after_dispatch_commit_skips_launch(batch_repository, recorded_launches, monkeypatch: pytest.MonkeyPatch, renew_before_acknowledgement: bool) -> None:
+    repo = batch_repository
+    service = SubagentBatchService(
+        repository=repo,
+        config=SubagentBatchesConfig(recovery_policy="conservative", lease_seconds=60),
+        runtime_config=SubagentRuntimeConfig(),
+        app_config=SimpleNamespace(models=[SimpleNamespace(name="model-a")]),
+    )
+    batch = await service.submit(_request())
+    (item,) = await repo.claim_items(now=datetime.now(UTC), lease_owner="worker-1", lease_seconds=60, limit=1)
+    committed, acknowledge = asyncio.Event(), asyncio.Event()
+    mark_dispatch = repo.mark_item_dispatch_started
+
+    async def hold_dispatch_acknowledgement(*args, **kwargs):
+        recorded = await mark_dispatch(*args, **kwargs)
+        assert recorded
+        committed.set()
+        await acknowledge.wait()
+        return recorded
+
+    monkeypatch.setattr(repo, "mark_item_dispatch_started", hold_dispatch_acknowledgement)
+    # Drive the real lease explicitly so each case controls whether renewal has
+    # already observed cancellation, without waiting for a heartbeat timer.
+    lease = service_module.BatchItemLease(repo, item_id=item["id"], owner="worker-1", seconds=60)
+    task = asyncio.create_task(service._execute_leased_item(item, lease))
+    try:
+        await asyncio.wait_for(committed.wait(), timeout=5)
+        before = await item_state(get_session_factory(), item["id"])
+        assert before["dispatch_started_at"] is not None
+        assert before["attempt_id"] == item["attempt_id"]
+        assert service._execution_ids == {}
+
+        cancelled = await service.cancel_batch(batch_id=batch["id"], user_id="user-1")
+        assert cancelled is not None and cancelled["status"] == "cancelled"
+        if renew_before_acknowledgement:
+            assert not await lease.renew()
+        else:
+            assert lease.valid
+    finally:
+        acknowledge.set()
+        await asyncio.wait_for(task, timeout=5)
+
+    assert recorded_launches == []
+    after = await item_state(get_session_factory(), item["id"])
+    assert after["status"] == "cancelled"
+    assert after["attempt_id"] == before["attempt_id"]
+    assert after["dispatch_started_at"] == before["dispatch_started_at"]
+    assert after["lease_owner"] is None
 
 
 @pytest.mark.asyncio
