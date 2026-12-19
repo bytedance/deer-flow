@@ -591,6 +591,18 @@ class TestEnvPolicy:
             ("https_proxy", "http://user:proxy-pw@proxy.example:3128"),
             ("ALL_PROXY", "socks5://user:proxy-pw@proxy.example:1080"),
             ("CELERY_BROKER_URL", "redis://:broker-pw@redis.example:6379/0"),
+            # uv's current index form, and the same URL behind an option or quotes.
+            ("UV_INDEX", "private=https://u:idx-pw@pypi.example/simple"),
+            ("PIP_INDEX_URL", "--index-url=https://u:index-pw@pypi.example/simple"),
+            ("PIP_INDEX_URL", '"https://u:index-pw@pypi.example/simple"'),
+            # A password containing a space: clients read the whole authority.
+            ("PIP_INDEX_URL", "https://user:p w@pypi.example/simple"),
+            # Empty password: the credential sits in the username slot.
+            ("PIP_INDEX_URL", "https://TOKEN:@pypi.example/simple"),
+            # Scheme-less proxies the clients accept: underscore host, IPv6, query tail.
+            ("HTTPS_PROXY", "user:proxy-pw@proxy_host:3128"),
+            ("HTTPS_PROXY", "user:proxy-pw@[::1]:3128"),
+            ("https_proxy", "user:proxy-pw@proxy.example:3128?q=1"),
             ("SOME_SERVICE_ENDPOINT", "http://user:pw@[::1"),  # unparsable userinfo URL: fail safe
             ("HTTPS_PROXY", "user:proxy-pw@proxy.example:3128"),  # curl treats a scheme-less proxy as http://
         ],
@@ -604,7 +616,9 @@ class TestEnvPolicy:
         from deerflow.sandbox.env_policy import build_sandbox_env
 
         monkeypatch.setenv(name, value)
-        assert name not in build_sandbox_env()
+        # Compare case-insensitively: Windows stores environment keys upper-cased,
+        # so a lowercase ``https_proxy`` check would pass on main there.
+        assert name.upper() not in {key.upper() for key in build_sandbox_env()}
 
     def test_is_blocked_env_value_flags_url_passwords(self):
         from deerflow.sandbox.env_policy import is_blocked_env_value
@@ -612,7 +626,9 @@ class TestEnvPolicy:
         assert is_blocked_env_value("https://user:pw@pypi.example/simple") is True
         assert is_blocked_env_value("https://pypi.org/simple https://u:pw@pypi.example/simple") is True
         assert is_blocked_env_value("http://user:pw@[::1") is True  # unparsable: fail safe
-        assert is_blocked_env_value("user:pw@proxy.example:3128") is True  # scheme-less proxy
+        assert is_blocked_env_value("user:pw@proxy.example:3128", name="HTTPS_PROXY") is True  # scheme-less proxy
+        assert is_blocked_env_value("user:pw@proxy.example:3128") is False  # same shape, not a proxy variable
+        assert is_blocked_env_value("https://TOKEN:@pypi.example/simple") is True  # empty password slot
 
     @pytest.mark.parametrize(
         "value",
@@ -621,11 +637,18 @@ class TestEnvPolicy:
             "https://pypi.org/simple",
             "ssh://git@github.com/org/repo.git",  # username only: not a secret
             "https://user@host.example/path",
-            "https://user:@host.example/",  # empty password
             "dev@example.com",  # no scheme
             "git@github.com:org/repo.git",  # scp-style: username only
             "python:3.12@sha256:0123abcd",  # image digest, not userinfo
             "user@proxy.example:3128",  # scheme-less, username only
+            # Scheme-less ``a:b@c`` shapes outside a proxy variable: nothing reads them
+            # as a credential, so they must survive.
+            "C:\\proj\\node_modules\\@types",
+            "C:\\Users\\me\\file@2x.png",
+            "mailto:dev@example.com",
+            "com.example:lib:1.0@aar",
+            "user:pw@proxy.example:3128",
+            "https://registry.npmjs.org/@types/node",  # ``@`` in the path, not the authority
             "/home/user/project",
             "",
         ],

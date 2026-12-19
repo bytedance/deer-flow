@@ -107,48 +107,69 @@ def is_blocked_env_name(name: str) -> bool:
     return any(fnmatch.fnmatchcase(upper, pattern) for pattern in _SECRET_NAME_PATTERNS)
 
 
-# ``user:password@host[:port][/path]`` with no scheme, as curl accepts for proxies.
-_SCHEMELESS_USERINFO_RE = re.compile(r"^[^\s/@:]+:[^\s/@]+@[A-Za-z0-9.\-]+(?::\d+)?(?:/\S*)?$")
+# Where a URL's authority ends: the first ``/``, ``?`` or ``#`` after ``://``.
+_AUTHORITY_END_RE = re.compile(r"[/?#]")
 
 
-def is_blocked_env_value(value: str) -> bool:
+def _carries_password(url: str) -> bool:
+    """True when ``url`` parses with a password slot in its userinfo.
+
+    An empty password counts: ``https://TOKEN:@host`` puts the credential in the
+    username and marks the slot as used. Unparsable input fails safe.
+    """
+    try:
+        return urlsplit(url).password is not None
+    except ValueError:
+        return True
+
+
+def _authorities(value: str):
+    """Yield ``http://<authority>`` for every ``://`` in ``value``, in linear time."""
+    start = value.find("://")
+    while start != -1:
+        end = _AUTHORITY_END_RE.search(value, start + 3)
+        yield "http://" + value[start + 3 : end.start() if end else len(value)]
+        start = value.find("://", start + 3)
+
+
+def is_blocked_env_value(value: str, *, name: str = "") -> bool:
     """Return True if ``value`` embeds a URL that carries a password in its userinfo.
 
     Name patterns cannot see credentials that live in the *value* of an
     innocuously named variable. Package-index and proxy URLs are the common case:
     ``pip`` reads ``PIP_INDEX_URL`` / ``PIP_EXTRA_INDEX_URL``, ``uv`` reads
-    ``UV_INDEX_URL``, and most HTTP clients read ``HTTPS_PROXY`` / ``ALL_PROXY``
-    straight from the environment, so ``https://user:pw@host`` in any of them
-    hands the password to every skill subprocess. This is the same
+    ``UV_INDEX`` / ``UV_INDEX_URL``, and most HTTP clients read ``HTTPS_PROXY`` /
+    ``ALL_PROXY`` straight from the environment, so ``https://user:pw@host`` in any
+    of them hands the password to every skill subprocess. This is the same
     client-reads-it-with-no-flag leak class as ``MYSQL_PWD`` and ``SSH_AUTH_SOCK``
     above, and the value-side twin of the ``DATABASE_URL``-style exact names.
 
-    Only a non-empty *password* triggers the block. A bare username
+    Every ``://`` is parsed from where it occurs, so a URL is found anywhere in
+    the value: pip's whitespace-separated list, uv's ``name=https://...`` index
+    form, a quoted value, an ``--index-url=https://...`` option. The authority
+    runs to the first ``/``, ``?`` or ``#``, as HTTP clients read it, so a
+    password containing a space is still seen. The cost of that is a value whose
+    text happens to read as ``host:x y@z`` across a space is scrubbed too: this
+    module's fail-safe direction, and a skill that needs such a variable declares
+    it via ``required-secrets``.
+
+    Any password slot triggers the block, empty or not. A bare username
     (``ssh://git@host``, ``https://user@host``) is left alone: it is common in
     benign config, and treating it as a secret would strip working setups.
 
-    curl also takes a proxy with no scheme (``user:pw@proxy:3128`` is an HTTP
-    proxy) and reads the userinfo from it, so ``user:password@host[:port]`` with no
-    scheme is blocked too. Docker-style ``image:tag@sha256:...`` and scp-style
-    ``git@host:path`` do not match that shape and are left alone.
-
-    pip accepts several whitespace-separated URLs in one variable, so every token
-    is checked. A token that looks like a URL with userinfo but cannot be parsed
-    is blocked (fail-safe, matching the rest of this module).
+    A proxy variable (a name ending in ``_PROXY``, any case) is also read with no
+    scheme at all: common clients treat ``user:pw@proxy:3128`` as an HTTP proxy.
+    Only there is a scheme-less value parsed as ``http://``. Elsewhere the same
+    shape is a Windows path (``C:\\proj\\node_modules\\@types``), a ``mailto:``
+    address, an image digest or a build coordinate, which nothing reads as a
+    credential.
     """
-    for token in value.split():
-        if "@" not in token:
-            continue
-        if "://" not in token:
-            if _SCHEMELESS_USERINFO_RE.match(token):
-                return True
-            continue
-        try:
-            password = urlsplit(token).password
-        except ValueError:
-            return True
-        if password:
-            return True
+    if "@" not in value:
+        return False
+    if any(_carries_password(url) for url in _authorities(value)):
+        return True
+    if name.upper().endswith("_PROXY") and "://" not in value:
+        return _carries_password("http://" + value.strip())
     return False
 
 
@@ -162,7 +183,7 @@ def build_sandbox_env(injected: dict[str, str] | None = None) -> dict[str, str]:
     upstream (the skill declared it and the value came from the request, not from
     the host environment).
     """
-    env = {key: value for key, value in os.environ.items() if not is_blocked_env_name(key) and not is_blocked_env_value(value)}
+    env = {key: value for key, value in os.environ.items() if not is_blocked_env_name(key) and not is_blocked_env_value(value, name=key)}
     if injected:
         env.update(injected)
     return env
