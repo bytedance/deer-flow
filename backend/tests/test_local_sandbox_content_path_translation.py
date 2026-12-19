@@ -234,9 +234,23 @@ def test_agent_path_replaced_in_place_with_preserved_mtime_is_returned_verbatim(
     os.utime(target, ns=(before.st_atime_ns, before.st_mtime_ns))
     assert target.stat().st_mtime_ns == before.st_mtime_ns
 
-    # Only the new revision's ctime distinguishes it from the write_file output.
+    # The bytes differ even though size and mtime still match the write_file output.
     assert sandbox.read_file(virtual) == replacement.decode("utf-8")
     assert sandbox.download_file(virtual) == replacement
+
+
+def test_agent_written_script_mode_change_still_restores_paths(tmp_path):
+    """A metadata-only change keeps the content revision and stays restorable."""
+    sandbox = _sandbox(tmp_path)
+    virtual = "/mnt/user-data/workspace/run.sh"
+    content = "#!/bin/sh\ncat /mnt/user-data/outputs/data.csv\n"
+    sandbox.write_file(virtual, content)
+    target = tmp_path / "workspace" / "run.sh"
+
+    target.chmod(0o755)
+
+    assert sandbox.read_file(virtual) == content
+    assert sandbox.download_file(virtual) == content.encode()
 
 
 def test_download_file_does_not_reverse_resolve_non_agent_file(tmp_path):
