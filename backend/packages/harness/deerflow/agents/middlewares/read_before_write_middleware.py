@@ -381,7 +381,12 @@ class ReadBeforeWriteMiddleware(AgentMiddleware):
         if tool_name == "str_replace":
             new_str = tool_call["args"].get("new_str")
             if isinstance(new_str, str) and (error := elision_placeholder_error(new_str, argument="str_replace new_str")) is not None:
-                return ToolMessage(content=error, tool_call_id=str(tool_call.get("id", "")), name=tool_name, status="error")
+                # Refusing before the file inspection still refuses a write, so
+                # the result carries the block marker: payload elision only drops
+                # the arguments of a call whose result is marked, and a bare
+                # refusal left the whole (e.g. 32k) old_str in every later
+                # model request.
+                return self._blocked_result(tool_call, path, error)
         try:
             current = self._content_reader(request.runtime, path)
         except FileNotFoundError:
