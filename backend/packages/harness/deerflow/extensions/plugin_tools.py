@@ -118,7 +118,7 @@ def _build_tool(source, plugin, declaration):
 
     options = {"response_format": "content_and_artifact"} if declaration.response_format == "content_and_artifact" else {}
     tool = StructuredTool(name=plugin_tool_name(plugin.namespace, declaration.name), description=declaration.description, args_schema=schema, coroutine=invoke, handle_tool_error=True, **options)
-    tag_plugin_tool(tool, namespace=plugin.namespace, declaration=declaration.name, installation=source)
+    tag_plugin_tool(tool, namespace=plugin.namespace, declaration=declaration.name, installation=source, deferred=declaration.deferred)
     return tool
 
 

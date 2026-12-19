@@ -60,6 +60,7 @@ class ModelTool:
     handler: Callable[[Mapping[str, Any], ToolContext], Awaitable[Any]]
     group: str = "extensions"
     response_format: Literal["content", "content_and_artifact"] = field(default="content", kw_only=True)
+    deferred: bool = field(default=False, kw_only=True)
 
 
 @dataclass(frozen=True)
