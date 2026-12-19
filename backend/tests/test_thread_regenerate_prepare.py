@@ -14,6 +14,7 @@ from langgraph.checkpoint.base import empty_checkpoint, uuid6
 from langgraph.checkpoint.memory import InMemorySaver
 from langgraph.graph import MessagesState, StateGraph
 from support.run_start import reporting_reuse
+from support.scaling import LINEAR_LIMIT, growth
 
 from deerflow.knowledge_scope import KNOWLEDGE_SCOPE_KEY, KNOWLEDGE_SCOPE_RUNTIME_KEY
 from deerflow.runtime import DisconnectMode, RunRecord, RunStatus
@@ -1351,6 +1352,45 @@ def test_edit_prepare_keeps_worker_labels_wrapped_in_markdown(wrapper):
     assert edited["additional_kwargs"]["worker_references"] == [
         {"task_id": "build", "title": "Build", "mention_spans": [{"start": 5, "end": 11}]},
     ]
+
+
+def test_edit_prepare_skips_long_marker_runs_and_keeps_wrapped_mentions():
+    markers = "*" * 4096
+    prefix = f"{markers} word{markers}@Build，{markers}_"
+    source = {"worker_references": [{"task_id": "build", "title": "Build"}], "skill_references": ["skill-a"]}
+    edited = _edited_kwargs("@Build @skill-a", source, f"{prefix}@Build_{markers} and ~~@skill-a~~")
+    assert edited["worker_references"] == [{"task_id": "build", "title": "Build", "mention_spans": [{"start": len(prefix), "end": len(prefix) + 6}]}]
+    assert edited["skill_references"] == ["skill-a"]
+
+
+@pytest.mark.parametrize("kind", ["worker", "skill-or-extension"])
+def test_edit_mention_scan_stays_linear_on_marker_runs(kind):
+    from app.gateway.routers.thread_runs import _mentioned_labels
+    from app.gateway.worker_reference_edits import _scan_mentions
+
+    scan = _scan_mentions if kind == "worker" else _mentioned_labels
+    assert growth(lambda n: scan("*" * n, ["Build"]), 1024) < LINEAR_LIMIT
+
+    # The old regex can also pass the growth check. Count forward search spans
+    # and marker reads (including slices) on repeated hits and a final miss.
+    class CountedText(str):
+        searched = reads = 0
+
+        def find(self, sub, start=0, end=None):
+            at = super().find(sub, start, end)
+            stop = len(self) if end is None else end
+            self.searched += (stop if at < 0 else at + len(sub)) - start
+            return at
+
+        def __getitem__(self, key):
+            value = super().__getitem__(key)
+            self.reads += len(value)
+            return value
+
+    text = CountedText(("*" * 64 + "@Build ") * 64 + "*" * 4096)
+    scan(text, ["Build"])
+    assert text.searched == len(text)
+    assert text.reads <= 2 * len(text)
 
 
 def test_unchanged_edit_keeps_an_authored_worker_span_without_a_left_boundary():

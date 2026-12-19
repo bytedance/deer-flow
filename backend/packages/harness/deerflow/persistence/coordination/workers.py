@@ -418,6 +418,7 @@ class CoordinationWorkerRepository(CoordinationTaskRepository):
                 "worker_thread_id": assignment.thread_id,
                 "title": task.title,
                 "event": kind,
+                **({"execution_id": execution_id} if kind == "waiting_for_input" else {}),
                 "result_summary": (execution.result_text or "")[:2400] if kind == "completed" else "",
                 **({"error": (execution.result_text or "")[:1200]} if kind == "failed" else {}),
                 "artifacts": [self._artifact_ref(row) for row in await session.execute(artifacts)],
@@ -780,10 +781,12 @@ class CoordinationWorkerRepository(CoordinationTaskRepository):
             if await session.scalar(select(Execution.id).filter_by(task_id=task_id, resume_key=request_id)) is not None:
                 raise TaskConflict("Request ID was already used for a different pause")
             execution = await session.scalar(self._latest(task_id))
-            if execution is None or not _inbox_clarification(execution) or execution.covered_seq < task.latest_input_seq:
+            if execution is None or not _inbox_clarification(execution):
                 raise TaskConflict("Worker has no pending clarification")
             if execution.id != execution_id:
                 raise TaskConflict("Worker pause changed")
+            if execution.covered_seq < task.latest_input_seq:
+                raise TaskConflict("This legacy clarification already has queued input. Refresh the worker before replying.")
             if interrupt_id is not None:
                 execution.decision = {**execution.decision, "resumed_interrupt_id": interrupt_id}
             return await self._append_input_locked(session, task, request_id, content)

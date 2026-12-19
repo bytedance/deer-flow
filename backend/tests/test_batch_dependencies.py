@@ -121,6 +121,31 @@ async def test_failed_prerequisite_blocks_descendants_but_keeps_independent_work
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("failure", ["final", "provider", "paused-expiry"])
+async def test_manual_retry_before_next_poll_keeps_descendants_failed(repo, failure):
+    await create(repo, [{"key": "a", "prompt": "Read A"}, {"key": "b", "prompt": "Use A", "depends_on": ["a"]}, {"key": "c", "prompt": "Use B", "depends_on": ["b"]}])
+    now = datetime.now(UTC)
+    item = (await claim(repo, now=now))[0]
+    if failure == "paused-expiry":
+        await repo.pause_batch("batch", user_id="owner")
+        assert await claim(repo, now=now + timedelta(seconds=121)) == []
+    elif failure == "provider":
+        assert await repo.requeue_item_after_provider_outage(item["id"], lease_owner="worker", error="Unavailable", now=now, refund_attempt=False)
+    else:
+        assert await finish(repo, item, succeeded=False)
+
+    assert await repo.retry_item("batch", item["id"], user_id="owner")
+    if failure == "paused-expiry":
+        await repo.resume_batch("batch", user_id="owner")
+    retry = (await claim(repo))[0]
+    assert retry["item_key"] == "a"
+    assert await finish(repo, retry)
+    assert await claim(repo) == []
+    rows = await repo.list_items("batch", user_id="owner")
+    assert [(row["item_key"], row["status"], row["attempt"]) for row in rows] == [("a", "succeeded", 1), ("b", "failed", 0), ("c", "failed", 0)]
+
+
+@pytest.mark.asyncio
 async def test_items_and_dependencies_inserted_across_chunks_keep_order_and_edges(repo, monkeypatch):
     # Large batches are inserted in chunks so the event loop is not held for
     # the whole batch; a chunk boundary must not lose, reorder or detach rows.
@@ -294,3 +319,55 @@ async def test_capped_attempt_can_retry_before_releasing_its_dependent(repo):
     ready = await claim(repo)
     assert [item["item_key"] for item in ready] == ["b"]
     assert ready[0]["attempt"] == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("independent", [False, True])
+async def test_paused_batch_propagates_capped_result_without_another_poll(repo, independent):
+    items = [{"key": "a", "prompt": "Read A"}, {"key": "b", "prompt": "Use A", "depends_on": ["a"]}, {"key": "d", "prompt": "Use B", "depends_on": ["b"]}]
+    if independent:
+        items.append({"key": "c", "prompt": "Independent work"})
+    await create(repo, items, max_live_items=1, continuation={"prompt": "Summarize"})
+    (item,) = await claim(repo)
+    assert item["item_key"] == "a"
+    await repo.pause_batch("batch", user_id="owner")
+    assert await finish(repo, item, stop_reason="turn_capped")
+
+    # A paused batch with no expired lease gets no further item poll.
+    rows = await repo.list_items("batch", user_id="owner", include_result=True)
+    assert rows[0]["status"] == "succeeded" and rows[0]["result"] == "A useful result"
+    assert [(row["status"], row["attempt"]) for row in rows[1:3]] == [("failed", 0), ("failed", 0)]
+    batch = await repo.get_batch("batch", user_id="owner")
+    assert batch["status"] == ("paused" if independent else "completed")
+    if independent:
+        assert rows[3]["status"] == "pending"
+    followups = await repo.claim_continuations(now=datetime.now(UTC), lease_owner="lead", lease_seconds=120)
+    assert [entry["id"] for entry in followups] == ([] if independent else ["batch"])
+
+
+@pytest.mark.asyncio
+async def test_capped_result_fails_descendants_but_outage_pause_holds_followup_until_resume(repo):
+    items = [{"key": "a", "prompt": "Read A"}, {"key": "b", "prompt": "Use A", "depends_on": ["a"]}, {"key": "d", "prompt": "Use B", "depends_on": ["b"]}]
+    items.extend({"key": key, "prompt": key} for key in ("x", "y", "z"))
+    await create(repo, items, max_live_items=4, max_running_items=4, continuation={"prompt": "Summarize"})
+    now = datetime.now(UTC)
+    running = {item["item_key"]: item for item in await claim(repo, now=now, limit=4)}
+    # Three independent attempts exhaust their budgets while A is still running.
+    for key in ("x", "y", "z"):
+        assert await repo.requeue_item_after_provider_outage(running[key]["id"], lease_owner="worker", error="Unavailable", now=now, refund_attempt=False)
+    paused = await repo.get_batch("batch", user_id="owner")
+    assert paused["status"] == "paused" and paused["pause_reason"]
+
+    assert await finish(repo, running["a"], stop_reason="turn_capped")
+    batch = await repo.get_batch("batch", user_id="owner")
+    rows = await repo.list_items("batch", user_id="owner")
+    assert {row["item_key"] for row in rows if row["status"] == "failed"} == {"b", "d", "x", "y", "z"}
+    assert batch["counts"]["succeeded"] == 1
+    assert batch["status"] == "paused" and batch["completed_at"] is None
+    assert batch["pause_reason"] == paused["pause_reason"]
+    assert await repo.claim_continuations(now=datetime.now(UTC), lease_owner="lead", lease_seconds=120) == []
+
+    resumed = await repo.resume_batch("batch", user_id="owner")
+    assert resumed["status"] == "completed" and resumed["completed_at"] is not None
+    (followup,) = await repo.claim_continuations(now=datetime.now(UTC), lease_owner="lead", lease_seconds=120)
+    assert followup["id"] == "batch"

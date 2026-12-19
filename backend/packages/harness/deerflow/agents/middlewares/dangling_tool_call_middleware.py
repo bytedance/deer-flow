@@ -23,12 +23,16 @@ import logging
 from collections import defaultdict
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
-from typing import override
+from typing import Any, override
 
+from deerflow_extension_api import ContentKind, provenance_kwargs
 from langchain.agents import AgentState
 from langchain.agents.middleware import AgentMiddleware
 from langchain.agents.middleware.types import ModelCallResult, ModelRequest, ModelResponse
-from langchain_core.messages import ToolMessage
+from langchain_core.messages import AIMessage, ToolMessage
+from langgraph.runtime import Runtime
+
+from deerflow.agents.middlewares.model_response import append_visible_text, has_visible_content
 
 logger = logging.getLogger(__name__)
 
@@ -38,6 +42,7 @@ logger = logging.getLogger(__name__)
 _MAX_RECOVERY_ERROR_DETAIL_LEN = 500
 _UNKNOWN_TOOL_NAME = "unknown_tool"
 _EMPTY_TOOL_NAME_ERROR = "Tool call could not be executed because its name was missing or empty."
+_INVALID_CALL_ERROR = "The model returned a malformed tool call that could not be executed. Please try again."
 _SYNTHETIC_TOOL_CALL_ID_PREFIX = "deerflow_synthetic_tool_call_"
 
 # Middleware producers spell an absent provider ID differently: "" is the canonical
@@ -651,6 +656,29 @@ class DanglingToolCallMiddleware(AgentMiddleware[AgentState]):
                 patch_count,
             )
         return patched
+
+    @override
+    def after_model(self, state: AgentState, runtime: Runtime) -> dict[str, Any] | None:
+        """Surface invalid calls when the graph has no executable call to route."""
+        messages = state.get("messages")
+        last = messages[-1] if messages else None
+        if not isinstance(last, AIMessage) or last.tool_calls or not last.invalid_tool_calls or has_visible_content(last):
+            return None
+
+        # Keep the invalid calls for the next request's synthetic ToolMessages.
+        metadata = {
+            **last.additional_kwargs,
+            **provenance_kwargs(ContentKind.MIDDLEWARE_INJECTION, "dangling_tool_call"),
+            "deerflow_error_fallback": True,
+            "error_reason": "invalid_tool_call",
+            "error_detail": _INVALID_CALL_ERROR,
+        }
+        fallback = last.model_copy(update={"content": append_visible_text(last, _INVALID_CALL_ERROR), "additional_kwargs": metadata})
+        return {"messages": [fallback]}
+
+    @override
+    async def aafter_model(self, state: AgentState, runtime: Runtime) -> dict[str, Any] | None:
+        return self.after_model(state, runtime)
 
     @override
     def wrap_model_call(

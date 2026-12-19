@@ -9,18 +9,22 @@ from __future__ import annotations
 
 import inspect
 import re
-from collections.abc import Iterator, Sequence
+from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
-from typing import Any
+from typing import Any, cast
 
 from deerflow_extension_api import (
     AgentAssemblyObserver,
+    CapabilityLookup,
     ContextCompactionObserver,
+    DocumentConverter,
+    DocumentConverterRegistry,
     ExtensionData,
     ExtensionService,
     MiddlewareContributor,
     RunEventStoreFactory,
+    RunEventStoreRegistry,
     SystemModelCallObserver,
     TaskLifecycleContributor,
 )
@@ -31,6 +35,10 @@ from deerflow.constants import BUILTIN_RUN_EVENT_BACKENDS, RUN_EVENTS_BACKEND_PA
 from deerflow.extensions.model_access import ModelInvocationScope, ModelInvocationService
 
 _Entry = tuple[str, Any]
+
+_DOCUMENT_CONVERTER_NAME = r"[a-z][a-z0-9_-]{0,63}"
+#: What ``Path.suffix.lower()`` can return for a file the converter may take.
+_DOCUMENT_SUFFIX = r"\.[a-z0-9][a-z0-9_-]{0,15}"
 
 
 @dataclass(frozen=True)
@@ -61,6 +69,8 @@ class LoadedExtensions:
     knowledge_providers: tuple[tuple[str, tuple[str, Any]], ...] = ()
     workspace_search_providers: tuple[tuple[str, Any], ...] = ()
     run_event_store_factories: tuple[tuple[str, tuple[str, RunEventStoreFactory]], ...] = ()
+    #: ``(source, (name, suffixes, convert))``; no suffix appears twice.
+    document_converters: tuple[tuple[str, tuple[str, tuple[str, ...], DocumentConverter]], ...] = ()
     documentation: tuple[tuple[str, dict], ...] = ()
 
     # Precomputed attributes, not methods: hook sites read one attribute to
@@ -72,7 +82,7 @@ class LoadedExtensions:
     needs_task_store: bool = False
 
 
-class ExtensionRegistry(ExtensionRegistryContract):
+class ExtensionRegistry(ExtensionRegistryContract, CapabilityLookup):
     """Mutable, registration-phase only.
 
     Subclasses the public contract Protocol so the host implementation is
@@ -93,8 +103,14 @@ class ExtensionRegistry(ExtensionRegistryContract):
         self._knowledge_providers: list[_Entry] = []
         self._workspace_search_providers: list[_Entry] = []
         self._run_event_stores: list[_Entry] = []
+        self._document_converters: list[_Entry] = []
         self._current_source: str | None = None
         self._model_access: ModelInvocationScope | None = None
+
+    def capability[T](self, capability_type: type[T]) -> T | None:
+        """Offer only explicitly supported registration interfaces."""
+        factory = _CAPABILITY_FACTORIES.get(capability_type)
+        return cast(T, factory(self)) if factory is not None else None
 
     @contextmanager
     def attributed_to(self, source: str, *, model_access: ModelInvocationScope | None = None) -> Iterator[None]:
@@ -188,6 +204,36 @@ class ExtensionRegistry(ExtensionRegistryContract):
         self._run_event_stores.append((self._source(), (name, factory)))
         return True
 
+    def _document_converter(self, name: str, suffixes: Sequence[str], convert: DocumentConverter) -> None:
+        # Reached only through the DocumentConverterRegistry handle. Every
+        # rejection raises, so the extension fails to load with the cause: a
+        # dropped converter would surface later as an upload nobody converted.
+        from deerflow.utils.file_conversion import CONVERTIBLE_EXTENSIONS
+
+        if not isinstance(name, str) or not re.fullmatch(_DOCUMENT_CONVERTER_NAME, name):
+            raise ValueError(f"Invalid document converter name: {name!r}")
+        if isinstance(suffixes, str) or not isinstance(suffixes, Sequence) or not suffixes:
+            raise ValueError(f"Document converter {name!r} needs a sequence of suffixes such as ['.hwp']")
+        claimed = tuple(suffixes)
+        for suffix in claimed:
+            if not isinstance(suffix, str) or not re.fullmatch(_DOCUMENT_SUFFIX, suffix):
+                raise ValueError(f"Invalid document suffix {suffix!r} for converter {name!r}: use a lowercase suffix such as '.hwp'")
+            # ``.md`` is the companion a conversion writes, so it is never a source.
+            if suffix in CONVERTIBLE_EXTENSIONS or suffix == ".md":
+                raise ValueError(f"Document suffix {suffix!r} is converted by DeerFlow itself and cannot be registered by converter {name!r}")
+        if len(set(claimed)) != len(claimed):
+            raise ValueError(f"Document converter {name!r} lists a suffix twice")
+        # A coroutine function would hand its coroutine to the caller as the text.
+        if not callable(convert) or inspect.iscoroutinefunction(convert) or inspect.iscoroutinefunction(type(convert).__call__):
+            raise ValueError(f"Document converter {name!r} needs a synchronous callable that returns Markdown text")
+        for source, (existing, taken, _) in self._document_converters:
+            if existing == name:
+                raise ValueError(f"Duplicate document converter name {name!r}: already registered by extension {source}")
+            # Two converters for one suffix is an error rather than a load-order race.
+            if shared := sorted(set(taken).intersection(claimed)):
+                raise ValueError(f"Document suffix {shared[0]!r} of converter {name!r} is already converted by {existing!r} from extension {source}")
+        self._document_converters.append((self._source(), (name, claimed, convert)))
+
     def task_lifecycle(self, contributor: TaskLifecycleContributor) -> None:
         self._task_lifecycle.append((self._source(), contributor))
 
@@ -234,6 +280,7 @@ class ExtensionRegistry(ExtensionRegistryContract):
             self._knowledge_providers,
             self._workspace_search_providers,
             self._run_event_stores,
+            self._document_converters,
         ):
             bucket[:] = [entry for entry in bucket if entry[0] != source]
 
@@ -251,6 +298,7 @@ class ExtensionRegistry(ExtensionRegistryContract):
             len(self._knowledge_providers),
             len(self._workspace_search_providers),
             len(self._run_event_stores),
+            len(self._document_converters),
         )
 
     def rollback_to(self, mark: tuple[int, ...]) -> None:
@@ -273,6 +321,7 @@ class ExtensionRegistry(ExtensionRegistryContract):
                 self._knowledge_providers,
                 self._workspace_search_providers,
                 self._run_event_stores,
+                self._document_converters,
             ),
             mark,
             strict=True,
@@ -293,12 +342,39 @@ class ExtensionRegistry(ExtensionRegistryContract):
             knowledge_providers=tuple(self._knowledge_providers),
             workspace_search_providers=tuple(self._workspace_search_providers),
             run_event_store_factories=tuple(self._run_event_stores),
+            document_converters=tuple(self._document_converters),
             has_middleware_contributors=bool(self._middlewares),
             has_task_lifecycle=bool(self._task_lifecycle),
             has_system_model_observers=bool(self._system_model_observers),
             has_agent_assembly_observers=bool(self._agent_assembly_observers),
             needs_task_store=bool(self._middlewares or self._task_lifecycle or self._system_model_observers or self._context_compaction_observers),
         )
+
+
+@dataclass(frozen=True, slots=True)
+class _RunEventStores:
+    """Use the active install's attribution and rollback bucket on every call."""
+
+    _registry: ExtensionRegistry
+
+    def run_event_store(self, name: str, factory: RunEventStoreFactory) -> bool:
+        return self._registry.run_event_store(name, factory)
+
+
+@dataclass(frozen=True, slots=True)
+class _DocumentConverters:
+    """Use the active install's attribution and rollback bucket on every call."""
+
+    _registry: ExtensionRegistry
+
+    def document_converter(self, name: str, suffixes: Sequence[str], convert: DocumentConverter) -> None:
+        self._registry._document_converter(name, suffixes, convert)
+
+
+_CAPABILITY_FACTORIES: dict[type, Callable[[ExtensionRegistry], object]] = {
+    RunEventStoreRegistry: _RunEventStores,
+    DocumentConverterRegistry: _DocumentConverters,
+}
 
 
 #: Shared empty instance for hosts that load no extensions.

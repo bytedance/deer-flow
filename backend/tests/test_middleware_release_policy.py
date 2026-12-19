@@ -327,6 +327,16 @@ def _middleware_fingerprint(middleware):
     ).fingerprint
 
 
+@pytest.mark.parametrize("factory", [_make_context_budget_middleware, _make_llm_error_handling_middleware])
+def test_context_trim_policy_changes_assembly_identity(factory, monkeypatch):
+    current = factory()
+    previous = factory()
+    previous_params = previous.release_policy_parameters()
+    assert previous_params.pop("context_trim_policy") == "preserve_injected_context_v1"
+    monkeypatch.setattr(previous, "release_policy_parameters", lambda: previous_params)
+    assert _middleware_fingerprint(current) != _middleware_fingerprint(previous)
+
+
 def test_todo_hard_stop_policy_changes_assembly_identity(monkeypatch):
     from deerflow.agents.middlewares.todo_middleware import TodoMiddleware
 
