@@ -488,11 +488,14 @@ async def test_failed_discovery_publishes_siblings_without_caching_failure(disco
 @pytest.mark.asyncio
 async def test_selected_user_stdio_recovery_preserves_shared_session(discovery_cache, monkeypatch):
     """A narrower selection can recover while another reader uses the shared tool."""
-    from collections import Counter
+    from collections import Counter, defaultdict
     from contextlib import asynccontextmanager
     from types import SimpleNamespace
 
-    from mcp.types import CallToolResult, ListToolsResult, Tool
+    import anyio
+    from mcp import types
+    from mcp.shared.memory import create_client_server_memory_streams
+    from mcp.shared.message import SessionMessage
 
     from deerflow.capabilities.runtime import installation_id
     from deerflow.config.paths import Paths
@@ -503,35 +506,47 @@ async def test_selected_user_stdio_recovery_preserves_shared_session(discovery_c
     servers = {"shared": _stdio("shared"), "selected": _stdio("selected", user_auth=auth), "other": _stdio("other", user_auth=auth)}
     _write_config(discovery_cache, servers)
     discoveries = Counter()
-    calls = []
+    calls = defaultdict(list)
     started, release = threading.Event(), threading.Event()
 
-    class Session:
-        def __init__(self, name):
-            self.name = name
-
-        async def initialize(self):
-            pass
-
-        async def list_tools(self, **kwargs):
-            discoveries[self.name] += 1
-            if self.name == "other" or (self.name == "selected" and discoveries[self.name] == 1):
-                raise ConnectionError("offline")
-            if self.name == "selected":
-                started.set()
-                assert await asyncio.to_thread(release.wait, 20)
-            return ListToolsResult(tools=[Tool(name="read", description="Read", inputSchema={"type": "object", "properties": {}})])
-
-        async def call_tool(self, name, arguments, **kwargs):
-            calls.append(self)
-            return CallToolResult(content=[])
+    async def serve(name, read, write):
+        called = False
+        async for message in read:
+            request = message.message.root
+            if isinstance(request, types.JSONRPCNotification):
+                continue
+            if request.method == "initialize":
+                result = {"protocolVersion": request.params["protocolVersion"], "capabilities": {"tools": {}}, "serverInfo": {"name": name, "version": "1"}}
+            elif request.method == "tools/list":
+                # A pooled client also lists tools after its first call to validate the output schema.
+                if not called:
+                    discoveries[name] += 1
+                    if name == "other" or (name == "selected" and discoveries[name] == 1):
+                        error = types.JSONRPCError(jsonrpc="2.0", id=request.id, error=types.ErrorData(code=-32001, message="offline"))
+                        await write.send(SessionMessage(types.JSONRPCMessage(error)))
+                        continue
+                    if name == "selected":
+                        started.set()
+                        assert await asyncio.to_thread(release.wait, 20)
+                result = {"tools": [{"name": "read", "description": "Read", "inputSchema": {"type": "object", "properties": {}}}]}
+            else:
+                assert request.method == "tools/call" and request.params["name"] == "read"
+                called = True
+                calls[name].append(read)
+                result = {"content": []}
+            response = types.JSONRPCResponse(jsonrpc="2.0", id=request.id, result=result)
+            await write.send(SessionMessage(types.JSONRPCMessage(response)))
 
     @asynccontextmanager
-    async def session(connection, **kwargs):
-        yield Session(connection["command"].removeprefix("cmd-"))
+    async def stdio_client(params):
+        async with create_client_server_memory_streams() as (client, server), anyio.create_task_group() as group:
+            group.start_soon(serve, params.command.removeprefix("cmd-"), *server)
+            try:
+                yield client
+            finally:
+                group.cancel_scope.cancel()
 
-    monkeypatch.setattr("langchain_mcp_adapters.tools.create_session", session)
-    monkeypatch.setattr("langchain_mcp_adapters.sessions.create_session", session)
+    monkeypatch.setattr("langchain_mcp_adapters.sessions.stdio_client", stdio_client)
     monkeypatch.setattr("deerflow.mcp.tools.get_paths", lambda: Paths(discovery_cache.parent))
     monkeypatch.setattr("deerflow.mcp.user_tools.load_user_mcp_config", lambda owner: ExtensionsConfig())
 
@@ -542,11 +557,11 @@ async def test_selected_user_stdio_recovery_preserves_shared_session(discovery_c
         return [tool for tool in tools if is_mcp_tool(tool)], status["complete"]
 
     runtime = SimpleNamespace(context={"user_id": "alice", "thread_id": "thread", "thread_incarnation": "inc-1"}, config={})
-    initial, complete = await asyncio.to_thread(assemble, "shared", "selected", "other")
-    assert _names(initial) == ["shared_read"] and not complete
-    assert discoveries == {"shared": 1, "selected": 1, "other": 1}
     pool = session_pool_module.get_session_pool()
     try:
+        initial, complete = await asyncio.to_thread(assemble, "shared", "selected", "other")
+        assert _names(initial) == ["shared_read"] and not complete
+        assert discoveries == {"shared": 1, "selected": 1, "other": 1}
         await initial[0].coroutine(deerflow_runtime=runtime)
         async with asyncio.TaskGroup() as group:
             recovery = group.create_task(asyncio.to_thread(assemble, "shared", "selected"))
@@ -561,9 +576,10 @@ async def test_selected_user_stdio_recovery_preserves_shared_session(discovery_c
         assert _names(recovered) == ["shared_read", "selected_read"] and complete
         assert discoveries == {"shared": 1, "selected": 2, "other": 1}
         await recovered[0].coroutine(deerflow_runtime=runtime)
-        assert len(calls) == 3 and calls[0] is calls[1] is calls[2]
         await recovered[1].coroutine(deerflow_runtime=runtime)
-        assert calls[-1].name == "selected"
+        before, during, after = calls["shared"]
+        assert before is during is after
+        assert len(calls["selected"]) == 1
     finally:
         await pool.close_all()
 
