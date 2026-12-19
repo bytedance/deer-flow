@@ -45,11 +45,11 @@ def _capture_handler():
     return captured, handler
 
 
-def _make_state_with_usage(total: int, input_tk: int = 0, output_tk: int = 0, tool_calls=None, content=""):
+def _make_state_with_usage(total: int, input_tk: int = 0, output_tk: int = 0, tool_calls=None, content="", response_metadata=None):
     """Build a state dict with a single AIMessage containing usage."""
     if input_tk == 0 and output_tk == 0:
         input_tk = total
-    msg = AIMessage(id="test-msg", content=content, tool_calls=tool_calls or [], usage_metadata={"input_tokens": input_tk, "output_tokens": output_tk, "total_tokens": total})
+    msg = AIMessage(id="test-msg", content=content, tool_calls=tool_calls or [], response_metadata=response_metadata or {}, usage_metadata={"input_tokens": input_tk, "output_tokens": output_tk, "total_tokens": total})
     return {"messages": [msg]}
 
 
@@ -247,7 +247,7 @@ class TestTokenBudgetHardStop:
         mw = TokenBudgetMiddleware.from_config(config)
 
         tool_calls = [{"name": "bash", "args": {"command": "ls"}, "id": "call_1"}]
-        state = _make_state_with_usage(total=105000, tool_calls=tool_calls, content="Thinking")
+        state = _make_state_with_usage(total=105000, tool_calls=tool_calls, content="Thinking", response_metadata={"id": "resp_budget_1", "status": "completed"})
 
         res = mw._apply(state, _make_runtime())
 
@@ -257,6 +257,8 @@ class TestTokenBudgetHardStop:
 
         # tool calls must be stripped
         assert msgs[0].tool_calls == []
+        assert "id" not in msgs[0].response_metadata
+        assert msgs[0].response_metadata["status"] == "completed"
         # content must have the warning appended
         assert "Thinking" in msgs[0].content
         assert "TOKEN BUDGET EXCEEDED" in msgs[0].content

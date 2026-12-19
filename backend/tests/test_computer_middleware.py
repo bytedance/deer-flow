@@ -639,6 +639,7 @@ async def test_compiled_agent_takeover_pauses_drops_siblings_recovers_on_error_a
                         {"id": "tc_m1", "name": "computer_request_takeover", "args": {"reason": "Enter password"}},
                         {"id": "tc_m2", "name": "other_tool", "args": {"label": "must-not-run"}},
                     ],
+                    response_metadata={"id": "resp_takeover_1", "status": "completed"},
                 ),
                 AIMessage(content="should never run"),
             ]
@@ -656,6 +657,8 @@ async def test_compiled_agent_takeover_pauses_drops_siblings_recovers_on_error_a
     assert session.takeover_reason == "Enter password"
     assert session.controller.epoch == 2
     assert [type(m).__name__ for m in out_mixed["messages"]] == ["HumanMessage", "AIMessage", "ToolMessage"]
+    assert "id" not in out_mixed["messages"][1].response_metadata
+    assert out_mixed["messages"][1].response_metadata["status"] == "completed"
 
     # (c) Error / non-interactive scenario routes back to model and does not pollute takeover_reason
     session.takeover_reason = None

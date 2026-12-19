@@ -84,6 +84,14 @@ def _sync_content_tool_call_blocks(content: Any, retained_calls: list[dict[str, 
     return content if len(synced) == len(content) else synced
 
 
+def without_response_chain_id(metadata: dict[str, Any]) -> dict[str, Any]:
+    """Drop an OpenAI Responses ``resp_`` id so follow-up calls replay history instead of chaining."""
+    response_id = metadata.get("id")
+    if isinstance(response_id, str) and response_id.startswith("resp_"):
+        return {key: value for key, value in metadata.items() if key != "id"}
+    return metadata
+
+
 def clone_ai_message_with_tool_calls(
     message: AIMessage,
     tool_calls: list[dict[str, Any]],
@@ -96,9 +104,14 @@ def clone_ai_message_with_tool_calls(
     provider tool-call blocks in ``content`` (including a caller-supplied
     ``content``) are trimmed to the retained calls. Blocks for calls still on
     ``invalid_tool_calls`` are kept, because ``DanglingToolCallMiddleware``
-    answers those calls with placeholder tool results.
+    answers those calls with placeholder tool results. Whenever tool calls or
+    content are mutated, any OpenAI Responses ``resp_`` ``response_metadata``
+    id is stripped so ``use_previous_response_id=True`` does not chain to the
+    unmodified server-side response containing the dropped calls.
     """
     kept_ids = {tc["id"] for tc in tool_calls if isinstance(tc.get("id"), str) and tc["id"]}
+    original_tool_calls = list(getattr(message, "tool_calls", None) or [])
+    tool_calls_changed = tool_calls != original_tool_calls
 
     update: dict[str, Any] = {"tool_calls": tool_calls}
     invalid_tool_calls = [tc for tc in (getattr(message, "invalid_tool_calls", None) or []) if isinstance(tc, dict)]
@@ -106,24 +119,30 @@ def clone_ai_message_with_tool_calls(
     synced_content = _sync_content_tool_call_blocks(source_content, [*tool_calls, *invalid_tool_calls])
     if content is not None or synced_content is not message.content:
         update["content"] = synced_content
+    content_changed = (synced_content is not message.content) and (synced_content != message.content)
 
     additional_kwargs = dict(getattr(message, "additional_kwargs", {}) or {})
     raw_tool_calls = additional_kwargs.get("tool_calls")
+    raw_tool_calls_changed = False
     if isinstance(raw_tool_calls, list):
         synced_raw_tool_calls = [raw_tc for raw_tc in raw_tool_calls if _raw_tool_call_id(raw_tc) in kept_ids]
+        raw_tool_calls_changed = len(synced_raw_tool_calls) != len(raw_tool_calls)
         if synced_raw_tool_calls:
             additional_kwargs["tool_calls"] = synced_raw_tool_calls
         else:
             additional_kwargs.pop("tool_calls", None)
 
-    if not tool_calls:
+    if not tool_calls and "function_call" in additional_kwargs:
         additional_kwargs.pop("function_call", None)
+        raw_tool_calls_changed = True
 
     update["additional_kwargs"] = additional_kwargs
 
     response_metadata = dict(getattr(message, "response_metadata", {}) or {})
     if not tool_calls and response_metadata.get("finish_reason") == "tool_calls":
         response_metadata["finish_reason"] = "stop"
+    if tool_calls_changed or raw_tool_calls_changed or content_changed:
+        response_metadata = without_response_chain_id(response_metadata)
     update["response_metadata"] = response_metadata
 
     return message.model_copy(update=update)

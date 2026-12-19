@@ -107,7 +107,7 @@ async def test_unusable_call_ids_are_removed_before_review_or_execution(asynchro
                 {"type": "function_call", "name": call["name"], "args": call["args"]},
             ]
         )
-    initial = AIMessage(content=content, tool_calls=calls, additional_kwargs={"tool_calls": raw, "function_call": raw[0]["function"]}, response_metadata={"finish_reason": "tool_calls"})
+    initial = AIMessage(content=content, tool_calls=calls, additional_kwargs={"tool_calls": raw, "function_call": raw[0]["function"]}, response_metadata={"id": "resp_approval_1", "finish_reason": "tool_calls"})
     reviewer = AsyncMock(return_value={"outcome": "allow", "risk": "low", "authorization": "explicit", "reason": "authorized"})
     policy = HitlApprovalConfig(enabled=True, tools=["external_write"], allow_tools=["ordinary_read"], default_mode=mode, allowed_modes=["ask", "auto", "full"])
     app = AppConfig(sandbox={"use": "deerflow.sandbox.local:LocalSandboxProvider"}, hitl_approval=policy)
@@ -136,6 +136,7 @@ async def test_unusable_call_ids_are_removed_before_review_or_execution(asynchro
     assert "tool_calls" not in answer.additional_kwargs
     assert "function_call" not in answer.additional_kwargs
     assert answer.response_metadata["finish_reason"] == "stop"
+    assert "id" not in answer.response_metadata
     assert all(block["type"] == "text" for block in answer.content)
     visible_text = "\n".join(block["text"] for block in answer.content)
     assert "Original explanation" in visible_text

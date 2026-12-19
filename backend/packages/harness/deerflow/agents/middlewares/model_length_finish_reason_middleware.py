@@ -47,7 +47,7 @@ from deerflow.agents.middlewares.model_length_termination_detectors import (
     default_detectors,
 )
 from deerflow.agents.middlewares.model_response import append_visible_text, has_tool_call_intent, has_visible_content
-from deerflow.agents.middlewares.tool_call_metadata import clone_ai_message_with_tool_calls
+from deerflow.agents.middlewares.tool_call_metadata import clone_ai_message_with_tool_calls, without_response_chain_id
 
 MODEL_LENGTH_CAPPED_STOP_REASON = "model_length_capped"
 MODEL_STREAM_INTERRUPTED_STOP_REASON = "model_stream_interrupted"
@@ -56,14 +56,6 @@ MODEL_LENGTH_TERMINATION_MARKER = "model_length_termination"
 _MODEL_LENGTH_CAPPED_CONTENT = "The model reached its output limit before producing a complete final response. Please continue the conversation to resume."
 _MODEL_STREAM_INTERRUPTED_CONTENT = "The model's reply was interrupted before it finished, so its tool calls were not run. Please continue the conversation to resume."
 logger = logging.getLogger(__name__)
-
-
-def _without_response_id(metadata: dict[str, Any]) -> dict[str, Any]:
-    """Drop a Responses ``resp_`` id so the next request cannot chain to it."""
-    response_id = metadata.get("id")
-    if isinstance(response_id, str) and response_id.startswith("resp_"):
-        return {key: value for key, value in metadata.items() if key != "id"}
-    return metadata
 
 
 def _tool_call_summary(message: AIMessage, cleaned_content: Any) -> tuple[int, list[str]]:
@@ -211,8 +203,9 @@ class ModelLengthFinishReasonMiddleware(AgentMiddleware[AgentState]):
                 "tool_calls": [],
                 "invalid_tool_calls": [],
                 "additional_kwargs": additional_kwargs,
-                # Keep the provider's termination evidence unchanged.
-                "response_metadata": _without_response_id(last.response_metadata) if interrupted else last.response_metadata,
+                # Keep the provider's termination evidence unchanged on text-only caps,
+                # while dropping any Responses resp_ id when tool calls were suppressed.
+                "response_metadata": without_response_chain_id(last.response_metadata) if (interrupted or contains_tool_call) else last.response_metadata,
             }
         )
         return {"messages": [replacement]}
