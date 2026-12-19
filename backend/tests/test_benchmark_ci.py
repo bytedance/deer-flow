@@ -83,6 +83,8 @@ def test_agent_task_job_uses_the_tested_checkout_and_publishes_only_a_summary():
     assert checkout["with"]["persist-credentials"] == "false"
     smoke = next(step for step in job["steps"] if "support.agent_tasks_ci" in step.get("run", ""))
     assert smoke["working-directory"] == "backend" and '--expected-head "$GITHUB_SHA"' in smoke["run"]
+    # Redirecting stdout creates a file before the archive writer starts.
+    assert '--archive "$root/archive"' in smoke["run"] and '> "$root/summary.json"' in smoke["run"]
     assert "GITHUB_STEP_SUMMARY" in smoke["run"]
     assert not any("upload-artifact" in step.get("uses", "") or "--live" in step.get("run", "") for step in job["steps"])
 

@@ -77,7 +77,7 @@ jobs:
         run: |
           set -euo pipefail
           root=$(mktemp -d)
-          uv run --no-sync python -m support.agent_tasks_ci --archive "$root" --expected-head "$GITHUB_SHA" > "$root/summary.json"
+          uv run --no-sync python -m support.agent_tasks_ci --archive "$root/archive" --expected-head "$GITHUB_SHA" > "$root/summary.json"
           cat "$root/summary.json"
           {
             echo '### Agent Tasks · scripted checks'
