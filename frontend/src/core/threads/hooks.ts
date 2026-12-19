@@ -23,7 +23,7 @@ import { toast } from "sonner";
 import type { PromptInputMessage } from "@/components/ai-elements/prompt-input";
 import { getToolCalls } from "@/core/messages/tool-calls";
 
-import { getAPIClient } from "../api";
+import { cancelChatRun, getAPIClient } from "../api";
 import { GatewayApiError } from "../api/errors";
 import { fetch } from "../api/fetcher";
 import { AuthQueryScopeContext } from "../auth/query-scope";
@@ -2035,14 +2035,14 @@ function scheduleStoppedThreadFinalizationRefetch(
   }, STOP_THREAD_FINALIZATION_REFETCH_DELAY_MS);
 }
 
-export async function stopThreadAndInvalidateCaches(
+export async function stopThreadAndInvalidateCaches<T>(
   queryClient: QueryClient,
-  stop: () => Promise<void> | void,
+  stop: () => Promise<T> | T,
   threadId: string | null | undefined,
   isMock = false,
 ) {
   try {
-    await stop();
+    return await stop();
   } finally {
     invalidateStoppedThreadCaches(queryClient, threadId, isMock);
     scheduleStoppedThreadFinalizationRefetch(queryClient, threadId, isMock);
@@ -2172,9 +2172,23 @@ function combineAbortSignals(
   return controller.signal;
 }
 
+const DETACHED_STOP_RECEIPT_TIMEOUT_MS = 10_000;
+
+type SubmittedStream = {
+  viewThreadId: string | null;
+  threadId: string | null;
+  runId?: string;
+  stopRequested: boolean;
+  cancelSent?: boolean;
+  abort: () => void;
+};
+
 function withUnmountAbortClient<T extends ReturnType<typeof getAPIClient>>(
   baseClient: T,
   getUnmountSignal: () => AbortSignal | undefined,
+  getViewThreadId: () => string | null,
+  submittedStream: { current: SubmittedStream | null },
+  cancelSubmission: (submission: SubmittedStream) => Promise<void>,
 ): T {
   const runs = baseClient?.runs;
   if (
@@ -2201,15 +2215,60 @@ function withUnmountAbortClient<T extends ReturnType<typeof getAPIClient>>(
     }) as typeof runs.joinStream;
   }
   if (typeof runs.stream === "function") {
-    wrappedRuns.stream = ((
-      threadId: Parameters<typeof runs.stream>[0],
-      assistantId: Parameters<typeof runs.stream>[1],
-      payload?: Parameters<typeof runs.stream>[2],
-    ) =>
-      runs.stream(threadId, assistantId, {
-        ...payload,
-        signal: combineAbortSignals(payload?.signal, getUnmountSignal()),
-      })) as typeof runs.stream;
+    wrappedRuns.stream = async function* (threadId, assistantId, payload) {
+      const transport = new AbortController();
+      const submission: SubmittedStream = {
+        viewThreadId: getViewThreadId(),
+        threadId,
+        stopRequested: false,
+        abort: () => transport.abort(),
+      };
+      submittedStream.current = submission;
+      const lifecycleSignal = combineAbortSignals(
+        payload?.signal,
+        getUnmountSignal(),
+      );
+      let receiptDeadline: ReturnType<typeof setTimeout> | undefined;
+      const detach = () => {
+        if (submission.stopRequested && !submission.runId) {
+          // Preserve an explicit Stop long enough to receive this submission's ID.
+          receiptDeadline = setTimeout(
+            () => transport.abort(),
+            DETACHED_STOP_RECEIPT_TIMEOUT_MS,
+          );
+        } else {
+          transport.abort();
+        }
+      };
+      if (lifecycleSignal?.aborted) detach();
+      else lifecycleSignal?.addEventListener("abort", detach, { once: true });
+      try {
+        transport.signal.throwIfAborted();
+        yield* runs.stream(threadId, assistantId, {
+          ...payload,
+          signal: transport.signal,
+          onRunCreated(meta) {
+            submission.threadId = meta.thread_id ?? threadId;
+            submission.runId = meta.run_id;
+            if (submission.stopRequested) void cancelSubmission(submission);
+            if (
+              lifecycleSignal?.aborted ||
+              submission.viewThreadId !== getViewThreadId()
+            ) {
+              transport.abort();
+              return;
+            }
+            payload?.onRunCreated?.(meta);
+          },
+        });
+      } finally {
+        clearTimeout(receiptDeadline);
+        lifecycleSignal?.removeEventListener("abort", detach);
+        if (submittedStream.current === submission) {
+          submittedStream.current = null;
+        }
+      }
+    } as typeof runs.stream;
   }
   const wrappedClient = Object.create(baseClient) as T;
   wrappedClient.runs = wrappedRuns;
@@ -2490,11 +2549,46 @@ export function useThreadStream({
       }
     };
   }, []);
+  const submittedStreamRef = useRef<SubmittedStream | null>(null);
   const baseClient = getAPIClient(isMock);
+  const cancelSubmittedStream = useCallback(
+    async (submission: SubmittedStream) => {
+      const { threadId, runId } = submission;
+      if (!threadId || !runId || submission.cancelSent) return;
+      submission.cancelSent = true;
+      try {
+        const status = await stopThreadAndInvalidateCaches(
+          queryClient,
+          () => cancelChatRun(threadId, runId, isMock),
+          threadId,
+          isMock,
+        );
+        if (status === 204) {
+          completedRunIdsRef.current.add(runId);
+          clearReconnectRun(threadId, runId);
+          // Abort only this submission, even if the user has already moved on.
+          submission.abort();
+        }
+      } catch (error) {
+        if (submittedStreamRef.current === submission) {
+          submission.cancelSent = false;
+          toast.error(getStreamErrorToastMessage(error, t));
+        }
+      }
+    },
+    [isMock, queryClient, t],
+  );
+
   const streamClient = useMemo(
     () =>
-      withUnmountAbortClient(baseClient, () => unmountAbortRef.current?.signal),
-    [baseClient],
+      withUnmountAbortClient(
+        baseClient,
+        () => unmountAbortRef.current?.signal,
+        () => currentViewThreadIdRef.current,
+        submittedStreamRef,
+        cancelSubmittedStream,
+      ),
+    [baseClient, cancelSubmittedStream],
   );
 
   const thread = useStream<AgentThreadState>({
@@ -3041,10 +3135,25 @@ export function useThreadStream({
   ]);
 
   const stopThread = useCallback(async () => {
+    const pendingApproval = pendingApprovalSubmissionRef.current;
+    const pendingReplay = pendingPreparedReplayRef.current;
     settlePendingApproval(false);
     const stoppedThreadId =
       threadIdRef.current ?? displayThreadId ?? threadId ?? null;
-    const pendingReplay = pendingPreparedReplayRef.current;
+    const submission = submittedStreamRef.current;
+    if (
+      !pendingApproval &&
+      !pendingReplay &&
+      submission &&
+      (submission.viewThreadId === currentViewThreadIdRef.current ||
+        submission.threadId === stoppedThreadId) &&
+      (!submission.runId || submission.stopRequested)
+    ) {
+      // SDK stop aborts the response that carries the only run ID for this send.
+      submission.stopRequested = true;
+      await cancelSubmittedStream(submission);
+      return;
+    }
     await stopThreadAndInvalidateCaches(
       queryClient,
       () =>
@@ -3060,6 +3169,7 @@ export function useThreadStream({
       clearPreparedReplayMasks(pendingReplay);
     }
   }, [
+    cancelSubmittedStream,
     clearPreparedReplayMasks,
     displayThreadId,
     knownActiveRunId,
