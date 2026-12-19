@@ -155,7 +155,7 @@ def _find_think_close(text: str, start: int) -> tuple[int, int] | None:
     return None
 
 
-def strip_think_blocks(text: str, *, truncate_unclosed: bool = True) -> str:
+def strip_think_blocks(text: str, *, truncate_unclosed: bool = True, trim: bool = True) -> str:
     """Remove inline reasoning ``<think>`` blocks from a model response.
 
     Complete ``<think>...</think>`` blocks are always removed. Self-closing
@@ -167,6 +167,7 @@ def strip_think_blocks(text: str, *, truncate_unclosed: bool = True) -> str:
     ``<think>`` substring in their output (e.g. the input polisher rewriting a
     draft that mentions the tag) pass ``truncate_unclosed=False`` so the tag is
     preserved instead of silently discarding the rest of the text.
+    Pass ``trim=False`` to preserve surrounding whitespace for subsequent parsing.
     """
     parts: list[str] = []
     start = 0
@@ -178,12 +179,14 @@ def strip_think_blocks(text: str, *, truncate_unclosed: bool = True) -> str:
         closing = _find_think_close(text, opening[1])
         if closing is None:
             if truncate_unclosed:
-                return ("".join(parts) + text[start : opening[0]]).strip()
+                result = "".join(parts) + text[start : opening[0]]
+                return result.strip() if trim else result
             break
         parts.append(text[start : opening[0]])
         start = closing[1]
     parts.append(text[start:])
-    return "".join(parts).strip()
+    result = "".join(parts)
+    return result.strip() if trim else result
 
 
 def strip_leading_think_blocks(text: str) -> str:
@@ -348,14 +351,16 @@ def _find_single_wrapping_code_fence(text: str) -> tuple[int, int] | None:
 
 def strip_markdown_code_fence(text: str) -> str:
     """Remove a single wrapping markdown code fence without rewriting its body."""
-    stripped = text.strip()
-    if not stripped or stripped[0] not in _FENCE_DELIMITERS:
-        return stripped
-    body_span = _find_single_wrapping_code_fence(stripped)
+    # Remove empty outer lines without erasing indentation or closing-line suffixes.
+    candidate = text.strip("\r\n")
+    body_span = _find_single_wrapping_code_fence(candidate)
     if body_span is None:
-        return stripped
+        return text.strip()
     body_start, body_end = body_span
-    return stripped[body_start:body_end].strip()
+    body = candidate[body_start:body_end]
+    if body.endswith("\r\n"):
+        return body[:-2]
+    return body[:-1] if body.endswith(("\r", "\n")) else body
 
 
 def extract_response_text(content: object) -> str:

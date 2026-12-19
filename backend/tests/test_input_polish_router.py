@@ -55,6 +55,22 @@ def test_clean_rewritten_text_preserves_inner_and_multiple_code_blocks():
     assert input_polish._clean_rewritten_text(multi_block) == multi_block
 
 
+@pytest.mark.parametrize(
+    "content, expected",
+    [
+        ("~~~markdown\n    x=1\n    y=2\n~~~", "    x=1\n    y=2"),
+        ("    ~~~text\nexample\n~~~", "~~~text\nexample\n~~~"),
+        ("~~~text\nexample\n~~~\u2028", "~~~text\nexample\n~~~"),
+    ],
+)
+def test_polish_input_preserves_fence_whitespace(monkeypatch, content, expected):
+    fake_model = MagicMock()
+    fake_model.ainvoke = AsyncMock(return_value=MagicMock(content=content))
+    monkeypatch.setattr(oneshot_llm, "create_chat_model", MagicMock(return_value=fake_model))
+    result = asyncio.run(input_polish.polish_input.__wrapped__(input_polish.InputPolishRequest(text="rewrite"), request=None, config=_config()))
+    assert result.rewritten_text == expected
+
+
 def test_clean_rewritten_text_keeps_literal_think_tag():
     # A polished draft may legitimately mention the <think> tag. The cleaner
     # must not truncate at the dangling open tag (which would drop the rest of

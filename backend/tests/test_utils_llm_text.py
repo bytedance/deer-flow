@@ -242,6 +242,12 @@ def test_strip_markdown_code_fence_preserves_multiline_body(fence: str) -> None:
     assert strip_markdown_code_fence(fenced) == "def f():\r\n    return 1"
 
 
+@pytest.mark.parametrize("line_ending", ["\n", "\r\n", "\r"])
+def test_strip_markdown_code_fence_preserves_body_whitespace(line_ending: str) -> None:
+    body = f"    x=1{line_ending}    y=2  "
+    assert strip_markdown_code_fence(f"~~~markdown{line_ending}{body}{line_ending}~~~") == body
+
+
 @pytest.mark.parametrize(
     ("fenced", "expected"),
     [
@@ -301,6 +307,11 @@ def test_strip_markdown_code_fence_leaves_unterminated_fence_unchanged(fence: st
 )
 def test_strip_markdown_code_fence_leaves_invalid_or_multi_block_fences_unchanged(text: str) -> None:
     assert strip_markdown_code_fence(text) == text
+
+
+@pytest.mark.parametrize("text", ["    ~~~text\nexample\n~~~", "~~~text\nexample\n~~~\u2028"])
+def test_strip_markdown_code_fence_validates_before_trimming(text: str) -> None:
+    assert strip_markdown_code_fence(text) == text.strip()
 
 
 @pytest.mark.parametrize("delimiter", ["`", "~"])
