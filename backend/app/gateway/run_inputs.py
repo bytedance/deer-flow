@@ -15,8 +15,10 @@ from starlette.datastructures import UploadFile
 
 from app.gateway.authz import require_permission
 from app.gateway.deps import get_agent_runs, get_config, get_current_user, get_run_manager
+from app.gateway.lifecycle import ServiceDrainingError
 from deerflow.config.app_config import AppConfig
 from deerflow.runtime.runs.inputs import InputCancelled, InputConflict, RunInputs
+from deerflow.runtime.runs.manager import RunAdmissionClosedError, RunManager
 from deerflow.runtime.runs.schemas import RunStatus
 from deerflow.utils.file_io import await_drained
 
@@ -74,6 +76,8 @@ async def submit_http_run_input(thread_id: str, run_id: str, request: Request):
 async def _submit_file_run_input(thread_id: str, run_id: str, request: Request):
     from app.gateway.routers.uploads import _get_upload_limits
 
+    if get_run_manager(request).is_draining:
+        raise ServiceDrainingError()
     config = await asyncio.to_thread(get_config)
     limits = _get_upload_limits(config)
     async with request.form(max_files=limits.max_files, max_fields=1, max_part_size=256 * 1024) as form:
@@ -108,6 +112,8 @@ async def submit_run_input(
     run = await manager.get(run_id, user_id=user_id)
     if run is None or run.thread_id != thread_id:
         raise HTTPException(404, "Run not found")
+    if manager.is_draining:
+        raise ServiceDrainingError()
     if get_agent_runs(request) is None:
         raise HTTPException(503, "Run inputs require an authenticated session")
     from deerflow_extension_api.agent_runs import AgentRunError
@@ -138,6 +144,8 @@ async def submit_run_input(
             raise HTTPException(422, "Attachments require queue mode")
         if row["run_inputs"].get("queue_attachments") is not True:
             raise HTTPException(409, "This Run cannot dispatch queued attachments")
+        if manager.is_draining:
+            raise ServiceDrainingError()
         stage_id, metadata = await stage_input_files(thread_id, user_id, files, upload_config)
         stage = {"id": stage_id, "files": metadata}
     try:
@@ -148,10 +156,12 @@ async def submit_run_input(
         if isinstance(body.context.get("locale"), str):
             context["locale"] = body.context["locale"]
         source = "extension" if admit_origin(getattr(request.state, "run_origin", None)) is not None else "user"
-        item = await RunInputs(store, run_id, user_id).submit(body.request_id, body.text, body.mode, context=context, source=source, attachment_stage=stage)
-    except InputConflict as exc:
+        item = await RunInputs(store, run_id, user_id).submit(body.request_id, body.text, body.mode, context=context, source=source, attachment_stage=stage, before_commit=manager.ensure_accepting)
+    except (InputConflict, RunAdmissionClosedError) as exc:
         if stage is not None:
             await discard_input_files(thread_id, user_id, stage["id"])
+        if isinstance(exc, RunAdmissionClosedError):
+            raise ServiceDrainingError() from exc
         raise HTTPException(409, str(exc)) from exc
     except Exception:
         if stage is not None:
@@ -274,7 +284,7 @@ async def _pause_before_dispatch(run_id: str, awaiting_reply: Callable[[], Await
     return True
 
 
-async def dispatch_queued_inputs(inputs: RunInputs, *, agent_runs, thread_id: str, awaiting_reply: Callable[[], Awaitable[bool]]):
+async def dispatch_queued_inputs(inputs: RunInputs, *, run_mgr: RunManager, agent_runs, thread_id: str, awaiting_reply: Callable[[], Awaitable[bool]]):
     """Use normal admission/authorization and its stable idempotency key.
 
     This runs after the previous worker has fully finalized. No second main
@@ -287,10 +297,13 @@ async def dispatch_queued_inputs(inputs: RunInputs, *, agent_runs, thread_id: st
     for entry in state["items"]:
         if entry["mode"] != "queue" or entry["status"] != "pending":
             continue
+        if run_mgr.is_draining:
+            await inputs.pause()
+            return
         try:
             # A successful turn can end by asking a question. An input queued
             # before that question must not become its plain-text answer.
-            if await _pause_before_dispatch(inputs.run_id, awaiting_reply):
+            if await _pause_before_dispatch(inputs.run_id, awaiting_reply) or run_mgr.is_draining:
                 await inputs.pause()
                 return
             try:
@@ -314,6 +327,9 @@ async def dispatch_queued_inputs(inputs: RunInputs, *, agent_runs, thread_id: st
                 await inputs.pause()
                 return
         except Exception:
+            if run_mgr.is_draining:
+                await inputs.pause()
+                return
             # Unknown admission outcomes retain the original key and input;
             # retrying can reconcile the same Run instead of running it twice.
             logger.warning("Queued input remains undelivered for Run %s", inputs.run_id, exc_info=True)
@@ -339,6 +355,9 @@ async def dispatch_one_input(thread_id, run_id, input_id, request, *, retry=Fals
         original = next((entry for entry in (source.get("run_inputs") or {}).get("items", []) if entry["id"] == input_id), None)
         if original is not None:
             await _recover_unpublished_input(inputs, thread_id, original)
+    manager = get_run_manager(request)
+    if manager.is_draining:
+        raise ServiceDrainingError()
     entry = await inputs.claim(input_id, retry=retry)
     if entry.get("run_id"):
         run = await get_run(thread_id, entry["run_id"], request)
@@ -376,10 +395,16 @@ async def dispatch_one_input(thread_id, run_id, input_id, request, *, retry=Fals
         # This fact comes from the stored, authenticated input, not from text
         # or an arbitrary extension-supplied metadata flag.
         request.state.run_origin = None
-    body = RunCreateRequest(assistant_id=await resolve_thread_assistant_id(request, thread_id, fail_closed=True), input={"messages": [message]}, context=context, config=config, on_disconnect="continue")
-    # A new key is safe only when the earlier run failed before entering the graph.
-    key = f"run-input-retry:{run_id}:{attempt}:{input_id}" if attempt else f"run-input:{run_id}:{input_id}"
-    run = await create_run(thread_id, body, request, idempotency_key=key)
+    try:
+        if manager.is_draining:
+            raise ServiceDrainingError()
+        body = RunCreateRequest(assistant_id=await resolve_thread_assistant_id(request, thread_id, fail_closed=True), input={"messages": [message]}, context=context, config=config, on_disconnect="continue")
+        # A new key is safe only when the earlier run failed before entering the graph.
+        key = f"run-input-retry:{run_id}:{attempt}:{input_id}" if attempt else f"run-input:{run_id}:{input_id}"
+        run = await create_run(thread_id, body, request, idempotency_key=key)
+    except ServiceDrainingError:
+        await await_drained(inputs.unclaim_unadmitted(input_id, attempt=attempt))
+        raise
     await inputs.dispatched(input_id, run.run_id, attempt=attempt)
     return AgentRun(thread_id, run.run_id, run.status, run.assistant_id, run.stop_reason)
 
@@ -388,12 +413,15 @@ async def change_run_input(thread_id: str, run_id: str, input_id: str, request: 
     user_id = await get_current_user(request)
     if user_id is None:
         raise HTTPException(401, "Authentication required")
-    run = await get_run_manager(request).get(run_id, user_id=user_id)
+    manager = get_run_manager(request)
+    run = await manager.get(run_id, user_id=user_id)
     if run is None or run.thread_id != thread_id:
         raise HTTPException(404, "Run not found")
     inputs = RunInputs(_store(request), run_id, user_id)
     try:
         if retry:
+            if manager.is_draining:
+                raise ServiceDrainingError()
             handle = get_agent_runs(request)
             if handle is None:
                 raise HTTPException(503, "Run inputs require an authenticated session")

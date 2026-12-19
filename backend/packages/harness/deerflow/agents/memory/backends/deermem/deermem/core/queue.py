@@ -98,6 +98,10 @@ class MemoryUpdateQueue:
         self._timer: threading.Timer | None = None
         self._timer_due_at: float | None = None
         self._processing = False
+        self._processing_count = 0
+        self._failed_total = 0
+        self._drain_baseline: int | None = None
+        self._last_error: str | None = None
         # Thread currently running ``_process_queue`` (None when idle). ``flush_sync``
         # joins an in-flight worker instead of reporting a false-positive "completed"
         # while contexts it already pulled out of the queue are still being processed
@@ -306,6 +310,7 @@ class MemoryUpdateQueue:
                 self._rearm_timer_locked()
                 return
             self._processing = True
+            self._processing_count = len(contexts_to_process)
             self._processing_thread = threading.current_thread()
             self._items = [c for c in self._items if due_only and c.due_at > now]
 
@@ -315,6 +320,7 @@ class MemoryUpdateQueue:
         failed = 0
         try:
             for context in contexts_to_process:
+                success = False
                 try:
                     logger.info("Updating memory for thread %s (trace_id=%s)", context.thread_id, context.trace_id)
                     success = self._updater.update_memory(
@@ -340,6 +346,12 @@ class MemoryUpdateQueue:
                 except Exception as e:
                     failed += 1
                     logger.error("Error updating memory for thread %s (trace_id=%s): %s", context.thread_id, context.trace_id, e)
+                finally:
+                    with self._lock:
+                        self._processing_count -= 1
+                        if not success:
+                            self._failed_total += 1
+                            self._last_error = "Memory update failed"
 
                 # Small delay between updates to avoid rate limiting.
                 # Skipped on the shutdown-drain path, which races a bounded
@@ -356,6 +368,7 @@ class MemoryUpdateQueue:
                 logger.info("Memory update batch done: %d succeeded, %d failed", succeeded, failed)
             with self._lock:
                 self._processing = False
+                self._processing_count = 0
                 self._processing_thread = None
                 # Reschedule inside the lock: ``_schedule_timer`` read-cancels-
                 # reassigns ``self._timer`` non-atomically, and a concurrent
@@ -365,6 +378,23 @@ class MemoryUpdateQueue:
                 # synchronous lock acquisition), so this cannot deadlock.
                 self._reprocess_pending = False
                 self._rearm_timer_locked()
+
+    def begin_drain(self) -> None:
+        """Exclude earlier failures, but include work still being processed."""
+        with self._lock:
+            if self._drain_baseline is None:
+                self._drain_baseline = self._failed_total
+                self._last_error = None
+
+    def drain_snapshot(self) -> dict[str, Any]:
+        with self._lock:
+            return {
+                "pending_updates": len(self._items),
+                "processing_updates": self._processing_count,
+                "is_processing": self._processing,
+                "failed_since_drain": self._failed_total - (self._drain_baseline or 0),
+                "last_error": self._last_error,
+            }
 
     def flush(self, *, skip_inter_item_delay: bool = False) -> None:
         """Force immediate processing of the queue.
@@ -447,6 +477,8 @@ class MemoryUpdateQueue:
                 self.flush(skip_inter_item_delay=True)
                 success = True
             except Exception:
+                with self._lock:
+                    self._last_error = "Memory queue flush failed"
                 logger.exception("Memory queue flush failed during shutdown drain")
             finally:
                 done.set()

@@ -12,7 +12,7 @@ import pytest
 from sqlalchemy.exc import DatabaseError as SQLAlchemyDatabaseError
 
 from deerflow.config.run_ownership_config import RunOwnershipConfig
-from deerflow.runtime import DisconnectMode, RunManager, RunStatus, ThreadOperationKind
+from deerflow.runtime import AdmissionState, DisconnectMode, RunAdmissionClosedError, RunManager, RunStatus, ThreadOperationKind
 from deerflow.runtime.events.store.memory import MemoryRunEventStore
 from deerflow.runtime.runs.manager import CancelOutcome, ConflictError, PersistenceRetryPolicy, RunStartOutcome
 from deerflow.runtime.runs.store.memory import MemoryRunStore
@@ -23,6 +23,198 @@ ISO_RE = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}")
 @pytest.fixture
 def manager() -> RunManager:
     return RunManager()
+
+
+class GatedAdmissionStore(MemoryRunStore):
+    def __init__(self):
+        super().__init__()
+        self.entered = asyncio.Event()
+        self.release = asyncio.Event()
+        self.calls = 0
+
+    async def create_thread_operation_atomic(self, run_id, **kwargs):
+        self.calls += 1
+        self.entered.set()
+        await self.release.wait()
+        return await super().create_thread_operation_atomic(run_id, **kwargs)
+
+
+@pytest.mark.anyio
+async def test_drain_tracks_store_pending_attachment_and_terminal_tail():
+    store = GatedAdmissionStore()
+    manager = RunManager(store=store)
+    submit = asyncio.create_task(manager.create_or_reject("thread"))
+    finish_tail = asyncio.Event()
+    tasks = [submit]
+    try:
+        await asyncio.wait_for(store.entered.wait(), timeout=2)
+        snapshot = manager.begin_drain()
+        assert snapshot.admitting_runs == snapshot.inflight_runs == 1
+        assert manager.begin_drain() == snapshot
+        assert not await manager.wait_runs_drained(timeout=0)
+        waiter = asyncio.create_task(manager.wait_runs_drained())
+        tasks.append(waiter)
+        store.release.set()
+        record = await submit
+        assert record.task is None
+        assert manager.drain_snapshot().admitting_runs == 0
+        assert manager.drain_snapshot().active_run_ids == (record.run_id,)
+        assert not await manager.wait_runs_drained(timeout=0)
+        worker = asyncio.create_task(finish_tail.wait())
+        tasks.append(worker)
+        manager.attach_task(record.run_id, worker)
+        await manager.set_status(record.run_id, RunStatus.success)
+        assert not await manager.wait_runs_drained(timeout=0)
+        assert not waiter.done()
+        finish_tail.set()
+        assert await asyncio.wait_for(waiter, timeout=2)
+        assert manager.drain_snapshot().inflight_runs == 0
+    finally:
+        store.release.set()
+        finish_tail.set()
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("store_backed", [False, True])
+@pytest.mark.parametrize("strategy", ["interrupt", "rollback"])
+async def test_replaced_pending_worker_does_not_block_drain(store_backed, strategy):
+    manager = RunManager(store=MemoryRunStore() if store_backed else None)
+    original = await manager.create_or_reject("thread")
+    entered = asyncio.Event()
+    release = asyncio.Event()
+
+    async def before_agent():
+        entered.set()
+        await release.wait()
+
+    worker = asyncio.create_task(before_agent())
+    manager.attach_task(original.run_id, worker)
+    try:
+        await asyncio.wait_for(entered.wait(), 2)
+        assert original.status == RunStatus.pending
+        replacement = await manager.create_or_reject("thread", multitask_strategy=strategy)
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(asyncio.shield(worker), 2)
+        assert worker.cancelled() and original.status == RunStatus.interrupted
+        await manager.set_status(replacement.run_id, RunStatus.success)
+        manager.begin_drain()
+        assert await manager.wait_runs_drained(timeout=0)
+        assert manager.drain_snapshot().active_run_ids == ()
+    finally:
+        release.set()
+        await asyncio.gather(worker, return_exceptions=True)
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("finish_before_scan", [False, True])
+async def test_shutdown_cancels_worker_attached_after_store_admission(monkeypatch, finish_before_scan):
+    from deerflow.persistence.coordination.workers import RUN_GRANT_METADATA, WORKER_SHUTDOWN
+
+    store = GatedAdmissionStore()
+    manager = RunManager(store=store)
+    resume_scan = asyncio.Event()
+    if finish_before_scan:
+        stop_heartbeat = manager.stop_heartbeat
+
+        async def pause_shutdown(*, timeout):
+            await stop_heartbeat(timeout=timeout)
+            await resume_scan.wait()
+
+        monkeypatch.setattr(manager, "stop_heartbeat", pause_shutdown)
+
+    submit = asyncio.create_task(manager.create_or_reject("thread", metadata={RUN_GRANT_METADATA: "grant"}))
+    tasks = [submit]
+    blocked = asyncio.Event()
+    try:
+        await asyncio.wait_for(store.entered.wait(), timeout=2)
+        shutdown = asyncio.create_task(manager.shutdown(timeout=2))
+        tasks.append(shutdown)
+        async with asyncio.timeout(2):
+            await manager._drain_changed.wait()
+        assert manager.drain_snapshot().admission_state == AdmissionState.closed
+        assert not shutdown.done()
+        store.release.set()
+        record = await submit
+        assert not shutdown.done()
+        worker = asyncio.create_task(blocked.wait())
+        tasks.append(worker)
+        manager.attach_task(record.run_id, worker)
+        if finish_before_scan:
+            assert await manager.wait_runs_drained(timeout=1)
+            assert worker.cancelled()
+            resume_scan.set()
+        await asyncio.wait_for(shutdown, timeout=3)
+        assert worker.cancelled()
+        assert record.coordination_shutdown and record.abort_action == "interrupt"
+        assert (await store.get(record.run_id))["stop_reason"] == WORKER_SHUTDOWN
+        assert record.status == RunStatus.interrupted
+        assert (await store.get(record.run_id))["status"] == "interrupted"
+        assert manager.begin_drain().admission_state == AdmissionState.closed
+        assert manager.drain_snapshot().inflight_runs == 0
+    finally:
+        resume_scan.set()
+        store.release.set()
+        blocked.set()
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+
+
+@pytest.mark.anyio
+async def test_drain_rejects_creation_and_replay_but_allows_thread_operations():
+    manager = RunManager(store=MemoryRunStore())
+    original = await manager.create_or_reject("thread", idempotency_key="same")
+    manager.begin_drain()
+    with pytest.raises(RunAdmissionClosedError):
+        await manager.create("other")
+    with pytest.raises(RunAdmissionClosedError):
+        await manager.create_or_reject("thread", idempotency_key="same")
+    with pytest.raises(RunAdmissionClosedError):
+        await manager.create_or_reject("thread", multitask_strategy="interrupt")
+    assert not original.abort_event.is_set()
+    async with manager.reserve_thread_operation("other", kind=ThreadOperationKind.checkpoint_write):
+        assert manager.drain_snapshot().active_run_ids == (original.run_id,)
+    await manager.fail_start_if_pending(original.run_id, error="no worker")
+    assert await manager.wait_runs_drained(timeout=0)
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("cut", range(1, 41, 2))
+async def test_drain_admission_race(cut):
+    store = GatedAdmissionStore()
+    manager = RunManager(store=store)
+    loop = asyncio.get_running_loop()
+    submissions = []
+    drained = asyncio.Event()
+
+    def close_gate():
+        manager.begin_drain()
+        drained.set()
+
+    try:
+        for index in range(50):
+            if index == cut:
+                loop.call_soon(close_gate)
+            submissions.append(asyncio.create_task(manager.create_or_reject(f"thread-{index}")))
+        await asyncio.wait_for(drained.wait(), timeout=2)
+        assert manager.drain_snapshot().admitting_runs == cut
+        store.release.set()
+        results = await asyncio.gather(*submissions, return_exceptions=True)
+        assert all(isinstance(result, RunAdmissionClosedError) for result in results[cut:])
+        assert store.calls == cut
+        assert manager.drain_snapshot().active_run_ids == tuple(record.run_id for record in results[:cut])
+        assert {row["run_id"] for row in await store.list_inflight()} == set(manager.drain_snapshot().active_run_ids)
+        for record in results[:cut]:
+            await manager.set_status(record.run_id, RunStatus.success)
+        assert await manager.wait_runs_drained(timeout=0)
+    finally:
+        store.release.set()
+        for task in submissions:
+            task.cancel()
+        await asyncio.gather(*submissions, return_exceptions=True)
 
 
 class FlakyStatusRunStore(MemoryRunStore):
@@ -1291,6 +1483,7 @@ async def test_create_or_reject_does_not_interrupt_old_run_when_new_run_store_wr
     with pytest.raises(RuntimeError, match="db down"):
         await manager.create_or_reject("thread-1", multitask_strategy="interrupt")
 
+    assert manager.drain_snapshot().admitting_runs == 0
     stored_old = await store.get(old.run_id)
     assert list(manager._runs) == [old.run_id]
     assert old.status == RunStatus.running
@@ -1315,6 +1508,7 @@ async def test_create_or_reject_does_not_interrupt_old_run_when_new_run_store_wr
     with pytest.raises(asyncio.CancelledError):
         await manager.create_or_reject("thread-1", multitask_strategy="interrupt")
 
+    assert manager.drain_snapshot().admitting_runs == 0
     stored_old = await store.get(old.run_id)
     assert list(manager._runs) == [old.run_id]
     assert old.status == RunStatus.running

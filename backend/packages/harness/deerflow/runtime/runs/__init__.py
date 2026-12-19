@@ -1,10 +1,27 @@
 """Run lifecycle management for LangGraph Platform API compatibility."""
 
-from .manager import ORPHAN_RECOVERY_STOP_REASON, STARTUP_ORPHAN_RECOVERY_ERROR, CancelOutcome, ConflictError, RollbackRejection, RunIdempotencyKeyMismatch, RunIdempotencyUnsupported, RunManager, RunRecord, UnsupportedStrategyError
+from .manager import (
+    ORPHAN_RECOVERY_STOP_REASON,
+    STARTUP_ORPHAN_RECOVERY_ERROR,
+    AdmissionState,
+    CancelOutcome,
+    ConflictError,
+    RollbackRejection,
+    RunAdmissionClosedError,
+    RunDrainSnapshot,
+    RunIdempotencyKeyMismatch,
+    RunIdempotencyUnsupported,
+    RunManager,
+    RunRecord,
+    UnsupportedStrategyError,
+)
 from .schemas import DisconnectMode, RunStatus, ThreadOperationKind
 from .worker import RunContext, run_agent
 
 __all__ = [
+    "AdmissionState",
+    "RunAdmissionClosedError",
+    "RunDrainSnapshot",
     "CancelOutcome",
     "ConflictError",
     "DisconnectMode",
