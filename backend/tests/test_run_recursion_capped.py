@@ -132,6 +132,86 @@ async def _run_at_limit(tmp_path: Path, *, with_goal: bool, checkpoint_mode: Che
     }
 
 
+async def _run_with_lead_budget(tmp_path: Path, *, marker: bool | None, config_limit: int, assembly_limit: int | None):
+    from deerflow.agents.lead_agent.agent import LeadAgentAssembly
+    from deerflow.constants import RECURSION_LIMIT_EXPLICIT_CONFIG_KEY
+
+    async def publish(run_id, event, data):
+        return None
+
+    bridge = SimpleNamespace(publish=publish, publish_end=lambda run_id: asyncio.sleep(0), cleanup=lambda run_id, delay=0: asyncio.sleep(0))
+    saver = InMemorySaver()
+    events = MemoryRunEventStore()
+    manager = RunManager(store=MemoryRunStore())
+    paths = Paths(base_dir=tmp_path)
+    token = set_current_user(SimpleNamespace(id="lead-budget-user", role="admin"))
+    try:
+        with (
+            patch("deerflow.config.paths._paths", paths),
+            patch.dict("os.environ", {"DEER_FLOW_HOME": str(tmp_path), "LANGSMITH_TRACING": "false", "LANGCHAIN_TRACING_V2": "false"}),
+        ):
+            record = await manager.create("lead-budget-thread", user_id="lead-budget-user")
+
+            @tool
+            def write_part(n: int) -> str:
+                """Write one part of the report."""
+                return f"wrote part-{n}"
+
+            model = _ToolLoopModel(calls=[])
+            graph = create_agent(
+                model=model,
+                tools=[write_part],
+                state_schema=get_thread_state_schema("full"),
+                context_schema=dict,
+                checkpointer=saver,
+            )
+            app_config = AppConfig(sandbox=SandboxConfig(use="deerflow.sandbox.local:LocalSandboxProvider"))
+            app_config.title.enabled = True
+            app_config.memory.enabled = app_config.memory.injection_enabled = False
+            if assembly_limit is None:
+                factory_result: Any = graph
+            else:
+                factory_result = LeadAgentAssembly(graph=graph, descriptor=None, effective_model="scripted", recursion_limit=assembly_limit)
+            config: dict[str, Any] = {"configurable": {"thread_id": record.thread_id}, "recursion_limit": config_limit}
+            if marker is not None:
+                config[RECURSION_LIMIT_EXPLICIT_CONFIG_KEY] = marker
+            await worker.run_agent(
+                bridge,
+                manager,
+                record,
+                ctx=worker.RunContext(checkpointer=saver, event_store=events, app_config=app_config, checkpoint_channel_mode="full"),
+                agent_factory=lambda config: factory_result,
+                graph_input={"messages": [HumanMessage(content="Keep going")]},
+                config=config,
+                stream_modes=["values"],
+            )
+            return record
+    finally:
+        reset_current_user(token)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("marker", "config_limit", "assembly_limit", "expected_limit"),
+    [
+        # Gateway default (marker False): the assembly's resolved budget wins.
+        (False, 100, 6, 6),
+        # An explicit request override arrives already resolved by the assembly.
+        (True, 7, 7, 7),
+        # A direct caller that sets a limit without the marker stays explicit.
+        (None, 7, 7, 7),
+        # No turn budget resolved: the raw configured limit stays in force.
+        (False, 12, None, 12),
+    ],
+)
+async def test_lead_agent_turn_budget_reaches_the_graph(tmp_path, marker, config_limit, assembly_limit, expected_limit):
+    record = await _run_with_lead_budget(tmp_path, marker=marker, config_limit=config_limit, assembly_limit=assembly_limit)
+
+    assert record.status == RunStatus.error
+    assert record.stop_reason == "recursion_capped"
+    assert f"(recursion_limit={expected_limit})" in (record.error or "")
+
+
 @pytest.fixture(autouse=True)
 def _no_network(monkeypatch):
     connect = socket.socket.connect

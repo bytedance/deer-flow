@@ -32,6 +32,7 @@ from deerflow.config.harness_guard_config import HarnessGuardConfig
 from deerflow.config.hitl_approval_config import HitlApprovalConfig
 from deerflow.config.input_polish_config import InputPolishConfig
 from deerflow.config.knowledge_base_config import KnowledgeBaseConfig
+from deerflow.config.lead_agent_config import LeadAgentConfig
 from deerflow.config.loop_detection_config import LoopDetectionConfig
 from deerflow.config.mcp_agent_auth_config import BindingId, McpAgentCredentialBinding
 from deerflow.config.mcp_tasks_config import McpTasksConfig
@@ -263,12 +264,26 @@ class AppConfig(BaseModel):
     recursion_limit: int = Field(
         default=100,
         ge=1,
-        description="Default LangGraph recursion_limit for Gateway runs when the client does not provide one. Applied per run and capped by max_recursion_limit.",
+        description=(
+            "Fallback raw LangGraph super-step budget for Gateway runs when no lead_agent.max_turns budget applies "
+            "(lead_agent.max_turns is null or the run uses a bare graph) and the request does not provide an explicit "
+            "recursion_limit. LangGraph counts super-steps (graph node executions), not model/tool turns; one turn "
+            "spends one node per middleware hook as well as the model and tools nodes. Capped by max_recursion_limit."
+        ),
     )
     max_recursion_limit: int = Field(
         default=1000,
         ge=1,
-        description="Hard server-side ceiling for configured defaults and client-supplied run recursion_limit values. Values above this are clamped; prevents runaway LangGraph super-steps (LLM cost / DoS).",
+        description=(
+            "Hard server-side ceiling for raw recursion_limit values (the configured fallback and explicit request "
+            "values). Values above this are clamped. It does not clamp the super-step budget resolved from "
+            "lead_agent.max_turns, which is operator-owned configuration; a resolved budget above this ceiling logs "
+            "a warning instead."
+        ),
+    )
+    lead_agent: LeadAgentConfig = Field(
+        default_factory=LeadAgentConfig,
+        description=("Lead Agent run budget. max_turns is converted to LangGraph super-steps from the assembled middleware chain and is the default budget for Lead Agent runs unless the request supplies an explicit recursion_limit."),
     )
 
     @field_validator("recursion_limit", "max_recursion_limit", mode="before")

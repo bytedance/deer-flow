@@ -162,13 +162,33 @@ the Gateway logs one warning per such revision.
 
 ### Recursion Limits
 
-Gateway runs use the top-level `recursion_limit` as their LangGraph super-step
-budget when the request does not include an explicit value. It defaults to
-`100`; raise it for deployments whose normal tasks need longer agent loops.
-Valid request values take precedence, while invalid values fall back to the
-configured default. `max_recursion_limit` (default `1000`) caps both sources to
-limit runaway LLM cost. Both settings are read per run, so changes apply to the
-next request without a Gateway restart.
+LangGraph's `recursion_limit` counts super-steps (graph node executions), not
+model or tool turns: `create_agent` compiles every middleware hook into its own
+node, so one turn costs the model and tools nodes plus one node per
+`before_model` / `after_model` hook in the assembled chain.
+
+Lead Agent runs use `lead_agent.max_turns` (default `50`; one turn is one model
+call plus the tools it runs). The runtime converts it into super-steps from the
+middleware chain the run actually assembled, so built-in, config-declared and
+extension middlewares are counted. Set `lead_agent.max_turns: null` to disable
+the turn budget.
+
+Precedence:
+
+1. A valid positive `recursion_limit` in the run request is a raw super-step
+   override and takes precedence. The Gateway clamps it to
+   `max_recursion_limit` (default `1000`).
+2. Otherwise Lead Agent runs use the budget resolved from
+   `lead_agent.max_turns`. It is operator-owned configuration and is not clamped
+   by `max_recursion_limit`; a resolved value above the ceiling logs a warning
+   and is honored.
+3. When `lead_agent.max_turns` is `null` (or the graph is not a Lead Agent
+   graph), the top-level `recursion_limit` (default `100`) is the raw
+   super-step fallback. Invalid or non-positive request values fall back to the
+   applicable server default.
+
+All fields are read per run, so changes apply to the next request without a
+Gateway restart.
 
 A run that reaches its limit ends with status `error` and
 `stop_reason: recursion_capped`. Its error message lists up to five outputs it
@@ -179,7 +199,9 @@ These settings also apply to IM channel runs. A `recursion_limit` in an IM
 channel's `session.config` (for all channels, one channel or one user) takes
 precedence. The GitHub channel instead uses `250`, or a higher
 `session.config` value, unless the agent sets `github.recursion_limit`.
-Embedded `DeerFlowClient` runs retain their own defaults and per-call options.
+Scheduled-task launches use `scheduler.recursion_limit` (default `1000`) as a
+raw super-step override. Embedded `DeerFlowClient` runs retain their own
+defaults and per-call options.
 
 ### Models
 

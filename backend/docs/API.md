@@ -473,28 +473,40 @@ for runs without changed outputs keep their existing shape.
 
 **Recursion Limit:**
 
-`config.recursion_limit` caps the number of graph steps LangGraph will execute
-in a single run. The unified Gateway path uses the top-level `recursion_limit`
-from `config.yaml` (default `100`) when a request does not provide one. Clients
-can still set `recursion_limit` explicitly in the request body, and a valid
-request value takes precedence. Scheduled-task launches do not take a client body: they
-use `scheduler.recursion_limit` from `config.yaml` (default `1000`, matching
-the web UI). For safety, the Gateway clamps any supplied
-or configured value to a server ceiling (`max_recursion_limit` in `config.yaml`,
-default `1000`) so a single run cannot execute unbounded graph steps (runaway
-LLM cost / DoS); invalid or non-positive request values fall back to the
-configured default. Both top-level fields are read per run, so edits apply to
+LangGraph's `recursion_limit` counts super-steps (graph node executions), not
+model or tool turns: `create_agent` compiles each middleware hook into its own
+node, so one turn costs the model and tools nodes plus one node per
+`before_model` / `after_model` hook in the assembled chain.
+
+Lead Agent runs default to `lead_agent.max_turns` (default `50`; one turn is one
+model call plus the tools it runs). The runtime converts it into super-steps
+from the middleware chain the run actually assembled. Precedence:
+
+1. A valid positive `recursion_limit` in the request body is a raw super-step
+   override and takes precedence; the Gateway clamps it to
+   `max_recursion_limit` (default `1000`).
+2. Otherwise Lead Agent runs use the budget resolved from
+   `lead_agent.max_turns`; it is operator-owned and is not clamped by
+   `max_recursion_limit` (a resolved value above the ceiling logs a warning and
+   is honored).
+3. When `lead_agent.max_turns` is `null` (or the run uses a bare graph), the
+   top-level `recursion_limit` from `config.yaml` (default `100`) is the raw
+   super-step fallback. Invalid or non-positive request values fall back to the
+   applicable server default.
+
+Scheduled-task launches do not take a client body; they use
+`scheduler.recursion_limit` from `config.yaml` (default `1000`, a raw
+super-step override). All top-level fields are read per run, so edits apply to
 the next request without restarting the Gateway. IM channel runs get the same
-default unless a channel `session.config` sets `recursion_limit` (GitHub channel
-runs have their own floor; see
+defaults unless a channel `session.config` sets `recursion_limit` (GitHub
+channel runs have their own floor; see
 [CONFIGURATION.md](CONFIGURATION.md#recursion-limits)); embedded
-`DeerFlowClient` runs retain their own defaults and override paths. When the current graph
-invocation has a terminal checkpoint at the limit, the Gateway finalizes the run
-normally. A run with work remaining at the limit ends with status `error` and
-`stop_reason: "recursion_capped"`. Its stream `error` event and the `/wait`
-error envelope use the name
-`GraphRecursionError`, and the message lists up to five outputs the run created
-but did not present.
+`DeerFlowClient` runs retain their own defaults and override paths. When the
+current graph invocation has a terminal checkpoint at the limit, the Gateway
+finalizes the run normally. A run with work remaining at the limit ends with
+status `error` and `stop_reason: "recursion_capped"`. Its stream `error` event
+and the `/wait` error envelope use the name `GraphRecursionError`, and the
+message lists up to five outputs the run created but did not present.
 
 **Configurable Options:**
 - `model_name` (string): Override the default model

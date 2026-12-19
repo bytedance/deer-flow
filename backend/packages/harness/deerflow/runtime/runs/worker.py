@@ -46,7 +46,7 @@ from deerflow.agents.interaction_policy import RunInteractionPolicy, resolve_run
 from deerflow.agents.middlewares.input_sanitization_middleware import neutralize_untrusted_tags
 from deerflow.config.app_config import AppConfig, get_app_config
 from deerflow.config.database_config import CheckpointChannelMode
-from deerflow.constants import CONVERSATION_READER_CONTEXT_KEY, DELIVERY_PRESENTATION_TOOL_NAMES, TOOL_RESULTS_DIRNAME
+from deerflow.constants import CONVERSATION_READER_CONTEXT_KEY, DELIVERY_PRESENTATION_TOOL_NAMES, RECURSION_LIMIT_EXPLICIT_CONFIG_KEY, TOOL_RESULTS_DIRNAME
 from deerflow.knowledge_scope import KNOWLEDGE_SCOPE_RUNTIME_KEY, execution_scope
 from deerflow.mcp_scope import (
     THREAD_INCARNATION_CONTEXT_KEY,
@@ -1663,12 +1663,22 @@ async def run_agent(
             # (issue #5172).
             agent_result = await run_assembly(agent_factory, **agent_factory_kwargs)
             agent = _agent_graph(agent_result)
+        # The marker is only for the assembly's precedence decision; pop it
+        # before the runnable config reaches LangGraph or any continuation copy.
+        config.pop(RECURSION_LIMIT_EXPLICIT_CONFIG_KEY, None)
+        initial_runnable_config.pop(RECURSION_LIMIT_EXPLICIT_CONFIG_KEY, None)
         from deerflow.agents.lead_agent.agent import LeadAgentAssembly
 
         if isinstance(agent_result, LeadAgentAssembly):
             evidence = project_assembly_evidence(agent_result.descriptor, thread_id=thread_id, run_id=run_id)
             if evidence is not None:
                 await run_manager.record_assembly_evidence(run_id, evidence)
+            # The assembly resolved precedence before building its descriptor;
+            # apply the same effective budget to the configs the graph runs with
+            # so run evidence and the runnable config agree.
+            if agent_result.recursion_limit is not None:
+                config["recursion_limit"] = agent_result.recursion_limit
+                initial_runnable_config["recursion_limit"] = agent_result.recursion_limit
 
         # Assembly resolves request, agent, and authorization fallbacks. Trace the
         # model that will run, rather than the model name originally requested.

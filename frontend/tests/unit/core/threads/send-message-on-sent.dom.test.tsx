@@ -253,4 +253,8 @@ test("reports a text-only send before the run is submitted", async () => {
   });
 
   expect(mocks.events).toEqual(["onSent", "submit"]);
+  const submitOptions = (
+    mocks.submit.mock.calls[0] as unknown[] | undefined
+  )?.[1] as { config?: Record<string, unknown> } | undefined;
+  expect(submitOptions?.config?.recursion_limit).toBeUndefined();
 });

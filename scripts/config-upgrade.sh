@@ -230,6 +230,29 @@ MIGRATIONS[47] = {
     'data_transform': migrate_pii_token_secret,
 }
 
+
+def migrate_lead_agent_turn_budget(data):
+    # v71 adds lead_agent.max_turns (50 in config.example.yaml). An existing
+    # installation that customized recursion_limit / max_recursion_limit keeps
+    # its raw super-step policy by pinning max_turns to null until an operator
+    # opts into the turn budget explicitly.
+    custom_limits = data.get('recursion_limit', 100) != 100 or data.get('max_recursion_limit', 1000) != 1000
+    if not custom_limits:
+        return []
+    lead_agent = data.get('lead_agent')
+    if not isinstance(lead_agent, dict):
+        lead_agent = data['lead_agent'] = {}
+    if 'max_turns' in lead_agent:
+        return []
+    lead_agent['max_turns'] = None
+    return ['lead_agent.max_turns set to null (preserves custom recursion limits; set a positive max_turns to opt in)']
+
+
+MIGRATIONS[71] = {
+    'description': 'Keep custom recursion limits unchanged until the operator opts into lead_agent.max_turns',
+    'data_transform': migrate_lead_agent_turn_budget,
+}
+
 # Apply migrations in order for versions (user_version, example_version]
 migrated = []
 for version in range(user_version + 1, example_version + 1):
