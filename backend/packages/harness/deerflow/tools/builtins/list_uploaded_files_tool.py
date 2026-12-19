@@ -97,8 +97,8 @@ def _normalize_extensions(extensions: list[str] | None) -> frozenset[str] | None
     """Normalize extension tokens to lowercase dotted suffixes.
 
     Non-strings, blanks, and a non-list input are dropped. A leading ``*`` is
-    stripped so model-supplied glob tokens like ``*.pdf`` still match
-    ``Path.suffix``. An empty result means "no extension filter", matching
+    stripped so model-supplied glob tokens like ``*.pdf`` still match the
+    file name's suffix. An empty result means "no extension filter", matching
     the unfiltered historical behavior.
     """
     if not isinstance(extensions, list):
@@ -116,13 +116,25 @@ def _normalize_extensions(extensions: list[str] | None) -> frozenset[str] | None
     return frozenset(normalized) or None
 
 
+def _has_extension(filename: str, extensions: frozenset[str]) -> bool:
+    """Whether *filename* ends with one of the dotted *extensions*.
+
+    Comparing the end of the name rather than ``Path.suffix`` lets a
+    multi-part token such as ``.tar.gz`` match ``backup.tar.gz``, whose
+    ``Path.suffix`` is only ``.gz``. The name must be longer than the token,
+    so a dotfile such as ``.pdf`` still has no extension, as with
+    ``Path.suffix``.
+    """
+    name = filename.lower()
+    return any(len(name) > len(extension) and name.endswith(extension) for extension in extensions)
+
+
 def _matches_filters(
     filename: str,
-    suffix: str,
     query: str | None,
     extensions: frozenset[str] | None,
 ) -> bool:
-    if extensions is not None and suffix.lower() not in extensions:
+    if extensions is not None and not _has_extension(filename, extensions):
         return False
     if query is not None and query.casefold() not in filename.casefold():
         return False
@@ -235,7 +247,7 @@ def _list_uploaded_files_impl(
         return {"files": [], "message": "No historical uploaded files in this thread."}
 
     if query_filter is not None or extension_filter is not None:
-        candidates = [item for item in candidates if _matches_filters(item[1].name, item[1].suffix, query_filter, extension_filter)]
+        candidates = [item for item in candidates if _matches_filters(item[1].name, query_filter, extension_filter)]
         if not candidates:
             if cursor is not None:
                 return _cursor_error("stale_cursor")

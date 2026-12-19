@@ -994,6 +994,26 @@ class TestListUploadedFilesFilters:
         assert {f["filename"] for f in result["files"]} == {"old.pdf", "notes.PDF", "shot.png"}
         assert result["total_count"] == 3
 
+    @pytest.mark.parametrize(
+        ("extensions", "expected"),
+        [
+            (["tar.gz"], {"backup.tar.gz"}),
+            (["*.TAR.GZ"], {"backup.tar.gz"}),
+            (["gz"], {"backup.tar.gz", "notes.gz"}),
+        ],
+    )
+    def test_multi_part_extension_token_matches_whole_suffix(self, tmp_path, extensions, expected):
+        # Path.suffix is only ".gz" for "backup.tar.gz", so comparing tokens
+        # against it hid the archive behind "no files matched".
+        uploads_dir = _uploads_dir(tmp_path)
+        for name in ("backup.tar.gz", "notes.gz", "report.pdf"):
+            (uploads_dir / name).write_bytes(b"data")
+
+        result = _list_uploaded_files_impl(runtime=_runtime(), extensions=extensions, _paths=_paths(tmp_path))
+
+        assert {f["filename"] for f in result["files"]} == expected
+        assert result["total_count"] == len(expected)
+
     def test_query_matches_filename_not_path(self, tmp_path):
         uploads_dir = _uploads_dir(tmp_path)
         (uploads_dir / "quarterly-report.pdf").write_bytes(b"%PDF")
