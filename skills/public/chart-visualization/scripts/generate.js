@@ -105,12 +105,8 @@ async function main() {
   let spec;
 
   try {
-    if (fs.existsSync(specArg)) {
-      const fileContent = fs.readFileSync(specArg, "utf-8");
-      spec = JSON.parse(fileContent.replace(/^\uFEFF/, ""));
-    } else {
-      spec = JSON.parse(specArg);
-    }
+    const content = fs.existsSync(specArg) ? fs.readFileSync(specArg, "utf-8") : specArg;
+    spec = JSON.parse(content.replace(/^\uFEFF/, ""));
   } catch (e) {
     console.error(`Error parsing spec: ${e.message}`);
     process.exit(1);

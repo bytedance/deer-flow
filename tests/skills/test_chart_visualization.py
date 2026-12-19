@@ -67,7 +67,9 @@ def _run(tmp_path, spec, *, http_status=None, file_encoding=None):
         env["CHART_VIS_HTTP_STATUS"] = str(http_status)
 
     spec_arg = json.dumps(spec)
-    if file_encoding:
+    if file_encoding == "inline-bom":
+        spec_arg = "\ufeff" + spec_arg
+    elif file_encoding:
         spec_path = tmp_path / "chart.json"
         spec_path.write_text(spec_arg, encoding=file_encoding)
         spec_arg = str(spec_path)
@@ -102,7 +104,9 @@ def _chart_type_map():
     return json.loads(probe.stdout)
 
 
-@pytest.mark.parametrize("file_encoding", [None, "utf-8", "utf-8-sig"], ids=["inline", "file", "bom-file"])
+@pytest.mark.parametrize(
+    "file_encoding", [None, "inline-bom", "utf-8", "utf-8-sig"], ids=["inline", "bom-inline", "file", "bom-file"]
+)
 def test_generate_spreadsheet_is_mapped_and_prints_url(tmp_path, file_encoding):
     chart_types = _chart_type_map()
     skill = SKILL.read_text(encoding="utf-8-sig")
