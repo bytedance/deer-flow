@@ -403,19 +403,24 @@ def _split_compound_command(command: str, *, split_pipes: bool = False) -> list[
 # assignments, exec wrappers with their flags and runners with their operands.
 # A shell reads its program from that stdin only when nothing else supplies it:
 # ``-c`` hands it a string (checked in turn, with the same stdin), a script
-# operand names a file, ``-n`` / ``-o noexec`` only parse, and a ``<`` / ``<<``
-# / ``<<<`` redirection replaces stdin. ``-s``, ``-`` and ``/dev/stdin`` keep
+# operand names a file, ``-n`` / ``-o noexec`` only parse, and ``<&-`` closes
+# stdin. A ``<`` / ``<<`` / ``<<<`` redirection does not cut the pipe: zsh reads
+# both. ``-s``, ``-`` and ``/dev/stdin`` keep
 # it. A ``-c`` string and the words of ``eval`` are checked wherever they
 # appear, and ``source`` / ``.`` of ``/dev/stdin`` reads the pipe as a script. A command word or shell argument
 # known only at run time (``| $SHELL``, ``| sh $FLAGS``) is out of reach of a
 # static check; an argument that may expand to ``-s`` is treated as one, and a
 # command substitution that reads the pipe is code when ``eval``, ``-c``,
-# ``source`` or a shell operand takes it (``eval "$(cat)"``).
+# ``source`` or a shell operand takes it (``eval "$(cat)"``). zsh's precommand
+# modifiers (``noglob``, ``nocorrect``, ``-``), ``repeat N`` and ``emulate MODE -c``
+# are skipped or checked the same way: the sandbox prefers zsh.
 _EXEC_WRAPPER_NAMES = frozenset(_EXEC_WRAPPERS[3:-1].split("|"))
-_WRAPPER_VALUE_FLAGS = {"env": frozenset({"-u", "--unset", "-C", "--chdir"}), "exec": frozenset({"-a"})}
+_WRAPPER_VALUE_FLAGS = {"env": frozenset({"-u", "--unset", "-C", "--chdir"}), "exec": frozenset({"-a"}), "command": frozenset()}
 # Programs that run their operand command with the stdin they were given.
 _PIPE_RUNNERS = frozenset({"nice", "ionice", "stdbuf", "timeout", "setsid", "taskset", "chrt", "xargs", "flock", "chroot", "busybox"})
 _RUNNER_POSITIONAL = frozenset({"flock", "chroot"})  # one operand before the command
+# After these an assignment is taken for the command's name (``exec FOO=1 sh``).
+_NO_ASSIGNMENT_AFTER = _PIPE_RUNNERS | {"command", "exec", "nohup", "builtin"}
 _RUNNER_SKIP_RE = re.compile(r"^(?:[0-9.]+[smhd]?|0x[0-9a-fA-F]+|[A-Z]+|\{\})$")
 _STAGE_REDIRECT_RE = re.compile(r"^(\d+|&)?(<<<|<<|<>|<&|>&|>>|>\||<|>)(.*)$", re.S)
 _STDIN_REDIRECTS = frozenset({"<", "<>", "<&", "<<", "<<<"})
@@ -425,6 +430,11 @@ _GROUP_CLOSE_WORDS = frozenset({"}", "fi", "done"})
 _RESERVED_PREFIX_WORDS = frozenset({"!", "then", "do", "else", "elif"})
 _RESERVED_WORDS = _GROUP_OPEN_WORDS | _GROUP_CLOSE_WORDS | _RESERVED_PREFIX_WORDS
 _LOOP_HEADER_WORDS = frozenset({"for", "select"})  # their words name a variable, not a command
+# zsh precommand modifiers: the next word is the command, run with the same stdin.
+# LocalSandbox runs commands with /bin/zsh when it exists.
+_ZSH_PRECOMMANDS = frozenset({"noglob", "nocorrect", "-"})
+# What ``builtin`` can run that may read the pipe as code.
+_BUILTINS_THAT_RUN = frozenset({"source", ".", "eval", "exec", "command", "emulate", "builtin", "noglob", "-"})
 # A path that may be the stdin a command was given: ``/dev/stdin`` or a descriptor
 # (``3<&0 ... /dev/fd/3`` duplicates it), for ``source`` / ``.`` and a shell operand.
 _STDIN_PATH_RE = re.compile(r"^/(?:dev/stdin|dev/fd/\d+|proc/(?:self|\d+)/fd/\d+)$")
@@ -653,8 +663,9 @@ def _dequote(word: str) -> str:
         return word
 
 
-def _redirect_span(words: list[str], index: int) -> tuple[int, bool] | None:
-    """(words it spans, whether it replaces stdin) for a redirection at ``words[index]``, else None."""
+def _redirect_span(words: list[str], index: int) -> tuple[int, bool, bool] | None:
+    """(words it spans, whether it cuts the pipe in every shell, whether bash reads it instead of the pipe)
+    for a redirection at ``words[index]``, else None."""
     match = _STAGE_REDIRECT_RE.match(words[index])
     if match is None:
         return None
@@ -664,20 +675,36 @@ def _redirect_span(words: list[str], index: int) -> tuple[int, bool] | None:
         target = words[index + 1] if index + 1 < len(words) else ""
         width = 2
     if operator not in _STDIN_REDIRECTS or fd not in (None, "0"):
-        return width, False
+        return width, False, False
     if operator == "<&":
-        return width, target == "-"  # ``<&3`` may be a copy of the pipe (``3<&0``)
-    return width, not (_STDIN_PATH_RE.match(target) or "$" in target or "`" in target)
+        return width, target == "-", target == "-"  # ``<&3`` may be a copy of the pipe (``3<&0``)
+    # zsh (MULTIOS, on by default) reads both: ``cat x | zsh </dev/null`` still runs x,
+    # and so do ``<<<``, ``<<`` and ``<file``. Only closing stdin cuts the pipe.
+    return width, False, not (_STDIN_PATH_RE.match(target) or "$" in target or "`" in target)
 
 
-def _shell_runs_stdin(args: list[str], stdin_replaced: bool, depth: int) -> bool:
-    """True when a shell started with ``args`` runs the program on its stdin, or runs a ``-c`` string that does."""
+def _runs_text(text: str, stdin_replaced: bool, depth: int) -> bool:
+    """True when the shell code ``text`` (a ``-c`` string) runs a pipe.
+
+    A command word known only at run time (``sh -c "$x"``) may be the pipe's own
+    text when stdin is the pipe (``read -r x; sh -c "$x"``).
+    """
+    if text.lstrip()[:1] in ("$", "`") and not stdin_replaced:
+        return True
+    return _pipes_into_shell(text, reads_pipe=not stdin_replaced, depth=depth + 1)
+
+
+def _shell_runs_stdin(args: list[str], stdin_replaced: bool, depth: int, inner: bool = False, program: str = "") -> bool:
+    """True when a shell started with ``args`` runs the program on its stdin, or runs a ``-c`` string that does.
+
+    ``program`` is the shell's name: only zsh takes ``--emulate NAME``; the others refuse it and run nothing.
+    """
     options: list[str] = []
     index = 0
     while index < len(args):  # redirections may sit anywhere among the arguments
         redirect = _redirect_span(args, index)
         if redirect:
-            stdin_replaced = stdin_replaced or redirect[1]
+            stdin_replaced = stdin_replaced or redirect[1] or (inner and redirect[2])
             index += redirect[0]
             continue
         options.append(args[index])
@@ -693,8 +720,13 @@ def _shell_runs_stdin(args: list[str], stdin_replaced: bool, depth: int) -> bool
         if arg in ("-", "--"):
             index += 1
             break
-        if arg in _SHELL_NO_RUN_LONG_OPTIONS:
+        if arg in _SHELL_NO_RUN_LONG_OPTIONS or arg.startswith("--emulate="):
             return False
+        if arg == "--emulate":
+            if not program.endswith("zsh") or index + 1 >= len(options):
+                return False
+            index += 2
+            continue
         if arg.startswith("--"):
             index += 2 if arg in _SHELL_VALUE_LONG_OPTIONS else 1
             continue
@@ -713,20 +745,26 @@ def _shell_runs_stdin(args: list[str], stdin_replaced: bool, depth: int) -> bool
         return False
     operands = options[index:]
     if command_string:
-        return bool(operands) and _pipes_into_shell(operands[0], reads_pipe=not stdin_replaced, depth=depth + 1)
+        return bool(operands) and _runs_text(operands[0], stdin_replaced, depth)
     if stdin_replaced:
         return False
     return from_stdin or not operands or bool(_STDIN_PATH_RE.match(operands[0]))
 
 
-def _stage_runs_shell(words: list[str], depth: int = 0, reads: bool = True) -> bool:
+def _stage_runs_shell(words: list[str], depth: int = 0, reads: bool = True, inner: bool = False) -> bool:
     """True when one simple command runs a pipe as a shell program.
 
     ``reads`` says whether its stdin is a pipe; either way a ``-c`` string or
-    the words of ``eval`` are checked for a pipe of their own.
+    the words of ``eval`` are checked for a pipe of their own. ``inner`` says
+    the command sits in the body of zsh's ``repeat`` or ``time``, where a ``<``
+    replaces the pipe as it does in bash: MULTIOS only joins the pipe with the
+    redirections of the command the pipe feeds.
     """
-    stdin_replaced = not reads
-    via_xargs = False
+    stdin_replaced = bash_replaced = not reads
+    via_xargs = after_precommand = False
+    # The last precommand modifier, wrapper or runner met; whether a runner such as env or
+    # nice came before (they look the next word up as a program); whether only nocorrect did.
+    last, external, only_nocorrect = "", False, True
     index = 0
     while index < len(words):
         word = words[index]
@@ -735,35 +773,80 @@ def _stage_runs_shell(words: list[str], depth: int = 0, reads: bool = True) -> b
             continue
         redirect = _redirect_span(words, index)
         if redirect:
-            stdin_replaced = stdin_replaced or redirect[1]
+            stdin_replaced = stdin_replaced or redirect[1] or (inner and redirect[2])
+            bash_replaced = bash_replaced or redirect[2]
             index += redirect[0]
             continue
         if _STAGE_ASSIGNMENT_RE.match(word):
+            if after_precommand or last in _NO_ASSIGNMENT_AFTER:
+                return False  # ``noglob FOO=1 sh``, ``exec FOO=1 sh``: a command named FOO=1
             index += 1
             continue
         head = re.split(r"[<>]", word, maxsplit=1)[0]  # ``sh<file``: the word ends at the redirection
-        args = ([word[len(head) :]] if head != word else []) + words[index + 1 :]
+        first = word[len(head) :] if head != word else (words[index + 1] if index + 1 < len(words) else None)
+
+        def rest(head: str = head, word: str = word, index: int = index) -> list[str]:
+            """The words after the command name (built only on the way out, to stay linear)."""
+            return ([word[len(head) :]] if head != word else []) + words[index + 1 :]
+
         name = head.rsplit("/", 1)[-1]
-        if name in ("source", ".") and args:
-            return _PIPE_FED in args[0] or (bool(_STDIN_PATH_RE.match(args[0])) and not stdin_replaced)
-        if "$" in head and args and _is_shell_word(args[0]):
-            return _shell_runs_stdin(args[1:], stdin_replaced, depth)  # ``$( : ) sh``: an empty expansion
-        if name == "eval":
+        if name in ("source", ".") and first is not None:
+            return _PIPE_FED in first or (bool(_STDIN_PATH_RE.match(first)) and not stdin_replaced)
+        if "$" in head and first is not None and _is_shell_word(first):
+            # ``$( : ) sh``: an empty expansion
+            return _shell_runs_stdin(rest()[1:], stdin_replaced, depth, inner, first.rsplit("/", 1)[-1])
+        if name in _ZSH_PRECOMMANDS or (name == "builtin" and last):
+            if last == "env" and name == "-":
+                index += 1  # ``env - sh``: env's own option, to start from an empty environment
+                continue
+            if external or last == "command":
+                return False  # ``env noglob sh``, ``command noglob sh``: no program has that name
+            if name == "nocorrect" and not only_nocorrect:
+                return False  # zsh reads ``nocorrect`` only before any other modifier
+        if name in ("exec", "builtin") and external:
+            return False  # ``nice exec sh``: exec is no program either
+        if name in _ZSH_PRECOMMANDS:
+            after_precommand = after_precommand or name != "nocorrect"  # ``nocorrect FOO=1 sh`` runs sh
+            last, only_nocorrect = name, only_nocorrect and name == "nocorrect"
+            index += 1
+            continue
+        if name == "builtin" and first not in _BUILTINS_THAT_RUN:
+            return False  # ``builtin sh``: no shell is a builtin, so nothing runs
+        if name == "emulate":  # ``emulate sh -c 'cmd'`` runs cmd with the same stdin
+            args = rest()
             if any(_PIPE_FED in arg for arg in args):
+                return True
+            string = args.index("-c") + 1 if "-c" in args else len(args)
+            if any(arg.startswith("-") and "L" in arg for arg in args[: string - 1]):
+                return False  # zsh refuses ``-L`` together with ``-c`` and runs nothing
+            return string < len(args) and _runs_text(args[string], stdin_replaced, depth)
+        if name == "eval":
+            args = rest()
+            if any(_PIPE_FED in arg for arg in args):
+                return True
+            if any("$" in arg or "`" in arg for arg in args) and not stdin_replaced:
+                # ``read -r l; eval "echo $l"``: eval parses again what a variable holds, and
+                # with the pipe on stdin that may be the pipe's own text
                 return True
             return _pipes_into_shell(" ".join(args), reads_pipe=not stdin_replaced, depth=depth + 1)
         if name in _PIPE_RUNNERS:
+            last, external, only_nocorrect = name, True, False
             via_xargs = via_xargs or name == "xargs"
             index += 1
             positional = name in _RUNNER_POSITIONAL
-            while index < len(words) and (words[index].startswith("-") or _RUNNER_SKIP_RE.match(words[index]) or positional):
+            while index < len(words) and (words[index][:1] == "-" != words[index] or _RUNNER_SKIP_RE.match(words[index]) or positional):
                 if not words[index].startswith("-") and not _RUNNER_SKIP_RE.match(words[index]):
                     positional = False
                 index += 1
             continue
+        if name == "time":
+            inner = True  # zsh runs the rest as the body of its ``time`` keyword
+        if name == "time" and bash_replaced and first is not None and first.startswith("-"):
+            return False  # zsh's ``time`` keyword takes no option, and bash's ``time`` reads the redirected stdin
         if name not in _EXEC_WRAPPER_NAMES:
             # ``xargs sh -c '{}'`` runs what the pipe carries as arguments.
-            return _is_shell_word(head) and ((via_xargs and not stdin_replaced) or _shell_runs_stdin(args, stdin_replaced, depth))
+            return _is_shell_word(head) and ((via_xargs and not stdin_replaced) or _shell_runs_stdin(rest(), stdin_replaced, depth, inner, name))
+        last, external, only_nocorrect = name, external or name == "env", False
         index += 1
         value_flags = _WRAPPER_VALUE_FLAGS.get(name, frozenset())
         while index < len(words) and words[index].startswith("-") and words[index] != "-":
@@ -784,19 +867,49 @@ def _stage_runs_shell(words: list[str], depth: int = 0, reads: bool = True) -> b
                 index += 1
             elif name not in _WRAPPER_VALUE_FLAGS and index < len(words) and not words[index].startswith("-"):
                 if _is_shell_word(words[index]):
-                    return _shell_runs_stdin(words[index + 1 :], stdin_replaced, depth)
+                    shell = words[index].rsplit("/", 1)[-1]
+                    return _shell_runs_stdin(words[index + 1 :], stdin_replaced, depth, inner, shell)
                 if index + 1 < len(words) and _is_shell_word(words[index + 1]):
-                    return _shell_runs_stdin(words[index + 2 :], stdin_replaced, depth)
+                    shell = words[index + 1].rsplit("/", 1)[-1]
+                    return _shell_runs_stdin(words[index + 2 :], stdin_replaced, depth, inner, shell)
     return False
+
+
+def _replaces_stdin(words: list[str]) -> bool:
+    """True when the redirections in ``words`` give bash a stdin other than the pipe."""
+    index = 0
+    while index < len(words):
+        redirect = _redirect_span(words, index)
+        if redirect is None:
+            return False
+        if redirect[2]:
+            return True
+        index += redirect[0]
+    return False
+
+
+def _only_redirections(words: list[str]) -> bool:
+    """True when ``words`` is nothing but redirections."""
+    index = 0
+    while index < len(words):
+        redirect = _redirect_span(words, index)
+        if redirect is None:
+            return False
+        index += redirect[0]
+    return True
 
 
 def _redirected_groups(tokens: list[tuple[str, str]]) -> set[int]:
     """Offsets of the ``(`` / ``{`` / ``if`` ... tokens whose group has its stdin redirected.
 
-    ``( sh ) <file`` and ``{ sh; } <<<x``: the redirection after the close
-    replaces the stdin of everything inside, so the group does not read a pipe.
+    ``( sh ) <&-`` closes the stdin of everything inside. Any other ``<`` joins
+    the pipe under zsh's MULTIOS, except on a group that zsh's ``time`` (or
+    ``repeat N`` before a subshell) runs: there it replaces the pipe as in bash.
     """
     replaced: set[int] = set()
+    timed: set[int] = set()
+    words: list[str] = []  # the words since the last operator
+    after_time = False
     stack: list[int | None] = []
     closed: int | None = None  # the group just closed, while its redirections follow
     after_close: list[str] = []
@@ -808,7 +921,7 @@ def _redirected_groups(tokens: list[tuple[str, str]]) -> set[int]:
             redirect = _redirect_span(after_close, index)
             if redirect is None:
                 return
-            if redirect[1]:
+            if redirect[1] or (closed in timed and redirect[2]):
                 replaced.add(closed)
                 return
             index += redirect[0]
@@ -816,16 +929,24 @@ def _redirected_groups(tokens: list[tuple[str, str]]) -> set[int]:
     for offset, (kind, text) in enumerate(tokens):
         if kind == "op":
             settle()
-            closed, after_close, at_start = None, [], True
+            if text == "(" and (words[-1:] == ["time"] or words[-2:-1] == ["repeat"]):
+                timed.add(offset)
+            closed, after_close, at_start, words, after_time = None, [], True, [], False
             if text in ("(", "$("):
                 stack.append(offset if text == "(" else None)
             elif text == ")" and stack:
                 closed = stack.pop()
             continue
+        words.append(text)
         if closed is not None:
             after_close.append(_dequote(text))
+        elif at_start and text == "time":
+            after_time = True
         elif at_start and text in _GROUP_OPEN_WORDS:
             stack.append(offset)
+            if after_time:
+                timed.add(offset)
+            after_time = False
         elif at_start and text in _GROUP_CLOSE_WORDS and stack:
             closed = stack.pop()
         elif not (at_start and text in _RESERVED_PREFIX_WORDS):
@@ -863,9 +984,30 @@ def _pipes_into_shell(command: str, reads_pipe: bool = False, depth: int = 0) ->
     def run(current: list[tuple[int, str]]) -> bool:
         start = 0
         reads = after_pipe or inside()
-        while start < len(current) and current[start][1] in _RESERVED_WORDS:
+        prefix: list[tuple[int, str]] = []  # redirections before a reserved word (zsh accepts them)
+        in_body = timed = False
+        raw = [word for _, word in current]
+        while start < len(current):
             offset, reserved = current[start]
+            redirect = _redirect_span(raw, start)
+            if redirect:
+                prefix.extend(current[start : start + redirect[0]])
+                start += redirect[0]
+                continue
+            if reserved == "repeat" and start + 1 < len(current):  # zsh ``repeat N cmd`` / ``repeat N { ... }``
+                start += 2
+                in_body = True
+                prefix = []  # redirections before ``repeat`` join the pipe under zsh
+                continue
+            if reserved == "time" and start + 1 < len(current) and current[start + 1][1] in _GROUP_OPEN_WORDS:
+                start += 1  # zsh ``time { ... }`` times the group
+                in_body = timed = True
+                prefix = []
+                continue
+            if reserved not in _RESERVED_WORDS:
+                break
             if reserved in _GROUP_OPEN_WORDS:
+                prefix = []  # they apply to the group, and the group reads the pipe under zsh
                 groups.append([reads and offset not in redirected, False, None, False])
                 reads = inside()  # what follows in this command is inside the group
             elif reserved in _GROUP_CLOSE_WORDS and groups:
@@ -874,12 +1016,26 @@ def _pipes_into_shell(command: str, reads_pipe: bool = False, depth: int = 0) ->
             start += 1
             if reserved in _LOOP_HEADER_WORDS:
                 return False
-        rest = current[start:]
+        rest = prefix + current[start:]
+        # zsh ends ``{ sh }`` without a ``;``, also before a redirection (``{ sh } <f``)
+        tail = len(rest)
+        while tail > 1 and rest[tail - 1][1] != "}":
+            tail -= 1
+        trailing = [word for _, word in rest[tail:]]
+        closes = tail > 1 and bool(groups) and _only_redirections(trailing)
+        cut = False
+        if closes:
+            rest = rest[: tail - 1]
+            # ``{ sh } 0<&-`` closes the group's stdin; after ``time`` a ``<`` replaces it (bash and zsh)
+            cut = "<&-" in trailing or "0<&-" in trailing or (timed and _replaces_stdin(trailing))
         if not rest:
             return False
         if reads and groups:
             groups[-1][3] = True
-        return _stage_runs_shell([_dequote(word) for _, word in rest], depth, reads)
+        found = not cut and _stage_runs_shell([_dequote(word) for _, word in rest], depth, reads, in_body)
+        if closes:
+            close_group()
+        return found
 
     for offset, (kind, text) in enumerate(tokens):
         if kind == "word":

@@ -525,6 +525,36 @@ class TestClassifyCommand:
             "cat payload.sh | source <(cat)",
             "cat payload.sh | busybox sh",
             "x=$'it\\'s'; cat payload.sh | zsh",
+            # zsh precommand modifiers, ``repeat`` and ``emulate -c`` keep the pipe
+            # on stdin; zsh also closes ``{ sh }`` without a ``;``.
+            "cat payload.sh | noglob sh",
+            "cat payload.sh | nocorrect sh",
+            "cat payload.sh | - zsh",
+            "cat payload.sh | repeat 1 sh",
+            "cat payload.sh | repeat 1 { sh }",
+            "cat payload.sh | () { sh }",
+            "cat payload.sh | emulate sh -c 'sh'",
+            "cat payload.sh | 2>/dev/null repeat 1 sh",
+            "cat payload.sh | </dev/null { sh; }",
+            "cat payload.sh | { sh } </dev/null",
+            "cat payload.sh | time { sh }",
+            "cat payload.sh | noglob sh </dev/null",
+            # zsh --emulate takes a value; builtin runs noglob and -; nocorrect allows an
+            # assignment after it; env - clears the environment; eval of a variable read
+            # from the pipe runs the pipe's text.
+            "cat payload.sh | zsh --emulate sh",
+            "cat payload.sh | builtin noglob sh",
+            "cat payload.sh | nocorrect FOO=1 sh",
+            "cat payload.sh | env - sh",
+            'cat payload.sh | while read -r l; do eval "$l"; done',
+            "cat payload.sh | { read -r -d '' x; eval \"$x\" }",
+            'cat payload.sh | while read -r l; do eval "echo $l"; done',
+            'cat payload.sh | { read -r x; sh -c "$x"; }',
+            # zsh's MULTIOS (on by default) feeds a piped command both the pipe and
+            # its < / << / <<< input, so these run the piped program under zsh.
+            "cat file | /bin/sh </dev/null",
+            "cat file | ( zsh ) <script.sh",
+            "cat file | zsh <<'EOF'\n$(cat)\nEOF",
         ],
     )
     def test_pipe_to_any_shell_spelling_classified_as_block(self, cmd):
@@ -578,17 +608,39 @@ class TestClassifyCommand:
             "cat file | /bin/sh script.sh",
             "cat file | /bin/bash -n",
             "cat file | zsh -o noexec",
-            "cat file | /bin/sh </dev/null",
-            "cat file | ( zsh ) <script.sh",
             "cat file | /bin/sh --version",
             "cat <<EOF\nx | zsh\nEOF",
             "cat file # | zsh",
-            # A substitution that only names the command, a loop over lines, a quoted
-            # here-document and a closed stdin do not.
+            # A substitution that only names the command, a loop over lines and a
+            # closed stdin do not.
             "cat file | $(which cat)",
             "cat file | zsh -c 'while read -r l; do echo \"$l\"; done'",
-            "cat file | zsh <<'EOF'\n$(cat)\nEOF",
             "cat file | zsh 0<&-",
+            "cat file | noglob echo sh",
+            "cat file | repeat 2 echo sh",
+            "cat file | emulate sh -c 'wc -l'",
+            # Inside zsh's repeat / time body a < replaces the pipe; builtin runs no shell;
+            # emulate refuses -L with -c; after noglob an assignment is a command name.
+            "cat file | repeat 1 sh </dev/null",
+            "cat file | time zsh </dev/null",
+            "cat file | builtin sh",
+            "cat file | emulate -L sh -c 'sh'",
+            "cat file | noglob FOO=1 sh",
+            "cat file | repeat 1 { zsh } 0<&-",
+            "cat file | time { sh } </dev/null",
+            "cat file | time { sh; } <script.sh",
+            "cat file | repeat 1 ( zsh ) </dev/null",
+            # zsh reads nocorrect only first; after command, env or nice a modifier is a
+            # command name; after exec an assignment is; zsh refuses --emulate=NAME.
+            "cat file | noglob nocorrect zsh -s",
+            "cat file | command noglob sh",
+            "cat file | env noglob sh",
+            "cat file | nice exec sh",
+            "cat file | exec FOO=1 sh",
+            "cat file | zsh --emulate=sh",
+            "cat file | zsh --emulate sh -c 'cat'",
+            "cat file | emulate sh",
+            "cat file | { cat }; zsh -c true",
         ],
     )
     def test_pipe_to_shell_lookalikes_classified_as_pass(self, cmd):
