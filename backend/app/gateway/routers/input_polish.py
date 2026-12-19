@@ -43,9 +43,8 @@ def _clean_rewritten_text(text: str) -> str:
     # open tag here — that would silently drop the rest of a valid rewrite and
     # can produce a spurious 503. Complete <think>...</think> blocks are still
     # removed.
-    candidate = llm_text.strip_think_blocks(text, truncate_unclosed=False)
-    candidate = llm_text.strip_markdown_code_fence(candidate)
-    return candidate.strip()
+    candidate = llm_text.strip_think_blocks(text, truncate_unclosed=False, trim=False)
+    return llm_text.strip_markdown_code_fence(candidate)
 
 
 def _build_system_instruction() -> str:

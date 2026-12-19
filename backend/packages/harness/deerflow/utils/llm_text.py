@@ -155,7 +155,7 @@ def _find_think_close(text: str, start: int) -> tuple[int, int] | None:
     return None
 
 
-def strip_think_blocks(text: str, *, truncate_unclosed: bool = True) -> str:
+def strip_think_blocks(text: str, *, truncate_unclosed: bool = True, trim: bool = True) -> str:
     """Remove inline reasoning ``<think>`` blocks from a model response.
 
     Complete ``<think>...</think>`` blocks are always removed. Self-closing
@@ -167,6 +167,7 @@ def strip_think_blocks(text: str, *, truncate_unclosed: bool = True) -> str:
     ``<think>`` substring in their output (e.g. the input polisher rewriting a
     draft that mentions the tag) pass ``truncate_unclosed=False`` so the tag is
     preserved instead of silently discarding the rest of the text.
+    Pass ``trim=False`` to preserve surrounding whitespace for subsequent parsing.
     """
     parts: list[str] = []
     start = 0
@@ -178,12 +179,14 @@ def strip_think_blocks(text: str, *, truncate_unclosed: bool = True) -> str:
         closing = _find_think_close(text, opening[1])
         if closing is None:
             if truncate_unclosed:
-                return ("".join(parts) + text[start : opening[0]]).strip()
+                result = "".join(parts) + text[start : opening[0]]
+                return result.strip() if trim else result
             break
         parts.append(text[start : opening[0]])
         start = closing[1]
     parts.append(text[start:])
-    return "".join(parts).strip()
+    result = "".join(parts)
+    return result.strip() if trim else result
 
 
 def strip_leading_think_blocks(text: str) -> str:
@@ -217,15 +220,147 @@ def strip_leading_think_blocks(text: str) -> str:
     return text[start:].strip()
 
 
+_MAX_FENCE_INDENT = 3
+_MIN_FENCE_WIDTH = 3
+_FENCE_DELIMITERS = ("`", "~")
+
+
+def _iter_markdown_line_spans(text: str) -> Iterator[tuple[int, int]]:
+    """Yield ``(start, content_end)`` spans split strictly on ASCII line endings.
+
+    Unlike ``str.splitlines()``, only ``\\r\\n``, ``\\n``, and ``\\r`` act as
+    Markdown line breaks, so Unicode separators (``\\u0085``, ``\\u2028``,
+    ``\\u2029``) inside a fenced body are never mistaken for fence boundaries
+    or rewritten.
+    """
+    length = len(text)
+    if length == 0:
+        return
+    start = 0
+    index = 0
+    while index < length:
+        char = text[index]
+        if char == "\r":
+            yield start, index
+            index += 2 if index + 1 < length and text[index + 1] == "\n" else 1
+            start = index
+        elif char == "\n":
+            yield start, index
+            index += 1
+            start = index
+        else:
+            index += 1
+    if start < length:
+        yield start, length
+
+
+def _count_fence_run(line: str) -> tuple[str, int, int] | None:
+    """Parse optional 0-3 space indentation and a run of ``>= 3`` fence chars.
+
+    Returns ``(delimiter, width, info_start)`` where ``info_start`` points to
+    the first character after the delimiter run, or ``None`` when ``line`` does
+    not start with a valid CommonMark fence delimiter run.
+    """
+    length = len(line)
+    indent = 0
+    while indent < length and indent < _MAX_FENCE_INDENT and line[indent] == " ":
+        indent += 1
+    if indent >= length or line[indent] not in _FENCE_DELIMITERS:
+        return None
+    delimiter = line[indent]
+    end = indent
+    while end < length and line[end] == delimiter:
+        end += 1
+    width = end - indent
+    if width < _MIN_FENCE_WIDTH:
+        return None
+    return delimiter, width, end
+
+
+def _parse_opening_code_fence(line: str) -> tuple[str, int] | None:
+    """Parse a CommonMark opening code fence line into ``(delimiter, width)``.
+
+    Per CommonMark section 4.5, a backtick fence info string cannot contain
+    backticks, while a tilde fence info string has no such restriction.
+    """
+    run = _count_fence_run(line)
+    if run is None:
+        return None
+    delimiter, width, info_start = run
+    if delimiter == "`" and "`" in line[info_start:]:
+        return None
+    return delimiter, width
+
+
+def _is_closing_code_fence(line: str, delimiter: str, opening_width: int) -> bool:
+    """Return True when ``line`` closes an active ``(delimiter, opening_width)`` fence.
+
+    A CommonMark closing fence may be indented by 0-3 spaces, must repeat the
+    opening delimiter at least ``opening_width`` times, and may be followed
+    only by optional spaces or tabs.
+    """
+    run = _count_fence_run(line)
+    if run is None:
+        return False
+    close_delimiter, close_width, trailing_start = run
+    if close_delimiter != delimiter or close_width < opening_width:
+        return False
+    for index in range(trailing_start, len(line)):
+        if line[index] not in (" ", "\t"):
+            return False
+    return True
+
+
+def _find_single_wrapping_code_fence(text: str) -> tuple[int, int] | None:
+    """Locate ``(body_start, body_end)`` when ``text`` is wrapped in one fence.
+
+    Returns ``None`` if ``text`` does not open with a valid CommonMark code
+    fence, has fewer than three lines, closes the opening fence before the
+    final line (such as two separate fenced blocks), or does not end with a
+    matching closing fence.
+    """
+    spans = _iter_markdown_line_spans(text)
+    first_span = next(spans, None)
+    if first_span is None:
+        return None
+    opening = _parse_opening_code_fence(text[first_span[0] : first_span[1]])
+    if opening is None:
+        return None
+    delimiter, opening_width = opening
+
+    second_span = next(spans, None)
+    if second_span is None:
+        return None
+    body_start = second_span[0]
+    previous_span = second_span
+
+    # Scan interior lines in streaming fashion: an early closing fence means
+    # the text contains multiple sections rather than a single outer wrapper.
+    for current_span in spans:
+        if _is_closing_code_fence(text[previous_span[0] : previous_span[1]], delimiter, opening_width):
+            return None
+        previous_span = current_span
+
+    # Fewer than three lines cannot contain an opening, body, and closing line.
+    if previous_span == second_span:
+        return None
+    if not _is_closing_code_fence(text[previous_span[0] : previous_span[1]], delimiter, opening_width):
+        return None
+    return body_start, previous_span[0]
+
+
 def strip_markdown_code_fence(text: str) -> str:
     """Remove a single wrapping markdown code fence without rewriting its body."""
-    stripped = text.strip()
-    if not stripped.startswith("```"):
-        return stripped
-    lines = stripped.splitlines(keepends=True)
-    if len(lines) >= 3 and lines[0].startswith("```") and lines[-1].startswith("```"):
-        return "".join(lines[1:-1]).strip()
-    return stripped
+    # Remove empty outer lines without erasing indentation or closing-line suffixes.
+    candidate = text.strip("\r\n")
+    body_span = _find_single_wrapping_code_fence(candidate)
+    if body_span is None:
+        return text.strip()
+    body_start, body_end = body_span
+    body = candidate[body_start:body_end]
+    if body.endswith("\r\n"):
+        return body[:-2]
+    return body[:-1] if body.endswith(("\r", "\n")) else body
 
 
 def extract_response_text(content: object) -> str:
