@@ -689,6 +689,223 @@ def _gateway_lifespan_patches(startup_config, *, pool=None, browser_manager=None
     return patches
 
 
+@asynccontextmanager
+async def _lifespan_with_run_drain(manager, events, *, finalize=None, enabled=True):
+    from app.gateway.app import lifespan
+    from deerflow.runtime import RunManager, RunStatus
+
+    runs = RunManager()
+    drain_started = asyncio.Event()
+
+    async def finish_run():
+        await asyncio.wait_for(drain_started.wait(), timeout=5)
+        await finalize()
+        events.append("target_enqueued")
+
+    @asynccontextmanager
+    async def runtime(_app, _config):
+        drained = False
+
+        async def drain_runs():
+            nonlocal drained
+            if drained:
+                return
+            drained = True
+            events.append("drain_start")
+            drain_started.set()
+            await runs.shutdown(timeout=1.0)
+            events.append("drain_end")
+
+        try:
+            yield drain_runs
+        finally:
+            # Mirror the runtime fallback, including on the old flush-first path.
+            await drain_runs()
+
+    config = SimpleNamespace(log_level="INFO", memory=SimpleNamespace(enabled=enabled, token_counting="char", shutdown_flush_timeout_seconds=5.0))
+    task = None
+    try:
+        with ExitStack() as stack:
+            for patcher in _gateway_lifespan_patches(config):
+                stack.enter_context(patcher)
+            stack.enter_context(patch("app.gateway.app.langgraph_runtime", runtime))
+            stack.enter_context(patch("deerflow.agents.memory.get_memory_manager", return_value=manager))
+            stack.enter_context(patch("deerflow.extensions.notify.suspend_extension_system_observations", side_effect=lambda: events.append("system_observations_suspended")))
+            async with lifespan(FastAPI()):
+                if finalize is not None:
+                    # Terminal workers are still awaited, but not cancelled.
+                    record = await runs.create("target")
+                    await runs.set_status(record.run_id, RunStatus.success)
+                    record.task = task = asyncio.create_task(finish_run())
+                yield stack
+    finally:
+        drain_started.set()
+        if task is not None:
+            await asyncio.wait_for(task, timeout=2)
+
+
+@pytest.mark.asyncio
+async def test_lifespan_drains_inflight_runs_before_memory_flush_and_close(tmp_path, caplog):
+    from langchain_core.messages import AIMessage, HumanMessage
+
+    from deerflow.agents.memory.backends.deermem.deer_mem import DeerMem
+
+    events = []
+    seed_extracting = threading.Event()
+    release_seed = threading.Event()
+    writes_after_close = []
+    processing_at_enqueue = []
+    config = {"storage_path": str(tmp_path), "debounce_seconds": 300, "token_counting": "char"}
+
+    class ObservedDeerMem(DeerMem):
+        def shutdown_flush(self, timeout):
+            events.append("flush_start")
+            release_seed.set()
+            completed = super().shutdown_flush(timeout)
+            events.append("flush_end")
+            return completed
+
+        def close(self):
+            events.append("close")
+            super().close()
+
+    manager = ObservedDeerMem(backend_config=config)
+
+    def extract(*, thread_id, messages, **kwargs):
+        if thread_id == "seed":
+            seed_extracting.set()
+            assert release_seed.wait(10), "shutdown never released the seed extraction"
+        manager.create_fact(messages[0].content)
+        return True
+
+    async def finalize():
+        if "close" in events:
+            writes_after_close.append("target")
+        processing_at_enqueue.append(manager._queue.is_processing)
+        await manager.aadd("target", [HumanMessage(content="User prefers cedar"), AIMessage(content="Noted.")])
+        assert manager._queue.pending_count == 1
+
+    caplog.set_level(logging.INFO, logger="app.gateway.app")
+    with patch.object(manager._updater, "update_memory", side_effect=extract):
+        try:
+            async with _lifespan_with_run_drain(manager, events, finalize=finalize):
+                manager._queue.add_nowait("seed", [HumanMessage(content="User prefers maple")])
+                assert await asyncio.to_thread(seed_extracting.wait, 5)
+                assert manager._queue.is_processing
+        finally:
+            release_seed.set()
+            if manager._queue.is_processing:
+                await asyncio.to_thread(manager._queue.flush_sync, 5.0)
+            manager._queue.clear()
+            if "close" not in events:
+                DeerMem.close(manager)
+
+    assert events == ["drain_start", "target_enqueued", "drain_end", "system_observations_suspended", "flush_start", "flush_end", "close"]
+    assert processing_at_enqueue == [True]
+    assert not writes_after_close
+    assert any(r.levelno == logging.INFO and "flush completed" in r.getMessage() for r in caplog.records)
+    assert not any(r.levelno == logging.WARNING and "did not finish" in r.getMessage() for r in caplog.records)
+    reopened = DeerMem(backend_config=config)
+    try:
+        assert {fact["content"] for fact in reopened.get_memory()["facts"]} == {"User prefers maple", "User prefers cedar"}
+    finally:
+        reopened.close()
+
+
+@pytest.mark.asyncio
+async def test_lifespan_drains_runs_before_close_on_flush_memory_backend():
+    events = []
+    persisted = []
+    dropped_after_flush = []
+
+    class CloseOnFlush:
+        closed = False
+
+        def warm(self):
+            return None
+
+        async def aadd(self, thread_id, messages):
+            if self.closed:
+                dropped_after_flush.append(thread_id)
+                return
+            persisted.extend(messages)
+
+        def shutdown_flush(self, timeout):
+            events.append("flush_start")
+            self.closed = True
+            return True
+
+    manager = CloseOnFlush()
+    async with _lifespan_with_run_drain(manager, events, finalize=lambda: manager.aadd("target", ["User prefers cedar"])):
+        pass
+
+    assert events.count("flush_start") == 1
+    assert not dropped_after_flush
+    assert persisted == ["User prefers cedar"]
+    assert events.index("drain_end") < events.index("flush_start")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("case", ["memory_enabled", "memory_disabled", "config_error", "drain_error", "flush_error", "retrieval_warm_timeout"])
+async def test_lifespan_drain_runs_once_across_memory_shutdown_outcomes(case, caplog):
+    events = []
+    warm_started = asyncio.Event()
+    release_warm = asyncio.Event()
+    warm_task = None
+
+    async def warm(_manager):
+        nonlocal warm_task
+        warm_task = asyncio.current_task()
+        warm_started.set()
+        await asyncio.wait_for(release_warm.wait(), timeout=5)
+
+    def flush(timeout):
+        events.append("flush_start")
+        if case == "flush_error":
+            raise RuntimeError("injected flush error")
+        return True
+
+    manager = MagicMock()
+    manager.shutdown_flush.side_effect = flush
+    if case != "retrieval_warm_timeout":
+        manager.warm_retrieval = None
+    try:
+        with patch("app.gateway.app._warm_memory_retrieval", warm), patch("app.gateway.app._RETRIEVAL_WARM_SHUTDOWN_TIMEOUT_SECONDS", 0):
+            async with _lifespan_with_run_drain(manager, events, enabled=case != "memory_disabled") as stack:
+                if case == "drain_error":
+                    shutdown = stack.enter_context(patch("deerflow.runtime.RunManager.shutdown", side_effect=RuntimeError("injected drain error")))
+                    manager.close.side_effect = lambda: events.append("close")
+                if case == "config_error":
+                    stack.enter_context(patch("app.gateway.app.get_app_config", side_effect=RuntimeError("injected config error")))
+                if case == "retrieval_warm_timeout":
+                    await asyncio.wait_for(warm_started.wait(), timeout=2)
+    finally:
+        release_warm.set()
+        if warm_task is not None:
+            await asyncio.wait_for(warm_task, timeout=2)
+
+    if case == "drain_error":
+        shutdown.assert_awaited_once()
+        assert "Failed to drain in-flight runs before memory shutdown" in caplog.text
+        assert events == ["drain_start", "system_observations_suspended", "flush_start", "close"]
+        return
+    assert events.count("drain_start") == events.count("drain_end") == 1
+    assert events.index("drain_end") < events.index("system_observations_suspended")
+    if case in {"config_error", "flush_error"}:
+        assert "Failed to flush memory queue on shutdown" in caplog.text
+    if case in {"memory_disabled", "config_error"}:
+        manager.shutdown_flush.assert_not_called()
+        manager.close.assert_not_called()
+    else:
+        manager.shutdown_flush.assert_called_once_with(5.0)
+        assert events.index("drain_end") < events.index("flush_start")
+        if case == "retrieval_warm_timeout":
+            assert "index rebuild is still running" in caplog.text
+            manager.close.assert_not_called()
+        else:
+            manager.close.assert_called_once_with()
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("redis_mode", ["cluster", "standalone"])
 async def test_lifespan_warms_cluster_sandbox_provider_off_loop(monkeypatch, redis_mode):

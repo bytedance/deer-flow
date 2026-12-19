@@ -79,6 +79,10 @@ import {
   type ConversationReference,
 } from "@/core/conversation-references";
 import {
+  MAX_WORKER_REFERENCES,
+  type WorkerReference,
+} from "@/core/coordination/references";
+import {
   extensionMentionId,
   MAX_EXTENSION_MENTIONS,
 } from "@/core/extensions/mentions";
@@ -106,7 +110,9 @@ import {
   useStagedProjectAttachments,
 } from "@/core/projects/composer-attach";
 import {
+  getSavedModelSnapshot,
   getThreadEffortOverride,
+  getThreadModelSnapshot,
   reconcileThreadEffort,
   subscribe,
 } from "@/core/settings/store";
@@ -137,7 +143,10 @@ import {
   writeComposerDraft,
 } from "@/core/threads/composer-draft";
 import type { RunInputMode } from "@/core/threads/run-inputs";
-import { threadTokenUsageQueryKey } from "@/core/threads/token-usage";
+import {
+  threadTokenUsageQueryKey,
+  type ContextUsageBreakdown,
+} from "@/core/threads/token-usage";
 import { textOfMessage } from "@/core/threads/utils";
 import {
   formatUploadSize,
@@ -162,6 +171,8 @@ import {
   DropdownMenuTrigger,
 } from "../ui/dropdown-menu";
 
+import { ContextUsageRing } from "./context-usage-ring";
+import { useMaybeWorkerPanel } from "./coordination/context";
 import { InputAttachment } from "./input-attachment";
 import {
   abortGoalRequest,
@@ -182,6 +193,7 @@ import {
   MAX_GOAL_OBJECTIVE_CHARS,
   readGoalResponseError,
   type SlashCommandSuggestion,
+  startsRun,
 } from "./input-box-helpers";
 import {
   extensionMentionMetadata,
@@ -191,6 +203,7 @@ import {
   MAX_EXPLICIT_SKILLS,
   REFERENCE_TRAILING_BREAK_ATTRIBUTE,
   referenceToken,
+  polishTextWithReferences,
   readableReferences,
   restoreReferenceLabels,
   readReferenceEditor,
@@ -199,6 +212,7 @@ import {
   focusReferenceAt,
   renderReferenceEditor,
   selectReferenceForDeletion,
+  workerReferenceMetadata,
 } from "./mentions/inline-references";
 import {
   MentionPicker,
@@ -363,6 +377,9 @@ export function InputBox({
   managedWorkerMode = false,
   agentSkillNames,
   agentSkillsLoading = false,
+  contextUsageBreakdown = null,
+  contextUsageEnabled = false,
+  onContextUsageOpen,
   ...props
 }: Omit<ComponentProps<typeof PromptInput>, "onSubmit"> & {
   assistantId?: string | null;
@@ -455,6 +472,15 @@ export function InputBox({
    * stays the enforcement point.
    */
   canCreateRuns?: boolean;
+  /**
+   * Composition of the last model request. The ring is read-only; ``null``
+   * renders the neutral placeholder used before a snapshot exists.
+   */
+  contextUsageBreakdown?: ContextUsageBreakdown | null;
+  /** Whether the Gateway tracks token usage; hides the ring when false. */
+  contextUsageEnabled?: boolean;
+  /** Called when the composition popover opens, to refresh the snapshot. */
+  onContextUsageOpen?: () => void;
 }) {
   const { locale, t } = useI18n();
   const [selectedRunInputMode, setRunInputMode] =
@@ -490,6 +516,13 @@ export function InputBox({
   const { attachments, textInput } = usePromptInputController();
   const setTextInput = textInput.setInput;
   const sidecar = useMaybeSidecar();
+  const workerPanel = useMaybeWorkerPanel();
+  const allowWorkerReferences =
+    !managedWorkerMode &&
+    workerPanel?.allowWorkerReferences === true &&
+    !(status === "streaming" && onBusySubmit);
+  const workers = allowWorkerReferences ? workerPanel?.tasks : undefined;
+  const registerReferenceTarget = workerPanel?.registerReferenceTarget;
   const attachmentParts = attachments.files;
   // References belong to the draft and clear only when its send proceeds.
   const [conversationReferences, setConversationReferences] = useState<
@@ -630,10 +663,18 @@ export function InputBox({
     root.addEventListener("beforeinput", captureSelection);
     return () => root.removeEventListener("beforeinput", captureSelection);
   }, [composerSelection]);
-  const composerCaretRef = useRef(0);
+  const composerCaretRef = useRef<number | null>(null);
   const inlineRefs = useMemo(
     () => inlineReferences(textInput.value),
     [textInput.value],
+  );
+  const selectedWorkers = useMemo(
+    () => [
+      ...new Set(
+        inlineRefs.filter((ref) => ref.kind === "worker").map((ref) => ref.id),
+      ),
+    ],
+    [inlineRefs],
   );
   const hasInlineReferences = inlineRefs.length > 0;
   const conversationReferencesUnavailable =
@@ -890,27 +931,44 @@ export function InputBox({
     () => getThreadEffortOverride(threadId),
     () => undefined,
   );
+  const isCustomAgentChat = Boolean(draftAgentName);
+  // The shared context can still contain the previous chat's automatic
+  // model. Only explicit choices take precedence over this chat's defaults.
+  const threadModelName = useSyncExternalStore(
+    subscribe,
+    () => getThreadModelSnapshot(threadId),
+    () => undefined,
+  );
+  const savedModelName = useSyncExternalStore(
+    subscribe,
+    getSavedModelSnapshot,
+    () => undefined,
+  );
+  const selectedModel = useMemo(() => {
+    const preferred =
+      models.find((model) => model.name === threadModelName) ??
+      models.find((model) => model.name === savedModelName);
+    if (preferred || agentSkillsLoading) return preferred;
+    return models.find((model) => model.name === defaultModelName) ?? models[0];
+  }, [
+    models,
+    threadModelName,
+    savedModelName,
+    agentSkillsLoading,
+    defaultModelName,
+  ]);
+  const agentModelUnavailable =
+    !managedWorkerMode && isCustomAgentChat && !selectedModel;
+
   useEffect(() => {
-    if (managedWorkerMode || models.length === 0) {
-      return;
-    }
-    const currentModel = models.find((m) => m.name === context.model_name);
-    // Prefer the active agent's configured default model over models[0] as the
-    // auto-selection fallback, so an agent chat respects the agent's own
-    // default instead of snapping to the first model (issue #4336).
-    const agentDefaultModel = defaultModelName
-      ? models.find((m) => m.name === defaultModelName)
-      : undefined;
-    const fallbackModel = currentModel ?? agentDefaultModel ?? models[0]!;
-    if (threadEffort && typeof context.model_name === "string") {
-      reconcileThreadEffort(threadId, context.model_name, fallbackModel);
-    }
-    const nextModelName = fallbackModel.name;
-    const nextMode = getResolvedMode(context.mode, fallbackModel);
+    if (managedWorkerMode || !selectedModel) return;
+    if (threadEffort) reconcileThreadEffort(threadId, selectedModel);
+    const nextModelName = selectedModel.name;
+    const nextMode = getResolvedMode(context.mode, selectedModel);
     // A remembered effort may not exist in this model's contract (issue #5073);
     // map it through the aliases / default instead of sending it verbatim.
     const nextEffort = resolveReasoningEffort(
-      fallbackModel,
+      selectedModel,
       context.reasoning_effort,
     );
 
@@ -933,20 +991,12 @@ export function InputBox({
     );
   }, [
     context,
-    models,
-    defaultModelName,
+    selectedModel,
     managedWorkerMode,
     onContextChange,
     threadId,
     threadEffort,
   ]);
-
-  const selectedModel = useMemo(() => {
-    if (models.length === 0) {
-      return undefined;
-    }
-    return models.find((m) => m.name === context.model_name) ?? models[0];
-  }, [context.model_name, models]);
 
   const resolvedModelName = selectedModel?.name;
 
@@ -1205,6 +1255,10 @@ export function InputBox({
     }
     return history;
   }, [thread.messages]);
+
+  useLayoutEffect(() => {
+    composerCaretRef.current = null;
+  }, [draftKey, threadId]);
 
   useLayoutEffect(() => {
     composerLifetimeRef.current += 1;
@@ -1706,6 +1760,9 @@ export function InputBox({
       );
       const additionalKwargs = {
         ...extensionMetadata,
+        ...(allowWorkerReferences
+          ? workerReferenceMetadata(textInput.value, workers, t.pages.untitled)
+          : {}),
         ...(skillReferences.length
           ? { skill_references: skillReferences }
           : {}),
@@ -1813,6 +1870,9 @@ export function InputBox({
       sidecar,
       t.inputBox.mentionMultipleSkills,
       t.inputBox.mentionExtensionsLimit,
+      t.pages.untitled,
+      allowWorkerReferences,
+      workers,
       conversationCapability,
       threadId,
       uploadLimits,
@@ -1836,6 +1896,22 @@ export function InputBox({
     setFollowupsLoading(false);
     onStop?.();
   }, [canStopStreaming, onStop]);
+
+  // Staged files and references travel with a message just like uploads.
+  // A command with any of them attached starts a run.
+  const stagedCount =
+    projectAttachments.length +
+    conversationReferences.length +
+    inlineRefs.length;
+  const classifySubmit = useCallback(
+    (text: string, fileCount: number) =>
+      getInputSubmitAction({
+        text,
+        fileCount: fileCount + stagedCount,
+        status,
+      }),
+    [stagedCount, status],
+  );
 
   const handleSubmit = useCallback(
     async (message: PromptInputMessage, event: FormEvent<HTMLFormElement>) => {
@@ -1864,6 +1940,10 @@ export function InputBox({
         }
         message = { ...message, text: message.text.trim() };
       }
+      if (selectedWorkers.length > MAX_WORKER_REFERENCES) {
+        toast.warning(t.inputBox.mentionWorkersLimit);
+        return Promise.reject(new Error("Too many worker references."));
+      }
       if (status === "streaming") {
         if (canSendBusyInput && onBusySubmit) {
           if (runInputInFlight.current)
@@ -1871,7 +1951,7 @@ export function InputBox({
           if (
             projectAttachments.length ||
             conversationReferences.length ||
-            inlineRefs.length ||
+            inlineReferences(message.text).length ||
             (sidecar?.conversationQuotes.length ?? 0) ||
             (!managedWorkerMode && message.text.trimStart().startsWith("/"))
           ) {
@@ -1921,31 +2001,18 @@ export function InputBox({
         return;
       }
       message = { ...message, text: readableReferences(message.text) };
-      const submitAction = getInputSubmitAction({
-        text: message.text,
-        // Staged project-shelf attachments count exactly like uploaded
-        // files: submitThreadMessage maps them into the outgoing message's
-        // ``additional_kwargs.files``, so an attachment-only submit must not
-        // read as empty, and /goal or /compact must not intercept while an
-        // attach chip or explicit conversation reference is present.
-        fileCount:
-          message.files.length +
-          projectAttachments.length +
-          conversationReferences.length +
-          inlineRefs.length,
-        status,
-      });
-      // Check run-starting actions before goal preparation or persistence:
-      // saving a goal also clears the draft and announces success. Status,
-      // clear, and compact commands do not start runs and keep their own gates.
-      const startsRun =
-        submitAction.kind === "message" ||
-        (submitAction.kind === "goal" && submitAction.command.kind === "set");
-      if (startsRun && !canCreateRuns) {
+      const submitAction = classifySubmit(message.text, message.files.length);
+      // Check before goal preparation or persistence, which can clear the draft.
+      const willStartRun = startsRun(submitAction);
+      if (willStartRun && !canCreateRuns) {
         toast.info(t.inputBox.startTurnUnavailable);
         return Promise.reject(new Error("runs-create-denied"));
       }
-      if (startsRun && unfinishedSuggestion) {
+      if (willStartRun && agentModelUnavailable) {
+        // Enter can submit the form directly. Reject to preserve the draft.
+        return Promise.reject(new Error("Agent model unavailable"));
+      }
+      if (willStartRun && unfinishedSuggestion) {
         rejectUnfinishedSuggestion(draftText);
       }
       if (submitAction.kind === "goal") {
@@ -2037,6 +2104,8 @@ export function InputBox({
       rejectUnfinishedSuggestion,
       voiceListening,
       canCreateRuns,
+      agentModelUnavailable,
+      classifySubmit,
       canSendBusyInput,
       onBusySubmit,
       runInputMode,
@@ -2048,7 +2117,9 @@ export function InputBox({
       managedWorkerMode,
       projectAttachments.length,
       conversationReferences.length,
-      inlineRefs.length,
+      inlineRefs,
+      selectedWorkers.length,
+      t.inputBox.mentionWorkersLimit,
       reportUploadLimitViolations,
       sidecar?.conversationQuotes.length,
       status,
@@ -2184,16 +2255,19 @@ export function InputBox({
     setMentionButtonOpen(false);
     setMentionError(null);
   }, [textInput.value, mentionQuery]);
-  const openMentions = useCallback(() => {
-    dismissedMention.current = null;
+  const rememberComposerCaret = useCallback(() => {
     const caret = inlineSkillTextRef.current
       ? referenceCaret(inlineSkillTextRef.current)
       : textareaRef.current?.selectionStart;
     if (caret != null) composerCaretRef.current = caret;
+  }, []);
+  const openMentions = useCallback(() => {
+    dismissedMention.current = null;
+    rememberComposerCaret();
     setMentionQuery(null);
     setMentionButtonOpen(true);
     setMentionError(null);
-  }, []);
+  }, [rememberComposerCaret]);
   const updateMentionQuery = useCallback(
     (value: string, caret: number | null) => {
       if (managedWorkerMode) return;
@@ -2213,15 +2287,105 @@ export function InputBox({
       textarea.setSelectionRange(offset, offset);
     } else if (inlineSkillTextRef.current)
       focusReferenceAt(inlineSkillTextRef.current, offset);
+    composerCaretRef.current = offset;
   }, []);
+  const insertWorkerReference = useCallback(
+    (
+      worker: WorkerReference,
+      closeForReference?: (restoreFocus: () => void) => void,
+    ) => {
+      if (!allowWorkerReferences || composerLocked || mentionInFlight.current)
+        return;
+      const value = textInput.value;
+      const caret = Math.min(
+        composerCaretRef.current ?? value.length,
+        value.length,
+      );
+      let focusOffset = caret;
+      let next = value;
+      if (!selectedWorkers.includes(worker.taskId)) {
+        if (selectedWorkers.length >= MAX_WORKER_REFERENCES) {
+          toast.warning(t.inputBox.mentionWorkersLimit);
+        } else {
+          const prefix =
+            caret > 0 && !/\s$/.test(value.slice(0, caret)) ? " " : "";
+          const insertion =
+            prefix +
+            referenceToken("worker", worker.taskId, worker.title) +
+            " ";
+          next = value.slice(0, caret) + insertion + value.slice(caret);
+          focusOffset = caret + insertion.length;
+          composerCaretRef.current = focusOffset;
+        }
+      }
+      flushSync(() => {
+        closeForReference?.(() => focusComposerAt(focusOffset));
+        closeMentions();
+        if (next !== value) textInput.setInput(next);
+      });
+      if (next !== value) {
+        scheduleDraftSave({ text: next, skillName: null }, draftKey);
+        flushLatestDraft(draftKey);
+      }
+      focusComposerAt(focusOffset);
+      if (
+        document.activeElement !==
+        (inlineSkillTextRef.current ?? textareaRef.current)
+      ) {
+        const lifetime = composerLifetimeRef.current;
+        requestAnimationFrame(() => {
+          if (lifetime === composerLifetimeRef.current)
+            focusComposerAt(focusOffset);
+        });
+      }
+    },
+    [
+      allowWorkerReferences,
+      composerLocked,
+      textInput,
+      selectedWorkers,
+      closeMentions,
+      t.inputBox.mentionWorkersLimit,
+      draftKey,
+      scheduleDraftSave,
+      flushLatestDraft,
+      focusComposerAt,
+    ],
+  );
+  const insertWorkerReferenceRef = useRef(insertWorkerReference);
+  useLayoutEffect(() => {
+    insertWorkerReferenceRef.current = insertWorkerReference;
+  }, [insertWorkerReference]);
+  useEffect(() => {
+    if (!allowWorkerReferences || composerLocked || !registerReferenceTarget)
+      return;
+    registerReferenceTarget((worker, closeForReference) =>
+      insertWorkerReferenceRef.current(worker, closeForReference),
+    );
+    return () => registerReferenceTarget(null);
+  }, [
+    allowWorkerReferences,
+    composerLocked,
+    registerReferenceTarget,
+    threadId,
+  ]);
   const selectMention = useCallback(
     async (selection: MentionSelection) => {
-      if (mentionInFlight.current || disabled || polishingInput) return;
+      if (
+        mentionInFlight.current ||
+        disabled ||
+        polishingInput ||
+        (selection.kind === "worker" && !allowWorkerReferences)
+      )
+        return;
       const epoch = mentionEpoch.current;
       const originalText = textInput.value;
       const caret =
         mentionQuery?.start ??
-        Math.min(composerCaretRef.current, originalText.length);
+        Math.min(
+          composerCaretRef.current ?? originalText.length,
+          originalText.length,
+        );
       const selectionId =
         selection.kind === "skill"
           ? selection.skill.name
@@ -2229,10 +2393,14 @@ export function InputBox({
             ? selection.reference.threadId
             : selection.kind === "extension"
               ? extensionMentionId(selection.reference)
-              : null;
-      const selected = inlineRefs.filter(
-        (ref) => ref.kind === selection.kind && ref.id === selectionId,
-      );
+              : selection.kind === "worker"
+                ? selection.worker.taskId
+                : null;
+      const selected = selectionId
+        ? inlineRefs.filter(
+            (ref) => ref.kind === selection.kind && ref.id === selectionId,
+          )
+        : [];
       if (selected.length > 0) {
         const removals = mentionQuery ? [...selected, mentionQuery] : selected;
         removals.sort((a, b) => b.start - a.start);
@@ -2267,6 +2435,17 @@ export function InputBox({
         return;
       }
       let token = "";
+      if (selection.kind === "worker") {
+        if (selectedWorkers.length >= MAX_WORKER_REFERENCES) {
+          toast.warning(t.inputBox.mentionWorkersLimit);
+          return;
+        }
+        token = referenceToken(
+          "worker",
+          selection.worker.taskId,
+          selection.worker.title,
+        );
+      }
       if (selection.kind === "skill")
         token = referenceToken(
           "skill",
@@ -2413,6 +2592,7 @@ export function InputBox({
       if (selection.kind === "file") onReferenceFileAttached?.();
     },
     [
+      allowWorkerReferences,
       attachments,
       context.agent_name,
       conversationReferences,
@@ -2434,6 +2614,7 @@ export function InputBox({
       projectAttachments,
       projectId,
       setProjectAttachments,
+      selectedWorkers,
       t,
       textInput,
       threadId,
@@ -2459,6 +2640,17 @@ export function InputBox({
   // the stop affordance (gated above), so the send denial only applies to
   // the send state.
   const sendDenied = status !== "streaming" && !canCreateRuns;
+  // Enter checks the button before submitting, so allow commands that can
+  // run without a model even while the catalog is unavailable.
+  const draftAction = agentModelUnavailable
+    ? classifySubmit(
+        readableReferences(textInput.value),
+        attachmentParts.length,
+      )
+    : undefined;
+  const modelBlocksSubmit =
+    draftAction !== undefined &&
+    (draftAction.kind === "empty" || startsRun(draftAction));
   const submitTitle = stopDenied
     ? t.inputBox.stopStreamingUnavailable
     : sendDenied
@@ -2674,7 +2866,7 @@ export function InputBox({
     try {
       const result = await polishInputDraft(
         {
-          text: readableReferences(originalText),
+          text: polishTextWithReferences(originalText),
           locale,
           thread_id: threadId,
         },
@@ -2689,11 +2881,19 @@ export function InputBox({
         return;
       }
 
+      if (!result.changed) {
+        toast.info(t.inputBox.inputPolishNoChanges);
+        return;
+      }
       const rewrittenText = restoreReferenceLabels(
         originalText,
         result.rewritten_text.trim(),
       );
-      if (!rewrittenText || rewrittenText === originalText || !result.changed) {
+      if (rewrittenText === null) {
+        toast.error(t.inputBox.inputPolishReferenceMismatch);
+        return;
+      }
+      if (!rewrittenText || rewrittenText === originalText) {
         toast.info(t.inputBox.inputPolishNoChanges);
         return;
       }
@@ -2754,6 +2954,7 @@ export function InputBox({
     suggestionPlaceholderFor,
     t.inputBox.inputPolishFailed,
     t.inputBox.inputPolishNoChanges,
+    t.inputBox.inputPolishReferenceMismatch,
     t.inputBox.suggestionPlaceholderRequired,
     textInput,
     threadId,
@@ -3399,6 +3600,10 @@ export function InputBox({
           style={{ maxHeight: mentionPlacement.maxHeight }}
         >
           <MentionPicker
+            workers={workers}
+            selectedWorkers={
+              allowWorkerReferences ? selectedWorkers : undefined
+            }
             selectedExtensions={inlineReferences(textInput.value)
               .filter((ref) => ref.kind === "extension")
               .map((ref) => ref.id)}
@@ -3601,7 +3806,11 @@ export function InputBox({
                 onCompositionStart={() => {
                   inlineSkillComposingRef.current = true;
                 }}
-                onFocus={() => setTextareaFocused(true)}
+                onFocus={() => {
+                  setTextareaFocused(true);
+                  rememberComposerCaret();
+                }}
+                onSelect={rememberComposerCaret}
                 aria-controls={showMentions ? mentionListId : undefined}
                 aria-activedescendant={
                   showMentions ? activeMentionOption : undefined
@@ -3666,7 +3875,12 @@ export function InputBox({
                   );
               }}
               onChange={handlePromptTextareaChange}
-              onFocus={() => setTextareaFocused(true)}
+              onFocus={() => {
+                setTextareaFocused(true);
+                rememberComposerCaret();
+              }}
+              onClick={rememberComposerCaret}
+              onKeyUp={rememberComposerCaret}
               onKeyDown={handlePromptTextareaKeyDown}
               ref={textareaRef}
             />
@@ -3986,6 +4200,14 @@ export function InputBox({
                 {goalObjectiveCounter.length}/{goalObjectiveCounter.max}
               </span>
             )}
+            {contextUsageEnabled && (
+              <ContextUsageRing
+                breakdown={contextUsageBreakdown}
+                contextWindow={selectedModel?.context_window}
+                modelName={selectedModel?.name}
+                onOpen={onContextUsageOpen}
+              />
+            )}
             {!managedWorkerMode && (
               <ModelPicker
                 open={modelDialogOpen}
@@ -4003,7 +4225,9 @@ export function InputBox({
                   >
                     <div className="flex min-w-0 flex-col text-left">
                       <span className="flex-1 truncate text-left text-xs font-normal">
-                        {selectedModel?.display_name}
+                        {agentModelUnavailable
+                          ? t.modelPicker.title
+                          : selectedModel?.display_name}
                       </span>
                     </div>
                   </PromptInputButton>
@@ -4108,7 +4332,8 @@ export function InputBox({
                   : composerLocked || voiceListening) ||
                 stopDenied ||
                 sendDenied ||
-                (status !== "streaming" && conversationReferencesUnavailable)
+                (status !== "streaming" &&
+                  (modelBlocksSubmit || conversationReferencesUnavailable))
               }
               variant="outline"
               status={status}

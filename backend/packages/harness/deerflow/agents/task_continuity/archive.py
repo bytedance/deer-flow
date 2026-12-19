@@ -15,6 +15,7 @@ import sqlite3
 from contextlib import closing
 from pathlib import Path
 
+from deerflow_extension_api import ContentKind, read_provenance
 from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 from langgraph.config import get_config
 
@@ -56,8 +57,13 @@ def records(messages, cap: int = 16000) -> list[dict]:
         if not isinstance(message, (HumanMessage, AIMessage, ToolMessage)):
             continue
         # Framework injections are data for the current call, not source history.
+        # A skill-file read is a real tool result even though it carries
+        # SKILL_BODY provenance for context attribution, so its text stays
+        # searchable after it leaves the active list.
+        provenance = read_provenance(message)
+        skill_read_result = isinstance(message, ToolMessage) and provenance is not None and provenance.content_kind == ContentKind.SKILL_BODY
         hidden_injection = message.additional_kwargs.get("hide_from_ui") and not (isinstance(message, HumanMessage) and read_human_input_response(message.additional_kwargs) is not None)
-        if hidden_injection or any(message.additional_kwargs.get(key) for key in ("deerflow_content_kind", "dynamic_context_reminder")) or (message.name or "").startswith("__"):
+        if hidden_injection or (not skill_read_result and any(message.additional_kwargs.get(key) for key in ("deerflow_content_kind", "dynamic_context_reminder"))) or (message.name or "").startswith("__"):
             continue
         content = message.content
         # Mixed LangChain content may contain plain strings. Filter typed blocks

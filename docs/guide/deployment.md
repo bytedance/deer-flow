@@ -311,7 +311,9 @@ See [CONTRIBUTING.md](../../CONTRIBUTING.md) for detailed Docker development gui
 Keep `config.yaml`, `.env`, and `extensions_config.json`. Stop the services you
 currently use, run `git pull --ff-only`, then start the same mode again. Do not run
 `make config` or `make docker-init` again for a routine source upgrade. If the new
-version requires configuration changes, run `make config-upgrade` before restarting.
+version requires configuration changes, run `make config-upgrade` before restarting
+(on a Docker-only checkout without `backend/.venv`, run `cd backend && uv sync --locked`
+first because `make config-upgrade` uses the host backend environment).
 See [Operations and Troubleshooting](../../frontend/src/content/en/application/operations-and-troubleshooting.mdx#upgrading-an-existing-checkout)
 for the commands for each mode.
 
@@ -388,7 +390,7 @@ in the checkout by default. Set `DEER_FLOW_HOME` to choose a different location.
 Skills default to `skills/` under the project root and can be moved with
 `DEER_FLOW_SKILLS_PATH`. Run `make doctor` to verify your setup before starting.
 
-Configuration checks and agent-storage migrations use the installed backend environment through `uv run --no-sync --project backend` from the repository root. This preserves relative runtime paths and installed optional dependencies; see the [setup checks](../../backend/docs/SETUP.md#steps) and [agent-storage migration](../../backend/docs/CONFIGURATION.md#agent-storage).
+Configuration checks and agent-storage migrations use the installed backend environment through `uv run --no-sync --project backend` from the repository root. This preserves relative runtime paths and installed optional dependencies. See [configuration verification](../../backend/docs/CONFIGURATION.md#verify-the-local-configuration) and [agent-storage migration](../../backend/docs/CONFIGURATION.md#agent-storage).
 
 On Windows, run the local development flow from Git Bash. Native `cmd.exe` and PowerShell shells are not supported for the bash-based service scripts, and WSL is not guaranteed because some scripts rely on Git for Windows utilities such as `cygpath`.
 

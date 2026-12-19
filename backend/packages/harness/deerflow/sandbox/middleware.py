@@ -14,7 +14,7 @@ from langgraph.prebuilt.tool_node import ToolCallRequest
 from langgraph.runtime import Runtime
 from langgraph.types import Command, Overwrite
 
-from deerflow.agents.human_input import read_human_input_response
+from deerflow.agents.human_input import extract_unanswered_human_input_request, read_human_input_response
 from deerflow.agents.interaction_policy import resolve_run_interaction_policy
 from deerflow.agents.thread_state import SandboxStateField, ThreadDataStateField
 from deerflow.authz.sandbox_authz import (
@@ -63,6 +63,79 @@ _NETWORK_POLICY_DECISIONS = frozenset({"deny", "allow_temporary", "allow_sandbox
 
 def _network_approval_is_non_interactive(context: Mapping[str, object]) -> bool:
     return not resolve_run_interaction_policy({"context": context}).allows_clarification
+
+
+def _result_asks_for_human_input(result: ToolMessage | Command) -> bool:
+    """Whether the tool result already carries an unanswered human-input request.
+
+    A ``Command`` whose update holds several messages counts as pending when any
+    of them asks for input: the run ends on every message, so consuming an event
+    here would drop it behind the pending question.
+    """
+    if isinstance(result, ToolMessage):
+        messages: list[Any] = [result]
+    elif isinstance(result, Command):
+        update = result.update
+        raw_messages = update.get("messages") if isinstance(update, dict) else None
+        if isinstance(raw_messages, ToolMessage):
+            messages = [raw_messages]
+        elif isinstance(raw_messages, (list, tuple)):
+            messages = list(raw_messages)
+        else:
+            messages = []
+    else:
+        return False
+    return extract_unanswered_human_input_request(messages) is not None
+
+
+def _append_network_note(content: object, note: str) -> object:
+    """Append *note* to a tool result's content without dropping the result."""
+    if isinstance(content, str):
+        return f"{content}\n\n{note}" if content.strip() else note
+    if isinstance(content, list):
+        return [*content, {"type": "text", "text": note}]
+    return note
+
+
+def _single_tool_message(result: ToolMessage | Command) -> ToolMessage | None:
+    """Return the tool message a result carries, or None when it is ambiguous."""
+    if not isinstance(result, (ToolMessage, Command)):
+        return None
+    if isinstance(result, ToolMessage):
+        return result
+    update = result.update
+    messages = update.get("messages") if isinstance(update, dict) else None
+    if isinstance(messages, ToolMessage):
+        return messages
+    if isinstance(messages, (list, tuple)) and len(messages) == 1 and isinstance(messages[0], ToolMessage):
+        return messages[0]
+    return None
+
+
+def _network_approval_payload(
+    request_id: str,
+    host: str,
+    port: int,
+    tool_call_id: str,
+    ttl_label: str,
+) -> dict[str, object]:
+    return {
+        "version": 1,
+        "kind": "human_input_request",
+        "source": NETWORK_POLICY_HUMAN_INPUT_SOURCE,
+        "request_id": request_id,
+        "tool_call_id": tool_call_id,
+        "clarification_type": "risk_confirmation",
+        "title": "Sandbox network access",
+        "question": f"A sandbox network request to {host}:{port} was blocked. Allow this sandbox to connect to {host}:{port}?",
+        "context": "Private, loopback, link-local, multicast, and cloud metadata addresses can never be approved.",
+        "input_mode": "single_choice",
+        "options": [
+            {"id": "deny", "label": "Deny", "value": "Deny network access"},
+            {"id": "allow_temporary", "label": f"Allow for {ttl_label}", "value": f"Allow network access for {ttl_label}"},
+            {"id": "allow_sandbox", "label": "Allow for this sandbox", "value": "Allow network access for this sandbox"},
+        ],
+    }
 
 
 class SandboxMiddlewareState(AgentState):
@@ -535,7 +608,7 @@ class SandboxMiddleware(AgentMiddleware[SandboxMiddlewareState]):
         if provider.sandbox_network_mode() != "allowlist":
             return
         if not provider.decide_network_policy_request(sandbox_id, response["request_id"], decision):
-            raise SandboxRuntimeError("The sandbox network approval is stale or does not belong to this sandbox")
+            raise SandboxRuntimeError("The sandbox network decision could not be confirmed: it may be stale, may already have taken effect, or the sandbox control plane may be unavailable")
         applied.add(marker)
 
     @override
@@ -816,6 +889,10 @@ class SandboxMiddleware(AgentMiddleware[SandboxMiddlewareState]):
                 if not await provider.deny_pending_network_policy_events_async(sandbox_id):
                     logger.warning("Failed to drain sandbox network policy events for non-interactive sandbox %s", sandbox_id)
                 return result
+            if _result_asks_for_human_input(result):
+                # Keep the queued denial pending so a later poll can surface it
+                # without overwriting this clarification's card.
+                return result
             events = await provider.consume_network_policy_events_async(sandbox_id)
             return self._network_approval_result(request, result, sandbox_id, events)
 
@@ -837,8 +914,59 @@ class SandboxMiddleware(AgentMiddleware[SandboxMiddlewareState]):
             if not provider.deny_pending_network_policy_events(sandbox_id):
                 logger.warning("Failed to drain sandbox network policy events for non-interactive sandbox %s", sandbox_id)
             return result
+        if _result_asks_for_human_input(result):
+            # Keep the queued denial pending so a later poll can surface it
+            # without overwriting this clarification's card.
+            return result
         events = provider.consume_network_policy_events(sandbox_id)
         return self._network_approval_result(request, result, sandbox_id, events)
+
+    def _merge_network_approval_result(
+        self,
+        result: ToolMessage | Command,
+        sandbox_id: str,
+        *,
+        request_id: str,
+        host: str,
+        port: int,
+        tool_call_id: str,
+        ttl_label: str,
+    ) -> Command | None:
+        """Keep the tool result and attach the approval card to the same message.
+
+        A second ``ToolMessage`` for one tool call would duplicate the
+        ``tool_call_id`` that model providers require to be unique, so the card
+        rides on the tool's own message. That message keeps its id, name, status
+        and artifact; only its content gains a note and its artifact gains the
+        ``human_input`` request.
+        """
+        target = _single_tool_message(result)
+        if target is None:
+            return None
+        note = (
+            f"A separate sandbox network request to {host}:{port} was blocked and is waiting for the user to decide whether this destination should be available; "
+            "it may have come from this command or an earlier one. If the tool result above succeeded, do not repeat it. "
+            "Retry the blocked command after the decision if appropriate."
+        )
+        if isinstance(target.artifact, Mapping):
+            artifact = dict(target.artifact)
+        elif target.artifact is not None:
+            artifact = {"tool_result_artifact": target.artifact}
+        else:
+            artifact = {}
+        artifact["human_input"] = _network_approval_payload(
+            request_id,
+            host,
+            port,
+            str(target.tool_call_id or tool_call_id),
+            ttl_label,
+        )
+        merged = target.model_copy(update={"content": _append_network_note(target.content, note), "artifact": artifact})
+        update: dict = {"messages": [merged], "sandbox": {"sandbox_id": sandbox_id}}
+        if isinstance(result, Command) and isinstance(result.update, dict):
+            update = {**result.update, "messages": [merged]}
+            update.setdefault("sandbox", {"sandbox_id": sandbox_id})
+        return Command(update=update, goto=END)
 
     def _network_approval_result(
         self,
@@ -860,30 +988,25 @@ class SandboxMiddleware(AgentMiddleware[SandboxMiddlewareState]):
         tool_name = str(request.tool_call.get("name") or "sandbox")
         ttl_seconds = get_sandbox_provider().sandbox_network_temporary_grant_ttl()
         ttl_label = f"{ttl_seconds // 60} minutes" if ttl_seconds % 60 == 0 else f"{ttl_seconds} seconds"
+        merged = self._merge_network_approval_result(
+            result,
+            sandbox_id,
+            request_id=request_id,
+            host=host,
+            port=port,
+            tool_call_id=tool_call_id,
+            ttl_label=ttl_label,
+        )
+        if merged is not None:
+            return merged
+        # A result that carries several messages cannot host the card without
+        # duplicating a tool_call_id, so fall back to the card-only shape.
         message = ToolMessage(
             id=f"sandbox-network:{request_id}",
-            content=(f"Sandbox network policy blocked {host}:{port}. The command was not retried. Choose whether this destination should be available, then ask the agent to retry if appropriate."),
+            content=(f"Sandbox network policy blocked {host}:{port}, so the command was not retried. Decide whether this destination should be available, then ask the agent to retry if appropriate."),
             tool_call_id=tool_call_id,
             name=tool_name,
-            artifact={
-                "human_input": {
-                    "version": 1,
-                    "kind": "human_input_request",
-                    "source": NETWORK_POLICY_HUMAN_INPUT_SOURCE,
-                    "request_id": request_id,
-                    "tool_call_id": tool_call_id,
-                    "clarification_type": "risk_confirmation",
-                    "title": "Sandbox network access",
-                    "question": f"Allow this sandbox to connect to {host}:{port}?",
-                    "context": "Private, loopback, link-local, multicast, and cloud metadata addresses can never be approved.",
-                    "input_mode": "single_choice",
-                    "options": [
-                        {"id": "deny", "label": "Deny", "value": "Deny network access"},
-                        {"id": "allow_temporary", "label": f"Allow for {ttl_label}", "value": f"Allow network access for {ttl_label}"},
-                        {"id": "allow_sandbox", "label": "Allow for this sandbox", "value": "Allow network access for this sandbox"},
-                    ],
-                }
-            },
+            artifact={"human_input": _network_approval_payload(request_id, host, port, tool_call_id, ttl_label)},
         )
         update: dict = {"messages": [message], "sandbox": {"sandbox_id": sandbox_id}}
         if isinstance(result, Command) and isinstance(result.update, dict):

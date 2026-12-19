@@ -118,7 +118,7 @@ def _display_filename(filename: str) -> str:
 def _extract_text_from_rich_text(rich_text_list: list) -> str:
     parts: list[str] = []
     for item in rich_text_list:
-        if isinstance(item, dict) and "text" in item:
+        if isinstance(item, dict) and isinstance(item.get("text"), str):
             parts.append(item["text"])
     return " ".join(parts)
 

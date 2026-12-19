@@ -40,7 +40,7 @@ from deerflow.uploads.manager import (
     upload_virtual_path,
     validate_path_traversal,
 )
-from deerflow.utils.file_conversion import CONVERTIBLE_EXTENSIONS, convert_file_to_markdown
+from deerflow.utils.file_conversion import CONVERTIBLE_EXTENSIONS, convert_file_to_markdown, is_convertible_suffix
 from deerflow.utils.file_io import run_file_io
 from deerflow.utils.thread_id import ThreadId
 
@@ -61,6 +61,7 @@ __all__ = [
     "convert_file_to_markdown",
     "ensure_uploads_dir",
     "get_sandbox_provider",
+    "is_convertible_suffix",
     "normalize_filename",
     "router",
     "try_acquire_sandbox_for_request",
