@@ -201,6 +201,13 @@ class MemoryRunStore(RunStore):
             return None
         return run
 
+    async def find_idempotent_run(self, idempotency_key: str, *, thread_id: str, user_id: str | None) -> dict[str, Any] | None:
+        for run_id in self._runs_by_idempotency_key.get(idempotency_key, ()):
+            row = self._runs.get(run_id)
+            if row is not None and row.get("idempotency_key") == idempotency_key and row["thread_id"] == thread_id and row.get("user_id") == user_id:
+                return copy.deepcopy(row)
+        return None
+
     async def list_changed(
         self,
         *,

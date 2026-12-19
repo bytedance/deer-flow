@@ -1081,8 +1081,11 @@ class TestRunRepository:
         await _cleanup()
 
     @pytest.mark.anyio
-    async def test_peer_idempotent_reuse_releases_thread_after_owner_completes(self, tmp_path):
-        repo = await _make_repo(tmp_path)
+    @pytest.mark.parametrize("kind", ["sqlite", "memory"])
+    async def test_peer_idempotent_reuse_releases_thread_after_owner_completes(self, tmp_path, kind):
+        from deerflow.runtime.runs.store.memory import MemoryRunStore
+
+        repo = await _make_repo(tmp_path) if kind == "sqlite" else MemoryRunStore()
         owner = RunManager(store=repo, worker_id="worker-a")
         peer = RunManager(store=repo, worker_id="worker-b")
         first = await owner.create_or_reject("thread-T", user_id="user-1", idempotency_key="mcp-task:task-1:1:0")
@@ -1091,20 +1094,25 @@ class TestRunRepository:
         await owner.set_status(first.run_id, RunStatus.success)
         await owner.cleanup(first.run_id, delay=0)
 
-        # Keyed retries resolve through the terminal row's idempotency conflict,
-        # on the peer and on the owner after its local record is cleaned up.
-        # They run before the follow-up: a key retry does not win over a
-        # different run already active on the same worker.
-        for manager in (peer, owner):
+        async def check_replay(manager):
             retried = await manager.create_or_reject("thread-T", user_id="user-1", idempotency_key="mcp-task:task-1:1:0")
             assert retried.run_id == first.run_id
             assert retried.store_only is True
             assert retried.idempotency_reused is True
             assert retried.status == RunStatus.success
-        follow_up = await peer.create_or_reject("thread-T", user_id="user-1")
 
+        await check_replay(peer)
+        await check_replay(owner)
+        follow_up = await peer.create_or_reject("thread-T", user_id="user-1")
         assert follow_up.run_id != first.run_id
-        await _cleanup()
+        # The peer sees the follow-up locally, the owner only in the store.
+        await check_replay(peer)
+        await check_replay(owner)
+        with pytest.raises(ConflictError, match="already has an active run"):
+            await peer.create_or_reject("thread-T", user_id="user-1", idempotency_key="new-key")
+        assert [row["run_id"] for row in await repo.list_inflight()] == [follow_up.run_id]
+        if kind == "sqlite":
+            await _cleanup()
 
     @pytest.mark.anyio
     @pytest.mark.parametrize("admit", ["create", "create_or_reject"])

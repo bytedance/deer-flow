@@ -246,6 +246,13 @@ class RunStore(abc.ABC):
     ) -> dict[str, Any] | None:
         pass
 
+    async def find_idempotent_run(self, idempotency_key: str, *, thread_id: str, user_id: str | None) -> dict[str, Any] | None:
+        """Look up a retry without admitting new work on a busy thread.
+
+        Stores without a read-only lookup keep rejecting local conflicts.
+        """
+        return None
+
     @abc.abstractmethod
     async def list_by_thread(
         self,
