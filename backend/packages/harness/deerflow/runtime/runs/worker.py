@@ -46,7 +46,7 @@ from deerflow.agents.interaction_policy import RunInteractionPolicy, resolve_run
 from deerflow.agents.middlewares.input_sanitization_middleware import neutralize_untrusted_tags
 from deerflow.config.app_config import AppConfig, get_app_config
 from deerflow.config.database_config import CheckpointChannelMode
-from deerflow.constants import CONVERSATION_READER_CONTEXT_KEY, DELIVERY_PRESENTATION_TOOL_NAMES, TOOL_RESULTS_DIRNAME
+from deerflow.constants import CONVERSATION_READER_CONTEXT_KEY, DELIVERY_PRESENTATION_TOOL_NAMES, RECURSION_LIMIT_EXPLICIT_CONFIG_KEY, TOOL_RESULTS_DIRNAME
 from deerflow.knowledge_scope import KNOWLEDGE_SCOPE_RUNTIME_KEY, execution_scope
 from deerflow.mcp_scope import (
     THREAD_INCARNATION_CONTEXT_KEY,
@@ -1233,6 +1233,11 @@ async def run_agent(
     runtime_ctx: dict[str, Any] | None = None
     runtime: Any | None = None
     agent: Any | None = None
+    # Whether this run's budget was explicitly supplied by the caller. The
+    # Gateway records this at admission; direct callers that omit the marker
+    # keep their configured value authoritative when they set one. Popped so
+    # the internal key never reaches LangGraph.
+    recursion_limit_explicit = bool(config.pop(RECURSION_LIMIT_EXPLICIT_CONFIG_KEY, "recursion_limit" in config))
     runnable_configs: list[dict[str, Any]] = [config]
     goal_evaluator_model: Any | None = None
     delivery_content: dict[str, Any] | None = None
@@ -1669,6 +1674,13 @@ async def run_agent(
             evidence = project_assembly_evidence(agent_result.descriptor, thread_id=thread_id, run_id=run_id)
             if evidence is not None:
                 await run_manager.record_assembly_evidence(run_id, evidence)
+            # ``lead_agent.max_turns`` is the default Lead Agent budget: the
+            # assembly resolved it against the middleware chain it actually
+            # built. A valid explicit request recursion_limit keeps precedence
+            # as a raw super-step override.
+            if not recursion_limit_explicit and agent_result.recursion_limit is not None:
+                config["recursion_limit"] = agent_result.recursion_limit
+                initial_runnable_config["recursion_limit"] = agent_result.recursion_limit
 
         # Assembly resolves request, agent, and authorization fallbacks. Trace the
         # model that will run, rather than the model name originally requested.

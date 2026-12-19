@@ -280,6 +280,66 @@ class TestLeadAgentAssembly:
         assert assembly.graph["system_prompt"] == "allowed_subagents=['general-purpose']"
         assert assembly.descriptor.base_prompt_hash == canonical_hash(assembly.graph["system_prompt"])
 
+    def test_assembly_resolves_the_turn_budget_from_the_assembled_chain(self, monkeypatch):
+        from deerflow.agents.lead_agent.agent import assemble_lead_agent
+        from deerflow.subagents.turn_budget import resolve_recursion_limit
+
+        app_config = self._isolate_from_the_ambient_config(monkeypatch)
+        assembly = assemble_lead_agent({"configurable": {"thread_id": "t-budget"}})
+        assembled_middlewares = assembly.graph["middleware"]
+
+        expected = resolve_recursion_limit(app_config.lead_agent.max_turns, assembled_middlewares)
+        assert assembly.recursion_limit == expected
+        assert expected > app_config.lead_agent.max_turns, "the chain must cost more super-steps than turns"
+
+    def test_assembly_counts_a_custom_middleware_in_the_turn_budget(self, monkeypatch):
+        from langchain.agents.middleware import AgentMiddleware
+
+        from deerflow.agents.lead_agent import agent as lead_agent_module
+        from deerflow.agents.lead_agent.agent import assemble_lead_agent
+
+        app_config = self._isolate_from_the_ambient_config(monkeypatch)
+        original_build = lead_agent_module.build_middlewares
+
+        class CustomHookMiddleware(AgentMiddleware):
+            def before_model(self, state, runtime):
+                return None
+
+        custom = CustomHookMiddleware()
+
+        def build_with_custom(*args, **kwargs):
+            return [*original_build(*args, **kwargs), custom]
+
+        baseline = assemble_lead_agent({"configurable": {"thread_id": "t-budget-base"}}).recursion_limit
+        monkeypatch.setattr(lead_agent_module, "build_middlewares", build_with_custom)
+        assembly = assemble_lead_agent({"configurable": {"thread_id": "t-budget-custom"}})
+
+        assert custom in assembly.graph["middleware"]
+        assert assembly.recursion_limit == baseline + app_config.lead_agent.max_turns
+
+    def test_assembly_disables_the_turn_budget_when_max_turns_is_null(self, monkeypatch):
+        from deerflow.agents.lead_agent.agent import assemble_lead_agent
+        from deerflow.config.lead_agent_config import LeadAgentConfig
+
+        app_config = self._isolate_from_the_ambient_config(monkeypatch)
+        app_config.lead_agent = LeadAgentConfig(max_turns=None)
+
+        assembly = assemble_lead_agent({"configurable": {"thread_id": "t-budget-null"}})
+
+        assert assembly.recursion_limit is None
+
+    def test_assembly_warns_but_honors_a_budget_above_the_raw_ceiling(self, monkeypatch, caplog):
+        from deerflow.agents.lead_agent.agent import assemble_lead_agent
+
+        app_config = self._isolate_from_the_ambient_config(monkeypatch)
+        app_config.max_recursion_limit = 10
+
+        with caplog.at_level("WARNING", logger="deerflow.agents.lead_agent.agent"):
+            assembly = assemble_lead_agent({"configurable": {"thread_id": "t-budget-ceiling"}})
+
+        assert assembly.recursion_limit is not None and assembly.recursion_limit > app_config.max_recursion_limit
+        assert "above max_recursion_limit=10" in caplog.text
+
     def test_descriptor_subagent_policy_respects_custom_agent_allowed_subagents(self, monkeypatch):
         """Fixes #5205: custom agent assembly descriptor must restrict its
         subagents policy allowlist and runtime limits to allowed_subagents."""
