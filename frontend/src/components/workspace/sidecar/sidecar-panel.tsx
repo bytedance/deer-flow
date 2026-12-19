@@ -89,6 +89,7 @@ import {
   useThreadStream,
   type ThreadStreamOptions,
 } from "@/core/threads/hooks";
+import { isStreamErrorShown } from "@/core/threads/stream-error";
 import {
   formatUploadSize,
   useUploadLimits,
@@ -527,9 +528,11 @@ export function SidecarPanel({ className }: { className?: string }) {
           onSent,
         );
       } catch (error) {
-        toast.error(
-          error instanceof Error ? error.message : t.sidecar.sendFailed,
-        );
+        if (!isStreamErrorShown(error)) {
+          toast.error(
+            error instanceof Error ? error.message : t.sidecar.sendFailed,
+          );
+        }
         // Reject so PromptInput keeps the draft and attachments for a retry.
         throw error;
       }

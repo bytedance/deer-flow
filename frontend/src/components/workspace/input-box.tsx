@@ -1787,9 +1787,10 @@ export function InputBox({
         ...(referenceIds.length
           ? { conversationReferences: referenceIds }
           : {}),
-        // Clear one-time state only once the send is genuinely dispatched.
-        // `onSent` never fires for a dropped send or a failed attachment
-        // upload, so a retry keeps its quotes, references and staged files.
+        // Clear one-time state only once the Gateway accepted the run.
+        // `onSent` never fires for a dropped send, a failed attachment upload,
+        // or a rejected run request, so a retry keeps its quotes, references
+        // and staged files.
         onSent: () => {
           if (composerLifetimeRef.current !== sendingLifetime) {
             // The upload finished after the composer moved to another
@@ -1828,6 +1829,18 @@ export function InputBox({
       };
       const submit = () => onSubmit?.(message, submitOptions);
 
+      // A send whose run request never started rejects here. PromptInput keeps
+      // the text, and flushing the same draft keeps it across a reload too; a
+      // successful send retires the draft through `onSent` at run acceptance.
+      const submitAndRetainDraft = async () => {
+        try {
+          return await submit();
+        } catch (error) {
+          flushLatestDraft(draftKey);
+          throw error;
+        }
+      };
+
       // Guard against submitting before the initial model auto-selection
       // effect has flushed thread settings to storage/state.
       if (
@@ -1845,18 +1858,19 @@ export function InputBox({
         );
         return new Promise<void>((resolve, reject) => {
           setTimeout(() => {
-            Promise.resolve(submit()).then(resolve).catch(reject);
+            Promise.resolve(submitAndRetainDraft()).then(resolve).catch(reject);
           }, 0);
         });
       }
 
-      return submit();
+      return submitAndRetainDraft();
     },
     [
       context,
       textInput.value,
       conversationReferences,
       draftKey,
+      flushLatestDraft,
       managedWorkerMode,
       attachmentUploads,
       invalidateDraftSaveTimer,

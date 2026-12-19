@@ -15,6 +15,7 @@ import { toast } from "sonner";
 import {
   PromptInput,
   PromptInputFooter,
+  PromptInputProvider,
   PromptInputSubmit,
   PromptInputTextarea,
 } from "@/components/ai-elements/prompt-input";
@@ -45,6 +46,7 @@ import {
 } from "@/core/messages/human-input";
 import { safeLocalStorage } from "@/core/settings/local";
 import { getToolResultStatus, useThreadStream } from "@/core/threads/hooks";
+import { isStreamErrorShown } from "@/core/threads/stream-error";
 import { uuid } from "@/core/utils/uuid";
 import { isIMEComposing } from "@/lib/ime";
 import { cn } from "@/lib/utils";
@@ -203,14 +205,19 @@ export default function NewAgentPage() {
 
     setAgentName(trimmed);
     setStep("chat");
-    await sendMessage(
-      threadId,
-      {
-        text: t.agents.nameStepBootstrapMessage.replace("{name}", trimmed),
-        files: [],
-      },
-      { agent_name: trimmed },
-    );
+    try {
+      await sendMessage(
+        threadId,
+        {
+          text: t.agents.nameStepBootstrapMessage.replace("{name}", trimmed),
+          files: [],
+        },
+        { agent_name: trimmed },
+      );
+    } catch {
+      // The bootstrap turn never started; the stream error was already shown.
+      // The page stays on the chat step so the user can retry from the composer.
+    }
   }, [
     nameInput,
     sendMessage,
@@ -302,7 +309,9 @@ export default function NewAgentPage() {
       }
       saveAttempt.current += 1;
       setSetupAgentStatus("idle");
-      toast.error(error instanceof Error ? error.message : String(error));
+      if (!isStreamErrorShown(error)) {
+        toast.error(error instanceof Error ? error.message : String(error));
+      }
     }
   }, [
     agent,
@@ -458,19 +467,24 @@ export default function NewAgentPage() {
                     </div>
                   </div>
                 ) : (
-                  <PromptInput
-                    disabled={thread.isLoading}
-                    onSubmit={({ text }) => void handleChatSubmit(text)}
-                  >
-                    <PromptInputTextarea
-                      autoFocus
-                      placeholder={t.agents.createPageSubtitle}
+                  // Provider-backed text: a rejected setup message keeps its
+                  // text in the composer for a retry (an uncontrolled textarea
+                  // resets as soon as the form submits, before the send fails).
+                  <PromptInputProvider>
+                    <PromptInput
                       disabled={thread.isLoading}
-                    />
-                    <PromptInputFooter className="justify-end">
-                      <PromptInputSubmit disabled={thread.isLoading} />
-                    </PromptInputFooter>
-                  </PromptInput>
+                      onSubmit={({ text }) => handleChatSubmit(text)}
+                    >
+                      <PromptInputTextarea
+                        autoFocus
+                        placeholder={t.agents.createPageSubtitle}
+                        disabled={thread.isLoading}
+                      />
+                      <PromptInputFooter className="justify-end">
+                        <PromptInputSubmit disabled={thread.isLoading} />
+                      </PromptInputFooter>
+                    </PromptInput>
+                  </PromptInputProvider>
                 )}
               </div>
             </div>

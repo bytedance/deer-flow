@@ -186,7 +186,9 @@ test.describe("Scroll on send", () => {
       await textarea.fill(SENT_TEXT);
       await textarea.press("Enter");
 
-      const sentMessage = page.getByText(SENT_TEXT, { exact: true });
+      const sentMessage = page
+        .getByTestId("main-message-list")
+        .getByText(SENT_TEXT, { exact: true });
       await expect(sentMessage).toBeVisible({ timeout: 15_000 });
 
       // The user's message now sits at the top of the viewport (the group
@@ -291,7 +293,9 @@ test.describe("Scroll on send", () => {
       await textarea.fill(SENT_TEXT);
       await textarea.press("Enter");
 
-      const sentMessage = page.getByText(SENT_TEXT, { exact: true });
+      const sentMessage = page
+        .getByTestId("main-message-list")
+        .getByText(SENT_TEXT, { exact: true });
       const runActivity = page.getByTestId("run-activity");
       await expect(sentMessage).toBeVisible({ timeout: 15_000 });
       await expect(runActivity).toBeVisible({ timeout: 15_000 });
@@ -361,7 +365,9 @@ test.describe("Scroll on send", () => {
       await textarea.fill(SENT_TEXT);
       await textarea.press("Enter");
 
-      const sentMessage = page.getByText(SENT_TEXT, { exact: true });
+      const sentMessage = page
+        .getByTestId("main-message-list")
+        .getByText(SENT_TEXT, { exact: true });
       const runActivity = page.getByTestId("run-activity");
       await expect(sentMessage).toBeVisible({ timeout: 15_000 });
       await expect(runActivity).toBeVisible({ timeout: 15_000 });
@@ -436,7 +442,9 @@ test.describe("Scroll on send", () => {
       await textarea.fill(SENT_TEXT);
       await textarea.press("Enter");
 
-      const sentMessage = page.getByText(SENT_TEXT, { exact: true });
+      const sentMessage = page
+        .getByTestId("main-message-list")
+        .getByText(SENT_TEXT, { exact: true });
       await expect(sentMessage).toBeVisible({ timeout: 15_000 });
       const scrollerHandle = await scroller.elementHandle();
       const sentTopInViewport = () =>
