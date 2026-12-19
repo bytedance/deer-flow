@@ -183,7 +183,10 @@ class DeerMem(MemoryManager):
         ``model_post_init`` (shared with direct construction).
         """
         config_dict = dict(backend_config or {})
-        for key in ("memory_enabled", "should_keep_hidden_message", "trace_context_manager", "extraction_callback", "judge", "project_memory", "merge_queue_messages"):
+        # A backend override can opt out, but must never re-enable a disabled host.
+        if host_hooks.get("memory_enabled") is False:
+            config_dict["memory_enabled"] = False
+        for key in ("should_keep_hidden_message", "trace_context_manager", "extraction_callback", "judge", "project_memory", "merge_queue_messages"):
             if key not in config_dict and key in host_hooks:
                 config_dict[key] = host_hooks[key]
         if "host_llm" not in config_dict:
