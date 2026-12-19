@@ -59,7 +59,7 @@ async def test_install_skill_archive_does_not_block_event_loop(tmp_path: Path, m
     archive = tmp_path / "loop-skill.skill"
     await asyncio.to_thread(_build_archive, archive)
 
-    async def _allow_scan(content: str, *, executable: bool = False, location: str = "SKILL.md", app_config=None, static_findings=None):
+    async def _allow_scan(content: str, *, executable: bool = False, location: str = "SKILL.md", app_config=None, static_findings=None, model_review_deadline=None):
         return SimpleNamespace(decision="allow", reason="anchor stub")
 
     # External dependency boundary only: the security scanner is an LLM call.
@@ -82,9 +82,9 @@ async def test_install_skill_archive_does_not_block_event_loop(tmp_path: Path, m
 async def test_user_scoped_install_skill_archive_does_not_block_event_loop(tmp_path: Path, monkeypatch) -> None:
     """The override the install route actually awaits must offload its own setup too.
 
-    ``UserScopedSkillStorage.ainstall_skill_from_archive`` re-implements the
-    pipeline with a per-user custom root and creates that root inside the
-    coroutine, so the host-scoped anchor above cannot catch a regression there.
+    ``UserScopedSkillStorage.ainstall_skill_from_archive`` creates the
+    per-user custom root before using the shared pipeline. The host-scoped
+    anchor above does not exercise that setup.
     """
     from deerflow.config import paths as paths_mod
     from deerflow.skills.storage.user_scoped_skill_storage import UserScopedSkillStorage
@@ -93,7 +93,7 @@ async def test_user_scoped_install_skill_archive_does_not_block_event_loop(tmp_p
     await asyncio.to_thread(_build_archive, archive)
     reviewed = []
 
-    async def _allow_scan(content: str, *, executable: bool = False, location: str = "SKILL.md", app_config=None, static_findings=None):
+    async def _allow_scan(content: str, *, executable: bool = False, location: str = "SKILL.md", app_config=None, static_findings=None, model_review_deadline=None):
         reviewed.append((location, executable, content))
         return SimpleNamespace(decision="allow", reason="anchor stub")
 

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import os
@@ -12,6 +13,7 @@ from typing import Any
 from deerflow.config import get_app_config
 from deerflow.config.app_config import AppConfig
 from deerflow.models import create_chat_model
+from deerflow.models.factory import ainvoke_chat_model_before_deadline
 from deerflow.runtime.user_context import get_effective_user_id
 from deerflow.skills.types import SKILL_MD_FILE
 from deerflow.tracing import inject_langfuse_metadata
@@ -103,6 +105,7 @@ async def scan_skill_content(
     static_findings: list[dict[str, Any]] | None = None,
     attach_tracing: bool = True,
     redact_diagnostics: bool = False,
+    model_review_deadline: float | None = None,
 ) -> ScanResult:
     """Screen skill content before it is written to disk.
 
@@ -114,6 +117,9 @@ async def scan_skill_content(
     caller's to set — the in-graph choke point is ``_scan_or_raise`` in
     ``tools/skill_manage_tool.py``. Standalone callers (Gateway skill routes,
     ``skills/installer.py``) have no root to inherit from and keep the default.
+
+    Archive callers pass an absolute event-loop deadline. Provider timeouts use
+    the remaining budget after request admission.
     """
     rubric = (
         "You are a security reviewer for AI agent skills. "
@@ -135,7 +141,10 @@ async def scan_skill_content(
             config = await run_assembly(get_app_config)
         model_name = config.skill_evolution.moderation_model_name
         model_kwargs = {"thinking_enabled": False, "app_config": config, "attach_tracing": attach_tracing}
-        model = await run_assembly(create_chat_model, name=model_name, **model_kwargs) if model_name else await run_assembly(create_chat_model, **model_kwargs)
+        if model_name:
+            model_kwargs["name"] = model_name
+        if model_review_deadline is None:
+            model = await run_assembly(create_chat_model, **model_kwargs)
         invoke_config: dict[str, Any] = {"run_name": "security_agent"}
         if attach_tracing:
             # Standalone callers own the trace root, so they must inject their own
@@ -155,13 +164,21 @@ async def scan_skill_content(
                 model_name=model_name,
                 environment=os.environ.get("DEER_FLOW_ENV") or os.environ.get("ENVIRONMENT"),
             )
-        response = await model.ainvoke(
-            [
-                {"role": "system", "content": rubric},
-                {"role": "user", "content": prompt},
-            ],
-            config=invoke_config,
-        )
+        messages = [
+            {"role": "system", "content": rubric},
+            {"role": "user", "content": prompt},
+        ]
+        if model_review_deadline is None:
+            response = await model.ainvoke(messages, config=invoke_config)
+        else:
+            response = await ainvoke_chat_model_before_deadline(
+                messages,
+                name=model_name or None,
+                app_config=config,
+                attach_tracing=attach_tracing,
+                config=invoke_config,
+                deadline=model_review_deadline,
+            )
         model_responded = True
         raw = extract_response_text(getattr(response, "content", ""))
         parsed = _extract_json_object(raw)
@@ -174,6 +191,8 @@ async def scan_skill_content(
         else:
             logger.warning("Security scan produced unparseable output: %s", raw[:200])
     except Exception:
+        if model_review_deadline is not None and asyncio.get_running_loop().time() >= model_review_deadline:
+            raise TimeoutError from None
         logger.warning("Skill security scan model call failed; applying configured fail-closed/fail-open policy", exc_info=not redact_diagnostics)
 
     if model_responded:
