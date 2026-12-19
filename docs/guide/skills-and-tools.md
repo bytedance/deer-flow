@@ -394,7 +394,12 @@ the CLI reports the missing key on stderr and exits with status 1.
 Run the skill's script in an isolated sandbox such as
 Docker/AIO, the Kubernetes provisioner, E2B, or veFaaS, and pass the variables
 through `sandbox.environment`. Sandbox commands do not inherit API keys from
-the Gateway process.
+the Gateway process. They also drop an inherited variable whose value is a URL
+with a password in it, such as `PIP_INDEX_URL=https://user:token@host/simple`
+or `HTTPS_PROXY=http://user:pass@proxy:3128`; declare such a variable in the
+skill's `required-secrets` or set it in `sandbox.environment` to pass it
+through. A token given as the username alone (`https://token@host/simple`)
+has no password and is still inherited.
 
 The local provider applies the skill view through its workspace file tools.
 Script-based skills require an isolated sandbox provider on Windows as well.
