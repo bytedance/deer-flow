@@ -184,7 +184,10 @@ become available in the next batch, when rejected additions can be retried.
 
 ## Evidence-based agent decisions
 
-Tool-result and model-error policies use producer metadata, native exit status, actual exception types and structured HTTP/provider fields. Page titles, quoted errors and words such as “timeout” or “no results” do not establish a failure category or permanent tool unavailability. Browserless passes the target HTTP status in the tool artifact; providers without that evidence preserve page text without guessing from it. Repeated-call and resource budgets still apply.
+Tool-result and model-error policies use producer metadata, native exit status, actual exception types and structured HTTP/provider fields. Page titles, quoted errors and words such as “timeout” or “no results” do not establish a failure category or permanent tool unavailability. Providers without HTTP status evidence preserve page text without guessing from it. Repeated-call and resource budgets still apply.
+
+Browserless `web_fetch` reports the target page's HTTP status after a successful render. If Browserless itself returns a 4xx or 5xx response, `web_fetch` and `web_capture` report that provider status in the tool artifact.
+
 File reads report actual failures and truncation at the producer; producer-stamped successful reads preserve document examples, including text beginning with `Error:`.
 When `view_image` encounters a missing image or a filesystem error during local metadata lookup, the model receives an error and artifact capture skips the path. This also covers an image that disappears during a local read. For stamped text results, the model receives a JSON object separating reported execution status from `content`, with whitespace preserved by JSON escaping. Checkpoints and tool receipts retain the original result. This exposes existing status to providers that omit message metadata; it does not validate the document's claims or guarantee the model's final answer.
 
