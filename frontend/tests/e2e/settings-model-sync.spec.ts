@@ -208,15 +208,20 @@ for (const agent of [false, true]) {
   }
 }
 
-async function openAgentChat(
+type AgentModelOptions = {
+  agentModel?: string | null;
+  hasRetiredThreadModel?: boolean;
+};
+
+async function openModelSyncChat(
   page: Page,
-  first: "agent" | "models",
+  path: string,
   {
     agentModel = "agent-model",
     hasRetiredThreadModel = false,
-  }: {
-    agentModel?: string | null;
-    hasRetiredThreadModel?: boolean;
+    catalog = "available",
+  }: AgentModelOptions & {
+    catalog?: "available" | "empty" | "unavailable";
   } = {},
 ) {
   mockLangGraphAPI(page, {
@@ -258,6 +263,8 @@ async function openAgentChat(
     // Do not let the auth-disabled fixture select a model before the account
     // is activated. The real agent page must then choose its configured model.
     await modelsReady;
+    if (catalog === "empty") return route.fulfill({ json: { models: [] } });
+    if (catalog === "unavailable") return route.fulfill({ status: 503 });
     await route.fulfill({
       json: {
         models: [
@@ -307,8 +314,7 @@ async function openAgentChat(
       });
     }
   });
-  const threadId = hasRetiredThreadModel ? MOCK_THREAD_ID : "new";
-  await page.goto(`/workspace/agents/researcher/chats/${threadId}`);
+  await page.goto(path);
   await page
     .locator("[data-sidebar='sidebar']")
     .getByRole("button", { name: /Settings and more/ })
@@ -318,6 +324,20 @@ async function openAgentChat(
     document.dispatchEvent(new Event("visibilitychange")),
   );
   await expect.poll(() => reads).toBe(1);
+  return { allowAgent, allowModels, patches, reads: () => reads };
+}
+
+async function openAgentChat(
+  page: Page,
+  first: "agent" | "models",
+  { agentModel, hasRetiredThreadModel }: AgentModelOptions = {},
+) {
+  const threadId = hasRetiredThreadModel ? MOCK_THREAD_ID : "new";
+  const { allowAgent, allowModels, patches, reads } = await openModelSyncChat(
+    page,
+    `/workspace/agents/researcher/chats/${threadId}`,
+    { agentModel, hasRetiredThreadModel },
+  );
   // Wait for the first result to render in the signed-in workspace before
   // releasing the second. A response alone can belong to the previous mount.
   if (hasRetiredThreadModel) {
@@ -367,7 +387,7 @@ async function openAgentChat(
   // Flush the local outbox cycle through a completed server read, so this also
   // catches a PATCH that would otherwise arrive just after the UI assertion.
   await page.evaluate(() => window.dispatchEvent(new Event("focus")));
-  await expect.poll(() => reads).toBe(2);
+  await expect.poll(reads).toBe(2);
   expect(patches).toEqual([]);
   return { picker, patches };
 }
@@ -425,6 +445,91 @@ test("custom agent uses the account model after a thread model retires", async (
   });
   expect(patches).toEqual([]);
 });
+
+test("custom agent ignores a regular chat's automatic model after navigation", async ({
+  page,
+}) => {
+  const { allowAgent, allowModels, patches } = await openModelSyncChat(
+    page,
+    "/workspace/chats/new",
+  );
+  allowModels();
+  await expect(
+    page.getByRole("button", { name: "First Model", exact: true }),
+  ).toBeVisible();
+  await page
+    .locator("[data-sidebar='sidebar'] a[href='/workspace/agents']")
+    .click();
+  await page.getByRole("button", { name: "Chat", exact: true }).click();
+  await page.waitForURL("**/workspace/agents/researcher/chats/new");
+  await expect(
+    page.getByRole("button", { name: "Send", exact: true }),
+  ).toBeDisabled();
+  allowAgent();
+  await expect(
+    page.getByRole("button", { name: "Agent Model", exact: true }),
+  ).toBeVisible();
+  await page.getByPlaceholder(/how can i assist you/i).fill("Check this task");
+  expect(await submitAndReadContext(page)).toMatchObject({
+    agent_name: "researcher",
+    model_name: "agent-model",
+  });
+  expect(patches).toEqual([]);
+});
+
+for (const catalog of ["empty", "unavailable"] as const) {
+  test(`custom agent keeps the draft when the model catalog is ${catalog}`, async ({
+    page,
+  }) => {
+    const runs: unknown[] = [];
+    page.on("request", (request) => {
+      if (
+        request.method() === "POST" &&
+        request.url().endsWith("/runs/stream")
+      ) {
+        runs.push(request.postDataJSON());
+      }
+    });
+    const { allowModels, allowAgent, reads } = await openModelSyncChat(
+      page,
+      `/workspace/agents/researcher/chats/${MOCK_THREAD_ID}`,
+      { hasRetiredThreadModel: true, catalog },
+    );
+    const response = page.waitForResponse("**/api/models");
+    allowModels();
+    await response;
+    allowAgent();
+    if (catalog === "unavailable") {
+      // The banner appears only after the model query exhausts its retry.
+      await expect(page.getByText(/Models couldn't be loaded/)).toBeVisible();
+    }
+    const input = page.getByPlaceholder(/how can i assist you/i);
+    await input.fill("Keep this draft");
+    await input.press("Enter");
+    await page.evaluate(() => window.dispatchEvent(new Event("focus")));
+    await expect.poll(reads).toBe(2);
+    expect(runs).toEqual([]);
+    await expect(input).toHaveValue("Keep this draft");
+    await expect(
+      page.getByRole("button", { name: "Send", exact: true }),
+    ).toBeDisabled();
+    if (catalog === "unavailable") {
+      await page.route("**/api/models", (route) =>
+        route.fulfill({
+          json: {
+            models: [{ name: "account-model", display_name: "Account Model" }],
+          },
+        }),
+      );
+      await page.getByRole("button", { name: "Retry", exact: true }).click();
+      await expect(input).toHaveValue("Keep this draft");
+      expect(await submitAndReadContext(page)).toMatchObject({
+        model_name: "account-model",
+      });
+      expect(runs).toHaveLength(1);
+    }
+  });
+}
 
 test("automatic model fallback cannot overwrite a slowly loaded account preference", async ({
   page,

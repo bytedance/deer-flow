@@ -112,6 +112,7 @@ import {
 import {
   getAccountModelSnapshot,
   getThreadEffortOverride,
+  getThreadModelSnapshot,
   reconcileThreadEffort,
   subscribe,
 } from "@/core/settings/store";
@@ -508,7 +509,7 @@ export function InputBox({
   const mentionInFlight = useRef(false);
   const dismissedMention = useRef<string | null>(null);
   const [modelDialogOpen, setModelDialogOpen] = useState(false);
-  const { models, isLoading: modelsLoading } = useModels();
+  const { models } = useModels();
   const { user } = useAuth();
   const { thread, isMock } = useThread();
   const { attachments, textInput } = usePromptInputController();
@@ -930,15 +931,23 @@ export function InputBox({
     () => undefined,
   );
   const isCustomAgentChat = Boolean(draftAgentName);
+  // The shared context can contain another chat's automatic fallback. Only
+  // saved thread and account choices take precedence over an agent's default.
+  const threadModelName = useSyncExternalStore(
+    subscribe,
+    () => (isCustomAgentChat ? getThreadModelSnapshot(threadId) : undefined),
+    () => undefined,
+  );
   const accountModelName = useSyncExternalStore(
     subscribe,
     getAccountModelSnapshot,
     () => undefined,
   );
-  // The agent query supplies both skills and the default model. Wait for it
-  // before committing a fallback when neither saved choice is available.
+  const preferredModelName = isCustomAgentChat
+    ? threadModelName
+    : context.model_name;
   const selectedModel = useMemo(() => {
-    const current = models.find((model) => model.name === context.model_name);
+    const current = models.find((model) => model.name === preferredModelName);
     if (current) return current;
     const account = isCustomAgentChat
       ? models.find((model) => model.name === accountModelName)
@@ -947,17 +956,14 @@ export function InputBox({
     return models.find((model) => model.name === defaultModelName) ?? models[0];
   }, [
     models,
-    context.model_name,
+    preferredModelName,
     isCustomAgentChat,
     accountModelName,
     agentSkillsLoading,
     defaultModelName,
   ]);
-  const waitingForAgentModel =
-    !managedWorkerMode &&
-    !selectedModel &&
-    (agentSkillsLoading ||
-      ((isCustomAgentChat || !!defaultModelName) && modelsLoading));
+  const agentModelUnavailable =
+    !managedWorkerMode && isCustomAgentChat && !selectedModel;
 
   useEffect(() => {
     if (managedWorkerMode || !selectedModel) return;
@@ -2010,9 +2016,9 @@ export function InputBox({
         toast.info(t.inputBox.startTurnUnavailable);
         return Promise.reject(new Error("runs-create-denied"));
       }
-      if (startsRun && waitingForAgentModel) {
+      if (startsRun && agentModelUnavailable) {
         // Enter can submit the form directly. Reject to preserve the draft.
-        return Promise.reject(new Error("Agent model is loading"));
+        return Promise.reject(new Error("Agent model unavailable"));
       }
       if (startsRun && unfinishedSuggestion) {
         rejectUnfinishedSuggestion(draftText);
@@ -2106,7 +2112,7 @@ export function InputBox({
       rejectUnfinishedSuggestion,
       voiceListening,
       canCreateRuns,
-      waitingForAgentModel,
+      agentModelUnavailable,
       canSendBusyInput,
       onBusySubmit,
       runInputMode,
@@ -4215,7 +4221,7 @@ export function InputBox({
                   >
                     <div className="flex min-w-0 flex-col text-left">
                       <span className="flex-1 truncate text-left text-xs font-normal">
-                        {waitingForAgentModel
+                        {agentModelUnavailable
                           ? t.modelPicker.title
                           : selectedModel?.display_name}
                       </span>
@@ -4323,7 +4329,7 @@ export function InputBox({
                 stopDenied ||
                 sendDenied ||
                 (status !== "streaming" &&
-                  (waitingForAgentModel || conversationReferencesUnavailable))
+                  (agentModelUnavailable || conversationReferencesUnavailable))
               }
               variant="outline"
               status={status}

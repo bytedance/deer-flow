@@ -183,8 +183,10 @@ are shown explicitly so they can be replaced with Inherit or a supported value.
 In a custom Agent chat, the composer waits for the model catalog before
 starting a run. It uses an available conversation model first, then the saved
 account model. Otherwise it waits for the Agent's configuration and uses its
-model if available, or the first available model. Automatic choices leave
-account preferences unchanged.
+model if available, or the first available model. An automatic fallback from
+another chat does not override the Agent's default or change account preferences.
+If the catalog is empty or fails to load, the composer keeps your draft and
+disables sending until a model is available.
 
 In web chats, an Agent's thinking and effort settings take precedence over the
 mode preset. A dispatch-only Agent can turn thinking off and still delegate in
