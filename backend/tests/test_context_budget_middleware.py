@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+from functools import partial
 from types import SimpleNamespace
 
 import pytest
@@ -460,6 +461,90 @@ def test_usage_metadata_scaling_trims_singleton_history_without_tool_calls() -> 
     # the request is passed through untouched.
     assert len(delivered_plain) == 3
     assert "x" * 2000 in str(delivered_plain[0].content)
+
+
+def test_long_history_skips_recounts_but_keeps_the_first_fitting_calibrated_suffix(monkeypatch) -> None:
+    from deerflow.agents.middlewares import context_window
+
+    history = []
+    for i in range(128):
+        history.append(HumanMessage(f"Check batch {i}"))
+        call, result = _tool_pair(size=80)
+        call.response_metadata["model_provider"] = "openai"
+        history.extend([call, result])
+        history.append(AIMessage("Done", response_metadata={"model_provider": "openai"}, usage_metadata={"input_tokens": 8000, "output_tokens": 10, "total_tokens": 8010}))
+    messages = [*history, HumanMessage("Compare the last two batches")]
+    # Keep half the batches and the current request. Even after the raw count
+    # fits, a sizeable part of the history must go to fit the calibrated count.
+    expected = messages[64 * 4 :]
+    budget = count_tokens_approximately(expected, use_usage_metadata_scaling=True)
+    assert budget > count_tokens_approximately(expected)
+    visits = 0
+
+    def tracked(items, **kwargs):
+        nonlocal visits
+        visits += len(items)
+        return count_tokens_approximately(items, **kwargs)
+
+    monkeypatch.setattr(context_window, "count_tokens_approximately", tracked)
+    counter = partial(tracked, use_usage_metadata_scaling=True)
+    assert context_window.trim_messages_to_budget(messages, target_tokens=budget, token_counter=counter) == expected
+    assert visits < 12 * len(messages)
+
+
+def test_first_drop_that_fits_needs_no_unscaled_pass(monkeypatch) -> None:
+    from deerflow.agents.middlewares import context_window
+
+    messages = [HumanMessage("old" * 100), AIMessage("previous answer"), HumanMessage("latest")]
+    budget = count_tokens_approximately(messages[1:], use_usage_metadata_scaling=True)
+    unscaled_calls = []
+
+    def tracked(items, **kwargs):
+        if not kwargs.get("use_usage_metadata_scaling"):
+            unscaled_calls.append(len(items))
+        return count_tokens_approximately(items, **kwargs)
+
+    monkeypatch.setattr(context_window, "count_tokens_approximately", tracked)
+    counter = partial(tracked, use_usage_metadata_scaling=True)
+    assert context_window.trim_messages_to_budget(messages, target_tokens=budget, token_counter=counter) == messages[1:]
+    assert not unscaled_calls
+
+
+@pytest.mark.parametrize("shortfall", [0, 1], ids=["exact-fit", "one-token-over"])
+def test_dropping_a_foreign_provider_can_activate_usage_scaling(shortfall: int) -> None:
+    foreign = AIMessage("a" * 400, response_metadata={"model_provider": "anthropic"})
+    report = AIMessage("b" * 400, response_metadata={"model_provider": "openai"}, usage_metadata={"input_tokens": 950, "output_tokens": 50, "total_tokens": 1000})
+    messages = [HumanMessage("old"), foreign, HumanMessage("question"), report, HumanMessage("latest")]
+    scaled = partial(count_tokens_approximately, use_usage_metadata_scaling=True)
+    budget = scaled(messages[-2:]) - shortfall
+    # Removing the first provider makes the estimate rise above the raw count.
+    assert scaled(messages[1:]) == count_tokens_approximately(messages[1:]) > budget
+    assert count_tokens_approximately(messages[2:]) <= budget < scaled(messages[2:])
+
+    seen, _ = _run(ContextBudgetMiddleware(budget + 1, output_reserve_tokens=1), messages)
+    assert seen == [messages[-2:] if not shortfall else messages[-1:]]
+
+
+def test_dropping_last_usage_report_resets_the_scale_before_dropping_more_history() -> None:
+    report = AIMessage("ok", response_metadata={"model_provider": "openai"}, usage_metadata={"input_tokens": 950, "output_tokens": 50, "total_tokens": 1000})
+    tail = [HumanMessage("q" * 400), AIMessage("a" * 400, response_metadata={"model_provider": "openai"}), HumanMessage("latest")]
+    messages = [HumanMessage("old"), report, *tail]
+    budget = count_tokens_approximately([report, *tail])
+    assert count_tokens_approximately([report, *tail], use_usage_metadata_scaling=True) > budget
+
+    seen, _ = _run(ContextBudgetMiddleware(budget + 1, output_reserve_tokens=1), messages)
+    assert seen == [tail]
+
+
+def test_partial_subclass_can_override_the_builtin_count() -> None:
+    class MessageCounter(partial):
+        def __call__(self, messages):
+            return len(messages)
+
+    messages = [HumanMessage("old"), AIMessage("answer"), HumanMessage("x" * 50), AIMessage("y" * 50), HumanMessage("new")]
+    counter = MessageCounter(count_tokens_approximately, use_usage_metadata_scaling=True)
+    seen, _ = _run(ContextBudgetMiddleware(3, output_reserve_tokens=1, token_counter=counter), messages)
+    assert seen == [messages[-2:]]
 
 
 def test_plain_callable_counter_does_not_crash_when_request_carries_tools() -> None:
