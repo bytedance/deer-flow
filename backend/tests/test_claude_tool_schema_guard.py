@@ -1,6 +1,6 @@
 """Regression tests for GuardedChatAnthropic root-level tool schema sanitization."""
 
-from deerflow.models.claude_provider import _sanitize_anthropic_tool_list
+from deerflow.models.claude_provider import _sanitize_anthropic_tools
 
 
 def test_sanitize_anthropic_tool_list_strips_root_composition_keywords():
@@ -31,7 +31,7 @@ def test_sanitize_anthropic_tool_list_strips_root_composition_keywords():
     }
     tools = [original_tool]
 
-    cleaned = _sanitize_anthropic_tool_list(tools)
+    cleaned = _sanitize_anthropic_tools(tools)
 
     assert cleaned is not tools
     assert cleaned[0] is not original_tool
@@ -49,7 +49,7 @@ def test_sanitize_anthropic_tool_list_strips_root_composition_keywords():
 
 def test_sanitize_anthropic_tool_list_returns_same_list_when_clean():
     tools = [{"name": "bash", "input_schema": {"type": "object", "properties": {"cmd": {"type": "string"}}}}]
-    assert _sanitize_anthropic_tool_list(tools) is tools
+    assert _sanitize_anthropic_tools(tools) is tools
 
 
 def test_sanitize_anthropic_tool_list_handles_tuple_tools():
@@ -63,7 +63,7 @@ def test_sanitize_anthropic_tool_list_handles_tuple_tools():
             },
         },
     )
-    cleaned = _sanitize_anthropic_tool_list(tools)
+    cleaned = _sanitize_anthropic_tools(tools)
     assert isinstance(cleaned, list)
     assert "oneOf" not in cleaned[0]["input_schema"]
     assert "oneOf" in tools[0]["input_schema"]

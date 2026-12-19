@@ -23,11 +23,15 @@ import re
 import socket
 import time
 import uuid
+from collections.abc import Callable, Mapping, Sequence
 from typing import Any
 
 import anthropic
 from langchain_anthropic import ChatAnthropic
-from langchain_core.messages import BaseMessage
+from langchain_core.language_models import LanguageModelInput
+from langchain_core.messages import AIMessage, BaseMessage
+from langchain_core.runnables import Runnable
+from langchain_core.tools import BaseTool
 from pydantic import PrivateAttr
 
 from deerflow.models.credential_loader import OAUTH_ANTHROPIC_BETAS
@@ -49,44 +53,66 @@ _MANUAL_INTERLEAVED_MODEL = re.compile(r"claude-(?:sonnet-4(?:-[056])?|opus-4(?:
 # Override with ANTHROPIC_BILLING_HEADER env var if the hardcoded version drifts.
 _DEFAULT_BILLING_HEADER = "x-anthropic-billing-header: cc_version=2.1.85.351; cc_entrypoint=cli; cch=6c6d5;"
 OAUTH_BILLING_HEADER = os.environ.get("ANTHROPIC_BILLING_HEADER", _DEFAULT_BILLING_HEADER)
+_UNSUPPORTED_ANTHROPIC_TOP_LEVEL_SCHEMA_KEYS = ("oneOf", "anyOf", "allOf", "not")
 
 
-_ANTHROPIC_UNSUPPORTED_ROOT_SCHEMA_KEYS = ("oneOf", "anyOf", "allOf", "not")
+def _sanitize_anthropic_tool(tool: Any) -> Any:
+    """Strip root-level schema combinators rejected by Anthropic's Messages API.
 
-
-def _sanitize_anthropic_tool_list(tools: Any) -> list[Any]:
-    """Return a list copy of *tools* with unsupported root-level schema keywords stripped.
-
-    Anthropic's Messages API rejects custom tool ``input_schema`` objects that
-    declare ``oneOf``, ``anyOf``, ``allOf``, or ``not`` at the top level.
+    Anthropic rejects ``tools[].input_schema`` objects containing top-level
+    ``oneOf`` / ``anyOf`` / ``allOf`` / ``not`` (HTTP 400), while still
+    accepting those combinators inside nested property schemas. Copies are
+    returned so caller-owned tool dicts and Pydantic schemas remain untouched.
     """
-    sanitized: list[Any] = []
+    if not isinstance(tool, Mapping):
+        return tool
+    input_schema = tool.get("input_schema")
+    if not isinstance(input_schema, Mapping):
+        return tool
+    if input_schema.get("type") != "object" and "properties" not in input_schema:
+        return tool
+    if not any(key in input_schema for key in _UNSUPPORTED_ANTHROPIC_TOP_LEVEL_SCHEMA_KEYS):
+        return tool
+    cleaned_schema = {key: value for key, value in input_schema.items() if key not in _UNSUPPORTED_ANTHROPIC_TOP_LEVEL_SCHEMA_KEYS}
+    return {**tool, "input_schema": cleaned_schema}
+
+
+def _sanitize_anthropic_tools(tools: Sequence[Any]) -> list[Any]:
     changed = not isinstance(tools, list)
+    sanitized: list[Any] = []
     for tool in tools:
-        if isinstance(tool, dict) and isinstance(tool.get("input_schema"), dict):
-            schema = tool["input_schema"]
-            if any(k in schema for k in _ANTHROPIC_UNSUPPORTED_ROOT_SCHEMA_KEYS):
-                new_schema = {k: v for k, v in schema.items() if k not in _ANTHROPIC_UNSUPPORTED_ROOT_SCHEMA_KEYS}
-                sanitized.append({**tool, "input_schema": new_schema})
-                changed = True
-                continue
-        sanitized.append(tool)
+        cleaned = _sanitize_anthropic_tool(tool)
+        if cleaned is not tool:
+            changed = True
+        sanitized.append(cleaned)
     return sanitized if changed else tools
 
 
 class GuardedChatAnthropic(ChatAnthropic):
-    """ChatAnthropic subclass that strips unsupported root-level schema keywords from tools."""
+    """ChatAnthropic wrapper that normalizes root-level tool input schemas."""
 
-    def bind_tools(self, tools: Any, **kwargs: Any) -> Any:
-        bound = super().bind_tools(tools, **kwargs)
-        bound_tools = getattr(bound, "kwargs", None)
-        if isinstance(bound_tools, dict):
-            raw_tools = bound_tools.get("tools")
-            if isinstance(raw_tools, (list, tuple)):
-                cleaned = _sanitize_anthropic_tool_list(raw_tools)
-                if cleaned is not raw_tools:
-                    bound.kwargs = {**bound_tools, "tools": cleaned}
-        return bound
+    def bind_tools(
+        self,
+        tools: Sequence[Mapping[str, Any] | type | Callable | BaseTool],
+        *,
+        tool_choice: dict[str, str] | str | None = None,
+        parallel_tool_calls: bool | None = None,
+        strict: bool | None = None,
+        **kwargs: Any,
+    ) -> Runnable[LanguageModelInput, AIMessage]:
+        binding = super().bind_tools(
+            tools,
+            tool_choice=tool_choice,
+            parallel_tool_calls=parallel_tool_calls,
+            strict=strict,
+            **kwargs,
+        )
+        bound_tools = binding.kwargs.get("tools")
+        if isinstance(bound_tools, (list, tuple)):
+            sanitized = _sanitize_anthropic_tools(bound_tools)
+            if sanitized is not bound_tools:
+                return binding.bind(tools=sanitized)
+        return binding
 
     def _get_request_payload(
         self,
@@ -98,9 +124,7 @@ class GuardedChatAnthropic(ChatAnthropic):
         payload = super()._get_request_payload(input_, stop=stop, **kwargs)
         tools = payload.get("tools")
         if isinstance(tools, (list, tuple)):
-            cleaned = _sanitize_anthropic_tool_list(tools)
-            if cleaned is not tools:
-                payload["tools"] = cleaned
+            payload["tools"] = _sanitize_anthropic_tools(tools)
         return payload
 
 

@@ -130,8 +130,8 @@ def test_temporary_file_creation_failure_preserves_existing_output(tmp_path, mon
 
 
 @pytest.mark.skipif(os.name == "nt", reason="POSIX permission bits are not available on Windows")
-@pytest.mark.parametrize("mask", [0o022, 0o002, 0o077], ids=["other-readable", "group-writable", "private"])
-def test_published_output_respects_umask(tmp_path, mask):
+@pytest.mark.parametrize("mask", [0o000, 0o022, 0o002, 0o077], ids=["unmasked", "default", "group-shared", "private"])
+def test_published_output_is_owner_only(tmp_path, mask):
     # Set umask only in a child; it is process-global and must not race other tests.
     script = """
 import json
@@ -147,15 +147,19 @@ content = "Complete output"
 first_path = mw._externalize(content, **kwargs)
 assert first_path is not None
 published = pathlib.Path(sys.argv[1]) / "sub" / first_path.rsplit("/", 1)[1]
-initial_mode = stat.S_IMODE(published.stat().st_mode)
-os.chmod(published, 0o600)
-assert mw._externalize(content, **kwargs) == first_path
-print(json.dumps({"modes": [initial_mode, stat.S_IMODE(published.stat().st_mode)], "content": published.read_text(encoding="utf-8")}))
+modes = [stat.S_IMODE(published.stat().st_mode)]
+# Exercise replacement both with the native opener and with the path fallback.
+for use_fd in (mw._STORAGE_DIR_FD, False):
+    mw._STORAGE_DIR_FD = use_fd
+    os.chmod(published, 0o400)
+    assert mw._externalize(content, **kwargs) == first_path
+    modes.append(stat.S_IMODE(published.stat().st_mode))
+print(json.dumps({"modes": modes, "content": published.read_text(encoding="utf-8")}))
 """
     completed = subprocess.run([sys.executable, "-c", script, str(tmp_path), str(mask)], capture_output=True, text=True, timeout=30, check=True)
     observed = json.loads(completed.stdout)
     assert observed["content"] == "Complete output"
-    assert observed["modes"] == [0o666 & ~mask] * 2
+    assert observed["modes"] == [0o600] * 3
 
 
 def test_exclusive_creation_collision_preserves_other_writers_temp(tmp_path, monkeypatch):
