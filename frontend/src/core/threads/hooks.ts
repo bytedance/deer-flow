@@ -2276,9 +2276,10 @@ function withUnmountAbortClient<T extends ReturnType<typeof getAPIClient>>(
       historyThreadId: Parameters<typeof threads.getHistory>[0],
       options?: Parameters<typeof threads.getHistory>[1],
     ) => {
-      const seq = nextThreadInterruptSeq();
       const result = await threads.getHistory(historyThreadId, options);
-      onHistoryFetched(historyThreadId, seq);
+      // Record on receipt so only metadata started after this history response
+      // arrived can supersede it; overlapping reads cannot hide a newer pause.
+      onHistoryFetched(historyThreadId, nextThreadInterruptSeq());
       return result;
     }) as typeof threads.getHistory;
     wrappedClient.threads = wrappedThreads;

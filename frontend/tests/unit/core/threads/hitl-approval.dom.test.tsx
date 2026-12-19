@@ -1339,3 +1339,134 @@ test("older in-flight thread metadata never hides a newly arrived live stream ap
     });
   }
 });
+
+test("overlapping metadata refetch cannot hide a newer history approval without SSE", async () => {
+  const { useThreadMetadata, useThreadStream } =
+    await import("@/core/threads/hooks");
+  const queryClient = new QueryClient({
+    defaultOptions: { queries: { retry: false } },
+  });
+  const threadWrapper = ({ children }: { children: ReactNode }) =>
+    createElement(
+      QueryClientProvider,
+      { client: queryClient },
+      createElement(
+        I18nContext.Provider,
+        {
+          value: { locale: "en-US", setLocale: () => undefined, t: enUS },
+        },
+        children,
+      ),
+    );
+  const threadId = "thread-overlapping-history-metadata";
+  mocks.interrupt = undefined;
+  let resolveHistory!: () => void;
+  let metadataCalls = 0;
+
+  rs.stubGlobal("fetch", async (input: unknown) => {
+    const url = String(input);
+    if (url.includes("/messages/page")) {
+      return new Response(
+        JSON.stringify({ data: [], has_more: false, next_before_seq: null }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      );
+    }
+    if (url.includes("/runs")) {
+      return new Response(JSON.stringify([]), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
+    }
+    if (url.includes(`/threads/${threadId}/history`)) {
+      await new Promise<void>((resolve) => {
+        resolveHistory = resolve;
+      });
+      return new Response(
+        JSON.stringify([
+          {
+            values: {},
+            next: ["tools"],
+            tasks: [{ interrupts: [{ id: "int-new", value: request }] }],
+          },
+        ]),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      );
+    }
+    if (url.includes(`/threads/${threadId}`)) {
+      metadataCalls += 1;
+      return new Response(
+        JSON.stringify({
+          thread_id: threadId,
+          status: "idle",
+          metadata: {},
+          values: {},
+          interrupts: {},
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      );
+    }
+    throw new Error(`Unexpected fetch: ${url}`);
+  });
+
+  const rendered = renderHook(
+    () => {
+      const metadata = useThreadMetadata(threadId);
+      const stream = useThreadStream({
+        context: DEFAULT_LOCAL_SETTINGS.context,
+        threadId,
+        restInterrupts: metadata.data?.interrupts,
+        restInterruptsLoading: metadata.isLoading,
+        restInterruptsError: metadata.isError,
+        restInterruptsUpdatedAt: metadata.dataUpdatedAt,
+      });
+      return { metadata, stream };
+    },
+    { wrapper: threadWrapper },
+  );
+
+  await waitFor(() => expect(metadataCalls).toBe(1));
+
+  // 1) SDK starts /history while the thread is still idle.
+  const sdkClient = (
+    mocks.useStreamOptions as {
+      client: {
+        threads: {
+          getHistory: (id: string, opts?: unknown) => Promise<unknown>;
+        };
+      };
+    }
+  ).client;
+  const historyPromise = sdkClient.threads.getHistory(threadId, { limit: 1 });
+  await waitFor(() => expect(resolveHistory).toBeTypeOf("function"));
+
+  // 2) While /history is still pending, metadata refetches and reads empty interrupts
+  // before the backend pauses on a new HITL approval.
+  await act(async () => {
+    await queryClient.invalidateQueries({
+      queryKey: ["thread", "metadata", threadId],
+    });
+  });
+  await waitFor(() => expect(metadataCalls).toBe(2));
+
+  // 3) Backend pauses on a new HITL approval and /history observes it without any SSE run.
+  await act(async () => {
+    mocks.interrupt = { value: request };
+    resolveHistory();
+    await historyPromise;
+  });
+  rendered.rerender();
+
+  expect(rendered.result.current.stream.approvalRequests).toEqual([request]);
+  expect(rendered.result.current.stream.hasPendingApproval).toBe(true);
+
+  // 4) A metadata refetch started strictly after /history settled still supersedes
+  // the stale history approval once it resolves externally.
+  await act(async () => {
+    await queryClient.invalidateQueries({
+      queryKey: ["thread", "metadata", threadId],
+    });
+  });
+  await waitFor(() => expect(metadataCalls).toBe(3));
+  expect(rendered.result.current.stream.approvalRequests).toEqual([]);
+  expect(rendered.result.current.stream.hasPendingApproval).toBe(false);
+});
