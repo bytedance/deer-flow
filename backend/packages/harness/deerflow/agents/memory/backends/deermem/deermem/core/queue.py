@@ -89,6 +89,9 @@ class ConversationContext:
     # Cancellation epoch captured when the emergency handoff began. Guards both
     # persisted restores and in-memory fallbacks against a concurrent clear.
     handoff_epoch: str | None = None
+    # Emergency fallbacks require a commit guard even when no epoch/snapshot id
+    # could be acquired; fail closed rather than write through a possible clear.
+    require_handoff_guard: bool = False
 
 
 class MemoryUpdateQueue:
@@ -119,6 +122,7 @@ class MemoryUpdateQueue:
         # (and would be lost on exit). See ``flush_sync`` step (1).
         self._processing_thread: threading.Thread | None = None
         self._reprocess_pending = False
+        self._pending_restore_done = False
         self._restore_pending_snapshots()
 
     def add(
@@ -172,22 +176,38 @@ class MemoryUpdateQueue:
         resolved_signals = frozenset(signals) if signals else frozenset()
         snapshot_id = None
         handoff_epoch = None
+        host_metadata = None
         store = self._pending_store if self._config.memory_enabled else None
+        require_handoff_guard = store is not None
         if store is not None:
+            export_capture = getattr(self._config, "export_queue_capture", None)
+            if callable(export_capture):
+                try:
+                    host_metadata = export_capture(messages)
+                except Exception:
+                    logger.warning("Failed to export trusted queue metadata for thread %s", thread_id, exc_info=True)
             # Capture the cancellation epoch before writing the sidecar. A clear
             # that wins the scope lock advances it; persist then refuses to
             # publish, and a failed write still carries the epoch into the
             # in-memory fallback guard below.
             handoff_epoch = store.begin_handoff(agent_name=agent_name, user_id=user_id)
-            snapshot_id = store.persist(
-                thread_id=thread_id,
-                messages=messages,
-                agent_name=agent_name,
-                user_id=user_id,
-                trace_id=trace_id,
-                signals=resolved_signals,
-                expected_epoch=handoff_epoch,
-            )
+            if handoff_epoch is None:
+                # Without a shared epoch an in-memory fallback cannot be
+                # distinguished from a snapshot that a concurrent clear should
+                # discard. Keep it only so normal extraction can run, but its
+                # commit guard below fails closed.
+                logger.warning("Emergency memory snapshot for thread %s has no cancellation epoch; its commit will be blocked", thread_id)
+            else:
+                snapshot_id = store.persist(
+                    thread_id=thread_id,
+                    messages=messages,
+                    agent_name=agent_name,
+                    user_id=user_id,
+                    trace_id=trace_id,
+                    signals=resolved_signals,
+                    expected_epoch=handoff_epoch,
+                    host_metadata=host_metadata,
+                )
             if handoff_epoch is not None and not store.is_epoch_current(
                 handoff_epoch,
                 agent_name=agent_name,
@@ -211,6 +231,7 @@ class MemoryUpdateQueue:
                 bypass_watermark=True,
                 snapshot_id=snapshot_id,
                 handoff_epoch=handoff_epoch,
+                require_handoff_guard=require_handoff_guard,
             )
             self._schedule_timer(0)
 
@@ -228,6 +249,7 @@ class MemoryUpdateQueue:
         bypass_watermark: bool = False,
         snapshot_id: str | None = None,
         handoff_epoch: str | None = None,
+        require_handoff_guard: bool = False,
     ) -> ConversationContext:
         key = queue_key(thread_id, user_id, agent_name)
         # Only normal updates carry cumulative history and can replace an older
@@ -273,6 +295,7 @@ class MemoryUpdateQueue:
             due_at=due_at,
             snapshot_id=snapshot_id,
             handoff_epoch=handoff_epoch,
+            require_handoff_guard=require_handoff_guard,
         )
         if existing is not None:
             self._items = [c for c in self._items if not (queue_key(c.thread_id, c.user_id, c.agent_name) == key and c.bypass_watermark == bypass_watermark)]
@@ -642,7 +665,7 @@ class MemoryUpdateQueue:
         if self._pending_store is None:
             return None
         if context.snapshot_id is None and context.handoff_epoch is None:
-            return None
+            return (lambda: False) if context.require_handoff_guard else None
         snapshot_id = context.snapshot_id
         handoff_epoch = context.handoff_epoch
         agent_name = context.agent_name
@@ -668,10 +691,22 @@ class MemoryUpdateQueue:
         except Exception:
             logger.warning("Failed to acknowledge persisted memory snapshot for thread %s", context.thread_id, exc_info=True)
 
+    def _restore_snapshot_messages(self, item: Any) -> list[Any]:
+        restore_capture = getattr(self._config, "restore_queue_capture", None)
+        if not callable(restore_capture):
+            return item.messages
+        try:
+            restored = restore_capture(item.messages, item.host_metadata, thread_id=item.thread_id, user_id=item.user_id)
+        except Exception:
+            logger.warning("Failed to restore trusted queue metadata for a persisted snapshot", exc_info=True)
+            return item.messages
+        return restored if isinstance(restored, list) else item.messages
+
     def _restore_pending_snapshots(self) -> None:
         """Replay durable pre-compaction snapshots without waiting for a new turn."""
-        if self._pending_store is None or not self._config.memory_enabled:
+        if self._pending_store is None or not self._config.memory_enabled or self._pending_restore_done:
             return
+        self._pending_restore_done = True
         try:
             pending = self._pending_store.load_all()
         except Exception:
@@ -683,7 +718,7 @@ class MemoryUpdateQueue:
         restored = [
             ConversationContext(
                 thread_id=item.thread_id,
-                messages=item.messages,
+                messages=self._restore_snapshot_messages(item),
                 timestamp=item.timestamp,
                 agent_name=item.agent_name,
                 user_id=item.user_id,
@@ -694,6 +729,7 @@ class MemoryUpdateQueue:
                 due_at=now,
                 snapshot_id=item.id,
                 handoff_epoch=item.epoch,
+                require_handoff_guard=self._pending_store is not None,
             )
             for item in pending
         ]
@@ -701,6 +737,12 @@ class MemoryUpdateQueue:
             self._items = restored + self._items
             self._schedule_timer(0)
         logger.info("Restored %d persisted pre-compaction memory snapshot(s) on startup", len(restored))
+
+    def refresh_memory_enabled(self, enabled: bool) -> None:
+        """Apply a hot-reloaded host memory gate and resume pending replay."""
+        self._config.memory_enabled = enabled
+        if enabled:
+            self._restore_pending_snapshots()
 
     @property
     def pending_count(self) -> int:
