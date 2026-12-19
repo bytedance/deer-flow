@@ -881,3 +881,46 @@ def test_cancel_named_agent_while_disabled_discards_only_that_snapshot(tmp_path:
     finally:
         set_memory_config(previous)
         reset_memory_manager()
+
+
+def test_restart_after_commit_before_ack_replays_identical_fact_once(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setattr(MemoryUpdateQueue, "_schedule_timer", lambda self, delay: None)
+    config = {"storage_path": str(tmp_path), "retrieval_adapter": "", "token_counting": "char"}
+    scope = {"agent_name": "researcher", "user_id": "alice"}
+    fact = "My favorite beverage is oolong tea."
+    fake = _FakeExtractionLLM(_extraction_payload(fact))
+    first = DeerMem(backend_config=config)
+    first._updater._llm = fake
+    first.add_nowait("thread-1", _snapshot_messages(), **scope)
+    monkeypatch.setattr(first._queue, "_acknowledge_persisted", lambda context: None)
+    first._queue._process_queue(skip_inter_item_delay=True)
+    assert [item["content"] for item in first.get_memory(**scope)["facts"]] == [fact]
+
+    restarted = DeerMem(backend_config=config)
+    restarted._updater._llm = fake
+    restarted._queue._process_queue(skip_inter_item_delay=True)
+    assert fake.calls == 2
+    assert [item["content"] for item in restarted.get_memory(**scope)["facts"]] == [fact]
+    assert not _pending_sidecar(tmp_path, "alice", "researcher").exists()
+
+
+def test_retrieval_callback_can_enqueue_during_snapshot_commit(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setattr(MemoryUpdateQueue, "_schedule_timer", lambda self, delay: None)
+    manager = DeerMem(backend_config={"storage_path": str(tmp_path), "retrieval_adapter": "", "token_counting": "char"})
+    manager._updater._llm = _FakeExtractionLLM(_extraction_payload("My favorite beverage is oolong tea."))
+    scope = {"agent_name": "researcher", "user_id": "alice"}
+    manager.add_nowait("first", _snapshot_messages(), **scope)
+
+    def enqueue_from_index(*args, **kwargs):
+        manager.add_nowait("second", _snapshot_messages(), **scope)
+
+    adapter = MagicMock()
+    adapter.upsert.side_effect = enqueue_from_index
+    monkeypatch.setattr(manager._storage, "_retrieval", adapter)
+    worker = threading.Thread(target=manager._queue._process_queue, kwargs={"skip_inter_item_delay": True}, daemon=True)
+    worker.start()
+    worker.join(5)
+    adapter.upsert.assert_called_once()
+    assert not worker.is_alive(), "retrieval callback blocked re-entering the pending store"
+    assert manager._queue.pending_count == 1
+    assert [item.thread_id for item in manager._queue._pending_store.load_all()] == ["second"]
