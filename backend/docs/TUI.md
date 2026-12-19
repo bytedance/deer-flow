@@ -41,7 +41,8 @@ a bare flag (`deerflow summarize this repo --print`) are the message, as with
 `--cli`. A message given on the command line wins over piped stdin. Piped
 messages keep leading indentation and discard trailing whitespace. Words on
 both sides of the flag are rejected with exit 2, since their order cannot be
-recovered. `--print` and `--json` cannot be combined; pick one output mode.
+recovered. Use either `--print` or `--json` once. Repeating the same flag or
+combining both exits with status 2 before DeerFlow reads stdin or starts a run.
 
 `deerflow threads list` reuses the configured checkpointer and prints each
 thread's full id, latest checkpoint time, and title. Pass a returned id with

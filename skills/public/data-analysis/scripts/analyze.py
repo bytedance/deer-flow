@@ -573,7 +573,7 @@ def _format_table(columns: list[str], rows: list[tuple]) -> str:
 
     # Build table
     parts = []
-    header = " | ".join(str(c).ljust(col_widths[i]) for i, c in enumerate(columns))
+    header = " | ".join(c[:max_width].ljust(col_widths[i]) for i, c in enumerate(columns))
     separator = "-+-".join("-" * col_widths[i] for i in range(len(columns)))
     parts.append(header)
     parts.append(separator)
