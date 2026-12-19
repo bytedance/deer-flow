@@ -18,6 +18,7 @@ from deerflow.constants import (
     MCP_TASK_RESULT_ARTIFACT_MAX_BYTES,
 )
 from deerflow.mcp.tasks import (
+    ORDINARY_MCP_TASK_DRIVER,
     McpTaskConnectionUnavailableError,
     McpTaskDriverRegistry,
     McpTaskProtocolError,
@@ -30,6 +31,7 @@ from deerflow.persistence.mcp_tasks import DuplicateMcpRemoteTaskError
 from deerflow.runtime.cancellation import wait_for_task_until
 from deerflow.runtime.runs.manager import ConflictError
 from deerflow.runtime.runs.schemas import RunStatus
+from deerflow.runtime.user_context import DEFAULT_USER_ID
 
 logger = logging.getLogger(__name__)
 
@@ -835,7 +837,7 @@ class McpTaskService:
         self,
         *,
         thread_id: str,
-        user_id: str,
+        user_id: str | None,
         thread_incarnation: str | None,
         limit: int = 50,
         active_only: bool = False,
@@ -843,7 +845,8 @@ class McpTaskService:
     ) -> list[dict[str, Any]]:
         return await self._repository.list_by_thread(
             thread_id,
-            user_id=user_id,
+            user_id=DEFAULT_USER_ID if user_id is None else user_id,
+            anonymous=user_id is None,
             thread_incarnation=thread_incarnation,
             limit=limit,
             active_only=active_only,
@@ -855,13 +858,14 @@ class McpTaskService:
         *,
         task_id: str,
         thread_id: str,
-        user_id: str,
+        user_id: str | None,
         thread_incarnation: str | None,
         now: datetime | None = None,
     ) -> dict[str, Any] | None:
         return await self._repository.request_cancel(
             task_id,
-            user_id=user_id,
+            user_id=DEFAULT_USER_ID if user_id is None else user_id,
+            anonymous=user_id is None,
             thread_id=thread_id,
             thread_incarnation=thread_incarnation,
             requested_at=now or datetime.now(UTC),
@@ -871,7 +875,7 @@ class McpTaskService:
         self,
         *,
         thread_id: str,
-        user_id: str,
+        user_id: str | None,
         thread_incarnation: str | None,
         task: str | None = None,
     ) -> dict[str, Any]:
@@ -1143,6 +1147,10 @@ class McpTaskService:
             )
             return
         try:
+            # The Gateway launches a notification as its owner. A storage
+            # fallback must never authorize a new run as the named default user.
+            if record.get("driver_name") == ORDINARY_MCP_TASK_DRIVER and (record.get("driver_data") or {}).get("anonymous"):
+                raise PermanentNotificationError("Anonymous MCP tasks have no owner for a notification run")
             result = await self._launch_notification(
                 thread_id=record["thread_id"],
                 assistant_id=getattr(source_run, "assistant_id", None),

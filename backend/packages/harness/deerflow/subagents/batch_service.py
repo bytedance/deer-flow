@@ -18,6 +18,7 @@ from deerflow.config.subagent_batches_config import SubagentBatchesConfig
 from deerflow.config.subagent_runtime_config import SubagentRuntimeConfig
 from deerflow.extensions import LoadedExtensions, get_loaded_extensions
 from deerflow.mcp_scope import THREAD_INCARNATION_CONTEXT_KEY
+from deerflow.runtime.user_context import resolve_runtime_user_id
 from deerflow.skills.projection import ThreadSkillViewPin, ThreadSkillViewRevision, pin_thread_skill_view
 from deerflow.subagents.batch_acceptance import check_batch_acceptance
 from deerflow.subagents.batch_lease import BatchItemLease
@@ -994,6 +995,9 @@ class SubagentBatchService:
                 app_config=app_config,
                 extensions=self._extensions,
                 mcp_user_id=batch["user_id"],
+                # Preserve the worker's existing personal catalog lookup. The
+                # stored deployment mapping owner does not select that catalog.
+                personal_mcp_user_id=resolve_runtime_user_id(None),
             )
             # The last awaited assembly step, so the lease check below covers
             # it: pin the lead's sandbox skill view for this item, if the

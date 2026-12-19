@@ -9,6 +9,7 @@ from collections import OrderedDict
 from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import timedelta
+from functools import partial
 from typing import Any, Literal
 
 from deerflow.config.extensions_config import ExtensionsConfig
@@ -31,8 +32,9 @@ from deerflow.mcp.session_pool import (
 from deerflow.mcp.tasks.ordinary import McpTaskConnectionUnavailableError
 from deerflow.mcp.tasks.runtime import get_mcp_task_oauth_token_manager
 from deerflow.mcp.user_config import PersonalMcpConfigSnapshot, load_user_mcp_config_if_changed
+from deerflow.mcp.user_scoped_auth import build_user_scoped_auth_interceptor, get_http_user_auth
 from deerflow.mcp_scope import mcp_session_scope_key
-from deerflow.runtime.user_context import reset_current_user, set_current_user
+from deerflow.runtime.user_context import DEFAULT_USER_ID, bind_execution_proof, get_authenticated_user_id, reset_current_user, set_current_user
 
 logger = logging.getLogger(__name__)
 # Cached callers retain personal credentials and OAuth state in memory.
@@ -86,6 +88,7 @@ class McpTaskToolCaller:
         context_headers_interceptor = build_context_headers_interceptor(extensions_config)
         # Built once so the two chains keep an identical interceptor order and a
         # custom ``mcpInterceptors`` builder is invoked exactly once.
+        self._user_auth = build_user_scoped_auth_interceptor(extensions_config)
         self._submit_interceptors = build_mcp_tool_interceptors(
             extensions_config,
             connection_scope=connection_scope,
@@ -93,17 +96,11 @@ class McpTaskToolCaller:
                 config,
                 token_manager=self._oauth_token_manager,
             ),
+            user_auth_builder=lambda _config: self._user_auth,
             context_headers_builder=lambda _config: context_headers_interceptor,
         )
-        # Submitting a durable task is awaited inline inside the Agent's tool
-        # call, so ``config.context.secrets`` is still reachable through the
-        # ambient LangGraph runtime and the submit goes out under the caller's
-        # own credential. The later status/cancel polls are driven by the task
-        # runtime long after that run ended: there is no run context to read, so
-        # the fail-closed interceptor would deny every poll. Those keep using
-        # configured credentials, including user_auth for the persisted owner
-        # (see docs/MCP_SERVER.md), which is what
-        # ``build_context_headers_interceptor`` warns about at startup.
+        # Only inline submission has a live tool runtime. Status and cancel
+        # must use configured credentials even if another run drives the worker.
         if context_headers_interceptor is None:
             self._interceptors = self._submit_interceptors
         else:
@@ -115,10 +112,11 @@ class McpTaskToolCaller:
         server_name: str,
         tool_name: str,
         arguments: dict[str, Any],
-        user_id: str,
+        user_id: str | None,
         thread_id: str,
         thread_incarnation: str | None = None,
         request_scoped_headers: bool = False,
+        submit_runtime: Any | None = None,
         connection_scope: Literal["deployment", "personal"] = "deployment",
         agent_auth: dict[str, Any] | None = None,
     ) -> Any:
@@ -130,13 +128,21 @@ class McpTaskToolCaller:
         run after that run ended. ``connection_scope`` is captured in the task
         binding, so an equal deployment server name cannot change its owner.
         """
+        anonymous_token = set_current_user(None) if user_id is None else None
         try:
             if connection_scope == "personal" and agent_auth is not None:
                 raise McpAgentAuthorizationError("Personal MCP tasks cannot use deployment agent credentials")
-            authority = await validate_task_agent_reference(user_id, server_name, agent_auth)
-            with bind_task_agent_authority(authority):
+            if user_id is None and agent_auth is not None:
+                raise McpTaskConnectionUnavailableError("Anonymous MCP tasks cannot use agent credentials")
+            authority = await validate_task_agent_reference(user_id, server_name, agent_auth) if user_id is not None else None
+            # A worker can inherit the driving host's context, but a stored
+            # owner is never proof of an authenticated foreground request.
+            proof = get_authenticated_user_id() if request_scoped_headers else None
+            with bind_task_agent_authority(authority), bind_execution_proof(user_id, proof):
                 caller = self
                 if connection_scope == "personal":
+                    if user_id is None:
+                        raise McpTaskConnectionUnavailableError("Personal MCP tasks require an owner")
                     caller = await asyncio.to_thread(self._personal_caller_for, user_id, server_name)
                     await require_personal_mcp_access(user_id, caller._extensions_config.mcp_servers[server_name])
                 elif connection_scope != "deployment":
@@ -149,10 +155,14 @@ class McpTaskToolCaller:
                     thread_id=thread_id,
                     thread_incarnation=thread_incarnation,
                     request_scoped_headers=request_scoped_headers,
+                    submit_runtime=submit_runtime if request_scoped_headers else None,
                     connection_scope=connection_scope,
                 )
         except McpAgentAuthorizationError as exc:
             raise McpTaskConnectionUnavailableError(str(exc)) from None
+        finally:
+            if anonymous_token is not None:
+                reset_current_user(anonymous_token)
 
     def _personal_caller_for(self, user_id: str, server_name: str) -> McpTaskToolCaller:
         with self._personal_callers_lock:
@@ -179,10 +189,11 @@ class McpTaskToolCaller:
         server_name: str,
         tool_name: str,
         arguments: dict[str, Any],
-        user_id: str,
+        user_id: str | None,
         thread_id: str,
         thread_incarnation: str | None,
         request_scoped_headers: bool,
+        submit_runtime: Any | None,
         connection_scope: MCPPoolDomain,
     ) -> Any:
         is_background_call = not request_scoped_headers
@@ -190,6 +201,10 @@ class McpTaskToolCaller:
         server_config = self._extensions_config.get_enabled_mcp_servers().get(server_name)
         if server_config is None:
             raise McpTaskConnectionUnavailableError(f"MCP task server {server_name!r} is missing or disabled in the startup configuration")
+        # A restart can replace a static connection with a user-mapped one.
+        user_auth = get_http_user_auth(server_config)
+        if user_id is None and (user_auth is not None or server_config.agent_auth or server_config.uses_user_scoped_stdio_auth):
+            raise McpTaskConnectionUnavailableError("Anonymous MCP tasks cannot use owner credentials")
         connection = build_server_params(server_name, server_config)
         transport = connection.get("transport", "stdio")
         scope_key = mcp_session_scope_key(
@@ -214,7 +229,7 @@ class McpTaskToolCaller:
             connection = await asyncio.to_thread(
                 _prepare_stdio_connection,
                 connection,
-                user_id=user_id,
+                user_id=user_id or DEFAULT_USER_ID,
                 thread_id=thread_id,
             )
             session_init_timeout = server_config.session_init_timeout
@@ -256,6 +271,7 @@ class McpTaskToolCaller:
                 timeout_seconds=server_config.tool_call_timeout,
                 session_init_timeout_seconds=None,
                 persistent_session=True,
+                submit_runtime=submit_runtime,
                 interceptors=interceptors,
                 connection_scope=connection_scope,
             )
@@ -266,9 +282,10 @@ class McpTaskToolCaller:
                 connection.get("headers") or {},
                 {"Authorization": authorization},
             )
-        # Agent/user-auth background calls need the persisted owner's identity.
-        # Leave other custom-interceptor contexts unchanged.
-        user_auth = server_config.user_auth
+        # The wrapper has already resolved the execution owner. A direct
+        # submit may have no ambient graph runtime, or a different host user.
+        if user_auth is not None and self._user_auth is not None:
+            interceptors = [partial(item, task_owner=user_id) if item is self._user_auth else item for item in interceptors]
         return await self._invoke(
             session=None,
             pool=None,
@@ -277,10 +294,11 @@ class McpTaskToolCaller:
             server_name=server_name,
             tool_name=tool_name,
             arguments=arguments,
-            background_user_id=user_id if is_background_call and (server_config.agent_auth or (user_auth is not None and user_auth.enabled)) else None,
+            background_user_id=user_id if is_background_call and (server_config.agent_auth or user_auth is not None) else None,
             timeout_seconds=server_config.tool_call_timeout,
             session_init_timeout_seconds=server_config.session_init_timeout,
             persistent_session=False,
+            submit_runtime=submit_runtime,
             interceptors=interceptors,
             connection_scope=connection_scope,
         )
@@ -299,6 +317,7 @@ class McpTaskToolCaller:
         timeout_seconds: float | None,
         session_init_timeout_seconds: float | None,
         persistent_session: bool,
+        submit_runtime: Any | None,
         interceptors: list[Any],
         connection_scope: MCPPoolDomain,
     ) -> Any:
@@ -384,11 +403,8 @@ class McpTaskToolCaller:
 
             handler = wrapped
 
-        # Durable status/cancel calls run after the originating Agent turn, so
-        # there is no LangGraph runtime from which the user-scoped auth
-        # interceptor can resolve an identity. Bind the persisted task owner for
-        # the duration of this call, leaving the live submit context untouched.
-        # ContextVar state keeps parallel polls for different users isolated.
+        # Custom interceptors also see the persisted owner for protected
+        # background calls. Keep the live submit context untouched.
         user_context_token = set_current_user(_TaskOwner(id=background_user_id)) if background_user_id is not None else None
         try:
             return await handler(
@@ -396,7 +412,7 @@ class McpTaskToolCaller:
                     name=tool_name,
                     args=arguments,
                     server_name=server_name,
-                    runtime=None,
+                    runtime=submit_runtime,
                 )
             )
         finally:

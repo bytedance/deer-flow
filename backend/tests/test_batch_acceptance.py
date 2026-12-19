@@ -42,8 +42,9 @@ async def env(monkeypatch, tmp_path):
     monkeypatch.setattr("deerflow.config.paths._paths", paths)
     paths.ensure_thread_dirs("thread-1", user_id="user-1")
     provider = LocalSandboxProvider()
-    monkeypatch.setattr("deerflow.sandbox.sandbox_provider.get_sandbox_provider", lambda: provider)
+    # Import the consumer before patching its source so teardown restores the real provider.
     monkeypatch.setattr("deerflow.sandbox.tools.get_sandbox_provider", lambda: provider)
+    monkeypatch.setattr("deerflow.sandbox.sandbox_provider.get_sandbox_provider", lambda: provider)
     monkeypatch.setattr("deerflow.tools.get_available_tools", lambda **kwargs: [])
     monkeypatch.setattr(batch_service, "resolve_subagent_model_name", lambda *args, **kwargs: "model-a")
     await init_engine_from_config(DatabaseConfig(backend="sqlite", sqlite_dir=str(tmp_path / "db")))
@@ -484,6 +485,7 @@ async def test_loop_affine_provider_batch_verdicts(env, monkeypatch, tmp_path, a
 
     provider_module = ModuleType("loop_affine_batch_test_provider")
     constructed_on = []
+    sandbox_callers = []
 
     class LoopAffineProvider:
         name = "loop-affine"
@@ -497,6 +499,8 @@ async def test_loop_affine_provider_batch_verdicts(env, monkeypatch, tmp_path, a
 
         async def aauthorize(self, request):
             assert asyncio.get_running_loop() is self.loop
+            if request.resource == "sandbox":
+                sandbox_callers.append(request.principal.user_id)
             return AuthzDecision(allow=allow)
 
         def filter_resources(self, principal, resource_type, candidates):
@@ -536,6 +540,7 @@ async def test_loop_affine_provider_batch_verdicts(env, monkeypatch, tmp_path, a
     # provider's skills projection may also touch the provider; that existing
     # path swallows its own failures and is not the acceptance gate.)
     assert asyncio.get_running_loop() in constructed_on
+    assert sandbox_callers == ["user-1"]
     if allow:
         leaf = item["acceptance_verdict"]["leaves"][0]
         assert (leaf["checked"], leaf["holds"]) == (True, exists)

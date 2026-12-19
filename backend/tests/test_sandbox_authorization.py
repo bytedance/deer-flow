@@ -1055,6 +1055,54 @@ def _install_composed_file_authz(monkeypatch, *, allow=True):
     return provider, sandbox, runtime
 
 
+@pytest.mark.parametrize("asynchronous", [False, True])
+@pytest.mark.parametrize("change", ["runtime", "owner", "expired"])
+def test_sandbox_grant_is_limited_to_the_admitted_call(monkeypatch, change, asynchronous):
+    from contextvars import copy_context
+
+    from deerflow.sandbox import tools
+
+    provider, sandbox, outer = _install_composed_file_authz(monkeypatch)
+    observed = []
+
+    def authorize(request):
+        observed.append(request.principal.user_id)
+        return AuthzDecision(allow=len(observed) == 1)
+
+    provider.authorize.side_effect = provider.aauthorize.side_effect = authorize
+    sandbox.list_dir.return_value = ["private-marker"]
+    inner = SimpleNamespace(**vars(outer)) if change == "runtime" else outer
+    path = "/mnt/user-data/workspace"
+
+    async def run():
+        async with tools.sandbox_authorization_scope_async(outer):
+            assert "private-marker" in await tools.ls_tool.coroutine(outer, path)
+            if change == "owner":
+                inner.context["user_id"] = None
+            child = asyncio.create_task(tools.ls_tool.coroutine(inner, path))
+            if change != "expired":
+                return await child
+        return await child
+
+    if asynchronous:
+        result = asyncio.run(run())
+    else:
+        with tools.sandbox_authorization_scope(outer):
+            assert "private-marker" in tools.ls_tool.func(outer, path)
+            if change == "owner":
+                inner.context["user_id"] = None
+            if change == "expired":
+                saved = copy_context()
+            else:
+                result = tools.ls_tool.func(inner, path)
+        if change == "expired":
+            result = saved.run(tools.ls_tool.func, inner, path)
+
+    assert "private-marker" not in result
+    assert observed == ["u1", None if change == "owner" else "u1"]
+    sandbox.list_dir.assert_called_once()
+
+
 @pytest.mark.parametrize("tool_name", ["read_file", "write_file", "str_replace"])
 def test_composed_sync_file_tool_authorizes_once(monkeypatch, tool_name):
     """Read-before-write re-entry shares one synchronous provider decision."""

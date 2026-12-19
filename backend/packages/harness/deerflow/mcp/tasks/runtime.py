@@ -27,7 +27,7 @@ class McpTaskSubmitter(Protocol):
         self,
         *,
         thread_id: str,
-        user_id: str,
+        user_id: str | None,
         thread_incarnation: str | None,
         limit: int = 50,
         active_only: bool = False,
@@ -38,7 +38,7 @@ class McpTaskSubmitter(Protocol):
         self,
         *,
         thread_id: str,
-        user_id: str,
+        user_id: str | None,
         thread_incarnation: str | None,
         task: str | None = None,
     ) -> dict[str, Any]: ...

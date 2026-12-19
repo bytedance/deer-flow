@@ -150,15 +150,20 @@ print(json.dumps(found))
 async def test_denied_prewarm_never_acquires(setup, monkeypatch, caplog):
     provider, _ = setup
 
+    principals = []
+
     async def deny(**kwargs):
+        principals.append(kwargs["context"]["user_id"])
         raise SandboxAuthorizationError()
 
-    monkeypatch.setattr(prewarm, "authorize_sandbox_execution_async", deny, raising=False)
+    monkeypatch.setattr(prewarm, "authorize_sandbox_execution_async", deny)
     rt = runtime()
+    rt.server_info = SimpleNamespace(user={"identity": "server"})
     with caplog.at_level(logging.DEBUG, logger=prewarm.__name__):
         handle = start(rt)
         await handle.task
     await release_sandbox_execution_lease_async(rt.context)
+    assert principals == ["server"]
     assert provider.calls == []
     records = [record for record in caplog.records if record.name == prewarm.__name__]
     assert len(records) == 1
