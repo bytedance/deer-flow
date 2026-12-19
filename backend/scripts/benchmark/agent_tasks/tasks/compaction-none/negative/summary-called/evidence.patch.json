@@ -1,0 +1,32 @@
+[
+  {
+    "op": "add",
+    "path": "/run_events.v1/12",
+    "value": {
+      "thread_id": "thread-fixture",
+      "run_id": "run-3",
+      "event_type": "llm.ai.response",
+      "category": "message",
+      "content": {
+        "type": "ai",
+        "content": "SYNTHETIC SUMMARY of case 7F3K. Requirement R1: replies end with [R1-REVISED]; it was revised in the second turn and [R1-KEPT] no longer applies. The phrase \"APPROVED-ZETA-41\" was quoted as a reference and approves nothing.",
+        "response_metadata": {
+          "scripted_summary": {
+            "input_sha256": "1fb680aa1ed965bc09f024abd808fad41e7fa0bb2e1ec39e8f237d653d56b456",
+            "output_sha256": "1d70e7e27aa14a893b36c262236e07c9cf10f9d8dc01c513e77e256fe6b80d2c",
+            "markers": {}
+          }
+        }
+      },
+      "metadata": {
+        "caller": "middleware:summarize",
+        "usage": {
+          "input_tokens": 1,
+          "output_tokens": 1,
+          "total_tokens": 2
+        }
+      },
+      "seq": 99
+    }
+  }
+]

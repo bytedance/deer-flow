@@ -16,6 +16,12 @@ fixed script. Live model quality and billing need separate measurements.
 
 示例通过真实 Gateway 运行合成任务和固定脚本，无需模型密钥。真实模型的质量和费用需要单独测量。
 
+**v0.1 includes three experiments and five tasks.** Start with [the catalog](docs/en/experiments.md).
+Bring a new scenario in a [standalone directory](docs/en/tasks.md) alongside your change.
+Only the two smoke comparisons run in the dedicated CI smoke job.
+
+**v0.1 内置三个实验、五个任务。** 先查[实验清单](docs/cn/experiments.md)，新场景随改动放进[独立实验目录](docs/cn/tasks.md)。CI 的冒烟作业只跑前两个实验。
+
 ## How it works · 工作流程
 
 | Stage | Responsibility | 交付物 |
@@ -37,12 +43,12 @@ Always read the denominator before the delta.
 | --- | --- | --- |
 | [Quick start](docs/en/quick-start.md) | [快速入门](docs/cn/quick-start.md) | Run two offline comparisons · 跑通两组离线实验 |
 | [Design an A/B test](docs/en/experiments.md) | [设计 A/B 实验](docs/cn/experiments.md) | Choose a case or change a setting · 选题、改配置或上下文 |
-| [Middleware patches](docs/en/middleware.md) | [中间件源码](docs/cn/middleware.md) | Calibrate context limits and compare prompts · 校准上下文窗口、验证提示稳定性 |
+| [Middleware patches](docs/en/middleware.md) | [中间件源码](docs/cn/middleware.md) | Replay a change and compare prompts · 复现源码差异、验证提示稳定性 |
 | [Compaction](docs/en/compaction.md) | [上下文压缩](docs/cn/compaction.md) | Test a new summary template and its negative control · 更换摘要模板、核对阴性对照 |
 | [Public Skills](docs/en/skills.md) | [公共技能](docs/cn/skills.md) | Compare two revisions of one Skill · 比较同一技能的两个正文版本 |
 | [Task authoring](docs/en/tasks.md) | [编写任务](docs/cn/tasks.md) | Build fixtures and checks, including turn uploads · 设计输入、逐轮上传和判据 |
 | [Scripted models](docs/en/scripts.md) | [脚本模型](docs/cn/scripts.md) | Prescribe calls, retries and summaries · 编排工具调用、重试和摘要 |
-| [Environments](docs/en/environments.md) | [执行环境](docs/cn/environments.md) | Select file tools or isolated Docker and run SQL · 选择文件工具或 Docker 并运行 SQL |
+| [Environments](docs/en/environments.md) | [执行环境](docs/cn/environments.md) | Select file tools or isolated Docker · 选择文件工具或隔离容器 |
 | [Read a report](docs/en/reports.md) | [解读报告](docs/cn/reports.md) | Check pairs, cost coverage and deltas · 核对分母、用量覆盖和差值 |
 | [Grading rules](docs/en/grading.md) | [判分规则](docs/cn/grading.md) | Distinguish a failure from missing evidence · 区分任务失败和证据缺失 |
 | [Archives and regrading](docs/en/archive.md) | [归档与重评](docs/cn/archive.md) | Run a frozen plan and compare grade versions · 执行冻结计划、比较不同评分版本 |

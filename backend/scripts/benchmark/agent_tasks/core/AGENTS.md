@@ -10,6 +10,8 @@ orchestrators or terminal code.
   [Evidence](evidence/AGENTS.md) resolves observations and verifies the records.
 - Keep input and grader identities separate. Grade both arms from one checked
   task copy. An explicit grader override can change checks on fixed evidence.
+- Load selected tasks through the experiment, including on frozen replay.
+  Preserve each local input by digest without saving the author's directory.
 - Pair against the frozen design. Preserve missing trials and rejected rows
   in the report and use a common eligible set for both arms. Restrict cost
   comparisons to pairs with usable metrics on both sides.

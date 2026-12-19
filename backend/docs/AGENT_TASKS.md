@@ -14,7 +14,7 @@ Run file delivery and a summary-template comparison locally with synthetic data.
 
 ## Pick a public experiment
 
-Compare the eight examples, their prerequisites and the expected outcome of each arm.
+Compare the three built-in experiments, their prerequisites and the expected outcome of each arm.
 [Design an A/B test](../scripts/benchmark/agent_tasks/docs/en/experiments.md) · [设计 A/B 实验](../scripts/benchmark/agent_tasks/docs/cn/experiments.md)
 
 ## Compare one context switch
@@ -42,10 +42,10 @@ Select file tools or a reviewed Docker profile and verify isolation and cleanup.
 Stage reviewed Harness patches against one local baseline.
 [Middleware patches](../scripts/benchmark/agent_tasks/docs/en/middleware.md) · [中间件源码](../scripts/benchmark/agent_tasks/docs/cn/middleware.md)
 
-### Context budget boundary
+### Standalone experiment directories
 
-Calibrate the request first, then check one token below, at and above the protected-message boundary.
-[Middleware patches](../scripts/benchmark/agent_tasks/docs/en/middleware.md#measure-the-exact-budget-boundary) · [中间件源码](../scripts/benchmark/agent_tasks/docs/cn/middleware.md#测量恰好装下当前消息的预算边界)
+Ship a manifest, local tasks, scripts and optional patches with a change. The installed task catalog stays fixed.
+[Standalone walkthrough](../scripts/benchmark/agent_tasks/docs/en/tasks.md) · [独立实验目录](../scripts/benchmark/agent_tasks/docs/cn/tasks.md)
 
 ### System prompt stability
 

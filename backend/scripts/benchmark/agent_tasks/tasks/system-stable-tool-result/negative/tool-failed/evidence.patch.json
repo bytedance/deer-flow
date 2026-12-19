@@ -1,0 +1,4 @@
+[
+  {"op": "replace", "path": "/conversation_state.v1/values/messages/2/content", "value": "Error: not found"},
+  {"op": "replace", "path": "/conversation_state.v1/values/messages/2/status", "value": "error"}
+]

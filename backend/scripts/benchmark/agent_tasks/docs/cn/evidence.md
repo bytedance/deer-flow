@@ -14,17 +14,17 @@
 | `model_requests.v1` | 已批准的[请求观察器](../../../../../tests/support/agent_tasks_observer.py) | 经过变换、到达物理模型调用边界的请求事实 |
 | `context_compaction.v1` | 已批准的[事件观察器](../../../../../tests/support/agent_tasks_compaction.py) | 由宿主报告，并与日志和状态核对过的压缩事件 |
 
-[契约](../../core/evidence/contract.py)还定义了 `context_budget.v1`、`tool_raw_results.v1` 和 `tool_visible_results.v1`。现有测试入口不提供这些观察器。[预算任务](middleware.md)使用校准后的请求。工具场景按调用 ID 和回执关联会话状态。
+[契约](../../core/evidence/contract.py)还定义了 `context_budget.v1`、`tool_raw_results.v1` 和 `tool_visible_results.v1`。现有测试入口不提供这些观察器。工具场景按调用 ID 和回执关联会话状态。
 
 ## 声明需求
 
-[校准任务](../../tasks/budget-calibrate/task.yaml)的检查同时需要请求观测和会话状态。`request_budget` 和 `request_stability` 使用同一证据契约。任务顶层的 `requires` 留给环境能力。
+[重试检查](../../tasks/system-stable-tool-result/task.yaml)同时声明模型请求与会话状态。任务顶层的 `requires` 用于声明环境能力。
 
 ```yaml
 checks:
-  - id: observed
+  - id: retry-observed
     kind: python
-    fn: "probe:calibration_observed"
+    fn: "probe:retry_observed"
     requires: [model_requests.v1, conversation_state.v1]
 ```
 
@@ -87,7 +87,17 @@ def lead_attempts(ctx):
 
 ## 不启动 Worker 测试判据
 
-在参考、正例和反例各自的目录中提供 `evidence.json`。参照[这个样例](../../tasks/budget-calibrate/reference/evidence.json)。`conversation_state.v1` 映射为对象，需要日志时将 `run_events.v1` 映射到示例事件，每个观测 ID 映射到按序排列的观测记录数组，从 1 开始。`execution_id` 使用 32 个零，任务 ID 与实际任务一致，组别为 `fixture`，重复序号为 1。未显式提供示例日志时，自检按正常交付处理。
+先写完整的 [reference/evidence.json](../../tasks/compaction-single/reference/evidence.json)。`conversation_state.v1` 映射为对象，需要日志时将 `run_events.v1` 映射到示例事件，每个观测 ID 映射到按序排列的观测记录数组，从 1 开始。`execution_id` 使用 32 个零，任务 ID 与实际任务一致，组别为 `fixture`，重复序号为 1。未显式提供示例日志时，自检按正常交付处理。
+
+`positive/` 和 `negative/` 下的每个案例可以提供完整的 `evidence.json`，也可以只写非空的 JSON Patch 文件 `evidence.patch.json`，二选一。每个补丁都从该任务的原始参考样本开始。下面的[实际反例](../../tasks/compaction-single/negative/other-kept-count/evidence.patch.json)只改变记录中保留的消息数。
+
+```json
+[
+  {"op": "replace", "path": "/context_compaction.v1/0/facts/kept_message_count", "value": 1}
+]
+```
+
+同目录的 [expect.json](../../tasks/compaction-single/negative/other-kept-count/expect.json) 指定只有 `sources` 应失败。自检在内存中应用补丁，从展开结果读取日志和观测，核对实际失败集合。缺少参考样本、补丁无效或失败项改变都会导致校验失败。差异太多时直接写完整样例。两种形式都只用于校验，均不进入试验快照，也不会修改实际采集的证据。
 
 观察器保持只读。优先复用已有[扩展挂载位置](../../../../../packages/extension-api/deerflow_extension_api/placement.py)和[契约](../../../../../packages/extension-api/deerflow_extension_api/contracts.py)。采集可由其他读取者复查的事实，判分交给离线判据。提供方由执行器控制，预览不产生试验记录或额外模型调用。
 

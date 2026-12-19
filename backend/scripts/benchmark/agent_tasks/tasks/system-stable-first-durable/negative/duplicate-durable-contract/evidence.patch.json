@@ -1,0 +1,7 @@
+[
+  {"op": "copy", "path": "/model_requests.v1/2", "from": "/model_requests.v1/1"},
+  {"op": "replace", "path": "/model_requests.v1/2/seq", "value": 3},
+  {"op": "replace", "path": "/model_requests.v1/2/call/attempt", "value": 2},
+  {"op": "replace", "path": "/model_requests.v1/2/facts/system_sha256", "value": "8bbfde582da1ae57dbb05eda1e08e121fbb49f53e4c6d7e46d8616e4da445c46"},
+  {"op": "replace", "path": "/model_requests.v1/2/facts/markers/durable_authority_contract", "value": 2}
+]

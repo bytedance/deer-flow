@@ -48,7 +48,10 @@ The real Gateway cases replace the model response. Read completed trials from Ru
 | --- | --- | --- |
 | Local source | [`test_public_source_comparisons_resolve_the_checkout_and_apply_the_control_patch`](../../../../../tests/test_bench_agent_tasks_run.py) | Export the checkout and verify that the reviewed patch produces a different tree |
 | Trigger and content | [`test_source_tasks_bind_the_request_and_exclude_missed_scenarios`](../../../../../tests/test_bench_agent_tasks_grade.py) | Wrong message or tool IDs fail. A missed boundary excludes the pair. Zero pairs give a null delta |
-| SQL amounts | [`test_revenue_sql_template_numeric_literals`](../../../../../tests/test_bench_agent_tasks_grade.py) | Accept equivalent divisors. Reject incorrect columns, amounts or status filters |
+| Directory inputs | [`test_directory_plan_has_local_tasks_and_scripts_without_host_paths`](../../../../../tests/test_bench_agent_tasks_run.py) | Stage local files even when an installed ID matches |
+| Self-contained results | [`test_directory_pipeline_regrades_after_sources_move`](../../../../../tests/test_bench_agent_tasks_run.py) | Regrade the same execution after moving local inputs |
+| Directory drift | [`test_directory_freeze_checks_local_drift_before_execution`](../../../../../tests/test_bench_agent_tasks_run.py) | Reject changed definitions, scripts and graders before execution |
+| Evidence patches | [`test_evidence_patch_changes_one_example_only_and_never_enters_a_trial`](../../../../../tests/test_bench_agent_tasks.py) | Isolate every variant, reject ambiguous or invalid patches and keep them out of trials |
 | Published fields | [`test_report_selects_only_named_numeric_facts_and_marks_excluded_peers`](../../../../../tests/test_bench_agent_tasks_grade.py) | Expose only selected numeric or boolean facts and unknowns. Mark excluded peers |
 | Version links | [`test_archive_consumes_one_plan_and_appends_two_grades_and_reports`](../../../../../tests/test_bench_agent_tasks_run.py) | Use the design ID for trial links. Each report points to its own grade |
 | CI version checks | [`test_ci_accepts_only_its_complete_clean_pipeline_and_bound_report`](../../../../../tests/test_bench_agent_tasks_run.py) | Reject wrong commits, stages, executions, grades, digests and invalid IDs |
@@ -62,7 +65,7 @@ The real Gateway cases replace the model response. Read completed trials from Ru
 | --- | --- | --- |
 | Skill activation | [`test_skill_content_frozen_activation_and_offline_grading`](../../../../../tests/test_bench_agent_tasks_run.py) | Match the staged Skill, activation and offline grade |
 | Image drift | [`test_replay_rejects_changed_image_before_running_probe`](../../../../../tests/test_bench_agent_tasks_run.py) | Refuse a different image before starting a probe |
-| Opt-in Docker | [`test_data_dictionary_sql_in_isolated_docker`](../../../../../tests/test_bench_agent_tasks_run.py) | With local images, verify the SQL workflow in isolated instances |
+| Opt-in Docker | [`test_delivery_in_isolated_docker`](../../../../../tests/test_bench_agent_tasks_run.py) | With local images, check cross-call persistence, per-trial isolation and cleanup |
 | CLI examples | [`test_help_names_each_json_document_and_every_example_parses`](../../../../../tests/test_bench_agent_tasks.py) | Parse published command options with the real parser |
 | Guide structure | [`test_agent_task_guides_are_paired_and_reachable`](../../../../../tests/test_bench_agent_tasks.py) | Both languages have matching topics and examples. Local links resolve |
 
@@ -70,11 +73,11 @@ Use [the environment guide](environments.md) for the Docker opt-in. Run the [rel
 
 ## Read an observation identity
 
-The following excerpt omits `record_version`, `evidence`, `provider`, `seq` and `facts`. See [the complete reference](../../tasks/budget-exact/reference/evidence.json). Turn, repetition, logical call and attempt are one-based. A retry shares its logical call number. Caller scope can include lead or subagent. An actual subagent record carries its name. Compaction uses a separate `event` identity. The journal middleware name cannot stand in for the observer's caller.
+The following excerpt omits `record_version`, `evidence`, `provider`, `seq` and `facts`. See [the complete reference](../../tasks/system-stable-tool-result/reference/evidence.json). Turn, repetition, logical call and attempt are one-based. A retry shares its logical call number. Caller scope can include lead or subagent. An actual subagent record carries its name. Compaction uses a separate `event` identity. The journal middleware name cannot stand in for the observer's caller.
 
 ```json
 {
-  "trial": {"execution_id": "00000000000000000000000000000000", "task_id": "budget-exact", "arm": "fixture", "rep": 1},
+  "trial": {"execution_id": "00000000000000000000000000000000", "task_id": "system-stable-tool-result", "arm": "fixture", "rep": 1},
   "call": {"run_id": "run-1", "turn": 1, "caller": "lead", "logical_call": 1, "attempt": 1, "placement": "model_physical"}
 }
 ```

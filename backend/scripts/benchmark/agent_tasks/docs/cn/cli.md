@@ -2,7 +2,7 @@
 
 [总览与目录](../../README.md) · [English](../en/cli.md)
 
-完成[准备](quick-start.md)后在 `backend/` 运行。`EXP` 可以是内置实验名或 YAML 文件路径。原生证据使用普通模块。需要测试观察器的脚本样例在计划和执行时使用 `PYTHONPATH=.:tests` 和 `-m support.agent_tasks_offline`。
+完成[准备](quick-start.md)后在 `backend/` 运行。`EXP` 可以是内置实验名、复用内置任务的 YAML 文件或[自带任务的目录](tasks.md)。原生证据使用普通模块。需要测试观察器的脚本样例在计划和执行时使用 `PYTHONPATH=.:tests` 和 `-m support.agent_tasks_offline`。
 
 ```sh
 PYTHONPATH=. uv run --offline python -m scripts.benchmark.agent_tasks --help
@@ -13,7 +13,8 @@ PYTHONPATH=. uv run --offline python -m scripts.benchmark.agent_tasks report --h
 
 | 命令 | 普通目录 | 版本归档 |
 | --- | --- | --- |
-| `validate-tasks [ID ...]` | 自检指定任务，省略 ID 时检查全部 | `pipeline` 自检选中的任务 |
+| `validate-tasks [ID ...]` | 自检指定内置任务，省略 ID 时检查全部五题 | `pipeline` 自检选中的任务 |
+| `validate-tasks --experiment EXP` | 按实验选择自检，支持本地任务及正反例。不能同时指定任务 ID | Plan 还检查脚本并装配两组 |
 | `plan EXP` | 预览。可用 `--out DIR` 保存计划文件 | `--archive ROOT --batch BATCH` 冻结设计 |
 | `run EXP` | `--out DIR` 新建计划并执行 | `--from-plan ROOT/designs/ID` 一次性消费该设计 |
 | `grade DIR` | 写入或替换 `DIR/grades.jsonl` | DIR 传 `ROOT/runs/ID`，用 `--archive ROOT` 追加评分 |

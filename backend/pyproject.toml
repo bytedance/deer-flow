@@ -67,6 +67,7 @@ dev = [
     "anthropic>=0.97.0",
     "blockbuster>=1.5.26,<1.6",
     "hypothesis>=6.100,<7",
+    "jsonpatch>=1.33,<2",
     "jsonschema>=4.26.0",
     # Only docker/provisioner/app.py and the provisioner tests import the
     # Kubernetes client; the provisioner image installs it directly. Keeping it

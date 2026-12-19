@@ -69,6 +69,10 @@ If the second command reports `no_provider`, run it with the test adapter
 and `PYTHONPATH=.:tests` as shown. To rerun later, create a new archive or
 append another design to a healthy one. Each design executes once.
 
+## Bring your own change
+
+For another setting, start with [a standalone YAML](experiments.md). For a new task or a changed script, [build an experiment directory](tasks.md). Both approaches leave the five built-in tasks untouched.
+
 ---
 
 [Design an A/B test](experiments.md) · [Read a report](reports.md) · [Troubleshooting and privacy](operations.md)

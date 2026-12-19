@@ -32,6 +32,9 @@ boundary between the experiment, recorded evidence and CI policy.
 | [cli](cli/AGENTS.md) | Route commands and render progress and results. |
 | [docs](docs/AGENTS.md) | Keep bilingual guides, runnable examples and the index aligned. |
 
+Keep specialized scenarios in a [standalone directory](docs/en/tasks.md)
+alongside the change that needs them. Reserve the built-in catalog for
+reusable, distinct mechanisms that the core comparisons demonstrate.
 Prefer data and a task probe for a new case. Extend the evidence contract
 only when existing artifacts, events and state cannot answer the question.
 Keep compatibility imports at this level because frozen probes and model

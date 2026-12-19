@@ -6,7 +6,7 @@
 
 ## 为任务绑定脚本
 
-在实验中使用以下模型配置，并在 [scripted/](../../scripted/) 下为每题保存一份 `<任务 ID>.yaml`。两组共用同一份脚本。可对照阅读[文件交付脚本](../../scripted/deliver-csv-summary.yaml)与 [CSV 任务](../../tasks/deliver-csv-summary/task.yaml)。
+在[独立目录](tasks.md)中，`scripted/` 与 `tasks/` 同级。每个脚本任务使用一份 `scripted/<任务 ID>.yaml`，两组共用。传入单个 YAML 文件时使用内置[脚本目录](../../scripted/)。可以对照阅读[交付脚本](../../scripted/deliver-csv-summary.yaml)与 [CSV 任务](../../tasks/deliver-csv-summary/task.yaml)。在实验中使用以下模型配置。
 
 ```yaml
 model:

@@ -1,0 +1,14 @@
+[
+  {"op": "replace", "path": "/model_requests.v1/0/facts/system_sha256", "value": null},
+  {"op": "replace", "path": "/model_requests.v1/0/facts/system_blocks", "value": 0},
+  {"op": "replace", "path": "/model_requests.v1/0/facts/markers/durable_authority_contract", "value": 0},
+  {"op": "replace", "path": "/model_requests.v1/0/facts/markers/tool_result_contract", "value": 0},
+  {"op": "replace", "path": "/model_requests.v1/1/facts/system_sha256", "value": null},
+  {"op": "replace", "path": "/model_requests.v1/1/facts/system_blocks", "value": 0},
+  {"op": "replace", "path": "/model_requests.v1/1/facts/markers/durable_authority_contract", "value": 0},
+  {"op": "replace", "path": "/model_requests.v1/1/facts/markers/tool_result_contract", "value": 0},
+  {"op": "replace", "path": "/model_requests.v1/2/facts/system_sha256", "value": null},
+  {"op": "replace", "path": "/model_requests.v1/2/facts/system_blocks", "value": 0},
+  {"op": "replace", "path": "/model_requests.v1/2/facts/markers/durable_authority_contract", "value": 0},
+  {"op": "replace", "path": "/model_requests.v1/2/facts/markers/tool_result_contract", "value": 0}
+]

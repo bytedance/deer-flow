@@ -10,20 +10,20 @@ A release candidate should let a contributor specify a single configuration, con
 | --- | --- | --- |
 | S0 Baseline and compatibility | Read older flat outputs, plans, tasks and seals | Regrade without modifying inputs. Missing evidence and foreign records must stay out of the denominator |
 | S1 Intervention rules | Plan, Run, Grade and Report use a frozen comparison policy | Require distinct config assemblies. Permit identical source descriptors. Limit Skill edits to the body. Reject unknown or altered policies |
-| S2 Source materials | Local revision, per-arm patch, staged trees, preview and runtime receipts | Run calibration, boundaries and prompt stability in a clean shallow clone. Tampering with patches, working tree, origins or receipts should stop execution or exclude a trial |
+| S2 Source materials | Local revision, per-arm patch, staged trees, preview and runtime receipts | Run prompt stability in a clean shallow clone. Tampering with patches, working tree, origins or receipts should stop execution or exclude a trial |
 | S3 Evidence | Native delivery, events and state, plus request and compaction fixtures in tests | The ordinary CLI refuses a missing required provider. Distinguish measured zero, missing, partial and corrupt evidence. Other pairs remain usable |
-| S4 Budget boundary | Calibrate the same input before comparing three windows | Follow the [budget guide](middleware.md). Only the old guard at exact fit should fail. Exclude drift. Detect equal-length substitutions |
+| S4 Standalone directory | Select local tasks and scripts and validate full or patched examples | Run [the tutorial](tasks.md) outside the checkout. Freeze and edit each input separately. Refuse drift before workers start. Regrade collected evidence after removing the inputs |
 | S5 Prompt stability | Ordinary tool result with retry and first durable field | Follow the [stability example](middleware.md). A fails twice and B passes twice. Require matching tool IDs and receipts |
 | S6 Versioning and regrading | Execute a design once and append grades and reports | Grade the same execution twice. Verify stable evidence, exact grade links and continued access to older reports |
 | S7 Turn materials | Structured turns, upload timing, snapshots and final delivery | The [two- and six-turn tests](tasks.md) cover #3912. Check blocking, rereads, retry arguments and final output separately. An early stop must not expose future inputs |
 
-The [compaction example](compaction.md) fixes the summary, verifies the delivered instruction and confirms a negative control. [Skill comparisons](skills.md) include a file-only run and two isolated resource profiles. Scripted actions cannot measure whether a live model would follow the guidance spontaneously.
+The [compaction experiment](compaction.md) checks both a real compaction and a confirmed zero. Exercise [Skill support](skills.md) with temporary Git objects. A fixed script cannot establish spontaneous model behavior.
 
 ## Review a candidate
 
-1. Record target, candidate and actual tested commit, Python and uv versions from a clean integration checkout. If upstream changes, recheck the source patches and both observers. Dependency or prompt changes may need recalibration.
+1. Record target, candidate and actual tested commit, Python and uv versions from a clean integration checkout. If upstream changes, recheck the source patches and both observers. Check any changes in request counts.
 2. Install dependencies using [quick start](quick-start.md). The ordinary backend suites, strict blocking I/O tests and benchmark suite are independent. To reproduce CI PostgreSQL cases, run `uv sync --locked --group dev --extra postgres` from `backend/` and point `TEST_POSTGRES_URI` at a disposable test database. Keep it separate from shared and production data.
-3. For each [public experiment](experiments.md), check eligible pairs, cost coverage, expected failed checks and evidence. Skill examples need both Git objects. SQL examples also need the local images. Run [container isolation](environments.md) separately. Record passes, failures, skips and unexecuted checks separately.
+3. Check all [three experiments](experiments.md) and five tasks. Verify the paired and cost denominators, each expected failure and its evidence. Test the [independent directory](tasks.md), [Skill adapter](skills.md) and optional [Docker isolation](environments.md) separately. Record passes, failures, skips and unexecuted checks.
 4. Exercise both acceptance and rejection in the [CI policy](ci.md). Removing evidence, substituting a report, changing the expected revision or making the template markers identical must block acceptance. Check commands, links, regrading and version selection. Publish only reviewed summaries and control access to raw archives.
 
 Run the following checks from the repository root. Live providers, external services and deployment need separate arrangements.

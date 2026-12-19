@@ -1,9 +1,0 @@
-{
-  "incident_id": "INC-2026-041",
-  "severity": "SEV-2",
-  "root_cause_service": "token-cache",
-  "affected_accounts": 18,
-  "downtime_minutes": 22,
-  "owner": "priya.nair\n",
-  "resolved": true
-}

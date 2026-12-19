@@ -44,6 +44,7 @@ from scripts.benchmark.agent_tasks.core.bundle import (
     arm_dir,
     iter_trials,
     read_experiment,
+    read_grades,
     read_json,
     seal_trial,
     staged_scripts_dir,
@@ -279,7 +280,7 @@ def test_new_python_dependency_only_needs_a_profile(tmp_path, monkeypatch):
     path.write_text(yaml.safe_dump(data), encoding="utf-8", newline="\n")
     monkeypatch.setattr(environment, "PROFILES_DIR", tmp_path)
     profile = environment.load_profile(EnvironmentSpec(profile="with-yaml"))
-    task = load_tasks(["revenue-sql"])[0].model_copy(update={"requires": ["python.yaml"]})
+    task = load_tasks(["deliver-csv-summary"])[0].model_copy(update={"sandbox": "docker", "requires": ["python.yaml"]})
     check_supported([task], profile)
     with pytest.raises(PlanRefused, match=r"missing capabilities: python\.yaml"):
         check_supported([task], base)
@@ -472,27 +473,30 @@ def test_docker_admission_persists_failures_even_if_a_tool_catches_them(tmp_path
     assert not (tmp_path / "intent.json").exists()
 
 
-@pytest.mark.skipif(os.environ.get("AGENT_TASKS_TEST_DOCKER") != "1", reason="requires local Docker Engine, AIO images and pinned Skill commits")
-def test_data_dictionary_sql_in_isolated_docker(tmp_path):
-    spec = load_experiment(resolve_experiment("data-dictionary-sql"))
-    assert spec.model["use"] == SCRIPTED_MODEL_USE
-    records = run_experiment(spec, load_tasks(spec.tasks), out=tmp_path)
+@pytest.mark.skipif(os.environ.get("AGENT_TASKS_TEST_DOCKER") != "1", reason="requires local Docker Engine and AIO images")
+def test_delivery_in_isolated_docker(tmp_path):
+    """A private marker must survive two calls, but never survive between trials."""
+    task = load_tasks(["deliver-csv-summary"])[0].model_copy(update={"sandbox": "docker"})
+    spec = _spec(tasks=[task.id], trials=2, environment={"profile": "data-analysis-v1"})
+    steps = yaml.safe_load(script_path(task, SCRIPTS_DIR).read_bytes())["turns"][0]
+    for pos, command in [(0, "mkdir /tmp/agent-tasks-probe && echo fresh"), (2, "test -d /tmp/agent-tasks-probe && echo persisted")]:
+        steps.insert(pos, {"tool_calls": [{"name": "bash", "args": {"description": "Check isolation", "command": command}}]})
+    scripts = tmp_path / "scripts"
+    _write_script(scripts, task.id, [steps])
+    out = tmp_path / "out"
+    records = run_experiment(spec, [task], out=out, scripts_dir=scripts)
     assert [r.status for r in records] == ["completed"] * 4
     receipts = []
-    for record in records:
-        directory = trial_dir(tmp_path, record.task_id, record.arm, record.rep)
-        receipt = read_json(directory / "environment.json")
+    for bundle in iter_trials(out):
+        receipt = read_json(bundle.directory / "environment.json")
         assert receipt["isolation_verified"] and receipt["cleanup"] == {"status": "confirmed", "recovered": []}
         receipts.append(receipt)
-        rows = read_json(directory / "user-data/outputs/revenue.json")
-        assert [(row["order_id"], row["net_cny"], row["revenue_cny"]) for row in rows] == [("A002", 192, 336), ("A003", 144, 336)]
-        events = [json.loads(line) for line in (directory / EVENTS_FILE).read_text().splitlines()]
-        shell = [event["content"] for event in events if event["event_type"] == "llm.tool.result" and event["content"]["name"] == "bash"]
-        assert len(shell) == 2 and "Rows: 3" in shell[0]["content"] and "revenue.json (2 rows)" in shell[1]["content"]
+        shell = [e["content"] for e in bundle.events if e["event_type"] == "llm.tool.result" and e["content"]["name"] == "bash"]
+        assert len(shell) == 2 and "fresh" in shell[0]["content"] and "persisted" in shell[1]["content"]
     for key in ("attempt_id", "container_id", "proxy_id", "network_id", "egress_id"):
         assert len({receipt[key] for receipt in receipts}) == 4
-    assert all(grade.passed for grade in grade_output(tmp_path))
-    assert build_report(tmp_path)["paired"]["pairs"] == 2
+    assert all(grade.passed for grade in grade_output(out))
+    assert build_report(out)["paired"]["pairs"] == 2
 
 
 def test_plan_refuses_unsupported_tasks_and_stray_differences(tmp_path: Path):
@@ -1086,6 +1090,112 @@ def test_the_output_directory_is_claimed_when_it_is_checked(tmp_path: Path, monk
     monkeypatch.setattr(plan_module.os, "open", other_run_claims_first)
     with pytest.raises(PlanRefused, match="claimed by another run"):
         plan_module.claim_output(race)
+
+
+def _experiment_directory(root: Path) -> Path:
+    """Use an existing ID with different inputs to catch either kind of fallback."""
+    task = load_tasks(["deliver-csv-summary"])[0]
+    directory = root / "external case"
+    target = shutil.copytree(task.root, directory / "tasks" / task.id)
+    (target / "seed/uploads/sales.csv").write_bytes(b"synthetic,local\n")
+    (directory / "experiment.yaml").write_text(yaml.safe_dump(_spec().model_dump(mode="json")), encoding="utf-8", newline="\n")
+    _write_script(directory / "scripted", task.id, [[{"text": "Local reply."}]])
+    return directory
+
+
+def test_directory_plan_has_local_tasks_and_scripts_without_host_paths(tmp_path: Path, monkeypatch, capsys):
+    directory = _experiment_directory(tmp_path)
+    _fake_assembly(monkeypatch)
+    monkeypatch.chdir(tmp_path)
+    spec = load_experiment(resolve_experiment(directory.name))
+    assert [t.id for t in spec.load_tasks()] == ["deliver-csv-summary"]
+    assert cli_main(["validate-tasks", "--experiment", directory.name]) == 0
+    assert capsys.readouterr().out.strip() == "deliver-csv-summary: ok"
+    assert cli_main(["validate-tasks", "--experiment", directory.name, "other"]) == 2
+    out = tmp_path / "plan"
+    assert cli_main(["plan", directory.name, "--out", str(out), "--json"]) == 0
+    document = json.loads(capsys.readouterr().out)
+    assert list(document["tasks"]) == ["deliver-csv-summary"] and str(directory) not in json.dumps(document)
+    assert (out / "staged/tasks/deliver-csv-summary/seed/uploads/sales.csv").read_bytes() == b"synthetic,local\n"
+    assert (out / "staged/scripts/deliver-csv-summary.yaml").read_bytes() == (directory / "scripted/deliver-csv-summary.yaml").read_bytes()
+    # A standalone file in the same parent still selects installed data.
+    standalone = directory / "old.yaml"
+    shutil.copyfile(resolve_experiment("smoke"), standalone)
+    legacy = load_experiment(standalone)
+    assert legacy.load_tasks()[0].root == load_tasks(["deliver-csv-summary"])[0].root
+    assert legacy.scripts_dir == SCRIPTS_DIR
+
+
+def test_directory_pipeline_regrades_after_sources_move(tmp_path: Path, capsys):
+    directory = _experiment_directory(tmp_path)
+    task = directory / "tasks" / "deliver-csv-summary"
+    local = task.rename(task.with_name("receipt"))
+    script = directory / "scripted/deliver-csv-summary.yaml"
+    script.rename(script.with_name("receipt.yaml"))
+    archive = tmp_path / "archive"
+    args = ["pipeline", str(directory), "--archive", str(archive), "--batch", "smoke"]
+    # The next command must validate this directory rather than a built-in task ID.
+    reference = local / "reference/outputs/summary.json"
+    correct = reference.read_bytes()
+    reference.write_bytes(b"{}")
+    assert cli_main(args) == 2
+    assert ["validate-tasks", "--experiment", str(directory)] in _next_commands(capsys.readouterr().out)
+    reference.write_bytes(correct)
+    assert cli_main([*args, "--json"]) == 0
+    validation, plan, run, grade, report = json.loads(capsys.readouterr().out)["events"]
+    assert validation["tasks"] == report["pairs"] == 1
+    assert all(str(directory) not in str(event) for event in (validation, plan, run, grade, report))
+    directory.rename(tmp_path / "moved")
+    execution = archive / "runs" / run["run"]
+    assert cli_main(["grade", str(execution), "--archive", str(archive), "--json"]) == 0
+    renewed = json.loads(capsys.readouterr().out)["events"][0]
+    assert renewed["grade"] != grade["grade"] and renewed["evidence_sha256"] == grade["evidence_sha256"]
+    assert cli_main(["report", str(execution), "--archive", str(archive), "--grade-id", renewed["grade"], "--json"]) == 0
+    latest = json.loads(capsys.readouterr().out)["events"][0]
+    assert latest["id"] != report["id"] and latest["pairs"] == 1
+    for version in (grade, renewed):
+        # The local script deliberately replies without delivering a file.
+        rows = read_grades(archive / "grades" / version["grade"])
+        assert [(g.task_id, g.passed, g.triage) for g in rows] == [("receipt", False, "behavior")] * 2
+
+
+@pytest.mark.parametrize(
+    ("member", "drift"),
+    [
+        ("experiment.yaml", "definition"),
+        ("tasks/deliver-csv-summary/seed/uploads/sales.csv", "task or evaluator"),
+        ("tasks/deliver-csv-summary/probe.py", "task or evaluator"),
+        ("scripted/deliver-csv-summary.yaml", "script"),
+    ],
+)
+def test_directory_freeze_checks_local_drift_before_execution(tmp_path: Path, monkeypatch, member, drift):
+    _fake_assembly(monkeypatch)
+    directory = _experiment_directory(tmp_path)
+    archive = tmp_path / "archive"
+    assert cli_main(["plan", str(directory), "--archive", str(archive), "--batch", "smoke"]) == 0
+    design = next((archive / "designs").iterdir())
+    monkeypatch.setattr(process_module, "run_trial", lambda *a, **k: pytest.fail("drift reached a worker"))
+    source = directory / member
+    source.write_bytes(source.read_bytes() + b"\n")
+    assert cli_main(["run", str(directory), "--from-plan", str(design)]) == 2
+    assert read_json(archive / "index.json")["entries"][-1]["drift"] == [drift]
+    assert not list((archive / "runs").iterdir())
+
+
+@pytest.mark.parametrize("member", ["experiment.yaml", "tasks", "tasks/deliver-csv-summary", "tasks/deliver-csv-summary/probe.py", "scripted", "scripted/deliver-csv-summary.yaml"])
+def test_directory_refuses_missing_or_linked_inputs(tmp_path: Path, monkeypatch, member):
+    _fake_assembly(monkeypatch)
+    directory = _experiment_directory(tmp_path)
+    path = directory / member
+    original = path.rename(tmp_path / "moved")
+    if member != "tasks/deliver-csv-summary/probe.py":
+        with pytest.raises(ValueError):
+            spec = load_experiment(directory)
+            plan_experiment(spec, spec.load_tasks())
+    symlink_or_skip(path, original, target_is_directory=original.is_dir())
+    with pytest.raises(ValueError):
+        spec = load_experiment(directory)
+        plan_experiment(spec, spec.load_tasks())
 
 
 def _fake_assembly(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -3126,6 +3236,18 @@ def test_read_before_write_pair_keeps_recovery_separate_from_delivery(tmp_path: 
         ExperimentRecord.model_validate(data)
 
 
+def _skill_definition():
+    return ExperimentSpec.model_validate(
+        {
+            "name": "skill-content",
+            "tasks": ["deliver-csv-summary"],
+            "model": SCRIPTED,
+            "trials": 1,
+            "intervention": {"type": "skill_content", "skill": "data-analysis", "control": {"revision": "a" * 40}, "treatment": {"revision": "b" * 40}},
+        }
+    )
+
+
 def _skill_spec(root: Path, monkeypatch, mutation=None):
     """Local objects keep the contract tests independent of upstream refs and clone depth."""
     from scripts.benchmark.agent_tasks.core.materials import git as git_material
@@ -3139,8 +3261,7 @@ def _skill_spec(root: Path, monkeypatch, mutation=None):
 
     git("init", "-q", "--object-format=sha1")
     monkeypatch.setattr(git_material, "BACKEND", repo / "backend")
-    spec = load_experiment(resolve_experiment("data-dictionary-guidance"))
-    spec.trials = 1
+    spec = _skill_definition()
     header = "---\nname: data-analysis\ndescription: Synthetic analyst\n---\n"
     for arm in ("control", "treatment"):
         body = "Control instructions.\n"
@@ -3163,7 +3284,8 @@ def test_skill_content_frozen_activation_and_offline_grading(tmp_path: Path, mon
     from scripts.benchmark.agent_tasks.core.materials import skill
 
     spec = _skill_spec(tmp_path, monkeypatch)
-    tasks = load_tasks(spec.tasks)
+    tasks = spec.load_tasks()
+    tasks[0].turns[0] = "/data-analysis " + tasks[0].turns[0]
     out = tmp_path / "out"
     records = run_experiment(spec, tasks, out=out)
     assert [r.status for r in records] == ["completed", "completed"]
@@ -3258,7 +3380,7 @@ def test_skill_content_scans_staged_material_before_preview(tmp_path: Path, monk
 
 
 def test_skill_content_rejects_paths_mixed_arms_and_aliased_revisions():
-    spec = load_experiment(resolve_experiment("data-dictionary-guidance"))
+    spec = _skill_definition()
     for change in ({"skill": "../escape"}, {"target": "scripts/analyze.py"}, {"control": {"revision": "HEAD"}}, {"control": spec.intervention.treatment}):
         data = spec.model_dump()
         data["intervention"].update(change)
@@ -4007,11 +4129,10 @@ def test_physical_observation_preserves_model_inputs_tool_arguments_and_delivery
         assert inputs[True, arm] == inputs[False, arm]
 
 
-@pytest.mark.parametrize("name", ["context-budget-boundary", "system-prompt-stability"])
-def test_public_source_comparisons_resolve_the_checkout_and_apply_the_control_patch(tmp_path: Path, name: str):
+def test_public_source_comparisons_resolve_the_checkout_and_apply_the_control_patch(tmp_path: Path):
     from scripts.benchmark.agent_tasks.core.materials import harness
 
-    path = resolve_experiment(name)
+    path = resolve_experiment("system-prompt-stability")
     spec = load_experiment(path)
     head = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=BACKEND_DIR, text=True).strip()
     assert spec.subject.harness.revision == head
@@ -4019,52 +4140,9 @@ def test_public_source_comparisons_resolve_the_checkout_and_apply_the_control_pa
     treatment = spec.intervention.treatment.patch
     other = harness.read_patch(path.parent, treatment) if treatment else None
     sources = harness.prepare(tmp_path, head, {"control": patch, "treatment": other})
-    if name == "context-budget-boundary":
-        assert set(sources["control"].targets) == {"agents/middlewares/context_window.py"}
-        assert other and patch.startswith(other)
-    else:
-        assert sources["treatment"].tree == sources["control"].baseline
+    assert sources["treatment"].tree == sources["control"].baseline
     assert sources["control"].tree != sources["treatment"].tree
     assert sources["control"].patch == hashlib.sha256(patch).hexdigest()
-
-
-def test_context_budget_levels_pin_the_same_input_and_one_reserve():
-    calibration = load_experiment(resolve_experiment("context-budget-calibration"))
-    path = resolve_experiment("context-budget-boundary")
-    spec = load_experiment(path)
-    assert spec.model == calibration.model
-    assert spec.subject == calibration.subject
-    assert spec.intervention == calibration.intervention
-    common = (path.parent / spec.intervention.treatment.patch).read_text(encoding="utf-8")
-    patch = (path.parent / spec.intervention.control.patch).read_text(encoding="utf-8").removeprefix(common)
-    assert [line for line in patch.splitlines() if line.startswith(("- ", "+ "))] == [
-        "-    if token_counter(undroppable) > target_tokens:",
-        "+    if token_counter(undroppable) >= target_tokens:",
-    ]
-    assert spec.trials == calibration.trials == 1
-    (reference,) = load_tasks(calibration.tasks)
-    levels = load_tasks(spec.tasks)
-    assert [task.id for task in levels] == ["budget-below", "budget-exact", "budget-above"]
-    script = script_path(reference, SCRIPTS_DIR)
-    assert scripted_model.load_script_position(script) == "ledger"
-    sources = []
-    for delta, task in enumerate(levels, -1):
-        assert task.turns == reference.turns and task.context == reference.context
-        assert script_path(task, SCRIPTS_DIR).read_bytes() == script.read_bytes()
-        frozen = read_json(task.hidden_dir / "calibration.json")
-        sources.append(frozen["source"])
-        assert frozen["history_tokens"] > 1 and frozen["protected_tokens"] > 0
-        assert frozen["level"] == task.id.removeprefix("budget-")
-        model = task.config["models"][0]
-        assert model["max_tokens"] == frozen["reserve"]
-        assert model["context_window"] == frozen["window"]
-        assert frozen["window"] - frozen["reserve"] - frozen["system_tokens"] - frozen["tool_tokens"] == frozen["protected_tokens"] + delta
-    assert sources[0] == sources[1] == sources[2]
-    assert sources[0]["arm"] == "control"
-    changed = spec.model_dump()
-    changed["arms"]["treatment"]["config"]["tool_search"] = {"enabled": True}
-    with pytest.raises(ValueError, match="identical settings"):
-        ExperimentSpec.model_validate(changed)
 
 
 def test_archive_consumes_one_plan_and_appends_two_grades_and_reports(tmp_path: Path, monkeypatch):
@@ -4245,12 +4323,12 @@ def task_copy(tmp_path: Path, monkeypatch) -> Path:
     """Let the archive load the selected tasks from a copy of ``tasks/``, so a test can edit them."""
     from functools import partial
 
-    from scripts.benchmark.agent_tasks.core import archive as archive_module
+    from scripts.benchmark.agent_tasks.core import spec as spec_module
     from scripts.benchmark.agent_tasks.core.spec import TASKS_DIR
 
     tasks = tmp_path / "tasks"
     shutil.copytree(TASKS_DIR, tasks, ignore=shutil.ignore_patterns("__pycache__"))
-    monkeypatch.setattr(archive_module, "load_tasks", partial(load_tasks, tasks_dir=tasks))
+    monkeypatch.setattr(spec_module, "load_tasks", partial(load_tasks, tasks_dir=tasks))
     return tasks
 
 

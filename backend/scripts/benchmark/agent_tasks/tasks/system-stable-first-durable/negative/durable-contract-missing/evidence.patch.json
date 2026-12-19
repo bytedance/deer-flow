@@ -1,0 +1,4 @@
+[
+  {"op": "replace", "path": "/model_requests.v1/0/facts/markers/durable_authority_contract", "value": 0},
+  {"op": "replace", "path": "/model_requests.v1/1/facts/markers/durable_authority_contract", "value": 0}
+]

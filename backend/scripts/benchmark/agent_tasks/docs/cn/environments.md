@@ -2,7 +2,7 @@
 
 [总览与目录](../../README.md) · [English](../en/environments.md)
 
-环境是两组共享的实验条件。实验作者选择已审查的 Profile。任务用 `sandbox` 声明执行方式，用可选的 `requires` 列出所需能力。例如 [revenue-sql](../../tasks/revenue-sql/task.yaml) 需要 `sandbox: docker` 和 `requires: [python.duckdb, python.openpyxl]`。Plan 在预检前拒绝执行方式不符、能力未知或能力不足的任务。
+环境是两组共享的实验条件。实验作者选择已审查的 Profile。任务用 `sandbox` 声明执行方式，用可选的 `requires` 列出所需能力。例如需要 DuckDB 的任务声明 `sandbox: docker` 和 `requires: [python.duckdb]`。Plan 在预检前拒绝执行方式不符、能力未知或能力不足的任务。
 
 | 实验 profile | 任务 sandbox | 运行方式 |
 | --- | --- | --- |
@@ -17,16 +17,9 @@ environment:
 
 两组共用相同的环境。实验 YAML 不能指定 Provider 类、挂载、镜像或容器前缀。一个实验内所有任务都必须匹配所选环境。Local 的 `network: none` 表示没有额外的容器网络资源，Gateway 所在进程仍可按运行模式访问模型服务。
 
-## 运行 SQL 样例
+## 为自己的实验启用容器
 
-在 `backend/` [准备环境](quick-start.md)，核对 [#9194](../../experiments/data-dictionary-guidance.yaml) 的两个技能提交。首次准备可能需要获取对应 Git 历史，执行和重评不会自动下载代码。
-
-```sh
-git cat-file -e '56c5587d97642e2adecab7acf131454703cdf5c1^{commit}'
-git cat-file -e '460ff9870b84d72bc22dcb0e7c239617b27a6444^{commit}'
-```
-
-[指导语实验](skills.md) 只走文件工具，核验交付与答案。两个 SQL 实验还实际执行挂载的 Skill 脚本，分别验证标准和小规格环境下的隔离与交付。每个实验内部固定资源，只改变 Skill 正文。三次实验各有 2 对，脚本预期两组均通过 2 次。不能把两个独立实验间的耗时差解释成 Skill 的效果。
+五个核心任务默认使用本地环境。在[独立实验](tasks.md)的 `experiment.yaml` 中选择 `environment.profile`，并给每个选中的任务设置 `sandbox: docker`。两组共用相同的环境配置。[安装依赖](quick-start.md)后在 `backend/` 运行以下命令。
 
 ### 首次准备镜像
 
@@ -41,29 +34,20 @@ docker build -t deerflow-bench-data-analysis:v1 "$env_dir"
 
 如需断网构建，先缓存基础镜像和代理镜像。将 Dockerfile、requirements.lock 及与锁文件哈希匹配的 CPython 3.10 Linux wheel 一起放入单独的临时构建目录，再运行 `docker build --network none`。只有镜像构建阶段使用安装包。运行时使用预检解析的本地镜像 ID。
 
-### 离线执行
-
-先确认两个本地镜像可用。执行预检还会核对模块版本和实际能力，缺失时先修复环境。已安装 Python 依赖、预置镜像和 Git 对象的机器无需模型密钥。
+### 核验镜像
 
 ```sh
 env_dir=scripts/benchmark/agent_tasks/environments/data-analysis-v1
 proxy=$(awk '$1 == "proxy_image:" {print $2}' "$env_dir/profile.yaml")
 docker version --format '{{.Server.Version}}'
 docker image inspect --format '{{.Id}}' deerflow-bench-data-analysis:v1 "$proxy"
-SQL_ARCHIVE=$(mktemp -d)
-PYTHONPATH=. uv run --offline python -m scripts.benchmark.agent_tasks pipeline data-dictionary-sql --batch smoke --archive "$SQL_ARCHIVE"
-PYTHONPATH=. uv run --offline python -m scripts.benchmark.agent_tasks pipeline data-dictionary-sql-small --batch smoke --archive "$SQL_ARCHIVE"
 ```
 
-运行 `pipeline` 会追加设计、试验、评分、报告和阶段事件。打开`$SQL_ARCHIVE/index.md` 查看各阶段。报告按冻结记录列出资源限制、能力和固定版本，旧记录只显示已有信息。部分失败时保留原证据，后续步骤若被跳过，可在归档上单独追加 grade 和 report。重新执行需要新的设计 ID。
-
-实验使用合成订单。[脚本](../../scripted/revenue-sql.yaml)读取各自的 `SKILL.md`，执行挂载的 `scripts/analyze.py` 检查表结构，读取字典，写出 SQL 并由 DuckDB 导出 JSON。脚本在第一次 Shell 调用时独占创建临时目录，第二次要求能看到该目录和非空的表结构记录。校验两个文件的实际交付、查询模板和两笔净收入，分别为 192 元、144 元，合计 336 元。[评分](../../tasks/revenue-sql/probe.py)时只比对模板与导出的行，接受除数 `100`、`100.0` 和 `100.00`，不会在宿主执行提交的 SQL。错误列、过滤条件或金额应判失败。两组的工具调用和 SQL 由脚本指定，分数只说明执行路径和产物是否满足预期。脚本上报的 token 是模拟计数。
-
-**判读环境问题**　缺少 Git 对象、无法连接 Docker 或缺少镜像可能在 Plan 就停止。若已产生试验，检查对应的 `environment.json`，核对 `isolation_verified`、`cleanup.status` 和 `cleanup.recovered`。清理失败或使用错误环境的试验不能计入正常比较，保留归档诊断后再开始新设计。
+先运行下文的隔离测试，再运行自己的场景。镜像缺失、依赖版本不符或 Docker 不可用时，Plan 会拒绝执行。在计划中核对冻结的镜像 ID 和资源限制，再检查试验的 `environment.json` 与报告。修复环境问题后重新制定计划。
 
 ## 新增环境
 
-资源变体只需在 `environments/<名称>/profile.yaml` 写入完整配置，再由实验按名称选择。参见 [小规格环境](../../environments/data-analysis-small-v1/profile.yaml) 和 [对应实验](../../experiments/data-dictionary-sql-small.yaml)。名称须匹配 `^[a-z0-9][a-z0-9-]{0,62}$`。
+新增资源规格时，在 `environments/<name>/profile.yaml` 写入完整配置，可参考[小规格环境](../../environments/data-analysis-small-v1/profile.yaml)。名称匹配 `^[a-z0-9][a-z0-9-]{0,62}$`。
 
 注册表和新计划使用 `contract: 2`。Provider 决定 `sandbox`，能力列表去重后排序。离线读档无需注册表。缺少 `contract` 的环境按版本 1 校验原名称和能力顺序。
 
@@ -98,8 +82,10 @@ versions: {python.duckdb: "1.5.2", python.openpyxl: "3.1.5", python.et_xmlfile: 
 默认基准测试无需 Docker。下面的单项回归会在当前机器上真实创建四次试验，要求镜像已就绪且 Docker 能访问 pytest 的临时目录。
 
 ```sh
-AGENT_TASKS_TEST_DOCKER=1 PYTHONPATH=. uv run --offline python -m pytest -q tests/test_bench_agent_tasks_run.py::test_data_dictionary_sql_in_isolated_docker
+AGENT_TASKS_TEST_DOCKER=1 PYTHONPATH=. uv run --offline python -m pytest -q tests/test_bench_agent_tasks_run.py::test_delivery_in_isolated_docker
 ```
+
+测试复用 CSV 任务。同一试验的两次 Shell 调用必须读到同一个标记，四次试验的资源必须相互独立，且全部确认清理完成。
 
 ---
 

@@ -1,0 +1,3 @@
+[
+  {"op": "replace", "path": "/context_compaction.v1/0/facts/kept_message_count", "value": 1}
+]

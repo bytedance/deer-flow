@@ -15,7 +15,7 @@ from tempfile import mkdtemp
 from scripts.benchmark.agent_tasks import core
 
 spec = core.load_experiment(core.resolve_experiment("smoke"))
-tasks = core.load_tasks(spec.tasks)
+tasks = spec.load_tasks()
 out = Path(mkdtemp(prefix="agent-tasks-"))
 events = []
 
@@ -34,11 +34,13 @@ print(out / "report.md")
 
 预览是可选步骤，只做装配，不调用供应商。`run_experiment` 会生成**自己的计划**并按执行顺序返回 `TrialRecord`。`out` 使用全新或空目录。需要供应商的实验必须显式传 `live=True`。[隐私和成本限制](operations.md)同样适用。
 
+复现[独立实验](tasks.md)时，将 `"smoke"` 换成实验目录路径。保留 `spec.load_tasks()`，让 Plan 和 Run 共用本地任务和脚本。直接调用 `core.load_tasks(spec.tasks)` 会读取内置任务库。
+
 ## 选择需要的返回值
 
 | 调用 | 返回值和写入行为 |
 | --- | --- |
-| `resolve_experiment`、`load_experiment`、`load_tasks` | 定位 YAML、解析设计、加载任务定义。可用 `tasks_dir=` 指定其他任务库 |
+| `resolve_experiment`、`load_experiment`、`spec.load_tasks()` | 传入内置名称、单个 YAML 或目录，自动加载对应任务库。指定任务库时也可用 `core.load_tasks(ids, tasks_dir=...)` |
 | `plan_experiment` | 返回 `ExperimentRecord`。可用 `out=` 保存预览文件。`scripts_dir=` 指定脚本来源，Run 同样支持 |
 | `summarize_run(out, records)` | 读取保存的计划，计算执行计数和 token 合计，包含尚未评分的记录 |
 | `grade_experiment(out)` | 返回判定并写入 `grades.jsonl`，没有试验时也会写空文件 |

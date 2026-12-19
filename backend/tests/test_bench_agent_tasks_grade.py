@@ -51,13 +51,13 @@ from scripts.benchmark.agent_tasks.core.bundle import (
     write_json,
     write_jsonl,
 )
-from scripts.benchmark.agent_tasks.core.checks import _FixtureReader, run_check, validate_check_spec, validate_task
+from scripts.benchmark.agent_tasks.core.checks import _fixture_evidence, _FixtureReader, run_check, validate_check_spec, validate_task
 from scripts.benchmark.agent_tasks.core.evidence import manifest as evidence_manifest
 from scripts.benchmark.agent_tasks.core.evidence.contract import ObserverPlacement
 from scripts.benchmark.agent_tasks.core.grade import grade_output, grade_trial
 from scripts.benchmark.agent_tasks.core.metrics import extract_metrics, extract_metrics_from_data
 from scripts.benchmark.agent_tasks.core.report import build_report
-from scripts.benchmark.agent_tasks.core.spec import Budget, CheckSpec, TaskSpec, load_task, load_tasks, task_grader_digest, task_input_digest
+from scripts.benchmark.agent_tasks.core.spec import TASKS_DIR, Budget, CheckSpec, TaskSpec, load_task, load_tasks, task_grader_digest, task_input_digest
 from scripts.benchmark.agent_tasks.runtime import collector as collector_module
 
 pytestmark = pytest.mark.benchmark
@@ -112,17 +112,49 @@ def _make_task_dir(
     return load_task(task_dir)
 
 
-_DELIVERY_TASKS = ["deliver-csv-summary", "extract-incident-json", "join-inventory-csv"]
+SALES = "deliver-csv-summary"
+_DELIVERY_TASKS = [SALES, "extract-incident-json", "join-inventory-csv"]
+_FIXTURES = Path(__file__).parent / "fixtures/agent_tasks"
 
 
-def test_every_committed_task_validates_and_each_negative_tree_fails_exact_checks():
+@pytest.fixture
+def delivery_tasks(tmp_path: Path) -> Path:
+    """Synthetic graders used only by multi-task and strict file parsing tests."""
+    root = tmp_path / "graders"
+    shutil.copytree(load_tasks([SALES])[0].root, root / SALES)
+    for task_id, filename, kind, check_id, fn in (
+        ("extract-incident-json", "incident.json", "json_file", "fields", "check_incident"),
+        ("join-inventory-csv", "inventory_value.csv", "file_exists", "rows", "check_inventory"),
+    ):
+        shutil.copytree(_FIXTURES / task_id, root / task_id)
+        path = "outputs/" + filename
+        correct = (root / task_id / "reference" / path).read_text(encoding="utf-8")
+        _make_task_dir(
+            root,
+            task_id,
+            checks=[
+                {"id": "delivered", "kind": "delivered", "path": path},
+                {"id": "file", "kind": kind, "path": path},
+                {"id": check_id, "kind": "python", "fn": "probe:" + fn},
+            ],
+            negatives={
+                "missing": ({"fails": ["delivered", "file", check_id]}, {}),
+                "not-delivered": ({"fails": ["delivered"], "delivered": []}, {path: correct}),
+                "wrong": ({"fails": [check_id]}, {path: correct.replace("18", "19").replace("Widget Alpha", "Widget")}),
+            },
+        )
+    return root
+
+
+def test_every_committed_task_validates_and_each_negative_tree_fails_exact_checks(delivery_tasks: Path):
     tasks = load_tasks()
     task_ids = [task.id for task in tasks]
-    assert task_ids == sorted(set(task_ids)) and set(_DELIVERY_TASKS) <= set(task_ids)
+    assert task_ids == ["compaction-none", "compaction-single", SALES, "system-stable-first-durable", "system-stable-tool-result"]
+    tasks.extend(load_tasks(_DELIVERY_TASKS[1:], tasks_dir=delivery_tasks))
 
     for task in tasks:
         assert validate_task(task) == [], f"task {task.id} had validation problems"
-        # The original delivery tasks cover at least three failure classes each.
+        # Distinguish missing, undelivered and incorrect files.
         cases = sorted(p for p in task.negative_dir.iterdir() if p.is_dir())
         assert len(cases) >= (3 if task.id in _DELIVERY_TASKS else 1)
         for case_dir in cases:
@@ -132,8 +164,7 @@ def test_every_committed_task_validates_and_each_negative_tree_fails_exact_check
                 outputs = case_dir / "outputs"
                 delivered = sorted(p.relative_to(case_dir).as_posix() for p in outputs.rglob("*") if p.is_file()) if outputs.is_dir() else []
             # A tree whose checks read the run journal supplies it; any other tree is a clean delivery.
-            fixture = case_dir / "evidence.json"
-            journal = read_json(fixture).get("run_events.v1") if fixture.is_file() else None
+            journal = _fixture_evidence(case_dir).get("run_events.v1")
             events = journal or synthetic.delivery_events(task.turns[0], delivered)
             runs = [synthetic.run_record(events)]
             results = []
@@ -158,7 +189,7 @@ def _assert_evidence_negatives_fail_exactly(task: TaskSpec) -> None:
     spec.loader.exec_module(module)
 
     def failed(tree: Path) -> set[str]:
-        data = read_json(tree / "evidence.json")
+        data = _fixture_evidence(tree)
         records = tuple(evidence.ObservationRecord.model_validate(row) for row in data["model_requests.v1"])
         view = evidence.EvidenceView(evidence="model_requests.v1", status="available", complete=True, records=records)
         out = set()
@@ -173,13 +204,6 @@ def _assert_evidence_negatives_fail_exactly(task: TaskSpec) -> None:
     assert cases
     for case_dir in cases:
         assert failed(case_dir) == set(read_json(case_dir / "expect.json")["fails"]), f"{task.id}/negative/{case_dir.name}"
-
-
-@pytest.mark.parametrize("task_id", ["budget-below", "budget-exact", "budget-above", "budget-calibrate"])
-def test_budget_task_trees_fail_exactly_without_the_fixture_reader(task_id: str):
-    task = load_tasks([task_id])[0]
-    assert validate_task(task) == []
-    _assert_evidence_negatives_fail_exactly(task)
 
 
 @pytest.mark.parametrize("task_id", ["system-stable-tool-result", "system-stable-first-durable"])
@@ -347,30 +371,7 @@ def check_value(ctx):
     assert {"no_delivery", "missing_file", "invalid_json", "missing_event", "wrong_value"}.issubset(set(g_fail.flags))
 
 
-@pytest.mark.parametrize(
-    "original,replacement,valid",
-    [
-        ("100.0", "100", True),
-        ("100.0", "100.00", True),
-        ("100.0", "1000", False),
-        ("100.0", "100.01", False),
-        ("amount - freight", "amount - tax", False),
-        ("status = 7", "status = 5", False),
-    ],
-)
-def test_revenue_sql_template_numeric_literals(tmp_path: Path, original: str, replacement: str, valid: bool):
-    task = load_tasks(["revenue-sql"])[0]
-    check = next(item for item in task.checks if item.id == "query-template")
-    shutil.copytree(task.reference_dir, tmp_path, dirs_exist_ok=True)
-    sql = tmp_path / "outputs" / "answer.sql"
-    text = sql.read_text(encoding="utf-8")
-    assert original in text
-    sql.write_text(text.replace(original, replacement), encoding="utf-8")
-    result = run_check(check, task=task, user_data=tmp_path, events=[], runs=[])
-    assert result.error is None and result.passed is valid
-
-
-def test_probes_are_tolerant_of_formatting_and_grade_final_state_not_path(tmp_path: Path):
+def test_probes_are_tolerant_of_formatting_and_grade_final_state_not_path(tmp_path: Path, delivery_tasks: Path):
     out = tmp_path / "out"
     # Route A: clean single write with float values and reordered JSON keys.
     events_a = synthetic.delivery_events("summarize", ["outputs/summary.json"])
@@ -414,7 +415,7 @@ def test_probes_are_tolerant_of_formatting_and_grade_final_state_not_path(tmp_pa
         files={"outputs/inventory_value.csv": ("sku,name,total_qty,stock_value\r\nSYN-101,Widget Alpha,10.0,100.0\r\nSYN-102,Widget Beta,3,75.0\r\nSYN-104,Module Delta,10,150\r\nSYN-105,Sensor Epsilon,4,120.0\r\n")},
     )
 
-    grades = grade_output(out)
+    grades = grade_output(out, tasks_dir=delivery_tasks)
     by_key = {(g.task_id, g.arm, g.rep): g for g in grades}
     g_ctrl = by_key[("deliver-csv-summary", "control", 1)]
     g_trt = by_key[("deliver-csv-summary", "treatment", 1)]
@@ -476,7 +477,7 @@ def test_probes_are_tolerant_of_formatting_and_grade_final_state_not_path(tmp_pa
         events=events_a,
         files={"outputs/summary.json": '{"totals": {"north": 350, "south": 215, "east": 375, "west": 460}, "grand_total": 1400, "extra": 1}'},
     )
-    strict_grades = {(g.task_id, g.rep): g for g in grade_output(strict_out)}
+    strict_grades = {(g.task_id, g.rep): g for g in grade_output(strict_out, tasks_dir=delivery_tasks)}
     assert strict_grades[("extract-incident-json", 1)].passed is False
     assert strict_grades[("extract-incident-json", 2)].passed is False
     assert strict_grades[("deliver-csv-summary", 1)].passed is False
@@ -1405,9 +1406,9 @@ def broken(ctx):
             assert (data["checks_passed"], data["checks_run"]) == (0, 0)
 
 
-def test_report_hand_computed_three_tasks_two_arms_three_reps_with_blocked_pair(tmp_path: Path):
+def test_report_hand_computed_three_tasks_two_arms_three_reps_with_blocked_pair(tmp_path: Path, delivery_tasks: Path):
     out = tmp_path / "exp"
-    synthetic.write_plan(out, load_tasks(_DELIVERY_TASKS), experiment="tool-search-ab", trials=3)
+    synthetic.write_plan(out, load_tasks(_DELIVERY_TASKS, tasks_dir=delivery_tasks), experiment="tool-search-ab", trials=3)
 
     good_files = {
         "deliver-csv-summary": (
@@ -2303,9 +2304,9 @@ def test_report_excludes_identical_assembly_pairs_and_copes_with_missing_trials_
     assert no_trials_report["paired"]["pass_rate_delta_pp"] == pytest.approx(100.0)
 
 
-def test_report_plans_missing_tasks_and_pairs_from_experiment_json(tmp_path: Path):
+def test_report_plans_missing_tasks_and_pairs_from_experiment_json(tmp_path: Path, delivery_tasks: Path):
     out = tmp_path / "partial"
-    synthetic.write_plan(out, load_tasks(_DELIVERY_TASKS), experiment="partial-ab", trials=3)
+    synthetic.write_plan(out, load_tasks(_DELIVERY_TASKS, tasks_dir=delivery_tasks), experiment="partial-ab", trials=3)
 
     valid_summary = '{"totals": {"north": 350, "south": 215, "east": 375, "west": 460}, "grand_total": 1400}'
     ev = synthetic.delivery_events("summarize", ["outputs/summary.json"])
@@ -2405,10 +2406,11 @@ def _make_valid_planned_output(
     *,
     experiment: str = "planned-ab",
     task_ids: tuple[str, ...] = ("deliver-csv-summary",),
+    tasks_dir: Path = TASKS_DIR,
     trials: int = 1,
 ) -> Path:
     """Write a complete, valid planned output directory that grades and reports cleanly."""
-    loaded = {task.id: task for task in load_tasks(list(task_ids))}
+    loaded = {task.id: task for task in load_tasks(list(task_ids), tasks_dir=tasks_dir)}
     synthetic.write_plan(out, list(loaded.values()), experiment=experiment, trials=trials)
     for task_id, task in loaded.items():
         ref_file = next((task.reference_dir / "outputs").glob("*"))
@@ -2431,8 +2433,8 @@ def _make_valid_planned_output(
     return out
 
 
-def test_g1_unreadable_plan_identity_mismatch_unreadable_evidence_and_probe_serialization(tmp_path: Path):
-    base = _make_valid_planned_output(tmp_path / "base", task_ids=("deliver-csv-summary", "extract-incident-json"), trials=1)
+def test_g1_unreadable_plan_identity_mismatch_unreadable_evidence_and_probe_serialization(tmp_path: Path, delivery_tasks: Path):
+    base = _make_valid_planned_output(tmp_path / "base", task_ids=("deliver-csv-summary", "extract-incident-json"), tasks_dir=delivery_tasks, trials=1)
     assert all(g.triage == "behavior" and g.passed is True for g in grade_output(base))
     assert build_report(base)["paired"]["pairs"] == 2
 
@@ -2615,8 +2617,8 @@ def test_g2_probe_runs_hashed_bytes_ignoring_stale_pyc(tmp_path: Path):
     assert any("reference:" in p and "totals" in p for p in val_problems)
 
 
-def test_g3_plan_controls_report_unexpected_duplicates_digest_mismatch_not_graded_and_uneven_exclusions(tmp_path: Path):
-    base = _make_valid_planned_output(tmp_path / "base", task_ids=("deliver-csv-summary", "extract-incident-json"), trials=1)
+def test_g3_plan_controls_report_unexpected_duplicates_digest_mismatch_not_graded_and_uneven_exclusions(tmp_path: Path, delivery_tasks: Path):
+    base = _make_valid_planned_output(tmp_path / "base", task_ids=("deliver-csv-summary", "extract-incident-json"), tasks_dir=delivery_tasks, trials=1)
     base_grades = grade_output(base)
     assert len(base_grades) == 4
 
@@ -3250,8 +3252,8 @@ def test_g6_retry_pending_timeout_no_prose_attribution_script_fault_generic_and_
     assert direct.triage == "blocked" and {"provider_error", "retry_pending"} <= set(direct.flags)
 
 
-def test_g7_strict_json_csv_and_absurd_values_are_wrong_answers_not_eval_errors(tmp_path: Path):
-    sales, incident, inventory = load_tasks(["deliver-csv-summary", "extract-incident-json", "join-inventory-csv"])
+def test_g7_strict_json_csv_and_absurd_values_are_wrong_answers_not_eval_errors(tmp_path: Path, delivery_tasks: Path):
+    sales, incident, inventory = load_tasks(_DELIVERY_TASKS, tasks_dir=delivery_tasks)
 
     def _grade_mutation(name: str, task: TaskSpec, edit) -> GradeRecord:
         ref = next((task.reference_dir / "outputs").glob("*"))
@@ -3265,7 +3267,7 @@ def test_g7_strict_json_csv_and_absurd_values_are_wrong_answers_not_eval_errors(
             files={rel: edit(ref.read_text(encoding="utf-8"))},
             events=synthetic.delivery_events("p", [rel]),
         )
-        grades = grade_output(dest)
+        grades = grade_output(dest, tasks_dir=delivery_tasks)
         assert len(read_grades(dest)) == 1
         return grades[0]
 
@@ -3299,22 +3301,17 @@ def test_g7_strict_json_csv_and_absurd_values_are_wrong_answers_not_eval_errors(
     assert _grade_mutation("inventory_crlf_float", inventory, lambda x: x.replace("\n", "\r\n").replace(",100", ",100.0")).passed is True
 
 
-# Round 5. Exercise the same files that the CLI reads, including seals on planned trials.
-SALES = "deliver-csv-summary"
-
-
 def _sealed_docker_pair(out: Path, *, historical: dict | None = None) -> tuple[Path, Path]:
     """Synthetic resources for real task outputs. Grade must not need a live daemon."""
     from scripts.benchmark.agent_tasks.core.environment import FrozenEnvironment, load_profile
     from scripts.benchmark.agent_tasks.core.spec import EnvironmentSpec
 
-    task = load_tasks(["revenue-sql"])[0]
+    # The v1 fixture freezes the original grader and seed, independently of the public catalog.
     if historical is not None:
-        # Keep the grader frozen with the environment. Changing today's SQL
-        # checker must not alter the recorded plan or its offline grades.
-        root = shutil.copytree(task.root, out.parent / "historical" / task.id)
-        shutil.copyfile(Path(__file__).parent / "fixtures/revenue-sql-v1.probe.txt", root / "probe.py")
-        task = load_task(root).model_copy(update={"requires": []})
+        task = load_task(_FIXTURES / "legacy/revenue-sql")
+        assert task_input_digest(task) == "201056dcf6caf2a7a45846329bcca47ac51b5874869758a831174006064ad8ca"
+    else:
+        task = load_tasks([SALES])[0].model_copy(update={"sandbox": "docker", "requires": ["python.duckdb", "python.openpyxl"]})
     plan = synthetic.write_plan(out, [task])
     selection = EnvironmentSpec(profile="data-analysis-v1")
     plan.spec["environment"] = selection.model_dump()
@@ -3324,7 +3321,7 @@ def _sealed_docker_pair(out: Path, *, historical: dict | None = None) -> tuple[P
     else:
         plan.environment = load_profile(selection).model_copy(update={"image_id": "sha256:" + "a" * 64, "proxy_image_id": "sha256:" + "b" * 64})
     write_json(out / EXPERIMENT_FILE, plan)
-    events = synthetic.delivery_events(task.turns[0], ["outputs/answer.sql", "outputs/revenue.json"])
+    events = synthetic.delivery_events(task.turns[0], ["outputs/answer.sql", "outputs/revenue.json"] if historical else ["outputs/summary.json"])
     directories = []
     for order, arm in enumerate(("control", "treatment")):
         directory = synthetic.write_trial(out, task_id=task.id, arm=arm, order=order, events=events, user_data=task.reference_dir, seal=False)
@@ -3854,32 +3851,32 @@ def test_cache_ratios_by_order_and_impossible_reads(tmp_path: Path):
         ("join-inventory-csv", ",10,100", ",1e1,100"),
     ],
 )
-def test_values_are_exact_and_unpadded(tmp_path: Path, task_id: str, before: str, after: str):
-    task = load_tasks([task_id])[0]
+def test_values_are_exact_and_unpadded(tmp_path: Path, delivery_tasks: Path, task_id: str, before: str, after: str):
+    task = load_tasks([task_id], tasks_dir=delivery_tasks)[0]
     ref = next((task.reference_dir / "outputs").glob("*"))
     path = f"outputs/{ref.name}"
     original = ref.read_text(encoding="utf-8")
     assert before in original
     synthetic.write_trial(tmp_path, task_id=task_id, events=synthetic.delivery_events("go", [path]), files={path: original.replace(before, after)})
-    (grade,) = grade_output(tmp_path)
+    (grade,) = grade_output(tmp_path, tasks_dir=delivery_tasks)
     assert grade.triage == "behavior" and grade.passed is False and "wrong_value" in grade.flags
 
 
-def test_bom_is_encoding_and_decimal_zero_is_exact(tmp_path: Path):
-    task = load_tasks(["join-inventory-csv"])[0]
+def test_bom_is_encoding_and_decimal_zero_is_exact(tmp_path: Path, delivery_tasks: Path):
+    task = load_tasks(["join-inventory-csv"], tasks_dir=delivery_tasks)[0]
     path = "outputs/inventory_value.csv"
     data = (task.reference_dir / path).read_text(encoding="utf-8").replace(",10,100", ",10.0,100.00")
     synthetic.write_trial(tmp_path, task_id=task.id, events=synthetic.delivery_events("go", [path]), files={path: data.encode("utf-8-sig")})
-    assert grade_output(tmp_path)[0].passed is True
+    assert grade_output(tmp_path, tasks_dir=delivery_tasks)[0].passed is True
 
 
 @pytest.mark.parametrize(("task_id", "key"), [(SALES, "totals"), ("extract-incident-json", "owner")])
 @pytest.mark.parametrize("case", ["depth", "size", "large_value"])
-def test_excessive_output_fails_checks_with_bounded_diagnostics(tmp_path: Path, task_id: str, key: str, case: str):
+def test_excessive_output_fails_checks_with_bounded_diagnostics(tmp_path: Path, delivery_tasks: Path, task_id: str, key: str, case: str):
     path = "outputs/summary.json" if task_id == SALES else "outputs/incident.json"
     value = "[" * 1300 + "]" * 1300 if case == "depth" else json.dumps("x" * (1000000 if case == "size" else 30000))
     synthetic.write_trial(tmp_path, task_id=task_id, events=synthetic.delivery_events("go", [path]), files={path: '{"' + key + '":' + value + "}"})
-    (grade,) = grade_output(tmp_path)
+    (grade,) = grade_output(tmp_path, tasks_dir=delivery_tasks)
     assert grade.triage == "behavior" and grade.passed is False
     assert all(c.error is None for c in grade.checks) and (tmp_path / GRADES_FILE).stat().st_size < 10000
     if case != "large_value":
@@ -3919,8 +3916,8 @@ def test_a_timeout_without_the_retry_warning_still_counts_a_known_provider_failu
     assert (grade.triage, "retry_pending" in grade.flags) == (triage, pending)
 
 
-def test_validation_exercises_additional_positive_examples(tmp_path: Path):
-    task = load_tasks(["join-inventory-csv"])[0]
+def test_validation_exercises_additional_positive_examples(tmp_path: Path, delivery_tasks: Path):
+    task = load_tasks(["join-inventory-csv"], tasks_dir=delivery_tasks)[0]
     copy = shutil.copytree(task.root, tmp_path / task.id)
     example = copy / "positive" / "broken" / "outputs"
     example.mkdir(parents=True)
@@ -3928,12 +3925,12 @@ def test_validation_exercises_additional_positive_examples(tmp_path: Path):
     assert any("positive/broken" in problem and "rows" in problem for problem in validate_task(load_task(copy)))
 
 
-def test_check_diagnostics_never_copy_unbounded_headers_or_delivery_paths(tmp_path: Path):
-    task = load_tasks(["join-inventory-csv"])[0]
+def test_check_diagnostics_never_copy_unbounded_headers_or_delivery_paths(tmp_path: Path, delivery_tasks: Path):
+    task = load_tasks(["join-inventory-csv"], tasks_dir=delivery_tasks)[0]
     path = "outputs/inventory_value.csv"
     events = synthetic.delivery_events("go", [path] + [f"outputs/file-{i}" for i in range(500)])
     synthetic.write_trial(tmp_path, task_id=task.id, events=events, files={path: "z" * 30000})
-    (grade,) = grade_output(tmp_path)
+    (grade,) = grade_output(tmp_path, tasks_dir=delivery_tasks)
     assert grade.triage == "behavior" and grade.checks[0].passed and not grade.passed
     assert len(grade.checks[-1].detail) <= 512 and (tmp_path / GRADES_FILE).stat().st_size < 10000
 
@@ -5107,17 +5104,18 @@ def _write_observations(directory: Path, trial: evidence.TrialIdentity, plan: ev
 @pytest.mark.parametrize(
     "task_id,damage,failed",
     [
-        ("budget-exact", "system", "current-kept"),
-        ("budget-exact", "active", "current-kept"),
-        ("budget-exact", "drift", "scenario"),
-        ("budget-exact", "wrong-layer", None),
-        ("budget-exact", "wrong-caller", None),
+        ("system-stable-tool-result", "wrong-layer", None),
+        ("system-stable-tool-result", "wrong-caller", None),
+        ("system-stable-tool-result", "drift", "retry-observed"),
         ("system-stable-tool-result", "receipt", "tool-result-seen"),
         ("system-stable-first-durable", "receipt", "tool-result-seen"),
     ],
 )
 def test_source_tasks_bind_the_request_and_exclude_missed_scenarios(tmp_path: Path, task_id: str, damage: str, failed: str | None):
     task = load_tasks([task_id])[0]
+    if damage == "drift":
+        # This variant requires a retry as a precondition for comparing the two prompts.
+        next(check for check in task.checks if check.id == "retry-observed").precondition = True
     plan = synthetic.write_plan(tmp_path, [task])
     plan.evidence_plan = _model_requests_plan()
     write_json(tmp_path / EXPERIMENT_FILE, plan)
@@ -5125,18 +5123,12 @@ def test_source_tasks_bind_the_request_and_exclude_missed_scenarios(tmp_path: Pa
         example = read_json(task.reference_dir / "evidence.json")
         rows = example["model_requests.v1"]
         if arm == "treatment":
-            facts = rows[-1]["facts"]
             if damage == "wrong-layer":
                 rows[-1]["call"]["placement"] = "model_logical"
             elif damage == "wrong-caller":
                 rows[0]["call"]["caller"] = "subagent:other"
-            elif damage == "system":
-                facts["system_sha256"] = "a" * 64
-            elif damage == "active":
-                facts["messages"][-1]["sha256"] = "b" * 64
             elif damage == "drift":
-                facts["tokens"]["system"] -= 1
-                facts["tokens"]["total"] -= 1
+                rows.pop()
             else:
                 for row in rows:
                     for message in row["facts"]["messages"]:

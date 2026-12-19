@@ -9,10 +9,14 @@ Choose `source_patch` for a change to Python behavior in the Harness. A comparis
 Start in `backend/` after [setup](quick-start.md). This example restores the old behavior in A. B runs the current code. Read the [reverse diff](../../experiments/patches/9171-revert.patch) first. The workers execute trusted Python with local privileges.
 
 ```sh
-CASE=$(mktemp -d)
-mkdir "$CASE/patches"
+WORK=$(mktemp -d)
+CASE="$WORK/experiment"
+mkdir "$CASE"
+mkdir "$CASE/patches" "$CASE/tasks" "$CASE/scripted"
+cp -R scripts/benchmark/agent_tasks/tasks/system-stable-tool-result "$CASE/tasks/"
+cp scripts/benchmark/agent_tasks/scripted/system-stable-tool-result.yaml "$CASE/scripted/"
 cp scripts/benchmark/agent_tasks/experiments/patches/9171-revert.patch "$CASE/patches/reviewed.patch"
-cat > "$CASE/prompt.yaml" <<'YAML'
+cat > "$CASE/experiment.yaml" <<'YAML'
 name: prompt-replay
 model:
   name: scripted
@@ -28,11 +32,11 @@ intervention:
   control: {patch: patches/reviewed.patch}
   treatment: {patch: null}
 YAML
-PYTHONPATH=.:tests uv run --offline python -m support.agent_tasks_offline plan "$CASE/prompt.yaml"
-PYTHONPATH=.:tests uv run --offline python -m support.agent_tasks_offline pipeline "$CASE/prompt.yaml" --batch pilot --archive "$CASE/archive"
+PYTHONPATH=.:tests uv run --offline python -m support.agent_tasks_offline plan "$CASE"
+PYTHONPATH=.:tests uv run --offline python -m support.agent_tasks_offline pipeline "$CASE" --batch pilot --archive "$WORK/archive"
 ```
 
-Read `$CASE/archive/index.md`. Expect one valid pair. Only A should fail `system-stable`. The test adapter supplies the model request evidence required by this task.
+Read `$WORK/archive/index.md`. Expect one valid pair. Only A should fail `system-stable`. The test adapter supplies the model request evidence required by this task.
 
 ### Substitute your own change
 
@@ -57,35 +61,6 @@ PYTHONPATH=.:tests uv run --offline python -m support.agent_tasks_offline pipeli
 - `system-stable-tool-result` reads a note, gets a successful tool result and retries a subsequent model call. `system-stable-first-durable` creates the first durable field for the thread.
 - Match the tool name and invocation ID in state to its successful result, then to the ordered call and receipt in the follow-up request. A different tool's successful receipt cannot satisfy this check. Require a nonempty system digest and one occurrence of every expected protocol marker before comparing digests.
 - Expect **two valid pairs**, A passing 0/2 and B passing 2/2. The only A failures should be `system-stable`. This tests tool-bound requests. Components cover calls without tools. A provider's handling of thinking signatures remains untested.
-
-## Measure the exact budget boundary
-
-For [#9191](https://github.com/bytedance/deer-flow/pull/9191), A restores the old `>=` refusal. B retains the `>` check. Both patches pin the prompt date to 2026-12-19. Start with [calibration](../../experiments/context-budget-calibration.yaml).
-
-```sh
-BUDGET=$(mktemp -d)
-PYTHONPATH=.:tests uv run --offline python -m support.agent_tasks_offline pipeline context-budget-calibration --batch smoke --archive "$BUDGET"
-```
-
-Inspect the calibration check's `fields` in both rows of `grades/<grade-id>/grades.jsonl`. The first lead request in turn two must contain both turns. Both rows must agree with the [saved calibration](../../tasks/budget-exact/hidden/calibration.json). Withhold the boundary conclusion if they differ.
-
-Subtract the output reserve (1,024), system prompt (2,247) and tool schemas (5,289) from the model window. The protected message needs 27 tokens. History accounts for 760. At exactly 27, the fixed guard can keep the active message alone. Run [the three levels](../../experiments/context-budget-boundary.yaml) using the same shell.
-
-```sh
-PYTHONPATH=.:tests uv run --offline python -m support.agent_tasks_offline pipeline context-budget-boundary --batch smoke --archive "$BUDGET"
-```
-
-| Window | Available | A history tokens | B history tokens |
-| ---: | ---: | ---: | ---: |
-| 8,586 | 26 | 760 | 760 |
-| 8,587 | 27 | 760 | 0 |
-| 8,588 | 28 | 0 | 0 |
-
-Read `scenario`, `current-kept`, `history` and `state-intact`. Check the system and active digests, the retained history against the calibrated messages, and both turns in the stored thread. Expect **three valid pairs**. Only A at `budget-exact` should fail `history`. A missed precondition gives `eval_error` with `scenario_missed` and excludes the pair. A failure at a verified boundary counts.
-
-### Recalibrate after an intentional change
-
-Keep the previous archive. Review the changed input, repeat calibration and copy the agreed fields plus the control execution ID, seal and grader digest into each `budget-{below,exact,above}/hidden/calibration.json`. Set `window` and each task's `context_window` to reserve + system + tools + protected, offset by −1, 0 or +1. Update the example requests, run `validate-tasks` and repeat all three levels. These numbers describe the scripted requests and cannot establish provider billing.
 
 ---
 

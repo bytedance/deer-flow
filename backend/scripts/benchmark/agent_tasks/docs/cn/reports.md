@@ -25,7 +25,7 @@
 
 `control_pass_rate` 和 `treatment_pass_rate` 是比例。`pass_rate_delta_pp` 为 100 × (B − A)，单位是百分点。没有有效配对时差值为 `null`。显示为 `N/A` 的数值表示未知。CLI 中 token 与时间的差值是基于成本配对的相对变化。
 
-以[三个预算档位](middleware.md)为例，A 组通过 2/3，B 组通过 3/3，差值约为 **+33.3 个百分点**。查看 `discordant.treatment_only`，应指向 `budget-exact`，只有 A 组的 `history` 失败。如果这一对被排除，余下的 2/2 对 2/2 就无法回答恰好装下时的行为是否正确。
+以[系统提示对照](middleware.md)为例，A 组通过 0/2，B 组通过 2/2，差值为 **+100 个百分点**。`discordant.treatment_only` 应包含两个任务，并且只有 A 组的 `system-stable` 失败。排除任何一对都可能得到相同的百分比差值，却漏掉了一个场景。
 
 ## 追溯一个观测值
 

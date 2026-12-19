@@ -1,0 +1,4 @@
+[
+  {"op": "move", "path": "/context_compaction.v1/0/facts/source_content_hashes/0", "from": "/context_compaction.v1/0/facts/source_content_hashes/2"},
+  {"op": "move", "path": "/context_compaction.v1/0/facts/source_content_hashes/2", "from": "/context_compaction.v1/0/facts/source_content_hashes/1"}
+]

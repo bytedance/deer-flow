@@ -15,7 +15,7 @@ from tempfile import mkdtemp
 from scripts.benchmark.agent_tasks import core
 
 spec = core.load_experiment(core.resolve_experiment("smoke"))
-tasks = core.load_tasks(spec.tasks)
+tasks = spec.load_tasks()
 out = Path(mkdtemp(prefix="agent-tasks-"))
 events = []
 
@@ -34,11 +34,13 @@ print(out / "report.md")
 
 The preview is optional. It assembles the agents without provider calls. `run_experiment` creates its **own** plan and returns `TrialRecord` objects in execution order. Use a new or empty `out`. A provider experiment requires explicit `live=True`. The [privacy and cost limits](operations.md) still apply.
 
+For the [standalone walkthrough](tasks.md), replace `"smoke"` with the path to the experiment directory. Keep `spec.load_tasks()` so Plan and Run use the same local inputs and scripts. A plain `core.load_tasks(spec.tasks)` always reads the installed library.
+
 ## Select the return value you need
 
 | Call | Result and side effects |
 | --- | --- |
-| `resolve_experiment`, `load_experiment`, `load_tasks` | Locate the YAML, parse the design and load task definitions. Pass `tasks_dir=` for a different library |
+| `resolve_experiment`, `load_experiment`, `spec.load_tasks()` | Select a name, standalone YAML or directory, then load the matching library. `core.load_tasks(ids, tasks_dir=...)` also supports an explicit library |
 | `plan_experiment` | Return an `ExperimentRecord`. Optional `out=` saves preview files. `scripts_dir=` selects script sources for planning and is also available on Run |
 | `summarize_run(out, records)` | Read the saved plan and compute execution counts and token totals. These include ungraded records |
 | `grade_experiment(out)` | Return verdicts and write `grades.jsonl`, including an empty file when there are no trials |

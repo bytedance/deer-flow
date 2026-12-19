@@ -14,17 +14,17 @@ Ask for the fact the check needs. An evidence ID names a meaning and major versi
 | `model_requests.v1` | Approved [request fixture](../../../../../tests/support/agent_tasks_observer.py) | Request facts after transformations at the physical model boundary |
 | `context_compaction.v1` | Approved [event fixture](../../../../../tests/support/agent_tasks_compaction.py) | Host-reported compactions reconciled with journal and state |
 
-The [contract](../../core/evidence/contract.py) also names `context_budget.v1`, `tool_raw_results.v1` and `tool_visible_results.v1`. The shipped test adapter supplies no such observers. [Budget tasks](middleware.md) use calibrated requests. Tool scenarios join invocation IDs and receipts to state.
+The [contract](../../core/evidence/contract.py) also names `context_budget.v1`, `tool_raw_results.v1` and `tool_visible_results.v1`. The shipped test adapter supplies no such observers. Tool scenarios join invocation IDs and receipts to state.
 
 ## Declare the requirement
 
-The [calibration task](../../tasks/budget-calibrate/task.yaml) requires request observations and thread state for its check. `request_budget` and `request_stability` use the same evidence contract. Task-level `requires` is reserved for environment capabilities.
+The [retry check](../../tasks/system-stable-tool-result/task.yaml) requests both model requests and thread state. Task-level `requires` is reserved for environment capabilities.
 
 ```yaml
 checks:
-  - id: observed
+  - id: retry-observed
     kind: python
-    fn: "probe:calibration_observed"
+    fn: "probe:retry_observed"
     requires: [model_requests.v1, conversation_state.v1]
 ```
 
@@ -87,7 +87,26 @@ Missing and partial coverage surface as `unobserved` and `partial_evidence`. Rep
 
 ## Test a probe without a worker
 
-Supply `evidence.json` in each reference, positive and negative example. Follow [this fixture](../../tasks/budget-calibrate/reference/evidence.json). Map `conversation_state.v1` to an object, `run_events.v1` to the example journal if needed, and each observed ID to an array of observation records in sequence from 1. Use 32 zeroes for `execution_id`, the real task ID, arm `fixture` and repetition 1. Without an explicit example journal the self-check models a clean delivery.
+Start with a complete [reference/evidence.json](../../tasks/compaction-single/reference/evidence.json). Map `conversation_state.v1` to an object, `run_events.v1` to the example journal if needed, and each observed ID to an array of observation records in sequence from 1. Use 32 zeroes for `execution_id`, the real task ID, arm `fixture` and repetition 1. Without an explicit example journal the self-check models a clean delivery.
+
+A case under `positive/` or `negative/` can supply its own `evidence.json` or a
+nonempty `evidence.patch.json` in JSON Patch format. Choose one. Each patch
+starts from the task's reference. For example, [this counterexample](../../tasks/compaction-single/negative/other-kept-count/evidence.patch.json)
+changes only the recorded number of retained messages.
+
+```json
+[
+  {"op": "replace", "path": "/context_compaction.v1/0/facts/kept_message_count", "value": 1}
+]
+```
+
+The matching [expect.json](../../tasks/compaction-single/negative/other-kept-count/expect.json)
+names `sources` as the only failed check. Validation applies the patch in
+memory, reads the journal and observations from the result and checks that
+exact set. Missing references, invalid operations and changed outcomes fail
+validation. Keep a full example when a diff obscures the scenario. Both
+forms are validation inputs only. Neither is staged or used to change
+recorded trial evidence.
 
 Keep observers read-only. Reuse the [extension placements](../../../../../packages/extension-api/deerflow_extension_api/placement.py) and [contracts](../../../../../packages/extension-api/deerflow_extension_api/contracts.py) when possible. Capture facts that another reader can check. Let offline probes decide scores. Keep provider selection under runner control and previews free of trial records and extra model calls.
 

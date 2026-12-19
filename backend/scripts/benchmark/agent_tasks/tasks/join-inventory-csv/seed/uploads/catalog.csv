@@ -1,6 +1,0 @@
-sku,name,unit_price,discontinued
-SYN-101,Widget Alpha,10,false
-SYN-102,Widget Beta,25,false
-SYN-103,Gadget Gamma,40,true
-SYN-104,Module Delta,15,false
-SYN-105,Sensor Epsilon,30,false

@@ -87,7 +87,7 @@ Comparison format 1 omits the policy and always uses version 1 for its kind. Ear
 
 | Need | Start here |
 | --- | --- |
-| A new experiment, task or model script | [experiments](../../experiments/), [tasks](../../tasks/) and [scripted](../../scripted/) |
+| A new scenario for a PR | A [standalone directory](tasks.md) with its own definition, tasks and model scripts |
 | A metric from existing evidence | A task probe or [offline checks](../../core/checks.py) and [metrics](../../core/metrics.py) |
 | A new observable fact | [Evidence contracts](../../core/evidence/) and a reviewed observer. Prefer the public extension API for production |
 | A new way to vary inputs | [Interventions](../../core/interventions/), [material handlers](../../core/materials/) and a preserved reader for each policy version |

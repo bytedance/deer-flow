@@ -1,5 +1,0 @@
-# Two turns, no tools. Ledger position: the fixed guard drops turn 1 from the request.
-position: ledger
-turns:
-  - - text: Noted.
-  - - text: ACK.

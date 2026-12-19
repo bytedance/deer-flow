@@ -27,7 +27,7 @@ def failure(prefix: str, error: BaseException) -> None:
 
 def _load(experiment: str) -> tuple[core.ExperimentSpec, list[core.TaskSpec]]:
     spec = core.load_experiment(core.resolve_experiment(experiment))
-    return spec, core.load_tasks(spec.tasks)
+    return spec, spec.load_tasks()
 
 
 def plan(args: argparse.Namespace) -> int:
@@ -239,7 +239,10 @@ def validate_tasks(args: argparse.Namespace) -> int:
     from ..core.checks import validate_task
 
     failed = False
-    for task in core.load_tasks(args.tasks or None):
+    if args.experiment and args.tasks:
+        return _refuse("choose task IDs or --experiment")
+    tasks = _load(args.experiment)[1] if args.experiment else core.load_tasks(args.tasks or None)
+    for task in tasks:
         problems = validate_task(task)
         failed |= bool(problems)
         print(f"{task.id}: " + ("ok" if not problems else "; ".join(problems)))

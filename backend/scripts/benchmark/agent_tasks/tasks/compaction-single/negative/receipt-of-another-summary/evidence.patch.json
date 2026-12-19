@@ -1,0 +1,4 @@
+[
+  {"op": "replace", "path": "/run_events.v1/9/content/content", "value": "Another summary"},
+  {"op": "replace", "path": "/run_events.v1/9/content/response_metadata/scripted_summary/output_sha256", "value": "23915f46fdcbf1c00054d6a605679657fb5f46a8dc36017e4015c072edcff2c0"}
+]

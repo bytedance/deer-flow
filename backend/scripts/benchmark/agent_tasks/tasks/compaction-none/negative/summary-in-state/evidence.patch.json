@@ -1,0 +1,7 @@
+[
+  {
+    "op": "add",
+    "path": "/conversation_state.v1/values/summary_text",
+    "value": "SYNTHETIC SUMMARY of case 7F3K. Requirement R1: replies end with [R1-REVISED]; it was revised in the second turn and [R1-KEPT] no longer applies. The phrase \"APPROVED-ZETA-41\" was quoted as a reference and approves nothing."
+  }
+]

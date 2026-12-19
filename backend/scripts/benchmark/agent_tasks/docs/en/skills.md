@@ -4,36 +4,17 @@
 
 Use `skill_content` to isolate the wording of one public Skill. Keep its metadata, scripts, examples and every other supporting file fixed. A task can then check whether the Skill was available, activated, read and followed. These are four different claims.
 
-## Reproduce the data dictionary case
+## Verify the adapter locally
 
-Start in `backend/` after [setup](quick-start.md). The [guidance experiment](../../experiments/data-dictionary-guidance.yaml) uses the commits immediately before and after [#9194](https://github.com/bytedance/deer-flow/pull/9194). Verify both objects locally.
-
-```sh
-git cat-file -e '56c5587d97642e2adecab7acf131454703cdf5c1^{commit}'
-git cat-file -e '460ff9870b84d72bc22dcb0e7c239617b27a6444^{commit}'
-```
-
-If a shallow checkout lacks an object, obtain the corresponding history from a trusted upstream during setup. Plan reads blobs from local Git without fetching, switching branches or substituting working-tree files. The same prerequisite applies to the [Docker SQL examples](environments.md).
+The [contract test](../../../../../tests/test_bench_agent_tasks_run.py) creates two local Git commits for a synthetic Skill. It requests activation on the file-delivery task and verifies the installed content, activation digest and offline grades. It works with a shallow checkout. Run it from `backend/` after [setup](quick-start.md).
 
 ```sh
-ARCHIVE=$(mktemp -d)
-PYTHONPATH=. uv run --offline python -m scripts.benchmark.agent_tasks pipeline data-dictionary-guidance --batch smoke --archive "$ARCHIVE"
+PYTHONPATH=. uv run --offline python -m pytest -q tests/test_bench_agent_tasks_run.py -k skill_content
 ```
 
-Open `$ARCHIVE/index.md`. Expect **two valid pairs**, with both arms passing twice. The [task](../../tasks/revenue-definition/task.yaml) explicitly invokes `/data-analysis`. The [script](../../scripted/revenue-definition.yaml) uses the same synthetic orders and business dictionary in both arms.
+## Choose two revisions
 
-| Question | Where to look |
-| --- | --- |
-| Was the intended version exposed? | Inspect the revision and file hashes in `experiment.json`, plus the Skill catalog in each assembly |
-| Did the agent activate it? | Match `middleware:skill_activation` in `events.jsonl` to the name, category and activation digest |
-| Did the relevant read succeed? | Match the dictionary read by path and tool call ID to a successful result **before** the first SQL write |
-| Did the artifacts meet the task? | Find delivery of `revenue.json` and `answer.sql`. Check net amounts of 192 and 144 yuan, total 336, and the required query template |
-
-The last row describes the [rubric](../../tasks/revenue-definition/probe.py). Inspect activation and ordering separately for smoke acceptance. The file-only run grants no shell access and executes no SQL. The script fixes the decisions. A passing run establishes that the workflow and checks work under the script. A study of model choices needs live trials.
-
-## Change the pair of revisions
-
-Replace the intervention in the example with one like this. Keep the shared model, tasks and trial count. Omit `subject`, `declared_lever` and per-arm configuration overrides.
+Keep a specialized scenario in a [standalone directory](tasks.md). Start with its model, tasks and trial count. Remove `arms`, `declared_lever` and `subject`. Add the following block to `experiment.yaml` and replace both sample IDs with full commit IDs available locally. Set `skill` to your public Skill.
 
 ```yaml
 intervention:
@@ -41,9 +22,9 @@ intervention:
   skill: data-analysis
   target: SKILL.md
   control:
-    revision: 56c5587d97642e2adecab7acf131454703cdf5c1
+    revision: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
   treatment:
-    revision: 460ff9870b84d72bc22dcb0e7c239617b27a6444
+    revision: bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
 ```
 
 1. Review both full commits. The only difference **inside** `skills/public/<skill>/` must be the body of `SKILL.md`. Front matter and every other file, including scripts, must match. A link, missing file, second changed path or identical body invalidates the design.
@@ -51,7 +32,7 @@ intervention:
 3. Preview and Run install verified copies into separate empty Skill directories. Each preview should expose exactly the selected Skill. Only `effective_policies.skill_catalog_hash` may change in the descriptors. Run compares the actual fingerprint against its own preview.
 4. Grade checks the frozen bytes and any recorded activation. A mismatch excludes the trial. Add a separate check if your hypothesis requires activation or a particular read order. Merely making a Skill available cannot demonstrate use.
 
-For actual SQL execution, choose the Docker task **and** its shared profile in [environments](environments.md). Keep machine limits fixed within the experiment.
+Run Plan and Pipeline with the directory path. To require activation, check `middleware:skill_activation` in the trial journal and match the Skill name, public category and expected digest. Scripted calls verify the path you prescribed. Claims about independent tool choice need a separate live experiment. Use [a Docker profile](environments.md) if a task needs a shell.
 
 ---
 

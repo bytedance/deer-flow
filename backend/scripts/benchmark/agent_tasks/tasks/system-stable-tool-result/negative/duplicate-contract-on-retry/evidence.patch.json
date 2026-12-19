@@ -1,0 +1,4 @@
+[
+  {"op": "replace", "path": "/model_requests.v1/2/facts/system_sha256", "value": "8149086a720008438d74d32a8109126c5a3cc75546abf6d502df687041bd857e"},
+  {"op": "replace", "path": "/model_requests.v1/2/facts/markers/tool_result_contract", "value": 2}
+]

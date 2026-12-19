@@ -22,7 +22,7 @@ from .diagnostics import controlled_reason, validation_detail
 from .materials.git import tree
 from .materials.harness import HOST_PARTS
 from .progress import ProgressCallback, ProgressEvent
-from .spec import ROOT, PlanRefused, load_experiment, load_tasks, resolve_experiment, stage_task
+from .spec import ROOT, PlanRefused, experiment_file, load_experiment, load_tasks, resolve_experiment, stage_task
 from .stages import StageCallback, notify
 from .summary import summarize_run
 
@@ -58,7 +58,7 @@ def _require_same(path: Path, digest: str) -> None:
 def _load(name: str):
     path = resolve_experiment(name)
     spec = load_experiment(path)
-    return path, spec, load_tasks(spec.tasks)
+    return experiment_file(path), spec, spec.load_tasks()
 
 
 def code_drift(frozen: Any, current: Mapping[str, Any]) -> list[str]:
@@ -300,7 +300,7 @@ class Archive:
         # reads it differently, is drift even when the file no longer loads.
         try:
             path = resolve_experiment(name)
-            definition = file_sha256(path)
+            definition = file_sha256(experiment_file(path))
         except (OSError, ValueError):
             definition = None
         drifted = (["definition"] if definition != frozen["definition_sha256"] else []) + code_drift(frozen.get("code"), plan.execution_code())
@@ -309,7 +309,7 @@ class Archive:
             raise _drift(drifted)
         spec = load_experiment(path)
         try:
-            tasks = load_tasks(spec.tasks)
+            tasks = spec.load_tasks()
         except (OSError, ValueError):
             # A selected task whose file is broken or gone. The error text can quote the file.
             event["drift"] = ["task or evaluator"]

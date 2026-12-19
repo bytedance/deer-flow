@@ -6,17 +6,21 @@ A task defines the same question for both arms. Keep the behavior to judge
 separate from the change you are testing. Start with the smallest observable
 outcome and a counterexample that proves your check can fail.
 
-## Build a task with four files
+## Run a standalone experiment
 
-Use a disposable checkout with [dependencies installed](quick-start.md).
-The paths below are relative to `backend/scripts/benchmark/agent_tasks/`.
-Create parent directories as needed. The CLI finds tasks in this library.
-An experiment can live outside the checkout.
+After [setup](quick-start.md), run the block from `backend/`. It creates all five
+files outside the checkout and keeps results in a separate private archive.
+The same directory can travel with the PR. Review the entire input first.
+Validation can execute `probe.py` on the host. The runner also executes trusted
+source patches, Skill code and any selected tools.
 
-**1. `tasks/receipt-demo/task.yaml`**. The folder supplies the task ID.
-The agent sees an absolute path. Checks use paths relative to user data.
-
-```yaml
+```sh
+ROOT=$(mktemp -d)
+CASE="$ROOT/receipt"
+TASK="$CASE/tasks/receipt-demo"
+mkdir -p "$TASK/reference/outputs" "$TASK/negative/missing" "$CASE/scripted"
+sed 's/deliver-csv-summary/receipt-demo/g' scripts/benchmark/agent_tasks/experiments/smoke.yaml > "$CASE/experiment.yaml"
+cat > "$TASK/task.yaml" <<'YAML'
 type: artifact_delivery
 tier: regression
 description: Synthetic test of JSON file delivery.
@@ -25,22 +29,10 @@ turns:
 checks:
   - {id: delivered, kind: delivered, path: outputs/receipt.json}
   - {id: parses, kind: json_file, path: outputs/receipt.json}
-```
-
-**2. `tasks/receipt-demo/reference/outputs/receipt.json`**. Save `{"ok":true}`
-as UTF-8. A reference tree represents a correct final state.
-
-**3. `tasks/receipt-demo/negative/missing/expect.json`**. Leave out the file
-and explicitly record an empty list of presented files.
-
-```json
-{"fails": ["delivered", "parses"], "delivered": []}
-```
-
-**4. `scripted/receipt-demo.yaml`**. The script drives real file tools in
-the test Gateway. It is separate from the checks.
-
-```yaml
+YAML
+printf '%s\n' '{"ok":true}' > "$TASK/reference/outputs/receipt.json"
+printf '%s\n' '{"fails":["delivered","parses"],"delivered":[]}' > "$TASK/negative/missing/expect.json"
+cat > "$CASE/scripted/receipt-demo.yaml" <<'YAML'
 turns:
   - - tool_calls:
         - name: write_file
@@ -52,23 +44,41 @@ turns:
         - name: present_files
           args: {filepaths: [/mnt/user-data/outputs/receipt.json]}
     - text: The receipt is ready.
+YAML
+export PYTHONPATH=.
+uv run --offline python -m scripts.benchmark.agent_tasks validate-tasks --experiment "$CASE"
+uv run --offline python -m scripts.benchmark.agent_tasks plan "$CASE"
+uv run --offline python -m scripts.benchmark.agent_tasks pipeline "$CASE" --batch smoke --archive "$ROOT/archive"
+printf '%s\n' "$ROOT/archive/index.md"
 ```
 
-Now run from `backend/`. The first command creates a private directory.
-Reuse the [smoke configuration](../../experiments/smoke.yaml) with your task.
+Expect `receipt-demo: ok` and **one eligible pair**. Both arms should deliver
+parseable JSON. The checks permit any JSON value. To test delivery separately,
+put valid JSON at `negative/unpresented/outputs/receipt.json` in the task and
+write `{"fails":["delivered"],"delivered":[]}` to its neighboring `expect.json`.
 
-```sh
-CASE=$(mktemp -d)
-sed 's/deliver-csv-summary/receipt-demo/g' scripts/benchmark/agent_tasks/experiments/smoke.yaml > "$CASE/receipt.yaml"
-PYTHONPATH=. uv run --offline python -m scripts.benchmark.agent_tasks validate-tasks receipt-demo
-PYTHONPATH=. uv run --offline python -m scripts.benchmark.agent_tasks pipeline "$CASE/receipt.yaml" --batch smoke --archive "$CASE/archive"
-```
+## How inputs are resolved
 
-Expect both checks to pass on both arms and one eligible pair. The checks
-establish delivery and valid JSON. A valid file with the wrong values could
-still pass. To isolate a single failure, put valid JSON under
-`negative/unpresented/outputs/receipt.json` and set the neighboring
-`expect.json` to `{"fails":["delivered"],"delivered":[]}`.
+| Argument | Task and script sources |
+| --- | --- |
+| `smoke` or a standalone YAML file | The installed [tasks](../../tasks/) and [scripts](../../scripted/) |
+| `"$CASE"`, a directory | `$CASE/experiment.yaml` selects `$CASE/tasks/<id>/task.yaml`. Scripted trials read `$CASE/scripted/<id>.yaml` |
+
+Pass the **directory itself** for local inputs. Passing the YAML file directly
+selects the installed catalog even if it sits inside a directory. Use `./name`
+if the directory shares a built-in experiment name. Give the definition a
+stable `name` or it defaults to `experiment`. `tasks: ["*"]` selects local IDs
+in sorted order. An empty selection, a missing selected task or a missing
+required script stops planning. The runner never fills gaps from the other
+catalog. Use regular files and directories under the root. Source patch paths
+are relative to the manifest. Environment profiles and approved observers
+remain under runner control.
+
+Use that same directory with `run --out` or [`run --from-plan`](archive.md).
+A frozen run checks the current definition, tasks, rubrics, scripts and
+patches before starting. After a run, Grade and Report use the staged copy
+and recorded evidence. Use `grade --tasks "$CASE/tasks"` only for an explicit
+grader override. The [Python API](python.md) offers `spec.load_tasks()`.
 
 ## Make the checks meaningful
 
@@ -97,7 +107,7 @@ fields if the task contract excludes them.
   and wrong-value examples before shipping this demo as a real task.
 - Task `requires` describes [environment capabilities](environments.md).
   Check `requires` declares [evidence](evidence.md). Observed scenarios
-  need matching `evidence.json` in the example trees.
+  can use a full `evidence.json` or a [patch against the reference](evidence.md).
 - IDs use lowercase letters, digits and hyphens, starting with a letter or
   digit. Use IDs in the experiment. Validate the suite again after a change.
 

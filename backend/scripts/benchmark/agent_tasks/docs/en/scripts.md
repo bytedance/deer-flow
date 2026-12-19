@@ -6,7 +6,7 @@ Use a fixed response when the question concerns what the Gateway sends to the mo
 
 ## Bind a script to a task
 
-Put this block in the experiment and save one YAML file per task in [scripted/](../../scripted/), named `<task-id>.yaml`. Share that file across both arms. A [complete file delivery example](../../scripted/deliver-csv-summary.yaml) pairs with the [CSV task](../../tasks/deliver-csv-summary/task.yaml).
+Save one `scripted/<task-id>.yaml` per scripted task, next to the `tasks/` folder in a [standalone directory](tasks.md). Both arms share the file. A standalone YAML definition uses the installed [scripts](../../scripted/). See the [delivery script](../../scripted/deliver-csv-summary.yaml) and the [CSV task](../../tasks/deliver-csv-summary/task.yaml). Set this model in the experiment.
 
 ```yaml
 model:

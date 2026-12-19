@@ -9,10 +9,14 @@
 [准备环境](quick-start.md)后在 `backend/` 运行。这个例子让 A 组恢复旧行为，B 组运行当前代码。先阅读[反向补丁](../../experiments/patches/9171-revert.patch)。Worker 会用本机权限执行受信任的 Python 代码。
 
 ```sh
-CASE=$(mktemp -d)
-mkdir "$CASE/patches"
+WORK=$(mktemp -d)
+CASE="$WORK/experiment"
+mkdir "$CASE"
+mkdir "$CASE/patches" "$CASE/tasks" "$CASE/scripted"
+cp -R scripts/benchmark/agent_tasks/tasks/system-stable-tool-result "$CASE/tasks/"
+cp scripts/benchmark/agent_tasks/scripted/system-stable-tool-result.yaml "$CASE/scripted/"
 cp scripts/benchmark/agent_tasks/experiments/patches/9171-revert.patch "$CASE/patches/reviewed.patch"
-cat > "$CASE/prompt.yaml" <<'YAML'
+cat > "$CASE/experiment.yaml" <<'YAML'
 name: prompt-replay
 model:
   name: scripted
@@ -28,11 +32,11 @@ intervention:
   control: {patch: patches/reviewed.patch}
   treatment: {patch: null}
 YAML
-PYTHONPATH=.:tests uv run --offline python -m support.agent_tasks_offline plan "$CASE/prompt.yaml"
-PYTHONPATH=.:tests uv run --offline python -m support.agent_tasks_offline pipeline "$CASE/prompt.yaml" --batch pilot --archive "$CASE/archive"
+PYTHONPATH=.:tests uv run --offline python -m support.agent_tasks_offline plan "$CASE"
+PYTHONPATH=.:tests uv run --offline python -m support.agent_tasks_offline pipeline "$CASE" --batch pilot --archive "$WORK/archive"
 ```
 
-打开 `$CASE/archive/index.md`。应有一个有效配对，只有 A 组的 `system-stable` 失败。这道题要求的模型请求证据由测试入口提供。
+打开 `$WORK/archive/index.md`。应有一个有效配对，只有 A 组的 `system-stable` 失败。这道题要求的模型请求证据由测试入口提供。
 
 ### 换成自己的改动
 
@@ -57,35 +61,6 @@ PYTHONPATH=.:tests uv run --offline python -m support.agent_tasks_offline pipeli
 - `system-stable-tool-result` 读取便笺，工具成功后，后续模型调用发生重试。`system-stable-first-durable` 首次在会话中创建持久字段。
 - 在状态中按工具名和调用 ID 匹配成功结果，再核对后续请求中依次出现的调用和回执。其他工具的成功结果无法代替目标回执。先确认系统提示摘要非空、规定的协议标记各出现一次，再比较摘要。
 - 预期有 **2 对有效结果**，A 组通过 0/2，B 组通过 2/2。A 组应只失败 `system-stable`。这里覆盖绑定工具的请求，无工具请求由组件测试覆盖。供应商如何处理思考签名仍需另行验证。
-
-## 测量恰好装下当前消息的预算边界
-
-针对 [#9191](https://github.com/bytedance/deer-flow/pull/9191)，A 组恢复旧的 `>=` 拒绝条件，B 组保留 `>` 判断。两份补丁都把提示中的日期固定为 2026-12-19。先跑[校准实验](../../experiments/context-budget-calibration.yaml)。
-
-```sh
-BUDGET=$(mktemp -d)
-PYTHONPATH=.:tests uv run --offline python -m support.agent_tasks_offline pipeline context-budget-calibration --batch smoke --archive "$BUDGET"
-```
-
-查看 `grades/<grade-id>/grades.jsonl` 两行中校准检查的 `fields`。第二轮主 Agent 首次请求应包含两轮内容。两组数据必须彼此一致，并与[已有校准](../../tasks/budget-exact/hidden/calibration.json)一致。有差异时暂缓判断边界结果。
-
-模型窗口扣除输出预留 1,024、系统提示 2,247 和工具定义 5,289，得到可用消息预算。受保护消息需要 27 个 token，历史占用 760。恰好剩下 27 时，修正后的策略可以只保留当前消息。在同一个 Shell 运行[三个档位](../../experiments/context-budget-boundary.yaml)。
-
-```sh
-PYTHONPATH=.:tests uv run --offline python -m support.agent_tasks_offline pipeline context-budget-boundary --batch smoke --archive "$BUDGET"
-```
-
-| 窗口 | 可用预算 | A 组历史 token | B 组历史 token |
-| ---: | ---: | ---: | ---: |
-| 8,586 | 26 | 760 | 760 |
-| 8,587 | 27 | 760 | 0 |
-| 8,588 | 28 | 0 | 0 |
-
-查看 `scenario`、`current-kept`、`history` 和 `state-intact`。核对系统提示和当前消息摘要、所保留历史与校准消息的对应关系，以及持久状态中的两轮记录。预期有 **3 对有效结果**，只有 A 组 `budget-exact` 的 `history` 失败。前提未命中会得到带 `scenario_missed` 的 `eval_error`，整对排除。命中边界后的真实失败计入成绩。
-
-### 有意改变输入后重新校准
-
-保留旧归档。审查输入变化，重跑校准，将两组一致的字段以及 A 组执行 ID、封存摘要和评分器摘要写入各自的 `budget-{below,exact,above}/hidden/calibration.json`。将 `window` 和对应任务的 `context_window` 设为预留、系统、工具和受保护消息用量之和，分别偏移 −1、0、+1。更新样例请求，执行 `validate-tasks`，重跑三个档位。这些数字只描述脚本请求，不能据此推断供应商账单。
 
 ---
 

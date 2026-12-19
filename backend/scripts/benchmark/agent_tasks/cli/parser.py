@@ -57,12 +57,15 @@ exit codes:
 """
 
 
+EXPERIMENT_HELP = "A built-in name, a YAML file using built-in tasks, or a directory with experiment.yaml and local tasks/ and scripted/"
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="python -m scripts.benchmark.agent_tasks", description="End-to-end lead-agent task evals with paired arms.")
     sub = parser.add_subparsers(dest="command", required=True)
 
     plan = sub.add_parser("plan", help="Preview the experiment without calling a model", description="Compare the assembled agents and preview the trial count without calling a model. Progress goes to stderr.")
-    plan.add_argument("experiment", help="A file, or a name in experiments/")
+    plan.add_argument("experiment", help=EXPERIMENT_HELP)
     plan.add_argument("--json", action="store_true", help="Print the full plan as JSON without progress messages; with --archive, the archive events instead")
     plan_output = plan.add_mutually_exclusive_group()
     plan_output.add_argument("--archive", type=_output_directory, help="Freeze this design in a versioned archive, as a design that runs once")
@@ -75,7 +78,7 @@ def build_parser() -> argparse.ArgumentParser:
         help="Plan, run trials through the Gateway and collect evidence",
         description="Build a fresh plan and run each trial through a real Gateway. Follow progress on stderr and read the execution summary on stdout. Use grade afterwards to check task outcomes.",
     )
-    run.add_argument("experiment", help="A file, or a name in experiments/")
+    run.add_argument("experiment", help=EXPERIMENT_HELP)
     destination = run.add_mutually_exclusive_group(required=True)
     destination.add_argument("--from-plan", type=_output_directory, metavar="DESIGN", help="Execute a frozen design once, without assembling another")
     destination.add_argument("--out", type=_output_directory, metavar="DIR", help="New or empty directory for the plan and trial evidence")
@@ -119,6 +122,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     validate = sub.add_parser("validate-tasks", help="Run each task's checks over its reference and negative trees")
     validate.add_argument("tasks", nargs="*", help="Task ids; every task when omitted")
+    validate.add_argument("--experiment", help=EXPERIMENT_HELP)
     validate.set_defaults(handler=commands.validate_tasks)
     grade.add_argument("--archive", type=_output_directory, metavar="ROOT", help="Append a new grade version of this archived run (ROOT/runs/ID) to its archive")
     report.add_argument("--archive", type=_output_directory, metavar="ROOT", help="Publish a new report version of one grade of this archived run")
@@ -132,7 +136,7 @@ def build_parser() -> argparse.ArgumentParser:
             "A failed stage skips the stages after it."
         ),
     )
-    pipeline.add_argument("experiment", help="A file, or a name in experiments/")
+    pipeline.add_argument("experiment", help=EXPERIMENT_HELP)
     pipeline.add_argument("--archive", type=_output_directory, metavar="ROOT", required=True, help="A new directory, or an archive outside the benchmark")
     pipeline.add_argument("--batch", choices=("smoke", "pilot", "formal"), required=True)
     pipeline.add_argument("--live", action="store_true", help="Explicitly permit provider calls in this batch")

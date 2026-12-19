@@ -1,0 +1,8 @@
+[
+  {"op": "copy", "path": "/model_requests.v1/0/facts/messages/1", "from": "/model_requests.v1/0/facts/messages/0"},
+  {"op": "replace", "path": "/model_requests.v1/0/facts/messages/1/index", "value": 1},
+  {"op": "replace", "path": "/model_requests.v1/0/facts/messages/1/chars", "value": 21},
+  {"op": "replace", "path": "/model_requests.v1/0/facts/messages/1/sha256", "value": "f4b670aa55b840d59cc0bec84fb7b1223045446c620f86f46acd41d6a7ac0e65"},
+  {"op": "replace", "path": "/model_requests.v1/0/facts/markers/artifact_handles", "value": 1},
+  {"op": "replace", "path": "/model_requests.v1/0/facts/markers/durable_context_data", "value": 1}
+]

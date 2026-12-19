@@ -82,7 +82,7 @@ from .interventions.config.rules import patch_difference as patch_difference
 from .materials import FrozenMaterials, harness
 from .materials.git import tree
 from .progress import ProgressCallback, emit
-from .spec import SCRIPTS_DIR, ExperimentSpec, TaskSpec, require_unique_tasks, script_path, seed_name_problems, stage_task, task_grader_digest, task_input_digest
+from .spec import ExperimentSpec, TaskSpec, require_unique_tasks, script_path, seed_name_problems, stage_task, task_grader_digest, task_input_digest
 from .turns import schedule
 
 # Words in a key name that mark a credential. A string under such a key, or
@@ -342,6 +342,8 @@ def check_scripts(spec: ExperimentSpec, tasks: list[TaskSpec], scripts_dir: Path
     copies again, because those are what the trials play.
     """
     needed = scripted_tasks(spec, tasks)
+    if needed and (scripts_dir.is_symlink() or any(script_path(task, scripts_dir).is_symlink() for task in needed)):
+        raise PlanRefused("linked scripted input")
     missing = [task.id for task in needed if not script_path(task, scripts_dir).is_file()]
     if missing:
         raise PlanRefused(f"the scripted model has no script for: {', '.join(missing)} (looked in {scripts_dir})")
@@ -470,7 +472,7 @@ def prepare_plan(
 ) -> ExperimentRecord:
     """Validate and claim the output exactly once before starting any Gateway."""
     emit(progress, "checking", name=spec.name)
-    scripts_dir = Path(scripts_dir or SCRIPTS_DIR).absolute()
+    scripts_dir = Path(scripts_dir or spec.scripts_dir).absolute()
     if out is not None:
         out = Path(out).absolute()
         require_new_output(out)
@@ -551,7 +553,7 @@ def plan_claimed(spec: ExperimentSpec, tasks: list[TaskSpec], *, selected: Froze
 
     environment = freeze_environment(spec, selected=selected)
 
-    scripts_dir = Path(scripts_dir or SCRIPTS_DIR).absolute()
+    scripts_dir = Path(scripts_dir or spec.scripts_dir).absolute()
     references = trial_references(spec, tasks)
     values = redaction_values(references)
     # Held in memory only: the resolved digests cannot be tied to a value without it.
@@ -734,12 +736,12 @@ def check_frozen_plan(out: Path, record: ExperimentRecord, spec: ExperimentSpec,
             if freeze_environment(spec, selected=record.environment or selected) != record.environment:
                 raise PlanRefused("environment drift")
     with _drift("script"):
-        check_scripts(spec, tasks, SCRIPTS_DIR)
+        check_scripts(spec, tasks, spec.scripts_dir)
+        for task in tasks:
+            if task.id in record.scripts and file_sha256(script_path(task, spec.scripts_dir)) != record.scripts[task.id]:
+                raise PlanRefused("script drift")
     with _drift("observer"):
         if plan_evidence(spec, tasks) != (record.evidence_plan or EvidencePlan()):
             raise PlanRefused("observer drift")
-    for task in tasks:
-        if task.id in record.scripts and file_sha256(script_path(task, SCRIPTS_DIR)) != record.scripts[task.id]:
-            raise PlanRefused("script drift", drift="script")
     with _drift("source"):
         resolve_intervention(spec).verify(record, out)

@@ -1,0 +1,19 @@
+[
+  {"op": "replace", "path": "/model_requests.v1/1/facts/markers/artifact_handles", "value": 1},
+  {"op": "replace", "path": "/model_requests.v1/1/facts/markers/durable_context_data", "value": 1},
+  {"op": "replace", "path": "/model_requests.v1/2/facts/markers/artifact_handles", "value": 1},
+  {"op": "replace", "path": "/model_requests.v1/2/facts/markers/durable_context_data", "value": 1},
+  {
+    "op": "add",
+    "path": "/conversation_state.v1/values/tool_artifacts",
+    "value": [
+      {
+        "handle": "art_00000001",
+        "tool_name": "read_file",
+        "real_ref": "/mnt/user-data/uploads/note.txt",
+        "artifact_type": "file",
+        "display_name": "note.txt"
+      }
+    ]
+  }
+]

@@ -17,6 +17,7 @@ REQUIRED_PATHS = [
     "backend/scripts/benchmark/**",
     "backend/docs/AGENT_TASKS.md",
     "backend/tests/conftest.py",
+    "backend/tests/fixtures/agent_tasks/**",
     "backend/tests/support/**",
     "backend/tests/test_bench_*.py",
     "backend/tests/test_benchmark_ci.py",

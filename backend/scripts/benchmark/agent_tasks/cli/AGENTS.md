@@ -8,6 +8,8 @@ owns terminal rendering.
   writes one complete document to stdout. Diagnostics belong on stderr.
 - Keep outcomes separate from exit status. A completed grade can have no
   eligible pairs. CI checks the coverage of the specific report it receives.
+- Preserve the directory argument through validation, planning, frozen
+  execution and repair commands. A YAML path selects the installed catalog.
 - Exercise incompatible options, interrupted writes and the published examples
   with the real parser. Preserve the grade ID and task override in suggested
   follow-up commands so a user can reproduce the intended version.

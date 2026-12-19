@@ -12,6 +12,7 @@ import json
 import math
 import types
 from collections.abc import Callable, Mapping, Sequence
+from copy import deepcopy
 from pathlib import Path
 from typing import Any
 
@@ -65,7 +66,7 @@ def _unique_object_pairs(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     return obj
 
 
-# The three small tabular tasks expect a few hundred bytes. Bound both parsing
+# The small tabular tasks expect a few hundred bytes. Bound both parsing
 # and diagnostics independently of the machine's recursion and CSV limits.
 _MAX_OUTPUT_BYTES = 64 * 1024
 _MAX_JSON_DEPTH = 64
@@ -512,8 +513,9 @@ def _events_for_tree(
     *,
     delivered: list[str] | None = None,
     events: list[dict[str, Any]] | None = None,
+    fixture: dict[str, Any] | None = None,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
-    supplied = events if events is not None else _fixture_events(tree)
+    supplied = events if events is not None else _fixture_events(_fixture_evidence(tree) if fixture is None else fixture)
     if supplied is not None:
         ev = supplied
         if events is None:
@@ -540,18 +542,44 @@ def _events_for_tree(
     return ev, runs
 
 
-def _fixture_events(tree: Path) -> list[dict[str, Any]] | None:
+def _fixture_evidence(tree: Path) -> dict[str, Any]:
+    """Read a complete example or apply a JSON Patch to a fresh copy of this task's reference."""
+    full = tree / "evidence.json"
+    patch = tree / "evidence.patch.json"
+    if full.is_symlink() or patch.is_symlink():
+        raise ValueError("linked evidence fixture")
+    if patch.exists():
+        import jsonpatch
+
+        reference = tree.parent.parent / "reference/evidence.json"
+        if tree.parent.name not in {"positive", "negative"} or full.exists() or not patch.is_file():
+            raise ValueError("use evidence.patch.json alone in a positive or negative case")
+        if reference.parent.is_symlink() or reference.is_symlink() or not reference.is_file():
+            raise ValueError("evidence.patch.json requires reference/evidence.json")
+        try:
+            edits = parse_strict_json(patch.read_text(encoding="utf-8"))
+            if not isinstance(edits, list) or not edits or any(not isinstance(edit, dict) for edit in edits):
+                raise ValueError
+            data = jsonpatch.apply_patch(read_json(reference), edits)
+        except (jsonpatch.JsonPatchException, jsonpatch.JsonPointerException, ValueError, TypeError, LookupError, AttributeError, OverflowError) as error:
+            raise ValueError("invalid evidence.patch.json or reference mismatch") from error
+    elif full.is_file():
+        data = read_json(full)
+    else:
+        return {}
+    if not isinstance(data, dict):
+        raise ValueError("expected an evidence object")
+    return data
+
+
+def _fixture_events(data: dict[str, Any]) -> list[dict[str, Any]] | None:
     """The run events an example supplies as ``run_events.v1`` in its ``evidence.json``, if it supplies any.
 
     An example whose checks read the run journal needs events that a clean
     delivery does not produce. ``ValueError`` when the entry is not a list of
     events that name their run.
     """
-    path = tree / "evidence.json"
-    if path.is_symlink() or not path.is_file():
-        return None
-    data = read_json(path)
-    if not isinstance(data, dict) or "run_events.v1" not in data:
+    if "run_events.v1" not in data:
         return None
     events = data["run_events.v1"]
     if not isinstance(events, list) or not events or not all(isinstance(event, dict) and isinstance(event.get("run_id"), str) and isinstance(event.get("event_type"), str) for event in events):
@@ -582,17 +610,14 @@ def _check_grade_roundtrip(task_id: str, results: list[CheckResult]) -> str | No
 class _FixtureReader(EvidenceReader):
     """Validate synthetic facts with the live record schema, without inventing a seal."""
 
-    def __init__(self, tree: Path, task_id: str, check: CheckSpec):
+    def __init__(self, tree: Path, task_id: str, check: CheckSpec, fixture: dict[str, Any] | None = None):
         super().__init__(tree, EvidencePlan(), None, frozenset(check.requires))
         self.state = None
         required = set(check.requires) - {"artifacts.v1", "run_events.v1"}
         if not required:
             return
-        path = tree / "evidence.json"
-        if path.is_symlink() or not path.is_file():
-            raise ValueError("missing evidence.json")
-        data = read_json(path)
-        if not isinstance(data, dict) or not required.issubset(data):
+        data = _fixture_evidence(tree) if fixture is None else deepcopy(fixture)
+        if not required.issubset(data):
             raise ValueError("missing required evidence fixture")
         identity = TrialIdentity(execution_id="0" * 32, task_id=task_id, arm="fixture", rep=1)
         for name in required:
@@ -611,9 +636,9 @@ class _FixtureReader(EvidenceReader):
                 self._cache[name] = EvidenceView(evidence=name, status="available", complete=True, records=rows, expected=expected)
 
 
-def _validate_example(check: CheckSpec, task: TaskSpec, tree: Path, events: list, runs: list, module: types.ModuleType | None) -> CheckResult:
+def _validate_example(check: CheckSpec, task: TaskSpec, tree: Path, events: list, runs: list, module: types.ModuleType | None, fixture: dict[str, Any]) -> CheckResult:
     try:
-        reader = _FixtureReader(tree, task.id, check) if check.requires else None
+        reader = _FixtureReader(tree, task.id, check, fixture) if check.requires else None
     except (ValueError, OSError, RecursionError):
         return CheckResult(id=check.id, kind=check.kind, passed=False, error="missing or invalid evidence.json fixture")
     return run_check(check, task=task, user_data=tree, events=events, runs=runs, probe_module=module, evidence=reader, state=reader.state if reader else None)
@@ -653,13 +678,14 @@ def validate_task(task: TaskSpec) -> list[str]:
         for tree in trees:
             label = tree.relative_to(task.root).as_posix()
             try:
-                ref_events, ref_runs = _events_for_tree(task, tree)
+                fixture = _fixture_evidence(tree)
+                ref_events, ref_runs = _events_for_tree(task, tree, fixture=fixture)
             except (ValueError, KeyError, OSError, RecursionError) as exc:
                 problems.append(f"{label}: invalid run events in evidence.json: {exc}")
                 continue
             ref_results: list[CheckResult] = []
             for check in task.checks:
-                result = _validate_example(check, task, tree, ref_events, ref_runs, probe_module)
+                result = _validate_example(check, task, tree, ref_events, ref_runs, probe_module, fixture)
                 ref_results.append(result)
                 if result.error is not None:
                     problems.append(f"{label}: check {result.id!r} errored: {result.error}")
@@ -718,11 +744,12 @@ def validate_task(task: TaskSpec) -> list[str]:
             covered_checks.update(expected_failed)
 
             try:
-                case_events, case_runs = _events_for_tree(task, case_dir, delivered=delivered_override, events=events_override)
+                fixture = _fixture_evidence(case_dir)
+                case_events, case_runs = _events_for_tree(task, case_dir, delivered=delivered_override, events=events_override, fixture=fixture)
             except (ValueError, KeyError, OSError, RecursionError) as exc:
-                problems.append(f"negative/{case_dir.name}: invalid run events in evidence.json: {exc}")
+                problems.append(f"negative/{case_dir.name}: invalid evidence fixture: {exc}")
                 continue
-            results = [_validate_example(check, task, case_dir, case_events, case_runs, probe_module) for check in task.checks]
+            results = [_validate_example(check, task, case_dir, case_events, case_runs, probe_module, fixture) for check in task.checks]
             errored = [result for result in results if result.error is not None]
             if errored:
                 for result in errored:

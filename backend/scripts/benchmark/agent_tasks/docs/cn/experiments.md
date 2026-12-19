@@ -12,14 +12,11 @@
 | --- | --- | ---: | ---: |
 | [`smoke`](../../experiments/smoke.yaml) | [普通](quick-start.md) | 1 | 1 / 1 |
 | [`compaction-observation`](../../experiments/compaction-observation.yaml) | [观察器](compaction.md) | 2 | 2 / 2 |
-| [`context-budget-calibration`](../../experiments/context-budget-calibration.yaml) | [观察器，干净的 Harness](middleware.md) | 1 | 1 / 1 |
-| [`context-budget-boundary`](../../experiments/context-budget-boundary.yaml) | [观察器，先核对校准](middleware.md) | 3 | 2 / 3 |
 | [`system-prompt-stability`](../../experiments/system-prompt-stability.yaml) | [观察器，干净的 Harness](middleware.md) | 2 | 0 / 2 |
-| [`data-dictionary-guidance`](../../experiments/data-dictionary-guidance.yaml) | [普通，两个 Skill 提交](skills.md) | 2 | 2 / 2 |
-| [`data-dictionary-sql`](../../experiments/data-dictionary-sql.yaml) | [普通，两个提交和 Docker 镜像](environments.md) | 2 | 2 / 2 |
-| [`data-dictionary-sql-small`](../../experiments/data-dictionary-sql-small.yaml) | [同上，较小资源规格](environments.md) | 2 | 2 / 2 |
 
-预算和系统提示样例有意在 A 组恢复旧行为。预期的失败说明任务能分辨两个版本。即使通过总数相同，失败项变化也要核查。
+三个实验共用五个任务。`smoke` 使用 `deliver-csv-summary`。压缩实验用 `compaction-single` 与 `compaction-none`。源码对照使用 `system-stable-tool-result` 与 `system-stable-first-durable`。只有源码对照刻意恢复旧缺陷，A 组两次都应仅在 `system-stable` 上失败。其他原因造成的相同总数无法证实修复。
+
+只改配置或上下文时，传入一份 **YAML 文件**即可复用内置任务。需要新输入、判据或模型脚本时，直接传入带 `experiment.yaml`、`tasks/` 和 `scripted/` 的[**独立目录**](tasks.md)。专项回归随功能或 PR 维护。确能发现已有任务捕捉不到的故障，且其他改动也能复用时，再考虑加入公共目录。
 
 ## 第一次改动
 

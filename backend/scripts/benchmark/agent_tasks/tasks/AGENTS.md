@@ -8,6 +8,8 @@ Tasks own the scenario and arm-independent rubric. Keep the change in the
   Define checks from observable outcomes. Request additional evidence only
   when native files, events and state are insufficient.
 - Include accepted variations and a negative example for each check.
+  For small evidence changes, patch the task's reference in the example
+  so the changed fact is visible in review. Keep trial records separate.
   A negative case must fail exactly the intended checks. Exercise malformed
   output as a normal failure so a probe exception cannot hide a regression.
 - Distinguish delivery from existence and a missed trigger from a behavioral

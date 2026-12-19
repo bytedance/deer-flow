@@ -51,6 +51,10 @@ printf '%s\n' "$ARCHIVE/index.md"
 
 第二条实验命令若提示 `no_provider`，请核对测试入口和 `PYTHONPATH=.:tests`。再次实验可换一个新归档，也可向完整的现有归档追加新设计。每个设计只执行一次。
 
+## 换成自己的改动
+
+只改设置时从[单个 YAML](experiments.md)开始。要增加任务或修改响应脚本时，按[独立实验目录教程](tasks.md)操作。两种方式都无需编辑内置的五个任务。
+
 ---
 
 [设计 A/B 实验](experiments.md) · [解读报告](reports.md) · [排错与隐私](operations.md)

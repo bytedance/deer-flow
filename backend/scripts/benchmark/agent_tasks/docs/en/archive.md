@@ -4,6 +4,8 @@
 
 Use an archive to review the exact design before running it, keep the execution evidence, and compare new rubrics against the same trials. One design can run once. One run can have many grades. Each grade can have multiple reports.
 
+When you supply an [experiment directory](tasks.md), give Plan and Run the same directory argument. Keep the archive outside it. Executing a frozen design requires the original inputs and matching runner. After execution, Grade and Report can work from the archive alone.
+
 ## Freeze a design
 
 From `backend/` after [setup](quick-start.md), create a private directory outside the checkout. Keep redirected output next to the archive. A shell creates output files before running a command and the archive must start empty. Use one writer at a time.

@@ -1,0 +1,7 @@
+[
+  {"op": "remove", "path": "/run_events.v1/9"},
+  {"op": "replace", "path": "/run_events.v1/9/seq", "value": 10},
+  {"op": "replace", "path": "/run_events.v1/10/seq", "value": 11},
+  {"op": "replace", "path": "/run_events.v1/11/seq", "value": 12},
+  {"op": "replace", "path": "/run_events.v1/12/seq", "value": 13}
+]

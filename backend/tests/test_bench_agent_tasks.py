@@ -272,7 +272,7 @@ def test_experiment_needs_exactly_control_and_treatment(tmp_path: Path):
 def test_a_task_listed_twice_is_refused():
     # Both copies would be written into the same trial directory.
     with pytest.raises(ValidationError, match="more than once: deliver-csv-summary"):
-        ExperimentSpec.model_validate(EXPERIMENT | {"tasks": ["deliver-csv-summary", "join-inventory-csv", "deliver-csv-summary"]})
+        ExperimentSpec.model_validate(EXPERIMENT | {"tasks": ["deliver-csv-summary", "compaction-none", "deliver-csv-summary"]})
     with pytest.raises(ValueError, match="more than once: deliver-csv-summary"):
         load_tasks(["deliver-csv-summary", "deliver-csv-summary"])
     task = load_tasks(["deliver-csv-summary"])[0]
@@ -381,40 +381,36 @@ def test_registry_checks_directory_names_and_rejects_links(tmp_path, monkeypatch
 
 def test_plan_checks_task_capabilities_before_preflight(tmp_path, monkeypatch):
     from scripts.benchmark.agent_tasks.core import environment, plan
-    from scripts.benchmark.agent_tasks.core.spec import resolve_experiment
     from scripts.benchmark.agent_tasks.runtime import environments
 
-    task = load_tasks(["revenue-sql"])[0]
-    spec = load_experiment(resolve_experiment("data-dictionary-sql"))
-    assert set(task.requires) == {"python.duckdb", "python.openpyxl"}
+    task = load_tasks(["deliver-csv-summary"])[0].model_copy(update={"sandbox": "docker", "requires": ["python.duckdb", "python.openpyxl"]})
+    spec = ExperimentSpec.model_validate(EXPERIMENT | {"tasks": [task.id], "environment": {"profile": "data-analysis-v1"}})
     plan.check_experiment(spec, [task])
     monkeypatch.setattr(environment, "PROFILES_DIR", tmp_path)
     monkeypatch.setattr(environments, "preflight", lambda _: pytest.fail("unexpected preflight"))
     _write_profile(tmp_path, "data-analysis-v1", profile="sqlite", capabilities=["files", "shell", "python", "python.sqlite3"], versions={})
     sqlite = ExperimentSpec.model_validate(spec.model_dump() | {"environment": {"profile": "sqlite"}})
-    with pytest.raises(plan.PlanRefused, match=r"revenue-sql.*python\.duckdb"):
+    with pytest.raises(plan.PlanRefused, match=r"deliver-csv-summary.*python\.duckdb"):
         plan.plan_experiment(sqlite, [task])
 
     _write_profile(tmp_path, "data-analysis-v1", profile="no-excel", capabilities=["files", "shell", "python", "python.duckdb"], versions={})
     no_excel = ExperimentSpec.model_validate(spec.model_dump() | {"environment": {"profile": "no-excel"}})
-    with pytest.raises(plan.PlanRefused, match=r"revenue-sql.*python\.openpyxl"):
+    with pytest.raises(plan.PlanRefused, match=r"deliver-csv-summary.*python\.openpyxl"):
         plan.plan_experiment(no_excel, [task])
 
     # The staged task remains readable even if a requirement is unknown to today's runner.
     other = TaskSpec.model_validate(task.model_dump() | {"id": "other", "requires": ["shell.curl", "python.unknown"], "root": task.root})
     staged = stage_task(other, tmp_path / "staged")
-    with pytest.raises(plan.PlanRefused, match=r"revenue-sql.*python\.duckdb.*other.*unknown capabilities: shell\.curl.*other.*missing capabilities: python\.unknown"):
+    with pytest.raises(plan.PlanRefused, match=r"deliver-csv-summary.*python\.duckdb.*other.*unknown capabilities: shell\.curl.*other.*missing capabilities: python\.unknown"):
         plan.plan_experiment(sqlite, [task, staged])
 
 
-def test_small_sql_experiment_only_changes_the_shared_limits():
+def test_small_profile_only_changes_the_shared_limits():
     from scripts.benchmark.agent_tasks.core.environment import load_profile
-    from scripts.benchmark.agent_tasks.core.spec import resolve_experiment
+    from scripts.benchmark.agent_tasks.core.spec import EnvironmentSpec
 
-    full, small = (load_experiment(resolve_experiment(name)) for name in ("data-dictionary-sql", "data-dictionary-sql-small"))
-    assert small.model_dump(exclude={"name", "environment"}) == full.model_dump(exclude={"name", "environment"})
-    profile = load_profile(small.environment)
-    assert profile == load_profile(full.environment).model_copy(update={"profile": "data-analysis-small-v1", "cpus": 1, "memory": "2g"})
+    full, small = (load_profile(EnvironmentSpec(profile=name)) for name in ("data-analysis-v1", "data-analysis-small-v1"))
+    assert small == full.model_copy(update={"profile": "data-analysis-small-v1", "cpus": 1, "memory": "2g"})
 
 
 def test_every_committed_profile_loads_and_docker_profiles_share_one_proxy():
@@ -590,10 +586,10 @@ def test_the_two_task_digests_cover_the_agent_input_and_the_grader_apart(tmp_pat
 
 
 def test_task_requires_affects_only_nonempty_input_digests():
-    task = load_tasks(["revenue-sql"])[0]
-    empty = task.model_copy(update={"requires": []})
+    empty = load_tasks(["deliver-csv-summary"])[0]
+    task = empty.model_copy(update={"requires": ["python.duckdb"]})
     assert "requires" not in empty.model_dump(mode="json")
-    assert task_input_digest(empty) == "201056dcf6caf2a7a45846329bcca47ac51b5874869758a831174006064ad8ca"
+    assert task_input_digest(empty) == "a37ade3a21a66297904a034257b5c4a39a12976a51913751e9900f1dbecb9183"
     assert task_input_digest(task) != task_input_digest(empty)
     assert task_grader_digest(task) == task_grader_digest(empty)
 
@@ -1085,12 +1081,14 @@ def test_a_script_that_cannot_be_played_is_refused_when_it_is_loaded(tmp_path: P
 
 
 def test_every_committed_script_loads():
-    from scripts.benchmark.agent_tasks.core.spec import SCRIPTS_DIR
+    from scripts.benchmark.agent_tasks.core.spec import EXPERIMENTS_DIR, SCRIPTS_DIR
 
+    experiments = sorted(EXPERIMENTS_DIR.glob("*.yaml"))
+    assert [path.stem for path in experiments] == ["compaction-observation", "smoke", "system-prompt-stability"]
+    task_ids = {task.id for task in load_tasks()}
+    assert {task.id for path in experiments for task in load_experiment(path).load_tasks()} == task_ids
     scripts = sorted(SCRIPTS_DIR.glob("*.yaml"))
-
-    # A script is named for its task.
-    assert scripts and {path.stem for path in scripts} <= {task.id for task in load_tasks()}
+    assert {path.stem for path in scripts} == task_ids
     assert all(load_script(path) for path in scripts)
 
 
@@ -1888,6 +1886,36 @@ def test_summary_receipt_requires_a_measured_marker_count(tmp_path: Path, marker
     event["content"]["response_metadata"]["scripted_summary"]["markers"] = markers
     path.write_text(json.dumps(data), encoding="utf-8")
     assert any("summary-request" in problem and "marker" in problem for problem in validate_task(load_task(root)))
+
+
+def test_evidence_patch_changes_one_example_only_and_never_enters_a_trial(tmp_path: Path):
+    from scripts.benchmark.agent_tasks.core.checks import _events_for_tree, validate_task
+
+    root = _copy_of_task(tmp_path, "compaction-single")
+    task = load_task(root)
+    before = (task_input_digest(task), task_grader_digest(task))
+    reference = (root / "reference/evidence.json").read_bytes()
+    case = root / "negative/other-kept-count"
+    (case / "evidence.json").unlink(missing_ok=True)
+    patch = case / "evidence.patch.json"
+    patch.write_bytes(b'[{"op":"replace","path":"/context_compaction.v1/0/facts/kept_message_count","value":1}]')
+    assert validate_task(task) == []
+    assert (root / "reference/evidence.json").read_bytes() == reference
+    event = {"op": "replace", "path": "/run_events.v1/0/run_id", "value": "edited"}
+    patch.write_text(json.dumps([event]), encoding="utf-8", newline="\n")
+    assert _events_for_tree(task, case)[0][0]["run_id"] == "edited"
+    assert _events_for_tree(task, task.reference_dir)[0][0]["run_id"] != "edited"
+    assert any("other-kept-count" in problem for problem in validate_task(task))
+    assert before == (task_input_digest(task), task_grader_digest(task))
+    staged = stage_task(task, tmp_path / "staged")
+    assert not list(staged.root.rglob("evidence*.json"))
+
+    for broken in ({}, [], [None], [{"op": "remove", "path": "/missing"}], [{"op": "add", "path": 3}], [{"op": "move", "from": 5, "path": "/a"}]):
+        patch.write_text(json.dumps(broken), encoding="utf-8", newline="\n")
+        assert any("other-kept-count" in problem and "evidence.patch.json" in problem for problem in validate_task(task))
+    patch.write_text(json.dumps([event]), encoding="utf-8", newline="\n")
+    (case / "evidence.json").write_bytes(reference)
+    assert any("other-kept-count" in problem and "evidence.patch.json" in problem for problem in validate_task(task))
 
 
 def test_an_example_supplies_its_run_journal_in_evidence_json(tmp_path: Path):

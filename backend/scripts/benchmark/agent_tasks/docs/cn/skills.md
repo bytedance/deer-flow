@@ -4,36 +4,17 @@
 
 用 `skill_content` 单独比较一个公共技能的正文，保持元数据、脚本、样例和所有辅助文件不变。技能可用、已激活、读过相关材料、按要求产出结果，是四件需要分别核对的事。
 
-## 复现数据字典样例
+## 在本机验证适配器
 
-[准备环境](quick-start.md)后进入 `backend/`。[指导语实验](../../experiments/data-dictionary-guidance.yaml)使用 [#9194](https://github.com/bytedance/deer-flow/pull/9194) 前后的两个提交。先确认本地有这两个对象。
-
-```sh
-git cat-file -e '56c5587d97642e2adecab7acf131454703cdf5c1^{commit}'
-git cat-file -e '460ff9870b84d72bc22dcb0e7c239617b27a6444^{commit}'
-```
-
-浅克隆缺少对象时，在准备阶段从可信上游补齐相应历史。Plan 直接读取本地 Git 对象，不联网获取、不切换分支，也不回退到工作区文件。[Docker SQL 样例](environments.md)也需要这两个提交。
+[契约测试](../../../../../tests/test_bench_agent_tasks_run.py)在临时 Git 仓库里创建合成技能的两个提交，在文件交付任务中显式请求激活，验证实际安装的版本、激活摘要和离线评分。浅克隆也能运行。[安装依赖](quick-start.md)后在 `backend/` 执行。
 
 ```sh
-ARCHIVE=$(mktemp -d)
-PYTHONPATH=. uv run --offline python -m scripts.benchmark.agent_tasks pipeline data-dictionary-guidance --batch smoke --archive "$ARCHIVE"
+PYTHONPATH=. uv run --offline python -m pytest -q tests/test_bench_agent_tasks_run.py -k skill_content
 ```
 
-打开 `$ARCHIVE/index.md`。应有 **2 对有效结果**，两组各通过两次。[任务](../../tasks/revenue-definition/task.yaml)显式调用 `/data-analysis`。两组[脚本](../../scripted/revenue-definition.yaml)使用相同的合成订单和业务字典。
+## 选择两个提交
 
-| 要回答的问题 | 在哪里核查 |
-| --- | --- |
-| 提供的是预期版本吗 | 查看 `experiment.json` 中的提交和文件摘要，以及各组装配中的技能目录 |
-| 触发激活了吗 | 在 `events.jsonl` 中把 `middleware:skill_activation` 与名称、类别和激活文本摘要对应起来 |
-| 成功读到相关材料了吗 | 按路径和工具调用 ID 匹配字典读取及其成功回执，确认回执在**首次写入 SQL 之前** |
-| 交付符合任务要求吗 | 确认交付 `revenue.json` 和 `answer.sql`。核对两笔净收入 192 元、144 元，合计 336 元，并检查查询模板 |
-
-最后一行对应[任务判据](../../tasks/revenue-definition/probe.py)。冒烟验收时另行核对激活和顺序。文件工具样例无 Shell 权限，不实际执行 SQL。工具选择由脚本固定。通过说明这条路径和判据在脚本下可用。要研究模型如何自主决策，还需真实模型实验。
-
-## 更换技能版本
-
-可以在样例的实验定义中替换如下干预配置。共用模型、任务和重复次数，省略 `subject`、`declared_lever` 和分组配置覆盖。
+把专项场景放在[独立目录](tasks.md)中。保留模型、任务和重复次数，移除 `arms`、`declared_lever` 和 `subject`。在 `experiment.yaml` 增加以下配置，用本地可读取的完整提交号替换两个示例值，并将 `skill` 填为公共技能名称。
 
 ```yaml
 intervention:
@@ -41,9 +22,9 @@ intervention:
   skill: data-analysis
   target: SKILL.md
   control:
-    revision: 56c5587d97642e2adecab7acf131454703cdf5c1
+    revision: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
   treatment:
-    revision: 460ff9870b84d72bc22dcb0e7c239617b27a6444
+    revision: bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
 ```
 
 1. 审查两个完整提交。在 `skills/public/<skill>/` **目录内**只允许 `SKILL.md` 正文变化。文件头元数据和所有其他文件（包括脚本）必须一致。链接、缺失文件、第二个变化路径或正文相同，都会使计划无效。
@@ -51,7 +32,7 @@ intervention:
 3. 预览和执行将核验过的副本分别安装到独立的空技能目录。两组预览应各自只提供选定技能，装配描述只允许 `effective_policies.skill_catalog_hash` 变化。Run 将实际装配指纹与本组预览对照。
 4. Grade 核验已冻结的文件内容以及记录到的激活事件。不一致时排除该次试验。假设如果要求必须激活或按特定顺序读取，需要加相应检查。仅证明技能可用无法证明实际使用。
 
-要实际运行 SQL，按[执行环境](environments.md)一起选择 Docker 任务和共享环境。同一实验内保持资源限制一致。
+将目录路径传给 Plan 和 Pipeline。需要强制验证激活时，应检查试验日志中的 `middleware:skill_activation`，核对技能名、公共类别和预期摘要。脚本只能验证预设路径，模型是否主动调用工具要用另一次真实模型实验验证。需要 Shell 时选择 [Docker 环境](environments.md)。
 
 ---
 

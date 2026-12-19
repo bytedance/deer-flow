@@ -18,16 +18,19 @@ of the valid pair count for each arm, in control / treatment order.
 | --- | --- | ---: | ---: |
 | [`smoke`](../../experiments/smoke.yaml) | [ordinary](quick-start.md) | 1 | 1 / 1 |
 | [`compaction-observation`](../../experiments/compaction-observation.yaml) | [observer](compaction.md) | 2 | 2 / 2 |
-| [`context-budget-calibration`](../../experiments/context-budget-calibration.yaml) | [observer, clean Harness](middleware.md) | 1 | 1 / 1 |
-| [`context-budget-boundary`](../../experiments/context-budget-boundary.yaml) | [observer, verified calibration](middleware.md) | 3 | 2 / 3 |
 | [`system-prompt-stability`](../../experiments/system-prompt-stability.yaml) | [observer, clean Harness](middleware.md) | 2 | 0 / 2 |
-| [`data-dictionary-guidance`](../../experiments/data-dictionary-guidance.yaml) | [ordinary, two Skill commits](skills.md) | 2 | 2 / 2 |
-| [`data-dictionary-sql`](../../experiments/data-dictionary-sql.yaml) | [ordinary, commits and Docker images](environments.md) | 2 | 2 / 2 |
-| [`data-dictionary-sql-small`](../../experiments/data-dictionary-sql-small.yaml) | [same, smaller limits](environments.md) | 2 | 2 / 2 |
 
-The budget and prompt controls deliberately restore old behavior. Their
-specific failures demonstrate that the tasks can distinguish the versions.
-A different failure needs investigation even if the totals match.
+The three experiments select five tasks. `smoke` uses `deliver-csv-summary`.
+The compaction pair is `compaction-single` and `compaction-none`.
+The source comparison uses `system-stable-tool-result` and `system-stable-first-durable`.
+Only that comparison restores an old bug. Check that both A failures are
+`system-stable`. The same totals from another failure do not confirm the fix.
+
+Use a **YAML file** to reuse installed tasks with a different setting. For new
+inputs, checks or model responses, pass a [**directory**](tasks.md) with its
+own `experiment.yaml`, `tasks/` and `scripted/`. Keep specialized regressions
+with the code or PR that owns the behavior. Promote a task into the shared
+catalog only when it catches a distinct failure that other changes can reuse.
 
 ## Run your first change
 

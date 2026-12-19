@@ -413,6 +413,27 @@ class ExperimentSpec(_Model):
     subject: Subject | None = Field(default=None, exclude_if=lambda v: v is None)
     intervention: Annotated[SourcePatchSpec | SkillContentSpec, Field(discriminator="type")] | None = Field(default=None, exclude_if=lambda v: v is None)
     _materials: Path | None = PrivateAttr(default=None)
+    _directory: Path | None = PrivateAttr(default=None)
+
+    @property
+    def scripts_dir(self) -> Path:
+        return self._directory / "scripted" if self._directory else SCRIPTS_DIR
+
+    def load_tasks(self) -> list[TaskSpec]:
+        """Select only this experiment's inputs. A directory never inherits installed tasks."""
+        if self._directory is None:
+            return load_tasks(self.tasks)
+        root = self._directory / "tasks"
+        if root.is_symlink() or not root.is_dir():
+            raise ValueError("an experiment directory needs a local tasks/ directory")
+        ids = _task_ids(self.tasks, root)
+        if not ids:
+            raise ValueError("no tasks in the experiment directory")
+        for task_id in ids:
+            folder = root / task_id
+            if folder.is_symlink() or any(p.is_symlink() or not (p.is_file() or p.is_dir()) for p in folder.rglob("*")):
+                raise ValueError(f"linked or special file in local task {task_id}")
+        return load_tasks(ids, tasks_dir=root)
 
     @model_validator(mode="before")
     @classmethod
@@ -532,7 +553,7 @@ def task_grader_digest(task: TaskSpec) -> str:
     ``grade --tasks <dir>`` names the fixed tasks, records the digest it graded
     with, and ``report`` says that it is not the planned one.
 
-    ``reference/`` and ``negative/`` are in neither digest. They test the
+    ``reference/``, ``positive/`` and ``negative/`` are in neither digest. They test the
     checks and take no part in grading a trial.
     """
     return _digest(task, task.model_dump(mode="json", include={"checks", "evidence"}), [*_tree_files(task.probe_path), *_tree_files(task.hidden_dir)])
@@ -633,22 +654,38 @@ def load_task(directory: Path) -> TaskSpec:
     return task
 
 
-def load_tasks(ids: list[str] | None = None, *, tasks_dir: Path = TASKS_DIR) -> list[TaskSpec]:
-    """Load the named tasks in the given order, or every task sorted by id."""
+def _task_ids(ids: list[str] | None, tasks_dir: Path) -> list[str]:
     if ids is None or ids == ["*"]:
         ids = sorted(path.parent.name for path in tasks_dir.glob("*/task.yaml"))
     _refuse_non_ids(ids)
     _refuse_repeated(ids)
+    return ids
+
+
+def load_tasks(ids: list[str] | None = None, *, tasks_dir: Path = TASKS_DIR) -> list[TaskSpec]:
+    """Load the named tasks in the given order, or every task sorted by id."""
+    ids = _task_ids(ids, tasks_dir)
     missing = [task_id for task_id in ids if not (tasks_dir / task_id / "task.yaml").is_file()]
     if missing:
         raise ValueError(f"unknown tasks: {', '.join(missing)}")
     return [load_task(tasks_dir / task_id) for task_id in ids]
 
 
+def experiment_file(path: Path) -> Path:
+    """Locate the definition before parsing it, including for a frozen-plan drift check."""
+    if not path.is_dir():
+        return path
+    manifest = path / "experiment.yaml"
+    if path.is_symlink() or manifest.is_symlink() or not manifest.is_file():
+        raise ValueError("an experiment directory needs a regular experiment.yaml")
+    return manifest
+
+
 def load_experiment(path: Path) -> ExperimentSpec:
-    """Load an experiment file. The file stem is the experiment name."""
-    data = _read_yaml(path)
-    data.setdefault("name", path.stem)
+    """A directory opts into local tasks and scripts. A standalone YAML uses the installed ones."""
+    definition = experiment_file(path)
+    data = _read_yaml(definition)
+    data.setdefault("name", definition.stem)
     # HEAD is a convenience for local Harness YAML only. Resolve it before
     # validation so every API, frozen spec and replay still uses a commit ID.
     subject = data.get("subject")
@@ -656,17 +693,21 @@ def load_experiment(path: Path) -> ExperimentSpec:
     if isinstance(harness, dict) and harness.get("revision") == "HEAD":
         data["subject"] = {**subject, "harness": {**harness, "revision": checkout_revision()}}
     spec = ExperimentSpec.model_validate(data)
+    if path != definition:
+        spec._directory = definition.absolute().parent
     if spec.intervention is not None:
-        spec._materials = path.absolute().parent
+        spec._materials = definition.absolute().parent
     return spec
 
 
 def resolve_experiment(name_or_path: str, *, experiments_dir: Path = EXPERIMENTS_DIR) -> Path:
-    """Accept a path, or the name of a file in ``experiments/``."""
+    """Preserve a directory argument so it cannot silently select installed inputs."""
     path = Path(name_or_path)
     if path.is_file():
         return path
     named = experiments_dir / f"{name_or_path}.yaml"
-    if named.is_file():
+    if is_task_id(name_or_path) and named.is_file():
         return named
+    if path.is_dir():
+        return path
     raise ValueError(f"no experiment file at {name_or_path} or {named}")

@@ -25,7 +25,7 @@ Start at the archive's `index.md`. Open the **specific** `reports/<report-id>/re
 
 `control_pass_rate` and `treatment_pass_rate` are fractions. `pass_rate_delta_pp` is 100 × (B − A) in percentage points. With zero eligible pairs the delta is `null`. An unavailable number shown as `N/A` is unknown. Token and time deltas in the CLI are relative changes over cost pairs only.
 
-For [the three budget levels](middleware.md), A passes 2/3 and B passes 3/3. The difference is about **+33.3 percentage points**. Inspect `discordant.treatment_only`. It should point to `budget-exact`, where only A fails `history`. If that pair were excluded, 2/2 versus 2/2 would say nothing about the exact-fit boundary.
+In the [prompt comparison](middleware.md), A passes 0/2 and B passes 2/2, a difference of **+100 percentage points**. Both tasks must appear in `discordant.treatment_only`. Verify that the only failed check is `system-stable` in A. Excluding either pair can leave the same percentage change while hiding a missing scenario.
 
 ## Trace an observation
 

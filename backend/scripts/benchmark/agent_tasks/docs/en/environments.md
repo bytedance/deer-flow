@@ -2,7 +2,7 @@
 
 [All guides](../../README.md) · [简体中文](../cn/environments.md)
 
-An experiment selects one reviewed profile for both arms. A task specifies its `sandbox` and optional capabilities in `requires`. For example, [revenue-sql](../../tasks/revenue-sql/task.yaml) requests `sandbox: docker` and `requires: [python.duckdb, python.openpyxl]`. Plan rejects incompatible sandboxes, unknown capabilities and unmet requirements before preflight.
+An experiment selects one reviewed profile for both arms. A task specifies its `sandbox` and optional capabilities in `requires`. A task that needs DuckDB declares `sandbox: docker` and `requires: [python.duckdb]`. Plan rejects incompatible sandboxes, unknown capabilities and unmet requirements before preflight.
 
 | Profile | Task sandbox | Runtime |
 | --- | --- | --- |
@@ -17,16 +17,9 @@ environment:
 
 Every task must match that one profile. An experiment cannot set provider classes, mounts, images or container prefixes. For a local profile, `network: none` means no separate container network. The Gateway process can still contact model services when the run mode permits.
 
-## Run the SQL examples
+## Use a container for your experiment
 
-From `backend/`, complete [setup](quick-start.md) and verify the two Skill revisions used by [#9194](../../experiments/data-dictionary-guidance.yaml). Prepare any missing Git history up front. Execution and grading do not fetch it.
-
-```sh
-git cat-file -e '56c5587d97642e2adecab7acf131454703cdf5c1^{commit}'
-git cat-file -e '460ff9870b84d72bc22dcb0e7c239617b27a6444^{commit}'
-```
-
-The [file-only example](skills.md) checks answers and delivery. Both SQL examples also execute the mounted Skill script. Each experiment fixes resources and changes only the Skill body. Expect two pairs and two passes per arm in each. Timing differences between independent experiments cannot be attributed to Skill wording.
+All five built-in tasks use the local profile. For an [independent experiment](tasks.md), set `environment.profile` in `experiment.yaml` and `sandbox: docker` in every selected task. Use a fixed profile across both arms. Run these commands from `backend/` after [setup](quick-start.md).
 
 ### Prepare images once
 
@@ -41,29 +34,20 @@ docker build -t deerflow-bench-data-analysis:v1 "$env_dir"
 
 For an offline build, cache the base and proxy images first. Put the Dockerfile, requirements.lock and CPython 3.10 Linux wheels matching the lockfile hashes into a separate temporary build directory. Build there with `docker build --network none` and the same tag. Packages are installed at build time. Trials use the resolved local image IDs.
 
-### Run offline
-
-Verify both images first. Preflight checks versions and capabilities. With dependencies, images and Git objects already present, these commands need no model key.
+### Check the images
 
 ```sh
 env_dir=scripts/benchmark/agent_tasks/environments/data-analysis-v1
 proxy=$(awk '$1 == "proxy_image:" {print $2}' "$env_dir/profile.yaml")
 docker version --format '{{.Server.Version}}'
 docker image inspect --format '{{.Id}}' deerflow-bench-data-analysis:v1 "$proxy"
-SQL_ARCHIVE=$(mktemp -d)
-PYTHONPATH=. uv run --offline python -m scripts.benchmark.agent_tasks pipeline data-dictionary-sql --batch smoke --archive "$SQL_ARCHIVE"
-PYTHONPATH=. uv run --offline python -m scripts.benchmark.agent_tasks pipeline data-dictionary-sql-small --batch smoke --archive "$SQL_ARCHIVE"
 ```
 
-Open `$SQL_ARCHIVE/index.md`. Follow stage events to the frozen resource limits, capabilities and versions in each report. Older records show only available fields. Keep partial runs for diagnosis. Append grade and report separately if those stages were skipped. A new execution requires a new design ID.
-
-The [script](../../scripted/revenue-sql.yaml) reads the mounted `SKILL.md`, inspects table structure with `scripts/analyze.py`, reads the dictionary, writes SQL and exports JSON via DuckDB. Its first shell call exclusively creates a temporary directory. Its second call requires that directory and a nonempty inspection record. Verify both files were delivered. Check the query template and both net amounts, 192 and 144 yuan, totaling 336. The [grader](../../tasks/revenue-sql/probe.py) accepts divisors `100`, `100.0` and `100.00`. It compares the template and exported rows without running submitted SQL on the host. Wrong columns, filters or amounts should fail. Tool calls and SQL are scripted. Usage counts are simulated.
-
-Missing Git objects, a missing image or an unavailable daemon can stop Plan. If a trial exists, read `environment.json`. Check `isolation_verified`, `cleanup.status` and `cleanup.recovered`. Failed cleanup or a wrong environment invalidates the comparison. Keep the archive before trying a new design.
+Run the isolation test below before running your own scenario. Plan can refuse a missing image, an incompatible version or an unavailable daemon. Check the frozen image IDs and limits in the plan, then the trial's `environment.json` and the report. Use a new design after fixing an environment failure.
 
 ## Add a profile
 
-Add a complete `environments/<name>/profile.yaml` for a resource variant. Use [the small profile](../../environments/data-analysis-small-v1/profile.yaml) and [its experiment](../../experiments/data-dictionary-sql-small.yaml) as a starting point. Names match `^[a-z0-9][a-z0-9-]{0,62}$`.
+Add a complete `environments/<name>/profile.yaml` for a resource variant. Start from [the small profile](../../environments/data-analysis-small-v1/profile.yaml). Names match `^[a-z0-9][a-z0-9-]{0,62}$`.
 
 The registry and new plans use `contract: 2`. The provider determines the sandbox. Capabilities are deduplicated and sorted. Offline readers need no registry. Profiles without `contract` retain the version 1 name and capability order checks.
 
@@ -98,8 +82,10 @@ Prefer an existing adapter. A new backend implements preflight, worker configura
 The default benchmark suite requires no Docker. This opt-in regression creates four real trials. It needs the images and Docker access to the pytest temporary directory.
 
 ```sh
-AGENT_TASKS_TEST_DOCKER=1 PYTHONPATH=. uv run --offline python -m pytest -q tests/test_bench_agent_tasks_run.py::test_data_dictionary_sql_in_isolated_docker
+AGENT_TASKS_TEST_DOCKER=1 PYTHONPATH=. uv run --offline python -m pytest -q tests/test_bench_agent_tasks_run.py::test_delivery_in_isolated_docker
 ```
+
+The test reuses the CSV task. A marker must persist between shell calls in one trial, while all four trials have distinct resources and confirmed cleanup.
 
 ---
 

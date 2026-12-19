@@ -48,7 +48,10 @@ uv run --offline python -m pytest -q tests/test_bench_agent_tasks_grade.py::test
 | --- | --- | --- |
 | 当前源码与补丁 | [`test_public_source_comparisons_resolve_the_checkout_and_apply_the_control_patch`](../../../../../tests/test_bench_agent_tasks_run.py) | 从检出版本导出源码，两组树不同，补丁可应用 |
 | 场景与内容 | [`test_source_tasks_bind_the_request_and_exclude_missed_scenarios`](../../../../../tests/test_bench_agent_tasks_grade.py) | 错误消息或工具 ID 不能通过。边界漂移排除整对，零对时差值为 null |
-| SQL 金额 | [`test_revenue_sql_template_numeric_literals`](../../../../../tests/test_bench_agent_tasks_grade.py) | 允许等值除数，拒绝错误列、金额和状态 |
+| 独立目录 | [`test_directory_plan_has_local_tasks_and_scripts_without_host_paths`](../../../../../tests/test_bench_agent_tasks_run.py) | 与内置任务同名时仍使用本地输入 |
+| 独立重评 | [`test_directory_pipeline_regrades_after_sources_move`](../../../../../tests/test_bench_agent_tasks_run.py) | 移走原目录后仍可用原始证据重评 |
+| 目录漂移 | [`test_directory_freeze_checks_local_drift_before_execution`](../../../../../tests/test_bench_agent_tasks_run.py) | 定义、脚本或判据变化时拒绝执行 |
+| 证据补丁 | [`test_evidence_patch_changes_one_example_only_and_never_enters_a_trial`](../../../../../tests/test_bench_agent_tasks.py) | 各例独立展开，拒绝冲突和错误，补丁不进入试验 |
 | 报告字段 | [`test_report_selects_only_named_numeric_facts_and_marks_excluded_peers`](../../../../../tests/test_bench_agent_tasks_grade.py) | 只显示声明的数值、布尔值和未知状态，标出被排除的另一组 |
 | 版本链接 | [`test_archive_consumes_one_plan_and_appends_two_grades_and_reports`](../../../../../tests/test_bench_agent_tasks_run.py) | 试验链接以设计 ID 定位，每一版报告分别指向自己的 Grade |
 | CI 版本核验 | [`test_ci_accepts_only_its_complete_clean_pipeline_and_bound_report`](../../../../../tests/test_bench_agent_tasks_run.py) | 拒绝错误提交、阶段、执行、评分、文件摘要及越界 ID |
@@ -62,7 +65,7 @@ uv run --offline python -m pytest -q tests/test_bench_agent_tasks_grade.py::test
 | --- | --- | --- |
 | 技能激活 | [`test_skill_content_frozen_activation_and_offline_grading`](../../../../../tests/test_bench_agent_tasks_run.py) | 核对暂存技能、激活记录和离线评分 |
 | 镜像漂移 | [`test_replay_rejects_changed_image_before_running_probe`](../../../../../tests/test_bench_agent_tasks_run.py) | 预检启动前拒绝变化的镜像 |
-| 可选 Docker | [`test_data_dictionary_sql_in_isolated_docker`](../../../../../tests/test_bench_agent_tasks_run.py) | 准备好本地镜像后，验证独立实例中的 SQL 流程 |
+| 可选 Docker | [`test_delivery_in_isolated_docker`](../../../../../tests/test_bench_agent_tasks_run.py) | 准备好本地镜像后，验证跨调用状态、试验隔离及资源清理 |
 | 命令行示例 | [`test_help_names_each_json_document_and_every_example_parses`](../../../../../tests/test_bench_agent_tasks.py) | 使用真实解析器验证已发布命令的参数 |
 | 指南结构 | [`test_agent_task_guides_are_paired_and_reachable`](../../../../../tests/test_bench_agent_tasks.py) | 两种语言的专题与示例一致，本地链接可达 |
 
@@ -70,11 +73,11 @@ Docker 用例的启用方式见[执行环境](environments.md)。完整套件见
 
 ## 解读一条观测的身份
 
-下面的片段省略了 `record_version`、`evidence`、`provider`、`seq` 和 `facts`。可解析的[完整样例](../../tasks/budget-exact/reference/evidence.json)包含这些字段。轮次、重复序号、逻辑调用和尝试序号从 1 开始。重试沿用逻辑调用序号。调用范围可包括主 Agent 或子 Agent，实际的子 Agent 记录带有名称。压缩使用独立的 `event` 身份，日志中间件名称不能替代观察记录的调用方。
+下面的片段省略了 `record_version`、`evidence`、`provider`、`seq` 和 `facts`。可解析的[完整样例](../../tasks/system-stable-tool-result/reference/evidence.json)包含这些字段。轮次、重复序号、逻辑调用和尝试序号从 1 开始。重试沿用逻辑调用序号。调用范围可包括主 Agent 或子 Agent，实际的子 Agent 记录带有名称。压缩使用独立的 `event` 身份，日志中间件名称不能替代观察记录的调用方。
 
 ```json
 {
-  "trial": {"execution_id": "00000000000000000000000000000000", "task_id": "budget-exact", "arm": "fixture", "rep": 1},
+  "trial": {"execution_id": "00000000000000000000000000000000", "task_id": "system-stable-tool-result", "arm": "fixture", "rep": 1},
   "call": {"run_id": "run-1", "turn": 1, "caller": "lead", "logical_call": 1, "attempt": 1, "placement": "model_physical"}
 }
 ```

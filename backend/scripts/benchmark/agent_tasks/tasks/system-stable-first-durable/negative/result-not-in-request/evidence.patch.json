@@ -1,0 +1,5 @@
+[
+  {"op": "remove", "path": "/model_requests.v1/1/facts/messages/3"},
+  {"op": "replace", "path": "/model_requests.v1/1/facts/messages/2", "value": {"index": 2, "role": "human", "chars": 22, "sha256": "28d597b3bdab39b36dab3c4032f59f0545f66f29a2b9d6b6a2f2e845cbfc91f8", "tool_call_ids": []}},
+  {"op": "replace", "path": "/model_requests.v1/1/facts/markers/tool_result_envelope", "value": 0}
+]

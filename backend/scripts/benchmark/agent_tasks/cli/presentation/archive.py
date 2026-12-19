@@ -392,7 +392,7 @@ def _grade_step(root: Path, run: str | None, rows: list[dict[str, Any]], *, task
         return Step([], Locations(root=root, design_id=run).grade_command(tasks))
     known, name, batch = _frozen(root, run)
     if any(row.get("stage") == "run" and "recorded" in row for row in rows):
-        name = name or experiment
+        name = experiment or name
         if name and batch:
             return Step(["This run recorded no trial, so there is nothing to grade, and its design is consumed. Freeze a new design to run again."], f"plan {shlex.quote(name)} --archive {_quoted(root)} --batch {batch}")
         return Step(["This run recorded no trial, so there is nothing to grade, and its design is consumed. Freeze a new design from its definition: plan EXPERIMENT --archive ROOT --batch BATCH."])
@@ -424,6 +424,8 @@ def next_step(call: Invocation, events: list[dict[str, Any]]) -> Step:
     if stage == "validate":
         invalid = sorted(str(task) for task in (event.get("invalid_tasks") or {}))
         if invalid:
+            if call.experiment and Path(call.experiment).is_dir():
+                return Step(["Fix the listed tasks; nothing was frozen."], f"validate-tasks --experiment {shlex.quote(call.experiment)}")
             return Step(["Fix the listed tasks; nothing was frozen."], "validate-tasks " + " ".join(shlex.quote(task) for task in invalid))
         command = f"pipeline {shlex.quote(call.experiment)} --archive {_quoted(root)} --batch {call.batch}" if call.experiment and call.batch else None
         return Step(["The experiment could not be validated; nothing was frozen. Correct the definition at the fields named above."], command)

@@ -1,0 +1,5 @@
+[
+  {"op": "copy", "path": "/model_requests.v1/3", "from": "/model_requests.v1/2"},
+  {"op": "replace", "path": "/model_requests.v1/3/seq", "value": 4},
+  {"op": "replace", "path": "/model_requests.v1/3/call/attempt", "value": 3}
+]

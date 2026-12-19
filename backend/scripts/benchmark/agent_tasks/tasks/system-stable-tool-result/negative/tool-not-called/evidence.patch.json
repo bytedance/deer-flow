@@ -1,0 +1,8 @@
+[
+  {"op": "remove", "path": "/model_requests.v1/1/facts/messages/2"},
+  {"op": "replace", "path": "/model_requests.v1/1/facts/markers/tool_result_envelope", "value": 0},
+  {"op": "remove", "path": "/model_requests.v1/2/facts/messages/2"},
+  {"op": "replace", "path": "/model_requests.v1/2/facts/markers/tool_result_envelope", "value": 0},
+  {"op": "remove", "path": "/conversation_state.v1/values/messages/2"},
+  {"op": "remove", "path": "/conversation_state.v1/values/messages/1"}
+]

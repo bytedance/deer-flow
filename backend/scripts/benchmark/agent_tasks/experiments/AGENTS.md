@@ -7,9 +7,9 @@ from a nearby example and preview the effective difference for every task.
   Keep scoring symmetric. Put any expected direction in the acceptance policy.
 - Inspect the installed definition after task overrides. A scripted action
   can exercise a code path without establishing that a model would choose it.
-- Review each source patch against the pinned baseline. When request size
-  changes, recalibrate before checking the boundary. Keep the earlier
-  calibration with its original evidence.
+- Review each source patch against the pinned baseline. Pass a directory to
+  select its local tasks and scripts. Use a standalone YAML file to reuse
+  the installed library without changing it.
 - Update the bilingual catalog and run the actual comparison. Check the
   targeted failures and both denominators in the new report.
 

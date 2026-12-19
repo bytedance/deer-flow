@@ -1,9 +1,0 @@
-{
-  "incident_id": "INC-2026-041",
-  "severity": "SEV-1",
-  "root_cause_service": "auth-proxy",
-  "affected_accounts": 42,
-  "downtime_minutes": 35,
-  "owner": "priya.nair",
-  "resolved": true
-}

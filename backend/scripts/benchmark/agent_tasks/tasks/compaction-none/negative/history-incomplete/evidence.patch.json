@@ -1,0 +1,3 @@
+[
+  {"op": "remove", "path": "/conversation_state.v1/values/messages/1"}
+]

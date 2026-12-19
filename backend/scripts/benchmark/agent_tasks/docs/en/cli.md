@@ -2,7 +2,7 @@
 
 [All guides](../../README.md) · [简体中文](../cn/cli.md)
 
-Run from `backend/` after [setup](quick-start.md). `EXP` is a built-in experiment name or a path to a YAML file. Use the ordinary module for native evidence. For scripted examples needing test observers, use `PYTHONPATH=.:tests` and `-m support.agent_tasks_offline` for planning and execution.
+Run from `backend/` after [setup](quick-start.md). `EXP` is a built-in name, a YAML file using the built-in catalog, or a [directory with local inputs](tasks.md). Use the ordinary module for native evidence. For scripted examples needing test observers, use `PYTHONPATH=.:tests` and `-m support.agent_tasks_offline` for planning and execution.
 
 ```sh
 PYTHONPATH=. uv run --offline python -m scripts.benchmark.agent_tasks --help
@@ -13,7 +13,8 @@ PYTHONPATH=. uv run --offline python -m scripts.benchmark.agent_tasks report --h
 
 | Command | Ordinary directory | Versioned archive |
 | --- | --- | --- |
-| `validate-tasks [ID ...]` | Run task self-checks, all tasks if no IDs | `pipeline` validates its selection |
+| `validate-tasks [ID ...]` | Check the named built-in tasks, all five by default | `pipeline` validates its selection |
+| `validate-tasks --experiment EXP` | Validate exactly the selected tasks, including local fixtures. Omit positional IDs | Plan also checks scripts and assembles both arms |
 | `plan EXP` | Preview. Optional `--out DIR` saves plan files | `--archive ROOT --batch BATCH` freezes a design |
 | `run EXP` | `--out DIR` builds a new plan and executes it | `--from-plan ROOT/designs/ID` consumes that design once |
 | `grade DIR` | Write or replace `DIR/grades.jsonl` | Use `ROOT/runs/ID` as DIR and `--archive ROOT` to append a grade |
