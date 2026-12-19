@@ -38,14 +38,16 @@ directory before the compaction handoff returns, and a fresh process replays
 pending snapshots on startup without waiting for another turn. Delivery is
 at-least-once: a crash after the memory write but before its acknowledgement
 replays that snapshot, so duplicate extraction is possible in that window.
-Replay is gated on `memory.enabled`: a disabled start leaves pending snapshots
-untouched until memory is enabled again. Clearing or deleting a scope removes
-only that scope's pending snapshots so replay cannot restore cleared facts, and
-each snapshot is re-checked before its extraction turn so a scope cleared while
-an earlier batch is running is skipped. A backlog warning identifies the
-conversation, user, and agent at 32 pending emergency snapshots and each
-doubling. These snapshots remain admitted beyond `queue_max_depth` until
-processing. Check extraction latency when warnings appear.
+Replay and new snapshot persistence are gated on `memory.enabled`: a disabled
+start leaves pending snapshots untouched until memory is enabled again, while
+cancellation still discards the requested scope. Clearing or deleting a scope
+removes only that scope's pending snapshots so replay cannot restore cleared
+facts; each snapshot is re-checked before its extraction turn and again under
+the scope lock immediately before committing, so a scope cleared mid-extraction
+cannot write its facts back. A backlog warning identifies the conversation,
+user, and agent at 32 pending emergency snapshots and each doubling. These
+snapshots remain admitted beyond `queue_max_depth` until processing. Check
+extraction latency when warnings appear.
 
 Optional memory pre-screening and signal classification support TypeSafe (Jev)
 and OpenAI Decisions. With `combine: auto`, their different endpoint paths keep

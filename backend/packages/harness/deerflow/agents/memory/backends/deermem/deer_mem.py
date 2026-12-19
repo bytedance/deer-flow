@@ -156,11 +156,11 @@ class DeerMem(MemoryManager):
             load_prompt("consolidation", prompts_dir=self._config.prompts_dir).format(consolidation_groups="", max_groups=1)
             load_prompt_messages("memory_update", _dummy_vars, prompts_dir=self._config.prompts_dir)
         # Pre-compaction snapshots are durable: persist them before the handoff
-        # returns and replay them when a fresh process starts. While memory is
-        # disabled the queue gets no pending store, so startup warm-up neither
-        # extracts nor acknowledges snapshots left for a later enabled start.
-        pending_store = PendingExtractionStore(self._config) if self._config.memory_enabled else None
-        self._queue = MemoryUpdateQueue(self._config, self._updater, pending_store=pending_store)
+        # returns and replay them when a fresh process starts. The store stays
+        # attached while memory is disabled so cancellation can still discard
+        # persisted snapshots; the queue gates startup replay and new snapshot
+        # persistence on ``memory_enabled`` itself.
+        self._queue = MemoryUpdateQueue(self._config, self._updater, pending_store=PendingExtractionStore(self._config))
 
     @classmethod
     def from_config(
