@@ -1,5 +1,6 @@
 """Native batch dependencies use committed outcomes without occupying worker slots."""
 
+import asyncio
 import os
 import re
 from datetime import UTC, datetime, timedelta
@@ -7,10 +8,13 @@ from uuid import uuid4
 
 import pytest
 import pytest_asyncio
-from sqlalchemy import event, select
+from alembic import command
+from sqlalchemy import event, inspect, select, text
 from sqlalchemy.schema import DropSchema
+from support.subagent_batches import RetrySession
 
 from deerflow.config.database_config import DatabaseConfig
+from deerflow.persistence import bootstrap
 from deerflow.persistence.engine import close_engine, get_engine, get_session_factory, init_engine_from_config
 from deerflow.persistence.subagent_batches import SubagentBatchRepository
 from deerflow.persistence.subagent_batches.model import SubagentBatchItemRow
@@ -118,6 +122,163 @@ async def test_failed_prerequisite_blocks_descendants_but_keeps_independent_work
     assert batch["counts"]["succeeded"] == 1
     rows = await repo.list_items("batch", user_id="owner")
     assert all(item["attempt"] == 0 for item in rows if item["item_key"] in {"d", "e"})
+
+    # A manual retry still affects just A. Only an explicit request releases D.
+    a = running["a"]["id"]
+    assert await repo.retry_item("batch", a, user_id="owner")
+    await finish(repo, (await claim(repo))[0])
+    assert await claim(repo) == []
+    assert await repo.resume_dependents("batch", a, thread_id="thread", user_id="owner") == 1
+    reopened = await repo.get_batch("batch", user_id="owner")
+    assert reopened["status"] == "queued" and reopened["completed_at"] is None
+    (d,) = await claim(repo)
+    assert d["item_key"] == "d" and d["attempt"] == 1
+    await finish(repo, d)
+    assert await claim(repo) == []
+    assert await repo.resume_dependents("batch", a, thread_id="thread", user_id="owner") == 0
+    assert await repo.resume_dependents("batch", d["id"], thread_id="thread", user_id="owner") == 1
+    assert [item["item_key"] for item in await claim(repo)] == ["e"]
+
+
+@pytest.mark.asyncio
+async def test_resume_dependents_rechecks_all_inputs_and_preserves_executed_failures(repo):
+    await create(
+        repo,
+        [
+            {"key": "a", "prompt": "A"},
+            {"key": "b", "prompt": "B"},
+            {"key": "c", "prompt": "C"},
+            {"key": "both", "prompt": "Join", "depends_on": ["a", "b"]},
+            {"key": "capped", "prompt": "Needs C", "depends_on": ["a", "c"]},
+            {"key": "ready", "prompt": "Use A", "depends_on": ["a"]},
+        ],
+    )
+    inputs = {item["item_key"]: item for item in await claim(repo)}
+    for key in ("a", "b"):
+        await finish(repo, inputs[key], succeeded=False)
+    await finish(repo, inputs["c"], stop_reason="turn_capped")
+    assert await claim(repo) == []
+
+    async def resume(key):
+        return await repo.resume_dependents("batch", inputs[key]["id"], thread_id="thread", user_id="owner")
+
+    assert await resume("c") is None
+    for key, expected in (("a", "ready"), ("b", "both")):
+        assert await repo.retry_item("batch", inputs[key]["id"], user_id="owner")
+        await finish(repo, (await claim(repo))[0])
+        assert sorted(await asyncio.gather(resume("a"), resume(key))) == [0, 1]
+        (child,) = await claim(repo)
+        assert child["item_key"] == expected
+        await finish(repo, child, succeeded=False, error="A prerequisite did not complete successfully")
+    before = await repo.list_items("batch", user_id="owner", include_result=True)
+    assert await resume("a") == 0
+    assert await repo.list_items("batch", user_id="owner", include_result=True) == before
+    assert await claim(repo) == []
+
+
+async def _retry_prerequisite(repo, *, keep_running=False, continuation=None):
+    items = [{"key": "a", "prompt": "A"}, {"key": "b", "prompt": "B", "depends_on": ["a"]}]
+    if keep_running:
+        items.append({"key": "c", "prompt": "Independent"})
+    await create(repo, items, continuation=continuation)
+    a = (await claim(repo))[0]
+    await finish(repo, a, succeeded=False)
+    assert await claim(repo) == []
+    assert await repo.retry_item("batch", a["id"], user_id="owner")
+    await finish(repo, (await claim(repo))[0])
+    return a["id"]
+
+
+@pytest.mark.asyncio
+async def test_resume_dependents_rolls_back_child_and_parent_on_failure(repo):
+    source = await _retry_prerequisite(repo)
+    batch = await repo.get_batch("batch", user_id="owner")
+    rows = await repo.list_items("batch", user_id="owner")
+    engine = get_engine().sync_engine
+
+    def interrupt(_connection, _cursor, statement, *_args):
+        if statement.lower().startswith("update subagent_batches "):
+            raise RuntimeError("interrupted reopen")
+
+    event.listen(engine, "after_cursor_execute", interrupt)
+    try:
+        with pytest.raises(RuntimeError, match="interrupted reopen"):
+            await repo.resume_dependents("batch", source, thread_id="thread", user_id="owner")
+    finally:
+        event.remove(engine, "after_cursor_execute", interrupt)
+    assert await repo.get_batch("batch", user_id="owner") == batch
+    assert await repo.list_items("batch", user_id="owner") == rows
+    assert await repo.resume_dependents("batch", source, thread_id="thread", user_id="owner") == 1
+
+
+@pytest.mark.asyncio
+async def test_resume_dependents_rejects_legacy_failures_after_migration(repo):
+    source = await _retry_prerequisite(repo)
+    engine = get_engine()
+    async with engine.connect() as connection:
+        schema = await connection.scalar(text("SELECT current_schema()")) if engine.dialect.name == "postgresql" else ""
+    config = bootstrap._get_alembic_config(engine, postgres_schema=schema)
+    await asyncio.to_thread(command.downgrade, config, "0068_coordination_parent_thread")
+    async with engine.connect() as connection:
+        columns = await connection.run_sync(lambda sync: inspect(sync).get_columns("subagent_batch_items"))
+        assert all(column["name"] != "dependency_state" for column in columns)
+    await asyncio.to_thread(command.upgrade, config, "head")
+    assert await repo.resume_dependents("batch", source, user_id="owner", thread_id="thread") == 0
+    a, b = await repo.list_items("batch", user_id="owner", include_result=True)
+    assert a["result"] == "A useful result" and b["status"] == "failed" and b["attempt"] == 0
+    assert await repo.retry_item("batch", b["id"], user_id="owner")
+    assert [item["item_key"] for item in await claim(repo)] == ["b"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("repo", ["sqlite"], indirect=True)
+async def test_resume_fences_a_stale_individual_retry(repo):
+    source = await _retry_prerequisite(repo)
+    _, child = await repo.list_items("batch", user_id="owner")
+
+    async def release_then_fail():
+        assert await repo.resume_dependents("batch", source, user_id="owner", thread_id="thread") == 1
+        (running,) = await claim(repo)
+        assert await finish(repo, running, succeeded=False, error="Failed after writing")
+
+    stale = SubagentBatchRepository(lambda: RetrySession(repo._sf(), after_read=release_then_fail))
+    assert await stale.retry_item("batch", child["id"], user_id="owner") is None
+    assert await repo.resume_dependents("batch", source, user_id="owner", thread_id="thread") == 0
+    assert await claim(repo) == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("control", ["pause", "cancel", "continuation"])
+async def test_resume_dependents_respects_batch_controls(repo, control):
+    source = await _retry_prerequisite(repo, keep_running=True, continuation={"prompt": "Summarize"} if control == "continuation" else None)
+    if control == "pause":
+        await repo.pause_batch("batch", user_id="owner")
+    elif control == "cancel":
+        await repo.cancel_batch("batch", user_id="owner")
+    before = await repo.get_batch("batch", user_id="owner")
+    rows = await repo.list_items("batch", user_id="owner")
+    assert await repo.resume_dependents("batch", source, thread_id="thread", user_id="owner") is None
+    assert await repo.get_batch("batch", user_id="owner") == before
+    assert await repo.list_items("batch", user_id="owner") == rows
+    if control == "pause":
+        await repo.resume_batch("batch", user_id="owner")
+        assert await repo.resume_dependents("batch", source, thread_id="thread", user_id="owner") == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("control", ["pause_batch", "cancel_batch"])
+async def test_concurrent_control_cannot_be_undone_by_resume_dependents(repo, control):
+    source = await _retry_prerequisite(repo, keep_running=True)
+    count, _ = await asyncio.gather(
+        repo.resume_dependents("batch", source, thread_id="thread", user_id="owner"),
+        getattr(repo, control)("batch", user_id="owner"),
+    )
+    assert count in (None, 1)
+    paused = control == "pause_batch"
+    assert (await repo.get_batch("batch", user_id="owner"))["status"] == ("paused" if paused else "cancelled")
+    _, child, _ = await repo.list_items("batch", user_id="owner")
+    assert child["status"] == ("failed" if count is None else "pending" if paused else "cancelled")
+    assert await claim(repo) == []
 
 
 @pytest.mark.asyncio

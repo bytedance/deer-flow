@@ -6,7 +6,7 @@ from datetime import UTC, datetime, timedelta
 from itertools import batched
 from typing import Any
 
-from sqlalchemy import func, or_, select, update
+from sqlalchemy import case, func, or_, select, text, update
 from sqlalchemy.dialects.postgresql import insert as postgres_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
@@ -130,6 +130,7 @@ def _item_insert_values(batch_id: str, items: list[BatchItemInput], now: datetim
             "prompt": item["prompt"],
             "acceptance_criteria": normalize_acceptance_criteria(item.get("acceptance_criteria")) or None,
             "status": "pending",
+            "dependency_state": "waiting" if dependencies.get(item["key"]) else None,
             "attempt": 0,
             "result_truncated": False,
             "created_at": now,
@@ -514,7 +515,13 @@ class SubagentBatchRepository:
                 SubagentBatchItemRow.status.in_(("pending", "queued")),
                 SubagentBatchItemRow.id.in_(select(blocked.c.item_id)),
             )
-            .values(status="failed", error="A prerequisite did not complete successfully", completed_at=now, updated_at=now)
+            .values(
+                status="failed",
+                dependency_state=case((SubagentBatchItemRow.dependency_state == "waiting", "blocked")),
+                error="A prerequisite did not complete successfully",
+                completed_at=now,
+                updated_at=now,
+            )
             .returning(SubagentBatchItemRow.id)
             .execution_options(synchronize_session=False)
         )
@@ -817,7 +824,8 @@ class SubagentBatchRepository:
                             SubagentBatchItemRow.batch_id.in_(runnable_batch),
                             _due(now),
                         )
-                        .values(status="leased", attempt=SubagentBatchItemRow.attempt + 1, lease_owner=lease_owner, lease_expires_at=expires_at, started_at=now, updated_at=now, error=None, not_before=None)
+                        # Burn eligibility before dispatch, even if a later retry refunds the attempt.
+                        .values(status="leased", dependency_state=None, attempt=SubagentBatchItemRow.attempt + 1, lease_owner=lease_owner, lease_expires_at=expires_at, started_at=now, updated_at=now, error=None, not_before=None)
                         .execution_options(synchronize_session=False)
                     )
                     if won.rowcount != 1:
@@ -1183,6 +1191,59 @@ class SubagentBatchRepository:
             await session.commit()
             return await self._with_counts(session, batch)
 
+    async def resume_dependents(self, batch_id: str, item_id: str, *, user_id: str, thread_id: str) -> int | None:
+        """Release one level of unstarted dependents. None means the request was rejected."""
+        async with self._sf() as session, session.begin():
+            # Serialize before checking the parent. SQLite ignores FOR UPDATE.
+            if session.get_bind().dialect.name == "sqlite":
+                await session.execute(text("BEGIN IMMEDIATE"))
+            batch = await session.get(SubagentBatchRow, batch_id, with_for_update=True)
+            if batch is None or batch.user_id != user_id or batch.thread_id != thread_id:
+                return None
+            if batch.status not in ("queued", "running", "completed"):
+                return None
+            if batch.continuation_status is not None or batch.continuation_json is not None or batch.continuation_run_id is not None:
+                return None
+
+            item = SubagentBatchItemRow
+            source = await session.scalar(select(item.id).where(item.batch_id == batch_id, item.id == item_id, item.status == "succeeded", item.stop_reason.is_(None)))
+            if source is None:
+                return None
+
+            direct = select(SubagentBatchDependencyRow.item_id).where(SubagentBatchDependencyRow.prerequisite_id == source)
+            now = datetime.now(UTC)
+            changed = await session.execute(
+                update(item)
+                .where(
+                    item.batch_id == batch_id,
+                    item.id.in_(direct),
+                    item.status == "failed",
+                    item.dependency_state == "blocked",
+                    item.attempt == 0,
+                    item.started_at.is_(None),
+                    item.lease_owner.is_(None),
+                    item.lease_expires_at.is_(None),
+                    item.cancel_requested_at.is_(None),
+                    self._dependencies_ready(),
+                )
+                .values(
+                    status="pending",
+                    dependency_state="waiting",
+                    # Fence a single-item retry that read the old failure on SQLite.
+                    retry_generation=func.coalesce(item.retry_generation, 0) + 1,
+                    error=None,
+                    completed_at=None,
+                    updated_at=now,
+                )
+                .execution_options(synchronize_session=False)
+            )
+            if changed.rowcount:
+                if batch.status == "completed":
+                    batch.status = "queued"
+                    batch.completed_at = None
+                batch.updated_at = now
+            return changed.rowcount
+
     async def retry_item(self, batch_id: str, item_id: str, *, user_id: str) -> dict[str, Any] | None:
         now = datetime.now(UTC)
         async with self._sf() as session:
@@ -1207,6 +1268,7 @@ class SubagentBatchRepository:
                     status="pending",
                     attempt=0,
                     retry_generation=(generation or 0) + 1,
+                    dependency_state="waiting" if item.dependency_state == "blocked" else None,
                     error=None,
                     result=None,
                     result_artifact=None,
