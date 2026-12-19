@@ -547,6 +547,41 @@ def test_stream_ignores_binary_and_non_string_type_client_messages():
                 assert control == {"type": "control", "controller": "human", "you": True}
 
 
+def test_stream_rejects_oversized_coordinate_without_disconnect():
+    event, reason = computer_router._build_human_input_event({"type": "click", "nx": 10**400, "ny": 0.5}, (200, 100))
+    assert event is None
+    assert reason == "INVALID"
+
+    initial_frame = Frame(data=b"\x89PNG\r\n\x1a\nFRAME", mime_type="image/png", width=200, height=100)
+    fake = FakeComputerBackend(name="remote_cua", target_id="http://box-input:3211", frames=[initial_frame])
+    _start_session(backend=fake)
+    app = _ws_app(_owned_store())
+
+    with (
+        patch.object(stream_auth, "_authenticate_ws", AsyncMock(return_value=_user())),
+        patch.object(stream_auth, "resolve_route_permissions", AsyncMock(return_value={Permissions.THREADS_WRITE})),
+        patch.object(computer_router, "_computer_stream_config", return_value=_enabled_stream_cfg(interval_ms=200)),
+    ):
+        with TestClient(app) as client:
+            with client.websocket_connect("/api/threads/thread-1/computer/stream") as ws:
+                assert json.loads(ws.receive_text())["type"] == "hello"
+                assert json.loads(ws.receive_text())["type"] == "frame_format"
+                assert ws.receive_bytes() == initial_frame.data
+
+                ws.send_text(json.dumps({"type": "takeover"}))
+                assert _recv_json_type(ws, "control") == {"type": "control", "controller": "human", "you": True}
+
+                ws.send_text(json.dumps({"type": "click", "nx": 10**400, "ny": 0.5}))
+                assert _recv_json_type(ws, "input_rejected") == {"type": "input_rejected", "reason": "INVALID"}
+
+                ws.send_text(json.dumps({"type": "click", "nx": 0.5, "ny": 0.5}))
+                ws.send_text(json.dumps({"type": "click", "nx": 2, "ny": 0.5}))
+                assert _recv_json_type(ws, "input_rejected") == {"type": "input_rejected", "reason": "INVALID"}
+
+    clicks = [event for name, event in fake.calls if name == "dispatch_human_input" and event.kind == "click"]
+    assert [(event.x, event.y) for event in clicks] == [(100.0, 50.0)]
+
+
 def test_stream_does_not_send_binary_frame_when_lease_expires_during_frame_format():
     now = [1000.0]
     manager = ComputerSessionManager(clock=lambda: now[0])
