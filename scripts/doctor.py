@@ -705,8 +705,13 @@ def check_web_tool(config_path: Path, *, tool_name: str, label: str) -> CheckRes
             "web_search": {
                 "ddg_search": "DuckDuckGo (no key needed)",
                 "youcom": "You.com (works with no key; YDC_API_KEY enables the full Search API)",
+                "anysearch": "AnySearch (no key needed; ANYSEARCH_API_KEY optional)",
             },
-            "web_fetch": {"jina_ai": "Jina AI Reader (no key needed)", "crawl4ai": "Crawl4AI (self-hosted, no key needed)"},
+            "web_fetch": {
+                "jina_ai": "Jina AI Reader (no key needed)",
+                "crawl4ai": "Crawl4AI (self-hosted, no key needed)",
+                "anysearch": "AnySearch (no key needed; ANYSEARCH_API_KEY optional)",
+            },
             "image_search": {"deerflow.community.image_search.tools": "DuckDuckGo Images (no key needed)"},
         }
         key_providers = {
@@ -764,7 +769,11 @@ def check_web_tool(config_path: Path, *, tool_name: str, label: str) -> CheckRes
         # Keyless providers that still send a key when one is set, and whether
         # they read an api_key field before the variable (Jina reads only the
         # variable).
-        free_provider_keys = {"youcom": ("YDC_API_KEY", True), "jina_ai": ("JINA_API_KEY", False)}
+        free_provider_keys = {
+            "youcom": ("YDC_API_KEY", True),
+            "jina_ai": ("JINA_API_KEY", False),
+            "anysearch": ("ANYSEARCH_API_KEY", True),
+        }
 
         def _is_placeholder(value: object) -> bool:
             # Ask the runtime's owner of the rule: providers drop an .env.example

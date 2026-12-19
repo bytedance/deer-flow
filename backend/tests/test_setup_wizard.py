@@ -441,6 +441,57 @@ class TestBuildMinimalConfig:
         search_tool = next(t for t in data.get("tools", []) if t["name"] == "web_search")
         assert search_tool["max_results"] == 5
 
+    def test_anysearch_wizard_options_bind_the_runtime_tools_without_a_key(self):
+        from deerflow_extension_api import ExtensionData
+
+        from deerflow.config.app_config import AppConfig
+        from deerflow.extensions.registry import LoadedExtensions
+        from deerflow.tools.tools import get_available_tools
+
+        search = next(p for p in SEARCH_PROVIDERS if p.name == "anysearch")
+        fetch = next(p for p in WEB_FETCH_PROVIDERS if p.name == "anysearch")
+        assert search.env_var is fetch.env_var is None
+        doc = build_minimal_config(
+            provider_use="langchain_openai:ChatOpenAI",
+            model_name="gpt-4o",
+            display_name="OpenAI",
+            api_key_field="api_key",
+            env_var="OPENAI_API_KEY",
+            search_use=search.use,
+            search_extra_config=search.extra_config,
+            web_fetch_use=fetch.use,
+            web_fetch_extra_config=fetch.extra_config,
+        )
+        config_data = yaml.safe_load(doc)
+        generated = [entry for entry in config_data["tools"] if entry["name"] in {"web_search", "web_fetch"}]
+        assert {entry["name"] for entry in generated} == {"web_search", "web_fetch"}
+        assert all("api_key" not in entry for entry in generated)
+        config = AppConfig.model_validate({"tools": generated, "sandbox": config_data["sandbox"]})
+        tools = get_available_tools(groups=["web"], include_mcp=False, app_config=config, extensions=LoadedExtensions(ExtensionData("test")))
+        assert {"web_search", "web_fetch"} <= {tool.name for tool in tools}
+
+    def test_anysearch_optional_tools_bind_via_native_config(self):
+        from deerflow_extension_api import ExtensionData
+
+        from deerflow.config.app_config import AppConfig
+        from deerflow.extensions.registry import LoadedExtensions
+        from deerflow.tools.tools import get_available_tools
+
+        names = ("anysearch_capabilities", "anysearch_batch_search")
+        config = AppConfig.model_validate(
+            {
+                "sandbox": {"use": "deerflow.sandbox.local:LocalSandboxProvider"},
+                "tools": [{"name": name, "group": "web", "use": f"deerflow.community.anysearch.advanced:{name}_tool"} for name in names],
+            }
+        )
+        extensions = LoadedExtensions(ExtensionData("test"))
+        tools = get_available_tools(groups=["web"], include_mcp=False, app_config=config, extensions=extensions)
+        schemas = {tool.name: tool.get_input_schema().model_json_schema()["properties"] for tool in tools if tool.name in names}
+        assert "domains" in schemas["anysearch_capabilities"]
+        assert "queries" in schemas["anysearch_batch_search"]
+        filtered = get_available_tools(groups=["not_web"], include_mcp=False, app_config=config, extensions=extensions)
+        assert not set(names).intersection(tool.name for tool in filtered)
+
     def test_openrouter_defaults_are_preserved(self):
         content = build_minimal_config(
             provider_use="langchain_openai:ChatOpenAI",
@@ -1125,6 +1176,26 @@ class TestWriteConfigYaml:
 
 
 class TestSearchStep:
+    @pytest.mark.parametrize("fetch_name", ["jina_ai", None])
+    def test_anysearch_advanced_tools_do_not_require_anysearch_fetch(self, monkeypatch, fetch_name):
+        search_index = next(i for i, provider in enumerate(SEARCH_PROVIDERS) if provider.name == "anysearch")
+        fetch_index = len(WEB_FETCH_PROVIDERS) if fetch_name is None else next(i for i, provider in enumerate(WEB_FETCH_PROVIDERS) if provider.name == fetch_name)
+        choices = iter([search_index, fetch_index])
+        prompts = []
+        monkeypatch.setattr(search_step, "ask_choice", lambda *_args, **_kwargs: next(choices))
+
+        def enable_advanced(prompt, *, default):
+            prompts.append(default)
+            return True
+
+        monkeypatch.setattr(search_step, "ask_yes_no", enable_advanced)
+        result = search_step.run_search_step()
+
+        assert result.include_anysearch_advanced is True
+        assert prompts == [False]
+        assert result.search_provider.name == "anysearch"
+        assert (result.fetch_provider.name if result.fetch_provider else None) == fetch_name
+
     def test_reuses_api_key_for_same_provider(self, monkeypatch):
         monkeypatch.setattr(search_step, "print_header", lambda *_args, **_kwargs: None)
         monkeypatch.setattr(search_step, "print_success", lambda *_args, **_kwargs: None)

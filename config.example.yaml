@@ -1120,6 +1120,21 @@ tools:
   #   # api_key: $FIRECRAWL_API_KEY
   #   # base_url: http://<host>:3002  # optional: self-hosted Firecrawl; no cloud API key needed
 
+  # Web search tool (AnySearch, no key required; ANYSEARCH_API_KEY optional)
+  # - name: web_search
+  #   group: web
+  #   use: deerflow.community.anysearch.tools:web_search_tool
+  #   max_results: 5                  # 1–10
+
+  # Optional AnySearch capabilities and batches, after selecting AnySearch search:
+  # - name: anysearch_capabilities
+  #   group: web
+  #   use: deerflow.community.anysearch.advanced:anysearch_capabilities_tool
+  # - name: anysearch_batch_search
+  #   group: web
+  #   use: deerflow.community.anysearch.advanced:anysearch_batch_search_tool
+  #   max_results: 5
+
   # Web search tool (uses GroundRoute, requires GROUNDROUTE_API_KEY)
   # GroundRoute is a meta search layer: one API in front of six engines (Serper,
   # Brave, Exa, Tavily, Firecrawl, Perplexity). It routes each query to the cheapest
@@ -1369,6 +1384,12 @@ tools:
   #   #                                     # and loads subresources on its own side, so the target-URL guard above
   #   #                                     # cannot be enforced end-to-end. Set true ONLY when its outbound network
   #   #                                     # is isolated from private and cloud-metadata networks.
+
+  # Web fetch tool (AnySearch, no key required; ANYSEARCH_API_KEY optional)
+  # - name: web_fetch
+  #   group: web
+  #   use: deerflow.community.anysearch.tools:web_fetch_tool
+  #   max_chars: 4096                # increase to retain more extracted text
 
   # Web fetch tool (uses GroundRoute, requires GROUNDROUTE_API_KEY)
   # Fetches a page's extracted text via GroundRoute mode=page.

@@ -56,13 +56,16 @@ logger = logging.getLogger(__name__)
 # The gate is name-based for the first-party web tools; MCP-sourced tools are
 # covered by their ``deerflow_mcp`` metadata tag instead (every MCP server is
 # third-party remote code, so its results are untrusted regardless of what the
-# tool is named). A name heuristic for MCP tools (matching fetch/search/crawl
+# tool is named). The optional AnySearch capability and batch tools also return
+# remote text directly. A name heuristic for MCP tools (matching fetch/search/crawl
 # substrings) is intentionally avoided because it would also mangle legitimate
 # *local* tool output (e.g. a ``file_search`` result).
 _REMOTE_CONTENT_TOOL_NAMES: frozenset[str] = frozenset(
     {
         "web_fetch",
         "web_search",
+        "anysearch_capabilities",
+        "anysearch_batch_search",
         "image_search",
         "web_capture",
         "browser_navigate",
