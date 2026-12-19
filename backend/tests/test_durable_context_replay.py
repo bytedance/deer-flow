@@ -341,6 +341,67 @@ def test_responses_api_receives_changed_artifact_rows_while_the_checkpoint_keeps
     assert "art_00000001" in stored[-1] and "art_00000002" in stored[-1]
 
 
+def test_responses_api_replays_a_rebuilt_anchor_over_a_resumed_chain():
+    """A rebuilt anchor must replay once before later deltas rely on it (#9392).
+
+    Resuming a checkpoint that has a prior Responses id but no
+    ``durable_context_snapshot`` builds a fresh anchor. The anchor is inserted
+    after the system prompt, i.e. *before* the chained assistant reply, so an
+    adapter that resumes from the last response id would send only the new user
+    message and drop the anchor's artifacts from every later request. The first
+    rebuilt-anchor call must therefore replay the full projected history so the
+    anchor reaches the provider and joins the stored chain.
+    """
+    payloads = []
+
+    def respond(request):
+        assert request.url.path == "/v1/responses"
+        payloads.append(json.loads(request.content))
+        turn = len(payloads)
+        return httpx.Response(
+            200,
+            json={
+                "id": f"resp_{turn}",
+                "object": "response",
+                "model": "gpt-4.1",
+                "created_at": 0,
+                "status": "completed",
+                "output": [{"type": "message", "id": f"msg_{turn}", "role": "assistant", "status": "completed", "content": [{"type": "output_text", "text": "Done", "annotations": []}]}],
+            },
+        )
+
+    def artifact(handle, name):
+        return {"handle": handle, "display_name": name, "artifact_type": "file", "tool_name": "write_file", "mime_type": "text/plain", "real_ref": f"/mnt/user-data/outputs/{name}"}
+
+    a = artifact("art_00000001", "a.txt")
+    b = artifact("art_00000002", "b.txt")
+    c = artifact("art_00000003", "c.txt")
+    config = {"configurable": {"thread_id": "durable-anchor-resume-chain"}}
+    saver = InMemorySaver()
+    with httpx.Client(transport=httpx.MockTransport(respond)) as client:
+        model = ChatOpenAI(model="gpt-4.1", api_key="test-key", http_client=client, use_responses_api=True, use_previous_response_id=True)
+        agent = create_agent(model, middleware=[DurableContextMiddleware(inject_tool_artifacts=True)], state_schema=ThreadState, checkpointer=saver)
+        agent.invoke({"messages": [HumanMessage(content="Turn 1")], "summary_text": "Kept summary"}, config)
+        # Resume an older checkpoint: the assistant reply still anchors the chain,
+        # but the frozen snapshot the middleware would have written is gone.
+        agent.update_state(config, {"durable_context_snapshot": None})
+        agent.invoke({"messages": [HumanMessage(content="Turn 2")], "summary_text": "Kept summary", "tool_artifacts": [a]}, config)
+        agent.invoke({"messages": [HumanMessage(content="Turn 3")], "summary_text": "Kept summary", "tool_artifacts": [a, b]}, config)
+        agent.invoke({"messages": [HumanMessage(content="Turn 4")], "summary_text": "Kept summary", "tool_artifacts": [a, b, c]}, config)
+
+    # The rebuilt-anchor call replays in full and actually sends artifact A.
+    rebuilt = payloads[1]
+    assert "previous_response_id" not in rebuilt
+    assert "art_00000001" in json.dumps(rebuilt["input"])
+    # Later calls chain again; A stays in the provider's stored chain rather than
+    # silently dropping out, and each new handle is still delivered.
+    assert payloads[2]["previous_response_id"] == "resp_2"
+    assert payloads[3]["previous_response_id"] == "resp_3"
+    assert "art_00000002" in json.dumps(payloads[2]["input"])
+    assert "art_00000003" in json.dumps(payloads[3]["input"])
+    assert "art_00000001" in json.dumps(payloads[1:])  # delivered once, then kept by the chain
+
+
 def test_responses_api_keeps_chaining_across_successive_artifact_updates():
     payloads = []
 

@@ -397,6 +397,22 @@ def _recorded_wire_digest(message: object) -> str | None:
     return raw if isinstance(raw, str) else None
 
 
+def _has_response_chain(messages: list[AnyMessage]) -> bool:
+    """True when a message still carries an OpenAI ``resp_`` response id.
+
+    The adapter chains a continuation to that id and sends only the messages
+    that follow it. Anything inserted before the chained reply (the frozen
+    anchor after the system prompt) is therefore never sent on that request.
+    """
+    for message in messages:
+        if not isinstance(message, AIMessage):
+            continue
+        response_id = (message.response_metadata or {}).get("id")
+        if isinstance(response_id, str) and response_id.startswith("resp_"):
+            return True
+    return False
+
+
 def is_durable_context_data(message: object) -> TypeGuard[HumanMessage]:
     """True for the hidden data messages this middleware persists."""
     return isinstance(message, HumanMessage) and bool(message.additional_kwargs.get(_DURABLE_CONTEXT_DATA_KEY))
@@ -990,6 +1006,15 @@ class DurableContextMiddleware(AgentMiddleware[AgentState]):
         # the response chain when they match. A policy change, a visibility switch
         # or a compaction that drops an update changes the bytes and still replays.
         rewrote_history = anchor_write is None and projected_anchor is not anchor
+        if not rewrote_history and anchor_write is not None and anchor is not None and _has_response_chain(projected_history):
+            # A newly built (or rebuilt) anchor over an existing provider chain
+            # would land after the system prompt but before the chained reply,
+            # so the adapter that resumes from the last response id would never
+            # send it — its artifacts would silently drop out of every later
+            # request. Replay the full projected history once so the anchor
+            # reaches the provider and joins the stored chain that subsequent
+            # continuations extend.
+            rewrote_history = True
         if not rewrote_history:
             for original, projected in zip(history, projected_history, strict=True):
                 if projected is original:
