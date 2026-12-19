@@ -198,6 +198,14 @@ YAML 同名模型优先，已有任务保留原配置快照。托管模型使用
        api_key: $API_ROUTE_API_KEY
        base_url: https://global.api-route.com/v1
 
+     - name: nodecode-cyber-v1
+       display_name: Cyber v1 (Nodecode)
+       use: langchain_openai:ChatOpenAI
+       model: nodecode-cyber-v1
+       api_key: $NODECODE_API_KEY
+       base_url: https://api.nodecode.ai/v1
+       supports_vision: true
+
      - name: gpt-5-responses
        display_name: GPT-5 (Responses API)
        use: langchain_openai:ChatOpenAI
@@ -222,6 +230,8 @@ YAML 同名模型优先，已有任务保留原配置快照。托管模型使用
    OpenRouter 以及类似的 OpenAI 兼容网关，建议通过 `langchain_openai:ChatOpenAI` 配合 `base_url` 来配置。如果你更想用 provider 自己的环境变量名，也可以直接把 `api_key` 指向对应变量，例如 `api_key: $OPENROUTER_API_KEY`。
 
    Setup Wizard 也支持 [API Route](https://www.api-route.com)，会将密钥保存为 `API_ROUTE_API_KEY`，并使用上面的 Chat Completions 端点。可用模型取决于密钥所属组别和权限；修改 `config.yaml` 中的模型前，请先查询需要认证的 `GET https://global.api-route.com/v1/models` 模型目录，并原样使用返回的模型 ID，不要添加上游 provider 前缀。
+
+   Setup Wizard 也支持 [Nodecode](https://nodecode.ai/cyber)，会将密钥保存为 `NODECODE_API_KEY`，使用 `https://api.nodecode.ai/v1` 端点并默认配置 `nodecode-cyber-v1`（可通过 `GET https://api.nodecode.ai/v1/models` 查询在线模型列表）。
 
    如果要让 OpenAI 模型走 `/v1/responses`，继续使用 `langchain_openai:ChatOpenAI`，并设置 `use_responses_api: true` 和 `output_version: responses/v1`。
 
