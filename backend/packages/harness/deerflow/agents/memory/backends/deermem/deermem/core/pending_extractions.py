@@ -124,7 +124,22 @@ class PendingExtractionStore:
         if not sidecar.exists():
             return False
         with self._lock, _process_file_lock(lock_path, self._lock_timeout()):
-            return any(entry["id"] == snapshot_id for entry in self._read_entries(sidecar))
+            return self._entry_present(sidecar, snapshot_id)
+
+    def is_pending_under_scope_lock(self, snapshot_id: str, *, agent_name: str | None, user_id: str | None) -> bool:
+        """Return whether ``snapshot_id`` is still present without taking a lock.
+
+        Callers must already hold this scope's ``.memory.lock`` (the same lock
+        cancellation uses). The storage commit path uses this guard while its
+        lock is held, so it must not re-acquire the file lock or the store
+        mutex (a cancellation waiting on the scope lock may hold the mutex).
+        """
+        sidecar, _ = self._sidecar(agent_name, user_id)
+        return self._entry_present(sidecar, snapshot_id)
+
+    @classmethod
+    def _entry_present(cls, sidecar: Path, snapshot_id: str) -> bool:
+        return any(entry["id"] == snapshot_id for entry in cls._read_entries(sidecar))
 
     def acknowledge(self, snapshot_id: str, *, agent_name: str | None, user_id: str | None) -> bool:
         """Remove a snapshot after its extraction succeeded."""
