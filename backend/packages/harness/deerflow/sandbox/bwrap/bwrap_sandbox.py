@@ -191,7 +191,12 @@ class BwrapSandbox(Sandbox):
                 if mapping.read_only:
                     logger.warning("Skipping missing read-only bwrap bind source: %s", mapping.local_path)
                     continue
-                raise SandboxRuntimeError(f"Required bwrap bind source is missing: {mapping.local_path}")
+                logger.error(
+                    "Missing required bwrap bind source: host=%s mount=%s",
+                    mapping.local_path,
+                    mapping.container_path,
+                )
+                raise SandboxRuntimeError(f"Required bwrap bind source is missing for virtual mount: {mapping.container_path}")
             flag = "--ro-bind" if mapping.read_only or _is_acp_workspace(mapping.container_path) else "--bind"
             args.extend([flag, mapping.local_path, mapping.container_path])
         if any(mapping.container_path.rstrip("/") == "/mnt/user-data/workspace" for mapping in self.path_mappings):
