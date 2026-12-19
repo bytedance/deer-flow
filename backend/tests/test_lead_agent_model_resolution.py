@@ -464,6 +464,19 @@ def test_internal_make_lead_agent_selects_and_normalizes_delta_state(monkeypatch
     assert middleware.state_schema is original_schema
 
 
+@pytest.mark.parametrize("is_bootstrap", [False, True])
+def test_delta_assembly_shares_the_graph_turn_budget(model_control_assembly, is_bootstrap):
+    app_config, *_ = model_control_assembly
+    config = {"configurable": {"is_bootstrap": is_bootstrap, "max_turns": 1, INTERNAL_CHECKPOINT_MODE_KEY: "delta"}}
+    assembly = lead_agent_module._assemble_lead_agent(config, app_config=app_config, apply_turn_budget=True)
+
+    budget = next(item for item in assembly.graph["middleware"] if isinstance(item, lead_agent_module.LeadTurnBudgetMiddleware))
+    budget.wrap_model_call(MagicMock(), MagicMock())
+
+    assert assembly.turn_budget is budget
+    assert assembly.turn_budget.remaining_turns == 0
+
+
 def test_internal_make_lead_agent_does_not_take_mode_from_runtime_context(monkeypatch):
     app_config = _make_app_config([_make_model("full-model", supports_thinking=False)])
 
@@ -497,7 +510,7 @@ def test_public_make_lead_agent_does_not_take_mode_from_runtime_context(monkeypa
 
     monkeypatch.setattr(checkpoint_mode, "_frozen_checkpoint_channel_mode", None)
 
-    def _capture(config, *, app_config, skill_storage=None):
+    def _capture(config, *, app_config, skill_storage=None, apply_turn_budget=True):
         captured["config"] = config
         captured["app_config"] = app_config
         captured["skill_storage"] = skill_storage

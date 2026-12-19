@@ -80,6 +80,15 @@ def test_recursion_limits_reject_booleans(field: str, value: bool) -> None:
         _app_config(**{field: value})
 
 
+@pytest.mark.parametrize("value", [True, False])
+def test_custom_agent_max_turns_rejects_booleans(value):
+    from deerflow.config.agents_config import AgentConfig
+
+    with pytest.raises(ValidationError, match="max_turns"):
+        AgentConfig(name="custom", max_turns=value)
+    assert AgentConfig(name="custom", max_turns="12").max_turns == 12
+
+
 def test_recursion_limits_keep_numeric_inputs() -> None:
     config = _app_config(recursion_limit="25")
     assert config.recursion_limit == 25

@@ -644,7 +644,7 @@ async def test_goal_worker_stands_down_for_non_continuable_blocker(monkeypatch, 
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("run_stop_reason", ["token_capped", "loop_capped"])
+@pytest.mark.parametrize("run_stop_reason", ["token_capped", "loop_capped", "recursion_capped"])
 async def test_goal_worker_stands_down_after_run_hard_stop(monkeypatch, run_stop_reason):
     checkpointer = InMemorySaver()
     thread_id = "hard-stop-goal-thread"
@@ -669,7 +669,8 @@ async def test_goal_worker_stands_down_after_run_hard_stop(monkeypatch, run_stop
         run_id="run-capped",
         model_name="test-model",
         app_config=None,
-        run_stop_reason=run_stop_reason,
+        run_stop_reason=None if run_stop_reason == "recursion_capped" else run_stop_reason,
+        remaining_turns=0 if run_stop_reason == "recursion_capped" else 1,
     )
 
     assert continuation is None
@@ -792,7 +793,7 @@ async def test_goal_worker_resumes_after_the_user_answers_clarification(monkeypa
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("run_stop_reason", ["token_capped", "loop_capped"])
+@pytest.mark.parametrize("run_stop_reason", ["token_capped", "loop_capped", "recursion_capped"])
 async def test_goal_worker_defers_satisfied_goal_completion_even_after_hard_stop(monkeypatch, run_stop_reason):
     checkpointer = InMemorySaver()
     thread_id = "token-capped-done-goal-thread"
@@ -817,7 +818,8 @@ async def test_goal_worker_defers_satisfied_goal_completion_even_after_hard_stop
         run_id="run-capped-done",
         model_name="test-model",
         app_config=None,
-        run_stop_reason=run_stop_reason,
+        run_stop_reason=None if run_stop_reason == "recursion_capped" else run_stop_reason,
+        remaining_turns=0 if run_stop_reason == "recursion_capped" else 1,
     )
 
     # A hard stop does not veto completion, but delivery must still succeed.
@@ -1684,7 +1686,10 @@ async def test_persist_goal_evaluation_no_race_uses_caller_count():
 
 
 @pytest.mark.asyncio
-async def test_run_agent_strips_branch_checkpoint_for_goal_continuation(monkeypatch):
+@pytest.mark.parametrize("assembly_limit", [None, 37], ids=["raw-limit", "translated-limit"])
+async def test_run_agent_strips_branch_checkpoint_for_goal_continuation(monkeypatch, assembly_limit):
+    from deerflow.agents.lead_agent.agent import LeadAgentAssembly
+
     class FakeAgent:
         def __init__(self) -> None:
             self.calls = []
@@ -1696,7 +1701,7 @@ async def test_run_agent_strips_branch_checkpoint_for_goal_continuation(monkeypa
 
         def astream(self, input_payload, **kwargs):
             configurable = dict(kwargs["config"].get("configurable", {}))
-            self.calls.append((input_payload, configurable))
+            self.calls.append((input_payload, configurable, kwargs["config"]["recursion_limit"]))
 
             async def _gen():
                 yield {"messages": []}
@@ -1763,19 +1768,21 @@ async def test_run_agent_strips_branch_checkpoint_for_goal_continuation(monkeypa
         FakeRunManager(),
         record,
         ctx=worker.RunContext(checkpointer=None),
-        agent_factory=lambda config: fake_agent,
+        agent_factory=lambda config: LeadAgentAssembly(graph=fake_agent, descriptor=None, recursion_limit=assembly_limit),
         graph_input={"messages": [HumanMessage(content="start")]},
         config={
+            "recursion_limit": 90,
             "configurable": {
                 "thread_id": "thread-branch-continuation",
                 "checkpoint_ns": "branch",
                 "checkpoint_id": "old-checkpoint",
                 "checkpoint_map": {"": "old-checkpoint"},
-            }
+            },
         },
     )
 
     assert len(fake_agent.calls) == 2
+    assert [limit for _, _, limit in fake_agent.calls] == [assembly_limit or 90] * 2
     first_config = fake_agent.calls[0][1]
     second_config = fake_agent.calls[1][1]
     assert first_config["checkpoint_ns"] == "branch"

@@ -78,6 +78,23 @@ def test_admission_pins_the_approved_definition(agent_auth_env):
         capture_agent_authority(env.config, user_id="alice", agent_config=env.agent)
 
 
+def test_existing_grant_accepts_unset_turn_budget(agent_auth_env):
+    from deerflow_extension_api import canonical_hash
+
+    from deerflow.mcp.agent_auth import McpAgentAuthorizationError, capture_agent_authority
+
+    env = agent_auth_env
+    # Before max_turns was introduced, the key was absent from the stored definition.
+    old_definition = env.agent.model_dump(mode="json", exclude={"max_turns"})
+    approved_digest = canonical_hash({"version": 1, "config": old_definition, "soul": env.soul})
+    env.config.mcp_agent_auth["research-tickets"].definition_digests = [approved_digest]
+
+    authority = capture_agent_authority(env.config, user_id="alice", agent_config=env.agent)
+    assert authority.references[0].definition_digest == approved_digest
+    with pytest.raises(McpAgentAuthorizationError):
+        capture_agent_authority(env.config, user_id="alice", agent_config=env.agent.model_copy(update={"max_turns": 4}))
+
+
 def test_owners_and_agent_names_both_bound_admission(agent_auth_env):
     from deerflow.mcp.agent_auth import capture_agent_authority
 

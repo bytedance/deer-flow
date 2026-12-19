@@ -63,7 +63,11 @@ _token_managers_lock = threading.Lock()
 
 def agent_definition_digest(config: AgentConfig, soul: str | None) -> str:
     """Hash the stored agent settings and SOUL text that admission will pin."""
-    return canonical_hash({"version": 1, "config": config.model_dump(mode="json"), "soul": soul or ""})
+    # Unset turn budgets must preserve digests approved before the field existed.
+    definition = config.model_dump(mode="json")
+    if config.max_turns is None:
+        definition.pop("max_turns")
+    return canonical_hash({"version": 1, "config": definition, "soul": soul or ""})
 
 
 def grant_subject(app_config: Any, binding: McpAgentCredentialBinding) -> McpAgentGrantSubject | None:

@@ -29,7 +29,7 @@ WORKER_CANCEL_PERMISSIONS = frozenset({"runs:read", "runs:cancel"})
 WORKER_PERMISSIONS = WORKER_RUN_PERMISSIONS | WORKER_CANCEL_PERMISSIONS
 GRANT_REVOKED_ERROR = "Task authorization was revoked"
 COORDINATOR_GRANT_STALE_ERROR = "Coordinator authorization is no longer current"
-WORKER_CONTEXT_KEYS = ("model_name", "thinking_enabled", "is_plan_mode", "locale")
+WORKER_CONTEXT_KEYS = ("model_name", "thinking_enabled", "is_plan_mode", "locale", "max_turns")
 OPEN_TASK_STATUSES = (TaskStatus.QUEUED, TaskStatus.RUNNING, TaskStatus.CANCELLING)
 
 
@@ -124,8 +124,13 @@ class CoordinationWorkers:
         if request.knowledge_scope is not None:
             run_settings["knowledge_scope"] = request.knowledge_scope
         recursion_limit = (request.config or {}).get("recursion_limit")
-        if type(recursion_limit) is int and recursion_limit >= 1:
-            run_settings["recursion_limit"] = recursion_limit
+        # A turn budget translates to a step limit specific to the parent graph.
+        # Let the worker translate it for its own middleware chain.
+        turns = run_settings.get("max_turns")
+        if type(turns) is not int or turns < 1:
+            run_settings.pop("max_turns", None)
+            if type(recursion_limit) is int and recursion_limit >= 1:
+                run_settings["recursion_limit"] = recursion_limit
         key = background_tool_submission_key(request.thread_id, request.thread_incarnation, request.assistant_message_id, request.tool_call_id)
         try:
             return await self.create_and_dispatch(
