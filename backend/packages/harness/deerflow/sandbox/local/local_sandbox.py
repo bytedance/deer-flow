@@ -818,10 +818,10 @@ class LocalSandbox(Sandbox):
 
     def _is_current_agent_written_revision(self, resolved_path: str, data: bytes | None = None) -> bool:
         recorded = self._agent_written_paths.get(resolved_path)
-        if recorded is None or self._agent_written_identity(resolved_path) != recorded.identity:
+        if recorded is None:
             return False
         if recorded.digest is None:
-            return True
+            return self._agent_written_identity(resolved_path) == recorded.identity
         current = hashlib.sha256(data).digest() if data is not None else self._file_digest(resolved_path)
         return current == recorded.digest
 

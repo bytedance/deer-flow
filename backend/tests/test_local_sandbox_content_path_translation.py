@@ -206,13 +206,16 @@ def test_agent_path_replaced_with_valid_utf8_is_returned_verbatim(tmp_path, repl
     """A replacement at an agent-written path did not undergo translation (review P2)."""
     sandbox = _sandbox(tmp_path)
     virtual = "/mnt/user-data/workspace/run.sh"
-    sandbox.write_file(virtual, "#!/bin/sh\ncat /mnt/user-data/outputs/data.csv\n")
+    sandbox.write_file(virtual, "#!/bin/sh\ncat /mnt/user-data/outputs/original.csv\n")
+    target = tmp_path / "workspace" / "run.sh"
+    stored = target.read_bytes()
     host = os.path.realpath(tmp_path).replace("\\", "/")
     if replacement_kind == "text":
         replacement = f"#!/bin/sh\ncat {host}/outputs/data.csv\n".encode()
     else:
         replacement = b"\x00\x01" + host.encode() + b"/outputs/data.csv\x00tail\n"
-    (tmp_path / "workspace" / "run.sh").write_bytes(replacement)
+    target.write_bytes(replacement)
+    assert stored != replacement
 
     # The current revision did not go through write_file's path translation, so
     # neither route rewrites the host path back to a virtual one.
