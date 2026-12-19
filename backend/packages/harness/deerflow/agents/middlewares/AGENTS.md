@@ -109,3 +109,8 @@ make test-blocking-io
 Middlewares run on the event loop that serves the run. File and network I/O goes
 off the loop, and a started operation is drained even after cancellation. Waiters
 that cross loops own separate futures; notify them outside the state lock.
+
+## Read-before-write evidence
+
+Bind read marks to the call's snapshot, even for partial views. A later read
+may see a new version. Without a snapshot, require an exact full-file match.

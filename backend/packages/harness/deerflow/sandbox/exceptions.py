@@ -82,6 +82,10 @@ class SandboxFileNotFoundError(SandboxFileError):
     pass
 
 
+class SandboxSharedReadLimitError(OSError):
+    """A provider's file size limit applies to both full and ranged reads."""
+
+
 class SandboxCapacityExceededError(SandboxError):
     """Raised when the sandbox provider has no available capacity.
 
