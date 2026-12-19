@@ -724,6 +724,7 @@ def check_web_tool(config_path: Path, *, tool_name: str, label: str) -> CheckRes
                 "tencent_wsa": "TENCENTCLOUD_WSA_APIKEY",
                 "webz": "WEBZ_API_KEY",
                 "groundroute": "GROUNDROUTE_API_KEY",
+                "context": "CONTEXT_DEV_API_KEY",
             },
             "web_fetch": {
                 "infoquest": "INFOQUEST_API_KEY",
@@ -734,6 +735,7 @@ def check_web_tool(config_path: Path, *, tool_name: str, label: str) -> CheckRes
                 "specstream": "SPECSTREAM_API_KEY",
                 "unbrowse": "UNBROWSE_API_KEY",
                 "groundroute": "GROUNDROUTE_API_KEY",
+                "context": "CONTEXT_DEV_API_KEY",
                 "browserless": "BROWSERLESS_TOKEN",
             },
             "image_search": {
@@ -765,6 +767,7 @@ def check_web_tool(config_path: Path, *, tool_name: str, label: str) -> CheckRes
         # they read an api_key field before the variable (Jina reads only the
         # variable).
         free_provider_keys = {"youcom": ("YDC_API_KEY", True), "jina_ai": ("JINA_API_KEY", False)}
+        fallback_env_vars = {"context": ("CONTEXT_API_KEY",)}
 
         def _is_placeholder(value: object) -> bool:
             # Ask the runtime's owner of the rule: providers drop an .env.example
@@ -779,7 +782,14 @@ def check_web_tool(config_path: Path, *, tool_name: str, label: str) -> CheckRes
         def _real_key(value: object) -> bool:
             return isinstance(value, str) and bool(value.strip()) and not _is_placeholder(value)
 
-        def _configured_key_detail(tool: dict, default_var: str, key_field: str = "api_key", *, authoritative: bool = False) -> tuple[Status, str] | None:
+        def _configured_key_detail(
+            tool: dict,
+            default_var: str,
+            key_field: str = "api_key",
+            *,
+            authoritative: bool = False,
+            provider: str = "",
+        ) -> tuple[Status, str] | None:
             configured_key = tool.get(key_field)
             if _real_key(configured_key):
                 key = configured_key.strip()
@@ -794,7 +804,18 @@ def check_web_tool(config_path: Path, *, tool_name: str, label: str) -> CheckRes
             # falls back to its default variable. An unset $VAR reference never
             # gets here at runtime: config loading fails, which
             # check_config_loadable reports.
-            return ("ok", f"{default_var} set") if _real_key(os.environ.get(default_var)) else None
+            if _real_key(os.environ.get(default_var)):
+                return ("ok", f"{default_var} set")
+            for alt_var in fallback_env_vars.get(provider, ()):
+                if _real_key(os.environ.get(alt_var)):
+                    return ("ok", f"{alt_var} set")
+            return None
+
+        def _matches_key_provider(use_path: str, provider: str) -> bool:
+            if provider == "context":
+                module_name = use_path.partition(":")[0].strip()
+                return module_name == "deerflow.community.context" or module_name.startswith("deerflow.community.context.")
+            return provider in use_path
 
         def _config_source(tool: dict, key_field: str) -> tuple[str, object]:
             """The configured key's name in a message, and its value after a ``$VAR`` reference."""
@@ -885,12 +906,18 @@ def check_web_tool(config_path: Path, *, tool_name: str, label: str) -> CheckRes
         for tool in tool_entries:
             use = tool.get("use", "")
             for provider, var in key_providers.get(tool_name, {}).items():
-                if provider in use:
+                if _matches_key_provider(use, provider):
                     key_field = key_fields.get(tool_name, {}).get(provider, "api_key")
                     authoritative = provider in authoritative_key_providers
                     # What the provider reads: an env-only provider never sees the field.
                     read = {name: value for name, value in tool.items() if name != key_field} if provider in env_only_key_providers else tool
-                    key_status = _configured_key_detail(read, var, key_field=key_field, authoritative=authoritative)
+                    key_status = _configured_key_detail(
+                        read,
+                        var,
+                        key_field=key_field,
+                        authoritative=authoritative,
+                        provider=provider,
+                    )
                     if key_status:
                         status, detail = key_status
                         if status == "warn":
