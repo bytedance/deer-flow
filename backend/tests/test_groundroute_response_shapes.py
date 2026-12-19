@@ -212,7 +212,7 @@ async def test_fetch_http_error_keeps_existing_error_string(invoke_fetch):
 
 
 @pytest.mark.parametrize("tool_name", ["web_search", "web_fetch"])
-@pytest.mark.parametrize(("code", "category"), [(401, "auth"), (403, "auth"), (404, "not_found"), (429, "rate_limited"), (503, "transient"), (402, "unknown"), (302, "unknown")])
+@pytest.mark.parametrize(("code", "category"), [(401, "auth"), (403, "auth"), (404, "not_found"), (429, "rate_limited"), (503, "transient"), (500, "internal"), (402, "unknown"), (302, "unknown")])
 async def test_http_failure_metadata(monkeypatch, tool_name, code, category, caplog):
     invoke = _invoker(monkeypatch, tool_name)
     payload = {"error": "provider-private-payload"}
