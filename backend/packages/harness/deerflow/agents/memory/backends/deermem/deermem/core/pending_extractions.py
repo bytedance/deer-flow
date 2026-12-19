@@ -102,7 +102,7 @@ class PendingExtractionStore:
         try:
             sidecar, lock_path = self._sidecar(agent_name, user_id)
             with self._lock, _process_file_lock(lock_path, self._lock_timeout()):
-                entries = self._read_entries(sidecar)
+                entries = self._read_entries(sidecar, preserve_damage=True)
                 entries.append(entry)
                 self._write_entries(sidecar, entries)
         except Exception:
@@ -214,20 +214,27 @@ class PendingExtractionStore:
         return sidecar.parents[3] / ".memory.lock"
 
     @staticmethod
-    def _read_entries(path: Path) -> list[dict[str, Any]]:
+    def _read_entries(path: Path, *, preserve_damage: bool = False) -> list[dict[str, Any]]:
         try:
-            raw = path.read_text(encoding="utf-8")
+            raw = path.read_bytes()
         except FileNotFoundError:
             return []
         try:
-            data = json.loads(raw)
+            data = json.loads(raw.decode("utf-8"))
         except ValueError:
-            logger.warning("Ignoring malformed DeerMem pending-extraction sidecar %s", path)
-            return []
-        if not isinstance(data, dict) or not isinstance(data.get("entries"), list):
-            logger.warning("Ignoring DeerMem pending-extraction sidecar with invalid root type: %s", path)
-            return []
-        return [entry for entry in data["entries"] if isinstance(entry, dict) and isinstance(entry.get("id"), str)]
+            data = None
+        entries = data.get("entries") if isinstance(data, dict) else None
+        valid = []
+        if isinstance(entries, list):
+            valid = [entry for entry in entries if isinstance(entry, dict) and isinstance(entry.get("id"), str)]
+            if len(valid) == len(entries):
+                return valid
+        logger.warning("Malformed DeerMem pending-extraction sidecar %s", path)
+        if preserve_damage:
+            # Only the writer holding the scope lock may preserve a damaged file.
+            # If this fails, persist falls back to RAM without replacing the original.
+            _atomic_write(path.with_name(f"{path.name}.{uuid.uuid4().hex}.corrupt"), raw)
+        return valid
 
     @staticmethod
     def _write_entries(path: Path, entries: list[dict[str, Any]]) -> None:
