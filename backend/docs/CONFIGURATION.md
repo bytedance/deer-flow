@@ -793,10 +793,12 @@ LightRAG integration is disabled by default. It is an alternative provider for
 the same read-only `knowledge_search` tool: an operator picks RAGFlow or
 LightRAG by which entry appears in the `tools:` list — the two entries share
 one name, and on duplicate names DeerFlow keeps the **first** configured
-entry, so configure exactly one. Requires LightRAG v1.4.9 or newer: v1.4.8
-introduced the data-retrieval endpoint but returned a pre-envelope response
-shape, and the `status`/`data` envelope plus the citation fields consumed
-here shipped in v1.4.9. DeerFlow does not persist any index
+entry, so configure exactly one. Requires LightRAG v1.4.9.4 or newer: v1.4.8
+introduced the data-retrieval endpoint with a pre-envelope response shape,
+v1.4.9 added the `status`/`data` envelope and citation fields consumed here,
+and v1.4.9.4 added the `failure_reason: "no_results"` envelope for empty
+retrievals (v1.4.9.0–v1.4.9.3 return HTTP 500 instead, which still surfaces as
+an error). DeerFlow does not persist any index
 metadata; LightRAG stays the sole source of truth, and the deployment's
 single indexed workspace is always searched.
 

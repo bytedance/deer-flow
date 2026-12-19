@@ -131,6 +131,17 @@ class LightRAGClient:
             raise LightRAGProtocolError("LightRAG returned a non-object JSON payload.")
 
         status = payload.get("status")
+        metadata = payload.get("metadata")
+        if status == "failure" and isinstance(metadata, dict) and metadata.get("failure_reason") == "no_results":
+            # Since v1.4.9.4 an empty retrieval (no keywords, no matching graph
+            # objects or chunks) comes back as a "failure" envelope tagged
+            # no_results. Nothing went wrong, so hand back an empty result
+            # instead of an error the model would report or retry. LightRAG
+            # always sends data: {} with this tag, so any other data is a
+            # malformed or contradictory response and must not be dropped.
+            if payload.get("data") != {}:
+                raise LightRAGProtocolError("LightRAG returned an invalid retrieval result.")
+            return {**payload, "status": "success"}
         if status != "success":
             if "chunks" in payload or "entities" in payload:
                 # v1.4.8 answers with a flat {entities, relationships,
@@ -152,9 +163,11 @@ class LightRAGClient:
     ) -> dict[str, Any]:
         """Run one read-only structured retrieval against ``POST /query/data``.
 
-        The data endpoint performs no LLM generation and always returns
-        entities, relationships, chunks, and references, which is exactly the
-        read-only shape DeerFlow's knowledge tool consumes.
+        The data endpoint performs no LLM generation. On a non-empty retrieval
+        it returns ``entities``, ``relationships``, ``chunks``, and
+        ``references``, which is the read-only shape DeerFlow's knowledge tool
+        consumes. On an empty retrieval (``failure_reason: "no_results"``), the
+        method returns ``{}`` with none of those fields present.
         """
         if mode not in QUERY_MODES:
             raise ValueError(f"mode must be one of {QUERY_MODES}")

@@ -150,6 +150,50 @@ async def test_graph_upstream_failure_never_retries(graph, status):
     assert "synthetic-key" not in str(exc.value)
 
 
+_NO_RESULTS = {"status": "failure", "message": "Query returned no results", "data": {}, "metadata": {"failure_reason": "no_results", "mode": "hybrid"}}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("search", ["search_scoped", "relations_search"])
+async def test_graph_no_results_envelope_is_an_empty_retrieval(graph, search):
+    provider, _, _ = graph
+    requests = []
+
+    def handle(request):
+        requests.append(request)
+        return httpx.Response(200, json=_NO_RESULTS)
+
+    provider._transport = httpx.MockTransport(handle)
+    result = await getattr(provider, search)("Cedar", context=KnowledgeRequestContext("alice"))
+    assert len(requests) == 1
+    assert result.hits == []
+    text, artifact = format_result(result)
+    assert text == "No relevant content found."
+    assert artifact["knowledge_sources"] == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "envelope",
+    [
+        {**_NO_RESULTS, "metadata": {"failure_reason": "query_error"}},
+        {**_NO_RESULTS, "metadata": None},
+        {"status": "error", "message": "boom", "data": {}, "metadata": {"failure_reason": "no_results"}},
+        # LightRAG pairs no_results with data: {}; other data must not read as zero hits.
+        pytest.param({key: value for key, value in _NO_RESULTS.items() if key != "data"}, id="data-missing"),
+        pytest.param({**_NO_RESULTS, "data": None}, id="data-null"),
+        pytest.param({**_NO_RESULTS, "data": []}, id="data-list"),
+        pytest.param({**_NO_RESULTS, "data": {"chunks": [{"chunk_id": "c1", "content": "Cedar evidence", "file_path": "cedar.md"}]}}, id="data-chunks"),
+    ],
+)
+async def test_graph_other_failure_envelopes_still_fail(graph, envelope):
+    provider, _, _ = graph
+    provider._transport = httpx.MockTransport(lambda request: httpx.Response(200, json=envelope))
+    for search in (provider.search_scoped, provider.relations_search):
+        with pytest.raises(RuntimeError):
+            await search("Cedar", context=KnowledgeRequestContext("alice"))
+
+
 @pytest.mark.asyncio
 async def test_shared_chunk_is_emitted_once_with_each_edge_attributed_within_budget(graph):
     provider, _, state = graph
