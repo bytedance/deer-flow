@@ -156,8 +156,11 @@ class DeerMem(MemoryManager):
             load_prompt("consolidation", prompts_dir=self._config.prompts_dir).format(consolidation_groups="", max_groups=1)
             load_prompt_messages("memory_update", _dummy_vars, prompts_dir=self._config.prompts_dir)
         # Pre-compaction snapshots are durable: persist them before the handoff
-        # returns and replay them when a fresh process starts.
-        self._queue = MemoryUpdateQueue(self._config, self._updater, pending_store=PendingExtractionStore(self._config))
+        # returns and replay them when a fresh process starts. While memory is
+        # disabled the queue gets no pending store, so startup warm-up neither
+        # extracts nor acknowledges snapshots left for a later enabled start.
+        pending_store = PendingExtractionStore(self._config) if self._config.memory_enabled else None
+        self._queue = MemoryUpdateQueue(self._config, self._updater, pending_store=pending_store)
 
     @classmethod
     def from_config(
@@ -180,7 +183,7 @@ class DeerMem(MemoryManager):
         ``model_post_init`` (shared with direct construction).
         """
         config_dict = dict(backend_config or {})
-        for key in ("should_keep_hidden_message", "trace_context_manager", "extraction_callback", "judge", "project_memory", "merge_queue_messages"):
+        for key in ("memory_enabled", "should_keep_hidden_message", "trace_context_manager", "extraction_callback", "judge", "project_memory", "merge_queue_messages"):
             if key not in config_dict and key in host_hooks:
                 config_dict[key] = host_hooks[key]
         if "host_llm" not in config_dict:
