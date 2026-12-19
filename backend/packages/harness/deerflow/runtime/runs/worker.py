@@ -1233,11 +1233,6 @@ async def run_agent(
     runtime_ctx: dict[str, Any] | None = None
     runtime: Any | None = None
     agent: Any | None = None
-    # Whether this run's budget was explicitly supplied by the caller. The
-    # Gateway records this at admission; direct callers that omit the marker
-    # keep their configured value authoritative when they set one. Popped so
-    # the internal key never reaches LangGraph.
-    recursion_limit_explicit = bool(config.pop(RECURSION_LIMIT_EXPLICIT_CONFIG_KEY, "recursion_limit" in config))
     runnable_configs: list[dict[str, Any]] = [config]
     goal_evaluator_model: Any | None = None
     delivery_content: dict[str, Any] | None = None
@@ -1668,17 +1663,20 @@ async def run_agent(
             # (issue #5172).
             agent_result = await run_assembly(agent_factory, **agent_factory_kwargs)
             agent = _agent_graph(agent_result)
+        # The marker is only for the assembly's precedence decision; pop it
+        # before the runnable config reaches LangGraph or any continuation copy.
+        config.pop(RECURSION_LIMIT_EXPLICIT_CONFIG_KEY, None)
+        initial_runnable_config.pop(RECURSION_LIMIT_EXPLICIT_CONFIG_KEY, None)
         from deerflow.agents.lead_agent.agent import LeadAgentAssembly
 
         if isinstance(agent_result, LeadAgentAssembly):
             evidence = project_assembly_evidence(agent_result.descriptor, thread_id=thread_id, run_id=run_id)
             if evidence is not None:
                 await run_manager.record_assembly_evidence(run_id, evidence)
-            # ``lead_agent.max_turns`` is the default Lead Agent budget: the
-            # assembly resolved it against the middleware chain it actually
-            # built. A valid explicit request recursion_limit keeps precedence
-            # as a raw super-step override.
-            if not recursion_limit_explicit and agent_result.recursion_limit is not None:
+            # The assembly resolved precedence before building its descriptor;
+            # apply the same effective budget to the configs the graph runs with
+            # so run evidence and the runnable config agree.
+            if agent_result.recursion_limit is not None:
                 config["recursion_limit"] = agent_result.recursion_limit
                 initial_runnable_config["recursion_limit"] = agent_result.recursion_limit
 

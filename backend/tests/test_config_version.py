@@ -936,3 +936,36 @@ def test_config_upgrade_fails_loudly_when_backend_environment_is_missing(tmp_pat
     assert "cd backend && uv sync --locked" in result.stderr
     assert "Traceback" not in result.stderr
     assert (checkout / "config.yaml").read_text(encoding="utf-8") == checkout_text
+
+
+@pytest.mark.skipif(SCRIPT_BASH is None, reason="repo shell-script tests need Git Bash on Windows")
+@pytest.mark.parametrize(
+    ("limits", "expected_max_turns"),
+    [
+        ({"recursion_limit": 30, "max_recursion_limit": 50}, None),
+        ({"recursion_limit": 100, "max_recursion_limit": 1000}, 50),
+    ],
+)
+def test_version_70_config_upgrade_preserves_custom_recursion_limits(tmp_path, limits, expected_max_turns):
+    """v71 adds lead_agent.max_turns without silently replacing custom raw limits."""
+    checkout = tmp_path / "checkout"
+    checkout.mkdir()
+    config_path = checkout / "config.yaml"
+    user_config = {
+        "config_version": 70,
+        "sandbox": {"use": "deerflow.sandbox.local:LocalSandboxProvider"},
+        **limits,
+    }
+    config_path.write_text(yaml.dump(user_config), encoding="utf-8")
+
+    result = _run_config_upgrade_in_checkout(checkout)
+    assert result.returncode == 0, result.stdout + result.stderr
+
+    expected_version = yaml.safe_load((checkout / "config.example.yaml").read_text(encoding="utf-8"))["config_version"]
+    assert expected_version == 71
+    upgraded = yaml.safe_load(config_path.read_text(encoding="utf-8"))
+    assert upgraded["config_version"] == expected_version
+    assert upgraded["lead_agent"]["max_turns"] == expected_max_turns
+    assert upgraded["recursion_limit"] == limits["recursion_limit"]
+    assert upgraded["max_recursion_limit"] == limits["max_recursion_limit"]
+    AppConfig.model_validate(upgraded)

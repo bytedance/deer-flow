@@ -340,6 +340,84 @@ class TestLeadAgentAssembly:
         assert assembly.recursion_limit is not None and assembly.recursion_limit > app_config.max_recursion_limit
         assert "above max_recursion_limit=10" in caplog.text
 
+    def test_assembly_records_resolved_budget_in_descriptor_for_each_max_turns(self, monkeypatch):
+        from deerflow.agents.lead_agent.agent import assemble_lead_agent
+        from deerflow.config.lead_agent_config import LeadAgentConfig
+        from deerflow.extensions import bind_agent_build_extensions
+        from deerflow.subagents.turn_budget import resolve_recursion_limit
+
+        app_config = self._isolate_from_the_ambient_config(monkeypatch)
+        fingerprints = []
+        for max_turns in (1, 2, 50):
+            app_config.lead_agent = LeadAgentConfig(max_turns=max_turns)
+            with bind_agent_build_extensions(self._extensions_with_an_agent_assembly_observer()):
+                assembly = assemble_lead_agent({"configurable": {"thread_id": f"t-budget-desc-{max_turns}"}})
+
+            expected = resolve_recursion_limit(max_turns, assembly.graph["middleware"])
+            assert assembly.recursion_limit == expected
+            assert assembly.descriptor is not None
+            assert assembly.descriptor.effective_policies["recursion_limit"] == expected
+            fingerprints.append(assembly.descriptor.fingerprint)
+
+        assert len(set(fingerprints)) == 3
+
+    def test_assembly_keeps_and_records_an_explicit_request_budget(self, monkeypatch):
+        from deerflow.agents.lead_agent.agent import assemble_lead_agent
+        from deerflow.constants import RECURSION_LIMIT_EXPLICIT_CONFIG_KEY
+        from deerflow.extensions import bind_agent_build_extensions
+
+        self._isolate_from_the_ambient_config(monkeypatch)
+        with bind_agent_build_extensions(self._extensions_with_an_agent_assembly_observer()):
+            assembly = assemble_lead_agent(
+                {
+                    "configurable": {"thread_id": "t-budget-explicit"},
+                    "recursion_limit": 23,
+                    RECURSION_LIMIT_EXPLICIT_CONFIG_KEY: True,
+                }
+            )
+
+        assert assembly.recursion_limit == 23
+        assert assembly.descriptor is not None
+        assert assembly.descriptor.effective_policies["recursion_limit"] == 23
+
+    def test_assembly_uses_turn_budget_over_gateway_default_and_falls_back_when_disabled(self, monkeypatch):
+        from deerflow.agents.lead_agent.agent import assemble_lead_agent
+        from deerflow.config.lead_agent_config import LeadAgentConfig
+        from deerflow.constants import RECURSION_LIMIT_EXPLICIT_CONFIG_KEY
+        from deerflow.extensions import bind_agent_build_extensions
+        from deerflow.subagents.turn_budget import resolve_recursion_limit
+
+        app_config = self._isolate_from_the_ambient_config(monkeypatch)
+        app_config.lead_agent = LeadAgentConfig(max_turns=2)
+        with bind_agent_build_extensions(self._extensions_with_an_agent_assembly_observer()):
+            assembly = assemble_lead_agent(
+                {
+                    "configurable": {"thread_id": "t-budget-gateway-default"},
+                    "recursion_limit": 100,
+                    RECURSION_LIMIT_EXPLICIT_CONFIG_KEY: False,
+                }
+            )
+
+        expected = resolve_recursion_limit(2, assembly.graph["middleware"])
+        assert assembly.recursion_limit == expected
+        assert expected != 100
+        assert assembly.descriptor is not None
+        assert assembly.descriptor.effective_policies["recursion_limit"] == expected
+
+        app_config.lead_agent = LeadAgentConfig(max_turns=None)
+        with bind_agent_build_extensions(self._extensions_with_an_agent_assembly_observer()):
+            fallback = assemble_lead_agent(
+                {
+                    "configurable": {"thread_id": "t-budget-gateway-fallback"},
+                    "recursion_limit": 30,
+                    RECURSION_LIMIT_EXPLICIT_CONFIG_KEY: False,
+                }
+            )
+
+        assert fallback.recursion_limit == 30
+        assert fallback.descriptor is not None
+        assert fallback.descriptor.effective_policies["recursion_limit"] == 30
+
     def test_descriptor_subagent_policy_respects_custom_agent_allowed_subagents(self, monkeypatch):
         """Fixes #5205: custom agent assembly descriptor must restrict its
         subagents policy allowlist and runtime limits to allowed_subagents."""

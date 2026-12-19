@@ -194,17 +194,17 @@ async def _run_with_lead_budget(tmp_path: Path, *, marker: bool | None, config_l
 @pytest.mark.parametrize(
     ("marker", "config_limit", "assembly_limit", "expected_limit"),
     [
-        # Gateway default (marker False): the assembly's max_turns budget wins.
+        # Gateway default (marker False): the assembly's resolved budget wins.
         (False, 100, 6, 6),
-        # A valid explicit request recursion_limit keeps precedence.
-        (True, 7, 50, 7),
+        # An explicit request override arrives already resolved by the assembly.
+        (True, 7, 7, 7),
         # A direct caller that sets a limit without the marker stays explicit.
-        (None, 7, 50, 7),
+        (None, 7, 7, 7),
         # No turn budget resolved: the raw configured limit stays in force.
         (False, 12, None, 12),
     ],
 )
-async def test_lead_agent_turn_budget_precedence_reaches_the_graph(tmp_path, marker, config_limit, assembly_limit, expected_limit):
+async def test_lead_agent_turn_budget_reaches_the_graph(tmp_path, marker, config_limit, assembly_limit, expected_limit):
     record = await _run_with_lead_budget(tmp_path, marker=marker, config_limit=config_limit, assembly_limit=assembly_limit)
 
     assert record.status == RunStatus.error
