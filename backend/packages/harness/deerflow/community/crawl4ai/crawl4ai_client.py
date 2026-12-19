@@ -1,11 +1,23 @@
 import asyncio
 import json
 import logging
-from typing import Any
+from typing import Any, Self
 
 import httpx
 
 logger = logging.getLogger(__name__)
+
+
+class Crawl4AiHTTPFailure(str):
+    """Carry the server's HTTP status while keeping the client result string-compatible."""
+
+    status_code: int
+
+    @classmethod
+    def from_response(cls, response: httpx.Response) -> Self:
+        result = cls(f"Error: Crawl4AI HTTP {response.status_code}: {response.text[:200]}")
+        result.status_code = response.status_code
+        return result
 
 
 class Crawl4AiClient:
@@ -38,7 +50,7 @@ class Crawl4AiClient:
                 resp = await client.post(f"{self.base_url}/md", json=payload, headers=headers)
 
                 if resp.status_code != 200:
-                    return f"Error: Crawl4AI HTTP {resp.status_code}: {resp.text[:200]}"
+                    return Crawl4AiHTTPFailure.from_response(resp)
 
                 try:
                     data = resp.json()
