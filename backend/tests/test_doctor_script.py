@@ -20,6 +20,7 @@ def doctor_checkout(tmp_path: Path) -> Path:
     scripts_dir.mkdir(parents=True)
     (checkout / "frontend").mkdir()
     shutil.copyfile(REPO_ROOT / "scripts" / "doctor.py", scripts_dir / "doctor.py")
+    shutil.copyfile(REPO_ROOT / "scripts" / "startup_diagnostics.py", scripts_dir / "startup_diagnostics.py")
     # doctor imports `dotenv_exports` from its own directory to read `.env` the
     # way `serve.sh` exports it, so the disposable checkout needs that sibling.
     shutil.copyfile(REPO_ROOT / "scripts" / "dotenv_exports.py", scripts_dir / "dotenv_exports.py")

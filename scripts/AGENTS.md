@@ -67,6 +67,8 @@ Cases marked for real Compose run only when a `docker` CLI is installed.
 
 ## Start, stop, clean
 
+- **Keep startup probes opt-in and read-only.** Follow the [startup diagnostics
+  contract](../docs/STARTUP_DIAGNOSTICS.md).
 - **Validate before you stop anything.** `serve.sh` resolves the bind host and
   config first, so a bad value cannot tear down a running stack.
 - **`down` resolves the Compose paths before runtime setup.** Keep directory
