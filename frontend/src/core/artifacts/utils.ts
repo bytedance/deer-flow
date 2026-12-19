@@ -1,5 +1,6 @@
 import type { AIMessage, Message, ToolMessage } from "@langchain/langgraph-sdk";
 
+import { demoDirectoryName } from "@/core/threads/demo-directory.js";
 import { getToolCallIds, getToolCalls } from "@/core/messages/tool-calls";
 
 import { getBackendBaseURL } from "../config";
@@ -388,5 +389,5 @@ function staticDemoArtifactURL({
   download?: boolean;
 }) {
   const demoPath = encodeArtifactPath(filepath.replace(/^\/mnt\//, "/"));
-  return `/demo/threads/${encodeURIComponent(threadId)}${demoPath}${download ? "?download=true" : ""}`;
+  return `/demo/threads/${encodeURIComponent(demoDirectoryName(threadId))}${demoPath}${download ? "?download=true" : ""}`;
 }

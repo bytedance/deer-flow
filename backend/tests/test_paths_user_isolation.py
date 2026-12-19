@@ -354,3 +354,15 @@ class TestResolveVirtualPathWithUserId:
         result = paths.resolve_virtual_path("t1", "/mnt/user-data/workspace/file.txt")
         expected_base = paths.sandbox_user_data_dir("t1").resolve()
         assert str(result).startswith(str(expected_base))
+
+
+@pytest.mark.parametrize("owner", [None, "u-test"])
+def test_host_and_gateway_use_case_independent_thread_directories(paths: Paths, owner):
+    for thread_id, directory in [("notes", "notes"), ("Notes", "~4e6f746573")]:
+        workspace = paths.sandbox_work_dir(thread_id, user_id=owner)
+        assert workspace.parents[1].name == directory
+        assert Path(paths.host_thread_dir(thread_id, user_id=owner)) == workspace.parents[1]
+        paths.ensure_thread_dirs(thread_id, user_id=owner)
+        (workspace / "note").write_text(thread_id, encoding="utf-8")
+    paths.delete_thread_dir("Notes", user_id=owner)
+    assert (paths.sandbox_work_dir("notes", user_id=owner) / "note").read_text(encoding="utf-8") == "notes"
