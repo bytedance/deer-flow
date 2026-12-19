@@ -321,6 +321,41 @@ def test_owner_does_not_take_ownership(stores):
     assert a.claim("s1") is True, "owner() took the lease as a side effect"
 
 
+@pytest.mark.parametrize("value", [b"\xff\xfe", 42], ids=["undecodable", "non-text"])
+def test_owner_reports_an_unreadable_lease_as_a_backend_error(value):
+    """A value that is not a lease must fail closed as ``OwnershipBackendError``.
+
+    Callers treat that error as "unknown ownership, defer this container", and
+    reconcile one container at a time. A decode or attribute error escaping
+    instead aborts the sweep for every other container.
+    """
+    from deerflow.community.aio_sandbox.ownership.redis import RedisOwnershipStore
+
+    client = MagicMock()
+    client.get.return_value = value
+    store = RedisOwnershipStore(owner_id="A", redis_url="redis://unused", ttl_seconds=60, client=client)
+
+    with pytest.raises(OwnershipBackendError):
+        store.owner("s1")
+
+
+def test_owner_reports_a_decode_error_from_get_as_a_backend_error():
+    """With ``decode_responses=True`` redis-py decodes inside ``get()``.
+
+    A corrupt lease then fails before the value handling below is reached; the
+    error still has to surface as ``OwnershipBackendError`` so callers fail
+    closed instead of letting ``UnicodeDecodeError`` escape.
+    """
+    from deerflow.community.aio_sandbox.ownership.redis import RedisOwnershipStore
+
+    client = MagicMock()
+    client.get.side_effect = UnicodeDecodeError("utf-8", b"\xff", 0, 1, "invalid start byte")
+    store = RedisOwnershipStore(owner_id="A", redis_url="redis://unused", ttl_seconds=60, client=client)
+
+    with pytest.raises(OwnershipBackendError):
+        store.owner("s1")
+
+
 # ── Factory / config ────────────────────────────────────────────────────────
 
 
