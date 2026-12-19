@@ -224,6 +224,13 @@ export function getChatInputStatus(thread: {
   return thread.error ? "error" : "ready";
 }
 
+export function startsRun(action: InputSubmitAction): boolean {
+  return (
+    action.kind === "message" ||
+    (action.kind === "goal" && action.command.kind === "set")
+  );
+}
+
 export function getInputSubmitAction({
   text,
   fileCount,

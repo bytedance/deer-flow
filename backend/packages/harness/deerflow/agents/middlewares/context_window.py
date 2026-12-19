@@ -11,6 +11,7 @@ Nothing here mutates the messages it receives; callers pass request copies.
 from __future__ import annotations
 
 import re
+from collections.abc import Callable
 from typing import Any
 
 from deerflow_extension_api import read_provenance
@@ -130,11 +131,17 @@ def _synopsis_for(tool_message: ToolMessage) -> ToolMessage:
     return tool_message.model_copy(update={"content": f"{content[:TOOL_OUTPUT_SYNOPSIS_CHARS]}\n[... elided {elided} characters]"})
 
 
-def _digest_oldest_tool_outputs(messages: list[Any], *, protected_start: int, target_tokens: int) -> list[Any] | None:
+def _digest_oldest_tool_outputs(
+    messages: list[Any],
+    *,
+    protected_start: int,
+    target_tokens: int,
+    token_counter: Callable[..., int] = count_tokens_approximately,
+) -> list[Any] | None:
     """Replace oversized tool outputs outside the active request, oldest first."""
     changed = False
     patched = list(messages)
-    total = count_tokens_approximately(patched)
+    total = token_counter(patched)
     for index in range(protected_start):
         if total <= target_tokens:
             break
@@ -144,9 +151,12 @@ def _digest_oldest_tool_outputs(messages: list[Any], *, protected_start: int, ta
         digest = _synopsis_for(message)
         if digest is message:
             continue
-        total -= count_tokens_approximately([message]) - count_tokens_approximately([digest])
         patched[index] = digest
         changed = True
+        # Recount the whole surviving list: a usage_metadata-scaled counter is
+        # not additive over slices, so a per-message delta would drift from the
+        # whole-list total the guard compared against.
+        total = token_counter(patched)
     return patched if changed else None
 
 
@@ -205,7 +215,13 @@ def _pinned_context_ids(history: list[Any], protected: list[Any]) -> set[int]:
     return pinned
 
 
-def trim_messages_to_budget(messages: list[Any], *, target_tokens: int, digest_tool_outputs: bool = True) -> list[Any] | None:
+def trim_messages_to_budget(
+    messages: list[Any],
+    *,
+    target_tokens: int,
+    digest_tool_outputs: bool = True,
+    token_counter: Callable[..., int] = count_tokens_approximately,
+) -> list[Any] | None:
     """Shrink the request view toward ``target_tokens`` and return the new list.
 
     The leading system messages, the injected context blocks (memory, language,
@@ -228,29 +244,43 @@ def trim_messages_to_budget(messages: list[Any], *, target_tokens: int, digest_t
     protected = list(messages[tail_start:])
     history = list(messages[head_end:tail_start])
     pinned = _pinned_context_ids(history, protected)
-    protected_tokens = count_tokens_approximately(head) + count_tokens_approximately(protected) + count_tokens_approximately([message for message in history if id(message) in pinned])
-    if protected_tokens > target_tokens:
+    # Count the whole undroppable sequence as one list so a usage_metadata-scaled
+    # counter applies the same factor here as in the guard's whole-list check.
+    undroppable = head + [message for message in history if id(message) in pinned] + protected
+    if token_counter(undroppable) > target_tokens:
         return None
 
     if digest_tool_outputs:
-        digested = _digest_oldest_tool_outputs(head + history + protected, protected_start=len(head) + len(history), target_tokens=target_tokens)
+        digested = _digest_oldest_tool_outputs(
+            head + history + protected,
+            protected_start=len(head) + len(history),
+            target_tokens=target_tokens,
+            token_counter=token_counter,
+        )
         if digested is not None:
             head = digested[: len(head)]
             history = digested[len(head) : len(head) + len(history)]
             protected = digested[len(head) + len(history) :]
 
     units = message_units(history)
-    unit_tokens = [count_tokens_approximately(unit) for unit in units]
-    total = count_tokens_approximately(head) + count_tokens_approximately(protected) + sum(unit_tokens)
+
+    def _surviving(dropped: set[int]) -> list:
+        return head + [message for index, unit in enumerate(units) if index not in dropped for message in unit] + protected
+
+    # Recount the whole surviving list after each drop. A usage_metadata-scaled
+    # counter is not additive over slices, so summing per-unit counts (or
+    # subtracting a dropped unit's slice) would undercount and let an oversized
+    # request slip through the loop's break condition.
+    total = token_counter(_surviving(set()))
     dropped: set[int] = set()
     for index, unit in enumerate(units):
         if total <= target_tokens:
             break
         if len(unit) == 1 and id(unit[0]) in pinned:
             continue
-        total -= unit_tokens[index]
         dropped.add(index)
-    trimmed = head + [message for index, unit in enumerate(units) if index not in dropped for message in unit] + protected
+        total = token_counter(_surviving(dropped))
+    trimmed = _surviving(dropped)
     if len(trimmed) >= len(messages) and not any(isinstance(a, ToolMessage) and a.content != b.content for a, b in zip(trimmed, messages)):
         return None
     # A Responses API continuation would restore the untrimmed history on the server.

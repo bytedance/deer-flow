@@ -3919,7 +3919,9 @@ async def test_pending_pause_wakeup_rechecks_worker_before_start(worker_gateway,
         if action == "resume":
             body = {"request_id": "answer", "value": "yes", "expected_execution_id": waiting["execution"]["id"]}
         else:
-            body = {"expected_revision": waiting["task"]["revision"]}
+            # The fixture can read the task before the pause updates its revision.
+            task = await workers.repo.get(owner, task_id)
+            body = {"expected_revision": task["revision"]}
         (await client.post(f"/api/coordination/tasks/{task_id}/{action}", json=body)).raise_for_status()
         await _wait_for_worker(client, task_id, "task", "status", "succeeded" if action == "resume" else "cancelled")
     finally:

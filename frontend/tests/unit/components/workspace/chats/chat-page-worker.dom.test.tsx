@@ -60,6 +60,14 @@ const mocks = rs.hoisted(() => ({
   messages: undefined as Message[] | undefined,
   approvalRequests: [] as HitlApprovalRequest[],
   prepareModel: rs.fn(async () => undefined),
+  agentModels: [
+    {
+      id: "test-model",
+      name: "test-model",
+      model: "test-model",
+      display_name: "Test Model",
+    },
+  ],
   streaming: false,
   resolvingRun: false,
   agentName: undefined as string | undefined,
@@ -95,7 +103,10 @@ rs.mock("@/core/features", () => ({
   useKnowledgeBaseEnabled: () => ({ scopeSelectionEnabled: false }),
 }));
 rs.mock("@/core/models/hooks", () => ({
-  useModels: () => ({ models: [], tokenUsageEnabled: false }),
+  useModels: () => ({
+    models: mocks.agentName ? mocks.agentModels : [],
+    tokenUsageEnabled: false,
+  }),
 }));
 rs.mock("@/core/models/use-model-control", () => ({
   useModelControl: () => ({ busy: false, prepare: mocks.prepareModel }),
@@ -237,7 +248,7 @@ afterEach(() => {
   mocks.stop.mockClear();
   mocks.replace.mockClear();
   mocks.onStreamOptions.mockClear();
-  mocks.prepareModel.mockClear();
+  mocks.prepareModel.mockReset();
   mocks.metadata = undefined;
   mocks.messages = undefined;
   mocks.approvalRequests = [];
