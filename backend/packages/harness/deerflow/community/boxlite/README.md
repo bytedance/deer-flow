@@ -68,8 +68,9 @@ The full `Sandbox` surface is implemented. File operations run as shell commands
 inside the box and reuse `deerflow.sandbox.search`, mirroring `e2b_sandbox`:
 
 - `execute_command` — `sh -lc`, with per-call env and timeout.
-- `read_file` / `write_file` / `update_file` — `cat` and chunked `base64` (binary-safe, no arg-size limit).
-- `download_file` — 100 MB cap, restricted to the `/mnt/user-data` prefix.
+- `read_file` — `head -c` through `base64` (plain output when the image has no `base64`), with a 100 MB cap and a 120-second deadline. Directories, named pipes and devices are refused before they are opened, and a file already over the cap is refused without sending it.
+- `write_file` / `update_file` — chunked `base64` (binary-safe, no arg-size limit).
+- `download_file` — the same bounded read, with a 100 MB cap and restricted to the `/mnt/user-data` prefix.
 - `list_dir` / `glob` / `grep` — `find` / `grep` with busybox-portable flags; results filtered/capped in Python.
 
 Command timeouts pass the same deadline to the SDK and event-loop bridge. A
