@@ -1,4 +1,4 @@
-"""Owner isolation tests for MemoryThreadMetaStore.
+"""Owner and payload isolation tests for MemoryThreadMetaStore.
 
 Mirrors the SQL-backed tests in test_owner_isolation.py but exercises
 the in-memory LangGraph Store backend used when database.backend=memory.
@@ -13,7 +13,7 @@ import pytest
 from langgraph.store.memory import InMemoryStore
 
 from deerflow.persistence.projects import ProjectNotAssignableError
-from deerflow.persistence.thread_meta import ThreadOwnershipConflictError
+from deerflow.persistence.thread_meta import THREAD_ARCHIVED_METADATA_KEY, THREAD_PINNED_METADATA_KEY, ThreadOwnershipConflictError, memory
 from deerflow.persistence.thread_meta.memory import MemoryThreadMetaStore
 from deerflow.runtime.user_context import reset_current_user, set_current_user
 
@@ -36,6 +36,112 @@ def _as_user(user):
 @pytest.fixture
 def store():
     return MemoryThreadMetaStore(InMemoryStore())
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("operation", ["create", "update"])
+async def test_metadata_write_owns_nested_payload(store, operation):
+    metadata = {"nested": {"items": ["original"]}}
+    if operation == "create":
+        await store.create("thread", metadata=metadata)
+    else:
+        await store.create("thread")
+        await store.update_metadata("thread", metadata)
+
+    metadata["nested"]["items"].append("local edit")
+
+    assert (await store.get("thread"))["metadata"] == {"nested": {"items": ["original"]}}
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("operation", ["create", "get", "search"])
+async def test_returned_metadata_is_an_independent_snapshot(store, operation):
+    created = await store.create("thread", metadata={"nested": {"items": ["original"]}})
+    if operation == "create":
+        result = created
+    elif operation == "get":
+        result = await store.get("thread")
+    else:
+        (result,) = await store.search()
+    peer = await store.get("thread")
+
+    result["metadata"]["nested"]["items"].append("local edit")
+
+    expected = {"nested": {"items": ["original"]}}
+    assert peer["metadata"] == expected
+    assert (await store.get("thread"))["metadata"] == expected
+
+
+@pytest.mark.anyio
+async def test_search_detaches_only_the_requested_page_after_filtering_and_sorting(store, monkeypatch):
+    class CopyTrackedList(list):
+        def __deepcopy__(self, memo):
+            copied.append(self[0])
+            return CopyTrackedList(self)
+
+    copied = []
+    monkeypatch.setattr(memory, "SEARCH_PAGE_SIZE", 2)
+    monkeypatch.setattr(memory, "now_iso", lambda: "2026-01-01T00:00:00+00:00")
+    for thread_id, name, flags in (
+        ("a-offset", "Report", {THREAD_PINNED_METADATA_KEY: True}),
+        ("b-tail", "Report", {}),
+        ("c-selected", "Report", {}),
+        ("y-archived", "Report", {THREAD_ARCHIVED_METADATA_KEY: True}),
+        ("z-unrelated", "Other", {}),
+    ):
+        await store.create(thread_id, display_name=name, metadata={**flags, "items": CopyTrackedList([thread_id])})
+
+    copied.clear()
+    (row,) = await store.search(query="report", archived=False, limit=1, offset=1)
+    assert row["thread_id"] == "c-selected"
+    assert copied == ["c-selected"]
+
+    row["metadata"]["items"].append("local edit")
+    assert (await store.get("c-selected"))["metadata"]["items"] == ["c-selected"]
+
+
+class _CopyFailingValue:
+    def __init__(self, copies_remaining=0):
+        self._copies_remaining = copies_remaining
+
+    def __deepcopy__(self, memo):
+        if self._copies_remaining == 0:
+            raise TypeError("metadata copy failed")
+        return _CopyFailingValue(self._copies_remaining - 1)
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("existing", [False, True], ids=["new", "overwrite"])
+@pytest.mark.parametrize("copies_remaining", [0, 1], ids=["input", "receipt"])
+async def test_create_copy_failure_preserves_row_and_allows_retry(store, existing, copies_remaining):
+    before = await store.create("thread", metadata={"retained": ["old"]}) if existing else None
+
+    with pytest.raises(TypeError, match="metadata copy failed"):
+        await store.create("thread", metadata={"nested": _CopyFailingValue(copies_remaining)})
+
+    assert await store.get("thread") == before
+    assert not store._thread_locks._entries_by_loop
+
+    retried = await store.create("thread", metadata={"retained": ["new"]})
+    assert await store.get("thread") == retried
+    if before is not None:
+        assert retried["incarnation"] == before["incarnation"]
+
+
+@pytest.mark.anyio
+async def test_update_copy_failure_preserves_row_and_allows_retry(store):
+    before = await store.create("thread", metadata={"retained": ["old"]})
+
+    with pytest.raises(TypeError, match="metadata copy failed"):
+        await store.update_metadata("thread", {"retained": _CopyFailingValue()})
+
+    assert await store.get("thread") == before
+    assert not store._thread_locks._entries_by_loop
+
+    await store.update_metadata("thread", {"retained": ["new"]}, touch=False)
+    updated = await store.get("thread")
+    assert updated["metadata"] == {"retained": ["new"]}
+    assert updated["updated_at"] == before["updated_at"]
 
 
 @pytest.mark.anyio
