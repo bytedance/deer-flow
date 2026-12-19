@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import concurrent.futures
 import json
+import logging
 import threading
 import time
 from collections.abc import Iterator
@@ -4211,6 +4212,43 @@ def test_fallback_switch_applies_the_fallbacks_own_window() -> None:
     # fallback call is not rejected for length.
     assert len(seen) == 1
     assert [message.content for message in seen[0]] == ["current question"]
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("mode", ["sync", "async"])
+async def test_later_fallback_calls_stay_within_the_fallbacks_own_window(mode: str, caplog: pytest.LogCaptureFixture) -> None:
+    from deerflow.agents.middlewares import context_budget_middleware
+    from deerflow.models.fallbacks import ModelFallback
+
+    middleware = _build_middleware(retry_max_attempts=1)
+    middleware.primary_model_name = "primary"
+    middleware.fallback_models = (ModelFallback("backup", _FallbackModel("backup"), context_window=4000),)
+    runtime = SimpleNamespace(context={})
+    old = HumanMessage(content="word " * 3000)
+    questions = [HumanMessage(content="first question"), HumanMessage(content="follow-up")]
+    seen: list[_FallbackRequest] = []
+
+    def handler(request: _FallbackRequest) -> AIMessage:
+        seen.append(request)
+        if request.model.model_name == "primary":
+            raise FakeError("provider unavailable", status_code=503)
+        return AIMessage(content="ok")
+
+    async def async_handler(request: _FallbackRequest) -> AIMessage:
+        return handler(request)
+
+    caplog.set_level(logging.DEBUG, logger=context_budget_middleware.__name__)
+    for question in questions:
+        request = _FallbackRequest(model=_FallbackModel("primary"), messages=[old, question], runtime=runtime)
+        if mode == "sync":
+            result = middleware.wrap_model_call(request, handler)
+        else:
+            result = await middleware.awrap_model_call(request, async_handler)
+        assert result.content == "ok"
+
+    assert [call.model.model_name for call in seen] == ["primary", "backup", "backup"]
+    assert [call.messages for call in seen[1:]] == [[question] for question in questions]
+    assert [record.levelno for record in caplog.records if record.name == context_budget_middleware.__name__] == [logging.WARNING, logging.DEBUG]
 
 
 def test_release_policy_lists_the_fallback_chain_without_credentials() -> None:

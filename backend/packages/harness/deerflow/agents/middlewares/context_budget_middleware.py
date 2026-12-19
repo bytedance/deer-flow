@@ -106,7 +106,12 @@ class ContextBudgetMiddleware(AgentMiddleware[AgentState]):
         reserve = self._output_reserve_tokens or max(_MIN_OUTPUT_RESERVE_TOKENS, int(window * _DEFAULT_OUTPUT_RESERVE_RATIO))
         return max(1, window - reserve)
 
-    def _bounded_request(self, request: ModelRequest) -> ModelRequest:
+    def bound_request(self, request: ModelRequest, *, trim_log_level: int = logging.WARNING) -> ModelRequest:
+        """Apply this model's budget to a request copy.
+
+        Callers can lower the log level for expected trims. Requests that
+        cannot be trimmed safely still warrant a warning.
+        """
         messages = getattr(request, "messages", None)
         if not isinstance(messages, list) or not messages:
             return request
@@ -138,7 +143,8 @@ class ContextBudgetMiddleware(AgentMiddleware[AgentState]):
                 budget,
             )
             return request
-        logger.warning(
+        logger.log(
+            trim_log_level,
             "Request trimmed to fit the model context window: tokens=%d budget=%d messages=%d->%d",
             total,
             budget,
@@ -146,15 +152,6 @@ class ContextBudgetMiddleware(AgentMiddleware[AgentState]):
             len(trimmed),
         )
         return replace_request_messages(request, trimmed) or request
-
-    def bound_request(self, request: ModelRequest) -> ModelRequest:
-        """Apply this guard's budget to one request copy.
-
-        Public so a model switch can reuse the same trimming with the model it
-        is switching to: the middleware instance that wraps this call is
-        anchored to the primary's window, which may be larger than a fallback's.
-        """
-        return self._bounded_request(request)
 
     @override
     def wrap_model_call(
