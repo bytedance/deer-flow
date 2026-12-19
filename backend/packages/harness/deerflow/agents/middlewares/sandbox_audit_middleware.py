@@ -57,7 +57,25 @@ _STDIN_SCRIPT_FLAGS = r"(?:--?[-\w]*\s+){0,4}"
 # assignment branch cannot match ``x=$(curl url)`` because it requires whitespace
 # between the assignment and the substitution, so value position stays allowed.
 # The repetition is bounded to keep the alternation from backtracking on long input.
-_COMMAND_POSITION_PREFIX = r"(?:(?:env|command|builtin|exec|nohup|time|sudo|doas)\s+|\w+=\S*\s+){0,8}"
+# The exec wrappers that keep what follows in command position, shared by
+# ``_COMMAND_POSITION_PREFIX`` and ``_PIPE_TO_SHELL`` so the two lists never drift.
+_EXEC_WRAPPERS = r"(?:env|command|builtin|exec|nohup|time|sudo|doas)"
+_COMMAND_POSITION_PREFIX = rf"(?:{_EXEC_WRAPPERS}\s+|\w+=\S*\s+){{0,8}}"
+
+# A shell after a pipe reads the piped bytes as its program, however it is
+# spelled: any member of the shell family this module already counts
+# (``_SHELL_INTERPRETER_RE``), with or without a directory (``| /bin/sh``), and
+# behind the same exec wrappers and assignments as a command position
+# (``| env sh``, ``| /usr/bin/env bash``, ``| command bash``, ``| FOO=1 sh``).
+# ``|&`` pipes stderr as well. A name that only starts like a shell
+# (``| shellcheck``, ``| sha256sum``, ``| ./sh.py``) is not one. A wrapper flag
+# that takes a value (``-u user``) hides the shell from this heuristic, the same
+# documented gap as ``_STDIN_SCRIPT_FLAGS``. No part crosses whitespace or a
+# ``|``/``;``/``&`` and every repetition is possessive or bounded, so each pipe
+# is tried once and a long run stays linear.
+_PIPE_PATH = r"(?:[^\s|;&/]*+/)*+"
+_PIPE_WRAPPER = rf"(?:{_PIPE_PATH}{_EXEC_WRAPPERS}\s++|\w++=[^\s|;&]*+\s++)"
+_PIPE_TO_SHELL = rf"\|&?\s*+{_PIPE_WRAPPER}{{0,8}}{_PIPE_PATH}(?:ba|da|k|z)?sh(?![\w.-])"
 
 # Each pattern is compiled once at import time. They run on the event loop for
 # every bash call, over commands of up to 10,000 characters. A rule that scans to
@@ -75,8 +93,8 @@ _HIGH_RISK_PATTERNS: list[re.Pattern[str]] = [
     # A redirect target is tried from the first `>` of a run only; every later
     # `>` of the run would reach the same target.
     re.compile(r"(?<!>)>+\s*/etc/"),
-    # --- pipe to sh/bash (generalised, replaces old curl|sh rule) ---
-    re.compile(r"\|\s*(ba)?sh\b"),
+    # --- pipe to a shell: any family member, any directory, behind exec wrappers ---
+    re.compile(_PIPE_TO_SHELL),
     # --- eval/source execute a substitution regardless of its position. The `.`
     # spelling is deliberately *not* here: as a path argument (`du -sh . $(curl u)`)
     # a dot is value position, so it is matched in command position only, below. ---

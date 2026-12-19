@@ -443,6 +443,51 @@ class TestClassifyCommand:
     def test_non_substitution_lookalikes_classified_as_pass(self, cmd):
         assert _classify_command(cmd) == "pass", f"Expected 'pass' for: {cmd!r}"
 
+    # --- Pipe into a shell, in every spelling the shell family allows ---
+
+    @pytest.mark.parametrize(
+        "cmd",
+        [
+            "cat payload.sh | /bin/sh",
+            "cat payload.sh | /bin/bash",
+            "cat payload.sh | zsh",
+            "cat payload.sh | dash",
+            "cat payload.sh | ksh",
+            "cat payload.sh |/bin/sh",
+            "cat payload.sh |& sh",
+            "cat payload.sh | env sh",
+            "cat payload.sh | /usr/bin/env bash",
+            "cat payload.sh | command bash",
+            "cat payload.sh | exec /bin/zsh",
+            "cat payload.sh | FOO=1 sh",
+            "cat payload.sh | nohup env FOO=1 /usr/local/bin/bash",
+        ],
+    )
+    def test_pipe_to_any_shell_spelling_classified_as_block(self, cmd):
+        assert _classify_command(cmd) == "block", f"Expected 'block' for: {cmd!r}"
+
+    @pytest.mark.parametrize(
+        "cmd",
+        [
+            # Names that merely start like a shell, and shells that are only data.
+            "cat script.sh | shellcheck -",
+            "cat file | sha256sum",
+            "cat file | ./sh.py",
+            "cat file | ./bin/sh-lint",
+            "cat file | ./shell.sh",
+            "cat file | bashate",
+            "cat file | zshdb-helper",
+            "cat file | /opt/kshrc-check",
+            "cat file | grep sh",
+            "ls | grep -c bash",
+            "cat file | tee /tmp/sh",
+            "echo $SHELL | tr a b",
+            "cat file | wc -l",
+        ],
+    )
+    def test_pipe_to_shell_lookalikes_classified_as_pass(self, cmd):
+        assert _classify_command(cmd) == "pass", f"Expected 'pass' for: {cmd!r}"
+
     # --- Safe (should return "pass") ---
 
     @pytest.mark.parametrize(
@@ -552,6 +597,10 @@ class TestClassifyCommand:
             pytest.param(r">+\s*(/usr/bin/", lambda n: ">" * 10 * n, id="binary-redirect-run"),
             pytest.param(r">+\s*~/?\.", lambda n: ">" * 10 * n, id="startup-file-redirect-run"),
             pytest.param(r"rm\s+-", lambda n: "rm -" + "r" * 10 * n, id="rm-flag-run"),
+            pytest.param(r"\|&?\s*+", lambda n: "|" * 10 * n, id="pipe-run"),
+            pytest.param(r"\|&?\s*+", lambda n: "| " + "x/" * 10 * n + "x", id="pipe-shell-path-run"),
+            pytest.param(r"\|&?\s*+", lambda n: "| env env env env env env env env env x " * n, id="pipe-wrapper-runs"),
+            pytest.param(r"\|&?\s*+", lambda n: "| " + "a" * 10 * n + "=", id="pipe-assignment-word-run"),
         ],
     )
     def test_run_sensitive_rules_are_linear_in_long_runs(self, fragment, make):
