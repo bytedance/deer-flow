@@ -879,19 +879,23 @@ async def _delete_thread_data_with_reservation(thread_id: str, request: Request)
     user_id = get_effective_user_id()
     run_manager = get_run_manager(request)
     workers = getattr(request.app.state, "coordination_workers", None)
+    allow_cancel = True
     if workers is not None:
-        from deerflow.persistence.coordination.sql import TaskCancelPermissionRequired
-
         auth = getattr(request.state, "auth", None)
         allow_cancel = auth is None or auth.has_permission("runs", "cancel")
-        try:
-            await await_drained(workers.delete_parent_thread(user_id, thread_id, allow_cancel=allow_cancel))
-        except TaskCancelPermissionRequired:
+        if not allow_cancel and await workers.repo.has_active_parent_workers(user_id, thread_id):
             require_cancel_permission_if(request, True)
     batch_repo = getattr(request.app.state, "subagent_batch_repo", None)
     approval_store = getattr(request.app.state, "approval_store", None)
     # First, so a failure leaves the thread intact and the deletion retryable.
     await await_drained(run_file_io(_delete_sandbox_thread_storage, thread_id, user_id=user_id, workspace_config=getattr(request.app.state, "thread_workspace_config", None)))
+    if workers is not None:
+        from deerflow.persistence.coordination.sql import TaskCancelPermissionRequired
+
+        try:
+            await await_drained(workers.delete_parent_thread(user_id, thread_id, allow_cancel=allow_cancel))
+        except TaskCancelPermissionRequired:
+            require_cancel_permission_if(request, True)
     if approval_store is not None:
         await await_drained(approval_store.delete_thread(thread_id, user_id=user_id))
     if batch_repo is not None:

@@ -56,6 +56,29 @@ def _snapshot(row: CoordinationTaskRow | CoordinationInputRow) -> dict:
     return result
 
 
+async def _ensure_parent_thread_not_deleting(session: AsyncSession, parent_thread_id: str | None) -> None:
+    if parent_thread_id is None:
+        return
+    from deerflow.persistence.run.model import RunRow
+    from deerflow.persistence.thread_meta.model import ThreadMetaRow
+    from deerflow.runtime.runs.schemas import ThreadOperationKind
+
+    # Match wakeup admission lock order (CoordinationTaskRow -> ThreadMetaRow)
+    # and serialize with has_active_parent_workers under Postgres READ COMMITTED.
+    await session.execute(select(ThreadMetaRow.thread_id).filter_by(thread_id=parent_thread_id).with_for_update())
+    deleting = (
+        select(RunRow.run_id)
+        .where(
+            RunRow.thread_id == parent_thread_id,
+            RunRow.operation_kind == ThreadOperationKind.delete.value,
+            RunRow.status.in_(("pending", "running")),
+        )
+        .limit(1)
+    )
+    if await session.scalar(deleting) is not None:
+        raise TaskConflict("Parent conversation is being deleted")
+
+
 class CoordinationTaskRepository:
     def __init__(self, session_factory: async_sessionmaker[AsyncSession]):
         self._sessions = session_factory
@@ -178,6 +201,8 @@ class CoordinationTaskRepository:
         if existing is None:
             if parent is not None and parent.status not in _OPEN:
                 raise TaskConflict("Parent task is closed")
+            if parent_thread_id is not None:
+                await _ensure_parent_thread_not_deleting(session, parent_thread_id)
             if dependencies:
                 query = select(CoordinationTaskRow.id).filter_by(owner_id=owner_id, project_id=project_id, parent_id=parent_id)
                 found = set((await session.scalars(query.where(CoordinationTaskRow.id.in_(dependencies)))).all())
@@ -244,6 +269,7 @@ class CoordinationTaskRepository:
                 root = await session.get(CoordinationTaskRow, task.root_id)
                 if root is not None and root.coordinator:
                     raise TaskConflict("Task is closed to new input")
+            await _ensure_parent_thread_not_deleting(session, task.parent_thread_id)
             task.status = TaskStatus.RUNNING
             task.result_ref = None
             if task.wakeup_state:
@@ -386,6 +412,27 @@ class CoordinationTaskRepository:
                 row.status = TaskStatus.CANCELLING
                 row.execution_epoch += 1
                 _touch(row)
+
+    async def has_active_parent_workers(self, owner_id: str, thread_id: str) -> bool:
+        """Check under locks for child workers that require runs:cancel before deleting a parent."""
+        from deerflow.persistence.thread_meta.model import ThreadMetaRow
+
+        async with self._write() as session:
+            query = select(CoordinationTaskRow).filter_by(owner_id=owner_id, parent_thread_id=thread_id)
+            roots = query.with_only_columns(CoordinationTaskRow.root_id).distinct().order_by(CoordinationTaskRow.root_id)
+            for root_id in (await session.scalars(roots)).all():
+                await session.execute(select(CoordinationTaskRow.id).filter_by(id=root_id, owner_id=owner_id).with_for_update())
+            await session.execute(select(ThreadMetaRow.thread_id).filter_by(thread_id=thread_id).with_for_update())
+            active = (
+                select(CoordinationTaskRow.id)
+                .where(
+                    CoordinationTaskRow.owner_id == owner_id,
+                    CoordinationTaskRow.parent_thread_id == thread_id,
+                    CoordinationTaskRow.status.in_((*_OPEN, TaskStatus.CANCELLING)),
+                )
+                .limit(1)
+            )
+            return await session.scalar(active) is not None
 
     async def suppress_parent_thread(self, owner_id: str, thread_id: str, *, allow_cancel: bool = True) -> list[tuple[str, int]]:
         """Fence admission and wakeups before deleting a parent conversation."""
