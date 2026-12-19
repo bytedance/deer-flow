@@ -78,6 +78,7 @@ import {
 import {
   dedupeMessagesByIdentity,
   insertByTrustedSeq,
+  isStaleTaskPlaceholder,
   isValidMessageSeq,
   MESSAGE_SEQ_KEY,
   mergeMessages,
@@ -646,12 +647,31 @@ function findMessageRunIdByIdentity(
   return undefined;
 }
 
+function isStaleTaskRow(previous: RunMessage | undefined, next: RunMessage) {
+  return (
+    previous !== undefined &&
+    isStaleTaskPlaceholder(
+      previous.content,
+      next.content,
+      previous.run_id,
+      next.run_id,
+    )
+  );
+}
+
 function dedupeRunMessagesByIdentity(messages: RunMessage[]): RunMessage[] {
   const lastIndexByIdentity = new Map<string, number>();
   messages.forEach((message, index) => {
     const identity = messageIdentity(message.content);
     if (identity) {
-      lastIndexByIdentity.set(`${message.run_id}:${identity}`, index);
+      const key = `${message.run_id}:${identity}`;
+      const previous = lastIndexByIdentity.get(key);
+      if (
+        previous === undefined ||
+        !isStaleTaskRow(messages[previous], message)
+      ) {
+        lastIndexByIdentity.set(key, index);
+      }
     }
   });
 
@@ -839,12 +859,12 @@ export function buildThreadMessagesPageUrl(
 export function flattenThreadHistoryPages(
   pages: ThreadMessagesPageResponse[],
 ): RunMessage[] {
-  return dedupeRunMessagesByIdentity(
-    pages
-      .slice()
-      .reverse()
-      .flatMap((page) => page.data),
-  );
+  // Reconciliation and export need both copies to pair the latest content
+  // with its earliest seq, e.g. a task result arriving after Steer.
+  return pages
+    .slice()
+    .reverse()
+    .flatMap((page) => page.data);
 }
 
 /** Read persisted history independently of the loaded UI and compacted state. */
@@ -911,7 +931,10 @@ export function reconcileThreadHistoryRows(
 
   const rowsBySeq = new Map<number, RunMessage>();
   for (const row of sourceRows) {
-    rowsBySeq.set(row.seq, row);
+    // A retained result may already be anchored at its placeholder's seq.
+    if (!isStaleTaskRow(rowsBySeq.get(row.seq), row)) {
+      rowsBySeq.set(row.seq, row);
+    }
   }
 
   const sortedRows = [...rowsBySeq.values()].sort(

@@ -30,6 +30,7 @@ import type { Message } from "@langchain/langgraph-sdk";
 import { getMessageRunId } from "../messages/run-duration";
 import { isHiddenFromUIMessage } from "../messages/utils";
 import { SKILL_USAGES_KEY } from "../skills/usage";
+import { parseSubtaskResult } from "../tasks/subtask-result";
 
 // Thread-global feed position, attached by the backend to history rows and to
 // `values` frame messages it has already persisted. Mirrors MESSAGE_SEQ_KEY in
@@ -69,25 +70,35 @@ export function trustedMessageSeq(message: Message): number | undefined {
   return isValidMessageSeq(seq) ? seq : undefined;
 }
 
-export function dedupeMessagesByIdentity(messages: Message[]): Message[] {
-  const taskResultScope = (message: Message) => {
-    const raw = getMessageRunId(message) ?? message.additional_kwargs?.run_id;
-    const runId = typeof raw === "string" ? raw : "";
-    return `${runId}:${messageIdentity(message) ?? ""}`;
-  };
-  const completedTaskResults = new Set(
-    messages
-      .filter(
-        (message) =>
-          message.type === "tool" &&
-          typeof message.additional_kwargs?.subagent_status === "string" &&
-          message.additional_kwargs?.subagent_pending !== true,
-      )
-      .map(taskResultScope),
+function taskRunId(message: Message): string | undefined {
+  const raw = getMessageRunId(message) ?? message.additional_kwargs?.run_id;
+  return typeof raw === "string" && raw.length > 0 ? raw : undefined;
+}
+
+// A checkpoint can retain the pending tool message even after the feed
+// publishes a terminal result. History rows carry run IDs on their wrappers.
+export function isStaleTaskPlaceholder(
+  result: Message,
+  candidate: Message,
+  resultRunId = taskRunId(result),
+  candidateRunId = taskRunId(candidate),
+): boolean {
+  return (
+    candidate.type === "tool" &&
+    candidate.additional_kwargs?.subagent_pending === true &&
+    result.type === "tool" &&
+    result.additional_kwargs?.subagent_pending !== true &&
+    !!result.id &&
+    result.id === candidate.id &&
+    !!result.tool_call_id &&
+    result.tool_call_id === candidate.tool_call_id &&
+    !!resultRunId &&
+    resultRunId === candidateRunId &&
+    parseSubtaskResult("", result.additional_kwargs).status !== "in_progress"
   );
-  const supersededPending = (message: Message) =>
-    message.additional_kwargs?.subagent_pending === true &&
-    completedTaskResults.has(taskResultScope(message));
+}
+
+export function dedupeMessagesByIdentity(messages: Message[]): Message[] {
   const lastIndexByIdentity = new Map<string, number>();
   const lastVisibleIndexByIdentity = new Map<string, number>();
 
@@ -98,9 +109,17 @@ export function dedupeMessagesByIdentity(messages: Message[]): Message[] {
   // stream/state channel instead of relying on message dedupe preservation.
   const preservedTurnDurations = new Map<string, number>();
   messages.forEach((message, index) => {
-    if (supersededPending(message)) return;
     const identity = messageIdentity(message);
     if (identity) {
+      const previous =
+        lastVisibleIndexByIdentity.get(identity) ??
+        lastIndexByIdentity.get(identity);
+      if (
+        previous !== undefined &&
+        isStaleTaskPlaceholder(messages[previous]!, message)
+      ) {
+        return;
+      }
       lastIndexByIdentity.set(identity, index);
       if (!isHiddenFromUIMessage(message)) {
         lastVisibleIndexByIdentity.set(identity, index);
@@ -116,7 +135,6 @@ export function dedupeMessagesByIdentity(messages: Message[]): Message[] {
 
   return messages
     .filter((message, index) => {
-      if (supersededPending(message)) return false;
       const identity = messageIdentity(message);
       if (!identity) {
         return true;
@@ -322,12 +340,12 @@ export function mergeMessages(
       pending = [];
       trailingAnchorSeq = undefined;
       // A hidden checkpoint control message must not replace a visible
-      // canonical user turn that happens to reuse its identity. In every
-      // other case the live checkpoint copy is fresher and replaces history
-      // without moving it.
+      // canonical user turn that happens to reuse its identity. Keep stale
+      // task placeholders as ordering anchors only.
       if (
-        !isHiddenFromUIMessage(message) ||
-        isHiddenFromUIMessage(canonicalMessage)
+        (!isHiddenFromUIMessage(message) ||
+          isHiddenFromUIMessage(canonicalMessage)) &&
+        !isStaleTaskPlaceholder(canonicalMessage, message)
       ) {
         replacementByIdentity.set(identity, message);
       }
@@ -435,8 +453,15 @@ export function mergeMessages(
     const trustedSeq = trustedSeqOf(identity);
     const shouldRestoreSeq =
       trustedSeq !== undefined && trustedMessageSeq(message) !== trustedSeq;
+    // A pending task carries its own run in additional_kwargs. Do not
+    // overwrite that association with a historical run on the next merge.
+    const runIdToRestore =
+      message.type === "tool" &&
+      message.additional_kwargs?.subagent_pending === true
+        ? (taskRunId(message) ?? savedRunIds.get(identity))
+        : savedRunIds.get(identity);
     const shouldRestoreRunId =
-      savedRunIds.has(identity) && !getMessageRunId(message);
+      runIdToRestore !== undefined && !getMessageRunId(message);
     const shouldRestoreTurnDuration =
       savedTurnDurations.has(identity) &&
       message.additional_kwargs?.turn_duration === undefined;
@@ -453,7 +478,7 @@ export function mergeMessages(
     }
     return {
       ...message,
-      ...(shouldRestoreRunId ? { run_id: savedRunIds.get(identity) } : {}),
+      ...(shouldRestoreRunId ? { run_id: runIdToRestore } : {}),
       additional_kwargs: {
         ...message.additional_kwargs,
         ...(shouldRestoreSeq ? { [MESSAGE_SEQ_KEY]: trustedSeq } : {}),

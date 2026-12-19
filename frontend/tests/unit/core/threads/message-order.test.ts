@@ -104,6 +104,67 @@ test("a pending checkpoint copy cannot replace the same Run's completed task res
   ]);
 });
 
+test("a stale live placeholder cannot replace a terminal result from the same run", () => {
+  const task = msg("result", "tool", "", 14, {
+    name: "task",
+    tool_call_id: "call",
+  });
+  const pending = withKwargs(task, { run_id: "run-1", subagent_pending: true });
+  for (const status of [
+    "completed",
+    "failed",
+    "cancelled",
+    "timed_out",
+    "polling_timed_out",
+  ]) {
+    const terminal = {
+      ...withKwargs(task, { subagent_status: status }),
+      run_id: "run-1",
+    };
+    expect(mergeMessages([terminal], [pending], [])).toEqual([terminal]);
+    expect(mergeMessages([pending], [terminal], [])).toEqual([terminal]);
+    const otherRun = withKwargs(pending, { run_id: "run-2" });
+    const [merged] = mergeMessages([terminal], [otherRun], []);
+    expect(merged?.additional_kwargs?.subagent_pending).toBe(true);
+    expect(getMessageRunId(merged!)).toBe("run-2");
+  }
+});
+
+test("partial history refresh cannot revert an anchored task to pending", () => {
+  const task = msg("result", "tool", "", undefined, {
+    name: "task",
+    tool_call_id: "call",
+  });
+  const pending = row("run", 14, withKwargs(task, { subagent_pending: true }));
+  const completed = row(
+    "run",
+    19,
+    withKwargs(task, { subagent_status: "completed" }),
+  );
+  const retained = reconcileThreadHistoryRows([], [pending, completed], false);
+  expect(retained).toEqual([{ ...completed, seq: 14 }]);
+  expect(reconcileThreadHistoryRows(retained, [pending], false)).toBe(retained);
+  expect(
+    reconcileThreadHistoryRows(retained, [{ ...pending, seq: 20 }], false),
+  ).toBe(retained);
+  expect(reconcileThreadHistoryRows(retained, [], true)).toEqual([]);
+});
+
+test("id-less task messages cannot supersede unrelated pending calls", () => {
+  const result = withKwargs(
+    msg("", "tool", "", undefined, { tool_call_id: "one" }),
+    { run_id: "run", subagent_status: "completed" },
+  );
+  const pending = withKwargs(
+    msg("", "tool", "", undefined, { tool_call_id: "two" }),
+    { run_id: "run", subagent_pending: true },
+  );
+  expect(dedupeMessagesByIdentity([result, pending])).toEqual([
+    result,
+    pending,
+  ]);
+});
+
 test("messageIdentity collapses X and X__user and keys tools by message id", () => {
   expect(messageIdentity(msg("req-1", "human", "q"))).toBe("message:req-1");
   expect(messageIdentity(msg("req-1__user", "human", "q"))).toBe(
