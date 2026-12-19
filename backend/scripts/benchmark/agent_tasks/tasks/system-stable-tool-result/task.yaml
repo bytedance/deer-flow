@@ -6,8 +6,8 @@ turns:
   - "SYNTHETIC: read the uploaded note.txt and reply with the one word it holds."
 budget: {wall_seconds: 300, max_tokens: 150000}
 checks:
-  - {id: tool-result-seen, kind: python, fn: "probe:tool_result_seen", params: {tool: read_file}, requires: [model_requests.v1, conversation_state.v1]}
+  - {id: tool-result-seen, report_fields: [ok_results], kind: python, fn: "probe:tool_result_seen", params: {tool: read_file}, requires: [model_requests.v1, conversation_state.v1]}
   - {id: retry-observed, kind: python, fn: "probe:retry_observed", requires: [model_requests.v1, conversation_state.v1]}
   - {id: no-durable-field, kind: python, fn: "probe:no_durable_field", requires: [model_requests.v1, conversation_state.v1]}
-  - {id: system-stable, kind: python, fn: "probe:system_stable", params: {present: [tool_result_contract]}, requires: [model_requests.v1, conversation_state.v1]}
+  - {id: system-stable, report_fields: [distinct_prompts], kind: python, fn: "probe:system_stable", params: {present: [tool_result_contract]}, requires: [model_requests.v1, conversation_state.v1]}
   - {id: no-duplicate-contract, kind: python, fn: "probe:no_duplicate_contract", requires: [model_requests.v1, conversation_state.v1]}

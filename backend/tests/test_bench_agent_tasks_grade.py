@@ -1517,7 +1517,9 @@ def test_report_hand_computed_three_tasks_two_arms_three_reps_with_blocked_pair(
     report = build_report(out)
     disk_report = read_json(out / REPORT_JSON_FILE)
     assert disk_report == report
-    assert set(report.keys()) == {"experiment", "arms", "paired", "tasks", "unexpected_rows", "caveats"}
+    assert set(report.keys()) == {"experiment", "arms", "paired", "tasks", "unexpected_rows", "trial_checks", "caveats"}
+    assert len(report["trial_checks"]) == 18
+    assert {(r["task_id"], r["arm"], r["rep"]) for r in report["trial_checks"] if not r["included"]} == {("extract-incident-json", arm, 2) for arm in ("control", "treatment")}
     assert report["unexpected_rows"] == []
     assert (out / REPORT_MD_FILE).is_file()
 
@@ -4291,6 +4293,10 @@ def test_report_names_the_planned_setting_and_says_scripted_only_when_the_plan_s
     spec, mode = planned_setting(out, read_json(out / REPORT_JSON_FILE))
     assert spec is not None and mode == model_info(spec, load_tasks([SALES]))[1] == ("scripted" if scripted else "live")
     assert f"  Setting   {setting(spec)}" in stdout.splitlines()
+    markdown = (out / REPORT_MD_FILE).read_text(encoding="utf-8")
+    assert "control=false" in markdown and "treatment=true" in markdown
+    assert "Assembly changes" in markdown and "$OPENAI_API_KEY" not in markdown
+    assert "(trials/deliver-csv-summary/treatment/1/trial.json)" in markdown
     assert ("The plan uses the scripted model only: this run checks the pipeline, not a model" in _flat(stdout)) is scripted
     assert "no provider was called" not in stdout
 
@@ -5167,6 +5173,31 @@ def test_unconfirmed_compaction_excludes_only_its_own_pair(tmp_path: Path, damag
     assert "observations_broken" in failed[0].flags
     paired = build_report(out)["paired"]
     assert (paired["pairs"], paired["pass_rate_delta_pp"]) == (1, 0)
+
+
+def test_report_selects_only_named_numeric_facts_and_marks_excluded_peers(tmp_path: Path):
+    task = _make_task_dir(
+        tmp_path / "tasks",
+        "trigger",
+        checks=[{"id": "observe", "kind": "python", "fn": "probe:observe", "report_fields": ["counts.hits", "seen", "counts.absent", "name"]}],
+        probe_code="""
+def observe(ctx):
+    return {"passed": True, "fields": {"counts": {"hits": 0, "private": 123456}, "seen": True, "name": "private-prompt"}, "detail": "unpublished"}
+""",
+    )
+    out = tmp_path / "run"
+    synthetic.write_plan(out, [task], trials=2)
+    for arm, rep in (("control", 1), ("treatment", 1), ("control", 2)):
+        synthetic.write_trial(out, task_id=task.id, arm=arm, rep=rep, events=synthetic.delivery_events("go", []))
+    grade_output(out)
+    report = build_report(out)
+    rows = report["trial_checks"]
+    assert len(rows) == 3 and {(r["arm"], r["rep"]) for r in rows if not r["included"]} == {("control", 2)}
+    assert all(r["facts"] == {"observe.counts.hits": 0, "observe.seen": True, "observe.counts.absent": None, "observe.name": None} for r in rows)
+    markdown = (out / REPORT_MD_FILE).read_text(encoding="utf-8")
+    assert "observe.counts.hits=0" in markdown and "observe.counts.absent=n/a" in markdown and "observe.seen=true" in markdown
+    assert "private-prompt" not in markdown and "counts.private" not in markdown and "unpublished" not in markdown
+    assert "1/2" in markdown and "excluded" in markdown
 
 
 def test_grade_and_report_tell_the_five_states_of_event_evidence_apart(tmp_path: Path):

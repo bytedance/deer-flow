@@ -1,43 +1,11 @@
 """Safe, concise descriptions shared by plan, run and report."""
 
-import json
-import re
 from typing import Any
 
 from ...core.bundle import ExperimentRecord
+from ...core.comparison import safe_label, setting
 from ...core.config import model_info as model_details
-from ...core.interventions.config.rules import changed_paths, format_path
 from ...core.spec import ExperimentSpec, TaskSpec
-
-
-def safe_label(value: str) -> str:
-    """Identifiers only. A stringified mapping or a reference is not a display name."""
-    return value if re.fullmatch(r"[\w./:+-]{1,160}", value) else "(hidden)"
-
-
-def setting(spec: ExperimentSpec) -> str:
-    """Show only the declared setting. Child keys can be arbitrary header names."""
-    if spec.intervention:
-        label, control, treatment = spec.intervention.labels()
-        return f"{label}   control={control}  treatment={treatment}"
-
-    paths = changed_paths(spec)
-    if not paths:
-        return "unknown"
-    section = paths[0][0]
-    keys = tuple(spec.declared_lever.removeprefix("context.").split("."))
-    name = safe_label(format_path(keys, "context" if section == "context" else ""))
-    values = []
-    for arm in ("control", "treatment"):
-        value = getattr(spec.arms[arm], section)
-        for key in keys:
-            if not isinstance(value, dict) or key not in value:
-                values.append("inherited")
-                break
-            value = value[key]
-        else:
-            values.append(json.dumps(value) if isinstance(value, bool | float | int) or value is None else "(hidden)")
-    return f"{name}   control={values[0]}  treatment={values[1]}"
 
 
 def preview(items: list[str]) -> str:

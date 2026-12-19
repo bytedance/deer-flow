@@ -4088,6 +4088,10 @@ def test_archive_consumes_one_plan_and_appends_two_grades_and_reports(tmp_path: 
         assert (grades / "grades.jsonl").is_file() and (reports / "report.md").is_file()
         ref = read_json(reports / "report.json")["archive"]
         assert ref["grade"] == grades.name and ref["report"] == reports.name
+        markdown = (reports / "report.md").read_text(encoding="utf-8")
+        assert f"(../../grades/{grades.name}/grades.jsonl)" in markdown
+        link = f"../../runs/{design.name}/trials/deliver-csv-summary/control/1/trial.json"
+        assert f"({link})" in markdown and (reports / link).is_file()
         assert ref["evidence_sha256"] == before and ref["batch"] == "pilot"
     index = read_json(root / "index.json")
     assert index["selected"] == {design.name: {"grade": grade, "report": report["id"]}}
@@ -4484,6 +4488,76 @@ def test_archive_stages_show_the_ordinary_progress_summaries_and_next_commands(t
     for text in (planned, ran, graded, reported):
         # A pipe gets plain lines: no control sequence on either stream.
         assert "\x1b" not in text.out + text.err
+
+
+def test_ci_accepts_only_its_complete_clean_pipeline_and_bound_report(tmp_path: Path, monkeypatch, capsys):
+    from support.agent_tasks_ci import verify_pipeline
+
+    _scripted_archive(monkeypatch)
+    head = "c" * 40
+    monkeypatch.setattr(plan_module, "git_provenance", lambda: (head, hashlib.sha256(b"").hexdigest()))
+    root = tmp_path / "archive"
+    assert cli_main(["pipeline", "smoke", "--archive", str(root), "--batch", "smoke", "--json"]) == 0
+    result = json.loads(capsys.readouterr().out)
+    report = result["events"][-1]
+    summary = verify_pipeline(root, result, "smoke", head)
+    assert summary["report"] == report["id"] and summary["pairs"] == 1
+    assert "spec" not in json.dumps(summary) and str(tmp_path) not in json.dumps(summary)
+    with pytest.raises(ValueError, match="revision"):
+        verify_pipeline(root, result, "smoke", "a" * 40)
+    with pytest.raises(ValueError, match="stage"):
+        verify_pipeline(root, result | {"events": result["events"][1:]}, "smoke", head)
+    for change in ({"grade": "a" * 32}, {"execution_id": "b" * 32}, {"grade_sha256": "c" * 64}, {"id": "../bad"}):
+        altered = result | {"events": [*result["events"][:-1], report | change]}
+        with pytest.raises(ValueError):
+            verify_pipeline(root, altered, "smoke", head)
+    path = root / "reports" / report["id"] / "report.json"
+    path.write_bytes(path.read_bytes() + b" ")
+    with pytest.raises(ValueError, match="digest"):
+        verify_pipeline(root, result, "smoke", head)
+
+
+@pytest.mark.parametrize("damage", ["missing", "reversed", "bool", "negative-control"])
+def test_ci_requires_the_observed_template_contrast_and_confirmed_zero(damage: str):
+    from support.agent_tasks_ci import _compaction
+
+    rows = []
+    observations = []
+    marker = "summary-request.template_markers.active_user_requirements"
+    for index, arm in enumerate(("control", "treatment")):
+        facts = {"sources.compactions": 1, "sources.turn": 3, "summary-request.summary_calls": 1, marker: index}
+        rows.append({"task_id": "compaction-single", "arm": arm, "facts": facts})
+        rows.append({"task_id": "compaction-none", "arm": arm, "facts": {"no-compaction.compactions": 0, "no-summary-call.summary_calls": 0}})
+        for task, count, status in (("compaction-single", 1, "observed"), ("compaction-none", 0, "no_events_confirmed")):
+            observations.append({"task_id": task, "arm": arm, "evidence": "context_compaction.v1", "rep": 1, "expected": count, "records": count, "status": status})
+    report = {"trial_checks": rows, "observations": observations}
+    _compaction(report)
+    if damage == "negative-control":
+        observations[-1]["status"] = "missing"
+    else:
+        rows[2]["facts"][marker] = {"missing": None, "reversed": 0, "bool": True}[damage]
+    with pytest.raises(ValueError, match="compaction"):
+        _compaction(report)
+
+
+def test_ci_rejects_a_completed_grade_without_a_valid_pair(tmp_path: Path, monkeypatch, capsys):
+    from support.agent_tasks_ci import verify_pipeline
+
+    def damaged(spec, task, arm, rep, **kwargs):
+        result = _scored_trial(spec, task, arm, rep, **kwargs)
+        if arm == "treatment":
+            (trial_dir(kwargs["out"], task.id, arm, rep) / "events.jsonl").write_bytes(b"")
+        return result
+
+    _scripted_archive(monkeypatch, damaged)
+    head = "c" * 40
+    monkeypatch.setattr(plan_module, "git_provenance", lambda: (head, hashlib.sha256(b"").hexdigest()))
+    root = tmp_path / "archive"
+    assert cli_main(["pipeline", "smoke", "--archive", str(root), "--batch", "smoke", "--json"]) == 0
+    result = json.loads(capsys.readouterr().out)
+    assert result["events"][-1]["pairs"] == 0
+    with pytest.raises(ValueError, match="coverage"):
+        verify_pipeline(root, result, "smoke", head)
 
 
 def test_a_pipeline_shows_each_stage_once_and_json_stays_one_document(tmp_path: Path, monkeypatch, capsys):

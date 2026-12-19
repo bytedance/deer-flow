@@ -97,6 +97,9 @@ class EvidenceRequests(_Model):
     optional: list[str] = Field(default_factory=list)
 
 
+ReportField = Annotated[str, Field(max_length=128, pattern=r"^[a-z][a-z0-9_]*(\.[a-z][a-z0-9_]*)*$")]
+
+
 class CheckSpec(BaseModel):
     """One check. The kind owns parameters beyond identity, evidence and precondition.
 
@@ -115,6 +118,8 @@ class CheckSpec(BaseModel):
     id: str = Field(min_length=1, pattern=r"^[a-z0-9][a-z0-9_-]*$")
     kind: CheckKind
     requires: list[str] = Field(default_factory=list, exclude_if=lambda v: not v)
+    # Explicitly reviewed scalar observations, addressed within the check's fields.
+    report_fields: list[ReportField] = Field(default_factory=list, exclude_if=lambda v: not v)
     # A missed precondition means this trial cannot answer the question.
     precondition: bool = Field(default=False, strict=True, exclude_if=lambda v: not v)
 

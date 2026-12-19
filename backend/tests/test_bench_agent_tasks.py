@@ -1822,6 +1822,19 @@ def test_the_compaction_example_is_pinned_to_the_installed_templates_and_to_its_
         plan.plan_experiment(spec, [single, none])
 
 
+@pytest.mark.parametrize("markers", [{}, {"active_user_requirements": True}, {"active_user_requirements": -1}])
+def test_summary_receipt_requires_a_measured_marker_count(tmp_path: Path, markers: dict):
+    from scripts.benchmark.agent_tasks.core.checks import validate_task
+
+    root = _copy_of_task(tmp_path, "compaction-single")
+    path = root / "reference" / "evidence.json"
+    data = json.loads(path.read_text(encoding="utf-8"))
+    event = next(e for e in data["run_events.v1"] if "scripted_summary" in e["content"].get("response_metadata", {}))
+    event["content"]["response_metadata"]["scripted_summary"]["markers"] = markers
+    path.write_text(json.dumps(data), encoding="utf-8")
+    assert any("summary-request" in problem and "marker" in problem for problem in validate_task(load_task(root)))
+
+
 def test_an_example_supplies_its_run_journal_in_evidence_json(tmp_path: Path):
     from scripts.benchmark.agent_tasks.core.checks import _events_for_tree, validate_task
 

@@ -62,7 +62,7 @@ from .environment import FrozenEnvironment, validate_binding
 from .evidence import MANIFEST_PATH, OBSERVATIONS_DIR, EvidencePlan, EvidenceReader, TrialIdentity, verify_manifest
 from .materials import FrozenMaterials, PreparedArm, SkillTree
 from .materials.harness import SUBJECT_FILE, Identity, Receipt
-from .spec import Budget, Comparison, ExperimentSpec, TaskSpec, load_task, task_grader_digest, task_input_digest, trial_order
+from .spec import Budget, Comparison, ExperimentSpec, ReportField, TaskSpec, load_task, task_grader_digest, task_input_digest, trial_order
 from .turns import TURN_FILE, TurnPlan, verify_turns
 
 SCHEMA_VERSION = 2
@@ -285,6 +285,8 @@ class CheckResult(BaseModel):
     id: str
     kind: str
     passed: bool
+    # Bind the selection to this grade, even after an override or a task update.
+    report_fields: list[ReportField] = Field(default_factory=list, exclude_if=lambda v: not v)
     # Named observations, so two trials can be compared field by field.
     fields: dict[str, Any] = Field(default_factory=dict)
     detail: str = ""

@@ -418,6 +418,7 @@ def _score_trial(
                 extra_flags = _merge_flags(extra_flags, sorted({flag for flag, _ in gaps}))
                 continue
         result = run_check(check, task=task, user_data=bundle.user_data, events=events, runs=runs, probe_module=compiled_probe, evidence=reader, state=state if "conversation_state.v1" in check.requires else None)
+        result.report_fields = check.report_fields
         if check.precondition and not result.passed and result.error is None:
             result.error = f"scenario not established: {result.detail}"[:512]
             extra_flags = _merge_flags(extra_flags, ["scenario_missed"])

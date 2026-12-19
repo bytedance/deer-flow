@@ -16,6 +16,8 @@ repetitions take part; all other rows are reported under ``unexpected_rows``.
 
 from __future__ import annotations
 
+import json
+import re
 from collections import Counter, defaultdict
 from pathlib import Path
 from typing import Any
@@ -24,6 +26,7 @@ from .bundle import (
     GRADES_FILE,
     REPORT_JSON_FILE,
     REPORT_MD_FILE,
+    TRIAL_FILE,
     ExperimentRecord,
     GradeRecord,
     TrialBundle,
@@ -37,7 +40,7 @@ from .bundle import (
     write_json,
     write_text_atomic,
 )
-from .comparison import pair_reason
+from .comparison import pair_reason, safe_label, setting
 from .config import SCRIPTED_MODEL_USE, model_info
 from .evidence import ManifestEntry, ResolvedEvidence, identity_kind, read_manifest
 from .metrics import valid_cache_read
@@ -719,6 +722,54 @@ def _fmt_delta(value: float | None) -> str:
     return "n/a" if value is None else f"{value:+.2f} pp"
 
 
+def _trial_checks(grades: list[GradeRecord], paired: dict[str, Any]) -> list[dict[str, Any]]:
+    """Publish a numeric projection of the exact grader's selected facts."""
+    excluded = {(row["task_id"], row["rep"]) for row in paired["excluded_pairs"]}
+    rows = []
+    for grade in grades:
+        facts = {}
+        for check in grade.checks:
+            for path in check.report_fields:
+                value: Any = check.fields
+                for key in path.split("."):
+                    value = value.get(key) if isinstance(value, dict) else None
+                facts[f"{safe_label(check.id)}.{path}"] = value if isinstance(value, bool | int | float) else None
+        rows.append(
+            {
+                "task_id": grade.task_id,
+                "arm": grade.arm,
+                "rep": grade.rep,
+                "included": (grade.task_id, grade.rep) not in excluded,
+                "triage": grade.triage,
+                "passed": grade.passed,
+                "failed_checks": [safe_label(c.id) for c in grade.checks if not c.passed],
+                "facts": facts,
+            }
+        )
+    return rows
+
+
+def _append_trial_checks(lines: list[str], report: dict[str, Any]) -> None:
+    paired = report["paired"]
+    total = paired["planned_pairs"]
+    lines.append(f"- **Valid pairs** {paired['pairs']}/{total} · **Complete usage** {paired['cost_pairs']}/{total} · **Excluded** {len(paired['excluded_pairs'])}")
+    if ref := report.get("archive"):
+        root = f"../../runs/{ref['run']}/"
+        grades = f"../../grades/{ref['grade']}/{GRADES_FILE}"
+    else:
+        root, grades = "", GRADES_FILE
+    lines.extend(["", f"## Trial checks · [Grade records]({grades})", "", "| Trial | Arm | Rep | Pair | Verdict | Failed checks | Observed facts |", "| --- | --- | ---: | --- | --- | --- | --- |"])
+    for row in report["trial_checks"]:
+        task, arm, rep = row["task_id"], row["arm"], row["rep"]
+        path = f"{root}trials/{task}/{arm}/{rep}/{TRIAL_FILE}"
+        trial = f"[{task}]({path})" if re.fullmatch(r"[a-z0-9_-]+", task) else safe_label(task)
+        included = "included" if row["included"] else "excluded"
+        verdict = row["triage"] if row["passed"] is None else ("pass" if row["passed"] else "fail")
+        failed = ", ".join(row["failed_checks"]) or "—"
+        facts = " · ".join(f"`{key}={json.dumps(value) if value is not None else 'n/a'}`" for key, value in row["facts"].items()) or "—"
+        lines.append(f"| {trial} | {arm} | {rep} | {included} | {verdict} | {failed} | {facts} |")
+
+
 def render_markdown(report: dict[str, Any]) -> str:
     """Render ``report`` into readable Markdown tables."""
     exp = report["experiment"]
@@ -731,7 +782,18 @@ def render_markdown(report: dict[str, Any]) -> str:
     lever = exp.get("declared_lever") or "(not specified)"
     lines.append(f"# Agent Task Eval Report: {name}")
     lines.append("")
-    lines.append(f"- **Declared lever**: `{lever}`")
+    lines.append(f"- **Declared lever**: `{safe_label(lever) if exp.get('declared_lever') else lever}`")
+    if exp.get("git_head"):
+        lines.append(f"- **Checkout** `{safe_label(exp['git_head'])}`")
+    if exp.get("spec"):
+        try:
+            description = setting(ExperimentSpec.model_validate(exp["spec"]))
+        except (TypeError, ValueError):
+            description = None
+        if description:
+            lines.append(f"- **Setting** `{description}`")
+    if paths := exp.get("descriptor_diff"):
+        lines.append("- **Assembly changes** " + ", ".join(f"`{safe_label(path)}`" for path in paths))
     environment = exp.get("environment")
     if environment:
         lines.append(f"- **Agent environment** `{environment['profile']}` (`{environment['provider']}`)")
@@ -756,6 +818,8 @@ def render_markdown(report: dict[str, Any]) -> str:
             lines.append(f"- **{label} revisions** " + ", ".join(revisions))
     lines.append(f"- **Planned repetitions**: {exp.get('trials', 'n/a')}")
     lines.append(f"- **Tasks**: {len(tasks)}")
+    if "trial_checks" in report:
+        _append_trial_checks(lines, report)
     lines.append("")
 
     lines.append("## Trial Inventory (Accepted Rows, Unpaired)")
@@ -1024,6 +1088,8 @@ def build_report(out: Path, *, progress: ProgressCallback | None = None, grade_d
         "unexpected_rows": unexpected_rows,
         "caveats": caveats,
     }
+    if experiment_record:
+        report["trial_checks"] = _trial_checks(grades, paired)
     if experiment_record and experiment_record.evidence_plan:
         plan = experiment_record.evidence_plan
         rows = []

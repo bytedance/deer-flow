@@ -53,7 +53,7 @@ config:
   summarization: {enabled: false}
 budget: {wall_seconds: 300, max_tokens: 150000}
 checks:
-  - {id: scenario, precondition: true, kind: python, fn: "probe:scenario", requires: [model_requests.v1, conversation_state.v1]}
+  - {id: scenario, report_fields: [target, delta], precondition: true, kind: python, fn: "probe:scenario", requires: [model_requests.v1, conversation_state.v1]}
   - {id: current-kept, kind: python, fn: "probe:current_kept", requires: [model_requests.v1, conversation_state.v1]}
-  - {id: history, kind: python, fn: "probe:history", params: {expect: trimmed}, requires: [model_requests.v1, conversation_state.v1]}
+  - {id: history, report_fields: [history], kind: python, fn: "probe:history", params: {expect: trimmed}, requires: [model_requests.v1, conversation_state.v1]}
   - {id: state-intact, kind: python, fn: "probe:state_intact", requires: [model_requests.v1, conversation_state.v1]}

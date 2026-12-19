@@ -135,7 +135,7 @@ def system_stable(ctx: Any) -> dict[str, Any]:
     passed = len(calls) >= 2 and complete and len(set(digests)) == 1
     return {
         "passed": passed,
-        "fields": {"logical_calls": calls, "system_sha256": [digest[:12] if digest else None for digest in digests], "system_blocks": blocks, "contracts": contracts, "changed": changed},
+        "fields": {"distinct_prompts": len(set(digests)), "logical_calls": calls, "system_sha256": [digest[:12] if digest else None for digest in digests], "system_blocks": blocks, "contracts": contracts, "changed": changed},
         "detail": "" if passed else ("the system prompt changed within the turn" if complete else "a request lacks a system prompt or a contract, so stability is not shown"),
     }
 

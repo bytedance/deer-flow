@@ -315,9 +315,10 @@ The scripted model writes a receipt on the summarizer's response in the run
 journal. It counts the markers that the task's script names, in the
 instructions before the conversation. `## ACTIVE USER REQUIREMENTS` counts 0
 in the control arm and 1 in the treatment arm. The count is the reported
-field `template_markers`. No check judges it, because a check cannot know its
-arm, so both arms pass. Each arm's assembly also records its
-`summary_prompt_hash`.
+field `template_markers.active_user_requirements`. A missing or malformed
+count invalidates the trial. The task checks the receipt without knowing its
+arm. The CI policy verifies the expected contrast in the report. Each arm's
+assembly also records its `summary_prompt_hash`.
 
 Whether the threshold fires does not depend on the arm. A trial with another
 number of compactions than its task is built for missed the scenario. Every
@@ -414,6 +415,64 @@ expected count.
 - The seal and the manifest are digests without a signature. They detect an
   accident and an inconsistent edit. They do not detect an editor who rewrites
   the journal, the state, the records, the manifest and the seal together.
+
+## Read a result and use it in CI
+
+Start with the exact `reports/<report-id>/report.md`. The first table links
+each accepted grade to its own trial, indicates whether the pair counts,
+and lists failed checks and selected observations. It also links the exact
+grade version. Read the exclusions before interpreting the paired rates.
+For a configuration change, scalar numbers, booleans and null are shown.
+Strings and objects are hidden. The assembly paths show what changed during
+setup. They cannot tell you whether the target behavior ran.
+
+A task author can opt in to reporting numeric or boolean observations.
+For example, the `summary-request` check declares
+`report_fields: [summary_calls, template_markers.active_user_requirements]`.
+Each path starts at that check's `fields`. Grade freezes the selection with
+the check result. Report uses `trial_checks[].facts` with keys such as
+`summary-request.template_markers.active_user_requirements`. Missing or
+non-numeric, non-boolean values appear as null (`n/a`). Review the field
+names and values for sensitive data before including them. Earlier grades
+without a selection still produce a report.
+
+The [benchmark workflow](../../.github/workflows/backend-benchmark-tests.yml)
+runs a separate no-provider job on non-draft PRs and pushes matching its
+branches and paths. These include the benchmark, test infrastructure and
+five middleware files exercised here. Use **Run workflow** for other paths.
+Run the same job locally from a clean checkout in `backend/` after installing
+the development dependencies.
+
+```sh
+CI_ARCHIVE=$(mktemp -d)
+PYTHONPATH=.:tests uv run --no-sync python -m support.agent_tasks_ci --archive "$CI_ARCHIVE" --expected-head "$(git rev-parse HEAD)"
+```
+
+The [repository policy](../tests/support/agent_tasks_ci.py) calls the real
+`pipeline --batch smoke --json` twice. It expects one fully scored delivery
+pair and two compaction pairs, complete usage, all scripted outcomes passing,
+a confirmed zero in the negative control and template counts of 0 and 1.
+Each command's exit code describes stage completion. A successful Grade
+can still leave zero valid pairs. The policy exits nonzero on incomplete
+coverage, an unexpected revision, local changes, mismatched digests, missing
+observations or unexpected outcomes. Those expectations belong to these two
+examples. A source regression with a deliberately failing control needs its
+own policy.
+
+For a custom job, keep the JSON document from this invocation. Read the
+`report` event's `id`, check the run, execution, evidence, grade and report
+identities, and verify the tested commit against the checkout SHA. Use
+`archive.run` for the directory under `runs/`. The independent
+`execution_id` identifies the evidence. The archive index can select a
+later regrade. Inspect `paired.planned_pairs`, `pairs`, `cost_pairs`,
+`excluded_pairs`, the per-task results and any required facts before applying
+your threshold. With no valid pairs the delta is null.
+
+The job publishes only a short JSON summary. Keep the archive, raw reports,
+grades, prompts, stdout from live tools, logs and local paths private.
+Use a read-only checkout token without persisted credentials and a separate
+trusted job for any opt-in paid execution. Candidate code and Python checks
+execute on the runner.
 
 ## Versioned execution batches
 

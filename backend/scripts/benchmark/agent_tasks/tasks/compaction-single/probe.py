@@ -134,6 +134,9 @@ def summary_request(ctx: Any) -> dict[str, Any]:
     receipt = ((content.get("response_metadata") or {}).get("scripted_summary") if isinstance(content, dict) else None) or {}
     if not isinstance(receipt, dict) or not isinstance(receipt.get("output_sha256"), str) or not isinstance(receipt.get("markers"), dict):
         raise RuntimeError("the summarizer call carries no scripted receipt; the trial did not run on the scripted model with a scripted summary")
+    count = receipt["markers"].get("active_user_requirements")
+    if type(count) is not int or count < 0:
+        raise RuntimeError("the scripted receipt has no valid template marker count")
     fields |= {"receipt_names_output": receipt["output_sha256"] == record.facts["output_content_hash"], "template_markers": dict(receipt["markers"]), "summary_input_sha256": receipt.get("input_sha256")}
     if not fields["receipt_names_output"]:
         return {"passed": False, "fields": fields, "detail": "the summarizer call's receipt names another output than the compaction"}

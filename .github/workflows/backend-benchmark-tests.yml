@@ -3,16 +3,22 @@ name: Backend Benchmark Tests
 # Offline benchmark script suites (`backend/tests/test_bench_*.py`) carry the
 # `benchmark` marker. Core backend shards exclude them so benchmark harness
 # tests do not inflate unrelated PRs; this workflow runs them whenever benchmark
-# scripts, benchmark tests, or shared test infrastructure change.
+# scripts, tests, or the middleware exercised by the public checks change.
 #
 # `test_benchmark_ci.py` keeps the marker registration, Makefile targets, and
 # trigger paths in sync.
 
 on:
+  workflow_dispatch:
   pull_request:
     types: [opened, synchronize, reopened, ready_for_review]
     paths:
       - 'backend/scripts/benchmark/**'
+      - 'backend/packages/harness/deerflow/agents/middlewares/context_window.py'
+      - 'backend/packages/harness/deerflow/agents/middlewares/durable_context_middleware.py'
+      - 'backend/packages/harness/deerflow/agents/middlewares/dynamic_context_middleware.py'
+      - 'backend/packages/harness/deerflow/agents/middlewares/summarization_middleware.py'
+      - 'backend/packages/harness/deerflow/agents/middlewares/tool_error_handling_middleware.py'
       - 'backend/tests/conftest.py'
       - 'backend/tests/support/**'
       - 'backend/tests/test_bench_*.py'
@@ -25,6 +31,11 @@ on:
     branches: [main, "*-dev"]
     paths:
       - 'backend/scripts/benchmark/**'
+      - 'backend/packages/harness/deerflow/agents/middlewares/context_window.py'
+      - 'backend/packages/harness/deerflow/agents/middlewares/durable_context_middleware.py'
+      - 'backend/packages/harness/deerflow/agents/middlewares/dynamic_context_middleware.py'
+      - 'backend/packages/harness/deerflow/agents/middlewares/summarization_middleware.py'
+      - 'backend/packages/harness/deerflow/agents/middlewares/tool_error_handling_middleware.py'
       - 'backend/tests/conftest.py'
       - 'backend/tests/support/**'
       - 'backend/tests/test_bench_*.py'
@@ -42,6 +53,39 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  agent-task-smoke:
+    if: github.event_name != 'pull_request' || github.event.pull_request.draft == false
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - uses: astral-sh/setup-uv@v7
+        with:
+          version: "0.11.1"
+      - name: Install backend dependencies
+        working-directory: backend
+        run: uv sync --locked --group dev
+      - name: Verify scripted A/B coverage and compaction evidence
+        working-directory: backend
+        env:
+          PYTHONPATH: .:tests
+        run: |
+          set -euo pipefail
+          root=$(mktemp -d)
+          uv run --no-sync python -m support.agent_tasks_ci --archive "$root" --expected-head "$GITHUB_SHA" > "$root/summary.json"
+          cat "$root/summary.json"
+          {
+            echo '### Agent Tasks · scripted checks'
+            echo '```json'
+            cat "$root/summary.json"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
   backend-benchmark-tests:
     if: github.event_name != 'pull_request' || github.event.pull_request.draft == false
     runs-on: ubuntu-latest
@@ -67,6 +111,8 @@ jobs:
 
     steps:
       - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
 
       - uses: actions/setup-python@v6
         with:

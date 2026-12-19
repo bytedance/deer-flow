@@ -396,7 +396,7 @@ class Archive:
         target = self.root / "reports" / event["id"]
         target.mkdir()
         event["report_code"] = plan._sha256_json(tree(ROOT / "core"))
-        reference = {"report": event["id"], "grade": grade_id, "grade_sha256": graded["sha256"], "execution_id": event["execution_id"], "evidence_sha256": digest, "batch": event["batch"]}
+        reference = {"run": directory.name, "report": event["id"], "grade": grade_id, "grade_sha256": graded["sha256"], "execution_id": event["execution_id"], "evidence_sha256": digest, "batch": event["batch"]}
         result = report.build_report(directory, grade_dir=source, destination=target, archive_ref=reference, progress=self.progress)
         _require_same(directory, digest)
         _require_same(source, graded["sha256"])

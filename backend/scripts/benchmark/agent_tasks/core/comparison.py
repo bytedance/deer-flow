@@ -2,11 +2,45 @@
 
 from __future__ import annotations
 
+import json
+import re
 from typing import Any
 
 from .materials import FrozenMaterials
 from .spec import Comparison, ComparisonPolicy, ExperimentSpec, trial_order
 from .spec import PlanRefused as PlanRefused
+
+
+def safe_label(value: str) -> str:
+    """Identifiers only. A stringified mapping or a reference is not a display name."""
+    return value if re.fullmatch(r"[\w./:+-]{1,160}", value) else "(hidden)"
+
+
+def setting(spec: ExperimentSpec) -> str:
+    """Show only the declared setting. Child keys can be arbitrary header names."""
+    if spec.intervention:
+        label, control, treatment = spec.intervention.labels()
+        return f"{label}   control={safe_label(control)}  treatment={safe_label(treatment)}"
+
+    from .interventions.config.rules import changed_paths, format_path
+
+    paths = changed_paths(spec)
+    if not paths:
+        return "unknown"
+    section = paths[0][0]
+    keys = tuple(spec.declared_lever.removeprefix("context.").split("."))
+    name = safe_label(format_path(keys, "context" if section == "context" else ""))
+    values = []
+    for arm in ("control", "treatment"):
+        value = getattr(spec.arms[arm], section)
+        for key in keys:
+            if not isinstance(value, dict) or key not in value:
+                values.append("inherited")
+                break
+            value = value[key]
+        else:
+            values.append(json.dumps(value) if isinstance(value, bool | float | int) or value is None else "(hidden)")
+    return f"{name}   control={values[0]}  treatment={values[1]}"
 
 
 def describe_comparison(spec: ExperimentSpec, tasks: list[str], differences: list[str]) -> Comparison:

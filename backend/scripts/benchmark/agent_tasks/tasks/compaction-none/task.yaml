@@ -12,6 +12,6 @@ config:
   summarization: {enabled: true, trigger: {type: messages, value: 100}, keep: {type: messages, value: 1}}
 budget: {wall_seconds: 300, max_tokens: 150000}
 checks:
-  - {id: no-compaction, kind: python, fn: "probe:no_compaction", requires: [context_compaction.v1, conversation_state.v1, run_events.v1]}
+  - {id: no-compaction, report_fields: [compactions], kind: python, fn: "probe:no_compaction", requires: [context_compaction.v1, conversation_state.v1, run_events.v1]}
   - {id: history-intact, kind: python, fn: "probe:history_intact", requires: [context_compaction.v1, conversation_state.v1, run_events.v1]}
-  - {id: no-summary-call, kind: python, fn: "probe:no_summary_call", requires: [context_compaction.v1, conversation_state.v1, run_events.v1]}
+  - {id: no-summary-call, report_fields: [summary_calls], kind: python, fn: "probe:no_summary_call", requires: [context_compaction.v1, conversation_state.v1, run_events.v1]}

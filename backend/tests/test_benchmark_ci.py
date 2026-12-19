@@ -72,6 +72,21 @@ def test_the_job_runs_the_benchmark_target_in_the_backend() -> None:
     assert step["working-directory"] == "backend"
 
 
+def test_agent_task_job_uses_the_tested_checkout_and_publishes_only_a_summary():
+    workflow = _workflow()
+    assert "workflow_dispatch" in workflow["on"]
+    for event in ("push", "pull_request"):
+        paths = workflow["on"][event]["paths"]
+        assert "backend/packages/harness/deerflow/agents/middlewares/summarization_middleware.py" in paths
+    job = workflow["jobs"]["agent-task-smoke"]
+    checkout = next(step for step in job["steps"] if step.get("uses", "").startswith("actions/checkout@"))
+    assert checkout["with"]["persist-credentials"] == "false"
+    smoke = next(step for step in job["steps"] if "support.agent_tasks_ci" in step.get("run", ""))
+    assert smoke["working-directory"] == "backend" and '--expected-head "$GITHUB_SHA"' in smoke["run"]
+    assert "GITHUB_STEP_SUMMARY" in smoke["run"]
+    assert not any("upload-artifact" in step.get("uses", "") or "--live" in step.get("run", "") for step in job["steps"])
+
+
 def test_core_and_benchmark_selections_stay_complementary(ci_pytest_markers: dict[str, str]) -> None:
     assert ci_pytest_markers["test-shard"] == "not live and not bundled_extension and not benchmark"
     assert ci_pytest_markers["test-benchmark"] == "benchmark and not live"

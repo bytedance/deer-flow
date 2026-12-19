@@ -12,7 +12,7 @@ config:
   summarization: {enabled: true, trigger: {type: messages, value: 5}, keep: {type: messages, value: 1}}
 budget: {wall_seconds: 300, max_tokens: 150000}
 checks:
-  - {id: sources, kind: python, fn: "probe:sources", requires: [context_compaction.v1, conversation_state.v1, run_events.v1]}
+  - {id: sources, report_fields: [compactions, turn], kind: python, fn: "probe:sources", requires: [context_compaction.v1, conversation_state.v1, run_events.v1]}
   - {id: summary-committed, kind: python, fn: "probe:summary_committed", requires: [context_compaction.v1, conversation_state.v1, run_events.v1]}
   - {id: current-kept, kind: python, fn: "probe:current_kept", requires: [context_compaction.v1, conversation_state.v1, run_events.v1]}
-  - {id: summary-request, kind: python, fn: "probe:summary_request", requires: [context_compaction.v1, conversation_state.v1, run_events.v1]}
+  - {id: summary-request, report_fields: [summary_calls, template_markers.active_user_requirements], kind: python, fn: "probe:summary_request", requires: [context_compaction.v1, conversation_state.v1, run_events.v1]}
