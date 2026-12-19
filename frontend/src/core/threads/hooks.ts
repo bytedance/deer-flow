@@ -151,6 +151,7 @@ export type ThreadStreamOptions = {
   restInterrupts?: unknown;
   restInterruptsLoading?: boolean;
   restInterruptsError?: boolean;
+  restInterruptsUpdatedAt?: number;
 };
 
 type SendMessageOptions = {
@@ -2172,47 +2173,116 @@ function combineAbortSignals(
   return controller.signal;
 }
 
+let threadInterruptSeq = 0;
+const restInterruptSeqByClient = new WeakMap<
+  QueryClient,
+  Map<string, number>
+>();
+
+function nextThreadInterruptSeq(): number {
+  threadInterruptSeq += 1;
+  return threadInterruptSeq;
+}
+
+function restInterruptSeqKey(threadId: string, isMock: boolean): string {
+  return `${isMock ? "mock" : "live"}:${threadId}`;
+}
+
+function recordRestInterruptSeq(
+  queryClient: QueryClient,
+  threadId: string,
+  isMock: boolean,
+  seq: number,
+): void {
+  let byThread = restInterruptSeqByClient.get(queryClient);
+  if (!byThread) {
+    byThread = new Map();
+    restInterruptSeqByClient.set(queryClient, byThread);
+  }
+  const key = restInterruptSeqKey(threadId, isMock);
+  const previous = byThread.get(key) ?? 0;
+  if (seq > previous) {
+    byThread.set(key, seq);
+  }
+}
+
+function getRestInterruptSeq(
+  queryClient: QueryClient,
+  threadId: string | null | undefined,
+  isMock: boolean,
+): number {
+  if (!threadId) return 0;
+  return (
+    restInterruptSeqByClient
+      .get(queryClient)
+      ?.get(restInterruptSeqKey(threadId, isMock)) ?? 0
+  );
+}
+
 function withUnmountAbortClient<T extends ReturnType<typeof getAPIClient>>(
   baseClient: T,
   getUnmountSignal: () => AbortSignal | undefined,
+  onHistoryFetched?: (threadId: string, seq: number) => void,
 ): T {
   const runs = baseClient?.runs;
-  if (
-    !runs ||
-    (typeof runs.joinStream !== "function" && typeof runs.stream !== "function")
-  ) {
+  const threads = baseClient?.threads;
+  const wrapRuns =
+    !!runs &&
+    (typeof runs.joinStream === "function" ||
+      typeof runs.stream === "function");
+  const wrapHistory =
+    !!threads && typeof threads.getHistory === "function" && !!onHistoryFetched;
+  if (!wrapRuns && !wrapHistory) {
     return baseClient;
   }
-  const wrappedRuns = Object.create(runs) as typeof runs;
-  if (typeof runs.joinStream === "function") {
-    wrappedRuns.joinStream = ((
-      threadId: Parameters<typeof runs.joinStream>[0],
-      runId: Parameters<typeof runs.joinStream>[1],
-      options?: Parameters<typeof runs.joinStream>[2],
-    ) => {
-      const nextOptions =
-        options instanceof AbortSignal
-          ? { signal: combineAbortSignals(options, getUnmountSignal()) }
-          : {
-              ...options,
-              signal: combineAbortSignals(options?.signal, getUnmountSignal()),
-            };
-      return runs.joinStream(threadId, runId, nextOptions);
-    }) as typeof runs.joinStream;
-  }
-  if (typeof runs.stream === "function") {
-    wrappedRuns.stream = ((
-      threadId: Parameters<typeof runs.stream>[0],
-      assistantId: Parameters<typeof runs.stream>[1],
-      payload?: Parameters<typeof runs.stream>[2],
-    ) =>
-      runs.stream(threadId, assistantId, {
-        ...payload,
-        signal: combineAbortSignals(payload?.signal, getUnmountSignal()),
-      })) as typeof runs.stream;
-  }
   const wrappedClient = Object.create(baseClient) as T;
-  wrappedClient.runs = wrappedRuns;
+  if (wrapRuns) {
+    const wrappedRuns = Object.create(runs) as typeof runs;
+    if (typeof runs.joinStream === "function") {
+      wrappedRuns.joinStream = ((
+        threadId: Parameters<typeof runs.joinStream>[0],
+        runId: Parameters<typeof runs.joinStream>[1],
+        options?: Parameters<typeof runs.joinStream>[2],
+      ) => {
+        const nextOptions =
+          options instanceof AbortSignal
+            ? { signal: combineAbortSignals(options, getUnmountSignal()) }
+            : {
+                ...options,
+                signal: combineAbortSignals(
+                  options?.signal,
+                  getUnmountSignal(),
+                ),
+              };
+        return runs.joinStream(threadId, runId, nextOptions);
+      }) as typeof runs.joinStream;
+    }
+    if (typeof runs.stream === "function") {
+      wrappedRuns.stream = ((
+        threadId: Parameters<typeof runs.stream>[0],
+        assistantId: Parameters<typeof runs.stream>[1],
+        payload?: Parameters<typeof runs.stream>[2],
+      ) =>
+        runs.stream(threadId, assistantId, {
+          ...payload,
+          signal: combineAbortSignals(payload?.signal, getUnmountSignal()),
+        })) as typeof runs.stream;
+    }
+    wrappedClient.runs = wrappedRuns;
+  }
+  if (wrapHistory) {
+    const wrappedThreads = Object.create(threads) as typeof threads;
+    wrappedThreads.getHistory = (async (
+      historyThreadId: Parameters<typeof threads.getHistory>[0],
+      options?: Parameters<typeof threads.getHistory>[1],
+    ) => {
+      const seq = nextThreadInterruptSeq();
+      const result = await threads.getHistory(historyThreadId, options);
+      onHistoryFetched(historyThreadId, seq);
+      return result;
+    }) as typeof threads.getHistory;
+    wrappedClient.threads = wrappedThreads;
+  }
   return wrappedClient;
 }
 
@@ -2229,6 +2299,7 @@ export function useThreadStream({
   restInterrupts,
   restInterruptsLoading = false,
   restInterruptsError = false,
+  restInterruptsUpdatedAt,
 }: ThreadStreamOptions) {
   const { t, locale } = useI18n();
   const currentViewThreadId = displayThreadId ?? threadId ?? null;
@@ -2490,10 +2561,51 @@ export function useThreadStream({
       }
     };
   }, []);
+  const liveInterruptSnapshotSeqRef = useRef<{
+    threadId: string | null;
+    seq: number;
+  }>({ threadId: onStreamThreadId ?? null, seq: 0 });
+  if (
+    liveInterruptSnapshotSeqRef.current.threadId !== (onStreamThreadId ?? null)
+  ) {
+    liveInterruptSnapshotSeqRef.current = {
+      threadId: onStreamThreadId ?? null,
+      seq: 0,
+    };
+  }
+  const recordLiveInterruptSeq = useCallback(
+    (targetThreadId: string, seq: number) => {
+      if (liveInterruptSnapshotSeqRef.current.threadId === targetThreadId) {
+        liveInterruptSnapshotSeqRef.current.seq = Math.max(
+          liveInterruptSnapshotSeqRef.current.seq,
+          seq,
+        );
+      } else {
+        liveInterruptSnapshotSeqRef.current = {
+          threadId: targetThreadId,
+          seq,
+        };
+      }
+    },
+    [],
+  );
   const baseClient = getAPIClient(isMock);
   const streamClient = useMemo(
     () =>
-      withUnmountAbortClient(baseClient, () => unmountAbortRef.current?.signal),
+      withUnmountAbortClient(
+        baseClient,
+        () => unmountAbortRef.current?.signal,
+        (historyThreadId, seq) => {
+          if (
+            liveInterruptSnapshotSeqRef.current.threadId === historyThreadId
+          ) {
+            liveInterruptSnapshotSeqRef.current.seq = Math.max(
+              liveInterruptSnapshotSeqRef.current.seq,
+              seq,
+            );
+          }
+        },
+      ),
     [baseClient],
   );
 
@@ -2511,6 +2623,7 @@ export function useThreadStream({
     // Keep explicit: SDK types claim @default true, but runtime uses throttle ?? false.
     throttle: true,
     onCreated(meta) {
+      recordLiveInterruptSeq(meta.thread_id, nextThreadInterruptSeq());
       const pendingApproval = pendingApprovalSubmissionRef.current;
       const timedOutApproval = timedOutApprovalSubmissionRef.current;
       const acceptedRequestId =
@@ -2565,6 +2678,10 @@ export function useThreadStream({
       }
     },
     onUpdateEvent(data, { mutate }) {
+      const eventThreadId = threadIdRef.current;
+      if (eventThreadId) {
+        recordLiveInterruptSeq(eventThreadId, nextThreadInterruptSeq());
+      }
       if (hasRenderedThreadStateUpdate(data)) {
         mutate((previous) => reduceThreadStateUpdates(previous, data) ?? {});
       }
@@ -2742,6 +2859,10 @@ export function useThreadStream({
           .map(messageIdentity)
           .filter((id): id is string => Boolean(id)),
       );
+      const finishedThreadId = threadIdRef.current;
+      if (finishedThreadId) {
+        recordLiveInterruptSeq(finishedThreadId, nextThreadInterruptSeq());
+      }
       invalidateStoppedThreadCaches(queryClient, threadIdRef.current, isMock);
     },
   });
@@ -4084,10 +4205,30 @@ export function useThreadStream({
         : new Set<string>(),
     [answeredApprovalState, currentViewThreadId],
   );
+  // useStream caches its own /history checkpoint snapshot and only refreshes it
+  // after its own submit/joinStream completes. When an approval is resolved via
+  // REST (such as a background worker /resume) and finishes without an SSE run
+  // on this client, a strictly newer settled REST metadata snapshot supersedes
+  // useStream's stale interrupt and paused-node marker.
+  const restInterruptsSeq = getRestInterruptSeq(
+    queryClient,
+    onStreamThreadId,
+    Boolean(isMock),
+  );
+  const restInterruptsSupersedesLive =
+    !thread.isLoading &&
+    !restInterruptsLoading &&
+    !restInterruptsError &&
+    restInterrupts !== undefined &&
+    (restInterruptsUpdatedAt === undefined || restInterruptsUpdatedAt > 0) &&
+    restInterruptsSeq > 0 &&
+    restInterruptsSeq > liveInterruptSnapshotSeqRef.current.seq;
   const approvalState = useMemo(
     () =>
       deriveHitlApprovalState({
-        liveInterrupt: thread.interrupt,
+        liveInterrupt: restInterruptsSupersedesLive
+          ? undefined
+          : thread.interrupt,
         restInterrupts,
         restInterruptsError,
         pendingApprovalRun: (runsQuery.data ?? []).some(
@@ -4099,7 +4240,9 @@ export function useThreadStream({
         ),
         historyLoading:
           isHistoryLoading || restInterruptsLoading || thread.isThreadLoading,
-        next: thread.history?.[0]?.next ?? [],
+        next: restInterruptsSupersedesLive
+          ? []
+          : (thread.history?.[0]?.next ?? []),
         answeredRequestIds: answeredApprovalRequestIds,
       }),
     [
@@ -4108,6 +4251,7 @@ export function useThreadStream({
       restInterrupts,
       restInterruptsError,
       restInterruptsLoading,
+      restInterruptsSupersedesLive,
       runsQuery.data,
       thread.history,
       thread.interrupt,
@@ -4596,14 +4740,17 @@ export function useThreadMetadata(
   }: { enabled?: boolean; isMock?: boolean } = {},
 ) {
   const apiClient = getAPIClient(isMock);
+  const queryClient = useQueryClient();
   return useQuery<AgentThread | null>({
     queryKey: ["thread", "metadata", threadId, isMock],
     queryFn: async () => {
       if (!threadId) {
         return null;
       }
+      const requestSeq = nextThreadInterruptSeq();
       try {
         const response = await apiClient.threads.get(threadId);
+        recordRestInterruptSeq(queryClient, threadId, isMock, requestSeq);
         return response as AgentThread;
       } catch (error) {
         if (isThreadMissingError(error)) {
