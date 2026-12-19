@@ -9,6 +9,10 @@ import pytest
 from langchain_core.messages import HumanMessage, ToolMessage
 
 from deerflow.agents.middlewares.model_length_finish_reason_middleware import ModelLengthFinishReasonMiddleware
+from deerflow.config.app_config import AppConfig
+from deerflow.config.model_config import ModelConfig
+from deerflow.config.sandbox_config import SandboxConfig
+from deerflow.models.factory import create_chat_model
 from deerflow.models.openai_response import GuardedChatOpenAI
 from deerflow.models.patched_deepseek import PatchedChatDeepSeek
 from deerflow.models.response_errors import STREAM_TRUNCATED_METADATA_KEY, EmptyModelResponseError
@@ -200,6 +204,57 @@ def _responses_stream(*, cut: bool, response_id: str = "resp_1") -> bytes:
     for sequence_number, event in enumerate(events):
         event["sequence_number"] = sequence_number
     return "".join(f"data: {json.dumps(event)}\n\n" for event in events).encode()
+
+
+@pytest.mark.parametrize("use", ["langchain_openai:ChatOpenAI", "langchain_openai.chat_models:ChatOpenAI", "langchain_openai.chat_models.base:ChatOpenAI"])
+@pytest.mark.parametrize("responses", [False, True], ids=["chat", "responses"])
+@pytest.mark.parametrize("direct", [False, True], ids=["bound-tool", "request-dict"])
+@pytest.mark.asyncio
+async def test_str_replace_omits_only_root_oneof_on_openai_wire(use, responses, direct):
+    from langchain_core.utils.function_calling import convert_to_openai_tool
+
+    from deerflow.sandbox.tools import str_replace_tool
+
+    tool = convert_to_openai_tool(str_replace_tool)
+    original = json.loads(json.dumps(tool))
+    expected = original["function"]["parameters"]
+    assert "oneOf" in expected
+    other = {"type": "function", "function": {**original["function"], "name": "custom_edit"}}
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        first, second = json.loads(request.content)["tools"]
+        edit, custom = (first, second) if responses else (first["function"], second["function"])
+        if "oneOf" in edit["parameters"]:
+            return httpx.Response(400, json={"error": {"message": "Invalid schema for function 'str_replace'", "code": "invalid_function_parameters"}})
+        assert edit["name"] == "str_replace"
+        assert edit["parameters"] == {k: v for k, v in expected.items() if k != "oneOf"}
+        assert custom["parameters"] == expected
+        body = _responses_stream(cut=False) if responses else _tool_stream("full")
+        return httpx.Response(200, headers={"content-type": "text/event-stream"}, content=body)
+
+    transport = httpx.MockTransport(handle)
+    with httpx.Client(transport=transport, trust_env=False) as sync_client:
+        async with httpx.AsyncClient(transport=transport, trust_env=False) as async_client:
+            model = create_chat_model(
+                app_config=AppConfig(
+                    models=[ModelConfig(name="test-model", model="test-model", use=use)],
+                    sandbox=SandboxConfig(use="deerflow.sandbox.local:LocalSandboxProvider"),
+                ),
+                attach_tracing=False,
+                api_key="sk-test",
+                base_url="https://provider.invalid/v1",
+                max_retries=0,
+                streaming=True,
+                use_responses_api=responses,
+                http_client=sync_client,
+                http_async_client=async_client,
+            )
+            if direct:
+                await model.ainvoke("Hello", tools=[tool, other])
+            else:
+                model.bind_tools([str_replace_tool, other]).invoke("Hello")
+    assert tool == original
+    assert convert_to_openai_tool(str_replace_tool) == original
 
 
 def _invoke_responses(body: bytes, *, use_async: bool = False):

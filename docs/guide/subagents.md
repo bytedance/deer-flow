@@ -180,6 +180,20 @@ Saving a model switch waits until the selected model is available; unrelated
 edits remain saveable without the catalog. Incompatible saved reasoning values
 are shown explicitly so they can be replaced with Inherit or a supported value.
 
+Regular and custom Agent chats first use the model you chose for the
+conversation if it is still available. Next they try your saved account model
+(or your saved browser choice when authentication is disabled). If neither
+is available, a regular chat uses the first available model. A custom Agent
+chat waits for the Agent's configuration and uses its model if available,
+then falls back to the first available model. Automatic choices do not change
+your saved preference or carry over when you switch chats.
+
+In a custom Agent chat, the composer waits for the model catalog before
+starting a run. If the catalog is empty or fails to load, the composer keeps
+your draft and waits for a model before sending a message or starting a new
+goal. In an existing chat you can still use `/goal`, `/goal clear` and
+`/context compact` without attachments.
+
 In web chats, an Agent's thinking and effort settings take precedence over the
 mode preset. A dispatch-only Agent can turn thinking off and still delegate in
 Ultra. If you switch to a model that requires thinking, it runs with thinking

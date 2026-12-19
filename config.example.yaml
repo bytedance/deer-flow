@@ -1805,7 +1805,7 @@ projects:
 #
 # Detectors are loaded by class path via reflection (same pattern as
 # guardrails / models / tools). The built-in set covers OpenAI-compatible
-# content_filter, Anthropic refusal, and Gemini SAFETY/BLOCKLIST/
+# content_filter, Anthropic and Codex refusal, and Gemini SAFETY/BLOCKLIST/
 # PROHIBITED_CONTENT/SPII/RECITATION.
 
 safety_finish_reason:
@@ -1821,6 +1821,7 @@ safety_finish_reason:
   #     config:
   #       finish_reasons: ["content_filter", "sensitive", "risk_control"]
   #   - use: deerflow.agents.middlewares.safety_termination_detectors:AnthropicRefusalDetector
+  #   - use: deerflow.agents.middlewares.safety_termination_detectors:CodexRefusalDetector
   #   - use: deerflow.agents.middlewares.safety_termination_detectors:GeminiSafetyDetector
   #
   # Example — add a custom detector for an in-house provider:
@@ -1846,6 +1847,7 @@ uploads:
   # Automatic Office/PDF conversion runs on the backend host before sandbox
   # isolation applies. Keep this disabled unless uploads come from a fully
   # trusted source and you intentionally accept host-side parser risk.
+  # It also gates converters that extensions register for further formats.
   auto_convert_documents: false
   # Controls which PDF-to-Markdown converter is used whenever PDF conversion
   # runs. Automatic upload conversion is gated separately by

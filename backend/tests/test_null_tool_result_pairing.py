@@ -261,3 +261,25 @@ def test_explicit_sentinel_reservation_respects_the_tool_name(spelling, null_res
     assert explicit_id == spelling
     assert [(message.tool_call_id, message.content) for message in patched[1:]] == [(null_id, "NOTE"), (explicit_id, "CALENDAR")]
     assert all(message.status != "error" for message in patched[1:])
+
+
+@pytest.mark.parametrize("explicit_first", [True, False])
+def test_explicit_sentinel_result_is_excluded_from_unnamed_slots(explicit_first):
+    """The two ID-less results form a complete batch after reserving the explicit ID."""
+    call = AIMessage(
+        content="",
+        tool_calls=[
+            {"name": "note_lookup", "id": None, "args": {}},
+            {"name": "file_lookup", "id": None, "args": {}},
+            {"name": "calendar_lookup", "id": "missing_id", "args": {}},
+        ],
+    )
+    calendar = ToolMessage(content="CALENDAR", tool_call_id="missing_id", name="calendar_lookup")
+    file = ToolMessage(content="FILE", tool_call_id="missing_id")
+    note = ToolMessage(content="NOTE", tool_call_id="missing_id", name="note_lookup")
+    results = [calendar, file, note] if explicit_first else [file, note, calendar]
+    patched = DanglingToolCallMiddleware()._build_patched_messages([call, *results])
+
+    assert patched is not None
+    assert [message.content for message in patched[1:]] == ["NOTE", "FILE", "CALENDAR"]
+    assert [message.tool_call_id for message in patched[1:]] == [tc["id"] for tc in patched[0].tool_calls]
