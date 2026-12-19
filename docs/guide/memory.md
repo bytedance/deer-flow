@@ -38,13 +38,16 @@ directory before the compaction handoff returns, and a fresh process replays
 pending snapshots on startup without waiting for another turn. Delivery is
 at-least-once: a crash after the memory write but before its acknowledgement
 replays that snapshot, so duplicate extraction is possible in that window.
-Replay and new snapshot persistence are gated on `memory.enabled`: a disabled
-start leaves pending snapshots untouched until memory is enabled again, while
-cancellation still discards the requested scope. Clearing or deleting a scope
-removes only that scope's pending snapshots so replay cannot restore cleared
-facts; each snapshot is re-checked before its extraction turn and again under
-the scope lock immediately before committing, so a scope cleared mid-extraction
-cannot write its facts back. A backlog warning identifies the conversation,
+Replay and new snapshot persistence are gated on host `memory.enabled` (a
+disabled host wins over a backend opt-in): a disabled start leaves pending
+snapshots untouched until memory is enabled again, while cancellation still
+discards the requested scope. Clearing or deleting a scope removes only that
+scope's pending snapshots so replay cannot restore cleared facts. Each handoff
+captures the scope cancellation epoch; a clear during handoff, in-memory
+fallback extraction, or commit advances it and blocks a late write, so a scope
+cleared mid-extraction cannot restore its facts. Malformed sidecars are copied
+to a content-addressed `.corrupt` backup before a non-clear rewrite. A backlog
+warning identifies the conversation,
 user, and agent at 32 pending emergency snapshots and each doubling. These
 snapshots remain admitted beyond `queue_max_depth` until processing. Check
 extraction latency when warnings appear.
