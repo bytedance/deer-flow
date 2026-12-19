@@ -240,6 +240,50 @@ class VolumeMountConfig(BaseModel):
         return normalize_container_path(value)
 
 
+class BwrapCgroupConfig(BaseModel):
+    """Optional cgroup v2 limits applied through a systemd transient scope."""
+
+    enabled: bool = Field(default=True, description="Apply the configured limits through systemd-run --user --scope.")
+    memory_max: str | None = Field(default=None, description="systemd MemoryMax value, for example 2G or 512M.")
+    pids_max: int | None = Field(default=None, ge=1, description="systemd TasksMax value.")
+    cpu_max: str | None = Field(
+        default=None,
+        description="CPU limit as '<quota> <period>' (for example '200000 100000'), a percentage such as '200%', or 'max'.",
+    )
+    model_config = ConfigDict(extra="forbid")
+
+    @field_validator("memory_max")
+    @classmethod
+    def _validate_memory_max(cls, value: str | None) -> str | None:
+        if value is not None and not value.strip():
+            raise ValueError("sandbox.bwrap.cgroup.memory_max must not be blank")
+        return value.strip() if value is not None else None
+
+    @field_validator("cpu_max")
+    @classmethod
+    def _validate_cpu_max(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        normalized = value.strip()
+        if normalized == "max" or re.fullmatch(r"\d+(?:\.\d+)?%", normalized):
+            return normalized
+        parts = normalized.split()
+        if len(parts) == 2 and all(part.isdigit() for part in parts) and int(parts[0]) > 0 and int(parts[1]) > 0:
+            period = int(parts[1])
+            if not 1000 <= period <= 1_000_000:
+                raise ValueError("sandbox.bwrap.cgroup.cpu_max period must be between 1ms and 1s (1000-1000000 microseconds)")
+            return normalized
+        raise ValueError("sandbox.bwrap.cgroup.cpu_max must be '<quota> <period>', a percentage, or 'max'")
+
+
+class BwrapSandboxConfig(BaseModel):
+    """Linux bubblewrap provider options."""
+
+    share_network: bool = Field(default=False, description="Share the host network namespace. Disabled by default.")
+    cgroup: BwrapCgroupConfig | None = Field(default=None, description="Optional cgroup v2 limits via systemd-run.")
+    model_config = ConfigDict(extra="forbid")
+
+
 class SandboxConfig(BaseModel):
     """Config section for a sandbox.
 
@@ -422,6 +466,10 @@ class SandboxConfig(BaseModel):
     environment: dict[str, str] = Field(
         default_factory=dict,
         description="Environment variables to inject into sandbox commands (including the local provider). Values starting with $ will be resolved from host environment variables when config is loaded.",
+    )
+    bwrap: BwrapSandboxConfig = Field(
+        default_factory=BwrapSandboxConfig,
+        description="Linux bubblewrap sandbox options used by BwrapSandboxProvider.",
     )
     network: SandboxNetworkConfig = Field(
         default_factory=SandboxNetworkConfig,

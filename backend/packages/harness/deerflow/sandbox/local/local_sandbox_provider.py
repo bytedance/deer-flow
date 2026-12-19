@@ -72,6 +72,8 @@ class LocalSandboxProvider(SandboxProvider):
 
     uses_thread_data_mounts = True
     needs_upload_permission_adjustment = False
+    _sandbox_id_prefix = "local"
+    _generic_sandbox_id = "local"
 
     @property
     def supports_agent_skill_isolation(self) -> bool:
@@ -316,19 +318,23 @@ class LocalSandboxProvider(SandboxProvider):
         except Exception as exc:
             logger.warning("Could not append public skill mapping: %s", exc, exc_info=True)
 
-    @staticmethod
-    def _sandbox_id_for_thread(thread_id: str, user_id: str) -> str:
-        return f"local:{user_id}:{thread_id}"
+    @classmethod
+    def _sandbox_id_for_thread(cls, thread_id: str, user_id: str) -> str:
+        return f"{cls._sandbox_id_prefix}:{user_id}:{thread_id}"
 
-    @staticmethod
-    def _key_from_sandbox_id(sandbox_id: str) -> tuple[str, str] | None:
-        if not sandbox_id.startswith("local:"):
+    @classmethod
+    def _key_from_sandbox_id(cls, sandbox_id: str) -> tuple[str, str] | None:
+        prefix = f"{cls._sandbox_id_prefix}:"
+        if not sandbox_id.startswith(prefix):
             return None
-        value = sandbox_id[len("local:") :]
+        value = sandbox_id[len(prefix) :]
         user_id, separator, thread_id = value.partition(":")
         if not separator or not user_id or not thread_id:
             return None
         return (user_id, thread_id)
+
+    def _create_sandbox(self, sandbox_id: str, path_mappings: list[PathMapping]) -> LocalSandbox:
+        return LocalSandbox(sandbox_id, path_mappings=path_mappings, environment=self._environment)
 
     @staticmethod
     def _build_thread_path_mappings(thread_id: str, *, user_id: str | None = None, skill_projection=None) -> list[PathMapping]:
@@ -476,8 +482,9 @@ class LocalSandboxProvider(SandboxProvider):
                 if self._generic_sandbox is None:
                     mappings = list(self._path_mappings)
                     self._append_public_skill_mapping(mappings, skill_projection)
-                    self._generic_sandbox = LocalSandbox("local", path_mappings=mappings, environment=self._environment)
-                    _singleton = self._generic_sandbox
+                    self._generic_sandbox = self._create_sandbox(self._generic_sandbox_id, mappings)
+                    if self._sandbox_id_prefix == "local":
+                        _singleton = self._generic_sandbox
                 return self._generic_sandbox.id
 
         effective_user_id = self._effective_acquire_user_id(user_id)
@@ -525,10 +532,9 @@ class LocalSandboxProvider(SandboxProvider):
         with self._lock:
             cached = self._thread_sandboxes.get(key)
             if cached is None or cached.path_mappings != new_mappings:
-                replacement = LocalSandbox(
+                replacement = self._create_sandbox(
                     self._sandbox_id_for_thread(thread_id, effective_user_id),
                     path_mappings=new_mappings,
-                    environment=self._environment,
                 )
                 if cached is not None:
                     replacement._agent_written_paths.update(cached._agent_written_paths)
@@ -554,7 +560,7 @@ class LocalSandboxProvider(SandboxProvider):
             )
 
     def get(self, sandbox_id: str) -> Sandbox | None:
-        if sandbox_id == "local":
+        if sandbox_id == self._generic_sandbox_id:
             with self._lock:
                 generic = self._generic_sandbox
             if generic is None:
@@ -562,7 +568,7 @@ class LocalSandboxProvider(SandboxProvider):
                 with self._lock:
                     return self._generic_sandbox
             return generic
-        if isinstance(sandbox_id, str) and sandbox_id.startswith("local:"):
+        if isinstance(sandbox_id, str) and sandbox_id.startswith(f"{self._sandbox_id_prefix}:"):
             key = self._key_from_sandbox_id(sandbox_id)
             if key is None:
                 return None
@@ -599,7 +605,8 @@ class LocalSandboxProvider(SandboxProvider):
         with self._lock:
             self._generic_sandbox = None
             self._thread_sandboxes.clear()
-            _singleton = None
+            if self._sandbox_id_prefix == "local":
+                _singleton = None
 
     def shutdown(self) -> None:
         # LocalSandboxProvider has no extra resources beyond the cached

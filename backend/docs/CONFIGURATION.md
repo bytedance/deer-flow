@@ -1749,6 +1749,33 @@ sandbox:
    use: deerflow.sandbox.local:LocalSandboxProvider # Local execution
 ```
 
+**Bubblewrap Execution** (Linux-only isolated commands without Docker or Kubernetes):
+```yaml
+sandbox:
+  use: deerflow.sandbox.bwrap:BwrapSandboxProvider
+  bwrap:
+    share_network: false          # network namespace is isolated by default
+    cgroup:                       # optional; requires systemd-run and cgroup v2 delegation
+      memory_max: 2G
+      pids_max: 512
+      cpu_max: "200000 100000"    # quota/period, a percentage, or "max"
+```
+
+The provider requires the Linux `bwrap` binary. It keeps DeerFlow's file tools
+host-side through the existing per-thread path mappings, while `bash` runs
+inside a bubblewrap namespace: `/mnt/user-data` is writable, skill mounts are
+read-only, the network namespace is isolated unless `share_network` is enabled,
+and only the system runtime directories plus configured mounts are exposed.
+The provider fails closed on non-Linux hosts, when `bwrap` is missing, or when
+cgroup limits are configured without a usable `systemd-run --user --scope`
+session. Bubblewrap is not a virtual machine; kernel isolation still depends on
+the host's namespace and capability support. This initial provider uses
+bubblewrap namespaces and drops all capabilities; a custom seccomp profile is
+not exposed yet. Each command runs in its own PID namespace with a fresh `/tmp`
+tmpfs, so background processes do not survive the command. When cgroup limits
+are enabled, commands on one sandbox are serialized so the limits bound the
+sandbox's aggregate usage.
+
 **Docker Execution** (runs sandbox code in isolated Docker containers):
 ```yaml
 sandbox:
