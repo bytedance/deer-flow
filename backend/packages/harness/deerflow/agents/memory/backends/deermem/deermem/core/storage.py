@@ -25,7 +25,7 @@ import time
 import uuid
 import weakref
 from collections import OrderedDict
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
@@ -77,6 +77,10 @@ class MemoryManifestRevisionConflict(MemoryRevisionConflict):
 
 class MemoryFactRevisionConflict(MemoryRevisionConflict):
     """A fact no longer satisfies its expected absence or revision."""
+
+
+class MemoryCommitAborted(MemoryStorageError):
+    """A commit guard rejected a write while the scope lock was held."""
 
 
 class RetrievalPort(Protocol):
@@ -1721,6 +1725,7 @@ class FileMemoryStorage(MemoryStorage):
         *,
         user_id: str | None = None,
         expected_revision: int | None = None,
+        commit_guard: Callable[[], bool] | None = None,
     ) -> bool:
         """Compatibility full replacement, diffed into per-fact operations.
 
@@ -1748,6 +1753,8 @@ class FileMemoryStorage(MemoryStorage):
             if agent_name is None and facts_raw:
                 raise ValueError("agent_name is required to persist facts")
             with self._scope_lock(key), _process_file_lock(lock_path, float(getattr(self._config, "file_lock_timeout_seconds", 10))):
+                if commit_guard is not None and not commit_guard():
+                    raise MemoryCommitAborted("Memory save aborted: restored snapshot is no longer pending")
                 self._recover_if_needed(path)
                 ids = [str(fact.get("id") or "") for fact in facts_raw]
                 if len(ids) != len(set(ids)):
@@ -1909,6 +1916,7 @@ class FileMemoryStorage(MemoryStorage):
         agent_name: str | None = None,
         expected_manifest_revision: int | None = None,
         allow_manifest_rebase: bool = False,
+        commit_guard: Callable[[], bool] | None = None,
     ) -> dict[str, Any]:
         """Commit an incremental change set and return only the applied delta.
 
@@ -1957,6 +1965,8 @@ class FileMemoryStorage(MemoryStorage):
         for attempt in range(3):
             try:
                 with self._scope_lock(key), _process_file_lock(path.parent / ".memory.lock", float(getattr(self._config, "file_lock_timeout_seconds", 10))):
+                    if commit_guard is not None and not commit_guard():
+                        raise MemoryCommitAborted("Memory change-set commit aborted: restored snapshot is no longer pending")
                     self._recover_if_needed(path)
                     pre_revision = int((self._load_memory_file(path) or {}).get("revision") or 0)
                     memory_file, notifications = self._commit_changes_locked(

@@ -41,6 +41,7 @@ from .deermem.core.message_processing import (
     load_patterns,
 )
 from .deermem.core.paths import DEFAULT_AGENT_BUCKET
+from .deermem.core.pending_extractions import PendingExtractionStore
 from .deermem.core.prompt import format_memory_for_injection, load_prompt, load_prompt_messages, warm_tiktoken_cache
 from .deermem.core.queue import MemoryUpdateQueue, QueueFull
 from .deermem.core.relevance import build_idf, order_facts_for_query, tokenize, warm_tokenizer
@@ -154,7 +155,12 @@ class DeerMem(MemoryManager):
             load_prompt("staleness_review", prompts_dir=self._config.prompts_dir).format(stale_facts="")
             load_prompt("consolidation", prompts_dir=self._config.prompts_dir).format(consolidation_groups="", max_groups=1)
             load_prompt_messages("memory_update", _dummy_vars, prompts_dir=self._config.prompts_dir)
-        self._queue = MemoryUpdateQueue(self._config, self._updater)
+        # Pre-compaction snapshots are durable: persist them before the handoff
+        # returns and replay them when a fresh process starts. The store stays
+        # attached while memory is disabled so cancellation can still discard
+        # persisted snapshots; the queue gates startup replay and new snapshot
+        # persistence on ``memory_enabled`` itself.
+        self._queue = MemoryUpdateQueue(self._config, self._updater, pending_store=PendingExtractionStore(self._config))
 
     @classmethod
     def from_config(
@@ -177,7 +183,10 @@ class DeerMem(MemoryManager):
         ``model_post_init`` (shared with direct construction).
         """
         config_dict = dict(backend_config or {})
-        for key in ("should_keep_hidden_message", "trace_context_manager", "extraction_callback", "judge", "project_memory", "merge_queue_messages"):
+        # A backend override can opt out, but must never re-enable a disabled host.
+        if host_hooks.get("memory_enabled") is False:
+            config_dict["memory_enabled"] = False
+        for key in ("should_keep_hidden_message", "trace_context_manager", "extraction_callback", "judge", "project_memory", "merge_queue_messages", "export_queue_capture", "restore_queue_capture"):
             if key not in config_dict and key in host_hooks:
                 config_dict[key] = host_hooks[key]
         if "host_llm" not in config_dict:
@@ -206,6 +215,11 @@ class DeerMem(MemoryManager):
         now off) disables judging on the next batch.
         """
         self._config.judge = judge
+
+    def refresh_memory_enabled(self, enabled: bool) -> None:
+        """Apply a hot-reloaded host memory gate and resume pending replay."""
+        self._config.memory_enabled = enabled
+        self._queue.refresh_memory_enabled(enabled)
 
     # ── Write ────────────────────────────────────────────────────────────
     def add(

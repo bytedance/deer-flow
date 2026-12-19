@@ -75,6 +75,15 @@ _REF_CLOSING_DELIMITERS = {")": "(", "]": "[", "}": "{", "）": "（", "】": "�
 # out the render budget; other schemes are equally unresolvable downstream.
 
 _ARTIFACT_RENDER_CHAR_BUDGET = 3000
+ARTIFACT_RENDER_HEADING = "## Available artifact handles"
+ARTIFACT_RENDER_UPDATE_HEADING = "## Available artifact handles (changes)"
+_ARTIFACT_RENDER_PREAMBLE = (
+    "These are persistent handles for tool-produced artifacts. Reference them by handle in tool arguments; they resolve automatically.",
+    "Handles are local to this agent; task subagents do not share this registry. Return concrete references in delegated reports, not local handles.",
+)
+_ARTIFACT_RENDER_UPDATE_RULE = "Only added or changed handles are listed; a handle not listed keeps its earlier value and availability."
+_ARTIFACT_RENDER_OMISSION_FRAGMENT = "more artifact handles not shown"
+_ARTIFACT_RENDER_ROW = re.compile(r"^- `(?P<handle>[^`]+)` -> ")
 _STRUCTURED_DATA_MAX_BYTES = 4096
 _STRUCTURED_MAX_NODES = 1024
 _STRUCTURED_MAX_DEPTH = 32
@@ -565,11 +574,7 @@ def render_artifact_registry(entries: list[ArtifactEntry], *, max_chars: int = _
 
     from html import escape
 
-    lines = [
-        "## Available artifact handles",
-        "These are persistent handles for tool-produced artifacts. Reference them by handle in tool arguments; they resolve automatically.",
-    ]
-    lines.append("Handles are local to this agent; task subagents do not share this registry. Return concrete references in delegated reports, not local handles.")
+    lines = [ARTIFACT_RENDER_HEADING, *_ARTIFACT_RENDER_PREAMBLE]
     omitted_marker = f"... {len(entries)} more artifact handles not shown"
     if len("\n".join([*lines, omitted_marker])) > max_chars:
         return omitted_marker[: max(0, max_chars)]
@@ -594,3 +599,57 @@ def render_artifact_registry(entries: list[ArtifactEntry], *, max_chars: int = _
     if shown < len(entries):
         lines.append(f"... {len(entries) - shown} more artifact handles not shown")
     return "\n".join(lines)
+
+
+def parse_rendered_artifact_rows(section: str) -> dict[str, str] | None:
+    """Return ``handle -> row line`` for a complete, untruncated full render.
+
+    ``None`` means the text is not a verified full render of the registry: an
+    omission marker (the display budget hid rows), an unexpected line, or a
+    duplicate handle. Callers then fall back to a full list instead of emitting
+    a partial update that could not be reconciled with the earlier value.
+    """
+    lines = section.split("\n")
+    prefix = [ARTIFACT_RENDER_HEADING, *_ARTIFACT_RENDER_PREAMBLE]
+    if lines[: len(prefix)] != prefix:
+        return None
+    rows: dict[str, str] = {}
+    for line in lines[len(prefix) :]:
+        if _ARTIFACT_RENDER_OMISSION_FRAGMENT in line:
+            return None
+        match = _ARTIFACT_RENDER_ROW.match(line)
+        if match is None:
+            return None
+        handle = match.group("handle")
+        if not handle or handle in rows:
+            return None
+        rows[handle] = line
+    return rows
+
+
+def render_artifact_registry_update(previous: str, current: str, *, max_chars: int = _ARTIFACT_RENDER_CHAR_BUDGET) -> str | None:
+    """Render only the added or changed rows of *current* relative to *previous*.
+
+    Returns ``None`` unless both sections are verified full renders, the change
+    only adds or edits rows in place (no deletion, no reordering, no shift of
+    the truncated display window), and the update body is strictly smaller than
+    the full section. The caller then sends *current* unchanged.
+    """
+    previous_rows = parse_rendered_artifact_rows(previous)
+    current_rows = parse_rendered_artifact_rows(current)
+    if previous_rows is None or current_rows is None or not previous_rows or not current_rows:
+        return None
+    if any(handle not in current_rows for handle in previous_rows):
+        return None
+    # Every surviving previous handle is present in *current*, so the order of
+    # the surviving rows changed when *current* does not otherwise start with
+    # previous's rows in the same order.
+    if [handle for handle in current_rows if handle in previous_rows] != list(previous_rows):
+        return None
+    changed = [row for handle, row in current_rows.items() if previous_rows.get(handle) != row]
+    if not changed:
+        return None
+    text = "\n".join([ARTIFACT_RENDER_UPDATE_HEADING, _ARTIFACT_RENDER_UPDATE_RULE, *changed])
+    if len(text) >= len(current) or len(text) > max_chars:
+        return None
+    return text

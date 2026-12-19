@@ -51,6 +51,9 @@ _manager_lock = threading.Lock()
 # rebuild only the judge when memory.prescreen / memory.signal_classification
 # changes. None = no manager built yet (or reset).
 _memory_judge_signature: str | None = None
+# Last host memory.enabled value applied to the cached manager, so a hot
+# disabled -> enabled transition can refresh the backend gate and resume replay.
+_memory_enabled_state: bool | None = None
 
 
 def context_query_kwargs(get_context: Callable[..., str], query: str | None) -> dict[str, str | None]:
@@ -983,7 +986,7 @@ def _host_default_extraction_callback(payload: Any) -> None:
         logger.info("Memory pre-screen skip vetoed by a model signal (thread=%s)", thread_id)
 
 
-def _collect_host_hooks() -> dict[str, Any]:
+def _collect_host_hooks(*, memory_enabled: bool | None = None) -> dict[str, Any]:
     """Provide host hook callables for backends to consume in ``from_config``.
 
     The factory is a hook *provider*; each backend's ``from_config`` is the
@@ -999,15 +1002,22 @@ def _collect_host_hooks() -> dict[str, Any]:
     extraction path byte-identical to a deployment without the feature. A
     configured-but-unusable judge fails *here* (agent build time) rather than
     silently degrading on the first batch: it can decide whether a call happens,
-    so a half-configured one must not run.
+    so a half-configured one must not run. ``memory_enabled`` mirrors the host
+    ``memory.enabled`` gate so backends with durable startup work (DeerMem's
+    pending pre-compaction replay) keep it dormant while disabled.
     """
     from deerflow.projects.memory import prepare_project_extraction
-    from deerflow.projects.rule_proposals import merge_project_captures
+    from deerflow.projects.rule_proposals import export_queue_capture, merge_project_captures, restore_queue_capture
     from deerflow.trace_context import ensure_trace_context
 
+    if memory_enabled is None:
+        memory_enabled = get_memory_config().enabled
     return {
+        "memory_enabled": memory_enabled,
         "project_memory": prepare_project_extraction,
         "merge_queue_messages": merge_project_captures,
+        "export_queue_capture": export_queue_capture,
+        "restore_queue_capture": restore_queue_capture,
         "callbacks": LangfuseMemoryCallbacks(),
         "should_keep_hidden_message": _host_default_should_keep_hidden_message,
         "trace_context_manager": ensure_trace_context,
@@ -1115,6 +1125,26 @@ def _refresh_judge_for_reloaded_config(manager: MemoryManager) -> None:
     logger.info("Memory judge refreshed after a memory judging-config change")
 
 
+def _refresh_memory_enabled_for_reloaded_config(manager: MemoryManager) -> None:
+    """Apply a hot-reloaded host memory.enabled gate to the cached manager."""
+    global _memory_enabled_state
+    enabled = get_memory_config().enabled
+    with _manager_lock:
+        if _memory_enabled_state is None or enabled == _memory_enabled_state:
+            return
+        previous = _memory_enabled_state
+        _memory_enabled_state = enabled
+    refresh = getattr(manager, "refresh_memory_enabled", None)
+    if not callable(refresh):
+        return
+    try:
+        refresh(enabled)
+    except Exception:
+        logger.exception("Failed to refresh the memory enablement gate")
+        with _manager_lock:
+            _memory_enabled_state = previous
+
+
 def resolve_deermem_storage_path(backend_config: Mapping[str, Any]) -> str:
     """Return the absolute DeerMem data root the host injects for ``backend_config``.
 
@@ -1145,12 +1175,12 @@ def get_memory_manager() -> MemoryManager:
     :func:`reset_memory_manager` to force re-resolution (tests / runtime
     backend switching).
     """
-    global _memory_manager, _memory_judge_signature
+    global _memory_manager, _memory_judge_signature, _memory_enabled_state
     if _memory_manager is not None:
-        # The manager is built once; refresh only the judge so a hot-reloaded
-        # memory.prescreen / memory.signal_classification takes effect (a mode
-        # switch must not keep a stale judge deciding or a stale skip persisting).
+        # The manager is built once; refresh only host-derived gates so a
+        # hot-reloaded memory.* change takes effect without rebuilding storage.
         _refresh_judge_for_reloaded_config(_memory_manager)
+        _refresh_memory_enabled_for_reloaded_config(_memory_manager)
         return _memory_manager
 
     # deer-flow is multi-threaded: memory injection runs via asyncio.to_thread,
@@ -1179,11 +1209,12 @@ def get_memory_manager() -> MemoryManager:
         # backend-agnostic -- it no longer knows which hooks a backend needs).
         # An explicit value in backend_config still wins (from_config's merge
         # skips keys already present).
-        host_hooks = _collect_host_hooks()
+        host_hooks = _collect_host_hooks(memory_enabled=cfg.enabled)
         # ``mode`` mirrors host MemoryConfig.mode so the invariant validator
         # (mode=="tool" requires search) can fire on the factory path too.
         _memory_manager = cls.from_config(backend_config, mode=cfg.mode, **host_hooks)
         _memory_judge_signature = _judging_config_signature(cfg)
+        _memory_enabled_state = cfg.enabled
         logger.info("Memory manager resolved: %s (manager_class=%r)", cls.__name__, manager_class)
         return _memory_manager
 
@@ -1221,8 +1252,9 @@ def reset_memory_manager() -> None:
     The next :func:`get_memory_manager` call re-reads the config and re-scans
     backends. Use this in tests or when switching backends at runtime.
     """
-    global _memory_manager, _backends_cache, _memory_judge_signature
+    global _memory_manager, _backends_cache, _memory_judge_signature, _memory_enabled_state
     with _manager_lock:
         _memory_manager = None
         _backends_cache = None
         _memory_judge_signature = None
+        _memory_enabled_state = None
