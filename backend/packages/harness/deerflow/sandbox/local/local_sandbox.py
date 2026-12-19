@@ -538,7 +538,7 @@ class LocalSandbox(Sandbox):
         # read_file/download_file only reverse-resolves paths in the exact
         # content this sandbox translated. A later external replacement at the
         # same path has a different revision and is returned verbatim.
-        self._agent_written_paths: dict[str, tuple[int, int, int, int]] = {}
+        self._agent_written_paths: dict[str, tuple[int, int, int, int, int]] = {}
 
     # ``path_mappings`` is set once in ``__init__`` and never mutated, so the
     # sorted views and resolved roots below are stable for the sandbox's
@@ -783,13 +783,16 @@ class LocalSandbox(Sandbox):
         return result
 
     @staticmethod
-    def _agent_written_revision(resolved_path: str) -> tuple[int, int, int, int] | None:
+    def _agent_written_revision(resolved_path: str) -> tuple[int, int, int, int, int] | None:
         """Return the filesystem identity of the current file at ``resolved_path``."""
         try:
             st = os.stat(resolved_path)
         except OSError:
             return None
-        return (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns)
+        # ``st_ctime_ns`` changes on every in-place rewrite, including one that
+        # restores ``st_mtime`` with ``os.utime`` (``cp -p`` and build tools do
+        # this); size and mtime alone can repeat for a same-sized replacement.
+        return (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
 
     def _remember_agent_written_revision(self, resolved_path: str) -> None:
         revision = self._agent_written_revision(resolved_path)

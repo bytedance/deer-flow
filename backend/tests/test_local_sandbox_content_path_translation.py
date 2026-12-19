@@ -197,19 +197,46 @@ def test_download_file_leaves_non_utf8_binary_at_agent_path_identical(tmp_path):
     assert sandbox.download_file(virtual) == raw
 
 
-def test_agent_path_replaced_with_valid_utf8_is_returned_verbatim(tmp_path):
+@pytest.mark.parametrize(
+    "replacement_kind",
+    ["text", "nul-containing-valid-utf8"],
+    ids=["text", "nul-containing-valid-utf8"],
+)
+def test_agent_path_replaced_with_valid_utf8_is_returned_verbatim(tmp_path, replacement_kind):
     """A replacement at an agent-written path did not undergo translation (review P2)."""
     sandbox = _sandbox(tmp_path)
     virtual = "/mnt/user-data/workspace/run.sh"
     sandbox.write_file(virtual, "#!/bin/sh\ncat /mnt/user-data/outputs/data.csv\n")
     host = os.path.realpath(tmp_path).replace("\\", "/")
-    replacement = f"#!/bin/sh\ncat {host}/outputs/data.csv\n"
-    (tmp_path / "workspace" / "run.sh").write_text(replacement, encoding="utf-8")
+    if replacement_kind == "text":
+        replacement = f"#!/bin/sh\ncat {host}/outputs/data.csv\n".encode()
+    else:
+        replacement = b"\x00\x01" + host.encode() + b"/outputs/data.csv\x00tail\n"
+    (tmp_path / "workspace" / "run.sh").write_bytes(replacement)
 
     # The current revision did not go through write_file's path translation, so
     # neither route rewrites the host path back to a virtual one.
-    assert sandbox.read_file(virtual) == replacement
-    assert sandbox.download_file(virtual) == replacement.encode("utf-8")
+    assert sandbox.read_file(virtual) == replacement.decode("utf-8")
+    assert sandbox.download_file(virtual) == replacement
+
+
+def test_agent_path_replaced_in_place_with_preserved_mtime_is_returned_verbatim(tmp_path):
+    """A same-sized in-place rewrite that restores mtime is still a new revision."""
+    sandbox = _sandbox(tmp_path)
+    virtual = "/mnt/user-data/workspace/run.sh"
+    sandbox.write_file(virtual, "#!/bin/sh\ncat /mnt/user-data/outputs/data.csv\n")
+    target = tmp_path / "workspace" / "run.sh"
+    before = target.stat()
+    replacement = target.read_bytes().replace(b"data.csv", b"DATA.csv")
+    assert len(replacement) == before.st_size
+
+    target.write_bytes(replacement)
+    os.utime(target, ns=(before.st_atime_ns, before.st_mtime_ns))
+    assert target.stat().st_mtime_ns == before.st_mtime_ns
+
+    # Only the new revision's ctime distinguishes it from the write_file output.
+    assert sandbox.read_file(virtual) == replacement.decode("utf-8")
+    assert sandbox.download_file(virtual) == replacement
 
 
 def test_download_file_does_not_reverse_resolve_non_agent_file(tmp_path):
