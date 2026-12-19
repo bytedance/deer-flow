@@ -28,6 +28,7 @@ const mocks = rs.hoisted(() => ({
   createSidecarThread: rs.fn(),
   sendMessage: rs.fn(),
   toastError: rs.fn(),
+  isResolvingRun: false,
   streamOptions: undefined as unknown,
   threadMetadata: {
     data: undefined as unknown,
@@ -70,6 +71,7 @@ rs.mock("@/core/threads/hooks", () => ({
     return {
       thread: { isLoading: false, messages: [], values: {} },
       sendMessage: mocks.sendMessage,
+      isResolvingRun: mocks.isResolvingRun,
       isUploading: false,
       isHistoryLoading: false,
       hasMoreHistory: false,
@@ -154,6 +156,7 @@ beforeEach(() => {
   mocks.createSidecarThread.mockReset();
   mocks.sendMessage.mockReset();
   mocks.toastError.mockReset();
+  mocks.isResolvingRun = false;
   mocks.streamOptions = undefined;
   mocks.threadMetadata.data = undefined;
   mocks.threadMetadata.isLoading = false;
@@ -217,6 +220,43 @@ describe("SidecarPanel keeps the draft when a send fails", () => {
     );
   });
 
+  it("preserves the same draft while resolving a side chat run", async () => {
+    const view = render(renderPanel("sidecar-1"));
+    const composer = await screen.findByRole<HTMLTextAreaElement>("textbox");
+    await waitFor(() => expect(composer.disabled).toBe(false));
+    fireEvent.change(composer, { target: { value: "keep this question" } });
+    mocks.isResolvingRun = true;
+    view.rerender(renderPanel("sidecar-1"));
+    expect(composer.disabled).toBe(true);
+    await act(async () => {
+      fireEvent.submit(composer.closest("form")!);
+    });
+    expect(mocks.sendMessage).not.toHaveBeenCalled();
+    expect(composer.value).toBe("keep this question");
+    mocks.isResolvingRun = false;
+    view.rerender(renderPanel("sidecar-1"));
+    expect(composer.disabled).toBe(false);
+    // A conflict can also start after the button was pressed.
+    mocks.sendMessage.mockResolvedValueOnce(undefined);
+    await act(async () => {
+      fireEvent.submit(composer.closest("form")!);
+    });
+    expect(mocks.sendMessage).toHaveBeenCalledTimes(1);
+    expect(composer.value).toBe("keep this question");
+    mocks.sendMessage.mockImplementationOnce(
+      (_id, _message, _context, options: { onSent: () => void }) =>
+        options.onSent(),
+    );
+    await act(async () => {
+      fireEvent.submit(composer.closest("form")!);
+    });
+    expect(mocks.sendMessage).toHaveBeenCalledTimes(2);
+    expect(mocks.sendMessage.mock.calls[0]?.[1]).toMatchObject({
+      text: "keep this question",
+    });
+    await waitFor(() => expect(composer.value).toBe(""));
+  });
+
   it("keeps the draft when creating the side chat fails", async () => {
     mocks.createSidecarThread.mockRejectedValue(new Error("create failed"));
     render(renderPanel(null));
@@ -265,8 +305,9 @@ describe("SidecarPanel keeps the draft when a send fails", () => {
     let finishSend!: () => void;
     mocks.createSidecarThread.mockResolvedValue({ thread_id: "sidecar-new" });
     mocks.sendMessage.mockImplementation(
-      () =>
+      (_id, _message, _context, options: { onSent: () => void }) =>
         new Promise<void>((resolve) => {
+          options.onSent();
           finishSend = resolve;
         }),
     );

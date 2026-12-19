@@ -69,9 +69,24 @@ export function useSubagentBatches(
       const known = observed.current.usage !== undefined;
       observed.current.usage = usage;
       if (known) {
-        void queryClient.invalidateQueries({
-          queryKey: threadTokenUsageQueryKey(threadId),
-        });
+        const filters = { queryKey: threadTokenUsageQueryKey(threadId) };
+        const current = queryClient.getQueryCache().find(filters);
+        const pending = current?.promise;
+        if (current?.state.fetchStatus === "fetching" && pending) {
+          // Counts can change every two seconds. Replacing a slower usage
+          // read each time would prevent any snapshot reaching the header.
+          // The first refresh replaces the promise, coalescing later counts
+          // into one trailing read even when the last item ends the batch.
+          const refresh = () => {
+            if (current.promise === pending && current.isActive())
+              void queryClient.invalidateQueries(filters);
+          };
+          // A disconnect can cancel the live read without replacing it.
+          // The promise and observer guards still exclude handoff and unmount.
+          void pending.then(refresh, refresh);
+        } else {
+          void queryClient.invalidateQueries(filters);
+        }
       }
     }
     const newRuns =

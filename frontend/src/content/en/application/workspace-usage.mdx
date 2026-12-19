@@ -72,15 +72,16 @@ Tool calls and thinking steps are collapsed by default. Click to expand them.
 If token usage display is enabled, DeerFlow shows one conversation-level total in
 the header and optional per-turn or debug summaries in the message list.
 
-- **Header total**: the persisted thread-level total from the backend. While the
-  current run is still streaming, the header may also include the visible
-  in-flight usage for that unfinished response.
+- **Header total**: during an active run, the foreground chat checks the Gateway
+  every five seconds. The total includes saved subagent and middleware usage
+  and may lag behind the streamed reply. If the Gateway has no total yet or a
+  live refresh fails, the header counts visible messages instead. It checks
+  again when the run ends and three seconds later to catch delayed updates.
 - **Per-turn / debug usage**: usage derived from the assistant messages that are
   currently visible in the conversation view.
 
 This means the header total and the visible per-turn totals do **not** need to
-add up exactly. The header is a thread ledger; the per-turn view is a rendering
-of the messages you can currently see.
+add up exactly. The Gateway can count work that has no visible message.
 
 These totals may also differ from your provider's billing page. Common reasons
 include retries, failed requests, cached input tokens, reasoning tokens,

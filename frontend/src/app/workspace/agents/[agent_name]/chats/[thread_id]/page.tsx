@@ -22,6 +22,7 @@ import {
   InputBox,
   type InputBoxSubmitOptions,
 } from "@/components/workspace/input-box";
+import { getChatInputStatus } from "@/components/workspace/input-box-helpers";
 import { KnowledgeScopeSelector } from "@/components/workspace/knowledge-scope-selector";
 import { MESSAGE_LIST_DEFAULT_PADDING_BOTTOM } from "@/components/workspace/messages";
 import { ThreadContext } from "@/components/workspace/messages/context";
@@ -82,7 +83,6 @@ import {
 import {
   selectContextUsage,
   selectContextUsageBreakdown,
-  threadTokenUsageToTokenUsage,
 } from "@/core/threads/token-usage";
 import { projectIdOfThread, textOfMessage } from "@/core/threads/utils";
 import { env } from "@/env";
@@ -117,10 +117,6 @@ export default function AgentChatPage() {
   const { enabled: browserControlEnabled } = useBrowserControlEnabled();
   const { scopeSelectionEnabled } = useKnowledgeBaseEnabled();
   const { tokenUsageEnabled } = useModels();
-  const threadTokenUsage = useThreadTokenUsage(
-    isNewThread || isMock ? undefined : threadId,
-    { enabled: !isMock },
-  );
   const threadMetadata = useThreadMetadata(threadId, {
     enabled: !isNewThread && !isMock,
     isMock,
@@ -136,11 +132,6 @@ export default function AgentChatPage() {
     isNewThread,
     enabled: !isMock,
   });
-  const backendTokenUsage = threadTokenUsageToTokenUsage(threadTokenUsage.data);
-  const contextUsage = selectContextUsage(threadTokenUsage.data);
-  const contextUsageBreakdown = selectContextUsageBreakdown(
-    threadTokenUsage.data,
-  );
 
   const { showNotification } = useNotification();
   const selectorVisible =
@@ -195,17 +186,18 @@ export default function AgentChatPage() {
 
   const {
     thread,
-    pendingUsageMessages,
     sendMessage,
     sendInput,
     runInputs,
     canSendInput,
     activeRunId,
+    tokenUsageRun,
     activeRunStartedAt,
     regenerateMessage,
     editAndRegenerateMessage,
     isUploading,
     isHistoryLoading,
+    isResolvingRun,
     hasMoreHistory,
     loadMoreHistory,
     approvalRequests,
@@ -249,6 +241,15 @@ export default function AgentChatPage() {
     restInterruptsError: threadMetadata.isError,
   });
 
+  const threadTokenUsage = useThreadTokenUsage(
+    isNewThread || isMock ? undefined : threadId,
+    { ...tokenUsageRun, tracking: tokenUsageEnabled },
+  );
+  const contextUsage = selectContextUsage(threadTokenUsage.data);
+  const contextUsageBreakdown = selectContextUsageBreakdown(
+    threadTokenUsage.data,
+  );
+
   useMarkOpenSidebarResult(
     isNewThread || isMock ? null : threadId,
     threadMetadata.data,
@@ -290,7 +291,7 @@ export default function AgentChatPage() {
     () => () => {
       submissionEpochRef.current += 1;
     },
-    [agent_name, threadId, user?.id],
+    [agent_name, threadId, user?.id, isResolvingRun, activeRunId],
   );
 
   const handleSubmit = useCallback(
@@ -588,11 +589,10 @@ export default function AgentChatPage() {
                 {tokenUsageEnabled ? (
                   <TokenUsageIndicator
                     threadId={isNewThread ? undefined : threadId}
-                    backendUsage={backendTokenUsage}
+                    backendUsage={threadTokenUsage.headerUsage}
                     contextUsage={contextUsage}
                     enabled={tokenUsageEnabled}
                     messages={thread.messages}
-                    pendingMessages={pendingUsageMessages}
                     preferences={localSettings.tokenUsage}
                     onPreferencesChange={(preferences) =>
                       setLocalSettings("tokenUsage", preferences)
@@ -765,13 +765,7 @@ export default function AgentChatPage() {
                       ) : undefined
                     }
                     autoFocus={isWelcomeMode}
-                    status={
-                      thread.error
-                        ? "error"
-                        : thread.isLoading
-                          ? "streaming"
-                          : "ready"
-                    }
+                    status={getChatInputStatus(thread)}
                     context={settings.context}
                     extraHeader={
                       isWelcomeMode &&
@@ -785,6 +779,7 @@ export default function AgentChatPage() {
                       isUploading ||
                       modelControl.busy ||
                       (selectorVisible && agent === null) ||
+                      isResolvingRun ||
                       (!isNewThread && isHistoryLoading) ||
                       hasPendingApproval
                     }

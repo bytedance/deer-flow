@@ -7,6 +7,8 @@ import {
   isInactiveRunStreamError,
   isRunNotCancellableError,
   StreamReplayGapError,
+  RunStreamEnded,
+  RunStreamUnavailable,
 } from "@/core/api/api-client";
 import { getMessageGroups } from "@/core/messages/utils";
 
@@ -207,7 +209,13 @@ test.each([0, 1, 4, 5])(
       { id: "1-0", event: "custom", data: { phase: "started" } },
       ...(recoveryFailures === 5
         ? []
-        : [{ id: "2-0", event: "end", data: null }]),
+        : [
+            {
+              event: "custom",
+              data: new RunStreamEnded("thread-reconnect", "run-reconnect"),
+            },
+            { id: "2-0", event: "end", data: null },
+          ]),
     ]);
     expect(requests).toEqual([
       {
@@ -255,7 +263,13 @@ test("keeps retries for reads and explicit stream joins", async () => {
     received.push(entry);
   }
 
-  expect(received).toEqual([{ event: "end", data: null }]);
+  expect(received).toEqual([
+    {
+      event: "custom",
+      data: new RunStreamEnded("thread-read-retry", "run-read-retry"),
+    },
+    { event: "end", data: null },
+  ]);
   expect([...attempts.entries()]).toEqual([
     ["/mock/api/threads/thread-read-retry/runs/run-read-retry", 2],
     ["/mock/api/threads/thread-read-retry/runs/run-read-retry/stream", 2],
@@ -284,7 +298,13 @@ test("clears stale reconnect metadata when join stream cannot be resumed", async
 
   await expect(
     getAPIClient(true).runs.joinStream("thread-1", "run-1").next(),
-  ).resolves.toMatchObject({ done: true });
+  ).resolves.toMatchObject({
+    done: false,
+    value: {
+      event: "custom",
+      data: new RunStreamUnavailable("thread-1", "run-1"),
+    },
+  });
 
   expect(sessionStorage.removeItem).toHaveBeenCalledWith("lg:stream:thread-1");
 });
@@ -413,6 +433,10 @@ test("short-circuits reconnect to a terminal run", async () => {
   rs.stubGlobal("fetch", fetchFn);
 
   const gen = getAPIClient(true).runs.joinStream("thread-1", "run-1");
+  await expect(gen.next()).resolves.toMatchObject({
+    done: false,
+    value: { event: "custom", data: new RunStreamEnded("thread-1", "run-1") },
+  });
   await expect(gen.next()).resolves.toMatchObject({ done: true });
 
   // Preflight only — no stream/join request beyond the GET.
@@ -608,7 +632,13 @@ test("continues reconnect when durable state hydration fails", async () => {
     entries.push(entry);
   }
 
-  expect(entries).toEqual([{ event: "end", data: null }]);
+  expect(entries).toEqual([
+    {
+      event: "custom",
+      data: new RunStreamEnded("thread-no-state", "run-no-state"),
+    },
+    { event: "end", data: null },
+  ]);
   expect(fetchFn).toHaveBeenCalledTimes(3);
 });
 
@@ -639,7 +669,13 @@ test("falls back to join when preflight cannot resolve the run", async () => {
 
   await expect(
     getAPIClient(true).runs.joinStream("thread-1", "run-1").next(),
-  ).resolves.toMatchObject({ done: true });
+  ).resolves.toMatchObject({
+    done: false,
+    value: {
+      event: "custom",
+      data: new RunStreamUnavailable("thread-1", "run-1"),
+    },
+  });
 
   expect(sessionStorage.removeItem).toHaveBeenCalledWith("lg:stream:thread-1");
 });
@@ -675,7 +711,13 @@ test("proceeds to join when the run is still active", async () => {
 
   await expect(
     getAPIClient(true).runs.joinStream("thread-1", "run-1").next(),
-  ).resolves.toMatchObject({ done: true });
+  ).resolves.toMatchObject({
+    done: false,
+    value: {
+      event: "custom",
+      data: new RunStreamUnavailable("thread-1", "run-1"),
+    },
+  });
 
   // Two requests: preflight GET + the real join. A short-circuit would be one.
   expect(fetchFn).toHaveBeenCalledTimes(2);
@@ -792,6 +834,73 @@ test("passes AbortSignals through initial and directly-signalled join streams", 
   expect(joinSignal).toBe(joinController.signal);
 });
 
+test("rejects unsupported join modes before lookup or retirement", async () => {
+  const request = rs.fn(async () => Response.json({ status: "success" }));
+  rs.stubGlobal("fetch", request);
+  rs.stubGlobal("window", {
+    location: { origin: "http://localhost:2026" },
+    sessionStorage: makeSessionStorage(),
+  });
+  const { runs } = getAPIClient(true, new Set(["retired"]));
+  for (const id of ["current", "retired"]) {
+    await expect(
+      runs
+        .joinStream("thread-1", id, { streamMode: ["updates", "events"] })
+        .next(),
+    ).rejects.toThrow("Unsupported LangGraph stream mode");
+  }
+  expect(request).not.toHaveBeenCalled();
+});
+
+test.each(["initial", "join"])(
+  "forwards parent cancellation to the scoped %s reader without AbortSignal.any",
+  async (mode) => {
+    const parent = new AbortController();
+    let transport: AbortSignal | null | undefined;
+    rs.stubGlobal("window", {
+      location: { origin: "http://localhost:2026" },
+      sessionStorage: makeSessionStorage(),
+    });
+    rs.stubGlobal("fetch", async (url: string | URL, init?: RequestInit) => {
+      if (new URL(url.toString()).pathname.endsWith("/runs/run-signal"))
+        return Response.json({ status: "running" });
+      transport = init?.signal;
+      return makeSSEResponse('event: values\ndata: {"messages":[]}\n\n', {
+        "Content-Location": "/threads/thread-signal/runs/run-signal",
+      });
+    });
+    const any = Object.getOwnPropertyDescriptor(AbortSignal, "any");
+    const check = Object.getOwnPropertyDescriptor(
+      AbortSignal.prototype,
+      "throwIfAborted",
+    );
+    Reflect.deleteProperty(AbortSignal, "any");
+    Reflect.deleteProperty(AbortSignal.prototype, "throwIfAborted");
+    try {
+      const client = getAPIClient(true, new Set());
+      const options = { signal: parent.signal };
+      const stream =
+        mode === "initial"
+          ? client.runs.stream("thread-signal", "lead_agent", options)
+          : client.runs.joinStream("thread-signal", "run-signal", options);
+      for await (const part of stream) {
+        expect(part.event).toBe("values");
+        expect(transport?.aborted).toBe(false);
+        const reason = new DOMException("Reader stopped", "AbortError");
+        parent.abort(reason);
+        expect(transport?.aborted).toBe(true);
+        expect(transport?.reason).toBe(reason);
+        break;
+      }
+      expect(parent.signal.aborted).toBe(true);
+    } finally {
+      if (check)
+        Object.defineProperty(AbortSignal.prototype, "throwIfAborted", check);
+      if (any) Object.defineProperty(AbortSignal, "any", any);
+    }
+  },
+);
+
 test("recovers a join stream gap from durable state and resumes after the retained tail", async () => {
   const sessionStorage = makeSessionStorage();
   sessionStorage.setItem("lg:stream:thread-1", "run-1");
@@ -894,6 +1003,7 @@ test("recovers a join stream gap from durable state and resumes after the retain
         ],
       },
     },
+    { event: "custom", data: new RunStreamEnded("thread-1", "run-1") },
     { event: "end", data: null },
   ]);
   expect(new Headers(recoveryRequests[1]?.headers).get("Last-Event-ID")).toBe(
@@ -907,6 +1017,12 @@ test.each([
   ["join", "another run"],
   ["initial", "the same run"],
   ["join", "the same run"],
+  ["initial", "a successor after completion"],
+  ["join", "a successor after completion"],
+  ["initial", "a successor before the gap"],
+  ["join", "a successor before the gap"],
+  ["initial", "a successor after the gap event"],
+  ["join", "a successor after the gap event"],
 ])(
   "handles %s stream gap recovery when %s claims the reconnect pointer",
   async (kind, claimant) => {
@@ -948,7 +1064,9 @@ test.each([
           !new Headers(init?.headers).has("Last-Event-ID"))
       ) {
         return makeSSEResponse(
-          "event: gap\ndata: " + JSON.stringify(gap) + "\n\n",
+          "event: values\ndata: {}\n\nevent: gap\ndata: " +
+            JSON.stringify(gap) +
+            "\n\n",
           {
             "Content-Location": "/threads/" + threadId + "/runs/" + runId,
           },
@@ -966,27 +1084,59 @@ test.each([
     });
     rs.stubGlobal("fetch", fetchFn);
 
-    const client = getAPIClient(true);
+    const completed = new Set<string>();
+    const client = getAPIClient(true, completed);
     const stream =
       kind === "initial"
         ? client.runs.stream(threadId, "lead_agent", {})
         : client.runs.joinStream(threadId, runId);
-    await expect(stream.next()).resolves.toEqual({
+    await expect(stream.next()).resolves.toMatchObject({
       done: false,
-      value: { event: "custom", data: { type: "stream_replay_gap", ...gap } },
+      value: { event: "values" },
     });
-    expect(sessionStorage.getItem(key)).toBeNull();
+    if (claimant !== "a successor before the gap") {
+      await expect(stream.next()).resolves.toEqual({
+        done: false,
+        value: { event: "custom", data: { type: "stream_replay_gap", ...gap } },
+      });
+      expect(sessionStorage.getItem(key)).toBeNull();
+    }
+    if (
+      claimant === "a successor before the gap" ||
+      claimant === "a successor after the gap event"
+    ) {
+      completed.add(runId);
+      sessionStorage.setItem(key, claimedRunId);
+      finishStateRead(Response.json({ values: {} }));
+      fetchFn.mockClear();
+      await expect(stream.next()).resolves.toMatchObject({ done: true });
+      expect(fetchFn).not.toHaveBeenCalled();
+      expect(sessionStorage.getItem(key)).toBe(claimedRunId);
+      return;
+    }
 
     const snapshot = stream.next();
     await stateReadStarted;
+    if (claimant === "a successor after completion") completed.add(runId);
     sessionStorage.setItem(key, claimedRunId);
     sessionStorage.setItem.mockClear();
     sessionStorage.removeItem.mockClear();
     finishStateRead(new Response(JSON.stringify({ values: { messages: [] } })));
 
+    if (completed.has(runId)) {
+      await expect(snapshot).resolves.toMatchObject({ done: true });
+      expect(recoveryHeaders).toHaveLength(0);
+      expect(sessionStorage.getItem(key)).toBe(claimedRunId);
+      return;
+    }
+
     await expect(snapshot).resolves.toEqual({
       done: false,
       value: { event: "values", data: { messages: [] } },
+    });
+    await expect(stream.next()).resolves.toEqual({
+      done: false,
+      value: { event: "custom", data: new RunStreamEnded(threadId, runId) },
     });
     await expect(stream.next()).resolves.toEqual({
       done: false,
@@ -1087,6 +1237,7 @@ test("recovers a gap emitted by the initial run stream", async () => {
         ],
       },
     },
+    { event: "custom", data: new RunStreamEnded("thread-2", "run-2") },
     { event: "end", data: null },
   ]);
   expect(recoveryHeaders[0]?.get("Last-Event-ID")).toBe("5-0");
@@ -1151,6 +1302,10 @@ test("recovers from stream replay gap with null retained bounds", async () => {
     {
       event: "values",
       data: { messages: [{ type: "ai", content: "checkpoint" }] },
+    },
+    {
+      event: "custom",
+      data: new RunStreamEnded("thread-null", "run-null-bounds"),
     },
     { event: "end", data: null },
   ]);
@@ -1222,6 +1377,16 @@ test("clears reconnect metadata when an initial stream gap resume is inactive", 
     value: {
       event: "values",
       data: { messages: [{ type: "ai", content: "checkpoint" }] },
+    },
+  });
+  await expect(stream.next()).resolves.toMatchObject({
+    done: false,
+    value: {
+      event: "custom",
+      data: new RunStreamUnavailable(
+        "thread-inactive-resume",
+        "run-inactive-resume",
+      ),
     },
   });
   await expect(stream.next()).resolves.toMatchObject({ done: true });
@@ -1375,6 +1540,10 @@ test("short-circuits reconnect to an interrupted (user-cancelled) run", async ()
   rs.stubGlobal("fetch", fetchFn);
 
   const gen = getAPIClient(true).runs.joinStream("thread-1", "run-1");
+  await expect(gen.next()).resolves.toMatchObject({
+    done: false,
+    value: { event: "custom", data: new RunStreamEnded("thread-1", "run-1") },
+  });
   await expect(gen.next()).resolves.toMatchObject({ done: true });
 
   expect(fetchFn).toHaveBeenCalledTimes(1);

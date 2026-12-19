@@ -15,6 +15,7 @@ import { I18nContext } from "@/core/i18n/context";
 import { enUS } from "@/core/i18n/locales/en-US";
 
 const mocks = rs.hoisted(() => ({
+  isResolvingRun: false,
   getAgent: rs.fn(),
   checkAgentName: rs.fn(),
   sendMessage: rs.fn(),
@@ -38,6 +39,7 @@ rs.mock("@/core/threads/hooks", () => ({
     mocks.onFinish = options.onFinish;
     return {
       thread: { isLoading: false, messages: [], values: {} },
+      isResolvingRun: mocks.isResolvingRun,
       sendMessage: mocks.sendMessage,
     };
   },
@@ -180,6 +182,7 @@ beforeEach(() => {
   mocks.sendMessage.mockReset().mockResolvedValue(undefined);
   mocks.toastError.mockReset();
   mocks.toastSuccess.mockReset();
+  mocks.isResolvingRun = false;
   mocks.onFinish = undefined;
   messages = [];
 });
@@ -190,6 +193,19 @@ afterEach(() => {
 });
 
 describe("New-Agent Save read-back ownership", () => {
+  it("blocks Send and Save while resolving an earlier setup run", async () => {
+    mocks.isResolvingRun = true;
+    await openSetup();
+    for (const name of ["Send", enUS.agents.save]) {
+      expect(
+        screen.getByRole<HTMLButtonElement>("button", { name }).disabled,
+      ).toBe(true);
+    }
+    await save();
+    expect(mocks.sendMessage).toHaveBeenCalledTimes(1);
+    expect(mocks.toastSuccess).not.toHaveBeenCalled();
+  });
+
   it.each(["missing", "found"] as const)(
     "ignores an older %s read-back while a newer Save is requested",
     async (outcome) => {

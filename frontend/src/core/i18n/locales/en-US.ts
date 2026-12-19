@@ -2285,7 +2285,7 @@ export const enUS: Translations = {
       "No token usage yet. Usage appears only after a successful model response when the provider returns usage_metadata.",
     unavailableShort: "No usage returned",
     collecting: "Collecting tokens",
-    note: "Header totals use persisted thread usage, plus visible in-flight usage while a run is still streaming. Per-turn and debug usage come from currently visible messages only. Totals may differ from provider billing pages.",
+    note: "The header uses the Gateway total, including saved subagent work. If no total is available or a live refresh fails, it uses visible messages. Per-turn and debug counts use visible messages only. Counts may differ from your provider’s bill.",
     presets: {
       off: "Off",
       summary: "Summary",

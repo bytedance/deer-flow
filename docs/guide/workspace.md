@@ -1,5 +1,41 @@
 # Workspace UI
 
+## Chat token usage
+
+With token tracking enabled, the chat header refreshes every five seconds
+while a run is active in the foreground. It includes subagent and middleware
+usage as the Gateway saves progress. The count can lag behind streamed text.
+Batch progress also refreshes the count after the parent run ends. If several
+items finish during a read, the chat groups their updates into one follow-up
+read. Each usage request has its own 45-second timeout, so a stalled request
+can release a waiting batch update.
+
+If a disconnected run is missing from the latest 100 runs, the chat checks
+it by ID. While its status is unknown, the foreground chat retries after
+delays of two to sixteen seconds. Empty results and network errors do not
+count as completion. The list and the individual status check can each
+make progress while the other is pending. A stalled SDK history read
+releases the stream queue after 45 seconds.
+
+These checks continue after stream retries run out, even with Run Inputs off.
+Stop targets the run in the current stream. While a new submission is
+waiting for its run ID, Stop aborts that request locally. It leaves other
+runs in the same chat alone. A failed history read from a previous run
+leaves Stop available for the current run.
+
+When the stream reports completion or the Gateway confirms that a run has
+ended, the header reads the recorded total immediately and checks once more
+three seconds later for delayed writes. Leaving the chat or confirming a new
+run cancels the old recheck. If a new submission is rejected before that
+deadline, the original recheck still runs. If the request is still pending
+at the deadline, the chat checks again when it returns to idle. The last
+read can correct a provisional count downward.
+
+If the Gateway has no usage yet or a live read fails, the header uses the
+visible messages without adding them to a server total. The next successful
+read restores the Gateway total. A failed manual refresh while idle leaves
+a confirmed total in place.
+
 ## Token usage dashboard
 
 Open **Token usage** in the workspace sidebar (`/workspace/usage`) to review

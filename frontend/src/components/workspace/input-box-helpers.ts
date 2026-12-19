@@ -214,6 +214,16 @@ export function canPolishInput(value: string): boolean {
   return parseGoalCommand(trimmed) === null && !parseCompactCommand(trimmed);
 }
 
+export function getChatInputStatus(thread: {
+  isLoading: boolean;
+  error?: unknown;
+}) {
+  // A failed history read can outlive its run. Keep Stop available for the
+  // current run without clearing the SDK error for other consumers.
+  if (thread.isLoading) return "streaming";
+  return thread.error ? "error" : "ready";
+}
+
 export function startsRun(action: InputSubmitAction): boolean {
   return (
     action.kind === "message" ||

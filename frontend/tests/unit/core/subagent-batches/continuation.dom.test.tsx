@@ -8,7 +8,11 @@ import {
   useSubagentBatches,
 } from "@/core/subagent-batches/hooks";
 import type { SubagentBatch } from "@/core/subagent-batches/types";
-import { threadHistoryQueryKey, useThreadRuns } from "@/core/threads/hooks";
+import {
+  threadHistoryQueryKey,
+  useThreadRuns,
+  useThreadTokenUsage,
+} from "@/core/threads/hooks";
 import { runInputsKey } from "@/core/threads/run-inputs";
 import { threadTokenUsageQueryKey } from "@/core/threads/token-usage";
 
@@ -123,3 +127,120 @@ test("thread usage is refetched when batch items finish without a follow-up", as
   rerender();
   expect(invalidate.mock.calls).toHaveLength(calls);
 });
+
+test.each(["live", "idle", "error", "handoff", "disconnected", "idle stall"])(
+  "batch progress coalesces usage reads during %s",
+  async (mode) => {
+    const client = new QueryClient();
+    clients.push(client);
+    const batch = (succeeded: number) =>
+      ({
+        id: "batch",
+        status: succeeded === 3 ? "completed" : "running",
+        counts: { succeeded, running: 3 - succeeded },
+      }) as SubagentBatch;
+    api.batches = [batch(0)];
+    const reads: {
+      signal: AbortSignal;
+      finish: (total: number | null) => void;
+    }[] = [];
+    rs.stubGlobal(
+      "fetch",
+      async (_input: RequestInfo | URL, init: RequestInit) =>
+        new Promise<Response>((resolve) => {
+          reads.push({
+            signal: init.signal!,
+            finish: (total_tokens) =>
+              resolve(
+                total_tokens === null
+                  ? new Response(null, { status: 503 })
+                  : Response.json({ thread_id: "thread", total_tokens }),
+              ),
+          });
+        }),
+    );
+    rs.useFakeTimers({
+      toFake: [
+        "Date",
+        "setTimeout",
+        "clearTimeout",
+        "setInterval",
+        "clearInterval",
+      ],
+    });
+    const advance = async (ms = 10) => {
+      await act(async () => {
+        await rs.advanceTimersByTimeAsync(ms);
+      });
+    };
+    try {
+      const { result, rerender } = renderHook(
+        (activeRunId: string) => {
+          useSubagentBatches("thread", { polling: false });
+          return useThreadTokenUsage("thread", {
+            active: !mode.startsWith("idle") && !!activeRunId,
+            awaitingStatus: !activeRunId,
+            activeRunId: activeRunId || undefined,
+          });
+        },
+        {
+          initialProps: "run-a",
+          wrapper: ({ children }: { children: ReactNode }) =>
+            createElement(QueryClientProvider, { client }, children),
+        },
+      );
+      const progress = async (done: number) => {
+        api.batches = [batch(done)];
+        await act(async () => {
+          await client.invalidateQueries({
+            queryKey: subagentBatchesKey("thread"),
+          });
+        });
+        await advance();
+        expect(client.getQueryData(subagentBatchesKey("thread"))).toEqual(
+          api.batches,
+        );
+      };
+      const expectHeader = async (total: number) => {
+        await advance();
+        expect(result.current.headerUsage?.totalTokens).toBe(total);
+      };
+      reads[0]!.finish(70);
+      await expectHeader(70);
+      await progress(1);
+      expect(reads).toHaveLength(2);
+      await progress(2);
+      await progress(3);
+      expect(reads[1]!.signal.aborted).toBe(false);
+      if (mode === "idle stall") {
+        await advance(44000);
+        expect(reads[1]!.signal.aborted).toBe(false);
+        await advance(1100);
+        expect(reads[1]!.signal.aborted).toBe(true);
+        reads[1]!.finish(999);
+        await expectHeader(70);
+      } else if (mode === "handoff" || mode === "disconnected") {
+        rerender(mode === "handoff" ? "run-b" : "");
+        await advance();
+        expect(reads[1]!.signal.aborted).toBe(true);
+        reads[1]!.finish(999);
+        await expectHeader(70);
+      } else if (mode === "error") {
+        reads[1]!.finish(null);
+        await advance();
+        expect(result.current.headerUsage).toBeNull();
+      } else {
+        reads[1]!.finish(160);
+        await expectHeader(160);
+      }
+      expect(reads).toHaveLength(3);
+      expect(reads[2]!.signal.aborted).toBe(false);
+      reads[2]!.finish(195);
+      await expectHeader(195);
+      expect(reads).toHaveLength(3);
+    } finally {
+      rs.useRealTimers();
+      rs.unstubAllGlobals();
+    }
+  },
+);

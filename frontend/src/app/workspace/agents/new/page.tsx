@@ -101,7 +101,7 @@ export default function NewAgentPage() {
 
   const threadId = useMemo(() => uuid(), []);
 
-  const { thread, sendMessage } = useThreadStream({
+  const { thread, sendMessage, isResolvingRun } = useThreadStream({
     threadId: undefined,
     context: {
       mode: "flash",
@@ -231,17 +231,18 @@ export default function NewAgentPage() {
     }
   };
 
+  const busy = thread.isLoading || isResolvingRun;
   const handleChatSubmit = useCallback(
     async (text: string) => {
       const trimmed = text.trim();
-      if (!trimmed || thread.isLoading) return;
+      if (!trimmed || busy) return;
       await sendMessage(
         threadId,
         { text: trimmed, files: [] },
         { agent_name: agentName },
       );
     },
-    [agentName, sendMessage, thread.isLoading, threadId],
+    [agentName, sendMessage, busy, threadId],
   );
 
   const handleSubmitHumanInput = useCallback(
@@ -274,12 +275,7 @@ export default function NewAgentPage() {
   );
 
   const handleSaveAgent = useCallback(async () => {
-    if (
-      !agentName ||
-      agent ||
-      thread.isLoading ||
-      setupAgentStatus !== "idle"
-    ) {
+    if (!agentName || agent || busy || setupAgentStatus !== "idle") {
       return;
     }
 
@@ -311,7 +307,7 @@ export default function NewAgentPage() {
     setupAgentStatus,
     t.agents.saveCommandMessage,
     t.agents.saveRequested,
-    thread.isLoading,
+    busy,
     threadId,
   ]);
 
@@ -340,7 +336,7 @@ export default function NewAgentPage() {
               onSelect={() => void handleSaveAgent()}
               disabled={[
                 Boolean(agent),
-                thread.isLoading,
+                busy,
                 setupAgentStatus !== "idle",
               ].some(Boolean)}
             >
@@ -459,16 +455,16 @@ export default function NewAgentPage() {
                   </div>
                 ) : (
                   <PromptInput
-                    disabled={thread.isLoading}
+                    disabled={busy}
                     onSubmit={({ text }) => void handleChatSubmit(text)}
                   >
                     <PromptInputTextarea
                       autoFocus
                       placeholder={t.agents.createPageSubtitle}
-                      disabled={thread.isLoading}
+                      disabled={busy}
                     />
                     <PromptInputFooter className="justify-end">
-                      <PromptInputSubmit disabled={thread.isLoading} />
+                      <PromptInputSubmit disabled={busy} />
                     </PromptInputFooter>
                   </PromptInput>
                 )}
