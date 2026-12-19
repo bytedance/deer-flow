@@ -104,6 +104,19 @@ test("a pending checkpoint copy cannot replace the same Run's completed task res
   ]);
 });
 
+test("a matching terminal task wins when both copies lack a run ID", () => {
+  const task = msg("result", "tool", "", 14, {
+    name: "task",
+    tool_call_id: "call",
+  });
+  const terminal = withKwargs(task, { subagent_status: "completed" });
+  const pending = withKwargs(task, { subagent_pending: true });
+  expect(dedupeMessagesByIdentity([terminal, pending])).toEqual([terminal]);
+  expect(mergeMessages([terminal], [pending], [])).toEqual([terminal]);
+  const scoped = withKwargs(pending, { run_id: "other" });
+  expect(dedupeMessagesByIdentity([terminal, scoped])).toEqual([scoped]);
+});
+
 test("a stale live placeholder cannot replace a terminal result from the same run", () => {
   const task = msg("result", "tool", "", 14, {
     name: "task",

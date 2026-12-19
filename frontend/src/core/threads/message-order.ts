@@ -92,7 +92,7 @@ export function isStaleTaskPlaceholder(
     result.id === candidate.id &&
     !!result.tool_call_id &&
     result.tool_call_id === candidate.tool_call_id &&
-    !!resultRunId &&
+    // Older copies can both lack a run ID. A one-sided ID must not match.
     resultRunId === candidateRunId &&
     parseSubtaskResult("", result.additional_kwargs).status !== "in_progress"
   );
