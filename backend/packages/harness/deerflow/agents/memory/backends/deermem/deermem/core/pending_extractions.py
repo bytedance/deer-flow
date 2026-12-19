@@ -57,6 +57,7 @@ class PendingExtraction:
     signals: frozenset[str]
     timestamp: datetime
     epoch: str | None = None
+    host_metadata: Any = None
 
 
 class PendingExtractionStore:
@@ -108,6 +109,7 @@ class PendingExtractionStore:
         trace_id: str | None,
         signals: frozenset[str],
         expected_epoch: str | None = None,
+        host_metadata: Any = None,
     ) -> str | None:
         """Append one snapshot to its scope sidecar before it is queued.
 
@@ -131,6 +133,8 @@ class PendingExtractionStore:
             }
             if expected_epoch is not None:
                 entry["epoch"] = expected_epoch
+            if host_metadata is not None:
+                entry["hostMetadata"] = host_metadata
         except Exception:
             logger.warning(
                 "Could not serialize pre-compaction memory snapshot for thread %s; keeping it in memory only",
@@ -291,10 +295,19 @@ class PendingExtractionStore:
         return removed
 
     def load_all(self) -> list[PendingExtraction]:
-        """Read every durable pending snapshot in arrival order."""
+        """Read every durable pending snapshot in arrival order.
+
+        One unreadable scope must not discard healthy scopes already loaded;
+        leave the unreadable sidecar untouched and continue.
+        """
         pending: list[PendingExtraction] = []
         for sidecar in iter_pending_extractions_paths(self._config):
-            for entry in self._read_entries(sidecar):
+            try:
+                entries = self._read_entries(sidecar)
+            except OSError:
+                logger.warning("Could not read DeerMem pending-extraction sidecar %s; leaving it intact", sidecar, exc_info=True)
+                continue
+            for entry in entries:
                 decoded = _decode_entry(entry)
                 if decoded is not None:
                     pending.append(decoded)
@@ -410,6 +423,7 @@ def _decode_entry(entry: dict[str, Any]) -> PendingExtraction | None:
         user_id = entry.get("userId")
         trace_id = entry.get("traceId")
         epoch = entry.get("epoch")
+        host_metadata = entry.get("hostMetadata")
         return PendingExtraction(
             id=entry["id"],
             thread_id=thread_id,
@@ -420,6 +434,7 @@ def _decode_entry(entry: dict[str, Any]) -> PendingExtraction | None:
             signals=signals,
             timestamp=timestamp,
             epoch=epoch if isinstance(epoch, str) and epoch else None,
+            host_metadata=host_metadata,
         )
     except Exception:
         logger.warning("Ignoring malformed pending pre-compaction memory snapshot entry", exc_info=True)
