@@ -1422,6 +1422,86 @@ def test_edit_prepare_validates_explicit_spans_and_deduplicates_task_ids():
     assert edited["additional_kwargs"]["worker_references"] == [{"task_id": "task-2", "title": "Build", "worker_thread_id": "coord-worker-build", "mention_spans": [{"start": 3, "end": 9}]}]
 
 
+@pytest.mark.parametrize("kind", ["skill", "extension"])
+@pytest.mark.parametrize("explicit", [True, False], ids=["explicit", "implicit"])
+def test_edit_prepare_drops_removed_skill_or_extension_sharing_surviving_worker_label(kind, explicit):
+    from app.gateway.worker_reference_edits import EditWorkerReference
+
+    ext = {"namespace": "example.team", "provider": "members", "id": "bootstrap", "label": "bootstrap"}
+    source_kwargs = {
+        "skill_references": ["bootstrap"] if kind == "skill" else [],
+        "extension_mentions": [ext] if kind == "extension" else [],
+        "worker_references": [{"task_id": "w1", "title": "bootstrap", "mention_spans": [{"start": 24, "end": 34}]}],
+    }
+    source_kwargs = {key: value for key, value in source_kwargs.items() if value}
+    human = HumanMessage(content="Use @bootstrap then ask @bootstrap", additional_kwargs=source_kwargs)
+    replacement = "🦌 ask @bootstrap"
+    explicit_refs = [EditWorkerReference(task_id="w1", title="bootstrap", mention_spans=[{"start": 7, "end": 17}])] if explicit else None
+
+    edited = _edit_worker_message(human, replacement, worker_references=explicit_refs)
+    assert edited["additional_kwargs"]["worker_references"] == [
+        {"task_id": "w1", "title": "bootstrap", "mention_spans": [{"start": 7, "end": 17}]},
+    ]
+    assert "skill_references" not in edited["additional_kwargs"]
+    assert "extension_mentions" not in edited["additional_kwargs"]
+
+
+def test_edit_prepare_excludes_longer_worker_span_but_keeps_surviving_skill_mentions():
+    from app.gateway.worker_reference_edits import EditWorkerReference
+
+    # Deleting @Build skill while keeping @Build Check worker must drop the skill.
+    prefix_human = HumanMessage(
+        content="Run @Build and @Build Check",
+        additional_kwargs={
+            "skill_references": ["Build"],
+            "worker_references": [{"task_id": "w1", "title": "Build Check", "mention_spans": [{"start": 15, "end": 27}]}],
+        },
+    )
+    dropped = _edit_worker_message(
+        prefix_human,
+        "Review @Build Check",
+        worker_references=[EditWorkerReference(task_id="w1", title="Build Check", mention_spans=[{"start": 7, "end": 19}])],
+    )
+    assert "skill_references" not in dropped["additional_kwargs"]
+    assert dropped["additional_kwargs"]["worker_references"] == [
+        {"task_id": "w1", "title": "Build Check", "mention_spans": [{"start": 7, "end": 19}]},
+    ]
+
+    # Bidirectional anchors: deleting the worker keeps the same-named skill,
+    # keeping both preserves both, and a detached same-named worker does not drop the skill.
+    shared_human = HumanMessage(
+        content="Use @bootstrap then ask @bootstrap",
+        additional_kwargs={
+            "skill_references": ["bootstrap"],
+            "worker_references": [{"task_id": "w1", "title": "bootstrap", "mention_spans": [{"start": 24, "end": 34}]}],
+        },
+    )
+    skill_only = _edit_worker_message(shared_human, "Use @bootstrap", worker_references=[])
+    assert skill_only["additional_kwargs"]["skill_references"] == ["bootstrap"]
+    assert "worker_references" not in skill_only["additional_kwargs"]
+
+    both = _edit_worker_message(
+        shared_human,
+        "🦌 Use @bootstrap then ask @bootstrap",
+        worker_references=[EditWorkerReference(task_id="w1", title="bootstrap", mention_spans=[{"start": 27, "end": 37}])],
+    )
+    assert both["additional_kwargs"]["skill_references"] == ["bootstrap"]
+    assert both["additional_kwargs"]["worker_references"] == [
+        {"task_id": "w1", "title": "bootstrap", "mention_spans": [{"start": 27, "end": 37}]},
+    ]
+
+    detached_human = HumanMessage(
+        content="Use @bootstrap",
+        additional_kwargs={
+            "skill_references": ["bootstrap"],
+            "worker_references": [{"task_id": "w1", "title": "bootstrap"}],
+        },
+    )
+    detached_kept = _edit_worker_message(detached_human, "Please use @bootstrap", worker_references=[EditWorkerReference(task_id="w1", title="bootstrap")])
+    assert detached_kept["additional_kwargs"]["skill_references"] == ["bootstrap"]
+    assert detached_kept["additional_kwargs"]["worker_references"] == [{"task_id": "w1", "title": "bootstrap"}]
+
+
 def _first_turn_checkpointer() -> FakeCheckpointer:
     """First-turn history where the user message's id is swapped mid-run.
 
