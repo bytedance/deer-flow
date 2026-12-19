@@ -1,6 +1,8 @@
 """SandboxAuditMiddleware - bash command security auditing."""
 
 import bisect
+import codecs
+import fnmatch
 import json
 import logging
 import re
@@ -448,10 +450,68 @@ _HEREDOC_DELIMITER_END = frozenset(" \t\n|&;<>()")
 _MAX_NESTED_SHELLS = 4
 
 
-def _is_shell_word(word: str) -> bool:
-    if "$" in word or "`" in word:
+_SHELL_NAMES = ("sh", "bash", "dash", "ksh", "zsh")
+# ``${:-sh}`` / ``${X:-sh}`` / ``${X-sh}``: a default written into the command (zsh needs no name)
+# ``${X:=sh}``, ``${X+sh}``: the word an expansion puts there when it is not the variable's own value
+_DEFAULT_EXPANSION_RE = re.compile(r"\$\{[~=^]*(?:\([^)]*\))?(?:[A-Za-z_0-9]+:?|:)[-=+]([^${}`]+)\}")
+
+
+_BRACE_RE = re.compile(r"(?<!\$)\{([^{}]*)\}")
+_BRACE_RANGE_RE = re.compile(r"(.)\.\.(.)")
+
+
+def _first_option(match: re.Match[str]) -> str:
+    """The text the first word of a brace expansion has for this group."""
+    body = match.group(1)
+    if "," in body:  # ``{,sh}`` drops the empty word, so ``sh`` comes first
+        return next((option for option in body.split(",") if option), "")
+    single = _BRACE_RANGE_RE.fullmatch(body)
+    return single.group(1) if single else body  # zsh runs ``{sh}`` as sh
+
+
+def _first_brace_word(word: str) -> str:
+    for _ in range(3):  # ``${:-{sh,}}``: the inner group first, a bounded number of passes
+        expanded = _BRACE_RE.sub(_first_option, word)
+        if expanded == word:
+            break
+        word = expanded
+    return word
+
+
+def _command_name(word: str) -> str:
+    """The name of the program a command word runs.
+
+    zsh turns ``=sh`` into the path of sh, and ``${:-sh}`` is sh in zsh (and in
+    bash when the variable is unset).
+    """
+    word = _first_brace_word(word)  # ``{sh,}``, ``{s..s}h``
+    word = _DEFAULT_EXPANSION_RE.sub(lambda default: default.group(1), word)  # also ``${:-s}h``, ``/bin/${:-sh}``
+    if word.startswith("=") and len(word) > 1:
+        word = word[1:]
+    return word.rsplit("/", 1)[-1]
+
+
+def _noglob_literal(word: str) -> bool:
+    """Whether zsh's ``noglob`` leaves this command word as it is written.
+
+    It stops globs and ``{a,b}`` groups, but ``{s..s}h`` and a group a ``${...}``
+    puts there still expand.
+    """
+    if any(char in word for char in "*?["):
+        return True
+    group = _BRACE_RE.search(word)
+    return group is not None and "${" not in word and ".." not in group.group(1)
+
+
+def _is_shell_word(word: str, glob: bool = True) -> bool:
+    if not glob and _noglob_literal(word):
+        return False  # ``noglob /b?n/sh``, ``noglob {sh,}``: zsh looks for a file with that very name
+    name = _command_name(word).lower()  # ``SH`` finds sh where file names ignore case
+    if "$" in name or "`" in name:
         return False
-    return bool(_SHELL_INTERPRETER_RE.match(word.rsplit("/", 1)[-1]))
+    if any(char in name for char in "*?["):  # ``/bin/s[h]``, ``/bin/z*sh``: the shell finds the file
+        return glob and any(fnmatch.fnmatchcase(shell, name) for shell in _SHELL_NAMES)
+    return bool(_SHELL_INTERPRETER_RE.match(name))
 
 
 def _heredoc_delimiter(command: str, index: int) -> tuple[int, str]:
@@ -656,7 +716,22 @@ def _shell_tokens(command: str) -> list[tuple[str, str]]:
     return tokens
 
 
+_LOCALE_QUOTE_RE = re.compile(r'(?<!\\)\$"')
+_ANSI_C_RE = re.compile(r"\$'((?:[^'\\]|\\.)*)'")
+
+
+def _ansi_c(match: re.Match[str]) -> str:
+    """``$'\\x73h'`` is ``sh`` in bash and zsh."""
+    try:
+        text = codecs.decode(match.group(1), "unicode_escape")
+    except ValueError:
+        text = match.group(1)
+    return shlex.quote(text)
+
+
 def _dequote(word: str) -> str:
+    word = _ANSI_C_RE.sub(_ansi_c, word)
+    word = _LOCALE_QUOTE_RE.sub('"', word)  # bash's ``$"sh"`` is "sh" outside a translated locale
     try:
         return "".join(shlex.split(word))
     except ValueError:
@@ -709,7 +784,7 @@ def _shell_runs_stdin(args: list[str], stdin_replaced: bool, depth: int, inner: 
             continue
         options.append(args[index])
         index += 1
-    command_string = from_stdin = noexec = False
+    command_string = from_stdin = noexec = other_option = False
     index = 0
     while index < len(options):
         arg = options[index]
@@ -723,10 +798,11 @@ def _shell_runs_stdin(args: list[str], stdin_replaced: bool, depth: int, inner: 
         if arg in _SHELL_NO_RUN_LONG_OPTIONS or arg.startswith("--emulate="):
             return False
         if arg == "--emulate":
-            if not program.endswith("zsh") or index + 1 >= len(options):
-                return False
+            if not program.endswith("zsh") or index + 1 >= len(options) or other_option:
+                return False  # zsh takes ``--emulate`` only before any other option
             index += 2
             continue
+        other_option = True
         if arg.startswith("--"):
             index += 2 if arg in _SHELL_VALUE_LONG_OPTIONS else 1
             continue
@@ -761,7 +837,7 @@ def _stage_runs_shell(words: list[str], depth: int = 0, reads: bool = True, inne
     redirections of the command the pipe feeds.
     """
     stdin_replaced = bash_replaced = not reads
-    via_xargs = after_precommand = False
+    via_xargs = after_precommand = literal = False
     # The last precommand modifier, wrapper or runner met; whether a runner such as env or
     # nice came before (they look the next word up as a program); whether only nocorrect did.
     last, external, only_nocorrect = "", False, True
@@ -789,12 +865,12 @@ def _stage_runs_shell(words: list[str], depth: int = 0, reads: bool = True, inne
             """The words after the command name (built only on the way out, to stay linear)."""
             return ([word[len(head) :]] if head != word else []) + words[index + 1 :]
 
-        name = head.rsplit("/", 1)[-1]
+        name = _command_name(head)
         if name in ("source", ".") and first is not None:
             return _PIPE_FED in first or (bool(_STDIN_PATH_RE.match(first)) and not stdin_replaced)
         if "$" in head and first is not None and _is_shell_word(first):
             # ``$( : ) sh``: an empty expansion
-            return _shell_runs_stdin(rest()[1:], stdin_replaced, depth, inner, first.rsplit("/", 1)[-1])
+            return _shell_runs_stdin(rest()[1:], stdin_replaced, depth, inner, _command_name(first))
         if name in _ZSH_PRECOMMANDS or (name == "builtin" and last):
             if last == "env" and name == "-":
                 index += 1  # ``env - sh``: env's own option, to start from an empty environment
@@ -807,6 +883,7 @@ def _stage_runs_shell(words: list[str], depth: int = 0, reads: bool = True, inne
             return False  # ``nice exec sh``: exec is no program either
         if name in _ZSH_PRECOMMANDS:
             after_precommand = after_precommand or name != "nocorrect"  # ``nocorrect FOO=1 sh`` runs sh
+            literal = literal or name == "noglob"  # ``noglob /bin/s[h]`` looks for that very name
             last, only_nocorrect = name, only_nocorrect and name == "nocorrect"
             index += 1
             continue
@@ -845,7 +922,7 @@ def _stage_runs_shell(words: list[str], depth: int = 0, reads: bool = True, inne
             return False  # zsh's ``time`` keyword takes no option, and bash's ``time`` reads the redirected stdin
         if name not in _EXEC_WRAPPER_NAMES:
             # ``xargs sh -c '{}'`` runs what the pipe carries as arguments.
-            return _is_shell_word(head) and ((via_xargs and not stdin_replaced) or _shell_runs_stdin(rest(), stdin_replaced, depth, inner, name))
+            return _is_shell_word(head, glob=not literal) and ((via_xargs and not stdin_replaced) or _shell_runs_stdin(rest(), stdin_replaced, depth, inner, name))
         last, external, only_nocorrect = name, external or name == "env", False
         index += 1
         value_flags = _WRAPPER_VALUE_FLAGS.get(name, frozenset())
@@ -867,10 +944,10 @@ def _stage_runs_shell(words: list[str], depth: int = 0, reads: bool = True, inne
                 index += 1
             elif name not in _WRAPPER_VALUE_FLAGS and index < len(words) and not words[index].startswith("-"):
                 if _is_shell_word(words[index]):
-                    shell = words[index].rsplit("/", 1)[-1]
+                    shell = _command_name(words[index])
                     return _shell_runs_stdin(words[index + 1 :], stdin_replaced, depth, inner, shell)
                 if index + 1 < len(words) and _is_shell_word(words[index + 1]):
-                    shell = words[index + 1].rsplit("/", 1)[-1]
+                    shell = _command_name(words[index + 1])
                     return _shell_runs_stdin(words[index + 2 :], stdin_replaced, depth, inner, shell)
     return False
 
