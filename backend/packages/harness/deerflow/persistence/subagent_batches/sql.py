@@ -668,19 +668,23 @@ class SubagentBatchRepository:
                 SubagentBatchItemRow.lease_expires_at < now,
                 SubagentBatchItemRow.id.not_in(exclude_item_ids),
             )
-            batches = list(
-                (
-                    await session.execute(
-                        select(SubagentBatchRow)
-                        .where(or_(SubagentBatchRow.status.in_(("queued", "running")), (SubagentBatchRow.status == "paused") & expired_items.exists()))
-                        .order_by(SubagentBatchRow.created_at, SubagentBatchRow.id)
-                        .with_for_update(skip_locked=True)
-                    )
-                ).scalars()
-            )
-            for batch in batches:
+            eligible = or_(SubagentBatchRow.status.in_(("queued", "running")), (SubagentBatchRow.status == "paused") & expired_items.exists())
+            postgres = session.get_bind().dialect.name == "postgresql"
+            # Discover candidates in order without locking the entire queue.
+            # A full or delayed batch may have no work, so keep scanning until
+            # the item limit is met, not just the first limit batches.
+            candidates = select(SubagentBatchRow.id if postgres else SubagentBatchRow).where(eligible).order_by(SubagentBatchRow.created_at, SubagentBatchRow.id)
+            for candidate in (await session.execute(candidates)).scalars():
                 if len(claimed) >= limit:
                     break
+                if postgres:
+                    # A peer may have paused, cancelled or claimed this batch
+                    # since discovery. Recheck eligibility under the parent lock.
+                    batch = await session.scalar(select(SubagentBatchRow).where(SubagentBatchRow.id == candidate, eligible).with_for_update(skip_locked=True))
+                    if batch is None:
+                        continue
+                else:
+                    batch = candidate
                 runnable_batch = select(SubagentBatchRow.id).where(SubagentBatchRow.id == batch.id, SubagentBatchRow.status.in_(("queued", "running")))
 
                 expired = list(

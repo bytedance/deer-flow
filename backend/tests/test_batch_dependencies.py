@@ -1,5 +1,6 @@
 """Native batch dependencies use committed outcomes without occupying worker slots."""
 
+import asyncio
 import os
 import re
 from datetime import UTC, datetime, timedelta
@@ -71,6 +72,44 @@ async def finish(repo, item, *, succeeded=True, stop_reason=None, **overrides):
         completed_at=datetime.now(UTC),
     )
     return await repo.finalize_item(item["id"], **(values | overrides))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("repo", ["postgres"], indirect=True)
+async def test_claim_leaves_unvisited_batches_available_to_another_worker(repo, monkeypatch):
+    for key in ("a", "b"):
+        await create(repo, [{"key": key, "prompt": key}], batch_id=key, submission_key=f"run:{key}")
+
+    now = datetime.now(UTC)
+    peer = SubagentBatchRepository(get_session_factory())
+    read_counts = repo._counts
+    peer_claims = []
+    checked = False
+
+    async def count_while_peer_claims(session, batch_id):
+        nonlocal checked
+        if not checked:
+            checked = True
+            # The first transaction holds the parent lock until claim_items
+            # commits. The peer must skip that batch and lease the other one.
+            async with asyncio.timeout(10):
+                peer_claims.extend(await peer.claim_items(now=now, lease_owner="peer", lease_seconds=120, limit=1))
+        return await read_counts(session, batch_id)
+
+    monkeypatch.setattr(repo, "_counts", count_while_peer_claims)
+    first = await claim(repo, now=now, limit=1)
+    assert [item["batch_id"] for item in first] == ["a"]
+    assert [item["batch_id"] for item in peer_claims] == ["b"]
+    assert await claim(repo, now=now, limit=1) == []
+
+
+@pytest.mark.asyncio
+async def test_claim_scans_past_a_full_batch_to_fill_one_slot(repo):
+    await create(repo, [{"key": "a", "prompt": "A"}], batch_id="a", max_running_items=1)
+    now = datetime.now(UTC)
+    assert [item["batch_id"] for item in await claim(repo, now=now, limit=1)] == ["a"]
+    await create(repo, [{"key": "b", "prompt": "B"}], batch_id="b", submission_key="run:b")
+    assert [item["batch_id"] for item in await claim(repo, now=now, limit=1)] == ["b"]
 
 
 @pytest.mark.asyncio
