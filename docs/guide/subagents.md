@@ -109,7 +109,7 @@ Web chats accept direct model choices such as “ask MODEL to handle this”, �
 
 If you use Steer while sub-agents are running, their results appear on the original task cards. The cards keep the final status and any reported token usage when you reopen the chat.
 
-Each dispatch keeps its own card even when the model reuses a tool call ID. When multiple dispatches in the loaded chat share that ID, the cards omit live updates that cannot be attributed to one dispatch. Expanding a card can still recover steps from a distinct run. If the ID repeats within the same run, the cards omit the shared step history.
+Each dispatch keeps its own card even when the model reuses a tool call ID. When multiple dispatches in the loaded chat share that ID, the cards omit live updates that cannot be attributed to one dispatch. Expanding a card can still recover steps from a distinct run. If you expand the card while the task is running, it refreshes those steps when the task ends or when you next expand it. If the ID repeats within the same run, the cards omit the shared step history.
 
 When a sub-agent ends with `return_direct=True` tools, including tools contributed by extension middleware, their outputs are returned in tool-call order. A failed tool marks the task as failed while preserving the batch outputs.
 

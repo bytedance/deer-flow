@@ -52,6 +52,16 @@ describe("collectRenderedSubtasks", () => {
     expect(
       findSubtaskResultMessage(subagentGroup([invocation, result]), "task-1"),
     ).toBe(result);
+    const pending = {
+      ...result,
+      additional_kwargs: { subagent_pending: true },
+    };
+    expect(
+      findSubtaskResultMessage(
+        subagentGroup([invocation, pending, result]),
+        "task-1",
+      ),
+    ).toBe(result);
     for (const messages of [
       [result, invocation],
       [invocation],

@@ -15,7 +15,13 @@ import { isTerminalSubtaskStatus } from "./subtask-update";
 import type { Subtask } from "./types";
 
 // A provider may restart call numbering on every model turn, even within a run.
-export function getSubtaskKey(dispatchId: string | number, taskId: string) {
+export function getSubtaskKey(
+  messageId: string | undefined,
+  groupId: string | undefined,
+  groupIndex: number,
+  taskId: string,
+) {
+  const dispatchId = messageId ?? groupId ?? groupIndex;
   return JSON.stringify([dispatchId, taskId]);
 }
 
@@ -47,7 +53,8 @@ export function findSubtaskResultMessage(
     if (
       invoked &&
       message.type === "tool" &&
-      message.name === "task" &&
+      (!message.name || message.name === "task") &&
+      message.additional_kwargs?.subagent_pending !== true &&
       message.tool_call_id === taskId
     )
       return message;
@@ -114,14 +121,13 @@ export function collectRenderedSubtasks(
 
     for (const message of group.messages) {
       if (message.type === "ai") {
-        const dispatchId = message.id ?? group.id ?? groupIndex;
         const runId = getMessageRunId(message);
         for (const toolCall of getToolCalls(message)) {
           if (toolCall.name !== "task" || !toolCall.id) {
             continue;
           }
           const taskId = toolCall.id;
-          const key = getSubtaskKey(dispatchId, taskId);
+          const key = getSubtaskKey(message.id, group.id, groupIndex, taskId);
           calls.set(taskId, key);
           liveCounts.set(taskId, (liveCounts.get(taskId) ?? 0) + 1);
           const historyKey = JSON.stringify([runId, taskId]);

@@ -39,17 +39,20 @@ rs.mock("@/core/tasks/api", () => ({ fetchSubtaskSteps: rs.fn() }));
 
 afterEach(() => {
   cleanup();
+  rs.mocked(fetchSubtaskSteps).mockReset();
   rs.clearAllMocks();
 });
 
-function setup(history = false) {
-  const key = getSubtaskKey("message-1", "task-1");
+function setup(history = false, { allowLive = true, rejoining = false } = {}) {
+  const key = getSubtaskKey("message-1", "group-1", 0, "task-1");
   let markAmbiguous: () => void;
+  let finishTask: (status: "completed" | "failed") => void;
   let completeArguments: () => void;
   let publish: ReturnType<typeof useUpdateSubtask>;
   let readTask: () => Subtask;
   function Messages() {
     const [ambiguous, setAmbiguous] = useState(false);
+    const [result, setResult] = useState<Message>();
     const [args, setArgs] = useState({ description: "Res", prompt: "" });
     const update = useUpdateSubtask();
     const { tasksRef } = useSubtaskContext();
@@ -73,20 +76,29 @@ function setup(history = false) {
                     },
                   ],
                 } as Message,
+                ...(result ? [result] : []),
               ],
             },
           ],
-          () => true,
+          () => !rejoining,
           "Subtask failed",
           "Subtask",
         ),
-      [args],
+      [args, result],
     );
     useEffect(() => {
       for (const task of rendered.updates) update(task);
     }, [rendered, update]);
     useEffect(() => {
       markAmbiguous = () => setAmbiguous(true);
+      finishTask = (status) =>
+        setResult({
+          type: "tool",
+          name: "task",
+          tool_call_id: "task-1",
+          content: "",
+          additional_kwargs: { subagent_status: status },
+        });
       publish = update;
       readTask = () =>
         resolveRenderedSubtask(
@@ -100,15 +112,16 @@ function setup(history = false) {
           prompt: "Find and compare reliable sources",
         });
       };
-    });
+    }, [update, tasksRef]);
     return (
       <SubtaskCard
         taskId="task-1"
-        allowLive={!ambiguous}
+        allowLive={allowLive && !ambiguous}
         threadId={history ? "thread-1" : undefined}
         runId={history && !ambiguous ? "run-1" : undefined}
-        isLoading
+        isLoading={!result && !rejoining}
         fallbackTask={rendered.tasks.get(key)!}
+        resultMessage={result}
       />
     );
   }
@@ -133,6 +146,7 @@ function setup(history = false) {
   return {
     ...view,
     markAmbiguous: () => markAmbiguous(),
+    finishTask: (status: "completed" | "failed") => finishTask(status),
     complete: () => completeArguments!(),
     publish: (task: Partial<Subtask> & { id: string }) => publish!(task),
     read: () => readTask!(),
@@ -140,14 +154,66 @@ function setup(history = false) {
 }
 
 describe("SubtaskCard message synchronization", () => {
-  it("drops raw events and a pending backfill when another dispatch reuses the ID", async () => {
+  const read = {
+    kind: "tool" as const,
+    message_index: 1,
+    tool_name: "read_file",
+    text: "",
+  };
+  const write = { ...read, message_index: 2, tool_name: "write_file" };
+
+  function pendingBackfill() {
     let finish!: (steps: NonNullable<Subtask["steps"]>) => void;
-    rs.mocked(fetchSubtaskSteps).mockImplementationOnce(
-      () =>
-        new Promise((resolve) => {
-          finish = resolve;
-        }),
+    rs.mocked(fetchSubtaskSteps).mockReturnValueOnce(
+      new Promise((resolve) => {
+        finish = resolve;
+      }),
     );
+    return finish;
+  }
+
+  it("refreshes partial history once when a reused task ID finishes", async () => {
+    rs.mocked(fetchSubtaskSteps)
+      .mockResolvedValueOnce([read])
+      .mockResolvedValueOnce([read, write]);
+    const view = setup(true, { allowLive: false });
+    const button = screen.getByRole("button");
+    fireEvent.click(button);
+    await screen.findByText("read_file");
+    act(() => view.publish({ id: "task-1", steps: [write] }));
+    expect(screen.queryByText("write_file")).toBeNull();
+    await act(async () => view.finishTask("completed"));
+    expect(screen.getByText("write_file")).toBeTruthy();
+    fireEvent.click(button);
+    fireEvent.click(button);
+    expect(screen.getAllByText("read_file")).toHaveLength(1);
+    expect(screen.getByText("write_file")).toBeTruthy();
+    expect(fetchSubtaskSteps).toHaveBeenCalledTimes(2);
+    expect(fetchSubtaskSteps).toHaveBeenLastCalledWith(
+      "thread-1",
+      "run-1",
+      "task-1",
+    );
+  });
+
+  it("ignores a late partial read and refreshes on re-expansion after failure", async () => {
+    const finish = pendingBackfill();
+    rs.mocked(fetchSubtaskSteps).mockResolvedValueOnce([write]);
+    const view = setup(true, { allowLive: false, rejoining: true });
+    const button = screen.getByRole("button");
+    expect(button.textContent).toContain("Subtask failed");
+    fireEvent.click(button);
+    fireEvent.click(button);
+    act(() => view.finishTask("failed"));
+    expect(fetchSubtaskSteps).toHaveBeenCalledTimes(1);
+    fireEvent.click(button);
+    await screen.findByText("write_file");
+    await act(async () => finish([read]));
+    expect(screen.queryByText("read_file")).toBeNull();
+  });
+
+  it("drops raw events and a pending backfill when another dispatch reuses the ID", async () => {
+    const finish = pendingBackfill();
     const view = setup(true);
     const button = screen.getByRole("button");
     fireEvent.click(button);

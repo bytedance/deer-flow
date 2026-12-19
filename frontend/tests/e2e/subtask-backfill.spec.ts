@@ -1,7 +1,7 @@
 import { createServer, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
 
-import { expect, test, type Route } from "@playwright/test";
+import { expect, test, type Page, type Route } from "@playwright/test";
 
 import {
   mockLangGraphAPI,
@@ -32,7 +32,7 @@ const messages = [
   },
 ];
 
-async function startSubtaskStream() {
+async function startSubtaskStream(page: Page, messages: unknown[]) {
   let response: ServerResponse | undefined;
   const send = (event: string, data: unknown) => {
     if (!response) throw new Error("The observer stream has not joined");
@@ -52,24 +52,7 @@ async function startSubtaskStream() {
     server.once("error", reject);
     server.listen(0, "127.0.0.1", resolve);
   });
-  return {
-    url: `http://127.0.0.1:${(server.address() as AddressInfo).port}/stream`,
-    joined: () => response !== undefined,
-    send,
-    async close() {
-      server.closeAllConnections();
-      await new Promise<void>((resolve, reject) => {
-        server.close((error) => (error ? reject(error) : resolve()));
-      });
-    },
-  };
-}
-
-test("late subtask history preserves the full live step at the same index", async ({
-  page,
-}) => {
-  const stream = await startSubtaskStream();
-  let historyRequest: Route | undefined;
+  const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}/stream`;
   const run = {
     run_id: MOCK_RUN_ID,
     thread_id: MOCK_THREAD_ID,
@@ -97,8 +80,25 @@ test("late subtask history preserves the full live step at the same index", asyn
   );
   await page.route(
     `**/api/langgraph/threads/${MOCK_THREAD_ID}/runs/${MOCK_RUN_ID}/stream*`,
-    (route) => route.continue({ url: stream.url }),
+    (route) => route.continue({ url }),
   );
+  return {
+    joined: () => response !== undefined,
+    send,
+    async close() {
+      server.closeAllConnections();
+      await new Promise<void>((resolve, reject) => {
+        server.close((error) => (error ? reject(error) : resolve()));
+      });
+    },
+  };
+}
+
+test("late subtask history preserves the full live step at the same index", async ({
+  page,
+}) => {
+  const stream = await startSubtaskStream(page, messages);
+  let historyRequest: Route | undefined;
   await page.route(
     `**/api/threads/${MOCK_THREAD_ID}/runs/${MOCK_RUN_ID}/events*`,
     (route) => {
@@ -151,6 +151,89 @@ test("late subtask history preserves the full live step at the same index", asyn
     ).toHaveCount(0);
   } finally {
     await historyRequest?.abort();
+    await stream.close();
+  }
+});
+
+test("refreshes steps after rejoining a run that reuses a task ID", async ({
+  page,
+}) => {
+  const previousRun = "00000000-0000-0000-0000-000000000077";
+  const history = [
+    {
+      ...messages[1],
+      id: "previous-call",
+      run_id: previousRun,
+      tool_calls: [
+        { id: TASK_ID, name: "task", args: { prompt: "Earlier task" } },
+      ],
+    },
+    {
+      type: "tool",
+      name: "task",
+      id: "previous-result",
+      run_id: previousRun,
+      tool_call_id: TASK_ID,
+      content: "",
+      additional_kwargs: { subagent_status: "completed" },
+    },
+    ...messages,
+  ];
+  const stream = await startSubtaskStream(page, history);
+  let reads = 0;
+  let finished = false;
+  await page.route(
+    `**/api/threads/${MOCK_THREAD_ID}/runs/${MOCK_RUN_ID}/events*`,
+    (route) => {
+      reads++;
+      const tools = finished ? ["read_file", "write_file"] : ["read_file"];
+      return route.fulfill({
+        json: tools.map((tool_name, index) => ({
+          seq: index + 1,
+          event_type: "subagent.step",
+          content: {
+            task_id: TASK_ID,
+            message_index: index + 1,
+            kind: "tool",
+            tool_name,
+            text: "ok",
+          },
+        })),
+      });
+    },
+  );
+  try {
+    await page.goto(`/workspace/chats/${MOCK_THREAD_ID}`);
+    await expect.poll(stream.joined).toBe(true);
+    const card = page.getByRole("button", { name: new RegExp(TASK_PROMPT) });
+    await card.click();
+    await expect(page.getByText("read_file", { exact: true })).toBeVisible();
+    expect(reads).toBe(1);
+    finished = true;
+    stream.send("values", {
+      messages: [
+        ...history,
+        {
+          type: "tool",
+          name: "task",
+          id: "final-result",
+          run_id: MOCK_RUN_ID,
+          tool_call_id: TASK_ID,
+          content: "",
+          additional_kwargs: {
+            subagent_status: "completed",
+            subagent_result_brief: "Finished research",
+          },
+        },
+      ],
+    });
+    await expect(page.getByText("Finished research")).toBeVisible();
+    await expect(page.getByText("write_file", { exact: true })).toBeVisible();
+    await card.click();
+    await card.click();
+    await expect(page.getByText("write_file", { exact: true })).toBeVisible();
+    expect(reads).toBe(2);
+  } finally {
     await stream.close();
   }
 });

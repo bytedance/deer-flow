@@ -1782,7 +1782,9 @@ export function MessageList({
                   const runId = getMessageRunId(message);
                   for (const taskId of taskIds) {
                     const taskKey = getSubtaskKey(
-                      message.id ?? group.id ?? groupIndex,
+                      message.id,
+                      group.id,
+                      groupIndex,
                       taskId,
                     );
                     const fallbackTask = renderedSubtasks.tasks.get(taskKey);
