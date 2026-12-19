@@ -766,6 +766,7 @@ def test_find_runs_sorts_missing_null_and_non_numeric_eval_ids_after_numeric(
     _write_viewer_run(
         tmp_path, "eval-one", eval_metadata={"eval_id": 1, "prompt": "first"}
     )
+    _write_viewer_run(tmp_path, "eval-bool", eval_metadata={"eval_id": True})
     _write_viewer_run(
         tmp_path, "eval-str", eval_metadata={"eval_id": "smoke", "prompt": "string id"}
     )
@@ -779,6 +780,7 @@ def test_find_runs_sorts_missing_null_and_non_numeric_eval_ids_after_numeric(
     assert [run["id"] for run in runs] == [
         "eval-one",
         "eval-two",
+        "eval-bool",
         "eval-str",
         "adhoc-no-meta",
         "eval-null",
