@@ -26,7 +26,7 @@ import pytest
 
 from deerflow.constants import READ_BEFORE_WRITE_ELISION_PLACEHOLDER_TEMPLATE, WRITE_ELISION_PLACEHOLDER_TEMPLATE
 from deerflow.sandbox.local.local_sandbox import LocalSandbox
-from deerflow.sandbox.tools import str_replace_tool
+from deerflow.sandbox.tools import str_replace_tool, write_file_tool
 
 
 def _local_runtime(tmp_path: Path) -> SimpleNamespace:
@@ -66,6 +66,27 @@ def _str_replace(
         replace_all=replace_all,
     )
     return result, target.read_text(encoding="utf-8")
+
+
+@pytest.mark.parametrize("operation", ["str_replace", "write_file"])
+def test_in_place_encoding_error_preserves_original_file(tmp_path, monkeypatch, operation):
+    runtime = _local_runtime(tmp_path)
+    target = tmp_path / "outputs" / "report.md"
+    original = b"precious line\r\n"
+    target.write_bytes(original)
+    path = "/mnt/user-data/outputs/report.md"
+    monkeypatch.setattr("deerflow.sandbox.local.local_sandbox.sys", SimpleNamespace(platform="other"))
+    monkeypatch.setattr("deerflow.sandbox.tools.ensure_sandbox_initialized", lambda runtime: LocalSandbox("t1"))
+    monkeypatch.setattr("deerflow.sandbox.tools.ensure_thread_directories_exist", lambda runtime: None)
+
+    if operation == "str_replace":
+        result = str_replace_tool.func(runtime=runtime, path=path, old_str="precious", new_str="fixed\ud83d")
+    else:
+        monkeypatch.setenv("DEERFLOW_WRITE_FILE_MAX_BYTES", "0")
+        result = write_file_tool.func(runtime=runtime, path=path, content="fixed\ud83d")
+
+    assert "UnicodeEncodeError" in result
+    assert target.read_bytes() == original
 
 
 def test_empty_file_with_non_empty_old_str_reports_not_found(tmp_path, monkeypatch) -> None:
