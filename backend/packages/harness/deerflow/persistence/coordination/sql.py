@@ -387,6 +387,20 @@ class CoordinationTaskRepository:
                 row.execution_epoch += 1
                 _touch(row)
 
+    async def has_active_parent_workers(self, owner_id: str, thread_id: str) -> bool:
+        """Read-only check for child workers that require runs:cancel before deleting a parent."""
+        async with self._sessions() as session:
+            query = (
+                select(CoordinationTaskRow.id)
+                .where(
+                    CoordinationTaskRow.owner_id == owner_id,
+                    CoordinationTaskRow.parent_thread_id == thread_id,
+                    CoordinationTaskRow.status.in_((*_OPEN, TaskStatus.CANCELLING)),
+                )
+                .limit(1)
+            )
+            return await session.scalar(query) is not None
+
     async def suppress_parent_thread(self, owner_id: str, thread_id: str, *, allow_cancel: bool = True) -> list[tuple[str, int]]:
         """Fence admission and wakeups before deleting a parent conversation."""
         async with self._write() as session:
