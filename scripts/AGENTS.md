@@ -84,6 +84,7 @@ Cases marked for real Compose run only when a `docker` CLI is installed.
   process-local, so launchers keep `WEB_CONCURRENCY` unset or `1`.
 - **The multi-instance dev harness keeps IM channels disabled** unless asked.
   Credentials saved through the UI could otherwise connect a real bot later.
+- **`wait-for-port.sh` has no `coproc`.** Stalled wait: check test-only `DEER_FLOW_WAIT_PORT_DELAY_FIFO` / `DEER_FLOW_WAIT_PORT_HOLD_FIFO`.
 
 ## Checks and analysis
 

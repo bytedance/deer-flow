@@ -101,7 +101,7 @@ def test_serve_config_presence_reaches_dependency_sync(tmp_path: Path, mode: str
     scripts = checkout / "scripts"
     scripts.mkdir(parents=True)
     (checkout / "backend").mkdir()
-    for name in ("serve.sh", "dotenv_exports.py", "detect_uv_extras.py"):
+    for name in ("serve.sh", "port-listening.sh", "dotenv_exports.py", "detect_uv_extras.py"):
         shutil.copy2(REPO_ROOT / "scripts" / name, scripts / name)
     (scripts / "nginx-local-conf.sh").write_text("printf 'test-nginx.conf\\n'\n", encoding="utf-8")
     (scripts / "cleanup-containers.sh").write_text("exit 0\n", encoding="utf-8")
@@ -192,7 +192,7 @@ def test_serve_config_upgrade_ordering(tmp_path: Path, scenario: str) -> None:
     scripts.mkdir(parents=True)
     (checkout / "backend").mkdir()
     (checkout / "frontend").mkdir()
-    for name in ("serve.sh", "dotenv_exports.py", "detect_uv_extras.py"):
+    for name in ("serve.sh", "port-listening.sh", "dotenv_exports.py", "detect_uv_extras.py"):
         shutil.copy2(REPO_ROOT / "scripts" / name, scripts / name)
     (scripts / "nginx-local-conf.sh").write_text("printf 'test-nginx.conf\\n'\n", encoding="utf-8", newline="\n")
     (scripts / "cleanup-containers.sh").write_text("exit 0\n", encoding="utf-8", newline="\n")
@@ -285,7 +285,7 @@ def test_serve_deferred_upgrade_recomputes_extras_and_resyncs(tmp_path: Path) ->
     scripts.mkdir(parents=True)
     (checkout / "backend").mkdir()
     (checkout / "frontend").mkdir()
-    for name in ("serve.sh", "config-upgrade.sh", "dotenv_exports.py", "detect_uv_extras.py"):
+    for name in ("serve.sh", "port-listening.sh", "config-upgrade.sh", "dotenv_exports.py", "detect_uv_extras.py"):
         shutil.copy2(REPO_ROOT / "scripts" / name, scripts / name)
     shutil.copy2(REPO_ROOT / "config.example.yaml", checkout / "config.example.yaml")
     (scripts / "nginx-local-conf.sh").write_text("printf 'test-nginx.conf\\n'\n", encoding="utf-8", newline="\n")
