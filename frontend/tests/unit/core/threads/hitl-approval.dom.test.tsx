@@ -1,8 +1,9 @@
 import { afterEach, beforeEach, expect, rs, test } from "@rstest/core";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { act, cleanup, renderHook } from "@testing-library/react";
+import { act, cleanup, renderHook, waitFor } from "@testing-library/react";
 import { createElement, type ReactNode } from "react";
 
+import { invalidateWorkerThreadQueries } from "@/core/coordination/hooks";
 import { I18nContext } from "@/core/i18n/context";
 import { enUS } from "@/core/i18n/locales/en-US";
 import {
@@ -1066,4 +1067,406 @@ test("a never-settling submit is stopped on timeout and supports retry and threa
     ).toBe(true);
   });
   expect(mocks.submit).toHaveBeenCalledTimes(3);
+});
+
+test("fresh thread metadata supersedes stale stream approval after an external resume completes", async () => {
+  const { useThreadMetadata, useThreadStream } =
+    await import("@/core/threads/hooks");
+  const queryClient = new QueryClient({
+    defaultOptions: { queries: { retry: false } },
+  });
+  const threadWrapper = ({ children }: { children: ReactNode }) =>
+    createElement(
+      QueryClientProvider,
+      { client: queryClient },
+      createElement(
+        I18nContext.Provider,
+        {
+          value: { locale: "en-US", setLocale: () => undefined, t: enUS },
+        },
+        children,
+      ),
+    );
+  const threadId = "coord-worker-rapid";
+  let serverThread: Record<string, unknown> = {
+    thread_id: threadId,
+    status: "interrupted",
+    metadata: {},
+    values: {},
+    interrupts: { task: [{ id: "int-1", value: request }] },
+  };
+  rs.stubGlobal("fetch", async (input: unknown) => {
+    const url = String(input);
+    if (url.includes("/messages/page")) {
+      return new Response(
+        JSON.stringify({ data: [], has_more: false, next_before_seq: null }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      );
+    }
+    if (url.includes("/runs")) {
+      return new Response(JSON.stringify([]), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
+    }
+    if (url.includes(`/threads/${threadId}/history`)) {
+      return new Response(
+        JSON.stringify([
+          {
+            values: { messages: [] },
+            next: ["HitlApprovalMiddleware.after_model"],
+            tasks: [
+              { id: "task", interrupts: [{ id: "int-1", value: request }] },
+            ],
+          },
+        ]),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      );
+    }
+    if (url.includes(`/threads/${threadId}`)) {
+      return new Response(JSON.stringify(serverThread), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
+    }
+    throw new Error(`Unexpected fetch: ${url}`);
+  });
+
+  const rendered = renderHook(
+    () => {
+      const metadata = useThreadMetadata(threadId);
+      const stream = useThreadStream({
+        context: DEFAULT_LOCAL_SETTINGS.context,
+        threadId,
+        hiddenFromThreadLists: true,
+        restInterrupts: metadata.data?.interrupts,
+        restInterruptsLoading: metadata.isLoading,
+        restInterruptsError: metadata.isError,
+        restInterruptsUpdatedAt: metadata.dataUpdatedAt,
+      });
+      return { metadata, stream };
+    },
+    { wrapper: threadWrapper },
+  );
+
+  // Simulate the SDK's initial history read while paused on the first approval.
+  const sdkClient = (
+    mocks.useStreamOptions as {
+      client: {
+        threads: {
+          getHistory: (id: string, opts?: unknown) => Promise<unknown>;
+        };
+      };
+    }
+  ).client;
+  await act(async () => {
+    await sdkClient.threads.getHistory(threadId, { limit: 1 });
+  });
+  await waitFor(() =>
+    expect(rendered.result.current.metadata.data?.status).toBe("interrupted"),
+  );
+  expect(rendered.result.current.stream.approvalRequests).toEqual([request]);
+  expect(rendered.result.current.stream.hasPendingApproval).toBe(true);
+
+  // Worker approval is submitted via REST and completes without an SSE run on
+  // this client, leaving useStream's cached interrupt stale on the first pause.
+  serverThread = {
+    thread_id: threadId,
+    status: "idle",
+    metadata: {},
+    values: {},
+    interrupts: {},
+  };
+  await act(async () => {
+    invalidateWorkerThreadQueries(queryClient, threadId);
+  });
+  await waitFor(() =>
+    expect(rendered.result.current.metadata.data?.status).toBe("idle"),
+  );
+  expect(rendered.result.current.stream.approvalRequests).toEqual([]);
+  expect(rendered.result.current.stream.hasPendingApproval).toBe(false);
+
+  // If the worker pauses on a second approval without SSE, show only the new one.
+  serverThread = {
+    thread_id: threadId,
+    status: "interrupted",
+    metadata: {},
+    values: {},
+    interrupts: { task: [{ id: "int-2", value: secondRequest }] },
+  };
+  await act(async () => {
+    invalidateWorkerThreadQueries(queryClient, threadId);
+  });
+  await waitFor(() =>
+    expect(rendered.result.current.metadata.data?.status).toBe("interrupted"),
+  );
+  expect(rendered.result.current.stream.approvalRequests).toEqual([
+    secondRequest,
+  ]);
+  expect(rendered.result.current.stream.hasPendingApproval).toBe(true);
+});
+
+test("older in-flight thread metadata never hides a newly arrived live stream approval", async () => {
+  const { useThreadMetadata, useThreadStream } =
+    await import("@/core/threads/hooks");
+  const queryClient = new QueryClient({
+    defaultOptions: { queries: { retry: false } },
+  });
+  const threadWrapper = ({ children }: { children: ReactNode }) =>
+    createElement(
+      QueryClientProvider,
+      { client: queryClient },
+      createElement(
+        I18nContext.Provider,
+        {
+          value: { locale: "en-US", setLocale: () => undefined, t: enUS },
+        },
+        children,
+      ),
+    );
+  const threadId = "thread-live-pause";
+  mocks.interrupt = undefined;
+  let metadataCall = 0;
+  let resolveStaleRefetch!: () => void;
+  let resolvePostFinishRefetch!: () => void;
+
+  rs.stubGlobal("fetch", async (input: unknown) => {
+    const url = String(input);
+    if (url.includes("/messages/page")) {
+      return new Response(
+        JSON.stringify({ data: [], has_more: false, next_before_seq: null }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      );
+    }
+    if (url.includes("/runs")) {
+      return new Response(JSON.stringify([]), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
+    }
+    if (url.includes(`/threads/${threadId}`)) {
+      metadataCall += 1;
+      if (metadataCall === 1) {
+        return new Response(
+          JSON.stringify({
+            thread_id: threadId,
+            status: "idle",
+            metadata: {},
+            values: {},
+            interrupts: {},
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      if (metadataCall === 2) {
+        await new Promise<void>((resolve) => {
+          resolveStaleRefetch = resolve;
+        });
+        return new Response(
+          JSON.stringify({
+            thread_id: threadId,
+            status: "idle",
+            metadata: {},
+            values: {},
+            interrupts: {},
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      await new Promise<void>((resolve) => {
+        resolvePostFinishRefetch = resolve;
+      });
+      return new Response(
+        JSON.stringify({
+          thread_id: threadId,
+          status: "interrupted",
+          metadata: {},
+          values: {},
+          interrupts: { task: [{ id: "int-1", value: request }] },
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      );
+    }
+    throw new Error(`Unexpected fetch: ${url}`);
+  });
+
+  const rendered = renderHook(
+    () => {
+      const metadata = useThreadMetadata(threadId);
+      const stream = useThreadStream({
+        context: DEFAULT_LOCAL_SETTINGS.context,
+        threadId,
+        restInterrupts: metadata.data?.interrupts,
+        restInterruptsLoading: metadata.isLoading,
+        restInterruptsError: metadata.isError,
+        restInterruptsUpdatedAt: metadata.dataUpdatedAt,
+      });
+      return { metadata, stream };
+    },
+    { wrapper: threadWrapper },
+  );
+
+  await waitFor(() =>
+    expect(rendered.result.current.metadata.data?.status).toBe("idle"),
+  );
+
+  // Start a metadata refetch BEFORE the live stream pauses on a new approval.
+  void queryClient.invalidateQueries({
+    queryKey: ["thread", "metadata", threadId],
+  });
+  await waitFor(() => expect(metadataCall).toBe(2));
+
+  // Stream finishes with a new live approval; onFinish invalidates metadata.
+  await act(async () => {
+    mocks.interrupt = { value: request };
+    streamCallbacks().onCreated({ thread_id: threadId, run_id: "run-pause" });
+    streamCallbacks().onFinish({ values: {} }, { run_id: "run-pause" });
+  });
+  rendered.rerender();
+
+  // Even if the older pre-pause metadata fetch resolves late with interrupts={},
+  // the newly arrived live approval must remain visible.
+  await act(async () => {
+    resolveStaleRefetch();
+  });
+  await act(async () => undefined);
+  expect(rendered.result.current.stream.approvalRequests).toEqual([request]);
+  expect(rendered.result.current.stream.hasPendingApproval).toBe(true);
+
+  if (resolvePostFinishRefetch) {
+    await act(async () => {
+      resolvePostFinishRefetch();
+    });
+  }
+});
+
+test("overlapping metadata refetch cannot hide a newer history approval without SSE", async () => {
+  const { useThreadMetadata, useThreadStream } =
+    await import("@/core/threads/hooks");
+  const queryClient = new QueryClient({
+    defaultOptions: { queries: { retry: false } },
+  });
+  const threadWrapper = ({ children }: { children: ReactNode }) =>
+    createElement(
+      QueryClientProvider,
+      { client: queryClient },
+      createElement(
+        I18nContext.Provider,
+        {
+          value: { locale: "en-US", setLocale: () => undefined, t: enUS },
+        },
+        children,
+      ),
+    );
+  const threadId = "thread-overlapping-history-metadata";
+  mocks.interrupt = undefined;
+  let resolveHistory!: () => void;
+  let metadataCalls = 0;
+
+  rs.stubGlobal("fetch", async (input: unknown) => {
+    const url = String(input);
+    if (url.includes("/messages/page")) {
+      return new Response(
+        JSON.stringify({ data: [], has_more: false, next_before_seq: null }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      );
+    }
+    if (url.includes("/runs")) {
+      return new Response(JSON.stringify([]), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
+    }
+    if (url.includes(`/threads/${threadId}/history`)) {
+      await new Promise<void>((resolve) => {
+        resolveHistory = resolve;
+      });
+      return new Response(
+        JSON.stringify([
+          {
+            values: {},
+            next: ["tools"],
+            tasks: [{ interrupts: [{ id: "int-new", value: request }] }],
+          },
+        ]),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      );
+    }
+    if (url.includes(`/threads/${threadId}`)) {
+      metadataCalls += 1;
+      return new Response(
+        JSON.stringify({
+          thread_id: threadId,
+          status: "idle",
+          metadata: {},
+          values: {},
+          interrupts: {},
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      );
+    }
+    throw new Error(`Unexpected fetch: ${url}`);
+  });
+
+  const rendered = renderHook(
+    () => {
+      const metadata = useThreadMetadata(threadId);
+      const stream = useThreadStream({
+        context: DEFAULT_LOCAL_SETTINGS.context,
+        threadId,
+        restInterrupts: metadata.data?.interrupts,
+        restInterruptsLoading: metadata.isLoading,
+        restInterruptsError: metadata.isError,
+        restInterruptsUpdatedAt: metadata.dataUpdatedAt,
+      });
+      return { metadata, stream };
+    },
+    { wrapper: threadWrapper },
+  );
+
+  await waitFor(() => expect(metadataCalls).toBe(1));
+
+  // 1) SDK starts /history while the thread is still idle.
+  const sdkClient = (
+    mocks.useStreamOptions as {
+      client: {
+        threads: {
+          getHistory: (id: string, opts?: unknown) => Promise<unknown>;
+        };
+      };
+    }
+  ).client;
+  const historyPromise = sdkClient.threads.getHistory(threadId, { limit: 1 });
+  await waitFor(() => expect(resolveHistory).toBeTypeOf("function"));
+
+  // 2) While /history is still pending, metadata refetches and reads empty interrupts
+  // before the backend pauses on a new HITL approval.
+  await act(async () => {
+    await queryClient.invalidateQueries({
+      queryKey: ["thread", "metadata", threadId],
+    });
+  });
+  await waitFor(() => expect(metadataCalls).toBe(2));
+
+  // 3) Backend pauses on a new HITL approval and /history observes it without any SSE run.
+  await act(async () => {
+    mocks.interrupt = { value: request };
+    resolveHistory();
+    await historyPromise;
+  });
+  rendered.rerender();
+
+  expect(rendered.result.current.stream.approvalRequests).toEqual([request]);
+  expect(rendered.result.current.stream.hasPendingApproval).toBe(true);
+
+  // 4) A metadata refetch started strictly after /history settled still supersedes
+  // the stale history approval once it resolves externally.
+  await act(async () => {
+    await queryClient.invalidateQueries({
+      queryKey: ["thread", "metadata", threadId],
+    });
+  });
+  await waitFor(() => expect(metadataCalls).toBe(3));
+  expect(rendered.result.current.stream.approvalRequests).toEqual([]);
+  expect(rendered.result.current.stream.hasPendingApproval).toBe(false);
 });
