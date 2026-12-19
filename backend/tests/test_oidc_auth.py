@@ -1,5 +1,7 @@
 import asyncio
 import re
+import ssl
+import threading
 import time
 from unittest.mock import AsyncMock
 from urllib.parse import parse_qs, quote, urlsplit
@@ -106,11 +108,11 @@ async def _start_oidc_login(monkeypatch, provider, path="/api/v1/auth/oauth/keyc
     monkeypatch.setattr(auth_router, "_get_oidc_service", lambda: service)
     monkeypatch.setattr(oidc_state, "get_auth_config", lambda: AuthConfig(jwt_secret="test-secret-for-oidc-query-parameters-min-32"))
 
-    async def discovery_get(url):
-        assert url == "https://issuer.example.com/.well-known/openid-configuration"
+    def discovery_handler(request: httpx.Request) -> httpx.Response:
+        assert str(request.url) == "https://issuer.example.com/.well-known/openid-configuration"
         return httpx.Response(
             200,
-            request=httpx.Request("GET", url),
+            request=request,
             json={
                 "issuer": provider.issuer,
                 "authorization_endpoint": "https://issuer.example.com/auth",
@@ -119,7 +121,7 @@ async def _start_oidc_login(monkeypatch, provider, path="/api/v1/auth/oauth/keyc
             },
         )
 
-    monkeypatch.setattr(service._http, "get", discovery_get)
+    service._http = httpx.AsyncClient(transport=httpx.MockTransport(discovery_handler))
     app = FastAPI()
     app.include_router(auth_router.router)
     try:
@@ -447,25 +449,22 @@ async def test_oidc_provision_create_race_on_email_only_raises_409():
 
 
 @pytest.mark.asyncio
-async def test_oidc_discover_rejects_mismatched_issuer(monkeypatch):
+async def test_oidc_discover_rejects_mismatched_issuer():
     service = OIDCService()
-
-    class _Resp:
-        def raise_for_status(self):
-            return None
-
-        def json(self):
-            return {
-                "issuer": "https://evil.example.com",
-                "authorization_endpoint": "https://issuer.example.com/auth",
-                "token_endpoint": "https://issuer.example.com/token",
-                "jwks_uri": "https://issuer.example.com/jwks",
-            }
-
-    async def fake_get(url):
-        return _Resp()
-
-    monkeypatch.setattr(service._http, "get", fake_get)
+    service._http = httpx.AsyncClient(
+        transport=httpx.MockTransport(
+            lambda request: httpx.Response(
+                200,
+                request=request,
+                json={
+                    "issuer": "https://evil.example.com",
+                    "authorization_endpoint": "https://issuer.example.com/auth",
+                    "token_endpoint": "https://issuer.example.com/token",
+                    "jwks_uri": "https://issuer.example.com/jwks",
+                },
+            )
+        )
+    )
 
     with pytest.raises(OIDCError, match="does not match configured issuer"):
         await service.discover("https://issuer.example.com")
@@ -474,30 +473,83 @@ async def test_oidc_discover_rejects_mismatched_issuer(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_oidc_discover_accepts_issuer_with_trailing_slash_difference(monkeypatch):
+async def test_oidc_discover_accepts_issuer_with_trailing_slash_difference():
     service = OIDCService()
-
-    class _Resp:
-        def raise_for_status(self):
-            return None
-
-        def json(self):
-            return {
-                "issuer": "https://issuer.example.com/",
-                "authorization_endpoint": "https://issuer.example.com/auth",
-                "token_endpoint": "https://issuer.example.com/token",
-                "jwks_uri": "https://issuer.example.com/jwks",
-            }
-
-    async def fake_get(url):
-        return _Resp()
-
-    monkeypatch.setattr(service._http, "get", fake_get)
+    service._http = httpx.AsyncClient(
+        transport=httpx.MockTransport(
+            lambda request: httpx.Response(
+                200,
+                request=request,
+                json={
+                    "issuer": "https://issuer.example.com/",
+                    "authorization_endpoint": "https://issuer.example.com/auth",
+                    "token_endpoint": "https://issuer.example.com/token",
+                    "jwks_uri": "https://issuer.example.com/jwks",
+                },
+            )
+        )
+    )
 
     metadata = await service.discover("https://issuer.example.com")
 
     assert metadata.issuer == "https://issuer.example.com/"
     await service.close()
+
+
+@pytest.mark.asyncio
+async def test_concurrent_first_requests_load_tls_trust_once(monkeypatch):
+    service = OIDCService()
+    loop = asyncio.get_running_loop()
+    load_started = asyncio.Event()
+    release_load = threading.Event()
+    original_create_context = ssl.create_default_context
+    original_init = httpx.AsyncClient.__init__
+    tls_loads: list[int] = []
+    constructed: list[httpx.AsyncClient] = []
+
+    def gated_create_context(*args, **kwargs):
+        tls_loads.append(threading.get_ident())
+        loop.call_soon_threadsafe(load_started.set)
+        assert release_load.wait(timeout=5)
+        return original_create_context(*args, **kwargs)
+
+    def record_init(self, *args, **kwargs):
+        constructed.append(self)
+        original_init(self, *args, **kwargs)
+
+    async def fake_handle_async_request(self, request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            request=request,
+            json={
+                "issuer": "https://issuer.example.com",
+                "authorization_endpoint": "https://issuer.example.com/auth",
+                "token_endpoint": "https://issuer.example.com/token",
+                "jwks_uri": "https://issuer.example.com/jwks",
+            },
+        )
+
+    monkeypatch.setattr(ssl, "create_default_context", gated_create_context)
+    monkeypatch.setattr(httpx.AsyncClient, "__init__", record_init)
+    monkeypatch.setattr(httpx.AsyncHTTPTransport, "handle_async_request", fake_handle_async_request)
+
+    tasks = [asyncio.create_task(service.discover("https://issuer.example.com")) for _ in range(8)]
+    results: list[OIDCMetadata] = []
+    try:
+        await asyncio.wait_for(load_started.wait(), timeout=5)
+        release_load.set()
+        results = await asyncio.gather(*tasks)
+    finally:
+        release_load.set()
+        pending = [task for task in tasks if not task.done()]
+        if pending:
+            await asyncio.gather(*pending, return_exceptions=True)
+        await service.close()
+
+    assert [item.issuer for item in results] == ["https://issuer.example.com"] * 8
+    assert len(tls_loads) == 1, f"first requests loaded TLS trust {len(tls_loads)} times"
+    assert len(constructed) == 1
+    assert service._http is constructed[0]
 
 
 def _redirect_request(headers: dict, scheme: str = "http", netloc: str = "localhost:8001"):

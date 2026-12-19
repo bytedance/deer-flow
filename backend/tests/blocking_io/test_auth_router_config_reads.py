@@ -10,12 +10,18 @@ does (``test_login_local_throttle.py``).
 Each request runs against real config files and asserts an answer only the
 file on disk produces (registration closed, the configured SSO provider), so an
 anchor cannot pass because the route stopped reading the config.
+
+The OIDC login case also drives the service's first client construction and
+records which thread loads TLS trust: constructing ``httpx.AsyncClient``
+synchronously loads the CA bundle, so that work must happen in a worker.
 """
 
 from __future__ import annotations
 
 import asyncio
 import json
+import ssl
+import threading
 from collections.abc import AsyncIterator
 from pathlib import Path
 from unittest.mock import AsyncMock
@@ -85,6 +91,7 @@ async def client(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, local_provider
         async with httpx.AsyncClient(transport=transport, base_url="http://gateway.test") as http_client:
             yield http_client
     finally:
+        await auth_router.close_oidc_service()
         reset_app_config()
         reset_extensions_config()
 
@@ -118,6 +125,47 @@ async def test_oauth_login_reads_oidc_config_off_the_loop(client: httpx.AsyncCli
 
     assert response.status_code == 400
     assert response.json()["detail"] == "Unknown SSO provider: other"
+
+
+async def test_oauth_login_loads_oidc_tls_trust_off_the_loop(client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch) -> None:
+    from app.gateway.auth import config as auth_config
+
+    # Signing the state cookie only reads the cached auth secret; the first
+    # auth-config load is not part of the client TLS path under test.
+    monkeypatch.setattr(auth_config, "_auth_config", auth_config.AuthConfig(jwt_secret="blocking-io-oidc-test-secret-key-2026"))
+    loop_thread = threading.get_ident()
+    original_create_context = ssl.create_default_context
+    tls_threads: list[int] = []
+    requested_urls: list[str] = []
+
+    def record_create_context(*args, **kwargs):
+        tls_threads.append(threading.get_ident())
+        return original_create_context(*args, **kwargs)
+
+    async def fake_handle_async_request(self, request: httpx.Request) -> httpx.Response:
+        requested_urls.append(str(request.url))
+        return httpx.Response(
+            200,
+            request=request,
+            json={
+                "issuer": "https://sso.example.com",
+                "authorization_endpoint": "https://sso.example.com/auth",
+                "token_endpoint": "https://sso.example.com/token",
+                "userinfo_endpoint": "https://sso.example.com/userinfo",
+                "jwks_uri": "https://sso.example.com/jwks",
+            },
+        )
+
+    monkeypatch.setattr(ssl, "create_default_context", record_create_context)
+    monkeypatch.setattr(httpx.AsyncHTTPTransport, "handle_async_request", fake_handle_async_request)
+
+    response = await client.get("/api/v1/auth/oauth/corp")
+
+    assert response.status_code == 302
+    assert response.headers["location"].startswith("https://sso.example.com/auth?")
+    assert requested_urls == ["https://sso.example.com/.well-known/openid-configuration"]
+    assert tls_threads, "HTTPX TLS initialization must run"
+    assert loop_thread not in tls_threads, "OIDC TLS trust loading must run off the event loop"
 
 
 async def test_oauth_callback_reads_oidc_config_off_the_loop(client: httpx.AsyncClient) -> None:

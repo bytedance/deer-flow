@@ -6,6 +6,7 @@ generation, token exchange, ID token validation, and userinfo retrieval.
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import time
 from dataclasses import dataclass
@@ -102,11 +103,37 @@ class OIDCService:
         self._jwks_cache: dict[str, tuple[float, dict[str, Any]]] = {}
         self._metadata_ttl = metadata_cache_ttl
         self._jwks_ttl = jwks_cache_ttl
-        self._http = httpx.AsyncClient(timeout=httpx.Timeout(15.0))
+        # Built on first use: constructing httpx.AsyncClient loads the CA
+        # bundle synchronously, so it must not run on the Gateway event loop.
+        self._http: httpx.AsyncClient | None = None
+        self._http_lock = asyncio.Lock()
+        self._closed = False
+
+    async def _get_http(self) -> httpx.AsyncClient:
+        """Return the HTTP client, loading TLS trust off the event loop once."""
+        client = self._http
+        if client is not None:
+            return client
+        async with self._http_lock:
+            client = self._http
+            if client is not None:
+                return client
+            if self._closed:
+                raise RuntimeError("OIDCService is closed")
+            verify = await asyncio.to_thread(httpx.create_ssl_context)
+            # close() can run while the worker loads TLS trust; never publish a
+            # client after the service has been closed.
+            if self._closed:
+                raise RuntimeError("OIDCService is closed")
+            client = httpx.AsyncClient(timeout=httpx.Timeout(15.0), verify=verify)
+            self._http = client
+            return client
 
     async def close(self) -> None:
         """Close the underlying HTTP client."""
-        await self._http.aclose()
+        self._closed = True
+        if self._http is not None:
+            await self._http.aclose()
 
     # ── Discovery ──────────────────────────────────────────────────────────
 
@@ -122,8 +149,9 @@ class OIDCService:
             return self._metadata_from_dict(cached[1], overrides)
 
         discovery_url = issuer.rstrip("/") + OIDC_DISCOVERY_PATH
+        client = await self._get_http()
         try:
-            resp = await self._http.get(discovery_url)
+            resp = await client.get(discovery_url)
             resp.raise_for_status()
         except httpx.HTTPStatusError as exc:
             raise OIDCError(f"OIDC discovery failed for issuer {issuer}: HTTP {exc.response.status_code}") from exc
@@ -238,8 +266,9 @@ class OIDCService:
         elif auth_method == "client_secret_post" and client_secret:
             data["client_secret"] = client_secret
 
+        client = await self._get_http()
         try:
-            resp = await self._http.post(metadata.token_endpoint, data=data, headers=headers)
+            resp = await client.post(metadata.token_endpoint, data=data, headers=headers)
             resp.raise_for_status()
         except httpx.HTTPStatusError as exc:
             body = "unknown"
@@ -264,8 +293,9 @@ class OIDCService:
         if not force_refresh and cached and now - cached[0] < self._jwks_ttl:
             return cached[1]
 
+        client = await self._get_http()
         try:
-            resp = await self._http.get(jwks_uri)
+            resp = await client.get(jwks_uri)
             resp.raise_for_status()
         except httpx.HTTPStatusError as exc:
             raise OIDCError(f"JWKS fetch failed: HTTP {exc.response.status_code}") from exc
@@ -400,8 +430,9 @@ class OIDCService:
             return {}
 
         headers = {"Authorization": f"Bearer {access_token}"}
+        client = await self._get_http()
         try:
-            resp = await self._http.get(metadata.userinfo_endpoint, headers=headers)
+            resp = await client.get(metadata.userinfo_endpoint, headers=headers)
             resp.raise_for_status()
         except httpx.HTTPStatusError as exc:
             raise OIDCError(f"UserInfo fetch failed: HTTP {exc.response.status_code}") from exc
