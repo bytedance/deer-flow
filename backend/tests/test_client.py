@@ -5932,7 +5932,10 @@ class TestUploadDuplicateFilenames:
             assert companion.read_bytes() == source.read_bytes()
         assert len(list(uploads_dir.iterdir())) == 4
 
-    def test_sequential_upload_preserves_existing_file_and_reports_claimed_name(self, client, tmp_path):
+    @pytest.mark.parametrize("occupied", [None, "directory", "symlink"])
+    def test_sequential_upload_preserves_existing_file_and_reports_claimed_name(self, client, tmp_path, occupied):
+        from support.symlinks import symlink_or_skip
+
         uploads_dir = tmp_path / "uploads"
         uploads_dir.mkdir()
         first = tmp_path / "first" / "data.txt"
@@ -5944,16 +5947,23 @@ class TestUploadDuplicateFilenames:
 
         with patch("deerflow.client.ensure_uploads_dir", return_value=uploads_dir):
             client.upload_files("t-dup", [first])
+            suffix = uploads_dir / "data_1.txt"
+            if occupied == "directory":
+                suffix.mkdir()
+            elif occupied == "symlink":
+                symlink_or_skip(suffix, uploads_dir / "data.txt")
             result = client.upload_files("t-dup", [second])
 
+        assert result["success"]
+        expected = "data_2.txt" if occupied else "data_1.txt"
         info = result["files"][0]
-        assert info["filename"] == "data_1.txt"
+        assert info["filename"] == expected
         assert info["original_filename"] == "data.txt"
-        assert info["virtual_path"] == "/mnt/user-data/uploads/data_1.txt"
-        assert info["artifact_url"].endswith("/uploads/data_1.txt")
+        assert info["virtual_path"] == f"/mnt/user-data/uploads/{expected}"
+        assert info["artifact_url"].endswith(f"/uploads/{expected}")
         assert (uploads_dir / "data.txt").read_bytes() == b"first"
-        assert (uploads_dir / "data_1.txt").read_bytes() == b"second"
-        assert len(list(uploads_dir.iterdir())) == 2
+        assert (uploads_dir / expected).read_bytes() == b"second"
+        assert len(list(uploads_dir.iterdir())) == (3 if occupied else 2)
 
     def test_batch_avoids_case_variants_of_previous_uploads(self, client, tmp_path):
         uploads = tmp_path / "uploads"

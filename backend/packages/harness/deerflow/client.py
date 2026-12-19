@@ -1959,7 +1959,7 @@ class DeerFlowClient:
 
         uploads_dir = ensure_uploads_dir(thread_id)
         with os.scandir(uploads_dir) as entries:
-            seen_names = {entry.name for entry in entries if entry.is_file(follow_symlinks=False)}
+            seen_names = {entry.name for entry in entries}
         # Reserve all originals before their Markdown companions, including names from earlier requests.
         existing_folded = {name.casefold() for name in seen_names}
         resolved_files = [(p, claim_unique_filename(seed, seen_names), seed) for p, seed in validated_files]

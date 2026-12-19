@@ -660,6 +660,9 @@ def publish_upload_copy(base_dir: Path, filename: str, src: Path, *, claim_seed:
     claim_seed = normalize_filename(claim_seed)
     seen_names.add(filename)
     with _open_upload_copy_source(base_dir, filename, src, snapshot_path=snapshot_path) as (source, src_stat):
+        # A reserved suffix must not bypass an unsafe requested path, including a Markdown companion.
+        if filename != claim_seed:
+            validate_upload_destination(base_dir, claim_seed, exclusive=True)
         while True:
             try:
                 source.seek(0)
