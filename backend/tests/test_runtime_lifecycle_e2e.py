@@ -1725,3 +1725,88 @@ def test_stream_creator_disconnect_cancels_after_a_same_key_retry_matched(isolat
                 assert events[-1]["event"] == "end", events
             streams.next_outcome()
         assert _only_run_id(client, thread_id) == run_id
+
+
+def test_a2a_message_send_runs_agent_and_tasks_get_returns_artifact(isolated_app):
+    """A2A message/send runs through real admission, the scripted agent, and hashes the same run into tasks/get."""
+    from starlette.testclient import TestClient
+
+    controller = _RunController()
+    factory = _make_agent_factory(controller, title="A2A E2E", answer="A2A lifecycle complete.")
+
+    with (
+        patch("app.gateway.services.resolve_agent_factory", return_value=factory),
+        TestClient(isolated_app) as client,
+    ):
+        csrf_token = _register_user(client, email="a2a-runtime-e2e@example.com")
+        headers = {"X-CSRF-Token": csrf_token}
+        params = {
+            "message": {
+                "kind": "message",
+                "messageId": "a2a-msg-1",
+                "role": "user",
+                "contextId": "a2a-thread-1",
+                "parts": [{"kind": "text", "text": "Run lifecycle for A2A"}],
+            }
+        }
+
+        response = client.post("/api/a2a", json={"jsonrpc": "2.0", "id": 1, "method": "message/send", "params": params}, headers=headers)
+        assert response.status_code == 200, response.text
+        payload = response.json()
+        assert payload["jsonrpc"] == "2.0"
+        assert payload["id"] == 1
+        task = payload["result"]
+        assert task["kind"] == "task"
+        assert task["contextId"] == "a2a-thread-1"
+        assert task["status"]["state"] == "completed"
+        assert task["artifacts"][0]["parts"] == [{"kind": "text", "text": "A2A lifecycle complete."}]
+        task_id = task["id"]
+
+        replay = client.post("/api/a2a", json={"jsonrpc": "2.0", "id": 2, "method": "message/send", "params": params}, headers=headers)
+        assert replay.status_code == 200, replay.text
+        assert replay.json()["result"]["id"] == task_id
+
+        fetched = client.post(
+            "/api/a2a",
+            json={"jsonrpc": "2.0", "id": 3, "method": "tasks/get", "params": {"id": task_id}},
+            headers=headers,
+        )
+        assert fetched.status_code == 200, fetched.text
+        fetched_task = fetched.json()["result"]
+        assert fetched_task["status"]["state"] == "completed"
+        assert fetched_task["artifacts"][0]["parts"] == [{"kind": "text", "text": "A2A lifecycle complete."}]
+
+        runs = client.get("/api/threads/a2a-thread-1/runs")
+        assert runs.status_code == 200, runs.text
+        assert [run["run_id"] for run in runs.json()] == [task_id]
+
+        pat_response = client.post(
+            "/api/v1/auth/pats",
+            json={"name": "a2a-reader", "scopes": ["runs:read"]},
+            headers=headers,
+        )
+        assert pat_response.status_code == 201, pat_response.text
+        pat = pat_response.json()["token"]
+        client.cookies.clear()
+        bearer = {"Authorization": f"Bearer {pat}"}
+
+        via_pat = client.post(
+            "/api/a2a",
+            json={"jsonrpc": "2.0", "id": 4, "method": "tasks/get", "params": {"id": task_id}},
+            headers=bearer,
+        )
+        assert via_pat.status_code == 200, via_pat.text
+        assert via_pat.json()["result"]["id"] == task_id
+
+        denied = client.post(
+            "/api/a2a",
+            json={
+                "jsonrpc": "2.0",
+                "id": 5,
+                "method": "message/send",
+                "params": {**params, "message": {**params["message"], "messageId": "a2a-msg-2"}},
+            },
+            headers=bearer,
+        )
+        assert denied.status_code == 403, denied.text
+        assert denied.json()["error"]["code"] == -32000
