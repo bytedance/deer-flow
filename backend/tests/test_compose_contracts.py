@@ -277,6 +277,74 @@ def test_make_docker_start_keeps_the_dotenv_credentials_key(tmp_path, env_file: 
     assert _render_credentials_key_through_docker_start(tmp_path, env_file, shell_value)["DEER_FLOW_CREDENTIALS_KEY"] == expected
 
 
+@requires_docker_compose
+@pytest.mark.skipif(BASH_EXECUTABLE is None, reason="bash is required to run scripts/docker.sh")
+@pytest.mark.parametrize(
+    ("env_file", "shell_env", "expected"),
+    [
+        ("", {}, ("127.0.0.1", "2026")),
+        ("BIND_HOST=0.0.0.0\nPORT=8080\n", {}, ("0.0.0.0", "8080")),
+        ("BIND_HOST='0.0.0.0'\r\nexport PORT=8080 # 2026 is taken\r\n", {}, ("0.0.0.0", "8080")),
+        ("BIND_HOST=0.0.0.0\nPORT=8080\n", {"BIND_HOST": "127.0.0.1", "PORT": "9090"}, ("127.0.0.1", "9090")),
+    ],
+    ids=["unset", "dotenv", "quoted-crlf-export", "shell-export-wins"],
+)
+def test_make_docker_start_publishes_the_dotenv_bind_host_and_port(tmp_path, env_file: str, shell_env: dict[str, str], expected: tuple[str, str]):
+    """``make docker-start`` must publish nginx on the ``.env`` BIND_HOST and PORT, as ``make up`` and ``make dev`` do."""
+    with pytest.MonkeyPatch.context() as mp:
+        for var in ("BIND_HOST", "PORT"):
+            mp.delenv(var, raising=False)
+        for var, value in shell_env.items():
+            mp.setenv(var, value)
+        services = _render_services_through_docker_start(tmp_path, env_file, shell_var="DEER_FLOW_UNUSED")
+    (port,) = services["nginx"]["ports"]
+    assert (port["host_ip"], port["published"]) == expected
+
+
+def _docker_sh_output(tmp_path: Path, env_file: str, command: str) -> str:
+    """Stdout of ``scripts/docker.sh <command>`` against a checkout whose ``.env`` is ``env_file``; Compose up/restart are no-ops."""
+    shutil.copytree(REPO_ROOT / "docker", tmp_path / "docker")
+    (tmp_path / "frontend").mkdir()
+    (tmp_path / "frontend" / ".env").write_text("", encoding="utf-8")
+    (tmp_path / ".env").write_text(env_file, encoding="utf-8")
+    (tmp_path / "config.yaml").write_text(LOCAL_SANDBOX_CONFIG, encoding="utf-8")
+    (tmp_path / "extensions_config.json").write_text("{}", encoding="utf-8")
+    env = _launcher_env("BIND_HOST", None)
+    env.pop("PORT", None)
+    script = f"""
+source '{REPO_ROOT / "scripts" / "docker.sh"}'
+PROJECT_ROOT='{tmp_path}'
+DOCKER_DIR='{tmp_path / "docker"}'
+require_compose_version() {{ :; }}
+docker() {{
+    case " $* " in
+        *" up "*|*" restart "*) return ;;
+    esac
+    command '{DOCKER}' "$@"
+}}
+{command}
+"""
+    return subprocess.run([BASH_EXECUTABLE, "-c", script], env=env, capture_output=True, text=True, timeout=120, check=True).stdout
+
+
+@requires_docker_compose
+@pytest.mark.skipif(BASH_EXECUTABLE is None, reason="bash is required to run scripts/docker.sh")
+@pytest.mark.parametrize("command", ["start", "restart"])
+@pytest.mark.parametrize(
+    ("env_file", "expected"),
+    [
+        ("", "http://localhost:2026"),
+        ("PORT=8080\n", "http://localhost:8080"),
+        ("BIND_HOST=0.0.0.0\nPORT=8080\n", "http://localhost:8080"),
+        ("BIND_HOST=192.168.1.5\nPORT=8080\n", "http://192.168.1.5:8080"),
+    ],
+    ids=["unset", "port", "all-interfaces", "one-interface"],
+)
+def test_docker_sh_prints_the_published_nginx_address(tmp_path, env_file: str, expected: str, command: str):
+    """The start and restart banners must point at the address nginx is published on, not a fixed localhost:2026."""
+    assert f"Application: {expected}\n" in _docker_sh_output(tmp_path, env_file, command)
+
+
 # --- test_compose_provisioner_api_key ---
 
 PROVISIONER_MODE_CONFIG = "sandbox:\n  use: deerflow.community.aio_sandbox:AioSandboxProvider\n  provisioner_url: http://provisioner:8002\n  provisioner_api_key: $PROVISIONER_API_KEY\n"
