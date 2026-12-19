@@ -1031,7 +1031,8 @@ async def test_create_mcp_servers_preserves_concurrent_siblings_and_rejects_dupl
 
 
 @pytest.mark.asyncio
-async def test_update_mcp_server_preserves_latest_sibling_and_masked_secret(monkeypatch, tmp_path):
+@pytest.mark.parametrize("reuse_setting", [{}, {"reuse_http_session": False}], ids=["omitted", "disabled"])
+async def test_update_mcp_server_preserves_latest_sibling_and_masked_secret(monkeypatch, tmp_path, reuse_setting):
     config_path = tmp_path / "extensions_config.json"
     original = {
         "mcpServers": {
@@ -1040,6 +1041,7 @@ async def test_update_mcp_server_preserves_latest_sibling_and_masked_secret(monk
                 "type": "http",
                 "url": "https://old.example/mcp",
                 "headers": {"Authorization": "Bearer real-secret"},
+                "reuse_http_session": True,
             },
             "sibling": {
                 "enabled": False,
@@ -1067,6 +1069,7 @@ async def test_update_mcp_server_preserves_latest_sibling_and_masked_secret(monk
                 type="http",
                 url="https://new.example/mcp",
                 headers={"Authorization": "***"},
+                **reuse_setting,
             ),
         ),
     )
@@ -1076,6 +1079,43 @@ async def test_update_mcp_server_preserves_latest_sibling_and_masked_secret(monk
     assert persisted["mcpServers"]["target"]["url"] == "https://new.example/mcp"
     assert persisted["mcpServers"]["target"]["headers"]["Authorization"] == "Bearer real-secret"
     assert response.mcp_servers["target"].headers["Authorization"] == "***"
+    expected_reuse = not reuse_setting
+    assert persisted["mcpServers"]["target"]["reuse_http_session"] is expected_reuse
+    assert response.mcp_servers["target"].reuse_http_session is expected_reuse
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "transport_fields",
+    [
+        {"type": "stdio", "command": "npx"},
+        {"type": "sse", "url": "https://tools.example/sse"},
+        {
+            "type": "http",
+            "url": "https://tools.example/mcp",
+            "user_oauth": {"client_id": "deerflow", "issuer": "https://tools.example", "redirect_uri": "https://deerflow.example/api/mcp/user-oauth/callback"},
+        },
+    ],
+    ids=["stdio", "sse", "browser-oauth"],
+)
+async def test_update_mcp_server_rejects_unsupported_http_session_reuse(monkeypatch, tmp_path, transport_fields):
+    config_path = tmp_path / "extensions_config.json"
+    original = {"mcpServers": {"target": {"enabled": False, "type": "http", "url": "https://tools.example/mcp"}}, "skills": {}}
+    config_path.write_text(json.dumps(original), encoding="utf-8")
+    monkeypatch.setattr(mcp_router.ExtensionsConfig, "resolve_config_path", lambda: config_path)
+
+    with pytest.raises(HTTPException) as exc_info:
+        await update_mcp_server(
+            _request_with_role("admin"),
+            McpServerConfigUpdateRequest(
+                server_name="target",
+                server=McpServerConfigResponse(enabled=False, reuse_http_session=True, **transport_fields),
+            ),
+        )
+
+    assert exc_info.value.status_code == 400
+    assert "reuse_http_session requires Streamable HTTP without browser OAuth" in exc_info.value.detail
+    assert json.loads(config_path.read_text(encoding="utf-8")) == original
 
 
 @pytest.mark.asyncio

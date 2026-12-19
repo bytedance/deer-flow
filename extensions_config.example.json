@@ -23,6 +23,7 @@
     "parallel-search": {
       "enabled": false,
       "type": "http",
+      "reuse_http_session": false,
       "url": "https://search.parallel.ai/mcp",
       "headers": {
         "User-Agent": "deer-flow"

@@ -100,6 +100,21 @@ def test_unrelated_extension_changes_do_not_invalidate_task_runtime_snapshot() -
         set_mcp_task_config_snapshot(None)
 
 
+def test_http_session_reuse_can_change_on_a_task_enabled_server() -> None:
+    raw = _extensions().model_dump(by_alias=True)
+    server = raw["mcpServers"]["reports"]
+    server.update(type="http", url="https://reports.example/mcp")
+    startup = ExtensionsConfig.model_validate(raw)
+    server["reuse_http_session"] = True
+    current = ExtensionsConfig.model_validate(raw)
+
+    set_mcp_task_config_snapshot(startup)
+    try:
+        validate_mcp_task_config_snapshot(current)
+    finally:
+        set_mcp_task_config_snapshot(None)
+
+
 def test_disabled_task_server_changes_do_not_invalidate_task_runtime_snapshot() -> None:
     startup = _extensions()
     startup.mcp_servers["reports"].enabled = False

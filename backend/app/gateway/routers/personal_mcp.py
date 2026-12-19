@@ -45,6 +45,8 @@ def _read_personal_config(user_id: str) -> dict:
 
 
 def _validate_personal_server(server: mcp.McpServerConfigResponse, *, admin: bool) -> None:
+    if server.reuse_http_session:
+        raise HTTPException(422, "reuse_http_session is available only for deployment MCP servers")
     if server.agent_auth:
         raise HTTPException(422, "agent_auth is available only for deployment MCP servers")
     if server.type == "stdio" and server.user_auth is not None and server.user_auth.env_var:
