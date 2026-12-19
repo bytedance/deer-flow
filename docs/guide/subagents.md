@@ -194,6 +194,10 @@ your draft and waits for a model before sending a message or starting a new
 goal. In an existing chat you can still use `/goal`, `/goal clear` and
 `/context compact` without attachments.
 
+If a model requires or does not support thinking, the composer adapts the
+mode for that model. Returning to a compatible model restores your preferred
+mode, including when you switch chats from the sidebar.
+
 In web chats, an Agent's thinking and effort settings take precedence over the
 mode preset. A dispatch-only Agent can turn thinking off and still delegate in
 Ultra. If you switch to a model that requires thinking, it runs with thinking
