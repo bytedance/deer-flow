@@ -353,6 +353,14 @@ fences, including unclosed fences, in complete and streamed replies.
        api_key: $API_ROUTE_API_KEY
        base_url: https://global.api-route.com/v1
 
+     - name: morse-deepseek-v4.1-flash
+       display_name: DeepSeek V4.1 Flash (Morse)
+       use: langchain_openai:ChatOpenAI
+       model: deepseek/deepseek-v4.1-flash
+       api_key: $MORSE_API_KEY
+       base_url: https://inference.trymorse.ai/v1
+       supports_vision: true
+
      - name: gpt-5-responses
        display_name: GPT-5 (Responses API)
        use: langchain_openai:ChatOpenAI
