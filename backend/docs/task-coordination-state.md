@@ -136,6 +136,12 @@ The Gateway continues confirming in the background and publishes
 `cancelled` once the runs have stopped and batch cancellation is requested.
 Poll `GET /api/coordination/tasks/{task_id}` for the status.
 
+The task list and detail endpoints each read task revisions and execution
+states from one database snapshot per request. If a worker pauses during a
+read, the next poll can show the new execution state and its updated task
+revision together. A later change can still make a cancellation conflict.
+On HTTP 409, fetch the task again before deciding whether to retry.
+
 A completed task links to the producing run's messages. For presented output
 files, the Gateway stores the captured bytes with their SHA-256 hashes and
 producing execution. The owner's task artifact URL continues to serve those
