@@ -106,7 +106,7 @@ def _current_seal(out: Path, grade: GradeRecord, bundle: TrialBundle | None, exp
         if grade.triage == "eval_error" and {"seal_broken", "observations_broken"}.intersection(grade.flags):
             return True
         return verify_seal(out, bundle.directory, experiment) is None
-    except (OSError, ValueError, RecursionError):
+    except (OSError, ValueError, TypeError, OverflowError, RecursionError):
         return False
 
 
@@ -450,7 +450,7 @@ def _build_paired(
 
 def _cache_ratio(trials: list[GradeRecord]) -> float | None:
     inputs = sum(g.metrics.lead_input_tokens for g in trials)
-    return _round_opt(sum(g.metrics.cache_read_tokens for g in trials) / inputs) if inputs else None
+    return _round_opt(sum(g.metrics.cache_read_tokens for g in trials if g.metrics.cache_read_tokens is not None) / inputs) if inputs else None
 
 
 def _cache_positions(pairs: list[tuple[GradeRecord, GradeRecord]], records: dict[_Key, TrialRecord]) -> dict[_Key, str]:
@@ -492,10 +492,11 @@ def _summarize_arm(
     input_tokens = sum(grade.metrics.input_tokens for grade in cost_trials)
     output_tokens = sum(grade.metrics.output_tokens for grade in cost_trials)
     subagent_tokens = sum(grade.metrics.subagent_tokens for grade in cost_trials)
-    cache_trials = [g for g in cost_trials if valid_cache_read(g.metrics)]
+    cache_trials = [g for g in cost_trials if valid_cache_read(g.metrics) and g.metrics.lead_input_tokens > 0]
+    unreported = sum(g.metrics.cache_read_tokens is None and g.metrics.lead_input_tokens > 0 for g in cost_trials)
     cache_by_position = {}
     for position in ("first", "second"):
-        measured = [g for g in cache_trials if positions.get(_key(g)) == position and g.metrics.lead_input_tokens > 0]
+        measured = [g for g in cache_trials if positions.get(_key(g)) == position]
         cache_by_position[position] = {
             "pairs": sum(positions.get(_key(g)) == position for g in paired_trials),
             "measured": len(measured),
@@ -506,7 +507,7 @@ def _summarize_arm(
     mean_input_tokens = (input_tokens / n_cost) if n_cost > 0 else None
     mean_output_tokens = (output_tokens / n_cost) if n_cost > 0 else None
     mean_subagent_tokens = (subagent_tokens / n_cost) if n_cost > 0 else None
-    mean_cache_read_tokens = sum(g.metrics.cache_read_tokens for g in cache_trials) / len(cache_trials) if cache_trials else None
+    mean_cache_read_tokens = sum(g.metrics.cache_read_tokens for g in cache_trials if g.metrics.cache_read_tokens is not None) / len(cache_trials) if cache_trials else None
     tokens_per_solved = (total_tokens / n_cost_passed) if n_cost_passed > 0 else None
     mean_lead_turns = (sum(grade.metrics.lead_turns for grade in cost_trials) / n_cost) if n_cost > 0 else None
     mean_wall_seconds = (sum(grade.metrics.wall_seconds for grade in cost_trials) / n_cost) if n_cost > 0 else None
@@ -534,6 +535,7 @@ def _summarize_arm(
             "tokens_per_solved_task": _round_opt(tokens_per_solved, 2),
             "cache_hit_ratio": _cache_ratio(cache_trials),
             "cache_by_position": cache_by_position,
+            **({"cache_measured": len(cache_trials), "cache_unreported": unreported} if unreported else {}),
             "mean_lead_turns": _round_opt(mean_lead_turns, 4),
             "mean_wall_seconds": _round_opt(mean_wall_seconds, 4),
         },
@@ -940,7 +942,7 @@ def _comparison(
     }
     tasks = _build_tasks(grades, arms_order, pairs_by_task, excluded_by_task, planned_task_ids=planned_task_ids)
     counted = [g for pair in included_pairs for g in pair]
-    paired["has_cache_reads"] = any(g.metrics.cache_read_tokens > 0 for g in counted)
+    paired["has_cache_reads"] = any(g.metrics.cache_read_tokens is not None and g.metrics.cache_read_tokens > 0 for g in counted)
     paired["has_external_usage"] = any(g.metrics.subagent_tokens > 0 or g.metrics.middleware_tokens > 0 for g in counted)
     return {"arms": arms, "paired": paired, "tasks": tasks}
 
@@ -1038,13 +1040,17 @@ def build_report(out: Path, *, progress: ProgressCallback | None = None, grade_d
             report["observations"] = rows
     if paired["has_external_usage"]:
         caveats.append("No detected gap means each run reported usage covering the observed responses. The Gateway HTTP record omits the count of subagent and middleware calls without usage, so reported totals may be low.")
+    for arm, totals in arms.items():
+        cost = totals["cost"]
+        if cost.get("cache_unreported"):
+            caveats.append(f"{arm} has unreported cache usage on {cost['cache_unreported']} trial(s). Cache ratios use {cost['cache_measured']} of {cost['pairs']} cost trials.")
     if paired["has_cache_reads"]:
         caveats.append("Compare arms only within the same pair position for cache hit ratios. The first arm may encounter a cold cache. Tied or unknown execution orders have no position.")
 
     notes = []
     for grade in grades:
         flags = list(grade.flags)
-        if not valid_cache_read(grade.metrics) and "invalid_cache_read" not in flags:
+        if grade.metrics.cache_read_tokens is not None and not valid_cache_read(grade.metrics) and "invalid_cache_read" not in flags:
             flags.append("invalid_cache_read")
         if grade.triage == "eval_error" or {"nonzero_exit", "invalid_cache_read", "waiting_for_input"}.intersection(flags):
             notes.append({"task_id": grade.task_id, "arm": grade.arm, "rep": grade.rep, "triage": grade.triage, "flags": flags})

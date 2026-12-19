@@ -613,7 +613,12 @@ def _detect_retry_pending_timeout(
     counts: after such an error the Gateway is either waiting to retry or
     writing its fallback, and neither is the agent's time.
     """
-    if record.status != "timeout" or record.error is None or record.error.phase != "run" or record.error.type == "TrialKilled":
+    if record.status != "timeout" or not record.expects_run_evidence:
+        return None
+    # The worker publishes run.end even for a cancelled retry. Only an
+    # interrupted run can still be waiting, regardless of journal order.
+    last_run = _last_run_record(record, runs)
+    if last_run is None or last_run.get("status") not in ("interrupted", "timeout"):
         return None
     warning = next((match for line in reversed(gateway_log.splitlines()) if (match := _RETRY_WARNING.search(line))), None)
     if warning is None:
@@ -623,7 +628,7 @@ def _detect_retry_pending_timeout(
         if not isinstance(event, Mapping):
             continue
         kind = event.get("event_type")
-        if kind in ("llm.tool.result", "run.end"):
+        if kind == "llm.tool.result":
             return None
         meta = event.get("metadata")
         if isinstance(meta, Mapping) and meta.get("caller") not in (None, "lead_agent"):
@@ -696,9 +701,7 @@ def _check_required_evidence(
     events: Sequence[Any],
 ) -> TriageDecision | None:
     """Verify ``runs.json``, ``run.terminal``, and ``run.delivery`` per ``record.run_ids`` and ``record.thread_id``."""
-    if record.status not in {"completed", "timeout"}:
-        return None
-    if record.status == "timeout" and (record.error is None or record.error.phase != "run" or record.error.type == "TrialKilled"):
+    if not record.expects_run_evidence:
         return None
 
     missing_flags: list[str] = []
@@ -722,6 +725,12 @@ def _check_required_evidence(
         )
 
     assert expected_thread_id is not None
+    # Checks and cost totals consume the whole bundle. A second run in the
+    # same thread must never contribute its deliveries or usage to this trial.
+    allowed = set(expected_run_ids)
+    if len(allowed) != len(record.run_ids) or any(not isinstance(item, Mapping) or item.get("run_id") not in allowed for rows in (runs, events) for item in rows):
+        _add_flag(missing_flags, "run_id_mismatch")
+        problems.append("trial run IDs are repeated, missing or do not own every run and event")
 
     runs_by_id: dict[str, list[Mapping[str, Any]]] = {}
     wrong_thread_runs: list[str] = []
@@ -823,7 +832,7 @@ def check_blocked(
     # that actually started (and was not force-killed by the parent process);
     # every other timeout is a harness failure and stays out of the pass rate.
     if record.status == "timeout":
-        if not (record.error is not None and record.error.phase == "run" and record.error.type != "TrialKilled" and bool(record.run_ids or runs)):
+        if not record.expects_run_evidence or not (record.run_ids or runs):
             _add_flag(flags, "harness_timeout")
             if record.error is not None:
                 _add_flag(flags, f"phase:{record.error.phase}")

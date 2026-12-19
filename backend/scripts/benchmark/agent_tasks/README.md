@@ -430,16 +430,15 @@ interrupt before saving leaves both files as they were; one during saving can
 leave them out of step, and the message then says to run `report` again; one
 after saving, while the summary is printed, says that both were written.
 
-A check looks at the final state: the files in the thread's user data and the
-delivery the run recorded. How the agent got there (turns, tool errors, tokens,
-cache reads, wall time) is reported per arm and never decides a pass.
+A task can check delivered files, events, stored state and evidence it
+explicitly requests from an observer. The cost columns describe the trials.
+A high or low token count alone never decides a pass.
 
-Token totals come from the Gateway's run records, so they include subagents
-and middleware, whose calls are not in the lead agent's event stream. The call
-count is the run records' count. A subagent adds its tokens there and no call,
-so read the count as a lower bound when subagent or middleware tokens are above
-zero. The cache hit ratio is the lead agent's own: cache reads over the lead
-agent's input tokens.
+The Gateway's run records include tokens from the lead, subagents and
+middleware. Current Gateways also count subagent calls in the parent run.
+A middleware usage record may add tokens without a call. In older archives
+subagent tokens may contribute no calls either. `lead_turns` counts lead
+responses only.
 
 A missing count is not a zero. The grader compares each run record with the
 responses in that run's events. When the record is missing, has no usage or
@@ -459,9 +458,14 @@ cold cache. When any counted trial reports cache reads, the report gives each
 arm's cache hit ratio by position in the pair, says how many pairs each arm
 led, and asks the reader to compare the arms within one position only. A trial
 whose cache reads exceed its input gets no ratio and the flag
-`invalid_cache_read`.
+`invalid_cache_read`. A zero is measured only when explicitly reported.
+If any lead response omits the count, `cache_read_tokens` is null and the
+trial is left out of cache aggregates. The report adds `cache_unreported`
+and `cache_measured` to that arm's cost fields when this happens. Total
+token coverage is independent. Regrade older evidence to distinguish
+omitted counts from zeros in grades produced before this change.
 
-Before a trial is scored it is triaged:
+The grader assigns one of these outcomes before comparing the arms.
 
 | Triage | Meaning | In the pass rate |
 | --- | --- | --- |
@@ -478,7 +482,10 @@ A completed trial, and a trial stopped at the wall budget, needs for each of
 its runs a run record, a `run.terminal` event and a `run.delivery` event, all
 on the trial's own thread, and the copied user data must match its manifest.
 Otherwise the trial is `blocked` as incomplete evidence, with a flag that names
-what is missing.
+what is missing. Every event and run record must belong to the declared
+run IDs. Foreign evidence and repeated IDs block the trial. A run stopped
+at the wall budget must match the same planned assembly and observation
+identities as a completed trial.
 
 A failed model call is `blocked` when DeerFlow's own model error handling
 classified it as a provider failure: authentication, quota, rate limit, a
@@ -487,9 +494,9 @@ breaker. That classification is the marker on the last message of the thread
 state, which the trial collects, and the state counts only when it names the
 trial's own thread and still holds its messages. A failure that a retry
 recovered excludes nothing. A trial that ran out of wall time while a retry
-was pending is `blocked`, not `budget`: the Gateway logs a warning when it
-decides to retry, whatever the cause, and the grader reads it from the trial's
-log. Without that line a failure of a known provider or transport class still
+was pending is `blocked`. The worker also publishes `run.end` on interruption.
+The grader checks the final run status, last lead action and retry warning
+together. Without that line a failure of a known provider or transport class still
 counts. When the state of a failed run was not collected, the events decide
 only for a known provider or transport error; otherwise the trial is `blocked`
 as incomplete evidence, because the failure cannot be attributed. The wording

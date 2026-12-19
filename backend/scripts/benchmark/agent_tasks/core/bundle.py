@@ -167,6 +167,11 @@ class TrialRecord(_Record):
     finished_at: str
     wall_seconds: float = Field(ge=0)
 
+    @property
+    def expects_run_evidence(self) -> bool:
+        """A timeout during an actual run can earn credit, so it needs the same identity checks."""
+        return self.status == "completed" or (self.status == "timeout" and self.error is not None and self.error.phase == "run" and self.error.type != "TrialKilled")
+
 
 class ArmRecord(_Record):
     """The lead agent one arm assembles, taken from a run that is stopped
@@ -297,11 +302,10 @@ class TrialMetrics(BaseModel):
     also ``llm.ai.response`` events, so the events alone miss the rest. The
     three ``*_tokens`` fields at the end split ``total_tokens`` by caller.
 
-    ``llm_calls`` is the call count of the run records. DeerFlow counts the
-    lead agent's calls there; usage it takes over from a subagent adds tokens
-    and no call. So ``llm_calls`` is a floor once ``subagent_tokens`` or
-    ``middleware_tokens`` is above zero. ``lead_turns`` counts the lead
-    agent's responses.
+    ``llm_calls`` counts calls reported by the run records, including
+    subagent calls recorded by current Gateways. An external usage record
+    without a counted call can still add tokens. ``lead_turns`` counts the
+    lead agent's responses.
 
     ``usage_complete`` is false when the evidence shows that the totals are a
     floor and not a measurement: a run has no record, its record carries no
@@ -318,7 +322,8 @@ class TrialMetrics(BaseModel):
 
     ``cache_read_tokens`` and ``llm_latency_ms`` exist only on the lead agent's
     response events. ``lead_input_tokens`` is the input of those same responses,
-    so a cache hit ratio divides by it and not by ``input_tokens``.
+    so a cache hit ratio divides by it. Missing even one lead cache count
+    makes the trial cache total unknown, independent of total usage coverage.
     """
 
     model_config = ConfigDict(extra="forbid")
@@ -331,7 +336,7 @@ class TrialMetrics(BaseModel):
     input_tokens: int = 0
     output_tokens: int = 0
     total_tokens: int = 0
-    cache_read_tokens: int = 0
+    cache_read_tokens: int | None = None
     lead_input_tokens: int = 0
     llm_latency_ms: int = 0
     wall_seconds: float = 0
@@ -627,7 +632,7 @@ def verify_seal(out: Path, directory: Path, experiment: ExperimentRecord | None)
                 record = TrialRecord.model_validate(read_json(directory / TRIAL_FILE))
             except (ValueError, OSError, RecursionError):
                 return f"{TRIAL_FILE} cannot identify the observed runs"
-            if record.status == "completed":
+            if record.expects_run_evidence:
                 run_ids = tuple(record.run_ids)
             thread_id = record.thread_id
         reason = verify_manifest(directory, trial, plan, run_ids=run_ids, thread_id=thread_id)

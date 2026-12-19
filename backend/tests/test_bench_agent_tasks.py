@@ -923,16 +923,18 @@ def test_synthetic_trial_round_trips_through_the_bundle_reader(tmp_path: Path):
 
 def test_synthetic_failures_have_the_shape_of_real_failed_runs():
     failed = synthetic.model_failure_events("p", error_type="RateLimitError")
-    assert [event["event_type"] for event in failed] == ["run.start", "llm.human.input", "llm.error", "run.end", "run.delivery", "run.terminal"]
+    assert [event["event_type"] for event in failed] == ["run.start", "llm.human.input", "llm.error", "run.delivery", "run.end", "run.terminal"]
+    assert failed[-2]["metadata"]["status"] == "error"
     assert failed[2]["metadata"]["error_type"] == "RateLimitError" and failed[-1]["content"] == {"status": "error"}
 
     cancelled = synthetic.cancelled_events("p")
-    assert [event["event_type"] for event in cancelled] == ["run.start", "llm.human.input", "run.error", "run.error", "run.delivery", "run.terminal"]
+    assert [event["event_type"] for event in cancelled] == ["run.start", "llm.human.input", "run.error", "run.error", "run.delivery", "run.end", "run.terminal"]
+    assert cancelled[-2]["metadata"]["status"] == "interrupted"
     assert cancelled[2]["metadata"] == {"error_type": "CancelledError"} and cancelled[-1]["content"] == {"status": "interrupted"}
 
     # A tool approval that nobody answers, as a real trial with ``hitl_approval`` on left it.
     paused = synthetic.approval_pause_events("p")
-    assert [event["event_type"] for event in paused] == ["run.start", "llm.human.input", "llm.ai.response", "run.error", "run.end", "run.delivery", "run.terminal"]
+    assert [event["event_type"] for event in paused] == ["run.start", "llm.human.input", "llm.ai.response", "run.error", "run.delivery", "run.terminal"]
     assert paused[3]["metadata"] == {"error_type": "GraphInterrupt"} and "'kind': 'hitl_approval'" in paused[3]["content"]
     assert paused[-2]["content"]["presented"] == 0 and paused[-1]["content"] == {"status": "waiting_for_input"}
     assert synthetic.run_record(paused, status="waiting_for_input")["status"] == "waiting_for_input"
@@ -1716,7 +1718,7 @@ def test_compaction_records_are_complete_only_when_the_journal_and_the_state_agr
 
     unconfirmed = {
         "a lost event": reconcile_compactions([], one),
-        "a record the journal does not report": reconcile_compactions([_compaction_record()], compaction_sources(noise, {"values": {}})),
+        "a record the journal does not report": reconcile_compactions([_compaction_record()], compaction_sources(noise, {"values": {"messages": []}})),
         "the same count with another output": reconcile_compactions([_compaction_record(output="Another summary")], one),
         "the same count from another run": reconcile_compactions([_compaction_record(run_id="run-1")], one),
         "another number of compacted messages": reconcile_compactions([_compaction_record(sources=("first",))], one),
@@ -1729,7 +1731,7 @@ def test_compaction_records_are_complete_only_when_the_journal_and_the_state_agr
         "a source that only the summarizer wrote": reconcile_compactions(
             [_compaction_record(sources=("first", "note"))], compaction_sources([*noise, _message("run-2", "llm.ai.response", "note", "middleware:summarize"), _summary_result()], summarized)
         ),
-        "a pass that the state did not commit": reconcile_compactions([_compaction_record()], compaction_sources([*noise, _summary_result()], {"values": {}})),
+        "a pass that the state did not commit": reconcile_compactions([_compaction_record()], compaction_sources([*noise, _summary_result()], {"values": {"messages": []}})),
         "a summary without a pass": reconcile_compactions([], compaction_sources(noise, summarized)),
     }
     for case, result in unconfirmed.items():
@@ -1744,7 +1746,7 @@ def test_compaction_records_are_complete_only_when_the_journal_and_the_state_agr
     # A multimodal content is hashed as the host hashes it.
     blocks = [{"type": "text", "text": "a"}, {"b": 1, "a": 2}]
     assert reconcile_compactions([_compaction_record(sources=(blocks, "second"))], compaction_sources([_message("run-1", "llm.human.input", blocks), *noise[1:], _summary_result()], summarized)).complete
-    for sources in (compaction_sources([*noise, _summary_result()], None), compaction_sources(None, summarized)):
+    for sources in (compaction_sources([*noise, _summary_result()], None), compaction_sources(None, summarized), compaction_sources(noise, {"values": {}})):
         missing = reconcile_compactions([_compaction_record()], sources)
         assert missing.expected is None and not missing.complete and not missing.basis and missing.unconfirmed
 

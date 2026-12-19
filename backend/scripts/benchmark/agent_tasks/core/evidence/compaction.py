@@ -123,14 +123,18 @@ def compaction_sources(events: Iterable[Mapping[str, Any]] | None, state: Mappin
         unreadable.append("the run events are missing")
     else:
         for event in events:
+            kind = event.get("event_type")
+            if not isinstance(kind, str) or not kind:
+                unreadable.append("the run journal contains an invalid event type")
+                break
             content = event.get("content")
             if not isinstance(content, Mapping):
                 continue
             run_id = str(event.get("run_id") or "")
             caller = (event.get("metadata") or {}).get("caller") if isinstance(event.get("metadata"), Mapping) else None
-            if event.get("event_type") in _MESSAGE_EVENTS and "content" in content and not str(caller or "").startswith("middleware:"):
-                messages.append((run_id, str(event.get("event_type")), canonical_sha256(content["content"])))
-            if event.get("event_type") != _JOURNAL_EVENT or content.get("action") != _JOURNAL_ACTION:
+            if kind in _MESSAGE_EVENTS and "content" in content and not str(caller or "").startswith("middleware:"):
+                messages.append((run_id, kind, canonical_sha256(content["content"])))
+            if kind != _JOURNAL_EVENT or content.get("action") != _JOURNAL_ACTION:
                 continue
             changes = content.get("changes")
             thread = event.get("thread_id")
@@ -151,7 +155,10 @@ def compaction_sources(events: Iterable[Mapping[str, Any]] | None, state: Mappin
         text = values.get("summary_text")
         summary = canonical_sha256(text) if isinstance(text, str) else None
         held = values.get("messages")
-        remaining = [canonical_sha256(message["content"]) for message in held if isinstance(message, Mapping) and "content" in message] if isinstance(held, list) else []
+        if not isinstance(held, list) or not all(isinstance(message, Mapping) and "content" in message for message in held):
+            unreadable.append("the conversation state has missing or malformed messages")
+        else:
+            remaining = [canonical_sha256(message["content"]) for message in held]
     return CompactionSources(
         passes=tuple(passes),
         message_hashes=tuple(digest for _, _, digest in messages),

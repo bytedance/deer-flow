@@ -254,7 +254,7 @@ from langchain 1.3.14. The treatment arm sets null, which selects the built-in
 template. A test compares both template hashes with the installed packages.
 
 ```sh
-PYTHONPATH=.:tests uv run --offline python -m support.agent_tasks_offline pipeline compaction-observation --archive "$NEW_DIR"
+PYTHONPATH=.:tests uv run --offline python -m support.agent_tasks_offline pipeline compaction-observation --batch smoke --archive "$NEW_DIR"
 ```
 
 The adapter approves the request fixture and the compaction fixture for its
@@ -316,7 +316,10 @@ The manifest entry then holds the count as `expected` and the sources as
 `basis`. Grade derives the count, the run and the compacted count of each
 pass, the source hashes and the last output hash again from the sealed
 `events.jsonl` and `state.json`. It binds each record to the trial's runs and
-thread by the host's ids. Content hashes never attribute a record.
+thread by the host's ids and checks its caller against the planned scope.
+A missing or malformed message list cannot establish what the state kept.
+A malformed event or a scope mismatch invalidates this trial alone. The
+remaining pairs still produce a report. Content hashes never attribute a record.
 
 The worker has further reasons for a partial entry that Grade does not derive
 again: a run that did not end successfully, a summarizer call that failed, a

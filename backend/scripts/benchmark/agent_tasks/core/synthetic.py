@@ -100,7 +100,7 @@ class EventLog:
         caller: str = "lead_agent",
         input_tokens: int = 1000,
         output_tokens: int = 100,
-        cache_read: int = 0,
+        cache_read: int | None = None,
         latency_ms: int = 500,
         stop_reason: str | None = None,
     ) -> list[str]:
@@ -111,7 +111,7 @@ class EventLog:
             calls.append({"name": call["name"], "args": call.get("args", {}), "id": call.get("id") or f"call_{self._tool_calls}", "type": "tool_call"})
         self._llm_calls += 1
         usage: dict[str, Any] = {"input_tokens": input_tokens, "output_tokens": output_tokens, "total_tokens": input_tokens + output_tokens}
-        if cache_read:
+        if cache_read is not None:
             usage["input_token_details"] = {"cache_read": cache_read}
         self.add(
             "llm.ai.response",
@@ -183,9 +183,9 @@ class EventLog:
     def finish(self, *, status: str = "success", delivered: list[str] | None = None, produced: list[str] | None = None, error: str | None = None, run_end: bool = True) -> None:
         """Close the run.
 
-        A real run writes ``run.end`` even when a model call failed, and no
-        ``run.error``; see ``model_failure_events``. ``error`` writes a
-        ``run.error`` in place of ``run.end``, as a crash of the graph does.
+        The worker publishes ``run.end`` after delivery for settled runs.
+        A pause has no such event. Pass ``run_end=False`` to replay legacy
+        interrupted trials without the worker's final event.
 
         ``delivered`` holds the user-data paths the agent presented, such as
         ``outputs/a.json``. ``produced`` holds the output files the run wrote and
@@ -194,8 +194,6 @@ class EventLog:
         """
         if error is not None:
             self.run_error(error)
-        elif run_end:
-            self.add("run.end", "outputs", {"messages": []}, {"status": "success"})
         presented = [f"{VIRTUAL_USER_DATA}/{path}" for path in delivered or []]
         written = [f"{VIRTUAL_USER_DATA}/{path}" for path in (delivered if produced is None else produced) or []]
         content: dict[str, Any] = {"presented": len(presented), "paths": presented, "by_tool": {"present_files": presented} if presented else {}}
@@ -217,6 +215,8 @@ class EventLog:
                 "enforcement": "advisory",
             }
         self.add("run.delivery", "outputs", content)
+        if run_end and status != "waiting_for_input":
+            self.add("run.end", "outputs", {"messages": []}, {"status": status})
         self.add("run.terminal", "trace", {"status": status}, {"protocol_version": 1, "recovered": False})
 
 
@@ -225,7 +225,7 @@ def delivery_events(prompt: str, delivered: list[str], *, model: str = MODEL_NAM
     log = EventLog(model=model)
     log.start(prompt)
     for path in delivered:
-        (call_id,) = log.ai(tool_calls=[{"name": "write_file", "args": {"path": f"{VIRTUAL_USER_DATA}/{path}"}}])
+        (call_id,) = log.ai(tool_calls=[{"name": "write_file", "args": {"path": f"{VIRTUAL_USER_DATA}/{path}"}}], cache_read=0)
         log.tool_result(call_id, "write_file", stamped=False)
     if delivered:
         (call_id,) = log.ai(tool_calls=[{"name": "present_files", "args": {"filepaths": [f"{VIRTUAL_USER_DATA}/{path}" for path in delivered]}}], cache_read=800)
@@ -276,7 +276,7 @@ def recovered_events(
     for _ in range(failures):
         log.llm_error(message, error_type=error_type)
     for path in delivered or []:
-        (call_id,) = log.ai(tool_calls=[{"name": "write_file", "args": {"path": f"{VIRTUAL_USER_DATA}/{path}"}}])
+        (call_id,) = log.ai(tool_calls=[{"name": "write_file", "args": {"path": f"{VIRTUAL_USER_DATA}/{path}"}}], cache_read=0)
         log.tool_result(call_id, "write_file", stamped=False)
     if delivered:
         (call_id,) = log.ai(tool_calls=[{"name": "present_files", "args": {"filepaths": [f"{VIRTUAL_USER_DATA}/{path}" for path in delivered]}}])
@@ -304,7 +304,7 @@ def approval_pause_events(prompt: str, path: str = "outputs/summary.json", *, mo
     The shape is that of a real trial with ``hitl_approval`` on. The write waits
     for a person, the graph is interrupted, and the run ends
     ``waiting_for_input``: a ``run.error`` of type ``GraphInterrupt``, then
-    ``run.end`` and an empty ``run.delivery``. The agent did nothing wrong, and
+    an empty ``run.delivery``. The agent did nothing wrong, and
     nothing was written. Pair it with ``run_record(events,
     status="waiting_for_input")`` and ``approval_pause_state``.
 
@@ -426,7 +426,7 @@ def cancelled_events(prompt: str) -> list[dict[str, Any]]:
     log.start(prompt)
     log.run_error(error_type="CancelledError")
     log.run_error(error_type="CancelledError")
-    log.finish(status="interrupted", run_end=False)
+    log.finish(status="interrupted")
     return log.events
 
 

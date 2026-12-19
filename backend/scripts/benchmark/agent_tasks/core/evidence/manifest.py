@@ -175,7 +175,7 @@ def verify_manifest(trial_directory: Path, trial: TrialIdentity, plan: EvidenceP
     except (OSError, ValueError, ValidationError):
         return f"{MANIFEST_PATH} cannot be read"
     if run_ids is not None and (manifest.run_ids != run_ids or len(set(run_ids)) != len(run_ids)):
-        return f"{MANIFEST_PATH} run order disagrees with the completed trial"
+        return f"{MANIFEST_PATH} run order disagrees with the trial"
     if manifest.trial != trial:
         return f"{MANIFEST_PATH} names trial {manifest.trial.task_id}/{manifest.trial.arm}/{manifest.trial.rep} of execution {manifest.trial.execution_id[:12]}"
     if manifest.evidence_plan_sha256 != plan.digest:
@@ -211,6 +211,8 @@ def verify_manifest(trial_directory: Path, trial: TrialIdentity, plan: EvidenceP
         if reason:
             return reason
         if identity_kind(evidence) == "event":
+            if any(record.event is not None and record.event.caller not in observed[evidence].scope for record in records):
+                return f"{evidence} has an event caller outside the planned scope"
             reason = _verify_events(Path(trial_directory), entry, records, run_ids if run_ids is not None else manifest.run_ids, thread_id)
             if reason:
                 return reason

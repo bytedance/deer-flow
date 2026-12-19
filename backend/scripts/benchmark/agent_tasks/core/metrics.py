@@ -68,18 +68,15 @@ def _nonneg_int(value: Any) -> int:
     return 0
 
 
-def _extract_cache_read(usage: Mapping[str, Any], metadata: Mapping[str, Any]) -> int:
-    details = usage.get("input_token_details")
-    if isinstance(details, Mapping) and "cache_read" in details:
-        return _nonneg_int(details.get("cache_read"))
-    if "cache_read_input_tokens" in usage:
-        return _nonneg_int(usage.get("cache_read_input_tokens"))
-    if "cache_read_tokens" in metadata:
-        return _nonneg_int(metadata.get("cache_read_tokens"))
-    return 0
+def _extract_cache_read(usage: Mapping[str, Any], metadata: Mapping[str, Any]) -> int | None:
+    for source, key in ((usage.get("input_token_details"), "cache_read"), (usage, "cache_read_input_tokens"), (metadata, "cache_read_tokens")):
+        if isinstance(source, Mapping) and key in source:
+            value = source[key]
+            return _nonneg_int(value) if _is_nonneg_int(value) else None
+    return None
 
 
-def _extract_tokens(metadata: Mapping[str, Any]) -> tuple[int, int, int, int]:
+def _extract_tokens(metadata: Mapping[str, Any]) -> tuple[int, int, int, int | None]:
     raw_usage = metadata.get("usage")
     usage: Mapping[str, Any] = raw_usage if isinstance(raw_usage, Mapping) else {}
 
@@ -174,7 +171,7 @@ def extract_metrics_from_data(
     tool_errors = 0
     tool_error_types: dict[str, int] = {}
     lead_input_tokens = 0
-    cache_read_tokens = 0
+    cache_read_tokens: int | None = 0
     llm_latency_ms = 0
 
     floors_by_run: dict[str | None, _UsageCounts] = {}
@@ -208,7 +205,7 @@ def extract_metrics_from_data(
             if caller == "lead_agent":
                 lead_turns += 1
                 lead_input_tokens += in_tok
-                cache_read_tokens += cache_tok
+                cache_read_tokens = cache_read_tokens + cache_tok if cache_read_tokens is not None and cache_tok is not None else None
                 llm_latency_ms += _nonneg_int(meta_map.get("latency_ms"))
                 floor.lead_calls += 1
                 floor.lead_agent_tokens += tot_tok
@@ -333,7 +330,7 @@ def extract_metrics_from_data(
         input_tokens=totals.input_tokens,
         output_tokens=totals.output_tokens,
         total_tokens=totals.total_tokens,
-        cache_read_tokens=cache_read_tokens,
+        cache_read_tokens=cache_read_tokens if lead_turns else None,
         lead_input_tokens=lead_input_tokens,
         llm_latency_ms=llm_latency_ms,
         wall_seconds=wall_seconds,
@@ -347,7 +344,7 @@ def extract_metrics_from_data(
 
 def valid_cache_read(metrics: TrialMetrics) -> bool:
     """Cache reads are a subset of the lead input tokens from those same responses."""
-    return 0 <= metrics.cache_read_tokens <= metrics.lead_input_tokens
+    return metrics.cache_read_tokens is not None and 0 <= metrics.cache_read_tokens <= metrics.lead_input_tokens
 
 
 def extract_metrics(bundle: TrialBundle) -> TrialMetrics:

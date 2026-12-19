@@ -808,13 +808,8 @@ def test_metrics_extracts_tokens_cache_tool_errors_callers_and_handles_missing_k
     assert metrics.stop_reason == "token_capped"
     assert metrics.usage_complete is False
 
-    # 2. Build subagent + middleware usage with the production RunJournal and
-    #    SubagentTokenCollector classes (matching repro-r4/f10.py and
-    #    deerflow/runtime/journal.py:1556-1588). SubagentTokenCollector records
-    #    tokens without incrementing llm_call_count, so llm_calls reflects the
-    #    lead/middleware calls that RunJournal counts while total_tokens includes
-    #    subagent tokens; cache_hit_ratio divides by lead_input_tokens, and
-    #    budget.max_tokens uses total_tokens.
+    # Child calls add to the parent run's count. Only lead input belongs in
+    # the cache denominator, whereas budget.max_tokens covers all callers.
     sub_out = tmp_path / "subagent_exp"
     valid_summary = '{"totals": {"north": 350, "south": 215, "east": 375, "west": 460}, "grand_total": 1400}'
     for arm, sub_in, sub_out_tok, mw_in in (("control", 0, 0, 0), ("treatment", 7500, 500, 1000)):
@@ -867,8 +862,9 @@ def test_metrics_extracts_tokens_cache_tool_errors_callers_and_handles_missing_k
 
     sub_grades = {g.arm: g for g in grade_output(sub_out)}
     trt = sub_grades["treatment"]
-    # SubagentTokenCollector adds subagent tokens without adding to llm_call_count.
-    assert trt.metrics.llm_calls == 1
+    # A child call adds to the parent count. The middleware record did not ask to count a call.
+    assert sub_grades["control"].metrics.llm_calls == 1
+    assert trt.metrics.llm_calls == 2
     assert trt.metrics.lead_turns == 1
     assert trt.metrics.input_tokens == 9500
     assert trt.metrics.output_tokens == 700
@@ -896,8 +892,8 @@ def test_metrics_extracts_tokens_cache_tool_errors_callers_and_handles_missing_k
 @pytest.mark.parametrize(
     "planned,expected_sha256",
     [
-        (True, "6bff4dcc17540b39e4ba77417ea2528f44afc6ee746a146addb18d58512e0446"),
-        (False, "c713b6a47c70ea783d9d3dcccdb9fd5f460a96338c68da056280beffd01c2474"),
+        (True, "1b4f884c0ad49698b2dacd31b2327ca2d3ef4612ad730adba28a1c6f105d566c"),
+        (False, "79cb5351595dac22e0d43053beb2a5558a25619b583545e82f9b7913b2265877"),
     ],
     ids=["planned", "without-plan"],
 )
@@ -926,6 +922,7 @@ def test_grade_file_matches_golden_bytes(tmp_path: Path, monkeypatch: pytest.Mon
     grades = read_grades(out)
     assert [g.triage for g in grades] == ["behavior", "behavior", "budget", "blocked"] + (["eval_error"] if planned else [])
     assert grades[0].passed and grades[1].passed is False
+    assert grades[3].metrics.cache_read_tokens is None
     if planned:
         assert "seal_broken" in grades[-1].flags
     assert hashlib.sha256((out / GRADES_FILE).read_bytes()).hexdigest() == expected_sha256
@@ -2672,6 +2669,30 @@ def test_g3_plan_controls_report_unexpected_duplicates_digest_mismatch_not_grade
     assert any("uneven" in c.lower() and "selects the sample" in c.lower() for c in rep_uneven["caveats"])
 
 
+@pytest.mark.parametrize("source", ["receipt", "unbound", "run", "duplicate-id"])
+def test_only_the_trials_own_runs_can_supply_evidence(tmp_path: Path, source: str):
+    out = _make_valid_planned_output(tmp_path / "out")
+    directory = trial_dir(out, SALES, "treatment", 1)
+    bundle = TrialBundle(directory)
+    if source in ("receipt", "unbound"):
+        events = bundle.events
+        receipt = next(e for e in events if e["event_type"] == "run.delivery")
+        # Only a foreign event presents the good file. All expected run ids are still present.
+        events.append(receipt | {"run_id": "extra" if source == "receipt" else ""})
+        receipt["content"] = {"paths": []}
+        write_jsonl(directory / EVENTS_FILE, events)
+    elif source == "run":
+        write_json(directory / RUNS_FILE, [*bundle.runs, bundle.runs[0] | {"run_id": "extra"}])
+    else:
+        write_json(directory / TRIAL_FILE, bundle.record.model_copy(update={"run_ids": bundle.record.run_ids * 2}))
+    seal_trial(out, directory)
+    peer, grade = grade_output(out)
+    assert peer.passed is True
+    assert (grade.triage, grade.passed) == ("blocked", None)
+    assert {"incomplete_evidence", "run_id_mismatch"} <= set(grade.flags)
+    assert build_report(out)["paired"]["pairs"] == 0
+
+
 def test_g4_required_evidence_manifest_and_thread_bound_state(tmp_path: Path):
     base = _make_valid_planned_output(tmp_path / "base", task_ids=("deliver-csv-summary",), trials=1)
     assert all(g.triage == "behavior" and g.passed is True for g in grade_output(base))
@@ -2859,10 +2880,12 @@ def test_g5_incomplete_usage_run_by_run_budget_and_report_cost_filtering(tmp_pat
         run_id=uuid4(),
     )
     journal = RunJournal("r", "t", None)
+    # Replaying the same child usage must not double-count calls or tokens.
+    journal.record_external_llm_usage_records(collector.snapshot_records())
     journal.record_external_llm_usage_records(collector.snapshot_records())
     m_f10 = extract_metrics_from_data([], [journal.get_completion_data()])
     assert m_f10.usage_complete is True
-    assert m_f10.llm_calls == 0 and m_f10.total_tokens == 10 and m_f10.subagent_tokens == 10
+    assert m_f10.llm_calls == 1 and m_f10.total_tokens == 10 and m_f10.subagent_tokens == 10
 
     # G5.4: Incomplete usage below budget.max_tokens is NOT budget and carries usage_incomplete;
     # incomplete usage whose known floor exceeds max_tokens IS budget with both flags.
@@ -3264,7 +3287,8 @@ def _sealed_docker_pair(out: Path, *, historical: dict | None = None) -> tuple[P
 def test_base_environment_plans_and_grades_retain_their_bytes(tmp_path, monkeypatch):
     from scripts.benchmark.agent_tasks.core import environment
 
-    # Environment and SHA-256s captured from bbed6641c6 using these synthetic pairs and a fixed execution ID.
+    # The environment and plan digests come from bbed6641c6. Grade digests
+    # include the seals of the current Gateway event order and explicit cache zero.
     monkeypatch.setattr(synthetic, "new_execution_id", lambda: "1" * 32)
     monkeypatch.setattr(environment, "PROFILES_DIR", tmp_path / "absent")
     historical = {
@@ -3283,8 +3307,8 @@ def test_base_environment_plans_and_grades_retain_their_bytes(tmp_path, monkeypa
     docker = tmp_path / "docker"
     _sealed_docker_pair(docker, historical=historical)
     for out, plan_sha, grades_sha in (
-        (legacy, "9fa1f44d8f9c604c1e62d270b8eb45b2bceb3c411417dc9d23e957093ea0f76d", "106c3278f81a0c00f8860c6a53ba6e1e7297d9bf53938c22a4cfbede0763f0fd"),
-        (docker, "5a646375e48ea4593f136231796c7f66f98ca569292c50db906dc56e74f9ea05", "31ed535a284e1da3c2ee63c36cc1a285c4249a5a7c79315454762745746fbc2f"),
+        (legacy, "9fa1f44d8f9c604c1e62d270b8eb45b2bceb3c411417dc9d23e957093ea0f76d", "f5b2c3778fcb32b4e49f4d81faa412648412b222266d02201937be32edece9f1"),
+        (docker, "5a646375e48ea4593f136231796c7f66f98ca569292c50db906dc56e74f9ea05", "a5f22d511b585eb0049b8d481ba3de535b62b681f732ce1882ae9920f22cd1aa"),
     ):
         assert hashlib.sha256((out / EXPERIMENT_FILE).read_bytes()).hexdigest() == plan_sha
         assert read_experiment(out).model_dump(mode="json") == read_json(out / EXPERIMENT_FILE)
@@ -3418,10 +3442,17 @@ def test_grades_bind_execution_and_seal_and_bare_evidence_is_unverified(tmp_path
     assert "no plan" in first and "not verified" in first
 
 
+@pytest.mark.parametrize("timeout", [False, True])
 @pytest.mark.parametrize("change", [{"execution_id": "1" * 32}, {"assembly_fingerprint": None}, {"assembly_fingerprint": "another"}])
-def test_sealed_record_must_match_planned_execution_and_assembly(tmp_path: Path, change):
+def test_sealed_record_must_match_planned_execution_and_assembly(tmp_path: Path, change, timeout: bool):
     out = _make_valid_planned_output(tmp_path / "out")
     directory = trial_dir(out, SALES, "control", 1)
+    if timeout:
+        error = TrialError(phase="run", type="WallBudgetExceeded", message="deadline")
+        write_json(directory / TRIAL_FILE, TrialBundle(directory).record.model_copy(update={"status": "timeout", "error": error}))
+        seal_trial(out, directory)
+        valid, _ = grade_output(out)
+        assert (valid.triage, valid.passed) == ("budget", True)
     write_json(directory / TRIAL_FILE, read_json(directory / TRIAL_FILE) | change)
     seal_trial(out, directory)
     grade, peer = grade_output(out)
@@ -3692,6 +3723,33 @@ def test_missing_metrics_exclude_both_arms_from_every_cost_mean(tmp_path: Path):
     assert report["paired"]["pairs"] == 1 and report["paired"]["cost_pairs"] == 0
     for arm in report["arms"].values():
         assert all(value is None for key, value in arm["cost"].items() if key.startswith("mean_"))
+
+
+def test_cache_coverage_distinguishes_omitted_partial_and_explicit_zero(tmp_path: Path):
+    synthetic.write_plan(tmp_path, load_tasks([SALES]), trials=2)
+    for rep in (1, 2):
+        for order, arm in enumerate(("control", "treatment")):
+            log = synthetic.EventLog()
+            log.start("go")
+            if rep == 2:
+                log.ai("step", cache_read=400)
+            log.ai("done", cache_read=0)
+            if arm == "control":
+                log.events[-1]["metadata"]["usage"].pop("input_token_details", None)
+            log.finish()
+            synthetic.write_trial(tmp_path, task_id=SALES, arm=arm, rep=rep, order=order, events=log.events)
+    grades = grade_output(tmp_path)
+    assert [g.metrics.cache_read_tokens for g in grades] == [None, None, 0, 400]
+    assert all(g.metrics.usage_complete and "invalid_cache_read" not in g.flags for g in grades)
+    report = build_report(tmp_path)
+    assert report["paired"]["cost_pairs"] == 2
+    control, treatment = (report["arms"][arm]["cost"] for arm in ("control", "treatment"))
+    assert (control["cache_measured"], control["cache_unreported"]) == (0, 2)
+    assert control["mean_cache_read_tokens"] is None and control["cache_hit_ratio"] is None
+    assert control["cache_by_position"]["first"] == {"pairs": 2, "measured": 0, "cache_hit_ratio": None}
+    assert treatment["cache_by_position"]["second"]["measured"] == 2
+    assert treatment["cache_hit_ratio"] == pytest.approx(400 / 3000, abs=1e-6)
+    assert any("unreported" in c and "cache" in c for c in report["caveats"])
 
 
 def test_cache_ratios_by_order_and_impossible_reads(tmp_path: Path):
@@ -4888,6 +4946,7 @@ def test_event_records_verify_by_the_host_ids_and_a_complete_count_by_the_sealed
     foreign = {
         "another thread": ({"thread_id": "thread-09"}, "another thread"),
         "a run of another trial": ({"run_id": "run-09"}, "not one of the trial's"),
+        "unplanned caller": ({"caller": "subagent:other", "host_task_id": "task-09"}, "planned scope"),
         "a host task that is not the lead run": ({"host_task_id": "task-09"}, "not its lead run"),
         "the wrong turn": ({"turn": 2}, "turn 3"),
     }
@@ -4990,6 +5049,40 @@ def compactions(ctx):
     records = view.require()
     return {"passed": len(records) == view.expected, "fields": {"records": len(records), "expected": view.expected, "state": view.state}, "detail": ""}
 """
+
+
+@pytest.mark.parametrize("damage", ["missing", "malformed", "event", "caller"])
+def test_unconfirmed_compaction_excludes_only_its_own_pair(tmp_path: Path, damage: str):
+    task = _make_task_dir(tmp_path / "tasks", "compaction-task", checks=[{"id": "compactions", "kind": "python", "fn": "probe:compactions", "requires": [_COMPACTION]}], probe_code=_COMPACTION_PROBE)
+    out = tmp_path / "run"
+    plan = synthetic.write_plan(out, [task], trials=2)
+    plan.evidence_plan = evidence.resolve_evidence([_need(_COMPACTION, by="compaction-task/compactions")], _catalog(_compaction_observer()))
+    write_json(out / EXPERIMENT_FILE, plan)
+    for arm in ("control", "treatment"):
+        for rep in (1, 2):
+            events = _compaction_events(compacted=True)
+            state = _compaction_state(compacted=True)
+            row = _event_row(run_id=synthetic.RUN_ID, turn=1, thread_id=synthetic.THREAD_ID)
+            if (arm, rep) == ("treatment", 1):
+                if damage == "event":
+                    events[0]["event_type"] = []
+                elif damage == "caller":
+                    row["event"].update(caller="subagent:other", host_task_id="other")
+                elif damage == "missing":
+                    del state["values"]["messages"]
+                else:
+                    state["values"]["messages"] = [{}]
+            directory = synthetic.write_trial(out, task_id=task.id, arm=arm, rep=rep, events=events, state=state, seal=False)
+            identity = evidence.TrialIdentity(execution_id=plan.execution_id, task_id=task.id, arm=arm, rep=rep)
+            member = {"rows": [row], "expected": 1, "basis": (evidence.SUMMARY_RESULT, evidence.SUMMARY_TEXT)}
+            _write_observations(directory, identity, plan.evidence_plan, {_COMPACTION: member}, run_ids=(synthetic.RUN_ID,))
+            seal_trial(out, directory)
+
+    failed = [g for g in grade_output(out) if g.passed is not True]
+    assert [(g.arm, g.rep, g.triage, g.passed) for g in failed] == [("treatment", 1, "eval_error", None)]
+    assert "observations_broken" in failed[0].flags
+    paired = build_report(out)["paired"]
+    assert (paired["pairs"], paired["pass_rate_delta_pp"]) == (1, 0)
 
 
 def test_grade_and_report_tell_the_five_states_of_event_evidence_apart(tmp_path: Path):
@@ -5109,7 +5202,7 @@ def test_request_and_event_evidence_share_a_trial_and_read_apart(tmp_path: Path)
     directory = tmp_path / "trial"
     (directory).mkdir()
     (directory / EVENTS_FILE).write_text("".join(json.dumps(event) + "\n" for event in _journal(("run-03", 4))), encoding="utf-8", newline="\n")
-    write_json(directory / STATE_FILE, {"values": {"summary_text": _SUMMARY}})
+    write_json(directory / STATE_FILE, {"values": {"summary_text": _SUMMARY, "messages": []}})
     members = {
         _COMPACTION: {"rows": [_event_row()], "expected": 1, "basis": (evidence.SUMMARY_RESULT, evidence.SUMMARY_TEXT)},
         "model_requests.v1": {"rows": [request, {**request, "seq": 2, "call": {**request["call"], "attempt": 2}}]},

@@ -2800,7 +2800,8 @@ def test_a_provider_failure_on_a_real_gateway_ends_the_run_in_error_with_the_fal
     bundle = TrialBundle(trial_dir(tmp_path / "out", "unavailable", "control", 1))
     (run,) = bundle.runs
     assert (run["status"], run["llm_call_count"], run["total_tokens"]) == ("error", 0, 0)
-    assert [event["event_type"] for event in bundle.events] == ["run.start", "llm.human.input", "llm.error", "llm.error", "llm.error", "run.end", "run.delivery", "run.terminal"]
+    assert [event["event_type"] for event in bundle.events] == ["run.start", "llm.human.input", "llm.error", "llm.error", "llm.error", "run.delivery", "run.end", "run.terminal"]
+    assert bundle.events[-2]["metadata"]["status"] == run["status"]
     errors = [event for event in bundle.events if event["event_type"] == "llm.error"]
     assert all(event["metadata"]["error_type"] == "ScriptedProviderError" and event["content"] == "upstream unavailable" for event in errors)
     assert bundle.events[-1]["content"] == {"status": "error"}
@@ -3593,7 +3594,7 @@ def compaction_trial(tmp_path: Path, monkeypatch):
         {"event_type": "llm.human.input", "run_id": "run", "thread_id": "thread", "content": {"type": "human", "content": "source"}},
         {"event_type": "middleware:summarize", "run_id": "run", "thread_id": "thread", "content": {"action": "summary_result", "changes": {"summarized_message_count": 1}}},
     ]
-    sources = compaction_sources(journal, {"values": {"summary_text": "summary"}})
+    sources = compaction_sources(journal, {"values": {"summary_text": "summary", "messages": []}})
     return SimpleNamespace(collector=collecting, extensions=extensions, observer=extensions.context_compaction_observers[0][1], store=store, event=event, sources=sources, binding=binding)
 
 

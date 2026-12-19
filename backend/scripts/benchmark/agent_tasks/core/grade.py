@@ -325,7 +325,7 @@ def _score_trial(
 
     metrics = extract_metrics_from_data(events, runs, record)
 
-    if not valid_cache_read(metrics):
+    if metrics.cache_read_tokens is not None and not valid_cache_read(metrics):
         extra_flags = _merge_flags(extra_flags, ["invalid_cache_read"])
 
     # A manifest that is there must describe the files that are there.
@@ -408,7 +408,7 @@ def _score_trial(
             if evidence_plan is None or not record.execution_id:
                 return _error_grade(bundle, "check needs a declared evidence plan", "unobserved", record=record)
             identity = TrialIdentity(execution_id=record.execution_id, task_id=record.task_id, arm=record.arm, rep=record.rep)
-            run_ids = tuple(record.run_ids) if record.status == "completed" else None
+            run_ids = tuple(record.run_ids) if record.expects_run_evidence else None
             reader = open_evidence(bundle.directory, identity, evidence_plan, check.requires, run_ids=run_ids, thread_id=record.thread_id)
             gaps = _evidence_gaps(check.requires, reader, state)
             if gaps:
@@ -560,7 +560,7 @@ def _verified_record(out: Path, bundle: TrialBundle, experiment: ExperimentRecor
         problem = experiment.bindings.trial_problem(out, arm, task, bundle.directory, lambda: bundle.events)
         if problem:
             return _error_grade(bundle, *problem, *flags, record=record)
-    if experiment and record.status == "completed":
+    if experiment and record.expects_run_evidence:
         planned = experiment.fingerprints.get(arm, {}).get(task)
         if planned is not None and record.assembly_fingerprint != planned:
             return _error_grade(bundle, "assembly fingerprint does not match the plan", "assembly_mismatch", *flags, record=record)
@@ -652,7 +652,7 @@ def grade_with_summary(
                                     affected.passed = None
                                     if "environment_reused" not in affected.flags:
                                         affected.flags.append("environment_reused")
-            except (OSError, ValueError, RecursionError) as exc:
+            except (OSError, ValueError, TypeError, OverflowError, RecursionError) as exc:
                 grade = _error_grade(bundle, f"unreadable evidence: {type(exc).__name__}: {exc}", "evidence_unreadable", experiment=name)
             if experiment:
                 grade.execution_id = experiment.execution_id
