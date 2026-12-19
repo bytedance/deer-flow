@@ -28,6 +28,7 @@ from __future__ import annotations
 import logging
 import threading
 import time
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
@@ -167,7 +168,7 @@ class MemoryUpdateQueue:
         """Add a conversation and start processing immediately in the background."""
         resolved_signals = frozenset(signals) if signals else frozenset()
         snapshot_id = None
-        if self._pending_store is not None:
+        if self._pending_store is not None and self._config.memory_enabled:
             # Persist before enqueueing so a crash after the compacted checkpoint
             # is saved can replay this snapshot on the next start.
             snapshot_id = self._pending_store.persist(
@@ -352,20 +353,24 @@ class MemoryUpdateQueue:
                     continue
                 try:
                     logger.info("Updating memory for thread %s (trace_id=%s)", context.thread_id, context.trace_id)
-                    success = self._updater.update_memory(
-                        messages=context.messages,
-                        thread_id=context.thread_id,
-                        agent_name=context.agent_name,
-                        signals=context.signals,
-                        user_id=context.user_id,
-                        trace_id=context.trace_id,
-                        bypass_watermark=context.bypass_watermark,
+                    update_kwargs: dict[str, Any] = {
+                        "messages": context.messages,
+                        "thread_id": context.thread_id,
+                        "agent_name": context.agent_name,
+                        "signals": context.signals,
+                        "user_id": context.user_id,
+                        "trace_id": context.trace_id,
+                        "bypass_watermark": context.bypass_watermark,
                         # The shutdown drain never pre-screens (design L7): its
                         # budget belongs to persistence, and a judge request would
                         # spend part of a bounded shutdown window on a cost
                         # optimization instead of on saving queued work.
-                        judge=not skip_inter_item_delay,
-                    )
+                        "judge": not skip_inter_item_delay,
+                    }
+                    commit_guard = self._commit_guard(context)
+                    if commit_guard is not None:
+                        update_kwargs["commit_guard"] = commit_guard
+                    success = self._updater.update_memory(**update_kwargs)
                     if success:
                         succeeded += 1
                         self._acknowledge_persisted(context)
@@ -598,6 +603,29 @@ class MemoryUpdateQueue:
             )
             return False
 
+    def _commit_guard(self, context: ConversationContext) -> Callable[[], bool] | None:
+        """Return a pre-commit snapshot guard for a restored persisted snapshot.
+
+        The storage commit path invokes this while holding the scope file lock
+        (the same lock cancellation uses). The guard therefore reads the
+        sidecar without re-acquiring the lock or the store mutex.
+        """
+        if self._pending_store is None or context.snapshot_id is None:
+            return None
+        snapshot_id = context.snapshot_id
+        agent_name = context.agent_name
+        user_id = context.user_id
+        pending_store = self._pending_store
+
+        def _still_pending() -> bool:
+            return pending_store.is_pending_under_scope_lock(
+                snapshot_id,
+                agent_name=agent_name,
+                user_id=user_id,
+            )
+
+        return _still_pending
+
     def _acknowledge_persisted(self, context: ConversationContext) -> None:
         """Drop a snapshot from the durable sidecar after extraction succeeded."""
         if self._pending_store is None or context.snapshot_id is None:
@@ -609,7 +637,7 @@ class MemoryUpdateQueue:
 
     def _restore_pending_snapshots(self) -> None:
         """Replay durable pre-compaction snapshots without waiting for a new turn."""
-        if self._pending_store is None:
+        if self._pending_store is None or not self._config.memory_enabled:
             return
         try:
             pending = self._pending_store.load_all()

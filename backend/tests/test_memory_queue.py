@@ -783,3 +783,101 @@ def test_cancel_does_not_wait_on_unrelated_user_scope_lock(tmp_path: Path, monke
     finally:
         release.set()
         holder.join(timeout=2)
+
+
+class _BlockingExtractionLLM(_FakeExtractionLLM):
+    def __init__(self, payload: str) -> None:
+        super().__init__(payload)
+        self.started = threading.Event()
+        self.release = threading.Event()
+
+    def invoke(self, prompt, config=None):
+        self.started.set()
+        if not self.release.wait(10):
+            raise TimeoutError("test extraction model was not released")
+        return super().invoke(prompt, config=config)
+
+
+def test_clear_while_replayed_extraction_is_in_flight_does_not_write_fact(tmp_path: Path, monkeypatch) -> None:
+    backend_config = {"storage_path": str(tmp_path), "retrieval_adapter": "", "token_counting": "char"}
+    monkeypatch.setattr(MemoryUpdateQueue, "_schedule_timer", lambda self, delay: None)
+    seeded = DeerMem(backend_config=backend_config)
+    seeded.add_nowait("thread-1", _snapshot_messages(), agent_name="researcher", user_id="alice")
+    sidecar = _pending_sidecar(tmp_path, "alice", "researcher")
+    assert sidecar.is_file()
+
+    fact = "My favorite beverage is oolong tea."
+    restarted = DeerMem(backend_config=backend_config)
+    fake = _BlockingExtractionLLM(_extraction_payload(fact))
+    restarted._llm = fake
+    restarted._updater._llm = fake
+    assert restarted._queue.pending_count == 1
+
+    worker = threading.Thread(
+        target=restarted._queue._process_queue,
+        kwargs={"skip_inter_item_delay": True},
+        daemon=True,
+    )
+    worker.start()
+    try:
+        assert fake.started.wait(10)
+        restarted.clear_memory(agent_name="researcher", user_id="alice")
+        assert not sidecar.exists()
+    finally:
+        fake.release.set()
+        worker.join(timeout=10)
+    assert not worker.is_alive()
+
+    assert fake.calls == 1
+    assert restarted.get_memory(agent_name="researcher", user_id="alice")["facts"] == []
+    fresh = DeerMem(backend_config=backend_config)
+    assert fresh.get_memory(agent_name="researcher", user_id="alice")["facts"] == []
+    assert not sidecar.exists()
+
+
+def test_cancel_named_agent_while_disabled_discards_only_that_snapshot(tmp_path: Path, monkeypatch) -> None:
+    from deerflow.agents.memory.manager import get_memory_manager, reset_memory_manager
+    from deerflow.config.memory_config import MemoryConfig, get_memory_config, set_memory_config
+
+    backend_config = {"storage_path": str(tmp_path), "retrieval_adapter": "", "token_counting": "char"}
+    monkeypatch.setattr(MemoryUpdateQueue, "_schedule_timer", lambda self, delay: None)
+    seeded = DeerMem(backend_config=backend_config)
+    seeded.add_nowait("thread-r", _snapshot_messages(), agent_name="researcher", user_id="alice")
+    seeded.add_nowait("thread-w", _snapshot_messages(), agent_name="writer", user_id="alice")
+    researcher_sidecar = _pending_sidecar(tmp_path, "alice", "researcher")
+    writer_sidecar = _pending_sidecar(tmp_path, "alice", "writer")
+    assert researcher_sidecar.is_file()
+    assert writer_sidecar.is_file()
+
+    fact = "My favorite beverage is oolong tea."
+    fake = _FakeExtractionLLM(_extraction_payload(fact))
+    monkeypatch.setattr("deerflow.agents.memory.manager._host_default_llm", lambda: fake)
+    previous = get_memory_config()
+    reset_memory_manager()
+    try:
+        set_memory_config(MemoryConfig(enabled=False, manager_class="deermem", backend_config=backend_config))
+        disabled = get_memory_manager()
+        assert disabled._queue.pending_count == 0
+        assert disabled.cancel_by_agent("Researcher", user_id="alice") == 0
+        assert not researcher_sidecar.exists()
+        assert writer_sidecar.is_file()
+        assert fake.calls == 0
+
+        # New snapshots are not persisted while memory is disabled.
+        disabled._queue.add_nowait("thread-new", _snapshot_messages(), agent_name="new-agent", user_id="alice")
+        assert not _pending_sidecar(tmp_path, "alice", "new-agent").exists()
+        disabled.cancel_by_agent("new-agent", user_id="alice")
+        assert disabled._queue.pending_count == 0
+
+        reset_memory_manager()
+        set_memory_config(MemoryConfig(enabled=True, manager_class="deermem", backend_config=backend_config))
+        enabled = get_memory_manager()
+        assert [(context.user_id, context.agent_name) for context in enabled._queue._items] == [("alice", "writer")]
+        enabled._queue._process_queue(skip_inter_item_delay=True)
+        assert fake.calls == 1
+        assert enabled.get_memory(agent_name="writer", user_id="alice")["facts"][0]["content"] == fact
+        assert enabled.get_memory(agent_name="researcher", user_id="alice")["facts"] == []
+        assert not writer_sidecar.exists()
+    finally:
+        set_memory_config(previous)
+        reset_memory_manager()
