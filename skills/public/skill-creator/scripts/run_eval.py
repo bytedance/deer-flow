@@ -19,6 +19,10 @@ from pathlib import Path
 from scripts.utils import parse_skill_md
 
 
+class EvalLaunchError(Exception):
+    """Raised when the evaluator itself cannot start (e.g. the `claude` CLI is missing)."""
+
+
 def find_project_root() -> Path:
     """Find the project root by walking up from cwd looking for .claude/.
 
@@ -82,13 +86,19 @@ def run_single_query(
         # Capture stdout for evaluation rather than inheriting a terminal.
         # The surrounding finally block owns termination after early exits.
         # Environment filtering above permits nested CLI evaluation.
-        process = subprocess.Popen(
-            cmd,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.DEVNULL,
-            cwd=project_root,
-            env=env,
-        )
+        try:
+            process = subprocess.Popen(
+                cmd,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                cwd=project_root,
+                env=env,
+            )
+        except OSError as e:
+            # Only a genuine launch failure aborts the eval. IO errors
+            # later in this function (command file, stream reads) are
+            # per-query failures and keep the warn-and-count-False path.
+            raise EvalLaunchError(f"Failed to start the evaluator worker: {e}") from e
 
         triggered = False
         start_time = time.time()
@@ -223,6 +233,10 @@ def run_eval(
                 query_triggers[query] = []
             try:
                 query_triggers[query].append(future.result())
+            except EvalLaunchError:
+                # A launch failure (e.g. the `claude` executable is missing)
+                # is not an observed outcome: abort instead of scoring it.
+                raise
             except Exception as e:
                 print(f"Warning: query failed: {e}", file=sys.stderr)
                 query_triggers[query].append(False)
@@ -292,17 +306,21 @@ def main():
     if args.verbose:
         print(f"Evaluating: {description}", file=sys.stderr)
 
-    output = run_eval(
-        eval_set=eval_set,
-        skill_name=name,
-        description=description,
-        num_workers=args.num_workers,
-        timeout=args.timeout,
-        project_root=project_root,
-        runs_per_query=args.runs_per_query,
-        trigger_threshold=args.trigger_threshold,
-        model=args.model,
-    )
+    try:
+        output = run_eval(
+            eval_set=eval_set,
+            skill_name=name,
+            description=description,
+            num_workers=args.num_workers,
+            timeout=args.timeout,
+            project_root=project_root,
+            runs_per_query=args.runs_per_query,
+            trigger_threshold=args.trigger_threshold,
+            model=args.model,
+        )
+    except EvalLaunchError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        sys.exit(1)
 
     if args.verbose:
         summary = output["summary"]
