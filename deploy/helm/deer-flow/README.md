@@ -634,7 +634,9 @@ URL - `http://sandbox-<id>-svc.<namespace>.svc.cluster.local:8080` - so the
 gateway reaches its sandbox entirely inside the cluster network. No node IP, no
 high port, and the code-execution surface is **not** bound on every node's
 interfaces. This is correct for the chart, where the gateway always runs
-in-cluster.
+in-cluster. For a custom DNS suffix, set `provisioner.clusterDomain` to the
+cluster domain (e.g. `k8s.example.org`, without the `svc.` prefix). This sets
+`K8S_CLUSTER_DOMAIN` on the provisioner. The default is `cluster.local`.
 
 **`NodePort` (Docker-Compose/hybrid escape hatch).** Set
 `provisioner.sandboxServiceType: NodePort` only when the gateway is *not* in K8s

@@ -166,6 +166,15 @@ def _validate_skills_pvc_subpath_template(raw: str) -> str:
 
 
 SKILLS_PVC_SUBPATH_TEMPLATE = _validate_skills_pvc_subpath_template(os.environ.get("SKILLS_PVC_SUBPATH_TEMPLATE", ""))
+
+
+def _cluster_domain() -> str:
+    domain = (os.environ.get("K8S_CLUSTER_DOMAIN", "").strip() or "cluster.local").removesuffix(".").lower()
+    if len(domain) > 253 or any(not re.fullmatch(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?", label) for label in domain.split(".")):
+        raise RuntimeError("Invalid K8S_CLUSTER_DOMAIN; expected a DNS domain such as cluster.local")
+    return domain
+
+
 SANDBOX_CONTAINER_PORT_RAW = os.environ.get("SANDBOX_CONTAINER_PORT", "8080")
 SANDBOX_SERVICE_TYPE = os.environ.get("SANDBOX_SERVICE_TYPE", "NodePort")
 try:
@@ -176,6 +185,7 @@ if not (1 <= SANDBOX_CONTAINER_PORT <= 65535):
     raise RuntimeError(f"Invalid SANDBOX_CONTAINER_PORT={SANDBOX_CONTAINER_PORT}; expected a value in [1, 65535]")
 if SANDBOX_SERVICE_TYPE not in {"NodePort", "ClusterIP"}:
     raise RuntimeError(f"Invalid SANDBOX_SERVICE_TYPE={SANDBOX_SERVICE_TYPE!r}; expected 'NodePort' or 'ClusterIP'")
+K8S_CLUSTER_DOMAIN = _cluster_domain() if SANDBOX_SERVICE_TYPE == "ClusterIP" else "cluster.local"
 SAFE_THREAD_ID_PATTERN = r"^[A-Za-z0-9_-]{1,64}$"
 SAFE_USER_ID_PATTERN = r"^[A-Za-z0-9_\-]+$"
 DEFAULT_USER_ID = "default"
@@ -989,7 +999,7 @@ def _svc_name(sandbox_id: str) -> str:
 def _sandbox_url(sandbox_id: str, node_port: int | None = None) -> str:
     """Build the sandbox access URL for the configured Service mode."""
     if SANDBOX_SERVICE_TYPE == "ClusterIP":
-        return f"http://{_svc_name(sandbox_id)}.{K8S_NAMESPACE}.svc.cluster.local:{SANDBOX_CONTAINER_PORT}"
+        return f"http://{_svc_name(sandbox_id)}.{K8S_NAMESPACE}.svc.{K8S_CLUSTER_DOMAIN}:{SANDBOX_CONTAINER_PORT}"
     if node_port is None:
         raise RuntimeError("node_port is required when SANDBOX_SERVICE_TYPE=NodePort")
     return f"http://{NODE_HOST}:{node_port}"

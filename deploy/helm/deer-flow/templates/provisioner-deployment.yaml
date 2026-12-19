@@ -96,6 +96,9 @@ spec:
                 fieldRef:
                   fieldPath: status.hostIP
               {{- end }}
+            {{- else }}
+            - name: K8S_CLUSTER_DOMAIN
+              value: {{ .Values.provisioner.clusterDomain | default "cluster.local" | quote }}
             {{- end }}
             # PVC mode — sandbox Pods mount the same PVCs the gateway uses.
             {{- if .Values.persistence.home.enabled }}
