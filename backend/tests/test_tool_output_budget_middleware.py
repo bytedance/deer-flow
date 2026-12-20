@@ -607,6 +607,24 @@ class TestBuildPreview:
         )
         assert "10000 chars" in preview
 
+    @pytest.mark.parametrize(
+        "kind,content",
+        [
+            ("json", '{"name":"a\ufeffb"}'),
+            ("csv", "id,name\n" + "1,Ada\n" * 6),
+            ("tsv", "id\tname\n" + "1\tAda\n" * 6),
+            ("xml", "<root><item/></root>"),
+            ("yaml", "---\nitems: [1, 2]\n"),
+        ],
+    )
+    def test_leading_bom_keeps_structured_synopsis_and_raw_sample(self, kind, content):
+        raw = "\ufeff" + content
+        synopsis = build_tool_output_synopsis(raw)
+        assert synopsis.kind == kind
+        assert synopsis == build_tool_output_synopsis(content)
+        preview = _build_preview(raw, tool_name="bash", virtual_path="/mnt/test/out", head_chars=len(raw), tail_chars=0)
+        assert raw in preview
+
     def test_json_preview_includes_structure_and_raw_sample(self):
         content = '{"meta":{"source":"unit"},"items":[{"id":1,"name":"alpha"},{"id":2,"name":"beta"}],"payload":"' + "x" * 5000 + '","tail_marker":"SHOULD_NOT_NEED_TAIL"}'
         preview = _build_preview(

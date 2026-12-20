@@ -125,6 +125,14 @@ def test_print_and_json_together_are_rejected(argv, capsys):
     assert "not allowed with argument" in capsys.readouterr().err
 
 
+@pytest.mark.parametrize("argv", [["--print", "first", "--print", "second"], ["--json", "first", "--json"]])
+def test_repeated_headless_flag_cannot_discard_a_message(argv, capsys):
+    with pytest.raises(SystemExit) as exc:
+        plan(argv, stdin_tty=False)
+    assert exc.value.code == 2
+    assert f"{argv[0]}: may only be specified once" in capsys.readouterr().err
+
+
 @pytest.mark.parametrize("mode", ["--print", "--json"])
 def test_headless_blank_message_is_treated_as_missing(mode):
     p = plan([mode, "  "])

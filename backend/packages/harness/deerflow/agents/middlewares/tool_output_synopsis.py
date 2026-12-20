@@ -102,26 +102,27 @@ def build_tool_output_synopsis(content: str, *, tool_name: str = "") -> ToolOutp
             sample=_head_tail_sample(content, _TEXT_EXCERPT_CHARS * 2),
         )
 
-    stripped = content.strip()
-    json_synopsis = _try_json(content)
+    # Ignore the file signature for parsing only. Counts and raw samples use the original output.
+    structured = content.removeprefix("\ufeff")
+    json_synopsis = _try_json(structured)
     if json_synopsis is not None:
         return json_synopsis
 
-    xml_synopsis = _try_xml(stripped)
+    xml_synopsis = _try_xml(structured.strip())
     if xml_synopsis is not None:
         return xml_synopsis
 
     if "\t" in content:
-        table = _try_table(content, delimiter="\t", kind="tsv")
+        table = _try_table(structured, delimiter="\t", kind="tsv")
         if table is not None:
             return table
 
     if "," in content:
-        table = _try_table(content, delimiter=",", kind="csv")
+        table = _try_table(structured, delimiter=",", kind="csv")
         if table is not None:
             return table
 
-    yaml_synopsis = _try_yaml(content)
+    yaml_synopsis = _try_yaml(structured)
     if yaml_synopsis is not None:
         return yaml_synopsis
 
