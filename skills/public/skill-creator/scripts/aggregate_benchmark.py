@@ -460,6 +460,9 @@ def main():
 
     args = parser.parse_args()
 
+    if args.output and args.output.suffix.lower() == ".md":
+        parser.error("--output must not end in .md (reserved for the Markdown report)")
+
     if not args.benchmark_dir.exists():
         print(f"Directory not found: {args.benchmark_dir}", file=sys.stderr)
         sys.exit(1)

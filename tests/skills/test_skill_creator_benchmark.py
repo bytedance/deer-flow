@@ -417,9 +417,9 @@ def test_recorded_tokens_propagate_to_summary_delta_and_markdown(
     ](benchmark)
 
 
-def run_cli(benchmark_script, benchmark_dir):
+def run_cli(benchmark_script, benchmark_dir, *args):
     return subprocess.run(
-        [sys.executable, benchmark_script["__file__"], str(benchmark_dir)],
+        [sys.executable, benchmark_script["__file__"], str(benchmark_dir), *args],
         capture_output=True,
         text=True,
         encoding="utf-8",
@@ -459,6 +459,19 @@ def test_cli_without_run_results_fails_without_writing_files(
     assert message in completed.stderr
     assert not (tmp_path / "benchmark.json").exists()
     assert not (tmp_path / "benchmark.md").exists()
+
+
+@pytest.mark.parametrize("filename", ["report.md", "report.MD"])
+def test_cli_rejects_markdown_output_before_writing(tmp_path, benchmark_script, filename):
+    write_run(tmp_path)
+    output = tmp_path / filename
+    output.write_text("keep me", encoding="utf-8")
+
+    completed = run_cli(benchmark_script, tmp_path, "-o", output)
+
+    assert completed.returncode == 2
+    assert "--output must not end in .md" in completed.stderr
+    assert output.read_text(encoding="utf-8") == "keep me"
 
 
 def test_cli_missing_benchmark_dir_reports_on_stderr(tmp_path, benchmark_script):
