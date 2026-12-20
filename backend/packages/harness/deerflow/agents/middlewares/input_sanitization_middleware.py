@@ -166,8 +166,7 @@ def _tolerating_invisibles(token: str) -> str:
 # fullwidth/small-form brackets.
 _BLOCKED_TAG_PATTERN = re.compile(
     r"[" + _OPEN_BRACKETS + r"]" + _INVISIBLE + r"*\s*/?\s*"
-    r"(?:" + "|".join(_tolerating_invisibles(t) for t in sorted(_BLOCKED_TAG_NAMES)) + r")"
-    + _INVISIBLE + r"*\b[^" + _CLOSE_BRACKETS + r"]*[" + _CLOSE_BRACKETS + r"]?",
+    r"(?:" + "|".join(_tolerating_invisibles(t) for t in sorted(_BLOCKED_TAG_NAMES)) + r")" + _INVISIBLE + r"*\b[^" + _CLOSE_BRACKETS + r"]*[" + _CLOSE_BRACKETS + r"]?",
     re.IGNORECASE,
 )
 
