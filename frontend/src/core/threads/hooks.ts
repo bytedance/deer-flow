@@ -53,6 +53,7 @@ import {
   isHiddenFromUIMessage,
 } from "../messages/utils";
 import type { FileInMessage } from "../messages/utils";
+import type { InputMode, ReasoningEffortValue } from "../models/reasoning";
 import { PROJECTS_QUERY_KEY } from "../projects/api";
 import type { LocalSettings } from "../settings";
 import { getThreadEffortOverride } from "../settings/store";
@@ -156,7 +157,13 @@ export type ThreadStreamOptions = {
   restInterruptsError?: boolean;
 };
 
-type SendMessageOptions = {
+export type SendMessageOptions = {
+  /** Selection for this send, including an explicit clear of stale effort. */
+  resolvedSelection?: {
+    model_name: string;
+    mode: InputMode;
+    reasoning_effort: ReasoningEffortValue | undefined;
+  };
   attachmentUploads?: AttachmentUploadSession;
   additionalKwargs?: Record<string, unknown>;
   additionalInputMessages?: Message[];
@@ -3505,7 +3512,7 @@ export function useThreadStream({
               recursion_limit: THREAD_RUN_RECURSION_LIMIT,
             },
             context: buildRunContext({
-              settings: context,
+              settings: { ...context, ...options?.resolvedSelection },
               threadId,
               locale,
               extraContext,
