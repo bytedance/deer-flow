@@ -222,9 +222,13 @@ async function openModelSyncChat(
     hasRetiredThreadModel = false,
     catalog = "available",
     browserOnly = false,
+    agentThinking,
+    accountMode,
   }: AgentModelOptions & {
     catalog?: "available" | "empty" | "unavailable";
     browserOnly?: boolean;
+    agentThinking?: "required" | "unsupported";
+    accountMode?: "flash" | "ultra";
   } = {},
 ) {
   mockLangGraphAPI(page, {
@@ -288,8 +292,14 @@ async function openModelSyncChat(
           {
             name: "agent-model",
             display_name: "Agent Model",
-            supports_thinking: true,
-            supports_reasoning_effort: true,
+            supports_thinking: agentThinking !== "unsupported",
+            supports_reasoning_effort: !agentThinking,
+            reasoning: agentThinking && {
+              thinking: agentThinking,
+              effort: null,
+              source: "contract",
+              history: null,
+            },
           },
           {
             name: "account-model",
@@ -319,7 +329,7 @@ async function openModelSyncChat(
       await route.fulfill({
         json: {
           model_name: hasRetiredThreadModel ? "account-model" : null,
-          mode: null,
+          mode: accountMode ?? null,
           reasoning_effort: null,
           notification_enabled: true,
           locale: "en-US",
@@ -604,6 +614,64 @@ for (const returning of [false, true]) {
         ? ["thinking_enabled"]
         : ["thinking_enabled", "reasoning_effort"],
     });
+  });
+}
+
+for (const [preferred, thinking, temporary] of [
+  ["Ultra", "unsupported", "Flash"],
+  ["Flash", "required", "Reasoning"],
+] as const) {
+  test(`restores ${preferred} after an Agent temporarily requires ${temporary}`, async ({
+    page,
+  }) => {
+    const regularPath = `/workspace/chats/${MOCK_THREAD_ID_2}`;
+    const agentPath = `/workspace/agents/researcher/chats/${MOCK_THREAD_ID}`;
+    const ultra = preferred === "Ultra";
+    // Use a browser-local selection in one direction and a saved account
+    // preference in the other. Neither automatic switch should edit the account.
+    const { allowAgent, allowModels, patches } = await openModelSyncChat(
+      page,
+      regularPath,
+      {
+        browserOnly: ultra,
+        accountMode: ultra ? undefined : "flash",
+        agentThinking: thinking,
+      },
+    );
+    allowModels();
+    allowAgent();
+    const sidebar = page.locator("[data-sidebar='sidebar']");
+    const button = (name: string) =>
+      page.getByRole("button", { name, exact: true });
+    await expect(button("First Model")).toBeVisible();
+    if (ultra) {
+      await button("Pro").click();
+      await page
+        .getByRole("menuitem")
+        .filter({ hasText: /^Ultra/ })
+        .click();
+      await page.keyboard.press("Escape");
+    }
+    await expect(button(preferred)).toBeVisible();
+    const timeOrigin = await page.evaluate(() => performance.timeOrigin);
+    await sidebar.locator(`a[href='${agentPath}']`).click();
+    await expect(button("Agent Model")).toBeVisible();
+    await expect(button(temporary)).toBeVisible();
+    await sidebar.locator(`a[href='${regularPath}']`).click();
+    await expect(button("First Model")).toBeVisible();
+    expect(await page.evaluate(() => performance.timeOrigin)).toBe(timeOrigin);
+    await page
+      .getByPlaceholder(/how can i assist you/i)
+      .fill("Continue the task");
+    await expect.soft(button(preferred)).toBeVisible();
+    expect(await submitAndReadContext(page)).toMatchObject({
+      model_name: "first-model",
+      mode: ultra ? "ultra" : "flash",
+      thinking_enabled: ultra,
+      is_plan_mode: ultra,
+      subagent_enabled: ultra,
+    });
+    expect(patches).toEqual([]);
   });
 }
 

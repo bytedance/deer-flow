@@ -1644,11 +1644,65 @@ class DeerFlowClient:
         if committed_failure is not None:
             _failed_pending, failure = committed_failure
             raise RuntimeError("MCP configuration was saved, but local cache reconciliation failed; retry or restart DeerFlow before relying on the changed server.") from failure
+
         return {"mcp_servers": {name: server.model_dump() for name, server in reloaded.mcp_servers.items()}}
 
     # ------------------------------------------------------------------
     # Public API — skills management
     # ------------------------------------------------------------------
+
+    def _invalidate_skill_caches_for_mutation(self, *, public: bool, user_id: str) -> bool:
+        """Retire this process's skill prompt caches after a skill mutation.
+
+        PUBLIC enablement lives in the shared ``extensions_config.json`` and
+        affects every user, so changing it retires the whole prompt cache.
+        CUSTOM and LEGACY enablement is per-user state, so only the caller's
+        entries go.
+
+        Returns whether the local caches were retired. A failure is logged and
+        reported as ``False`` rather than raised: the mutation is already
+        durable on disk, and the caller still publishes the shared reset. That
+        publication then carries ``local_cache_invalidated=False`` so this
+        process applies the reset on its next lookup instead of assuming it
+        already refreshed itself.
+        """
+        try:
+            from deerflow.agents.lead_agent.prompt import clear_skills_system_prompt_cache, invalidate_user_skill_cache
+
+            if public:
+                clear_skills_system_prompt_cache()
+            else:
+                invalidate_user_skill_cache(user_id)
+        except Exception:
+            logger.warning("Skill state changed, but local skill cache invalidation failed", exc_info=True)
+            return False
+        return True
+
+    def _publish_skill_cache_reset(self, *, user_id: str | None, local_cache_invalidated: bool) -> None:
+        """Notify peer Gateway processes sharing this config directory.
+
+        The scope mirrors the local invalidation: ``user_id=None`` retires every
+        user's caches (PUBLIC and whole-catalog changes), a user id retires that
+        one user's custom-skill entries. Peers retire on their next skill lookup
+        once they observe the marker, bounded by its poll interval.
+
+        ``local_cache_invalidated=False`` tells the publisher to apply its own
+        publication too; that is the recovery path when the local invalidation
+        failed, and it keeps the publisher from serving a cache it believes it
+        already refreshed.
+
+        A deployment whose extensions config path does not resolve has no shared
+        directory to publish into, so the change stays process-local. A failed
+        publication is logged and swallowed: the skill state is already durable,
+        so a marker that could not be written must not turn an applied mutation
+        into an error. The stale window is bounded by the peers' next restart.
+        """
+        try:
+            from deerflow.agents.lead_agent.prompt import publish_skills_cache_reset
+
+            publish_skills_cache_reset(user_id=user_id, local_cache_invalidated=local_cache_invalidated)
+        except Exception:
+            logger.warning("Skill state changed, but the shared skill cache reset could not be published", exc_info=True)
 
     def get_skill(self, name: str) -> dict | None:
         """Get a specific skill by name.
@@ -1686,7 +1740,8 @@ class DeerFlowClient:
                 is invalid (nothing is written).
             OSError: If the config file cannot be written.
         """
-        storage = get_or_new_user_skill_storage(get_effective_user_id(), app_config=self._app_config)
+        user_id = get_effective_user_id()
+        storage = get_or_new_user_skill_storage(user_id, app_config=self._app_config)
         skills = storage.load_skills(enabled_only=False)
         skill = next((s for s in skills if s.name == name), None)
         if skill is None:
@@ -1731,23 +1786,21 @@ class DeerFlowClient:
         # what ``routers/skills.py::update_skill`` does — without this the
         # cached enabled-state would stay stale until process restart. See
         # review feedback on PR #3889.
-        try:
-            from deerflow.agents.lead_agent.prompt import clear_skills_system_prompt_cache, invalidate_user_skill_cache
-
-            skill_category_value = skill.category.value if hasattr(skill.category, "value") else skill.category
-            if skill_category_value == SkillCategory.PUBLIC.value:
-                clear_skills_system_prompt_cache()
-            else:
-                invalidate_user_skill_cache(get_effective_user_id())
-        except Exception as exc:
-            # Don't let cache-invalidation failures mask the actual write
-            # success — log and continue. The stale-cache window is bounded
-            # by the next config reload.
-            import logging
-
-            logging.getLogger(__name__).warning("Failed to invalidate skills prompt cache after update_skill: %s", exc)
+        #
+        # The same scope then goes out to the peer Gateway processes on the
+        # shared config directory: the Gateway route publishes that reset
+        # marker, and an embedded-SDK toggle that skipped it left peers serving
+        # the previous enablement. See issue #9283.
+        category_value = skill.category.value if hasattr(skill.category, "value") else skill.category
+        is_public = category_value == SkillCategory.PUBLIC.value
+        local_cache_invalidated = self._invalidate_skill_caches_for_mutation(public=is_public, user_id=user_id)
 
         self.reset_agent()
+
+        self._publish_skill_cache_reset(
+            user_id=None if is_public else user_id,
+            local_cache_invalidated=local_cache_invalidated,
+        )
 
         updated = next((s for s in storage.load_skills(enabled_only=False) if s.name == name), None)
         if updated is None:
@@ -1779,23 +1832,13 @@ class DeerFlowClient:
             return result
 
         # The archive is already installed. A local cache failure must not
-        # prevent the graph reset or the notification to other processes.
-        local_cache_invalidated = False
-        try:
-            from deerflow.agents.lead_agent.prompt import invalidate_user_skill_cache
-
-            invalidate_user_skill_cache(user_id)
-            local_cache_invalidated = True
-        except Exception:
-            logger.warning("Skill installed, but local skill cache invalidation failed", exc_info=True)
+        # prevent the graph reset or the notification to other processes: an
+        # installed archive is user-scoped state, so the reset retires only this
+        # user's entries and the fail-open local result feeds the publication.
+        local_cache_invalidated = self._invalidate_skill_caches_for_mutation(public=False, user_id=user_id)
         self.reset_agent()
 
-        try:
-            from deerflow.agents.lead_agent.prompt import publish_skills_cache_reset
-
-            publish_skills_cache_reset(user_id=user_id, local_cache_invalidated=local_cache_invalidated)
-        except Exception:
-            logger.warning("Skill installed, but the shared skill cache reset could not be published", exc_info=True)
+        self._publish_skill_cache_reset(user_id=user_id, local_cache_invalidated=local_cache_invalidated)
         return result
 
     # ------------------------------------------------------------------
@@ -1945,8 +1988,7 @@ class DeerFlowClient:
             return is_convertible_suffix(suffix) and auto_convert_documents_enabled(self._app_config)
 
         # Validate all files upfront to avoid partial uploads.
-        resolved_files = []
-        seen_names: set[str] = set()
+        validated_files = []
         has_convertible_file = False
         for f in files:
             p = Path(f)
@@ -1954,15 +1996,16 @@ class DeerFlowClient:
                 raise FileNotFoundError(f"File not found: {f}")
             if not p.is_file():
                 raise ValueError(f"Path is not a file: {f}")
-            claim_seed = normalize_filename(p.name)
-            dest_name = claim_unique_filename(claim_seed, seen_names)
-            resolved_files.append((p, dest_name, claim_seed))
+            validated_files.append((p, normalize_filename(p.name)))
             if not has_convertible_file and converts(p.suffix):
                 has_convertible_file = True
 
         uploads_dir = ensure_uploads_dir(thread_id)
         with os.scandir(uploads_dir) as entries:
-            existing_names = {entry.name for entry in entries if entry.is_file(follow_symlinks=False)}
+            seen_names = {entry.name for entry in entries}
+        # Reserve all originals before their Markdown companions, including names from earlier requests.
+        existing_folded = {name.casefold() for name in seen_names}
+        resolved_files = [(p, claim_unique_filename(seed, seen_names), seed) for p, seed in validated_files]
         uploaded_files: list[dict] = []
         skipped_files: list[str] = []
 
@@ -1983,6 +2026,7 @@ class DeerFlowClient:
             return asyncio.run(convert_file_to_markdown(path, output_path=output_path))
 
         conversion_sources = None
+        capture_names: set[str] = set()
         try:
             for src_path, dest_name, claim_seed in resolved_files:
                 try:
@@ -1990,22 +2034,18 @@ class DeerFlowClient:
                     if converts(src_path.suffix):
                         if conversion_sources is None:
                             conversion_sources = tempfile.TemporaryDirectory(prefix="deerflow-upload-source-", ignore_cleanup_errors=True)
-                        conversion_source = Path(conversion_sources.name) / dest_name
-                    if dest_name in existing_names:
-                        if conversion_source is not None:
-                            dest = copy_upload_file_no_symlink(uploads_dir, dest_name, src_path, snapshot_path=conversion_source)
-                        else:
-                            dest = copy_upload_file_no_symlink(uploads_dir, dest_name, src_path)
+                        conversion_source = Path(conversion_sources.name) / claim_unique_filename(claim_seed, capture_names)
+                    if claim_seed.casefold() in existing_folded:
+                        dest = copy_upload_file_no_symlink(uploads_dir, claim_seed, src_path, snapshot_path=conversion_source, reservation=(dest_name, seen_names))
                     else:
                         dest = publish_upload_copy(uploads_dir, dest_name, src_path, claim_seed=claim_seed, seen_names=seen_names, snapshot_path=conversion_source)
-                        dest_name = dest.name
                 except UnsafeUploadPathError:
                     if conversion_source is not None:
                         # Skipping one unsafe file must survive a failed discard,
                         # or a locked temp turns the skip into a batch failure.
                         cleanup_failed_atomic_write(conversion_source)
-                    logger.warning("Skipping upload with unsafe destination: %s", dest_name)
-                    skipped_files.append(dest_name)
+                    logger.warning("Skipping upload with unsafe destination: %s", claim_seed)
+                    skipped_files.append(claim_seed)
                     continue
                 invalidate_overwritten_upload(dest)
                 # Same-name collisions land under the next free ``_N`` suffix;
