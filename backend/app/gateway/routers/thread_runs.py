@@ -80,13 +80,13 @@ from app.gateway.services import (
 from app.gateway.sse_headers import sse_response_headers
 from app.gateway.tool_approvals import ApprovalResponseBody, answer_approval, list_approvals, revoke_approval_grants
 from app.gateway.utils import sanitize_log_param
-from app.gateway.worker_reference_edits import AmbiguousWorkerMentions, EditWorkerReference, resolve_edit_worker_references
+from app.gateway.worker_reference_edits import AmbiguousWorkerMentions, EditWorkerReference, resolve_edit_worker_references, worker_mention_spans
 from deerflow.agents.human_input import extract_unanswered_human_input_request, read_human_input_response
 from deerflow.agents.middlewares.dynamic_context_middleware import strip_injected_user_message_id_suffix
 from deerflow.authz.sandbox_authz import safe_app_config_async
 from deerflow.config.paths import get_paths, make_safe_user_id
 from deerflow.constants import DELIVERY_PRESENTATION_TOOL_NAMES
-from deerflow.coordination_references import MAX_WORKER_REFERENCES, read_worker_mention_spans, read_worker_references, utf16_offsets
+from deerflow.coordination_references import MAX_WORKER_REFERENCES
 from deerflow.knowledge_scope import KNOWLEDGE_SCOPE_KEY
 from deerflow.runtime import CancelOutcome, ConflictError, RunManager, RunRecord, RunStatus, ThreadOperationKind
 from deerflow.runtime.goal import is_active_goal
@@ -722,12 +722,12 @@ def _clean_human_message_for_regenerate(message: Any) -> dict[str, Any]:
     return clean_message
 
 
-def _worker_mention_spans(refs: Any, text: str) -> list[tuple[int, int]]:
-    worker_refs = read_worker_references(refs)
-    if not worker_refs:
-        return []
-    indices = {offset: index for index, offset in enumerate(utf16_offsets(text))}
-    return [span for ref in worker_refs for span in read_worker_mention_spans(ref, text, indices)]
+def _mention_selections(source_kwargs: dict[str, Any]) -> list[tuple[str, str, Any]]:
+    skills = source_kwargs.get("skill_references")
+    mentions = source_kwargs.get("extension_mentions")
+    selections = [("skill_references", name, name) for name in (skills if isinstance(skills, list) else []) if isinstance(name, str) and name]
+    selections += [("extension_mentions", item["label"], item) for item in (mentions if isinstance(mentions, list) else []) if isinstance(item, Mapping) and isinstance(item.get("label"), str) and item["label"]]
+    return selections
 
 
 def _mentioned_labels(text: str, labels: list[str], *, excluded_spans: Sequence[tuple[int, int]] = ()) -> Counter[str]:
@@ -755,11 +755,12 @@ def _mentioned_labels(text: str, labels: list[str], *, excluded_spans: Sequence[
 
 
 def _edited_mention_metadata(
-    source_kwargs: dict[str, Any],
+    selections: list[tuple[str, str, Any]],
     source_text: str,
     replacement_text: str,
     *,
-    kept_worker_references: Sequence[Mapping[str, Any]] = (),
+    source_worker_references: Any,
+    kept_worker_references: list[dict],
 ) -> dict[str, Any]:
     """Keep the @ selections whose "@label" text survived the edit.
 
@@ -772,24 +773,14 @@ def _edited_mention_metadata(
     while the edited text still has every "@label" the source text had;
     otherwise all of them are dropped rather than guessing which one stays.
     """
-    skills = source_kwargs.get("skill_references")
-    mentions = source_kwargs.get("extension_mentions")
-    selections = [("skill_references", name, name) for name in (skills if isinstance(skills, list) else []) if isinstance(name, str) and name]
-    selections += [("extension_mentions", item["label"], item) for item in (mentions if isinstance(mentions, list) else []) if isinstance(item, Mapping) and isinstance(item.get("label"), str) and item["label"]]
     if not selections:
         return {}
     shared = Counter(label for _, label, _ in selections)
     labels = sorted(shared, key=len, reverse=True)
-    source_worker_spans = _worker_mention_spans(source_kwargs.get("worker_references"), source_text)
-    kept_worker_spans = _worker_mention_spans(kept_worker_references, replacement_text)
+    source_worker_spans, source_counts = worker_mention_spans(source_text, source_worker_references, shared)
+    kept_worker_spans, _ = worker_mention_spans(replacement_text, kept_worker_references, shared, source_counts=source_counts)
     before = _mentioned_labels(source_text, labels, excluded_spans=source_worker_spans)
     after = _mentioned_labels(replacement_text, labels, excluded_spans=kept_worker_spans)
-    if kept_worker_references:
-        kept_indices = {offset: index for index, offset in enumerate(utf16_offsets(replacement_text))}
-        for ref in read_worker_references(kept_worker_references):
-            title = ref.get("title")
-            if title and title in shared and not read_worker_mention_spans(ref, replacement_text, kept_indices) and before[title] > shared[title]:
-                shared[title] += 1
     kept: dict[str, Any] = {}
     for key, label, value in selections:
         if after[label] and (shared[label] == 1 or after[label] >= max(before[label], shared[label])):
@@ -814,12 +805,14 @@ def _clean_human_message_for_edit(
     additional_kwargs = {key: deepcopy(source_kwargs[key]) for key in context_keys if key in source_kwargs}
 
     _, original_text = _replay_source(message)
+    selections = _mention_selections(source_kwargs)
+    original_workers = source_kwargs.get("worker_references")
     try:
-        kept = resolve_edit_worker_references(source_kwargs.get("worker_references"), original_text, replacement_text, worker_references, replay_text=edited_text)
+        kept = resolve_edit_worker_references(original_workers, original_text, replacement_text, worker_references, replay_text=edited_text, other_labels={label for _, label, _ in selections})
     except AmbiguousWorkerMentions as exc:
         raise HTTPException(status_code=409, detail="Edited worker mentions are ambiguous; reselect the referenced workers before rerunning.") from exc
     if not preserve_unchanged_context:
-        additional_kwargs.update(_edited_mention_metadata(source_kwargs, original_text, edited_text, kept_worker_references=kept))
+        additional_kwargs.update(_edited_mention_metadata(selections, original_text, edited_text, source_worker_references=original_workers, kept_worker_references=kept))
     if kept:
         additional_kwargs["worker_references"] = kept
 
