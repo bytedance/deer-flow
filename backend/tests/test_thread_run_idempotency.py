@@ -783,7 +783,11 @@ async def test_start_run_reports_only_the_admitting_request_as_creator(_stub_app
 
 
 @pytest.mark.anyio
-async def test_start_run_rejects_reused_key_with_different_input(_stub_app_config):
+@pytest.mark.parametrize(
+    ("original_assistant", "retry_text"),
+    [pytest.param(None, "translate", id="changed-input"), pytest.param("finance", "summarize", id="changed-assistant")],
+)
+async def test_start_run_rejects_reused_key_with_different_request(_stub_app_config, original_assistant, retry_text):
     from app.gateway.services import start_run
 
     store = MemoryRunStore()
@@ -791,6 +795,7 @@ async def test_start_run_rejects_reused_key_with_different_input(_stub_app_confi
     peer = RunManager(store=store, worker_id="worker-b")
     await owner.create_or_reject(
         "thread-1",
+        assistant_id=original_assistant,
         user_id=None,
         idempotency_key="http-run:same",
         kwargs={"input": {"messages": [{"role": "user", "content": "summarize"}]}, "config": None},
@@ -802,7 +807,7 @@ async def test_start_run_rejects_reused_key_with_different_input(_stub_app_confi
         pytest.raises(HTTPException) as excinfo,
     ):
         await start_run(
-            RunCreateRequest(input={"messages": [{"role": "user", "content": "translate"}]}),
+            RunCreateRequest(input={"messages": [{"role": "user", "content": retry_text}]}),
             "thread-1",
             _make_start_run_request(peer),
             idempotency_key="http-run:same",
