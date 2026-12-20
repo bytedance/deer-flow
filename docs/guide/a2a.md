@@ -105,8 +105,10 @@ agent; otherwise the default lead agent runs.
 }
 ```
 
-`message/send` blocks until the run completes (or returns a working snapshot
-when this worker cannot observe the run) and returns a `Task`:
+`message/send` blocks until the run completes and returns a `Task`. Pass
+`"configuration": {"blocking": false}` to return the current task snapshot as
+soon as the run is admitted, then poll `tasks/get` (or cancel with
+`tasks/cancel`) while the agent works:
 
 ```json
 {
@@ -155,8 +157,13 @@ SSE `data:` line is a JSON-RPC response whose `result` is an A2A event:
 1. A `Task` event for the newly created run.
 2. A `status-update` event with state `working` and `final: false`.
 3. Zero or more `artifact-update` events carrying assistant text deltas. The
-   first chunk has `append: false`; later chunks have `append: true`.
-4. A final `status-update` event with `final: true` and the terminal state.
+   first chunk has `append: false`; later chunks have `append: true`. Leading
+   reasoning tags are withheld, including tags split across chunks, so
+   reasoning never reaches the client.
+4. On success, a final replacement `artifact-update` (`append: false`,
+   `lastChunk: true`) when the durable final answer differs from the text
+   streamed so far, then a final `status-update` event with `final: true` and
+   the terminal state.
 
 ```bash
 curl -N http://localhost:2026/api/a2a \
@@ -178,9 +185,11 @@ curl -N http://localhost:2026/api/a2a \
 
 If the task is already terminal when the stream starts, the response is a single
 `Task` event. If a stream falls behind the Gateway's retained event buffer, it
-ends without a final event; call `tasks/get` for the durable task state. A
-client disconnect does not cancel the run (`on_disconnect` is `continue`);
-cancel explicitly with `tasks/cancel`.
+ends without a final event; call `tasks/get` for the durable task state. When a
+worker dies before publishing the stream end marker, the stream detects the
+expired producer lease, refreshes the run, and emits the final status. A client
+disconnect does not cancel the run (`on_disconnect` is `continue`); cancel
+explicitly with `tasks/cancel`.
 
 `tasks/resubscribe` joins an existing task's stream using the same event shapes.
 
@@ -220,7 +229,11 @@ Run states map to A2A task states as follows:
   (`-32004`). Send the follow-up with the same `contextId` to keep the thread's
   conversation history; it starts a new task/run.
 - The response artifact contains the final assistant text, not generated files
-  or workspace artifacts. Use the native thread APIs to download files.
+  or workspace artifacts. Use the native thread APIs to download files. Leading
+  `<think>` reasoning blocks are removed while literal tags inside the answer
+  stay intact.
+- `tasks/get` and `message/send` keep returning the complete final answer from
+  durable run messages after the run record is evicted from memory.
 - A run waiting for input is reported as `input-required`; answer it through the
   native thread/run input flow and continue the thread.
 - Error responses use standard JSON-RPC codes (`-32700`, `-32600`, `-32601`,

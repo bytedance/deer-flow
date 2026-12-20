@@ -7,7 +7,7 @@ from unittest.mock import AsyncMock
 import pytest
 
 from app.gateway.routers import input_polish, suggestions
-from deerflow.utils.llm_text import strip_leading_think_blocks, strip_think_blocks
+from deerflow.utils.llm_text import leading_answer_prefix, strip_leading_think_blocks, strip_think_blocks
 
 
 @pytest.mark.parametrize("name", ["think-tank", "think:note", "think.note", "think/other", "think=note", "THINK-card"])
@@ -101,3 +101,42 @@ def test_generate_suggestions_keeps_questions_with_unrelated_tags(monkeypatch: p
 def test_input_polish_keeps_unrelated_tag_before_real_reasoning() -> None:
     text = "Use <think-tank>public content</think-tank>.<think>private reasoning</think>"
     assert input_polish._clean_rewritten_text(text) == "Use <think-tank>public content</think-tank>."
+
+
+@pytest.mark.parametrize(
+    ("content", "expected"),
+    [
+        ("<think>Compare candidates.</think>The release checklist is complete.", "The release checklist is complete."),
+        ("\n<think>\nCompare candidates.\n</think>\nThe release checklist is complete.", "The release checklist is complete."),
+        ('<THINK class="reasoning">Compare candidates.</THINK >\nVisible answer.', "Visible answer."),
+        ("<think>First.</think>\n<think>Second.</think>\nVisible answer.", "Visible answer."),
+        ("<think>Only reasoning.</think>", ""),
+        ("<think>Unfinished reasoning.", ""),
+        ("<thi", ""),
+        ("```xml\n<think>literal example</think>\n```", "```xml\n<think>literal example</think>\n```"),
+        ("`<think>literal example</think>`", "`<think>literal example</think>`"),
+        ("Use <think>literal example</think> in this document.", "Use <think>literal example</think> in this document."),
+        ("    <think>indented code</think>", "<think>indented code</think>"),
+        ("<thinker>ordinary XML</thinker>", "<thinker>ordinary XML</thinker>"),
+        ("<think/>answer <think>literal example</think>", "answer <think>literal example</think>"),
+        ("<think>Reasoning.</think>\n`<think>literal example</think>`", "`<think>literal example</think>`"),
+        ("answer   ", "answer"),
+    ],
+)
+@pytest.mark.parametrize("chunk_size", [1, 2, 3, 5, 9])
+def test_leading_answer_prefix_is_stable_across_streamed_chunks(content, expected, chunk_size):
+    emitted = ""
+    for end in range(chunk_size, len(content) + chunk_size, chunk_size):
+        prefix = leading_answer_prefix(content[:end])
+        assert prefix.startswith(emitted)
+        emitted = prefix
+    assert emitted == expected
+    assert leading_answer_prefix(content) == expected
+    if content != "<thi":
+        # A partial leading tag is withheld until the full text proves whether
+        # it starts a reasoning block; complete text matches the final cleaner.
+        assert strip_leading_think_blocks(content) == expected
+
+
+def test_leading_answer_prefix_handles_empty_text():
+    assert leading_answer_prefix("") == ""

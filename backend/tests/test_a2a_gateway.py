@@ -23,6 +23,7 @@ from app.gateway.routers import a2a
 from app.gateway.services import RunStart
 from deerflow.runtime.runs.manager import CancelOutcome, RunRecord, RunStatus
 from deerflow.runtime.runs.schemas import DisconnectMode
+from deerflow.runtime.stream_bridge.base import END_SENTINEL, HEARTBEAT_SENTINEL, StreamEvent, StreamProducerLeaseState
 from deerflow.runtime.stream_bridge.memory import MemoryStreamBridge
 
 USER_ID = "user-1"
@@ -335,6 +336,35 @@ def test_message_send_waits_for_active_run_and_returns_updated_task(monkeypatch)
     assert _task_artifact_text(task) == "Waited answer."
 
 
+def test_message_send_with_blocking_false_returns_task_before_waiting(monkeypatch) -> None:
+    record = _record(status=RunStatus.running, last_ai_message=None, final_checkpoint_id=None, task=object())
+    app, _run_manager, _bridge = _make_app(records={RUN_ID: record})
+
+    async def fake_start(body, thread_id, request, *, idempotency_key=None, **kwargs):
+        return RunStart(record, created=True, reused=False)
+
+    async def fake_wait(*args, **kwargs):
+        raise AssertionError("blocking: false must not wait for completion")
+
+    monkeypatch.setattr(service, "start_run_reporting_reuse", fake_start)
+    monkeypatch.setattr(service, "_wait_for_task", fake_wait)
+
+    params = _send_params()
+    params["configuration"] = {"blocking": False}
+    with TestClient(app) as client:
+        response = client.post("/api/a2a", json=_rpc("message/send", params))
+        invalid_params = _send_params()
+        invalid_params["configuration"] = {"blocking": "no"}
+        invalid = client.post("/api/a2a", json=_rpc("message/send", invalid_params))
+
+    assert response.status_code == 200, response.text
+    task = response.json()["result"]
+    assert task["id"] == RUN_ID
+    assert task["status"]["state"] == "working"
+    assert "artifacts" not in task
+    assert invalid.json()["error"]["code"] == protocol.JSONRPC_INVALID_PARAMS
+
+
 # ---------------------------------------------------------------------------
 # tasks/get
 # ---------------------------------------------------------------------------
@@ -393,6 +423,70 @@ def test_tasks_get_respects_history_length() -> None:
 
     assert "history" not in omitted.json()["result"]
     assert included.json()["result"]["history"][0]["messageId"] == "msg-1"
+
+
+@pytest.mark.parametrize(
+    ("content", "expected"),
+    [
+        ("<think>private reasoning</think>\nVisible answer.", "Visible answer."),
+        ("Use <think>literal</think> in prose.", "Use <think>literal</think> in prose."),
+        ("    <think>indented code</think>", "<think>indented code</think>"),
+    ],
+)
+def test_tasks_get_applies_visible_answer_rules_to_checkpoint_text(monkeypatch, content, expected) -> None:
+    record = _record(final_checkpoint_id="ckpt-1")
+    app, _run_manager, _bridge = _make_app(records={RUN_ID: record})
+
+    async def fake_wait_result(request, current):
+        return {
+            "messages": [
+                {"type": "human", "content": "Hello agent"},
+                {"type": "ai", "content": content},
+            ]
+        }
+
+    monkeypatch.setattr(service, "read_wait_run_result", fake_wait_result)
+
+    with TestClient(app) as client:
+        response = client.post("/api/a2a", json=_rpc("tasks/get", {"id": RUN_ID}))
+
+    assert response.status_code == 200, response.text
+    assert _task_artifact_text(response.json()["result"]) == expected
+
+
+class _StubRunEventStore:
+    def __init__(self, rows: list[dict]) -> None:
+        self.rows = sorted(rows, key=lambda row: row["seq"])
+        self.calls: list[dict] = []
+
+    async def list_messages_by_run(self, thread_id, run_id, *, limit=50, before_seq=None, after_seq=None, user_id=None):
+        self.calls.append({"thread_id": thread_id, "run_id": run_id, "limit": limit, "before_seq": before_seq, "user_id": user_id})
+        rows = [row for row in self.rows if row["run_id"] == run_id and (before_seq is None or row["seq"] < before_seq)]
+        return rows[-limit:]
+
+
+def test_tasks_get_recovers_full_durable_answer_after_run_record_eviction() -> None:
+    full_answer = "<think>private</think>\n" + "A" * 2500
+    rows = [{"run_id": RUN_ID, "seq": 1, "event_type": "llm.human.input", "content": {"type": "human", "content": "Hello agent"}, "metadata": {"caller": "lead_agent"}}]
+    rows.append({"run_id": RUN_ID, "seq": 2, "event_type": "llm.ai.response", "content": {"type": "ai", "content": full_answer}, "metadata": {"caller": "lead_agent"}})
+    # Enough trailing tool rows that the final durable message (title generation) spills
+    # onto an earlier page and reaches the answer by paging backwards.
+    rows.append({"run_id": RUN_ID, "seq": 3, "event_type": "llm.ai.response", "content": {"type": "ai", "content": "middleware noise"}, "metadata": {"caller": "middleware:title"}})
+    for seq in range(4, 210):
+        rows.append({"run_id": RUN_ID, "seq": seq, "event_type": "llm.tool.result", "content": {"type": "tool", "content": "tool output"}, "metadata": {}})
+
+    record = _record(status=RunStatus.success, last_ai_message=full_answer.strip()[:2000], final_checkpoint_id=None)
+    app, _run_manager, _bridge = _make_app(records={RUN_ID: record})
+    event_store = _StubRunEventStore(rows)
+    app.state.run_event_store = event_store
+
+    with TestClient(app) as client:
+        response = client.post("/api/a2a", json=_rpc("tasks/get", {"id": RUN_ID}))
+
+    assert response.status_code == 200, response.text
+    assert _task_artifact_text(response.json()["result"]) == "A" * 2500
+    assert len(event_store.calls) == 2
+    assert all(call["user_id"] == USER_ID and call["thread_id"] == THREAD_ID for call in event_store.calls)
 
 
 # ---------------------------------------------------------------------------
@@ -786,7 +880,7 @@ def test_message_stream_replaces_artifact_with_durable_answer_after_intermediate
 
     results = [event["result"] for event in _parse_sse(response.text)]
     artifacts = [result for result in results if result["kind"] == "artifact-update"]
-    assert [artifact["artifact"]["parts"][0]["text"] for artifact in artifacts] == ["Looking up. ", "Done.", "Done."]
+    assert [artifact["artifact"]["parts"][0]["text"] for artifact in artifacts] == ["Looking up.", "Done.", "Done."]
     assert [artifact["append"] for artifact in artifacts] == [False, True, False]
     assert [artifact["lastChunk"] for artifact in artifacts] == [False, False, True]
     assert results[-1]["status"]["state"] == "completed"
@@ -821,6 +915,150 @@ def test_message_stream_replaces_partial_artifact_with_durable_answer(monkeypatc
     assert [artifact["artifact"]["parts"][0]["text"] for artifact in artifacts] == ["Hel", "Hello"]
     assert [artifact["append"] for artifact in artifacts] == [False, False]
     assert [artifact["lastChunk"] for artifact in artifacts] == [False, True]
+    assert results[-1]["status"]["state"] == "completed"
+
+
+def test_message_stream_filters_reasoning_tags_split_across_chunks(monkeypatch) -> None:
+    record = _record(status=RunStatus.pending, last_ai_message=None, final_checkpoint_id=None)
+    app, _run_manager, bridge = _make_app(records={RUN_ID: record})
+
+    async def producer() -> None:
+        await asyncio.sleep(0.05)
+        await bridge.publish(RUN_ID, "messages", [{"type": "AIMessageChunk", "id": "m1", "content": "<thi"}, {"id": "m1"}])
+        await bridge.publish(RUN_ID, "messages", [{"type": "AIMessageChunk", "id": "m1", "content": "nk>secret plan</think>Hel"}, {"id": "m1"}])
+        await bridge.publish(RUN_ID, "messages", [{"type": "AIMessageChunk", "id": "m1", "content": "lo"}, {"id": "m1"}])
+        record.status = RunStatus.success
+        record.last_ai_message = "<think>secret plan</think>Hello"
+        await bridge.publish_end(RUN_ID)
+
+    async def fake_start(body, thread_id, request, *, idempotency_key=None, **kwargs):
+        asyncio.get_running_loop().create_task(producer())
+        return RunStart(record, created=True, reused=False)
+
+    monkeypatch.setattr(service, "start_run_reporting_reuse", fake_start)
+
+    with TestClient(app) as client:
+        response = client.post("/api/a2a", json=_rpc("message/stream", _send_params()))
+
+    assert response.status_code == 200, response.text
+    assert "<thi" not in response.text and "secret plan" not in response.text
+    results = [event["result"] for event in _parse_sse(response.text)]
+    artifacts = [result for result in results if result["kind"] == "artifact-update"]
+    assert [artifact["artifact"]["parts"][0]["text"] for artifact in artifacts] == ["Hel", "lo"]
+    assert [artifact["append"] for artifact in artifacts] == [False, True]
+    assert results[-1]["status"]["state"] == "completed"
+
+
+def test_message_stream_preserves_literal_think_tags_in_answer(monkeypatch) -> None:
+    record = _record(status=RunStatus.pending, last_ai_message=None, final_checkpoint_id=None)
+    app, _run_manager, bridge = _make_app(records={RUN_ID: record})
+    answer = "Use <think>literal</think> in prose."
+
+    async def producer() -> None:
+        await asyncio.sleep(0.05)
+        await bridge.publish(RUN_ID, "messages", [{"type": "AIMessageChunk", "id": "m1", "content": "Use <thi"}, {"id": "m1"}])
+        await bridge.publish(RUN_ID, "messages", [{"type": "AIMessageChunk", "id": "m1", "content": "nk>literal</think> in prose."}, {"id": "m1"}])
+        record.status = RunStatus.success
+        record.last_ai_message = answer
+        await bridge.publish_end(RUN_ID)
+
+    async def fake_start(body, thread_id, request, *, idempotency_key=None, **kwargs):
+        asyncio.get_running_loop().create_task(producer())
+        return RunStart(record, created=True, reused=False)
+
+    monkeypatch.setattr(service, "start_run_reporting_reuse", fake_start)
+
+    with TestClient(app) as client:
+        response = client.post("/api/a2a", json=_rpc("message/stream", _send_params()))
+
+    results = [event["result"] for event in _parse_sse(response.text)]
+    artifacts = [result for result in results if result["kind"] == "artifact-update"]
+    assert "".join(artifact["artifact"]["parts"][0]["text"] for artifact in artifacts) == answer
+    assert results[-1]["status"]["state"] == "completed"
+
+
+class _ProducerLeaseBridge:
+    producer_lease_recovery_enabled = True
+
+    def __init__(self, record: RunRecord, *, state: StreamProducerLeaseState) -> None:
+        self.record = record
+        self.state = state
+        self.expired_cleanup_calls: list[str] = []
+
+    async def stream_exists(self, run_id: str) -> bool:
+        return True
+
+    async def producer_lease_state(self, run_id: str) -> StreamProducerLeaseState:
+        return self.state
+
+    async def cleanup_expired_producer(self, run_id: str) -> bool:
+        self.expired_cleanup_calls.append(run_id)
+        return self.state == StreamProducerLeaseState.expired
+
+    async def subscribe(self, run_id: str, *, last_event_id=None):
+        self.record.status = RunStatus.success
+        self.record.last_ai_message = "Recovered answer."
+        yield HEARTBEAT_SENTINEL
+        yield HEARTBEAT_SENTINEL
+        await asyncio.Event().wait()
+
+
+class _ActiveProducerBridge(_ProducerLeaseBridge):
+    def __init__(self, record: RunRecord) -> None:
+        super().__init__(record, state=StreamProducerLeaseState.active)
+
+    async def subscribe(self, run_id: str, *, last_event_id=None):
+        self.record.status = RunStatus.success
+        self.record.last_ai_message = "Late answer."
+        yield HEARTBEAT_SENTINEL
+        yield StreamEvent(id="1-0", event="messages", data=[{"type": "AIMessageChunk", "id": "m1", "content": "Late"}, {"id": "m1"}])
+        yield END_SENTINEL
+
+
+def test_message_stream_recovers_after_expired_producer_lease_without_end(monkeypatch) -> None:
+    record = _record(status=RunStatus.pending, last_ai_message=None, final_checkpoint_id=None)
+    app, _run_manager, _bridge = _make_app(records={RUN_ID: record})
+    lease_bridge = _ProducerLeaseBridge(record, state=StreamProducerLeaseState.expired)
+    app.state.stream_bridge = lease_bridge
+
+    async def fake_start(body, thread_id, request, *, idempotency_key=None, **kwargs):
+        return RunStart(record, created=True, reused=False)
+
+    monkeypatch.setattr(service, "start_run_reporting_reuse", fake_start)
+
+    with TestClient(app) as client:
+        response = client.post("/api/a2a", json=_rpc("message/stream", _send_params()))
+
+    assert response.status_code == 200, response.text
+    assert lease_bridge.expired_cleanup_calls == [RUN_ID]
+    results = [event["result"] for event in _parse_sse(response.text)]
+    artifacts = [result for result in results if result["kind"] == "artifact-update"]
+    assert artifacts[-1]["artifact"]["parts"][0]["text"] == "Recovered answer."
+    assert artifacts[-1]["lastChunk"] is True
+    assert results[-1]["kind"] == "status-update"
+    assert results[-1]["status"]["state"] == "completed"
+    assert results[-1]["final"] is True
+
+
+def test_message_stream_keeps_waiting_while_producer_lease_is_active(monkeypatch) -> None:
+    record = _record(status=RunStatus.pending, last_ai_message=None, final_checkpoint_id=None)
+    app, _run_manager, _bridge = _make_app(records={RUN_ID: record})
+    lease_bridge = _ActiveProducerBridge(record)
+    app.state.stream_bridge = lease_bridge
+
+    async def fake_start(body, thread_id, request, *, idempotency_key=None, **kwargs):
+        return RunStart(record, created=True, reused=False)
+
+    monkeypatch.setattr(service, "start_run_reporting_reuse", fake_start)
+
+    with TestClient(app) as client:
+        response = client.post("/api/a2a", json=_rpc("message/stream", _send_params()))
+
+    assert response.status_code == 200, response.text
+    assert lease_bridge.expired_cleanup_calls == []
+    results = [event["result"] for event in _parse_sse(response.text)]
+    artifacts = [result for result in results if result["kind"] == "artifact-update"]
+    assert artifacts[0]["artifact"]["parts"][0]["text"] == "Late"
     assert results[-1]["status"]["state"] == "completed"
 
 

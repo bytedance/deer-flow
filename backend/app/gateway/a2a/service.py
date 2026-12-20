@@ -49,15 +49,25 @@ from app.gateway.a2a.protocol import (
     user_message_history,
 )
 from app.gateway.authz import AuthContext
-from app.gateway.deps import get_run_manager, get_stream_bridge, get_thread_store
+from app.gateway.deps import get_run_event_store, get_run_manager, get_stream_bridge, get_thread_store
 from app.gateway.internal_auth import INTERNAL_SYSTEM_ROLE, get_trusted_internal_owner_user_id
 from app.gateway.run_models import RunCreateRequest
-from app.gateway.services import read_wait_run_result, start_run_reporting_reuse, wait_for_run_completion
+from app.gateway.services import (
+    _TERMINAL_STREAM_PRODUCER_EXPIRED,
+    _TERMINAL_STREAM_RECOVERED,
+    _cleanup_expired_stream_producer,
+    _orphan_recovery_observed_after_heartbeat,
+    _terminal_record_stream_missing,
+    read_wait_run_result,
+    start_run_reporting_reuse,
+    wait_for_run_completion,
+)
 from app.gateway.sse_headers import sse_response_headers
 from deerflow.agents.human_input import extract_unanswered_human_input_request
 from deerflow.runtime.runs.manager import RunRecord
 from deerflow.runtime.runs.schemas import RunStatus
 from deerflow.runtime.stream_bridge.base import END_SENTINEL, HEARTBEAT_SENTINEL, StreamGap
+from deerflow.utils.llm_text import leading_answer_prefix, strip_leading_think_blocks
 from deerflow.utils.thread_id import validate_thread_id
 
 logger = logging.getLogger(__name__)
@@ -341,14 +351,97 @@ def _extract_final_ai_text(result: Any) -> str:
                 continue
             break
         if message_type == "tool" and message.get("name") == "ask_clarification":
-            text = _content_text(message.get("content"))
-            if text.strip():
+            text = strip_leading_think_blocks(_content_text(message.get("content")))
+            if text:
                 return text
         if message_type in {"ai", "assistant"}:
-            text = _content_text(message.get("content"))
-            if text.strip():
+            text = strip_leading_think_blocks(_content_text(message.get("content")))
+            if text:
                 return text
     return ""
+
+
+_DURABLE_MESSAGE_PAGE_SIZE = 200
+_AI_RESPONSE_EVENT_TYPES = frozenset({"llm.ai.response", "ai_message"})
+
+
+def _row_caller(row: dict[str, Any]) -> str:
+    metadata = row.get("metadata")
+    return str(metadata.get("caller", "")) if isinstance(metadata, dict) else ""
+
+
+def _extract_durable_final_text(rows: list[dict[str, Any]]) -> str:
+    """Extract the last visible assistant answer from durable run message rows."""
+    for row in reversed(rows):
+        if not isinstance(row, dict):
+            continue
+        if _row_caller(row).startswith(("middleware:", "subagent:")):
+            continue
+        content = row.get("content")
+        if not isinstance(content, dict):
+            continue
+        event_type = row.get("event_type")
+        message_type = _message_type(content)
+        if event_type == "llm.human.input" or message_type in {"human", "user", "system"}:
+            additional_kwargs = content.get("additional_kwargs")
+            hidden = isinstance(additional_kwargs, dict) and additional_kwargs.get("hide_from_ui") is True
+            if hidden:
+                continue
+            break
+        if (event_type == "llm.tool.result" or message_type == "tool") and content.get("name") == "ask_clarification":
+            text = strip_leading_think_blocks(_content_text(content.get("content")))
+            if text:
+                return text
+        if event_type in _AI_RESPONSE_EVENT_TYPES or message_type in {"ai", "assistant"}:
+            additional_kwargs = content.get("additional_kwargs")
+            if isinstance(additional_kwargs, dict) and additional_kwargs.get("hide_from_ui") is True:
+                continue
+            if content.get("name") == "summary":
+                continue
+            text = strip_leading_think_blocks(_content_text(content.get("content")))
+            if text:
+                return text
+    return ""
+
+
+async def _read_durable_final_text(request: Request, record: RunRecord) -> str:
+    """Read the full final answer from run-scoped durable messages.
+
+    A run record reloaded from the run store carries only the 2,000-character
+    ``last_ai_message`` summary and no ``final_checkpoint_id``; the run event
+    journal keeps the complete assistant response.
+    """
+    try:
+        event_store = get_run_event_store(request)
+    except HTTPException:
+        return ""
+    owner_id = _run_owner_scope(request) or record.user_id
+    scope: dict[str, Any] = {} if owner_id is None else {"user_id": owner_id}
+    before_seq: int | None = None
+    while True:
+        try:
+            rows = await event_store.list_messages_by_run(
+                record.thread_id,
+                record.run_id,
+                limit=_DURABLE_MESSAGE_PAGE_SIZE,
+                before_seq=before_seq,
+                **scope,
+            )
+        except Exception:
+            logger.warning("Failed to read durable messages for A2A task %s", record.run_id, exc_info=True)
+            return ""
+        if not rows:
+            return ""
+        text = _extract_durable_final_text(rows)
+        if text:
+            return text
+        first_row = rows[0] if isinstance(rows[0], dict) else {}
+        first_seq = first_row.get("seq")
+        if not isinstance(first_seq, int) or len(rows) < _DURABLE_MESSAGE_PAGE_SIZE:
+            return ""
+        if before_seq is not None and first_seq >= before_seq:
+            return ""
+        before_seq = first_seq
 
 
 async def _resolve_task_content(request: Request, record: RunRecord) -> tuple[str, str | None]:
@@ -360,7 +453,11 @@ async def _resolve_task_content(request: Request, record: RunRecord) -> tuple[st
         except Exception:
             logger.warning("Failed to read final checkpoint for A2A task %s", record.run_id, exc_info=True)
 
-    final_text = _extract_final_ai_text(result) or (record.last_ai_message or "")
+    final_text = _extract_final_ai_text(result)
+    if not final_text:
+        final_text = await _read_durable_final_text(request, record)
+    if not final_text:
+        final_text = strip_leading_think_blocks(record.last_ai_message or "")
     status_message: str | None = None
     if record.status == RunStatus.waiting_for_input:
         pending = None
@@ -433,7 +530,8 @@ async def _load_task_record(request: Request, task_id: str, *, require_existing_
 async def _handle_send_message(request: Request, params: dict[str, Any], request_id: Any) -> JSONResponse:
     parsed = parse_send_message_params(params)
     record, _thread_id = await _admit_run(request, parsed, stream_modes=None)
-    record = await _wait_for_task(request, record)
+    if parsed.blocking:
+        record = await _wait_for_task(request, record)
     task = await _task_response(
         request,
         record,
@@ -499,16 +597,35 @@ async def _stream_task_events(
     entries = None
     try:
         entries = bridge.subscribe(record.run_id)
+        run_mgr = get_run_manager(request)
+        stream_entry_seen = False
+        expired_heartbeat_seen = False
         async for entry in entries:
             if await _client_disconnected(request):
                 return
             if entry is END_SENTINEL:
                 break
-            if entry is HEARTBEAT_SENTINEL:
-                continue
             if isinstance(entry, StreamGap):
                 logger.warning("A2A stream for task %s fell behind the retained bridge buffer", record.run_id)
                 break
+            if entry is HEARTBEAT_SENTINEL:
+                if not stream_entry_seen and await _terminal_record_stream_missing(bridge, record):
+                    break
+                completion_reason = await _orphan_recovery_observed_after_heartbeat(
+                    record,
+                    run_mgr,
+                    bridge,
+                    check_missing_stream=not stream_entry_seen,
+                )
+                if completion_reason == _TERMINAL_STREAM_RECOVERED or (completion_reason == _TERMINAL_STREAM_PRODUCER_EXPIRED and expired_heartbeat_seen):
+                    if completion_reason == _TERMINAL_STREAM_PRODUCER_EXPIRED and not await _cleanup_expired_stream_producer(bridge, record.run_id):
+                        expired_heartbeat_seen = False
+                        continue
+                    break
+                expired_heartbeat_seen = completion_reason == _TERMINAL_STREAM_PRODUCER_EXPIRED
+                continue
+            stream_entry_seen = True
+            expired_heartbeat_seen = False
             if getattr(entry, "event", None) != "messages":
                 continue
             delta = _stream_text_delta(entry.data, buffers, emitted_lengths)
@@ -632,11 +749,12 @@ def _stream_text_delta(
         message_id = "__default__"
     merged = _merge_stream_text(buffers.get(message_id, ""), text)
     buffers[message_id] = merged
+    visible = leading_answer_prefix(merged)
     already = emitted_lengths.get(message_id, 0)
-    if already >= len(merged):
+    if already >= len(visible):
         return ""
-    delta = merged[already:]
-    emitted_lengths[message_id] = len(merged)
+    delta = visible[already:]
+    emitted_lengths[message_id] = len(visible)
     return delta
 
 

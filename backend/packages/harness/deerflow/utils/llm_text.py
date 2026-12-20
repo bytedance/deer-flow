@@ -217,6 +217,48 @@ def strip_leading_think_blocks(text: str) -> str:
     return text[start:].strip()
 
 
+def leading_answer_prefix(text: str) -> str:
+    """Return the settled visible-answer prefix of *text* for incremental streaming.
+
+    Mirrors :func:`strip_leading_think_blocks` without returning any text that
+    can still change when more of the response arrives. An unfinished leading
+    ``<think`` open tag or reasoning block holds back the answer, and trailing
+    whitespace is withheld because the completed answer strips it. Callers emit
+    successive prefixes as deltas and reconcile against
+    :func:`strip_leading_think_blocks` on the full text.
+    """
+    start = 0
+    while True:
+        whitespace_start = start
+        while start < len(text) and text[start].isspace():
+            start += 1
+        newline = text.rfind("\n", whitespace_start, start)
+        indent = text[max(newline + 1, whitespace_start) : start]
+        if (whitespace_start == 0 or newline >= 0) and ("\t" in indent or indent.startswith("    ")):
+            break  # Root-level indented Markdown code is a literal example.
+        tail_length = len(text) - start
+        if tail_length == 0:
+            return ""
+        if tail_length < 6 and "<think".startswith(text[start:].lower()):
+            return ""
+        if tail_length == 7 and text[start:].lower() == "<think/":
+            return ""
+        opening = _THINK_OPEN_PREFIX_RE.match(text, start)
+        if opening is None:
+            break
+        end = _find_tag_end(text, opening.end())
+        if end < 0:
+            return ""
+        if _is_self_closing_think_tag(text, start, end + 1):
+            start = end + 1
+            continue
+        closing = _find_think_close(text, end + 1)
+        if closing is None:
+            return ""
+        start = closing[1]
+    return text[start:].rstrip()
+
+
 def strip_markdown_code_fence(text: str) -> str:
     """Remove a single wrapping markdown code fence without rewriting its body."""
     stripped = text.strip()

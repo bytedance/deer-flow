@@ -120,6 +120,7 @@ class SendMessageParams:
     message: ParsedMessage
     history_length: int | None
     assistant_id: str | None
+    blocking: bool = True
 
 
 def jsonrpc_result(request_id: Any, result: Any) -> dict[str, Any]:
@@ -280,6 +281,7 @@ def parse_send_message_params(params: dict[str, Any]) -> SendMessageParams:
 
     configuration = params.get("configuration")
     history_length: int | None = None
+    blocking = True
     if configuration is not None:
         if not isinstance(configuration, dict):
             raise A2AError(JSONRPC_INVALID_PARAMS, "configuration must be an object")
@@ -291,6 +293,11 @@ def parse_send_message_params(params: dict[str, Any]) -> SendMessageParams:
             if isinstance(raw_history, bool) or not isinstance(raw_history, int) or raw_history < 0:
                 raise A2AError(JSONRPC_INVALID_PARAMS, "configuration.historyLength must be a non-negative integer")
             history_length = raw_history
+        raw_blocking = configuration.get("blocking")
+        if raw_blocking is not None:
+            if not isinstance(raw_blocking, bool):
+                raise A2AError(JSONRPC_INVALID_PARAMS, "configuration.blocking must be a boolean")
+            blocking = raw_blocking
 
     params_metadata = params.get("metadata")
     if params_metadata is not None and not isinstance(params_metadata, dict):
@@ -309,6 +316,7 @@ def parse_send_message_params(params: dict[str, Any]) -> SendMessageParams:
         message=message,
         history_length=history_length,
         assistant_id=assistant_id,
+        blocking=blocking,
     )
 
 
