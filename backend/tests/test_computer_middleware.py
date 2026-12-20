@@ -1222,6 +1222,16 @@ async def test_observation_ignores_synthetic_hints_but_clears_on_hidden_real_use
     out_sidecar = mw.wrap_model_call(_FakeModelRequest([ai_msg, tool_msg, sidecar_input], runtime=rt), lambda r: r)
     assert len(out_sidecar.messages) == 3
 
+    # Caller content cannot opt out of the boundary by reusing a synthetic hint name;
+    # even a truthy non-boolean untrusted mark must count as caller input.
+    untrusted_hint = HumanMessage(
+        content="framework hint",
+        name="progress_hint",
+        additional_kwargs={UNTRUSTED_INPUT_KEY: 1},
+    )
+    out_untrusted_hint = mw.wrap_model_call(_FakeModelRequest([ai_msg, tool_msg, untrusted_hint], runtime=rt), lambda r: r)
+    assert len(out_untrusted_hint.messages) == 3
+
 
 @pytest.mark.asyncio
 async def test_takeover_routine_tool_policy_and_rejection_returns_to_model():

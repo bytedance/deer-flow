@@ -1,0 +1,82 @@
+---
+title: 查找与使用扩展
+description: 在 DeerFlow 扩展市场查看已发布的扩展和兼容性，以分段长文写作为例，完成安装、配置、验证和移除。
+---
+
+import { Callout } from "nextra/components";
+
+# 查找与使用扩展
+
+打开 [DeerFlow 扩展市场](https://deer-flow.github.io/deer-flow-registry/)，选择**扩展**，用功能名称或包名搜索。点击卡片可以查看使用方法、安装命令、源码和问题反馈入口。右上角可切换中文和英文。
+
+## 如何选择版本
+
+先核对卡片上的包版本和 DeerFlow 版本。详情里的 ✓ 表示该版本的扩展通过了对应的兼容性测试，点击 **CI 结果**可查看测试记录。带 `-dev` 的版本只覆盖该次测试使用的开发快照。若你运行的是正式版，请查找该正式版的验证记录，或先在测试环境验证。
+
+“DeerFlow 组织托管”说明仓库归属。“DeerFlow 社区维护”表示社区已承诺维护。安装前还要查看扩展文档，确认外部服务、凭据、权限和存储要求。
+
+## 用分段长文写作生成报告
+
+<Callout type="warning">
+  扩展代码以 Gateway 的权限运行。请先审查来源和版本，再由运维人员在部署环境中安装。
+</Callout>
+
+下面以本地 DeerFlow 2.2.0 和 [分段长文写作 0.1.1](https://deer-flow.github.io/deer-flow-registry/?entry=deer-flow/deerflow-extension-report-sections) 为例。在 DeerFlow 仓库根目录运行，确认安装提示后检查列表。
+
+```bash
+make extension-install SOURCE="deerflow-extension-report-sections==0.1.1"
+make extension-list
+```
+
+在 `config.yaml` 的 `plugins:` 列表中找到安装程序生成的记录，保留其他字段，只修改这条记录的 `config`。将示例路径换成 Gateway 可写入的持久化目录下的文件。
+
+```yaml
+config:
+  enabled: true
+  storage_path: /var/lib/deerflow/report-sections.sqlite
+```
+
+外层的 `enabled` 控制扩展加载，内层的 `config.enabled` 控制写作工具。重启 Gateway，在同一个会话中试试下面的请求。
+
+> 请使用分段长文写作工具，为新同事写一份入职指南。先保存大纲，再分别保存“环境准备”和“第一次提交”两章，最后合并成可下载的 Markdown 文件。
+
+在会话的文件成果中打开报告，检查两章是否齐全。如果列表显示已启用却没有生成文件，先检查两层开关、目录写权限和 Gateway 启动日志。详见[扩展说明](https://github.com/deer-flow/deerflow-extension-report-sections#readme)和[故障排查](/docs/harness/extensions/troubleshooting)。
+
+## 暂停使用或卸载
+
+需要保留配置时用 `disable`，恢复时用 `enable`，卸载时用 `remove`。按需选择一条命令，执行后重启 Gateway。
+
+```bash
+make extension-disable NAME=report-sections
+make extension-enable NAME=report-sections
+make extension-remove NAME=report-sections
+```
+
+升级、Docker 和 Helm 部署见[运维扩展](/docs/harness/extensions/operations)。
+
+## 已发布的扩展
+
+下表根据 2026 年 12 月 15 日的 [Registry 目录](https://deer-flow.github.io/deer-flow-registry/catalog.json)整理。点击扩展名查看仓库，点击版本查看 PyPI。最新版本和兼容性以市场详情为准。
+
+| 扩展 | PyPI | 用途 |
+| --- | --- | --- |
+| [agent-teams](https://github.com/deer-flow/deerflow-extension-agent-teams) | [0.1.0](https://pypi.org/project/deerflow-extension-agent-teams/0.1.0/) | 让多个 Agent 围绕同一个目标协作，共享进展，交接任务。 |
+| [jev-classify](https://github.com/deer-flow/deerflow-extension-jev-classify) | [0.1.0](https://pypi.org/project/deerflow-extension-jev-classify/0.1.0/) | 按给定类别为文本列表打标签，使用部署方配置的分类服务。 |
+| [jev-context](https://github.com/deer-flow/deerflow-extension-jev-context) | [0.1.0](https://pypi.org/project/deerflow-extension-jev-context/0.1.0/) | 按需缩短旧的只读工具结果，保留近期消息与原生摘要。 |
+| [jev-screening](https://github.com/deer-flow/deerflow-extension-jev-screening) | [0.1.0](https://pypi.org/project/deerflow-extension-jev-screening/0.1.0/) | 检查获取的外部内容，为可疑工具结果添加提示，不阻断工具执行。 |
+| [knowledge](https://github.com/deer-flow/deerflow-extension-knowledge) | [0.1.0](https://pypi.org/project/deerflow-extension-knowledge/0.1.0/) | 用示例文档演示知识库和文件范围选择、检索及来源引用。 |
+| [knowledge-center](https://github.com/deer-flow/deerflow-extension-knowledge-center) | [0.1.0](https://pypi.org/project/deerflow-extension-knowledge-center/0.1.0/) | 在独立页面浏览知识空间、导入资料，并查看文档处理状态。 |
+| [knowledge-management](https://github.com/deer-flow/deerflow-extension-knowledge-management) | [0.1.0](https://pypi.org/project/deerflow-extension-knowledge-management/0.1.0/) | 导入文件、网址和文本，并查询、管理文档处理任务。 |
+| [knowledge-platform](https://github.com/deer-flow/deerflow-extension-knowledge-platform) | [0.1.0](https://pypi.org/project/deerflow-extension-knowledge-platform/0.1.0/) | 组织知识空间、连接与成员权限，让团队按授权范围使用资料。 |
+| [knowledge-suite](https://github.com/deer-flow/deerflow-extension-knowledge-suite) | [0.1.0](https://pypi.org/project/deerflow-extension-knowledge-suite/0.1.0/) | 在知识中心浏览 WeKnora 资料，并在聊天里控制知识库检索范围；管理员可以按权限管理文档、模型和检索设置。 |
+| [lightrag](https://github.com/deer-flow/deerflow-extension-lightrag) | [0.1.0](https://pypi.org/project/deerflow-extension-lightrag/0.1.0/) | 从 LightRAG 检索文档与实体关系，并使用统一的来源引用。 |
+| [office-preview](https://github.com/deer-flow/deerflow-extension-office-preview) | [0.1.0](https://pypi.org/project/deerflow-extension-office-preview/0.1.0/) | 在右侧面板预览 Excel、Word 和 PowerPoint 文件。 |
+| [report-sections](https://github.com/deer-flow/deerflow-extension-report-sections) | [0.1.1](https://pypi.org/project/deerflow-extension-report-sections/0.1.1/) | 逐段撰写长报告，并将各章节汇总为可下载的 Markdown 文档。 |
+| [retrieval](https://github.com/deer-flow/deerflow-extension-retrieval) | [0.1.0](https://pypi.org/project/deerflow-extension-retrieval/0.1.0/) | 使用固定示例文档演示只读检索与结构化工具结果，不连接外部知识库。 |
+| [run-postmortem](https://github.com/deer-flow/deerflow-extension-run-postmortem) | [0.1.0](https://pypi.org/project/deerflow-extension-run-postmortem/0.1.0/) | 在会话页把一次已封存运行的事件证据整理成结论、异常清单与时间线，并可下载 Markdown 报告。 |
+| [skill-evolution](https://github.com/deer-flow/deerflow-extension-skill-evolution) | [0.1.0](https://pypi.org/project/deerflow-extension-skill-evolution/0.1.0/) | 在回归用例与宿主校验通过后才提议技能修改，对比新旧结果，并可回滚到已确认的版本。 |
+| [weknora](https://github.com/deer-flow/deerflow-extension-weknora) | [0.1.1](https://pypi.org/project/deerflow-extension-weknora/0.1.1/) | 检索 WeKnora 知识库和所选文档，并展示来源引用。 |
+| [workflows](https://github.com/deer-flow/deerflow-extension-workflows) | [0.4.0](https://pypi.org/project/deerflow-extension-workflows/0.4.0/) | 运行可检查的 Agent 脚本工作流，跟踪步骤进度，并按保留版本确认成果。 |
+| [workspace-search](https://github.com/deer-flow/deerflow-extension-workspace-search) | [0.1.0](https://pypi.org/project/deerflow-extension-workspace-search/0.1.0/) | 检索历史消息正文，并跳转到命中的对话轮次。 |
+
+想加入自己的扩展？请阅读[贡献与发布扩展](/docs/harness/extensions/contributing)。

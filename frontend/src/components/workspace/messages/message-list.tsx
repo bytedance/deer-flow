@@ -68,7 +68,6 @@ import {
   getRunDurationDisplaysByGroupIndex,
   type RunDurationDisplay,
 } from "@/core/messages/run-duration";
-import { getToolCalls } from "@/core/messages/tool-calls";
 import {
   buildTokenDebugSteps,
   type TokenDebugStep,
@@ -109,10 +108,7 @@ import {
 import { isStaticWebsiteOnly } from "@/core/static-mode";
 import type { Subtask } from "@/core/tasks";
 import { useUpdateSubtask } from "@/core/tasks/context";
-import {
-  collectRenderedSubtasks,
-  findSubtaskResultMessage,
-} from "@/core/tasks/subtask-render";
+import { collectRenderedSubtasks } from "@/core/tasks/subtask-render";
 import type { AgentThreadState } from "@/core/threads";
 import { LOCAL_HUMAN_MESSAGE_ID_PREFIX } from "@/core/threads/hooks";
 import { cn } from "@/lib/utils";
@@ -762,24 +758,14 @@ function MessageListContent({
     () =>
       collectRenderedSubtasks(
         groupedMessages,
-        (groupIndex) =>
-          thread.isLoading &&
-          (groupIndex === lastGroupIndex ||
-            (!!activeRunId &&
-              Boolean(
-                groupedMessages[groupIndex]?.messages.some(
-                  (m) =>
-                    (getMessageRunId(m) ?? m.additional_kwargs?.run_id) ===
-                    activeRunId,
-                ),
-              ))),
+        { isLoading: thread.isLoading, activeRunId, hasMoreHistory },
         t.subtasks.failed,
         t.subtasks.subtask,
       ),
     [
       groupedMessages,
       activeRunId,
-      lastGroupIndex,
+      hasMoreHistory,
       t.subtasks.failed,
       t.subtasks.subtask,
       thread.isLoading,
@@ -1804,24 +1790,10 @@ function MessageListContent({
                   </div>,
                 );
               } else if (group.type === "assistant:subagent") {
-                const tasks = new Set<Subtask>();
-                for (const message of group.messages) {
-                  if (message.type !== "ai") {
-                    continue;
-                  }
-                  for (const toolCall of getToolCalls(message)) {
-                    const task = toolCall.id
-                      ? renderedSubtasks.tasks.get(toolCall.id)
-                      : undefined;
-                    if (toolCall.name === "task" && task) {
-                      tasks.add(task);
-                    }
-                  }
-                }
-
+                const tasks = renderedSubtasks.byGroup.get(groupIndex);
                 const results: React.ReactNode[] = [];
                 const subagentDebugMessageIds: string[] = [];
-                if (tasks.size > 0) {
+                if (tasks?.size) {
                   results.push(
                     <div
                       key="subtask-count"
@@ -1831,9 +1803,8 @@ function MessageListContent({
                     </div>,
                   );
                 }
-                for (const message of group.messages.filter(
-                  (message) => message.type === "ai",
-                )) {
+                const message = group.messages[0];
+                if (message?.type === "ai") {
                   if (hasReasoning(message)) {
                     results.push(
                       <MessageArtifactPathsContext.Provider
@@ -1860,31 +1831,42 @@ function MessageListContent({
                   } else if (message.id) {
                     subagentDebugMessageIds.push(message.id);
                   }
-                  const taskIds = getToolCalls(message).flatMap((toolCall) =>
-                    toolCall.name === "task" && toolCall.id
-                      ? [toolCall.id]
-                      : [],
-                  );
-                  for (const taskId of taskIds ?? []) {
-                    const fallbackTask = renderedSubtasks.tasks.get(taskId);
-                    if (!fallbackTask) {
+                  const runId = getMessageRunId(message);
+                  for (const [
+                    taskId,
+                    { task: fallbackTask, resultMessage, awaitingHistory },
+                  ] of tasks ?? []) {
+                    if (awaitingHistory) {
+                      results.push(
+                        <div
+                          key={fallbackTask.id}
+                          className="flex h-9 items-center justify-between gap-2 px-4 text-sm"
+                        >
+                          <span className="truncate">
+                            {fallbackTask.description}
+                          </span>
+                          {isHistoryLoading && (
+                            <span className="text-muted-foreground shrink-0">
+                              {t.common.loading}
+                            </span>
+                          )}
+                        </div>,
+                      );
                       continue;
                     }
                     results.push(
                       <MessageArtifactPathsContext.Provider
-                        key={"task-group-" + taskId}
+                        key={"task-group-" + fallbackTask.id}
                         value={artifactPaths}
                       >
                         <SubtaskCard
                           taskId={taskId}
                           threadId={threadId}
-                          runId={(message as { run_id?: string }).run_id}
+                          runId={renderedSubtasks.backfillRunId(runId, taskId)}
+                          allowLive={renderedSubtasks.canUseLive(taskId)}
                           isLoading={groupIsLoading}
                           fallbackTask={fallbackTask}
-                          resultMessage={findSubtaskResultMessage(
-                            group,
-                            taskId,
-                          )}
+                          resultMessage={resultMessage}
                         />
                       </MessageArtifactPathsContext.Provider>,
                     );

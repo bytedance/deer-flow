@@ -115,8 +115,14 @@ async def start_background_task(title: str, prompt: str, runtime: Runtime, assis
 
 
 @tool
-async def send_task_followup(task_id: str, message: str, runtime: Runtime) -> str:
-    """Send a reply or revision to this conversation's existing persistent worker."""
+async def send_task_followup(task_id: str, message: str, runtime: Runtime, reply_to_execution_id: str | None = None) -> str:
+    """Queue a revision or answer a worker's text clarification.
+
+    For an answer, copy reply_to_execution_id from the question's pending_input.
+    Omit it for queued work. A legacy question uses the first queued input as its
+    answer. If input is already queued, check the worker for its next question.
+    Leave approvals and forms to the user in the worker.
+    """
     service, runs, owner, thread = _bound(runtime)
     message = message.strip()
     if not 1 <= len(message) <= 16384:
@@ -124,6 +130,9 @@ async def send_task_followup(task_id: str, message: str, runtime: Runtime) -> st
     message_id = _assistant_message_id(runtime, "send_task_followup")
     key = background_tool_submission_key(thread, runtime_thread_incarnation(runtime), message_id, runtime.tool_call_id)
     await service.background_view(owner, thread, task_id)
+    if reply_to_execution_id is not None:
+        view = await service.resume_task(owner, task_id, request_id=key, value=message, expected_execution_id=reply_to_execution_id, clarification_only=True)
+        return _json({**_summary(view), "replied_to_execution_id": reply_to_execution_id})
     receipt = await service.submit_input(owner, task_id, request_id=f"input:{key}", content=message, runs=runs)
     return _json({**_summary(await service.background_view(owner, thread, task_id)), "sequence": receipt["sequence"]})
 
@@ -138,7 +147,7 @@ async def get_background_task(task_id: str, runtime: Runtime) -> str:
     result = {
         **_summary(view),
         "waiting_for_input": view["waiting_for_input"],
-        "pending_input": summarize_pending_input(pending),
+        "pending_input": summarize_pending_input(pending, execution_id=execution.get("id")),
         "result_summary": (view["result_summary"] or "")[:2400] or None,
         "error": (execution.get("error") or "")[:1200] or None,
         "artifacts": [{"id": item["id"], "path": item["source_path"][:240]} for item in execution.get("artifacts", [])[:8]],

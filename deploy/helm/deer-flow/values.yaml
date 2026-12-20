@@ -239,6 +239,9 @@ provisioner:
   #    CNI/network policy. In Docker Compose this is `host.docker.internal`.
   nodeHost: ""
   # -- Sandbox container port (must match the sandboxImage's listening port).
+  #    Ports below 1024 add the safe net.ipv4.ip_unprivileged_port_start=0 Pod
+  #    sysctl (the cluster must allow it; kubelet safe list since Kubernetes
+  #    1.22, kernel 4.11+) because the sandbox container drops NET_BIND_SERVICE.
   sandboxPort: 8080
   # -- Optional lark-cli init image (Pattern A). Empty (default) leaves the
   #    sandbox without a lark-cli runtime, so an in-sandbox `lark-cli` call

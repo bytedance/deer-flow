@@ -2680,6 +2680,33 @@ class TestThreadQueries:
         assert checkpoints[2]["pending_writes"][0]["task_id"] == "task_1"
         assert checkpoints[2]["pending_writes"][0]["channel"] == "messages"
 
+    def test_get_thread_orders_goal_changes_with_the_same_timestamp(self, saver, tmp_path, monkeypatch):
+        from _replay_fixture import prepare_hermetic_extras
+
+        from deerflow.config import app_config
+
+        monkeypatch.setattr("deerflow.config.paths._paths", Paths(tmp_path))
+        monkeypatch.setenv("DEER_FLOW_EXTENSIONS_CONFIG_PATH", str(prepare_hermetic_extras(tmp_path)))
+        config = app_config.AppConfig(
+            models=[{"name": "fake", "model": "fake", "use": "langchain_core.language_models.fake_chat_models:FakeListChatModel", "responses": ["unused"]}],
+            sandbox={"use": "deerflow.sandbox.local:LocalSandboxProvider"},
+            skills={"path": str(tmp_path / "skills")},
+        )
+        monkeypatch.setattr(app_config, "_app_config", config)
+        monkeypatch.setattr(app_config, "_app_config_is_custom", True)
+        client = DeerFlowClient(checkpointer=saver)
+
+        client.set_goal("t1", "outline")
+        client.clear_goal("t1")
+        client.set_goal("t1", "review")
+
+        checkpoints = client.get_thread("t1")["checkpoints"]
+        assert len({cp["ts"] for cp in checkpoints}) == 1
+        objectives = [(cp["values"].get("goal") or {}).get("objective") for cp in checkpoints]
+        assert objectives == [None, "outline", None, "review"]
+        assert [cp["parent_checkpoint_id"] for cp in checkpoints[1:]] == [cp["checkpoint_id"] for cp in checkpoints[:-1]]
+        assert checkpoints[-1]["checkpoint_id"] == client.list_threads()["thread_list"][0]["latest_checkpoint_id"]
+
     def test_get_thread_uses_materialized_snapshot_values(self, client):
         mock_checkpointer = MagicMock()
         raw_checkpoint = self._make_mock_checkpoint_tuple(
@@ -3599,6 +3626,58 @@ class TestUploads:
             assert created_executors[0].shutdown_calls == [True]
             assert result["files"][0]["markdown_file"] == "first.md"
             assert result["files"][1]["markdown_file"] == "second.md"
+
+    def test_upload_files_converts_a_suffix_registered_by_an_extension(self, client, tmp_path, load_document_converter):
+        """The embedded client converts each file in an event loop of its own."""
+        uploads_dir = tmp_path / "uploads"
+        uploads_dir.mkdir()
+        sources = []
+        for name in ("first.hwp", "second.hwp", "plain.odt"):
+            source = tmp_path / name
+            source.write_bytes(name.encode())
+            sources.append(source)
+        load_document_converter(lambda path: f"# {path.read_bytes().decode()}")
+        client._app_config.uploads = {"auto_convert_documents": True}
+
+        with patch("deerflow.client.get_uploads_dir", return_value=uploads_dir), patch("deerflow.client.ensure_uploads_dir", return_value=uploads_dir):
+            result = client.upload_files("thread-extension", sources)
+
+        assert result["success"] is True
+        assert [file.get("markdown_file") for file in result["files"]] == ["first.md", "second.md", None]
+        assert (uploads_dir / "first.md").read_text(encoding="utf-8") == "# first.hwp"
+        assert (uploads_dir / "second.md").read_text(encoding="utf-8") == "# second.hwp"
+
+    @pytest.mark.parametrize("uploads", [{"auto_convert_documents": False}, {}, None])
+    def test_upload_files_leaves_an_extension_suffix_alone_unless_conversion_is_on(self, client, tmp_path, load_document_converter, uploads):
+        """A third-party parser needs the operator's opt-in; DeerFlow's own formats convert as before."""
+        uploads_dir = tmp_path / "uploads"
+        uploads_dir.mkdir()
+        hwp = tmp_path / "report.hwp"
+        hwp.write_bytes(b"hwp bytes")
+        docx = tmp_path / "notes.docx"
+        docx.write_bytes(b"docx bytes")
+        called = []
+        load_document_converter(lambda path: called.append(path) or "# From the extension")
+        client._app_config.uploads = uploads
+
+        async def built_in(path, output_path=None):
+            assert path.suffix == ".docx"
+            output_path.write_text("# From DeerFlow", encoding="utf-8")
+            return output_path
+
+        with (
+            patch("deerflow.client.get_uploads_dir", return_value=uploads_dir),
+            patch("deerflow.client.ensure_uploads_dir", return_value=uploads_dir),
+            patch("deerflow.utils.file_conversion.convert_file_to_markdown", side_effect=built_in) as convert,
+        ):
+            result = client.upload_files("thread-extension-off", [hwp, docx])
+
+        assert result["success"] is True
+        assert [(file["filename"], file.get("markdown_file")) for file in result["files"]] == [("report.hwp", None), ("notes.docx", "notes.md")]
+        assert called == []
+        assert convert.call_count == 1
+        assert (uploads_dir / "report.hwp").read_bytes() == b"hwp bytes"
+        assert sorted(path.name for path in uploads_dir.iterdir()) == ["notes.docx", "notes.md", "report.hwp"]
 
     def test_upload_files_converted_markdown_uses_unique_names_on_stem_collision(self, client):
         """Companion .md from convert must not clobber another same-stem companion."""

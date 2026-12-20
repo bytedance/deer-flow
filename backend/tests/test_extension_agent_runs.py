@@ -193,7 +193,7 @@ async def runtime(host, monkeypatch, tmp_path):
                                 "version": 1,
                                 "request_id": request_id,
                                 "question": question,
-                                "input_mode": "single_choice",
+                                "input_mode": getattr(request.app.state, "clarification_mode", "single_choice"),
                                 "options": [{"id": "west", "label": "West", "value": "West"}],
                             }
                         },
@@ -220,6 +220,8 @@ async def runtime(host, monkeypatch, tmp_path):
                     "actions": [{"tool_call_id": "project-tool", "request_id": "project-approval", "tool_name": "write_file", "reason": "Review the change"}],
                 }
             )
+        if model := getattr(request.app.state, "chat_model", None):
+            return {"messages": [await model.ainvoke(state["messages"])]}
         return {"messages": [AIMessage(content=f"answer:{prompt}")]}
 
     def factory(*, config):
@@ -425,6 +427,35 @@ async def test_wait_uses_capped_backoff_and_returns_terminal_status(host, monkey
     monkeypatch.setattr("app.gateway.extension_agent_runs.asyncio.sleep", sleep)
     assert (await runs.wait(thread_id="thread", run_id="run")).status == "interrupted"
     assert [call.args[0] for call in sleep.await_args_list] == [0.25, 0.5, 1, 2, 4, 4]
+
+
+@pytest.mark.asyncio
+async def test_pre_model_interrupt_records_the_prompt_once_on_the_paused_run(runtime):
+    from langchain_core.language_models.fake_chat_models import FakeListChatModel
+
+    runs, state, request, _, _ = runtime
+    thread = await runs.create_thread(thread_id="resume-history")
+    owner = str(request.state.user.id)
+    state.chat_model = FakeListChatModel(responses=["Earlier answer", "Resumed", "Next answer"])
+    earlier = await runs.start(thread_id=thread, input={"messages": [{"role": "user", "content": "Earlier question"}]})
+    assert (await runs.wait(thread_id=thread, run_id=earlier.run_id, timeout=5)).status == "success"
+    first = await runs.start(thread_id=thread, input={"messages": [{"role": "user", "content": "approve"}]})
+    assert (await runs.wait(thread_id=thread, run_id=first.run_id, timeout=5)).status == "waiting_for_input"
+    resumed = await runs.resume(thread_id=thread, resume="yes")
+    assert (await runs.wait(thread_id=thread, run_id=resumed.run_id, timeout=5)).status == "success"
+    followup = await runs.start(thread_id=thread, input={"messages": [{"role": "user", "content": "Follow up"}]})
+    assert (await runs.wait(thread_id=thread, run_id=followup.run_id, timeout=5)).status == "success"
+    rows = await state.run_event_store.list_messages(thread, user_id=owner)
+    assert [(row["run_id"], row["content"]["content"]) for row in rows] == [
+        (earlier.run_id, "Earlier question"),
+        (earlier.run_id, "Earlier answer"),
+        (first.run_id, "approve"),
+        (resumed.run_id, "Resumed"),
+        (followup.run_id, "Follow up"),
+        (followup.run_id, "Next answer"),
+    ]
+    paused = await state.run_store.get(first.run_id, user_id=owner)
+    assert paused["first_human_message"] == "approve" and paused["message_count"] == 1
 
 
 @pytest.mark.asyncio
@@ -3439,6 +3470,25 @@ async def completed_background_worker(worker_gateway):
 
 
 @pytest.mark.asyncio
+async def test_worker_wakeup_does_not_rejournal_the_parent_prompt(worker_gateway, completed_background_worker):
+    import asyncio
+
+    from langchain_core.language_models.fake_chat_models import FakeListChatModel
+
+    _, _, state, _, owner = worker_gateway
+    parent, source_id, _ = completed_background_worker
+    state.chat_model = FakeListChatModel(responses=["Report finished"])
+    await state.coordination_workers.recover_wakeups()
+    update, prior = await state.run_manager.list_by_thread(parent, user_id=owner)
+    assert prior.run_id == source_id
+    await asyncio.wait_for(asyncio.shield(update.task), 10)
+    rows = await state.run_event_store.list_messages_by_run(parent, update.run_id, user_id=owner)
+    assert [(row["event_type"], row["content"]["content"]) for row in rows] == [("llm.ai.response", "Report finished")]
+    record = await state.run_store.get(update.run_id, user_id=owner)
+    assert record["first_human_message"] is None and record["message_count"] == 1
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("parent_advanced", [False, True])
 async def test_worker_wakeup_recovers_an_unstarted_admission(worker_gateway, completed_background_worker, monkeypatch, parent_advanced):
     import asyncio
@@ -3731,7 +3781,7 @@ async def test_worker_wakeup_recovery_with_a_sibling_admitted_first(worker_gatew
 
 
 @pytest_asyncio.fixture
-async def waiting_background_worker(worker_gateway):
+async def waiting_background_worker(worker_gateway, request):
     import asyncio
 
     from deerflow.coordination_runtime import BackgroundTaskRequest
@@ -3746,12 +3796,89 @@ async def waiting_background_worker(worker_gateway):
         await asyncio.wait_for(entered.wait(), 5)
         parent_run = await state.run_manager.get(source.run_id, user_id=owner)
         thread = await state.thread_store.get(parent, user_id=owner)
-        view = await workers.start_background(BackgroundTaskRequest(owner, parent, source.run_id, "child", "assistant-child", "Need decision", "approve", "lead_agent", runs, thread["incarnation"], {}, {}, None))
+        objective = getattr(request, "param", "approve")
+        if objective == "clarify form":
+            state.clarification_mode = "form"
+            objective = "clarify project task"
+        view = await workers.start_background(BackgroundTaskRequest(owner, parent, source.run_id, "child", "assistant-child", "Need decision", objective, "lead_agent", runs, thread["incarnation"], {}, {}, None))
         await workers.recover_once()
-        waiting = await _wait_for_worker(client, view["task"]["id"], "execution", "status", "waiting_for_input")
+        pause = "waiting_for_clarification" if objective in ("clarify twice", "clarify project task") else "waiting_for_input"
+        waiting = await _wait_for_worker(client, view["task"]["id"], "execution", "status", pause)
         yield parent_run, waiting
     finally:
         state.release_worker.set()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("waiting_background_worker", ["clarify twice", "clarify form", "approve", "approve project tool"], indirect=True)
+async def test_parent_tool_answers_only_the_displayed_clarification(worker_gateway, waiting_background_worker, monkeypatch):
+    import json
+
+    from deerflow_extension_api.agent_runs import AGENT_RUNS_CONTEXT_KEY
+
+    from deerflow import coordination_runtime
+    from deerflow.mcp_scope import THREAD_INCARNATION_CONTEXT_KEY
+    from deerflow.persistence.coordination.sql import TaskConflict
+    from deerflow.tools.builtins.background_task_tool import get_background_task, send_task_followup
+
+    client, runs, state, _, owner = worker_gateway
+    parent, waiting = waiting_background_worker
+    task_id, first_id = waiting["task"]["id"], waiting["execution"]["id"]
+    monkeypatch.setattr(coordination_runtime, "_runtime", state.coordination_workers)
+    thread = await state.thread_store.get(parent.thread_id, user_id=owner)
+    context = {AGENT_RUNS_CONTEXT_KEY: runs, THREAD_INCARNATION_CONTEXT_KEY: thread["incarnation"], "thread_id": parent.thread_id, "user_id": owner}
+    runtime = SimpleNamespace(context=context, config={}, tool_call_id="call_0")
+
+    async def send(message_id, text, reply_to=None):
+        runtime.state = _tool_origin("send_task_followup", "call_0", message_id)
+        return json.loads(await send_task_followup.coroutine(task_id, text, runtime, reply_to_execution_id=reply_to))
+
+    pending = json.loads(await get_background_task.coroutine(task_id, runtime))["pending_input"]
+    if waiting["task"]["objective"] != "clarify twice":
+        assert "reply_to_execution_id" not in pending
+        with pytest.raises(TaskConflict):
+            await send("attempt", "yes", first_id)
+        assert (await state.coordination_workers.view(owner, task_id))["execution"]["id"] == first_id
+        return
+
+    assert pending["reply_to_execution_id"] == first_id
+    assert (await send("format", "Use a table"))["sequence"] == 1
+    assert (await send("region", "First answer", first_id))["replied_to_execution_id"] == first_id
+    second = await _wait_for_worker(client, task_id, "execution", "status", "waiting_for_clarification", after_execution_id=first_id)
+    assert (await send("region", "First answer", first_id))["replied_to_execution_id"] == first_id
+    with pytest.raises(TaskConflict):
+        await send("region", "East", first_id)
+    with pytest.raises(TaskConflict):
+        await send("late", "West", first_id)
+    await send("continue", "Yes", second["execution"]["id"])
+    final = await _wait_for_worker(client, task_id, "task", "status", "succeeded")
+    assert final["execution"]["turn"] == 4
+    messages = (await runs.get_state(thread_id=waiting["assignment"]["thread_id"]))["values"]["messages"]
+    assert [msg["content"] for msg in messages if msg["type"] == "human"] == ["clarify twice", "First answer", "Yes", "Use a table"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("waiting_background_worker", ["clarify twice"], indirect=True)
+async def test_parent_clarification_retry_during_checkpoint_read(worker_gateway, waiting_background_worker, monkeypatch):
+    client, runs, state, _, owner = worker_gateway
+    _, waiting = waiting_background_worker
+    task_id = waiting["task"]["id"]
+    reply = dict(request_id="region", value="West", expected_execution_id=waiting["execution"]["id"], clarification_only=True)
+    workers = state.coordination_workers
+    read = type(runs).coordination_pending_input
+    completed = None
+
+    async def finish_identical_reply_before_read(handle, **kwargs):
+        nonlocal completed
+        monkeypatch.setattr(type(runs), "coordination_pending_input", read)
+        await workers.resume_task(owner, task_id, **reply)
+        completed = await _wait_for_worker(client, task_id, "task", "status", "succeeded")
+        return await read(handle, **kwargs)
+
+    monkeypatch.setattr(type(runs), "coordination_pending_input", finish_identical_reply_before_read)
+    replay = await workers.resume_task(owner, task_id, **reply)
+    assert completed is not None and replay["execution"] == completed["execution"]
+    assert replay["execution"]["turn"] == 2
 
 
 @pytest.mark.asyncio
@@ -3792,7 +3919,9 @@ async def test_pending_pause_wakeup_rechecks_worker_before_start(worker_gateway,
         if action == "resume":
             body = {"request_id": "answer", "value": "yes", "expected_execution_id": waiting["execution"]["id"]}
         else:
-            body = {"expected_revision": waiting["task"]["revision"]}
+            # The fixture can read the task before the pause updates its revision.
+            task = await workers.repo.get(owner, task_id)
+            body = {"expected_revision": task["revision"]}
         (await client.post(f"/api/coordination/tasks/{task_id}/{action}", json=body)).raise_for_status()
         await _wait_for_worker(client, task_id, "task", "status", "succeeded" if action == "resume" else "cancelled")
     finally:
@@ -3970,7 +4099,7 @@ async def test_worker_wakeup_waits_for_parent_reply_or_discards_replaced_parent(
         event = json.loads(latest.kwargs["input"]["messages"][0]["content"].split("\n", 1)[1])
         assert event["event"] == "waiting_for_input"
         if objective == "clarify project task":
-            assert event["pending_input"] == {"kind": "clarification", "question": "Which region?", "options": ["West"]}
+            assert event["pending_input"] == {"kind": "clarification", "question": "Which region?", "options": ["West"], "reply_to_execution_id": listed["execution"]["id"]}
         else:
             assert event["pending_input"] == {"kind": "interrupt", "question": "Continue?"}
         await asyncio.wait_for(asyncio.shield(latest.task), 5)
@@ -4552,3 +4681,251 @@ async def test_worker_receipt_and_wakeup_metadata_cannot_be_forged(worker_gatewa
     message = (await runs.get_state(thread_id=thread))["values"]["messages"][0]
     assert not receipt.keys() & message["additional_kwargs"].keys()
     assert message["additional_kwargs"]["custom"] == "preserved"
+
+
+@pytest.mark.asyncio
+async def test_managed_worker_rejected_resume_preserves_pending_interrupt_for_retry(worker_gateway):
+    from langgraph.types import interrupt
+
+    from deerflow.config.app_config import get_app_config
+
+    client, _, state, _, _ = worker_gateway
+    payload = {
+        "version": 2,
+        "kind": "hitl_approval",
+        "request_id": "req-1",
+        "transport": "checkpoint",
+        "allowed_decisions": ["approve", "reject", "edit"],
+        "pending_tool_call_ids": ["call-1"],
+        "actions": [
+            {
+                "request_id": "req-1",
+                "tool_call_id": "call-1",
+                "tool_name": "write_file",
+                "args": {"path": "/tmp/a"},
+                "args_schema": {"type": "object", "properties": {"path": {"type": "string"}}, "required": ["path"]},
+            }
+        ],
+    }
+
+    async def hitl_interrupt(prompt, _runtime):
+        if prompt == "hitl-pause":
+            interrupt(payload)
+
+    state.present_worker_report = hitl_interrupt
+    get_app_config().hitl_approval.enabled = True
+    url = "/api/coordination/tasks"
+
+    # 422 validation rejection must leave the pending interrupt intact for retry.
+    first = (await client.post(url, json={"request_id": "hitl-422", "objective": "hitl-pause"})).raise_for_status().json()
+    task_id = first["task"]["id"]
+    paused = await _wait_for_worker(client, task_id, "execution", "status", "waiting_for_input")
+    target = f"/api/threads/{first['assignment']['thread_id']}/runs"
+    bad = await client.post(
+        target,
+        json={"command": {"resume": {"responses": [{"request_id": "stale", "tool_call_id": "call-1", "option_id": "approve"}]}}},
+        headers={"Idempotency-Key": "bad-422"},
+    )
+    assert bad.status_code == 422
+    view = (await client.get(f"{url}/{task_id}")).raise_for_status().json()
+    assert view["task"]["status"] == "running"
+    assert view["execution"]["id"] == paused["execution"]["id"]
+    assert view["execution"]["status"] == "waiting_for_input"
+
+    good = await client.post(
+        target,
+        json={"command": {"resume": {"responses": [{"request_id": "req-1", "tool_call_id": "call-1", "option_id": "approve"}]}}},
+        headers={"Idempotency-Key": "good-after-422"},
+    )
+    assert good.status_code == 200, good.text
+    finished = await _wait_for_worker(client, task_id, "task", "status", "succeeded")
+    assert finished["task"]["status"] == "succeeded"
+
+    # 409 hitl_approval_disabled must not leave an orphaned admitting row blocking all-reject.
+    second = (await client.post(url, json={"request_id": "hitl-409", "objective": "hitl-pause"})).raise_for_status().json()
+    task_id_2 = second["task"]["id"]
+    paused_2 = await _wait_for_worker(client, task_id_2, "execution", "status", "waiting_for_input")
+    get_app_config().hitl_approval.enabled = False
+    target_2 = f"/api/threads/{second['assignment']['thread_id']}/runs"
+    disabled = await client.post(
+        target_2,
+        json={"command": {"resume": {"responses": [{"request_id": "req-1", "tool_call_id": "call-1", "option_id": "approve"}]}}},
+        headers={"Idempotency-Key": "approve-while-disabled"},
+    )
+    assert disabled.status_code == 409
+    assert "hitl_approval_disabled" in str(disabled.json()["detail"])
+    view_2 = (await client.get(f"{url}/{task_id_2}")).raise_for_status().json()
+    assert view_2["task"]["status"] == "running"
+    assert view_2["execution"]["id"] == paused_2["execution"]["id"]
+    assert view_2["execution"]["status"] == "waiting_for_input"
+
+    escape = await client.post(
+        target_2,
+        json={"command": {"resume": {"responses": [{"request_id": "req-1", "tool_call_id": "call-1", "option_id": "reject"}]}}},
+        headers={"Idempotency-Key": "reject-after-409"},
+    )
+    assert escape.status_code == 200, escape.text
+    finished_2 = await _wait_for_worker(client, task_id_2, "task", "status", "succeeded")
+    assert finished_2["task"]["status"] == "succeeded"
+
+
+@pytest.mark.asyncio
+async def test_managed_worker_resume_409_in_recovery_preserves_rotated_grant_and_aborts_stale_conflict(worker_gateway, monkeypatch):
+    from langgraph.types import interrupt
+
+    from app.gateway import services as gateway_services
+    from deerflow.config.app_config import get_app_config
+
+    client, _, state, _, owner = worker_gateway
+    payload = {
+        "version": 2,
+        "kind": "hitl_approval",
+        "request_id": "req-1",
+        "transport": "checkpoint",
+        "allowed_decisions": ["approve", "reject"],
+        "pending_tool_call_ids": ["call-1"],
+        "actions": [{"request_id": "req-1", "tool_call_id": "call-1", "tool_name": "write_file", "args": {"path": "/tmp/a"}}],
+    }
+
+    async def hitl_interrupt(prompt, _runtime):
+        if prompt == "hitl-pause":
+            interrupt(payload)
+
+    state.present_worker_report = hitl_interrupt
+    url = "/api/coordination/tasks"
+    workers = state.coordination_workers
+
+    # Bound/non-admitting executions must never be deleted by abort_unadmitted_resume.
+    first = (await client.post(url, json={"request_id": "hitl-rec-rotate", "objective": "hitl-pause"})).raise_for_status().json()
+    task_id = first["task"]["id"]
+    paused = await _wait_for_worker(client, task_id, "execution", "status", "waiting_for_input")
+    assert await workers.repo.abort_unadmitted_resume(owner, task_id, paused["execution"]["id"]) is False
+
+    # 409 caused by a grant rotation during recovery admission must preserve the admitting resume row.
+    get_app_config().hitl_approval.enabled = True
+    _, admitting_exec, _ = await workers.repo.resume(owner, task_id, key="rec-rotate", value={"responses": [{"request_id": "req-1", "tool_call_id": "call-1", "option_id": "approve"}]})
+    assert await workers.repo.abort_unadmitted_resume(owner, task_id, paused["execution"]["id"]) is False
+    original_start_run = gateway_services.start_run
+    rotated_once = False
+
+    async def rotate_on_resume_admit(body, thread_id, request, **kwargs):
+        nonlocal rotated_once
+        if not rotated_once:
+            rotated_once = True
+            assert (await client.put(f"{url}/{task_id}/authorization")).raise_for_status().json()["authorization_required"] is False
+        return await original_start_run(body, thread_id, request, **kwargs)
+
+    monkeypatch.setattr(gateway_services, "start_run", rotate_on_resume_admit)
+    await workers.repo.view(owner, task_id)
+    await workers.recover_once()
+    finished = await _wait_for_worker(client, task_id, "task", "status", "succeeded")
+    assert rotated_once is True
+    assert finished["execution"]["id"] == admitting_exec["id"]
+    assert finished["task"]["status"] == "succeeded"
+
+    # Non-rotation 409 (hitl_approval_disabled) during recovery must abort the admitting resume row instead of looping.
+    monkeypatch.setattr(gateway_services, "start_run", original_start_run)
+    second = (await client.post(url, json={"request_id": "hitl-rec-disabled", "objective": "hitl-pause"})).raise_for_status().json()
+    task_id_2 = second["task"]["id"]
+    paused_2 = await _wait_for_worker(client, task_id_2, "execution", "status", "waiting_for_input")
+    get_app_config().hitl_approval.enabled = False
+    await workers.repo.resume(owner, task_id_2, key="rec-disabled", value={"responses": [{"request_id": "req-1", "tool_call_id": "call-1", "option_id": "approve"}]})
+
+    await workers.recover_once()
+    driver = workers._drivers.get((owner, task_id_2))
+    assert driver is not None
+    with pytest.raises(AgentRunError) as exc_info:
+        await driver
+    assert exc_info.value.status_code == 409
+
+    view_2 = (await client.get(f"{url}/{task_id_2}")).raise_for_status().json()
+    assert view_2["task"]["status"] == "running"
+    assert view_2["execution"]["id"] == paused_2["execution"]["id"]
+    assert view_2["execution"]["status"] == "waiting_for_input"
+
+    # Subsequent recovery pass sees waiting_for_input and completes cleanly without retrying _admit.
+    admit_calls = 0
+
+    async def fail_if_admitted(*_args, **_kwargs):
+        nonlocal admit_calls
+        admit_calls += 1
+        raise AssertionError("_admit should not run for waiting_for_input")
+
+    monkeypatch.setattr(gateway_services, "start_run", fail_if_admitted)
+    await workers.recover_once()
+    if (driver_2 := workers._drivers.get((owner, task_id_2))) is not None:
+        await driver_2
+    assert admit_calls == 0
+
+
+@pytest.mark.asyncio
+async def test_managed_worker_direct_resume_rotation_409_aborts_row_for_client_retry(worker_gateway, monkeypatch):
+    from langgraph.types import interrupt
+
+    from app.gateway import services as gateway_services
+    from deerflow.config.app_config import get_app_config
+    from deerflow.persistence.coordination.workers import is_interrupt_resume
+
+    assert is_interrupt_resume({"resume_key": "k", "frozen_input": {"command": {"resume": {}}}}) is True
+    assert is_interrupt_resume({"resume_key": "k", "frozen_input": {"messages": []}}) is False
+
+    client, _, state, _, owner = worker_gateway
+    payload = {
+        "version": 2,
+        "kind": "hitl_approval",
+        "request_id": "req-1",
+        "transport": "checkpoint",
+        "allowed_decisions": ["approve", "reject"],
+        "pending_tool_call_ids": ["call-1"],
+        "actions": [{"request_id": "req-1", "tool_call_id": "call-1", "tool_name": "write_file", "args": {"path": "/tmp/a"}}],
+    }
+
+    async def hitl_interrupt(prompt, _runtime):
+        if prompt == "hitl-pause":
+            interrupt(payload)
+
+    state.present_worker_report = hitl_interrupt
+    get_app_config().hitl_approval.enabled = True
+    url = "/api/coordination/tasks"
+    workers = state.coordination_workers
+
+    first = (await client.post(url, json={"request_id": "hitl-direct-rotate", "objective": "hitl-pause"})).raise_for_status().json()
+    task_id = first["task"]["id"]
+    paused = await _wait_for_worker(client, task_id, "execution", "status", "waiting_for_input")
+
+    original_start_run = gateway_services.start_run
+    rotated_once = False
+
+    async def rotate_before_direct_resume(body, thread_id, request, **kwargs):
+        nonlocal rotated_once
+        if not rotated_once and body.command is not None:
+            rotated_once = True
+            assert (await client.put(f"{url}/{task_id}/authorization")).raise_for_status().json()["authorization_required"] is False
+        return await original_start_run(body, thread_id, request, **kwargs)
+
+    monkeypatch.setattr(gateway_services, "start_run", rotate_before_direct_resume)
+    target = f"/api/threads/{first['assignment']['thread_id']}/runs"
+    resume_body = {"command": {"resume": {"responses": [{"request_id": "req-1", "tool_call_id": "call-1", "option_id": "approve"}]}}}
+
+    conflict = await client.post(target, json=resume_body, headers={"Idempotency-Key": "direct-rotate-key"})
+    assert conflict.status_code == 409
+    assert rotated_once is True
+
+    view = (await client.get(f"{url}/{task_id}")).raise_for_status().json()
+    assert view["task"]["status"] == "running"
+    assert view["execution"]["id"] == paused["execution"]["id"]
+    assert view["execution"]["status"] == "waiting_for_input"
+
+    # Recovery must not admit a request whose direct HTTP response returned 409.
+    await workers.recover_once()
+    if (driver := workers._drivers.get((owner, task_id))) is not None:
+        await driver
+    after_recovery = (await client.get(f"{url}/{task_id}")).raise_for_status().json()
+    assert after_recovery["execution"]["id"] == paused["execution"]["id"]
+    assert after_recovery["execution"]["status"] == "waiting_for_input"
+
+    # Keyed client retry against the fresh grant must succeed.
+    retry = await client.post(target, json=resume_body, headers={"Idempotency-Key": "direct-rotate-key"})
+    assert retry.status_code == 200, retry.text
+    finished = await _wait_for_worker(client, task_id, "task", "status", "succeeded")
+    assert finished["task"]["status"] == "succeeded"

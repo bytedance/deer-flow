@@ -81,6 +81,7 @@ import {
 } from "@/core/threads/hooks";
 import {
   selectContextUsage,
+  selectContextUsageBreakdown,
   threadTokenUsageToTokenUsage,
 } from "@/core/threads/token-usage";
 import { projectIdOfThread, textOfMessage } from "@/core/threads/utils";
@@ -137,6 +138,9 @@ export default function AgentChatPage() {
   });
   const backendTokenUsage = threadTokenUsageToTokenUsage(threadTokenUsage.data);
   const contextUsage = selectContextUsage(threadTokenUsage.data);
+  const contextUsageBreakdown = selectContextUsageBreakdown(
+    threadTokenUsage.data,
+  );
 
   const { showNotification } = useNotification();
   const selectorVisible =
@@ -309,7 +313,10 @@ export default function AgentChatPage() {
       }
       if (choice?.model_name) {
         if (choice.scope === "task") {
-          if (settings.context.mode !== "ultra") {
+          if (
+            (options?.resolvedSelection?.mode ?? settings.context.mode) !==
+            "ultra"
+          ) {
             toast.error(
               locale.startsWith("zh")
                 ? "当前未启用子任务，请先启用 Ultra 模式。"
@@ -785,6 +792,11 @@ export default function AgentChatPage() {
                       hasPendingApproval
                     }
                     inputLocked={hasPendingApproval}
+                    contextUsageBreakdown={contextUsageBreakdown}
+                    contextUsageEnabled={tokenUsageEnabled}
+                    onContextUsageOpen={() => {
+                      void threadTokenUsage.refetch();
+                    }}
                     onContextChange={(context, options) => {
                       if (options?.automatic)
                         resolveThreadContext(threadId, context);

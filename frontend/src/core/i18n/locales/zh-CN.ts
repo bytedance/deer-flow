@@ -87,6 +87,7 @@ export const zhCN: Translations = {
     allStatuses: "全部状态",
     pending: "排队中",
     running: "运行中",
+    waitingForInput: "等待输入",
     success: "已完成",
     error: "失败",
     timeout: "超时",
@@ -915,7 +916,32 @@ export const zhCN: Translations = {
     demoChats: "演示对话",
     agents: "智能体",
     scheduledTasks: "定时任务",
-    agentsDisabledTooltip: "功能未启用",
+    featureDisabledTooltip: "功能未启用",
+    more: "更多",
+    customize: "自定义菜单栏",
+    customizeDescription:
+      "拖动条目调整顺序，或在一级菜单与「更多」之间移动条目。",
+    menuGroup: "一级菜单",
+    moreGroup: "更多",
+    dragToReorder: (name) => `调整 ${name} 的顺序`,
+    moveToMore: (name) => `将 ${name} 移到更多`,
+    moveToMenu: (name) => `将 ${name} 移到一级菜单`,
+    pinnedHint: "新对话固定在一级菜单顶部，无法移动。",
+    emptyMoreGroup: "拖动条目到这里，将其收进「更多」。",
+    dragInstructions:
+      "按空格键拿起条目，用方向键移动，再按空格键放下，或按 Esc 键取消。",
+    dragRoleDescription: "可排序条目",
+    dragAnnounceStart: (name) => `已拿起「${name}」。`,
+    dragAnnounceOver: (name, target) =>
+      target
+        ? `已将「${name}」移到「${target}」上。`
+        : `已将「${name}」移出菜单分组。`,
+    dragAnnounceEnd: (name, group) =>
+      group
+        ? `已将「${name}」放入「${group}」分组。`
+        : `已在菜单分组外松开「${name}」，顺序未改变。`,
+    dragAnnounceEndInPlace: (name) => `已将「${name}」放回原位。`,
+    dragAnnounceCancel: (name) => `已取消拖动「${name}」。`,
   },
 
   // 自定义智能体聊天中的知识库范围
@@ -2236,6 +2262,34 @@ export const zhCN: Translations = {
     label: "上下文",
     title: "上下文窗口",
     badgeAriaLabel: (percentage: string) => `上下文窗口已使用 ${percentage}%`,
+    breakdownTitle: "上下文构成",
+    ringAriaLabel: (percentage: string) =>
+      `上下文构成，已占用窗口 ${percentage}%`,
+    ringAriaLabelNoWindow: (tokens: string) =>
+      `上下文构成，已使用 ${tokens} tokens`,
+    ringAriaLabelEmpty: "上下文构成，暂无数据",
+    usedOfWindow: (used: string, total: string) => `已使用 ${used} / ${total}`,
+    usedOnly: (used: string) => `已使用 ${used} tokens`,
+    remaining: (remaining: string) => `剩余 ${remaining}`,
+    shareOfWindow: "占上下文窗口",
+    shareOfUsed: "占已使用",
+    empty: "暂无统计数据；发送一条消息后生成。",
+    categories: {
+      systemPrompt: "系统提示词",
+      tools: "工具",
+      skills: "技能",
+      memoryContext: "记忆与上下文",
+      conversation: "会话内容",
+    },
+    subcategories: {
+      builtinTools: "内置",
+      mcpTools: "MCP",
+      memory: "记忆",
+      taskState: "任务状态",
+      otherInjection: "系统附加信息",
+      conversationMessages: "对话消息",
+      toolResults: "工具结果",
+    },
   },
 
   // Shortcuts

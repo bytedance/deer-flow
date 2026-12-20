@@ -155,6 +155,20 @@ max_recursion_limit: 1000
 #                                      # (optional; omit → hits billed at miss price)
 
 models:
+  # Provider-availability fallbacks are opt-in per model. When the primary
+  # provider stays unavailable after the retry budget is exhausted (or its
+  # circuit breaker opens), the run continues on the first usable entry in
+  # declared order. Entries must name other models in this list, are re-checked
+  # against the caller's model:use authorization during agent assembly, and
+  # inherit the run's thinking setting. This is a failover policy, not a
+  # quality or cost ranking; sampling overrides declared on the primary are not
+  # applied to a fallback.
+  #
+  # - name: primary-model
+  #   use: langchain_openai:ChatOpenAI
+  #   model: gpt-4o
+  #   fallbacks: [backup-model]
+
   # Example: Volcengine (Doubao) model
   # - name: doubao-seed-1.8
   #   display_name: Doubao-Seed-1.8
@@ -1160,8 +1174,10 @@ tools:
   # - name: web_search
   #   group: web
   #   use: deerflow.community.youcom.tools:web_search_tool
-  #   max_results: 5                  # Clamped to 1-100 by You.com
-  #   # api_key: $YDC_API_KEY         # Omit to use the keyless free tier
+  #   max_results: 5                       # Clamped to 1-100 by You.com
+  #   # include_domains: [example.com]     # Optional local filter for web and news results
+  #   # exclude_domains: [ads.example.com] # Exclusion wins, including for subdomains
+  #   # api_key: $YDC_API_KEY              # Omit to use the keyless free tier
 
   # Web fetch tool (uses Browserless - headless Chrome, self-hosted or cloud)
   # Browserless renders pages with a real headless Chrome, ideal for JavaScript-heavy
@@ -1789,7 +1805,7 @@ projects:
 #
 # Detectors are loaded by class path via reflection (same pattern as
 # guardrails / models / tools). The built-in set covers OpenAI-compatible
-# content_filter, Anthropic refusal, and Gemini SAFETY/BLOCKLIST/
+# content_filter, Anthropic and Codex refusal, and Gemini SAFETY/BLOCKLIST/
 # PROHIBITED_CONTENT/SPII/RECITATION.
 
 safety_finish_reason:
@@ -1805,6 +1821,7 @@ safety_finish_reason:
   #     config:
   #       finish_reasons: ["content_filter", "sensitive", "risk_control"]
   #   - use: deerflow.agents.middlewares.safety_termination_detectors:AnthropicRefusalDetector
+  #   - use: deerflow.agents.middlewares.safety_termination_detectors:CodexRefusalDetector
   #   - use: deerflow.agents.middlewares.safety_termination_detectors:GeminiSafetyDetector
   #
   # Example — add a custom detector for an in-house provider:
@@ -1830,6 +1847,7 @@ uploads:
   # Automatic Office/PDF conversion runs on the backend host before sandbox
   # isolation applies. Keep this disabled unless uploads come from a fully
   # trusted source and you intentionally accept host-side parser risk.
+  # It also gates converters that extensions register for further formats.
   auto_convert_documents: false
   # Controls which PDF-to-Markdown converter is used whenever PDF conversion
   # runs. Automatic upload conversion is gated separately by

@@ -968,8 +968,8 @@ async def test_worker_grant_expiry_follows_the_database_clock(database, monkeypa
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("followup_before_settlement", [True, False])
-async def test_worker_clarification_is_an_input_turn_and_never_a_checkpoint_resume(database, followup_before_settlement):
+@pytest.mark.parametrize("followup", ["before_pause", "after_pause", "answer"])
+async def test_legacy_clarification_consumes_the_next_inbox_entry(database, followup):
     from deerflow.persistence.coordination.workers import RUN_KEY_PREFIX
     from deerflow.persistence.run import RunRepository
 
@@ -983,19 +983,24 @@ async def test_worker_clarification_is_an_input_turn_and_never_a_checkpoint_resu
     await runs.create_thread_operation_atomic("first", thread_id=assignment["thread_id"], user_id="alice", owner_worker_id="gateway", lease_expires_at=None, idempotency_key=RUN_KEY_PREFIX + first["id"])
     await runs.update_status("first", "success")
 
-    if followup_before_settlement:
+    if followup == "before_pause":
         await workers.append_input("alice", task_id, request_id="input:followup", content="Use the draft")
     assert await workers.settle("alice", task_id, first["id"], "first", "waiting_for_input", [], result_text="Which version?", pause_kind="clarification")
     view = await workers.view("alice", task_id)
     assert view["task"]["status"] == TaskStatus.RUNNING
-    if followup_before_settlement:
+    if followup == "before_pause":
         assert view["execution"]["status"] == "superseded"
     else:
         assert view["execution"]["pause_kind"] == "clarification" and view["waiting_for_input"]
         with pytest.raises(TaskConflict, match="no pending interrupt"):
             await workers.resume("alice", task_id, key="invalid", value="Use the draft")
-        await workers.append_clarification("alice", task_id, request_id="resume:reply", content="Use the draft", execution_id=first["id"])
-        with pytest.raises(TaskConflict, match="no pending clarification"):
+        if followup == "after_pause":
+            await workers.append_input("alice", task_id, request_id="input:followup", content="Use the draft")
+        else:
+            reply = dict(request_id="resume:reply", content="Use the draft", execution_id=first["id"])
+            receipt = await workers.append_clarification("alice", task_id, **reply)
+            assert await workers.append_clarification("alice", task_id, **reply) == receipt
+        with pytest.raises(TaskConflict, match="queued input"):
             await workers.append_clarification("alice", task_id, request_id="resume:other", content="Use the final", execution_id=first["id"])
 
     _, second, _ = await workers.prepare("alice", task_id)
