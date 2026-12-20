@@ -150,6 +150,14 @@ def is_terminal_run_status(status: RunStatus | str) -> bool:
     return run_status in TERMINAL_RUN_STATUSES
 
 
+# A2A ``TaskState`` values that end a task from the client's point of view.
+TERMINAL_TASK_STATES = frozenset({"completed", "failed", "canceled", "input-required", "rejected"})
+
+
+def is_terminal_task_state(state: Any) -> bool:
+    return isinstance(state, str) and state in TERMINAL_TASK_STATES
+
+
 def text_part(text: str) -> dict[str, Any]:
     return {"kind": "text", "text": text}
 

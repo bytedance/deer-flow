@@ -37,6 +37,7 @@ from app.gateway.a2a.protocol import (
     agent_card,
     artifact_update_event,
     is_terminal_run_status,
+    is_terminal_task_state,
     jsonrpc_error,
     jsonrpc_result,
     parse_history_length,
@@ -201,9 +202,13 @@ def _idempotency_key(request: Request, thread_id: str, message_id: str) -> str:
     return f"a2a-run:{digest}"
 
 
-def _resolve_thread_id(message: ParsedMessage) -> str:
+def _resolve_thread_id(request: Request, message: ParsedMessage) -> str:
     if message.context_id is None:
-        return str(uuid.uuid4())
+        # Derive the initial thread from the owner and message id so a retry of
+        # a first message that never learned its generated contextId lands on
+        # the same thread and run idempotency key instead of starting a new run.
+        owner_id = _run_owner_scope(request) or "anonymous"
+        return str(uuid.uuid5(uuid.NAMESPACE_URL, f"deerflow:a2a:context:{owner_id}\0{message.message_id}"))
     try:
         return validate_thread_id(message.context_id)
     except ValueError as exc:
@@ -269,7 +274,7 @@ async def _admit_run(
     *,
     stream_modes: list[str] | None,
 ) -> tuple[RunRecord, str]:
-    thread_id = _resolve_thread_id(params.message)
+    thread_id = _resolve_thread_id(request, params.message)
     body = _build_run_request(params, thread_id, stream_modes=stream_modes)
     started = await start_run_reporting_reuse(
         body,
@@ -474,8 +479,11 @@ async def _stream_task_events(
     history_length: int | None,
 ):
     """Yield A2A JSON-RPC SSE frames for one task."""
-    yield _sse(jsonrpc_result(request_id, await _task_response(request, record, user_text=user_text, history_length=history_length)))
-    if is_terminal_run_status(record.status):
+    initial_task = await _task_response(request, record, user_text=user_text, history_length=history_length)
+    yield _sse(jsonrpc_result(request_id, initial_task))
+    # Decide from the snapshot already sent: the shared RunRecord may finish
+    # while this generator is suspended at the yield above.
+    if is_terminal_task_state(initial_task.get("status", {}).get("state")):
         return
 
     yield _sse(jsonrpc_result(request_id, status_update_event(record, final=False, state="working")))
@@ -484,6 +492,7 @@ async def _stream_task_events(
     artifact_id = f"{record.run_id}-{_A2A_ARTIFACT_NAME}"
     buffers: dict[str, str] = {}
     emitted_lengths: dict[str, int] = {}
+    emitted_chunks: list[str] = []
     artifact_started = False
     final_record = record
 
@@ -517,6 +526,7 @@ async def _stream_task_events(
                     ),
                 )
             )
+            emitted_chunks.append(delta)
             artifact_started = True
     except asyncio.CancelledError:
         raise
@@ -531,7 +541,10 @@ async def _stream_task_events(
     terminal = is_terminal_run_status(final_record.status)
     final_text, status_message = await _resolve_task_content(request, final_record)
 
-    if not artifact_started and final_record.status == RunStatus.success and final_text:
+    # Reconcile whatever was streamed with the durable final answer: fall back
+    # when no chunks arrived, and replace the artifact when streamed text is
+    # partial or came from intermediate multi-message output.
+    if final_record.status == RunStatus.success and final_text != "".join(emitted_chunks):
         yield _sse(
             jsonrpc_result(
                 request_id,

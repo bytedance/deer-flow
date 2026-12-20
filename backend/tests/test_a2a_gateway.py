@@ -271,6 +271,45 @@ def test_message_send_accepts_legacy_part_type_and_generates_context_id(monkeypa
     assert response.json()["result"]["contextId"] == "generated-thread"
 
 
+def test_message_send_without_context_id_retries_land_on_same_generated_thread(monkeypatch) -> None:
+    record = _record()
+    app, _run_manager, _bridge = _make_app(records={RUN_ID: record})
+    captured: list[tuple[str, str]] = []
+
+    async def fake_start(body, thread_id, request, *, idempotency_key=None, **kwargs):
+        captured.append((thread_id, idempotency_key))
+        return RunStart(record, created=True, reused=False)
+
+    monkeypatch.setattr(service, "start_run_reporting_reuse", fake_start)
+
+    params = _send_params(context_id=None, message_id="first-msg")
+    with TestClient(app) as client:
+        first = client.post("/api/a2a", json=_rpc("message/send", params))
+        retry = client.post("/api/a2a", json=_rpc("message/send", params))
+        other = client.post("/api/a2a", json=_rpc("message/send", _send_params(context_id=None, message_id="other-msg")))
+
+    assert first.status_code == retry.status_code == other.status_code == 200
+    assert captured[0][0] == captured[1][0]
+    assert captured[0][1] == captured[1][1]
+    assert captured[0][0] != captured[2][0]
+    assert captured[0][0] != THREAD_ID
+
+
+def test_generated_context_id_is_scoped_to_owner_and_message() -> None:
+    owner = SimpleNamespace(state=SimpleNamespace(user=SimpleNamespace(id="user-1", system_role="user")))
+    other = SimpleNamespace(state=SimpleNamespace(user=SimpleNamespace(id="user-2", system_role="user")))
+    first = protocol.ParsedMessage(text="hi", message_id="msg-1", context_id=None, task_id=None, metadata={})
+    again = protocol.ParsedMessage(text="hi", message_id="msg-1", context_id=None, task_id=None, metadata={})
+    second = protocol.ParsedMessage(text="hi", message_id="msg-2", context_id=None, task_id=None, metadata={})
+
+    generated = service._resolve_thread_id(owner, first)
+    assert generated == service._resolve_thread_id(owner, again)
+    assert generated != service._resolve_thread_id(owner, second)
+    assert generated != service._resolve_thread_id(other, first)
+    explicit = protocol.ParsedMessage(text="hi", message_id="msg-1", context_id=THREAD_ID, task_id=None, metadata={})
+    assert service._resolve_thread_id(owner, explicit) == THREAD_ID
+
+
 def test_message_send_waits_for_active_run_and_returns_updated_task(monkeypatch) -> None:
     record = _record(status=RunStatus.running, last_ai_message=None, final_checkpoint_id=None, task=object())
     app, _run_manager, _bridge = _make_app(records={RUN_ID: record})
@@ -671,6 +710,118 @@ def test_message_stream_falls_back_to_full_artifact_when_no_chunks_arrive(monkey
     assert artifacts[0]["lastChunk"] is True
     assert results[-1]["status"]["state"] == "completed"
     assert results[-1]["final"] is True
+
+
+def test_message_stream_continues_when_run_finishes_after_initial_task_snapshot(monkeypatch) -> None:
+    record = _record(status=RunStatus.pending, last_ai_message=None, final_checkpoint_id=None)
+    app, _run_manager, bridge = _make_app(records={RUN_ID: record})
+
+    async def producer() -> None:
+        await asyncio.sleep(0.05)
+        await bridge.publish_end(RUN_ID)
+
+    original_task_response = service._task_response
+    first_snapshot = True
+
+    async def fake_task_response(request, current, **kwargs):
+        nonlocal first_snapshot
+        task = await original_task_response(request, current, **kwargs)
+        if first_snapshot:
+            first_snapshot = False
+            record.status = RunStatus.success
+            record.last_ai_message = "Finished while connecting."
+            asyncio.get_running_loop().create_task(producer())
+        return task
+
+    async def fake_start(body, thread_id, request, *, idempotency_key=None, **kwargs):
+        return RunStart(record, created=True, reused=False)
+
+    monkeypatch.setattr(service, "_task_response", fake_task_response)
+    monkeypatch.setattr(service, "start_run_reporting_reuse", fake_start)
+
+    with TestClient(app) as client:
+        response = client.post("/api/a2a", json=_rpc("message/stream", _send_params()))
+
+    assert response.status_code == 200, response.text
+    results = [event["result"] for event in _parse_sse(response.text)]
+    assert results[0]["kind"] == "task"
+    assert results[0]["status"]["state"] == "submitted"
+    artifacts = [result for result in results if result["kind"] == "artifact-update"]
+    assert len(artifacts) == 1
+    assert artifacts[0]["artifact"]["parts"][0]["text"] == "Finished while connecting."
+    assert artifacts[0]["lastChunk"] is True
+    assert results[-1]["kind"] == "status-update"
+    assert results[-1]["status"]["state"] == "completed"
+    assert results[-1]["final"] is True
+
+
+def test_message_stream_replaces_artifact_with_durable_answer_after_intermediate_messages(monkeypatch) -> None:
+    record = _record(status=RunStatus.pending, last_ai_message=None, final_checkpoint_id=None)
+    app, _run_manager, bridge = _make_app(records={RUN_ID: record})
+
+    async def producer() -> None:
+        await asyncio.sleep(0.05)
+        await bridge.publish(
+            RUN_ID,
+            "messages",
+            [{"type": "AIMessageChunk", "id": "m1", "content": "Looking up. "}, {"id": "m1"}],
+        )
+        await bridge.publish(
+            RUN_ID,
+            "messages",
+            [{"type": "AIMessageChunk", "id": "m2", "content": "Done."}, {"id": "m2"}],
+        )
+        record.status = RunStatus.success
+        record.last_ai_message = "Done."
+        await bridge.publish_end(RUN_ID)
+
+    async def fake_start(body, thread_id, request, *, idempotency_key=None, **kwargs):
+        asyncio.get_running_loop().create_task(producer())
+        return RunStart(record, created=True, reused=False)
+
+    monkeypatch.setattr(service, "start_run_reporting_reuse", fake_start)
+
+    with TestClient(app) as client:
+        response = client.post("/api/a2a", json=_rpc("message/stream", _send_params()))
+
+    results = [event["result"] for event in _parse_sse(response.text)]
+    artifacts = [result for result in results if result["kind"] == "artifact-update"]
+    assert [artifact["artifact"]["parts"][0]["text"] for artifact in artifacts] == ["Looking up. ", "Done.", "Done."]
+    assert [artifact["append"] for artifact in artifacts] == [False, True, False]
+    assert [artifact["lastChunk"] for artifact in artifacts] == [False, False, True]
+    assert results[-1]["status"]["state"] == "completed"
+
+
+def test_message_stream_replaces_partial_artifact_with_durable_answer(monkeypatch) -> None:
+    record = _record(status=RunStatus.pending, last_ai_message=None, final_checkpoint_id=None)
+    app, _run_manager, bridge = _make_app(records={RUN_ID: record})
+
+    async def producer() -> None:
+        await asyncio.sleep(0.05)
+        await bridge.publish(
+            RUN_ID,
+            "messages",
+            [{"type": "AIMessageChunk", "id": "m1", "content": "Hel"}, {"id": "m1"}],
+        )
+        record.status = RunStatus.success
+        record.last_ai_message = "Hello"
+        await bridge.publish_end(RUN_ID)
+
+    async def fake_start(body, thread_id, request, *, idempotency_key=None, **kwargs):
+        asyncio.get_running_loop().create_task(producer())
+        return RunStart(record, created=True, reused=False)
+
+    monkeypatch.setattr(service, "start_run_reporting_reuse", fake_start)
+
+    with TestClient(app) as client:
+        response = client.post("/api/a2a", json=_rpc("message/stream", _send_params()))
+
+    results = [event["result"] for event in _parse_sse(response.text)]
+    artifacts = [result for result in results if result["kind"] == "artifact-update"]
+    assert [artifact["artifact"]["parts"][0]["text"] for artifact in artifacts] == ["Hel", "Hello"]
+    assert [artifact["append"] for artifact in artifacts] == [False, False]
+    assert [artifact["lastChunk"] for artifact in artifacts] == [False, True]
+    assert results[-1]["status"]["state"] == "completed"
 
 
 def test_tasks_resubscribe_streams_existing_active_task(monkeypatch) -> None:

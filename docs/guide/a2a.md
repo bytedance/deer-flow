@@ -79,7 +79,9 @@ CSRF token as with other Gateway `POST` routes.
 
 A message must contain one or more `text` parts. `contextId` selects the thread
 to run on; omit it to start a new thread (the response task's `contextId` carries
-the generated thread id). `messageId` is required and is used as a run
+the generated thread id). The generated thread id is derived from the owner and
+`messageId`, so retrying a first message before the client knows its context
+still lands on the same thread. `messageId` is required and is used as a run
 idempotency key scoped to the owner and thread, so retrying the same message does
 not start a second run.
 
