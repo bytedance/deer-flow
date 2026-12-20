@@ -427,6 +427,29 @@ class SubagentBatchRepository:
                 values.append(value)
             return values
 
+    async def list_export_page(
+        self,
+        batch_id: str,
+        *,
+        user_id: str,
+        thread_id: str,
+        after_position: int | None,
+        limit: int,
+    ) -> list[dict[str, Any]]:
+        """Recheck ownership on each page without holding a connection while streaming."""
+        stmt = (
+            select(SubagentBatchItemRow)
+            .join(SubagentBatchRow)
+            .where(SubagentBatchItemRow.batch_id == batch_id, SubagentBatchRow.user_id == user_id, SubagentBatchRow.thread_id == thread_id)
+            .options(defer(SubagentBatchItemRow.prompt, raiseload=True))
+            .order_by(SubagentBatchItemRow.position)
+            .limit(limit)
+        )
+        if after_position is not None:
+            stmt = stmt.where(SubagentBatchItemRow.position > after_position)
+        async with self._sf() as session:
+            return [self._item_dict(row, include_result=True) for row in (await session.scalars(stmt))]
+
     async def list_item_token_usage(
         self,
         *,
