@@ -1805,7 +1805,7 @@ projects:
 #
 # Detectors are loaded by class path via reflection (same pattern as
 # guardrails / models / tools). The built-in set covers OpenAI-compatible
-# content_filter, Anthropic refusal, and Gemini SAFETY/BLOCKLIST/
+# content_filter, Anthropic and Codex refusal, and Gemini SAFETY/BLOCKLIST/
 # PROHIBITED_CONTENT/SPII/RECITATION.
 
 safety_finish_reason:
@@ -1821,6 +1821,7 @@ safety_finish_reason:
   #     config:
   #       finish_reasons: ["content_filter", "sensitive", "risk_control"]
   #   - use: deerflow.agents.middlewares.safety_termination_detectors:AnthropicRefusalDetector
+  #   - use: deerflow.agents.middlewares.safety_termination_detectors:CodexRefusalDetector
   #   - use: deerflow.agents.middlewares.safety_termination_detectors:GeminiSafetyDetector
   #
   # Example — add a custom detector for an in-house provider:

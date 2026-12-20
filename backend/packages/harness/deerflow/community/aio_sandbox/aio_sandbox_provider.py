@@ -33,14 +33,6 @@ except ImportError:  # pragma: no cover - Windows fallback
     fcntl = None  # type: ignore[assignment]
     import msvcrt
 
-from deerflow.community.warm_pool_lifecycle import (
-    DEFAULT_IDLE_TIMEOUT,
-    DEFAULT_REPLICAS,
-    WarmPoolLifecycleMixin,
-)
-from deerflow.community.warm_pool_lifecycle import (
-    IDLE_CHECK_INTERVAL as _SHARED_IDLE_CHECK_INTERVAL,
-)
 from deerflow.config import get_app_config
 from deerflow.config.paths import VIRTUAL_PATH_PREFIX, SkillSandboxScope, get_paths, join_host_path, sandbox_data_thread_id
 from deerflow.constants import DEFAULT_SKILLS_CONTAINER_PATH
@@ -59,16 +51,7 @@ from deerflow.sandbox.acquire_serialization import AcquireSerializer
 from deerflow.sandbox.exceptions import SandboxCapacityExceededError, SandboxRecoveryDeferredError, SandboxRuntimeError
 from deerflow.sandbox.identity import derive_sandbox_scope_token
 from deerflow.sandbox.lease import discard_sandbox_lease_manager, get_sandbox_lease_manager, run_sync_lifecycle_operation
-from deerflow.sandbox.recovery import SandboxFailureEvidence, SandboxInstanceRef, SandboxRecoveryDrainRequired
-from deerflow.sandbox.sandbox import Sandbox
-from deerflow.sandbox.sandbox_provider import SandboxProvider, host_owns_sandbox_shutdown
-from deerflow.skills.types import SkillCategory
-from deerflow.utils.file_io import await_drained
-
-from .aio_sandbox import AioSandbox
-from .backend import SANDBOX_LOCAL_PROVIDER_READY_TIMEOUT, SandboxBackend, SandboxCreationError, wait_for_sandbox_ready, wait_for_sandbox_ready_async
-from .local_backend import LocalContainerBackend
-from .ownership import (
+from deerflow.sandbox.ownership import (
     OwnershipBackendError,
     RenewOutcome,
     SandboxOwnershipStore,
@@ -77,6 +60,23 @@ from .ownership import (
     make_sandbox_ownership_store,
     resolve_ownership_config,
 )
+from deerflow.sandbox.recovery import SandboxFailureEvidence, SandboxInstanceRef, SandboxRecoveryDrainRequired
+from deerflow.sandbox.sandbox import Sandbox
+from deerflow.sandbox.sandbox_provider import SandboxProvider, host_owns_sandbox_shutdown
+from deerflow.sandbox.warm_pool import (
+    DEFAULT_IDLE_TIMEOUT,
+    DEFAULT_REPLICAS,
+    WarmPoolLifecycleMixin,
+)
+from deerflow.sandbox.warm_pool import (
+    IDLE_CHECK_INTERVAL as _SHARED_IDLE_CHECK_INTERVAL,
+)
+from deerflow.skills.types import SkillCategory
+from deerflow.utils.file_io import await_drained
+
+from .aio_sandbox import AioSandbox
+from .backend import SANDBOX_LOCAL_PROVIDER_READY_TIMEOUT, SandboxBackend, SandboxCreationError, wait_for_sandbox_ready, wait_for_sandbox_ready_async
+from .local_backend import LocalContainerBackend
 from .quarantine import DockerTeardownTarget, SandboxQuarantine
 from .remote_backend import RemoteSandboxBackend, _normalize_skills_container_path
 from .sandbox_info import PendingRecovery, SandboxInfo

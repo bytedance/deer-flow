@@ -107,6 +107,10 @@ and subagent tool restrictions on the final instances before creating the graph.
 
 Web chats accept direct model choices such as “ask MODEL to handle this”, “use MODEL for this turn”, and “from now on use MODEL”; Chinese equivalents are supported too. A child choice leaves the main model unchanged, a one-turn choice leaves defaults unchanged, and a conversation choice uses the existing browser-local thread override without changing account preferences. Choices resolve against available configurations and optional `models[].aliases`; ambiguous names or scopes show a selection card before execution, while delegation still requires enabled subagents (Ultra mode).
 
+If you use Steer while sub-agents are running, the original task cards keep showing progress while the run is active, including after reconnecting. The cards stay above your Steer message, even when tasks finish out of order. If a result cannot yet be matched to a task, its title stays visible. **Loading...** appears beside the title only while the chat fetches earlier messages. The cards keep the final status and any reported token usage when you reopen the chat.
+
+Each dispatch keeps its own card even when the model reuses a tool call ID. When multiple dispatches in the loaded chat share that ID, the cards omit live updates that cannot be attributed to one dispatch. Expanding a card can still recover steps from a distinct run. If you expand the card while the task is running, it refreshes those steps when the task ends or when you next expand it. If the ID repeats within the same run, the cards omit the shared step history.
+
 When a sub-agent ends with `return_direct=True` tools, including tools contributed by extension middleware, their outputs are returned in tool-call order. A failed tool marks the task as failed while preserving the batch outputs.
 
 After its stream closes, a cancelled sub-agent keeps its execution slot until
@@ -179,6 +183,24 @@ a different known model clears defaults that the new model cannot support.
 Saving a model switch waits until the selected model is available; unrelated
 edits remain saveable without the catalog. Incompatible saved reasoning values
 are shown explicitly so they can be replaced with Inherit or a supported value.
+
+Regular and custom Agent chats first use the model you chose for the
+conversation if it is still available. Next they try your saved account model
+(or your saved browser choice when authentication is disabled). If neither
+is available, a regular chat uses the first available model. A custom Agent
+chat waits for the Agent's configuration and uses its model if available,
+then falls back to the first available model. Automatic choices do not change
+your saved preference or carry over when you switch chats.
+
+In a custom Agent chat, the composer waits for the model catalog before
+starting a run. If the catalog is empty or fails to load, the composer keeps
+your draft and waits for a model before sending a message or starting a new
+goal. In an existing chat you can still use `/goal`, `/goal clear` and
+`/context compact` without attachments.
+
+If a model requires or does not support thinking, the composer adapts the
+mode for that model. Returning to a compatible model restores your preferred
+mode, including when you switch chats from the sidebar.
 
 In web chats, an Agent's thinking and effort settings take precedence over the
 mode preset. A dispatch-only Agent can turn thinking off and still delegate in

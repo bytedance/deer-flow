@@ -322,9 +322,10 @@ def test_checkpointed_approval_survives_gateway_restart(isolated_app):
             assert initial.status_code == 200, initial.text
             run_id = initial.json()["run_id"]
             request_id = _approval_request_id(client, tid, "call_hitl_1")
-            # The checkpoint exposes the approval before the worker commits its pause.
+            # The checkpoint can expose the approval before the worker persists the pause.
+            paused = _wait_run_status(client, tid, run_id, "waiting_for_input")
+            assert paused["status"] == "waiting_for_input", paused
             assert client.get(f"/api/threads/{tid}/runs/{run_id}/join").status_code == 200
-            assert client.get(f"/api/threads/{tid}/runs/{run_id}").json()["status"] == "waiting_for_input"
             cookies = dict(client.cookies)
         with TestClient(isolated_app) as restarted:
             restarted.cookies.update(cookies)
