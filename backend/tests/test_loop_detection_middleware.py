@@ -144,9 +144,13 @@ class TestCycleDetection:
         assert key((a, b, c)) == key((b, c, a)) == key((c, a, b))
         assert key((a, b, c)) != key((a, c, b))
 
-    def test_default_budgets_match_tool_frequency_defaults(self):
+    def test_default_cycle_hard_stop_is_disabled(self):
         mw = LoopDetectionMiddleware()
-        assert (mw.cycle_warn_calls, mw.cycle_hard_calls) == (mw.tool_freq_warn, mw.tool_freq_hard_limit)
+        assert mw.cycle_warn_calls == mw.tool_freq_warn
+        assert mw.cycle_hard_calls is None
+        assert mw.release_policy_parameters()["cycle_hard_calls"] is None
+        # The name history is sized from the warning budget when the stop is off.
+        assert mw._cycle_window == max(mw.cycle_warn_calls + mw.cycle_max_len, 2 * mw.cycle_max_len)
 
     @pytest.mark.parametrize("budgets", [{}, {"cycle_warn_calls": 6, "cycle_hard_calls": 8}], ids=["default", "small"])
     def test_single_parallel_batch_does_not_trigger_cycle(self, budgets):
@@ -179,7 +183,7 @@ class TestCycleDetection:
                 assert decision is None
 
     def test_permuted_parallel_batch_order_does_not_trigger_cycle(self):
-        mw = LoopDetectionMiddleware()
+        mw = LoopDetectionMiddleware(cycle_hard_calls=50)
         runtime = _make_runtime()
         batches = (("get_record", "get_label"), ("get_label", "get_record"))
         for i in range(mw.cycle_hard_calls + 10):
@@ -245,10 +249,10 @@ class TestCycleDetection:
             else:
                 assert decision is None
 
-    def test_default_budget_stops_an_unbounded_two_tool_loop(self):
-        # Alternating two tools keeps each under Layer 2's per-tool count, so
-        # without Layer 3 this loop would never stop.
-        mw = LoopDetectionMiddleware()
+    def test_explicit_cycle_hard_calls_still_hard_stops(self):
+        # Alternating two tools keeps each under Layer 2's per-tool count.
+        # The cycle hard stop is opt-in and still fires at the configured budget.
+        mw = LoopDetectionMiddleware(cycle_hard_calls=50)
         runtime = _make_runtime()
         result = None
         for i, name in enumerate(["web_search", "web_fetch"] * 25):
@@ -257,6 +261,35 @@ class TestCycleDetection:
                 break
         assert i == 49
         assert _HARD_STOP_MSG in result["messages"][0].content
+
+    def test_alternating_research_topics_warn_once_and_never_hard_stop(self):
+        """60 new-argument search/fetch responses warn once and never hard-stop by default."""
+        mw = LoopDetectionMiddleware()
+        runtime = _make_runtime()
+        decisions: list = []
+        track = mw._track_and_check
+
+        def track_and_check(state, runtime):
+            decision = track(state, runtime)
+            decisions.append(decision)
+            return decision
+
+        mw._track_and_check = track_and_check
+        for topic in range(30):
+            search = {"name": "web_search", "id": f"call_web_search_{topic}", "args": {"query": f"topic {topic}"}}
+            fetch = {"name": "web_fetch", "id": f"call_web_fetch_{topic}", "args": {"url": f"https://example.com/{topic}"}}
+            for call in (search, fetch):
+                assert mw._apply(_make_state(tool_calls=[call]), runtime) is None
+
+        assert len(decisions) == 60
+        assert all(decision is None or decision.action != "hard_stop" for decision in decisions)
+        warnings = [decision for decision in decisions if decision is not None]
+        assert len(warnings) == 1
+        assert warnings[0].action == "warn"
+        assert warnings[0].detection_layer == "tool_cycle"
+        queued = mw._pending_warnings[_pending_key()]
+        assert len(queued) == 1
+        assert "web_search→web_fetch" in queued[0]
 
     def test_short_edit_test_loop_is_not_stopped_by_default(self):
         mw = LoopDetectionMiddleware()
@@ -2073,6 +2106,13 @@ class TestFromConfig:
         assert mw.cycle_max_len == 6
         assert mw.cycle_warn_calls == 100
         assert mw.cycle_hard_calls == 200
+
+    def test_from_config_passes_disabled_cycle_hard_stop(self):
+        config = self._config()
+        assert config.cycle_hard_calls is None
+        mw = LoopDetectionMiddleware.from_config(config)
+        assert mw.cycle_hard_calls is None
+        assert mw.release_policy_parameters()["cycle_hard_calls"] is None
 
     def test_overrides_converted_to_tuples(self):
         config = self._config(tool_freq_overrides={"bash": {"warn": 50, "hard_limit": 100}})

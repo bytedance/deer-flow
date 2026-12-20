@@ -1554,7 +1554,8 @@ loop_detection:
   cycle_min_len: 2
   cycle_max_len: 4
   cycle_warn_calls: 30
-  cycle_hard_calls: 50
+  # The cycle stop is off by default; the layer only warns.
+  cycle_hard_calls: null
 
 # ============================================================================
 # PII Redaction Middleware Configuration (issue #3190)

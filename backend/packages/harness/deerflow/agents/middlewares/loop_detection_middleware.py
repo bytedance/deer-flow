@@ -38,6 +38,10 @@ warn or hard-limit threshold records an INFO event and never changes model
 messages or control flow. This keeps the metric useful for cost and workload
 analysis without treating legitimate batch work as a loop.
 
+The tool-cycle hard stop is opt-in. When ``cycle_hard_calls`` is unset, a
+repeating cycle queues one warning at ``cycle_warn_calls`` and does not
+strip tool calls.
+
 Queued warnings are intentionally transient. If a run ends before the
 next model request drains a queued warning, ``after_agent`` drops it
 instead of carrying it into a later invocation for the same thread. The
@@ -112,9 +116,10 @@ _DEFAULT_TOOL_FREQ_WARN = 30  # record a metric after 30 calls to one tool type
 _DEFAULT_TOOL_FREQ_HARD_LIMIT = 50  # record a second metric after 50 calls
 _DEFAULT_CYCLE_MIN_LEN = 2
 _DEFAULT_CYCLE_MAX_LEN = 4
-# A repeating cycle gets the same call budget as the per-tool frequency metric.
+# A repeating cycle warns on the same call budget as the per-tool frequency metric.
+# The cycle hard stop is off unless a caller sets ``cycle_hard_calls``.
 _DEFAULT_CYCLE_WARN_CALLS = _DEFAULT_TOOL_FREQ_WARN
-_DEFAULT_CYCLE_HARD_CALLS = _DEFAULT_TOOL_FREQ_HARD_LIMIT
+_DEFAULT_CYCLE_HARD_CALLS = None
 _MAX_PENDING_WARNINGS_PER_RUN = 4
 # Stands in for ``read_file``'s omitted ``end_line`` in a call key: the read
 # runs to the last line, which is not the same window as any numbered bound.
@@ -435,7 +440,8 @@ class LoopDetectionMiddleware(AgentMiddleware[AgentState]):
         cycle_warn_calls: Minimum number of consecutive tool-requesting model
             responses in a repeating cycle before injecting a warning. Default: 30.
         cycle_hard_calls: Minimum number of consecutive tool-requesting model
-            responses in a repeating cycle before forcing a stop. Default: 50.
+            responses in a repeating cycle before forcing a stop. ``None``
+            disables the hard stop so the layer only warns. Default: ``None``.
     """
 
     def __init__(
@@ -450,7 +456,7 @@ class LoopDetectionMiddleware(AgentMiddleware[AgentState]):
         cycle_min_len: int = _DEFAULT_CYCLE_MIN_LEN,
         cycle_max_len: int = _DEFAULT_CYCLE_MAX_LEN,
         cycle_warn_calls: int = _DEFAULT_CYCLE_WARN_CALLS,
-        cycle_hard_calls: int = _DEFAULT_CYCLE_HARD_CALLS,
+        cycle_hard_calls: int | None = _DEFAULT_CYCLE_HARD_CALLS,
     ):
         super().__init__()
         self.warn_threshold = warn_threshold
@@ -467,7 +473,12 @@ class LoopDetectionMiddleware(AgentMiddleware[AgentState]):
         self.cycle_hard_calls = cycle_hard_calls
         # Layer 3 only inspects the tail, so the name history needs to hold the
         # longest run it compares (whole cycles, rounded up) and no more.
-        self._cycle_window = max(max(self.cycle_warn_calls, self.cycle_hard_calls) + self.cycle_max_len, 2 * self.cycle_max_len)
+        # With the hard stop disabled, size that window from the warning budget.
+        if self.cycle_hard_calls is None:
+            cycle_budget = self.cycle_warn_calls
+        else:
+            cycle_budget = max(self.cycle_warn_calls, self.cycle_hard_calls)
+        self._cycle_window = max(cycle_budget + self.cycle_max_len, 2 * self.cycle_max_len)
         # Layer 2's windowed frequency metrics must be able to reach their
         # configured thresholds. Do not reuse Layer 1's ``window_size`` when it
         # is smaller than a frequency threshold; the metric would otherwise be
@@ -891,29 +902,31 @@ class LoopDetectionMiddleware(AgentMiddleware[AgentState]):
                         reported_metrics.add(metric_key)
 
             # --- Layer 3: short repeating cycles across model responses ---
+            # An unset cycle_hard_calls never hard-stops; the layer only warns once.
             batch_history = self._cycle_name_history[scope_key]
             batch_history.append(tuple(sorted(str(tc.get("name")) for tc in tool_calls if tc.get("name"))))
             recent_batches = list(batch_history)
-            hard_cycle = self._detect_cycle(recent_batches, self.cycle_min_len, self.cycle_max_len, self.cycle_hard_calls)
-            if hard_cycle:
-                cycle, count = hard_cycle
-                logger.error(
-                    "Tool-name cycle hard limit reached — forcing stop",
-                    extra={
-                        "thread_id": thread_id,
-                        "run_id": run_id,
-                        "cycle": self._format_cycle(cycle),
-                        "count": count,
-                    },
-                )
-                return _LoopDecision(
-                    message=_HARD_STOP_MSG,
-                    action="hard_stop",
-                    detection_layer="tool_cycle",
-                    tool_names=tuple(name for batch in cycle for name in batch),
-                    count=count,
-                    threshold=self.cycle_hard_calls,
-                )
+            if self.cycle_hard_calls is not None:
+                hard_cycle = self._detect_cycle(recent_batches, self.cycle_min_len, self.cycle_max_len, self.cycle_hard_calls)
+                if hard_cycle:
+                    cycle, count = hard_cycle
+                    logger.error(
+                        "Tool-name cycle hard limit reached — forcing stop",
+                        extra={
+                            "thread_id": thread_id,
+                            "run_id": run_id,
+                            "cycle": self._format_cycle(cycle),
+                            "count": count,
+                        },
+                    )
+                    return _LoopDecision(
+                        message=_HARD_STOP_MSG,
+                        action="hard_stop",
+                        detection_layer="tool_cycle",
+                        tool_names=tuple(name for batch in cycle for name in batch),
+                        count=count,
+                        threshold=self.cycle_hard_calls,
+                    )
             warn_cycle = self._detect_cycle(recent_batches, self.cycle_min_len, self.cycle_max_len, self.cycle_warn_calls)
             if warn_cycle is None:
                 # The tail no longer repeats a cycle; let a later one warn again.

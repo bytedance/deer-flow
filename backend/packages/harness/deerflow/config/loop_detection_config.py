@@ -84,10 +84,10 @@ class LoopDetectionConfig(BaseModel):
         ge=1,
         description="Minimum number of consecutive tool-requesting model responses in a repeating cycle before warning",
     )
-    cycle_hard_calls: int = Field(
-        default=50,
+    cycle_hard_calls: int | None = Field(
+        default=None,
         ge=1,
-        description="Minimum number of consecutive tool-requesting model responses in a repeating cycle before forcing a stop",
+        description="Minimum number of consecutive tool-requesting model responses in a repeating cycle before forcing a stop. None disables the cycle hard stop; the layer only warns.",
     )
 
     @field_validator(
@@ -116,6 +116,6 @@ class LoopDetectionConfig(BaseModel):
             raise ValueError("tool_freq_hard_limit must be greater than or equal to tool_freq_warn")
         if self.cycle_max_len < self.cycle_min_len:
             raise ValueError("cycle_max_len must be greater than or equal to cycle_min_len")
-        if self.cycle_hard_calls < self.cycle_warn_calls:
+        if self.cycle_hard_calls is not None and self.cycle_hard_calls < self.cycle_warn_calls:
             raise ValueError("cycle_hard_calls must be greater than or equal to cycle_warn_calls")
         return self

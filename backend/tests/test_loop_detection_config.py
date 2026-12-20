@@ -19,7 +19,7 @@ class TestLoopDetectionConfig:
         assert config.cycle_min_len == 2
         assert config.cycle_max_len == 4
         assert config.cycle_warn_calls == 30
-        assert config.cycle_hard_calls == 50
+        assert config.cycle_hard_calls is None
 
     def test_accepts_custom_values(self):
         config = LoopDetectionConfig(
@@ -123,6 +123,14 @@ class TestLoopDetectionConfig:
     def test_rejects_cycle_max_len_below_min_len(self):
         with pytest.raises(ValueError, match="cycle_max_len must be greater than or equal to cycle_min_len"):
             LoopDetectionConfig(cycle_min_len=4, cycle_max_len=3)
+
+    def test_cycle_hard_calls_defaults_to_none(self):
+        assert LoopDetectionConfig().cycle_hard_calls is None
+
+    def test_accepts_null_cycle_hard_calls(self):
+        config = LoopDetectionConfig.model_validate({"cycle_warn_calls": 100, "cycle_hard_calls": None})
+        assert config.cycle_warn_calls == 100
+        assert config.cycle_hard_calls is None
 
     def test_rejects_cycle_hard_calls_below_warn_calls(self):
         with pytest.raises(ValueError, match="cycle_hard_calls must be greater than or equal to cycle_warn_calls"):
