@@ -83,8 +83,9 @@ The `.xlsx` reader continues to use the spatial extension. Legacy workbooks that
 cannot be opened are reported and skipped while other input files continue;
 analysis fails if no tables can be loaded.
 
-The data-analysis console preview displays carriage returns and line feeds in
-column names and values as `\r` and `\n` so each result row fits on one line.
+The data-analysis console displays carriage returns and line feeds as `\r`
+and `\n` in table and column names, sample rows (`inspect`), query results
+(`query`), and top values (`summary`). Literal `\r` and `\n` text looks the same.
 Export to CSV or JSON to preserve the original line breaks.
 
 Administrators can see **Could not load** warnings in Capability Center > Skills
