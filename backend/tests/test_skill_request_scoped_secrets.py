@@ -651,6 +651,72 @@ class TestEnvPolicy:
     @pytest.mark.parametrize(
         "value",
         [
+            # A separator the clients repair to ``://``. uv, npm and the
+            # urllib-based clients accept a single slash, extra slashes, a
+            # backslash, no separator at all, or one broken by whitespace, and
+            # still send the userinfo as ``http://user:pw@host``.
+            "http:/user:pw@pypi.example/simple",
+            "http:///user:pw@pypi.example/simple",
+            "http:user:pw@pypi.example/simple",
+            "http:\\user:pw@pypi.example/simple",
+            "https:/user:pw@proxy.example:3128",
+            "socks5:/user:pw@proxy.example:1080",
+        ],
+    )
+    def test_mangled_scheme_separator_still_flags_the_password(self, value):
+        """A repaired separator must not hide the password.
+
+        ``http:/user:pw@host`` passes a scan that only looks for ``://``, but the
+        client rewrites the separator and sends the userinfo anyway.
+        """
+        from deerflow.sandbox.env_policy import is_blocked_env_value
+
+        assert is_blocked_env_value(value) is True
+        assert is_blocked_env_value(value, name="HTTPS_PROXY") is True
+
+    @pytest.mark.parametrize("name", ["PIP_INDEX_URL", "HTTPS_PROXY", "SOME_SERVICE_ENDPOINT"])
+    def test_mangled_scheme_separator_does_not_reach_the_subprocess_env(self, monkeypatch, name):
+        from deerflow.sandbox.env_policy import build_sandbox_env
+
+        monkeypatch.setenv(name, "http:/user:mangled-pw@pypi.example/simple")
+        assert name.upper() not in {key.upper() for key in build_sandbox_env()}
+
+    @pytest.mark.parametrize(
+        "value",
+        [
+            # Folding the separator must not block a value that carries no
+            # userinfo, a non-HTTP scheme, or a Windows path.
+            "http:/proxy.example:3128",
+            "http:proxy.example:3128",
+            "socks5:/proxy.example:1080",
+            "mailto:dev@example.com",
+            "com.example:lib:1.0@aar",
+            "C:\\proj\\node_modules\\@types",
+        ],
+    )
+    def test_mangled_scheme_separator_keeps_harmless_values(self, value):
+        """Folding the separator must not block a value with no password.
+
+        Checked under the default name: in a proxy variable these shapes are
+        blocked already, independent of the separator (see the proxied case below).
+        """
+        from deerflow.sandbox.env_policy import is_blocked_env_value
+
+        assert is_blocked_env_value(value) is False
+
+    @pytest.mark.parametrize(
+        "value",
+        ["http:/user:pw@pypi.example/simple", "https:\\user:pw@pypi.example/simple"],
+    )
+    def test_mangled_separator_proxy_value_is_blocked(self, value):
+        """The proxy path needs no separate rule: the folded value is scanned above."""
+        from deerflow.sandbox.env_policy import is_blocked_env_value
+
+        assert is_blocked_env_value(value, name="HTTPS_PROXY") is True
+
+    @pytest.mark.parametrize(
+        "value",
+        [
             "http://proxy.example:3128",
             "https://pypi.org/simple",
             "ssh://git@github.com/org/repo.git",  # username only: not a secret

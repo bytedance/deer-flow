@@ -118,6 +118,20 @@ _SCHEME_PREFIX_RE = re.compile(r"[A-Za-z][A-Za-z0-9+.-]*://")
 # is followed by a slash (``--index-url=http:`` counts).
 _STDLIB_PROXY_SCHEME_RE = re.compile(r"[^/:]+:(?=/)")
 
+# The separator after an HTTP or SOCKS scheme as clients repair it. uv, npm and
+# the common HTTP clients accept ``http:/host``, ``http:///host``, ``http:\\host``,
+# ``http:host`` and a separator broken by whitespace, and send them as
+# ``http://host``. Folding these to ``://`` before the scans below lets a
+# password behind a mangled separator be seen. Other schemes keep their text:
+# ``mailto:dev@example.com`` and ``group:artifact:1.0@jar`` are not URLs that
+# anything sends credentials to.
+_MANGLED_SEPARATOR_RE = re.compile(r"(?i)(?<![A-Za-z0-9+.-])(https?|socks[45]?h?):[/\\\s]*")
+
+
+def _fold_separators(value: str) -> str:
+    """Rewrite every HTTP or SOCKS scheme separator in ``value`` as ``://``."""
+    return _MANGLED_SEPARATOR_RE.sub(r"\1://", value)
+
 
 def _carries_password(url: str) -> bool:
     """True when ``url`` parses with a password slot in its userinfo.
@@ -205,6 +219,7 @@ def is_blocked_env_value(value: str, *, name: str = "") -> bool:
     """
     if "@" not in value:
         return False
+    value = _fold_separators(value)
     if any(_carries_password(url) for url in _authorities(value)):
         return True
     upper = name.upper()
