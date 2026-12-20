@@ -290,10 +290,17 @@ class ArchivePackageReader:
                     snapshot["truncated"] = True
                     snapshot["reader_errors"].append({"code": "too_many_files", "path": None, "message": "Archive member count exceeds the review limit"})
                     members = members[: self.limits.max_files]
+                root = _archive_skill_root(zf.infolist())
                 for info in members:
                     rel_path = self._normalize_archive_name(info.filename, snapshot)
                     if rel_path is None:
                         continue
+                    if root is not None:
+                        if not rel_path.startswith(f"{root}/"):
+                            # A top-level dotfile or __MACOSX entry beside the
+                            # skill folder; the installer does not install it.
+                            continue
+                        rel_path = rel_path[len(root) + 1 :]
 
                     declared_size = max(info.file_size, 0)
                     if declared_size > self.limits.max_file_bytes:
@@ -344,6 +351,28 @@ class ArchivePackageReader:
         except ValueError as exc:
             snapshot["reader_errors"].append({"code": "invalid_archive_path", "path": filename, "message": str(exc)})
             return None
+
+
+def _archive_skill_root(infos: list[zipfile.ZipInfo]) -> str | None:
+    """Return the lone top-level folder that holds the skill, if there is one.
+
+    Exported ``.skill`` files and skill-creator's ``package_skill.py`` wrap the
+    package in a ``<skill-name>/`` folder, and the installer
+    (``resolve_skill_dir_from_archive``) unwraps it, ignoring top-level
+    dotfiles and ``__MACOSX``. Review reads the same layout the installer
+    installs, so ``<skill-name>/SKILL.md`` is the root ``SKILL.md``.
+    """
+    top_level: set[str] = set()
+    for info in infos:
+        parts = PurePosixPath(info.filename.replace("\\", "/")).parts
+        if not parts or parts[0].startswith(".") or parts[0] == "__MACOSX":
+            continue
+        if len(parts) == 1 and not info.is_dir():
+            return None
+        top_level.add(parts[0])
+    if len(top_level) == 1:
+        return top_level.pop()
+    return None
 
 
 def _zip_member_is_symlink(info: zipfile.ZipInfo) -> bool:
