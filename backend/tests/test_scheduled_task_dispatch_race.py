@@ -21,6 +21,7 @@ import asyncio
 from datetime import UTC, datetime
 
 import pytest
+from sqlalchemy import update
 
 from app.scheduler.service import ScheduledTaskService
 from deerflow.config.database_config import DatabaseConfig
@@ -28,6 +29,7 @@ from deerflow.persistence.engine import close_engine, get_session_factory, init_
 from deerflow.persistence.scheduled_task_runs import ActiveScheduledRunConflict, ScheduledTaskRunRepository
 from deerflow.persistence.scheduled_task_runs.model import ScheduledTaskRunRow
 from deerflow.persistence.scheduled_tasks import ScheduledTaskRepository
+from deerflow.persistence.scheduled_tasks.model import ScheduledTaskRow
 
 pytestmark = pytest.mark.asyncio
 
@@ -375,4 +377,346 @@ async def test_update_status_lease_guard_does_not_read_a_stale_snapshot(tmp_path
         assert row["status"] == "launching", "the re-claim must survive the late write"
         assert row["lease_owner"] == "scheduler-B"
     finally:
+        await close_engine()
+
+
+def _make_shutdown_service(task_repo, run_repo, launched: list[dict], *, launch_fn=None) -> ScheduledTaskService:
+    async def default_launch(**kwargs):
+        launched.append(kwargs)
+        return {"run_id": f"run-a-{len(launched)}", "thread_id": kwargs["thread_id"]}
+
+    return ScheduledTaskService(
+        task_repo=task_repo,
+        task_run_repo=run_repo,
+        launch_run=launch_fn or default_launch,
+        poll_interval_seconds=60,
+        lease_seconds=300,
+        max_concurrent_runs=10,
+        own_stop_available=False,
+    )
+
+
+async def test_stop_after_claim_due_tasks_skips_dispatch_and_releases_leases_for_peer(tmp_path, monkeypatch):
+    await init_engine_from_config(DatabaseConfig(backend="sqlite", sqlite_dir=str(tmp_path)))
+    service_a: ScheduledTaskService | None = None
+    stop_task: asyncio.Task | None = None
+    try:
+        sf = get_session_factory()
+        assert sf is not None
+        task_repo = ScheduledTaskRepository(sf)
+        run_repo = ScheduledTaskRunRepository(sf)
+        due = datetime(2026, 1, 1, tzinfo=UTC)
+        await _seed_task(task_repo, "task-a", next_run_at=due)
+        await _seed_task(task_repo, "task-b", next_run_at=due)
+
+        launched_a: list[dict] = []
+        service_a = _make_shutdown_service(task_repo, run_repo, launched_a)
+        stop_scheduled = asyncio.Event()
+        claim_intercepted = False
+        orig_claim = task_repo.claim_due_tasks
+
+        async def claim_then_stop(*args, **kwargs):
+            nonlocal stop_task, claim_intercepted
+            rows = await orig_claim(*args, **kwargs)
+            if rows and stop_task is None:
+                claim_intercepted = True
+                stop_task = asyncio.create_task(service_a.stop())
+                stop_scheduled.set()
+                await asyncio.sleep(0)
+            return rows
+
+        monkeypatch.setattr(task_repo, "claim_due_tasks", claim_then_stop)
+
+        await service_a.start()
+        await asyncio.wait_for(stop_scheduled.wait(), timeout=5.0)
+        assert claim_intercepted is True
+        assert stop_task is not None
+        await asyncio.wait_for(stop_task, timeout=5.0)
+
+        assert launched_a == []
+        for task_id in ("task-a", "task-b"):
+            row = await task_repo.get_internal(task_id)
+            assert row is not None
+            assert row["status"] == "enabled"
+            assert row["lease_owner"] is None
+            assert row["lease_expires_at"] is None
+
+        launched_b: list[dict] = []
+        service_b = _make_service(task_repo, run_repo, launched_b)
+        await service_b.run_once(now=datetime.now(UTC))
+        assert {item["metadata"]["scheduled_task_id"] for item in launched_b} == {"task-a", "task-b"}
+    finally:
+        if stop_task is not None and not stop_task.done():
+            await asyncio.wait_for(stop_task, timeout=5.0)
+        if service_a is not None:
+            await service_a.stop()
+        await close_engine()
+
+
+async def test_stop_mid_claimed_batch_releases_remaining_task_leases_for_peer(tmp_path):
+    await init_engine_from_config(DatabaseConfig(backend="sqlite", sqlite_dir=str(tmp_path)))
+    service_a: ScheduledTaskService | None = None
+    stop_task: asyncio.Task | None = None
+    try:
+        sf = get_session_factory()
+        assert sf is not None
+        task_repo = ScheduledTaskRepository(sf)
+        run_repo = ScheduledTaskRunRepository(sf)
+        due = datetime(2026, 1, 1, tzinfo=UTC)
+        await _seed_task(task_repo, "task-1", next_run_at=due)
+        await _seed_task(task_repo, "task-2", next_run_at=due)
+        await _seed_task(task_repo, "task-3", next_run_at=due)
+
+        launched_a: list[dict] = []
+        stop_scheduled = asyncio.Event()
+
+        async def stop_during_first_launch(**kwargs):
+            nonlocal stop_task
+            launched_a.append(kwargs)
+            if len(launched_a) == 1:
+                assert service_a is not None
+                stop_task = asyncio.create_task(service_a.stop())
+                stop_scheduled.set()
+                await asyncio.sleep(0)
+            return {"run_id": f"run-a-{len(launched_a)}", "thread_id": kwargs["thread_id"]}
+
+        service_a = ScheduledTaskService(
+            task_repo=task_repo,
+            task_run_repo=run_repo,
+            launch_run=stop_during_first_launch,
+            poll_interval_seconds=60,
+            lease_seconds=300,
+            max_concurrent_runs=10,
+            own_stop_available=False,
+        )
+        await service_a.start()
+        await asyncio.wait_for(stop_scheduled.wait(), timeout=5.0)
+        assert stop_task is not None
+        await asyncio.wait_for(stop_task, timeout=5.0)
+
+        assert [item["metadata"]["scheduled_task_id"] for item in launched_a] == ["task-1"]
+        for task_id in ("task-2", "task-3"):
+            row = await task_repo.get_internal(task_id)
+            assert row is not None
+            assert row["status"] == "enabled"
+            assert row["lease_owner"] is None
+            assert row["lease_expires_at"] is None
+
+        launched_b: list[dict] = []
+        service_b = _make_service(task_repo, run_repo, launched_b)
+        await service_b.run_once(now=datetime.now(UTC))
+        assert {item["metadata"]["scheduled_task_id"] for item in launched_b} == {"task-2", "task-3"}
+    finally:
+        if stop_task is not None and not stop_task.done():
+            await asyncio.wait_for(stop_task, timeout=5.0)
+        if service_a is not None:
+            await service_a.stop()
+        await close_engine()
+
+
+async def test_cancelled_poller_mid_dispatch_releases_unstarted_leases_without_clobbering_queued_task(tmp_path):
+    await init_engine_from_config(DatabaseConfig(backend="sqlite", sqlite_dir=str(tmp_path)))
+    service_a: ScheduledTaskService | None = None
+    never_finish = asyncio.Event()
+    poller: asyncio.Task | None = None
+    try:
+        sf = get_session_factory()
+        assert sf is not None
+        task_repo = ScheduledTaskRepository(sf)
+        run_repo = ScheduledTaskRunRepository(sf)
+        due = datetime(2026, 1, 1, tzinfo=UTC)
+        await _seed_task(task_repo, "task-1", next_run_at=due)
+        await _seed_task(task_repo, "task-2", next_run_at=due)
+        await _seed_task(task_repo, "task-3", next_run_at=due)
+
+        entered_launch = asyncio.Event()
+        launched_a: list[dict] = []
+
+        async def blocking_launch(**kwargs):
+            launched_a.append(kwargs)
+            entered_launch.set()
+            await never_finish.wait()
+            return {"run_id": "run-never", "thread_id": kwargs["thread_id"]}
+
+        service_a = ScheduledTaskService(
+            task_repo=task_repo,
+            task_run_repo=run_repo,
+            launch_run=blocking_launch,
+            poll_interval_seconds=60,
+            lease_seconds=300,
+            max_concurrent_runs=10,
+            own_stop_available=False,
+        )
+        await service_a.start()
+        await asyncio.wait_for(entered_launch.wait(), timeout=5.0)
+        poller = service_a._task
+        assert poller is not None
+
+        with pytest.raises(TimeoutError):
+            await asyncio.wait_for(service_a.stop(), timeout=0.02)
+
+        await asyncio.wait_for(asyncio.wait({poller}), timeout=5.0)
+        assert poller.done()
+        await service_a.stop()
+
+        active_task_1 = await run_repo.get_active_run("task-1")
+        assert active_task_1 is not None
+
+        for task_id in ("task-2", "task-3"):
+            row = await task_repo.get_internal(task_id)
+            assert row is not None
+            assert row["status"] == "enabled"
+            assert row["lease_owner"] is None
+            assert row["lease_expires_at"] is None
+
+        launched_b: list[dict] = []
+        service_b = _make_service(task_repo, run_repo, launched_b)
+        await service_b.run_once(now=datetime.now(UTC))
+        assert {item["metadata"]["scheduled_task_id"] for item in launched_b} == {"task-2", "task-3"}
+    finally:
+        never_finish.set()
+        if poller is not None and not poller.done():
+            await asyncio.wait_for(asyncio.wait({poller}), timeout=5.0)
+        if service_a is not None:
+            await service_a.stop()
+        await close_engine()
+
+
+async def test_cancelled_poller_during_claim_due_tasks_releases_committed_leases_for_peer(tmp_path, monkeypatch):
+    await init_engine_from_config(DatabaseConfig(backend="sqlite", sqlite_dir=str(tmp_path)))
+    service_a: ScheduledTaskService | None = None
+    release_claim = asyncio.Event()
+    poller: asyncio.Task | None = None
+    try:
+        sf = get_session_factory()
+        assert sf is not None
+        task_repo = ScheduledTaskRepository(sf)
+        run_repo = ScheduledTaskRunRepository(sf)
+        due = datetime(2026, 1, 1, tzinfo=UTC)
+        await _seed_task(task_repo, "task-c1", next_run_at=due)
+        await _seed_task(task_repo, "task-c2", next_run_at=due)
+
+        claim_committed = asyncio.Event()
+        claim_parked = False
+        orig_claim = task_repo.claim_due_tasks
+
+        async def parked_claim(*args, **kwargs):
+            nonlocal claim_parked
+            rows = await orig_claim(*args, **kwargs)
+            if rows and not claim_parked:
+                claim_parked = True
+                claim_committed.set()
+                await release_claim.wait()
+            return rows
+
+        monkeypatch.setattr(task_repo, "claim_due_tasks", parked_claim)
+
+        launched_a: list[dict] = []
+        service_a = _make_shutdown_service(task_repo, run_repo, launched_a)
+        await service_a.start()
+        await asyncio.wait_for(claim_committed.wait(), timeout=5.0)
+        assert claim_parked is True
+        poller = service_a._task
+        assert poller is not None
+
+        # Time out stop() so the poller is cancelled while suspended in the
+        # claim_due_tasks await after the SQL claim already committed.
+        with pytest.raises(TimeoutError):
+            await asyncio.wait_for(service_a.stop(), timeout=0.02)
+
+        release_claim.set()
+        await asyncio.wait_for(asyncio.wait({poller}), timeout=5.0)
+        assert poller.done()
+        await service_a.stop()
+
+        assert launched_a == []
+        for task_id in ("task-c1", "task-c2"):
+            row = await task_repo.get_internal(task_id)
+            assert row is not None
+            assert row["status"] == "enabled"
+            assert row["lease_owner"] is None
+            assert row["lease_expires_at"] is None
+
+        launched_b: list[dict] = []
+        service_b = _make_service(task_repo, run_repo, launched_b)
+        await service_b.run_once(now=datetime.now(UTC))
+        assert {item["metadata"]["scheduled_task_id"] for item in launched_b} == {"task-c1", "task-c2"}
+    finally:
+        release_claim.set()
+        if poller is not None and not poller.done():
+            await asyncio.wait_for(asyncio.wait({poller}), timeout=5.0)
+        if service_a is not None:
+            await service_a.stop()
+        await close_engine()
+
+
+@pytest.mark.parametrize("newer_status", ["paused", "completed", "failed"])
+async def test_release_dispatch_lease_preserves_newer_non_running_status(tmp_path, monkeypatch, newer_status):
+    """Releasing an unstarted dispatch lease must not reactivate a task that
+    moved to paused/terminal while our lease_owner remained on the row (e.g.
+    a manual trial finishing during multi-instance shutdown)."""
+    await init_engine_from_config(DatabaseConfig(backend="sqlite", sqlite_dir=str(tmp_path)))
+    service_a: ScheduledTaskService | None = None
+    stop_task: asyncio.Task | None = None
+    try:
+        sf = get_session_factory()
+        assert sf is not None
+        task_repo = ScheduledTaskRepository(sf)
+        run_repo = ScheduledTaskRunRepository(sf)
+        due = datetime(2026, 1, 1, tzinfo=UTC)
+        await _seed_task(task_repo, "task-status-changed", next_run_at=due)
+        await _seed_task(task_repo, "task-still-due", next_run_at=due)
+
+        launched_a: list[dict] = []
+        service_a = _make_shutdown_service(task_repo, run_repo, launched_a)
+        stop_scheduled = asyncio.Event()
+        claim_intercepted = False
+        orig_claim = task_repo.claim_due_tasks
+
+        async def claim_mutate_and_stop(*args, **kwargs):
+            nonlocal stop_task, claim_intercepted
+            rows = await orig_claim(*args, **kwargs)
+            if rows and stop_task is None:
+                claim_intercepted = True
+                # Simulate a concurrent manual trial finishing and moving the
+                # parent row to paused/terminal while leaving lease_owner intact.
+                async with sf() as session:
+                    await session.execute(update(ScheduledTaskRow).where(ScheduledTaskRow.id == "task-status-changed").values(status=newer_status))
+                    await session.commit()
+                stop_task = asyncio.create_task(service_a.stop())
+                stop_scheduled.set()
+                await asyncio.sleep(0)
+            return rows
+
+        monkeypatch.setattr(task_repo, "claim_due_tasks", claim_mutate_and_stop)
+
+        await service_a.start()
+        await asyncio.wait_for(stop_scheduled.wait(), timeout=5.0)
+        assert claim_intercepted is True
+        assert stop_task is not None
+        await asyncio.wait_for(stop_task, timeout=5.0)
+
+        assert launched_a == []
+        changed = await task_repo.get_internal("task-status-changed")
+        assert changed is not None
+        assert changed["status"] == newer_status
+        assert changed["lease_owner"] is None
+        assert changed["lease_expires_at"] is None
+
+        still_due = await task_repo.get_internal("task-still-due")
+        assert still_due is not None
+        assert still_due["status"] == "enabled"
+        assert still_due["lease_owner"] is None
+        assert still_due["lease_expires_at"] is None
+
+        # A peer must claim ONLY the still-enabled task, never the paused/terminal one.
+        launched_b: list[dict] = []
+        service_b = _make_service(task_repo, run_repo, launched_b)
+        await service_b.run_once(now=datetime.now(UTC))
+        assert [item["metadata"]["scheduled_task_id"] for item in launched_b] == ["task-still-due"]
+    finally:
+        if stop_task is not None and not stop_task.done():
+            await asyncio.wait_for(stop_task, timeout=5.0)
+        if service_a is not None:
+            await service_a.stop()
         await close_engine()

@@ -28,8 +28,11 @@
 import type { Message } from "@langchain/langgraph-sdk";
 
 import { getMessageRunId } from "../messages/run-duration";
-import { isHiddenFromUIMessage } from "../messages/utils";
+import { getToolCalls } from "../messages/tool-calls";
+import { indexToolResults } from "../messages/tool-result";
+import { hasSubagent, isHiddenFromUIMessage } from "../messages/utils";
 import { SKILL_USAGES_KEY } from "../skills/usage";
+import { parseSubtaskResult } from "../tasks/subtask-result";
 
 // Thread-global feed position, attached by the backend to history rows and to
 // `values` frame messages it has already persisted. Mirrors MESSAGE_SEQ_KEY in
@@ -69,25 +72,148 @@ export function trustedMessageSeq(message: Message): number | undefined {
   return isValidMessageSeq(seq) ? seq : undefined;
 }
 
-export function dedupeMessagesByIdentity(messages: Message[]): Message[] {
-  const taskResultScope = (message: Message) => {
-    const raw = getMessageRunId(message) ?? message.additional_kwargs?.run_id;
-    const runId = typeof raw === "string" ? raw : "";
-    return `${runId}:${messageIdentity(message) ?? ""}`;
-  };
-  const completedTaskResults = new Set(
-    messages
-      .filter(
-        (message) =>
-          message.type === "tool" &&
-          typeof message.additional_kwargs?.subagent_status === "string" &&
-          message.additional_kwargs?.subagent_pending !== true,
-      )
-      .map(taskResultScope),
+export function taskRunId(message: Message): string | undefined {
+  const raw = getMessageRunId(message) ?? message.additional_kwargs?.run_id;
+  return typeof raw === "string" && raw.length > 0 ? raw : undefined;
+}
+
+// If both the pending slot and Steer metadata are missing, only preserve
+// the adjacent live task when REST anchors its prompt to the active run.
+// This is display evidence only, never a run ID for fetching task steps.
+export function isUnmarkedTaskInput(
+  activeRunId: string | undefined,
+  prompt: Message | undefined,
+  dispatch: Message | undefined,
+  input: Message | undefined,
+): boolean {
+  return (
+    !!activeRunId &&
+    prompt?.type === "human" &&
+    getMessageRunId(prompt) === activeRunId &&
+    trustedMessageSeq(prompt) !== undefined &&
+    dispatch?.type === "ai" &&
+    !taskRunId(dispatch) &&
+    trustedMessageSeq(dispatch) === undefined &&
+    hasSubagent(dispatch) &&
+    input?.type === "human" &&
+    !input.additional_kwargs?.run_input_id &&
+    !taskRunId(input) &&
+    trustedMessageSeq(input) === undefined
   );
-  const supersededPending = (message: Message) =>
-    message.additional_kwargs?.subagent_pending === true &&
-    completedTaskResults.has(taskResultScope(message));
+}
+
+// A checkpoint can retain the pending tool message even after the feed
+// publishes a terminal result. History rows carry run IDs on their wrappers.
+export function isStaleTaskPlaceholder(
+  result: Message,
+  candidate: Message,
+  resultRunId = taskRunId(result),
+  candidateRunId = taskRunId(candidate),
+): boolean {
+  return (
+    candidate.type === "tool" &&
+    candidate.additional_kwargs?.subagent_pending === true &&
+    result.type === "tool" &&
+    result.additional_kwargs?.subagent_pending !== true &&
+    !!result.id &&
+    result.id === candidate.id &&
+    !!result.tool_call_id &&
+    result.tool_call_id === candidate.tool_call_id &&
+    // Older copies can both lack a run ID. A one-sided ID must not match.
+    resultRunId === candidateRunId &&
+    parseSubtaskResult("", result.additional_kwargs).status !== "in_progress"
+  );
+}
+
+/**
+ * A page may start with results interleaved with later calls, while only
+ * the checkpoint still has the dispatch and its pending slots. Project
+ * results into those slots for display without changing the seq ledger.
+ */
+export function groupCheckpointTaskResults(
+  merged: Message[],
+  checkpoint: Message[],
+): Message[] {
+  if (
+    !checkpoint.some(
+      (m) =>
+        m.additional_kwargs?.subagent_pending === true ||
+        m.additional_kwargs?.run_input_id,
+    )
+  ) {
+    return merged;
+  }
+  const byId = new Map(merged.map((m) => [m.id, m]));
+  const groups = new Map<Message, Message[]>();
+  const moved = new Set<Message>();
+  for (const [index, tools] of indexToolResults(checkpoint)) {
+    const source = checkpoint[index]!;
+    const dispatch = source.id && byId.get(source.id);
+    if (
+      !dispatch ||
+      dispatch.type !== "ai" ||
+      trustedMessageSeq(dispatch) !== undefined
+    )
+      continue;
+    let next = index + 1;
+    while (checkpoint[next]?.type === "tool") next++;
+    const input = checkpoint[next];
+    const steer = input?.type === "human" && input.id && byId.get(input.id);
+    if (
+      !input?.additional_kwargs?.run_input_id &&
+      !tools.some((slot) => slot.additional_kwargs?.subagent_pending === true)
+    )
+      continue;
+    const taskIds = new Set(
+      getToolCalls(dispatch)
+        .filter((call) => call.name === "task")
+        .map((call) => call.id),
+    );
+    const run = taskRunId(dispatch);
+    const results: Message[] = [];
+    for (const slot of tools) {
+      if (slot.type !== "tool" || !slot.id || !taskIds.has(slot.tool_call_id))
+        continue;
+      const result = byId.get(slot.id);
+      if (
+        !result ||
+        moved.has(result) ||
+        result.type !== "tool" ||
+        result.tool_call_id !== slot.tool_call_id
+      )
+        continue;
+      if (
+        slot.additional_kwargs?.subagent_pending === true &&
+        result.additional_kwargs?.subagent_pending !== true &&
+        !isStaleTaskPlaceholder(result, slot)
+      )
+        continue;
+      if (taskRunId(slot) && taskRunId(slot) !== taskRunId(result)) continue;
+      if (run && run !== taskRunId(result)) continue;
+      results.push(result);
+      moved.add(result);
+    }
+    if (!results.length) continue;
+    // The first result can arrive after Steer or next to an unrelated
+    // result reusing the call ID. End the exact checkpoint group at Steer.
+    const anchor =
+      steer && steer.type === "human" && !isHiddenFromUIMessage(steer)
+        ? steer
+        : dispatch;
+    groups.set(anchor, [dispatch, ...results]);
+    moved.add(dispatch);
+  }
+  if (!moved.size) return merged;
+  const display: Message[] = [];
+  for (const message of merged) {
+    const group = groups.get(message);
+    if (group) display.push(...group);
+    if (!moved.has(message)) display.push(message);
+  }
+  return display;
+}
+
+export function dedupeMessagesByIdentity(messages: Message[]): Message[] {
   const lastIndexByIdentity = new Map<string, number>();
   const lastVisibleIndexByIdentity = new Map<string, number>();
 
@@ -98,9 +224,17 @@ export function dedupeMessagesByIdentity(messages: Message[]): Message[] {
   // stream/state channel instead of relying on message dedupe preservation.
   const preservedTurnDurations = new Map<string, number>();
   messages.forEach((message, index) => {
-    if (supersededPending(message)) return;
     const identity = messageIdentity(message);
     if (identity) {
+      const previous =
+        lastVisibleIndexByIdentity.get(identity) ??
+        lastIndexByIdentity.get(identity);
+      if (
+        previous !== undefined &&
+        isStaleTaskPlaceholder(messages[previous]!, message)
+      ) {
+        return;
+      }
       lastIndexByIdentity.set(identity, index);
       if (!isHiddenFromUIMessage(message)) {
         lastVisibleIndexByIdentity.set(identity, index);
@@ -116,7 +250,6 @@ export function dedupeMessagesByIdentity(messages: Message[]): Message[] {
 
   return messages
     .filter((message, index) => {
-      if (supersededPending(message)) return false;
       const identity = messageIdentity(message);
       if (!identity) {
         return true;
@@ -322,12 +455,12 @@ export function mergeMessages(
       pending = [];
       trailingAnchorSeq = undefined;
       // A hidden checkpoint control message must not replace a visible
-      // canonical user turn that happens to reuse its identity. In every
-      // other case the live checkpoint copy is fresher and replaces history
-      // without moving it.
+      // canonical user turn that happens to reuse its identity. Keep stale
+      // task placeholders as ordering anchors only.
       if (
-        !isHiddenFromUIMessage(message) ||
-        isHiddenFromUIMessage(canonicalMessage)
+        (!isHiddenFromUIMessage(message) ||
+          isHiddenFromUIMessage(canonicalMessage)) &&
+        !isStaleTaskPlaceholder(canonicalMessage, message)
       ) {
         replacementByIdentity.set(identity, message);
       }
@@ -435,8 +568,15 @@ export function mergeMessages(
     const trustedSeq = trustedSeqOf(identity);
     const shouldRestoreSeq =
       trustedSeq !== undefined && trustedMessageSeq(message) !== trustedSeq;
+    // A pending task carries its own run in additional_kwargs. Do not
+    // overwrite that association with a historical run on the next merge.
+    const runIdToRestore =
+      message.type === "tool" &&
+      message.additional_kwargs?.subagent_pending === true
+        ? (taskRunId(message) ?? savedRunIds.get(identity))
+        : savedRunIds.get(identity);
     const shouldRestoreRunId =
-      savedRunIds.has(identity) && !getMessageRunId(message);
+      runIdToRestore !== undefined && !getMessageRunId(message);
     const shouldRestoreTurnDuration =
       savedTurnDurations.has(identity) &&
       message.additional_kwargs?.turn_duration === undefined;
@@ -453,7 +593,7 @@ export function mergeMessages(
     }
     return {
       ...message,
-      ...(shouldRestoreRunId ? { run_id: savedRunIds.get(identity) } : {}),
+      ...(shouldRestoreRunId ? { run_id: runIdToRestore } : {}),
       additional_kwargs: {
         ...message.additional_kwargs,
         ...(shouldRestoreSeq ? { [MESSAGE_SEQ_KEY]: trustedSeq } : {}),

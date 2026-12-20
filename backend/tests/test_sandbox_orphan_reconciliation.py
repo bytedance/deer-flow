@@ -23,8 +23,8 @@ from deerflow.community.aio_sandbox.aio_sandbox_provider import (
     SandboxBeingDestroyedError,
     SandboxPolicyReplacementDeferredError,
 )
-from deerflow.community.aio_sandbox.ownership import OwnershipBackendError, compute_lease_ttl
 from deerflow.community.aio_sandbox.sandbox_info import SandboxInfo
+from deerflow.sandbox.ownership import OwnershipBackendError, compute_lease_ttl
 
 # ── SandboxBackend.list_running() default ────────────────────────────────────
 
@@ -360,7 +360,7 @@ def _make_shared_ownership_store(**kwargs):
     backend-agnostic. The redis backend's own semantics are pinned separately in
     ``test_sandbox_ownership_store.py``.
     """
-    from deerflow.community.aio_sandbox.ownership.memory import MemoryOwnershipStore
+    from deerflow.sandbox.ownership.memory import MemoryOwnershipStore
 
     kwargs.setdefault("ttl_seconds", 600)
     return MemoryOwnershipStore(owner_id="__shared__", **kwargs)
@@ -478,7 +478,7 @@ def _make_provider_for_reconciliation(tmp_path=None, *, worker_id: str = "worker
     provider._owner_id = worker_id
     provider._ownership_config = SandboxOwnershipConfig()
     if store is None:
-        from deerflow.community.aio_sandbox.ownership.memory import MemoryOwnershipStore
+        from deerflow.sandbox.ownership.memory import MemoryOwnershipStore
 
         provider._ownership = MemoryOwnershipStore(owner_id=worker_id, ttl_seconds=600)
     else:
@@ -1221,7 +1221,7 @@ def test_acquire_fails_closed_when_ownership_cannot_be_published():
     exclusion while the sandbox was handed out as usable — peers then saw an
     unowned live container and reaped it.
     """
-    from deerflow.community.aio_sandbox.ownership import OwnershipBackendError
+    from deerflow.sandbox.ownership import OwnershipBackendError
 
     worker = _make_provider_for_reconciliation(worker_id="worker-a")
     worker._ownership = MagicMock()
@@ -1247,7 +1247,7 @@ def test_acquire_fails_closed_when_ownership_cannot_be_published():
 
 def test_reuse_fails_closed_when_ownership_cannot_be_published():
     """Same fail-closed rule on the in-process reuse path."""
-    from deerflow.community.aio_sandbox.ownership import OwnershipBackendError
+    from deerflow.sandbox.ownership import OwnershipBackendError
 
     worker = _make_provider_for_reconciliation(worker_id="worker-a")
     info = SandboxInfo(
@@ -1269,7 +1269,7 @@ def test_reuse_fails_closed_when_ownership_cannot_be_published():
 
 def test_destroy_fails_closed_when_ownership_unknown():
     """A store that cannot answer must not be read as 'container is free'."""
-    from deerflow.community.aio_sandbox.ownership import OwnershipBackendError
+    from deerflow.sandbox.ownership import OwnershipBackendError
 
     worker = _make_provider_for_reconciliation(worker_id="worker-a")
     worker._ownership = MagicMock()
@@ -1289,7 +1289,7 @@ def test_destroy_fails_closed_when_ownership_unknown():
 
 def test_reconcile_fails_closed_when_ownership_unknown():
     """A store outage must not turn every peer container into an adoptable orphan."""
-    from deerflow.community.aio_sandbox.ownership import OwnershipBackendError
+    from deerflow.sandbox.ownership import OwnershipBackendError
 
     worker = _make_provider_for_reconciliation(worker_id="worker-b")
     worker._ownership = MagicMock()
@@ -1364,7 +1364,7 @@ def test_renewal_keeps_the_sandbox_when_the_store_cannot_answer():
     fleet-wide eviction the LAPSED/LOST split exists to prevent, which is pinned
     only for the flushed-store path, never for a raising one.
     """
-    from deerflow.community.aio_sandbox.ownership import OwnershipBackendError
+    from deerflow.sandbox.ownership import OwnershipBackendError
 
     worker = _make_provider_for_reconciliation(worker_id="worker-a")
     worker._ownership = MagicMock()
@@ -1399,7 +1399,7 @@ def test_renewal_keeps_the_sandbox_when_lapsed_reclaim_cannot_answer():
     the claim. Renewal must keep the sandbox and retry rather than route the
     claim through the ordinary fail-closed reap helper and evict a live entry.
     """
-    from deerflow.community.aio_sandbox.ownership import OwnershipBackendError, RenewOutcome
+    from deerflow.sandbox.ownership import OwnershipBackendError, RenewOutcome
 
     worker = _make_provider_for_reconciliation(worker_id="worker-a")
     worker._ownership = MagicMock()
@@ -1634,7 +1634,7 @@ def test_lost_lease_drops_sandbox_without_destroying_container():
 
 def test_ownership_rollback_on_create_closes_the_client_it_drops():
     """A fenced rollback destroys the container; its host-side client must not leak (#2872)."""
-    from deerflow.community.aio_sandbox.ownership import OwnershipBackendError
+    from deerflow.sandbox.ownership import OwnershipBackendError
 
     worker = _make_provider_for_reconciliation(worker_id="worker-a")
     worker._ownership = MagicMock()
@@ -1666,7 +1666,7 @@ def test_ownership_rollback_on_create_closes_the_client_it_drops():
 
 def test_ownership_rollback_does_not_destroy_when_teardown_claim_is_unavailable():
     """Unknown ownership is not permission to remove a possibly peer-created container."""
-    from deerflow.community.aio_sandbox.ownership import OwnershipBackendError
+    from deerflow.sandbox.ownership import OwnershipBackendError
 
     worker = _make_provider_for_reconciliation(worker_id="worker-a")
     worker._ownership = MagicMock()
@@ -2943,7 +2943,7 @@ def test_discovered_sandbox_client_is_closed_when_ownership_publish_fails():
     not of the `AioSandbox` HTTP client constructed before the publish. The
     sibling create path already closes it on the same failure.
     """
-    from deerflow.community.aio_sandbox.ownership import OwnershipBackendError
+    from deerflow.sandbox.ownership import OwnershipBackendError
 
     provider = _make_provider_for_reconciliation()
     provider._ownership = MagicMock()

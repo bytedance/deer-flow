@@ -209,11 +209,12 @@ chunks again; a lower completed-message count does not subtract tokens already
 reported by chunks. Signed provider corrections in chunks remain supported, as
 do providers that report usage only at completion.
 
-Concurrent `upload_files()` calls preserve filenames absent at the start of each
-call by assigning numeric suffixes and returning the actual saved names. The same
-rule applies to new Markdown companions. Exact names already present retain
-replacement behavior. Convertible files use one private source capture through
-all filename retries and conversion, preserving the original permissions and
+`upload_files()` checks names against existing uploads and the current batch
+without regard to case, including generated Markdown companions. If `Report.txt`
+already exists, uploading `report.txt` saves it as `report_1.txt` and returns
+that name in `filename`. If a concurrent upload takes the same name, the client
+retries with a numeric suffix. Convertible files use one private source capture
+through all filename retries and conversion, preserving the original permissions and
 timestamps. Detected staging-file substitution is rejected; staging cleanup
 failures are logged without masking the upload outcome.
 
