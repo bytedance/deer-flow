@@ -1441,16 +1441,26 @@ class TestLlmCallbacks:
 
 class TestLifecycleCallbacks:
     @pytest.mark.anyio
-    async def test_chain_start_end_produce_trace_events(self, journal_setup):
+    async def test_chain_start_emits_trace_and_chain_end_captures_output(self, journal_setup):
+        """A root end captures the output; the worker, not the Journal, publishes run.end."""
         j, store = journal_setup
         j.on_chain_start({}, {}, run_id=uuid4(), parent_run_id=None)
-        j.on_chain_end({}, run_id=uuid4())
+        j.on_chain_end({"messages": ["done"]}, run_id=uuid4())
         await asyncio.sleep(0.05)
         await j.flush()
         events = await store.list_events("t1", "r1")
         types = {e["event_type"] for e in events}
         assert "run.start" in types
-        assert "run.end" in types
+        assert "run.end" not in types
+        assert j.latest_root_outputs() == {"messages": ["done"]}
+
+    @pytest.mark.anyio
+    async def test_later_root_end_replaces_the_captured_output(self, journal_setup):
+        """A goal continuation invokes the root graph again; the last output wins."""
+        j, _store = journal_setup
+        j.on_chain_end({"turn": 1}, run_id=uuid4())
+        j.on_chain_end({"turn": 2}, run_id=uuid4())
+        assert j.latest_root_outputs() == {"turn": 2}
 
     @pytest.mark.anyio
     async def test_nested_chain_no_run_lifecycle_events(self, journal_setup):

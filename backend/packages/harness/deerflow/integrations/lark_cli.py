@@ -66,7 +66,7 @@ import urllib.request
 import zipfile
 from collections.abc import Callable, Iterator
 from concurrent.futures import Future
-from contextlib import contextmanager, suppress
+from contextlib import ExitStack, contextmanager, suppress
 from ctypes import wintypes
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -1292,14 +1292,18 @@ def _runtime_artifact_is_executable(relative: Path, candidate: Path) -> bool:
     return is_executable_binary_prefix(prefix)
 
 
-def _validate_lark_cli_sandbox_runtime(root: Path) -> None:
-    if root.is_symlink() or not root.is_dir():
-        raise ValueError("Managed Lark CLI sandbox runtime root must be a regular directory, not a symlink.")
+def _validate_runtime_tree(root: Path) -> None:
+    if root.is_symlink() or root.is_junction() or not root.is_dir():
+        raise ValueError("Managed Lark CLI sandbox runtime root must be a regular directory without a symlink or junction.")
     for path in root.rglob("*"):
-        if path.is_symlink():
-            raise ValueError(f"Managed Lark CLI sandbox runtime must not contain a symlink: {path}")
+        if path.is_symlink() or path.is_junction():
+            raise ValueError(f"Managed Lark CLI sandbox runtime must not contain a symlink or junction: {path}")
         if not (path.is_dir() or path.is_file()):
             raise ValueError(f"Managed Lark CLI sandbox runtime contains an unsupported file type: {path}")
+
+
+def _validate_lark_cli_sandbox_runtime(root: Path) -> None:
+    _validate_runtime_tree(root)
     for relative in (Path("bin/lark-cli"), *(Path(f"linux-{arch}/lark-cli") for arch in LARK_CLI_LINUX_ARCHES)):
         candidate = root / relative
         if not candidate.is_file():
@@ -1471,73 +1475,246 @@ def _require_current_lark_device_code_locked(user_id: str, device_code: str) -> 
         raise ValueError("This device_code is no longer the current Lark authorization code. Restart the authorization flow.")
 
 
-def _ensure_managed_sandbox_lark_cli(version: str) -> Path:
-    """Install verified official Linux binaries for AIO sandbox execution."""
+class _RuntimeModes:
+    """Keep managed directories writable through publication, rollback and cleanup.
+
+    A directory can move between staging, the mount and a backup, so each one
+    is pinned by inode and restored even when its original name was reused.
+    """
+
+    def __init__(self) -> None:
+        self._pinned: dict[tuple[int, int], tuple[int, int]] = {}
+
+    def allow_writes(self, root: Path) -> None:
+        if os.name != "posix":
+            return
+        for _, _, _, fd in os.fwalk(root, follow_symlinks=False):
+            info = os.fstat(fd)
+            key = (info.st_dev, info.st_ino)
+            mode = stat.S_IMODE(info.st_mode)
+            if key in self._pinned or mode & stat.S_IWUSR:
+                continue
+            pinned = os.dup(fd)
+            try:
+                os.fchmod(pinned, mode | stat.S_IWUSR)
+            except BaseException:
+                os.close(pinned)
+                raise
+            self._pinned[key] = (pinned, mode)
+
+    def reopen(self) -> None:
+        """Make every pinned directory writable again before unwinding."""
+        for pinned, mode in self._pinned.values():
+            with suppress(OSError):
+                os.fchmod(pinned, mode | stat.S_IWUSR)
+
+    def restore(self, root: Path) -> None:
+        """Restore directories that are live under ``root``.
+
+        Directories left in staging or a backup stay writable until cleanup
+        removes them. Every restore is attempted before the first error is raised.
+        """
+        if os.name != "posix" or not self._pinned:
+            return
+        live = {(info.st_dev, info.st_ino) for info in (os.fstat(fd) for _, _, _, fd in os.fwalk(root, follow_symlinks=False))}
+        failure: OSError | None = None
+        for key, (pinned, mode) in self._pinned.items():
+            if key not in live:
+                continue
+            try:
+                os.fchmod(pinned, mode)
+            except OSError as exc:
+                failure = failure or exc
+        if failure is not None:
+            raise failure
+
+    def close(self) -> None:
+        for pinned, _ in self._pinned.values():
+            with suppress(OSError):
+                os.close(pinned)
+        self._pinned.clear()
+
+
+def _remove_empty_runtime_backup(backup: Path) -> None:
+    # Preserve the original error and any files that failed to roll back.
+    with suppress(OSError):
+        backup.rmdir()
+
+
+def _replace_runtime_file(source: Path, target: Path, saved: Path) -> None:
+    # Keep the executable reachable while preparing its rollback copy.
+    try:
+        try:
+            os.link(target, saved)
+        except OSError:
+            shutil.copy2(target, saved)
+        os.replace(source, target)
+    except BaseException:
+        cleanup_failed_atomic_write(saved)
+        raise
+
+
+def _publish_runtime_tree(staged: Path, live: Path, backup: Path, rollback: ExitStack) -> None:
+    """Keep the Docker bind mount and shared directories in place."""
+    marker = staged / LARK_CLI_RUNTIME_MANIFEST_FILE
+    retired: list[tuple[Path, Path]] = []
+
+    def publish(source: Path, target: Path, saved: Path) -> None:
+        if source.is_dir() and target.is_dir():
+            saved.mkdir(mode=0o700)
+            rollback.callback(_remove_empty_runtime_backup, saved)
+            retired.extend((p, saved / p.name) for p in target.iterdir() if not (source / p.name).exists())
+            for child in sorted(source.iterdir(), key=lambda p: (p.name in ("bin", "lark-cli"), p.name)):
+                if child != marker:
+                    publish(child, target / child.name, saved / child.name)
+        elif source.is_file() and target.is_file():
+            _replace_runtime_file(source, target, saved)
+            rollback.callback(os.replace, saved, target)
+        else:
+            if target.exists():
+                target.rename(saved)
+                rollback.callback(saved.rename, target)
+            source.rename(target)
+            rollback.callback(target.rename, source)
+
+    # An offline launcher can rely on helpers in other directories. Retire
+    # them only after the new launcher is in place, before the version marker.
+    publish(staged, live, backup)
+    for target, saved in retired:
+        target.rename(saved)
+        rollback.callback(saved.rename, target)
+    publish(marker, live / marker.name, backup / marker.name)
+
+
+class _LarkUpdate:
+    """Keep all candidates private until the whole install has been validated."""
+
+    def __init__(self, cleanup: ExitStack) -> None:
+        self.cleanup = cleanup
+        self.staged: dict[Path, Path] = {}
+        # Registered before stage cleanup, so its descriptors outlive disposal.
+        self.runtime_modes = _RuntimeModes()
+        cleanup.callback(self.runtime_modes.close)
+        self.runtime_root_mode = 0o700
+
+    def stage(self, target: Path) -> Path:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        candidate = Path(tempfile.mkdtemp(prefix=f".installing-{target.name}-", dir=target.parent))
+        self.cleanup.callback(shutil.rmtree, candidate, ignore_errors=True)
+        self.staged[target] = candidate
+        return candidate
+
+    def publish(self) -> None:
+        # Publish skills last. Each rename stays on its target's filesystem.
+        # Record the inverse of each completed move, including first installs.
+        # Leave any unrecoverable backup intact if restoring it also fails.
+        backups = []
+        skills = lark_integration_root()
+        runtime = lark_cli_managed_sandbox_dir()
+        try:
+            with ExitStack() as rollback:
+                try:
+                    for target in sorted(self.staged, key=lambda path: path == skills):
+                        candidate = self.staged[target]
+                        backup = target.with_name(f".replacing-{target.name}-{uuid4().hex}")
+                        if target == runtime:
+                            # A sandbox can pin this directory even during first install.
+                            # Roll back the files, but keep the mount point for a retry.
+                            target.mkdir(mode=self.runtime_root_mode, exist_ok=True)
+                            _validate_runtime_tree(target)
+                            self.runtime_modes.allow_writes(target)
+                            _publish_runtime_tree(candidate, target, backup, rollback)
+                            backups.append(backup)
+                            continue
+                        if target.exists():
+                            backups.append(backup)
+                            target.rename(backup)
+                            rollback.callback(backup.rename, target)
+                        candidate.rename(target)
+                        rollback.callback(target.rename, candidate)
+                    # Restore live modes while every move can still be undone.
+                    if runtime in self.staged:
+                        self.runtime_modes.restore(runtime)
+                except BaseException:
+                    # A partial restore can leave directories read-only again.
+                    self.runtime_modes.reopen()
+                    raise
+                rollback.pop_all()
+        except BaseException as exc:
+            if runtime in self.staged:
+                # Rollback reopened the previous release; restore its modes again.
+                try:
+                    self.runtime_modes.restore(runtime)
+                except OSError as restore_error:
+                    exc.add_note(f"Restoring Lark CLI runtime directory modes after rollback also failed: {restore_error}")
+            raise
+        for backup in backups:
+            shutil.rmtree(backup, ignore_errors=True)
+
+
+@contextmanager
+def _lark_update() -> Iterator[_LarkUpdate]:
+    """Serialize installers across users, threads and Gateway workers."""
+    parent = get_paths().integration_skills_dir()
+    parent.mkdir(parents=True, exist_ok=True)
+    with _exclusive_install_lock(parent / ".lark-cli.install.lock", _LARK_INSTALL_THREAD_LOCK), ExitStack() as cleanup:
+        update = _LarkUpdate(cleanup)
+        yield update
+        update.publish()
+
+
+def _ensure_managed_sandbox_lark_cli(version: str, update: _LarkUpdate) -> Path:
+    """Prepare verified official Linux binaries for AIO sandbox execution."""
     tag = _normalize_lark_cli_version_tag(version)
     if tag is None:
         raise ValueError(f"Invalid Lark CLI version tag: {version!r}")
     target = lark_cli_managed_sandbox_dir()
     parent = target.parent
     parent.mkdir(parents=True, exist_ok=True)
-    with _exclusive_install_lock(parent / ".sandbox-cli.install.lock", _LARK_RUNTIME_INSTALL_THREAD_LOCK):
-        return _ensure_managed_sandbox_lark_cli_locked(tag, target, parent)
-
-
-def _ensure_managed_sandbox_lark_cli_locked(tag: str, target: Path, parent: Path) -> Path:
+    update.cleanup.enter_context(_exclusive_install_lock(parent / ".sandbox-cli.install.lock", _LARK_RUNTIME_INSTALL_THREAD_LOCK))
     manifest = _read_json_object_file(target / LARK_CLI_RUNTIME_MANIFEST_FILE)
     if manifest and manifest.get("version") == tag:
         _validate_lark_cli_sandbox_runtime(target)
         return target
 
-    staging = Path(tempfile.mkdtemp(prefix=".installing-sandbox-cli-", dir=str(parent)))
-    backup: Path | None = None
-    try:
-        source_override = os.getenv(LARK_CLI_SANDBOX_RUNTIME_SOURCE_ENV)
-        if source_override:
-            source = Path(source_override)
-            _validate_lark_cli_sandbox_runtime(source)
+    staging = update.stage(target)
+    source_override = os.getenv(LARK_CLI_SANDBOX_RUNTIME_SOURCE_ENV)
+    if source_override:
+        source = Path(source_override)
+        _validate_lark_cli_sandbox_runtime(source)
+        update.runtime_root_mode = source.stat().st_mode & 0o777
+        try:
             shutil.copytree(source, staging, dirs_exist_ok=True, symlinks=False)
-        else:
-            checksums = _release_checksums(_download_lark_release_asset(tag, "checksums.txt", max_bytes=1024 * 1024))
-            for arch in LARK_CLI_LINUX_ARCHES:
-                asset_name = _lark_cli_release_asset_name(tag, arch)
-                archive = _download_lark_release_asset(tag, asset_name)
-                expected = checksums.get(asset_name)
-                actual = hashlib.sha256(archive).hexdigest()
-                if expected is None or actual != expected:
-                    raise ValueError(f"Lark CLI release asset checksum mismatch: {asset_name}")
-                _extract_lark_cli_runtime_binary(archive, staging / f"linux-{arch}" / "lark-cli")
-            _write_lark_cli_sandbox_launcher(staging)
+        finally:
+            # copytree preserves directory permissions, even on a partial copy.
+            update.runtime_modes.allow_writes(staging)
+    else:
+        checksums = _release_checksums(_download_lark_release_asset(tag, "checksums.txt", max_bytes=1024 * 1024))
+        for arch in LARK_CLI_LINUX_ARCHES:
+            asset_name = _lark_cli_release_asset_name(tag, arch)
+            archive = _download_lark_release_asset(tag, asset_name)
+            expected = checksums.get(asset_name)
+            actual = hashlib.sha256(archive).hexdigest()
+            if expected is None or actual != expected:
+                raise ValueError(f"Lark CLI release asset checksum mismatch: {asset_name}")
+            _extract_lark_cli_runtime_binary(archive, staging / f"linux-{arch}" / "lark-cli")
+        _write_lark_cli_sandbox_launcher(staging)
 
-        _validate_lark_cli_sandbox_runtime(staging)
-        (staging / LARK_CLI_RUNTIME_MANIFEST_FILE).write_text(
-            json.dumps({"version": tag}, indent=2) + "\n",
-            encoding="utf-8",
-        )
-        if target.exists():
-            backup = parent / f".replacing-sandbox-cli-{os.getpid()}"
-            if backup.exists():
-                shutil.rmtree(backup, ignore_errors=True)
-            target.rename(backup)
-        staging.rename(target)
-        if backup is not None:
-            shutil.rmtree(backup, ignore_errors=True)
-        return target
-    except Exception:
-        if backup is not None and backup.exists() and not target.exists():
-            backup.rename(target)
-        raise
-    finally:
-        shutil.rmtree(staging, ignore_errors=True)
+    _validate_lark_cli_sandbox_runtime(staging)
+    marker = staging / LARK_CLI_RUNTIME_MANIFEST_FILE
+    marker.unlink(missing_ok=True)
+    marker.write_text(json.dumps({"version": tag}, indent=2) + "\n", encoding="utf-8")
+    return target
 
 
 def _lark_cli_managed_bin_dir() -> Path:
     return lark_cli_managed_gateway_dir() / "node_modules" / ".bin"
 
 
-def _lark_cli_managed_path() -> str | None:
+def _lark_cli_managed_path(install_root: Path | None = None) -> str | None:
+    bin_dir = install_root / "node_modules" / ".bin" if install_root is not None else _lark_cli_managed_bin_dir()
     for name in ("lark-cli", "lark-cli.cmd"):
-        candidate = _lark_cli_managed_bin_dir() / name
+        candidate = bin_dir / name
         if candidate.exists():
             return str(candidate)
     return None
@@ -2048,41 +2225,37 @@ def install_lark_integration(
     *,
     source_archive: str | Path | None = None,
 ) -> LarkInstallResult:
-    expected = None
-    env_archive = os.getenv(LARK_CLI_SOURCE_ARCHIVE_ENV)
-    if source_archive is not None:
-        archive_path = Path(source_archive)
-        resolved_version = None
-        created_temp_archive = False
-    elif env_archive:
-        archive_path = Path(env_archive)
-        resolved_version = None
-        created_temp_archive = False
-    else:
-        cli = _ensure_managed_gateway_lark_cli()
-        expected = _list_lark_skills(cli)
-        runtime_version = _normalize_version(cli.version)
-        if runtime_version is None:
-            raise ValueError("Cannot match a skill pack to the installed Lark CLI version.")
-        resolved_version = f"v{runtime_version}"
-        archive_path = _download_lark_archive(resolved_version)
-        created_temp_archive = True
+    """Validate the entire upgrade before replacing any live directories.
 
-    previous = _read_manifest(lark_integration_root(user_id))
-    previous_content_sha = str(previous.get("content_sha256")) if previous else None
-    try:
-        installed_skills, content_sha = _install_lark_skills_from_archive(user_id, archive_path, version=resolved_version, expected=expected)
-    finally:
-        if created_temp_archive:
-            try:
-                archive_path.unlink(missing_ok=True)
-            except OSError:
-                pass
+    Installer errors roll back completed moves. Existing readers do not hold
+    the writer lock, and independent renames do not guarantee crash atomicity.
+    """
+    with _lark_update() as update:
+        previous = _read_manifest(lark_integration_root())
+        previous_content_sha = previous.get("content_sha256") if previous else None
+        override = source_archive if source_archive is not None else (os.getenv(LARK_CLI_SOURCE_ARCHIVE_ENV) or None)
+        expected = None
+        version = None
+        if override is not None:
+            archive_path = Path(override)
+        else:
+            cli = _ensure_managed_gateway_lark_cli(update)
+            runtime_version = _normalize_version(cli.version)
+            if runtime_version is None:
+                raise ValueError("Cannot match a skill pack to the installed Lark CLI version.")
+            expected = _list_lark_skills(cli)
+            version = f"v{runtime_version}"
+            archive_path = _download_lark_archive(version)
 
-    if _uses_aio_sandbox(config) and not _uses_remote_provisioner(config):
-        installed_manifest = _read_manifest(lark_integration_root()) or {}
-        sandbox_version = str(installed_manifest.get("version") or resolved_version or FALLBACK_LARK_CLI_VERSION)
-        _ensure_managed_sandbox_lark_cli(sandbox_version)
+        try:
+            installed_skills, content_sha, version = _stage_lark_skills(update, archive_path, version=version, expected=expected)
+        finally:
+            if override is None:
+                with suppress(OSError):
+                    archive_path.unlink(missing_ok=True)
+
+        if _uses_aio_sandbox(config) and not _uses_remote_provisioner(config):
+            _ensure_managed_sandbox_lark_cli(version, update)
 
     # Install does not change credentials, but it shares the mutation-status
     # discipline: snapshot the credential-derived fields under the credential
@@ -2937,7 +3110,7 @@ def _resolve_lark_cli_path() -> str | None:
     return _lark_cli_managed_path() or shutil.which("lark-cli")
 
 
-def _ensure_managed_gateway_lark_cli() -> LarkCliProbe:
+def _ensure_managed_gateway_lark_cli(update: _LarkUpdate) -> LarkCliProbe:
     """Install/update the DeerFlow-managed Gateway lark-cli.
 
     This is called by the admin install endpoint so non-technical users do not
@@ -2951,9 +3124,14 @@ def _ensure_managed_gateway_lark_cli() -> LarkCliProbe:
     if current.available and current_version == _normalize_version(target_version):
         return current
 
+    target = lark_cli_managed_gateway_dir()
     try:
-        return _install_managed_gateway_lark_cli(target_version)
+        candidate = _install_managed_gateway_lark_cli(target_version, update.stage(target))
+        if _normalize_version(candidate.version) != _normalize_version(target_version):
+            raise ValueError("Installed Lark CLI does not match the requested version.")
+        return candidate
     except Exception:
+        update.staged.pop(target, None)
         fallback = probe_lark_cli()
         if fallback.available:
             logger.warning("Could not update managed lark-cli; using existing Gateway lark-cli", exc_info=True)
@@ -2961,7 +3139,7 @@ def _ensure_managed_gateway_lark_cli() -> LarkCliProbe:
         raise
 
 
-def _install_managed_gateway_lark_cli(version: str) -> LarkCliProbe:
+def _install_managed_gateway_lark_cli(version: str, install_root: Path) -> LarkCliProbe:
     normalized = _normalize_lark_cli_version_tag(version)
     if normalized is None:
         raise ValueError(f"Invalid Lark CLI npm version: {version!r}")
@@ -2970,8 +3148,6 @@ def _install_managed_gateway_lark_cli(version: str) -> LarkCliProbe:
     if npm is None:
         raise FileNotFoundError("npm is not available on the Gateway; cannot install managed @larksuite/cli.")
 
-    install_root = lark_cli_managed_gateway_dir()
-    install_root.mkdir(parents=True, exist_ok=True)
     # NOTE: this runs @larksuite/cli's install scripts (postinstall fetches the
     # platform lark-cli binary), so `--ignore-scripts` is not viable here — the
     # CLI would be unusable without it. The tradeoff: an admin-triggered install
@@ -3001,7 +3177,7 @@ def _install_managed_gateway_lark_cli(version: str) -> LarkCliProbe:
         raw = (result.stderr or result.stdout or "").strip()
         raise ValueError(raw or f"npm install {LARK_CLI_NPM_PACKAGE}@{npm_version} exited with code {result.returncode}")
 
-    path = _lark_cli_managed_path()
+    path = _lark_cli_managed_path(install_root)
     if path is None:
         raise FileNotFoundError("Managed lark-cli install completed, but no lark-cli binary was found.")
     probe = _probe_lark_cli_at_path(path)
@@ -3539,79 +3715,29 @@ def _infer_lark_archive_version(zf: zipfile.ZipFile) -> str | None:
     return version
 
 
-def _install_lark_skills_from_archive(user_id: str, archive_path: Path, *, version: str | None = None, expected: set[str] | None = None) -> tuple[tuple[str, ...], str]:
-    if not archive_path.is_file():
-        raise FileNotFoundError(f"Lark CLI skills archive not found: {archive_path}")
-
-    parent = get_paths().integration_skills_dir()
-    parent.mkdir(parents=True, exist_ok=True)
-    with _lark_install_lock(parent):
-        return _install_lark_skills_from_archive_locked(archive_path, parent, version=version, expected=expected)
-
-
-@contextmanager
-def _lark_install_lock(parent: Path):
-    """Serialize cross-process installers of the global pack."""
-    with _exclusive_install_lock(parent / ".lark-cli.install.lock", _LARK_INSTALL_THREAD_LOCK):
-        yield
-
-
-def _install_lark_skills_from_archive_locked(
+def _stage_lark_skills(
+    update: _LarkUpdate,
     archive_path: Path,
-    parent: Path,
     *,
     version: str | None = None,
     expected: set[str] | None = None,
-) -> tuple[tuple[str, ...], str]:
-    """Prepare a private skill tree and publish its body/manifest pair together.
+) -> tuple[tuple[str, ...], str, str]:
+    if not archive_path.is_file():
+        raise FileNotFoundError(f"Lark CLI skills archive not found: {archive_path}")
+    staging_target = update.stage(lark_integration_root())
+    with zipfile.ZipFile(archive_path, "r") as zf:
+        tag = _infer_lark_archive_version(zf)
+        if version and tag and version != tag:
+            raise ValueError("Lark CLI skill archive version does not match the selected CLI.")
+        archive_version = version or tag or FALLBACK_LARK_CLI_VERSION
+        extracted = _extract_lark_skills(zf, staging_target)
+    _validate_extracted_lark_skills(staging_target, extracted, expected)
+    _append_deerflow_lark_shared_guidance(staging_target)
+    content_sha = _content_sha256(staging_target, extracted)
+    _write_manifest(staging_target, extracted, version=archive_version, content_sha256=content_sha)
+    make_skill_tree_sandbox_readable(staging_target)
 
-    The caller holds ``_lark_install_lock``. Extraction, validation, guidance,
-    manifest generation and permission changes all happen in staging; the
-    final ``staging_target.rename(target)`` is the publication boundary. An
-    existing target is moved to a backup first, then restored on an ordinary
-    publication error. Staging is discarded on success or failure.
-
-    Extraction writes and parent directories are not fsynced, so this is not
-    a power-loss durability guarantee for the complete tree.
-    """
-    target = parent / INTEGRATION_ID
-    staging_parent = Path(tempfile.mkdtemp(prefix=".installing-lark-cli-", dir=str(parent)))
-    staging_target = staging_parent / INTEGRATION_ID
-    staging_target.mkdir(parents=True, exist_ok=True)
-
-    backup: Path | None = None
-    try:
-        with zipfile.ZipFile(archive_path, "r") as zf:
-            tag = _infer_lark_archive_version(zf)
-            if version and tag and version != tag:
-                raise ValueError("Lark CLI skill archive version does not match the selected CLI.")
-            archive_version = version or tag
-            extracted = _extract_lark_skills(zf, staging_target)
-        _validate_extracted_lark_skills(staging_target, extracted, expected)
-        _append_deerflow_lark_shared_guidance(staging_target)
-        content_sha = _content_sha256(staging_target, extracted)
-        _write_manifest(staging_target, extracted, version=archive_version, content_sha256=content_sha)
-        make_skill_tree_sandbox_readable(staging_target)
-
-        if target.exists():
-            backup = parent / f".replacing-{INTEGRATION_ID}-{os.getpid()}"
-            if backup.exists():
-                shutil.rmtree(backup)
-            target.rename(backup)
-        staging_target.rename(target)
-        if backup is not None:
-            # Best-effort: the new skills are already live after the rename, so a
-            # transient error deleting the old backup must not flip a successful
-            # install into a failure (the except-branch restore guard would also
-            # not fire because ``target`` now exists with the new content).
-            shutil.rmtree(backup, ignore_errors=True)
-        return tuple(sorted(extracted)), content_sha
-    except Exception:
-        if backup is not None and backup.exists() and not target.exists():
-            backup.rename(target)
-        raise
-    finally:
-        shutil.rmtree(staging_parent, ignore_errors=True)
+    return tuple(sorted(extracted)), content_sha, archive_version
 
 
 def _extract_lark_skills(zf: zipfile.ZipFile, destination: Path) -> set[str]:

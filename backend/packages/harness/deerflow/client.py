@@ -1931,13 +1931,21 @@ class DeerFlowClient:
                 or its filename is unsafe or reserved for upload staging.
         """
         validate_thread_id(thread_id)
+        from deerflow.projects.documents import auto_convert_documents_enabled
         from deerflow.uploads.companions import invalidate_overwritten_upload, register_companion
         from deerflow.utils.atomic_write import cleanup_failed_atomic_write
-        from deerflow.utils.file_conversion import CONVERTIBLE_EXTENSIONS, convert_file_to_markdown
+        from deerflow.utils.file_conversion import CONVERTIBLE_EXTENSIONS, convert_file_to_markdown, is_convertible_suffix
+
+        def converts(suffix: str) -> bool:
+            # DeerFlow's own formats are converted here as before. A converter an
+            # extension registered is a third-party parser, so it runs only when the
+            # operator opted in with uploads.auto_convert_documents, as in the Gateway.
+            if suffix.lower() in CONVERTIBLE_EXTENSIONS:
+                return True
+            return is_convertible_suffix(suffix) and auto_convert_documents_enabled(self._app_config)
 
         # Validate all files upfront to avoid partial uploads.
-        resolved_files = []
-        seen_names: set[str] = set()
+        validated_files = []
         has_convertible_file = False
         for f in files:
             p = Path(f)
@@ -1945,15 +1953,16 @@ class DeerFlowClient:
                 raise FileNotFoundError(f"File not found: {f}")
             if not p.is_file():
                 raise ValueError(f"Path is not a file: {f}")
-            claim_seed = normalize_filename(p.name)
-            dest_name = claim_unique_filename(claim_seed, seen_names)
-            resolved_files.append((p, dest_name, claim_seed))
-            if not has_convertible_file and p.suffix.lower() in CONVERTIBLE_EXTENSIONS:
+            validated_files.append((p, normalize_filename(p.name)))
+            if not has_convertible_file and converts(p.suffix):
                 has_convertible_file = True
 
         uploads_dir = ensure_uploads_dir(thread_id)
         with os.scandir(uploads_dir) as entries:
-            existing_names = {entry.name for entry in entries if entry.is_file(follow_symlinks=False)}
+            seen_names = {entry.name for entry in entries}
+        # Reserve all originals before their Markdown companions, including names from earlier requests.
+        existing_folded = {name.casefold() for name in seen_names}
+        resolved_files = [(p, claim_unique_filename(seed, seen_names), seed) for p, seed in validated_files]
         uploaded_files: list[dict] = []
         skipped_files: list[str] = []
 
@@ -1974,29 +1983,26 @@ class DeerFlowClient:
             return asyncio.run(convert_file_to_markdown(path, output_path=output_path))
 
         conversion_sources = None
+        capture_names: set[str] = set()
         try:
             for src_path, dest_name, claim_seed in resolved_files:
                 try:
                     conversion_source = None
-                    if src_path.suffix.lower() in CONVERTIBLE_EXTENSIONS:
+                    if converts(src_path.suffix):
                         if conversion_sources is None:
                             conversion_sources = tempfile.TemporaryDirectory(prefix="deerflow-upload-source-", ignore_cleanup_errors=True)
-                        conversion_source = Path(conversion_sources.name) / dest_name
-                    if dest_name in existing_names:
-                        if conversion_source is not None:
-                            dest = copy_upload_file_no_symlink(uploads_dir, dest_name, src_path, snapshot_path=conversion_source)
-                        else:
-                            dest = copy_upload_file_no_symlink(uploads_dir, dest_name, src_path)
+                        conversion_source = Path(conversion_sources.name) / claim_unique_filename(claim_seed, capture_names)
+                    if claim_seed.casefold() in existing_folded:
+                        dest = copy_upload_file_no_symlink(uploads_dir, claim_seed, src_path, snapshot_path=conversion_source, reservation=(dest_name, seen_names))
                     else:
                         dest = publish_upload_copy(uploads_dir, dest_name, src_path, claim_seed=claim_seed, seen_names=seen_names, snapshot_path=conversion_source)
-                        dest_name = dest.name
                 except UnsafeUploadPathError:
                     if conversion_source is not None:
                         # Skipping one unsafe file must survive a failed discard,
                         # or a locked temp turns the skip into a batch failure.
                         cleanup_failed_atomic_write(conversion_source)
-                    logger.warning("Skipping upload with unsafe destination: %s", dest_name)
-                    skipped_files.append(dest_name)
+                    logger.warning("Skipping upload with unsafe destination: %s", claim_seed)
+                    skipped_files.append(claim_seed)
                     continue
                 invalidate_overwritten_upload(dest)
                 # Same-name collisions land under the next free ``_N`` suffix;
@@ -2014,7 +2020,7 @@ class DeerFlowClient:
                 if resolved_name != src_path.name:
                     info["original_filename"] = src_path.name
 
-                if src_path.suffix.lower() in CONVERTIBLE_EXTENSIONS:
+                if converts(src_path.suffix):
                     # Reserve companion .md name before convert so two stems
                     # that collapse to the same .md (or a prior .md upload)
                     # cannot silently overwrite each other.

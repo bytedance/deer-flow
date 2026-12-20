@@ -39,6 +39,7 @@ import {
 } from "@/core/tasks/presentation";
 import { stepsForDisplay } from "@/core/tasks/steps";
 import { resolveRenderedSubtask } from "@/core/tasks/subtask-render";
+import { isTerminalSubtaskStatus } from "@/core/tasks/subtask-update";
 import { explainLastToolCall } from "@/core/tools/utils";
 import { cn } from "@/lib/utils";
 
@@ -51,6 +52,7 @@ import { createMarkdownLinkComponent } from "./markdown-link";
 export function SubtaskCard({
   className,
   taskId,
+  allowLive = true,
   threadId,
   runId,
   isLoading,
@@ -59,6 +61,7 @@ export function SubtaskCard({
 }: {
   className?: string;
   taskId: string;
+  allowLive?: boolean;
   threadId?: string;
   runId?: string;
   isLoading: boolean;
@@ -82,7 +85,18 @@ export function SubtaskCard({
     [reportSources, threadId],
   );
   const [collapsed, setCollapsed] = useState(true);
-  const task = resolveRenderedSubtask(useSubtask(taskId), fallbackTask)!;
+  const taskKey = fallbackTask.id;
+  const history = useSubtask(taskKey);
+  const live = useSubtask(taskId);
+  // A cached failure may have been inferred before the stream rejoined.
+  // For reused IDs only the steps come from the run-scoped cache.
+  const cached = runId ? history : undefined;
+  const task = allowLive
+    ? resolveRenderedSubtask(
+        resolveRenderedSubtask(live, cached),
+        fallbackTask,
+      )!
+    : { ...fallbackTask, steps: cached?.steps };
   const { models, tokenUsageEnabled } = useModels();
   const updateSubtask = useUpdateSubtask();
   const modelLabel = resolveSubtaskModelLabel(task.modelName, models);
@@ -102,29 +116,49 @@ export function SubtaskCard({
   // for what is kept/dropped.
   const displaySteps = stepsForDisplay(task.steps, task.status);
 
-  // Backfill step history on expand for historical runs (#3779). Live runs
-  // already have steps from SSE, so the `steps.length` guard skips the fetch.
+  // Only an actual result confirms that a partial read can be refreshed.
+  const finalRead =
+    !allowLive &&
+    !!resultMessage &&
+    isTerminalSubtaskStatus(fallbackTask.status);
   const stepsCount = task.steps?.length ?? 0;
-  const backfilledRef = useRef(false);
+  const backfillRef = useRef<ReturnType<typeof fetchSubtaskSteps> | null>(null);
+  useEffect(
+    () => () => {
+      backfillRef.current = null;
+    },
+    [threadId, runId, taskKey, finalRead],
+  );
+
   useEffect(() => {
-    if (collapsed || backfilledRef.current || stepsCount > 0) {
+    if (collapsed || backfillRef.current || (stepsCount > 0 && !finalRead)) {
       return;
     }
     if (!threadId || !runId) {
       return;
     }
-    backfilledRef.current = true;
-    fetchSubtaskSteps(threadId, runId, taskId)
+    const request = fetchSubtaskSteps(threadId, runId, taskId);
+    backfillRef.current = request;
+    request
       .then((steps) => {
-        if (steps.length > 0) {
-          updateSubtask({ id: taskId, steps }, { stepSource: "history" });
+        if (backfillRef.current === request && steps.length > 0) {
+          updateSubtask({ id: taskKey, steps }, { stepSource: "history" });
         }
       })
       .catch(() => {
         // Allow a retry on the next expand if the fetch failed.
-        backfilledRef.current = false;
+        if (backfillRef.current === request) backfillRef.current = null;
       });
-  }, [collapsed, stepsCount, threadId, runId, taskId, updateSubtask]);
+  }, [
+    collapsed,
+    stepsCount,
+    finalRead,
+    threadId,
+    runId,
+    taskId,
+    taskKey,
+    updateSubtask,
+  ]);
   const icon = useMemo(() => {
     if (task.status === "completed") {
       return <CheckCircleIcon className="size-3" />;
