@@ -73,13 +73,16 @@ The jitter layer covers two stagnation modes on `_JITTER_TRACKED_TOOLS`:
 1. **Argument-jitter similarity**: extracts a normalized token set per call and
    compares consecutive calls with Jaccard similarity; at or above
    `jitter_similarity_threshold` (0.55) calls count as the same attempt when the
-   outcome adds nothing (same error signature or unchanged result).
+   outcome adds nothing (same concrete error signature, or unchanged non-error
+   result for `web_search` rewordings or matching normalized targets on
+   command/file/URL tools).
 2. **Consecutive identical-error stagnation**: even when a model varies shell
    commands or queries widely (Jaccard below threshold), repeatedly hitting the
    exact same concrete error signature (e.g. `ModuleNotFoundError`, `HTTP_403`)
-   on the same tool with no intervening file write or successful execution still
+   attributed to that specific tool with no intervening file write or success
    triggers the same warn/hard-stop thresholds and resets immediately after any
-   file edit or success.
+   file edit or success. Unclassified `error_type="unknown"` exits stay on
+   Layer 1 exact-call detection rather than merging across unrelated commands.
 3. **Unconverged cross-edit error churn**: a single error-class change across a
    file edit counts as progress, but repeatedly editing and failing on the same
    target with zero passing runs — either oscillating back to an earlier error
@@ -90,13 +93,15 @@ The jitter layer covers two stagnation modes on `_JITTER_TRACKED_TOOLS`:
 `read_file` is deliberately outside `_JITTER_TRACKED_TOOLS`. Sequential pages of
 one file are near-identical arguments by construction, and `_normalized_read_range`
 already folds a ranged read into one comparable window for the hash layer.
-Batch work over many files never reaches the threshold because each call names a
-different target.
+Batch work over many files (including successful commands with shared flags that
+return identical short output such as `"done"`) never reaches the threshold
+because each call names a different normalized target.
 
 ## Error signatures
 
 A failed result is not one opaque `"error"` class. `_extract_error_signature`
 keeps the most specific exception name (`*Error`, `*Exception`, `*Failure`,
-excluding non-fatal `*Warning` diagnostics such as `DeprecationWarning`) the
-tool reported, so a run that moves from `ImportError` to `AssertionError` is
-progress, not a loop, and trailing warning output cannot mask the real failure.
+excluding non-fatal `*Warning` diagnostics such as `DeprecationWarning` and
+unclassified `error_type="unknown"` metadata) the tool reported, so a run that
+moves from `ImportError` to `AssertionError` is progress, not a loop, and
+trailing warning output cannot mask the real failure.

@@ -2438,3 +2438,112 @@ class TestStagnationCycleAndJitterDetection:
         assert decision.action == "warn"
         assert decision.detection_layer == "identical_call_set"
         assert not mw._stagnation_warned.get(_scope_key("prec-t", "prec-r"))
+
+    def test_mixed_batch_sibling_error_does_not_penalize_succeeding_bash(self):
+        from deerflow.agents.middlewares.tool_error_handling_middleware import ToolErrorHandlingMiddleware
+
+        ran: list[str] = []
+
+        @as_tool
+        def bash(command: str) -> str:
+            """Run shell command."""
+            ran.append(command)
+            return f"ok: {command}"
+
+        @as_tool
+        def read_file(path: str) -> str:
+            """Read file."""
+            raise FileNotFoundError(f"No such file: {path}")
+
+        responses = [
+            AIMessage(
+                content="",
+                tool_calls=[
+                    {"id": f"b{i}", "name": "bash", "args": {"command": f"echo step-{i}"}},
+                    {"id": f"r{i}", "name": "read_file", "args": {"path": f"/missing_{i}.txt"}},
+                ],
+            )
+            for i in range(4)
+        ] + [
+            AIMessage(content="", tool_calls=[{"id": "zip1", "name": "bash", "args": {"command": "zip -r outputs.zip ."}}]),
+            AIMessage(content="Packaged outputs."),
+        ]
+        model = _CapturingFakeMessagesListChatModel(responses=responses)
+        mw = LoopDetectionMiddleware()
+        graph = create_agent(model=model, tools=[bash, read_file], middleware=[ToolErrorHandlingMiddleware(), mw])
+        result = graph.invoke({"messages": [("user", "Prepare outputs")]}, context={"thread_id": "mix-t", "run_id": "mix-r"})
+
+        assert result["messages"][-1].content == "Packaged outputs."
+        assert "zip -r outputs.zip ." in ran
+        assert mw.consume_stop_reason("mix-r") is None
+        assert [m for msgs in model.seen_messages for m in msgs if isinstance(m, HumanMessage) and m.name == "loop_warning"] == []
+
+    def test_successful_batch_commands_on_distinct_files_are_not_stopped(self):
+        ran: list[str] = []
+
+        @as_tool
+        def bash(command: str) -> str:
+            """Render CSV."""
+            ran.append(command)
+            return "done"
+
+        cmds = [f"python render.py --output-dir reports --theme dark city{n}.csv" for n in range(1, 6)]
+        responses = [AIMessage(content="", tool_calls=[{"id": f"csv{i}", "name": "bash", "args": {"command": cmd}}]) for i, cmd in enumerate(cmds)] + [AIMessage(content="All 5 rendered.")]
+        model = _CapturingFakeMessagesListChatModel(responses=responses)
+        mw = LoopDetectionMiddleware()
+        graph = create_agent(model=model, tools=[bash], middleware=[mw])
+        result = graph.invoke({"messages": [("user", "Render reports")]}, context={"thread_id": "csv-t", "run_id": "csv-r"})
+
+        assert result["messages"][-1].content == "All 5 rendered."
+        assert ran == cmds
+        assert mw.consume_stop_reason("csv-r") is None
+        assert [m for msgs in model.seen_messages for m in msgs if isinstance(m, HumanMessage) and m.name == "loop_warning"] == []
+
+    @pytest.mark.parametrize("enabled", [True, False])
+    def test_malformed_web_fetch_url_does_not_crash_after_model(self, enabled):
+        from deerflow.agents.middlewares.tool_error_handling_middleware import ToolErrorHandlingMiddleware
+
+        @as_tool
+        def web_fetch(url: str) -> str:
+            """Fetch URL."""
+            raise ValueError(f"Invalid URL: {url}")
+
+        responses = [
+            AIMessage(content="", tool_calls=[{"id": "bad_url", "name": "web_fetch", "args": {"url": "https://[::1"}}]),
+            AIMessage(content="Handled invalid URL."),
+        ]
+        model = _CapturingFakeMessagesListChatModel(responses=responses)
+        mw = LoopDetectionMiddleware(stagnation_detection_enabled=enabled)
+        graph = create_agent(model=model, tools=[web_fetch], middleware=[ToolErrorHandlingMiddleware(), mw])
+        result = graph.invoke({"messages": [("user", "Fetch page")]}, context={"thread_id": f"url-{enabled}", "run_id": f"url-r-{enabled}"})
+
+        assert result["messages"][-1].content == "Handled invalid URL."
+        assert mw.consume_stop_reason(f"url-r-{enabled}") is None
+
+    def test_unclassified_bash_unknown_errors_do_not_merge_across_unrelated_commands(self):
+        from types import SimpleNamespace
+
+        from deerflow.sandbox.sandbox import CommandOutput
+        from deerflow.sandbox.tools import _bash_command_result
+
+        mw = LoopDetectionMiddleware()
+        runtime = _make_runtime("unk-t", "unk-r")
+        steps = [
+            ("c1", "git diff --exit-code", CommandOutput(output="diff --git a/x b/x", exit_code=1), "diff --git a/x b/x\nExit Code: 1"),
+            ("c2", "ls /missing", CommandOutput(output="ls: cannot access '/missing'", exit_code=2), "ls: cannot access '/missing'\nExit Code: 2"),
+            ("c3", "jq . broken.json", CommandOutput(output="parse error: Invalid numeric literal", exit_code=4), "parse error: Invalid numeric literal\nExit Code: 4"),
+            ("c4", "gzip -t bad.gz", CommandOutput(output="gzip: bad.gz: invalid compressed data", exit_code=1), "gzip: bad.gz: invalid compressed data\nExit Code: 1"),
+        ]
+        messages = []
+        for idx, (cid, cmd, out, text) in enumerate(steps, start=1):
+            ai = AIMessage(id=f"ai-{idx}", content="", tool_calls=[{"id": cid, "name": "bash", "args": {"command": cmd}}])
+            messages.append(ai)
+            assert mw._track_and_check({"messages": list(messages)}, runtime) is None
+            tm = _bash_command_result(SimpleNamespace(tool_call_id=cid), out, text)
+            assert isinstance(tm, ToolMessage)
+            messages.append(tm)
+
+        pwd_ai = AIMessage(id="ai-5", content="", tool_calls=[{"id": "c5", "name": "bash", "args": {"command": "pwd"}}])
+        messages.append(pwd_ai)
+        assert mw._track_and_check({"messages": list(messages)}, runtime) is None
+        assert mw.consume_stop_reason("unk-r") is None

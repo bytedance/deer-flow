@@ -319,8 +319,13 @@ def _extract_error_signature(result: ToolMessage) -> str | None:
     meta = metadata.get(TOOL_META_KEY)
     if isinstance(meta, dict):
         err_type = meta.get("error_type")
-        if isinstance(err_type, str) and err_type:
-            return f"meta:{err_type}"
+        if isinstance(err_type, str):
+            normalized_err = err_type.strip()
+            # Built-in bash nonzero exits default to error_type="unknown"; keep
+            # unclassified failures on Layer 1 exact-call detection instead of
+            # merging unrelated commands under one cross-command bucket.
+            if normalized_err and normalized_err.lower() != "unknown":
+                return f"meta:{normalized_err}"
     return generic_fallback
 
 
@@ -350,7 +355,10 @@ def _extract_jitter_feature(tool_calls: Sequence[dict]) -> tuple[str, frozenset[
         raw = str(args.get("query") or "")
     elif name == "web_fetch":
         url = str(args.get("url") or "")
-        parsed = urlsplit(url)
+        try:
+            parsed = urlsplit(url)
+        except ValueError:
+            return None
         raw = f"{parsed.netloc} {parsed.path}"
     elif name in _BASH_TOOL_NAMES:
         cmd = str(args.get("command") or "")
@@ -384,6 +392,10 @@ def _extract_target_signature(tool_calls: Sequence[dict]) -> str | None:
     if name == "web_search":
         feat = _extract_jitter_feature(tool_calls)
         return f"web_search:{' '.join(sorted(feat[1]))}" if feat else None
+    if name in {"grep", "glob"}:
+        path = _tool_file_path(tc) or ""
+        pattern = str(args.get("pattern") or "")
+        return f"{name}:{path}:{pattern}" if (path or pattern) else None
     return None
 
 
@@ -408,6 +420,8 @@ class _CallObservation:
     target_signature: str | None = None
     is_error: bool = False
     error_signature: str | None = None
+    failed_tools: frozenset[str] = frozenset()
+    tool_error_signatures: tuple[tuple[str, str], ...] = ()
     settled: bool = False
 
     @property
@@ -494,6 +508,8 @@ def _previous_observation(messages: Sequence, *, distinguish_error_signature: bo
         written_paths: set[str] = set()
         any_error = False
         error_sigs: list[str] = []
+        failed_tools: set[str] = set()
+        tool_error_pairs: set[tuple[str, str]] = set()
         for occurrence in occurrences:
             result = occurrence.result
             if result is None:
@@ -505,13 +521,18 @@ def _previous_observation(messages: Sequence, *, distinguish_error_signature: bo
             if result_hash is None:
                 continue
             call = occurrence.tool_call
+            call_name = str(call.get("name") or "")
             outcomes.append((_hash_tool_calls([call]), result_hash))
             if is_err:
                 any_error = True
+                if call_name:
+                    failed_tools.add(call_name)
                 sig = _extract_error_signature(result)
                 if sig is not None:
                     error_sigs.append(sig)
-            if result.status == "success" and not is_err and call.get("name") in _FILE_WRITE_TOOLS:
+                    if call_name:
+                        tool_error_pairs.add((call_name, sig))
+            if result.status == "success" and not is_err and call_name in _FILE_WRITE_TOOLS:
                 path = _tool_file_path(call)
                 if path is not None:
                     written_paths.add(path)
@@ -525,6 +546,8 @@ def _previous_observation(messages: Sequence, *, distinguish_error_signature: bo
             written_paths=frozenset(written_paths),
             is_error=any_error,
             error_signature=merged_err_sig,
+            failed_tools=frozenset(failed_tools),
+            tool_error_signatures=tuple(sorted(tool_error_pairs)),
             settled=(len(outcomes) == len(ids)),
         )
     return None
@@ -1019,13 +1042,18 @@ class LoopDetectionMiddleware(AgentMiddleware[AgentState]):
             return None, None
 
         # Cluster stagnant outcomes: either same error signature or identical unchanged non-error result.
+        # For non-search tools (bash, grep, glob, web_fetch), require a matching normalized target
+        # before treating successful identical output (e.g. "done") as stagnation so batch processing
+        # over distinct files/inputs is never interrupted.
         error_clusters: Counter[str] = Counter()
         same_result_clusters: Counter[str] = Counter()
         for entry in similar_settled:
             if entry.is_error:
-                error_clusters[entry.error_signature or _ERROR_RESULT_HASH] += 1
+                if entry.error_signature is not None or (current.target_signature is not None and entry.target_signature == current.target_signature):
+                    error_clusters[entry.error_signature or _ERROR_RESULT_HASH] += 1
             elif entry.raw_result_hash is not None:
-                same_result_clusters[entry.raw_result_hash] += 1
+                if tool_name == "web_search" or (current.target_signature is not None and entry.target_signature == current.target_signature):
+                    same_result_clusters[entry.raw_result_hash] += 1
 
         best_kind: str | None = None
         best_sig: str | None = None
@@ -1099,8 +1127,8 @@ class LoopDetectionMiddleware(AgentMiddleware[AgentState]):
             return None, None
 
         for tool_name in tracked:
-            prior_errors_no_write: list[_CallObservation] = []
-            target_errors_unconverged: list[_CallObservation] = []
+            prior_errors_no_write: list[tuple[_CallObservation, list[str]]] = []
+            target_errors_unconverged: list[tuple[_CallObservation, list[str]]] = []
             saw_write = False
 
             for entry in reversed(history[:-1]):
@@ -1111,17 +1139,21 @@ class LoopDetectionMiddleware(AgentMiddleware[AgentState]):
                     continue
                 if tool_name not in entry.tool_names:
                     continue
-                if not entry.is_error:
+                # Attribute errors strictly to the paired tool that failed; if
+                # *tool_name* succeeded in a mixed batch, reset its streak.
+                if tool_name not in entry.failed_tools:
                     break
-                if entry.error_signature:
-                    if not saw_write:
-                        prior_errors_no_write.append(entry)
-                    if current.target_signature is None or entry.target_signature == current.target_signature:
-                        target_errors_unconverged.append(entry)
+                sigs_for_tool = [sig for t_name, sig in entry.tool_error_signatures if t_name == tool_name]
+                if not sigs_for_tool:
+                    continue
+                if not saw_write:
+                    prior_errors_no_write.append((entry, sigs_for_tool))
+                if current.target_signature is None or entry.target_signature == current.target_signature:
+                    target_errors_unconverged.append((entry, sigs_for_tool))
 
             # Mode 1: divergent-command identical-error stagnation without intervening edits.
-            if len(prior_errors_no_write) >= 2 and not all(entry.call_hash == current.call_hash for entry in prior_errors_no_write):
-                sig_counts = Counter(entry.error_signature for entry in prior_errors_no_write if entry.error_signature)
+            if len(prior_errors_no_write) >= 2 and not all(entry.call_hash == current.call_hash for entry, _ in prior_errors_no_write):
+                sig_counts = Counter(sig for _, entry_sigs in prior_errors_no_write for sig in set(entry_sigs))
                 if sig_counts:
                     best_sig, prior_count = sig_counts.most_common(1)[0]
                     if prior_count >= 2:
@@ -1158,7 +1190,7 @@ class LoopDetectionMiddleware(AgentMiddleware[AgentState]):
 
             # Mode 2: unconverged error-class churn across intervening edits (zero successes).
             if saw_write and len(target_errors_unconverged) >= 3:
-                sigs = [entry.error_signature for entry in target_errors_unconverged if entry.error_signature]
+                sigs = [sig for _, entry_sigs in target_errors_unconverged for sig in entry_sigs]
                 distinct_sigs = set(sigs)
                 revisited_error = len(sigs) > len(distinct_sigs)
                 if revisited_error:
