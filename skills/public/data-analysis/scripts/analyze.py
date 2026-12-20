@@ -59,8 +59,8 @@ def compute_files_hash(files: list[str]) -> str:
         hasher.update(name)
         extension = os.path.splitext(file_path)[1].lower()
         if extension == ".csv":
-            # Older generations may contain rows from a glob-matched neighbor.
-            hasher.update(b"literal-csv-path\0")
+            # Older imports could take rows from a glob match or values from Hive paths.
+            hasher.update(b"literal-csv-path-v2\0")
         elif extension == ".xls":
             # Rebuild legacy caches that might have dropped a mixed-type sheet.
             hasher.update(b"legacy-xls-v2\0")
