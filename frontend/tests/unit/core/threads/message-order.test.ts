@@ -107,6 +107,23 @@ test("only matching checkpoint slots can display a result on a live dispatch", (
       groupCheckpointTaskResults(merged, [dispatch, mismatch, steer]),
     ).toBe(merged);
   }
+  const mixed = msg("dispatch", "ai", "", undefined, {
+    tool_calls: [
+      { name: "task", id: "call_0", args: {} },
+      { name: "read_file", id: "read", args: {} },
+    ],
+  });
+  // A sibling without a stable message ID must not be stranded before its caller.
+  for (const id of ["file", ""]) {
+    const read = msg(id, "tool", "file contents", undefined, {
+      tool_call_id: "read",
+    });
+    const view = groupCheckpointTaskResults(
+      [mixed, read, steer, result],
+      [mixed, pending, read, steer],
+    );
+    expect(view).toEqual([mixed, result, read, steer]);
+  }
   const anchored = [withKwargs(dispatch, { deerflow_seq: 12 }), steer, result];
   expect(groupCheckpointTaskResults(anchored, checkpoint)).toBe(anchored);
 });

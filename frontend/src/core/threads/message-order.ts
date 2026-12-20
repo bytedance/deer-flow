@@ -164,10 +164,9 @@ export function groupCheckpointTaskResults(
       !tools.some((slot) => slot.additional_kwargs?.subagent_pending === true)
     )
       continue;
+    const calls = getToolCalls(dispatch);
     const taskIds = new Set(
-      getToolCalls(dispatch)
-        .filter((call) => call.name === "task")
-        .map((call) => call.id),
+      calls.filter((call) => call.name === "task").map((call) => call.id),
     );
     const run = taskRunId(dispatch);
     const results: Message[] = [];
@@ -194,10 +193,14 @@ export function groupCheckpointTaskResults(
       moved.add(result);
     }
     if (!results.length) continue;
-    // The first result can arrive after Steer or next to an unrelated
-    // result reusing the call ID. End the exact checkpoint group at Steer.
+    // End task-only groups at Steer to exclude unrelated results reusing
+    // the call ID. Moving a mixed dispatch would strand its other tools'
+    // results before their caller, so restore the task slots in place.
     const anchor =
-      steer && steer.type === "human" && !isHiddenFromUIMessage(steer)
+      calls.every((call) => call.name === "task") &&
+      steer &&
+      steer.type === "human" &&
+      !isHiddenFromUIMessage(steer)
         ? steer
         : dispatch;
     groups.set(anchor, [dispatch, ...results]);

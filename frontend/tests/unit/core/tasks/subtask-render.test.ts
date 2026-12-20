@@ -187,6 +187,19 @@ describe("collectRenderedSubtasks", () => {
     expect(status([dispatch, { ...steer, ...old }])).toBe("failed");
     expect(status([{ ...dispatch, ...old }, steer])).toBe("failed");
     expect(status([dispatch, steer], false)).toBe("failed");
+    const paused = { ...dispatch, ...old };
+    const pending: Message = {
+      type: "tool",
+      name: "task",
+      tool_call_id: "task-1",
+      content: "",
+      additional_kwargs: { subagent_pending: true, run_id: "active" },
+    };
+    expect(status([paused, pending, steer])).toBe("in_progress");
+    expect(status([paused, pending, steer], false)).toBe("failed");
+    expect(status([paused, { ...pending, tool_call_id: "other" }, steer])).toBe(
+      "failed",
+    );
     const prompt = {
       ...input,
       run_id: "active",

@@ -110,22 +110,29 @@ export function collectRenderedSubtasks(
       input?.type === "human" && input.additional_kwargs?.run_input_id
         ? input
         : undefined;
-    // A reconnect can omit every pending slot. Use the adjacent Steer
-    // only when the dispatch and its tools have no run of their own.
-    const owner =
-      group.messages.map(taskRunId).find(Boolean) ??
-      (steer && taskRunId(steer));
-    const groupIsLoading =
-      isLoading &&
-      (groupIndex === groups.length - 1 ||
-        (!!activeRunId && owner === activeRunId) ||
-        (group.messages.length === 1 &&
-          isUnmarkedTaskInput(
-            activeRunId,
-            groups[groupIndex - 1]?.messages.at(-1),
-            dispatch,
-            input,
-          )));
+    // Approval may split dispatch and execution across runs. A pending
+    // slot identifies the executing run for that call only, not its siblings.
+    const pendingRuns = new Map<string, string>();
+    for (const slot of group.messages) {
+      if (
+        slot.type !== "tool" ||
+        slot.additional_kwargs?.subagent_pending !== true ||
+        (slot.name && slot.name !== "task")
+      )
+        continue;
+      const run = taskRunId(slot);
+      if (run) pendingRuns.set(slot.tool_call_id, run);
+    }
+    const fallbackRun = taskRunId(dispatch) ?? (steer && taskRunId(steer));
+    const groupIsCurrent =
+      groupIndex === groups.length - 1 ||
+      (group.messages.length === 1 &&
+        isUnmarkedTaskInput(
+          activeRunId,
+          groups[groupIndex - 1]?.messages.at(-1),
+          dispatch,
+          input,
+        ));
 
     // getMessageGroups opens a separate group for every task dispatch.
     const calls = new Map<string, SubtaskCardData>();
@@ -146,10 +153,12 @@ export function collectRenderedSubtasks(
             historyKey,
             (historyCounts.get(historyKey) ?? 0) + 1,
           );
+          const owner = pendingRuns.get(taskId) ?? fallbackRun;
           const status = derivePendingSubtaskStatus(
-            toolCall.id,
+            taskId,
             group.messages,
-            groupIsLoading,
+            isLoading &&
+              (groupIsCurrent || (!!activeRunId && owner === activeRunId)),
           );
           // Persisted or mid-stream calls can arrive without an args object.
           const args = (toolCall.args ?? {}) as Record<string, unknown>;

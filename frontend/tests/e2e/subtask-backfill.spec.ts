@@ -9,6 +9,7 @@ import {
   MOCK_THREAD_ID,
 } from "./utils/mock-api";
 
+const PREVIOUS_RUN_ID = "00000000-0000-0000-0000-000000000077";
 const TASK_ID = "call-backfill-subtask";
 const TASK_PROMPT = "Research the recovered subtask timeline";
 const LIVE_SUFFIX = "Complete live reasoning survives the history response.";
@@ -166,12 +167,11 @@ test("late subtask history preserves the full live step at the same index", asyn
 test("refreshes steps after rejoining a run that reuses a task ID", async ({
   page,
 }) => {
-  const previousRun = "00000000-0000-0000-0000-000000000077";
   const history = [
     {
       ...messages[1],
       id: "previous-call",
-      run_id: previousRun,
+      run_id: PREVIOUS_RUN_ID,
       tool_calls: [
         { id: TASK_ID, name: "task", args: { prompt: "Earlier task" } },
       ],
@@ -180,7 +180,7 @@ test("refreshes steps after rejoining a run that reuses a task ID", async ({
       type: "tool",
       name: "task",
       id: "previous-result",
-      run_id: previousRun,
+      run_id: PREVIOUS_RUN_ID,
       tool_call_id: TASK_ID,
       content: "",
       additional_kwargs: { subagent_status: "completed" },
@@ -336,6 +336,89 @@ for (const [prefix, hasPending] of [
     }
   });
 }
+
+test("keeps an approved task running when the dispatch belongs to the paused run", async ({
+  page,
+}) => {
+  const { dispatch, pending } = parallelTasks(["Approved task"]);
+  const history = historyPage([messages[0], dispatch, ...pending, steer], 1);
+  // Approval pauses the dispatching run. Its successor owns the pending result.
+  for (const row of history.data.slice(0, 2)) {
+    row.run_id = PREVIOUS_RUN_ID;
+  }
+  const stream = await startSubtaskStream(
+    page,
+    [dispatch, ...pending, steer, nextCall],
+    [],
+  );
+  await page.route("**/messages/page*", (route) =>
+    route.fulfill({ json: history }),
+  );
+  try {
+    await page.goto(`/workspace/chats/${MOCK_THREAD_ID}`);
+    // The prompt is REST-only and report.md is stream-only.
+    await expect(page.getByRole("log")).toContainText(
+      /Continue the research.*Approved task.*Running subtask.*Change the report format.*report\.md/s,
+    );
+  } finally {
+    await stream.close();
+  }
+});
+
+test("keeps sibling tool output with its task while loading history across Steer", async ({
+  page,
+}) => {
+  const { dispatch, pending } = parallelTasks(["Write draft"]);
+  const read = {
+    type: "tool",
+    name: "read_file",
+    id: "file",
+    tool_call_id: "read",
+    content: "Raw sibling output",
+  };
+  const mixed = {
+    ...dispatch,
+    tool_calls: [...dispatch.tool_calls, ...nextCall.tool_calls],
+  };
+  mockLangGraphAPI(page, {
+    threads: [
+      {
+        thread_id: MOCK_THREAD_ID,
+        title: "Mixed tools",
+        messages: [messages[0], mixed, ...pending, read, steer],
+      },
+    ],
+  });
+  let previous: Route | undefined;
+  await page.route("**/messages/page*", (route) => {
+    if (route.request().url().includes("before_seq=")) {
+      previous = route;
+      return;
+    }
+    return route.fulfill({
+      json: historyPage(
+        [{ type: "ai", id: "prior", content: "Earlier answer" }],
+        2,
+      ),
+    });
+  });
+  try {
+    await page.goto(`/workspace/chats/${MOCK_THREAD_ID}`);
+    await expect.poll(() => !!previous).toBe(true);
+    const chat = page.getByRole("log");
+    await expect(chat).toContainText(
+      /Earlier answer.*Write draft.*Change the report format/s,
+    );
+    await expect(chat).not.toContainText(read.content);
+  } finally {
+    await previous?.fulfill({
+      json: historyPage(
+        [{ type: "human", id: "first", content: "Earlier question" }],
+        1,
+      ),
+    });
+  }
+});
 
 for (const layout of [
   "consecutive",
