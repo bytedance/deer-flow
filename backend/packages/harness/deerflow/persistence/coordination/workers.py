@@ -2,11 +2,12 @@
 
 import json
 from collections import defaultdict
+from contextlib import asynccontextmanager
 from datetime import UTC, datetime
 from hashlib import sha256
 from uuid import uuid4
 
-from sqlalchemy import case, func, or_, select
+from sqlalchemy import case, func, or_, select, text
 from sqlalchemy.orm import aliased, load_only
 
 from deerflow.persistence.clock import db_now
@@ -568,6 +569,19 @@ class CoordinationWorkerRepository(CoordinationTaskRepository):
             items.append(item)
         return items
 
+    @asynccontextmanager
+    async def _view_snapshot(self):
+        """Read task revisions and their related rows from the same committed state."""
+        async with self._sessions() as session:
+            dialect = session.get_bind().dialect.name
+            if dialect == "sqlite":
+                # SQLite's legacy transaction mode does not start a transaction on SELECT.
+                await session.execute(text("BEGIN"))
+            elif dialect == "postgresql":
+                # READ COMMITTED would take a fresh snapshot for each hydration query.
+                await session.execute(text("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY"))
+            yield session
+
     async def list_tasks(self, owner: str, *, project_id=PROJECT_FILTER_UNSET, status: TaskStatus | None = None, parent_thread_id: str | None = None, root_only: bool = True, limit: int = 50, offset: int = 0):
         conditions = [CoordinationTaskRow.owner_id == owner]
         if project_id is not PROJECT_FILTER_UNSET:
@@ -578,14 +592,14 @@ class CoordinationWorkerRepository(CoordinationTaskRepository):
             conditions.append(CoordinationTaskRow.parent_thread_id == parent_thread_id)
         if root_only:
             conditions.append(CoordinationTaskRow.parent_id.is_(None))
-        async with self._sessions() as session:
+        async with self._view_snapshot() as session:
             total = await session.scalar(select(func.count()).select_from(CoordinationTaskRow).where(*conditions))
             query = select(CoordinationTaskRow).where(*conditions).order_by(CoordinationTaskRow.updated_at.desc(), CoordinationTaskRow.id.desc()).limit(limit).offset(offset)
             tasks = (await session.scalars(query)).all()
             return await self._hydrate(session, owner, tasks), total
 
     async def view(self, owner, task_id):
-        async with self._sessions() as session:
+        async with self._view_snapshot() as session:
             task = await self._lookup(session, owner, task_id)
             return (await self._hydrate(session, owner, [task], detail=True))[0]
 
