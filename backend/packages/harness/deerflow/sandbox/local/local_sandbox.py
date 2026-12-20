@@ -303,9 +303,29 @@ class ResolvedPath(NamedTuple):
     mapping: PathMapping | None
 
 
+class _TranslatedRange(NamedTuple):
+    """A byte range inside an agent-written file this sandbox translated.
+
+    ``write_file`` rewrites container paths to host paths only in executable
+    content; the recorded ranges are the exact byte spans that rewrite touched,
+    each with a SHA-256 fingerprint. Reads restore virtual paths only inside
+    ranges whose fingerprint still matches the bytes on disk.
+    """
+
+    start: int
+    #: Byte offset in the file, inclusive.
+    end: int
+    #: Byte offset in the file, exclusive.
+    digest: bytes
+    #: SHA-256 fingerprint of the translated bytes in this range.
+
+
 class _AgentWrittenRevision(NamedTuple):
-    identity: tuple[int, int, int, int]
-    digest: bytes | None
+    # ``(st_dev, st_ino)`` identifies the file itself; content integrity is
+    # carried by the range fingerprints, so incidental metadata changes
+    # (mtime, size from a later append) do not invalidate verified ranges.
+    identity: tuple[int, int]
+    ranges: tuple[_TranslatedRange, ...]
 
 
 _POWERSHELL_QUOTE_TRANSLATION = str.maketrans("\u2018\u2019\u201c\u201d", "''\"\"")
@@ -540,10 +560,11 @@ class LocalSandbox(Sandbox):
         # startup error — instead of on the first command execution.
         _validate_extra_env(environment)
         self.environment: dict[str, str] = environment
-        # Track files written through write_file (path -> file revision) so
-        # read_file/download_file only reverse-resolves paths in the exact
-        # content this sandbox translated. A later external replacement at the
-        # same path has a different revision and is returned verbatim.
+        # Track files written through write_file (path -> revision holding the
+        # byte ranges this sandbox translated). read_file/download_file only
+        # reverse-resolve those exact ranges: an external replacement changes
+        # the revision and is returned verbatim, and verbatim writes are not
+        # tracked at all so their literal bytes survive untouched.
         self._agent_written_paths: dict[str, _AgentWrittenRevision] = {}
 
     # ``path_mappings`` is set once in ``__init__`` and never mutated, so the
@@ -789,74 +810,88 @@ class LocalSandbox(Sandbox):
         return result
 
     @staticmethod
-    def _agent_written_identity(resolved_path: str) -> tuple[int, int, int, int] | None:
-        """Return the filesystem identity of the current file at ``resolved_path``."""
-        try:
-            st = os.stat(resolved_path)
-        except OSError:
-            return None
-        return (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns)
+    def _stat_identity(st: os.stat_result) -> tuple[int, int]:
+        """File identity from an already-open descriptor's stat result."""
+        return (st.st_dev, st.st_ino)
 
     @staticmethod
-    def _file_digest(resolved_path: str) -> bytes | None:
-        """Return a SHA-256 digest of the current file bytes, or ``None``."""
+    def _agent_written_identity(resolved_path: str) -> tuple[int, int] | None:
+        """Return the filesystem identity of the current file at ``resolved_path``."""
         try:
-            digest = hashlib.sha256()
-            with open(resolved_path, "rb", opener=_open_regular_file) as f:
-                for chunk in iter(lambda: f.read(1024 * 1024), b""):
-                    digest.update(chunk)
-            return digest.digest()
+            return LocalSandbox._stat_identity(os.stat(resolved_path))
         except OSError:
             return None
 
-    def _remember_agent_written_revision(self, resolved_path: str, digest: bytes | None = None) -> None:
+    def _remember_agent_written_revision(self, resolved_path: str, ranges: tuple[_TranslatedRange, ...]) -> None:
         identity = self._agent_written_identity(resolved_path)
         if identity is None:
             self._agent_written_paths.pop(resolved_path, None)
         else:
-            self._agent_written_paths[resolved_path] = _AgentWrittenRevision(identity, digest)
+            self._agent_written_paths[resolved_path] = _AgentWrittenRevision(identity, ranges)
 
-    def _is_current_agent_written_revision(self, resolved_path: str, data: bytes | None = None) -> bool:
+    def _verified_translated_ranges(
+        self,
+        resolved_path: str,
+        data: bytes,
+        identity: tuple[int, int] | None = None,
+    ) -> list[_TranslatedRange]:
+        """Return the recorded translated ranges still intact inside ``data``.
+
+        A range is verified only when the file identity matches and the range's
+        SHA-256 fingerprint matches the bytes at its recorded offset. The
+        ``identity`` of the descriptor that produced ``data`` is preferred:
+        reopening the path could observe a replaced file with no byte limit
+        (review P2). Ranges extending past ``data`` cannot be verified within
+        the read budget and are skipped, so a sliced read restores only the
+        verified prefix.
+        """
         recorded = self._agent_written_paths.get(resolved_path)
         if recorded is None:
-            return False
-        if recorded.digest is None:
-            return self._agent_written_identity(resolved_path) == recorded.identity
-        current = hashlib.sha256(data).digest() if data is not None else self._file_digest(resolved_path)
-        return current == recorded.digest
+            return []
+        if identity is None:
+            identity = self._agent_written_identity(resolved_path)
+        if identity is None or identity != recorded.identity:
+            return []
+        verified: list[_TranslatedRange] = []
+        for rng in recorded.ranges:
+            if rng.start >= rng.end or rng.end > len(data):
+                continue
+            if hashlib.sha256(data[rng.start : rng.end]).digest() == rng.digest:
+                verified.append(rng)
+        return verified
 
-    def _reverse_resolve_agent_written_text(self, content: str, resolved_path: str) -> str:
-        """Reverse-resolve host paths in text read from an agent-written file.
-
-        Files the agent did not write keep their content verbatim: user uploads
-        and external tool output must never be rewritten (PR #1935). A file the
-        agent wrote but that was later replaced externally is also left alone:
-        its current revision did not undergo the sandbox's path translation.
-        """
-        if not self._is_current_agent_written_revision(resolved_path):
-            return content
-        return self._reverse_resolve_paths_in_output(content)
-
-    def _reverse_resolve_agent_written_bytes(self, data: bytes, resolved_path: str) -> bytes:
-        """Reverse-resolve host paths in bytes returned for an agent-written file.
+    def _restore_agent_written_bytes(
+        self,
+        data: bytes,
+        resolved_path: str,
+        identity: tuple[int, int] | None = None,
+    ) -> bytes:
+        """Reverse-resolve host paths inside the verified translated ranges.
 
         ``read_file`` and ``download_file`` both go through this helper so the
         model sees the same virtual paths whichever route it reads through.
-        Bytes that do not decode as UTF-8 are returned untouched: a binary
-        artifact must download byte-identical, and a failed decode means the
-        bytes are not the text this sandbox translated. When no path changes,
-        the original bytes object is returned unchanged as well.
+        Only byte ranges this sandbox forward-translated are restored; the
+        surrounding bytes (user uploads, external output, literal paths in
+        verbatim documents) pass through untouched. Verified ranges hold the
+        UTF-8 bytes ``write_file`` stored, so a failed decode is a defensive
+        guard against corrupted tracking state rather than a normal path.
         """
-        if not self._is_current_agent_written_revision(resolved_path, data):
+        ranges = self._verified_translated_ranges(resolved_path, data, identity)
+        if not ranges:
             return data
-        try:
-            content = data.decode("utf-8")
-        except UnicodeDecodeError:
-            return data
-        restored = self._reverse_resolve_paths_in_output(content)
-        if restored == content:
-            return data
-        return restored.encode("utf-8")
+        restored = bytearray(data)
+        # Splice from the end: restoring a range changes its byte length, and
+        # earlier splices must not shift the offsets of ranges still to apply.
+        for rng in sorted(ranges, key=lambda r: r.start, reverse=True):
+            chunk = bytes(restored[rng.start : rng.end])
+            try:
+                text = chunk.decode("utf-8")
+            except UnicodeDecodeError:
+                continue
+            restored_text = self._reverse_resolve_paths_in_output(text)
+            if restored_text != text:
+                restored[rng.start : rng.end] = restored_text.encode("utf-8")
+        return bytes(restored)
 
     def _resolve_paths_in_command(self, command: str, *, shell: str | None = None) -> str:
         """
@@ -1444,7 +1479,7 @@ class LocalSandbox(Sandbox):
             with open(resolved_path, "rb", opener=_open_regular_file) as f:
                 if should_slice:
                     start = max(start_line or 1, 1)
-                    selected: list[str] = []
+                    prefix = bytearray()
                     bytes_read = 0
                     line_number = 1
                     # Binary readline splits only at LF. Count the bytes in
@@ -1453,20 +1488,31 @@ class LocalSandbox(Sandbox):
                         line = f.readline(limit - bytes_read + 1)
                         if not line:
                             break
+                        prefix += line
                         bytes_read += len(line)
                         check_size(bytes_read)
-                        text = line.decode("utf-8")
-                        if line_number >= start:
-                            selected.append(text.rstrip("\r\n"))
                         line_number += 1
                     # A short slice may end before the bytes appended by a writer.
                     check_size(os.fstat(f.fileno()).st_size)
-                    content = self._reverse_resolve_agent_written_text("\n".join(selected), resolved_path)
+                    # Verify the revision on the descriptor that produced the
+                    # prefix and restore within the bytes already read: reopening
+                    # the path could hash a different revision with no byte
+                    # limit (review P2).
+                    restored_prefix = self._restore_agent_written_bytes(bytes(prefix), resolved_path, self._stat_identity(os.fstat(f.fileno())))
+                    # Split on LF to keep readline's line semantics, then select
+                    # and decode as before.
+                    raw_lines = restored_prefix.split(b"\n")
+                    lines = [piece + b"\n" for piece in raw_lines[:-1]]
+                    if raw_lines[-1]:
+                        lines.append(raw_lines[-1])
+                    selected = [line.decode("utf-8").rstrip("\r\n") for line in lines]
+                    content = "\n".join(selected[start - 1 : end_line])
                 else:
                     data = f.read(limit + 1)
                     check_size(len(data))
                     # Full reads preserve stored line endings for str_replace.
-                    content = self._reverse_resolve_agent_written_bytes(data, resolved_path).decode("utf-8")
+                    restored = self._restore_agent_written_bytes(data, resolved_path, self._stat_identity(os.fstat(f.fileno())))
+                    content = restored.decode("utf-8")
             return content
         except OSError as e:
             # Re-raise with the original path for clearer error messages, hiding internal resolved paths
@@ -1487,14 +1533,19 @@ class LocalSandbox(Sandbox):
             if file_size > max_download_size:
                 raise OSError(errno.EFBIG, f"File exceeds maximum download size of {max_download_size} bytes", path)
             with open(resolved_path, "rb", opener=_open_regular_file) as f:
+                # Verify the revision on the descriptor that produces ``data``:
+                # reopening the path could hash a different revision (review P2).
+                file_identity = self._stat_identity(os.fstat(f.fileno()))
                 data = f.read(max_download_size + 1)
             if len(data) > max_download_size:
                 raise OSError(errno.EFBIG, f"File exceeds maximum download size of {max_download_size} bytes", path)
             # Mirror read_file for agent-written files: restore the virtual
-            # paths the agent originally wrote instead of leaking host paths
-            # in the downloaded bytes (issue #8259). Non-agent files and
-            # non-UTF-8 content pass through untouched.
-            restored = self._reverse_resolve_agent_written_bytes(data, resolved_path)
+            # paths the agent originally wrote inside the byte ranges this
+            # sandbox translated, instead of leaking host paths in the
+            # downloaded bytes (issue #8259). Non-agent files, verbatim
+            # documents, and bytes outside the translated ranges pass through
+            # untouched.
+            restored = self._restore_agent_written_bytes(data, resolved_path, file_identity)
             # A short host path can stand in for a longer virtual path, so the
             # caller's byte ceiling applies to the bytes actually returned.
             if len(restored) > max_download_size:
@@ -1518,19 +1569,35 @@ class LocalSandbox(Sandbox):
             # bash runs it, while a document's bytes must survive the write.
             translate_paths = _content_path_translation_applies(path, content, append=append, resolved_path=resolved_path)
             resolved_content = self._resolve_paths_in_content(content) if translate_paths else content
+            encoded_content = resolved_content.encode("utf-8")
+            track_write = translate_paths
             if append or sys.platform not in {"darwin", "linux"}:
                 # Other hosts retain their existing write/ACL semantics.
                 with open(resolved_path, "a" if append else "w", encoding="utf-8", newline="") as f:
+                    # The append lands at the end of the file; the offset turns it
+                    # into a recorded byte range for read_file/download_file.
+                    # FIFO and device destinations have no addressable offset and
+                    # can never be read back through this sandbox, so they stay
+                    # untracked (``tell`` also raises on them).
+                    track_write = track_write and stat.S_ISREG(os.fstat(f.fileno()).st_mode)
+                    range_offset = f.tell() if append and track_write else 0
                     f.write(resolved_content)
             else:
                 _publish_file_revision(resolved_path, resolved_content)
-            # Track this path's revision so read_file/download_file only
-            # reverse-resolve the exact content written here. User uploads,
-            # external tool output, and later replacements stay untouched.
-            self._remember_agent_written_revision(
-                resolved_path,
-                None if append else hashlib.sha256(resolved_content.encode("utf-8")).digest(),
-            )
+                range_offset = 0
+            # Record the translated byte range and its fingerprint so reads restore
+            # only the bytes this sandbox rewrote. An append keeps the previously
+            # recorded ranges, so its content verification survives alongside the
+            # new one (review P2). Verbatim writes (documents, data, configs) are
+            # not tracked at all, so their literal bytes are never rewritten on
+            # the way back (review P2).
+            if track_write:
+                previous = self._agent_written_paths.get(resolved_path)
+                ranges = previous.ranges if append and previous is not None else ()
+                ranges = ranges + (_TranslatedRange(range_offset, range_offset + len(encoded_content), hashlib.sha256(encoded_content).digest()),)
+                self._remember_agent_written_revision(resolved_path, ranges)
+            else:
+                self._agent_written_paths.pop(resolved_path, None)
         except OSError as e:
             # Re-raise with the original path for clearer error messages, hiding internal resolved paths
             raise type(e)(e.errno, e.strerror, path) from None

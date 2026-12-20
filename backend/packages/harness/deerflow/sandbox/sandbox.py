@@ -253,8 +253,8 @@ class Sandbox(ABC):
             PermissionError: If path traversal is detected or the path is outside
                 the allowed virtual prefix.
             OSError: If the file cannot be read or does not exist, or with
-                errno.EFBIG if the returned bytes would exceed the effective
-                byte limit. Both local and remote implementations must raise
+                errno.EFBIG if the file on disk or the returned bytes would
+                exceed the effective byte limit. Both local and remote implementations must raise
                 ``OSError`` so callers have a single exception type to handle.
         """
         pass
