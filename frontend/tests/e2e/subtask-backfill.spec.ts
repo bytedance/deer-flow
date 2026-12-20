@@ -396,6 +396,16 @@ test("keeps an approved task running when the dispatch belongs to the paused run
 test("keeps sibling tool output with its task while loading history across Steer", async ({
   page,
 }) => {
+  await checkMixedDispatch(page, false);
+});
+
+test("keeps sibling tool output and a delayed result above Steer", async ({
+  page,
+}) => {
+  await checkMixedDispatch(page, true);
+});
+
+async function checkMixedDispatch(page: Page, delayed: boolean) {
   const { dispatch, pending } = parallelTasks(["Write draft"]);
   const read = {
     type: "tool",
@@ -417,6 +427,12 @@ test("keeps sibling tool output with its task while loading history across Steer
       },
     ],
   });
+  const earlier = { type: "ai", id: "prior", content: "Earlier answer" };
+  const completed = {
+    ...pending[0],
+    content: "Draft ready",
+    additional_kwargs: { subagent_status: "completed" },
+  };
   let previous: Route | undefined;
   await page.route("**/messages/page*", (route) => {
     if (route.request().url().includes("before_seq=")) {
@@ -424,10 +440,9 @@ test("keeps sibling tool output with its task while loading history across Steer
       return;
     }
     return route.fulfill({
-      json: historyPage(
-        [{ type: "ai", id: "prior", content: "Earlier answer" }],
-        2,
-      ),
+      json: delayed
+        ? historyPage([earlier, messages[0], read, steer, completed], 15)
+        : historyPage([earlier], 2),
     });
   });
   try {
@@ -435,7 +450,9 @@ test("keeps sibling tool output with its task while loading history across Steer
     await expect.poll(() => !!previous).toBe(true);
     const chat = page.getByRole("log");
     await expect(chat).toContainText(
-      /Earlier answer.*Write draft.*Change the report format/s,
+      delayed
+        ? /Earlier answer.*Continue the research.*Write draft.*Subtask completed.*Change the report format/s
+        : /Earlier answer.*Write draft.*Change the report format/s,
     );
     await expect(chat).not.toContainText(read.content);
   } finally {
@@ -446,7 +463,7 @@ test("keeps sibling tool output with its task while loading history across Steer
       ),
     });
   }
-});
+}
 
 for (const layout of [
   "consecutive",

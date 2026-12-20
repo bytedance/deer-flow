@@ -168,11 +168,17 @@ export function groupCheckpointTaskResults(
     const taskIds = new Set(
       calls.filter((call) => call.name === "task").map((call) => call.id),
     );
+    if (!taskIds.size) continue;
+    const siblings = new Set(
+      calls.filter((call) => call.name !== "task").map((call) => call.id),
+    );
     const run = taskRunId(dispatch);
-    const results: Message[] = [];
+    const results = new Set<Message>();
+    let hasTask = false;
     for (const slot of tools) {
-      if (slot.type !== "tool" || !slot.id || !taskIds.has(slot.tool_call_id))
-        continue;
+      if (slot.type !== "tool" || !slot.id) continue;
+      const isTask = taskIds.has(slot.tool_call_id);
+      if (!isTask && !siblings.has(slot.tool_call_id)) continue;
       const result = byId.get(slot.id);
       if (
         !result ||
@@ -189,15 +195,15 @@ export function groupCheckpointTaskResults(
         continue;
       if (taskRunId(slot) && taskRunId(slot) !== taskRunId(result)) continue;
       if (run && run !== taskRunId(result)) continue;
-      results.push(result);
-      moved.add(result);
+      results.add(result);
+      if (isTask) hasTask = true;
+      else siblings.delete(slot.tool_call_id);
     }
-    if (!results.length) continue;
-    // End task-only groups at Steer to exclude unrelated results reusing
-    // the call ID. Moving a mixed dispatch would strand its other tools'
-    // results before their caller, so restore the task slots in place.
+    if (!hasTask) continue;
+    // Steer bounds the group even if a delayed result sorted the dispatch
+    // after it. Keep the dispatch in place if a sibling cannot move with it.
     const anchor =
-      calls.every((call) => call.name === "task") &&
+      siblings.size === 0 &&
       steer &&
       steer.type === "human" &&
       !isHiddenFromUIMessage(steer)
@@ -205,6 +211,7 @@ export function groupCheckpointTaskResults(
         : dispatch;
     groups.set(anchor, [dispatch, ...results]);
     moved.add(dispatch);
+    for (const result of results) moved.add(result);
   }
   if (!moved.size) return merged;
   const display: Message[] = [];
