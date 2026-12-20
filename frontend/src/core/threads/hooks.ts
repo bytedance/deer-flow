@@ -53,6 +53,7 @@ import {
   isHiddenFromUIMessage,
 } from "../messages/utils";
 import type { FileInMessage } from "../messages/utils";
+import type { InputMode, ReasoningEffortValue } from "../models/reasoning";
 import { PROJECTS_QUERY_KEY } from "../projects/api";
 import type { LocalSettings } from "../settings";
 import { getThreadEffortOverride } from "../settings/store";
@@ -77,7 +78,10 @@ import {
 } from "./api";
 import {
   dedupeMessagesByIdentity,
+  groupCheckpointTaskResults,
   insertByTrustedSeq,
+  isStaleTaskPlaceholder,
+  isUnmarkedTaskInput,
   isValidMessageSeq,
   MESSAGE_SEQ_KEY,
   mergeMessages,
@@ -153,7 +157,13 @@ export type ThreadStreamOptions = {
   restInterruptsError?: boolean;
 };
 
-type SendMessageOptions = {
+export type SendMessageOptions = {
+  /** Selection for this send, including an explicit clear of stale effort. */
+  resolvedSelection?: {
+    model_name: string;
+    mode: InputMode;
+    reasoning_effort: ReasoningEffortValue | undefined;
+  };
   attachmentUploads?: AttachmentUploadSession;
   additionalKwargs?: Record<string, unknown>;
   additionalInputMessages?: Message[];
@@ -646,12 +656,31 @@ function findMessageRunIdByIdentity(
   return undefined;
 }
 
+function isStaleTaskRow(previous: RunMessage | undefined, next: RunMessage) {
+  return (
+    previous !== undefined &&
+    isStaleTaskPlaceholder(
+      previous.content,
+      next.content,
+      previous.run_id,
+      next.run_id,
+    )
+  );
+}
+
 function dedupeRunMessagesByIdentity(messages: RunMessage[]): RunMessage[] {
   const lastIndexByIdentity = new Map<string, number>();
   messages.forEach((message, index) => {
     const identity = messageIdentity(message.content);
     if (identity) {
-      lastIndexByIdentity.set(`${message.run_id}:${identity}`, index);
+      const key = `${message.run_id}:${identity}`;
+      const previous = lastIndexByIdentity.get(key);
+      if (
+        previous === undefined ||
+        !isStaleTaskRow(messages[previous], message)
+      ) {
+        lastIndexByIdentity.set(key, index);
+      }
     }
   });
 
@@ -839,12 +868,12 @@ export function buildThreadMessagesPageUrl(
 export function flattenThreadHistoryPages(
   pages: ThreadMessagesPageResponse[],
 ): RunMessage[] {
-  return dedupeRunMessagesByIdentity(
-    pages
-      .slice()
-      .reverse()
-      .flatMap((page) => page.data),
-  );
+  // Reconciliation and export need both copies to pair the latest content
+  // with its earliest seq, e.g. a task result arriving after Steer.
+  return pages
+    .slice()
+    .reverse()
+    .flatMap((page) => page.data);
 }
 
 /** Read persisted history independently of the loaded UI and compacted state. */
@@ -911,7 +940,10 @@ export function reconcileThreadHistoryRows(
 
   const rowsBySeq = new Map<number, RunMessage>();
   for (const row of sourceRows) {
-    rowsBySeq.set(row.seq, row);
+    // A retained result may already be anchored at its placeholder's seq.
+    if (!isStaleTaskRow(rowsBySeq.get(row.seq), row)) {
+      rowsBySeq.set(row.seq, row);
+    }
   }
 
   const sortedRows = [...rowsBySeq.values()].sort(
@@ -1197,6 +1229,8 @@ export function restoreLocalTurnMessageOrder(
  */
 export function restoreReconnectedTurnMessageOrder(
   messages: Message[],
+  checkpoint = messages,
+  activeRunId?: string,
 ): Message[] {
   let humanIndex = -1;
   for (let index = messages.length - 1; index >= 0; index--) {
@@ -1209,6 +1243,31 @@ export function restoreReconnectedTurnMessageOrder(
   if (humanIndex <= 0) {
     return messages;
   }
+
+  // Steer is input within the running turn. Older snapshots may only
+  // identify it by the pending task slot immediately before that input.
+  // Check the original slot before history replaces it with a result.
+  const human = messages[humanIndex]!;
+  if (
+    human.additional_kwargs?.run_input_id ||
+    isUnmarkedTaskInput(
+      activeRunId,
+      messages[humanIndex - 2],
+      messages[humanIndex - 1],
+      human,
+    )
+  )
+    return messages;
+  if (
+    human.id &&
+    checkpoint.some(
+      (m, index) =>
+        m.type === "human" &&
+        m.id === human.id &&
+        checkpoint[index - 1]?.additional_kwargs?.subagent_pending === true,
+    )
+  )
+    return messages;
 
   // Only the segment since the previous visible human can belong to the
   // active turn; older turns are anchored by their own human message.
@@ -3453,7 +3512,7 @@ export function useThreadStream({
               recursion_limit: THREAD_RUN_RECURSION_LIMIT,
             },
             context: buildRunContext({
-              settings: context,
+              settings: { ...context, ...options?.resolvedSelection },
               threadId,
               locale,
               extraContext,
@@ -3944,6 +4003,7 @@ export function useThreadStream({
     }
   }, [persistedMessages, threadId]);
 
+  const streamingRunId = thread.isLoading ? knownActiveRunId : undefined;
   // The transient-bridge refs mutate in lockstep with stream/history updates
   // already captured by these deps, and resolveTransientHistoryBridge is
   // idempotent for entries canonical history has absorbed, so memoizing on the
@@ -4005,7 +4065,11 @@ export function useThreadStream({
       }
     }
     return localTurnAnchor === null
-      ? restoreReconnectedTurnMessageOrder(merged)
+      ? restoreReconnectedTurnMessageOrder(
+          merged,
+          renderMessages,
+          streamingRunId,
+        )
       : restoreLocalTurnMessageOrder(
           merged,
           localTurnAnchor.baselineIdentities,
@@ -4018,6 +4082,7 @@ export function useThreadStream({
     currentViewThreadId,
     previouslyRenderedOrder,
     renderMessages,
+    streamingRunId,
     threadId,
     transientHistoryOrder,
     visibleHistory,
@@ -4115,6 +4180,14 @@ export function useThreadStream({
     ],
   );
 
+  const displayMessages = useMemo(
+    () =>
+      hasMoreHistory
+        ? groupCheckpointTaskResults(mergedMessages, renderMessages)
+        : mergedMessages,
+    [hasMoreHistory, mergedMessages, renderMessages],
+  );
+
   // Merge history, live stream, and optimistic messages for display
   // History messages may overlap with thread.messages; thread.messages take precedence
   const mergedThread = {
@@ -4126,7 +4199,7 @@ export function useThreadStream({
         !completedRunIdsRef.current.has(knownActiveRunId)),
     stop: stopThread,
     values: hasVisibleStreamState ? thread.values : EMPTY_THREAD_VALUES,
-    messages: mergedMessages,
+    messages: displayMessages,
   } as typeof thread;
 
   return {

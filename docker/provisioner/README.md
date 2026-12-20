@@ -135,6 +135,44 @@ Destroy a sandbox Pod + Service.
 ### `GET /api/sandboxes`
 List all sandboxes currently managed.
 
+The listing returns HTTP 500 instead of a partial one, so the Gateway never
+reads an incomplete enumeration as a complete one:
+
+- A Service with no `sandbox-id` label, or with no usable endpoint. The listing
+  selects Services by the `app=deer-flow-sandbox` label and requires a
+  `sandbox-id` label; it builds each URL from the `http` NodePort mapping;
+  ClusterIP mode uses the Service DNS name (see
+  [Running several replicas](#running-several-replicas)).
+- A Pod that cannot be read or whose capacity metadata is invalid. Fix or
+  delete the offending sandbox.
+
+A 404 for the Pod is skipped because its Service can outlive it. A failure
+answers with the free-form `detail` for a human and, next to it, a known
+`error_code` and the `sandbox_id` when one is known:
+
+```json
+{
+  "detail": "Failed to inspect sandbox abc-123: HTTP 503",
+  "error_code": "pod_inspect_failed",
+  "sandbox_id": "abc-123"
+}
+```
+
+`error_code` is one of `service_list_failed`, `service_missing_sandbox_id`,
+`service_without_endpoint`, `pod_inspect_failed`, or `pod_metadata_invalid`.
+The Gateway reports only the known `error_code`, the validated `sandbox_id` and
+the HTTP status; it does not copy `detail`, because a proxy in front of the
+provisioner can rewrite the body to echo request headers. The `sandbox_id` is
+read from that same body, so the Gateway scrubs its configured API key out of
+the value before reporting it.
+
+A Gateway older than these fields ignores them and reports the failure the way
+it did before. A Gateway newer than a provisioner that does not send them
+reports the HTTP status alone. Either way the reason stays in the provisioner's
+own log. Upgrade the provisioner before the Gateway: an older provisioner can
+still answer HTTP 200 with a partial list, which the Gateway cannot tell from a
+complete enumeration.
+
 **Response**:
 ```json
 {
@@ -148,6 +186,9 @@ List all sandboxes currently managed.
   "count": 1
 }
 ```
+
+The Gateway requires `count` to be present and to equal the number of returned
+entries; a missing or mismatched count fails the enumeration.
 
 ## Configuration
 
@@ -177,7 +218,7 @@ The provisioner is configured via environment variables (set in [docker-compose-
 | `SKILLS_PVC_NAME` | empty (use hostPath) | PVC name for skills volume; when set, sandbox Pods use PVC instead of hostPath |
 | `SKILLS_PVC_SUBPATH_TEMPLATE` | empty | Optional `subPath` template for `SKILLS_PVC_NAME`. Supports `{user_id}` and `{thread_id}`. When empty, the skills PVC root is mounted unchanged. The template is validated at startup even when `SKILLS_PVC_NAME` is empty: other placeholders, non-empty format specs or conversions, and rendered subPaths that are absolute, contain a `..` path segment, or contain literal braces are rejected |
 | `USERDATA_PVC_NAME` | empty (use hostPath) | PVC name for user-data volume; when set, uses PVC with `subPath: deer-flow/users/{user_id}/threads/{thread_id}/user-data` |
-| `KUBECONFIG_PATH` | `/root/.kube/config` | Path to kubeconfig **inside** the provisioner container |
+| `KUBECONFIG_PATH` | `/root/.kube/config` | Path to kubeconfig **inside** the provisioner container. If the default file is absent and in-cluster configuration loads successfully, startup skips the 30-second wait. Set this variable explicitly (even to the default path) to wait for a delayed mount before falling back to in-cluster configuration. |
 | `SANDBOX_SERVICE_TYPE` | `NodePort` | Service type for sandbox access. Use `ClusterIP` when backend and provisioner run inside the same Kubernetes cluster |
 | `NODE_HOST` | `host.docker.internal` | Hostname that backend containers use to reach host NodePorts; ignored when `SANDBOX_SERVICE_TYPE=ClusterIP` |
 | `K8S_API_SERVER` | (from kubeconfig) | Override K8s API server URL (e.g., `https://host.docker.internal:26443`). Must use `https://` |

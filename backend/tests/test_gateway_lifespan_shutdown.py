@@ -846,6 +846,69 @@ async def test_lifespan_drains_runs_before_close_on_flush_memory_backend():
 
 
 @pytest.mark.asyncio
+async def test_lifespan_flushes_memory_once_when_run_drain_exhausts_budget(caplog, tmp_path, monkeypatch):
+    from deerflow.config.paths import Paths
+
+    monkeypatch.setattr("deerflow.config.paths._paths", Paths(tmp_path))
+
+    from app.gateway import deps
+    from app.gateway.app import lifespan
+    from deerflow.config.app_config import AppConfig
+    from deerflow.runtime import RunStatus
+
+    app = FastAPI()
+    config = AppConfig(
+        sandbox={"use": "deerflow.sandbox.local:LocalSandboxProvider"},
+        database={"backend": "memory"},
+        memory={"enabled": True, "shutdown_flush_timeout_seconds": 5.0},
+    )
+    events = []
+    release = asyncio.Event()
+    manager = MagicMock(warm_retrieval=None)
+
+    def flush(timeout):
+        events.append("flush")
+        return True
+
+    manager.shutdown_flush.side_effect = flush
+    manager.close.side_effect = lambda: events.append("close")
+
+    task = None
+    try:
+        with ExitStack() as stack:
+            for patcher in _gateway_lifespan_patches(config):
+                stack.enter_context(patcher)
+            stack.enter_context(patch("app.gateway.app.langgraph_runtime", deps.langgraph_runtime))
+            stack.enter_context(patch.object(deps, "_RUN_DRAIN_TIMEOUT_SECONDS", 0.01))
+            stack.enter_context(patch("deerflow.agents.memory.get_memory_manager", return_value=manager))
+            stack.enter_context(patch("deerflow.extensions.notify.suspend_extension_system_observations", side_effect=lambda: events.append("suspend")))
+            async with lifespan(app):
+                runs = app.state.run_manager
+                record = await runs.create("slow-finalizer")
+                await runs.set_status(record.run_id, RunStatus.success)
+                record.task = task = asyncio.create_task(release.wait())
+                shutdown = runs.shutdown
+
+                async def observe_shutdown(*, timeout):
+                    await shutdown(timeout=timeout)
+                    events.append("drain_end")
+
+                drain = stack.enter_context(patch.object(runs, "shutdown", side_effect=observe_shutdown))
+
+            drain.assert_awaited_once_with(timeout=deps._RUN_DRAIN_TIMEOUT_SECONDS)
+            assert "Run drain exceeded" in caplog.text
+            assert not task.done()
+            assert record.status == RunStatus.success
+            assert events[:4] == ["drain_end", "suspend", "flush", "close"]
+            manager.shutdown_flush.assert_called_once_with(5.0)
+            manager.close.assert_called_once_with()
+    finally:
+        release.set()
+        if task is not None:
+            await task
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("case", ["memory_enabled", "memory_disabled", "config_error", "drain_error", "flush_error", "retrieval_warm_timeout"])
 async def test_lifespan_drain_runs_once_across_memory_shutdown_outcomes(case, caplog):
     events = []
@@ -1065,8 +1128,12 @@ def test_lifespan_continues_when_mcp_close_fails():
     asyncio.run(scenario())
 
 
-def test_lifespan_closes_mcp_sessions_created_during_run_drain():
+def test_lifespan_closes_mcp_sessions_created_during_run_drain(tmp_path, monkeypatch):
     """An active run can acquire a session after other shutdown hooks begin."""
+    from deerflow.config.paths import Paths
+
+    monkeypatch.setattr("deerflow.config.paths._paths", Paths(tmp_path))
+
     from app.gateway.app import lifespan
     from deerflow.mcp.session_pool import MCPSessionPool
     from deerflow.runtime import RunManager, RunStatus
@@ -1081,8 +1148,7 @@ def test_lifespan_closes_mcp_sessions_created_during_run_drain():
         run_manager = RunManager()
         record = await run_manager.create("mcp-shutdown-race")
         await run_manager.set_status(record.run_id, RunStatus.running)
-        resume = asyncio.Event()
-        session_created = asyncio.Event()
+        started = asyncio.Event()
         transport_closed = asyncio.Event()
 
         class SessionContext:
@@ -1095,43 +1161,39 @@ def test_lifespan_closes_mcp_sessions_created_during_run_drain():
                 transport_closed.set()
 
         async def active_run():
-            await resume.wait()
-            await pool.get_session("server", "thread", {"transport": "stdio", "command": "unused"})
-            session_created.set()
-            await asyncio.Event().wait()
+            started.set()
+            try:
+                await asyncio.Event().wait()
+            finally:
+                await pool.get_session("server", "thread", {"transport": "stdio", "command": "unused"})
+
+        async def drain_runs():
+            await run_manager.shutdown(timeout=1.0)
 
         @asynccontextmanager
         async def runtime(_app, _config):
             record.task = asyncio.create_task(active_run())
-            try:
-                yield
-            finally:
-                await run_manager.shutdown(timeout=1.0)
-
-        async def shutdown_memory_backend(**_kwargs):
-            # This hook runs before langgraph_runtime drains the active run.
-            resume.set()
-            await asyncio.wait_for(session_created.wait(), timeout=5)
+            yield drain_runs
 
         try:
             with ExitStack() as stack:
                 for patcher in _gateway_lifespan_patches(startup_config, pool=pool):
                     stack.enter_context(patcher)
                 stack.enter_context(patch("app.gateway.app.langgraph_runtime", runtime))
-                stack.enter_context(patch("app.gateway.app._shutdown_memory_backend", shutdown_memory_backend))
                 stack.enter_context(patch("langchain_mcp_adapters.sessions.create_session", side_effect=lambda _connection: SessionContext()))
                 async with lifespan(app):
-                    pass
+                    await asyncio.wait_for(started.wait(), timeout=2)
 
-            assert record.task is not None and record.task.done()
+            assert record.task is not None and record.task.cancelled()
             assert transport_closed.is_set()
             assert not pool._entries
         finally:
-            resume.set()
             if record.task is not None and not record.task.done():
                 record.task.cancel()
                 await asyncio.gather(record.task, return_exceptions=True)
             await pool.close_all()
+
+    asyncio.run(scenario())
 
 
 def test_lifespan_closes_computer_sessions_and_isolates_mcp_and_computer_failures():
