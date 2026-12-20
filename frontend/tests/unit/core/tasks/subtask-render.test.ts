@@ -209,6 +209,44 @@ describe("collectRenderedSubtasks", () => {
     expect(status([{ ...prompt, ...old }, dispatch, input])).toBe("failed");
   });
 
+  it("scopes approved step history to each execution, including reused IDs", () => {
+    const paused = { ...dispatch, id: "first", run_id: "paused" };
+    const result: Message = {
+      type: "tool",
+      name: "task",
+      tool_call_id: "task-1",
+      content: "Done",
+      additional_kwargs: { subagent_status: "completed" },
+    };
+    const runs = (otherRun: string, ...slots: Message[]) => {
+      const rendered = collectRenderedSubtasks(
+        [
+          subagentGroup([paused, ...slots]),
+          subagentGroup([
+            { ...dispatch, id: "second", run_id: otherRun } as Message,
+          ]),
+        ],
+        { isLoading: false },
+        "failed",
+        "Subtask",
+      );
+      expect(rendered.canUseLive("task-1")).toBe(false);
+      return [0, 1].map((index) => rendered.backfillRunId(index, "task-1"));
+    };
+    const completed = { ...result, run_id: "executing" };
+    const pending = {
+      ...result,
+      additional_kwargs: { subagent_pending: true, run_id: "executing" },
+    };
+    expect(runs("paused", completed)).toEqual(["executing", "paused"]);
+    expect(runs("executing", completed)).toEqual([undefined, undefined]);
+    expect(runs("executing", pending)).toEqual([undefined, undefined]);
+    const unrelated = { ...completed, tool_call_id: "other" };
+    expect(runs("executing", unrelated)).toEqual(["paused", "executing"]);
+    const stale = { ...pending, run_id: "paused" };
+    expect(runs("paused", completed, stale)).toEqual(["executing", "paused"]);
+  });
+
   it("isolates a successful result from a failed call with the same ID in an earlier run", () => {
     const groups = [
       subagentGroup([
@@ -288,7 +326,7 @@ describe("collectRenderedSubtasks", () => {
     expect(task.error).toBeUndefined();
     expect(task.usage).toBeUndefined();
     expect(rendered.canUseLive("task-1")).toBe(false);
-    expect(rendered.backfillRunId("run-2", "task-1")).toBe("run-2");
+    expect(rendered.backfillRunId(1, "task-1")).toBe("run-2");
   });
 });
 

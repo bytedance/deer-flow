@@ -354,12 +354,40 @@ test("keeps an approved task running when the dispatch belongs to the paused run
   await page.route("**/messages/page*", (route) =>
     route.fulfill({ json: history }),
   );
+  const step = {
+    task_id: "Approved task",
+    message_index: 1,
+    kind: "tool",
+    tool_name: "lookup_report",
+    text: "ok",
+  };
+  const reads: string[] = [];
+  await page.route(
+    `**/api/threads/${MOCK_THREAD_ID}/runs/*/events*`,
+    (route) => {
+      const url = new URL(route.request().url());
+      if (url.searchParams.get("event_types") !== "subagent.step")
+        return route.fallback();
+      reads.push(url.pathname);
+      const events = [{ seq: 1, event_type: "subagent.step", content: step }];
+      return route.fulfill({
+        json: url.searchParams.get("task_id") === step.task_id ? events : [],
+      });
+    },
+  );
   try {
     await page.goto(`/workspace/chats/${MOCK_THREAD_ID}`);
     // The prompt is REST-only and report.md is stream-only.
     await expect(page.getByRole("log")).toContainText(
       /Continue the research.*Approved task.*Running subtask.*Change the report format.*report\.md/s,
     );
+    await page.getByRole("button", { name: /Approved task/ }).click();
+    await expect(
+      page.getByText("lookup_report", { exact: true }),
+    ).toBeVisible();
+    expect(reads).toEqual([
+      `/api/threads/${MOCK_THREAD_ID}/runs/${MOCK_RUN_ID}/events`,
+    ]);
   } finally {
     await stream.close();
   }
