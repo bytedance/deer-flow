@@ -753,6 +753,46 @@ async def test_worker_admission_rechecks_grant_generation_and_session_version(da
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("detail", [True, False], ids=["detail", "list"])
+async def test_worker_view_keeps_revision_and_execution_in_one_snapshot(repo, database, monkeypatch, detail):
+    from deerflow.persistence.coordination.workers import RUN_KEY_PREFIX
+    from deerflow.persistence.run import RunRepository
+
+    engine, dialect, _ = database
+    if dialect == "sqlite":
+        # Allow the worker to commit while the reader is open, as in the Gateway.
+        async with engine.connect() as conn:
+            await conn.exec_driver_sql("PRAGMA journal_mode=WAL")
+
+    workers = CoordinationWorkerRepository(repo._sessions)
+    task, (worker, execution, _) = await workers.create_and_prepare("alice", "lead_agent", request_id="race", objective="Review", initial_grant=None)
+    runs = RunRepository(repo._sessions)
+    await runs.create_thread_operation_atomic("run", thread_id=worker["thread_id"], user_id="alice", owner_worker_id="gateway", lease_expires_at=None, idempotency_key=RUN_KEY_PREFIX + execution["id"])
+    await runs.update_status("run", "success")
+    hydrate = workers._hydrate
+
+    async def settle_before_hydration(*args, **kwargs):
+        assert await workers.settle("alice", task["id"], execution["id"], "run", "waiting_for_clarification", [])
+        return await hydrate(*args, **kwargs)
+
+    # Commit on a second connection after the task read but before the execution read.
+    with monkeypatch.context() as patch:
+        patch.setattr(workers, "_hydrate", settle_before_hydration)
+        if detail:
+            before = await workers.view("alice", task["id"])
+        else:
+            (before,), total = await workers.list_tasks("alice")
+            assert total == 1
+
+    after = await workers.view("alice", task["id"])
+    assert (after["task"]["revision"], after["execution"]["status"]) == (task["revision"] + 1, "waiting_for_clarification")
+    assert (before["task"]["revision"], before["execution"]["status"]) == (task["revision"], "running")
+    assert not before["waiting_for_input"] and after["waiting_for_input"]
+    with pytest.raises(TaskConflict, match="revision changed"):
+        await workers.request_cancel("alice", task["id"], expected_revision=before["task"]["revision"])
+
+
+@pytest.mark.asyncio
 async def test_create_and_prepare_idempotently_commits_first_turn(repo):
     from deerflow.persistence.coordination.workers import RUN_GRANT_METADATA, RUN_KEY_PREFIX
     from deerflow.persistence.run import RunRepository
@@ -1044,7 +1084,9 @@ async def test_task_list_is_project_scoped_and_hydrates_without_artifact_bytes(d
     finally:
         event.remove(engine.sync_engine, "before_cursor_execute", capture)
     assert total == 2
-    assert len(queries) == 5
+    # One transaction setup statement, then the same five data reads.
+    assert len(queries) == 6
+    assert all(sql.startswith("SELECT") for sql in queries[1:])
     assert all("coord_artifacts.content" not in sql and "coord_executions.frozen_input" not in sql and "coord_executions.resume_key" not in sql for sql in queries)
     assert [item["task"]["id"] for item in items] == [task_id, unassigned["id"]]
     assert items[0]["result_summary"] == result[:600] and items[0]["artifact_count"] == 1
