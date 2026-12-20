@@ -6,7 +6,7 @@ import json
 import logging
 import socket
 import uuid
-from collections.abc import Awaitable, Callable, Coroutine
+from collections.abc import Awaitable, Callable, Collection, Coroutine
 from concurrent.futures import Future
 from datetime import UTC, datetime
 from typing import Any
@@ -33,6 +33,7 @@ from deerflow.subagents.executor import (
     request_cancel_background_task,
     run_on_isolated_subagent_loop,
 )
+from deerflow.subagents.provider_failures import PROVIDER_OUTAGE_REASONS
 from deerflow.utils.assembly_io import run_assembly
 from deerflow.utils.file_io import run_file_io
 
@@ -125,7 +126,8 @@ _pending_releases: set[Future[None]] = set()
 # Terminal outcomes must not keep durable attempts leased forever when resource
 # teardown hangs. The execution supervisor still owns those resources afterwards.
 _TERMINAL_CLEANUP_GRACE_SECONDS = 60.0
-_PROVIDER_UNAVAILABLE_REASONS = frozenset({"transient", "busy", "circuit_open"})
+# The reason stage is shared with the item-level judgement; what makes this one
+# stricter is the status code and error code checked below, not the reason set.
 _NON_OUTAGE_ERROR_CODES = frozenset(
     {
         "authentication_error",
@@ -152,7 +154,7 @@ def _has_provider_unavailable_fallback(result: object) -> bool:
         metadata = message.get("additional_kwargs")
         if not isinstance(metadata, dict) or metadata.get("deerflow_error_fallback") is not True:
             return False
-        if metadata.get("error_reason") not in _PROVIDER_UNAVAILABLE_REASONS:
+        if metadata.get("error_reason") not in PROVIDER_OUTAGE_REASONS:
             return False
         status_code = metadata.get("error_status_code")
         if isinstance(status_code, int) and not isinstance(status_code, bool) and status_code in {401, 403, 429}:
@@ -173,9 +175,13 @@ def _usage(records: list[dict[str, Any]] | None, model_name: str | None = None) 
     counters = ("input_tokens", "output_tokens", "total_tokens", "cache_read_tokens")
     by_model: dict[str, dict[str, int]] = {}
     for row in records:
+        if not any(row.get(key) for key in counters):
+            continue
         bucket = by_model.setdefault(str(row.get("model_name") or model_name or "unknown"), dict.fromkeys(counters, 0))
         for key in counters:
             bucket[key] += int(row.get(key) or 0)
+    if not by_model:
+        return None
     usage: dict[str, Any] = {key: sum(bucket[key] for bucket in by_model.values()) for key in counters}
     if not usage["cache_read_tokens"]:
         del usage["cache_read_tokens"]
@@ -400,11 +406,6 @@ class SubagentBatchService:
     # cancel_batch enforces runs:cancel for follow-ups with the caller's authority.
     accepts_continuation_authority = True
 
-    # Also used by focused shutdown tests constructing an instance via __new__.
-    _stopping: bool = False
-    _stop_drains: int = 0
-    _stop_cleanup_task: asyncio.Task[None] | None = None
-
     def __init__(
         self,
         *,
@@ -438,6 +439,7 @@ class SubagentBatchService:
         self._stop_active_passes: list[asyncio.Event] = []
         self._active_passes: set[asyncio.Event] = set()
         self._executions: dict[str, asyncio.Task[None]] = {}
+        self._unstarted_claims: set[tuple[str, str]] = set()
         self._execution_ids: dict[str, str] = {}
         self._item_batches: dict[str, str] = {}
         self._prepare_continuation = prepare_continuation
@@ -499,6 +501,10 @@ class SubagentBatchService:
         poller: asyncio.Task[None] | None,
         tasks: list[asyncio.Task[None]],
     ) -> None:
+        # A task cancelled before its first turn never reaches _execute_item's
+        # cleanup. Return those claims before waiting for slower shutdown work.
+        unstarted, self._unstarted_claims = self._unstarted_claims, set()
+        await self._release_unstarted_claims(unstarted)
         if poller is not None:
             await asyncio.gather(poller, return_exceptions=True)
         drained_passes: set[asyncio.Event] = set()
@@ -614,7 +620,7 @@ class SubagentBatchService:
                 name="subagent-batch-claim-items",
             )
             if claim_cancelled is not None or self._stopping or self._stop.is_set() or getattr(self, "_stop_epoch", 0) != pass_epoch:
-                await self._release_unstarted_claims(items, lease_owner=claim_owner)
+                await self._release_unstarted_claims([(item["id"], claim_owner) for item in items if item.get("id")])
                 if claim_cancelled is not None:
                     raise claim_cancelled
                 return
@@ -622,6 +628,8 @@ class SubagentBatchService:
                 item_id = item["id"]
                 if item_id in self._executions:
                     continue
+                # Register before create_task, which can start the coroutine eagerly.
+                self._unstarted_claims.add((item_id, claim_owner))
                 task = asyncio.create_task(
                     self._execute_item(item, lease_owner=claim_owner),
                     name=f"subagent-batch-item-{item_id}",
@@ -680,16 +688,13 @@ class SubagentBatchService:
                 logger.warning(failure_message, target_id, exc_info=True)
         return cancellation
 
-    async def _release_unstarted_claims(self, items: list[dict[str, Any]], *, lease_owner: str) -> None:
+    async def _release_unstarted_claims(self, claims: Collection[tuple[str, str]]) -> None:
         requeue = getattr(self._repository, "requeue_item_after_admission_failure", None)
-        if not callable(requeue) or not items:
+        if not callable(requeue) or not claims:
             return
         released_at = datetime.now(UTC)
         cancellation: asyncio.CancelledError | None = None
-        for item in items:
-            item_id = item.get("id")
-            if not item_id:
-                continue
+        for item_id, lease_owner in claims:
             deferred = await self._drain_unstarted_release(
                 requeue(item_id, lease_owner=lease_owner, error=None, now=released_at),
                 name=f"subagent-batch-requeue-{item_id}",
@@ -912,6 +917,7 @@ class SubagentBatchService:
         return batch
 
     async def _execute_item(self, item: dict[str, Any], *, lease_owner: str) -> None:
+        self._unstarted_claims.discard((item["id"], lease_owner))
         entered = False
         try:
             async with BatchItemLease(self._repository, item_id=item["id"], owner=lease_owner, seconds=self._config.lease_seconds) as lease:
@@ -920,7 +926,7 @@ class SubagentBatchService:
                     await self._execute_leased_item(item, lease)
         except asyncio.CancelledError:
             if not entered:
-                await self._release_unstarted_claims([item], lease_owner=lease_owner)
+                await self._release_unstarted_claims([(item["id"], lease_owner)])
             raise
 
     def _bind_principal_resolver(self, batch: dict[str, Any]) -> Callable[[], Awaitable[Principal]] | None:
@@ -1133,6 +1139,28 @@ class SubagentBatchService:
                     now=datetime.now(UTC),
                 )
                 return
+            if getattr(result, "provider_outage", False):
+                # The endpoint, not this item, ended the attempt: hand the
+                # attempt back and let the item wait instead of spending the
+                # rest of its tries on a service that is down (#8972).
+                await self._repository.requeue_item_after_provider_outage(
+                    item_id,
+                    lease_owner=lease.owner,
+                    error=result.error,
+                    now=datetime.now(UTC),
+                    token_usage=_usage(result.token_usage_records, effective_model),
+                    model_name=effective_model,
+                    # Waiting out a rate limit is about this item; pausing the
+                    # batch is a claim the endpoint is down for everyone, and it
+                    # uses the same classification as the pause below.
+                    pauses_batch=_has_provider_unavailable_fallback(result),
+                    # Handing the attempt back is only safe while nothing ran:
+                    # a tool that already executed had side effects, and the
+                    # item's remaining budget still has to bound how often it
+                    # runs. A 502 before the first tool keeps the refund.
+                    refund_attempt=not getattr(result, "tool_executed", False),
+                )
+                return
             truncated = len(raw_result) > self._config.max_result_chars
             stored_result = raw_result[: self._config.max_result_chars] if raw_result else None
             preview = raw_result[: self._config.result_preview_max_chars] if raw_result else None
@@ -1169,7 +1197,7 @@ class SubagentBatchService:
             )
         except asyncio.CancelledError:
             if execution_id is None and lease.valid:
-                await self._release_unstarted_claims([item], lease_owner=lease.owner)
+                await self._release_unstarted_claims([(item_id, lease.owner)])
             # Do not finalize on process shutdown. The durable lease expires and
             # another worker reclaims the same stable item key.
             raise

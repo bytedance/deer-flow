@@ -93,6 +93,21 @@ async def test_search_corpus_hides_internal_and_superseded_text_and_normalizes_i
 
 
 @pytest.mark.anyio
+async def test_search_corpus_excludes_coordination_threads_and_keeps_ordinary_prefixed_ids(threads):
+    from app.gateway.search_corpus import GatewaySearchCorpus
+
+    metadata = {"deerflow_origin": {"kind": "extension", "namespace": "native-coordination"}}
+    await threads.create("coord-worker-managed", user_id="alice", metadata=metadata)
+    await threads.create("coord-worker-chosen", user_id="alice")
+    corpus = GatewaySearchCorpus(threads, MemoryRunEventStore(), AsyncMock(), "alice")
+    assert [thread.thread_id for thread in await corpus.threads()] == ["coord-worker-chosen"]
+    managed = await corpus.thread("coord-worker-managed")
+    assert managed is not None and not await corpus.owns(managed)
+    assert await corpus.thread("coord-worker-chosen") is not None
+    assert await threads.get("coord-worker-managed", user_id="alice") is not None
+
+
+@pytest.mark.anyio
 async def test_message_window_finds_unloaded_history_and_rejects_hidden_target(threads):
     from app.gateway.search_corpus import GatewaySearchCorpus
 
@@ -367,11 +382,12 @@ def test_snippet_preserves_unicode_expansions_and_never_returns_markup():
 @pytest.mark.anyio
 async def test_search_projection_matches_chat_control_message_exclusions(index):
     from app.gateway.search_corpus import GatewaySearchCorpus
+    from deerflow.utils.messages import SYNTHETIC_HINT_MESSAGE_NAMES
 
     threads = MemoryThreadMetaStore(InMemoryStore())
     events = MemoryRunEventStore()
     await threads.create("t", user_id="alice")
-    for name in ("summary", "loop_warning", "todo_reminder", "todo_completion_reminder"):
+    for name in ("summary", "todo_reminder", "todo_completion_reminder", *sorted(SYNTHETIC_HINT_MESSAGE_NAMES)):
         await events.put(thread_id="t", run_id="r", event_type="llm.ai.response", category="message", content={"type": "ai", "id": name, "name": name, "content": "hidden marker"})
     await events.put(thread_id="t", run_id="r", event_type="llm.human.input", category="message", content={"type": "human", "id": "activation", "content": "<slash_skill_activation>hidden marker</slash_skill_activation>"})
     await events.put(thread_id="t", run_id="r", event_type="llm.human.input", category="message", content={"type": "human", "id": "upload", "content": "user text<current_uploads>hidden marker</current_uploads>"})

@@ -199,7 +199,7 @@ def test_backend_checks_runtime_minimum_without_overriding_image_default(monkeyp
         }
 
         def get(url, **_kwargs):
-            data = {"sandboxes": [payload]} if url.endswith("/api/sandboxes") else payload
+            data = {"sandboxes": [payload], "count": 1} if url.endswith("/api/sandboxes") else payload
             return SimpleNamespace(status_code=200, raise_for_status=lambda: None, json=lambda: data)
 
         monkeypatch.setattr(remote_mod.requests, "get", get)
@@ -512,9 +512,9 @@ def _make_provider(tmp_path):
     ``test_sandbox_orphan_reconciliation.py`` (shared store) and
     ``test_sandbox_ownership_store.py`` (store contract).
     """
-    from deerflow.community.aio_sandbox.ownership.memory import MemoryOwnershipStore
     from deerflow.community.aio_sandbox.quarantine import SandboxQuarantine
     from deerflow.config.sandbox_config import SandboxOwnershipConfig
+    from deerflow.sandbox.ownership.memory import MemoryOwnershipStore
 
     aio_mod = importlib.import_module("deerflow.community.aio_sandbox.aio_sandbox_provider")
     with patch.object(aio_mod.AioSandboxProvider, "_start_idle_checker"):
@@ -1924,7 +1924,7 @@ def test_remote_backend_create_forwards_effective_user_id(monkeypatch):
         def json(self):
             return {"sandbox_url": "http://sandbox.local"}
 
-    def _post(url, json, timeout, headers=None):  # noqa: A002 - mirrors requests.post kwarg
+    def _post(url, json, timeout, headers=None, **_kwargs):  # noqa: A002 - mirrors requests.post kwarg
         posted.update({"url": url, "json": json, "timeout": timeout})
         return _Response()
 
@@ -1963,7 +1963,7 @@ def test_remote_backend_create_prefers_explicit_user_id(monkeypatch):
         def json(self):
             return {"sandbox_url": "http://sandbox.local"}
 
-    def _post(url, json, timeout, headers=None):  # noqa: A002 - mirrors requests.post kwarg
+    def _post(url, json, timeout, headers=None, **_kwargs):  # noqa: A002 - mirrors requests.post kwarg
         posted.update({"url": url, "json": json, "timeout": timeout})
         return _Response()
 
@@ -1994,7 +1994,7 @@ def test_remote_backend_forwards_shell_capacity_to_provisioner(monkeypatch):
         def json(self):
             return {"sandbox_url": "http://sandbox.local", "max_shell_sessions": 13}
 
-    def _post(url, json, timeout, headers=None):  # noqa: A002 - mirrors requests.post kwarg
+    def _post(url, json, timeout, headers=None, **_kwargs):  # noqa: A002 - mirrors requests.post kwarg
         posted.update({"url": url, "json": json, "timeout": timeout})
         return _Response()
 
@@ -2243,7 +2243,7 @@ def test_cold_discovery_cannot_use_a_wildcard_quarantine_to_delete_a_pod(cold_po
 
     sid = cold_pod.pod["sandbox_id"]
     cold_pod.provider._quarantine_store().mark(SandboxInfo(sid, ""))
-    monkeypatch.setattr(requests, "get", lambda *a, **kw: SimpleNamespace(raise_for_status=lambda: None, json=lambda: {"sandbox_id": sid, "exists": True, "container_id": "b"}))
+    monkeypatch.setattr(requests, "get", lambda *a, **kw: SimpleNamespace(status_code=200, raise_for_status=lambda: None, json=lambda: {"sandbox_id": sid, "exists": True, "container_id": "b"}))
 
     with pytest.raises(SandboxRecoveryDeferredError):
         cold_pod.provider.acquire("new-thread", user_id="test-user-autouse")
@@ -2262,7 +2262,7 @@ def test_cold_recovery_targets_only_the_failed_generation(cold_pod, monkeypatch,
 
     def get(url, **kwargs):
         if url.endswith("/presence"):
-            return SimpleNamespace(raise_for_status=lambda: None, json=lambda: {"sandbox_id": sid, "exists": not deleted, "container_id": None if deleted else "a"})
+            return SimpleNamespace(status_code=200, raise_for_status=lambda: None, json=lambda: {"sandbox_id": sid, "exists": not deleted, "container_id": None if deleted else "a"})
         if deleted:
             return SimpleNamespace(status_code=404)
         if changed and state.pod["status"] == "Failed":
@@ -2312,7 +2312,7 @@ def test_cold_recovery_verifies_a_successor_that_appears_during_deletion(cold_po
 
     def get(url, **kwargs):
         if url.endswith("/presence"):
-            return SimpleNamespace(raise_for_status=lambda: None, json=lambda: {"sandbox_id": sid, "exists": True, "container_id": state.pod["container_id"]})
+            return SimpleNamespace(status_code=200, raise_for_status=lambda: None, json=lambda: {"sandbox_id": sid, "exists": True, "container_id": state.pod["container_id"]})
         return original_get(url, **kwargs)
 
     def delete(url, **kwargs):

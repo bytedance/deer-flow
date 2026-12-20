@@ -780,11 +780,13 @@ async def test_stopped_item_releases_its_execution_once_it_turns_terminal(monkey
         return True
 
     service, finalized = _running_item_service(monkeypatch, registry, mark_item_running=mark_item_running)
+    service._repository.requeue_item_after_admission_failure = AsyncMock()
     await service.run_once(now=service_module.datetime.now(service_module.UTC))
     await asyncio.wait_for(running.wait(), timeout=1)
 
     await asyncio.wait_for(service.stop(), timeout=1)
 
+    service._repository.requeue_item_after_admission_failure.assert_not_awaited()
     assert "execution-1" in registry.cancelled
     await _wait_until(lambda: "execution-1" not in registry.results)
     assert registry.forced == []
@@ -916,6 +918,119 @@ async def test_executor_admission_failure_requeues_instead_of_finalizing(monkeyp
 
     assert repository.requeued is not None
     assert repository.requeued[0] == "item-1"
+    assert repository.finalized is False
+
+
+@pytest.mark.parametrize(
+    ("status_code", "error_code", "pauses_batch", "tool_executed"),
+    [
+        (None, None, True, False),
+        # The outage came after a tool ran, so the attempt cannot be refunded.
+        (None, None, True, True),
+        (429, "rate_limit_exceeded", False, True),
+    ],
+)
+@pytest.mark.asyncio
+async def test_executor_provider_outage_waits_instead_of_spending_the_attempt(monkeypatch, status_code, error_code, pauses_batch, tool_executed) -> None:
+    """A provider outage is requeued with a wait, not finalized as a failure.
+
+    The item did nothing wrong: the shared endpoint was down. Finalizing it
+    would charge the outage against the item's attempts, which is how #8972
+    lost 66 items in 11 minutes.
+
+    A rate limit is the same for the item and different for the batch: this
+    item should wait, but the endpoint answered, so the other items keep their
+    turn. ``pauses_batch`` carries that split to the write that records it.
+    """
+    result = SimpleNamespace(
+        status=FakeStatus.FAILED,
+        result=None,
+        error="The configured LLM provider is temporarily unavailable after multiple retries.",
+        stop_reason=None,
+        token_usage_records=[{"model_name": "model-a", "input_tokens": 13, "output_tokens": 7, "total_tokens": 20}],
+        ai_messages=[
+            {
+                "type": "ai",
+                "additional_kwargs": {
+                    "deerflow_error_fallback": True,
+                    "error_reason": "transient",
+                    "error_status_code": status_code,
+                    "error_code": error_code,
+                },
+            }
+        ],
+        admission_failure=False,
+        provider_outage=True,
+        tool_executed=tool_executed,
+    )
+
+    class Repository:
+        def __init__(self) -> None:
+            self.requeued = None
+            self.finalized = False
+
+        async def claim_items(self, **_kwargs):
+            return [
+                {
+                    "id": "item-1",
+                    "item_key": "record-1",
+                    "prompt": "Process record 1",
+                    "batch": {
+                        "id": "batch-1",
+                        "thread_id": "thread-1",
+                        "user_id": "user-1",
+                        "run_id": "run-1",
+                        "execution_spec": _request().execution_spec,
+                    },
+                }
+            ]
+
+        async def renew_item_lease(self, *_args, **_kwargs):
+            return {"valid": True, "cancel_requested": False}
+
+        async def requeue_item_after_provider_outage(self, item_id, **kwargs):
+            self.requeued = (item_id, kwargs)
+            return True
+
+        async def finalize_item(self, *_args, **_kwargs):
+            self.finalized = True
+            return True
+
+    class Executor:
+        def __init__(self, **_kwargs) -> None:
+            pass
+
+        def execute_async(self, _prompt, task_id=None):
+            assert task_id == "item-1"
+            return "execution-1"
+
+    repository = Repository()
+    monkeypatch.setattr(service_module, "get_app_config", lambda: SimpleNamespace())
+    monkeypatch.setattr(service_module, "resolve_subagent_model_name", lambda *_args, **_kwargs: "model-a")
+    monkeypatch.setattr(service_module, "SubagentExecutor", Executor)
+    monkeypatch.setattr(service_module, "SubagentStatus", FakeStatus)
+    monkeypatch.setattr(service_module, "get_background_task_result", lambda _execution_id: result)
+    monkeypatch.setattr(service_module, "cleanup_background_task", lambda _execution_id: None)
+    monkeypatch.setattr("deerflow.tools.get_available_tools", lambda **_kwargs: [])
+    service = SubagentBatchService(
+        repository=repository,
+        config=SubagentBatchesConfig(),
+        runtime_config=SubagentRuntimeConfig(max_running=1),
+    )
+
+    await service.run_once(now=service_module.datetime.now(service_module.UTC))
+    await asyncio.gather(*list(service._executions.values()))
+
+    assert repository.requeued is not None
+    assert repository.requeued[0] == "item-1"
+    assert repository.requeued[1]["error"] == result.error
+    assert repository.requeued[1]["pauses_batch"] is pauses_batch
+    # Handing the attempt back is only honest while nothing has run.
+    assert repository.requeued[1]["refund_attempt"] is not tool_executed
+    # The turn that did run before the outage spent real tokens; handing the
+    # attempt back must not lose them from the usage views.
+    assert repository.requeued[1]["token_usage"]["input_tokens"] == 13
+    assert repository.requeued[1]["token_usage"]["output_tokens"] == 7
     assert repository.finalized is False
 
 
@@ -1383,8 +1498,10 @@ async def test_terminal_item_cleanup_fence_budget_does_not_renew_forever(monkeyp
 
 
 def test_usage_keeps_each_models_tokens_and_cache_hits() -> None:
+    unmetered = {"model_name": "unmetered", "count_call": 1, "usage_missing": 1, "total_tokens": 0}
     usage = service_module._usage(
         [
+            unmetered,
             {"model_name": "provider-a", "input_tokens": 100, "output_tokens": 10, "total_tokens": 110, "cache_read_tokens": 70},
             {"model_name": None, "input_tokens": 5, "output_tokens": 1, "total_tokens": 6},
             {"model_name": "provider-a", "input_tokens": 20, "output_tokens": 2, "total_tokens": 22},
@@ -1402,6 +1519,7 @@ def test_usage_keeps_each_models_tokens_and_cache_hits() -> None:
         },
     }
     assert service_module._usage([], "model-a") is None
+    assert service_module._usage([unmetered], "model-a") is None
 
 
 _RECORDED_VIEW = {"skills": ["my-skill"], "revision": {"policy": ["my-skill"], "source_signature": "src", "view_signature": "view"}}
@@ -2053,6 +2171,7 @@ async def _assert_unstarted_item_requeued(repo, *, now: datetime) -> None:
     assert state["status"] == "queued"
     assert state["attempt"] == 0
     assert state["lease_owner"] is None
+    assert state["lease_expires_at"] is None
 
     (reclaimed,) = await repo.claim_items(now=now + timedelta(seconds=60), lease_owner="worker-2", lease_seconds=30, limit=1)
     assert reclaimed["id"] == item["id"]
@@ -2158,6 +2277,20 @@ async def test_start_stop_after_commit_requeues_unstarted_sqlite_claims_preservi
     assert spawned == []
     assert service._executions == {}
     await _assert_unstarted_item_requeued(repo, now=datetime.now(UTC))
+
+
+@pytest.mark.asyncio
+async def test_stop_before_first_item_turn_preserves_attempt(batch_repository) -> None:
+    await create_batch(batch_repository, count=1, max_live=1, max_running=1, max_attempts=1)
+    service = SubagentBatchService(repository=batch_repository, config=SubagentBatchesConfig(lease_seconds=30), runtime_config=SubagentRuntimeConfig())
+    service._execute_item = AsyncMock(wraps=service._execute_item)
+    now = datetime.now(UTC)
+    await service.run_once(now=now)
+    # Stop in this turn. Scheduling stop() separately would let the item start.
+    await service.stop()
+    service._execute_item.assert_called_once()
+    service._execute_item.assert_not_awaited()
+    await _assert_unstarted_item_requeued(batch_repository, now=now)
 
 
 @pytest.mark.asyncio

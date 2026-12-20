@@ -37,6 +37,7 @@ import {
   createKnowledgeSourceReader,
   type RetrievalSource,
 } from "@/core/citations/sources";
+import { type WorkerReferencePayload } from "@/core/coordination/references";
 import { useI18n } from "@/core/i18n/hooks";
 import { getArtifactArchiveCandidatesByGroupIndex } from "@/core/messages/artifact-archive";
 import {
@@ -62,7 +63,6 @@ import {
   getRunDurationDisplaysByGroupIndex,
   type RunDurationDisplay,
 } from "@/core/messages/run-duration";
-import { getToolCalls } from "@/core/messages/tool-calls";
 import {
   buildTokenDebugSteps,
   type TokenDebugStep,
@@ -81,6 +81,7 @@ import {
   hasContent,
   hasPresentFiles,
   hasReasoning,
+  hasVisibleProcessingSteps,
   isAssistantMessageGroupStreaming,
   isHiddenFromUIMessage,
   type MessageGroup as ThreadMessageGroup,
@@ -99,18 +100,15 @@ import {
   getSkillUsageByGroupIndex,
   type SkillUsage,
 } from "@/core/skills/usage";
-import type { Subtask } from "@/core/tasks";
 import { useUpdateSubtask } from "@/core/tasks/context";
-import {
-  collectRenderedSubtasks,
-  findSubtaskResultMessage,
-} from "@/core/tasks/subtask-render";
+import { collectRenderedSubtasks } from "@/core/tasks/subtask-render";
 import type { AgentThreadState } from "@/core/threads";
 import { LOCAL_HUMAN_MESSAGE_ID_PREFIX } from "@/core/threads/hooks";
 import { cn } from "@/lib/utils";
 
 import { ArtifactFileList } from "../artifacts/artifact-file-list";
 import { useMaybeBrowserView } from "../browser-view";
+import { BackgroundTaskReceiptCard } from "../coordination/background-task-receipt";
 import { CopyButton } from "../copy-button";
 import { useMaybeSidecar } from "../sidecar/context";
 import { SkillUsageMenu } from "../skill-usage/skill-usage-menu";
@@ -341,6 +339,7 @@ export function MessageList({
   onRegenerateMessage,
   onEditAndRegenerateMessage,
   onSubmitHumanInput,
+  activeHumanInputRequestId,
   approvalRequests = [],
   approvalMetadataLoading = false,
   approvalMetadataError = false,
@@ -355,6 +354,7 @@ export function MessageList({
   editLockedByGoal = false,
   canBranch = false,
   enableSidecarActions = true,
+  enableConversationQuotes = true,
   enableConversationOutline = false,
   sidecarSurface = false,
   initialScroll = "smooth",
@@ -378,7 +378,9 @@ export function MessageList({
   onEditAndRegenerateMessage?: (
     messageId: string,
     replacementText: string,
+    workerReferences?: WorkerReferencePayload[],
   ) => boolean | Promise<boolean>;
+  activeHumanInputRequestId?: string;
   onSubmitHumanInput?: (
     request: HumanInputRequest,
     response: HumanInputResponse,
@@ -405,6 +407,7 @@ export function MessageList({
   editLockedByGoal?: boolean;
   canBranch?: boolean;
   enableSidecarActions?: boolean;
+  enableConversationQuotes?: boolean;
   enableConversationOutline?: boolean;
   sidecarSurface?: boolean;
   initialScroll?: ConversationProps["initial"];
@@ -704,24 +707,14 @@ export function MessageList({
     () =>
       collectRenderedSubtasks(
         groupedMessages,
-        (groupIndex) =>
-          thread.isLoading &&
-          (groupIndex === lastGroupIndex ||
-            (!!activeRunId &&
-              Boolean(
-                groupedMessages[groupIndex]?.messages.some(
-                  (m) =>
-                    (getMessageRunId(m) ?? m.additional_kwargs?.run_id) ===
-                    activeRunId,
-                ),
-              ))),
+        { isLoading: thread.isLoading, activeRunId, hasMoreHistory },
         t.subtasks.failed,
         t.subtasks.subtask,
       ),
     [
       groupedMessages,
       activeRunId,
-      lastGroupIndex,
+      hasMoreHistory,
       t.subtasks.failed,
       t.subtasks.subtask,
       thread.isLoading,
@@ -868,8 +861,9 @@ export function MessageList({
       deriveHumanInputThreadState(
         messages,
         (message) => !isHiddenFromUIMessage(message),
+        activeHumanInputRequestId,
       ),
-    [messages],
+    [activeHumanInputRequestId, messages],
   );
 
   useEffect(() => {
@@ -1477,7 +1471,7 @@ export function MessageList({
                             !group.scheduledOrigin &&
                             msg.id &&
                             onEditAndRegenerateMessage
-                              ? async (replacementText) => {
+                              ? async (replacementText, workerReferences) => {
                                   const targetId = msg.id;
                                   if (!targetId) {
                                     return false;
@@ -1487,6 +1481,7 @@ export function MessageList({
                                     return await onEditAndRegenerateMessage(
                                       targetId,
                                       replacementText,
+                                      workerReferences,
                                     );
                                   } finally {
                                     setEditingMessageId(null);
@@ -1574,6 +1569,10 @@ export function MessageList({
                   const pending = pendingHumanInputRequestIds.has(
                     humanInputRequest.request_id,
                   );
+                  const canSubmit =
+                    onSubmitHumanInput &&
+                    humanInputState.latestOpenRequestId ===
+                      humanInputRequest.request_id;
                   return withRunDuration(
                     group,
                     groupIndex,
@@ -1587,15 +1586,13 @@ export function MessageList({
                             thread.isLoading ||
                             pending ||
                             Boolean(answeredResponse) ||
-                            humanInputState.latestOpenRequestId !==
-                              humanInputRequest.request_id ||
-                            !onSubmitHumanInput
+                            !canSubmit
                           }
                           pending={pending}
                           request={humanInputRequest}
                           threadId={threadId}
                           onSubmit={
-                            onSubmitHumanInput
+                            canSubmit
                               ? (response) =>
                                   handleSubmitHumanInput(
                                     humanInputRequest,
@@ -1635,6 +1632,23 @@ export function MessageList({
                   );
                 }
                 return withRunDuration(group, groupIndex, null);
+              } else if (group.type === "assistant:background-task") {
+                return withRunDuration(
+                  group,
+                  groupIndex,
+                  <div className="flex w-full flex-col gap-2">
+                    {group.receipts.map((receipt, index) => (
+                      <BackgroundTaskReceiptCard
+                        key={`${receipt.taskId}:${group.messages[index]?.id ?? index}`}
+                        receipt={receipt}
+                      />
+                    ))}
+                    {renderTokenUsage({
+                      messages: group.messages,
+                      turnUsageMessages,
+                    })}
+                  </div>,
+                );
               } else if (group.type === "assistant:scheduled-task") {
                 return withRunDuration(
                   group,
@@ -1692,24 +1706,10 @@ export function MessageList({
                   </div>,
                 );
               } else if (group.type === "assistant:subagent") {
-                const tasks = new Set<Subtask>();
-                for (const message of group.messages) {
-                  if (message.type !== "ai") {
-                    continue;
-                  }
-                  for (const toolCall of getToolCalls(message)) {
-                    const task = toolCall.id
-                      ? renderedSubtasks.tasks.get(toolCall.id)
-                      : undefined;
-                    if (toolCall.name === "task" && task) {
-                      tasks.add(task);
-                    }
-                  }
-                }
-
+                const tasks = renderedSubtasks.byGroup.get(groupIndex);
                 const results: React.ReactNode[] = [];
                 const subagentDebugMessageIds: string[] = [];
-                if (tasks.size > 0) {
+                if (tasks?.size) {
                   results.push(
                     <div
                       key="subtask-count"
@@ -1719,9 +1719,8 @@ export function MessageList({
                     </div>,
                   );
                 }
-                for (const message of group.messages.filter(
-                  (message) => message.type === "ai",
-                )) {
+                const message = group.messages[0];
+                if (message?.type === "ai") {
                   if (hasReasoning(message)) {
                     results.push(
                       <MessageArtifactPathsContext.Provider
@@ -1729,6 +1728,7 @@ export function MessageList({
                         value={artifactPaths}
                       >
                         <MessageGroup
+                          sidecarSurface={sidecarSurface}
                           messages={[message]}
                           durationSeconds={
                             reasoningDurations.get(message)?.durationSeconds
@@ -1747,31 +1747,42 @@ export function MessageList({
                   } else if (message.id) {
                     subagentDebugMessageIds.push(message.id);
                   }
-                  const taskIds = getToolCalls(message).flatMap((toolCall) =>
-                    toolCall.name === "task" && toolCall.id
-                      ? [toolCall.id]
-                      : [],
-                  );
-                  for (const taskId of taskIds ?? []) {
-                    const fallbackTask = renderedSubtasks.tasks.get(taskId);
-                    if (!fallbackTask) {
+                  const runId = getMessageRunId(message);
+                  for (const [
+                    taskId,
+                    { task: fallbackTask, resultMessage, awaitingHistory },
+                  ] of tasks ?? []) {
+                    if (awaitingHistory) {
+                      results.push(
+                        <div
+                          key={fallbackTask.id}
+                          className="flex h-9 items-center justify-between gap-2 px-4 text-sm"
+                        >
+                          <span className="truncate">
+                            {fallbackTask.description}
+                          </span>
+                          {isHistoryLoading && (
+                            <span className="text-muted-foreground shrink-0">
+                              {t.common.loading}
+                            </span>
+                          )}
+                        </div>,
+                      );
                       continue;
                     }
                     results.push(
                       <MessageArtifactPathsContext.Provider
-                        key={"task-group-" + taskId}
+                        key={"task-group-" + fallbackTask.id}
                         value={artifactPaths}
                       >
                         <SubtaskCard
                           taskId={taskId}
                           threadId={threadId}
-                          runId={(message as { run_id?: string }).run_id}
+                          runId={renderedSubtasks.backfillRunId(runId, taskId)}
+                          allowLive={renderedSubtasks.canUseLive(taskId)}
                           isLoading={groupIsLoading}
                           fallbackTask={fallbackTask}
-                          resultMessage={findSubtaskResultMessage(
-                            group,
-                            taskId,
-                          )}
+                          resultMessage={resultMessage}
                         />
                       </MessageArtifactPathsContext.Provider>,
                     );
@@ -1791,12 +1802,25 @@ export function MessageList({
                   inlineDurationRunIds,
                 );
               }
+              const awaitingApprovalForGroup =
+                approvalRequests.length > 0 && groupIndex === lastGroupIndex;
+              const hasTurnUsage =
+                tokenUsageInlineMode === "per_turn" &&
+                Boolean(turnUsageMessages?.length);
+              if (
+                !hasVisibleProcessingSteps(group.messages) &&
+                !awaitingApprovalForGroup &&
+                !hasTurnUsage
+              ) {
+                return withRunDuration(group, groupIndex, null);
+              }
               return withRunDuration(
                 group,
                 groupIndex,
                 <div className="w-full">
                   <MessageArtifactPathsContext.Provider value={artifactPaths}>
                     <MessageGroup
+                      sidecarSurface={sidecarSurface}
                       messages={group.messages}
                       durationSeconds={
                         reasoningDurations.values().next().value
@@ -1810,10 +1834,7 @@ export function MessageList({
                       )}
                       showTokenDebugSummaries={showTokenDebugSummaries}
                       toolArtifacts={thread.values?.tool_artifacts}
-                      awaitingApproval={
-                        approvalRequests.length > 0 &&
-                        groupIndex === lastGroupIndex
-                      }
+                      awaitingApproval={awaitingApprovalForGroup}
                     />
                   </MessageArtifactPathsContext.Provider>
                   {renderTokenUsage({
@@ -1905,17 +1926,19 @@ export function MessageList({
           data-sidecar-selection-toolbar
           style={{ left: selectionToolbar.x, top: selectionToolbar.y }}
         >
-          <Button
-            className="h-8 rounded-full px-2.5 text-xs"
-            size="sm"
-            type="button"
-            variant="ghost"
-            onClick={handleAddSelectionToConversation}
-            onMouseDown={(event) => event.preventDefault()}
-          >
-            <MessageCircleIcon className="size-3.5" />
-            {t.sidecar.addToConversation}
-          </Button>
+          {enableConversationQuotes && (
+            <Button
+              className="h-8 rounded-full px-2.5 text-xs"
+              size="sm"
+              type="button"
+              variant="ghost"
+              onClick={handleAddSelectionToConversation}
+              onMouseDown={(event) => event.preventDefault()}
+            >
+              <MessageCircleIcon className="size-3.5" />
+              {t.sidecar.addToConversation}
+            </Button>
+          )}
           {!sidecarSurface && (
             <Button
               className="h-8 rounded-full px-2.5 text-xs"
