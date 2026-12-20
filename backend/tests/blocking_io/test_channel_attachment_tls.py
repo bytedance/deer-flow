@@ -116,14 +116,24 @@ async def test_cancelled_client_construction_is_closed(extra_cancel):
 
     with patch.object(httpx, "AsyncClient", fake_client_factory):
         waiter = asyncio.create_task(open_inbound_http_client(timeout=httpx.Timeout(20.0)))
-        await asyncio.wait_for(asyncio.to_thread(construction_entered.wait, 10), timeout=10)
-        waiter.cancel()
-        if extra_cancel:
-            await asyncio.sleep(0)  # second cancellation while the drain is running
+        try:
+            await asyncio.wait_for(asyncio.to_thread(construction_entered.wait, 10), timeout=10)
             waiter.cancel()
-        release.set()
-        with pytest.raises(asyncio.CancelledError):
-            await waiter
+            if extra_cancel:
+                await asyncio.sleep(0)  # second cancellation while the drain is running
+                waiter.cancel()
+            # Release before awaiting the drain: the worker is parked in
+            # release.wait() and the drain cannot finish until it proceeds.
+            release.set()
+            with pytest.raises(asyncio.CancelledError):
+                await waiter
+        finally:
+            # On a failure before the release above (e.g. the wait_for timeout,
+            # or await waiter surfacing a construction error), still release the
+            # worker so it does not stay parked past loop teardown and turn the
+            # real failure into a secondary timeout. Event.set() is idempotent,
+            # so the normal path is unaffected.
+            release.set()
 
     assert len(clients) == 1, "exactly one client should have been constructed"
     assert clients[0].closed, "the late client must be closed exactly once"
