@@ -84,7 +84,9 @@ def find_config_file() -> Path | None:
 
 
 _SECTION_RE = re.compile(r"^([A-Za-z_][\w-]*)\s*:\s*$")
+_FLOW_SECTION_RE = re.compile(r"^([A-Za-z_][\w-]*)\s*:\s*(\{.*\})\s*$")
 _INDENTED_SECTION_RE = re.compile(r"^\s+([A-Za-z_][\w-]*)\s*:\s*$")
+_INDENTED_FLOW_SECTION_RE = re.compile(r"^\s+([A-Za-z_][\w-]*)\s*:\s*(\{.*\})\s*$")
 _KEY_RE = re.compile(r"^\s+([A-Za-z_][\w-]*)\s*:\s*(\S.*?)\s*$")
 _LIST_ITEM_KEY_RE = re.compile(r"^(\s*)-\s+([A-Za-z_][\w-]*)\s*:\s*(.*?)\s*$")
 # `use:` on a models list item, whether it is the first key (`- use: X`) or a
@@ -130,14 +132,126 @@ def _unquote(value: str) -> str:
     return value
 
 
+def _find_flow_colon(entry: str) -> int:
+    """Return index of the first top-level ':' outside quotes and containers, or -1."""
+    brace_depth = 0
+    bracket_depth = 0
+    in_quote: str | None = None
+    i = 0
+    while i < len(entry):
+        ch = entry[i]
+        if in_quote is not None:
+            if in_quote == '"' and ch == "\\":
+                i += 2
+                continue
+            if ch == in_quote:
+                if in_quote == "'" and i + 1 < len(entry) and entry[i + 1] == "'":
+                    i += 2
+                    continue
+                in_quote = None
+            i += 1
+            continue
+        if ch in ("'", '"'):
+            in_quote = ch
+        elif ch == "{":
+            brace_depth += 1
+        elif ch == "}":
+            brace_depth -= 1
+        elif ch == "[":
+            bracket_depth += 1
+        elif ch == "]":
+            bracket_depth -= 1
+        elif ch == ":" and brace_depth == 0 and bracket_depth == 0:
+            return i
+        i += 1
+    return -1
+
+
+def _parse_flow_mapping(text: str) -> dict[str, str] | None:
+    """Parse a single-line YAML flow mapping into raw key -> value strings."""
+    text = text.strip()
+    if len(text) < 2 or text[0] != "{" or text[-1] != "}":
+        return None
+    entries: list[str] = []
+    brace_depth = 0
+    bracket_depth = 0
+    in_quote: str | None = None
+    entry_start = 1
+    i = 0
+    while i < len(text):
+        ch = text[i]
+        if in_quote is not None:
+            if in_quote == '"' and ch == "\\":
+                i += 2
+                continue
+            if ch == in_quote:
+                if in_quote == "'" and i + 1 < len(text) and text[i + 1] == "'":
+                    i += 2
+                    continue
+                in_quote = None
+            i += 1
+            continue
+        if ch in ("'", '"'):
+            in_quote = ch
+        elif ch == "{":
+            brace_depth += 1
+        elif ch == "}":
+            brace_depth -= 1
+            if brace_depth < 0:
+                return None
+            if brace_depth == 0:
+                if i != len(text) - 1:
+                    return None
+                entries.append(text[entry_start:i])
+        elif ch == "[":
+            bracket_depth += 1
+        elif ch == "]":
+            bracket_depth -= 1
+            if bracket_depth < 0:
+                return None
+        elif ch == "," and brace_depth == 1 and bracket_depth == 0:
+            entries.append(text[entry_start:i])
+            entry_start = i + 1
+        i += 1
+
+    if brace_depth != 0 or bracket_depth != 0 or in_quote is not None:
+        return None
+
+    result: dict[str, str] = {}
+    for raw_entry in entries:
+        entry = raw_entry.strip()
+        if not entry:
+            continue
+        colon_idx = _find_flow_colon(entry)
+        if colon_idx < 0:
+            return None
+        key = _unquote(entry[:colon_idx].strip())
+        if not key:
+            return None
+        result[key] = entry[colon_idx + 1 :].strip()
+    return result
+
+
+def _flow_scalar_value(mapping: dict[str, str] | None, key: str) -> str | None:
+    """Return an unquoted scalar value from a parsed flow mapping, or None."""
+    if mapping is None or key not in mapping:
+        return None
+    val = mapping[key].strip()
+    if not val or val.startswith(("{", "[")):
+        return None
+    return _unquote(val)
+
+
 def section_value(lines: list[str], section: str, key: str) -> str | None:
     """Return the value of `section.key` from a flat-ish YAML, or None.
 
     Only handles the shallow shape DeerFlow uses for these settings:
         database:
           backend: postgres
-    Nested mappings deeper than the immediate child level are ignored on
-    purpose — that keeps this parser predictable without a full YAML stack.
+    Single-line flow mappings (`database: {backend: postgres}`) are also
+    supported. Nested mappings deeper than the immediate child level are
+    ignored on purpose — that keeps this parser predictable without a full
+    YAML stack.
     """
     inside = False
     child_indent: int | None = None
@@ -148,6 +262,15 @@ def section_value(lines: list[str], section: str, key: str) -> str | None:
         sect_match = _SECTION_RE.match(line)
         if sect_match:
             inside = sect_match.group(1) == section
+            child_indent = None
+            continue
+        flow_match = _FLOW_SECTION_RE.match(line)
+        if flow_match:
+            if flow_match.group(1) == section:
+                value = _flow_scalar_value(_parse_flow_mapping(flow_match.group(2)), key)
+                if value is not None:
+                    return value
+            inside = False
             child_indent = None
             continue
         if not inside:
@@ -177,6 +300,7 @@ def nested_section_value(lines: list[str], section_path: str, key: str) -> str |
         channels:
           discord:
             enabled: true
+    Single-line flow mappings at parent or child level are also supported.
     """
     parts = section_path.split(".")
     if len(parts) != 2:
@@ -206,6 +330,20 @@ def nested_section_value(lines: list[str], section_path: str, key: str) -> str |
             child_indent = None
             continue
 
+        flow_match = _FLOW_SECTION_RE.match(line)
+        if flow_match:
+            if flow_match.group(1) == parent_section:
+                parent_mapping = _parse_flow_mapping(flow_match.group(2))
+                if parent_mapping is not None and child_section in parent_mapping:
+                    child_value = _flow_scalar_value(_parse_flow_mapping(parent_mapping[child_section]), key)
+                    if child_value is not None:
+                        return child_value
+            inside_parent = False
+            inside_child = False
+            parent_indent = None
+            child_indent = None
+            continue
+
         if not inside_parent:
             continue
 
@@ -227,9 +365,13 @@ def nested_section_value(lines: list[str], section_path: str, key: str) -> str |
                 inside_child = True
                 child_indent = None
                 continue
-            else:
-                inside_child = False
-                continue
+            flow_sub_match = _INDENTED_FLOW_SECTION_RE.match(line)
+            if flow_sub_match and flow_sub_match.group(1) == child_section:
+                child_value = _flow_scalar_value(_parse_flow_mapping(flow_sub_match.group(2)), key)
+                if child_value is not None:
+                    return child_value
+            inside_child = False
+            continue
 
         if not inside_child:
             continue
