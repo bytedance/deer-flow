@@ -334,6 +334,40 @@ Restart the Gateway after changing the topology. Standalone Redis remains the
 default for `type: redis` and connects lazily. Other Redis-backed components,
 including the stream bridge, have their own client configuration.
 
+## External sandbox providers
+
+Third-party providers can ship as independent packages and be selected through
+`sandbox.use`. See the [contribution process](../../CONTRIBUTING.md#propose-a-new-extension).
+
+### FinShield
+
+[FinShield](https://github.com/finogeeks/finsafe) runs command and file tools
+through the host's native OS sandbox: AppContainer on Windows, Seatbelt on macOS,
+and bubblewrap on Linux.
+
+Install the adapter in DeerFlow's backend environment:
+
+```bash
+cd backend
+uv pip install "finshield-deerflow>=0.12.9"
+```
+
+Set the provider in `config.yaml`, using absolute paths for your installation:
+
+```yaml
+sandbox:
+  use: finshield_deerflow.provider:FinShieldSandboxProvider
+  executable: /absolute/path/to/finsafe
+  effective: /absolute/path/to/deerflow-policy.yaml
+  python: /absolute/path/to/deer-flow/backend/.venv/bin/python
+  shell: /bin/bash
+```
+
+Follow the [setup guide](https://finshield.finogeeks.club/en/agents/deerflow.html)
+to install the native CLI, prepare a policy and select the paths and shell for
+your platform. Package source and support are maintained in
+[finogeeks/finsafe](https://github.com/finogeeks/finsafe/tree/main/integrations/deerflow).
+
 ## Sandbox & File System
 
 AIO runs commands from independent subagents concurrently, including Lark CLI
