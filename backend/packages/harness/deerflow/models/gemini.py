@@ -1,6 +1,6 @@
 """Native generateContent compatibility for Gemini."""
 
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from typing import Any
 
 from google.genai.types import Content, FunctionDeclaration, Tool
@@ -8,6 +8,10 @@ from langchain_core.messages import AIMessage, BaseMessage, ToolMessage
 from langchain_google_genai import ChatGoogleGenerativeAI
 
 from deerflow.sandbox.tools import str_replace_tool
+
+_GEMINI_FC_SIGNATURES_KEY = "__gemini_function_call_thought_signatures__"
+_INTERNAL_CALL_ID_PREFIX = "__deerflow_gemini_tc_"
+_UNPAIRED_RESULT_ID_PREFIX = "__deerflow_gemini_unpaired_tr_"
 
 
 def _str_replace_declaration() -> Tool:
@@ -35,9 +39,118 @@ def _is_str_replace_tool(tool: Any) -> bool:
     return name == str_replace_tool.name
 
 
-def _restore_tool_call_ids(messages: list[BaseMessage], contents: list[Content]) -> None:
+def _needs_tool_call_isolation(messages: Sequence[BaseMessage]) -> bool:
+    seen_calls: set[str] = set()
+    seen_results: set[str] = set()
+    for message in messages:
+        if isinstance(message, AIMessage):
+            for call in message.tool_calls or ():
+                call_id = call.get("id") if isinstance(call, Mapping) else None
+                if not isinstance(call_id, str):
+                    continue
+                if not call_id or call_id in seen_calls or call_id in seen_results:
+                    return True
+                seen_calls.add(call_id)
+        elif isinstance(message, ToolMessage):
+            tc_id = message.tool_call_id
+            if not isinstance(tc_id, str):
+                continue
+            if not tc_id or tc_id in seen_results or tc_id not in seen_calls:
+                return True
+            seen_results.add(tc_id)
+    return False
+
+
+def _isolate_tool_call_occurrences(
+    messages: list[BaseMessage],
+) -> tuple[list[BaseMessage], dict[str, str]]:
+    """Scope tool-call/result IDs per occurrence so reused IDs pair with their own turn.
+
+    ``ChatGoogleGenerativeAI`` scans all ``ToolMessage``s from the beginning of
+    the transcript on every ``AIMessage`` without consuming matched entries, so
+    when a later turn reuses an ID such as ``call_0`` it silently replays the
+    first turn's tool output (or attaches a later turn's output to an earlier
+    interrupted call). Rewriting copies with unique internal IDs keeps each
+    turn's ``FunctionResponse`` and thought signature paired while leaving
+    caller-owned messages untouched.
+    """
+    if not _needs_tool_call_isolation(messages):
+        return messages, {}
+
+    all_call_ids = {call["id"] for msg in messages if isinstance(msg, AIMessage) for call in (msg.tool_calls or ()) if isinstance(call, Mapping) and isinstance(call.get("id"), str)}
+    isolated: list[BaseMessage] = []
+    original_ids: dict[str, str] = {}
+    # Most recent turn's open (internal_id, tool_name) queue per original call_id.
+    open_queues: dict[str, list[tuple[str, str]]] = {}
+    occurrence = 0
+
+    for msg_index, message in enumerate(messages):
+        if isinstance(message, AIMessage) and message.tool_calls:
+            turn_queues: dict[str, list[tuple[str, str]]] = {}
+            first_internal_for_id: dict[str, str] = {}
+            rewritten_calls: list[Any] = []
+            changed = False
+            for call in message.tool_calls:
+                if not isinstance(call, Mapping) or not isinstance(call.get("id"), str):
+                    rewritten_calls.append(call)
+                    continue
+                orig_id = call["id"]
+                internal_id = f"{_INTERNAL_CALL_ID_PREFIX}{occurrence}__"
+                occurrence += 1
+                original_ids[internal_id] = orig_id
+                first_internal_for_id.setdefault(orig_id, internal_id)
+                call_name = call.get("name")
+                turn_queues.setdefault(orig_id, []).append((internal_id, call_name if isinstance(call_name, str) else ""))
+                rewritten_calls.append({**call, "id": internal_id})
+                changed = True
+
+            # A turn that reuses an ID supersedes any unanswered earlier occurrence
+            # of that ID, while leaving distinct open IDs from earlier turns intact.
+            open_queues.update(turn_queues)
+            if not changed:
+                isolated.append(message)
+                continue
+
+            update: dict[str, Any] = {"tool_calls": rewritten_calls}
+            raw_sigs = message.additional_kwargs.get(_GEMINI_FC_SIGNATURES_KEY)
+            if isinstance(raw_sigs, Mapping) and first_internal_for_id:
+                patched_sigs = dict(raw_sigs)
+                for orig_id, internal_id in first_internal_for_id.items():
+                    if orig_id in raw_sigs:
+                        patched_sigs[internal_id] = raw_sigs[orig_id]
+                update["additional_kwargs"] = {
+                    **message.additional_kwargs,
+                    _GEMINI_FC_SIGNATURES_KEY: patched_sigs,
+                }
+            isolated.append(message.model_copy(update=update))
+            continue
+
+        if isinstance(message, ToolMessage) and isinstance(message.tool_call_id, str):
+            tc_id = message.tool_call_id
+            queue = open_queues.get(tc_id)
+            if queue:
+                msg_name = message.name if isinstance(message.name, str) else ""
+                match_idx = next((i for i, (_, cname) in enumerate(queue) if cname and cname == msg_name), 0) if msg_name else 0
+                internal_id, _ = queue.pop(match_idx)
+                isolated.append(message.model_copy(update={"tool_call_id": internal_id}))
+                continue
+            if tc_id in all_call_ids:
+                isolated.append(message.model_copy(update={"tool_call_id": f"{_UNPAIRED_RESULT_ID_PREFIX}{msg_index}__"}))
+                continue
+
+        isolated.append(message)
+
+    return isolated, original_ids
+
+
+def _restore_tool_call_ids(
+    messages: list[BaseMessage],
+    contents: list[Content],
+    original_ids: Mapping[str, str] | None = None,
+) -> None:
     # LangChain emits one model Content per AIMessage. It groups the matching
     # ToolMessages into the following user Content, in tool-result arrival order.
+    id_map = original_ids or {}
     model_turns = ((index, content) for index, content in enumerate(contents) if content.role == "model")
     ai_messages = (message for message in messages if isinstance(message, AIMessage))
     result_order: dict[str, int] = {}
@@ -50,13 +163,14 @@ def _restore_tool_call_ids(messages: list[BaseMessage], contents: list[Content])
             continue
         calls = (part.function_call for part in content.parts or [] if part.function_call is not None)
         for call, tool_call in zip(calls, message.tool_calls, strict=True):
-            call.id = tool_call["id"]
+            raw_id = tool_call["id"]
+            call.id = id_map.get(raw_id, raw_id)
 
         result_names = {call["id"]: call["name"] for call in message.tool_calls if call["id"] in result_order}
         if result_names:
             responses = (part.function_response for part in contents[index + 1].parts or [] if part.function_response is not None)
             for response, call_id in zip(responses, sorted(result_names, key=result_order.__getitem__), strict=True):
-                response.id = call_id
+                response.id = id_map.get(call_id, call_id)
                 response.name = result_names[call_id]
 
 
@@ -75,11 +189,20 @@ class GeminiChatModel(ChatGoogleGenerativeAI):
             tools = [_str_replace_declaration() if _is_str_replace_tool(tool) else tool for tool in tools]
         return super()._format_tools(tools, functions)
 
+    def _prepare_request_with_isolated_tool_calls(self, messages: list[BaseMessage], **kwargs: Any) -> tuple[dict[str, Any], list[BaseMessage], dict[str, str]]:
+        isolated_messages, original_ids = _isolate_tool_call_occurrences(messages)
+        request = super()._prepare_request(isolated_messages, **kwargs)
+        return request, isolated_messages, original_ids
+
+    def _prepare_request(self, messages: list[BaseMessage], **kwargs: Any) -> dict[str, Any]:
+        request, _, _ = self._prepare_request_with_isolated_tool_calls(messages, **kwargs)
+        return request
+
 
 class Gemini38FlashChatModel(GeminiChatModel):
     def _prepare_request(self, messages: list[BaseMessage], **kwargs: Any) -> dict[str, Any]:
-        request = super()._prepare_request(messages, **kwargs)
+        request, isolated_messages, original_ids = self._prepare_request_with_isolated_tool_calls(messages, **kwargs)
         config = request["config"]
         config.candidate_count = config.temperature = config.top_p = config.top_k = None
-        _restore_tool_call_ids(messages, request["contents"])
+        _restore_tool_call_ids(isolated_messages, request["contents"], original_ids)
         return request

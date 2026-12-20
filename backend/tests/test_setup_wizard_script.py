@@ -236,3 +236,66 @@ async def test_native_gemini_default_round_trips_tool_call_ids(wizard_checkout, 
         {"id": "call-b", "name": "lookup", "response": {"output": "XYZ"}},
         {"id": "call-a", "name": "lookup", "response": {"output": "ABC"}},
     ]
+
+
+@pytest.mark.parametrize("model_input", ["", "  gemini-2.5-flash  "], ids=["gemini-3.8-flash", "gemini-2.5-flash"])
+def test_native_gemini_pairs_tool_results_by_occurrence_when_call_ids_repeat(wizard_checkout, monkeypatch, model_input):
+    from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
+    from langchain_core.tools import tool
+
+    @tool
+    def lookup(key: str) -> str:
+        """Look up a key."""
+        return f"VAL:{key}"
+
+    turn1_parts = [
+        {"functionCall": {"name": "lookup", "args": {"key": "first-a"}, "id": "call-0"}, "thoughtSignature": "c2lnMQ=="},
+        {"functionCall": {"name": "lookup", "args": {"key": "first-b"}, "id": "call-1"}},
+    ]
+    turn2_parts = [
+        {"functionCall": {"name": "lookup", "args": {"key": "second-a"}, "id": "call-0"}, "thoughtSignature": "c2lnMg=="},
+        {"functionCall": {"name": "lookup", "args": {"key": "second-b"}, "id": "call-1"}},
+    ]
+    requests = _capture_gemini_requests(monkeypatch, turn1_parts, turn2_parts, [{"text": "All done"}], [{"text": "Recovered"}])
+    client = _native_gemini_client(wizard_checkout, monkeypatch, model_input).bind_tools([lookup])
+
+    prompt = HumanMessage("Compare two batches")
+    reply1 = client.invoke([prompt])
+    results1 = [lookup.invoke(tc) for tc in reply1.tool_calls]
+    reply2 = client.invoke([prompt, reply1, *results1])
+    # Reverse arrival order on the second turn even though it reuses call-0 and call-1.
+    results2 = [lookup.invoke(tc) for tc in reversed(reply2.tool_calls)]
+    transcript = [prompt, reply1, *results1, reply2, *results2, HumanMessage("Summarize")]
+    client.invoke(transcript)
+
+    # Caller-owned messages and metadata must not be mutated in place.
+    assert [tc["id"] for tc in reply1.tool_calls] == ["call-0", "call-1"]
+    assert [tc["id"] for tc in reply2.tool_calls] == ["call-0", "call-1"]
+    assert [m.tool_call_id for m in results1] == ["call-0", "call-1"]
+    assert [m.tool_call_id for m in results2] == ["call-1", "call-0"]
+    assert set(reply1.additional_kwargs["__gemini_function_call_thought_signatures__"]) == {"call-0"}
+    assert set(reply2.additional_kwargs["__gemini_function_call_thought_signatures__"]) == {"call-0"}
+
+    final_payload = requests[2]
+    contents = final_payload["contents"]
+    turn1_resp = [p["functionResponse"] for p in contents[2]["parts"]]
+    turn2_resp = [p["functionResponse"] for p in contents[4]["parts"]]
+    assert [r["response"] for r in turn1_resp] == [{"output": "VAL:first-a"}, {"output": "VAL:first-b"}]
+    assert [r["response"] for r in turn2_resp] == [{"output": "VAL:second-b"}, {"output": "VAL:second-a"}]
+    assert contents[1]["parts"][0]["thoughtSignature"] == "c2lnMQ=="
+    assert contents[3]["parts"][0]["thoughtSignature"] == "c2lnMg=="
+    if not model_input:
+        assert contents[1]["parts"] == turn1_parts
+        assert contents[3]["parts"] == turn2_parts
+        assert [(r["id"], r["name"]) for r in turn1_resp] == [("call-0", "lookup"), ("call-1", "lookup")]
+        assert [(r["id"], r["name"]) for r in turn2_resp] == [("call-1", "lookup"), ("call-0", "lookup")]
+
+    # An earlier interrupted call whose ID is reused in a later turn must not steal the later turn's result.
+    interrupted_ai = AIMessage(content="", tool_calls=[{"name": "lookup", "args": {"key": "aborted"}, "id": "call-0", "type": "tool_call"}])
+    retried_ai = AIMessage(content="", tool_calls=[{"name": "lookup", "args": {"key": "fresh"}, "id": "call-0", "type": "tool_call"}])
+    retried_tool = ToolMessage(content="VAL:fresh", tool_call_id="call-0", name="lookup")
+    client.invoke([HumanMessage("Start"), interrupted_ai, HumanMessage("Retry"), retried_ai, retried_tool])
+
+    retry_contents = requests[3]["contents"]
+    assert all("functionResponse" not in part for part in retry_contents[2]["parts"])
+    assert [p["functionResponse"]["response"] for p in retry_contents[4]["parts"]] == [{"output": "VAL:fresh"}]
