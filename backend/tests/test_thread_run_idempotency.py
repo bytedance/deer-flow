@@ -119,9 +119,14 @@ async def test_live_completed_key_replays_while_another_gateway_runs_the_next_tu
     peer = os.getenv("DEER_FLOW_LIVE_PEER_URL")
     if os.getenv("CI") or os.getenv("DEER_FLOW_RUN_LIVE_TESTS") != "1" or not url or not peer:
         pytest.skip("Requires two opt-in live Gateway workers")
+    csrf = os.getenv("DEER_FLOW_LIVE_CSRF_TOKEN")
+    session = os.getenv("DEER_FLOW_LIVE_SESSION_COOKIE")
+    if not csrf:
+        pytest.skip("Set DEER_FLOW_LIVE_CSRF_TOKEN to run this live test")
+    if not session:
+        pytest.skip("Set DEER_FLOW_LIVE_SESSION_COOKIE to run this live test")
     assert url.rstrip("/") != peer.rstrip("/")
-    csrf = os.environ["DEER_FLOW_LIVE_CSRF_TOKEN"]
-    cookies = {"access_token": os.environ["DEER_FLOW_LIVE_SESSION_COOKIE"], "csrf_token": csrf}
+    cookies = {"access_token": session, "csrf_token": csrf}
     async with httpx.AsyncClient(cookies=cookies, headers={"X-CSRF-Token": csrf}, timeout=90) as client:
         tid = (await client.post(f"{url}/api/threads", json={})).raise_for_status().json()["thread_id"]
         path = f"/api/threads/{tid}/runs"
