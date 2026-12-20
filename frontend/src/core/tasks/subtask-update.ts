@@ -30,9 +30,7 @@ export function computeNextSubtask(
 ): { next: Subtask; becameTerminal: boolean; changed: boolean } {
   const previousStatus = previous?.status;
 
-  // MessageList writes the pending task tool-call state before parsing the
-  // matching ToolMessage in the same render. Keep terminal results stable
-  // across the next render so the refresh notification does not loop.
+  // A replayed pending snapshot must not reopen a finished task.
   const next = {
     ...previous,
     ...task,
@@ -113,9 +111,8 @@ export type SubtaskNotification = "eager" | "deferred" | "none";
 /**
  * Decide how `useUpdateSubtask` should publish a computed transition.
  *
- * - `deferred`: a terminal transition. These arrive while MessageList renders
- *   (it parses the ToolMessage inline), so we must not `setTasks` mid-render;
- *   the hook flips a ref and publishes in an after-render effect instead.
+ * - `deferred`: publish terminal transitions together after MessageList
+ *   finishes applying its message-derived updates.
  * - `eager`: a live SSE update (steps / latestMessage / model / usage) that
  *   actually changed state — publish immediately from the async callback.
  * - `none`: nothing changed. Critically, a re-parsed terminal result still
