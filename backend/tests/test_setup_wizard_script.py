@@ -256,7 +256,15 @@ def test_native_gemini_pairs_tool_results_by_occurrence_when_call_ids_repeat(wiz
         {"functionCall": {"name": "lookup", "args": {"key": "second-a"}, "id": "call-0"}, "thoughtSignature": "c2lnMg=="},
         {"functionCall": {"name": "lookup", "args": {"key": "second-b"}, "id": "call-1"}},
     ]
-    requests = _capture_gemini_requests(monkeypatch, turn1_parts, turn2_parts, [{"text": "All done"}], [{"text": "Recovered"}])
+    requests = _capture_gemini_requests(
+        monkeypatch,
+        turn1_parts,
+        turn2_parts,
+        [{"text": "All done"}],
+        [{"text": "Recovered"}],
+        [{"text": "Delayed pair"}],
+        [{"text": "Latest matching"}],
+    )
     client = _native_gemini_client(wizard_checkout, monkeypatch, model_input).bind_tools([lookup])
 
     prompt = HumanMessage("Compare two batches")
@@ -290,12 +298,49 @@ def test_native_gemini_pairs_tool_results_by_occurrence_when_call_ids_repeat(wiz
         assert [(r["id"], r["name"]) for r in turn1_resp] == [("call-0", "lookup"), ("call-1", "lookup")]
         assert [(r["id"], r["name"]) for r in turn2_resp] == [("call-1", "lookup"), ("call-0", "lookup")]
 
-    # An earlier interrupted call whose ID is reused in a later turn must not steal the later turn's result.
+    # An earlier interrupted call whose ID is reused in a later turn must not steal the later turn's result
+    # (nor receive a duplicate result emitted for that latest turn).
     interrupted_ai = AIMessage(content="", tool_calls=[{"name": "lookup", "args": {"key": "aborted"}, "id": "call-0", "type": "tool_call"}])
     retried_ai = AIMessage(content="", tool_calls=[{"name": "lookup", "args": {"key": "fresh"}, "id": "call-0", "type": "tool_call"}])
     retried_tool = ToolMessage(content="VAL:fresh", tool_call_id="call-0", name="lookup")
-    client.invoke([HumanMessage("Start"), interrupted_ai, HumanMessage("Retry"), retried_ai, retried_tool])
+    duplicate_tool = ToolMessage(content="VAL:dup", tool_call_id="call-0", name="lookup")
+    client.invoke([HumanMessage("Start"), interrupted_ai, HumanMessage("Retry"), retried_ai, retried_tool, duplicate_tool])
 
     retry_contents = requests[3]["contents"]
     assert all("functionResponse" not in part for part in retry_contents[2]["parts"])
-    assert [p["functionResponse"]["response"] for p in retry_contents[4]["parts"]] == [{"output": "VAL:fresh"}]
+    assert [(p["functionResponse"]["name"], p["functionResponse"]["response"]) for p in retry_contents[4]["parts"]] == [
+        ("lookup", {"output": "VAL:fresh"}),
+    ]
+
+    # When differently named tools reuse an ID and results arrive out of order, both open slots
+    # must be preserved and paired by tool name without cross-labeling payloads.
+    bash_ai = AIMessage(content="", tool_calls=[{"name": "bash", "args": {"command": "pwd"}, "id": "call-0", "type": "tool_call"}])
+    ls_ai = AIMessage(content="", tool_calls=[{"name": "ls", "args": {"path": "."}, "id": "call-0", "type": "tool_call"}])
+    bash_result = ToolMessage(content="bash output", tool_call_id="call-0", name="bash")
+    ls_result = ToolMessage(content="listing", tool_call_id="call-0", name="ls")
+    client.invoke([bash_ai, HumanMessage("next"), ls_ai, bash_result, ls_result])
+
+    delayed_contents = requests[4]["contents"]
+    delayed_bash_resp = [p["functionResponse"] for p in delayed_contents[1]["parts"]]
+    delayed_ls_resp = [p["functionResponse"] for p in delayed_contents[4]["parts"]]
+    assert [(r["name"], r["response"]) for r in delayed_bash_resp] == [("bash", {"output": "bash output"})]
+    assert [(r["name"], r["response"]) for r in delayed_ls_resp] == [("ls", {"output": "listing"})]
+    if not model_input:
+        assert [r["id"] for r in delayed_bash_resp] == ["call-0"]
+        assert [r["id"] for r in delayed_ls_resp] == ["call-0"]
+
+    # When the same tool was retried before a differently named tool reused the ID, a delayed
+    # named result must attach to the latest matching (ID, name) turn while leaving the earlier
+    # interrupted same-tool turn unanswered.
+    early_bash_ai = AIMessage(content="", tool_calls=[{"name": "bash", "args": {"command": "aborted"}, "id": "call-0", "type": "tool_call"}])
+    latest_bash_ai = AIMessage(content="", tool_calls=[{"name": "bash", "args": {"command": "retried"}, "id": "call-0", "type": "tool_call"}])
+    client.invoke([early_bash_ai, HumanMessage("retry"), latest_bash_ai, HumanMessage("list too"), ls_ai, bash_result, ls_result])
+
+    three_turn_contents = requests[5]["contents"]
+    assert all("functionResponse" not in part for part in three_turn_contents[1]["parts"])
+    assert [(p["functionResponse"]["name"], p["functionResponse"]["response"]) for p in three_turn_contents[3]["parts"]] == [
+        ("bash", {"output": "bash output"}),
+    ]
+    assert [(p["functionResponse"]["name"], p["functionResponse"]["response"]) for p in three_turn_contents[6]["parts"]] == [
+        ("ls", {"output": "listing"}),
+    ]

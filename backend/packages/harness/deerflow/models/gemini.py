@@ -1,6 +1,8 @@
 """Native generateContent compatibility for Gemini."""
 
+from collections import defaultdict
 from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
 from typing import Any
 
 from google.genai.types import Content, FunctionDeclaration, Tool
@@ -39,8 +41,23 @@ def _is_str_replace_tool(tool: Any) -> bool:
     return name == str_replace_tool.name
 
 
+@dataclass
+class _IssuedCall:
+    index: int
+    internal_id: str
+    name: str | None
+    answered: bool = False
+
+
+def _clean_tool_name(name: object) -> str | None:
+    if not isinstance(name, str):
+        return None
+    stripped = name.strip()
+    return stripped or None
+
+
 def _needs_tool_call_isolation(messages: Sequence[BaseMessage]) -> bool:
-    seen_calls: set[str] = set()
+    seen_calls: dict[str, str | None] = {}
     seen_results: set[str] = set()
     for message in messages:
         if isinstance(message, AIMessage):
@@ -50,15 +67,83 @@ def _needs_tool_call_isolation(messages: Sequence[BaseMessage]) -> bool:
                     continue
                 if not call_id or call_id in seen_calls or call_id in seen_results:
                     return True
-                seen_calls.add(call_id)
+                seen_calls[call_id] = _clean_tool_name(call.get("name"))
         elif isinstance(message, ToolMessage):
             tc_id = message.tool_call_id
             if not isinstance(tc_id, str):
                 continue
             if not tc_id or tc_id in seen_results or tc_id not in seen_calls:
                 return True
+            call_name = seen_calls[tc_id]
+            result_name = _clean_tool_name(message.name)
+            if call_name is not None and result_name is not None and call_name != result_name:
+                return True
             seen_results.add(tc_id)
     return False
+
+
+def _assign_reused_id_results(
+    calls: list[_IssuedCall],
+    stored: list[tuple[int, str | None]],
+) -> dict[int, _IssuedCall]:
+    """Pair stored tool results with call occurrences sharing one original ID.
+
+    Mirrors ``DanglingToolCallMiddleware._assign_reused_id_results`` so direct
+    native Gemini requests and middleware-preprocessed histories resolve reused
+    IDs identically: named results prefer the most recent preceding turn that
+    issued the ID under that tool name (without backfilling earlier interrupted
+    same-tool turns once that latest turn is answered, and without consuming
+    differently named open slots), while unnamed results run afterward so they
+    cannot take slots needed by named results.
+    """
+    owners: dict[int, _IssuedCall] = {}
+
+    def claim(result_index: int, call: _IssuedCall, result_name: str | None) -> None:
+        call.answered = True
+        if call.name is None:
+            call.name = result_name
+        owners[result_index] = call
+
+    def first_in_latest_turn(candidates: list[_IssuedCall]) -> _IssuedCall | None:
+        if not candidates:
+            return None
+        turn = max(call.index for call in candidates)
+        return next(call for call in candidates if call.index == turn)
+
+    waiting: list[tuple[int, str]] = []
+    for result_index, result_name in stored:
+        if result_name is None:
+            continue
+        earlier = [call for call in calls if call.index < result_index]
+        named = [call for call in earlier if call.name == result_name]
+        if named:
+            turn = max(call.index for call in named)
+            call = next((call for call in named if call.index == turn and not call.answered), None)
+            if call is not None:
+                claim(result_index, call, result_name)
+            continue
+        call = first_in_latest_turn([call for call in earlier if call.name is None and not call.answered])
+        if call is not None:
+            claim(result_index, call, result_name)
+        else:
+            waiting.append((result_index, result_name))
+
+    for result_index, result_name in waiting:
+        later = [call for call in calls if call.index > result_index and not call.answered]
+        call = next((call for call in later if call.name == result_name), None) or next((call for call in later if call.name is None), None)
+        if call is not None:
+            claim(result_index, call, result_name)
+
+    for result_index, result_name in stored:
+        if result_name is not None:
+            continue
+        call = first_in_latest_turn([call for call in calls if call.index < result_index and not call.answered])
+        if call is None:
+            call = next((call for call in calls if call.index > result_index and not call.answered), None)
+        if call is not None:
+            claim(result_index, call, None)
+
+    return owners
 
 
 def _isolate_tool_call_occurrences(
@@ -77,16 +162,14 @@ def _isolate_tool_call_occurrences(
     if not _needs_tool_call_isolation(messages):
         return messages, {}
 
-    all_call_ids = {call["id"] for msg in messages if isinstance(msg, AIMessage) for call in (msg.tool_calls or ()) if isinstance(call, Mapping) and isinstance(call.get("id"), str)}
-    isolated: list[BaseMessage] = []
+    isolated_by_index: dict[int, BaseMessage] = {}
     original_ids: dict[str, str] = {}
-    # Most recent turn's open (internal_id, tool_name) queue per original call_id.
-    open_queues: dict[str, list[tuple[str, str]]] = {}
+    calls_by_id: dict[str, list[_IssuedCall]] = defaultdict(list)
+    stored_by_id: dict[str, list[tuple[int, str | None]]] = defaultdict(list)
     occurrence = 0
 
     for msg_index, message in enumerate(messages):
         if isinstance(message, AIMessage) and message.tool_calls:
-            turn_queues: dict[str, list[tuple[str, str]]] = {}
             first_internal_for_id: dict[str, str] = {}
             rewritten_calls: list[Any] = []
             changed = False
@@ -99,16 +182,11 @@ def _isolate_tool_call_occurrences(
                 occurrence += 1
                 original_ids[internal_id] = orig_id
                 first_internal_for_id.setdefault(orig_id, internal_id)
-                call_name = call.get("name")
-                turn_queues.setdefault(orig_id, []).append((internal_id, call_name if isinstance(call_name, str) else ""))
+                calls_by_id[orig_id].append(_IssuedCall(msg_index, internal_id, _clean_tool_name(call.get("name"))))
                 rewritten_calls.append({**call, "id": internal_id})
                 changed = True
 
-            # A turn that reuses an ID supersedes any unanswered earlier occurrence
-            # of that ID, while leaving distinct open IDs from earlier turns intact.
-            open_queues.update(turn_queues)
             if not changed:
-                isolated.append(message)
                 continue
 
             update: dict[str, Any] = {"tool_calls": rewritten_calls}
@@ -122,24 +200,21 @@ def _isolate_tool_call_occurrences(
                     **message.additional_kwargs,
                     _GEMINI_FC_SIGNATURES_KEY: patched_sigs,
                 }
-            isolated.append(message.model_copy(update=update))
+            isolated_by_index[msg_index] = message.model_copy(update=update)
+        elif isinstance(message, ToolMessage) and isinstance(message.tool_call_id, str):
+            stored_by_id[message.tool_call_id].append((msg_index, _clean_tool_name(message.name)))
+
+    for call_id, stored in stored_by_id.items():
+        calls = calls_by_id.get(call_id)
+        if not calls:
             continue
+        owners = _assign_reused_id_results(calls, stored)
+        for result_index, _ in stored:
+            matched_call = owners.get(result_index)
+            target_id = matched_call.internal_id if matched_call is not None else f"{_UNPAIRED_RESULT_ID_PREFIX}{result_index}__"
+            isolated_by_index[result_index] = messages[result_index].model_copy(update={"tool_call_id": target_id})
 
-        if isinstance(message, ToolMessage) and isinstance(message.tool_call_id, str):
-            tc_id = message.tool_call_id
-            queue = open_queues.get(tc_id)
-            if queue:
-                msg_name = message.name if isinstance(message.name, str) else ""
-                match_idx = next((i for i, (_, cname) in enumerate(queue) if cname and cname == msg_name), 0) if msg_name else 0
-                internal_id, _ = queue.pop(match_idx)
-                isolated.append(message.model_copy(update={"tool_call_id": internal_id}))
-                continue
-            if tc_id in all_call_ids:
-                isolated.append(message.model_copy(update={"tool_call_id": f"{_UNPAIRED_RESULT_ID_PREFIX}{msg_index}__"}))
-                continue
-
-        isolated.append(message)
-
+    isolated = [isolated_by_index.get(idx, message) for idx, message in enumerate(messages)]
     return isolated, original_ids
 
 
@@ -171,7 +246,7 @@ def _restore_tool_call_ids(
             responses = (part.function_response for part in contents[index + 1].parts or [] if part.function_response is not None)
             for response, call_id in zip(responses, sorted(result_names, key=result_order.__getitem__), strict=True):
                 response.id = id_map.get(call_id, call_id)
-                response.name = result_names[call_id]
+                response.name = result_names[call_id] or response.name
 
 
 class GeminiChatModel(ChatGoogleGenerativeAI):
