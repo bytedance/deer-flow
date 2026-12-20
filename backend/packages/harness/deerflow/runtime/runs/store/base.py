@@ -53,6 +53,30 @@ class StatusFinalization:
     cancel_action: str | None = None
 
 
+@dataclass(frozen=True)
+class RunRecovery:
+    """Identity and status to match when retrying a missing run's completion."""
+
+    thread_id: str
+    user_id: str | None
+    owner_worker_id: str | None
+    created_at: str
+    status: str
+    # A staged outcome has no confirmed timestamp yet.
+    updated_at: str | None
+
+    @classmethod
+    def from_snapshot(cls, snapshot: dict[str, Any], updated_at: str | None) -> RunRecovery:
+        return cls(
+            thread_id=snapshot["thread_id"],
+            user_id=snapshot.get("user_id"),
+            owner_worker_id=snapshot.get("owner_worker_id"),
+            created_at=snapshot["created_at"],
+            status=snapshot["status"],
+            updated_at=updated_at,
+        )
+
+
 class RunIdempotencyConflict(RuntimeError):
     """A run with the requested process-wide idempotency key already exists."""
 
@@ -377,6 +401,9 @@ class RunStore(abc.ABC):
         outcome. With ``require_terminal``, require the exact requested terminal
         status and owner atomically: metadata must not transition active rows or
         change error/goal_verdict. Unsupported strict calls must fail closed.
+
+        In both modes, filling in statistics for the same terminal status
+        preserves ``updated_at`` so retries cannot extend the run duration.
         """
         pass
 

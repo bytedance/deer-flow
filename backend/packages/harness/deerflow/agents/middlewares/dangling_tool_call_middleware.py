@@ -20,14 +20,20 @@ to the end of the message list as before_model + add_messages reducer would do.
 
 import json
 import logging
-from collections import defaultdict, deque
+from collections import Counter, defaultdict
 from collections.abc import Awaitable, Callable
-from typing import override
+from dataclasses import dataclass
+from typing import Any, override
 
+from deerflow_extension_api import ContentKind, provenance_kwargs
 from langchain.agents import AgentState
 from langchain.agents.middleware import AgentMiddleware
 from langchain.agents.middleware.types import ModelCallResult, ModelRequest, ModelResponse
-from langchain_core.messages import ToolMessage
+from langchain_core.messages import AIMessage, ToolMessage
+from langgraph.runtime import Runtime
+
+from deerflow.agents.middlewares.model_response import append_visible_text, has_visible_content
+from deerflow.agents.middlewares.tool_call_args import sanitize_response_metadata
 
 logger = logging.getLogger(__name__)
 
@@ -37,6 +43,7 @@ logger = logging.getLogger(__name__)
 _MAX_RECOVERY_ERROR_DETAIL_LEN = 500
 _UNKNOWN_TOOL_NAME = "unknown_tool"
 _EMPTY_TOOL_NAME_ERROR = "Tool call could not be executed because its name was missing or empty."
+_INVALID_CALL_ERROR = "The model returned a malformed tool call that could not be executed. Please try again."
 _SYNTHETIC_TOOL_CALL_ID_PREFIX = "deerflow_synthetic_tool_call_"
 
 # Middleware producers spell an absent provider ID differently: "" is the canonical
@@ -111,29 +118,40 @@ def _relabel_tool_call_ids(tool_calls: list, msg_index: int, source: str) -> tup
         synthetic = f"{_SYNTHETIC_TOOL_CALL_ID_PREFIX}{msg_index}_{source}_{position}"
         relabeled.append({**tool_call, "id": synthetic})
         changed = True
+        name = _tool_call_name(tool_call)
         assigned.append(
             {
                 "original": tool_call.get("id"),
                 "synthetic": synthetic,
-                "name": _tool_call_name(tool_call),
+                "name": name.strip() if _valid_tool_name(name) else "",
                 "executable": source != "invalid",
             }
         )
     return relabeled, assigned, changed
 
 
-def _turn_malformed_result_count(messages: list, start: int) -> int:
-    """Count the unpaired results issued by the turn opened at ``start``."""
+def _unnamed_result_slots(messages: list, start: int, calls: list[dict]) -> Counter[str] | None:
+    """Reserve calls for named results. Only a complete turn can use position to break ties."""
+    slots = Counter(call["name"] for call in calls)
     count = 0
-    for msg in messages[start + 1 :]:
+    for index in range(start + 1, len(messages)):
+        msg = messages[index]
         if getattr(msg, "type", None) == "ai":
             break
         if isinstance(msg, ToolMessage) and _absent_tool_call_id(msg.tool_call_id):
             count += 1
-    return count
+            if _valid_tool_name(msg.name):
+                # Match the same way as _claim_synthetic_id: exact name first,
+                # then a call with no name. A contradiction breaks alignment.
+                name = msg.name.strip()
+                key = name if slots[name] else ""
+                if not slots[key]:
+                    return None
+                slots[key] -= 1
+    return slots if count == len(calls) else None
 
 
-def _claim_synthetic_id(open_calls: list[dict], result: ToolMessage, positional: bool) -> str | None:
+def _claim_synthetic_id(open_calls: list[dict], result: ToolMessage, slots: Counter[str] | None) -> str | None:
     """Consume the open malformed call that ``result`` answers, returning its new id.
 
     Malformed originals are all equally empty, so they cannot identify their own
@@ -145,8 +163,8 @@ def _claim_synthetic_id(open_calls: list[dict], result: ToolMessage, positional:
     with an invalid call (#2894). Among the remaining candidates:
 
     * one compatible call — its name, or being the turn's only call, identifies it;
-    * several compatible calls — position identifies them, but only while ``positional``
-      holds, i.e. every open call in the turn has a result. Identical parallel calls
+    * several compatible calls — position identifies them only when ``slots`` is
+      available, i.e. the result and call counts match. Identical parallel calls
       (two ``bash``) are distinguishable by nothing else, and order here is a
       construction guarantee rather than an assumption about the provider: LangGraph's
       ``ToolNode`` builds the results with ``asyncio.gather`` / ``executor.map`` over
@@ -158,18 +176,22 @@ def _claim_synthetic_id(open_calls: list[dict], result: ToolMessage, positional:
     what an unattributable result gets today — better than inventing a pairing.
     """
     candidates = [position for position, entry in enumerate(open_calls) if _same_tool_call_id(entry["original"], result.tool_call_id) and _names_can_pair(entry["name"], result.name)]
-    if not candidates:
-        return None
-
     if _valid_tool_name(result.name):
         exact_matches = [position for position in candidates if _valid_tool_name(open_calls[position]["name"])]
         candidates = exact_matches or candidates
+    elif slots is not None:
+        # Reserve by name count so identical calls still take their results
+        # in storage order even when only the second result has a name.
+        candidates = [i for i in candidates if slots[open_calls[i]["name"]] > 0]
 
     executable_matches = [position for position in candidates if open_calls[position]["executable"]]
     candidates = executable_matches or candidates
-    if len(candidates) > 1 and not positional:
+    if not candidates or (len(candidates) > 1 and slots is None):
         return None
-    return open_calls.pop(candidates[0])["synthetic"]
+    call = open_calls.pop(candidates[0])
+    if slots is not None and not _valid_tool_name(result.name):
+        slots[call["name"]] -= 1
+    return call["synthetic"]
 
 
 def _normalize_tool_name(name: object) -> str:
@@ -199,6 +221,17 @@ def _normalize_tool_arguments(arguments: object) -> str:
         except (TypeError, ValueError, RecursionError):
             return "{}"
     return arguments if _parse_json_object(arguments) is not None else "{}"
+
+
+@dataclass
+class _IssuedCall:
+    """One tool call while results are assigned: where it was issued and the tool it names."""
+
+    index: int
+    position: int
+    # None when the call named no usable tool, until it accepts a named result.
+    name: str | None
+    answered: bool = False
 
 
 class DanglingToolCallMiddleware(AgentMiddleware[AgentState]):
@@ -419,9 +452,7 @@ class DanglingToolCallMiddleware(AgentMiddleware[AgentState]):
         # turn that issued it: a result never answers a call from an earlier turn, so
         # an earlier dangling call must not consume a later turn's result.
         open_calls: list[dict] = []
-        # Whether this turn's results line up 1:1 with its malformed calls, which is what
-        # lets position break a tie between otherwise indistinguishable siblings.
-        positional = False
+        slots: Counter[str] | None = None
 
         for index, msg in enumerate(messages):
             if getattr(msg, "type", None) == "ai":
@@ -452,7 +483,7 @@ class DanglingToolCallMiddleware(AgentMiddleware[AgentState]):
                     update[field] = {**additional_kwargs, "tool_calls": relabeled} if field == "additional_kwargs" else relabeled
 
                 open_calls = assigned
-                positional = _turn_malformed_result_count(messages, index) == len(assigned)
+                slots = _unnamed_result_slots(messages, index, assigned) if assigned else None
                 if update:
                     rewritten[index] = msg.model_copy(update=update)
                 continue
@@ -460,15 +491,123 @@ class DanglingToolCallMiddleware(AgentMiddleware[AgentState]):
             # Re-point an already-paired result at its call's new id so the pairing
             # below keeps it instead of dropping it as an orphan. Results carrying a
             # producer sentinel are still unpaired — the sentinel is not the call's id.
-            if not isinstance(msg, ToolMessage) or not _absent_tool_call_id(msg.tool_call_id):
+            if not open_calls or not isinstance(msg, ToolMessage) or not _absent_tool_call_id(msg.tool_call_id):
                 continue
-            synthetic = _claim_synthetic_id(open_calls, msg, positional)
+            synthetic = _claim_synthetic_id(open_calls, msg, slots)
             if synthetic is not None:
                 rewritten[index] = msg.model_copy(update={"tool_call_id": synthetic})
 
         if not rewritten:
             return messages
         return [rewritten.get(index, msg) for index, msg in enumerate(messages)]
+
+    @staticmethod
+    def _result_tool_name(msg: ToolMessage) -> str | None:
+        """Return the tool name a result reports, or None when it names no tool."""
+        name = getattr(msg, "name", None)
+        return name.strip() if _valid_tool_name(name) else None
+
+    @staticmethod
+    def _assign_reused_id_results(calls: list[_IssuedCall], stored: list[tuple[int, str | None]]) -> list[tuple[int, _IssuedCall]]:
+        """Return (result index, call) pairs for the calls and stored results that share one id.
+
+        A result answers a call issued before it. A result that names its tool
+        goes to the most recent turn that issued the id under that name; when that
+        turn's calls with the name are all answered, it is a duplicate and answers
+        nothing, so it can never fill an interrupted call from an earlier turn. A
+        call that named no tool takes the name of the result it accepts, so a
+        duplicate of that result is recognized too. A named result that no earlier
+        call can own answers the most recent earlier call that named no tool, and
+        otherwise waits for the first later call with its name, or one that named
+        no tool. Named results are placed first, so a result without a name cannot
+        take a slot a named one needs; each then fills the most recent turn that
+        still has an unanswered call. Calls of one turn are answered in the order
+        they were issued.
+        """
+        owners: list[tuple[int, _IssuedCall]] = []
+
+        def claim(result_index: int, call: _IssuedCall, result_name: str | None) -> None:
+            call.answered = True
+            if call.name is None:
+                call.name = result_name
+            owners.append((result_index, call))
+
+        def first_in_latest_turn(candidates: list[_IssuedCall]) -> _IssuedCall | None:
+            if not candidates:
+                return None
+            turn = max(call.index for call in candidates)
+            return next(call for call in candidates if call.index == turn)
+
+        waiting: list[tuple[int, str]] = []
+        for result_index, result_name in stored:
+            if result_name is None:
+                continue
+            earlier = [call for call in calls if call.index < result_index]
+            named = [call for call in earlier if call.name == result_name]
+            if named:
+                turn = max(call.index for call in named)
+                call = next((call for call in named if call.index == turn and not call.answered), None)
+                if call is not None:
+                    claim(result_index, call, result_name)
+                continue  # Otherwise a duplicate of that turn's answered call.
+            call = first_in_latest_turn([call for call in earlier if call.name is None and not call.answered])
+            if call is not None:
+                claim(result_index, call, result_name)
+            else:
+                waiting.append((result_index, result_name))
+
+        for result_index, result_name in waiting:
+            later = [call for call in calls if call.index > result_index and not call.answered]
+            call = next((call for call in later if call.name == result_name), None) or next((call for call in later if call.name is None), None)
+            if call is not None:
+                claim(result_index, call, result_name)
+
+        for result_index, result_name in stored:
+            if result_name is not None:
+                continue
+            call = first_in_latest_turn([call for call in calls if call.index < result_index and not call.answered])
+            if call is None:
+                call = next((call for call in calls if call.index > result_index and not call.answered), None)
+            if call is not None:
+                claim(result_index, call, None)
+        return owners
+
+    def _pair_tool_results(self, messages: list) -> tuple[dict[tuple[int, int], ToolMessage], set[int]]:
+        """Map each tool call, as (message index, call position), to the result that answers it.
+
+        A tool-call id is unique only within one response: some providers number
+        every response's calls from ``call_0``. So results are assigned per id,
+        preferring the most recent turn that issued it, and tool names decide
+        between turns when different tools reuse the id (see
+        ``_assign_reused_id_results``). An interrupted call whose id a later turn
+        reused stays unanswered instead of taking that turn's result.
+
+        Ownership is tracked per id, so a result delayed past a later turn that did
+        not reuse its id still answers its own call. ``pair_tool_call_results``
+        differs in two corners: it pairs only within the most recent AIMessage, so
+        it leaves such a delayed result unanswered, and it ignores a result stored
+        before its call.
+
+        Returns the pairs and the indexes of the results they use.
+        """
+        calls_by_id: dict[object, list[_IssuedCall]] = defaultdict(list)
+        stored_by_id: dict[object, list[tuple[int, str | None]]] = defaultdict(list)
+        for index, msg in enumerate(messages):
+            if getattr(msg, "type", None) == "ai":
+                for position, tc in enumerate(self._message_tool_calls(msg)):
+                    tc_id = tc.get("id")
+                    if tc_id:
+                        calls_by_id[tc_id].append(_IssuedCall(index, position, None if tc.get("invalid_tool_name") else tc.get("name")))
+            elif isinstance(msg, ToolMessage):
+                stored_by_id[msg.tool_call_id].append((index, self._result_tool_name(msg)))
+
+        results: dict[tuple[int, int], ToolMessage] = {}
+        paired: set[int] = set()
+        for call_id, stored in stored_by_id.items():
+            for result_index, call in self._assign_reused_id_results(calls_by_id.get(call_id, []), stored):
+                results[(call.index, call.position)] = messages[result_index]
+                paired.add(result_index)
+        return results, paired
 
     def _build_patched_messages(self, messages: list) -> list | None:
         """Return messages with tool results grouped after their tool-call AIMessage.
@@ -477,33 +616,20 @@ class DanglingToolCallMiddleware(AgentMiddleware[AgentState]):
         preserving already-valid transcripts unchanged.
         """
         normalized = self._normalize_tool_call_ids(messages)
-
-        tool_messages_by_id: dict[str, deque[ToolMessage]] = defaultdict(deque)
-        for msg in normalized:
-            if isinstance(msg, ToolMessage):
-                tool_messages_by_id[msg.tool_call_id].append(msg)
-
-        tool_call_ids: set[str] = set()
-        for msg in normalized:
-            if getattr(msg, "type", None) != "ai":
-                continue
-            for tc in self._message_tool_calls(msg):
-                tc_id = tc.get("id")
-                if tc_id:
-                    tool_call_ids.add(tc_id)
+        results_by_call, paired_results = self._pair_tool_results(normalized)
 
         patched: list = []
         patch_count = 0
         drop_count = 0
-        for msg in normalized:
+        for index, msg in enumerate(normalized):
             if isinstance(msg, ToolMessage):
-                if msg.tool_call_id in tool_call_ids:
+                if index in paired_results:
                     continue  # Will be re-emitted after its AIMessage
-                # Orphan: ToolMessage whose originating AIMessage tool_call is
-                # no longer in the request (e.g. removed by summarization).
-                # Drop it silently from the model request so strict providers
-                # do not reject it with HTTP 400. Persisted state is untouched;
-                # this only affects the single model call.
+                # Orphan: no call in the request owns this result. Its call was
+                # removed (e.g. by summarization), or the call with its id
+                # already has a result. Drop it from the model request so strict
+                # providers do not reject it with HTTP 400. Persisted state is
+                # untouched; this only affects the single model call.
                 drop_count += 1
                 continue
 
@@ -514,13 +640,12 @@ class DanglingToolCallMiddleware(AgentMiddleware[AgentState]):
 
             # Intentionally inspect the original message so empty names can be
             # classified before the sanitized message replaces them.
-            for tc in self._message_tool_calls(msg):
+            for position, tc in enumerate(self._message_tool_calls(msg)):
                 tc_id = tc.get("id")
                 if not tc_id:
                     continue
 
-                tool_msg_queue = tool_messages_by_id.get(tc_id)
-                existing_tool_msg = tool_msg_queue.popleft() if tool_msg_queue else None
+                existing_tool_msg = results_by_call.get((index, position))
                 if existing_tool_msg is not None:
                     if tc.get("invalid_tool_name") and _has_invalid_tool_name(existing_tool_msg.name):
                         existing_tool_msg = existing_tool_msg.model_copy(update={"name": tc["name"]})
@@ -544,7 +669,37 @@ class DanglingToolCallMiddleware(AgentMiddleware[AgentState]):
                 drop_count,
                 patch_count,
             )
+        # Unchanged messages retain their identity. A copy, move, insertion or
+        # deletion ends the reusable prefix. Every later response chains back
+        # through the old history, even if its own message was unchanged.
+        replay = False
+        for index, message in enumerate(patched):
+            replay = replay or index >= len(messages) or message is not messages[index]
+            patched[index] = sanitize_response_metadata(message, clear_chain_id=replay)
         return patched
+
+    @override
+    def after_model(self, state: AgentState, runtime: Runtime) -> dict[str, Any] | None:
+        """Surface invalid calls when the graph has no executable call to route."""
+        messages = state.get("messages")
+        last = messages[-1] if messages else None
+        if not isinstance(last, AIMessage) or last.tool_calls or not last.invalid_tool_calls or has_visible_content(last):
+            return None
+
+        # Keep the invalid calls for the next request's synthetic ToolMessages.
+        metadata = {
+            **last.additional_kwargs,
+            **provenance_kwargs(ContentKind.MIDDLEWARE_INJECTION, "dangling_tool_call"),
+            "deerflow_error_fallback": True,
+            "error_reason": "invalid_tool_call",
+            "error_detail": _INVALID_CALL_ERROR,
+        }
+        fallback = last.model_copy(update={"content": append_visible_text(last, _INVALID_CALL_ERROR), "additional_kwargs": metadata})
+        return {"messages": [fallback]}
+
+    @override
+    async def aafter_model(self, state: AgentState, runtime: Runtime) -> dict[str, Any] | None:
+        return self.after_model(state, runtime)
 
     @override
     def wrap_model_call(

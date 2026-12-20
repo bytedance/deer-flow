@@ -92,6 +92,7 @@ export const enUS: Translations = {
     allStatuses: "All statuses",
     pending: "Queued",
     running: "Running",
+    waitingForInput: "Waiting for input",
     success: "Completed",
     error: "Failed",
     timeout: "Timed out",
@@ -417,6 +418,99 @@ export const enUS: Translations = {
       "Live browser connection failed or closed. Check your connection and access permissions, then turn Live off and on to retry.",
   },
 
+  computerUse: {
+    panel: {
+      title: "Desktop",
+      controller: {
+        idle: "Idle",
+        agent: "Agent is acting",
+        you: "You have control",
+        human: "A person has control",
+        unknown: "Status unknown",
+      },
+      leaseRemaining: (time: string) => `Lease ends in ${time}`,
+      takeOver: "Take over",
+      takingOver: "Taking over…",
+      release: "Release",
+      endSession: "End session",
+      ending: "Ending…",
+      sessionEndedToast: "Desktop session ended",
+      endFailed: "Could not end the desktop session. Try again.",
+      expand: "Show live desktop",
+      collapse: "Hide live desktop",
+      connecting: "Connecting to the desktop…",
+      waitingForFrame: "Waiting for the first frame…",
+      reconnect: "Reconnect",
+      retrying: "Retrying…",
+      handshakeTimeout:
+        "The live desktop connection timed out. Check your network or proxy, then reconnect.",
+      connectionFailed:
+        "The live desktop connection failed or closed. Only one viewer can watch a desktop at a time; close other tabs showing it, then reconnect.",
+      sessionEnded: "The desktop session has ended.",
+      unavailableTitle: "Live view unavailable",
+      unavailableLocal:
+        "This desktop runs on the DeerFlow host. Watch it and take over on that machine directly.",
+      unavailableStream:
+        "The live desktop stream is not enabled for this session. The agent can still use the desktop.",
+      viewOnly: "This desktop is view-only and does not accept takeover.",
+      takeOverHint:
+        "Take over to use your pointer and keyboard on the desktop.",
+      controlHint:
+        "Your pointer and keyboard go to the desktop. Press Shift+Esc to move focus out, and Release when you are finished.",
+      stageLabel: "Remote desktop",
+      frameAlt: "Live desktop",
+      pasteTooLong: (max: number) =>
+        `Paste up to ${max.toLocaleString()} characters at a time.`,
+      dismiss: "Dismiss",
+      rejected: {
+        CONTROLLER_BUSY:
+          "The desktop is busy. The agent may be acting; try again in a moment.",
+        NOT_CONTROLLER: "You no longer have control of the desktop.",
+        NO_FRAME: "Wait for the first frame before using the pointer.",
+        INVALID: "That input could not be sent to the desktop.",
+        BACKEND_ERROR: "The desktop did not accept that input.",
+        UNSUPPORTED: "This desktop does not accept takeover or input.",
+      },
+    },
+    takeover: {
+      title: "Desktop takeover requested",
+      instructions:
+        "Take over the desktop, finish the step, release control, then choose Done.",
+      instructionsUnavailable:
+        "Live view is unavailable for this desktop. Finish the step on the DeerFlow host directly, then choose Done.",
+      instructionsStreamDisabled:
+        "The live desktop stream is off, so this desktop cannot be taken over from the browser. Choose Cancel, or ask an administrator to enable the stream.",
+      sessionInactive:
+        "The desktop session is no longer active. Choose Done or Cancel to tell the agent.",
+      youHaveControl: "You have control of the desktop.",
+      releaseFailed:
+        "Couldn’t confirm that control was released. Check the desktop and try again.",
+      takeOver: "Take over",
+      release: "Release",
+      done: "Done",
+      cancel: "Cancel",
+      answeredDone: "Marked as done",
+      answeredCancel: "Cancelled",
+    },
+    tools: {
+      setupStatus: "Check desktop setup",
+      sessionStart: "Start a desktop session",
+      install: "Install the desktop driver",
+      observe: "Look at the desktop",
+      click: "Click on the desktop",
+      type: "Type on the desktop",
+      typeSecret: "Type a stored secret on the desktop",
+      key: (key: string) => `Press ${key} on the desktop`,
+      keyGeneric: "Press a key on the desktop",
+      scroll: "Scroll on the desktop",
+      drag: "Drag on the desktop",
+      requestTakeover: "Ask you to take over the desktop",
+      sessionClose: "End the desktop session",
+      generic: "Use the desktop",
+      showLiveDesktop: "Show live desktop",
+    },
+  },
+
   skillUsage: {
     used: "Skills used",
     title: "Skills",
@@ -616,9 +710,20 @@ export const enUS: Translations = {
   // Input Box
   inputBox: {
     mentionPicker: "Add a reference",
-    mentionSearch: "Search skills, project files, conversations and plugins",
+    mentionSearch:
+      "Search skills, workers, project files, conversations and plugins",
     mentionSkills: "Skills",
     mentionFiles: "Project files",
+    mentionWorkers: "Background workers",
+    mentionWorkersLimit: "Select up to 8 worker references.",
+    referencedWorkers: "Referenced workers",
+    reselectEditedWorkers:
+      "Choose which workers the remaining mentions refer to.",
+    removeEditedWorker: (name) => `Remove reference to ${name}`,
+    addEditedWorker: (name) => `Reference ${name}`,
+    addEditedWorkerAt: (name, occurrence) =>
+      `Reference ${name} at mention ${occurrence}`,
+    keepWorkerMentionsAsText: "Keep unassigned mentions as text",
     mentionExtensions: "Plugins",
     mentionExtensionsLimit: "Select up to 16 plugin references.",
     mentionConversations: "Conversations",
@@ -654,6 +759,8 @@ export const enUS: Translations = {
     inputPolishing: "Polishing input...",
     inputPolishNoChanges: "This input is already clear.",
     inputPolishFailed: "Failed to polish input.",
+    inputPolishReferenceMismatch:
+      "Input Polish could not match the selected references to the rewrite.",
     inputPolishUndo: "Undo polish",
     inputPolishCancel: "Cancel polishing",
     voiceInputStartLabel: "Dictate with voice",
@@ -874,7 +981,34 @@ export const enUS: Translations = {
     demoChats: "Demo chats",
     agents: "Agents",
     scheduledTasks: "Scheduled tasks",
-    agentsDisabledTooltip: "Feature not enabled",
+    featureDisabledTooltip: "Feature not enabled",
+    more: "More",
+    customize: "Customize menu",
+    customizeDescription:
+      "Drag entries to reorder them, or move an entry between the main menu and More.",
+    menuGroup: "Main menu",
+    moreGroup: "More",
+    dragToReorder: (name) => `Reorder ${name}`,
+    moveToMore: (name) => `Move ${name} to More`,
+    moveToMenu: (name) => `Move ${name} to the main menu`,
+    pinnedHint:
+      "New chat is pinned to the top of the main menu and cannot be moved.",
+    emptyMoreGroup: "Drag entries here to hide them under More.",
+    dragInstructions:
+      "To pick up an entry, press the space bar. Use the arrow keys to move it, then press the space bar to drop it, or press escape to cancel.",
+    dragRoleDescription: "sortable",
+    dragAnnounceStart: (name) => `Picked up ${name}.`,
+    dragAnnounceOver: (name, target) =>
+      target
+        ? `Moved ${name} over ${target}.`
+        : `Moved ${name} outside the menu groups.`,
+    dragAnnounceEnd: (name, group) =>
+      group
+        ? `Dropped ${name} in the ${group} group.`
+        : `Dropped ${name} outside the menu groups; the order is unchanged.`,
+    dragAnnounceEndInPlace: (name) =>
+      `Dropped ${name} in its original position.`,
+    dragAnnounceCancel: (name) => `Dragging ${name} was cancelled.`,
   },
 
   // Knowledge scope for custom-agent chat
@@ -915,6 +1049,8 @@ export const enUS: Translations = {
     },
   },
   coordinationTasks: {
+    referenceInChat: "Reference in main chat",
+    referenceWorker: (title: string) => `Reference ${title} in main chat`,
     relations: "Session relations",
     previous: "Previous agents",
     waiting: "Waiting for input",
@@ -2271,6 +2407,35 @@ export const enUS: Translations = {
     title: "Context window",
     badgeAriaLabel: (percentage: string) =>
       `Context window ${percentage}% full`,
+    breakdownTitle: "Context composition",
+    ringAriaLabel: (percentage: string) =>
+      `Context composition, ${percentage}% of the window used`,
+    ringAriaLabelNoWindow: (tokens: string) =>
+      `Context composition, ${tokens} ${tokens === "1" ? "token" : "tokens"} used`,
+    ringAriaLabelEmpty: "Context composition, no data yet",
+    usedOfWindow: (used: string, total: string) => `${used} of ${total} used`,
+    usedOnly: (used: string) =>
+      `${used} ${used === "1" ? "token" : "tokens"} used`,
+    remaining: (remaining: string) => `${remaining} remaining`,
+    shareOfWindow: "Share of the context window",
+    shareOfUsed: "Share of the tokens used",
+    empty: "No composition data yet. Send a message and it will be captured.",
+    categories: {
+      systemPrompt: "System prompt",
+      tools: "Tools",
+      skills: "Skills",
+      memoryContext: "Memory & context",
+      conversation: "Conversation",
+    },
+    subcategories: {
+      builtinTools: "Built-in",
+      mcpTools: "MCP",
+      memory: "Memory",
+      taskState: "Task state",
+      otherInjection: "System extras",
+      conversationMessages: "Messages",
+      toolResults: "Tool results",
+    },
   },
 
   // Shortcuts

@@ -48,10 +48,12 @@ from app.mcp_tasks.errors import PermanentNotificationError
 from deerflow.agents.human_input import HumanInputResponse, extract_unanswered_human_input_request, read_human_input_response
 from deerflow.agents.interaction_policy import resolve_run_interaction_policy
 from deerflow.agents.language import ui_locale
+from deerflow.agents.middlewares.context_usage_middleware import CONTEXT_USAGE_KEY
 from deerflow.agents.middlewares.dynamic_context_middleware import _DYNAMIC_CONTEXT_REMINDER_KEY, _REMINDER_DATE_KEY
 from deerflow.agents.middlewares.input_sanitization_middleware import frame_untrusted_text
 from deerflow.agents.middlewares.loop_detection_middleware import LOOP_CAP_STATE_KEY
 from deerflow.agents.middlewares.message_utils import _SUMMARY_MESSAGE_NAME, is_genuine_user_message, latest_genuine_user_message
+from deerflow.agents.middlewares.skill_context import SKILL_CONTEXT_DENIED_KEY, SKILL_CONTEXT_ENTRY_KEY
 from deerflow.agents.middlewares.skill_usage import SKILL_USAGE_KEY, SKILL_USAGES_KEY
 from deerflow.agents.middlewares.tool_output_budget_middleware import TOOL_OUTPUT_BLOB_KEY
 from deerflow.agents.middlewares.tool_receipt import TOOL_RECEIPT_KEY, TOOL_RECEIPT_LEDGER_KEY
@@ -122,7 +124,7 @@ from deerflow.trace_context import DEERFLOW_TRACE_METADATA_KEY, ensure_trace_con
 from deerflow.utils.assembly_io import run_assembly
 from deerflow.utils.file_io import await_drained
 from deerflow.utils.goal_objective import normalize_goal_objective
-from deerflow.utils.messages import IMPORTED_HISTORY_CHANNEL, IMPORTED_HISTORY_KEY, ORIGINAL_USER_CONTENT_KEY, UNTRUSTED_INPUT_KEY, message_to_text
+from deerflow.utils.messages import IMPORTED_HISTORY_CHANNEL, IMPORTED_HISTORY_KEY, ORIGINAL_USER_CONTENT_KEY, UNTRUSTED_INPUT_KEY, is_synthetic_hint_metadata, message_to_text
 from deerflow.utils.thread_id import validate_thread_id
 
 if TYPE_CHECKING:
@@ -146,6 +148,13 @@ class BusyThreadConflict(HTTPException):
 
     def __init__(self, detail: str) -> None:
         super().__init__(status_code=409, detail=detail)
+
+
+class ModelNotConfigured(HTTPException):
+    """Model selection failed before run admission."""
+
+    def __init__(self, model_name: str) -> None:
+        super().__init__(status_code=400, detail=f"Model {model_name!r} is not in the configured model allowlist")
 
 
 @asynccontextmanager
@@ -207,6 +216,15 @@ _SERVER_OWNED_MESSAGE_METADATA_KEYS = (
             TOOL_TRANSFORMS_KEY,
             SKILL_USAGE_KEY,
             SKILL_USAGES_KEY,
+            # Written by the tool-result middleware after it validates the
+            # configured read tool and skills root. A caller-supplied copy
+            # would be trusted as skill-read evidence by extract_skills and the
+            # context-composition fallback.
+            SKILL_CONTEXT_ENTRY_KEY,
+            SKILL_CONTEXT_DENIED_KEY,
+            # Written by ContextUsageMiddleware on the response that produced
+            # the snapshot; a caller-supplied copy would display forged counts.
+            CONTEXT_USAGE_KEY,
             # Attached when a values frame is serialized, for display ordering only.
             # A replayed message carrying it back would write a thread-scoped seq
             # into the checkpoint, which a fork then re-seeds and reassigns (#4380).
@@ -494,11 +512,15 @@ def _skips_input_guardrail(additional_kwargs: dict[str, Any], name: Any) -> bool
     """Whether these markers would make ``InputSanitizationMiddleware`` skip a message.
 
     Mirrors ``is_genuine_user_message`` exactly, truthiness included: a
-    ``summary`` name, or a truthy ``hide_from_ui`` without a valid human-input
-    reply. Keying off key presence instead would mark ``hide_from_ui: False``,
-    which never skipped the guardrail and so needs no mark.
+    ``summary`` name, a transient synthetic hint name (unless the untrusted or
+    framed-caller markers override it), or a truthy ``hide_from_ui`` without a
+    valid human-input reply. Keying off key presence instead would mark
+    ``hide_from_ui: False``, which never skipped the guardrail and so needs no
+    mark.
     """
     if name == _SUMMARY_MESSAGE_NAME:
+        return True
+    if is_synthetic_hint_metadata(additional_kwargs, name):
         return True
     return bool(additional_kwargs.get("hide_from_ui")) and read_human_input_response(additional_kwargs) is None
 
@@ -506,11 +528,12 @@ def _skips_input_guardrail(additional_kwargs: dict[str, Any], name: Any) -> bool
 def _mark_untrusted_framework_markers(additional_kwargs: dict[str, Any], name: Any) -> dict[str, Any]:
     """Mark a caller's message whose markers would skip the input guardrail.
 
-    ``is_genuine_user_message`` reads ``hide_from_ui`` and a human
-    ``name="summary"`` as proof the framework wrote the message, and the guardrail
-    skips those — so a caller able to set either one placed raw
-    ``<system-reminder>`` text outside the user-input boundary markers, which the
-    lead-agent prompt declares trusted internal framework data.
+    ``is_genuine_user_message`` reads ``hide_from_ui``, a human
+    ``name="summary"``, or a transient synthetic hint name as proof the framework
+    wrote the message, and the guardrail skips those — so a caller able to set
+    any of them placed raw ``<system-reminder>`` text outside the user-input
+    boundary markers, which the lead-agent prompt declares trusted internal
+    framework data.
 
     The markers are deliberately *kept*. ``hide_from_ui`` has a second,
     legitimate role: three frontend senders (quoted conversation context, sidecar
@@ -2731,10 +2754,7 @@ async def start_run_reporting_reuse(
     if model_name:
         resolved = app_config.get_model_config(model_name)
         if resolved is None:
-            raise HTTPException(
-                status_code=400,
-                detail=f"Model {model_name!r} is not in the configured model allowlist",
-            )
+            raise ModelNotConfigured(model_name)
 
     owner_user_id = get_trusted_internal_owner_user_id(request)
     # Stateless run endpoints carry thread_id in the request *body*, so the

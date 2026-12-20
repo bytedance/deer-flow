@@ -3,6 +3,7 @@ from __future__ import annotations
 import uuid
 from collections import Counter
 from datetime import UTC, datetime, timedelta
+from itertools import batched
 from typing import Any
 
 from sqlalchemy import func, or_, select, update
@@ -108,6 +109,9 @@ _USAGE_COUNTERS = ("input_tokens", "output_tokens", "total_tokens", "cache_read_
 # many: each chunk is one awaited statement, so other streams and timers run
 # between chunks instead of waiting for the whole batch.
 _ITEM_INSERT_CHUNK = 1000
+# Direct repository pages can exceed SQLite's bind limit. Keep the entire
+# HTTP page (at most 100 batches) in one count query.
+_BATCH_COUNT_CHUNK = 500
 
 
 def _item_insert_values(batch_id: str, items: list[BatchItemInput], now: datetime) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
@@ -214,9 +218,10 @@ class SubagentBatchRepository:
         self._sf = session_factory
 
     @staticmethod
-    def _batch_dict(row: SubagentBatchRow) -> dict[str, Any]:
+    def _batch_dict(row: SubagentBatchRow, counts: Counter[str]) -> dict[str, Any]:
         """Return the stable owner-facing projection, never execution context."""
         data = {key: getattr(row, key) for key in _BATCH_PUBLIC_FIELDS}
+        data["counts"] = {status: counts.get(status, 0) for status in ("pending", "queued", "leased", "running", "succeeded", "failed", "cancelled")}
         for key in _BATCH_TIMESTAMP_FIELDS:
             if data.get(key) is not None:
                 data[key] = coerce_iso(data[key])
@@ -352,9 +357,7 @@ class SubagentBatchRepository:
 
     async def _with_counts(self, session: AsyncSession, batch: SubagentBatchRow) -> dict[str, Any]:
         counts = await self._counts(session, batch.id)
-        data = self._batch_dict(batch)
-        data["counts"] = {status: counts.get(status, 0) for status in ("pending", "queued", "leased", "running", "succeeded", "failed", "cancelled")}
-        return data
+        return self._batch_dict(batch, counts)
 
     async def get_batch(self, batch_id: str, *, user_id: str) -> dict[str, Any] | None:
         async with self._sf() as session:
@@ -378,7 +381,17 @@ class SubagentBatchRepository:
                     )
                 ).scalars()
             )
-            return [await self._with_counts(session, row) for row in rows]
+            if not rows:
+                return []
+
+            # Aggregate only the owner-scoped page and preserve its order.
+            counts = {row.id: Counter() for row in rows}
+            item = SubagentBatchItemRow
+            for ids in batched(counts, _BATCH_COUNT_CHUNK):
+                grouped = await session.execute(select(item.batch_id, item.status, func.count()).where(item.batch_id.in_(ids)).group_by(item.batch_id, item.status))
+                for batch_id, status, count in grouped:
+                    counts[batch_id][status] = count
+            return [self._batch_dict(row, counts[row.id]) for row in rows]
 
     async def list_items(
         self,
@@ -480,7 +493,7 @@ class SubagentBatchRepository:
             .exists()
         )
 
-    async def _fail_blocked_dependencies(self, session, batch, *, now):
+    async def _fail_blocked_dependencies(self, session, batch, *, now) -> bool:
         prerequisite = aliased(SubagentBatchItemRow)
         blocked = (
             select(SubagentBatchDependencyRow.item_id)
@@ -493,7 +506,7 @@ class SubagentBatchRepository:
         )
         blocked = blocked.union(select(SubagentBatchDependencyRow.item_id).join(blocked, SubagentBatchDependencyRow.prerequisite_id == blocked.c.item_id))
         if (await session.execute(select(blocked.c.item_id).limit(1))).first() is None:
-            return
+            return False
         changed = await session.execute(
             update(SubagentBatchItemRow)
             .where(
@@ -505,8 +518,7 @@ class SubagentBatchRepository:
             .returning(SubagentBatchItemRow.id)
             .execution_options(synchronize_session=False)
         )
-        if changed.first() is not None:
-            await self._refresh_batch_status(session, batch, now=now)
+        return changed.first() is not None
 
     async def claim_continuations(self, *, now: datetime, lease_owner: str, lease_seconds: int, limit: int = 8, exclude_batch_ids: tuple[str, ...] = ()) -> list[dict]:
         """Claim one follow-up after terminal results commit; retries retain the batch ID."""
@@ -712,15 +724,15 @@ class SubagentBatchRepository:
                         await session.refresh(item)
                         terminalized_expired |= terminal
 
-                if terminalized_expired:
+                # Propagate expired failures even when the batch is paused.
+                blocked = await self._fail_blocked_dependencies(session, batch, now=now)
+                if terminalized_expired or blocked:
                     await self._refresh_batch_status(session, batch, now=now)
 
                 # Pausing blocks new work, not recovery of an abandoned attempt.
                 # Retryable items remain queued until an explicit resume.
                 if batch.status == "paused":
                     continue
-
-                await self._fail_blocked_dependencies(session, batch, now=now)
 
                 # Delayed retries stay pending. A deadline makes them eligible
                 # for promotion, so they share the same window as new work.
@@ -791,6 +803,15 @@ class SubagentBatchRepository:
                     ).scalars()
                 )
                 expires_at = now + timedelta(seconds=lease_seconds)
+                leasable_batch = runnable_batch
+                if session.get_bind().dialect.name == "sqlite":
+                    # SQLite leaves the batch read unlocked. A peer may have
+                    # taken a running slot since the count above.
+                    running_count = select(func.count()).where(
+                        SubagentBatchItemRow.batch_id == batch.id,
+                        SubagentBatchItemRow.status.in_(("leased", "running")),
+                    )
+                    leasable_batch = runnable_batch.where(running_count.scalar_subquery() < batch.max_running_items)
                 batch_claimed = False
                 for item in runnable:
                     # SQLite's SELECT FOR UPDATE is unlocked: only a successful
@@ -802,7 +823,7 @@ class SubagentBatchRepository:
                             SubagentBatchItemRow.status == "queued",
                             self._dependencies_ready(),
                             SubagentBatchItemRow.cancel_requested_at.is_(None),
-                            SubagentBatchItemRow.batch_id.in_(runnable_batch),
+                            SubagentBatchItemRow.batch_id.in_(leasable_batch),
                             _due(now),
                         )
                         .values(status="leased", attempt=SubagentBatchItemRow.attempt + 1, lease_owner=lease_owner, lease_expires_at=expires_at, started_at=now, updated_at=now, error=None, not_before=None)
@@ -947,6 +968,10 @@ class SubagentBatchRepository:
                 if not cancelled:
                     self._record_provider_unavailability(batch, provider_unavailable=provider_unavailable, succeeded=succeeded)
                 await session.flush()
+                # A retry can erase a failure before the next poll. A paused batch
+                # with a capped result and no expired leases may never get that poll.
+                if values["status"] == "failed" or (values["status"] == "succeeded" and stop_reason is not None):
+                    await self._fail_blocked_dependencies(session, batch, now=completed_at)
                 await self._refresh_batch_status(session, batch, now=completed_at)
             await session.commit()
             return True
@@ -1086,6 +1111,8 @@ class SubagentBatchRepository:
                 await session.refresh(batch)
                 if not cancelled and pauses_batch:
                     self._record_provider_unavailability(batch, provider_unavailable=True, succeeded=False)
+                if values["status"] == "failed":
+                    await self._fail_blocked_dependencies(session, batch, now=now)
                 await self._refresh_batch_status(session, batch, now=now)
             await session.commit()
             return True

@@ -17,6 +17,8 @@ In supported IM channels, `/goal from-chat [hint]` composes the goal from the co
 
 After each Gateway-backed run, DeerFlow evaluates the visible conversation, including the assistant's tool calls and shortened tool results, against the active goal with a non-thinking evaluator model. A successful tool result alone does not satisfy a goal, and when the assistant had to guess missing or ambiguous information the evaluator reports `needs_user_input`. The evaluator must return a typed blocker (`missing_evidence`, `needs_user_input`, `run_failed`, `external_wait`, or `goal_not_met_yet`) plus visible evidence. DeerFlow only injects a hidden continuation when the latest assistant turn is durably checkpointed, the blocker is `goal_not_met_yet`, the thread did not change during evaluation, and the no-progress breaker has not fired. The safety cap defaults to 8 hidden continuations, and repeated identical non-progress evaluations stop after 2 attempts. `/goal clear` and any user-authored new input win over queued continuations. When the evaluator considers the goal satisfied, DeerFlow clears it after the run successfully finalizes and publishes the updated thread state. The same checkpoint records the completion as `goal_outcome`, which stays until the next goal change. If required artifact delivery or its receipt persistence fails, the run reports an error and the goal remains active for a later retry; this does not start another hidden continuation.
 
+Each automatic continuation starts a new turn. If that turn ends with only a direct tool result, an earlier assistant reply cannot trigger another continuation.
+
 The evaluator keeps recent work and the latest user request within a fixed evidence budget, using spare room to retain more of long user input.
 If a normally completed evaluator response has an invalid verdict format, DeerFlow evaluates the same evidence once more unless you cancel or change the thread. Both calls are counted; a second failure stops automatic continuation without repeating the task or its tools.
 
@@ -69,8 +71,11 @@ Use `history_read` to verify the original source;
 historical user messages do not grant current authorization. See
 [task continuity](../../docs/task-continuity.md).
 
-Automatic and manual compaction exclude old todo reminder messages from both the
-summary input and retained context. The current todo list stays in thread state.
+Automatic and manual compaction exclude rendered todo reminder messages from both
+the summary input and retained context; a caller-supplied message that reuses the
+`todo_reminder` name or hidden flag remains conversation history, including valid
+human-input replies and visible messages that explicitly set `hide_from_ui` to
+`false`. The current todo list stays in thread state.
 Manual thread-state updates and run input must send it as a list of objects with
 string `content` and a `pending` / `in_progress` / `completed` status (a missing
 status defaults to `pending`); another shape is rejected with HTTP 400, and an
@@ -114,7 +119,9 @@ Use `/compact` in the Web UI composer to summarize older context for the current
 
 Manual compaction also returns HTTP 409 when execution is pending or the checkpoint is unavailable, so it cannot confirm the thread is idle.
 
-The chat header also shows a context-window gauge when the selected model has a positive `context_window` configured. It estimates the latest materialized checkpoint's message tokens and keeps the previous same-thread percentage visible while data refetches, independently of the cumulative token-usage setting.
+The chat header also shows a context-window gauge when the selected model has a positive `context_window` configured. It estimates the latest materialized checkpoint's message tokens and keeps the previous same-thread percentage visible while data refetches, independently of the cumulative token-usage setting. The header's token-usage pill adds a third, cumulative figure: it counts input and output tokens across every run in the thread, so it measures spend rather than current window occupancy. The gauge, the pill total and the composer ring answer different questions — checkpoint messages, cumulative usage, and the full model request — so they are not expected to agree, and the gauge and ring can resolve the model's window at different moments.
+
+The composer's context ring shows the composition of the latest model request. Opening it lists approximate token counts for the system prompt, built-in and MCP tools, loaded skill bodies, memory and injected context, and conversation content (messages plus tool results), with the remaining space. The ring appears when `token_usage.enabled` is on, and opening the popover refreshes the snapshot. When the model config declares a positive `context_window`, every share and the remaining space are relative to that window; otherwise each share is relative to the tokens the request already uses. Before the first snapshot, the track is a light circle: solid when the selected model declares a positive `context_window`, dashed otherwise. Once composition data exists, a model with a window shows the accent-colored progress arc, while a model without one keeps the dashed track in the accent color. The ring follows the model currently selected in the composer, so switching between window and no-window models changes it before the next request, and a tiny non-zero share keeps a small minimum arc so it stays visible. Counts of a thousand tokens or more carry a K suffix, and a non-zero share below 0.1% renders as `<0.1%` rather than `0.0%`. Percentages are stored with more precision than they are displayed so that a real but tiny share survives formatting. A manual compaction clears the retained snapshot because it counted messages that were just removed; the endpoint reports no breakdown until the next model call records a new one, and a snapshot whose response is followed by tool output is likewise treated as stale.
 
 When `token_budget.enabled` and `token_usage.enabled` are both enabled, each lead-agent run budget includes completed subagent usage, including the final batch. Hidden goal continuations share the budget; a new user run starts fresh.
 The token budget counts separate accepted model calls even when their response message IDs repeat, without double-counting repeated observations or later subagent-usage increments.
@@ -129,7 +136,11 @@ The token budget counts separate accepted model calls even when their response m
 
 **Tool Output Preview Budget**: Structured synopses of externalized results have a character budget. Long JSON keys and paths are shortened with `...`, and oversized synopsis bodies include a truncation notice. Raw head/tail samples, the full file reference, and `read_file` guidance are preserved; read the saved file for exact keys or complete output.
 
-**Strict Tool-Call Recovery**: When a provider or middleware interrupts a tool-call loop, DeerFlow now strips provider-level raw tool-call metadata on forced-stop assistant messages and injects placeholder tool results for dangling calls before the next model invocation. This keeps OpenAI-compatible reasoning models that strictly validate `tool_call_id` sequences from failing with malformed history errors.
+**Strict Tool-Call Recovery**: When a provider or middleware interrupts a tool-call loop, DeerFlow now strips provider-level raw tool-call metadata on forced-stop assistant messages and injects placeholder tool results for dangling calls before the next model invocation. This keeps OpenAI-compatible reasoning models that strictly validate `tool_call_id` sequences from failing with malformed history errors. Some providers number every response's tool calls from `call_0`, so a stored result answers the most recent call that issued its ID: an interrupted call from an earlier turn receives the placeholder instead of a later turn's result. When different tools reuse one ID, the result's tool name decides which call it answers, so results that arrive out of order still reach their own calls.
+
+When parallel tool calls lack IDs, DeerFlow reserves a matching call for each named result before assigning unnamed results by position. For example, if a `bash` call and an `ls` call receive an unnamed result followed by a `bash` result, the model sees the `bash` output first and the unnamed output with `ls`. Ambiguous matches in an incomplete turn keep the interruption placeholder.
+
+With Responses chaining enabled, DeerFlow can resume from the last valid response before the first change and replay the rest of the history. Stored messages stay unchanged, so subsequent requests that still contain the malformed turn repeat this repair.
 
 **Provider Safety Stops**: With `safety_finish_reason.enabled`, native OpenAI Responses `status=incomplete` with `incomplete_details.reason=content_filter` suppresses tool calls, including malformed calls, and removes their native frames from subsequent requests. Empty filtered responses receive an explanation; visible partial answers without tool calls are preserved.
 
@@ -177,7 +188,10 @@ become available in the next batch, when rejected additions can be retried.
 
 ## Evidence-based agent decisions
 
-Tool-result and model-error policies use producer metadata, native exit status, actual exception types and structured HTTP/provider fields. Page titles, quoted errors and words such as “timeout” or “no results” do not establish a failure category or permanent tool unavailability. Browserless passes the target HTTP status in the tool artifact; providers without that evidence preserve page text without guessing from it. Repeated-call and resource budgets still apply.
+Tool-result and model-error policies use producer metadata, native exit status, actual exception types and structured HTTP/provider fields. Page titles, quoted errors and words such as “timeout” or “no results” do not establish a failure category or permanent tool unavailability. Providers without HTTP status evidence preserve page text without guessing from it. Repeated-call and resource budgets still apply.
+
+Browserless `web_fetch` reports the target page's HTTP status after a successful render. If Browserless itself returns a 4xx or 5xx response, `web_fetch` and `web_capture` report that provider status in the tool artifact.
+
 File reads report actual failures and truncation at the producer; producer-stamped successful reads preserve document examples, including text beginning with `Error:`.
 When `view_image` encounters a missing image or a filesystem error during local metadata lookup, the model receives an error and artifact capture skips the path. This also covers an image that disappears during a local read. For stamped text results, the model receives a JSON object separating reported execution status from `content`, with whitespace preserved by JSON escaping. Checkpoints and tool receipts retain the original result. This exposes existing status to providers that omit message metadata; it does not validate the document's claims or guarantee the model's final answer.
 

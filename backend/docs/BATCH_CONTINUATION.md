@@ -11,8 +11,27 @@ self-references and cycles are rejected before saving. Dependent items consume n
 worker slot until every prerequisite succeeds without a guardrail stop reason.
 Retryable attempts keep dependents waiting; exhausted failures, cancellation or
 terminal capped results fail unstarted descendants. Independent items continue.
-Retrying a failed prerequisite by hand does not requeue the descendants it already
-failed; retry each blocked item as well.
+When the Gateway records a final failure or a capped partial result, it fails
+unstarted descendants in the same transaction. Retrying a failed prerequisite
+alone leaves its descendants failed. Retry each blocked item you want to run.
+
+Both kinds of pause record dependency failures immediately. The reason for
+the pause determines when a requested follow-up can proceed.
+
+- **User pause.** If all items are terminal, the batch can finish without a
+  resume and the follow-up becomes eligible for the usual admission checks.
+  Pending independent work keeps the batch paused.
+- **Provider outage.** Even when all items are terminal, the batch stays paused
+  and the follow-up waits. Resume after the provider recovers. If all items
+  are terminal, resuming finalizes the batch and allows the admission checks.
+
+**Paused batches after an upgrade.** This rule applies to failures recorded by
+the updated Gateway. An older Gateway may have left A failed and its dependent
+B pending. If you retry A before resuming, B can run as soon as A succeeds.
+
+To keep B from starting automatically, resume the batch while A is still
+failed. Resuming can also start independent work. Wait until a worker marks B
+as failed, then retry A. Retry B separately when you want it to run.
 
 Item prompts must name their input/output paths. Ordering does not certify factual
 accuracy or make advisory acceptance mandatory. Use existing result readers; full
@@ -51,6 +70,12 @@ continuation allowance, once even after recovery. Other blockers, no-progress li
 and hard stops remain effective. Goal replacement, clearing and thread deletion
 suppress pending follow-ups. A failed, cancelled or hard-stopped source Run cannot
 wake a Goal.
+
+A batch wake-up starts a new Goal turn. If it ends with only a tool result,
+the worker skips evaluation and spends no additional continuation allowance.
+The Goal remains in `external_wait` so another completed batch for the same
+Goal can wake it within the remaining budget. An assistant reply from before
+the wait cannot satisfy this turn.
 
 ## Authority, cancellation and recovery
 

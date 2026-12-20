@@ -18,6 +18,8 @@ from langgraph.types import Command
 
 from deerflow.agents import thread_state as thread_state_module
 from deerflow.agents.lead_agent import agent as lead_agent_module
+from deerflow.agents.middlewares import delegation_ledger as delegation_ledger_module
+from deerflow.agents.middlewares import durable_context_middleware as durable_context_module
 from deerflow.agents.middlewares.artifact_capture_middleware import ArtifactCaptureMiddleware
 from deerflow.agents.middlewares.durable_context_middleware import DurableContextMiddleware
 from deerflow.agents.middlewares.subagent_limit_middleware import SubagentLimitMiddleware
@@ -653,13 +655,14 @@ class TestBeforeModelCapture:
         assert [entry["id"] for entry in out["delegations"]] == ["new-call"]
         assert out["delegations"][0]["run_id"] == "run-new"
 
-    def test_new_user_turn_closes_delegation_an_earlier_run_left_in_progress(self):
+    def test_new_user_turn_closes_delegation_an_earlier_run_left_in_progress(self, monkeypatch):
         """A run stopped while its subagent ran never records a result; the next user turn must not keep saying "already delegated"."""
         middleware = DurableContextMiddleware()
         runtime = SimpleNamespace(context={"run_id": "run-new"})
         messages = [
             HumanMessage(content="old request", additional_kwargs={"run_id": "run-old"}),
             AIMessage(
+                id="old-ai",
                 content="",
                 tool_calls=[
                     {
@@ -692,6 +695,51 @@ class TestBeforeModelCapture:
         data = next(message.content for message in request.messages if isinstance(message, HumanMessage) and "<durable_context_data>" in message.content)
         assert "do NOT delegate again" not in data
         assert "[cancelled] research auth" in data
+
+        paired_ids: set[str | None] = set()
+        real_pair = durable_context_module.pair_tool_call_results
+        for mod in (durable_context_module, delegation_ledger_module):
+            monkeypatch.setattr(mod, "pair_tool_call_results", lambda msgs: (paired_ids.update(m.id for m in msgs), real_pair(msgs))[1])
+        assert middleware.after_model({"messages": messages, "delegations": ledger}, runtime) is None
+        assert "old-ai" not in paired_ids
+
+    @pytest.mark.parametrize(
+        "existing",
+        [
+            pytest.param([], id="empty-ledger"),
+            pytest.param(
+                [
+                    {"id": "done-1", "run_id": "run-old", "dispatch_message_id": "ai-d1", "description": "done", "subagent_type": "general-purpose", "status": "completed", "created_at": "2026-07-11T00:00:00Z"},
+                    {"id": "canc-1", "run_id": "run-old", "dispatch_message_id": "ai-c1", "description": "canc", "subagent_type": "general-purpose", "status": "cancelled", "created_at": "2026-07-11T00:00:00Z"},
+                    {"id": "legacy-1", "description": "legacy", "subagent_type": "general-purpose", "status": "in_progress", "created_at": "2026-07-11T00:00:00Z"},
+                    {"id": "call_cur_0", "run_id": "run-new", "dispatch_message_id": "ai-cur-0", "description": "active", "subagent_type": "general-purpose", "status": "in_progress", "created_at": "2026-07-11T00:00:00Z"},
+                ],
+                id="mixed-ineligible-ledger",
+            ),
+        ],
+    )
+    def test_skips_prior_history_reconciliation_when_no_prior_delegation_can_close(self, monkeypatch, existing):
+        middleware = DurableContextMiddleware()
+        runtime = SimpleNamespace(context={"run_id": "run-new"})
+        messages = [
+            HumanMessage(content="old", id="h-old", additional_kwargs={"run_id": "run-old"}),
+            AIMessage(content="", id="ai-old", tool_calls=[{"name": "read_file", "args": {"path": "/tmp/a"}, "id": "r-old", "type": "tool_call"}]),
+            ToolMessage(content="ok", id="tm-old", tool_call_id="r-old"),
+            HumanMessage(content="new", id="h-new", additional_kwargs={"run_id": "run-new"}),
+            AIMessage(content="", id="ai-new", tool_calls=[{"name": "task", "args": {"description": "new work", "prompt": "do it", "subagent_type": "general-purpose"}, "id": "call_cur_1", "type": "tool_call"}]),
+        ]
+        paired_ids: set[str | None] = set()
+        real_pair = durable_context_module.pair_tool_call_results
+        for mod in (durable_context_module, delegation_ledger_module):
+            monkeypatch.setattr(mod, "pair_tool_call_results", lambda msgs: (paired_ids.update(m.id for m in msgs), real_pair(msgs))[1])
+
+        before_out = middleware.before_model({"messages": messages, "delegations": existing}, runtime)
+        after_out = middleware.after_model({"messages": messages, "delegations": existing}, runtime)
+
+        assert "ai-old" not in paired_ids
+        for out in (before_out, after_out):
+            assert out is not None
+            assert [(e["run_id"], e["id"], e.get("dispatch_message_id")) for e in out["delegations"]] == [("run-new", "call_cur_1", "ai-new")]
 
     def test_new_user_turn_keeps_in_progress_delegation_without_run_id(self):
         """Ledger entries written before delegations carried a run_id can't be tied to a run, so they stay as they are."""
