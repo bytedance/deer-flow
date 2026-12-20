@@ -156,10 +156,14 @@ async def worker(prompt, provider, transport, seed, job, calls):
     return await asyncio.wait_for(executor._aexecute(prompt), timeout=180)
 
 
+def job_id(current: str, arm: str, repetition: int) -> str:
+    return f"{Path(current).stem}-{arm}-{repetition}"
+
+
 async def trial(messages, compact, provider, old, current, repetition):
     arm = "compact" if compact else "full"
     seed = CONFIG["seed"] + repetition
-    job = f"{current}-{arm}-{repetition}"
+    job = job_id(current, arm, repetition)
     transport = Transport(*provider, CONFIG, seed)
     calls = []
     row = {"case": current, "arm": arm, "repetition": repetition, "seed": seed, "passed": False}
@@ -198,7 +202,7 @@ def summarize_pairs(rows):
             "passed": sum(r["passed"] for r in group),
             "correct_dispatch": sum(bool(r.get("correct_dispatch")) for r in group),
             "correct_answer": sum(bool(r.get("correct_answer")) for r in group),
-            "errors": sum("error_type" in r for r in group),
+            "errors": sum("error_type" in r or r.get("status") == "failed" for r in group),
             "tool_calls": sum(r["tool_calls"] for r in group),
             "repeat_calls": sum(r["repeat_calls"] for r in group),
             "stale_calls": sum(r["stale_calls"] for r in group),

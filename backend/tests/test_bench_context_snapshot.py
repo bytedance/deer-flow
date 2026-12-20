@@ -14,6 +14,14 @@ from scripts.benchmark.context_snapshot.report import clean_success, summarize, 
 pytestmark = pytest.mark.benchmark
 
 
+def test_handoff_job_ids_are_valid_and_distinct_across_pairs():
+    from deerflow.utils.thread_id import validate_thread_id
+    from scripts.benchmark.context_snapshot.handoff import MODULES, job_id
+
+    jobs = {validate_thread_id(job_id(name, arm, rep)) for name in MODULES for arm in ("full", "compact") for rep in range(2)}
+    assert len(jobs) == 4 * len(MODULES)
+
+
 def test_handoff_uses_the_persisted_correction_and_grades_the_actual_file(tmp_path):
     from scripts.benchmark.context_snapshot.handoff import MODULES, SOURCE, history, matches, measure
 
