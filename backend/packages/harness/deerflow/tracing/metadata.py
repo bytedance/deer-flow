@@ -26,10 +26,13 @@ from deerflow.trace_context import DEERFLOW_TRACE_METADATA_KEY, resolve_trace_id
 _DEFAULT_TRACE_NAME = "lead-agent"
 
 # Generic per-run metadata read by the OpenTelemetry GenAI callback handler.
-# ``deerflow_agent_name`` is the same key the checkpoint metadata uses, so it
-# is safe to reuse; the other two are only meaningful to tracing.
+# The agent key is deliberately distinct from the checkpoint metadata's
+# ``deerflow_agent_name`` key: the worker stamps that key with its own binding
+# (``__default__`` for the lead agent) before tracing metadata is injected, so
+# sharing it would either lose the effective assistant id or corrupt checkpoint
+# policy metadata.
 OTEL_CONVERSATION_ID_METADATA_KEY = "deerflow_conversation_id"
-OTEL_AGENT_NAME_METADATA_KEY = "deerflow_agent_name"
+OTEL_AGENT_NAME_METADATA_KEY = "deerflow_trace_agent_name"
 OTEL_MODEL_NAME_METADATA_KEY = "deerflow_model_name"
 
 

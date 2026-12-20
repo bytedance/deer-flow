@@ -1,5 +1,6 @@
 import os
 import threading
+from urllib.parse import unquote
 
 from pydantic import BaseModel, Field
 
@@ -83,7 +84,12 @@ class MonocleTracingConfig(BaseModel):
 
 
 def _parse_otel_headers(raw: str | None) -> dict[str, str]:
-    """Parse the OTLP ``key=value,key=value`` header list from the environment."""
+    """Parse the OTLP ``key=value,key=value`` header list from the environment.
+
+    Percent-encoded keys and values are decoded and header names lowercased,
+    matching ``opentelemetry.util.re.parse_env_headers``. Splitting happens
+    before decoding so an encoded comma (``%2C``) stays inside its value.
+    """
     headers: dict[str, str] = {}
     if not raw:
         return headers
@@ -92,10 +98,10 @@ def _parse_otel_headers(raw: str | None) -> dict[str, str]:
         if not entry:
             continue
         key, separator, value = entry.partition("=")
-        key = key.strip()
+        key = unquote(key.strip()).strip().lower()
         if not separator or not key:
             raise ValueError(f"OTEL_EXPORTER_OTLP_HEADERS contains a malformed entry {entry!r}; expected comma-separated key=value pairs.")
-        headers[key] = value.strip()
+        headers[key] = unquote(value.strip()).strip()
     return headers
 
 

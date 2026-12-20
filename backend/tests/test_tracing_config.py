@@ -194,6 +194,18 @@ def test_otel_config_prefers_traces_specific_env_values(monkeypatch):
     cfg.otel.validate()
 
 
+def test_otel_headers_are_percent_decoded_like_the_sdk(monkeypatch):
+    monkeypatch.setenv("OTEL_TRACING", "true")
+    monkeypatch.setenv("OTEL_EXPORTER_OTLP_ENDPOINT", "http://collector:4318")
+    monkeypatch.setenv("OTEL_EXPORTER_OTLP_HEADERS", "Authorization=Bearer%20test,X-Label=red%2Cgreen")
+
+    _reset_tracing_cache()
+    cfg = tracing_module.get_tracing_config()
+    cfg.otel.validate()
+
+    assert cfg.otel.headers == {"authorization": "Bearer test", "x-label": "red,green"}
+
+
 def test_otel_enabled_requires_an_endpoint(monkeypatch):
     monkeypatch.setenv("OTEL_TRACING", "true")
     monkeypatch.delenv("OTEL_EXPORTER_OTLP_ENDPOINT", raising=False)

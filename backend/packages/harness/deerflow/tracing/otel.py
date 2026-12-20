@@ -11,6 +11,7 @@ arguments and tool results never enter a span.
 from __future__ import annotations
 
 import logging
+import re
 import threading
 from dataclasses import dataclass
 from typing import Any
@@ -84,6 +85,14 @@ def create_otel_callback_handler(config: Any) -> OtelGenAiCallbackHandler:
 
 def _as_dict(value: Any) -> dict[str, Any]:
     return value if isinstance(value, dict) else {}
+
+
+_SAFE_ERROR_TYPE_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,127}$")
+
+
+def _safe_error_type(error: Any) -> str:
+    name = type(error).__name__ if error is not None else "Exception"
+    return name if _SAFE_ERROR_TYPE_RE.fullmatch(name) else "Exception"
 
 
 def _first_str(*values: Any) -> str | None:
@@ -242,9 +251,14 @@ class OtelGenAiCallbackHandler(BaseCallbackHandler):
             from opentelemetry.trace import Status, StatusCode
 
             try:
-                if isinstance(error, BaseException):
-                    span.record_exception(error)
-                span.set_status(Status(StatusCode.ERROR, type(error).__name__))
+                error_type = _safe_error_type(error)
+                # ``record_exception`` copies exception.message and
+                # exception.stacktrace onto a span event; tool errors can
+                # contain tool arguments, violating the metadata-only contract.
+                # Keep the error status and emit only the sanitized type.
+                span.set_attribute("error.type", error_type)
+                span.add_event("exception", {"exception.type": error_type})
+                span.set_status(Status(StatusCode.ERROR, error_type))
             except Exception:  # pragma: no cover - defensive
                 logger.debug("Failed to record error on OpenTelemetry span", exc_info=True)
         span.end()
@@ -280,6 +294,17 @@ class OtelGenAiCallbackHandler(BaseCallbackHandler):
             self._agent_run_by_run[run_id] = run_id
             self._owned[run_id] = _OwnedSpan(span=span, kind="agent", agent_run_id=run_id)
 
+    def _finish_owned(self, owned: _OwnedSpan, tokens: list[int] | None, error: Any = None) -> None:
+        try:
+            if owned.kind == "agent" and tokens is not None:
+                owned.span.set_attribute("gen_ai.usage.input_tokens", tokens[0])
+                owned.span.set_attribute("gen_ai.usage.output_tokens", tokens[1])
+        finally:
+            if error is None:
+                owned.span.end()
+            else:
+                self._finish_span(owned.span, error)
+
     def _handle_chain_end(self, run_id: Any) -> None:
         if run_id is None:
             return
@@ -288,12 +313,8 @@ class OtelGenAiCallbackHandler(BaseCallbackHandler):
             self._span_by_run.pop(run_id, None)
             self._agent_run_by_run.pop(run_id, None)
             tokens = self._agent_tokens.pop(run_id, None) if owned is not None else None
-        if owned is None:
-            return
-        if owned.kind == "agent" and tokens is not None:
-            owned.span.set_attribute("gen_ai.usage.input_tokens", tokens[0])
-            owned.span.set_attribute("gen_ai.usage.output_tokens", tokens[1])
-        owned.span.end()
+        if owned is not None:
+            self._finish_owned(owned, tokens)
 
     def _handle_chain_error(self, error: Any, run_id: Any) -> None:
         if run_id is None:
@@ -302,9 +323,9 @@ class OtelGenAiCallbackHandler(BaseCallbackHandler):
             owned = self._owned.pop(run_id, None)
             self._span_by_run.pop(run_id, None)
             self._agent_run_by_run.pop(run_id, None)
-            self._agent_tokens.pop(run_id, None)
+            tokens = self._agent_tokens.pop(run_id, None) if owned is not None else None
         if owned is not None:
-            self._finish_span(owned.span, error)
+            self._finish_owned(owned, tokens, error)
 
     # -- chat / LLM calls -------------------------------------------------
 

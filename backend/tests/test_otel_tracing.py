@@ -243,7 +243,7 @@ def test_root_chain_without_known_parent_starts_its_own_agent_span(span_exporter
         {},
         run_id=subagent_run,
         parent_run_id=uuid.uuid4(),
-        metadata=_metadata(deerflow_agent_name="subagent:general-purpose"),
+        metadata=_metadata(**{OTEL_AGENT_NAME_METADATA_KEY: "subagent:general-purpose"}),
     )
     handler.on_chain_end({}, run_id=subagent_run, parent_run_id=None)
 
@@ -290,11 +290,130 @@ def test_inject_langfuse_metadata_also_injects_otel_metadata_when_enabled(monkey
 
     metadata = config["metadata"]
     assert metadata["deerflow_conversation_id"] == "thread-client"
-    assert metadata["deerflow_agent_name"] == "lead-agent"
+    assert metadata[OTEL_AGENT_NAME_METADATA_KEY] == "lead-agent"
     assert metadata["deerflow_model_name"] == "gpt-4o"
+    assert "deerflow_agent_name" not in metadata
     # Caller-supplied metadata wins over the tracing builder.
     assert metadata[DEERFLOW_TRACE_METADATA_KEY] == "caller-trace"
     assert "langfuse_session_id" not in metadata
+
+
+def test_inject_langfuse_metadata_preserves_checkpoint_agent_binding(monkeypatch):
+    monkeypatch.setenv("OTEL_TRACING", "true")
+    monkeypatch.setenv("OTEL_EXPORTER_OTLP_ENDPOINT", "http://collector:4318")
+    reset_tracing_config()
+
+    config: dict[str, Any] = {"metadata": {"deerflow_agent_name": "__default__"}}
+    inject_langfuse_metadata(
+        config,
+        thread_id="thread-worker",
+        assistant_id="lead-agent",
+        model_name="gpt-4o",
+        deerflow_trace_id="generated-trace",
+    )
+
+    assert config["metadata"]["deerflow_agent_name"] == "__default__"
+    assert config["metadata"][OTEL_AGENT_NAME_METADATA_KEY] == "lead-agent"
+
+
+def test_handler_uses_distinct_agent_name_key_over_checkpoint_binding(span_exporter):
+    exporter, tracer = span_exporter
+    handler = OtelGenAiCallbackHandler(tracer)
+    run = uuid.uuid4()
+
+    handler.on_chain_start(
+        {},
+        {},
+        run_id=run,
+        parent_run_id=None,
+        metadata=_metadata(**{"deerflow_agent_name": "__default__"}),
+    )
+    handler.on_chain_end({}, run_id=run, parent_run_id=None)
+
+    (span,) = exporter.get_finished_spans()
+    assert span.name == "invoke_agent lead-agent"
+    assert span.attributes["gen_ai.agent.name"] == "lead-agent"
+
+
+def test_chain_error_keeps_accumulated_agent_usage(span_exporter):
+    exporter, tracer = span_exporter
+    handler = OtelGenAiCallbackHandler(tracer)
+    root_run = uuid.uuid4()
+    handler.on_chain_start({}, {}, run_id=root_run, parent_run_id=None, metadata=_metadata())
+    for input_tokens, output_tokens in ((12, 5), (12, 5)):
+        llm_run = uuid.uuid4()
+        handler.on_chat_model_start(
+            {"id": ["langchain", "chat_models", "openai", "ChatOpenAI"]},
+            [[]],
+            run_id=llm_run,
+            parent_run_id=root_run,
+            metadata=_metadata(),
+        )
+        handler.on_llm_end(
+            LLMResult(
+                generations=[
+                    [
+                        ChatGeneration(
+                            message=AIMessage(
+                                content="secret",
+                                usage_metadata={
+                                    "input_tokens": input_tokens,
+                                    "output_tokens": output_tokens,
+                                    "total_tokens": input_tokens + output_tokens,
+                                },
+                            )
+                        )
+                    ]
+                ]
+            ),
+            run_id=llm_run,
+            parent_run_id=root_run,
+        )
+    handler.on_chain_error(RuntimeError("tool failed with secret input"), run_id=root_run, parent_run_id=None)
+
+    agent = _by_name(exporter)["invoke_agent lead-agent"]
+    assert agent.status.status_code is StatusCode.ERROR
+    assert agent.attributes["gen_ai.usage.input_tokens"] == 24
+    assert agent.attributes["gen_ai.usage.output_tokens"] == 10
+    assert [dict(event.attributes) for event in agent.events if event.name == "exception"] == [{"exception.type": "RuntimeError"}]
+
+
+def test_chain_error_before_any_usage_omits_usage_attributes(span_exporter):
+    exporter, tracer = span_exporter
+    handler = OtelGenAiCallbackHandler(tracer)
+    root_run = uuid.uuid4()
+
+    handler.on_chain_start({}, {}, run_id=root_run, parent_run_id=None, metadata=_metadata())
+    handler.on_chain_error(ValueError("failed before model call"), run_id=root_run, parent_run_id=None)
+
+    (span,) = exporter.get_finished_spans()
+    assert span.status.status_code is StatusCode.ERROR
+    assert "gen_ai.usage.input_tokens" not in span.attributes
+    assert "gen_ai.usage.output_tokens" not in span.attributes
+
+
+def test_tool_error_events_exclude_exception_message_and_stacktrace(span_exporter):
+    exporter, tracer = span_exporter
+    handler = OtelGenAiCallbackHandler(tracer)
+    secret = "secret-tool-argument-42"
+    tool_run = uuid.uuid4()
+
+    handler.on_tool_start({"name": "typed_tool"}, secret, run_id=tool_run, parent_run_id=None, metadata=_metadata())
+    try:
+        raise ValueError(f"invalid integer: {secret}")
+    except ValueError as exc:
+        handler.on_tool_error(exc, run_id=tool_run, parent_run_id=None)
+
+    (span,) = exporter.get_finished_spans()
+    assert span.status.status_code is StatusCode.ERROR
+    assert span.status.description == "ValueError"
+    assert span.attributes["error.type"] == "ValueError"
+    assert not any("exception.message" in key or "exception.stacktrace" in key for key in span.attributes)
+    exception_events = [event for event in span.events if event.name == "exception"]
+    assert len(exception_events) == 1
+    assert dict(exception_events[0].attributes) == {"exception.type": "ValueError"}
+    assert secret not in repr(dict(span.attributes))
+    assert secret not in repr([dict(event.attributes) for event in span.events])
 
 
 def test_inject_langfuse_metadata_is_noop_when_only_otel_is_disabled():
