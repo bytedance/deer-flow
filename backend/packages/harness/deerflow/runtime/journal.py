@@ -10,6 +10,9 @@ Key design decisions:
   the first eligible user prompt. A worker paused before its first model call
   records that prompt from the admitted input during finalization.
 - on_chain_start with parent_run_id=None emits a run.start trace marking root invocation.
+- on_chain_end with parent_run_id=None captures the latest root output; the owning
+  worker publishes the single authoritative run.end after the durable terminal
+  commit, because a root invocation finishing does not prove the run succeeded.
 - on_llm_end emits llm.ai.response in checkpoint-aligned AIMessage.model_dump() format
 - Token usage accumulated in memory, written to RunRow on run completion
 - Caller identification via tags injection (lead_agent / subagent:{name} / middleware:{name})
@@ -43,7 +46,6 @@ from deerflow.runtime.events.catalog import (
     LLM_TOOL_RESULT_EVENT,
     MEMORY_CONTEXT_EVENT,
     MIDDLEWARE_EVENT_PATTERN,
-    RUN_END_EVENT,
     RUN_ERROR_EVENT,
     RUN_START_EVENT,
 )
@@ -429,6 +431,11 @@ class RunJournal(BaseCallbackHandler):
         self._skill_usages: dict[str, dict[str, Any]] = {}
 
         # Convenience fields
+        # Latest root graph output. The worker publishes the authoritative
+        # ``run.end`` from this after the durable RunRow reaches a terminal
+        # status; a goal continuation can invoke the root graph again, so the
+        # last capture wins.
+        self._latest_root_outputs: Any = None
         self._last_ai_msg: str | None = None
         self._first_human_msg: str | None = None
         self._admitted_human_ids = _admitted_prompt_ids(admitted_messages)
@@ -522,17 +529,25 @@ class RunJournal(BaseCallbackHandler):
         **kwargs: Any,
     ) -> None:
         # Nested chain ends fire for internal graph nodes; only the root chain
-        # represents the user-visible run lifecycle.
+        # represents the root invocation whose output becomes ``run.end``.
         if parent_run_id is not None:
             return
         self._reconcile_final_tool_messages(outputs)
-        self._put(
-            event_type=RUN_END_EVENT.event_type,
-            category=RUN_END_EVENT.category,
-            content=outputs,
-            metadata={"status": "success"},
-        )
+        # Capture only. A root invocation finishing is not proof that the
+        # Gateway run succeeded: goal continuation, delivery verification or a
+        # later finalization failure can settle the RunRow differently. The
+        # owning worker publishes the single authoritative ``run.end`` after
+        # the durable terminal commit.
+        self._latest_root_outputs = outputs
         self._flush_sync()
+
+    def latest_root_outputs(self) -> Any:
+        """Latest root graph output captured for this Gateway run.
+
+        Later root invocations under the same run (a goal continuation) replace
+        the previous value, so the worker publishes the final output.
+        """
+        return self._latest_root_outputs
 
     def record_step_limit_outcome(self, error: GraphRecursionError, completed: StateSnapshot | None) -> None:
         """Record the worker's resolved outcome using the usual root callback."""
@@ -1952,6 +1967,7 @@ class RunJournal(BaseCallbackHandler):
         self._produced_artifacts.clear()
         self._produced_artifact_keys.clear()
         self._last_ai_msg = None
+        self._latest_root_outputs = None
         self._first_human_msg = None
         self._llm_error_fallback_message = None
 

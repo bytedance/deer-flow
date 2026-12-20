@@ -744,6 +744,51 @@ async def test_public_projections_omit_execution_context_and_full_results(tmp_pa
 
 
 @pytest.mark.asyncio
+async def test_thread_batch_list_groups_counts_for_the_requested_page(batch_repository, monkeypatch):
+    repo = batch_repository
+    for key in ("a", "b", "c"):
+        await repo.create_batch(
+            batch_id=key,
+            user_id="owner",
+            thread_id="thread",
+            run_id="run",
+            tool_call_id=key,
+            submission_key=f"run:{key}",
+            title=key,
+            subagent_type="general-purpose",
+            items=[{"key": str(i), "prompt": key} for i in range(3)],
+            max_live_items=2,
+            max_running_items=1,
+            max_attempts=1,
+            execution_spec={},
+        )
+    claims = await repo.claim_items(now=datetime.now(UTC), lease_owner="worker", lease_seconds=60, limit=2)
+    assert [item["batch_id"] for item in claims] == ["a", "b"]
+    expected = [await repo.get_batch(key, user_id="owner") for key in ("c", "b", "a")]
+    statements = []
+
+    def record(_conn, _cursor, statement, *_args):
+        statements.append(statement)
+
+    engine = get_engine().sync_engine
+    event.listen(engine, "before_cursor_execute", record)
+    try:
+        assert await repo.list_by_thread("thread", user_id="owner", limit=2) == expected[:2]
+        assert len(statements) == 2
+        statements.clear()
+        assert await repo.list_by_thread("thread", user_id="other") == []
+        assert len(statements) == 1
+
+        # Exercise a partial final chunk without inserting thousands of batches.
+        monkeypatch.setattr("deerflow.persistence.subagent_batches.sql._BATCH_COUNT_CHUNK", 2)
+        statements.clear()
+        assert await repo.list_by_thread("thread", user_id="owner", limit=3) == expected
+        assert len(statements) == 3
+    finally:
+        event.remove(engine, "before_cursor_execute", record)
+
+
+@pytest.mark.asyncio
 async def test_item_list_selects_only_the_heavy_columns_it_returns(tmp_path) -> None:
     # The workspace polls this list every 2 s. Selecting whole rows decoded
     # every full report and evidence artifact only to return their previews.
@@ -1213,6 +1258,40 @@ async def test_sqlite_rechecks_capacity_if_another_worker_promotes_a_retry(tmp_p
     batch = await repo.get_batch("batch-1", user_id="user-1")
     counts = batch["counts"]
     assert (counts["pending"], counts["queued"], counts["leased"]) == (1, 0, 1)
+
+
+@pytest.mark.asyncio
+async def test_sqlite_rechecks_capacity_if_another_worker_claims_the_slot(tmp_path, monkeypatch) -> None:
+    repo = await _repo(tmp_path)
+    await _create(repo, count=3, max_live=3, max_running=1)
+    now = datetime.now(UTC)
+    first = (await _claim_one(repo, now))[0]
+    assert await repo.requeue_item_after_admission_failure(first["id"], lease_owner="worker-1", error=None, now=now)
+
+    # SQLite leaves the first worker's count unlocked. Let another worker take
+    # the slot after the first worker's final count read, then resume it.
+    stale = SubagentBatchRepository(repo._sf)
+    read_counts = stale._counts
+    winner = []
+    calls = 0
+    claim_time = now + timedelta(seconds=1)
+
+    async def claim_after_count(session, batch_id):
+        nonlocal calls
+        counts = await read_counts(session, batch_id)
+        calls += 1
+        if calls == 2:
+            winner.extend(await _claim_one(repo, claim_time, owner="worker-2"))
+            assert await repo.mark_item_running(winner[0]["id"], lease_owner="worker-2", now=claim_time)
+        return counts
+
+    monkeypatch.setattr(stale, "_counts", claim_after_count)
+    assert await _claim_one(stale, now + timedelta(seconds=2)) == []
+    assert calls == 2
+    assert [item["id"] for item in winner] == [first["id"]]
+    batch = await repo.get_batch("batch-1", user_id="user-1")
+    counts = batch["counts"]
+    assert (counts["queued"], counts["leased"], counts["running"]) == (2, 0, 1)
 
 
 @pytest.mark.asyncio

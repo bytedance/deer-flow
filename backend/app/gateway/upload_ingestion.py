@@ -343,7 +343,7 @@ class ThreadUploadIngestionService:
                 if self._total_size > self._limits.max_total_size:
                     raise HTTPException(status_code=413, detail="Total upload size too large")
                 await await_drained(run_file_io(uploads._write_upload_chunk, upload_temp, chunk))
-            if self._auto_convert and Path(safe_filename).suffix.lower() in uploads.CONVERTIBLE_EXTENSIONS:
+            if self._auto_convert and uploads.is_convertible_suffix(Path(safe_filename).suffix):
                 # Conversion must read the bytes this request staged. Once the
                 # name is committed a sandbox process can replace it with a
                 # symlink, and converting by name would then pull a host file
