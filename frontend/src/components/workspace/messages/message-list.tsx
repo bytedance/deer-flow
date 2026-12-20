@@ -1830,7 +1830,6 @@ function MessageListContent({
                   } else if (message.id) {
                     subagentDebugMessageIds.push(message.id);
                   }
-                  const runId = getMessageRunId(message);
                   for (const [
                     taskId,
                     { task: fallbackTask, resultMessage, awaitingHistory },
@@ -1861,7 +1860,10 @@ function MessageListContent({
                         <SubtaskCard
                           taskId={taskId}
                           threadId={threadId}
-                          runId={renderedSubtasks.backfillRunId(runId, taskId)}
+                          runId={renderedSubtasks.backfillRunId(
+                            groupIndex,
+                            taskId,
+                          )}
                           allowLive={renderedSubtasks.canUseLive(taskId)}
                           isLoading={groupIsLoading}
                           fallbackTask={fallbackTask}
