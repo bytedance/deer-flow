@@ -78,6 +78,8 @@ class FrozenMaterials:
                 return "missing or incorrect source receipt", "subject_mismatch"
         try:
             catalog = self.materials.get(arm, ())
+            if not catalog:
+                return None
             trial_events = events()
             for item in catalog:
                 item.verify_trial(root, arm, trial_events, catalog)
