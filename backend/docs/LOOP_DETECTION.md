@@ -79,7 +79,10 @@ The jitter layer covers two stagnation modes on `_JITTER_TRACKED_TOOLS`:
    (including accented Latin, Cyrillic, and Korean) and splits BMP CJK/Kana
    runs into character bigrams (with single-character fallback) so mixed or
    pure CJK queries neither collapse onto shared ASCII tokens nor drop to
-   empty token sets.
+   empty token sets. In mixed-script calls where both the current call and a
+   prior settled call include non-CJK identifiers (such as tickers or years),
+   one call's non-CJK token set must be a subset of the other's so a shared CJK
+   phrase cannot outweigh distinct targets.
 2. **Consecutive identical-error stagnation**: even when a model varies shell
    commands or queries widely (Jaccard below threshold), repeatedly hitting the
    exact same concrete error signature (e.g. `ModuleNotFoundError`, `HTTP_403`)

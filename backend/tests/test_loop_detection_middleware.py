@@ -2693,3 +2693,87 @@ class TestStagnationCycleAndJitterDetection:
             assert decision.action == "warn"
         else:
             assert decision is None
+
+    @pytest.mark.parametrize(
+        ("case_id", "queries"),
+        [
+            (
+                "tickers",
+                [
+                    "AAPL 年度财务报告",
+                    "MSFT 年度财务报告",
+                    "GOOG 年度财务报告",
+                    "NVDA 年度财务报告",
+                    "TSLA 年度财务报告",
+                ],
+            ),
+            (
+                "years",
+                [
+                    "比亚迪 2019 年度报告",
+                    "比亚迪 2020 年度报告",
+                    "比亚迪 2021 年度报告",
+                    "比亚迪 2022 年度报告",
+                    "比亚迪 2023 年度报告",
+                ],
+            ),
+            (
+                "tickers-shared-year",
+                [
+                    "AAPL 2026 年度财务报告",
+                    "MSFT 2026 年度财务报告",
+                    "GOOG 2026 年度财务报告",
+                    "NVDA 2026 年度财务报告",
+                    "TSLA 2026 年度财务报告",
+                ],
+            ),
+        ],
+    )
+    def test_distinct_identifiers_with_shared_cjk_phrase_are_not_stopped(self, case_id, queries):
+        ran: list[str] = []
+
+        @as_tool
+        def web_search(query: str) -> str:
+            """Search the web."""
+            ran.append(query)
+            return "No results found."
+
+        responses = [AIMessage(content="", tool_calls=[{"id": f"id-{case_id}-{i}", "name": "web_search", "args": {"query": q}}]) for i, q in enumerate(queries)] + [AIMessage(content="Completed all 5 queries.")]
+        model = _CapturingFakeMessagesListChatModel(responses=responses)
+        mw = LoopDetectionMiddleware()
+        graph = create_agent(model=model, tools=[web_search], middleware=[mw])
+        result = graph.invoke({"messages": [("user", "Search reports")]}, context={"thread_id": f"cjk-id-t-{case_id}", "run_id": f"cjk-id-r-{case_id}"})
+
+        assert result["messages"][-1].content == "Completed all 5 queries."
+        assert ran == queries
+        assert mw.consume_stop_reason(f"cjk-id-r-{case_id}") is None
+        assert [m for msgs in model.seen_messages for m in msgs if isinstance(m, HumanMessage) and m.name == "loop_warning"] == []
+
+    def test_mixed_cjk_additive_jitter_still_warns_and_hard_stops(self):
+        ran: list[str] = []
+
+        @as_tool
+        def web_search(query: str) -> str:
+            """Search the web."""
+            ran.append(query)
+            return "No results found."
+
+        queries = [
+            "比亚迪 2026 财报",
+            "比亚迪 2026 财报 pdf",
+            "比亚迪 2026 财报 详情",
+            "比亚迪 2026 财报 最新",
+            "比亚迪 2026 财报 汇总",
+        ]
+        responses = [AIMessage(content="", tool_calls=[{"id": f"add-{i}", "name": "web_search", "args": {"query": q}}]) for i, q in enumerate(queries)] + [AIMessage(content="Should not reach.")]
+        model = _CapturingFakeMessagesListChatModel(responses=responses)
+        mw = LoopDetectionMiddleware()
+        graph = create_agent(model=model, tools=[web_search], middleware=[mw])
+        result = graph.invoke({"messages": [("user", "查比亚迪财报")]}, context={"thread_id": "cjk-add-t", "run_id": "cjk-add-r"})
+
+        warnings = [m for msgs in model.seen_messages for m in msgs if isinstance(m, HumanMessage) and m.name == "loop_warning"]
+        assert len(warnings) == 1
+        assert "jitter" in str(warnings[0].content).lower()
+        assert len(ran) == 4
+        assert mw.consume_stop_reason("cjk-add-r") == "loop_capped"
+        assert "[FORCED STOP]" in str(result["messages"][-1].content)

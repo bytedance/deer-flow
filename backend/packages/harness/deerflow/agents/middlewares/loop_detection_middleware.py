@@ -138,6 +138,7 @@ _ERROR_RESULT_HASH = "error"
 _EXCEPTION_CLASS_RE = re.compile(r"\b([A-Z][A-Za-z0-9_]*(?:Error|Exception|Failure))\b")
 _HTTP_STATUS_RE = re.compile(r"\bHTTP\s+([45]\d\d)\b", re.IGNORECASE)
 _CJK_KANA_CLASS = r"\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\u3041-\u3096\u30a1-\u30fa\u30fc"
+_CJK_KANA_START_RE = re.compile(rf"^[{_CJK_KANA_CLASS}]")
 _TOKEN_RE = re.compile(rf"(?P<cjk>[{_CJK_KANA_CLASS}]+)|(?P<word>(?:(?![{_CJK_KANA_CLASS}])[\w./:-])+)")
 _BASH_NOISE_FLAGS = frozenset({"-q", "-v", "-vv", "-vvv", "-s", "-x", "--quiet", "--verbose", "--no-header"})
 _BASH_NOISE_PREFIXES = ("--tb=", "--color=", "-k")
@@ -424,6 +425,17 @@ def _jaccard_similarity(left: frozenset[str], right: frozenset[str]) -> float:
         return 0.0
     union = len(left | right)
     return (len(left & right) / union) if union else 0.0
+
+
+def _jitter_tokens_similar(left: frozenset[str], right: frozenset[str], threshold: float) -> bool:
+    """Compare jitter token sets without letting shared CJK bigrams outweigh distinct identifiers."""
+    if _jaccard_similarity(left, right) < threshold:
+        return False
+    left_non_cjk = frozenset(tok for tok in left if not _CJK_KANA_START_RE.match(tok))
+    right_non_cjk = frozenset(tok for tok in right if not _CJK_KANA_START_RE.match(tok))
+    if left_non_cjk and right_non_cjk and (len(left_non_cjk) < len(left) or len(right_non_cjk) < len(right)):
+        return left_non_cjk <= right_non_cjk or right_non_cjk <= left_non_cjk
+    return True
 
 
 @dataclass(frozen=True, slots=True)
@@ -1052,7 +1064,7 @@ class LoopDetectionMiddleware(AgentMiddleware[AgentState]):
         tool_name, curr_tokens = current.jitter_feature
 
         similar_settled = [
-            entry for entry in history[:-1] if entry.settled and entry.jitter_feature is not None and entry.jitter_feature[0] == tool_name and _jaccard_similarity(entry.jitter_feature[1], curr_tokens) >= self.jitter_similarity_threshold
+            entry for entry in history[:-1] if entry.settled and entry.jitter_feature is not None and entry.jitter_feature[0] == tool_name and _jitter_tokens_similar(entry.jitter_feature[1], curr_tokens, self.jitter_similarity_threshold)
         ]
         if len(similar_settled) < 2:
             return None, None
