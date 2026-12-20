@@ -68,21 +68,29 @@ re-entered a state it already left, which is what the cycle check counts.
 
 ## Jitter stagnation
 
-The jitter layer covers two stagnation modes on `_JITTER_TRACKED_TOOLS`:
+The jitter layer covers three stagnation modes on `_JITTER_TRACKED_TOOLS`:
 
 1. **Argument-jitter similarity**: extracts a normalized token set per call and
-   compares consecutive calls with Jaccard similarity; at or above
+   compares calls in the sliding window with Jaccard similarity; at or above
    `jitter_similarity_threshold` (0.55) calls count as the same attempt when the
    outcome adds nothing (same concrete error signature, or unchanged non-error
    result for `web_search` rewordings or matching normalized targets on
    command/file/URL tools). Tokenization preserves Unicode words
    (including accented Latin, Cyrillic, and Korean) and splits BMP CJK/Kana
-   runs into character bigrams (with single-character fallback) so mixed or
-   pure CJK queries neither collapse onto shared ASCII tokens nor drop to
-   empty token sets. In mixed-script calls where both the current call and a
-   prior settled call include non-CJK identifiers (such as tickers or years),
-   one call's non-CJK token set must be a subset of the other's so a shared CJK
-   phrase cannot outweigh distinct targets.
+   runs into character bigrams (with single-character fallback). In CJK text
+   single letters and digits also count, so `F 股价` and `T 股价` remain distinct.
+   ASCII-only tokenization is unchanged.
+
+   For successful CJK/Kana `web_search` calls, shared text alone is insufficient.
+   The detector groups matching results around a **previously executed query**
+   with the same filters and word order. The pending query and counted variants
+   must repeat that query or append qualifiers to it. For example, after
+   `deerflow prompt cache guide 中文`, adding `tips` or `docs` can count as jitter.
+   Replacing the city in `北京 年度统计公报` or combining independent stock searches
+   does not establish a common query. Numeric, single-letter and uppercase
+   suffixes are treated conservatively as potential identifiers. This heuristic
+   can miss rewrites without an observed base and cannot always distinguish an
+   appended name from a qualifier.
 2. **Consecutive identical-error stagnation**: even when a model varies shell
    commands or queries widely (Jaccard below threshold), repeatedly hitting the
    exact same concrete error signature (e.g. `ModuleNotFoundError`, `HTTP_403`)

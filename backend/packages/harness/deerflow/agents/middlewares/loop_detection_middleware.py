@@ -138,7 +138,7 @@ _ERROR_RESULT_HASH = "error"
 _EXCEPTION_CLASS_RE = re.compile(r"\b([A-Z][A-Za-z0-9_]*(?:Error|Exception|Failure))\b")
 _HTTP_STATUS_RE = re.compile(r"\bHTTP\s+([45]\d\d)\b", re.IGNORECASE)
 _CJK_KANA_CLASS = r"\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\u3041-\u3096\u30a1-\u30fa\u30fc"
-_CJK_KANA_START_RE = re.compile(rf"^[{_CJK_KANA_CLASS}]")
+_CJK_KANA_RE = re.compile(rf"[{_CJK_KANA_CLASS}]")
 _TOKEN_RE = re.compile(rf"(?P<cjk>[{_CJK_KANA_CLASS}]+)|(?P<word>(?:(?![{_CJK_KANA_CLASS}])[\w./:-])+)")
 _BASH_NOISE_FLAGS = frozenset({"-q", "-v", "-vv", "-vvv", "-s", "-x", "--quiet", "--verbose", "--no-header"})
 _BASH_NOISE_PREFIXES = ("--tb=", "--color=", "-k")
@@ -346,6 +346,7 @@ def _normalize_stem(token: str) -> str:
 def _tokenize_jitter_text(raw: str) -> frozenset[str]:
     """Extract normalized Unicode/CJK-aware tokens for jitter similarity."""
     tokens: set[str] = set()
+    has_cjk = _CJK_KANA_RE.search(raw) is not None
     for match in _TOKEN_RE.finditer(raw.lower()):
         cjk_run = match.group("cjk")
         if cjk_run is not None:
@@ -356,7 +357,7 @@ def _tokenize_jitter_text(raw: str) -> frozenset[str]:
                     tokens.add(cjk_run[index : index + 2])
             continue
         word = match.group("word")
-        if word is not None and len(word) >= 2:
+        if word is not None and (len(word) >= 2 or (has_cjk and word.isalnum())):
             tokens.add(_normalize_stem(word) if word.isascii() else word)
     return frozenset(tokens)
 
@@ -411,6 +412,13 @@ def _extract_target_signature(tool_calls: Sequence[dict]) -> str | None:
         url = str(args.get("url") or "").rstrip("/")
         return f"web_fetch:{url}" if url else None
     if name == "web_search":
+        query = str(args.get("query") or "")
+        if _CJK_KANA_RE.search(query):
+            # A sorted bigram set loses order, repeated terms and identifier boundaries.
+            # Keep search filters (e.g. time_range) separate from the editable query.
+            filters = {k: v for k, v in args.items() if k != "query" and v is not None}
+            scope = _hash_tool_calls([{"name": name, "args": filters}]) if filters else ""
+            return f"web_search:{scope}:" + " ".join(query.split())
         feat = _extract_jitter_feature(tool_calls)
         return f"web_search:{' '.join(sorted(feat[1]))}" if feat else None
     if name in {"grep", "glob"}:
@@ -431,10 +439,27 @@ def _jitter_tokens_similar(left: frozenset[str], right: frozenset[str], threshol
     """Compare jitter token sets without letting shared CJK bigrams outweigh distinct identifiers."""
     if _jaccard_similarity(left, right) < threshold:
         return False
-    left_non_cjk = frozenset(tok for tok in left if not _CJK_KANA_START_RE.match(tok))
-    right_non_cjk = frozenset(tok for tok in right if not _CJK_KANA_START_RE.match(tok))
+    left_non_cjk = frozenset(tok for tok in left if not _CJK_KANA_RE.match(tok))
+    right_non_cjk = frozenset(tok for tok in right if not _CJK_KANA_RE.match(tok))
     if left_non_cjk and right_non_cjk and (len(left_non_cjk) < len(left) or len(right_non_cjk) < len(right)):
         return left_non_cjk <= right_non_cjk or right_non_cjk <= left_non_cjk
+    return True
+
+
+def _extends_search(base: str, target: str) -> bool:
+    """Only trailing qualifiers can extend an observed CJK search target."""
+    if not target.startswith(base):
+        return False
+    suffix = target[len(base) :]
+    if not suffix:
+        return True
+    # Do not split an identifier (e.g. v1 / v10). CJK needs no word separator.
+    if not suffix.startswith(" ") and not (_CJK_KANA_RE.match(base[-1]) and _CJK_KANA_RE.match(suffix)):
+        return False
+    # Numbers, ticker-like symbols and single letters may be new targets.
+    for term in suffix.split():
+        if term.isupper() or (len(term) == 1 and term.isascii()) or any(ch.isdigit() for ch in term):
+            return False
     return True
 
 
@@ -1063,9 +1088,33 @@ class LoopDetectionMiddleware(AgentMiddleware[AgentState]):
             return None, None
         tool_name, curr_tokens = current.jitter_feature
 
-        similar_settled = [
-            entry for entry in history[:-1] if entry.settled and entry.jitter_feature is not None and entry.jitter_feature[0] == tool_name and _jitter_tokens_similar(entry.jitter_feature[1], curr_tokens, self.jitter_similarity_threshold)
-        ]
+        similar_settled = []
+        search_bases: dict[str, str] = {}
+        target = current.target_signature or ""
+        cjk_search = tool_name == "web_search" and _CJK_KANA_RE.search(target) is not None
+        for entry in history[:-1]:
+            if not entry.settled or entry.jitter_feature is None or entry.jitter_feature[0] != tool_name:
+                continue
+            prior_tokens = entry.jitter_feature[1]
+            if tool_name == "web_search" and not entry.is_error and cjk_search != bool(_CJK_KANA_RE.search(entry.target_signature or "")):
+                continue
+            if cjk_search and not entry.is_error:
+                # Only a completed search with this result can establish a base.
+                # A pending comparison cannot join otherwise independent searches.
+                prior = entry.target_signature
+                if not prior or not entry.raw_result_hash or _jaccard_similarity(prior_tokens, curr_tokens) < self.jitter_similarity_threshold:
+                    continue
+                base = search_bases.get(entry.raw_result_hash)
+                if base is None:
+                    if not _extends_search(prior, target):
+                        continue
+                    search_bases[entry.raw_result_hash] = prior
+                elif not _extends_search(base, prior):
+                    continue
+            elif not _jitter_tokens_similar(prior_tokens, curr_tokens, self.jitter_similarity_threshold):
+                continue
+            similar_settled.append(entry)
+
         if len(similar_settled) < 2:
             return None, None
 

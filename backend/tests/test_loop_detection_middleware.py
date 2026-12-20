@@ -2203,25 +2203,24 @@ class TestStagnationCycleAndJitterDetection:
         reset_warnings = [m for msgs in reset_model.seen_messages for m in msgs if isinstance(m, HumanMessage) and m.name == "loop_warning"]
         assert reset_warnings == []
 
-    def test_jitter_unchanged_non_error_result_warns_and_hard_stops(self):
+    @pytest.mark.parametrize("base", ["deerflow prompt cache guide", "deerflow prompt cache guide 中文"])
+    def test_jitter_unchanged_non_error_result_warns_and_hard_stops(self, base):
+        ran: list[str] = []
+
         @as_tool
         def web_search(query: str) -> str:
             """Search web."""
+            ran.append(query)
             return "Cached snippet: no additional details found."
 
-        queries = [
-            "deerflow prompt cache guide",
-            "deerflow prompt cache guide tips",
-            "deerflow prompt cache guide docs",
-            "deerflow prompt cache guide overview",
-            "deerflow prompt cache guide reference",
-        ]
+        queries = [base, *(f"{base} {suffix}" for suffix in ("tips", "docs", "overview", "reference"))]
         responses = [AIMessage(content="", tool_calls=[{"id": f"q{i}", "name": "web_search", "args": {"query": q}}]) for i, q in enumerate(queries)] + [AIMessage(content="Done.")]
         model = _CapturingFakeMessagesListChatModel(responses=responses)
         mw = LoopDetectionMiddleware(jitter_warn_threshold=3, jitter_hard_limit=5)
         graph = create_agent(model=model, tools=[web_search], middleware=[mw])
         graph.invoke({"messages": [("user", "Search prompt cache")]}, context={"thread_id": "jres-t", "run_id": "jres-r"})
 
+        assert ran == queries[:4]
         assert mw.consume_stop_reason("jres-r") == "loop_capped"
         warnings = [m.content for msgs in model.seen_messages for m in msgs if isinstance(m, HumanMessage) and m.name == "loop_warning"]
         assert len(warnings) == 1
@@ -2575,7 +2574,8 @@ class TestStagnationCycleAndJitterDetection:
         assert mw.consume_stop_reason("cjk-fp-r") is None
         assert [m for msgs in model.seen_messages for m in msgs if isinstance(m, HumanMessage) and m.name == "loop_warning"] == []
 
-    def test_pure_cjk_web_search_jitter_loop_warns_and_hard_stops(self):
+    @pytest.mark.parametrize("separator", [" ", ""])
+    def test_pure_cjk_web_search_jitter_loop_warns_and_hard_stops(self, separator):
         ran: list[str] = []
 
         @as_tool
@@ -2584,13 +2584,8 @@ class TestStagnationCycleAndJitterDetection:
             ran.append(query)
             return "No results found."
 
-        queries = [
-            "北京今日天气预报",
-            "北京今日天气预报 查询",
-            "北京今日天气预报 最新",
-            "北京今日天气预报 实时",
-            "北京今日天气预报 详情",
-        ]
+        base = "北京今日天气预报"
+        queries = [base, *(f"{base}{separator}{suffix}" for suffix in ("查询", "最新", "实时", "详情"))]
         responses = [AIMessage(content="", tool_calls=[{"id": f"jcn{i}", "name": "web_search", "args": {"query": q}}]) for i, q in enumerate(queries)] + [AIMessage(content="Should not reach.")]
         model = _CapturingFakeMessagesListChatModel(responses=responses)
         mw = LoopDetectionMiddleware()
@@ -2608,7 +2603,8 @@ class TestStagnationCycleAndJitterDetection:
         ("raw", "expected_present", "expected_absent"),
         [
             ("src/app.py --output-dir=reports https://example.com/a/b", {"src/app.py", "--output-dir", "report", "https://example.com/a/b"}, {"a"}),
-            ("running tests boxes class x", {"runn", "test", "box", "class"}, {"x"}),
+            ("running tests boxes class x 1", {"runn", "test", "box", "class"}, {"x", "1"}),
+            ("F 股价 第1章", {"f", "股价", "第", "1", "章"}, set()),
             ("café über москва 한국어 테스트", {"café", "über", "москва", "한국어", "테스트"}, {"caf"}),
             ("東京タワー テスト", {"東京", "京タ", "タワ", "ワー", "テス", "スト"}, set()),
         ],
@@ -2697,36 +2693,18 @@ class TestStagnationCycleAndJitterDetection:
     @pytest.mark.parametrize(
         ("case_id", "queries"),
         [
-            (
-                "tickers",
-                [
-                    "AAPL 年度财务报告",
-                    "MSFT 年度财务报告",
-                    "GOOG 年度财务报告",
-                    "NVDA 年度财务报告",
-                    "TSLA 年度财务报告",
-                ],
-            ),
-            (
-                "years",
-                [
-                    "比亚迪 2019 年度报告",
-                    "比亚迪 2020 年度报告",
-                    "比亚迪 2021 年度报告",
-                    "比亚迪 2022 年度报告",
-                    "比亚迪 2023 年度报告",
-                ],
-            ),
-            (
-                "tickers-shared-year",
-                [
-                    "AAPL 2026 年度财务报告",
-                    "MSFT 2026 年度财务报告",
-                    "GOOG 2026 年度财务报告",
-                    "NVDA 2026 年度财务报告",
-                    "TSLA 2026 年度财务报告",
-                ],
-            ),
+            ("tickers", [f"{ticker} 年度财务报告" for ticker in ("AAPL", "MSFT", "GOOG", "NVDA", "TSLA")]),
+            ("years", [f"比亚迪 {year} 年度报告" for year in range(2019, 2024)]),
+            ("tickers-shared-year", [f"{ticker} 2026 年度财务报告" for ticker in ("AAPL", "MSFT", "GOOG", "NVDA", "TSLA")]),
+            ("cities", [f"{city} 年度统计公报" for city in ("北京", "上海", "深圳", "杭州", "广州")]),
+            ("unspaced", [f"{city}年度统计公报" for city in ("北京", "上海", "深圳", "杭州", "广州")]),
+            ("suffix", [f"2026 年度统计公报 {city}" for city in ("北京", "上海", "深圳", "杭州", "广州")]),
+            ("letters", [f"{ticker} 股价" for ticker in "FTVCD"]),
+            ("chapters", [f"第{i}章" for i in range(1, 6)]),
+            ("comparison", [f"{ticker} 2026 年度财务报告" for ticker in ("AAPL", "MSFT", "GOOG", "NVDA", "AAPL MSFT GOOG NVDA")]),
+            ("symbols", ["年度财务报告", *(f"年度财务报告 {ticker}" for ticker in ("AAPL", "MSFT", "GOOG", "NVDA"))]),
+            ("numbered", ["年度统计公报", *(f"年度统计公报 {year}" for year in range(2020, 2024))]),
+            ("ordered", [f"{route} 高铁时刻表" for route in ("北京 上海 广州", "上海 北京 广州", "广州 北京 上海", "北京 广州 上海", "上海 广州 北京")]),
         ],
     )
     def test_distinct_identifiers_with_shared_cjk_phrase_are_not_stopped(self, case_id, queries):
@@ -2744,10 +2722,33 @@ class TestStagnationCycleAndJitterDetection:
         graph = create_agent(model=model, tools=[web_search], middleware=[mw])
         result = graph.invoke({"messages": [("user", "Search reports")]}, context={"thread_id": f"cjk-id-t-{case_id}", "run_id": f"cjk-id-r-{case_id}"})
 
+        signatures = {loop_detection_module._extract_target_signature([{"name": "web_search", "args": {"query": q}}]) for q in queries}
+        assert None not in signatures and len(signatures) == len(queries)
         assert result["messages"][-1].content == "Completed all 5 queries."
         assert ran == queries
         assert mw.consume_stop_reason(f"cjk-id-r-{case_id}") is None
         assert [m for msgs in model.seen_messages for m in msgs if isinstance(m, HumanMessage) and m.name == "loop_warning"] == []
+
+    def test_cjk_search_time_ranges_are_distinct_targets(self):
+        ran = []
+
+        @as_tool
+        def web_search(query: str, time_range: str | None = None) -> str:
+            """Search the web."""
+            ran.append(time_range)
+            return "No results found."
+
+        ranges = [None, "day", "week", "month", "year"]
+        calls = [{"id": f"range-{i}", "name": "web_search", "args": {"query": "北京天气预报", "time_range": period}} for i, period in enumerate(ranges)]
+        model = _CapturingFakeMessagesListChatModel(responses=[AIMessage(content="", tool_calls=[call]) for call in calls] + [AIMessage(content="Done.")])
+        mw = LoopDetectionMiddleware()
+        graph = create_agent(model=model, tools=[web_search], middleware=[mw])
+        graph.invoke({"messages": [("user", "Check the weather")]}, context={"thread_id": "range-t", "run_id": "range-r"})
+
+        assert ran == ranges
+        assert len({loop_detection_module._extract_target_signature([call]) for call in calls}) == len(ranges)
+        assert mw.consume_stop_reason("range-r") is None
+        assert not any(isinstance(m, HumanMessage) and m.name == "loop_warning" for msgs in model.seen_messages for m in msgs)
 
     def test_mixed_cjk_additive_jitter_still_warns_and_hard_stops(self):
         ran: list[str] = []
