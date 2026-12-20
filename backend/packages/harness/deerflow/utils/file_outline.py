@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import logging
 import re
+import unicodedata
 from pathlib import Path
 
 from deerflow.uploads.companions import resolve_companion
@@ -27,12 +28,16 @@ _BOLD_HEADING_RE = re.compile(r"^\*\*((ITEM|PART|SECTION|SCHEDULE|EXHIBIT|APPEND
 # Requirements:
 #   1. Entire line consists only of **...** blocks separated by whitespace (no prose)
 #   2. First block is a section number (digits and dots, e.g. "1", "3.2", "A.1")
-#   3. Every block after the section number must contain more than numbers, punctuation,
-#      or currency symbols — excludes financial table columns while allowing titles such as
-#      **1** **概述** or accented words (negative lookahead instead of [A-Za-z])
-#   4. One to three title blocks (four total) with [^*]+ (no * inside) to keep
+#   3. One to three title blocks (four total) with [^*]+ (no * inside) to keep
 #      the regex linear and avoid ReDoS on attacker-controlled content
-_SPLIT_BOLD_HEADING_RE = re.compile(r"^\*\*[\dA-Z][\d\.]*\*\*(?:\s+\*\*(?![\d\s.,+\-–—/:()%$€£¥]+\*\*)[^*]+\*\*){1,3}\s*$")
+#   4. Every block after the section number must contain text beyond numbers,
+#      whitespace, punctuation, currency, or math/sign symbols (checked by
+#      _is_numeric_or_punctuation_block) — excludes financial table columns
+#      including Unicode minus signs and fullwidth punctuation/currency while
+#      allowing titles such as **1** **概述** or accented words
+_SPLIT_BOLD_HEADING_RE = re.compile(r"^\*\*[\dA-Z][\d\.]*\*\*(?:\s+\*\*[^*]+\*\*){1,3}\s*$")
+_BOLD_BLOCK_RE = re.compile(r"\*\*([^*]+)\*\*")
+_NUMERIC_BLOCK_CATEGORIES = frozenset({"Nd", "No", "Sc", "Sm", "Cf"})
 
 # Maximum number of outline entries injected into the agent context.
 # Keeps prompt size bounded even for very long documents.
@@ -89,6 +94,35 @@ def _clean_bold_title(raw: str) -> str:
         if "**" not in m.group(1):
             return m.group(1).strip()
     return merged
+
+
+def _is_numeric_or_punctuation_block(block: str) -> bool:
+    """Return True if *block* contains only numeric, punctuation, currency, math, or space chars.
+
+    Uses Unicode general categories so Unicode minus signs (``−`` U+2212),
+    typographic dashes, fullwidth punctuation/currency (``￥``, ``（``, ``）``),
+    and other non-ASCII currency/math symbols are treated like their ASCII
+    equivalents while preserving non-ASCII text headings such as ``概述`` or
+    ``Évaluation``.
+    """
+    for ch in block:
+        if ch.isspace():
+            continue
+        category = unicodedata.category(ch)
+        if category in _NUMERIC_BLOCK_CATEGORIES or category[0] == "P":
+            continue
+        return False
+    return True
+
+
+def _extract_split_bold_title(stripped: str) -> str | None:
+    """Return the combined heading title for a split-bold line, or None if excluded."""
+    if not _SPLIT_BOLD_HEADING_RE.match(stripped):
+        return None
+    blocks = _BOLD_BLOCK_RE.findall(stripped)
+    if any(_is_numeric_or_punctuation_block(block) for block in blocks[1:]):
+        return None
+    return " ".join(blocks)
 
 
 def _truncate_outline_text(text: str, max_chars: int) -> str:
@@ -178,11 +212,9 @@ def extract_outline(md_path: Path) -> list[dict]:
                         outline.append({"title": _truncate_outline_text(title, _OUTLINE_TITLE_MAX_CHARS), "line": lineno})
 
                 # Style 3: split-bold heading — **<num>** **<title>**
-                # Regex enforces max 4 blocks and rejects numeric columns after the number.
-                elif _SPLIT_BOLD_HEADING_RE.match(stripped):
-                    title = " ".join(re.findall(r"\*\*([^*]+)\*\*", stripped))
-                    if title:
-                        outline.append({"title": _truncate_outline_text(title, _OUTLINE_TITLE_MAX_CHARS), "line": lineno})
+                # Enforces max 4 blocks and rejects numeric/punctuation columns after the number.
+                elif title := _extract_split_bold_title(stripped):
+                    outline.append({"title": _truncate_outline_text(title, _OUTLINE_TITLE_MAX_CHARS), "line": lineno})
 
                 if len(outline) > MAX_OUTLINE_ENTRIES:
                     outline.pop()

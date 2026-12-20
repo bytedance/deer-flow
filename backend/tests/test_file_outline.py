@@ -359,7 +359,39 @@ def test_existing_fenced_code_and_heading_styles_are_preserved(tmp_path):
 # --- test_file_outline_split_bold ---
 
 
-@pytest.mark.parametrize("column", ["(2023)", "-12.5", "–12", "+12", "/2023", "(12%)", "---", "%", " 2023", "2023", "$1,234", "€100", "£1,234.50", "¥100", "(€100)", " $100", "$"])
+@pytest.mark.parametrize(
+    "column",
+    [
+        "(2023)",
+        "-12.5",
+        "–12",
+        "+12",
+        "/2023",
+        "(12%)",
+        "---",
+        "%",
+        " 2023",
+        "2023",
+        "$1,234",
+        "€100",
+        "£1,234.50",
+        "¥100",
+        "(€100)",
+        " $100",
+        "$",
+        "−12.5%",
+        "￥100",
+        "（123）",
+        "－12.5％",
+        "（−12.5％）",
+        "＋1，234．56",
+        "１２３",
+        "±0.5",
+        "₩10,000",
+        "₹500",
+        "12.5‰",
+    ],
+)
 def test_numeric_or_punctuation_columns_are_not_headings(tmp_path: Path, column: str) -> None:
     document = tmp_path / "annual.md"
     document.write_text(f"# Financial Summary\n**2024** **{column}**\n## Results\n", encoding="utf-8")
@@ -367,7 +399,24 @@ def test_numeric_or_punctuation_columns_are_not_headings(tmp_path: Path, column:
     assert extract_outline(document) == [{"title": "Financial Summary", "line": 1}, {"title": "Results", "line": 3}]
 
 
-@pytest.mark.parametrize("title", ["(Introduction)", "- Results", "2023 Results", "概述", "Évaluation", "(概述)", "$ Revenue", "€ Marché", "£成本", "¥価格"])
+@pytest.mark.parametrize(
+    "title",
+    [
+        "(Introduction)",
+        "- Results",
+        "− Results",
+        "2023 Results",
+        "概述",
+        "Évaluation",
+        "(概述)",
+        "（概述）",
+        "$ Revenue",
+        "€ Marché",
+        "£成本",
+        "¥価格",
+        "￥価格",
+    ],
+)
 def test_punctuated_or_non_ascii_section_titles_remain_supported(tmp_path: Path, title: str) -> None:
     document = tmp_path / "paper.md"
     document.write_text(f"**3.2** **{title}**\n", encoding="utf-8")
@@ -381,9 +430,12 @@ def test_punctuated_or_non_ascii_section_titles_remain_supported(tmp_path: Path,
         "**2024** **Revenue** **2023**",
         "**2024** **Revenue** **(2023)**",
         "**2024** **Revenue** **-12.5**",
+        "**2024** **Revenue** **−12.5%**",
         "**2024** **Revenue** **$1,234**",
         "**2024** **Revenue** **Growth** **€100**",
         "**2024** **Revenue** **(2023)** **-12.5**",
+        "**2024** **营收** **￥100**",
+        "**2024** **营收** **（123）**",
     ],
 )
 def test_later_numeric_columns_are_not_headings(tmp_path: Path, row: str) -> None:
@@ -393,7 +445,16 @@ def test_later_numeric_columns_are_not_headings(tmp_path: Path, row: str) -> Non
     assert extract_outline(document) == [{"title": "Financial Summary", "line": 1}, {"title": "Results", "line": 3}]
 
 
-@pytest.mark.parametrize("blocks", ["**Results** **and discussion**", "**Results** **and** **discussion**", "**Revenue** **(2023 Results)**", "**Revenue** **$ Outlook** **概述**"])
+@pytest.mark.parametrize(
+    "blocks",
+    [
+        "**Results** **and discussion**",
+        "**Results** **and** **discussion**",
+        "**Revenue** **(2023 Results)**",
+        "**Revenue** **$ Outlook** **概述**",
+        "**营收** **（2024 预测）**",
+    ],
+)
 def test_text_bearing_later_blocks_remain_headings(tmp_path: Path, blocks: str) -> None:
     document = tmp_path / "paper.md"
     document.write_text(f"**3.2** {blocks}\n", encoding="utf-8")
@@ -409,7 +470,17 @@ def test_split_bold_headings_keep_four_block_limit(tmp_path: Path) -> None:
     assert extract_outline(document) == []
 
 
-@pytest.mark.parametrize("row", ["**2024** **(2023)**", "**2024** **$1,234**", "**2024** **Revenue** **(2023)** **-12.5**"])
+@pytest.mark.parametrize(
+    "row",
+    [
+        "**2024** **(2023)**",
+        "**2024** **$1,234**",
+        "**2024** **Revenue** **(2023)** **-12.5**",
+        "**1** **−12.5%**",
+        "**1** **￥100**",
+        "**1** **（123）**",
+    ],
+)
 def test_numeric_table_rows_do_not_exhaust_outline_budget(tmp_path: Path, row: str) -> None:
     document = tmp_path / "annual.md"
     rows = f"{row}\n" * (MAX_OUTLINE_ENTRIES + 1)
@@ -418,7 +489,32 @@ def test_numeric_table_rows_do_not_exhaust_outline_budget(tmp_path: Path, row: s
     assert extract_outline(document) == [{"title": "1 Actual findings", "line": MAX_OUTLINE_ENTRIES + 2}]
 
 
-@pytest.mark.parametrize("row", ["**2024** **(2023)**", "**2024** **€100**", "**2024** **Revenue** **Growth** **¥100**"])
+@pytest.mark.parametrize("value", ["−12.5%", "￥100", "（123）"])
+def test_unicode_numeric_rows_preserve_following_atx_heading_and_single_row_preview(tmp_path: Path, value: str) -> None:
+    report = tmp_path / "report.md"
+    rows = [f"**{i + 1}** **{value}**" for i in range(MAX_OUTLINE_ENTRIES)]
+    report.write_text("\n".join(rows + ["# Findings"]), encoding="utf-8")
+
+    assert extract_outline_for_file(report) == ([{"title": "Findings", "line": MAX_OUTLINE_ENTRIES + 1}], [])
+
+    single = tmp_path / "single.md"
+    single_row = f"**1** **{value}**"
+    single.write_text(single_row, encoding="utf-8")
+
+    assert extract_outline_for_file(single) == ([], [single_row])
+
+
+@pytest.mark.parametrize(
+    "row",
+    [
+        "**2024** **(2023)**",
+        "**2024** **€100**",
+        "**2024** **Revenue** **Growth** **¥100**",
+        "**1** **−12.5%**",
+        "**1** **￥100**",
+        "**1** **（123）**",
+    ],
+)
 def test_numeric_only_document_uses_fallback_preview(tmp_path: Path, row: str) -> None:
     document = tmp_path / "annual.md"
     document.write_text(f"{row}\nRevenue 100 90\n", encoding="utf-8")
