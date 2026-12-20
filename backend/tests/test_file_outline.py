@@ -7,7 +7,12 @@ from pathlib import Path
 import pytest
 
 from deerflow.uploads.companions import register_companion
-from deerflow.utils.file_outline import MAX_OUTLINE_ENTRIES, extract_outline, extract_outline_for_file
+from deerflow.utils.file_outline import (
+    MAX_OUTLINE_ENTRIES,
+    _is_valid_split_bold_title_blocks,
+    extract_outline,
+    extract_outline_for_file,
+)
 
 # --- test_file_outline ---
 
@@ -461,6 +466,63 @@ def test_text_bearing_later_blocks_remain_headings(tmp_path: Path, blocks: str) 
 
     title = blocks.replace("**", "")
     assert extract_outline(document) == [{"title": f"3.2 {title}", "line": 1}]
+
+
+@pytest.mark.parametrize(
+    ("heading_line", "expected_title"),
+    [
+        ("**3.2** **Research** **&** **Development**", "3.2 Research & Development"),
+        ("**3.2** **売上** **・** **利益**", "3.2 売上 ・ 利益"),
+        ("**3.2** **Input** **/** **Output**", "3.2 Input / Output"),
+        ("**3.2** **Overview** **—** **Summary**", "3.2 Overview — Summary"),
+        ("**3.2** **Part A** **:** **Details**", "3.2 Part A : Details"),
+    ],
+)
+def test_split_bold_connector_between_text_blocks_preserves_heading(tmp_path: Path, heading_line: str, expected_title: str) -> None:
+    document = tmp_path / "report.md"
+    document.write_text(f"# Findings\n{heading_line}\n", encoding="utf-8")
+
+    assert extract_outline_for_file(document) == (
+        [{"title": "Findings", "line": 1}, {"title": expected_title, "line": 2}],
+        [],
+    )
+
+
+@pytest.mark.parametrize(
+    "row",
+    [
+        "**—** **—**",
+        "**1** **—** **—**",
+        "**1** **&** **&**",
+        "**1** **—** **Revenue**",
+        "**1** **&** **Development**",
+        "**1** **Revenue** **—**",
+        "**1** **Research** **&**",
+        "**1** **売上** **・**",
+        "**1** **Research** **Development** **—**",
+        "**1** **Revenue** **&** **2024**",
+        "**1** **2024** **&** **Revenue**",
+        "**1** **Metric** **−12.3%** **（1.0）**",
+        "**1** **Metric** **−12.3%** **Growth**",
+        "**1** **Metric** **$** **Growth**",
+        "**1** **Metric** ** ** **Growth**",
+    ],
+)
+def test_standalone_edge_punctuation_and_numeric_rows_remain_excluded(tmp_path: Path, row: str) -> None:
+    document = tmp_path / "annual.md"
+    document.write_text(f"# Findings\n{row}\n## Results\n", encoding="utf-8")
+
+    assert extract_outline_for_file(document) == (
+        [{"title": "Findings", "line": 1}, {"title": "Results", "line": 3}],
+        [],
+    )
+
+
+def test_split_bold_title_blocks_validator_handles_multiple_connectors() -> None:
+    assert _is_valid_split_bold_title_blocks(["A", "&", "B", "/", "C"]) is True
+    assert _is_valid_split_bold_title_blocks(["A", "&", "/", "C"]) is False
+    assert _is_valid_split_bold_title_blocks(["Metric", "−12.3%", "（1.0）"]) is False
+    assert _is_valid_split_bold_title_blocks(["—", "—"]) is False
 
 
 def test_split_bold_headings_keep_four_block_limit(tmp_path: Path) -> None:

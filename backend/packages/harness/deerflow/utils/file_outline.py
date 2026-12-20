@@ -32,9 +32,12 @@ _BOLD_HEADING_RE = re.compile(r"^\*\*((ITEM|PART|SECTION|SCHEDULE|EXHIBIT|APPEND
 #      the regex linear and avoid ReDoS on attacker-controlled content
 #   4. Every block after the section number must contain text beyond numbers,
 #      whitespace, punctuation, currency, or math/sign symbols (checked by
-#      _is_numeric_or_punctuation_block) — excludes financial table columns
+#      _is_numeric_or_punctuation_block), except that a punctuation-only
+#      connector span (such as "&", "・", or "/") is allowed when it sits
+#      between two text-bearing spans — excludes financial table columns
 #      including Unicode minus signs and fullwidth punctuation/currency while
-#      allowing titles such as **1** **概述** or accented words
+#      allowing titles such as **1** **概述**, **3.2** **Research** **&**
+#      **Development**, or accented words
 _SPLIT_BOLD_HEADING_RE = re.compile(r"^\*\*[\dA-Z][\d\.]*\*\*(?:\s+\*\*[^*]+\*\*){1,3}\s*$")
 _BOLD_BLOCK_RE = re.compile(r"\*\*([^*]+)\*\*")
 _NUMERIC_BLOCK_CATEGORIES = frozenset({"Nd", "No", "Sc", "Sm", "Cf"})
@@ -115,12 +118,44 @@ def _is_numeric_or_punctuation_block(block: str) -> bool:
     return True
 
 
+def _is_punctuation_only_block(block: str) -> bool:
+    """Return True if *block* contains at least one punctuation char and only punctuation or whitespace."""
+    has_punctuation = False
+    for ch in block:
+        if ch.isspace():
+            continue
+        if unicodedata.category(ch)[0] == "P":
+            has_punctuation = True
+            continue
+        return False
+    return has_punctuation
+
+
+def _is_valid_split_bold_title_blocks(title_blocks: list[str]) -> bool:
+    """Return True if *title_blocks* form a valid split-bold heading title.
+
+    Every block must be text-bearing (not numeric/punctuation-only), except that
+    a punctuation-only connector span (such as ``&``, ``・``, or ``/``) is
+    allowed when it sits directly between two text-bearing spans.
+    """
+    if not title_blocks:
+        return False
+    is_text = [not _is_numeric_or_punctuation_block(block) for block in title_blocks]
+    for index, block in enumerate(title_blocks):
+        if is_text[index]:
+            continue
+        if 0 < index < len(title_blocks) - 1 and _is_punctuation_only_block(block) and is_text[index - 1] and is_text[index + 1]:
+            continue
+        return False
+    return True
+
+
 def _extract_split_bold_title(stripped: str) -> str | None:
     """Return the combined heading title for a split-bold line, or None if excluded."""
     if not _SPLIT_BOLD_HEADING_RE.match(stripped):
         return None
     blocks = _BOLD_BLOCK_RE.findall(stripped)
-    if any(_is_numeric_or_punctuation_block(block) for block in blocks[1:]):
+    if not _is_valid_split_bold_title_blocks(blocks[1:]):
         return None
     return " ".join(blocks)
 
