@@ -21,7 +21,7 @@ from deerflow.config.subagents_config import (
     effective_total_subagents_per_run,
 )
 from deerflow.constants import DEFAULT_SKILLS_CONTAINER_PATH
-from deerflow.skills.describe import format_skills_readonly_guidance
+from deerflow.skills.describe import build_skill_evolution_section, format_skills_readonly_guidance
 from deerflow.skills.storage import get_or_new_skill_storage, get_or_new_user_skill_storage
 from deerflow.skills.types import Skill, SkillCategory
 from deerflow.subagents import get_available_subagent_names
@@ -417,31 +417,7 @@ async def refresh_user_skills_system_prompt_cache_async(user_id: str) -> None:
 
 
 def _build_skill_evolution_section(skill_evolution_enabled: bool) -> str:
-    if not skill_evolution_enabled:
-        return ""
-    return """
-## Skill Self-Evolution
-After completing a task, consider creating or updating a skill when:
-- The task required 5+ tool calls to resolve
-- You overcame non-obvious errors or pitfalls
-- The user corrected your approach and the corrected version worked
-- You discovered a non-trivial, recurring workflow
-If you used a skill and encountered issues not covered by it, patch it immediately.
-
-**CRITICAL: You MUST use the `skill_manage` tool for ALL skill operations.**
-- `skill_manage(action="create", name="my-skill", content="...")` — Create a new skill
-- `skill_manage(action="patch", name="my-skill", find="...", replace="...")` — Patch an existing skill
-- `skill_manage(action="edit", name="my-skill", content="...")` — Full edit of an existing skill
-- `skill_manage(action="write_file", name="my-skill", path="scripts/run.py", content="...")` — Add supporting files
-- `skill_manage(action="delete", name="my-skill")` — Delete a skill
-
-**⛔ NEVER write SKILL.md files to `/mnt/user-data/workspace` or `/mnt/user-data/outputs`.**
-Skills are NOT deliverables — they are persistent capabilities managed through `skill_manage`.
-The tool stores skills in the per-user skills directory automatically; you do NOT need to specify a path.
-
-Prefer patch over edit. Before creating a new skill or deleting a skill, confirm with the user first.
-Skip simple one-off tasks.
-"""
+    return build_skill_evolution_section(skill_evolution_enabled)
 
 
 def _build_available_subagents_description(available_names: list[str], bash_available: bool, *, app_config: AppConfig | None = None) -> str:
@@ -1008,13 +984,13 @@ def get_skills_prompt_section(
     if not skills and not disabled_skills and not skill_evolution_enabled:
         return ""
 
-    if available_skills is not None and not any(skill.name in available_skills for skill in skills):
+    if available_skills is not None and not any(skill.name in available_skills for skill in skills) and not skill_evolution_enabled:
         return ""
 
     skill_signature = tuple((skill.name, skill.description, skill.category, skill.get_container_file_path(container_base_path)) for skill in skills)
     disabled_skill_signature = tuple((skill.name, skill.description, skill.category, skill.get_container_file_path(container_base_path)) for skill in disabled_skills)
     available_key = tuple(sorted(available_skills)) if available_skills is not None else None
-    if not skill_signature and not disabled_skill_signature and available_key is not None:
+    if not skill_signature and not disabled_skill_signature and available_key is not None and not skill_evolution_enabled:
         return ""
     return _get_cached_skills_prompt_section(skill_signature, disabled_skill_signature, available_key, container_base_path, skill_evolution_section)
 

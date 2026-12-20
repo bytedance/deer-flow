@@ -1011,6 +1011,91 @@ class TestAgentConstruction:
         assert isinstance(messages[1], HumanMessage)
 
     @pytest.mark.anyio
+    async def test_build_initial_state_keeps_skill_evolution_rules_without_skills(
+        self,
+        classes,
+        base_config,
+        monkeypatch: pytest.MonkeyPatch,
+    ):
+        """The subagent inherits skill_manage, so its prompt must carry the
+        skill-evolution rules even when it currently has no skills."""
+        from langchain_core.messages import SystemMessage
+
+        mock_storage = SimpleNamespace(load_skills=lambda *, enabled_only: [])
+        monkeypatch.setattr(
+            sys.modules["deerflow.skills.storage"],
+            "get_or_new_user_skill_storage",
+            lambda user_id, *, app_config=None: mock_storage,
+        )
+
+        app_config = SimpleNamespace(
+            models=[SimpleNamespace(name="test-model")],
+            tool_search=SimpleNamespace(enabled=False),
+            authorization=SimpleNamespace(enabled=False),
+            skills=SimpleNamespace(deferred_discovery=False, container_path="/mnt/skills"),
+            skill_evolution=SimpleNamespace(enabled=True),
+        )
+        executor = classes["SubagentExecutor"](
+            config=base_config,
+            tools=[],
+            app_config=app_config,
+            thread_id="test-thread",
+        )
+
+        state, _final_tools, _deferred_setup = await executor._build_initial_state("Do the task")
+
+        system = state["messages"][0]
+        assert isinstance(system, SystemMessage)
+        assert "Skill Self-Evolution" in system.content
+        assert "Before creating a new skill or deleting a skill, confirm with the user first" in system.content
+
+    @pytest.mark.anyio
+    async def test_build_initial_state_keeps_skill_evolution_rules_in_deferred_mode(
+        self,
+        classes,
+        base_config,
+        monkeypatch: pytest.MonkeyPatch,
+        tmp_path,
+    ):
+        """The deferred skill index also has to carry the skill-evolution rules."""
+        from langchain_core.messages import SystemMessage
+
+        skill_dir = tmp_path / "my-skill"
+        skill_dir.mkdir()
+        skill_file = skill_dir / "SKILL.md"
+        skill_file.write_text("Skill instructions here", encoding="utf-8")
+
+        skill = SimpleNamespace(name="my-skill", description="A test skill", skill_file=skill_file, allowed_tools=None)
+        mock_storage = SimpleNamespace(load_skills=lambda *, enabled_only: [skill])
+        monkeypatch.setattr(
+            sys.modules["deerflow.skills.storage"],
+            "get_or_new_user_skill_storage",
+            lambda user_id, *, app_config=None: mock_storage,
+        )
+
+        app_config = SimpleNamespace(
+            models=[SimpleNamespace(name="test-model")],
+            tool_search=SimpleNamespace(enabled=False),
+            authorization=SimpleNamespace(enabled=False),
+            skills=SimpleNamespace(deferred_discovery=True, container_path="/mnt/skills"),
+            skill_evolution=SimpleNamespace(enabled=True),
+        )
+        executor = classes["SubagentExecutor"](
+            config=base_config,
+            tools=[],
+            app_config=app_config,
+            thread_id="test-thread",
+        )
+
+        state, _final_tools, _deferred_setup = await executor._build_initial_state("Do the task")
+
+        system = state["messages"][0]
+        assert isinstance(system, SystemMessage)
+        assert "my-skill" in system.content
+        assert "Skill Self-Evolution" in system.content
+        assert "Before creating a new skill or deleting a skill, confirm with the user first" in system.content
+
+    @pytest.mark.anyio
     async def test_prompt_overlay_surrounds_complete_system_message(self, classes):
         from langchain_core.messages import SystemMessage
 

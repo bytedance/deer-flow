@@ -1700,7 +1700,11 @@ class SubagentExecutor:
 
         resolved_app_config = self._get_resolved_app_config()
 
-        from deerflow.skills.describe import build_skill_search_setup, get_skill_index_prompt_section
+        from deerflow.skills.describe import (
+            build_skill_evolution_section,
+            build_skill_search_setup,
+            get_skill_index_prompt_section,
+        )
 
         skill_setup = build_skill_search_setup(
             skills,
@@ -1784,25 +1788,33 @@ class SubagentExecutor:
         criteria_block = render_acceptance_criteria_block(self.acceptance_criteria)
         if criteria_block:
             system_parts.append(build_acceptance_criteria_system_note(receipts_enabled=receipts_enabled))
-        if skills:
-            if skill_setup.skill_names:
-                skills_section = get_skill_index_prompt_section(
-                    skill_names=skill_setup.skill_names,
-                    container_base_path=resolved_app_config.skills.container_path,
-                )
-            else:
-                # Reuse the lead agent's metadata renderer in legacy discovery
-                # mode so both agent types describe the same skill catalog.
-                from deerflow.agents.lead_agent.prompt import get_skills_prompt_section
+        skill_evolution_section = build_skill_evolution_section(bool(getattr(getattr(resolved_app_config, "skill_evolution", None), "enabled", False)))
+        skills_section = ""
+        if skill_setup.skill_names:
+            skills_section = get_skill_index_prompt_section(
+                skill_names=skill_setup.skill_names,
+                container_base_path=resolved_app_config.skills.container_path,
+                skill_evolution_section=skill_evolution_section,
+            )
+        elif skills:
+            # Reuse the lead agent's metadata renderer in legacy discovery
+            # mode so both agent types describe the same skill catalog.
+            from deerflow.agents.lead_agent.prompt import get_skills_prompt_section
 
-                skills_section = await asyncio.to_thread(
-                    get_skills_prompt_section,
-                    self._available_skill_names,
-                    app_config=resolved_app_config,
-                    user_id=self.user_id or DEFAULT_USER_ID,
-                )
-            if skills_section:
-                system_parts.append(skills_section)
+            skills_section = await asyncio.to_thread(
+                get_skills_prompt_section,
+                self._available_skill_names,
+                app_config=resolved_app_config,
+                user_id=self.user_id or DEFAULT_USER_ID,
+            )
+        elif skill_evolution_section:
+            skills_section = get_skill_index_prompt_section(
+                skill_names=frozenset(),
+                container_base_path=resolved_app_config.skills.container_path,
+                skill_evolution_section=skill_evolution_section,
+            )
+        if skills_section:
+            system_parts.append(skills_section)
         # Name the deferred MCP tools in the prompt; their schemas stay withheld
         # until tool_search promotes them. Empty set -> "" -> appends nothing.
         deferred_section = get_deferred_tools_prompt_section(deferred_names=deferred_setup.deferred_names)
