@@ -351,7 +351,8 @@ The thread-scoped create, stream, and wait endpoints accept an optional
 `Idempotency-Key` header. Retrying with the same authenticated user, `thread_id`,
 and key reuses the existing run instead of executing the input again. With
 SQLite or PostgreSQL, a finished run can still be replayed after a Gateway
-restart while a later run is active on the same thread. The key is
+restart while a later run or an artifact archive is active on the same thread.
+Replaying a key does not interrupt or roll back that later work. The key is
 shared across `/runs`, `/runs/stream`, and `/runs/wait` for a given user and
 thread, so the same key string cannot back two different calls even across those
 endpoints. Reuse is bound to the original `input`, `assistant_id` and

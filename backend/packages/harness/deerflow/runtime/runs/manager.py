@@ -2660,34 +2660,34 @@ class RunManager:
                 #    store's partial unique index below).
                 local_inflight = [r for r in self._thread_records_locked(thread_id) if r.status in (RunStatus.pending, RunStatus.running) or r.finalizing or r.scheduled_goal_cleanup_pending]
 
-                if any(r.scheduled_goal_cleanup_pending for r in local_inflight):
-                    raise ConflictError(f"Thread {thread_id} has a scheduled goal awaiting finalization")
-
-                if multitask_strategy in ("interrupt", "rollback") and any(record.operation_kind != ThreadOperationKind.run for record in local_inflight):
-                    raise ConflictError(f"Thread {thread_id} has an active checkpoint write")
-
-                if multitask_strategy in ("interrupt", "rollback") and local_inflight:
-                    logger.info(
-                        "Preparing to cancel %d inflight run(s) on thread %s (strategy=%s)",
-                        len(local_inflight),
-                        thread_id,
-                        multitask_strategy,
-                    )
-
-            if multitask_strategy == "reject" and local_inflight:
-                # A completed key can outlive the local cache. Keep the thread
-                # gate, but release the registry lock for the read. Never try
-                # an insert here: the local worker may still be finalizing.
+            if local_inflight:
+                # Replay before rejecting or replacing any local operation, just
+                # as for a cache hit. Hold only the thread gate during the read.
                 lookup = getattr(self._store, "find_idempotent_run", None)
                 if idempotency_key is not None and execution_fence is None and callable(lookup):
                     row = await self._call_store_with_retry(
                         "find_idempotent_run",
                         run_id,
-                        lambda: lookup(idempotency_key, thread_id=thread_id, user_id=user_id),
+                        lambda: lookup(idempotency_key, user_id=user_id),
                     )
                     if row is not None:
                         return reuse_idempotent_run(row)
-                raise ConflictError(f"Thread {thread_id} already has an active run")
+
+                if any(r.scheduled_goal_cleanup_pending for r in local_inflight):
+                    raise ConflictError(f"Thread {thread_id} has a scheduled goal awaiting finalization")
+
+                if multitask_strategy == "reject":
+                    raise ConflictError(f"Thread {thread_id} already has an active run")
+
+                if any(r.operation_kind != ThreadOperationKind.run for r in local_inflight):
+                    raise ConflictError(f"Thread {thread_id} has an active checkpoint write")
+
+                logger.info(
+                    "Preparing to cancel %d inflight run(s) on thread %s (strategy=%s)",
+                    len(local_inflight),
+                    thread_id,
+                    multitask_strategy,
+                )
 
             # 2) Persist with only the same-thread admission gate held. The
             #    store is the source of truth for cross-process atomicity.

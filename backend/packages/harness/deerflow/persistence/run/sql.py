@@ -360,9 +360,9 @@ class RunRepository(RunStore):
                 return None
             return self._row_to_dict(row)
 
-    async def find_idempotent_run(self, idempotency_key: str, *, thread_id: str, user_id: str | None) -> dict[str, Any] | None:
+    async def find_idempotent_run(self, idempotency_key: str, *, user_id: str | None) -> dict[str, Any] | None:
         async with self._sf() as session:
-            row = await session.scalar(select(RunRow).where(RunRow.idempotency_key == idempotency_key, RunRow.thread_id == thread_id, RunRow.user_id == user_id))
+            row = await session.scalar(select(RunRow).where(RunRow.idempotency_key == idempotency_key, RunRow.user_id == user_id))
             return self._row_to_dict(row) if row is not None else None
 
     async def get_in_session(
