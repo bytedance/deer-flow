@@ -7,6 +7,7 @@ import logging
 import os
 import sys
 import threading
+import time
 import uuid
 from collections.abc import Awaitable, Callable, Coroutine, Mapping
 from concurrent.futures import Future
@@ -45,10 +46,12 @@ from deerflow.skills.types import Skill
 from deerflow.subagents.capacity import (
     SubagentCapacityError,
     SubagentExecutionCapacity,
+    configured_subagent_queue_timeout_seconds,
     get_subagent_execution_capacity,
 )
 from deerflow.subagents.config import SubagentConfig, resolve_subagent_model_name
 from deerflow.subagents.context_snapshot import SNAPSHOT_SYSTEM_NOTE, ParentContextSnapshot
+from deerflow.subagents.provider_failures import is_provider_outage
 from deerflow.subagents.report_contract import (
     build_acceptance_criteria_system_note,
     build_report_contract_section,
@@ -120,6 +123,15 @@ class SubagentStatus(Enum):
 
 
 @dataclass
+class _ExecutionTimeout:
+    seconds: float
+    status: SubagentStatus
+    error: str
+    admitted: asyncio.Event = field(default_factory=asyncio.Event)
+    deadline: float | None = None
+
+
+@dataclass
 class SubagentResult:
     """Result of a subagent execution.
 
@@ -141,6 +153,15 @@ class SubagentResult:
         completed_at: When execution completed.
         ai_messages: List of complete AI messages (as dicts) generated during execution.
         admission_failure: Whether capacity rejected/timed out before execution started.
+        provider_outage: Whether the attempt ended because the shared model
+            provider was unreachable after its retries (middleware reasons
+            ``busy`` / ``transient``). A durable batch gives such an attempt
+            back and waits instead of spending the item's remaining attempts on
+            a dead endpoint (#8972).
+        tool_executed: Whether a tool ran before the run ended. The batch's
+            outage requeue refunds an attempt only when this is false — once a
+            tool has had side effects, the attempt is charged so ``max_attempts``
+            still bounds how many times the tools can run.
         tool_receipts: The child's tool receipts harvested from its terminal
             message stream (RFC #4651 PR2). ``None`` when the run ended before
             streaming produced a state (e.g. pre-stream cancellation), when
@@ -180,10 +201,13 @@ class SubagentResult:
     token_usage_records: list[dict[str, int | str | None]] = field(default_factory=list)
     usage_reported: bool = False
     admission_failure: bool = False
+    provider_outage: bool = False
+    tool_executed: bool = False
     tool_receipts: list[dict[str, Any]] | None = field(default=None, kw_only=True)
     bash_executions: list[dict[str, Any]] | None = field(default=None, kw_only=True)
     knowledge_sources: list[dict[str, Any]] = field(default_factory=list, kw_only=True)
     _knowledge_messages: list[Any] = field(default_factory=list, init=False, repr=False)
+    _execution_timeout: _ExecutionTimeout | None = field(default=None, init=False, repr=False, compare=False)
     cancel_event: threading.Event = field(default_factory=threading.Event, repr=False)
     execution_done_event: threading.Event = field(default_factory=threading.Event, init=False, repr=False)
     _state_lock: threading.Lock = field(default_factory=threading.Lock, init=False, repr=False)
@@ -276,6 +300,8 @@ class SubagentResult:
         ai_messages: list[dict[str, Any]] | None = None,
         token_usage_records: list[dict[str, int | str | None]] | None = None,
         admission_failure: bool = False,
+        provider_outage: bool = False,
+        tool_executed: bool = False,
         tool_receipts: list[dict[str, Any]] | None = None,
     ) -> bool:
         """Set a terminal status exactly once.
@@ -291,6 +317,13 @@ class SubagentResult:
             if self.status.is_terminal:
                 return False
 
+            # Finalization can run past the deadline without yielding to the
+            # watcher. Decide before publishing a success or its payload.
+            timeout = self._execution_timeout
+            if status is SubagentStatus.COMPLETED and timeout is not None and timeout.deadline is not None and time.monotonic() >= timeout.deadline:
+                status, error = timeout.status, timeout.error
+                result, stop_reason = None, None
+
             if result is not None:
                 self.result = result
             if error is not None:
@@ -304,6 +337,8 @@ class SubagentResult:
             if tool_receipts is not None:
                 self.tool_receipts = [dict(receipt) for receipt in tool_receipts]
             self.admission_failure = admission_failure
+            self.provider_outage = provider_outage
+            self.tool_executed = tool_executed
             self.completed_at = completed_at or _utcnow()
             self.status = status
             return True
@@ -989,6 +1024,7 @@ class SubagentExecutor:
         input_gate: Any | None = None,
         agent_mcp_authority: Any | None = None,
         principal_resolver: Callable[[], Awaitable[Principal]] | None = None,
+        parent_sandbox_skills: tuple[str, ...] | None = None,
     ):
         """Initialize the executor.
 
@@ -1000,6 +1036,7 @@ class SubagentExecutor:
                 pattern).
             parent_model: The parent agent's model name for inheritance.
             sandbox_state: Sandbox state from parent agent.
+            parent_sandbox_skills: Restricted skill view prepared from the shared catalog by a live parent.
             thread_data: Thread data from parent agent.
             uploaded_files: Snapshot of files uploaded in the parent's current
                 run. Seeded into the child graph state so ``list_uploaded_files``
@@ -1065,6 +1102,9 @@ class SubagentExecutor:
         self.reasoning_effort = config.reasoning_effort
 
         self.sandbox_state = sandbox_state
+        self._parent_sandbox_skills = frozenset(parent_sandbox_skills) if parent_sandbox_skills is not None else None
+        # Set when the agent is built; see _create_agent.
+        self.shares_parent_sandbox_view: bool | None = None
         self.thread_data = thread_data
         self.uploaded_files = deepcopy(uploaded_files) if uploaded_files is not None else None
         self.context_snapshot = context_snapshot
@@ -1124,7 +1164,7 @@ class SubagentExecutor:
         # ``TokenBudgetMiddleware``, ``LoopDetectionMiddleware`` and
         # ``ModelLengthFinishReasonMiddleware``), captured in ``_create_agent``
         # so ``_aexecute`` can read each after the run and surface whichever
-        # cap fired (token_capped / loop_capped / model_length_capped) to the lead
+        # cap fired (token_capped / loop_capped / model_length_capped / ...) to the lead
         # (#3875 Phase 2). Collected as a list — every guard must be checked,
         # not just the first — because the v2 contract advertises more than one
         # cap reason.
@@ -1204,6 +1244,31 @@ class SubagentExecutor:
             attach_tracing=False,
         )
 
+        # Resolve the subagent model's fallback chain with the same principal and
+        # provider the tool authorization layer used. Building fallback models
+        # can read local credentials too, so keep it off the event loop. The
+        # import stays lazy so hosts that stub the models package for tests do
+        # not need this module just to build an agent.
+        model_fallbacks: tuple[object, ...] = ()
+        if model_config is not None and model_config.fallbacks:
+            from deerflow.models.fallbacks import resolve_model_fallbacks
+
+            model_fallbacks = await run_assembly(
+                resolve_model_fallbacks,
+                self.model_name,
+                app_config=app_config,
+                context=getattr(self, "_authz_context", None) or self._skill_authz_context(),
+                authorization_provider=getattr(self, "_authz_provider", None),
+                thinking_enabled=self.thinking_enabled,
+                reasoning_effort=self.reasoning_effort,
+            )
+            if model_fallbacks:
+                logger.info(
+                    "Subagent model '%s' has fallback chain: %s",
+                    self.model_name,
+                    ", ".join(fallback.name for fallback in model_fallbacks),
+                )
+
         from deerflow.agents.middlewares.tool_error_handling_middleware import build_subagent_runtime_middlewares
 
         # Reuse shared middleware composition with lead agent. ``agent_name``
@@ -1242,6 +1307,18 @@ class SubagentExecutor:
         skill_authorization = self._resolve_skill_authorization()
         if skill_authorization is not None:
             middleware_kwargs["skill_authorization"] = skill_authorization
+        if model_fallbacks:
+            middleware_kwargs["model_fallbacks"] = model_fallbacks
+        # Standalone executors have no parent view; durable batch workers pass
+        # the submitting lead's view while they hold a pin on its revision.
+        # A restricted view can share the parent sandbox only when both
+        # assembled policies select exactly the same skill files.
+        restricted = self.config.skills is not None or skill_authorization is not None
+        if restricted and self._available_skill_names != self._parent_sandbox_skills:
+            middleware_kwargs["isolate_skill_files"] = True
+        # Whether this agent reuses the parent sandbox only because its view
+        # matches the parent's; a durable batch worker keeps that view pinned.
+        self.shares_parent_sandbox_view = restricted and self._parent_sandbox_skills is not None and self._available_skill_names == self._parent_sandbox_skills
         if mcp_routing_middleware is not None:
             middleware_kwargs["mcp_routing_middleware"] = mcp_routing_middleware
         middlewares = build_subagent_runtime_middlewares(**middleware_kwargs)
@@ -1492,7 +1569,8 @@ class SubagentExecutor:
         reason — ``"token_capped"`` when the token-budget hard stop fired,
         ``"loop_capped"`` when loop detection forced a stop,
         ``"model_length_capped"`` when the provider cut the response at its
-        output limit, otherwise ``None``.
+        output limit, ``"model_stream_interrupted"`` when a streamed tool-call
+        reply ended unfinished, otherwise ``None``.
         Each guard's cap does not raise (the run still completes with a final
         answer), so this is how the executor learns a completion was actually
         capped. Typically at most one guard fires per run, but checking all of
@@ -1782,6 +1860,10 @@ class SubagentExecutor:
         from deerflow.subagents.checkpoints import SubagentCheckpointError, subagent_checkpoint_scope
 
         with ensure_trace_context(self.deerflow_trace_id):
+            # Read the handoff before the first await: the delegating wrapper
+            # clears the field as soon as it stops waiting, while this
+            # execution may still be running under supervision.
+            timeout = result._execution_timeout
             try:
                 capacity = self.execution_capacity or get_subagent_execution_capacity()
                 slot = capacity.slot(wait=False) if self.input_gate is not None and not self.input_gate.can_queue else capacity.slot()
@@ -1789,6 +1871,11 @@ class SubagentExecutor:
                     subagent_checkpoint_scope(execution_id=result.task_id, run_id=self.run_id, tool_call_id=result.external_task_id, agent_name=self.config.name),
                     slot,
                 ):
+                    if timeout is not None:
+                        # The deadline starts at slot grant and includes
+                        # principal revalidation and any time before the watcher wakes.
+                        timeout.deadline = time.monotonic() + timeout.seconds
+                        timeout.admitted.set()
                     if self._principal_resolver is not None:
                         # Durable work can wait behind ordinary subagents after
                         # its worker-side check. Revalidate before marking it
@@ -1826,6 +1913,12 @@ class SubagentExecutor:
                 )
                 return result
             finally:
+                # Cover every path that never reached admission (capacity
+                # rejection, terminal short-circuit, cancellation): the
+                # delegating wrapper must not wait for an event that will
+                # never fire.
+                if timeout is not None:
+                    timeout.admitted.set()
                 if self.input_gate is not None:
                     self.input_gate.close()
                 result.execution_done_event.set()
@@ -2085,7 +2178,8 @@ class SubagentExecutor:
                         cancelled_during_stream = True
                         break
 
-                    result.update_token_usage_records(collector.snapshot_records())
+                    # The parent journal accepts each call ID only once.
+                    result.update_token_usage_records(collector.snapshot_records(include_pending=False))
 
                     # Capture every step message (assistant turns AND tool outputs)
                     # appended since the last chunk. A single super-step can append
@@ -2153,6 +2247,8 @@ class SubagentExecutor:
                 result.try_set_terminal(
                     SubagentStatus.FAILED,
                     error=llm_error,
+                    provider_outage=is_provider_outage(final_state),
+                    tool_executed=collector.tool_executed(),
                     token_usage_records=token_usage_records,
                     tool_receipts=terminal_receipts(),
                 )
@@ -2212,6 +2308,7 @@ class SubagentExecutor:
             logger.warning(f"[trace={self.trace_id}] Subagent {self.config.name} reached max_turns={max_turns} (GraphRecursionError); recovering partial result")
             records = collector.snapshot_records() if collector is not None else None
             stop_reason = self._consume_guard_stop_reason() or "turn_capped"
+            tool_executed = collector.tool_executed() if collector is not None else False
 
             # A handled LLM provider failure (#4042) carries non-empty
             # user-facing text on its terminal ``AIMessage`` just like genuine
@@ -2225,6 +2322,8 @@ class SubagentExecutor:
                     SubagentStatus.FAILED,
                     error=llm_error,
                     stop_reason=stop_reason,
+                    provider_outage=is_provider_outage(final_state),
+                    tool_executed=tool_executed,
                     token_usage_records=records,
                     tool_receipts=terminal_receipts(),
                 )
@@ -2328,6 +2427,80 @@ class SubagentExecutor:
 
         return result
 
+    async def _await_admitted_execution(
+        self,
+        execution_task: asyncio.Task[SubagentResult],
+        result: SubagentResult,
+        timeout: _ExecutionTimeout,
+        *,
+        execution_id: str,
+    ) -> tuple[SubagentResult, bool]:
+        """Wait for admission, then apply the execution timeout.
+
+        The capacity controller already bounds queue wait with
+        ``queue_timeout_seconds``; the execution clock must start only once a
+        slot is granted. That start is recorded on the result at admission, not
+        when this watcher is scheduled: synchronous work between the two still
+        consumes the execution budget. Completion is accepted in place of
+        admission so executions supplied by wrappers that never signal
+        admission still return normally.
+
+        Returns the outcome and whether a timed-out execution was detached to
+        the background supervisor for teardown.
+        """
+        admission_waiter = asyncio.create_task(timeout.admitted.wait())
+        try:
+            done, _ = await asyncio.wait(
+                {execution_task, admission_waiter},
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+            if execution_task in done:
+                return execution_task.result(), False
+        finally:
+            if not admission_waiter.done():
+                try:
+                    admission_waiter.cancel()
+                except RuntimeError:
+                    # The isolated loop can close while a detached sync
+                    # wrapper is still being reclaimed; there is no loop left
+                    # to schedule the waiter's cancellation on.
+                    pass
+
+        remaining = timeout.seconds if timeout.deadline is None else timeout.deadline - time.monotonic()
+        if remaining > 0:
+            await asyncio.wait({execution_task}, timeout=remaining)
+
+        if execution_task.done():
+            return execution_task.result(), False
+
+        # Publish the configured hard timeout without waiting for
+        # cancellation-resistant stream cleanup. The detached execution still
+        # owns its capacity slot and sandbox lease until its supervisor
+        # observes full teardown.
+        result.try_set_terminal(
+            timeout.status,
+            error=timeout.error,
+            tool_receipts=result.snapshot_tool_receipts(),
+        )
+        result.cancel_event.set()
+        execution_task.cancel()
+        _supervise_background_execution(execution_id, result, execution_task)
+        return result, True
+
+    def _sync_timeout_backstop_seconds(self) -> int:
+        """Outer bound on the synchronous wait for the isolated loop.
+
+        The admission-aware wrapper owns the execution timeout; this bound
+        exists only for a loop that never settles, so it allows the queue stage
+        and the execution stage plus the same cleanup margin as the poller.
+        The injected capacity's queue bound wins over the process-wide
+        snapshot because it is the controller this executor waits on.
+        """
+        queue_timeout_seconds = getattr(self.execution_capacity, "queue_timeout_seconds", None)
+        if queue_timeout_seconds is None:
+            queue_timeout_seconds = configured_subagent_queue_timeout_seconds()
+        return queue_timeout_seconds + self.config.timeout_seconds + 60
+
     def _execute_in_isolated_loop(self, task: str, result_holder: SubagentResult | None = None) -> SubagentResult:
         """Execute the subagent on the persistent isolated event loop.
 
@@ -2341,12 +2514,40 @@ class SubagentExecutor:
             result_holder = SubagentResult(task_id=str(uuid.uuid4())[:8], trace_id=self.trace_id, status=SubagentStatus.PENDING)
         future: Future[SubagentResult] | None = None
         parent_context = _copy_isolated_subagent_context()
-        try:
-            future = _submit_to_isolated_loop_in_context(
-                parent_context,
-                lambda: self._aexecute(task, result_holder),
+        timeout = _ExecutionTimeout(self.config.timeout_seconds, SubagentStatus.FAILED, "")
+        result_holder._execution_timeout = timeout
+
+        async def run_with_admission_timeout() -> SubagentResult:
+            execution_task = asyncio.create_task(
+                self._aexecute(task, result_holder),
+                name=f"subagent-{self.config.name}-sync-execution",
             )
-            return future.result(timeout=self.config.timeout_seconds)
+            try:
+                outcome, _ = await self._await_admitted_execution(
+                    execution_task,
+                    result_holder,
+                    timeout,
+                    execution_id=result_holder.task_id,
+                )
+                return outcome
+            except asyncio.CancelledError:
+                if not execution_task.done():
+                    execution_task.cancel()
+                try:
+                    await execution_task
+                except (asyncio.CancelledError, Exception):
+                    pass
+                raise
+            finally:
+                result_holder._execution_timeout = None
+
+        try:
+            future = _submit_to_isolated_loop_in_context(parent_context, run_with_admission_timeout)
+            # Backstop only: the admission-aware wrapper owns the execution
+            # timeout. Reaching this bound means the isolated loop itself is
+            # stuck, so allow both stages plus the same cleanup margin as the
+            # poller before giving up on the synchronous call.
+            return future.result(timeout=self._sync_timeout_backstop_seconds())
         except FuturesTimeoutError as exc:
             # Publish the synchronous API's failure before cancellation can
             # reach task-stop observers or win the terminal-state race.
@@ -2367,6 +2568,11 @@ class SubagentExecutor:
                     exc_info=True,
                 )
             raise
+        finally:
+            # Also covers a wrapper that never started (submit failure or a
+            # synchronous raise before its own cleanup), so a reused holder
+            # cannot inherit a stale, already-set admission signal or clock.
+            result_holder._execution_timeout = None
 
     def execute(self, task: str, result_holder: SubagentResult | None = None) -> SubagentResult:
         """Execute a task synchronously (wrapper around async execution).
@@ -2463,46 +2669,39 @@ class SubagentExecutor:
                 )
                 _mark_background_execution_done(execution_id, result)
                 return result
-            execution_task = asyncio.create_task(
-                self._aexecute(task, result),
-                name=f"subagent-{self.config.name}-execution",
+            timeout = _ExecutionTimeout(
+                self.config.timeout_seconds,
+                SubagentStatus.TIMED_OUT,
+                f"Execution timed out after {self.config.timeout_seconds} seconds",
             )
+            result._execution_timeout = timeout
+            execution_task = None
+            execution_detached = False
             try:
-                done, _ = await asyncio.wait(
-                    {execution_task},
-                    timeout=self.config.timeout_seconds,
+                execution_task = asyncio.create_task(
+                    self._aexecute(task, result),
+                    name=f"subagent-{self.config.name}-execution",
                 )
-                if execution_task in done:
-                    return execution_task.result()
-
-                # Publish the configured hard timeout without waiting for
-                # cancellation-resistant stream cleanup. The detached execution
-                # still owns its capacity slot and sandbox lease until its
-                # supervisor observes full teardown.
-                result.cancel_event.set()
-                result.try_set_terminal(
-                    SubagentStatus.TIMED_OUT,
-                    error=f"Execution timed out after {self.config.timeout_seconds} seconds",
-                    tool_receipts=result.snapshot_tool_receipts(),
-                )
-                execution_task.cancel()
-                _supervise_background_execution(
-                    execution_id,
-                    result,
+                outcome, supervised = await self._await_admitted_execution(
                     execution_task,
+                    result,
+                    timeout,
+                    execution_id=execution_id,
                 )
-                execution_task = None
-                return result
+                if supervised:
+                    execution_detached = True
+                return outcome
             except asyncio.CancelledError:
                 result.cancel_event.set()
-                if not execution_task.done():
-                    execution_task.cancel()
-                try:
-                    await execution_task
-                except (asyncio.CancelledError, Exception):
-                    # The child can fail before cancellation reaches it. Keep
-                    # its terminal write, or publish cancellation below.
-                    pass
+                if execution_task is not None:
+                    if not execution_task.done():
+                        execution_task.cancel()
+                    try:
+                        await execution_task
+                    except (asyncio.CancelledError, Exception):
+                        # The child can fail before cancellation reaches it. Keep
+                        # its terminal write, or publish cancellation below.
+                        pass
                 result.try_set_terminal(
                     SubagentStatus.CANCELLED,
                     error="Cancelled by user",
@@ -2511,18 +2710,19 @@ class SubagentExecutor:
                 return result
             except Exception as exc:
                 logger.exception("[trace=%s] Subagent %s async execution failed", self.trace_id, self.config.name)
-                if not execution_task.done():
+                if execution_task is not None and not execution_task.done():
                     execution_task.cancel()
                     _supervise_background_execution(
                         execution_id,
                         result,
                         execution_task,
                     )
-                    execution_task = None
+                    execution_detached = True
                 result.try_set_terminal(SubagentStatus.FAILED, error=str(exc))
                 return result
             finally:
-                if execution_task is not None:
+                result._execution_timeout = None
+                if not execution_detached:
                     _mark_background_execution_done(execution_id, result)
 
         try:

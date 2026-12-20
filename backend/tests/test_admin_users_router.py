@@ -478,7 +478,7 @@ def test_browser_ws_authenticator_rejects_suspended_session():
         from types import SimpleNamespace as NS
 
         import app.gateway.deps as deps_module
-        from app.gateway.routers.browser import _authenticate_ws
+        from app.gateway.stream_auth import _authenticate_ws
 
         # Same cache hygiene as the authenticate test above: restore the
         # module-level caches so this test's closed engine does not leak.
@@ -490,9 +490,11 @@ def test_browser_ws_authenticator_rejects_suspended_session():
         async def _run():
             user = await repo.create_user(User(email="ws@example.com", system_role="user"))
             token = create_access_token(str(user.id), token_version=user.token_version)
-            await repo.set_disabled(str(user.id), True)
-
             websocket = NS(cookies={"access_token": token}, headers={})
+            authenticated = await _authenticate_ws(websocket)
+            assert authenticated is not None and authenticated.id == user.id
+
+            await repo.set_disabled(str(user.id), True)
             assert await _authenticate_ws(websocket) is None
 
         try:

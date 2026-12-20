@@ -175,7 +175,7 @@ async def runtime(tmp_path, monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_two_root_completions_keep_legacy_outputs_and_one_terminal(runtime):
+async def test_two_root_completions_publish_one_authoritative_end_with_latest_output(runtime):
     """Catches graph completion being substituted for the final Run result."""
     run = await runtime.start(agent=RootAgent(completions=2))
     await settled(run.task)
@@ -184,14 +184,14 @@ async def test_two_root_completions_keep_legacy_outputs_and_one_terminal(runtime
     assert row["status"] == "success"
     assert run.manager._has_final_terminal_ack(run.record)
     assert len([event for event in events if event["event_type"] == "run.start"]) == 2
-    legacy = [event for event in events if event["event_type"] == "run.end"]
-    assert [event["content"] for event in legacy] == [{"invocation": 0}, {"invocation": 1}]
-    assert all(event["category"] == "outputs" and event["metadata"]["status"] == "success" for event in legacy)
+    ends = [event for event in events if event["event_type"] == "run.end"]
+    assert [event["content"] for event in ends] == [{"invocation": 1}]
+    assert ends[0]["category"] == "outputs" and ends[0]["metadata"]["status"] == "success"
     confirmed_terminal(await terminal_events(runtime, run.record), run.record, "success")
 
 
 @pytest.mark.asyncio
-async def test_graph_success_before_failed_artifact_delivery_has_error_terminal(runtime, monkeypatch):
+async def test_graph_success_waits_for_delivery_verdict_before_terminal(runtime, monkeypatch):
     """Catches terminal success published before real output verification."""
     entered, release = asyncio.Event(), asyncio.Event()
     original = worker_module._produced_output_paths
@@ -216,20 +216,24 @@ async def test_graph_success_before_failed_artifact_delivery_has_error_terminal(
     run = await runtime.start(agent=RootAgent(after_graph=produce), before_start=prepare)
     try:
         await asyncio.wait_for(entered.wait(), timeout=5)
-        legacy = await runtime.events.list_events(run.record.thread_id, run.record.run_id, event_types=["run.end"])
-        assert len(legacy) == 1 and legacy[0]["metadata"]["status"] == "success"
+        # Delivery verification runs before the terminal commit, so the
+        # authoritative run.end cannot exist while the RunRow is still running.
+        assert not await runtime.events.list_events(run.record.thread_id, run.record.run_id, event_types=["run.end"])
         assert (await runtime.runs.get(run.record.run_id, user_id=run.record.user_id))["status"] == "running"
         assert not await terminal_events(runtime, run.record)
     finally:
         release.set()
         await settled(run.task)
     row = await runtime.runs.get(run.record.run_id, user_id=run.record.user_id)
-    assert row["status"] == "error"
-    assert row["error"] == "Artifact delivery incomplete: no produced output artifact was presented"
+    assert row["status"] == "success"
+    assert row["error"] is None
+    ends = await runtime.events.list_events(run.record.thread_id, run.record.run_id, event_types=["run.end"])
+    assert len(ends) == 1 and ends[0]["metadata"]["status"] == "success"
     delivery = await runtime.events.list_events(run.record.thread_id, run.record.run_id, event_types=["run.delivery"])
     assert delivery[0]["content"]["produced_paths"] == ["/mnt/user-data/outputs/report.md"]
     assert delivery[0]["content"]["satisfied"] is False
-    confirmed_terminal(await terminal_events(runtime, run.record), run.record, "error")
+    assert delivery[0]["content"]["enforcement"] == "advisory"
+    confirmed_terminal(await terminal_events(runtime, run.record), run.record, "success")
 
 
 @pytest.mark.asyncio

@@ -89,6 +89,36 @@ class LoopDetectionConfig(BaseModel):
         ge=1,
         description="Minimum number of consecutive tool-requesting model responses in a repeating cycle before forcing a stop. None disables the cycle hard stop; the layer only warns.",
     )
+    stagnation_detection_enabled: bool = Field(
+        default=True,
+        description="Whether to enable period-k ping-pong cycle and argument-jitter stagnation detection",
+    )
+    pingpong_warn_cycles: int = Field(
+        default=2,
+        ge=2,
+        description="Number of consecutive identical period-k (k=2,3) stagnant cycles before warning",
+    )
+    pingpong_hard_cycles: int = Field(
+        default=3,
+        ge=2,
+        description="Number of consecutive identical period-k (k=2,3) stagnant cycles before hard-stopping",
+    )
+    jitter_warn_threshold: int = Field(
+        default=3,
+        ge=2,
+        description="Number of near-duplicate stagnant tool calls before injecting a structured recovery warning",
+    )
+    jitter_hard_limit: int = Field(
+        default=5,
+        ge=2,
+        description="Number of near-duplicate stagnant tool calls before forcing a stop",
+    )
+    jitter_similarity_threshold: float = Field(
+        default=0.55,
+        gt=0.0,
+        le=1.0,
+        description="Minimum normalized token Jaccard similarity to classify two calls as argument jitter",
+    )
 
     @field_validator(
         "warn_threshold",
@@ -101,6 +131,10 @@ class LoopDetectionConfig(BaseModel):
         "cycle_max_len",
         "cycle_warn_calls",
         "cycle_hard_calls",
+        "pingpong_warn_cycles",
+        "pingpong_hard_cycles",
+        "jitter_warn_threshold",
+        "jitter_hard_limit",
         mode="before",
     )
     @classmethod
@@ -118,4 +152,8 @@ class LoopDetectionConfig(BaseModel):
             raise ValueError("cycle_max_len must be greater than or equal to cycle_min_len")
         if self.cycle_hard_calls is not None and self.cycle_hard_calls < self.cycle_warn_calls:
             raise ValueError("cycle_hard_calls must be greater than or equal to cycle_warn_calls")
+        if self.pingpong_hard_cycles < self.pingpong_warn_cycles:
+            raise ValueError("pingpong_hard_cycles must be greater than or equal to pingpong_warn_cycles")
+        if self.jitter_hard_limit < self.jitter_warn_threshold:
+            raise ValueError("jitter_hard_limit must be greater than or equal to jitter_warn_threshold")
         return self

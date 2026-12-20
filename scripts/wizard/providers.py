@@ -32,6 +32,9 @@ class LLMProvider:
     # For generic OpenAI-compatible gateways the wizard cannot infer whether the
     # user-supplied model supports thinking/reasoning, so prompt for it explicitly.
     ask_thinking_support: bool = False
+    # Optional host environment variables forwarded into sandbox.environment so
+    # multimodal skills (e.g. Seedream image & Seedance video) work with one key.
+    sandbox_env_vars: tuple[str, ...] = ()
 
     def extra_config_for(self, model_name: str) -> dict:
         """Return extra_config for a selected model, applying per-model overrides.
@@ -119,6 +122,40 @@ def with_thinking_support(provider: LLMProvider, supports_thinking: bool) -> LLM
 
 
 LLM_PROVIDERS: list[LLMProvider] = [
+    LLMProvider(
+        name="byteplus_agentplan",
+        display_name="BytePlus Agent Plan",
+        description="One key for LLM, Seedream images/slides & Seedance 2.5 video (Personal & Team)",
+        use="deerflow.models.patched_deepseek:PatchedChatDeepSeek",
+        models=[
+            "dola-seed-2.1-turbo",
+            "deepseek-v4-pro",
+            "deepseek-v4.1-flash",
+            "deepseek-v4.1-flash-economy",
+            "seed-2.0-lite",
+            "seed-2.0-mini",
+        ],
+        default_model="dola-seed-2.1-turbo",
+        env_var="BYTEPLUS_AGENTPLAN_API_KEY",
+        package="langchain-deepseek",
+        extra_config={
+            "api_base": "https://ark.ap-southeast.bytepluses.com/api/plan/v3",
+            "timeout": 600.0,
+            "max_retries": 2,
+            "supports_vision": True,
+            "supports_reasoning_effort": True,
+            **OPENAI_COMPAT_THINKING_CONFIG,
+        },
+        model_vision_overrides={
+            "dola-seed-2.1-turbo": True,
+            "deepseek-v4.1-flash": True,
+            "seed-2.0-lite": True,
+            "seed-2.0-mini": True,
+            "deepseek-v4-pro": False,
+            "deepseek-v4.1-flash-economy": False,
+        },
+        sandbox_env_vars=("BYTEPLUS_AGENTPLAN_API_KEY",),
+    ),
     LLMProvider(
         name="volcengine",
         display_name="Volcengine Doubao",
@@ -262,14 +299,16 @@ LLM_PROVIDERS: list[LLMProvider] = [
         name="anthropic",
         display_name="Anthropic",
         description="Claude Sonnet 5.5 with thinking",
-        use="langchain_anthropic:ChatAnthropic",
-        models=["claude-sonnet-5-5", "claude-opus-4-5", "claude-sonnet-4-5"],
+        use="deerflow.models.claude_provider:ClaudeChatModel",
+        models=["claude-sonnet-5-5", "claude-opus-4-5"],
         default_model="claude-sonnet-5-5",
         env_var="ANTHROPIC_API_KEY",
         package="langchain-anthropic",
         extra_config={
             "default_request_timeout": 600.0,
             "max_retries": 2,
+            # The SDK already retries; keep the adapter from multiplying the attempts.
+            "retry_max_attempts": 1,
             "max_tokens": 16000,
             "supports_vision": True,
             **ANTHROPIC_THINKING_CONFIG,
@@ -297,13 +336,13 @@ LLM_PROVIDERS: list[LLMProvider] = [
     LLMProvider(
         name="google",
         display_name="Google Gemini",
-        description="Native Gemini SDK, no thinking support",
+        description="Native Gemini SDK",
         use="langchain_google_genai:ChatGoogleGenerativeAI",
-        models=["gemini-2.5-pro", "gemini-2.0-flash"],
-        default_model="gemini-2.5-pro",
+        models=["gemini-3.8-flash"],
+        default_model="gemini-3.8-flash",
         env_var="GEMINI_API_KEY",
         package="langchain-google-genai",
-        api_key_field="gemini_api_key",
+        model_prompt="Gemini model ID",
         extra_config={
             "timeout": 600.0,
             "max_retries": 2,
@@ -426,8 +465,8 @@ LLM_PROVIDERS: list[LLMProvider] = [
         name="minimax",
         display_name="MiniMax",
         description="International OpenAI-compatible endpoint",
-        use="langchain_openai:ChatOpenAI",
-        models=["MiniMax-M3", "MiniMax-M2.7", "MiniMax-M2.7-highspeed"],
+        use="deerflow.models.patched_minimax:PatchedChatMiniMax",
+        models=["MiniMax-M4", "MiniMax-M3", "MiniMax-M3.1-Flash", "MiniMax-M2.7", "MiniMax-M2.7-highspeed"],
         default_model="MiniMax-M3",
         env_var="MINIMAX_API_KEY",
         package="langchain-openai",
@@ -449,8 +488,8 @@ LLM_PROVIDERS: list[LLMProvider] = [
         name="minimax_cn",
         display_name="MiniMax CN",
         description="China OpenAI-compatible endpoint",
-        use="langchain_openai:ChatOpenAI",
-        models=["MiniMax-M3", "MiniMax-M2.7", "MiniMax-M2.7-highspeed"],
+        use="deerflow.models.patched_minimax:PatchedChatMiniMax",
+        models=["MiniMax-M4", "MiniMax-M3", "MiniMax-M3.1-Flash", "MiniMax-M2.7", "MiniMax-M2.7-highspeed"],
         default_model="MiniMax-M3",
         env_var="MINIMAX_API_KEY",
         package="langchain-openai",
@@ -520,6 +559,27 @@ LLM_PROVIDERS: list[LLMProvider] = [
         },
     ),
     LLMProvider(
+        name="nvidia",
+        display_name="NVIDIA NIM",
+        description="OpenAI-compatible NVIDIA-hosted and self-hosted NIM endpoints",
+        use="langchain_openai:ChatOpenAI",
+        models=["nvidia/nemotron-3.5-super-vl-120b-a12b"],
+        default_model="nvidia/nemotron-3.5-super-vl-120b-a12b",
+        env_var="NVIDIA_API_KEY",
+        package="langchain-openai",
+        extra_config={
+            "base_url": "https://integrate.api.nvidia.com/v1",
+            "request_timeout": 600.0,
+            "max_retries": 2,
+            "max_tokens": 8192,
+            "temperature": 0.7,
+            "supports_vision": False,
+        },
+        model_vision_overrides={"nvidia/nemotron-3.5-super-vl-120b-a12b": True},
+        base_url_prompt="NVIDIA NIM base URL",
+        model_prompt="Exact model ID served by your NIM endpoint",
+    ),
+    LLMProvider(
         name="api_route",
         display_name="API Route",
         description="OpenAI-compatible gateway (models depend on your API key)",
@@ -535,6 +595,23 @@ LLM_PROVIDERS: list[LLMProvider] = [
             "max_tokens": 8192,
             "temperature": 0.7,
         },
+    ),
+    LLMProvider(
+        name="rapid_mlx",
+        display_name="Rapid-MLX (local)",
+        description="OpenAI-compatible local inference on Apple Silicon",
+        use="langchain_openai:ChatOpenAI",
+        models=["qwen3.5-4b-4bit"],
+        default_model="qwen3.5-4b-4bit",
+        env_var=None,
+        package="langchain-openai",
+        extra_config={
+            "base_url": "http://127.0.0.1:8000/v1",
+            "api_key": "not-required",
+        },
+        base_url_prompt="Rapid-MLX base URL",
+        model_prompt="Exact model ID from GET /v1/models",
+        auth_hint="Rapid-MLX requires no API key. A non-secret placeholder is used by the OpenAI client.",
     ),
     LLMProvider(
         name="vllm",

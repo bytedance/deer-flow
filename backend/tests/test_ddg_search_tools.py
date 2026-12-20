@@ -326,3 +326,168 @@ def test_search_text_treats_only_the_exact_sdk_sentinel_as_empty(monkeypatch) ->
 
     with pytest.raises(tools.DDGSearchError, match="429"):
         tools._search_text("latest news")
+
+
+def _run_web_search_with_filters(
+    monkeypatch,
+    extra: dict | None,
+    rows: list[dict],
+    query: str = "news",
+    error: Exception | None = None,
+) -> tuple[dict, MagicMock]:
+    config = SimpleNamespace(model_extra=extra) if extra is not None else None
+    app_config = SimpleNamespace(get_tool_config=MagicMock(return_value=config))
+    search = MagicMock(side_effect=error) if error is not None else MagicMock(return_value=rows)
+    monkeypatch.setattr(tools, "get_app_config", lambda: app_config)
+    monkeypatch.setattr(tools, "_search_text", search)
+
+    result = json.loads(tools.web_search_tool.invoke({"query": query}))
+
+    app_config.get_tool_config.assert_called_once_with("web_search")
+    return result, search
+
+
+@pytest.mark.parametrize("extra", [None, {}, {"include_domains": [], "exclude_domains": []}])
+def test_empty_domain_filters_preserve_request_and_envelope(monkeypatch, extra) -> None:
+    rows = [
+        {"title": "First", "href": "https://example.com/a", "body": "one"},
+        {"title": "Second", "link": "https://other.com/b", "snippet": "two"},
+    ]
+    result, search = _run_web_search_with_filters(monkeypatch, extra, rows)
+
+    assert result == {
+        "query": "news",
+        "total_results": 2,
+        "results": [
+            {"title": "First", "url": "https://example.com/a", "content": "one"},
+            {"title": "Second", "url": "https://other.com/b", "content": "two"},
+        ],
+    }
+    search.assert_called_once_with(query="news", max_results=5, region="wt-wt", safesearch="moderate", backend="auto", time_range=None)
+
+
+@pytest.mark.parametrize("extra", [None, {}, {"include_domains": [], "exclude_domains": []}])
+def test_empty_upstream_without_filters_keeps_no_results_error(monkeypatch, extra) -> None:
+    result, _ = _run_web_search_with_filters(monkeypatch, extra, [])
+    assert result == {"error": "No results found", "query": "news"}
+
+
+@pytest.mark.parametrize("rows", [[], [{"title": "Outside", "href": "https://outside.com"}]])
+def test_empty_upstream_or_fully_filtered_results_return_success(monkeypatch, rows) -> None:
+    result, _ = _run_web_search_with_filters(monkeypatch, {"include_domains": ["example.com"]}, rows)
+    assert result == {"query": "news", "total_results": 0, "results": []}
+
+
+def test_domain_filters_are_stable_and_exclude_takes_precedence(monkeypatch) -> None:
+    rows = [
+        {"title": "Python", "href": "https://docs.python.org/3/", "body": "docs"},
+        {"title": "MDN", "href": "https://developer.mozilla.org/en-US/", "body": "mdn"},
+        {"title": "Allowed", "href": "https://sub.example.com/a", "body": "allowed"},
+        {"title": "Excluded", "href": "https://bad.example.com/a", "body": "excluded"},
+        {"title": "Suffix", "href": "https://notexample.com", "body": "suffix"},
+        {"title": "IDNA", "href": "https://xn--bcher-kva.de/a", "body": "idna"},
+        {"title": "IDNA2008", "href": "https://xn--strae-oqa.example/a", "body": "idna2008"},
+    ]
+    extra = {
+        "include_domains": ["docs.python.org", "developer.mozilla.org", "example.com", "bücher.de", "straße.example"],
+        "exclude_domains": ["bad.example.com"],
+    }
+    result, search = _run_web_search_with_filters(monkeypatch, extra, rows)
+
+    assert [row["title"] for row in result["results"]] == ["Python", "MDN", "Allowed", "IDNA", "IDNA2008"]
+    assert result["results"][0] == {"title": "Python", "url": "https://docs.python.org/3/", "content": "docs"}
+    assert result["total_results"] == 5
+    search.assert_called_once()
+
+
+@pytest.mark.parametrize(
+    ("domain", "result_url"),
+    [
+        ("ΤΕΛΟΣ-2026.example", "https://xn---2026-09d6b6azbg.example/a"),
+        ("xn---2026-09d6b6azbg.example", "https://ΤΕΛΟΣ-2026.example/a"),
+        ("ab--docs.example.com", "https://ab--docs.example.com/a"),
+    ],
+)
+def test_domain_filters_preserve_uts46_casing_and_ascii_compatibility(monkeypatch, domain: str, result_url: str) -> None:
+    rows = [{"title": "Match", "href": result_url}]
+    result, search = _run_web_search_with_filters(monkeypatch, {"include_domains": [domain]}, rows)
+
+    assert result == {"query": "news", "total_results": 1, "results": [{"title": "Match", "url": result_url, "content": ""}]}
+    search.assert_called_once()
+
+
+def test_filtering_does_not_add_a_local_max_results_slice(monkeypatch) -> None:
+    rows = [{"title": f"Result {index}", "href": f"https://sub{index}.example.com"} for index in range(3)]
+    result, search = _run_web_search_with_filters(monkeypatch, {"include_domains": ["example.com"], "max_results": 1}, rows)
+
+    assert result["total_results"] == 3
+    assert [row["title"] for row in result["results"]] == ["Result 0", "Result 1", "Result 2"]
+    search.assert_called_once_with(query="news", max_results=1, region="wt-wt", safesearch="moderate", backend="auto", time_range=None)
+
+
+def test_malformed_url_behavior_changes_only_when_filtering(monkeypatch) -> None:
+    rows = [{"title": "Malformed", "href": "not a URL"}]
+    unfiltered, _ = _run_web_search_with_filters(monkeypatch, {}, rows)
+    filtered, _ = _run_web_search_with_filters(monkeypatch, {"exclude_domains": ["blocked.com"]}, rows)
+
+    assert unfiltered["total_results"] == 1
+    assert unfiltered["results"][0]["url"] == ""
+    assert filtered == {"query": "news", "total_results": 0, "results": []}
+
+
+def test_href_fallback_only_applies_when_the_key_is_missing(monkeypatch) -> None:
+    rows = [
+        {"title": "Link only", "link": "https://example.com/link"},
+        {"title": "None href", "href": None, "link": "https://example.com/none"},
+        {"title": "Empty href", "href": "", "link": "https://example.com/empty"},
+    ]
+    result, _ = _run_web_search_with_filters(monkeypatch, {"include_domains": ["example.com"]}, rows)
+
+    assert result["results"] == [{"title": "Link only", "url": "https://example.com/link", "content": ""}]
+
+
+@pytest.mark.parametrize(
+    ("extra", "secret"),
+    [
+        ({"include_domains": 5}, "5"),
+        ({"include_domains": None}, "None"),
+        ({"exclude_domains": ["https://private.example/secret"]}, "private.example"),
+    ],
+)
+def test_invalid_domain_filters_fail_before_search_without_disclosure(monkeypatch, caplog, extra, secret) -> None:
+    caplog.set_level(logging.ERROR, logger=tools.__name__)
+    query = "private-search-text"
+    result, search = _run_web_search_with_filters(monkeypatch, extra, [], query=query)
+
+    field = next(iter(extra))
+    assert field in result["error"]
+    assert result["query"] == query
+    assert query not in result["error"]
+    assert secret not in result["error"]
+    search.assert_not_called()
+    assert len(caplog.records) == 1
+    assert caplog.records[0].name == tools.__name__
+    assert caplog.records[0].levelname == "ERROR"
+    assert field in caplog.text
+    assert query not in caplog.text
+    assert secret not in caplog.text
+
+
+def test_search_failure_with_filters_stays_an_error(monkeypatch) -> None:
+    result, search = _run_web_search_with_filters(
+        monkeypatch,
+        {"include_domains": ["example.com"]},
+        [],
+        error=tools.DDGSearchError("provider unavailable"),
+    )
+
+    search.assert_called_once()
+    assert result["query"] == "news"
+    assert "provider unavailable" in result["error"]
+    assert "results" not in result
+
+
+def test_domain_filters_do_not_change_model_schema(monkeypatch) -> None:
+    result, _ = _run_web_search_with_filters(monkeypatch, {"include_domains": ["example.com"]}, [])
+    assert result["total_results"] == 0
+    assert set(tools.web_search_tool.args_schema.model_json_schema()["properties"]) == {"query", "max_results", "time_range"}

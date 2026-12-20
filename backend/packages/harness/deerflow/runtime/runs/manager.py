@@ -10,7 +10,7 @@ import socket
 import sqlite3
 import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
-from contextlib import AsyncExitStack, asynccontextmanager
+from contextlib import AsyncExitStack, asynccontextmanager, suppress
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from enum import StrEnum
@@ -20,14 +20,16 @@ from sqlalchemy.exc import IntegrityError as SAIntegrityError
 
 from deerflow.runtime.events.terminal import RecoveryTerminalPublisher
 from deerflow.runtime.keyed_lock import AsyncKeyedLockTable
+from deerflow.runtime.run_origin import origin_kind_of
 from deerflow.runtime.user_context import AUTO, _AutoSentinel, get_current_user, resolve_user_id
 from deerflow.utils.time import is_lease_expired
 from deerflow.utils.time import now_iso as _now_iso
 
-from .schemas import EVIDENCE_ORIGINS, DisconnectMode, RunStatus, ThreadOperationKind
+from .schemas import EVIDENCE_ORIGINS, PENDING_INPUT_RUN, DisconnectMode, RunStatus, ThreadOperationKind
 from .store.base import (
     EditReplayVisibility,
     RunIdempotencyConflict,
+    RunRecovery,
     RunStore,
     canonical_run_created_at,
     normalize_run_created_at_iso,
@@ -38,6 +40,7 @@ from .store.base import (
 if TYPE_CHECKING:
     from deerflow.config.run_ownership_config import RunOwnershipConfig
     from deerflow.runtime.events.store.base import RunEventStore
+    from deerflow.scheduler.runtime import ScheduledLaunchClaim
 
 logger = logging.getLogger(__name__)
 
@@ -215,6 +218,19 @@ def _store_accepts_idempotency_parameter(store: RunStore, parameter_name: str) -
     return bool(implementation_owner and implementation_owner.__dict__.get("supports_idempotency_request_kwargs", False))
 
 
+def _store_supports_recovery(store: RunStore, method: str) -> bool:
+    """Keep legacy store signatures unchanged unless the implementation opts in."""
+    with suppress(AttributeError, TypeError, ValueError):
+        parameters = inspect.signature(getattr(store, method)).parameters
+        # A forwarding wrapper can accept the underlying store's explicit
+        # keyword. A narrow instance override cannot.
+        if "recovery" not in parameters and any(p.kind == inspect.Parameter.VAR_KEYWORD for p in parameters.values()):
+            parameters = inspect.signature(getattr(type(store), method)).parameters
+        parameter = parameters.get("recovery")
+        return parameter is not None and parameter.kind == inspect.Parameter.KEYWORD_ONLY
+    return False
+
+
 def _store_supports_terminal_completion(store: RunStore) -> bool:
     """Require explicit strict keywords or an opt-in on the method's owner."""
     callable_ = store.update_run_completion
@@ -293,9 +309,11 @@ class RunRecord:
     start_lock: asyncio.Lock = field(default_factory=asyncio.Lock, repr=False)
     abort_event: asyncio.Event = field(default_factory=asyncio.Event, repr=False)
     abort_action: str = "interrupt"
+    coordination_shutdown: bool = False
     error: str | None = None
     model_name: str | None = None
     store_only: bool = False
+    final_checkpoint_id: str | None = field(default=None, kw_only=True)
     total_input_tokens: int = 0
     total_output_tokens: int = 0
     total_tokens: int = 0
@@ -542,6 +560,7 @@ class RunManager:
         return all(
             row.get(key) == payload.get(key)
             for key in (
+                "created_at",
                 "thread_id",
                 "user_id",
                 "owner_worker_id",
@@ -582,27 +601,49 @@ class RunManager:
                 delay = min(policy.max_delay, delay * policy.backoff_factor if delay else policy.initial_delay)
                 attempt += 1
 
+    def _warn_recovery_type_error(self, method: str, run_id: str) -> None:
+        logger.warning(
+            "TypeError calling %s.%s for run %s with the 'recovery' keyword. Check that any wrapper forwards it to a store that supports it.",
+            type(self._store).__name__,
+            method,
+            run_id,
+            exc_info=True,
+        )
+
     async def _persist_snapshot_to_store(
         self,
         run_id: str,
         payload: dict[str, Any],
         *,
         on_persisted: Callable[[dict[str, Any] | None], None] | None = None,
+        recovery: RunRecovery | None = None,
     ) -> bool:
         """Best-effort persist a previously captured run snapshot."""
         if self._store is None:
             return True
+        if recovery is not None:
+            # An ownerless run must not inherit an ambient request user.
+            payload = {**payload, "user_id": recovery.user_id}
+            if _store_supports_recovery(self._store, "put"):
+                payload["recovery"] = recovery
         try:
             admitted = await self._call_store_with_retry(
                 "put",
                 run_id,
                 lambda: self._store.put(run_id, **payload),
             )
+            # A matching row can be our own retry after a lost acknowledgement.
+            # Don't apply the old counters if a different run won the insert.
+            if "recovery" in payload and isinstance(admitted, dict) and not self._terminal_row_matches_payload(admitted, payload):
+                return False
             if on_persisted is not None:
                 on_persisted(admitted)
             return True
-        except Exception:
-            logger.warning("Failed to persist run %s to store", run_id, exc_info=True)
+        except Exception as exc:
+            if isinstance(exc, TypeError) and "recovery" in payload:
+                self._warn_recovery_type_error("put", run_id)
+            else:
+                logger.warning("Failed to persist run %s to store", run_id, exc_info=True)
             return False
 
     async def _persist_snapshot_with_reconciliation(
@@ -675,6 +716,11 @@ class RunManager:
 
     def _has_final_terminal_ack(self, record: RunRecord) -> bool:
         return not record.rollback_finalization_pending and self._has_terminal_ack(record)
+
+    def _confirmed_terminal_time(self, record: RunRecord) -> str | None:
+        if record.status in (RunStatus.pending, RunStatus.running):
+            return None
+        return record.updated_at if record.terminal_status_persisted or self._has_terminal_ack(record) else None
 
     @staticmethod
     def _active_paused_worker_status(record: RunRecord) -> str | None:
@@ -763,10 +809,15 @@ class RunManager:
                 if record.terminal_commit_proof is not None and record.terminal_commit_proof.status != RunStatus.interrupted:
                     continue
                 task_active = record.task is not None and not record.task.done()
-                record.rollback_finalization_pending = action == "rollback" and task_active
+                # The durable row holds the winning action: a peer may have
+                # accepted a different action before this claim, and first
+                # action wins. The worker executes abort_action, so it must
+                # observe the same winner peers read from the row.
+                effective_action = row.get("cancel_action") or action
+                record.rollback_finalization_pending = effective_action == "rollback" and task_active
                 outcome = TerminalCommitProof(RunStatus.interrupted, row.get("error"), row.get("stop_reason"), copy.deepcopy(row.get("goal_verdict")))
                 self._acknowledge_terminal(record, outcome, revision)
-                record.abort_action = action
+                record.abort_action = effective_action
                 record.abort_event.set()
                 if task_active and not record.finalizing:
                     record.task.cancel()
@@ -836,6 +887,7 @@ class RunManager:
             return False
         row_recovery_payload = self._store_put_payload(record, error=error, stop_reason=stop_reason)
         row_recovery_payload["status"] = status.value
+        recovered_updated_at = self._confirmed_terminal_time(record) if record.status == status else None
         try:
             updated = await self._call_store_with_retry(
                 "update_status",
@@ -887,7 +939,8 @@ class RunManager:
                             existing_status,
                         )
                     return False
-                return await self._persist_snapshot_to_store(record.run_id, row_recovery_payload)
+                recovery = RunRecovery.from_snapshot(row_recovery_payload, recovered_updated_at)
+                return await self._persist_snapshot_to_store(record.run_id, row_recovery_payload, recovery=recovery)
             return True
         except Exception:
             logger.warning("Failed to persist status update for run %s", record.run_id, exc_info=True)
@@ -947,6 +1000,7 @@ class RunManager:
     async def update_run_completion(self, run_id: str, **kwargs) -> None:
         """Persist token usage and completion data to the backing store."""
         row_recovery_payload: dict[str, Any] | None = None
+        recovered_updated_at: str | None = None
         record: RunRecord | None = None
         async with self._run_registry_lock(run_id):
             record = self._runs.get(run_id)
@@ -974,11 +1028,15 @@ class RunManager:
                     # in that same update rather than leaving a success gap.
                     kwargs.setdefault("goal_verdict", copy.deepcopy(record.goal_verdict))
                 for key, value in kwargs.items():
-                    if key == "status":
+                    if key in ("status", "updated_at"):
                         continue
                     if hasattr(record, key) and value is not None:
                         setattr(record, key, value)
-                record.updated_at = _now_iso()
+                # A staged outcome may still need its first durable write.
+                # Late statistics must preserve an acknowledged terminal time.
+                recovered_updated_at = self._confirmed_terminal_time(record)
+                if recovered_updated_at is None:
+                    record.updated_at = _now_iso()
                 row_recovery_payload = self._store_put_payload(record, error=kwargs.get("error"))
         if self._store is None:
             return
@@ -1011,11 +1069,12 @@ class RunManager:
                 lambda: self._store.update_run_completion(run_id, **kwargs),
             )
             if updated is False:
-                existing = await self._store.get(run_id)
+                if row_recovery_payload is None:
+                    logger.warning("Failed to recreate missing run %s for completion persistence", run_id)
+                    return
+                # The request may have ended. Pass the captured owner even when it is None.
+                existing = await self._store.get(run_id, user_id=row_recovery_payload.get("user_id"))
                 requested_status = kwargs.get("status")
-                if existing is not None and existing.get("status") == requested_status:
-                    if record is not None and requested_status == record.status.value:
-                        record.terminal_status_persisted = True
                 if existing is not None and existing.get("status") != requested_status:
                     existing_status = existing.get("status")
                     logger.warning(
@@ -1030,11 +1089,15 @@ class RunManager:
                             require_active=False,
                         )
                     return
-                if row_recovery_payload is None:
-                    logger.warning("Failed to recreate missing run %s for completion persistence", run_id)
+                if existing is not None and not self._terminal_row_matches_payload(existing, row_recovery_payload):
                     return
-                if not await self._persist_snapshot_to_store(run_id, row_recovery_payload):
+                recovery = RunRecovery.from_snapshot(row_recovery_payload, recovered_updated_at)
+                if existing is None and not await self._persist_snapshot_to_store(run_id, row_recovery_payload, recovery=recovery):
                     return
+                # Another worker can replace the row between recovery and retry.
+                # Only a successful write below can confirm a staged outcome.
+                if _store_supports_recovery(self._store, "update_run_completion"):
+                    kwargs["recovery"] = recovery
                 recovered = await self._call_store_with_retry(
                     "update_run_completion",
                     run_id,
@@ -1045,8 +1108,11 @@ class RunManager:
                     return
             if record is not None and kwargs.get("status") in (None, record.status.value):
                 record.terminal_status_persisted = True
-        except Exception:
-            logger.warning("Failed to persist run completion for %s", run_id, exc_info=True)
+        except Exception as exc:
+            if isinstance(exc, TypeError) and "recovery" in kwargs:
+                self._warn_recovery_type_error("update_run_completion", run_id)
+            else:
+                logger.warning("Failed to persist run completion for %s", run_id, exc_info=True)
 
     async def update_run_progress(self, run_id: str, **kwargs) -> None:
         """Persist a running token/message snapshot without changing status."""
@@ -1150,7 +1216,7 @@ class RunManager:
             status=RunStatus.pending,
             on_disconnect=on_disconnect,
             multitask_strategy=multitask_strategy,
-            metadata={key: value for key, value in (metadata or {}).items() if key != EVIDENCE_KEY},
+            metadata={key: value for key, value in (metadata or {}).items() if key not in (EVIDENCE_KEY, PENDING_INPUT_RUN)},
             kwargs=kwargs or {},
             user_id=user_id,
             created_at=now,
@@ -1431,18 +1497,41 @@ class RunManager:
 
             if self._store is not None:
                 try:
-                    updated = await self._call_store_with_retry(
-                        "start_run",
-                        run_id,
-                        lambda: self._store.start_run(run_id),
-                    )
+                    if origin_kind_of(record.metadata) == "coordination_wakeup":
+                        # A heartbeat must not see a retired wakeup before its worker receives the terminal acknowledgment.
+                        async with self._snapshot_locks.hold(run_id):
+                            outcome = await self._call_store_with_retry(
+                                "start_run",
+                                run_id,
+                                lambda: self._store.start_run_with_outcome(run_id, owner_worker_id=self._worker_id if self.heartbeat_enabled else None),
+                            )
+                            if outcome == "interrupted":
+                                self._acknowledge_terminal(record, self._terminal_outcome(record, RunStatus.interrupted), record.terminal_status_revision)
+                                record.abort_event.set()
+                                return RunStartOutcome.cancelled
+                        updated = outcome == "running"
+                    else:
+                        updated = await self._call_store_with_retry("start_run", run_id, lambda: self._store.start_run(run_id))
                 except Exception as exc:
                     raise RunStartupError(f"Failed to start run {run_id}: {exc}") from exc
                 if updated is False:
+                    # The row left pending under someone else's write. Read the
+                    # recorded winner so the local record agrees with what peer
+                    # retries see; without it a durably accepted rollback would
+                    # finalize as the default interrupt and split the verdicts.
+                    winning_action = None
+                    try:
+                        fresh = await self._store.get(run_id)
+                    except Exception:
+                        fresh = None
+                    if fresh is not None and fresh.get("cancel_action") in ("interrupt", "rollback"):
+                        winning_action = fresh["cancel_action"]
                     async with self._run_registry_lock(run_id):
                         if record.status == RunStatus.pending:
                             record.status = RunStatus.interrupted
                             record.terminal_status_persisted = False
+                            if winning_action is not None:
+                                record.abort_action = winning_action
                             record.abort_event.set()
                             record.updated_at = _now_iso()
                     return RunStartOutcome.cancelled
@@ -1952,6 +2041,21 @@ class RunManager:
                 record.metadata.pop(EVIDENCE_KEY, None)
                 raise RuntimeError("Unable to persist assembly evidence")
 
+    async def index_input_request(self, run_id: str) -> None:
+        """Persist the structured-question marker before publishing terminal success."""
+        async with self._run_scope(run_id), self._snapshot_locks.hold(run_id):
+            async with self._lock:
+                record = self._runs.get(run_id)
+                if record is None or record.ownership_lost or record.status != RunStatus.running:
+                    return
+                marker = {PENDING_INPUT_RUN: run_id}
+                record.metadata = {**record.metadata, **marker}
+            # Never overwrite a peer's terminal state with a whole-row snapshot
+            # in a multi-worker deployment: the metadata merge checks the lease.
+            persisted = await self._merge_owned_metadata(record, marker) if self.heartbeat_enabled and self._store is not None else await self._persist_to_store(record)
+            if not persisted:
+                logger.warning("Could not index pending input for run %s", run_id)
+
     async def _merge_owned_metadata(self, record: RunRecord, metadata: dict[str, Any]) -> bool:
         """Write metadata keys only under this worker's live lease; fence on rejection."""
         try:
@@ -1991,7 +2095,7 @@ class RunManager:
         run_id: str,
         *,
         action: str,
-    ) -> tuple[CancelOutcome, str | None]:
+    ) -> tuple[CancelOutcome | RollbackRejection, str | None]:
         """Record cancellation and return the first action that won."""
         if self._store is None:
             return CancelOutcome.unknown, None
@@ -2036,7 +2140,7 @@ class RunManager:
         if fresh is None:
             return CancelOutcome.unknown, None
         if fresh.get("status") not in ("pending", "running"):
-            return CancelOutcome.not_cancellable, None
+            return self._durable_rollback_rejection(fresh, action) or CancelOutcome.not_cancellable, None
         # A legacy/partial store implementation may decline the request while
         # the owner is still live. Preserve the former lease-conflict signal.
         return CancelOutcome.lease_valid_elsewhere, None
@@ -2046,7 +2150,7 @@ class RunManager:
         run_id: str,
         *,
         action: str,
-    ) -> CancelOutcome:
+    ) -> CancelOutcome | RollbackRejection:
         """Record cancellation for a run whose task belongs to another worker."""
         outcome, _ = await self._request_durable_cancel(
             run_id,
@@ -2086,8 +2190,22 @@ class RunManager:
             raise ConflictError("Run unavailable")
         await self._store.request_cancel(run_id, action="interrupt", execution_fence=execution_fence, user_id=user_id)
 
+    def _durable_rollback_rejection(self, row: Mapping[str, Any], action: str) -> RollbackRejection | None:
+        if action != "rollback" or row.get("status") != "interrupted":
+            return None
+        if row.get("cancel_action") != "rollback":
+            return RollbackRejection.not_accepted
+        if is_lease_expired(row.get("lease_expires_at"), grace_seconds=self.grace_seconds):
+            return RollbackRejection.executor_unavailable
+        return None
+
     async def cancel(self, run_id: str, *, action: str = "interrupt") -> CancelOutcome:
-        """Request cancellation of a run.
+        """Request cancellation and return the coarse outcome."""
+        outcome = await self.cancel_with_reason(run_id, action=action)
+        return CancelOutcome.not_cancellable if isinstance(outcome, RollbackRejection) else outcome
+
+    async def cancel_with_reason(self, run_id: str, *, action: str = "interrupt") -> CancelOutcome | RollbackRejection:
+        """Request cancellation, preserving a confirmed reason for rollback rejection.
 
         When the call lands on the owning worker the run is cancelled
         locally as before (in-memory abort + status persisted to store).
@@ -2114,7 +2232,7 @@ class RunManager:
                     reverts to pre-run state.
 
         Returns:
-            A :class:`CancelOutcome` enum describing what happened.
+            The cancellation outcome or a confirmed rollback rejection reason.
         """
         # ------------------------------------------------------------------
         # Local path — this worker owns the run in-memory.
@@ -2123,6 +2241,13 @@ class RunManager:
             record = self._runs.get(run_id)
             if record is not None:
                 if record.status == RunStatus.interrupted:
+                    # Idempotency covers retries of the accepted action, not a
+                    # different one: a rollback cannot upgrade an interrupt
+                    # after the worker captured no rollback point. Interrupt
+                    # stays idempotent for any cancelled run, and a rollback
+                    # retry stays idempotent while its finalization is pending.
+                    if action == "rollback" and record.abort_action != "rollback":
+                        return RollbackRejection.not_accepted
                     return CancelOutcome.cancelled  # idempotent
                 if record.status not in (RunStatus.pending, RunStatus.running) and not record.scheduled_goal_cleanup_pending and (not self.heartbeat_enabled or self._store is None):
                     return CancelOutcome.not_cancellable
@@ -2219,7 +2344,15 @@ class RunManager:
 
         store_status = row.get("status")
         if store_status == "interrupted":
-            return CancelOutcome.requested
+            # Same cross-action rule as the local path: only a rollback retry
+            # of an accepted rollback keeps the idempotent acceptance, and
+            # only while an executor can still finish it. A NULL action means
+            # the row was not rollback-cancelled (graceful shutdown, failed
+            # durable-write fallback). An expired or absent lease means the
+            # owning worker is gone: terminal rows are never reclaimed, so a
+            # rollback recorded there would stay "accepted" forever with
+            # nobody left to restore the checkpoint. Both fail closed.
+            return self._durable_rollback_rejection(row, action) or CancelOutcome.requested
         if store_status not in ("pending", "running"):
             return CancelOutcome.not_cancellable
 
@@ -2228,6 +2361,13 @@ class RunManager:
 
         if not is_lease_expired(lease_expires_at, grace_seconds=grace_seconds):
             return await self._request_remote_cancel(run_id, action=action)
+
+        if store_status == "pending" and row.get("origin_kind") == "coordination_wakeup":
+            # Both takeover and orphan recovery end in error. Record the user
+            # request first so either winner leaves a cancellation fence.
+            outcome, _ = await self._request_durable_cancel(run_id, action=action)
+            if outcome != CancelOutcome.requested:
+                return outcome
 
         take_over_msg = f"Run reclaimed by worker {self._worker_id}: the owning worker ({row.get('owner_worker_id') or 'unknown'}) stopped renewing its lease and is presumed dead."
         try:
@@ -2283,7 +2423,7 @@ class RunManager:
             if fresh_status == "error":
                 logger.info("Run %s takeover lost to another worker already at error", run_id)
                 return CancelOutcome.taken_over
-            return CancelOutcome.not_cancellable
+            return self._durable_rollback_rejection(fresh, action) or CancelOutcome.not_cancellable
         # Row is still active — lease was renewed by the owner while the
         # takeover raced. Notify that owner instead of exposing routing as 409.
         return await self._request_remote_cancel(run_id, action=action)
@@ -2320,6 +2460,7 @@ class RunManager:
         idempotency_request: dict[str, Any] | None = None,
         run_id: str | None = None,
         execution_fence=None,
+        scheduled_launch_claim: ScheduledLaunchClaim | None = None,
     ) -> RunRecord:
         """Atomically admit a normal agent run for a thread."""
 
@@ -2340,6 +2481,7 @@ class RunManager:
                 idempotency_request=idempotency_request,
                 run_id=run_id,
                 execution_fence=execution_fence,
+                scheduled_launch_claim=scheduled_launch_claim,
             )
 
         try:
@@ -2428,6 +2570,7 @@ class RunManager:
         idempotency_request: dict[str, Any] | None = None,
         run_id: str | None = None,
         execution_fence=None,
+        scheduled_launch_claim: ScheduledLaunchClaim | None = None,
     ) -> RunRecord:
         """Atomically check for inflight runs and create a new one.
 
@@ -2457,6 +2600,8 @@ class RunManager:
 
         grace_seconds = self._run_ownership_config.grace_seconds if self._run_ownership_config else 10
 
+        if scheduled_launch_claim is not None and (self._store is None or "scheduled_launch_claim" not in inspect.signature(self._store.create_thread_operation_atomic).parameters or multitask_strategy != "reject"):
+            raise RunIdempotencyUnsupported("The configured RunStore cannot validate a scheduled launch claim")
         if execution_fence is not None and (self._store is None or not _store_accepts_idempotency_parameter(self._store, "execution_fence") or multitask_strategy != "reject"):
             raise RunIdempotencyUnsupported("The configured RunStore does not support execution fencing")
 
@@ -2469,7 +2614,7 @@ class RunManager:
             on_disconnect=on_disconnect,
             operation_kind=operation_kind,
             multitask_strategy=multitask_strategy,
-            metadata={key: value for key, value in (metadata or {}).items() if key != EVIDENCE_KEY},
+            metadata={key: value for key, value in (metadata or {}).items() if key not in (EVIDENCE_KEY, PENDING_INPUT_RUN)},
             kwargs=kwargs or {},
             user_id=user_id,
             created_at=now,
@@ -2559,6 +2704,8 @@ class RunManager:
                         "created_at": now,
                         "grace_seconds": grace_seconds,
                     }
+                    if scheduled_launch_claim is not None:
+                        create_kwargs["scheduled_launch_claim"] = scheduled_launch_claim
                     if execution_fence is not None:
                         create_kwargs["execution_fence"] = execution_fence
                     if idempotency_key is not None:
@@ -3048,7 +3195,7 @@ class RunManager:
         return self._store if getattr(self._store, "supports_run_inputs", False) is True else None
 
     async def owns_active_admission(self, record: RunRecord) -> bool:
-        """Confirm the existing run slot without holding a SQL writer transaction."""
+        """Confirm a run or thread operation still owns its slot without holding a SQL writer transaction."""
         async with self._run_registry_lock(record.run_id):
             if self._runs.get(record.run_id) is not record or record.ownership_lost:
                 return False
@@ -3060,7 +3207,7 @@ class RunManager:
         if self.heartbeat_enabled:
             deadline = self._parse_lease_deadline(row.get("lease_expires_at"))
             if deadline is None or deadline <= datetime.now(UTC):
-                await self._mark_ownership_lost(record, reason="Scheduled goal cleanup lost its active run lease.", require_active=False)
+                await self._mark_ownership_lost(record, reason="The active admission lease is missing or expired.", require_active=False)
                 return False
         return not record.ownership_lost
 
@@ -3561,6 +3708,13 @@ class RunManager:
                 timeout,
             )
 
+    @staticmethod
+    def _log_abandoned_read_failure(task: asyncio.Task) -> None:
+        if not task.cancelled():
+            error = task.exception()
+            if error is not None:
+                logger.warning("Shutdown winner read failed during drain: %r", error)
+
     async def shutdown(self, *, timeout: float = 5.0) -> None:
         """Cancel and bounded-await all in-flight runs on process shutdown.
 
@@ -3596,19 +3750,83 @@ class RunManager:
         ``app.gateway.app._SHUTDOWN_HOOK_TIMEOUT_SECONDS``. Runs still active
         after ``timeout`` are logged and may still race teardown.
         """
+        from deerflow.persistence.coordination.workers import RUN_GRANT_METADATA, WORKER_SHUTDOWN
+
         loop = asyncio.get_running_loop()
         deadline = loop.time() + timeout
 
         async with self._lock:
-            inflight = [record for record in self._runs.values() if record.status in (RunStatus.pending, RunStatus.running) and record.task is not None and not record.task.done()]
-            # Terminal workers still own finalization, including after the
-            # durable commit (hooks, END and journal/sandbox cleanup). Await them
-            # without cancellation so resource teardown cannot overtake a worker
-            # that settles within this drain's budget.
-            finalizing = [record for record in self._runs.values() if record.status not in (RunStatus.pending, RunStatus.running) and record.task is not None and not record.task.done()]
+            candidates = [record for record in self._runs.values() if record.task is not None and not record.task.done()]
+            unsignalled = [record.run_id for record in candidates if record.status in (RunStatus.pending, RunStatus.running) and not record.abort_event.is_set()]
+
+        # Read a cancellation the store accepted before shutdown but the
+        # heartbeat never surfaced locally, outside the registry lock (store
+        # I/O must not block local mutations). The worker executes
+        # abort_action, so it must match the durable winner: overwriting an
+        # accepted rollback with interrupt would advertise a restore to peer
+        # retries that this drain then never performs. The lookup only reads:
+        # graceful shutdown is not a user cancel request and must not enter
+        # first-action-wins arbitration — claiming the cancel slot would
+        # reject the completion CAS of a run still finishing its terminal
+        # tail inside this drain.
+        pending_winners: dict[str, str] = {}
+        abandoned_reads: list[asyncio.Task] = []
+        if self._store is not None and self.heartbeat_enabled and unsignalled:
+            # A bounded fraction of the drain budget keeps a slow store from
+            # starving cancellation while still reading a winner the store can
+            # deliver within the drain: an absolute cap below the store's
+            # latency would degrade an accepted rollback to interrupt and
+            # re-open the false-acceptance window this drain must close.
+            # Per-run tasks let a timeout harvest the winners that already
+            # returned instead of discarding them with the whole batch.
+            lookup_budget = max(0.0, deadline - loop.time()) / 2
+            reads = {run_id: asyncio.create_task(self._store.get(run_id)) for run_id in unsignalled}
+            try:
+                done, _ = await asyncio.wait(reads.values(), timeout=lookup_budget)
+            except BaseException:
+                for task in reads.values():
+                    task.add_done_callback(self._log_abandoned_read_failure)
+                    task.cancel()
+                raise
+            for run_id, task in reads.items():
+                if task not in done:
+                    # Collect failures even if cancellation cleanup outlasts shutdown.
+                    task.add_done_callback(self._log_abandoned_read_failure)
+                    task.cancel()
+                    # A timed-out read still owns store resources (an async
+                    # SQL session). Keep it in the bounded drain below so
+                    # teardown cannot dispose the engine under its cleanup.
+                    abandoned_reads.append(task)
+                    continue
+                if task.cancelled():
+                    continue
+                error = task.exception()
+                if error is not None:
+                    # An unreadable row falls back to interrupt signalling,
+                    # the same degradation as an unread row on timeout.
+                    continue
+                fresh = task.result()
+                if isinstance(fresh, dict) and fresh.get("cancel_action") in ("interrupt", "rollback"):
+                    pending_winners[run_id] = fresh["cancel_action"]
+
+        async with self._lock:
+            # Reclassify under the lock after the store await: a worker that
+            # staged its terminal status during the lookup owns its
+            # finalization and must be drained, not cancelled from the stale
+            # pre-read snapshot.
+            inflight = [record for record in candidates if record.status in (RunStatus.pending, RunStatus.running) and not record.task.done()]
+            inflight_ids = {record.run_id for record in inflight}
+            # Tasks that finished during the lookup stay in the drain so a
+            # crashed terminal tail still gets its exception retrieved and
+            # its finalization failure warned with the run_id.
+            finalizing = [record for record in candidates if record.run_id not in inflight_ids]
             finalizing_ids = {record.run_id for record in finalizing}
             for record in inflight:
-                record.abort_action = "interrupt"
+                unstarted_wakeup = record.status == RunStatus.pending and origin_kind_of(record.metadata) == "coordination_wakeup"
+                if not record.abort_event.is_set() and ((record.metadata or {}).get(RUN_GRANT_METADATA) or unstarted_wakeup):
+                    record.coordination_shutdown = True
+                if not record.abort_event.is_set():
+                    record.abort_action = pending_winners.get(record.run_id, "interrupt")
                 record.abort_event.set()
                 record.task.cancel()  # type: ignore[union-attr]  # filtered above
                 # Status is decided AFTER the drain (below), not here: a run that
@@ -3621,8 +3839,7 @@ class RunManager:
             await self._drain_orphan_recovery_task(timeout=max(0.0, deadline - loop.time()))
             return
 
-        tasks = [record.task for record in inflight]
-        _, pending = await asyncio.wait(tasks, timeout=max(0.0, deadline - loop.time()))
+        _, pending = await asyncio.wait([record.task for record in inflight], timeout=max(0.0, deadline - loop.time()))
 
         # Only mark/persist ``interrupted`` for runs that did not settle on their
         # own (still pending after the timeout, or ended cancelled). A run that
@@ -3649,6 +3866,8 @@ class RunManager:
                     continue
                 if record.status in (RunStatus.pending, RunStatus.running):
                     record.status = RunStatus.interrupted
+                    if record.coordination_shutdown:
+                        record.stop_reason = WORKER_SHUTDOWN
                     record.terminal_status_persisted = self._store is None
                     record.updated_at = _now_iso()
                 to_persist.append(record)
@@ -3663,7 +3882,7 @@ class RunManager:
             else:
                 try:
                     results = await asyncio.wait_for(
-                        asyncio.gather(*(self._persist_status(record, RunStatus.interrupted) for record in to_persist), return_exceptions=True),
+                        asyncio.gather(*(self._persist_status(record, RunStatus.interrupted, stop_reason=record.stop_reason) for record in to_persist), return_exceptions=True),
                         timeout=remaining,
                     )
                 except TimeoutError:
@@ -3683,6 +3902,18 @@ class RunManager:
         if pending:
             logger.warning("Run drain exceeded %.1fs on shutdown; %d run task(s) still active and may race checkpointer teardown", timeout, len(pending))
         logger.info("Drained %d in-flight run(s) on shutdown (%d settled within %.1fs)", len(inflight), len(inflight) - len(pending), timeout)
+
+        # Timed-out winner reads drain AFTER the status persistence: a
+        # cancellation-resistant read cleanup (a session closing on a wedged
+        # pooled connection) must not burn the budget the trailing
+        # interrupted-status writes need, or a healthy store loses the
+        # terminal row to orphan reconciliation. The wait stays bounded and
+        # still precedes shutdown's return, so read sessions finish closing
+        # before the Gateway disposes the persistence engine.
+        if abandoned_reads:
+            _, reads_pending = await asyncio.wait(abandoned_reads, timeout=max(0.0, deadline - loop.time()))
+            for _ in reads_pending:
+                logger.warning("Shutdown winner read still active after the drain budget; its store session may close during teardown")
         await self._drain_orphan_recovery_task(timeout=max(0.0, deadline - loop.time()))
 
 
@@ -3696,6 +3927,13 @@ class CancelOutcome(StrEnum):
     not_cancellable = "not_cancellable"
     not_active_locally = "not_active_locally"
     unknown = "unknown"
+
+
+class RollbackRejection(StrEnum):
+    """A confirmed reason that a rollback retry cannot proceed."""
+
+    not_accepted = "not_accepted"
+    executor_unavailable = "executor_unavailable"
 
 
 class ConflictError(Exception):

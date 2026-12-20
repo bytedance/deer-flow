@@ -6,6 +6,7 @@ import stat
 import threading
 import zipfile
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -20,6 +21,7 @@ from deerflow.skills.installer import (
 from deerflow.skills.security_scanner import ScanResult
 from deerflow.skills.security_static_scanner import StaticScannerError
 from deerflow.skills.storage import get_or_new_skill_storage
+from deerflow.skills.storage.local_skill_storage import LocalSkillStorage
 
 # ---------------------------------------------------------------------------
 # is_unsafe_zip_member
@@ -373,6 +375,13 @@ class TestSafeExtract:
 # ---------------------------------------------------------------------------
 
 
+def _make_storage(skills_root: Path, *, skill_scan_enabled: bool) -> LocalSkillStorage:
+    return LocalSkillStorage(
+        host_path=str(skills_root),
+        app_config=SimpleNamespace(skill_scan=SimpleNamespace(enabled=skill_scan_enabled)),
+    )
+
+
 class TestEntryCountCapAppliesRegardlessOfSkillScan:
     @pytest.fixture(autouse=True)
     def _allow_security_scan(self, monkeypatch):
@@ -380,16 +389,6 @@ class TestEntryCountCapAppliesRegardlessOfSkillScan:
             return ScanResult(decision="allow", reason="ok")
 
         monkeypatch.setattr("deerflow.skills.installer.scan_skill_content", _scan)
-
-    def _make_storage(self, skills_root: Path, *, skill_scan_enabled: bool):
-        from types import SimpleNamespace
-
-        from deerflow.skills.storage.local_skill_storage import LocalSkillStorage
-
-        return LocalSkillStorage(
-            host_path=str(skills_root),
-            app_config=SimpleNamespace(skill_scan=SimpleNamespace(enabled=skill_scan_enabled)),
-        )
 
     def _make_many_entry_zip(self, tmp_path: Path, *, entry_count: int, skill_name: str = "test-skill") -> Path:
         """A real archive with ``entry_count`` tiny members and a small total size —
@@ -408,7 +407,7 @@ class TestEntryCountCapAppliesRegardlessOfSkillScan:
         zip_path = self._make_many_entry_zip(tmp_path, entry_count=50_000)
         skills_root = tmp_path / "skills"
         skills_root.mkdir()
-        storage = self._make_storage(skills_root, skill_scan_enabled=False)
+        storage = _make_storage(skills_root, skill_scan_enabled=False)
 
         with pytest.raises(ValueError, match="too many entries"):
             storage.install_skill_from_archive(zip_path)
@@ -432,7 +431,7 @@ class TestEntryCountCapAppliesRegardlessOfSkillScan:
         zip_path = self._make_many_entry_zip(tmp_path, entry_count=5, skill_name="small-skill")
         skills_root = tmp_path / "skills"
         skills_root.mkdir()
-        storage = self._make_storage(skills_root, skill_scan_enabled=False)
+        storage = _make_storage(skills_root, skill_scan_enabled=False)
 
         result = storage.install_skill_from_archive(zip_path)
 
@@ -576,8 +575,7 @@ class TestInstallSkillFromArchive:
             zf.writestr("test-skill/templates/prompt.txt", "Use care.\n")
             zf.writestr("test-skill/scripts/run.sh", "#!/bin/sh\necho ok\n")
             zf.writestr("test-skill/assets/logo.png", b"\x89PNG\r\n\x1a\n")
-            zf.writestr("test-skill/references/.env", "TOKEN=secret\n")
-            zf.writestr("test-skill/templates/config.cfg", "TOKEN=secret\n")
+            zf.writestr("test-skill/templates/config.cfg", "format = plain\n")
         skills_root = tmp_path / "skills"
         skills_root.mkdir()
         calls = []
@@ -607,12 +605,38 @@ class TestInstallSkillFromArchive:
                 "location": "test-skill/scripts/run.sh",
             },
             {
+                "content": "format = plain\n",
+                "executable": True,
+                "location": "test-skill/templates/config.cfg",
+            },
+            {
                 "content": "Use care.\n",
                 "executable": False,
                 "location": "test-skill/templates/prompt.txt",
             },
         ]
-        assert all("secret" not in call["content"] for call in calls)
+
+    @pytest.mark.parametrize("static_enabled", [True, False])
+    @pytest.mark.parametrize(("rel_path", "value"), [("references/.env", "MODE=demo\n"), ("templates/config.cfg", "TOKEN=secret\n")])
+    def test_sensitive_additional_files_stay_local(self, tmp_path, monkeypatch, rel_path, value, static_enabled):
+        zip_path = self._make_skill_zip(tmp_path)
+        with zipfile.ZipFile(zip_path, "a") as zf:
+            zf.writestr(f"test-skill/{rel_path}", value)
+        calls = []
+
+        async def _scan(content, **kwargs):
+            calls.append(content)
+            return ScanResult(decision="allow", reason="ok")
+
+        monkeypatch.setattr("deerflow.skills.installer.scan_skill_content", _scan)
+        skills_root = tmp_path / "skills"
+        storage = _make_storage(skills_root, skill_scan_enabled=static_enabled)
+        with pytest.raises(SkillSecurityScanError, match="sensitive configuration") as error:
+            storage.install_skill_from_archive(zip_path)
+
+        assert value not in str(error.value)
+        assert value not in calls
+        assert not (skills_root / "custom" / "test-skill").exists()
 
     def test_scans_code_files_anywhere_in_tree(self, tmp_path, monkeypatch):
         zip_path = tmp_path / "test-skill.skill"
@@ -640,7 +664,81 @@ class TestInstallSkillFromArchive:
         assert {"executable": True, "location": "test-skill/bin/tool"} in calls
         scanned_locations = {call["location"] for call in calls}
         assert "test-skill/assets/logo.png" not in scanned_locations
-        assert "test-skill/assets/data.txt" not in scanned_locations
+        assert {"executable": True, "location": "test-skill/assets/data.txt"} in calls
+
+    @pytest.mark.parametrize("rel_path", ["data/helper.dat", "assets/helper"])
+    @pytest.mark.parametrize("static_enabled", [True, False])
+    def test_review_of_unmarked_text_can_stop_install(self, tmp_path, monkeypatch, rel_path, static_enabled):
+        zip_path = self._make_skill_zip(tmp_path)
+        marker = "print('review marker')\n"
+        with zipfile.ZipFile(zip_path, "a") as zf:
+            zf.writestr(f"test-skill/{rel_path}", marker)
+
+        reviewed = []
+
+        async def _scan(content, *, location, executable, **kwargs):
+            reviewed.append((location, content, executable))
+            return ScanResult(decision="warn" if content == marker else "allow", reason="fixture decision")
+
+        monkeypatch.setattr("deerflow.skills.installer.scan_skill_content", _scan)
+        skills_root = tmp_path / "skills"
+        storage = _make_storage(skills_root, skill_scan_enabled=static_enabled)
+        with pytest.raises(SkillSecurityScanError, match="fixture decision"):
+            storage.install_skill_from_archive(zip_path)
+
+        assert (f"test-skill/{rel_path}", marker, True) in reviewed
+        assert not (skills_root / "custom" / "test-skill").exists()
+
+    @pytest.mark.parametrize(
+        ("limit", "cap", "contents"),
+        [("MAX_MODEL_FILE_BYTES", 3, ["abcd"]), ("MAX_MODEL_BYTES", 3, ["ab", "cd"]), ("MAX_MODEL_FILES", 1, ["a", "b"])],
+    )
+    def test_additional_text_over_review_limits_prevents_model_calls_and_install(self, tmp_path, monkeypatch, limit, cap, contents):
+        import deerflow.skills.installer as installer
+
+        monkeypatch.setattr(installer, limit, cap)
+        reviewed = []
+
+        async def _scan(content, *, location, **kwargs):
+            reviewed.append(location)
+            return ScanResult(decision="allow", reason="fixture decision")
+
+        monkeypatch.setattr(installer, "scan_skill_content", _scan)
+        zip_path = self._make_skill_zip(tmp_path)
+        with zipfile.ZipFile(zip_path, "a") as zf:
+            zf.writestr("test-skill/a.py", "print('ready')\n")
+            for index, content in enumerate(contents):
+                zf.writestr(f"test-skill/data/{index}.dat", content)
+        skills_root = tmp_path / "skills"
+        with pytest.raises(SkillSecurityScanError, match="additional text"):
+            get_or_new_skill_storage(skills_path=skills_root).install_skill_from_archive(zip_path)
+
+        assert reviewed == []
+        assert not (skills_root / "custom" / "test-skill").exists()
+
+    @pytest.mark.parametrize("ending", [b"\x00", b"\xff", b"\xc3"], ids=["nul", "invalid-utf8", "truncated-utf8"])
+    def test_binary_asset_with_text_prefix_does_not_consume_text_budget(self, tmp_path, monkeypatch, ending):
+        import deerflow.skills.installer as installer
+
+        monkeypatch.setattr(installer, "MAX_MODEL_FILE_BYTES", 2)
+        monkeypatch.setattr(installer, "MAX_MODEL_BYTES", 2)
+        monkeypatch.setattr(installer, "MAX_MODEL_FILES", 1)
+        zip_path = self._make_skill_zip(tmp_path)
+        with zipfile.ZipFile(zip_path, "a") as zf:
+            zf.writestr("test-skill/data/asset", b"asset" + b" " * 65536 + ending)
+            zf.writestr("test-skill/data/letter", "é")
+        reviewed = []
+
+        async def _scan(content, *, location, **kwargs):
+            reviewed.append((location, content))
+            return ScanResult(decision="allow", reason="fixture decision")
+
+        monkeypatch.setattr(installer, "scan_skill_content", _scan)
+        skills_root = tmp_path / "skills"
+        get_or_new_skill_storage(skills_path=skills_root).install_skill_from_archive(zip_path)
+
+        assert reviewed[1:] == [("test-skill/data/letter", "é")]
+        assert (skills_root / "custom/test-skill/data/asset").is_file()
 
     def test_shebang_sniff_only_reads_extensionless_files(self, tmp_path, monkeypatch):
         """Suffix/scripts classification is name-based; only extensionless files are opened."""
@@ -776,6 +874,32 @@ class TestInstallSkillFromArchive:
             get_or_new_skill_storage(skills_path=skills_root).install_skill_from_archive(zip_path)
 
         assert not (skills_root / "custom" / "test-skill").exists()
+
+    @pytest.mark.parametrize(
+        "members",
+        [
+            {"test-skill/SKILL.md/": None},
+            {"test-skill/SKILL.md/notes.md": "# Notes\n"},
+            {"SKILL.md/": None, "notes.md": "# Notes\n"},
+        ],
+        ids=["directory-entry", "implied-directory", "archive-root"],
+    )
+    @pytest.mark.parametrize("skill_scan_enabled", [True, False], ids=["scan", "no-scan"])
+    def test_skill_markdown_directory_is_an_invalid_skill(self, tmp_path, members, skill_scan_enabled):
+        zip_path = tmp_path / "test-skill.skill"
+        with zipfile.ZipFile(zip_path, "w") as zf:
+            for name, content in members.items():
+                if content is None:
+                    zf.writestr(zipfile.ZipInfo(name), "")
+                else:
+                    zf.writestr(name, content)
+        skills_root = tmp_path / "skills"
+        skills_root.mkdir()
+
+        with pytest.raises(ValueError, match=r"^Invalid skill: SKILL\.md must be a file$"):
+            _make_storage(skills_root, skill_scan_enabled=skill_scan_enabled).install_skill_from_archive(zip_path)
+
+        assert not any((skills_root / "custom").iterdir())
 
     def test_script_warn_prevents_install(self, tmp_path, monkeypatch):
         zip_path = tmp_path / "test-skill.skill"
@@ -1161,3 +1285,227 @@ def test_host_path_length_counts_windows_utf16_units():
 
     assert _host_path_length(Path("𝄞"), windows=True) == 2
     assert _host_path_length(Path("𝄞"), windows=False) == 4
+
+
+def _has_stdlib_lzma() -> bool:
+    try:
+        import lzma
+    except ImportError:
+        return False
+    return hasattr(lzma, "LZMAError")
+
+
+def _has_stdlib_bz2() -> bool:
+    try:
+        import bz2
+    except ImportError:
+        return False
+    return hasattr(bz2, "BZ2Decompressor")
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "deflate",
+        pytest.param(
+            "lzma",
+            marks=pytest.mark.skipif(not _has_stdlib_lzma(), reason="requires stdlib lzma codec"),
+        ),
+        pytest.param(
+            "bzip2",
+            marks=pytest.mark.skipif(not _has_stdlib_bz2(), reason="requires stdlib bz2 codec"),
+        ),
+        "encrypted",
+        "unsupported_method",
+    ],
+)
+def test_safe_extract_rejects_corrupt_or_unsupported_members(tmp_path, case):
+    import struct
+
+    zip_path = tmp_path / f"{case}.zip"
+    compression = {
+        "lzma": zipfile.ZIP_LZMA,
+        "bzip2": zipfile.ZIP_BZIP2,
+    }.get(case, zipfile.ZIP_DEFLATED)
+    with zipfile.ZipFile(zip_path, "w", compression=compression) as zf:
+        zf.writestr("skill/SKILL.md", "---\nname: demo\ndescription: demo\n---\n")
+        zf.writestr("skill/references/guide.md", b"a" * 8192 + b"hello world " * 200)
+
+    raw = bytearray(zip_path.read_bytes())
+    with zipfile.ZipFile(zip_path) as zf:
+        info = zf.getinfo("skill/references/guide.md")
+    payload_start = info.header_offset + 30 + len(info.filename.encode("utf-8")) + len(info.extra)
+    cd_pos = raw.rfind(b"PK\x01\x02")
+    if case == "encrypted":
+        raw[6] |= 1
+        raw[cd_pos + 8] |= 1
+    elif case == "unsupported_method":
+        struct.pack_into("<H", raw, 8, 99)
+        struct.pack_into("<H", raw, cd_pos + 10, 99)
+    else:
+        offset = {"deflate": 1, "lzma": 4, "bzip2": 5}[case]
+        raw[payload_start + offset] ^= 0xFF
+    zip_path.write_bytes(bytes(raw))
+
+    dest = tmp_path / "out"
+    dest.mkdir()
+    with zipfile.ZipFile(zip_path) as zf:
+        with pytest.raises(ValueError, match="File is not a valid ZIP archive"):
+            safe_extract_skill_archive(zf, dest)
+
+
+def test_safe_extract_preserves_host_os_errors(tmp_path):
+    import errno
+
+    class _FailingReader:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def read(self, _size):
+            raise OSError(errno.EIO, "disk read failed")
+
+    class _FailingZip:
+        def infolist(self):
+            return [zipfile.ZipInfo("skill/a.txt")]
+
+        def open(self, _info):
+            return _FailingReader()
+
+    dest = tmp_path / "out"
+    dest.mkdir()
+    with pytest.raises(OSError) as excinfo:
+        safe_extract_skill_archive(_FailingZip(), dest)
+    assert excinfo.value.errno == errno.EIO
+
+
+def test_archive_extract_errors_tolerates_missing_lzma(tmp_path):
+    import subprocess
+    import sys
+
+    backend_dir = Path(__file__).resolve().parents[1]
+    script = """
+import importlib.abc
+import sys
+
+class _BlockLzma(importlib.abc.MetaPathFinder):
+    def find_spec(self, fullname, path, target=None):
+        if fullname in {"_lzma", "lzma"}:
+            raise ModuleNotFoundError(f"No module named {fullname!r}")
+        return None
+
+sys.modules.pop("_lzma", None)
+sys.modules.pop("lzma", None)
+sys.meta_path.insert(0, _BlockLzma())
+try:
+    import lzma
+except ModuleNotFoundError:
+    pass
+else:
+    raise AssertionError("expected lzma import to be blocked")
+
+import zipfile
+from pathlib import Path
+
+from app.gateway.routers import skills as skills_router  # noqa: F401
+from deerflow.skills import installer
+
+assert zipfile.BadZipFile in installer._ARCHIVE_EXTRACT_ERRORS
+
+archive = Path(sys.argv[1]) / "valid.skill"
+with zipfile.ZipFile(archive, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+    zf.writestr("demo/SKILL.md", "ok")
+
+dest = Path(sys.argv[1]) / "out"
+dest.mkdir()
+with zipfile.ZipFile(archive, "r") as zf:
+    installer.safe_extract_skill_archive(zf, dest)
+
+assert (dest / "demo" / "SKILL.md").read_text(encoding="utf-8") == "ok"
+"""
+    subprocess.run(
+        [sys.executable, "-c", script, str(tmp_path)],
+        cwd=backend_dir,
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+
+
+def test_safe_extract_translates_optional_zstd_error(monkeypatch, tmp_path):
+    import sys
+    import types
+
+    from deerflow.skills import installer
+
+    class FakeZstdError(Exception):
+        pass
+
+    fake_compression = types.ModuleType("compression")
+    fake_zstd = types.ModuleType("compression.zstd")
+    fake_zstd.ZstdError = FakeZstdError
+    fake_compression.zstd = fake_zstd
+    monkeypatch.setitem(sys.modules, "compression", fake_compression)
+    monkeypatch.setitem(sys.modules, "compression.zstd", fake_zstd)
+
+    errors = installer._load_archive_extract_errors()
+    assert FakeZstdError in errors
+    monkeypatch.setattr(installer, "_ARCHIVE_EXTRACT_ERRORS", errors)
+
+    class _FailingReader:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def read(self, _size):
+            raise FakeZstdError("corrupt zstd frame")
+
+    class _FailingZip:
+        def infolist(self):
+            return [zipfile.ZipInfo("skill/a.txt")]
+
+        def open(self, _info):
+            return _FailingReader()
+
+    dest = tmp_path / "out"
+    dest.mkdir()
+    with pytest.raises(ValueError, match="File is not a valid ZIP archive"):
+        safe_extract_skill_archive(_FailingZip(), dest)
+
+
+def _has_stdlib_zstd() -> bool:
+    if not hasattr(zipfile, "ZIP_ZSTANDARD"):
+        return False
+    try:
+        from compression import zstd
+    except ImportError:
+        return False
+    return hasattr(zstd, "ZstdError")
+
+
+@pytest.mark.skipif(
+    not _has_stdlib_zstd(),
+    reason="requires Python 3.14+ ZIP_ZSTANDARD and compression.zstd",
+)
+def test_safe_extract_rejects_corrupt_zstd_member(tmp_path):
+    zip_path = tmp_path / "zstd.zip"
+    with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_ZSTANDARD) as zf:
+        zf.writestr("skill/SKILL.md", "---\nname: demo\ndescription: demo\n---\n")
+        zf.writestr("skill/references/guide.md", b"a" * 8192 + b"hello world " * 200)
+
+    raw = bytearray(zip_path.read_bytes())
+    with zipfile.ZipFile(zip_path) as zf:
+        info = zf.getinfo("skill/references/guide.md")
+    payload_start = info.header_offset + 30 + len(info.filename.encode("utf-8")) + len(info.extra)
+    raw[payload_start + 4] ^= 0xFF
+    zip_path.write_bytes(bytes(raw))
+
+    dest = tmp_path / "out"
+    dest.mkdir()
+    with zipfile.ZipFile(zip_path) as zf:
+        with pytest.raises(ValueError, match="File is not a valid ZIP archive"):
+            safe_extract_skill_archive(zf, dest)

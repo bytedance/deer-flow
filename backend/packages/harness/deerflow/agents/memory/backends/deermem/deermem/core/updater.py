@@ -308,6 +308,10 @@ def _normalize_memory_update_data(update_data: dict[str, Any]) -> dict[str, Any]
             scope = _normalize_gate_label(entry.get("scope"))
             if scope is not None:
                 normalized_removal["scope"] = scope
+            if scope == "project":
+                for key in ("sourceQuote", "effectiveOn"):
+                    if key in entry:
+                        normalized_removal[key] = entry[key]
             reason = entry.get("reason")
             if isinstance(reason, str) and reason.strip():
                 normalized_removal["reason"] = reason.strip()
@@ -573,10 +577,11 @@ def _parse_fact_datetime(raw: str) -> datetime | None:
     try:
         result = datetime.fromisoformat(raw)
         # Naive datetimes (no tzinfo) would cause TypeError when compared
-        # with the timezone-aware cutoff.  Assume UTC for safety.
+        # with the timezone-aware cutoff.  Normalize all parsed datetimes to UTC
+        # so downstream isoformat()/Z serialization never emits "+08:00Z".
         if result.tzinfo is None:
-            result = result.replace(tzinfo=UTC)
-        return result
+            return result.replace(tzinfo=UTC)
+        return result.astimezone(UTC)
     except (ValueError, TypeError):
         return None
 
@@ -859,6 +864,18 @@ def _memory_language_preference(messages: list[Any]) -> str:
         locale = (getattr(message, "additional_kwargs", {}) or {}).get("deerflow_ui_locale")
         if isinstance(locale, str) and locale in _MEMORY_UI_LANGUAGES:
             return f"Preferred memory language: {_MEMORY_UI_LANGUAGES[locale]} ({locale})"
+    return ""
+
+
+def _imported_history_note(messages: list[Any]) -> str:
+    # Set by the host on queued copies; DeerMem only reads the flag.
+    if any((getattr(message, "additional_kwargs", {}) or {}).get("deerflow_follows_imported_history") for message in messages):
+        return (
+            "Note: this conversation continues a copy of another person's conversation, which is not shown here. "
+            "When the assistant repeats or summarizes details from that copy (a name, employer, role, health details, "
+            "preferences or standing instructions), they belong to the other person. Never record them as facts about "
+            "the user; record only what the user says about themselves."
+        )
     return ""
 
 
@@ -1428,12 +1445,12 @@ class MemoryUpdater:
             "consolidation_section": consolidation_section,
         }
         prompt = load_prompt_messages("memory_update", variables, agent_name=agent_name, prompts_dir=self._prompts_dir)
-        language_preference = _memory_language_preference(messages)
-        if language_preference:
-            # Per-run preference is data, not part of the cached system text.
+        # Per-run notes are data, not part of the cached system text.
+        notes = "\n\n".join(note for note in (_memory_language_preference(messages), _imported_history_note(messages)) if note)
+        if notes:
             for index, message in enumerate(prompt):
                 if message.type == "human":
-                    prompt[index] = message.model_copy(update={"content": f"{language_preference}\n\n{message.content}"})
+                    prompt[index] = message.model_copy(update={"content": f"{notes}\n\n{message.content}"})
                     break
         if config.prompt_prepend or config.prompt_append:
             # Extend trusted instructions only, after formatting the original
@@ -2309,13 +2326,11 @@ class MemoryUpdater:
                             if isinstance(extend_by, (int, float)) and not isinstance(extend_by, bool):
                                 extend_by_int = int(extend_by)  # coerce before guard
                                 if extend_by_int > 0:
-                                    created = _parse_fact_datetime(fact.get("createdAt", ""))
-                                    if created is None:
-                                        # Unreachable: _select_stale_candidates already
-                                        # excludes facts with unparseable createdAt.
+                                    review_reference = _parse_fact_datetime(fact.get("lastConfirmedAt", "")) or _parse_fact_datetime(fact.get("createdAt", ""))
+                                    if review_reference is None:
                                         updated_facts.append(fact)
                                         continue
-                                    days_since = int((now_utc - created).total_seconds() // 86400)
+                                    days_since = int((now_utc - review_reference).total_seconds() // 86400)
                                     new_evd = min(days_since + extend_by_int, max_ext)
                                     fact = {**fact, "expected_valid_days": new_evd}
                                     logger.info(

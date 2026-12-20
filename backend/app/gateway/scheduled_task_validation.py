@@ -13,7 +13,7 @@ from zoneinfo import ZoneInfo
 
 from app.gateway.scheduled_task_errors import scheduler_error
 from deerflow.persistence.scheduled_task_runs.finalization import is_host_pause_marker
-from deerflow.scheduler.schedules import MAX_INTERVAL_SECONDS, next_run_at, normalize_cron_expression, parse_interval_seconds, validate_timezone
+from deerflow.scheduler.schedules import MAX_INTERVAL_SECONDS, canonical_once_run_at, next_run_at, normalize_cron_expression, parse_interval_seconds, validate_timezone
 from deerflow.scheduler.stop_rule import MAX_STOP_CONDITION_CHARS, normalize_stop_condition
 from deerflow.utils.goal_objective import MAX_GOAL_OBJECTIVE_CHARS, normalize_goal_objective
 
@@ -75,7 +75,7 @@ def _validate_once_wall_time(schedule_spec: dict[str, Any], timezone: str) -> No
     if isinstance(run_at, str):
         try:
             _resolve_local_datetime(datetime.fromisoformat(run_at), timezone)
-        except ValueError as exc:
+        except (ValueError, OverflowError) as exc:
             raise ValueError(f"run_at: {exc}") from exc
 
 
@@ -95,7 +95,9 @@ def resolve_end_at(value: datetime | str | None, timezone: str) -> datetime | No
         raise scheduler_error(422, "invalid_request", "end_at must be an ISO 8601 date-time")
     try:
         return _resolve_local_datetime(value, timezone)
-    except ValueError as exc:
+    except (ValueError, OverflowError) as exc:
+        # A valid wall time near datetime.max moves past year 9999 in UTC;
+        # report that as an unusable end_at instead of letting it escape.
         raise scheduler_error(422, "invalid_request", f"end_at: {exc}") from exc
 
 
@@ -274,7 +276,7 @@ def _recompute_schedule(existing: dict[str, Any], updates: dict[str, Any], *, sc
             unchanged_definition = (
                 existing["schedule_type"] == "once"
                 and isinstance(previous_spec, dict)
-                and schedule_spec.get("run_at") == previous_spec.get("run_at")
+                and canonical_once_run_at(schedule_spec.get("run_at")) == canonical_once_run_at(previous_spec.get("run_at"))
                 and timezone == existing["timezone"]
                 and existing["status"] not in TERMINAL_TASK_STATUSES
                 and existing.get("next_run_at") is not None
@@ -316,6 +318,11 @@ def _recompute_schedule(existing: dict[str, Any], updates: dict[str, Any], *, sc
         updates["status"] = "enabled"
 
 
+def expected_schedule_for_update(existing: dict[str, Any], updates: dict[str, Any]) -> dict[str, Any] | None:
+    """Timing edits validate the next occurrence and limits against the stored schedule."""
+    return existing if {"next_run_at", "end_at", "max_runs"} & updates.keys() else None
+
+
 async def validate_scheduled_task_update(
     existing: dict[str, Any],
     fields: dict[str, Any],
@@ -348,7 +355,7 @@ async def validate_scheduled_task_update(
             raise scheduler_error(422, "reuse_thread_requires_thread", "reuse_thread requires thread_id")
         if not await thread_store.check_access(str(effective_thread_id), user_id, require_existing=True):
             raise scheduler_error(404, "thread_not_found", "Thread not found")
-    elif effective_context_mode == "fresh_thread_per_run":
+    elif effective_context_mode == "fresh_thread_per_run" and ("context_mode" in updates or "thread_id" in updates):
         updates["thread_id"] = None
     if "timezone" in updates:
         try:

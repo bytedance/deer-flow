@@ -19,15 +19,19 @@ Design invariants:
   section two same-turn writes could both pass on one stale mark before
   either mutation lands. The same lock covers ``read_file`` + mark stamping,
   so a mark always hashes the version the model was actually shown.
-- Fail-open: if the gate itself cannot inspect the file (sandbox hiccup,
-  binary content, or sandboxes like AIO/E2B that report read failures as
-  ``"Error: ..."`` strings instead of raising), it lets the tool run and
-  produce its own error.
+- Fail-open: if the gate itself cannot inspect the file (sandbox hiccup, or
+  sandboxes like AIO that report read failures as ``"Error: ..."`` strings
+  instead of raising), it lets the tool run and produce its own error. Three
+  cases are deliberately blocked instead: a file over the read limit
+  (``EFBIG``), a file that exists but is not valid UTF-8
+  (``UnicodeDecodeError``), and a file the provider cannot read
+  (``EACCES``/``EPERM``/``EIO``) have no markable text form, so the gate
+  points the model at bash rather than allowing an unread replacement.
 - Blocked payloads are dead weight: the call never ran, and the gate demands
   a re-read plus a fresh call, so the model re-emits the content anyway. The
   blocked ToolMessage carries ``WRITE_BLOCK_KEY`` and ``wrap_model_call``
   replaces the paired call's payload arguments (``content``, ``old_str``,
-  ``new_str``) with a short deterministic placeholder in the *model-bound
+  ``new_str``, including those in ``edits``) with a short deterministic placeholder in the *model-bound
   request only*. ``state["messages"]``, tool receipts, and the run journal
   keep the original arguments, and nothing is externalized to disk: handing
   the model a file reference to content it must re-derive after reading the
@@ -35,13 +39,16 @@ Design invariants:
 """
 
 import asyncio
+import errno
 import hashlib
 import logging
 import posixpath
 import threading
 import weakref
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Iterator
 from concurrent.futures import Future, InvalidStateError
+from contextlib import contextmanager
+from functools import partial
 from typing import Any, override
 
 from langchain.agents.middleware import AgentMiddleware
@@ -53,10 +60,15 @@ from langgraph.types import Command
 from deerflow.agents.middlewares.tool_call_args import pair_tool_call_results, rewrite_messages_tool_call_args
 from deerflow.agents.middlewares.tool_result_meta import TOOL_META_KEY, normalize_tool_result, stamp_exception_meta
 from deerflow.config.read_before_write_config import ReadBeforeWriteConfig
+from deerflow.constants import READ_BEFORE_WRITE_ELISION_PLACEHOLDER_TEMPLATE
 from deerflow.sandbox.exceptions import SandboxAuthorizationError
 from deerflow.sandbox.read_file_contract import READ_FILE_EMPTY, READ_FILE_NO_CONTENT_RESULTS, count_file_lines
 from deerflow.sandbox.tools import (
+    _BATCH_VERSION_CHECK,
+    _uses_locked_str_replace_batch,
+    elision_placeholder_error,
     read_current_file_content,
+    read_result_reports_failure,
     sandbox_authorization_scope,
     sandbox_authorization_scope_async,
 )
@@ -77,14 +89,13 @@ _PAYLOAD_FIELDS: dict[str, tuple[str, ...]] = {
 }
 # Deterministic for a given payload so repeated model calls keep the same
 # request prefix (prompt caching) instead of drifting.
-_ELIDED_PAYLOAD_TEMPLATE = "[payload elided: {chars} chars; this {tool_name} call was blocked by the read-before-write gate and nothing was written]"
+_ELIDED_PAYLOAD_TEMPLATE = READ_BEFORE_WRITE_ELISION_PLACEHOLDER_TEMPLATE
 
-# AIO/E2B-style sandboxes convert read failures (including missing files)
-# into "Error: ..." strings instead of raising. Content with this prefix is
-# treated as "cannot inspect" — the gate fails open and no mark is stamped.
-_UNINSPECTABLE_CONTENT_PREFIX = "Error:"
 
 _BLOCK_MESSAGE = "Error: {tool_name} blocked — {path} already exists ({line_desc}) and you have not read its current version. Any write invalidates earlier reads, so re-read before every modification. {read_hint}"
+_TOO_LARGE_MESSAGE = "Error: {tool_name} blocked — {path} already exists and is too large to read, so its current version cannot be checked ({detail}). Inspect or change it with bash instead."
+_UNREADABLE_MESSAGE = "Error: {tool_name} blocked — {path} already exists and is not valid UTF-8 text, so its current version cannot be read or checked. Inspect or change it with bash instead."
+_UNREADABLE_IO_MESSAGE = "Error: {tool_name} blocked — {path} already exists but cannot be read ({detail}), so its current version cannot be checked. Inspect or change it with bash instead."
 
 
 # Per-(scope, path) locks serializing gate check + tool execution. Same
@@ -220,7 +231,11 @@ class ReadBeforeWriteMiddleware(AgentMiddleware):
         self._config = config if config is not None else ReadBeforeWriteConfig()
 
     def release_policy_parameters(self) -> dict[str, object]:
-        return {"config": self._config.model_dump(mode="python")}
+        return {
+            "config": self._config.model_dump(mode="python"),
+            # Behavior changed with the fail-closed unreadable-file policy.
+            "unreadable_file_policy": "block",
+        }
 
     @override
     def wrap_tool_call(
@@ -236,6 +251,9 @@ class ReadBeforeWriteMiddleware(AgentMiddleware):
             try:
                 with sandbox_authorization_scope(request.runtime):
                     with self._lock_for(request, path):
+                        if _uses_locked_str_replace_batch(request.tool, request.tool_call.get("args")):
+                            with self._batch_version_check(request, path):
+                                return handler(request)
                         blocked = self._check_write_gate(request)
                         if blocked is not None:
                             # Stamp deerflow_tool_meta so ToolProgressMiddleware can classify
@@ -274,6 +292,9 @@ class ReadBeforeWriteMiddleware(AgentMiddleware):
                     lock = self._lock_for(request, path)
                     await _acquire_gate_lock(lock)
                     try:
+                        if _uses_locked_str_replace_batch(request.tool, request.tool_call.get("args")):
+                            with self._batch_version_check(request, path):
+                                return await handler(request)
                         check_task = asyncio.create_task(asyncio.to_thread(self._check_write_gate, request))
                         blocked = await _await_off_thread(check_task)
                         if blocked is not None:
@@ -342,11 +363,25 @@ class ReadBeforeWriteMiddleware(AgentMiddleware):
 
     # -- gate ----------------------------------------------------------
 
+    @contextmanager
+    def _batch_version_check(self, request: ToolCallRequest, path: str) -> Iterator[None]:
+        check = partial(self._check_batch_snapshot, request, path)
+        token = _BATCH_VERSION_CHECK.set((request.tool_call.get("id"), path, check))
+        try:
+            yield
+        finally:
+            _BATCH_VERSION_CHECK.reset(token)
+
     def _check_write_gate(self, request: ToolCallRequest) -> ToolMessage | None:
         tool_call = request.tool_call
         path = self._requested_path(request)
         if path is None:
             return None
+        tool_name = str(tool_call.get("name", "write"))
+        if tool_name == "str_replace":
+            new_str = tool_call["args"].get("new_str")
+            if isinstance(new_str, str) and (error := elision_placeholder_error(new_str, argument="str_replace new_str")) is not None:
+                return ToolMessage(content=error, tool_call_id=str(tool_call.get("id", "")), name=tool_name, status="error")
         try:
             current = self._content_reader(request.runtime, path)
         except FileNotFoundError:
@@ -354,19 +389,44 @@ class ReadBeforeWriteMiddleware(AgentMiddleware):
             return None
         except SandboxAuthorizationError:
             raise
-        except Exception:
+        except Exception as exc:
+            if (blocked := self._unreadable_file_block(tool_call, path, exc)) is not None:
+                return blocked
             logger.warning("read-before-write gate could not inspect %r; allowing the write (fail-open)", path, exc_info=True)
             return None
-        if current.startswith(_UNINSPECTABLE_CONTENT_PREFIX):
-            # Error-string sandbox read channel (AIO/E2B): "missing" and
+        if read_result_reports_failure(request.runtime, current):
+            # The read reported a failure instead of content. "Missing" and
             # "unreadable" are indistinguishable here, so fail open — creation
             # proceeds and genuine failures surface from the tool itself.
-            logger.debug("read-before-write gate got an error-string read for %r; allowing the write (fail-open)", path)
+            logger.debug("read-before-write gate got a failed read for %r; allowing the write (fail-open)", path)
             return None
+        return self._check_current_version(request, path, current)
+
+    def _check_batch_snapshot(self, request: ToolCallRequest, path: str, snapshot: str | OSError | UnicodeDecodeError) -> ToolMessage | None:
+        if isinstance(snapshot, str):
+            return self._check_current_version(request, path, snapshot)
+        return self._unreadable_file_block(request.tool_call, path, snapshot)
+
+    def _unreadable_file_block(self, tool_call: dict[str, Any], path: str, exc: Exception) -> ToolMessage | None:
+        # A file that cannot be read as text cannot get a read mark. Keep the
+        # same classification for the preflight and the locked batch snapshot.
+        tool_name = str(tool_call.get("name", "write"))
+        if isinstance(exc, UnicodeDecodeError):
+            return self._blocked_result(tool_call, path, _UNREADABLE_MESSAGE.format(tool_name=tool_name, path=path))
+        if isinstance(exc, OSError):
+            detail = exc.strerror or str(exc)
+            if exc.errno == errno.EFBIG:
+                return self._blocked_result(tool_call, path, _TOO_LARGE_MESSAGE.format(tool_name=tool_name, path=path, detail=detail))
+            if exc.errno in (errno.EACCES, errno.EPERM, errno.EIO):
+                return self._blocked_result(tool_call, path, _UNREADABLE_IO_MESSAGE.format(tool_name=tool_name, path=path, detail=detail))
+        return None
+
+    def _check_current_version(self, request: ToolCallRequest, path: str, current: str) -> ToolMessage | None:
+        tool_call = request.tool_call
+        tool_name = str(tool_call.get("name", "write"))
         norm_path = _normalize_mark_path(path)
         if self._latest_mark_hash(request.state, norm_path) == _content_hash(current):
             return None
-        tool_name = str(tool_call.get("name", "write"))
         # count_file_lines matches LocalSandbox.read_file line numbering and the
         # truncation-marker formula in _truncate_read_file_output, so the number
         # reported here agrees with start_line/end_line the model can pass back.
@@ -378,13 +438,18 @@ class ReadBeforeWriteMiddleware(AgentMiddleware):
         else:
             start = max(1, line_count - 29)
             read_hint = f"Call read_file on it first (e.g. start_line={start}, end_line={line_count}), check what is already there, then retry."
-        blocked = ToolMessage(
-            content=_BLOCK_MESSAGE.format(tool_name=tool_name, path=path, line_desc=line_desc, read_hint=read_hint),
+        return self._blocked_result(tool_call, path, _BLOCK_MESSAGE.format(tool_name=tool_name, path=path, line_desc=line_desc, read_hint=read_hint))
+
+    @staticmethod
+    def _blocked_result(tool_call: dict[str, Any], path: str, content: str) -> ToolMessage:
+        tool_name = str(tool_call.get("name", "write"))
+        return ToolMessage(
+            content=content,
             tool_call_id=str(tool_call.get("id", "")),
             name=tool_name,
             status="error",
             additional_kwargs={
-                WRITE_BLOCK_KEY: {"path": norm_path, "tool": tool_name},
+                WRITE_BLOCK_KEY: {"path": _normalize_mark_path(path), "tool": tool_name},
                 # Pre-stamp gate metadata so normalize_tool_result's text heuristics
                 # cannot misclassify a numeric line count (e.g. 401, 403, 500) as an
                 # HTTP error code.  normalize_tool_message returns early when an
@@ -398,7 +463,6 @@ class ReadBeforeWriteMiddleware(AgentMiddleware):
                 },
             },
         )
-        return blocked
 
     @staticmethod
     def _requested_path(request: ToolCallRequest) -> str | None:
@@ -486,8 +550,8 @@ class ReadBeforeWriteMiddleware(AgentMiddleware):
         except Exception:
             logger.debug("read-before-write mark skipped for %r: file not hashable", path, exc_info=True)
             return
-        if content.startswith(_UNINSPECTABLE_CONTENT_PREFIX):
-            logger.debug("read-before-write mark skipped for %r: error-string read channel", path)
+        if read_result_reports_failure(request.runtime, content):
+            logger.debug("read-before-write mark skipped for %r: failed read channel", path)
             return
         message.additional_kwargs[READ_MARK_KEY] = {
             "path": _normalize_mark_path(path),
@@ -552,12 +616,15 @@ def _elide_args(args: dict[str, Any], tool_name: str, min_chars: int) -> dict[st
     fields = _PAYLOAD_FIELDS.get(tool_name)
     if not fields:
         return None
-    elided: dict[str, Any] | None = None
-    for field in fields:
-        value = args.get(field)
-        if not isinstance(value, str) or not value or len(value) < min_chars:
-            continue
-        if elided is None:
-            elided = dict(args)
-        elided[field] = _ELIDED_PAYLOAD_TEMPLATE.format(chars=len(value), tool_name=tool_name)
-    return elided
+
+    def elide_fields(values: dict[str, Any]) -> dict[str, Any]:
+        replacements = {field: _ELIDED_PAYLOAD_TEMPLATE.format(chars=len(value), tool_name=tool_name) for field in fields if isinstance(value := values.get(field), str) and value and len(value) >= min_chars}
+        return {**values, **replacements} if replacements else values
+
+    elided = elide_fields(args)
+    edits = args.get("edits")
+    if tool_name == "str_replace" and isinstance(edits, list):
+        elided_edits = [elide_fields(edit) if isinstance(edit, dict) else edit for edit in edits]
+        if any(before is not after for before, after in zip(edits, elided_edits)):
+            return {**elided, "edits": elided_edits}
+    return elided if elided is not args else None
