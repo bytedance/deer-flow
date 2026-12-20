@@ -483,6 +483,8 @@ export const enUS: Translations = {
       sessionInactive:
         "The desktop session is no longer active. Choose Done or Cancel to tell the agent.",
       youHaveControl: "You have control of the desktop.",
+      releaseFailed:
+        "Couldn’t confirm that control was released. Check the desktop and try again.",
       takeOver: "Take over",
       release: "Release",
       done: "Done",

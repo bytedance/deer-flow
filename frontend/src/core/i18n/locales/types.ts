@@ -410,6 +410,7 @@ export interface Translations {
       instructionsStreamDisabled: string;
       sessionInactive: string;
       youHaveControl: string;
+      releaseFailed: string;
       takeOver: string;
       release: string;
       done: string;

@@ -218,8 +218,8 @@ async def test_typing_by_element_token_clicks_the_element_then_types_real_keys(b
         await _call(client, "type_text", {"text": "x", "element_token": "s99999999:1"})
         assert driver.calls[-1] == ("type_text", {"text": "x", "element_token": "s99999999:1", "delivery_mode": "foreground"})
 
-        # Another label cannot use this label's snapshot.
-        await _call(client, "type_text", {"text": "x", "element_token": "s00000001:3"}, label="df-other")
+        # The viewer has its own driver connection and cannot use the agent's snapshot.
+        await _call(client, "type_text", {"text": "x", "element_token": "s00000001:3"}, label="df-lease-v")
         assert driver.calls[-1][1].get("element_token") == "s00000001:3"
 
         # When the element cannot be clicked, nothing is typed anywhere.
@@ -257,9 +257,8 @@ async def test_each_label_keeps_its_own_driver_session_until_deleted(bridge_modu
         await _call(client, "list_windows", {}, label="df-a")
         assert driver.methods.count("initialize") == 3
 
-        for index in range(bridge_module.MAX_SESSIONS):
-            await _rpc(client, "ping", label=f"df-extra-{index}")
-        assert (await _rpc(client, "ping", label="df-one-too-many")).status_code == 503
+        assert (await _rpc(client, "ping", label="df-a-v-v")).status_code == 503
+        assert (await _rpc(client, "ping", label="df-another")).status_code == 503
 
 
 @pytest.mark.asyncio
@@ -283,7 +282,7 @@ async def test_a_lost_connection_retries_reads_but_never_repeats_an_action(bridg
 
         driver.down = True
         assert (await _rpc(client, "tools/call", {"name": "list_windows", "arguments": {}})).status_code == 502
-        assert (await _rpc(client, "initialize", {}, label="df-new")).status_code == 502
+        assert (await _rpc(client, "initialize", {}, label="df-lease-v")).status_code == 502
     assert "p4ss-w0rd-typed" not in caplog.text
     assert TOKEN not in caplog.text and "inner-token" not in caplog.text
 
@@ -316,6 +315,56 @@ async def test_desktop_resets_once_after_a_conversation_closes(bridge_module, tm
         assert "df-b" not in bridge._sessions
         await bridge._reset_task
         assert marker.read_text() == "xx"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("missed", ["df-old", "df-old-v"])
+async def test_missed_close_holds_desktop_until_idle_cleanup_and_reset(bridge_module, tmp_path: Path, missed: str):
+    marker = tmp_path / "reset"
+    command = (sys.executable, "-c", f"open({str(marker)!r}, 'a').write('x')")
+    driver = FakeDriver()
+    async with _client(bridge_module, driver, reset_command=command) as client:
+        bridge = client.bridge  # type: ignore[attr-defined]
+        await _call(client, "list_windows", {}, label="df-old")
+        await _call(client, "get_desktop_state", {}, label="df-old-v")
+        closed = "df-old-v" if missed == "df-old" else "df-old"
+        await client.delete("/mcp", headers={**AUTH, "x-cua-agent-session": closed})
+
+        before = list(driver.methods)
+        assert (await client.get("/health")).status_code == 200
+        assert (await _rpc(client, "initialize", {}, label="df-new")).status_code == 503
+        assert (await _rpc(client, "tools/call", {"name": "get_desktop_state"}, label="df-new-v")).status_code == 503
+        assert driver.methods == before
+        assert set(bridge._sessions) == {missed}
+        assert bridge._reset_task is None
+
+        bridge._sessions[missed].last_used = time.monotonic() - bridge._settings.idle_seconds - 1
+        await bridge.reap_idle()
+        await _call(client, "list_windows", {}, label="df-new")
+        assert marker.read_text() == "x"
+        assert set(bridge._sessions) == {"df-new"}
+
+
+@pytest.mark.asyncio
+async def test_idle_cleanup_preserves_a_viewer_refreshed_while_closing_the_agent(bridge_module, monkeypatch: pytest.MonkeyPatch):
+    async with _client(bridge_module, FakeDriver()) as client:
+        bridge = client.bridge  # type: ignore[attr-defined]
+        await _call(client, "list_windows", {}, label="df-old")
+        await _call(client, "get_desktop_state", {}, label="df-old-v")
+        for session in bridge._sessions.values():
+            session.last_used = time.monotonic() - bridge._settings.idle_seconds - 1
+
+        upstream = bridge._sessions["df-old"].client
+        close = upstream.aclose
+
+        async def close_during_viewer_refresh():
+            await close()
+            await _call(client, "get_desktop_state", {}, label="df-old-v")
+
+        monkeypatch.setattr(upstream, "aclose", close_during_viewer_refresh)
+        await bridge.reap_idle()
+        assert set(bridge._sessions) == {"df-old-v"}
+        assert (await _rpc(client, "initialize", {}, label="df-new")).status_code == 503
 
 
 @pytest.mark.asyncio

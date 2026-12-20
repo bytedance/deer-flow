@@ -1,6 +1,13 @@
 import { afterEach, beforeEach, describe, expect, it, rs } from "@rstest/core";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { act, cleanup, render, waitFor } from "@testing-library/react";
+import {
+  act,
+  cleanup,
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+} from "@testing-library/react";
 import type { ReactNode } from "react";
 
 import {
@@ -9,6 +16,7 @@ import {
   useMaybeComputerView,
   type ComputerViewContextValue,
 } from "@/components/workspace/computer/context";
+import { ComputerTakeoverCard } from "@/components/workspace/messages/computer-takeover-card";
 import {
   closeComputerSession,
   fetchComputerSession,
@@ -110,7 +118,10 @@ function Probe() {
   return null;
 }
 
-function renderProvider(props: { enabled: boolean; activityKey?: number }) {
+function renderProvider(
+  props: { enabled: boolean; activityKey?: number },
+  children?: ReactNode,
+) {
   const client = new QueryClient({
     defaultOptions: { queries: { retry: false } },
   });
@@ -122,6 +133,7 @@ function renderProvider(props: { enabled: boolean; activityKey?: number }) {
         threadId="thread-1"
       >
         <Probe />
+        {children}
       </ComputerViewProvider>
     </QueryClientProvider>
   );
@@ -195,6 +207,61 @@ describe("ComputerViewProvider", () => {
     await waitFor(() => expect(heldByYou).toBe(false));
   });
 
+  for (const answer of ["Done", "Cancel"]) {
+    for (const delayed of ["hello", "grant"]) {
+      it(`settles takeover before ${answer} with a delayed ${delayed}`, async () => {
+        mockedFetchSession.mockResolvedValue(REMOTE_SESSION);
+        const submit = rs.fn(async () => true);
+        renderProvider(
+          { enabled: true },
+          <ComputerTakeoverCard
+            request={{
+              version: 1,
+              kind: "human_input_request",
+              source: "computer_takeover",
+              request_id: "r1",
+              question: "Log in",
+              input_mode: "single_choice",
+            }}
+            onSubmit={submit}
+          />,
+        );
+        await waitFor(() => expect(FakeWebSocket.instances).toHaveLength(1));
+        const socket = FakeWebSocket.instances[0]!;
+        act(() => {
+          socket.open();
+          if (delayed === "grant") socket.receive(HELLO);
+        });
+        const click = (name: string) =>
+          fireEvent.click(screen.getByRole("button", { name }));
+        click("Take over");
+        await act(async () => {
+          click(answer);
+        });
+        if (delayed === "hello") {
+          act(() => socket.receive(HELLO));
+          expect(socket.sent).toEqual([]);
+        } else {
+          expect(submit).not.toHaveBeenCalled();
+          expect(socket.sent).toEqual([{ type: "takeover" }]);
+          act(() =>
+            socket.receive({ type: "control", controller: "human", you: true }),
+          );
+          expect(socket.sent).toEqual([
+            { type: "takeover" },
+            { type: "release" },
+          ]);
+          expect(submit).not.toHaveBeenCalled();
+          await act(async () =>
+            socket.receive({ type: "control", controller: "idle", you: false }),
+          );
+        }
+        expect(submit).toHaveBeenCalledTimes(1);
+        expect(heldByYou).toBe(false);
+      });
+    }
+  }
+
   it("keeps a queued takeover through a retry and drops it once retries run out", async () => {
     mockedFetchSession.mockResolvedValue(REMOTE_SESSION);
     renderProvider({ enabled: true });
@@ -257,6 +324,27 @@ describe("ComputerViewProvider", () => {
     update({ enabled: true, activityKey: 2 });
     await waitFor(() => expect(mockedFetchSession).toHaveBeenCalledTimes(2));
     await waitFor(() => expect(latest?.session?.active).toBe(true));
+  });
+
+  it("refreshes when session start finishes during the initial status read", async () => {
+    let finishFirstRead!: (status: ComputerSessionStatus) => void;
+    const firstRead = new Promise<ComputerSessionStatus>((resolve) => {
+      finishFirstRead = resolve;
+    });
+    mockedFetchSession.mockReturnValueOnce(firstRead);
+    mockedFetchSession.mockResolvedValue(REMOTE_SESSION);
+    const { update } = renderProvider({ enabled: true, activityKey: 1 });
+    await waitFor(() => expect(mockedFetchSession).toHaveBeenCalledTimes(1));
+
+    update({ enabled: true, activityKey: 2 });
+    await act(async () => {
+      finishFirstRead(INACTIVE_COMPUTER_SESSION);
+      await firstRead;
+    });
+
+    await waitFor(() => expect(mockedFetchSession).toHaveBeenCalledTimes(2));
+    await waitFor(() => expect(latest?.liveAvailable).toBe(true));
+    expect(FakeWebSocket.instances).toHaveLength(1);
   });
 
   it("ends the session once and replaces the cached status", async () => {

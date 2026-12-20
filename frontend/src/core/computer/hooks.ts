@@ -43,10 +43,15 @@ export function useComputerSession(
     }
     lastActivityKey.current = activityKey;
     if (enabled && threadId) {
-      void queryClient.invalidateQueries({
+      // Invalidation alone reuses an in-flight first read. Its stale inactive
+      // result would leave the newly started session without a poll.
+      const filters = {
         queryKey: computerSessionQueryKey(threadId),
         exact: true,
-      });
+      };
+      void queryClient
+        .cancelQueries(filters)
+        .then(() => queryClient.invalidateQueries(filters));
     }
   }, [activityKey, enabled, queryClient, threadId]);
 

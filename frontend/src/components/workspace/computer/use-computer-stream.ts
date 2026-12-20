@@ -28,6 +28,7 @@ import {
 } from "@/core/computer/stream-state";
 
 export const COMPUTER_HANDSHAKE_TIMEOUT_MS = 10_000;
+export const COMPUTER_CONTROL_TIMEOUT_MS = 10_000;
 const RECONNECT_BASE_DELAY_MS = 800;
 const RECONNECT_MAX_DELAY_MS = 10_000;
 export const COMPUTER_RECONNECT_MAX_ATTEMPTS = 6;
@@ -47,8 +48,8 @@ export interface ComputerStream {
   sendInput: (message: ComputerInputMessage) => boolean;
   /** Ask for human control. Returns false when nothing was sent. */
   requestTakeover: () => boolean;
-  /** Return control; the controller goes to `idle`, never back to `agent`. */
-  release: () => void;
+  /** Wait for any pending grant and the Gateway's confirmation of release. */
+  release: () => Promise<boolean>;
   /** Start a fresh connection attempt with a reset retry budget. */
   reconnect: () => void;
   dismissRejection: () => void;
@@ -155,8 +156,13 @@ export function useComputerStream(
     [dropText, flushText, send],
   );
 
+  const releaseRef = useRef<{
+    confirmation: Promise<boolean>;
+    finish: (confirmed: boolean) => void;
+  } | null>(null);
+
   const requestTakeover = useCallback(() => {
-    if (!canRequestComputerTakeover(stateRef.current)) {
+    if (releaseRef.current || !canRequestComputerTakeover(stateRef.current)) {
       return false;
     }
     if (!send({ type: "takeover" })) {
@@ -166,7 +172,7 @@ export function useComputerStream(
     return true;
   }, [apply, send]);
 
-  const release = useCallback(() => {
+  const sendRelease = useCallback(() => {
     // Text typed just before Release still belongs to the desktop.
     flushText();
     apply({ type: "release_sent" });
@@ -182,6 +188,30 @@ export function useComputerStream(
     apply({ type: "reset" });
     setGeneration((value) => value + 1);
   }, [apply]);
+
+  const release = useCallback(() => {
+    // Done after clicking Release must wait for the same acknowledgement.
+    if (releaseRef.current) return releaseRef.current.confirmation;
+    const { you, takeoverPending } = stateRef.current;
+    if (!you && !takeoverPending) return Promise.resolve(true);
+
+    let resolve!: (confirmed: boolean) => void;
+    const confirmation = new Promise<boolean>((done) => {
+      resolve = done;
+    });
+    // Retire the socket so a stalled grant cannot arrive after a retry.
+    const timer = window.setTimeout(reconnect, COMPUTER_CONTROL_TIMEOUT_MS);
+    releaseRef.current = {
+      confirmation,
+      finish(confirmed) {
+        window.clearTimeout(timer);
+        releaseRef.current = null;
+        resolve(confirmed);
+      },
+    };
+    if (you) sendRelease();
+    return confirmation;
+  }, [reconnect, sendRelease]);
 
   useEffect(() => {
     // A different thread is a different session.
@@ -254,6 +284,7 @@ export function useComputerStream(
     const retire = () => {
       // Fence every callback before close() can emit another event.
       attemptClosed = true;
+      releaseRef.current?.finish(false);
       dropText();
       clearHandshakeTimer();
       if (socketRef.current === socket) {
@@ -287,8 +318,6 @@ export function useComputerStream(
 
     socket.onopen = () => {
       if (closedByEffect || attemptClosed) return;
-      clearHandshakeTimer();
-      reconnectAttemptRef.current = 0;
       apply({ type: "open" });
     };
 
@@ -313,8 +342,39 @@ export function useComputerStream(
         endSession();
         return;
       }
+      const awaitingGrant = stateRef.current.takeoverPending;
+      if (
+        releaseRef.current &&
+        message.type === "control" &&
+        message.controller === "human" &&
+        message.you
+      ) {
+        // A late grant goes straight back, without enabling human input.
+        if (awaitingGrant) {
+          apply({
+            type: "server",
+            message: { ...message, you: false },
+            now: Date.now(),
+          });
+          sendRelease();
+        }
+        return;
+      }
       apply({ type: "server", message, now: Date.now() });
-      if (message.type === "frame_format") {
+      if (awaitingGrant && message.type === "input_rejected") {
+        releaseRef.current?.finish(true);
+      } else if (
+        !awaitingGrant &&
+        message.type === "control" &&
+        message.controller !== "human"
+      ) {
+        releaseRef.current?.finish(true);
+      }
+      if (message.type === "hello") {
+        // The Gateway can accept a socket but fail before starting the stream.
+        clearHandshakeTimer();
+        reconnectAttemptRef.current = 0;
+      } else if (message.type === "frame_format") {
         frameMime = stateRef.current.frameMime;
       } else if (
         message.type === "takeover_requested" ||
@@ -334,20 +394,14 @@ export function useComputerStream(
     socket.onerror = () => failAttempt("connection_failed");
 
     handshakeTimer = window.setTimeout(() => {
-      if (
-        closedByEffect ||
-        attemptClosed ||
-        socket.readyState !== WebSocket.CONNECTING
-      ) {
-        return;
-      }
-      // A stalled upgrade may never emit error or close.
+      if (closedByEffect || attemptClosed) return;
       failAttempt("handshake_timeout");
       closeSocket();
     }, COMPUTER_HANDSHAKE_TIMEOUT_MS);
 
     return () => {
       closedByEffect = true;
+      releaseRef.current?.finish(false);
       dropText();
       clearHandshakeTimer();
       if (reconnectTimer !== null) {
@@ -359,7 +413,7 @@ export function useComputerStream(
       // Closing the socket is what releases human control on the Gateway.
       closeSocket();
     };
-  }, [apply, dropText, enabled, frames, generation, threadId]);
+  }, [apply, dropText, enabled, frames, generation, sendRelease, threadId]);
 
   useEffect(() => () => frames.dispose(), [frames]);
 

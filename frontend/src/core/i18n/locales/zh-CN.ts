@@ -457,6 +457,7 @@ export const zhCN: Translations = {
         "此桌面未启用实时桌面流，无法在浏览器中接管。请选择“取消”，或请管理员启用桌面流。",
       sessionInactive: "桌面会话已不再活跃。请选择“完成”或“取消”告知 Agent。",
       youHaveControl: "你正在控制桌面。",
+      releaseFailed: "无法确认桌面控制权已释放，请检查桌面后重试。",
       takeOver: "接管",
       release: "交还控制",
       done: "完成",

@@ -47,7 +47,6 @@ logger = logging.getLogger("desktop_bridge")
 PROTOCOL_VERSION = "2025-03-26"
 MIN_TOKEN_CHARS = 32
 MAX_REQUEST_BYTES = 1024 * 1024
-MAX_SESSIONS = 8
 MAX_SNAPSHOTS_PER_SESSION = 64
 SESSION_HEADER = "x-cua-agent-session"
 DEFAULT_LABEL = "default"
@@ -218,7 +217,10 @@ class Bridge:
                 self._reset_pending = False
             session = self._sessions.get(label)
             if session is None:
-                if len(self._sessions) >= MAX_SESSIONS:
+                # CuaRemoteBackend uses the lease label and that label + "-v"
+                # for its viewer. Both must close or expire before a new lease.
+                lease = label.removesuffix("-v")
+                if any(active.removesuffix("-v") != lease for active in self._sessions):
                     return None
                 session = _Session(label, self._build_client())
                 self._sessions[label] = session
@@ -391,7 +393,7 @@ class Bridge:
         except ResetError:
             return 503, _rpc_error(request_id, -32002, "desktop reset failed")
         if session is None:
-            return 503, _rpc_error(request_id, -32000, "too many sessions")
+            return 503, _rpc_error(request_id, -32000, "desktop in use")
         try:
             if method == "initialize":
                 async with session.lock:
@@ -413,10 +415,13 @@ class Bridge:
 
     # -- lifecycle ---------------------------------------------------------
 
-    async def close_label(self, label: str) -> None:
+    async def close_label(self, label: str, *, idle_before: float | None = None) -> None:
         async with self._sessions_lock:
             session = self._sessions.get(label)
             if session is None:
+                return
+            # A viewer can refresh while the reaper closes the agent connection.
+            if idle_before is not None and (session.last_used >= idle_before or session.lock.locked()):
                 return
             # Drain in-flight calls and publish the reset under the same lock
             # that admits new labels. Agent and viewer can close in either order.
@@ -426,6 +431,8 @@ class Bridge:
                     self._reset_pending = True
                 if not self._sessions and self._reset_pending:
                     self._start_reset()
+        if idle_before is not None:
+            logger.info("closing an idle session")
         with contextlib.suppress(Exception):
             await session.client.aclose()
 
@@ -458,10 +465,9 @@ class Bridge:
         """Close labels whose caller went away without ``DELETE /mcp``."""
         deadline = time.monotonic() - self._settings.idle_seconds
         async with self._sessions_lock:
-            stale = [label for label, session in self._sessions.items() if session.last_used < deadline and not session.lock.locked()]
-        for label in stale:
-            logger.info("closing an idle session")
-            await self.close_label(label)
+            labels = list(self._sessions)
+        for label in labels:
+            await self.close_label(label, idle_before=deadline)
 
     async def driver_reachable(self) -> bool:
         try:

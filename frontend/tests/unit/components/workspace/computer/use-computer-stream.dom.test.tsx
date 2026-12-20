@@ -13,6 +13,8 @@ rs.mock("@/core/computer/api", () => ({
 }));
 
 import {
+  COMPUTER_CONTROL_TIMEOUT_MS,
+  COMPUTER_HANDSHAKE_TIMEOUT_MS,
   COMPUTER_TEXT_COALESCE_MS,
   useComputerStream,
 } from "@/components/workspace/computer/use-computer-stream";
@@ -148,7 +150,7 @@ describe("useComputerStream", () => {
     expect(socket.sent.at(-1)).toEqual(CLICK);
 
     act(() => {
-      result.current.release();
+      void result.current.release();
       // Input stops in the same tick as the release, before the server answers.
       expect(result.current.sendInput(CLICK)).toBe(false);
     });
@@ -160,6 +162,52 @@ describe("useComputerStream", () => {
       controller: "idle",
       you: false,
     });
+  });
+
+  test("shares a pending release and waits through duplicate grants", async () => {
+    const { result, socket } = connect();
+    takeControl(result, socket);
+    let confirmation!: Promise<boolean>;
+    act(() => {
+      confirmation = result.current.release();
+      expect(result.current.release()).toBe(confirmation);
+      socket.receive({ type: "control", controller: "human", you: true });
+      expect(result.current.sendInput(CLICK)).toBe(false);
+    });
+    expect(socket.sent).toEqual([{ type: "release" }]);
+    act(() =>
+      socket.receive({ type: "control", controller: "idle", you: false }),
+    );
+    expect(await confirmation).toBe(true);
+  });
+
+  test("a rejected pending takeover needs no release", async () => {
+    const { result, socket } = connect();
+    let confirmation!: Promise<boolean>;
+    act(() => {
+      result.current.requestTakeover();
+      confirmation = result.current.release();
+      socket.receive({ type: "input_rejected", reason: "CONTROLLER_BUSY" });
+    });
+    expect(await confirmation).toBe(true);
+    expect(socket.sent).toEqual([{ type: "takeover" }]);
+  });
+
+  test("retires a stalled takeover without confirming the release", async () => {
+    rs.useFakeTimers();
+    const { result, socket } = connect();
+    let confirmation!: Promise<boolean>;
+    act(() => {
+      result.current.requestTakeover();
+      confirmation = result.current.release();
+      void rs.advanceTimersByTime(COMPUTER_CONTROL_TIMEOUT_MS);
+    });
+    expect(await confirmation).toBe(false);
+    expect(socket.closeCalls).toBe(1);
+    act(() =>
+      socket.receive({ type: "control", controller: "human", you: true }),
+    );
+    expect(result.current.state.you).toBe(false);
   });
 
   test("a rejected takeover settles with its reason", () => {
@@ -214,6 +262,63 @@ describe("useComputerStream", () => {
     expect(result.current.state.closedReason).toBe("handshake_timeout");
     // A late event from the retired attempt changes nothing.
     act(() => first.open());
+    expect(result.current.state.status).toBe("closed");
+  });
+
+  test("keeps the original deadline until a valid hello arrives", () => {
+    rs.useFakeTimers();
+    const { result } = renderHook(() => useComputerStream("thread-1", true));
+    const first = FakeWebSocket.instances[0]!;
+    act(() => {
+      void rs.advanceTimersByTime(COMPUTER_HANDSHAKE_TIMEOUT_MS - 1);
+      first.open();
+      first.receive({ ...HELLO, controller: "invalid" });
+      first.receive({ type: "frame_format", mime: "image/png" });
+      void rs.advanceTimersByTime(1);
+    });
+    expect(first.closeCalls).toBe(1);
+    expect(result.current.state.closedReason).toBe("handshake_timeout");
+    act(() => {
+      void rs.advanceTimersByTime(800);
+    });
+    const second = FakeWebSocket.instances[1]!;
+    act(() => {
+      second.open();
+      second.receive(HELLO);
+      void rs.advanceTimersByTime(COMPUTER_HANDSHAKE_TIMEOUT_MS);
+    });
+    expect(result.current.state.status).toBe("open");
+    act(() => second.disconnect());
+    act(() => {
+      void rs.advanceTimersByTime(800);
+    });
+    expect(FakeWebSocket.instances).toHaveLength(3);
+  });
+
+  test("backs off and exhausts retries when sockets open but never send hello", () => {
+    rs.useFakeTimers();
+    const { result } = renderHook(() => useComputerStream("thread-1", true));
+    for (const delay of [800, 1600, 3200, 6400, 10_000, 10_000]) {
+      const socket = FakeWebSocket.instances.at(-1)!;
+      act(() => {
+        socket.open();
+        socket.disconnect();
+        void rs.advanceTimersByTime(delay - 1);
+      });
+      expect(FakeWebSocket.instances.at(-1)).toBe(socket);
+      act(() => {
+        void rs.advanceTimersByTime(1);
+      });
+      expect(FakeWebSocket.instances.at(-1)).not.toBe(socket);
+    }
+    const last = FakeWebSocket.instances.at(-1)!;
+    act(() => {
+      last.open();
+      last.disconnect();
+      void rs.advanceTimersByTime(60_000);
+    });
+    expect(FakeWebSocket.instances).toHaveLength(7);
+    expect(result.current.retrying).toBe(false);
     expect(result.current.state.status).toBe("closed");
   });
 
@@ -328,7 +433,7 @@ describe("useComputerStream", () => {
       result.current.sendInput({ type: "text", text: "b" });
       result.current.sendInput(CLICK);
       result.current.sendInput({ type: "text", text: "c" });
-      result.current.release();
+      void result.current.release();
     });
     expect(socket.sent).toEqual([
       { type: "text", text: "a" },

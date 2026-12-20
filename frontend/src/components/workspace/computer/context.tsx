@@ -37,7 +37,7 @@ export interface ComputerViewContextValue {
   showPanel: () => void;
   /** Open the live view and ask for human control once it is connected. */
   requestTakeover: () => void;
-  release: () => void;
+  release: () => Promise<boolean>;
   registerPanel: (element: HTMLElement | null) => void;
   endSession: () => Promise<boolean>;
   ending: boolean;
@@ -186,6 +186,12 @@ function ComputerViewController({
     status,
   ]);
 
+  const releaseStream = stream.release;
+  const release = useCallback(() => {
+    takeoverIntentRef.current = false;
+    return releaseStream();
+  }, [releaseStream]);
+
   const closeSession = useCloseComputerSession(threadId);
   const closeSessionAsync = closeSession.mutateAsync;
   const endSession = useCallback(async () => {
@@ -212,7 +218,7 @@ function ComputerViewController({
       setExpanded,
       showPanel,
       requestTakeover,
-      release: stream.release,
+      release,
       registerPanel,
       endSession,
       ending: closeSession.isPending,
@@ -223,6 +229,7 @@ function ComputerViewController({
       expanded,
       liveAvailable,
       registerPanel,
+      release,
       requestTakeover,
       session,
       sessionQuery.dataUpdatedAt,

@@ -7,7 +7,7 @@ import {
   MonitorIcon,
   UndoIcon,
 } from "lucide-react";
-import { useId, useMemo } from "react";
+import { useEffect, useId, useMemo, useRef, useState } from "react";
 
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -81,7 +81,17 @@ export function ComputerTakeoverCard({
   const view = useMaybeComputerView();
   const readOnly = !onSubmit;
   const answered = Boolean(answeredResponse);
-  const closed = disabled || pending || answered || readOnly;
+  const [waiting, setWaiting] = useState(false);
+  const [releaseFailed, setReleaseFailed] = useState(false);
+  const unavailable = disabled || pending || answered || readOnly;
+  const closed = unavailable || waiting;
+  const answering = useRef(false);
+  useEffect(() => {
+    // An acknowledgement for a retired card must not start a new run.
+    return () => {
+      answering.current = false;
+    };
+  }, [request.request_id, threadId, unavailable]);
 
   const session = view?.session ?? null;
   const streamState = view?.stream.state;
@@ -118,13 +128,25 @@ export function ComputerTakeoverCard({
         : copy.instructions;
 
   const answer = async (id: ComputerTakeoverOptionId) => {
-    if (closed || !onSubmit) {
+    if (closed || answering.current || !onSubmit) {
       return;
     }
-    if (you) {
-      view?.release();
+    answering.current = true;
+    setWaiting(true);
+    setReleaseFailed(false);
+    try {
+      // Even before hello the provider may have queued a takeover.
+      const released = !view || (await view.release());
+      if (!answering.current) return;
+      if (!released) {
+        setReleaseFailed(true);
+        return;
+      }
+      await onSubmit(buildComputerTakeoverResponse(request, id));
+    } finally {
+      answering.current = false;
+      setWaiting(false);
     }
-    await onSubmit(buildComputerTakeoverResponse(request, id));
   };
 
   const answeredLabel = answeredResponse
@@ -138,7 +160,7 @@ export function ComputerTakeoverCard({
     : null;
   const statusLabel = answeredResponse
     ? t.humanInput.answered
-    : pending
+    : pending || waiting
       ? t.humanInput.pending
       : readOnly
         ? t.humanInput.readOnly
@@ -166,7 +188,7 @@ export function ComputerTakeoverCard({
                   aria-live="polite"
                   data-testid="computer-takeover-note"
                 >
-                  {desktopNote}
+                  {releaseFailed ? copy.releaseFailed : desktopNote}
                 </p>
               ) : null}
             </div>
@@ -174,13 +196,13 @@ export function ComputerTakeoverCard({
               <Badge
                 className={cn(
                   "h-6 rounded-md px-2",
-                  pending && "gap-1.5",
+                  (pending || waiting) && "gap-1.5",
                   answeredResponse &&
                     "border-primary/20 bg-primary/10 text-primary",
                 )}
                 variant={answeredResponse ? "outline" : "secondary"}
               >
-                {pending ? (
+                {pending || waiting ? (
                   <Loader2Icon className="size-3 animate-spin" />
                 ) : null}
                 {answeredResponse ? (
@@ -248,7 +270,7 @@ export function ComputerTakeoverCard({
                 variant="default"
                 onClick={() => void answer("done")}
               >
-                {pending ? (
+                {pending || waiting ? (
                   <Loader2Icon className="size-4 animate-spin" />
                 ) : null}
                 {copy.done}

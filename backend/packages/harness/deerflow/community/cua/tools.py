@@ -680,7 +680,9 @@ def build_computer_tools(
             secret_ref: Annotated[str, Field(min_length=1, max_length=64)],
             element_index: Annotated[int | None, Field(ge=0)] = None,
         ) -> str:
-            """Type an operator-configured secret, such as a password, by reference name. Every call needs human approval and the value is never shown to you. Call computer tools one at a time.
+            """Type an operator-configured secret by reference name. Every call needs human approval.
+            The secret value stays out of the tool arguments and result. Later observations, including screenshots, may reveal it.
+            Use a password field. Call computer tools one at a time.
 
             Args:
                 snapshot_id: Snapshot id returned by the latest computer_observe window call.

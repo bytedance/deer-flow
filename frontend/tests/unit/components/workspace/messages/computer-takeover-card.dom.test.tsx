@@ -133,7 +133,10 @@ function fakeView(
     setExpanded: rs.fn(),
     showPanel: rs.fn(),
     requestTakeover: rs.fn(() => calls.push("takeover")),
-    release: rs.fn(() => calls.push("release")),
+    release: rs.fn(async () => {
+      calls.push("release");
+      return true;
+    }),
     registerPanel: rs.fn(),
     endSession: rs.fn(async () => true),
     ending: false,
@@ -188,7 +191,7 @@ describe("ComputerTakeoverCard", () => {
       option_id: "done",
       value: "I finished the manual step; continue.",
     });
-    expect(view.release).not.toHaveBeenCalled();
+    expect(view.release).toHaveBeenCalledTimes(1);
   });
 
   it("returns control before answering, so the agent can observe again", async () => {
@@ -215,6 +218,28 @@ describe("ComputerTakeoverCard", () => {
     expect(onSubmit.mock.calls[0]).toEqual([
       expect.objectContaining({ option_id: "cancel" }),
     ]);
+  });
+
+  it("keeps the answer available if release cannot be confirmed", async () => {
+    const { view } = fakeView({ stream: { controller: "human", you: true } });
+    view.release.mockResolvedValueOnce(false);
+    mocks.view = view;
+    const onSubmit = rs.fn();
+    render(
+      withI18n(<ComputerTakeoverCard request={request} onSubmit={onSubmit} />),
+    );
+    const done = screen.getByRole("button", { name: "Done" });
+    await act(async () => {
+      fireEvent.click(done);
+    });
+    expect(onSubmit).not.toHaveBeenCalled();
+    expect(
+      screen.getByText(enUS.computerUse.takeover.releaseFailed),
+    ).toBeDefined();
+    await act(async () => {
+      fireEvent.click(done);
+    });
+    expect(onSubmit).toHaveBeenCalledTimes(1);
   });
 
   it("drives takeover and release through the shared live view", () => {
