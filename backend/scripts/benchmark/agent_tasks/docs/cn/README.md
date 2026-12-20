@@ -34,7 +34,7 @@
 | [设计 A/B 实验](experiments.md) | 选择场景或修改设置 |
 | [中间件源码](middleware.md) | 重放源码改动并比较提示 |
 | [上下文压缩](compaction.md) | 测试摘要模板及其阴性对照 |
-| [公共技能](skills.md) | 比较同一 Skill 的两个版本 |
+| [公共技能](skills.md) | 比较两个版本或固定 Skill catalog |
 | [编写任务](tasks.md) | 编写夹具和判据，包括逐轮上传 |
 | [脚本模型](scripts.md) | 编排工具调用、重试和摘要 |
 | [执行环境](environments.md) | 选择文件工具或隔离 Docker |

@@ -355,6 +355,32 @@ class SkillContentSpec(_Model):
         return f"{self.skill}/{self.target}", self.control.revision[:12], self.treatment.revision[:12]
 
 
+class SkillControl(_Model):
+    """One public Skill pinned into every arm as a fixed experiment control."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    name: SkillName
+    revision: str = Field(pattern=r"^[a-f0-9]{40}$")
+
+
+class Controls(_Model):
+    """Experiment-level controls shared by both arms."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    skills: list[SkillControl] = Field(default_factory=list)
+
+    @field_validator("skills")
+    @classmethod
+    def unique_skills(cls, value: list[SkillControl]) -> list[SkillControl]:
+        names = [item.name for item in value]
+        if len(names) != len(set(names)):
+            repeated = sorted({name for name in names if names.count(name) > 1})
+            raise ValueError(f"controls.skills contains duplicate names: {', '.join(repeated)}")
+        return sorted(value, key=lambda item: item.name)
+
+
 InterventionKind = Literal["config", "source_patch", "skill_content"]
 
 
@@ -410,6 +436,7 @@ class ExperimentSpec(_Model):
     declared_lever: str = Field(min_length=1)
     environment: EnvironmentSpec | None = Field(default=None, exclude_if=lambda v: v is None)
     evidence: EvidenceRequests | None = Field(default=None, exclude_if=lambda v: v is None)
+    controls: Controls = Field(default_factory=Controls, exclude_if=lambda v: not v.skills)
     subject: Subject | None = Field(default=None, exclude_if=lambda v: v is None)
     intervention: Annotated[SourcePatchSpec | SkillContentSpec, Field(discriminator="type")] | None = Field(default=None, exclude_if=lambda v: v is None)
     _materials: Path | None = PrivateAttr(default=None)
@@ -463,6 +490,8 @@ class ExperimentSpec(_Model):
         if self.intervention is not None:
             if self.declared_lever != self.intervention_kind or any(arm.config or arm.context for arm in self.arms.values()):
                 raise ValueError("material comparisons require identical settings and empty arms")
+            if isinstance(self.intervention, SkillContentSpec) and self.controls.skills:
+                raise ValueError("controls.skills cannot be combined with skill_content")
             if isinstance(self.intervention, SkillContentSpec) and self.intervention.control == self.intervention.treatment:
                 raise ValueError("skill revisions must differ")
 

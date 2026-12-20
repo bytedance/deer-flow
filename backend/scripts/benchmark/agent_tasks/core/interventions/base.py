@@ -10,6 +10,7 @@ from typing import Protocol
 from ..bundle import ExperimentRecord
 from ..comparison import PlanRefused
 from ..materials import PreparedArm
+from ..materials.skill import SkillTree, stage_skill_catalog
 from ..spec import Comparison, ExperimentSpec
 from .registry import builtin
 
@@ -34,6 +35,10 @@ class MaterialIntervention:
             self.spec.validate_intervention_settings()
         except ValueError as error:
             raise PlanRefused(str(error)) from error
+
+    def fixed_skill_materials(self, root: Path, arm: str) -> tuple[SkillTree, ...]:
+        """Stage the experiment-level catalog shared by both arms."""
+        return stage_skill_catalog(root, arm, self.spec.controls.skills)
 
 
 def resolve_intervention(spec: ExperimentSpec) -> Intervention:

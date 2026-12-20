@@ -14,7 +14,7 @@ the [Chinese guide index](../cn/README.md).
 | [Design an A/B test](experiments.md) | Choose a case or change a setting |
 | [Middleware patches](middleware.md) | Replay a source change and compare prompts |
 | [Compaction](compaction.md) | Test a summary template and its negative control |
-| [Public Skills](skills.md) | Compare two revisions of one Skill |
+| [Public Skills](skills.md) | Compare two revisions or pin a fixed Skill catalog |
 | [Task authoring](tasks.md) | Build fixtures and checks, including turn uploads |
 | [Scripted models](scripts.md) | Prescribe tool calls, retries and summaries |
 | [Environments](environments.md) | Select file tools or isolated Docker |

@@ -60,7 +60,8 @@ def archived_rules(rule: Comparison | None) -> Rules:
 def design_rules(rule: Comparison | None, spec: dict[str, Any], frozen: FrozenMaterials) -> Rules | None:
     # Early config plans deferred identical fingerprints to pairing and did
     # not require a complete definition. Continue to report those invalid pairs.
-    if rule is None or (rule.version == 1 and rule.kind == "config"):
+    controls = spec.get("controls") or {}
+    if rule is None or (rule.version == 1 and rule.kind == "config" and not controls.get("skills")):
         config.check_bindings(spec, frozen)
         return None
     return archived_rules(rule)

@@ -71,12 +71,15 @@ contribute one pair. The script prescribed the actions.
 | Per-run context | `arms.<arm>.context`, with a `context.` lever as above | Confirm policy, middleware and available tools |
 | Harness logic | [One baseline with a patch per arm](middleware.md) | Check the actual changed modules, loads and behavior |
 | Public Skill | [Two local revisions of one body](skills.md) | Confirm the reviewed files and activation |
+| Fixed Skill catalog | `controls.skills` with the same pinned entries in both arms | Confirm the installed catalog and keep activation as a separate check |
 
 For configuration, write nested mappings. A literal key containing a dot is
 one key. Both arms may share fixed overrides. Changes outside the declared
 path or across config and context together are rejected. Two references
 that resolve to the same value cannot establish a change. A setting such
 as a retry delay may leave assembly identical, which also fails this policy.
+
+`controls.skills` is shared by both arms and is staged before assembly. Pin every entry to a full Git commit. The runner rejects duplicate names, catalog drift and a descriptor that exposes a different enabled-skill list. Use this control when the Skill should be held constant while another lever changes. Use `skill_content` when the Skill body itself is the treatment.
 
 Plan applies the arm overrides after task settings. Review the effective
 model, behavior and `descriptor_diff` for each task. A task can pin its own

@@ -3280,6 +3280,92 @@ def _skill_spec(root: Path, monkeypatch, mutation=None):
     return spec
 
 
+def _fixed_skill_config_spec(root: Path, monkeypatch):
+    skill_spec = _skill_spec(root, monkeypatch)
+    repo = root / "repo"
+    second = repo / "skills/public/code-review"
+    second.mkdir(parents=True)
+    (second / "SKILL.md").write_text("---\nname: code-review\ndescription: Synthetic reviewer\n---\nReview the change.\n", encoding="utf-8")
+    subprocess.check_call(["git", "-c", "user.name=Test", "-c", "user.email=test@example.invalid", "add", "skills"], cwd=repo)
+    subprocess.check_call(["git", "-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-q", "-m", "catalog"], cwd=repo)
+    revision = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=repo, text=True).strip()
+    data = skill_spec.model_dump(mode="json")
+    data.pop("intervention")
+    data["declared_lever"] = "tool_search.enabled"
+    data["arms"] = TOOL_SEARCH_ARMS
+    data["controls"] = {"skills": [{"name": "data-analysis", "revision": revision}, {"name": "code-review", "revision": revision}]}
+    return ExperimentSpec.model_validate(data)
+
+
+def test_fixed_skill_catalog_is_frozen_for_config_interventions(tmp_path: Path, monkeypatch):
+    spec = _fixed_skill_config_spec(tmp_path, monkeypatch)
+
+    def assemble(directory, config, context, *, text, salt, **kwargs):
+        names = [tree.name for tree in kwargs["prepared"].trees]
+        return {"fingerprint": Path(directory).name, "descriptor": {"enabled_skills": names}, "resolved": Path(directory).name}
+
+    monkeypatch.setattr(assembly_module, "assemble_in_subprocess", assemble)
+    out = tmp_path / "out"
+    plan = plan_experiment(spec, spec.load_tasks(), out=out)
+
+    assert plan.comparison.policy.model_dump(mode="json") == {"policy_version": 1, "distinct_assembly": True, "descriptor_paths": None}
+    expected = [("code-review", spec.controls.skills[0].revision), ("data-analysis", spec.controls.skills[1].revision)]
+    assert all([(tree.name, tree.revision) for tree in plan.materials[arm]] == expected for arm in spec.arms)
+    assert (out / "staged/materials/control/skills/public/data-analysis/SKILL.md").is_file()
+    assert (out / "staged/materials/treatment/skills/public/data-analysis/SKILL.md").is_file()
+
+    plan.batch = "smoke"
+    monkeypatch.setattr(assembly_module, "assemble_in_subprocess", lambda *args, **kwargs: pytest.fail("unexpected assembly"))
+    plan_module.check_frozen_plan(out, plan, spec, spec.load_tasks(), live=False)
+
+    event = {"event_type": "middleware:skill_activation", "content": {"action": "activate", "changes": {"skill_name": "data-analysis", "category": "public", "content_hash": plan.materials["control"][1].content_sha256}}}
+    assert plan.bindings.trial_problem(out, "control", "deliver-csv-summary", tmp_path, lambda: [event]) is None
+
+    damaged = plan.model_dump(mode="json")
+    damaged["materials"]["control"][0]["revision"] = "0" * 40
+    with pytest.raises(ValueError, match="fixed Skill catalog disagrees"):
+        ExperimentRecord.model_validate(damaged)
+
+
+def test_fixed_skill_catalog_is_installed_in_real_config_trials(tmp_path: Path, monkeypatch):
+    spec = _fixed_skill_config_spec(tmp_path, monkeypatch)
+    out = tmp_path / "out"
+    records = run_experiment(spec, spec.load_tasks(), out=out)
+
+    assert [record.status for record in records] == ["completed", "completed"]
+    plan = read_experiment(out)
+    assert [tree.name for tree in plan.materials["control"]] == ["code-review", "data-analysis"]
+    assert [tree.name for tree in plan.materials["treatment"]] == ["code-review", "data-analysis"]
+    assert [grade.passed for grade in grade_output(out)] == [True, True]
+
+
+def test_fixed_skill_catalog_is_attached_to_source_patch_interventions(tmp_path: Path, monkeypatch):
+    spec = _source_spec(tmp_path)
+    spec.controls = spec.controls.__class__.model_validate({"skills": [{"name": "data-analysis", "revision": spec.subject.harness.revision}]})
+    prepared = resolve_intervention(spec).apply(tmp_path / "prepared")
+
+    assert all(item.source is not None for item in prepared.values())
+    assert all([tree.name for tree in item.trees] == ["data-analysis"] for item in prepared.values())
+    for arm, item in prepared.items():
+        item.trees[0].verify(tmp_path / "prepared", arm)
+
+
+def test_controls_skills_are_canonical_and_do_not_mix_with_skill_content(tmp_path: Path, monkeypatch):
+    spec = _skill_spec(tmp_path, monkeypatch)
+    data = spec.model_dump(mode="json")
+    data["controls"] = {
+        "skills": [
+            {"name": "data-analysis", "revision": spec.intervention.control.revision},
+            {"name": "data-analysis", "revision": spec.intervention.control.revision},
+        ]
+    }
+    with pytest.raises(ValueError, match="duplicate names"):
+        ExperimentSpec.model_validate(data)
+    data["controls"] = {"skills": [{"name": "data-analysis", "revision": spec.intervention.control.revision}]}
+    with pytest.raises(ValueError, match="cannot be combined"):
+        ExperimentSpec.model_validate(data)
+
+
 def test_skill_content_frozen_activation_and_offline_grading(tmp_path: Path, monkeypatch):
     from scripts.benchmark.agent_tasks.core.materials import skill
 

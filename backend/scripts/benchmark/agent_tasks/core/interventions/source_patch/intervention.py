@@ -24,7 +24,7 @@ class SourcePatchIntervention(MaterialIntervention):
         if not self.spec.subject:
             raise PlanRefused("missing Harness baseline")
         sources = harness.prepare(root, self.spec.subject.harness.revision, {arm: self._patch(arm) for arm in self.spec.arms})
-        return {arm: PreparedArm(root, arm, self.spec.arms[arm], (identity,)) for arm, identity in sources.items()}
+        return {arm: PreparedArm(root, arm, self.spec.arms[arm], (identity, *self.fixed_skill_materials(root, arm))) for arm, identity in sources.items()}
 
     def describe(self, prepared: PreparedArms, tasks: list[str]) -> Comparison:
         # Compare resulting bytes, not filenames mentioned by either input patch.
@@ -42,3 +42,9 @@ class SourcePatchIntervention(MaterialIntervention):
             patch = self._patch(arm)
             if (digest(patch) if patch is not None else None) != identity.patch:
                 raise PlanRefused("patch drift")
+            expected_catalog = [(item.name, item.revision) for item in self.spec.controls.skills]
+            prepared_trees = frozen[arm].trees
+            if [(tree.name, tree.revision) for tree in prepared_trees] != expected_catalog:
+                raise PlanRefused("fixed Skill catalog drift")
+            for tree in prepared_trees:
+                tree.verify(root, arm)

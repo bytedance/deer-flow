@@ -51,6 +51,7 @@ One trial is identified by execution, task, arm and repetition. Each user turn c
 | [Configuration or context](experiments.md) | Implementation, task, other settings and host | One declared leaf differs after resolution and each task's assemblies differ |
 | [Harness source](middleware.md) | One baseline, Gateway, dependencies, evaluator and settings | Resulting bytes differ in approved Python modules. Assembly descriptors may agree |
 | [Public Skill](skills.md) | Metadata, supporting files, implementation and inputs | One `SKILL.md` body changes. Only the Skill catalog hash may change in the descriptor |
+| Fixed Skill catalog | Pinned public Skill directories shared by both arms | Catalog names, revisions and installed bytes match. The declared non-Skill lever remains the only intended difference |
 
 Every trial must match its own arm's preview. Every pair needs a common rubric and a measured scenario. The test author selects [evidence](evidence.md) ahead of time and states which facts are required. The experiment sets the expected direction. A check should not decide how to grade based on the arm.
 
@@ -73,6 +74,8 @@ Comparison format 2 requires `comparison.policy`. The public Skill policy looks 
 ```
 
 `policy_version` selects a trusted validator. `distinct_assembly` controls whether matching fingerprints invalidate a pair. `descriptor_paths` is an exact list of differences. `null` leaves paths unrestricted. `[]` requires no differences. Each task's preview is checked before saving. A missing policy, unknown version or disagreement with the registered policy is rejected. Archives cannot register code.
+
+An experiment with `controls.skills` uses the same registered configuration or source policy while `FrozenMaterials` additionally validates every pinned catalog entry and the runtime `enabled_skills` list. `skill_content` keeps its existing policy and remains a separate two-revision comparison.
 
 Comparison format 1 omits the policy and always uses version 1 for its kind. Earlier configuration records without a comparison retain their original pairing checks. Keep old validators when adding a policy. Reading or regrading an old run leaves its plan and seals intact. **Executing** an old frozen design still requires its pinned code and materials.
 

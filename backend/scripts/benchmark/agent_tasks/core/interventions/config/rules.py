@@ -113,6 +113,13 @@ def check_config_lever(spec: ExperimentSpec) -> None:
 
 
 def check_bindings(spec: dict[str, Any], frozen: FrozenMaterials) -> None:
+    controls = spec.get("controls") or {}
+    if controls.get("skills"):
+        if spec.get("intervention") is not None or spec.get("subject") is not None:
+            return
+        if set(frozen.materials) != {"control", "treatment"}:
+            raise ValueError("missing fixed Skill catalog")
+        return
     if frozen or spec.get("intervention") is not None or spec.get("subject") is not None:
         raise ValueError("material bindings without a matching comparison")
 
@@ -123,6 +130,12 @@ def validate_design(spec: dict[str, Any], rule: Comparison, frozen: FrozenMateri
     check_config_lever(definition)
     if rule.differences != patch_difference(definition):
         raise ValueError("unexpected config differences")
+    if definition.controls.skills:
+        expected = [(item.name, item.revision) for item in definition.controls.skills]
+        for arm in ("control", "treatment"):
+            actual = [(item.name, item.revision) for item in frozen.materials.get(arm, ())]
+            if actual != expected:
+                raise ValueError("fixed Skill catalog disagrees with controls.skills")
 
 
 V1 = Rules(ComparisonPolicy(policy_version=1, distinct_assembly=True, descriptor_paths=None), validate_design)

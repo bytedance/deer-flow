@@ -4,6 +4,27 @@
 
 Use `skill_content` to isolate the wording of one public Skill. Keep its metadata, scripts, examples and every other supporting file fixed. A task can then check whether the Skill was available, activated, read and followed. These are four different claims.
 
+## Pin a fixed catalog for another intervention
+
+Use `controls.skills` when the intervention changes configuration, run context or Harness source and the Skill catalog must stay constant in both arms. Each entry names one public Skill and a full commit ID. The runner stages and installs the complete directory for every arm, records its file digests and checks the runtime descriptor's ordered `enabled_skills` list.
+
+```yaml
+controls:
+  skills:
+    - name: data-analysis
+      revision: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+    - name: code-review
+      revision: bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
+declared_lever: context.subagent_enabled
+arms:
+  control: {context: {subagent_enabled: false}}
+  treatment: {context: {subagent_enabled: true}}
+```
+
+The catalog is a control variable. Both arms must use the same names and revisions, and the names are canonicalized in sorted order. `controls.skills` is supported for config and `source_patch` experiments. Keep the existing `skill_content` form for a two-revision Skill comparison. Combining the two forms is refused so a catalog change cannot be hidden inside another intervention.
+
+Availability and use remain separate. A catalog entry proves that the Skill was installed and available. Add a check for `middleware:skill_activation` when the hypothesis requires activation, and use the event's name, public category and content digest as the expected evidence.
+
 ## Verify the adapter locally
 
 The [contract test](../../../../../tests/test_bench_agent_tasks_run.py) creates two local Git commits for a synthetic Skill. It requests activation on the file-delivery task and verifies the installed content, activation digest and offline grades. It works with a shallow checkout. Run it from `backend/` after [setup](quick-start.md).

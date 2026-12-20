@@ -4,6 +4,27 @@
 
 用 `skill_content` 单独比较一个公共技能的正文，保持元数据、脚本、样例和所有辅助文件不变。技能可用、已激活、读过相关材料、按要求产出结果，是四件需要分别核对的事。
 
+## 为其他 intervention 固定 Skill catalog
+
+当 intervention 改变配置、执行上下文或 Harness 源码，同时希望两组使用完全相同的 Skill catalog 时，使用 `controls.skills`。每个条目指定一个公共技能和完整提交号。Runner 会为每组冻结并安装完整目录，记录文件摘要，并检查运行时描述中的 `enabled_skills` 顺序。
+
+```yaml
+controls:
+  skills:
+    - name: data-analysis
+      revision: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+    - name: code-review
+      revision: bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
+declared_lever: context.subagent_enabled
+arms:
+  control: {context: {subagent_enabled: false}}
+  treatment: {context: {subagent_enabled: true}}
+```
+
+这个 catalog 是控制变量。两组必须使用相同的名称和提交，名称会按字典序规范化。`controls.skills` 支持配置和 `source_patch` 实验。需要比较一个技能的两份正文时继续使用现有的 `skill_content` 形式。两种形式不能同时使用，避免把 catalog 变化隐藏在另一个 intervention 中。
+
+技能可用与技能使用仍然是两件事。catalog 条目只能证明技能已安装且可用。如果假设要求实际激活，请添加 `middleware:skill_activation` 检查，并核对事件中的名称、公共类别和内容摘要。
+
 ## 在本机验证适配器
 
 [契约测试](../../../../../tests/test_bench_agent_tasks_run.py)在临时 Git 仓库里创建合成技能的两个提交，在文件交付任务中显式请求激活，验证实际安装的版本、激活摘要和离线评分。浅克隆也能运行。[安装依赖](quick-start.md)后在 `backend/` 执行。

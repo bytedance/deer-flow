@@ -37,7 +37,7 @@ Always read the denominator before the delta.
 | [Design an A/B test](docs/en/experiments.md) | Choose a case or change a setting |
 | [Middleware patches](docs/en/middleware.md) | Replay a source change and compare prompts |
 | [Compaction](docs/en/compaction.md) | Test a summary template and its negative control |
-| [Public Skills](docs/en/skills.md) | Compare two revisions of one Skill |
+| [Public Skills](docs/en/skills.md) | Compare two revisions or pin a fixed Skill catalog |
 | [Task authoring](docs/en/tasks.md) | Build fixtures and checks, including turn uploads |
 | [Scripted models](docs/en/scripts.md) | Prescribe tool calls, retries and summaries |
 | [Environments](docs/en/environments.md) | Select file tools or isolated Docker |

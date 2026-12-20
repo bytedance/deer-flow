@@ -52,8 +52,11 @@ PYTHONPATH=. uv run --offline python -m scripts.benchmark.agent_tasks pipeline "
 | 每次执行的上下文 | `arms.<arm>.context`，用上例的 `context.` 路径 | 查看生效策略、中间件和可用工具 |
 | Harness 逻辑 | [在同一基线上为两组指定补丁](middleware.md) | 核对实际改动模块、加载回执和目标行为 |
 | 公共技能 | [同一正文的两份本地提交](skills.md) | 确认文件范围和实际激活 |
+| 固定 Skill catalog | `controls.skills`，两组写入相同的固定条目 | 核对安装后的 catalog，激活仍需单独检查 |
 
 配置要按层级写成映射。键名里直接写点号只表示一个键。两组可共用固定覆盖值。改变声明路径之外的字段、同时改变配置和上下文，都会被拒绝。不同环境变量若解析到相同值，无法形成对照。重试等待时间等设置即使取值不同，装配相同也无法通过配置对照校验。
+
+`controls.skills` 由两组共享，并在装配前冻结。每个条目都要指定完整 Git 提交。Runner 会拒绝重复名称、catalog 漂移以及暴露出不同 `enabled_skills` 列表的装配。技能需要在其他变量变化时保持不变时使用这个控制项。需要改变技能正文时使用 `skill_content`。
 
 Plan 先合并任务设置，再应用各组覆盖。任务可能固定自己的模型，请逐题核查实际模型、行为与 `descriptor_diff`。[执行器负责的设置](../../core/config.py)包括存储、日志、运行环境、记忆、标题生成、工具审批和扩展等。使用允许的文件工具及经过审查的模型实现。凭据规则见[隔离与隐私](operations.md)。
 

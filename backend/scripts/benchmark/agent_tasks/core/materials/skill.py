@@ -9,7 +9,7 @@ from typing import Annotated, Any, Literal
 import yaml
 from pydantic import BaseModel, ConfigDict, Field
 
-from ..spec import SkillName
+from ..spec import SkillControl, SkillName
 from .git import digest, export_tree, tree
 
 Sha256 = Annotated[str, Field(pattern="^[0-9a-f]{64}$")]
@@ -49,19 +49,21 @@ class SkillTree(BaseModel):
         if tree(dest, snapshot=True) != self.files:
             raise ValueError("incorrect installed skill")
 
-    def check_descriptor(self, descriptor: dict[str, Any]) -> None:
-        if descriptor.get("enabled_skills") != [self.name]:
+    def check_descriptor(self, descriptor: dict[str, Any], expected_skills: list[str] | None = None) -> None:
+        expected = expected_skills if expected_skills is not None else [self.name]
+        if descriptor.get("enabled_skills") != expected:
             raise ValueError("Gateway did not load the planned skill catalog")
 
-    def verify_trial(self, root: Path, arm: str, events: list[dict[str, Any]]) -> None:
+    def verify_trial(self, root: Path, arm: str, events: list[dict[str, Any]], catalog: tuple[SkillTree, ...] | None = None) -> None:
         self.verify(root, arm)
         # A skill can be available without being invoked. Only compare observed activations.
+        expected = {item.name: item.content_sha256 for item in (catalog or (self,))}
         for event in events:
             if event.get("event_type") != "middleware:skill_activation":
                 continue
             content = event["content"]
             changes = content["changes"]
-            if content.get("action") != "activate" or changes.get("skill_name") != self.name or changes.get("category") != "public" or changes.get("content_hash") != self.content_sha256:
+            if content.get("action") != "activate" or changes.get("category") != "public" or changes.get("content_hash") != expected.get(changes.get("skill_name")):
                 raise ValueError("wrong activated skill content")
 
 
@@ -89,3 +91,9 @@ def stage_skill(root: Path, arm: str, name: SkillName, revision: str) -> tuple[S
         raise ValueError("missing SKILL.md")
     header, content = _skill_text(path)
     return SkillTree(name=name, revision=revision, files=files, content_sha256=content), header
+
+
+def stage_skill_catalog(root: Path, arm: str, controls: list[SkillControl]) -> tuple[SkillTree, ...]:
+    """Stage the same pinned public Skill catalog for one arm."""
+    trees = [stage_skill(root, arm, item.name, item.revision)[0] for item in controls]
+    return tuple(trees)

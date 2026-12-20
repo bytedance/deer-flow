@@ -31,8 +31,9 @@ class PreparedArm:
         return tuple(item for item in self.materials if not isinstance(item, harness.Identity))
 
     def check_descriptor(self, descriptor: dict[str, Any]) -> None:
+        expected = [item.name for item in self.trees]
         for item in self.trees:
-            item.check_descriptor(descriptor)
+            item.check_descriptor(descriptor, expected)
 
     def install(self, home: Path) -> tuple[Path, harness.Identity] | None:
         """Install data before Gateway startup and return any pre-import Harness binding."""
@@ -76,8 +77,10 @@ class FrozenMaterials:
             except (ValueError, OSError, KeyError):
                 return "missing or incorrect source receipt", "subject_mismatch"
         try:
-            for item in self.materials.get(arm, ()):
-                item.verify_trial(root, arm, events())
+            catalog = self.materials.get(arm, ())
+            trial_events = events()
+            for item in catalog:
+                item.verify_trial(root, arm, trial_events, catalog)
         except (ValueError, OSError, KeyError, TypeError, AttributeError):
             return "incorrect material or activation evidence", "material_mismatch"
         return None
