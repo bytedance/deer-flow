@@ -32,10 +32,10 @@ from deerflow.sandbox.exceptions import SandboxCapacityExceededError
 from deerflow.sandbox.identity import derive_sandbox_scope_token
 from deerflow.sandbox.sandbox import Sandbox, _validate_extra_env
 from deerflow.sandbox.sandbox_provider import SandboxProvider
+from deerflow.sandbox.warm_pool import WarmPoolLifecycleMixin
 from deerflow.skills.projection import SkillProjectionPaths, _projection_lock, current_thread_view_signature
 from deerflow.skills.types import SkillCategory
 
-from ..warm_pool_lifecycle import WarmPoolLifecycleMixin
 from .sandbox import _MAX_DOWNLOAD_SIZE, OpenSandboxSandbox, execution_stdout, format_execution
 
 if TYPE_CHECKING:

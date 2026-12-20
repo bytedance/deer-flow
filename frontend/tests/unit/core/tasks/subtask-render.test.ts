@@ -1,10 +1,9 @@
 import type { Message } from "@langchain/langgraph-sdk";
 import { describe, expect, it } from "@rstest/core";
 
-import type { MessageGroup } from "@/core/messages/utils";
+import { getMessageGroups, type MessageGroup } from "@/core/messages/utils";
 import {
   collectRenderedSubtasks,
-  findSubtaskResultMessage,
   resolveRenderedSubtask,
 } from "@/core/tasks/subtask-render";
 import type { Subtask } from "@/core/tasks/types";
@@ -19,6 +18,8 @@ function baseTask(overrides: Partial<Subtask> = {}): Subtask {
     ...overrides,
   };
 }
+
+const groupTaskKey = JSON.stringify(["group-1", "task-1"]);
 
 function subagentGroup(messages: Message[]) {
   return {
@@ -47,9 +48,23 @@ describe("collectRenderedSubtasks", () => {
       tool_call_id: "task-1",
       content: "done",
     } as Message;
-    expect(
-      findSubtaskResultMessage(subagentGroup([invocation, result]), "task-1"),
-    ).toBe(result);
+    const resultFor = (group: MessageGroup) =>
+      collectRenderedSubtasks(
+        [group],
+        { isLoading: false },
+        "failed",
+        "Subtask",
+      )
+        .byGroup.get(0)
+        ?.get("task-1")?.resultMessage;
+    expect(resultFor(subagentGroup([invocation, result]))).toBe(result);
+    const pending = {
+      ...result,
+      additional_kwargs: { subagent_pending: true },
+    };
+    expect(resultFor(subagentGroup([invocation, pending, result]))).toBe(
+      result,
+    );
     for (const messages of [
       [result, invocation],
       [invocation],
@@ -57,52 +72,46 @@ describe("collectRenderedSubtasks", () => {
       [invocation, { ...result, name: "other_tool" } as Message],
       [invocation, { ...result, type: "ai" } as Message],
     ])
-      expect(
-        findSubtaskResultMessage(subagentGroup(messages), "task-1"),
-      ).toBeUndefined();
+      expect(resultFor(subagentGroup(messages))).toBeUndefined();
     expect(
-      findSubtaskResultMessage(
-        { id: "other", type: "assistant", messages: [invocation, result] },
-        "task-1",
-      ),
+      resultFor({
+        id: "other",
+        type: "assistant",
+        messages: [invocation, result],
+      }),
     ).toBeUndefined();
   });
+  const dispatch: Message = {
+    type: "ai",
+    content: "",
+    tool_calls: [
+      {
+        id: "task-1",
+        name: "task",
+        args: {
+          subagent_type: "researcher",
+          description: "Research the topic",
+          prompt: "Find sources",
+        },
+      },
+    ],
+  };
+
   it("derives an in-progress task while the subagent turn is still streaming", () => {
     const groups: MessageGroup[] = [
-      {
-        id: "group-0",
-        type: "human",
-        messages: [],
-      },
-      subagentGroup([
-        {
-          type: "ai",
-          tool_calls: [
-            {
-              id: "task-1",
-              name: "task",
-              args: {
-                subagent_type: "researcher",
-                description: "Research the topic",
-                prompt: "Find sources",
-              },
-            },
-          ],
-          content: "",
-        } as unknown as Message,
-      ]),
+      { id: "group-0", type: "human", messages: [] },
+      subagentGroup([dispatch]),
     ];
 
-    const threadIsLoading = true;
     const rendered = collectRenderedSubtasks(
       groups,
-      (groupIndex) => threadIsLoading && groupIndex === groups.length - 1,
+      { isLoading: true },
       "failed",
       "Subtask",
     );
 
-    expect(rendered.tasks.get("task-1")).toMatchObject({
-      id: "task-1",
+    expect(rendered.byGroup.get(1)?.get("task-1")?.task).toMatchObject({
+      id: groupTaskKey,
       status: "in_progress",
       subagent_type: "researcher",
     });
@@ -125,13 +134,13 @@ describe("collectRenderedSubtasks", () => {
 
       const rendered = collectRenderedSubtasks(
         groups,
-        () => true,
+        { isLoading: true },
         "Subtask failed",
         "Subtask",
       );
 
-      expect(rendered.tasks.get("task-1")).toMatchObject({
-        id: "task-1",
+      expect(rendered.byGroup.get(0)?.get("task-1")?.task).toMatchObject({
+        id: groupTaskKey,
         status: "in_progress",
         description: "Subtask",
       });
@@ -139,45 +148,84 @@ describe("collectRenderedSubtasks", () => {
   );
 
   it("marks a task as failed once its turn ended without a tool result", () => {
-    const groups = [
-      subagentGroup([
-        {
-          type: "ai",
-          tool_calls: [
-            {
-              id: "task-1",
-              name: "task",
-              args: {
-                subagent_type: "researcher",
-                description: "Research the topic",
-                prompt: "Find sources",
-              },
-            },
-          ],
-          content: "",
-        } as unknown as Message,
-      ]),
-    ];
-
     const rendered = collectRenderedSubtasks(
-      groups,
-      () => false,
+      [subagentGroup([dispatch])],
+      { isLoading: false },
       "Subtask failed",
       "Subtask",
     );
 
-    expect(rendered.tasks.get("task-1")).toMatchObject({
-      id: "task-1",
+    expect(rendered.byGroup.get(0)?.get("task-1")?.task).toMatchObject({
+      id: groupTaskKey,
       status: "failed",
       error: "Subtask failed",
     });
+    expect(rendered.updates).toEqual([]);
   });
 
-  it("merges a tool result into the fallback task snapshot", () => {
+  it("keeps a task running only with evidence of the active run", () => {
+    const input: Message = { type: "human", content: "Change format" };
+    const steer: Message = {
+      ...input,
+      additional_kwargs: { run_input_id: "input", run_id: "active" },
+    };
+    const old = { run_id: "old" };
+    const status = (messages: Message[], isLoading = true) => {
+      const groups = getMessageGroups(messages);
+      const rendered = collectRenderedSubtasks(
+        groups,
+        { isLoading, activeRunId: "active" },
+        "failed",
+        "Subtask",
+      );
+      return rendered.byGroup.get(groups.length - 2)?.get("task-1")?.task
+        .status;
+    };
+
+    expect(status([dispatch, steer])).toBe("in_progress");
+    expect(status([dispatch, input])).toBe("failed");
+    expect(status([dispatch, { ...steer, ...old }])).toBe("failed");
+    expect(status([{ ...dispatch, ...old }, steer])).toBe("failed");
+    expect(status([dispatch, steer], false)).toBe("failed");
+    const prompt = {
+      ...input,
+      run_id: "active",
+      additional_kwargs: { deerflow_seq: 1 },
+    };
+    expect(status([prompt, dispatch, input])).toBe("in_progress");
+    expect(status([{ ...prompt, ...old }, dispatch, input])).toBe("failed");
+  });
+
+  it("isolates a successful result from a failed call with the same ID in an earlier run", () => {
     const groups = [
       subagentGroup([
         {
           type: "ai",
+          id: "first",
+          run_id: "run-1",
+          content: "",
+          tool_calls: [{ id: "task-1", name: "task", args: {} }],
+        } as Message,
+        {
+          type: "tool",
+          tool_call_id: "task-1",
+          content: "",
+          additional_kwargs: {
+            subagent_status: "failed",
+            subagent_error: "timeout",
+            subagent_token_usage: {
+              input_tokens: 80,
+              output_tokens: 20,
+              total_tokens: 100,
+            },
+          },
+        },
+      ]),
+      subagentGroup([
+        {
+          type: "ai",
+          id: "second",
+          run_id: "run-2",
           tool_calls: [
             {
               id: "task-1",
@@ -205,17 +253,29 @@ describe("collectRenderedSubtasks", () => {
 
     const rendered = collectRenderedSubtasks(
       groups,
-      () => false,
+      { isLoading: false },
       "failed",
       "Subtask",
     );
 
-    expect(rendered.tasks.get("task-1")).toMatchObject({
-      id: "task-1",
+    const first = JSON.stringify(["first", "task-1"]);
+    const second = JSON.stringify(["second", "task-1"]);
+    expect(rendered.updates.map((u) => u.id)).toEqual([first, second]);
+    expect(rendered.updates[0]).toMatchObject({
+      status: "failed",
+      error: "timeout",
+      usage: { totalTokens: 100 },
+    });
+    const task = rendered.updates[1]!;
+    expect(task).toMatchObject({
+      id: second,
       status: "completed",
       result: "done",
     });
-    expect(rendered.updates).toHaveLength(2);
+    expect(task.error).toBeUndefined();
+    expect(task.usage).toBeUndefined();
+    expect(rendered.canUseLive("task-1")).toBe(false);
+    expect(rendered.backfillRunId("run-2", "task-1")).toBe("run-2");
   });
 });
 
@@ -243,11 +303,13 @@ describe("collectRenderedSubtasks description fallback", () => {
             } as Message,
           ]),
         ],
-        () => true,
+        { isLoading: true },
         "failed",
         "Localized subtask",
       );
-      expect(rendered.tasks.get("task-1")?.description).toBe(expected);
+      expect(rendered.byGroup.get(0)?.get("task-1")?.task?.description).toBe(
+        expected,
+      );
     },
   );
 });

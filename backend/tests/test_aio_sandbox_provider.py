@@ -502,9 +502,9 @@ def _make_provider(tmp_path):
     ``test_sandbox_orphan_reconciliation.py`` (shared store) and
     ``test_sandbox_ownership_store.py`` (store contract).
     """
-    from deerflow.community.aio_sandbox.ownership.memory import MemoryOwnershipStore
     from deerflow.community.aio_sandbox.quarantine import SandboxQuarantine
     from deerflow.config.sandbox_config import SandboxOwnershipConfig
+    from deerflow.sandbox.ownership.memory import MemoryOwnershipStore
 
     aio_mod = importlib.import_module("deerflow.community.aio_sandbox.aio_sandbox_provider")
     with patch.object(aio_mod.AioSandboxProvider, "_start_idle_checker"):

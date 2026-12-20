@@ -20,7 +20,7 @@ to the end of the message list as before_model + add_messages reducer would do.
 
 import json
 import logging
-from collections import defaultdict
+from collections import Counter, defaultdict
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from typing import Any, override
@@ -33,6 +33,7 @@ from langchain_core.messages import AIMessage, ToolMessage
 from langgraph.runtime import Runtime
 
 from deerflow.agents.middlewares.model_response import append_visible_text, has_visible_content
+from deerflow.agents.middlewares.tool_call_args import sanitize_response_metadata
 
 logger = logging.getLogger(__name__)
 
@@ -117,29 +118,40 @@ def _relabel_tool_call_ids(tool_calls: list, msg_index: int, source: str) -> tup
         synthetic = f"{_SYNTHETIC_TOOL_CALL_ID_PREFIX}{msg_index}_{source}_{position}"
         relabeled.append({**tool_call, "id": synthetic})
         changed = True
+        name = _tool_call_name(tool_call)
         assigned.append(
             {
                 "original": tool_call.get("id"),
                 "synthetic": synthetic,
-                "name": _tool_call_name(tool_call),
+                "name": name.strip() if _valid_tool_name(name) else "",
                 "executable": source != "invalid",
             }
         )
     return relabeled, assigned, changed
 
 
-def _turn_malformed_result_count(messages: list, start: int) -> int:
-    """Count the unpaired results issued by the turn opened at ``start``."""
+def _unnamed_result_slots(messages: list, start: int, calls: list[dict]) -> Counter[str] | None:
+    """Reserve calls for named results. Only a complete turn can use position to break ties."""
+    slots = Counter(call["name"] for call in calls)
     count = 0
-    for msg in messages[start + 1 :]:
+    for index in range(start + 1, len(messages)):
+        msg = messages[index]
         if getattr(msg, "type", None) == "ai":
             break
         if isinstance(msg, ToolMessage) and _absent_tool_call_id(msg.tool_call_id):
             count += 1
-    return count
+            if _valid_tool_name(msg.name):
+                # Match the same way as _claim_synthetic_id: exact name first,
+                # then a call with no name. A contradiction breaks alignment.
+                name = msg.name.strip()
+                key = name if slots[name] else ""
+                if not slots[key]:
+                    return None
+                slots[key] -= 1
+    return slots if count == len(calls) else None
 
 
-def _claim_synthetic_id(open_calls: list[dict], result: ToolMessage, positional: bool) -> str | None:
+def _claim_synthetic_id(open_calls: list[dict], result: ToolMessage, slots: Counter[str] | None) -> str | None:
     """Consume the open malformed call that ``result`` answers, returning its new id.
 
     Malformed originals are all equally empty, so they cannot identify their own
@@ -151,8 +163,8 @@ def _claim_synthetic_id(open_calls: list[dict], result: ToolMessage, positional:
     with an invalid call (#2894). Among the remaining candidates:
 
     * one compatible call — its name, or being the turn's only call, identifies it;
-    * several compatible calls — position identifies them, but only while ``positional``
-      holds, i.e. every open call in the turn has a result. Identical parallel calls
+    * several compatible calls — position identifies them only when ``slots`` is
+      available, i.e. the result and call counts match. Identical parallel calls
       (two ``bash``) are distinguishable by nothing else, and order here is a
       construction guarantee rather than an assumption about the provider: LangGraph's
       ``ToolNode`` builds the results with ``asyncio.gather`` / ``executor.map`` over
@@ -164,18 +176,22 @@ def _claim_synthetic_id(open_calls: list[dict], result: ToolMessage, positional:
     what an unattributable result gets today — better than inventing a pairing.
     """
     candidates = [position for position, entry in enumerate(open_calls) if _same_tool_call_id(entry["original"], result.tool_call_id) and _names_can_pair(entry["name"], result.name)]
-    if not candidates:
-        return None
-
     if _valid_tool_name(result.name):
         exact_matches = [position for position in candidates if _valid_tool_name(open_calls[position]["name"])]
         candidates = exact_matches or candidates
+    elif slots is not None:
+        # Reserve by name count so identical calls still take their results
+        # in storage order even when only the second result has a name.
+        candidates = [i for i in candidates if slots[open_calls[i]["name"]] > 0]
 
     executable_matches = [position for position in candidates if open_calls[position]["executable"]]
     candidates = executable_matches or candidates
-    if len(candidates) > 1 and not positional:
+    if not candidates or (len(candidates) > 1 and slots is None):
         return None
-    return open_calls.pop(candidates[0])["synthetic"]
+    call = open_calls.pop(candidates[0])
+    if slots is not None and not _valid_tool_name(result.name):
+        slots[call["name"]] -= 1
+    return call["synthetic"]
 
 
 def _normalize_tool_name(name: object) -> str:
@@ -436,9 +452,7 @@ class DanglingToolCallMiddleware(AgentMiddleware[AgentState]):
         # turn that issued it: a result never answers a call from an earlier turn, so
         # an earlier dangling call must not consume a later turn's result.
         open_calls: list[dict] = []
-        # Whether this turn's results line up 1:1 with its malformed calls, which is what
-        # lets position break a tie between otherwise indistinguishable siblings.
-        positional = False
+        slots: Counter[str] | None = None
 
         for index, msg in enumerate(messages):
             if getattr(msg, "type", None) == "ai":
@@ -469,7 +483,7 @@ class DanglingToolCallMiddleware(AgentMiddleware[AgentState]):
                     update[field] = {**additional_kwargs, "tool_calls": relabeled} if field == "additional_kwargs" else relabeled
 
                 open_calls = assigned
-                positional = _turn_malformed_result_count(messages, index) == len(assigned)
+                slots = _unnamed_result_slots(messages, index, assigned) if assigned else None
                 if update:
                     rewritten[index] = msg.model_copy(update=update)
                 continue
@@ -477,9 +491,9 @@ class DanglingToolCallMiddleware(AgentMiddleware[AgentState]):
             # Re-point an already-paired result at its call's new id so the pairing
             # below keeps it instead of dropping it as an orphan. Results carrying a
             # producer sentinel are still unpaired — the sentinel is not the call's id.
-            if not isinstance(msg, ToolMessage) or not _absent_tool_call_id(msg.tool_call_id):
+            if not open_calls or not isinstance(msg, ToolMessage) or not _absent_tool_call_id(msg.tool_call_id):
                 continue
-            synthetic = _claim_synthetic_id(open_calls, msg, positional)
+            synthetic = _claim_synthetic_id(open_calls, msg, slots)
             if synthetic is not None:
                 rewritten[index] = msg.model_copy(update={"tool_call_id": synthetic})
 
@@ -655,6 +669,13 @@ class DanglingToolCallMiddleware(AgentMiddleware[AgentState]):
                 drop_count,
                 patch_count,
             )
+        # Unchanged messages retain their identity. A copy, move, insertion or
+        # deletion ends the reusable prefix. Every later response chains back
+        # through the old history, even if its own message was unchanged.
+        replay = False
+        for index, message in enumerate(patched):
+            replay = replay or index >= len(messages) or message is not messages[index]
+            patched[index] = sanitize_response_metadata(message, clear_chain_id=replay)
         return patched
 
     @override

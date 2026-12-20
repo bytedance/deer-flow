@@ -150,6 +150,13 @@ class BusyThreadConflict(HTTPException):
         super().__init__(status_code=409, detail=detail)
 
 
+class ModelNotConfigured(HTTPException):
+    """Model selection failed before run admission."""
+
+    def __init__(self, model_name: str) -> None:
+        super().__init__(status_code=400, detail=f"Model {model_name!r} is not in the configured model allowlist")
+
+
 @asynccontextmanager
 async def reserve_checkpoint_write(
     request: Request,
@@ -2747,10 +2754,7 @@ async def start_run_reporting_reuse(
     if model_name:
         resolved = app_config.get_model_config(model_name)
         if resolved is None:
-            raise HTTPException(
-                status_code=400,
-                detail=f"Model {model_name!r} is not in the configured model allowlist",
-            )
+            raise ModelNotConfigured(model_name)
 
     owner_user_id = get_trusted_internal_owner_user_id(request)
     # Stateless run endpoints carry thread_id in the request *body*, so the

@@ -54,6 +54,7 @@ from fastapi.responses import JSONResponse
 from kubernetes import client as k8s_client
 from kubernetes import config as k8s_config
 from kubernetes.client.rest import ApiException
+from kubernetes.config.config_exception import ConfigException
 from kubernetes.utils.quantity import parse_quantity
 from pydantic import BaseModel, Field, field_validator
 
@@ -722,6 +723,32 @@ def _load_kubeconfig(path: str, ca_file: str | None) -> None:
     k8s_client.Configuration.set_default(configuration)
 
 
+def _load_k8s_credentials(ca_file: str | None) -> None:
+    # An explicit path may be a late mount for a different cluster, even in a Pod.
+    if "KUBECONFIG_PATH" not in os.environ and not os.path.exists(KUBECONFIG_PATH):
+        try:
+            k8s_config.load_incluster_config()
+        except (ConfigException, OSError):
+            pass  # Keep waiting for a mount and retry in-cluster config on timeout.
+        else:
+            logger.info("Loaded in-cluster Kubernetes config")
+            return
+
+    _wait_for_kubeconfig()
+    if os.path.exists(KUBECONFIG_PATH):
+        try:
+            _load_kubeconfig(KUBECONFIG_PATH, ca_file)
+            logger.info(f"Loaded kubeconfig from {KUBECONFIG_PATH}")
+        except Exception as exc:
+            raise RuntimeError(f"Failed to load kubeconfig from {KUBECONFIG_PATH}: {exc}") from exc
+    else:
+        logger.warning(f"Kubeconfig not found at {KUBECONFIG_PATH}; trying in-cluster config")
+        try:
+            k8s_config.load_incluster_config()
+        except Exception as exc:
+            raise RuntimeError(f"Failed to initialize Kubernetes client. No kubeconfig at {KUBECONFIG_PATH}, and in-cluster config is unavailable: {exc}") from exc
+
+
 def _init_k8s_client() -> k8s_client.CoreV1Api:
     """Load kubeconfig from the mounted host config and return a CoreV1Api.
 
@@ -745,20 +772,7 @@ def _init_k8s_client() -> k8s_client.CoreV1Api:
         else:
             raise RuntimeError(f"K8S_API_SERVER_CA_FILE does not exist inside the container: {ca_file}")
 
-    if os.path.exists(KUBECONFIG_PATH):
-        if os.path.isdir(KUBECONFIG_PATH):
-            raise RuntimeError(f"KUBECONFIG_PATH points to a directory, expected a file: {KUBECONFIG_PATH}")
-        try:
-            _load_kubeconfig(KUBECONFIG_PATH, ca_file if k8s_api_server else None)
-            logger.info(f"Loaded kubeconfig from {KUBECONFIG_PATH}")
-        except Exception as exc:
-            raise RuntimeError(f"Failed to load kubeconfig from {KUBECONFIG_PATH}: {exc}") from exc
-    else:
-        logger.warning(f"Kubeconfig not found at {KUBECONFIG_PATH}; trying in-cluster config")
-        try:
-            k8s_config.load_incluster_config()
-        except Exception as exc:
-            raise RuntimeError(f"Failed to initialize Kubernetes client. No kubeconfig at {KUBECONFIG_PATH}, and in-cluster config is unavailable: {exc}") from exc
+    _load_k8s_credentials(ca_file if k8s_api_server else None)
 
     # When connecting from inside Docker to the host's K8s API, the
     # kubeconfig may reference ``localhost`` or ``127.0.0.1``.  We
@@ -795,7 +809,7 @@ def _wait_for_kubeconfig(timeout: int = 30) -> None:
                 logger.info(f"Found kubeconfig file at {KUBECONFIG_PATH}")
                 return
             if os.path.isdir(KUBECONFIG_PATH):
-                raise RuntimeError(f"Kubeconfig path is a directory. Please mount a kubeconfig file at {KUBECONFIG_PATH}.")
+                raise RuntimeError(f"Kubeconfig path is a directory, expected a file at {KUBECONFIG_PATH}.")
             raise RuntimeError(f"Kubeconfig path exists but is not a regular file: {KUBECONFIG_PATH}")
         logger.info(f"Waiting for kubeconfig at {KUBECONFIG_PATH} …")
         time.sleep(2)
@@ -838,7 +852,6 @@ def _ensure_namespace() -> None:
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
     global core_v1
-    _wait_for_kubeconfig()
     core_v1 = _init_k8s_client()
     _ensure_namespace()
     # Reap leftovers from earlier failed creates even if no create ever runs

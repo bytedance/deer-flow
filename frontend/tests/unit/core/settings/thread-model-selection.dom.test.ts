@@ -99,6 +99,26 @@ it("drops an unsupported effort even when another chat has already resolved the 
   });
 });
 
+it("keeps model limits out of browser preferences on unrelated edits", () => {
+  const preferred = {
+    model_name: "first",
+    mode: "ultra",
+    reasoning_effort: "high",
+  } as const;
+  updateLocalSettings("context", preferred);
+  resolveThreadContext("agent", {
+    model_name: "limited",
+    mode: "flash",
+    reasoning_effort: undefined,
+  });
+  updateLocalSettings("notification", { enabled: false });
+  expect(getLocalSettings().context).toMatchObject(preferred);
+  expect(getBaseSettingsSnapshot().context.mode).toBe("flash");
+  // Explicitly picking the already displayed mode must still save it.
+  updateThreadSettings("agent", "context", { mode: "flash" });
+  expect(getLocalSettings().context.mode).toBe("flash");
+});
+
 it("does not claim to save a default when browser storage rejects the write", () => {
   rs.spyOn(safeLocalStorage, "setItem").mockReturnValue(false);
   expect(() => selectThreadModel("blocked-write-thread", "model-B")).toThrow();
