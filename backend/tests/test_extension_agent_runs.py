@@ -4773,6 +4773,114 @@ async def test_parent_delete_waits_for_worker_shutdown_before_purging_storage(wo
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("cancel_delete", [False, True])
+async def test_parent_delete_does_not_deadlock_with_upload_delete_and_single_file_io_worker(worker_gateway, parent_with_workers, workspace_provider, monkeypatch, cancel_delete):
+    import asyncio
+    from concurrent.futures import ThreadPoolExecutor
+
+    from app.gateway.persistent_writes import run_drained_write
+    from app.gateway.routers import uploads
+    from app.gateway.upload_ingestion import prepare_published_uploads
+    from deerflow.config.paths import get_paths
+    from deerflow.utils import file_io
+
+    client, _, state, _, owner = worker_gateway
+    workers = parent_with_workers
+    parent = workers.parent
+    provider = workspace_provider
+    remote = provider._create_sandbox.return_value
+    uploads_dir = get_paths().sandbox_uploads_dir(parent, user_id=owner)
+    uploads_dir.mkdir(parents=True, exist_ok=True)
+    (uploads_dir / "old.txt").write_text("old", encoding="utf-8")
+    published_file = uploads_dir / "new.txt"
+    published_file.write_text("new", encoding="utf-8")
+
+    monkeypatch.setattr(uploads, "get_sandbox_provider", lambda: provider)
+    single_file_io = ThreadPoolExecutor(max_workers=1, thread_name_prefix="test-single-file-io")
+    monkeypatch.setattr(file_io, "_FILE_IO_EXECUTOR", single_file_io)
+
+    loop = asyncio.get_running_loop()
+    upload_delete_waiting = asyncio.Event()
+    original_delete_thread_upload = provider.delete_thread_upload
+
+    def observed_delete_thread_upload(thread_id, filename, *, user_id):
+        loop.call_soon_threadsafe(upload_delete_waiting.set)
+        return original_delete_thread_upload(thread_id, filename, user_id=user_id)
+
+    monkeypatch.setattr(provider, "delete_thread_upload", observed_delete_thread_upload)
+
+    file_io_waiting_on_copy_lock = asyncio.Event()
+    original_upload_copy_lock = uploads._upload_copy_lock
+
+    def observed_upload_copy_lock(path):
+        if upload_delete_waiting.is_set() and getattr(file_io._FILE_IO_WORKER, "active", False):
+            loop.call_soon_threadsafe(file_io_waiting_on_copy_lock.set)
+        return original_upload_copy_lock(path)
+
+    monkeypatch.setattr(uploads, "_upload_copy_lock", observed_upload_copy_lock)
+
+    upload_sandbox = Mock()
+    workers.release.clear()
+    deleting = asyncio.create_task(client.delete(f"/api/threads/{parent}"))
+    upload_delete_task = None
+    publish_task = None
+    probe = None
+    try:
+        # Parent deletion has acquired the scope serializer and paused on worker shutdown.
+        await asyncio.wait_for(workers.cancelling.wait(), 5)
+        sandbox_id = provider._sandbox_id(parent, owner)
+        assert provider._acquire_serializer.has_pending(sandbox_id)
+
+        # Upload DELETE holds the thread's upload copy lock and waits on the scope serializer.
+        upload_delete_task = asyncio.create_task(run_drained_write("Delete upload", uploads._delete_uploaded_file_for_thread, (), parent, "old.txt", owner))
+        await asyncio.wait_for(upload_delete_waiting.wait(), 5)
+        async with asyncio.timeout(5):
+            while provider._acquire_serializer._table[sandbox_id].refs < 2:
+                await asyncio.sleep(0.01)
+
+        # Published upload sync occupies the sole file-I/O worker waiting on the upload copy lock.
+        publish_task = asyncio.create_task(prepare_published_uploads([published_file], sandbox=upload_sandbox))
+        await asyncio.wait_for(file_io_waiting_on_copy_lock.wait(), 5)
+        probe = asyncio.create_task(file_io.run_file_io(lambda: "ok"))
+        done, _ = await asyncio.wait({probe}, timeout=0.05)
+        assert not done
+
+        if cancel_delete:
+            deleting.cancel()
+            workers.release.set()
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(deleting, 5)
+            remote._run.assert_not_called()
+        else:
+            workers.release.set()
+            deleted = await asyncio.wait_for(deleting, 5)
+            assert deleted.is_success, deleted.text
+            remote._run.assert_called_once()
+
+        remote.destroy.assert_called_once()
+        await asyncio.wait_for(upload_delete_task, 5)
+        await asyncio.wait_for(publish_task, 5)
+        assert await asyncio.wait_for(probe, 5) == "ok"
+        upload_sandbox.update_file.assert_called_once_with(uploads.upload_virtual_path("new.txt"), b"new")
+        if cancel_delete:
+            assert await state.thread_store.get(parent, user_id=owner) is not None
+        else:
+            assert await state.thread_store.get(parent, user_id=owner) is None
+    finally:
+        workers.release.set()
+        tasks = [task for task in (deleting, upload_delete_task, publish_task, probe) if task is not None]
+        for task in tasks:
+            if not task.done():
+                task.cancel()
+        if tasks:
+            try:
+                await asyncio.wait_for(asyncio.gather(*tasks, return_exceptions=True), 2)
+            except TimeoutError:
+                pass
+        single_file_io.shutdown(wait=False, cancel_futures=True)
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("disconnect", [False, True])
 async def test_parent_delete_replays_only_accepted_inputs_while_worker_is_running(worker_gateway, parent_with_workers, workspace_provider, disconnect):
     import asyncio

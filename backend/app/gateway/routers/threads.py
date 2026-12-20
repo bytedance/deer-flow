@@ -13,11 +13,13 @@ matching the LangGraph Platform wire format expected by the
 from __future__ import annotations
 
 import asyncio
+import contextvars
 import inspect
 import logging
 import shutil
 import uuid
 from collections.abc import Awaitable, Callable
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 from functools import partial
 from itertools import batched
@@ -728,11 +730,17 @@ def _prepare_sandbox_thread_storage_deletion(stack: ExitStack, thread_id: str, *
     return stack.enter_context(provider.prepare_thread_storage_deletion(thread_id, user_id=user_id))
 
 
-async def _sandbox_deletion_step[**P, T](thread_id: str, step: Callable[P, T], /, *args: P.args, **kwargs: P.kwargs) -> T:
+async def _run_on_executor[**P, T](executor: ThreadPoolExecutor, func: Callable[P, T], /, *args: P.args, **kwargs: P.kwargs) -> T:
+    loop = asyncio.get_running_loop()
+    ctx = contextvars.copy_context()
+    return await loop.run_in_executor(executor, ctx.run, partial(func, *args, **kwargs))
+
+
+async def _sandbox_deletion_step[**P, T](executor: ThreadPoolExecutor, thread_id: str, step: Callable[P, T], /, *args: P.args, **kwargs: P.kwargs) -> T:
     from deerflow.sandbox.exceptions import SandboxCapacityExceededError
 
     try:
-        return await await_drained(run_file_io(step, *args, **kwargs))
+        return await await_drained(_run_on_executor(executor, step, *args, **kwargs))
     except SandboxCapacityExceededError as exc:
         raise HTTPException(status_code=503, detail="Sandboxes are busy; delete the thread again shortly.") from exc
     except Exception as exc:
@@ -897,10 +905,20 @@ async def _delete_thread_data_with_reservation(thread_id: str, request: Request)
             require_cancel_permission_if(request, True)
     batch_repo = getattr(request.app.state, "subagent_batch_repo", None)
     approval_store = getattr(request.app.state, "approval_store", None)
-    # Hold cleanup capacity across worker shutdown. A timeout releases it without purging.
+    # Hold cleanup capacity across worker shutdown on a private single-thread
+    # executor so purge and release never wait behind shared file-I/O workers.
     stack = ExitStack()
+    deletion_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="sandbox-delete")
     try:
-        purge = await _sandbox_deletion_step(thread_id, _prepare_sandbox_thread_storage_deletion, stack, thread_id, user_id=user_id, workspace_config=getattr(request.app.state, "thread_workspace_config", None))
+        purge = await _sandbox_deletion_step(
+            deletion_executor,
+            thread_id,
+            _prepare_sandbox_thread_storage_deletion,
+            stack,
+            thread_id,
+            user_id=user_id,
+            workspace_config=getattr(request.app.state, "thread_workspace_config", None),
+        )
         if workers is not None:
             from deerflow.persistence.coordination.sql import TaskCancelPermissionRequired
 
@@ -909,12 +927,14 @@ async def _delete_thread_data_with_reservation(thread_id: str, request: Request)
             except TaskCancelPermissionRequired:
                 require_cancel_permission_if(request, True)
         if purge is not None:
-            await _sandbox_deletion_step(thread_id, purge)
+            await _sandbox_deletion_step(deletion_executor, thread_id, purge)
     finally:
         try:
-            await await_drained(run_file_io(stack.close))
+            await await_drained(_run_on_executor(deletion_executor, stack.close))
         except Exception:
             logger.exception("Failed to release sandbox deletion resources for thread %s", sanitize_log_param(thread_id))
+        finally:
+            deletion_executor.shutdown(wait=False)
     if approval_store is not None:
         await await_drained(approval_store.delete_thread(thread_id, user_id=user_id))
     if batch_repo is not None:
