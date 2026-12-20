@@ -1,3 +1,4 @@
+import type * as LangGraphSdk from "@langchain/langgraph-sdk/react";
 import { afterEach, beforeEach, expect, rs, test } from "@rstest/core";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { act, cleanup, renderHook, waitFor } from "@testing-library/react";
@@ -13,7 +14,10 @@ import {
 } from "@/core/messages/human-input";
 import { DEFAULT_LOCAL_SETTINGS } from "@/core/settings/local";
 
+type Sdk = typeof LangGraphSdk;
+
 const mocks = rs.hoisted(() => ({
+  sdk: undefined as Sdk | undefined,
   isLoading: false,
   interrupt: undefined as unknown,
   toastError: rs.fn(),
@@ -54,7 +58,8 @@ const secondRequest: HitlApprovalRequest = {
 };
 
 rs.mock("@langchain/langgraph-sdk/react", () => ({
-  useStream: (options: unknown) => {
+  useStream: (options: Parameters<Sdk["useStream"]>[0]) => {
+    if (mocks.sdk) return mocks.sdk.useStream(options);
     mocks.useStreamOptions = options;
     return {
       assistantId: "custom-agent",
@@ -109,6 +114,7 @@ function wrapper({ children }: { children: ReactNode }) {
 }
 
 beforeEach(() => {
+  mocks.sdk = undefined;
   mocks.isLoading = false;
   mocks.interrupt = { value: request };
   mocks.toastError.mockReset();
@@ -1069,143 +1075,6 @@ test("a never-settling submit is stopped on timeout and supports retry and threa
   expect(mocks.submit).toHaveBeenCalledTimes(3);
 });
 
-test("fresh thread metadata supersedes stale stream approval after an external resume completes", async () => {
-  const { useThreadMetadata, useThreadStream } =
-    await import("@/core/threads/hooks");
-  const queryClient = new QueryClient({
-    defaultOptions: { queries: { retry: false } },
-  });
-  const threadWrapper = ({ children }: { children: ReactNode }) =>
-    createElement(
-      QueryClientProvider,
-      { client: queryClient },
-      createElement(
-        I18nContext.Provider,
-        {
-          value: { locale: "en-US", setLocale: () => undefined, t: enUS },
-        },
-        children,
-      ),
-    );
-  const threadId = "coord-worker-rapid";
-  let serverThread: Record<string, unknown> = {
-    thread_id: threadId,
-    status: "interrupted",
-    metadata: {},
-    values: {},
-    interrupts: { task: [{ id: "int-1", value: request }] },
-  };
-  rs.stubGlobal("fetch", async (input: unknown) => {
-    const url = String(input);
-    if (url.includes("/messages/page")) {
-      return new Response(
-        JSON.stringify({ data: [], has_more: false, next_before_seq: null }),
-        { status: 200, headers: { "Content-Type": "application/json" } },
-      );
-    }
-    if (url.includes("/runs")) {
-      return new Response(JSON.stringify([]), {
-        status: 200,
-        headers: { "Content-Type": "application/json" },
-      });
-    }
-    if (url.includes(`/threads/${threadId}/history`)) {
-      return new Response(
-        JSON.stringify([
-          {
-            values: { messages: [] },
-            next: ["HitlApprovalMiddleware.after_model"],
-            tasks: [
-              { id: "task", interrupts: [{ id: "int-1", value: request }] },
-            ],
-          },
-        ]),
-        { status: 200, headers: { "Content-Type": "application/json" } },
-      );
-    }
-    if (url.includes(`/threads/${threadId}`)) {
-      return new Response(JSON.stringify(serverThread), {
-        status: 200,
-        headers: { "Content-Type": "application/json" },
-      });
-    }
-    throw new Error(`Unexpected fetch: ${url}`);
-  });
-
-  const rendered = renderHook(
-    () => {
-      const metadata = useThreadMetadata(threadId);
-      const stream = useThreadStream({
-        context: DEFAULT_LOCAL_SETTINGS.context,
-        threadId,
-        hiddenFromThreadLists: true,
-        restInterrupts: metadata.data?.interrupts,
-        restInterruptsLoading: metadata.isLoading,
-        restInterruptsError: metadata.isError,
-        restInterruptsUpdatedAt: metadata.dataUpdatedAt,
-      });
-      return { metadata, stream };
-    },
-    { wrapper: threadWrapper },
-  );
-
-  // Simulate the SDK's initial history read while paused on the first approval.
-  const sdkClient = (
-    mocks.useStreamOptions as {
-      client: {
-        threads: {
-          getHistory: (id: string, opts?: unknown) => Promise<unknown>;
-        };
-      };
-    }
-  ).client;
-  await act(async () => {
-    await sdkClient.threads.getHistory(threadId, { limit: 1 });
-  });
-  await waitFor(() =>
-    expect(rendered.result.current.metadata.data?.status).toBe("interrupted"),
-  );
-  expect(rendered.result.current.stream.approvalRequests).toEqual([request]);
-  expect(rendered.result.current.stream.hasPendingApproval).toBe(true);
-
-  // Worker approval is submitted via REST and completes without an SSE run on
-  // this client, leaving useStream's cached interrupt stale on the first pause.
-  serverThread = {
-    thread_id: threadId,
-    status: "idle",
-    metadata: {},
-    values: {},
-    interrupts: {},
-  };
-  await act(async () => {
-    invalidateWorkerThreadQueries(queryClient, threadId);
-  });
-  await waitFor(() =>
-    expect(rendered.result.current.metadata.data?.status).toBe("idle"),
-  );
-  expect(rendered.result.current.stream.approvalRequests).toEqual([]);
-  expect(rendered.result.current.stream.hasPendingApproval).toBe(false);
-
-  // If the worker pauses on a second approval without SSE, show only the new one.
-  serverThread = {
-    thread_id: threadId,
-    status: "interrupted",
-    metadata: {},
-    values: {},
-    interrupts: { task: [{ id: "int-2", value: secondRequest }] },
-  };
-  await act(async () => {
-    invalidateWorkerThreadQueries(queryClient, threadId);
-  });
-  await waitFor(() =>
-    expect(rendered.result.current.metadata.data?.status).toBe("interrupted"),
-  );
-  expect(rendered.result.current.stream.approvalRequests).toEqual([
-    secondRequest,
-  ]);
-  expect(rendered.result.current.stream.hasPendingApproval).toBe(true);
-});
-
 test("older in-flight thread metadata never hides a newly arrived live stream approval", async () => {
   const { useThreadMetadata, useThreadStream } =
     await import("@/core/threads/hooks");
@@ -1340,80 +1209,89 @@ test("older in-flight thread metadata never hides a newly arrived live stream ap
   }
 });
 
-test("overlapping metadata refetch cannot hide a newer history approval without SSE", async () => {
+const workerId = "coord-worker-rapid";
+const metadataKey = ["thread", "metadata", workerId, false];
+
+function workerMetadata(approval?: HitlApprovalRequest) {
+  return {
+    thread_id: workerId,
+    status: approval ? "interrupted" : "idle",
+    metadata: {},
+    values: {},
+    interrupts: approval ? { task: [{ id: "int-1", value: approval }] } : {},
+  };
+}
+
+function workerHistory(
+  approval?: HitlApprovalRequest,
+  next = ["HitlApprovalMiddleware.after_model"],
+) {
+  return [
+    {
+      checkpoint_id: "checkpoint",
+      values: { messages: [] },
+      next,
+      tasks: [
+        {
+          id: "task",
+          interrupts: workerMetadata(approval).interrupts.task ?? [],
+        },
+      ],
+    },
+  ];
+}
+
+function heldResponse() {
+  let release!: (value: Response) => void;
+  const promise = new Promise<Response>((resolve) => {
+    release = resolve;
+  });
+  return { promise, release };
+}
+
+// Let the SDK load and retain its own checkpoint. Only the HTTP responses are controlled.
+async function renderWorker({
+  cached,
+  history = Response.json(workerHistory(request)),
+  metadata,
+  runs = [],
+}: {
+  cached?: ReturnType<typeof workerMetadata>;
+  history?: Response | Promise<Response>;
+  metadata: (signal?: AbortSignal | null) => Response | Promise<Response>;
+  runs?: unknown[];
+}) {
+  mocks.sdk = await rs.importActual<Sdk>("@langchain/langgraph-sdk/react");
   const { useThreadMetadata, useThreadStream } =
     await import("@/core/threads/hooks");
   const queryClient = new QueryClient({
-    defaultOptions: { queries: { retry: false } },
+    defaultOptions: { queries: { retry: false, staleTime: Infinity } },
   });
-  const threadWrapper = ({ children }: { children: ReactNode }) =>
-    createElement(
-      QueryClientProvider,
-      { client: queryClient },
-      createElement(
-        I18nContext.Provider,
-        {
-          value: { locale: "en-US", setLocale: () => undefined, t: enUS },
-        },
-        children,
-      ),
-    );
-  const threadId = "thread-overlapping-history-metadata";
-  mocks.interrupt = undefined;
-  let resolveHistory!: () => void;
-  let metadataCalls = 0;
-
-  rs.stubGlobal("fetch", async (input: unknown) => {
+  if (cached) queryClient.setQueryData(metadataKey, cached);
+  const getMetadata = rs.fn(metadata);
+  const getHistory = rs.fn(() => history);
+  rs.stubGlobal("fetch", async (input: unknown, init?: RequestInit) => {
     const url = String(input);
     if (url.includes("/messages/page")) {
-      return new Response(
-        JSON.stringify({ data: [], has_more: false, next_before_seq: null }),
-        { status: 200, headers: { "Content-Type": "application/json" } },
-      );
-    }
-    if (url.includes("/runs")) {
-      return new Response(JSON.stringify([]), {
-        status: 200,
-        headers: { "Content-Type": "application/json" },
+      return Response.json({
+        data: [],
+        has_more: false,
+        next_before_seq: null,
       });
     }
-    if (url.includes(`/threads/${threadId}/history`)) {
-      await new Promise<void>((resolve) => {
-        resolveHistory = resolve;
-      });
-      return new Response(
-        JSON.stringify([
-          {
-            values: {},
-            next: ["tools"],
-            tasks: [{ interrupts: [{ id: "int-new", value: request }] }],
-          },
-        ]),
-        { status: 200, headers: { "Content-Type": "application/json" } },
-      );
-    }
-    if (url.includes(`/threads/${threadId}`)) {
-      metadataCalls += 1;
-      return new Response(
-        JSON.stringify({
-          thread_id: threadId,
-          status: "idle",
-          metadata: {},
-          values: {},
-          interrupts: {},
-        }),
-        { status: 200, headers: { "Content-Type": "application/json" } },
-      );
-    }
+    if (url.includes("/runs")) return Response.json(runs);
+    if (url.endsWith("/history")) return getHistory();
+    if (url.endsWith(`/threads/${workerId}`)) return getMetadata(init?.signal);
     throw new Error(`Unexpected fetch: ${url}`);
   });
 
   const rendered = renderHook(
     () => {
-      const metadata = useThreadMetadata(threadId);
+      const metadata = useThreadMetadata(workerId);
       const stream = useThreadStream({
         context: DEFAULT_LOCAL_SETTINGS.context,
-        threadId,
+        threadId: workerId,
+        hiddenFromThreadLists: true,
         restInterrupts: metadata.data?.interrupts,
         restInterruptsLoading: metadata.isLoading,
         restInterruptsError: metadata.isError,
@@ -1421,52 +1299,273 @@ test("overlapping metadata refetch cannot hide a newer history approval without 
       });
       return { metadata, stream };
     },
-    { wrapper: threadWrapper },
+    {
+      wrapper: ({ children }: { children: ReactNode }) => (
+        <QueryClientProvider client={queryClient}>
+          <I18nContext.Provider
+            value={{ locale: "en-US", setLocale: () => undefined, t: enUS }}
+          >
+            {children}
+          </I18nContext.Provider>
+        </QueryClientProvider>
+      ),
+    },
   );
+  await waitFor(() => expect(getHistory).toHaveBeenCalledTimes(1));
+  return { ...rendered, queryClient, getMetadata, getHistory };
+}
 
-  await waitFor(() => expect(metadataCalls).toBe(1));
-
-  // 1) SDK starts /history while the thread is still idle.
-  const sdkClient = (
-    mocks.useStreamOptions as {
-      client: {
-        threads: {
-          getHistory: (id: string, opts?: unknown) => Promise<unknown>;
-        };
-      };
-    }
-  ).client;
-  const historyPromise = sdkClient.threads.getHistory(threadId, { limit: 1 });
-  await waitFor(() => expect(resolveHistory).toBeTypeOf("function"));
-
-  // 2) While /history is still pending, metadata refetches and reads empty interrupts
-  // before the backend pauses on a new HITL approval.
-  await act(async () => {
-    await queryClient.invalidateQueries({
-      queryKey: ["thread", "metadata", threadId],
+test("fresh thread metadata supersedes stale stream approval after an external resume completes", async () => {
+  let serverThread = workerMetadata(request);
+  const { result, queryClient, getMetadata } = await renderWorker({
+    metadata: () => Response.json(serverThread),
+  });
+  await waitFor(() => {
+    expect(result.current.stream.thread.interrupt).toMatchObject({
+      value: request,
     });
+    expect(result.current.metadata.data?.status).toBe("interrupted");
   });
-  await waitFor(() => expect(metadataCalls).toBe(2));
+  expect(result.current.stream.approvalRequests).toEqual([request]);
+  expect(result.current.stream.hasPendingApproval).toBe(true);
+  expect(getMetadata).toHaveBeenCalledTimes(1);
 
-  // 3) Backend pauses on a new HITL approval and /history observes it without any SSE run.
-  await act(async () => {
-    mocks.interrupt = { value: request };
-    resolveHistory();
-    await historyPromise;
-  });
-  rendered.rerender();
+  serverThread = workerMetadata();
+  invalidateWorkerThreadQueries(queryClient, workerId);
+  await waitFor(() =>
+    expect(result.current.metadata.data?.status).toBe("idle"),
+  );
+  expect(result.current.stream.approvalRequests).toEqual([]);
+  expect(result.current.stream.hasPendingApproval).toBe(false);
 
-  expect(rendered.result.current.stream.approvalRequests).toEqual([request]);
-  expect(rendered.result.current.stream.hasPendingApproval).toBe(true);
-
-  // 4) A metadata refetch started strictly after /history settled still supersedes
-  // the stale history approval once it resolves externally.
-  await act(async () => {
-    await queryClient.invalidateQueries({
-      queryKey: ["thread", "metadata", threadId],
-    });
-  });
-  await waitFor(() => expect(metadataCalls).toBe(3));
-  expect(rendered.result.current.stream.approvalRequests).toEqual([]);
-  expect(rendered.result.current.stream.hasPendingApproval).toBe(false);
+  serverThread = workerMetadata(secondRequest);
+  invalidateWorkerThreadQueries(queryClient, workerId);
+  await waitFor(() =>
+    expect(result.current.metadata.data?.status).toBe("interrupted"),
+  );
+  expect(result.current.stream.approvalRequests).toEqual([secondRequest]);
+  expect(result.current.stream.hasPendingApproval).toBe(true);
 });
+
+test("a cancelled metadata GET cannot lend its sequence to cached idle data", async () => {
+  const first = heldResponse();
+  const second = heldResponse();
+  const { result, rerender, queryClient, getMetadata } = await renderWorker({
+    cached: workerMetadata(),
+    metadata: () => first.promise,
+  });
+  await waitFor(() =>
+    expect(result.current.stream.approvalRequests).toEqual([request]),
+  );
+  const cached = result.current.metadata.data;
+  const updatedAt = result.current.metadata.dataUpdatedAt;
+  void queryClient.invalidateQueries({ queryKey: metadataKey });
+  await waitFor(() => expect(getMetadata).toHaveBeenCalledTimes(1));
+  getMetadata.mockImplementation(() => second.promise);
+  const refetch = queryClient.invalidateQueries({ queryKey: metadataKey });
+  await waitFor(() => expect(getMetadata).toHaveBeenCalledTimes(2));
+
+  // The transport ignores cancellation. Force a render while the replacement is still pending.
+  await act(async () => first.release(Response.json(workerMetadata())));
+  rerender();
+  expect(result.current.metadata.data).toBe(cached);
+  expect(result.current.metadata.dataUpdatedAt).toBe(updatedAt);
+  expect(result.current.metadata.isFetching).toBe(true);
+  expect(result.current.stream.approvalRequests).toEqual([request]);
+  expect(result.current.stream.hasPendingApproval).toBe(true);
+  expect(getMetadata.mock.calls[0]?.[0]?.aborted).toBe(true);
+
+  await act(async () => {
+    second.release(Response.json(workerMetadata()));
+    await refetch;
+  });
+  await waitFor(() =>
+    expect(result.current.stream.hasPendingApproval).toBe(false),
+  );
+  expect(getMetadata).toHaveBeenCalledTimes(2);
+});
+
+test("a refetch error preserves a confirmed resolution even if runs still report waiting", async () => {
+  const { result, queryClient, getMetadata } = await renderWorker({
+    metadata: () => Response.json(workerMetadata(request)),
+    runs: [
+      {
+        run_id: "run",
+        status: "waiting_for_input",
+        metadata: { hitl_approval: request },
+      },
+    ],
+  });
+  await waitFor(() => {
+    expect(result.current.stream.thread.interrupt).toMatchObject({
+      value: request,
+    });
+    expect(result.current.stream.waitingForInputRunIds.has("run")).toBe(true);
+    expect(result.current.metadata.isSuccess).toBe(true);
+  });
+  getMetadata.mockImplementation(() => Response.json(workerMetadata()));
+  invalidateWorkerThreadQueries(queryClient, workerId);
+  await waitFor(() =>
+    expect(result.current.stream.hasPendingApproval).toBe(false),
+  );
+  const confirmed = result.current.metadata.data;
+  getMetadata.mockImplementation(() => new Response(null, { status: 400 }));
+  await act(async () => {
+    await queryClient.invalidateQueries({ queryKey: metadataKey });
+  });
+  await waitFor(() =>
+    expect(result.current.metadata.isRefetchError).toBe(true),
+  );
+  expect(result.current.metadata.data).toBe(confirmed);
+  expect(result.current.stream.approvalRequests).toEqual([]);
+  expect(result.current.stream.hasPendingApproval).toBe(false);
+});
+
+test("an initial metadata error keeps the paused history fallback", async () => {
+  const { result } = await renderWorker({
+    metadata: () => new Response(null, { status: 400 }),
+    history: Response.json(workerHistory()),
+  });
+  await waitFor(() => {
+    expect(result.current.metadata.isLoadingError).toBe(true);
+    expect(result.current.stream.thread.isThreadLoading).toBe(false);
+    expect(result.current.stream.isHistoryLoading).toBe(false);
+  });
+  expect(result.current.stream.approvalRequests).toEqual([]);
+  expect(result.current.stream.hasPendingApproval).toBe(true);
+});
+
+test("overlapping metadata refetch cannot hide a newer history approval without SSE", async () => {
+  const history = heldResponse();
+  const check = heldResponse();
+  const { result, queryClient, getMetadata } = await renderWorker({
+    cached: workerMetadata(),
+    history: history.promise,
+    metadata: () => Response.json(workerMetadata()),
+  });
+  await act(async () => {
+    await queryClient.invalidateQueries({ queryKey: metadataKey });
+  });
+  expect(getMetadata).toHaveBeenCalledTimes(1);
+  getMetadata.mockImplementation(() => check.promise);
+  await act(async () =>
+    history.release(Response.json(workerHistory(request, ["tools"]))),
+  );
+  await waitFor(() =>
+    expect(result.current.stream.approvalRequests).toEqual([request]),
+  );
+  expect(result.current.stream.hasPendingApproval).toBe(true);
+  await waitFor(() => expect(getMetadata).toHaveBeenCalledTimes(2));
+  await act(async () => check.release(Response.json(workerMetadata(request))));
+  await waitFor(() =>
+    expect(result.current.metadata.data?.status).toBe("interrupted"),
+  );
+  expect(result.current.stream.approvalRequests).toEqual([request]);
+  expect(result.current.stream.hasPendingApproval).toBe(true);
+
+  // A later external resolution still supersedes the pause.
+  getMetadata.mockImplementation(() => Response.json(workerMetadata()));
+  await act(async () => {
+    await queryClient.invalidateQueries({ queryKey: metadataKey });
+  });
+  await waitFor(() =>
+    expect(result.current.stream.hasPendingApproval).toBe(false),
+  );
+  expect(result.current.stream.approvalRequests).toEqual([]);
+  expect(getMetadata).toHaveBeenCalledTimes(3);
+});
+
+for (const metadataFirst of [true, false]) {
+  test(`rechecks a stale pause once after external resume (metadata returns first: ${metadataFirst})`, async () => {
+    const history = heldResponse();
+    const idle = heldResponse();
+    const { result, queryClient, getMetadata, getHistory, rerender } =
+      await renderWorker({
+        cached: workerMetadata(request),
+        history: history.promise,
+        metadata: () => idle.promise,
+      });
+    expect(result.current.stream.approvalRequests).toEqual([request]);
+    invalidateWorkerThreadQueries(queryClient, workerId);
+    await waitFor(() => expect(getMetadata).toHaveBeenCalledTimes(1));
+    getMetadata.mockImplementation(() => Response.json(workerMetadata()));
+
+    if (metadataFirst) {
+      await act(async () => idle.release(Response.json(workerMetadata())));
+      await waitFor(() =>
+        expect(result.current.stream.hasPendingApproval).toBe(false),
+      );
+    }
+    await act(async () =>
+      history.release(Response.json(workerHistory(request))),
+    );
+    await waitFor(() =>
+      expect(result.current.stream.thread.interrupt).toMatchObject({
+        value: request,
+      }),
+    );
+    if (!metadataFirst) {
+      await act(async () => idle.release(Response.json(workerMetadata())));
+    }
+    await waitFor(() => {
+      expect(getMetadata).toHaveBeenCalledTimes(2);
+      expect(result.current.metadata.isFetching).toBe(false);
+      expect(result.current.stream.hasPendingApproval).toBe(false);
+    });
+    rerender();
+    expect(result.current.stream.approvalRequests).toEqual([]);
+    expect(getMetadata).toHaveBeenCalledTimes(2);
+    expect(getHistory).toHaveBeenCalledTimes(1);
+  });
+}
+
+test("a GET already in flight at history receipt cannot count as the recheck", async () => {
+  const history = heldResponse();
+  const pending = heldResponse();
+  const { result, queryClient, getMetadata } = await renderWorker({
+    history: history.promise,
+    metadata: () => Response.json(workerMetadata()),
+  });
+  await waitFor(() =>
+    expect(result.current.metadata.data?.status).toBe("idle"),
+  );
+  getMetadata.mockImplementation(() => pending.promise);
+  void queryClient.invalidateQueries({ queryKey: metadataKey });
+  await waitFor(() => expect(getMetadata).toHaveBeenCalledTimes(2));
+  getMetadata.mockImplementation(() => Response.json(workerMetadata()));
+
+  await act(async () => history.release(Response.json(workerHistory(request))));
+  await waitFor(() =>
+    expect(result.current.stream.approvalRequests).toEqual([request]),
+  );
+  expect(getMetadata).toHaveBeenCalledTimes(2);
+  await act(async () => pending.release(Response.json(workerMetadata())));
+  await waitFor(() =>
+    expect(result.current.stream.hasPendingApproval).toBe(false),
+  );
+  expect(getMetadata).toHaveBeenCalledTimes(3);
+});
+
+for (const approval of [request, undefined]) {
+  test(`a failed overlap recheck preserves the pause without retrying (${approval ? "interrupt" : "node only"})`, async () => {
+    const pending = heldResponse();
+    const { result, getMetadata, rerender } = await renderWorker({
+      history: Response.json(workerHistory(approval)),
+      metadata: () => pending.promise,
+    });
+    await waitFor(() =>
+      expect(result.current.stream.thread.isThreadLoading).toBe(false),
+    );
+    getMetadata.mockImplementation(() => new Response(null, { status: 400 }));
+    await act(async () => pending.release(Response.json(workerMetadata())));
+    await waitFor(() =>
+      expect(result.current.metadata.isRefetchError).toBe(true),
+    );
+    rerender();
+    expect(result.current.stream.approvalRequests).toEqual(
+      approval ? [request] : [],
+    );
+    expect(result.current.stream.hasPendingApproval).toBe(true);
+    expect(getMetadata).toHaveBeenCalledTimes(2);
+  });
+}

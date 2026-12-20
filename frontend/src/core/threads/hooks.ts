@@ -1,4 +1,9 @@
-import type { AIMessage, Message, Run } from "@langchain/langgraph-sdk";
+import type {
+  AIMessage,
+  Message,
+  Run,
+  ThreadState,
+} from "@langchain/langgraph-sdk";
 import type { ThreadsClient } from "@langchain/langgraph-sdk/client";
 import { useStream } from "@langchain/langgraph-sdk/react";
 import {
@@ -195,6 +200,8 @@ type PendingApprovalSubmission = {
   timeout: number | undefined;
 };
 
+const APPROVAL_NODE = "HitlApprovalMiddleware.after_model";
+
 export function deriveHitlApprovalState({
   liveInterrupt,
   restInterrupts,
@@ -224,8 +231,7 @@ export function deriveHitlApprovalState({
     hasPendingApproval:
       pendingRequests.length > 0 ||
       ((historyLoading || restInterruptsError) &&
-        (pendingApprovalRun ||
-          next.includes("HitlApprovalMiddleware.after_model"))),
+        (pendingApprovalRun || next.includes(APPROVAL_NODE))),
   };
 }
 
@@ -2173,56 +2179,45 @@ function combineAbortSignals(
   return controller.signal;
 }
 
+type InterruptRead = { threadId: string; started: number; received: number };
 let threadInterruptSeq = 0;
-const restInterruptSeqByClient = new WeakMap<
-  QueryClient,
-  Map<string, number>
->();
+
+// Only snapshots actually exposed by the SDK or Query can affect approval order.
+const interruptReads = new WeakMap<object, InterruptRead>();
 
 function nextThreadInterruptSeq(): number {
-  threadInterruptSeq += 1;
-  return threadInterruptSeq;
+  return ++threadInterruptSeq;
 }
 
-function restInterruptSeqKey(threadId: string, isMock: boolean): string {
-  return `${isMock ? "mock" : "live"}:${threadId}`;
-}
-
-function recordRestInterruptSeq(
-  queryClient: QueryClient,
-  threadId: string,
-  isMock: boolean,
-  seq: number,
-): void {
-  let byThread = restInterruptSeqByClient.get(queryClient);
-  if (!byThread) {
-    byThread = new Map();
-    restInterruptSeqByClient.set(queryClient, byThread);
-  }
-  const key = restInterruptSeqKey(threadId, isMock);
-  const previous = byThread.get(key) ?? 0;
-  if (seq > previous) {
-    byThread.set(key, seq);
-  }
-}
-
-function getRestInterruptSeq(
-  queryClient: QueryClient,
+function getInterruptRead(
+  snapshot: unknown,
   threadId: string | null | undefined,
-  isMock: boolean,
-): number {
-  if (!threadId) return 0;
+) {
+  if (!snapshot || typeof snapshot !== "object") return undefined;
+  const read = interruptReads.get(snapshot);
+  return read?.threadId === threadId ? read : undefined;
+}
+
+function conflictingApprovals(
+  head: ThreadState<AgentThreadState>,
+  restInterrupts: unknown,
+): boolean {
+  const historyIds = new Set(
+    extractHitlApprovalRequests(
+      head.tasks?.flatMap((task) => task.interrupts),
+    ).map((request) => request.request_id),
+  );
+  const rest = extractHitlApprovalRequests(restInterrupts);
   return (
-    restInterruptSeqByClient
-      .get(queryClient)
-      ?.get(restInterruptSeqKey(threadId, isMock)) ?? 0
+    historyIds.size !== rest.length ||
+    rest.some((request) => !historyIds.has(request.request_id)) ||
+    (rest.length === 0 && head.next?.includes(APPROVAL_NODE))
   );
 }
 
 function withUnmountAbortClient<T extends ReturnType<typeof getAPIClient>>(
   baseClient: T,
   getUnmountSignal: () => AbortSignal | undefined,
-  onHistoryFetched?: (threadId: string, seq: number) => void,
 ): T {
   const runs = baseClient?.runs;
   const threads = baseClient?.threads;
@@ -2230,8 +2225,7 @@ function withUnmountAbortClient<T extends ReturnType<typeof getAPIClient>>(
     !!runs &&
     (typeof runs.joinStream === "function" ||
       typeof runs.stream === "function");
-  const wrapHistory =
-    !!threads && typeof threads.getHistory === "function" && !!onHistoryFetched;
+  const wrapHistory = !!threads && typeof threads.getHistory === "function";
   if (!wrapRuns && !wrapHistory) {
     return baseClient;
   }
@@ -2276,10 +2270,15 @@ function withUnmountAbortClient<T extends ReturnType<typeof getAPIClient>>(
       historyThreadId: Parameters<typeof threads.getHistory>[0],
       options?: Parameters<typeof threads.getHistory>[1],
     ) => {
+      const started = nextThreadInterruptSeq();
       const result = await threads.getHistory(historyThreadId, options);
-      // Record on receipt so only metadata started after this history response
-      // arrived can supersede it; overlapping reads cannot hide a newer pause.
-      onHistoryFetched(historyThreadId, nextThreadInterruptSeq());
+      if (result[0]) {
+        interruptReads.set(result[0], {
+          threadId: historyThreadId,
+          started,
+          received: nextThreadInterruptSeq(),
+        });
+      }
       return result;
     }) as typeof threads.getHistory;
     wrappedClient.threads = wrappedThreads;
@@ -2593,20 +2592,7 @@ export function useThreadStream({
   const baseClient = getAPIClient(isMock);
   const streamClient = useMemo(
     () =>
-      withUnmountAbortClient(
-        baseClient,
-        () => unmountAbortRef.current?.signal,
-        (historyThreadId, seq) => {
-          if (
-            liveInterruptSnapshotSeqRef.current.threadId === historyThreadId
-          ) {
-            liveInterruptSnapshotSeqRef.current.seq = Math.max(
-              liveInterruptSnapshotSeqRef.current.seq,
-              seq,
-            );
-          }
-        },
-      ),
+      withUnmountAbortClient(baseClient, () => unmountAbortRef.current?.signal),
     [baseClient],
   );
 
@@ -4206,24 +4192,63 @@ export function useThreadStream({
         : new Set<string>(),
     [answeredApprovalState, currentViewThreadId],
   );
-  // useStream caches its own /history checkpoint snapshot and only refreshes it
-  // after its own submit/joinStream completes. When an approval is resolved via
-  // REST (such as a background worker /resume) and finishes without an SSE run
-  // on this client, a strictly newer settled REST metadata snapshot supersedes
-  // useStream's stale interrupt and paused-node marker.
-  const restInterruptsSeq = getRestInterruptSeq(
-    queryClient,
-    onStreamThreadId,
-    Boolean(isMock),
-  );
+  const historyHead = thread.history?.[0];
+  const historyRead = getInterruptRead(historyHead, onStreamThreadId);
+  const restRead = getInterruptRead(restInterrupts, onStreamThreadId);
+  const liveSeq = liveInterruptSnapshotSeqRef.current.seq;
+  // A GET started after the last checkpoint or stream event can clear a
+  // stale SDK pause, even if a subsequent refetch failed.
   const restInterruptsSupersedesLive =
     !thread.isLoading &&
     !restInterruptsLoading &&
-    !restInterruptsError &&
-    restInterrupts !== undefined &&
     (restInterruptsUpdatedAt === undefined || restInterruptsUpdatedAt > 0) &&
-    restInterruptsSeq > 0 &&
-    restInterruptsSeq > liveInterruptSnapshotSeqRef.current.seq;
+    !!restRead &&
+    restRead.started > Math.max(liveSeq, historyRead?.received ?? 0);
+
+  // Neither endpoint exposes a shared revision. Keep a possible new pause
+  // visible until a GET started after both reads settles the disagreement.
+  const overlap =
+    !thread.isLoading &&
+    historyRead &&
+    restRead &&
+    historyRead.received > liveSeq &&
+    restRead.started < historyRead.received &&
+    historyRead.started < restRead.received;
+  const recheckedHistory = useRef<InterruptRead | undefined>(undefined);
+  useEffect(() => {
+    if (
+      !overlap ||
+      !threadId ||
+      threadId !== onStreamThreadId ||
+      !historyHead ||
+      recheckedHistory.current === historyRead ||
+      !conflictingApprovals(historyHead, restInterrupts)
+    ) {
+      return;
+    }
+    const queryKey = ["thread", "metadata", threadId, Boolean(isMock)];
+    // An in-flight GET may itself overlap. Check its accepted snapshot first.
+    const cached = queryClient.getQueryState<AgentThread | null>(queryKey);
+    if (
+      cached?.fetchStatus !== "idle" ||
+      cached.data?.interrupts !== restInterrupts
+    ) {
+      return;
+    }
+    recheckedHistory.current = historyRead;
+    void queryClient.refetchQueries({ queryKey, exact: true, type: "active" });
+  }, [
+    historyHead,
+    historyRead,
+    isMock,
+    onStreamThreadId,
+    overlap,
+    queryClient,
+    restInterrupts,
+    restInterruptsError,
+    threadId,
+  ]);
+
   const approvalState = useMemo(
     () =>
       deriveHitlApprovalState({
@@ -4231,7 +4256,8 @@ export function useThreadStream({
           ? undefined
           : thread.interrupt,
         restInterrupts,
-        restInterruptsError,
+        restInterruptsError:
+          restInterruptsError && !restInterruptsSupersedesLive,
         pendingApprovalRun: (runsQuery.data ?? []).some(
           (run) =>
             run.status === "waiting_for_input" &&
@@ -4241,20 +4267,18 @@ export function useThreadStream({
         ),
         historyLoading:
           isHistoryLoading || restInterruptsLoading || thread.isThreadLoading,
-        next: restInterruptsSupersedesLive
-          ? []
-          : (thread.history?.[0]?.next ?? []),
+        next: restInterruptsSupersedesLive ? [] : (historyHead?.next ?? []),
         answeredRequestIds: answeredApprovalRequestIds,
       }),
     [
       answeredApprovalRequestIds,
+      historyHead,
       isHistoryLoading,
       restInterrupts,
       restInterruptsError,
       restInterruptsLoading,
       restInterruptsSupersedesLive,
       runsQuery.data,
-      thread.history,
       thread.interrupt,
       thread.isThreadLoading,
     ],
@@ -4741,18 +4765,27 @@ export function useThreadMetadata(
   }: { enabled?: boolean; isMock?: boolean } = {},
 ) {
   const apiClient = getAPIClient(isMock);
-  const queryClient = useQueryClient();
   return useQuery<AgentThread | null>({
     queryKey: ["thread", "metadata", threadId, isMock],
-    queryFn: async () => {
+    // Equal JSON from a later GET must carry its own read interval.
+    structuralSharing: false,
+    queryFn: async ({ signal }) => {
       if (!threadId) {
         return null;
       }
-      const requestSeq = nextThreadInterruptSeq();
+      const started = nextThreadInterruptSeq();
       try {
-        const response = await apiClient.threads.get(threadId);
-        recordRestInterruptSeq(queryClient, threadId, isMock, requestSeq);
-        return response as AgentThread;
+        const response = (await apiClient.threads.get(threadId, {
+          signal,
+        })) as AgentThread;
+        if (!response.interrupts || signal.aborted) return response;
+        const interrupts = { ...response.interrupts };
+        interruptReads.set(interrupts, {
+          threadId,
+          started,
+          received: nextThreadInterruptSeq(),
+        });
+        return { ...response, interrupts };
       } catch (error) {
         if (isThreadMissingError(error)) {
           return null;
