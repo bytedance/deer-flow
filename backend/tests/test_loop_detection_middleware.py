@@ -2203,8 +2203,19 @@ class TestStagnationCycleAndJitterDetection:
         reset_warnings = [m for msgs in reset_model.seen_messages for m in msgs if isinstance(m, HumanMessage) and m.name == "loop_warning"]
         assert reset_warnings == []
 
-    @pytest.mark.parametrize("base", ["deerflow prompt cache guide", "deerflow prompt cache guide 中文"])
-    def test_jitter_unchanged_non_error_result_warns_and_hard_stops(self, base):
+    @pytest.mark.parametrize(
+        "queries",
+        [
+            pytest.param([f"deerflow prompt cache guide{suffix}" for suffix in ("", " tips", " docs", " overview", " reference")], id="ascii"),
+            pytest.param([f"deerflow prompt cache guide 中文{suffix}" for suffix in ("", " tips", " docs", " overview", " reference")], id="mixed"),
+            pytest.param([f"deerflow prompt cache guide 中文 {s}" for s in ("tips", "docs", "overview", "reference", "examples")], id="no-base"),
+            pytest.param([f"{name} prompt cache guide 中文" for name in ("deerflow", "Deerflow", "DeerFlow", "DEERFLOW", "DEERflow")], id="case-only"),
+            pytest.param([f"DeerFlow prompt cache guide{suffix} 中文" for suffix in ("", " tips", " docs", " overview", " reference")], id="infix"),
+            pytest.param([f"deerflow prompt cache guide 中文{suffix}" for suffix in ("", " TIPS", " DOCS", " OVERVIEW", " REFERENCE")], id="uppercase"),
+            pytest.param(["deerflow prompt cache guide 中文" + s for s in ("", " tips", " docs", " overview")] + ["DeerFlow prompt cache guide 中文 reference"], id="case-at-stop"),
+        ],
+    )
+    def test_jitter_unchanged_non_error_result_warns_and_hard_stops(self, queries):
         ran: list[str] = []
 
         @as_tool
@@ -2213,7 +2224,6 @@ class TestStagnationCycleAndJitterDetection:
             ran.append(query)
             return "Cached snippet: no additional details found."
 
-        queries = [base, *(f"{base} {suffix}" for suffix in ("tips", "docs", "overview", "reference"))]
         responses = [AIMessage(content="", tool_calls=[{"id": f"q{i}", "name": "web_search", "args": {"query": q}}]) for i, q in enumerate(queries)] + [AIMessage(content="Done.")]
         model = _CapturingFakeMessagesListChatModel(responses=responses)
         mw = LoopDetectionMiddleware(jitter_warn_threshold=3, jitter_hard_limit=5)
@@ -2222,6 +2232,7 @@ class TestStagnationCycleAndJitterDetection:
 
         assert ran == queries[:4]
         assert mw.consume_stop_reason("jres-r") == "loop_capped"
+        assert [i for i, msgs in enumerate(model.seen_messages) if any(isinstance(m, HumanMessage) and m.name == "loop_warning" for m in msgs)] == [3]
         warnings = [m.content for msgs in model.seen_messages for m in msgs if isinstance(m, HumanMessage) and m.name == "loop_warning"]
         assert len(warnings) == 1
         assert "argument-jitter" in str(warnings[0])
@@ -2574,8 +2585,8 @@ class TestStagnationCycleAndJitterDetection:
         assert mw.consume_stop_reason("cjk-fp-r") is None
         assert [m for msgs in model.seen_messages for m in msgs if isinstance(m, HumanMessage) and m.name == "loop_warning"] == []
 
-    @pytest.mark.parametrize("separator", [" ", ""])
-    def test_pure_cjk_web_search_jitter_loop_warns_and_hard_stops(self, separator):
+    @pytest.mark.parametrize("template", ["{base} {word}", "{base}{word}", "{word} {base}", "{word}{base}", "{word}：{base}"])
+    def test_pure_cjk_web_search_jitter_loop_warns_and_hard_stops(self, template):
         ran: list[str] = []
 
         @as_tool
@@ -2585,7 +2596,7 @@ class TestStagnationCycleAndJitterDetection:
             return "No results found."
 
         base = "北京今日天气预报"
-        queries = [base, *(f"{base}{separator}{suffix}" for suffix in ("查询", "最新", "实时", "详情"))]
+        queries = [base, *(template.format(base=base, word=word) for word in ("查询", "最新", "实时", "详情"))]
         responses = [AIMessage(content="", tool_calls=[{"id": f"jcn{i}", "name": "web_search", "args": {"query": q}}]) for i, q in enumerate(queries)] + [AIMessage(content="Should not reach.")]
         model = _CapturingFakeMessagesListChatModel(responses=responses)
         mw = LoopDetectionMiddleware()
@@ -2703,6 +2714,17 @@ class TestStagnationCycleAndJitterDetection:
             ("chapters", [f"第{i}章" for i in range(1, 6)]),
             ("comparison", [f"{ticker} 2026 年度财务报告" for ticker in ("AAPL", "MSFT", "GOOG", "NVDA", "AAPL MSFT GOOG NVDA")]),
             ("symbols", ["年度财务报告", *(f"年度财务报告 {ticker}" for ticker in ("AAPL", "MSFT", "GOOG", "NVDA"))]),
+            ("lowercase-symbols", ["年度财务报告", *(f"年度财务报告 {ticker}" for ticker in ("aapl", "msft", "goog", "nvda"))]),
+            ("city-expansion", ["年度统计公报", *(f"年度统计公报 {city}" for city in ("北京", "上海", "深圳", "杭州"))]),
+            ("city-summary", ["年度统计公报" + s for s in ("", " 北京 海淀 朝阳", " 上海 浦东 黄浦", " 杭州 西湖 余杭", " 北京 上海 杭州")]),
+            ("stock-summary", ["年度财务报告" + s for s in ("", " aapl apple iphone", " msft microsoft azure", " goog google android", " aapl msft goog")]),
+            ("ambiguous-symbols", [f"{symbol} 年度财务报告" for symbol in ("TIPS", "DOCS", "PDF", "SUMMARY", "LATEST")]),
+            ("ambiguous-symbols-year", [f"{symbol} 2026 年度财务报告" for symbol in ("TIPS", "DOCS", "PDF", "SUMMARY", "LATEST")]),
+            ("symbols-region", [f"US {symbol} 2026 年度财务报告" for symbol in ("TIPS", "DOCS", "PDF", "SUMMARY", "LATEST")]),
+            ("supplementary", [f"{name} market analysis annual report statistics" for name in "𠮷𠀀𠮟𠀋𠜎"]),
+            ("quoted-phrases", [f'软件技术文档 "deerflow {word} guide"' for word in ("tips", "docs", "pdf", "summary", "latest")]),
+            ("compounds", [f"{word}引擎 使用性能分析报告" for word in ("查询", "搜索", "最新", "实时", "详细")]),
+            ("hangul", [f"{city} 한국 경제 연간 연구 통계 보고서" for city in ("서울", "부산", "대구", "인천", "대전")]),
             ("numbered", ["年度统计公报", *(f"年度统计公报 {year}" for year in range(2020, 2024))]),
             ("ordered", [f"{route} 高铁时刻表" for route in ("北京 上海 广州", "上海 北京 广州", "广州 北京 上海", "北京 广州 上海", "上海 广州 北京")]),
         ],
@@ -2728,6 +2750,26 @@ class TestStagnationCycleAndJitterDetection:
         assert ran == queries
         assert mw.consume_stop_reason(f"cjk-id-r-{case_id}") is None
         assert [m for msgs in model.seen_messages for m in msgs if isinstance(m, HumanMessage) and m.name == "loop_warning"] == []
+
+    def test_cjk_jitter_warns_once_per_target_with_the_same_empty_result(self):
+        ran = []
+
+        @as_tool
+        def web_search(query: str) -> str:
+            """Search the web."""
+            ran.append(query)
+            return "No results found."
+
+        queries = [f"{city}今日天气预报{suffix}" for city in ("北京", "上海") for suffix in ("", " 最新", " 实时", " 详情")]
+        responses = [AIMessage(content="", tool_calls=[{"id": f"city-{i}", "name": "web_search", "args": {"query": q}}]) for i, q in enumerate(queries)]
+        model = _CapturingFakeMessagesListChatModel(responses=[*responses, AIMessage(content="Done.")])
+        mw = LoopDetectionMiddleware()
+        graph = create_agent(model=model, tools=[web_search], middleware=[mw])
+        graph.invoke({"messages": [("user", "Check both cities")]}, context={"thread_id": "cities-t", "run_id": "cities-r"})
+
+        assert ran == queries
+        assert [i for i, msgs in enumerate(model.seen_messages) if any(isinstance(m, HumanMessage) and m.name == "loop_warning" for m in msgs)] == [3, 7]
+        assert mw.consume_stop_reason("cities-r") is None
 
     def test_cjk_search_time_ranges_are_distinct_targets(self):
         ran = []

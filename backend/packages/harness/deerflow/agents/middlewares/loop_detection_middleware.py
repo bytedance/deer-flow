@@ -137,8 +137,10 @@ _ERROR_RESULT_HASH = "error"
 
 _EXCEPTION_CLASS_RE = re.compile(r"\b([A-Z][A-Za-z0-9_]*(?:Error|Exception|Failure))\b")
 _HTTP_STATUS_RE = re.compile(r"\bHTTP\s+([45]\d\d)\b", re.IGNORECASE)
-_CJK_KANA_CLASS = r"\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\u3041-\u3096\u30a1-\u30fa\u30fc"
-_CJK_KANA_RE = re.compile(rf"[{_CJK_KANA_CLASS}]")
+_CJK_KANA_CLASS = r"\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\U00020000-\U0002a6df\U0002a700-\U0002ee5f\U0002f800-\U0002fa1f\U00030000-\U0003347f\u3041-\u3096\u30a1-\u30fa\u30fc"
+_CJK_KANA_RE = re.compile(rf"[{_CJK_KANA_CLASS}]+")
+# Keep Hangul words intact during tokenization, but distinguish their search targets too.
+_CJK_SEARCH_RE = re.compile(rf"[{_CJK_KANA_CLASS}\uac00-\ud7a3]")
 _TOKEN_RE = re.compile(rf"(?P<cjk>[{_CJK_KANA_CLASS}]+)|(?P<word>(?:(?![{_CJK_KANA_CLASS}])[\w./:-])+)")
 _BASH_NOISE_FLAGS = frozenset({"-q", "-v", "-vv", "-vvv", "-s", "-x", "--quiet", "--verbose", "--no-header"})
 _BASH_NOISE_PREFIXES = ("--tb=", "--color=", "-k")
@@ -346,7 +348,7 @@ def _normalize_stem(token: str) -> str:
 def _tokenize_jitter_text(raw: str) -> frozenset[str]:
     """Extract normalized Unicode/CJK-aware tokens for jitter similarity."""
     tokens: set[str] = set()
-    has_cjk = _CJK_KANA_RE.search(raw) is not None
+    has_cjk = _CJK_SEARCH_RE.search(raw) is not None
     for match in _TOKEN_RE.finditer(raw.lower()):
         cjk_run = match.group("cjk")
         if cjk_run is not None:
@@ -413,7 +415,7 @@ def _extract_target_signature(tool_calls: Sequence[dict]) -> str | None:
         return f"web_fetch:{url}" if url else None
     if name == "web_search":
         query = str(args.get("query") or "")
-        if _CJK_KANA_RE.search(query):
+        if _CJK_SEARCH_RE.search(query):
             # A sorted bigram set loses order, repeated terms and identifier boundaries.
             # Keep search filters (e.g. time_range) separate from the editable query.
             filters = {k: v for k, v in args.items() if k != "query" and v is not None}
@@ -446,21 +448,41 @@ def _jitter_tokens_similar(left: frozenset[str], right: frozenset[str], threshol
     return True
 
 
-def _extends_search(base: str, target: str) -> bool:
-    """Only trailing qualifiers can extend an observed CJK search target."""
-    if not target.startswith(base):
-        return False
-    suffix = target[len(base) :]
-    if not suffix:
-        return True
-    # Do not split an identifier (e.g. v1 / v10). CJK needs no word separator.
-    if not suffix.startswith(" ") and not (_CJK_KANA_RE.match(base[-1]) and _CJK_KANA_RE.match(suffix)):
-        return False
-    # Numbers, ticker-like symbols and single letters may be new targets.
-    for term in suffix.split():
-        if term.isupper() or (len(term) == 1 and term.isascii()) or any(ch.isdigit() for ch in term):
-            return False
-    return True
+# Treat unknown terms as part of the target, regardless of capitalization.
+_CJK_SEARCH_QUALIFIERS = frozenset("查询 搜索 最新 实时 详情 详细 汇总 概览 介绍 解説 詳細 検索 即時".split())
+_EN_SEARCH_QUALIFIERS = frozenset("tips docs overview reference examples tutorial documentation summary details latest pdf".split())
+_MIXED_SEARCH_QUALIFIERS = _CJK_SEARCH_QUALIFIERS | _EN_SEARCH_QUALIFIERS
+
+
+def _cjk_search_key(signature: str | None) -> str | None:
+    """Compare ordered targets, keeping filters and quoted phrases intact."""
+    if not signature or not signature.startswith("web_search:") or not _CJK_SEARCH_RE.search(signature):
+        return None
+    # CJK target signatures are web_search:<filter digest>:<query>.
+    scope, _, query = signature.removeprefix("web_search:").partition(":")
+    if any(mark in query for mark in "\"'“”‘’「」『』"):
+        return signature
+
+    words = query.lower().split()
+    # Only ignore English qualifiers in a phrase. A single other word
+    # might just be a region or exchange code (e.g. US DOCS 2026).
+    english_words = {word for word in words if word.isascii() and word.isalpha() and word not in _EN_SEARCH_QUALIFIERS}
+    qualifiers = _MIXED_SEARCH_QUALIFIERS if len(english_words) >= 2 else _CJK_SEARCH_QUALIFIERS
+    terms = [word for word in words if word not in qualifiers]
+    # A trailing PDF request can qualify an otherwise all-Chinese query.
+    if len(terms) > 1 and terms[-1] == "pdf":
+        terms.pop()
+    # Only trim a joined qualifier at the edge of a single CJK phrase.
+    # Preserve compounds inside longer queries and operators such as site:.
+    if len(words) == 1:
+        word = words[0]
+        if word[:2] in _CJK_SEARCH_QUALIFIERS:
+            word = word[2:].lstrip("：:")
+        elif word[-2:] in _CJK_SEARCH_QUALIFIERS:
+            word = word[:-2].rstrip("：:")
+        if len(word) >= 2 and _CJK_KANA_RE.fullmatch(word):
+            terms = [word]
+    return scope + ":" + " ".join(terms or words)
 
 
 @dataclass(frozen=True, slots=True)
@@ -1089,27 +1111,17 @@ class LoopDetectionMiddleware(AgentMiddleware[AgentState]):
         tool_name, curr_tokens = current.jitter_feature
 
         similar_settled = []
-        search_bases: dict[str, str] = {}
-        target = current.target_signature or ""
-        cjk_search = tool_name == "web_search" and _CJK_KANA_RE.search(target) is not None
+        search_key = _cjk_search_key(current.target_signature) if tool_name == "web_search" else None
         for entry in history[:-1]:
             if not entry.settled or entry.jitter_feature is None or entry.jitter_feature[0] != tool_name:
                 continue
             prior_tokens = entry.jitter_feature[1]
-            if tool_name == "web_search" and not entry.is_error and cjk_search != bool(_CJK_KANA_RE.search(entry.target_signature or "")):
-                continue
-            if cjk_search and not entry.is_error:
-                # Only a completed search with this result can establish a base.
-                # A pending comparison cannot join otherwise independent searches.
-                prior = entry.target_signature
-                if not prior or not entry.raw_result_hash or _jaccard_similarity(prior_tokens, curr_tokens) < self.jitter_similarity_threshold:
+            if tool_name == "web_search" and not entry.is_error:
+                # Equality is transitive. Similarity to a pending comparison
+                # alone cannot group independent targets under one result.
+                if _jaccard_similarity(prior_tokens, curr_tokens) < self.jitter_similarity_threshold:
                     continue
-                base = search_bases.get(entry.raw_result_hash)
-                if base is None:
-                    if not _extends_search(prior, target):
-                        continue
-                    search_bases[entry.raw_result_hash] = prior
-                elif not _extends_search(base, prior):
+                if _cjk_search_key(entry.target_signature) != search_key:
                     continue
             elif not _jitter_tokens_similar(prior_tokens, curr_tokens, self.jitter_similarity_threshold):
                 continue
@@ -1171,6 +1183,9 @@ class LoopDetectionMiddleware(AgentMiddleware[AgentState]):
 
         if stagnant_count >= self.jitter_warn_threshold:
             warn_key = f"jitter:{tool_name}:{best_kind}:{best_sig}"
+            if best_kind == "unchanged" and search_key is not None:
+                # Independent searches can return the same empty result.
+                warn_key += ":" + hashlib.sha256(search_key.encode("utf-8", "surrogatepass")).hexdigest()
             if warn_key not in self._stagnation_warned.get(scope_key, set()):
                 return (
                     _LoopDecision(

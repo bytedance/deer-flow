@@ -76,21 +76,23 @@ The jitter layer covers three stagnation modes on `_JITTER_TRACKED_TOOLS`:
    outcome adds nothing (same concrete error signature, or unchanged non-error
    result for `web_search` rewordings or matching normalized targets on
    command/file/URL tools). Tokenization preserves Unicode words
-   (including accented Latin, Cyrillic, and Korean) and splits BMP CJK/Kana
+   (including accented Latin, Cyrillic, and Korean) and splits Han/Kana
    runs into character bigrams (with single-character fallback). In CJK text
    single letters and digits also count, so `F 股价` and `T 股价` remain distinct.
    ASCII-only tokenization is unchanged.
 
-   For successful CJK/Kana `web_search` calls, shared text alone is insufficient.
-   The detector groups matching results around a **previously executed query**
-   with the same filters and word order. The pending query and counted variants
-   must repeat that query or append qualifiers to it. For example, after
-   `deerflow prompt cache guide 中文`, adding `tips` or `docs` can count as jitter.
-   Replacing the city in `北京 年度统计公报` or combining independent stock searches
-   does not establish a common query. Numeric, single-letter and uppercase
-   suffixes are treated conservatively as potential identifiers. This heuristic
-   can miss rewrites without an observed base and cannot always distinguish an
-   appended name from a qualifier.
+   Successful searches containing Han, Kana or Hangul also have to agree on
+   one ordered target, including filters such as `time_range`. A final comparison
+   cannot combine earlier searches just because it overlaps with each of them.
+   Warnings for the same empty result are deduplicated per target.
+
+   The comparison ignores case and a small set of common qualifiers, such as
+   `最新` before or after a weather query and `tips` in an English phrase.
+   Quoted searches keep their exact spelling after whitespace normalization.
+   Unknown words remain part of the target. This conservative heuristic can miss
+   paraphrases and can mistake a qualifier used as a name for a modifier.
+   Qualifier removal applies only to jitter, leaving the original tool arguments
+   and the more specific ping-pong signature intact.
 2. **Consecutive identical-error stagnation**: even when a model varies shell
    commands or queries widely (Jaccard below threshold), repeatedly hitting the
    exact same concrete error signature (e.g. `ModuleNotFoundError`, `HTTP_403`)
