@@ -17,6 +17,13 @@ Thank you for your interest in contributing to DeerFlow! This guide will help yo
 See the [Extension guide](examples/README.md) for the package contract, validation
 commands and links to published extensions.
 
+New third-party sandbox providers follow the same default: develop and ship them
+as independent packages rather than new `deerflow/community/` directories. You
+can configure an external provider today with `sandbox: {use: "pkg.mod:Class"}`
+in `config.yaml`. External packages are planned to integrate with the extension
+registry and `deer-flow-registry` after the sandbox control plane and
+[#9188](https://github.com/bytedance/deer-flow/issues/9188) settle.
+
 ## Development Environment Setup
 
 We offer two development environments. **Docker is recommended** for the most consistent and hassle-free experience.

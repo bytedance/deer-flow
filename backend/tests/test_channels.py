@@ -2500,6 +2500,44 @@ class TestChannelManager:
 
         _run(go())
 
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "event, parts, expected, snapshot",
+        [
+            ("messages", ("1", "12 records"), "112 records", None),
+            ("messages-tuple", ("谢", "谢你"), "谢谢你", "谢谢你！"),
+        ],
+        ids=["numeric-fallback", "cjk-progress"],
+    )
+    async def test_streaming_chat_preserves_prefix_overlapping_deltas(self, tmp_path, monkeypatch, event, parts, expected, snapshot):
+        from langchain_core.messages import AIMessageChunk
+        from langgraph_sdk.client import LangGraphClient
+
+        from app.gateway.services import format_sse
+        from deerflow.runtime.serialization import serialize_messages_tuple
+
+        monkeypatch.setattr("app.channels.manager.STREAM_UPDATE_MIN_INTERVAL_SECONDS", 0)
+        bus, _, manager = _make_channel_manager(tmp_path)
+        outbound = []
+
+        async def capture(message):
+            outbound.append((message.text, message.is_final))
+
+        bus.subscribe_outbound(capture)
+        frames = [format_sse(event, serialize_messages_tuple((AIMessageChunk(id="answer", content=part), {}))) for part in parts]
+        if snapshot is not None:
+            frames.append(format_sse("values", {"messages": [{"type": "ai", "id": "answer", "content": snapshot}]}))
+        frames.append(format_sse("end", None))
+
+        def stream(request):
+            return httpx.Response(200, headers={"content-type": "text/event-stream"}, content="".join(frames))
+
+        inbound = InboundMessage(channel_name="feishu", chat_id="chat-1", user_id="user-1", text="Hello")
+        async with httpx.AsyncClient(transport=httpx.MockTransport(stream), base_url="http://test/api") as http:
+            await manager._handle_streaming_chat(LangGraphClient(http), inbound, "thread-1", "lead_agent", {}, {}, {"role": "user", "content": inbound.text})
+
+        assert outbound == [(parts[0] + " ▉", False), (expected + " ▉", False), (snapshot or expected, True)]
+
     def test_handle_feishu_streaming_marks_only_final_clarification_outbound(self, monkeypatch, tmp_path):
         monkeypatch.setattr("app.channels.manager.STREAM_UPDATE_MIN_INTERVAL_SECONDS", 0.0)
 
@@ -14615,7 +14653,7 @@ def test_accumulate_stream_text_rejects_hidden_context_wrapped_in_kwargs_shape()
 def test_accumulate_stream_text_accepts_assistant_chunk_in_kwargs_shape():
     """...and the same shape must still stream an AIMessageChunk."""
     _accumulate = _get_accumulate_stream_text()
-    buffers: dict[str, str] = {}
+    buffers = {"ai-9": "谢"}
     text, message_id = _accumulate(
         buffers,
         None,
@@ -14624,13 +14662,19 @@ def test_accumulate_stream_text_accepts_assistant_chunk_in_kwargs_shape():
                 "lc": 1,
                 "type": "constructor",
                 "id": ["langchain", "schema", "messages", "AIMessageChunk"],
-                "kwargs": {"id": "ai-9", "content": "Hello"},
+                "kwargs": {"id": "ai-9", "content": "谢你"},
             },
             {},
         ],
     )
-    assert text == "Hello"
+    assert text == "谢谢你"
     assert message_id == "ai-9"
+
+
+def test_accumulate_stream_text_preserves_cumulative_assistant_snapshots():
+    buffers = {"ai-1": "Hel"}
+    text, _ = _get_accumulate_stream_text()(buffers, None, [{"type": "ai", "id": "ai-1", "content": "Hello"}, {}])
+    assert text == "Hello"
 
 
 def test_accumulate_stream_text_rejects_untyped_bare_string_payload():

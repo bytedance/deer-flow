@@ -333,6 +333,46 @@ Frozen dataclass passed to `start()`.
 
 An operator selects the store by setting `run_events.backend` to its registered name. Config load checks only the name's syntax, `^[a-z][a-z0-9_-]{0,63}$`, because extensions load after config. At startup the Gateway resolves the name against its own loaded extensions. When no loaded extension provides it, for example because an optional plugin failed to load, startup stops with a message naming the backend, the extension-provided backends and the extensions that failed to load. It never falls back to another backend, since run events are persistent state. `producer_fencing: strict` still requires the built-in `db` backend.
 
+## Document converters
+
+### `DocumentConverterRegistry`
+
+An [optional capability](#optional-capabilities), since `deerflow-extension-api>=0.2.16,<0.3`. It registers a converter for upload formats DeerFlow does not read itself.
+
+```python
+from pathlib import Path
+
+from deerflow_extension_api import DocumentConverterRegistry, require_capability
+
+def to_markdown(path: Path) -> str: ...
+
+def install(registry, config):
+    converters = require_capability(registry, DocumentConverterRegistry)
+    converters.document_converter("example", [".hwp", ".hwpx"], to_markdown)
+```
+
+`document_converter(name, suffixes, convert)` returns `None`. It raises `ValueError`, so the extension fails to load with a diagnostic, for:
+
+- a name or suffix that fails the syntax check. Suffixes are lowercase and start with a dot.
+- a suffix DeerFlow converts itself (`.pdf`, `.pptx`, `.xls`, `.xlsx`, `.docx`), or `.md`.
+- a name or suffix another converter already registered. The message names that converter and its extension.
+- a `convert` that is not a synchronous callable.
+
+A registered suffix is then treated like a built-in one: with `uploads.auto_convert_documents: true`, thread uploads, queued attachments and project documents with that suffix get a Markdown companion. The embedded `DeerFlowClient` converts DeerFlow's own formats whatever the setting is, and a registered suffix only when it is on. Suffixes are matched without regard to case.
+
+### `DocumentConverter`
+
+`Callable[[Path], str]`: takes the path of one document and returns its Markdown text.
+
+- **Synchronous.** The host calls it from a worker thread, and some callers start a new event loop for each file. State shared between calls must not belong to one event loop.
+- **Calls can overlap.** Several uploads can be converted at the same time.
+- **The converter limits its own time and memory.** The host cannot stop a running conversion and waits for it even after the request is cancelled.
+- **Failure is an exception.** The upload is kept without a Markdown companion. Returning anything other than `str` counts as a failure, and so does an `asyncio.CancelledError` the converter raises from its own work: it does not cancel the upload.
+
+The document comes from the user. Parse it defensively, and prefer a separate process for formats with complex parsers.
+
+With `TestRegistry(document_converters=True)`, inspect `registry.document_converters[name]`, a `(suffixes, convert)` pair, after installation. The double rejects a repeated name and a repeated suffix, inside one registration or across two. It does not check suffix syntax or the suffixes a host converts itself, and it never calls the converter.
+
 ## Run evidence
 
 ### `RunEvidenceReader`
@@ -584,5 +624,6 @@ The host's contract version as a dotted string, such as `"0.2.10"`. Always equal
 | 0.2.10 | [#7729](https://github.com/bytedance/deer-flow/pull/7729), [#7831](https://github.com/bytedance/deer-flow/pull/7831) | `AgentRuns.send_input()`, `list_inputs()`, `authorize_control()`, `dispatch_input()` (#7729). `CompactionEvent.task_id`, `run_id`, `thread_id`; compaction observers receive the live task store, and every task store carries its `TaskInfo` (#7831) |
 | 0.2.14 | [#9178](https://github.com/bytedance/deer-flow/pull/9178) | `run_event_store` registration with `RunEventStoreFactory` |
 | 0.2.15 | [#9374](https://github.com/bytedance/deer-flow/pull/9374) | [Optional capabilities](#optional-capabilities) with `RunEventStoreRegistry` and `TestRegistry` |
+| 0.2.16 | [#9465](https://github.com/bytedance/deer-flow/pull/9465) | [`DocumentConverterRegistry`](#document-converters) with `DocumentConverter`, and `TestRegistry(document_converters=True)` |
 
 No release has removed a public name.

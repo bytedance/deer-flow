@@ -3,6 +3,8 @@ import copy
 import json
 import logging
 import threading
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -10,10 +12,13 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 from support.scaling import LINEAR_LIMIT, growth
 
+from deerflow.agents.memory import MemoryConflictError
+from deerflow.agents.memory.backends.deermem.deer_mem import DeerMem
 from deerflow.agents.memory.backends.deermem.deermem.config import DeerMemConfig
 from deerflow.agents.memory.backends.deermem.deermem.core.prompt import format_conversation_for_update
 from deerflow.agents.memory.backends.deermem.deermem.core.storage import (
     FileMemoryStorage,
+    MemoryFactRevisionConflict,
     MemoryManifestRevisionConflict,
     MemoryStorage,
 )
@@ -854,6 +859,106 @@ def test_import_memory_data_saves_and_returns_imported_memory() -> None:
     assert storage.save_calls == [("researcher", None, None)]
     assert storage.load_calls[-1] == ("researcher", None)
     assert result == imported_memory
+
+
+def test_update_memory_fact_rejects_duplicate_without_changing_storage(tmp_path: Path) -> None:
+    config = {"storage_path": str(tmp_path), "token_counting": "char", "max_facts": 10}
+    scope = {"user_id": "alice", "agent_name": "researcher"}
+    with closing(DeerMem(backend_config=config)) as manager:
+        for index in range(config["max_facts"] - 2):
+            manager.create_fact(f"Milestone {index}", confidence=0.8, **scope)
+        _, first = manager.create_fact("Straße PostgreSQL", confidence=0.9, **scope)
+        before, second = manager.create_fact("SQLite", confidence=0.9, **scope)
+        for content in ("Straße PostgreSQL", "  STRASSE postgresql\n"):
+            with pytest.raises(ValueError, match="^Duplicate fact$"):
+                manager.update_fact(second, content=content, confidence=0.4, **scope)
+
+    with closing(DeerMem(backend_config=config)) as fresh:
+        assert fresh.get_memory(**scope) == before
+        assert [hit["id"] for hit in fresh.search("PostgreSQL", **scope)] == [first]
+        assert [hit["id"] for hit in fresh.search("SQLite", **scope)] == [second]
+        assert fresh.get_context(**scope).count("PostgreSQL") == 1
+        assert fresh.create_fact("UTC", confidence=0.7, **scope)[1] is None
+        assert fresh.get_memory(**scope)["facts"] == before["facts"]
+
+
+def test_update_memory_fact_compares_persisted_line_breaks(tmp_path: Path) -> None:
+    scope = {"user_id": "alice", "agent_name": "researcher"}
+    with closing(DeerMem(backend_config={"storage_path": str(tmp_path)})) as manager:
+        _, first = manager.create_fact("SQLite", **scope)
+        _, second = manager.create_fact("MySQL", **scope)
+        content = "Database:\r\nPostgreSQL"
+        before = manager.update_fact(first, content=content, **scope)
+        with pytest.raises(ValueError, match="^Duplicate fact$"):
+            manager.update_fact(second, content=content, **scope)
+        with pytest.raises(ValueError, match="^Duplicate fact$"):
+            manager.create_fact(content, **scope)
+        assert manager.reload_memory(**scope) == before
+
+
+def test_update_memory_fact_excludes_self_and_other_scopes(tmp_path: Path) -> None:
+    scope = {"user_id": "alice", "agent_name": "researcher"}
+    with closing(DeerMem(backend_config={"storage_path": str(tmp_path)})) as manager:
+        manager.create_fact("PostgreSQL", user_id="bob", agent_name="researcher")
+        manager.create_fact("PostgreSQL", user_id="alice", agent_name="writer")
+        _, fact_id = manager.create_fact("SQLite", **scope)
+        manager.update_fact(fact_id, content="PostgreSQL", **scope)
+        manager.update_fact(fact_id, content="  POSTGRESQL  ", **scope)
+        manager.update_fact(fact_id, category="preference", confidence=0.9, **scope)
+        (fact,) = manager.reload_memory(**scope)["facts"]
+        assert (fact["id"], fact["content"], fact["category"], fact["confidence"]) == (fact_id, "POSTGRESQL", "preference", 0.9)
+
+
+class _PausedFileStorage(FileMemoryStorage):
+    def __init__(self, config: DeerMemConfig):
+        super().__init__(config)
+        self.ready = threading.Event()
+        self.resume = threading.Event()
+
+    def apply_changes(self, change_set, **scope):
+        self.ready.set()
+        assert self.resume.wait(timeout=10)
+        return super().apply_changes(change_set, **scope)
+
+
+@pytest.mark.parametrize("interleaving", ["update_first", "create_first", "create_last", "same_fact", "unrelated"])
+def test_update_memory_fact_rechecks_after_concurrent_write(tmp_path: Path, interleaving: str) -> None:
+    config = {"storage_path": str(tmp_path), "retrieval_adapter": ""}
+    scope = {"user_id": "alice", "agent_name": "researcher"}
+    with (
+        closing(DeerMem(backend_config=config)) as peer,
+        closing(DeerMem(backend_config={**config, "storage_class": f"{__name__}._PausedFileStorage"})) as writer,
+        ThreadPoolExecutor(max_workers=1) as pool,
+    ):
+        _, first = peer.create_fact("SQLite", **scope)
+        _, second = peer.create_fact("MySQL", **scope)
+        if interleaving == "create_last":
+            pending = pool.submit(writer.create_fact, "PostgreSQL", **scope)
+        else:
+            pending = pool.submit(writer.update_fact, second, content="PostgreSQL", **scope)
+        try:
+            assert writer._storage.ready.wait(timeout=10)
+            if interleaving == "create_first":
+                committed, _ = peer.create_fact("POSTGRESQL", **scope)
+            elif interleaving == "same_fact":
+                committed = peer.update_fact(second, content="Oracle", **scope)
+            else:
+                committed = peer.update_fact(first, content="Redis" if interleaving == "unrelated" else "POSTGRESQL", **scope)
+        finally:
+            writer._storage.resume.set()
+
+        if interleaving == "unrelated":
+            pending.result()
+            assert {fact["id"]: fact["content"] for fact in peer.reload_memory(**scope)["facts"]} == {first: "Redis", second: "PostgreSQL"}
+            return
+        if interleaving == "same_fact":
+            with pytest.raises(MemoryConflictError) as exc:
+                pending.result()
+            assert isinstance(exc.value.__cause__, MemoryFactRevisionConflict)
+        else:
+            with pytest.raises(ValueError, match="^Duplicate fact$"):
+                pending.result()
+        assert peer.reload_memory(**scope) == committed
 
 
 def test_update_memory_fact_updates_only_matching_fact() -> None:

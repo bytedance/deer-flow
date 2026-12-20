@@ -1,6 +1,8 @@
 """File conversion utilities.
 
-Converts document files (PDF, PPTX, XLS, XLSX, DOCX) to Markdown.
+Converts document files (PDF, PPTX, XLS, XLSX, DOCX) to Markdown. A loaded
+extension can register a converter for further suffixes
+(``DocumentConverterRegistry`` in ``deerflow-extension-api``).
 
 PDF conversion strategy (auto mode):
   1. Try pymupdf4llm if installed — better heading detection, faster on most files.
@@ -18,6 +20,7 @@ No FastAPI or HTTP dependencies — pure utility functions.
 import asyncio
 import logging
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 from deerflow.config.app_config import get_app_config
 from deerflow.utils.file_io import await_drained, run_file_io
@@ -28,9 +31,14 @@ from deerflow.utils.file_outline import (  # noqa: F401
     extract_outline,
 )
 
+if TYPE_CHECKING:
+    from deerflow_extension_api import DocumentConverter
+
 logger = logging.getLogger(__name__)
 
-# File extensions that should be converted to markdown.
+# File extensions DeerFlow converts to markdown itself. Callers deciding whether
+# a file is converted ask is_convertible_suffix(), which adds the suffixes of
+# converters registered by extensions.
 # MarkItDown handles the modern XML Office formats, but not the legacy binary
 # .doc/.ppt formats: those uploads are stored as-is and never advertise a
 # markdown companion. Convert them to .docx/.pptx before uploading.
@@ -41,6 +49,42 @@ CONVERTIBLE_EXTENSIONS = {
     ".xlsx",
     ".docx",
 }
+
+
+def _extension_converter(suffix: str) -> "tuple[str, str, DocumentConverter] | None":
+    """Return ``(source, name, convert)`` of the extension converter for *suffix*, if any."""
+    from deerflow.extensions import get_loaded_extensions
+
+    for source, (name, suffixes, convert) in get_loaded_extensions().document_converters:
+        if suffix in suffixes:
+            return source, name, convert
+    return None
+
+
+def is_convertible_suffix(suffix: str) -> bool:
+    """Whether a file with this suffix gets a Markdown companion.
+
+    True for DeerFlow's own formats and for the suffixes of converters
+    registered by the loaded extensions. A registered suffix never overlaps a
+    built-in one: the registry rejects it.
+    """
+    suffix = suffix.lower()
+    return suffix in CONVERTIBLE_EXTENSIONS or _extension_converter(suffix) is not None
+
+
+def _convert_with_extension(file_path: Path, source: str, name: str, convert: "DocumentConverter") -> str:
+    """Run an extension's converter; it bounds its own time and memory."""
+    try:
+        text = convert(file_path)
+    except asyncio.CancelledError as exc:
+        # The converter's own work was cancelled. A caller's cancellation reaches
+        # the await in convert_file_to_markdown, never this worker thread, so this
+        # is a failed conversion and must not end the upload as a cancellation.
+        raise RuntimeError(f"Document converter {name!r} from extension {source} was cancelled by its own operation") from exc
+    if not isinstance(text, str):
+        raise TypeError(f"Document converter {name!r} from extension {source} returned {type(text).__name__}, not text")
+    return text
+
 
 # If pymupdf4llm produces fewer characters *per page* than this threshold,
 # the PDF is likely image-based or encrypted — fall back to MarkItDown.
@@ -142,6 +186,7 @@ async def convert_file_to_markdown(file_path: Path, output_path: Path | None = N
     """Convert a supported document file to Markdown.
 
     PDF files are handled with a two-converter strategy (see module docstring).
+    A suffix registered by an extension goes to that extension's converter.
     Parsing is offloaded for every source size: a small compressed document
     can still require seconds of synchronous work.
 
@@ -157,6 +202,10 @@ async def convert_file_to_markdown(file_path: Path, output_path: Path | None = N
     """
 
     def convert_source() -> str:
+        suffix = file_path.suffix.lower()
+        # DeerFlow's own formats first: an extension cannot take them over.
+        if suffix not in CONVERTIBLE_EXTENSIONS and (registered := _extension_converter(suffix)) is not None:
+            return _convert_with_extension(file_path, *registered)
         return _do_convert(file_path, _get_pdf_converter())
 
     try:

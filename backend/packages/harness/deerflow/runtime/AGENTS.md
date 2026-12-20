@@ -57,6 +57,10 @@ make test-blocking-io
 
 - **`RunJournal` is changed on its owning event loop only.** A recorder failure
   fails open, and a slow recorder must not delay tool state.
+- **`run.end` is published by the owning worker, not by a graph callback.** The Journal
+  keeps only the latest root output; the worker writes the single `run.end` after the
+  terminal commit and Journal drain, mirroring the acknowledged status. A paused run
+  publishes nothing until it resumes and settles.
 - **Retry a sub-agent event batch only on `RunEventStoreNotCommittedError`.**
   Drain writes before propagating caller cancellation. Signal retry only for
   transient failures that committed no events. An uncertain outcome stops
