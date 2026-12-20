@@ -1014,6 +1014,16 @@ class TestListUploadedFilesFilters:
         assert {f["filename"] for f in result["files"]} == expected
         assert result["total_count"] == len(expected)
 
+    def test_single_part_extension_keeps_suffix_case_rules(self, tmp_path):
+        # Lower-casing the whole name makes the word-final sigma of "user.Σ"
+        # a "ς", while its Path.suffix and the token both lower to "σ".
+        uploads_dir = _uploads_dir(tmp_path)
+        (uploads_dir / "user.Σ").write_bytes(b"data")
+
+        result = _list_uploaded_files_impl(runtime=_runtime(), extensions=["Σ"], _paths=_paths(tmp_path))
+
+        assert [f["filename"] for f in result["files"]] == ["user.Σ"]
+
     def test_query_matches_filename_not_path(self, tmp_path):
         uploads_dir = _uploads_dir(tmp_path)
         (uploads_dir / "quarterly-report.pdf").write_bytes(b"%PDF")
@@ -1186,6 +1196,32 @@ class TestUploadPagination:
         assert len(cursor) <= 88
         assert str(directory) not in cursor
         assert "thread-abc" not in cursor
+
+    @pytest.mark.parametrize(
+        ("extensions", "restart_required"),
+        [(["tar.gz", "pdf"], True), (["pdf"], False), (None, False)],
+    )
+    def test_cursor_from_earlier_matcher_only_rejected_for_multi_part_filters(self, tmp_path, monkeypatch, extensions, restart_required):
+        # The earlier matcher returned first.pdf on page one where this one
+        # returns the archive; resuming its cursor would repeat first.pdf and
+        # skip the archive. Single-part and unfiltered matches are unchanged.
+        directory = _uploads_dir(tmp_path)
+        for offset, name in enumerate(["second.pdf", "first.pdf", "archive.tar.gz"]):
+            path = directory / name
+            path.write_bytes(b"data")
+            os.utime(path, ns=(1_000_000_000 + offset, 1_000_000_000 + offset))
+        kwargs = dict(runtime=_runtime(), _paths=_paths(tmp_path), max_results=1, extensions=extensions)
+        with monkeypatch.context() as patched:
+            patched.setattr("deerflow.tools.builtins.list_uploaded_files_tool._matcher_revision", lambda extension_filter: [])
+            earlier_cursor = _list_uploaded_files_impl(**kwargs)["next_cursor"]
+
+        result = _list_uploaded_files_impl(**kwargs, cursor=earlier_cursor)
+
+        if restart_required:
+            assert result["error"] == "stale_cursor"
+            assert result["restart_required"] is True
+        else:
+            assert result["files"] == _list_uploaded_files_impl(**kwargs, cursor=_list_uploaded_files_impl(**kwargs)["next_cursor"])["files"]
 
     def test_page_size_stays_capped_on_continuation(self, tmp_path):
         directory = _uploads_dir(tmp_path)

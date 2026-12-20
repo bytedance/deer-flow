@@ -32,6 +32,7 @@ logger = logging.getLogger(__name__)
 _DEFAULT_MAX_RESULTS = 20
 _MAX_MAX_RESULTS = 100
 _CURSOR_PATTERN = re.compile(r"v1\.([1-9][0-9]{0,19})\.([0-9a-f]{64})", re.ASCII)
+_MULTI_PART_EXTENSION_MATCHER = "multi-part-extensions-v1"
 
 
 def _cursor_error(code: str) -> dict:
@@ -116,25 +117,51 @@ def _normalize_extensions(extensions: list[str] | None) -> frozenset[str] | None
     return frozenset(normalized) or None
 
 
-def _has_extension(filename: str, extensions: frozenset[str]) -> bool:
-    """Whether *filename* ends with one of the dotted *extensions*.
+def _is_multi_part(extension: str) -> bool:
+    return extension.count(".") > 1
 
-    Comparing the end of the name rather than ``Path.suffix`` lets a
-    multi-part token such as ``.tar.gz`` match ``backup.tar.gz``, whose
-    ``Path.suffix`` is only ``.gz``. The name must be longer than the token,
-    so a dotfile such as ``.pdf`` still has no extension, as with
-    ``Path.suffix``.
+
+def _has_extension(filename: str, suffix: str, extensions: frozenset[str]) -> bool:
+    """Whether a file with this name and ``Path.suffix`` has one of the dotted *extensions*.
+
+    A single-part token such as ``.pdf`` is compared with ``Path.suffix``
+    exactly as before. A multi-part token such as ``.tar.gz`` is compared with
+    the end of the name instead, because ``Path.suffix`` of ``backup.tar.gz``
+    is only ``.gz``; both sides are case-folded, and the name must be longer
+    than the token, so a dotfile is never its own extension.
     """
-    name = filename.lower()
-    return any(len(name) > len(extension) and name.endswith(extension) for extension in extensions)
+    if suffix.lower() in extensions:
+        return True
+    folded = filename.casefold()
+    for extension in extensions:
+        if not _is_multi_part(extension):
+            continue
+        token = extension.casefold()
+        if len(folded) > len(token) and folded.endswith(token):
+            return True
+    return False
+
+
+def _matcher_revision(extension_filter: frozenset[str] | None) -> list[str]:
+    """Matcher version to bind into the cursor revision.
+
+    Multi-part tokens matched nothing before they were compared with the end
+    of the name, so a cursor issued for them by the earlier matcher must not
+    resume over the new match set. Single-part and unfiltered listings match
+    exactly as before and keep their cursors.
+    """
+    if extension_filter is not None and any(_is_multi_part(extension) for extension in extension_filter):
+        return [_MULTI_PART_EXTENSION_MATCHER]
+    return []
 
 
 def _matches_filters(
     filename: str,
+    suffix: str,
     query: str | None,
     extensions: frozenset[str] | None,
 ) -> bool:
-    if extensions is not None and not _has_extension(filename, extensions):
+    if extensions is not None and not _has_extension(filename, suffix, extensions):
         return False
     if query is not None and query.casefold() not in filename.casefold():
         return False
@@ -233,7 +260,17 @@ def _list_uploaded_files_impl(
     # 绑定原始文件名和元数据，不把标识或路径编码到模型可见的游标中。
     revision = hashlib.sha256(
         json.dumps(
-            [str(uploads_dir), user_id, thread_id, query_filter.casefold() if query_filter else None, sorted(extension_filter or ()), sorted(current_run_filenames), sorted(derived_names), sorted(listing_metadata)],
+            [
+                str(uploads_dir),
+                user_id,
+                thread_id,
+                query_filter.casefold() if query_filter else None,
+                sorted(extension_filter or ()),
+                sorted(current_run_filenames),
+                sorted(derived_names),
+                sorted(listing_metadata),
+                *_matcher_revision(extension_filter),
+            ],
             ensure_ascii=True,
             separators=(",", ":"),
         ).encode("ascii")
@@ -247,7 +284,7 @@ def _list_uploaded_files_impl(
         return {"files": [], "message": "No historical uploaded files in this thread."}
 
     if query_filter is not None or extension_filter is not None:
-        candidates = [item for item in candidates if _matches_filters(item[1].name, query_filter, extension_filter)]
+        candidates = [item for item in candidates if _matches_filters(item[1].name, item[1].suffix, query_filter, extension_filter)]
         if not candidates:
             if cursor is not None:
                 return _cursor_error("stale_cursor")
