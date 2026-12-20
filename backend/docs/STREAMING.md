@@ -205,7 +205,7 @@ sequenceDiagram
 
 LangGraph `messages` mode 给出的是 **delta**：每个 `AIMessageChunk.content` 只包含这一次新 yield 的 token，**不是**从头的累计文本。
 
-IM 渠道按消息 ID 逐段追加 `AIMessageChunk`，即使新分片以已有文本开头也会保留。例如 `"1"` 和 `"12 records"` 拼成 `"112 records"`。若没有最终 `values` 快照，渠道用累加的文本生成回复。
+IM 渠道按消息 ID 逐段追加 `AIMessageChunk`，即使新分片以已有文本开头也会保留。例如 `"1"` 和 `"12 records"` 拼成 `"112 records"`。如果整个流中都没有收到 `values` 帧，渠道会用累加的文本生成回复。
 
 这个语义和 LangChain 的 `fs2 Stream` 风格一致：**上游发增量，下游负责累加**。Gateway 路径里前端 `useStream` React hook 自己维护累加器；DeerFlowClient 路径里 `chat()` 方法替调用者做累加。
 
