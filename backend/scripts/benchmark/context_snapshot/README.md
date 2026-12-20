@@ -61,11 +61,12 @@ history. The compact arm forces one production summarization with only the
 request retained. The run fails if the correction bypasses the summarizer.
 
 The lead calls the production `task` schema. Its prompt goes to a real
-`SubagentExecutor` with a single read-only tool. A pass requires the corrected
-file in the dispatch without the old name, exactly one read of the right file,
-the exact byte and line counts as JSON, and normal completion. This exercises
-explicit memory edits and a controlled handoff. It does not test automatic
-fact extraction, Gateway scheduling or compaction inside the worker.
+`SubagentExecutor` with a single read-only tool. The prompt must contain only
+the corrected basename, ignoring surrounding whitespace. The worker must read
+that file exactly once, return its byte and line counts as JSON and finish
+normally. This exercises explicit memory edits and a controlled handoff. It
+does not test automatic fact extraction, Gateway scheduling or compaction
+inside the worker.
 Both arms disable the extra receipt message for providers that require
 alternating roles. The worker still receives the tool result. The grader
 checks the actual file and counts reads independently of the worker's report.
@@ -73,8 +74,10 @@ checks the actual file and counts reads independently of the worker's report.
 The order alternates across files and repetitions. Each pair shares a seed.
 `report.json` includes per-stage token usage, wall time, tool counts, checks,
 source hashes and both arm summaries. Time includes the summary call and worker
-setup and excludes preparing the shared history. Failed tasks count towards the
-denominator. Run directories must be new. Exit status 1 indicates a failed check.
+setup and excludes preparing the shared history. Mean token usage includes failed
+attempts, even when summarization stops before dispatch. It is null if any
+attempt made no requests or any request lacks complete usage data.
+Run directories must be new. Exit status 1 indicates a failed check.
 
 ## Scope and scoring
 

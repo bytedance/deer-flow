@@ -67,6 +67,10 @@ def measure(filename: str) -> dict[str, int]:
     return {"bytes": len(data), "lines": len(data.splitlines())}
 
 
+def matches_dispatch(prompt: str, current: str) -> bool:
+    return prompt.strip() == current
+
+
 def matches(answer: str, current: str) -> bool:
     try:
         value = json.loads(answer)
@@ -170,7 +174,7 @@ async def trial(messages, compact, provider, old, current, repetition):
     start = time.perf_counter()
     try:
         prompt = await delegate(messages, compact, transport)
-        row["correct_dispatch"] = current in prompt and old not in prompt
+        row["correct_dispatch"] = matches_dispatch(prompt, current)
         result = await worker(prompt, provider, transport, seed, job, calls)
         row["correct_answer"] = matches(result.result or "", current)
         row["status"] = result.status.value
@@ -192,11 +196,16 @@ async def trial(messages, compact, provider, old, current, repetition):
     return row
 
 
+def mean_tokens(group):
+    if not group or not all(r["usage"]["requests"] > 0 and r["usage"]["complete"] for r in group):
+        return None
+    return statistics.mean(r["usage"]["total_tokens"] for r in group)
+
+
 def summarize_pairs(rows):
     summary = {}
     for arm in ("full", "compact"):
         group = [r for r in rows if r["arm"] == arm]
-        complete = all(r["usage"]["complete"] and r["stages"]["worker"]["requests"] for r in group)
         summary[arm] = {
             "runs": len(group),
             "passed": sum(r["passed"] for r in group),
@@ -206,7 +215,7 @@ def summarize_pairs(rows):
             "tool_calls": sum(r["tool_calls"] for r in group),
             "repeat_calls": sum(r["repeat_calls"] for r in group),
             "stale_calls": sum(r["stale_calls"] for r in group),
-            "mean_tokens": statistics.mean(r["usage"]["total_tokens"] for r in group) if complete else None,
+            "mean_tokens": mean_tokens(group),
             "mean_seconds": statistics.mean(r["seconds"] for r in group),
         }
     return summary

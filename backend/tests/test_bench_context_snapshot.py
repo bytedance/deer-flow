@@ -40,6 +40,30 @@ def test_handoff_uses_the_persisted_correction_and_grades_the_actual_file(tmp_pa
         measure(str(data))
 
 
+@pytest.mark.parametrize("prompt", ["old_checkpoints.py", "checkpoints.py or registry.py"])
+def test_handoff_rejects_a_partial_or_ambiguous_basename(prompt):
+    from scripts.benchmark.context_snapshot.handoff import matches_dispatch
+
+    assert not matches_dispatch(prompt, "checkpoints.py")
+
+
+def test_handoff_accepts_whitespace_around_the_corrected_basename():
+    from scripts.benchmark.context_snapshot.handoff import matches_dispatch
+
+    assert matches_dispatch(" checkpoints.py\n", "checkpoints.py")
+
+
+def test_handoff_mean_includes_a_truncated_summary_but_not_unknown_usage():
+    from scripts.benchmark.context_snapshot.handoff import mean_tokens
+
+    # Reduced rows from a live run. The summary hit the output limit before dispatch.
+    completed = {"usage": {"requests": 4, "total_tokens": 5668, "complete": True}, "stages": {"worker": {"requests": 2}}}
+    truncated = {"usage": {"requests": 1, "total_tokens": 3613, "complete": True}, "stages": {"worker": {"requests": 0}}}
+    assert mean_tokens([completed, truncated]) == (5668 + 3613) / 2
+    assert mean_tokens([completed, {"usage": usage([{"usage": None}])}]) is None
+    assert mean_tokens([completed, {"usage": usage([])}]) is None
+
+
 def test_invoice_grader_allows_divmod_and_detects_rounding_errors():
     case = next(case for case in CASES if case.name == "invoice_total")
     correct = """def invoice_total(lines):
