@@ -5,11 +5,14 @@
 set -u
 STATE="${DESKTOP_STATE_DIR:-/tmp/desktop}"
 old="$(cat "$STATE/app.pid" 2>/dev/null || true)"
-[ -n "$old" ] || exit 0
+if ! [[ "$old" =~ ^[1-9][0-9]*$ ]]; then
+  echo "desktop-reset: missing or invalid application PID." >&2
+  exit 1
+fi
 kill -TERM -- "-$old" 2>/dev/null || true
 for attempt in $(seq 1 125); do
   current="$(cat "$STATE/app.pid" 2>/dev/null || true)"
-  if [ -n "$current" ] && [ "$current" != "$old" ] && xdotool search --onlyvisible --name '.+' >/dev/null 2>&1; then
+  if [[ "$current" =~ ^[1-9][0-9]*$ ]] && [ "$current" != "$old" ] && xdotool search --onlyvisible --name '.+' >/dev/null 2>&1; then
     exit 0
   fi
   if [ "$attempt" -eq 25 ]; then

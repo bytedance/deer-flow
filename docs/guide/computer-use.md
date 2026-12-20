@@ -100,7 +100,7 @@ What the bridge does between DeerFlow and the driver:
 - **One driver session per DeerFlow session.** The driver keeps a snapshot's element tokens on one connection. The bridge holds one connection per session label, so a token stays valid while the model thinks or an approval is pending.
 - **Foreground input.** Every action is delivered in the foreground, with real pointer and key events. Background delivery under Xvfb accepts only accessibility clicks.
 - **Typing into an element.** `computer_type` with an `element_index` clicks the element and then types real keys. The accessibility text route reports success in Firefox without changing the field. The text is inserted where the click puts the caret, so select the existing content first when it must be replaced.
-- **Reset after each conversation.** When a conversation's sessions are closed, the bridge restarts the application from an empty home directory, and the next conversation waits for it. Set `DESKTOP_RESET_ON_CLOSE=false` to keep profiles and logins.
+- **Reset after each conversation.** When the last session closes, the bridge restarts the application from an empty home directory. If the reset fails or times out, the next request receives HTTP 503. Subsequent requests retry the reset, and the bridge admits a new session only after it succeeds. Set `DESKTOP_RESET_ON_CLOSE=false` to keep profiles and logins.
 
 Limits:
 

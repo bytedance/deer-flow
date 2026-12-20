@@ -2,19 +2,24 @@
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import importlib.util
 import json
 import logging
+import os
 import struct
+import subprocess
 import sys
 import time
 from pathlib import Path
 from typing import Any
+from unittest.mock import AsyncMock, Mock
 
 import httpx
 import pytest
 import yaml
+from support.shell import require_script_bash
 
 from deerflow.community.cua.driver_calls import ALLOWED_DRIVER_TOOLS
 from deerflow.community.cua.installer import PINNED_CUA_DRIVER_VERSION, PINNED_WHEELS
@@ -311,6 +316,82 @@ async def test_desktop_resets_once_after_a_conversation_closes(bridge_module, tm
         assert "df-b" not in bridge._sessions
         await bridge._reset_task
         assert marker.read_text() == "xx"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure", ["timeout", "nonzero", "launch"])
+async def test_failed_reset_blocks_reuse_until_a_retry_succeeds(bridge_module, monkeypatch: pytest.MonkeyPatch, failure: str):
+    driver = FakeDriver()
+    failed = Mock(wait=AsyncMock(return_value=1))
+    if failure == "timeout":
+        failed.wait.side_effect = [TimeoutError(), -9]
+    first_attempt = FileNotFoundError() if failure == "launch" else failed
+    failed_retry = Mock(wait=AsyncMock(return_value=1))
+    successful_retry = Mock(wait=AsyncMock(return_value=0))
+    launch = AsyncMock(side_effect=[first_attempt, failed_retry, successful_retry])
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", launch)
+    async with _client(bridge_module, driver, reset_command=("reset",)) as client:
+        bridge = client.bridge  # type: ignore[attr-defined]
+        await _call(client, "list_windows", {}, label="df-old")
+        before = list(driver.methods)
+        await client.delete("/mcp", headers={**AUTH, "x-cua-agent-session": "df-old"})
+        # The background reset can finish before the next request arrives.
+        await bridge._reset_task
+        launch.assert_awaited_once()
+        refused = await _rpc(client, "initialize", {}, label="df-next")
+        assert refused.status_code == 503
+        if failure == "timeout":
+            failed.kill.assert_called_once()
+            assert failed.wait.await_count == 2
+        if failure == "nonzero":
+            failed.wait.assert_awaited_once()
+
+        direct = await _rpc(client, "tools/call", {"name": "get_desktop_state"}, label="df-next-v")
+        assert direct.status_code == 503
+        assert driver.methods == before
+        assert bridge._sessions == {}
+
+        await _call(client, "list_windows", {}, label="df-next")
+        assert launch.await_count == 3
+        assert driver.methods.count("initialize") == 2
+
+
+@pytest.mark.asyncio
+async def test_closing_label_blocks_new_sessions_before_upstream_close_finishes(bridge_module, monkeypatch: pytest.MonkeyPatch):
+    driver = FakeDriver()
+    closing = asyncio.Event()
+    release = asyncio.Event()
+    launch = AsyncMock(side_effect=FileNotFoundError())
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", launch)
+    async with _client(bridge_module, driver, reset_command=("reset",)) as client:
+        await _call(client, "list_windows", {}, label="df-old")
+        upstream = client.bridge._sessions["df-old"].client  # type: ignore[attr-defined]
+        close = upstream.aclose
+
+        async def paused_close():
+            closing.set()
+            await release.wait()
+            await close()
+
+        monkeypatch.setattr(upstream, "aclose", paused_close)
+        deletion = asyncio.create_task(client.delete("/mcp", headers={**AUTH, "x-cua-agent-session": "df-old"}))
+        try:
+            async with asyncio.timeout(10):
+                await closing.wait()
+                refused = await _rpc(client, "tools/list", label="df-new")
+            assert refused.status_code == 503
+            launch.assert_awaited_once()
+            assert driver.methods.count("initialize") == 1
+        finally:
+            release.set()
+            await deletion
+
+
+def test_desktop_reset_requires_an_application_pid(tmp_path: Path):
+    script = tmp_path / "desktop-reset"
+    script.write_bytes((BRIDGE_DIR / "desktop-reset").read_bytes())
+    result = subprocess.run([require_script_bash(), script.name], cwd=tmp_path, env={**os.environ, "DESKTOP_STATE_DIR": "."}, check=False)
+    assert result.returncode == 1
 
 
 @pytest.mark.asyncio

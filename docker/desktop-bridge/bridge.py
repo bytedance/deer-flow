@@ -82,6 +82,10 @@ class UpstreamError(Exception):
     """The driver could not be reached or answered outside the protocol."""
 
 
+class ResetError(Exception):
+    """The desktop still holds state from the previous conversation."""
+
+
 @dataclass(frozen=True)
 class BridgeSettings:
     token: str = field(repr=False)
@@ -182,7 +186,7 @@ class Bridge:
         self._transport = transport
         self._sessions: dict[str, _Session] = {}
         self._sessions_lock = asyncio.Lock()
-        self._reset_task: asyncio.Task[None] | None = None
+        self._reset_task: asyncio.Task[bool] | None = None
         self._reset_pending = False
         self._tools: list[dict[str, Any]] | None = None
 
@@ -204,6 +208,14 @@ class Bridge:
 
     async def _session(self, label: str) -> _Session | None:
         async with self._sessions_lock:
+            # Consume even a completed reset before allocating any new label.
+            # Keep the desktop dirty on failure so the next request retries.
+            if not self._sessions and self._reset_pending:
+                ready = await asyncio.shield(self._start_reset())
+                self._reset_task = None
+                if not ready:
+                    raise ResetError
+                self._reset_pending = False
             session = self._sessions.get(label)
             if session is None:
                 if len(self._sessions) >= MAX_SESSIONS:
@@ -327,7 +339,6 @@ class Bridge:
         arguments = dict(raw_arguments)
 
         async with session.lock:
-            await self._wait_for_reset()
             session.touched_desktop = True
             if name in ACTION_TOOLS:
                 arguments["delivery_mode"] = "foreground"
@@ -375,13 +386,15 @@ class Bridge:
         if is_notification:
             return 202, None
 
-        session = await self._session(label)
+        try:
+            session = await self._session(label)
+        except ResetError:
+            return 503, _rpc_error(request_id, -32002, "desktop reset failed")
         if session is None:
             return 503, _rpc_error(request_id, -32000, "too many sessions")
         try:
             if method == "initialize":
                 async with session.lock:
-                    await self._wait_for_reset()
                     try:
                         result = await self._handshake(session)
                     except UpstreamError:
@@ -402,26 +415,26 @@ class Bridge:
 
     async def close_label(self, label: str) -> None:
         async with self._sessions_lock:
-            session = self._sessions.pop(label, None)
-            remaining = len(self._sessions)
-        if session is None:
-            return
-        async with session.lock:
-            with contextlib.suppress(Exception):
-                await session.client.aclose()
-        # Reset once the last label of a conversation is gone (DeerFlow closes
-        # the agent label and the viewer label one after the other).
-        self._reset_pending = self._reset_pending or session.touched_desktop
-        if remaining == 0 and self._reset_pending:
-            self._reset_pending = False
-            self._start_reset()
+            session = self._sessions.get(label)
+            if session is None:
+                return
+            # Drain in-flight calls and publish the reset under the same lock
+            # that admits new labels. Agent and viewer can close in either order.
+            async with session.lock:
+                del self._sessions[label]
+                if session.touched_desktop and self._settings.reset_command:
+                    self._reset_pending = True
+                if not self._sessions and self._reset_pending:
+                    self._start_reset()
+        with contextlib.suppress(Exception):
+            await session.client.aclose()
 
-    def _start_reset(self) -> None:
-        if not self._settings.reset_command or (self._reset_task is not None and not self._reset_task.done()):
-            return
-        self._reset_task = asyncio.get_running_loop().create_task(self._run_reset())
+    def _start_reset(self) -> asyncio.Task[bool]:
+        if self._reset_task is None:
+            self._reset_task = asyncio.create_task(self._run_reset())
+        return self._reset_task
 
-    async def _run_reset(self) -> None:
+    async def _run_reset(self) -> bool:
         try:
             process = await asyncio.create_subprocess_exec(*self._settings.reset_command, stdin=asyncio.subprocess.DEVNULL)
             try:
@@ -430,18 +443,16 @@ class Bridge:
             except TimeoutError:
                 with contextlib.suppress(ProcessLookupError):
                     process.kill()
+                await process.wait()
                 logger.warning("desktop reset timed out")
-                return
+                return False
             if code != 0:
                 logger.warning("desktop reset exited with status %d", code)
-        except OSError as exc:
+                return False
+            return True
+        except (OSError, ValueError) as exc:
             logger.warning("desktop reset could not start: %s", type(exc).__name__)
-
-    async def _wait_for_reset(self) -> None:
-        task = self._reset_task
-        if task is not None and not task.done():
-            with contextlib.suppress(Exception):
-                await asyncio.shield(task)
+            return False
 
     async def reap_idle(self) -> None:
         """Close labels whose caller went away without ``DELETE /mcp``."""

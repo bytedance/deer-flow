@@ -231,6 +231,31 @@ describe("ComputerSessionPanel", () => {
     });
   });
 
+  it("sends a pending click before Enter or paste, without replaying it", () => {
+    rs.useFakeTimers();
+    const { stage, sent } = renderWithFrame({ stream: controlling });
+    const clickField = () => {
+      fireEvent.click(stage, { clientX: 100, clientY: 56.25, detail: 1 });
+      act(() => {
+        void rs.advanceTimersByTime(30);
+      });
+    };
+
+    clickField();
+    fireEvent.keyDown(stage, { key: "Enter" });
+    clickField();
+    fireEvent.paste(stage, { clipboardData: { getData: () => "pasted" } });
+    act(() => {
+      void rs.advanceTimersByTime(COMPUTER_CLICK_SETTLE_MS);
+    });
+    expect(sent).toEqual([
+      { type: "click", nx: 0.25, ny: 0.25, button: "left", count: 1 },
+      { type: "key", key: "return", modifiers: [] },
+      { type: "click", nx: 0.25, ny: 0.25, button: "left", count: 1 },
+      { type: "text", text: "pasted" },
+    ]);
+  });
+
   it("forwards keys while in control and keeps Shift+Escape as the way out", () => {
     const { stage, sent } = renderWithFrame({ stream: controlling });
     expect(document.activeElement).toBe(stage);
@@ -252,7 +277,22 @@ describe("ComputerSessionPanel", () => {
     );
   });
 
-  it("throttles wheel scrolling and accumulates lines in between", () => {
+  it("drops a pending click on loss of control", () => {
+    rs.useFakeTimers();
+    const { stage, sent, view, rerender } = renderWithFrame({
+      stream: controlling,
+    });
+    fireEvent.click(stage, { clientX: 100, clientY: 56.25, detail: 1 });
+    view.stream.state.you = false;
+    rerender(withI18n(<ComputerSessionPanel />));
+    fireEvent.keyDown(stage, { key: "Enter" });
+    act(() => {
+      void rs.advanceTimersByTime(COMPUTER_CLICK_SETTLE_MS);
+    });
+    expect(sent).toEqual([]);
+  });
+
+  it("flushes a click before scrolling and accumulates throttled wheel lines", () => {
     rs.useFakeTimers();
     const { stage, sent } = renderWithFrame({ stream: controlling });
     const wheel = (deltaY: number) =>
@@ -268,13 +308,15 @@ describe("ComputerSessionPanel", () => {
         );
       });
 
+    fireEvent.click(stage, { clientX: 100, clientY: 56.25, detail: 1 });
     wheel(100);
     act(() => {
       void rs.advanceTimersByTime(0);
     });
     // happy-dom drops WheelEvent coordinates; point mapping has its own tests.
-    expect(sent).toHaveLength(1);
-    expect(sent[0]).toMatchObject({
+    expect(sent).toHaveLength(2);
+    expect(sent[0]).toMatchObject({ type: "click" });
+    expect(sent[1]).toMatchObject({
       type: "scroll",
       direction: "down",
       amount: 2,
@@ -285,12 +327,12 @@ describe("ComputerSessionPanel", () => {
     wheel(40);
     wheel(40);
     wheel(40);
-    expect(sent).toHaveLength(1);
+    expect(sent).toHaveLength(2);
     act(() => {
       void rs.advanceTimersByTime(COMPUTER_SCROLL_THROTTLE_MS);
     });
-    expect(sent).toHaveLength(2);
-    expect(sent[1]).toMatchObject({ direction: "down", amount: 3 });
+    expect(sent).toHaveLength(3);
+    expect(sent[2]).toMatchObject({ direction: "down", amount: 3 });
   });
 
   it("types a local paste and refuses one that is too long", () => {

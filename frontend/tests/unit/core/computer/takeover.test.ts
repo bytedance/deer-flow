@@ -81,4 +81,17 @@ describe("computer takeover helpers", () => {
     expect(countComputerToolActivity(messages)).toBe(2);
     expect(countComputerToolActivity([])).toBe(0);
   });
+
+  it("counts valid desktop calls in JSON history alongside malformed entries", () => {
+    const message = {
+      type: "ai",
+      content: "",
+      tool_calls: JSON.stringify([
+        { id: "c1", args: {} },
+        { id: "c2", name: "computer_observe", args: {} },
+        { id: "c3", name: "bash", args: {} },
+      ]),
+    } as unknown as Message;
+    expect(countComputerToolActivity([message])).toBe(1);
+  });
 });

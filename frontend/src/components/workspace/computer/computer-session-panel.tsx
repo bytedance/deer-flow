@@ -377,6 +377,8 @@ function ComputerLiveStage({
       releaseButtonRef.current?.focus();
       return;
     }
+    // The click may be what focuses the field receiving this input.
+    flushPendingClick();
     sendInput(decision.message);
   };
 
@@ -394,6 +396,7 @@ function ComputerLiveStage({
       return;
     }
     setPasteNotice(null);
+    flushPendingClick();
     for (const message of buildTextMessages(text)) {
       if (!sendInput(message)) {
         break;
@@ -434,6 +437,7 @@ function ComputerLiveStage({
     const onWheel = (event: WheelEvent) => {
       event.preventDefault();
       event.stopPropagation();
+      flushPendingClick();
       pendingX += wheelDeltaToPixels(event.deltaX, event.deltaMode);
       pendingY += wheelDeltaToPixels(event.deltaY, event.deltaMode);
       pendingPoint = pointOf(event.clientX, event.clientY) ?? pendingPoint;
@@ -452,7 +456,7 @@ function ComputerLiveStage({
         window.clearTimeout(timer);
       }
     };
-  }, [pointOf, sendInput, you]);
+  }, [flushPendingClick, pointOf, sendInput, you]);
 
   const failure =
     state.status === "closed" && state.closedReason

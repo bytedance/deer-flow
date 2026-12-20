@@ -106,7 +106,6 @@ import {
   type SkillUsage,
 } from "@/core/skills/usage";
 import { isStaticWebsiteOnly } from "@/core/static-mode";
-import type { Subtask } from "@/core/tasks";
 import { useUpdateSubtask } from "@/core/tasks/context";
 import { collectRenderedSubtasks } from "@/core/tasks/subtask-render";
 import type { AgentThreadState } from "@/core/threads";

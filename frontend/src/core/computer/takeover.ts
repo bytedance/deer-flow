@@ -5,6 +5,7 @@ import {
   type HumanInputOption,
   type HumanInputRequest,
 } from "@/core/messages/human-input";
+import { getToolCalls } from "@/core/messages/tool-calls";
 
 /** `human_input_request.source` emitted by `computer_request_takeover`. */
 export const COMPUTER_TAKEOVER_SOURCE = "computer_takeover";
@@ -52,7 +53,7 @@ export function countComputerToolActivity(messages: readonly Message[]) {
   let count = 0;
   for (const message of messages) {
     if (message.type === "ai") {
-      for (const toolCall of message.tool_calls ?? []) {
+      for (const toolCall of getToolCalls(message)) {
         if (toolCall.name.startsWith(COMPUTER_TOOL_PREFIX)) {
           count += 1;
         }
