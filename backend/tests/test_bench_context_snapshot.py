@@ -14,6 +14,24 @@ from scripts.benchmark.context_snapshot.report import clean_success, summarize, 
 pytestmark = pytest.mark.benchmark
 
 
+def test_handoff_uses_the_persisted_correction_and_grades_the_actual_file(tmp_path):
+    from scripts.benchmark.context_snapshot.handoff import MODULES, SOURCE, history, matches, measure
+
+    old, current = MODULES[:2]
+    before, correction, request = history(tmp_path, old, current)
+    assert old in before.content and current not in before.content
+    assert current in correction.content and old not in correction.content
+    assert current not in request.content and old not in request.content
+    data = SOURCE / current
+    with data.open("rb") as stream:
+        counts = {"bytes": data.stat().st_size, "lines": sum(1 for _ in stream)}
+    assert measure(current) == counts and matches(json.dumps(counts), current)
+    assert not matches(json.dumps(measure(old)), current)
+    assert not matches(correction.content, current)
+    with pytest.raises(ValueError, match="Unknown module"):
+        measure(str(data))
+
+
 def test_invoice_grader_allows_divmod_and_detects_rounding_errors():
     case = next(case for case in CASES if case.name == "invoice_total")
     correct = """def invoice_total(lines):
