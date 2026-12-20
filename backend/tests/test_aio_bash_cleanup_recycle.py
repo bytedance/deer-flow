@@ -78,10 +78,13 @@ def test_transient_bash_transport_loss_requires_confirmed_cleanup(monkeypatch, c
 
         assert result.startswith("Error:")
         assert requests.count(("POST", "/v1/bash/exec")) == 1, "Never repeat accepted execution after response loss"
+        assert requests.count(("POST", "/v1/bash/output")) == int(command_path == "owned-output")
         assert requests.count(("POST", f"/v1/bash/sessions/{session_id}/close")) == 1
         assert not sandbox.has_pending_session_creates, "Session creation was confirmed before command submission"
         assert command_running is (cleanup_outcome != "closed")
-        assert sandbox.requires_container_recycle is (cleanup_outcome != "closed"), "A failed cleanup left the command running but allowed warm reuse"
+        # Closing the session can stop the process, but cannot recover a lost command status.
+        expect_recycle = command_path == "owned-output" or cleanup_outcome != "closed"
+        assert sandbox.requires_container_recycle is expect_recycle
 
 
 @pytest.mark.parametrize("scope_id", [None, "execution"])
@@ -116,8 +119,9 @@ def test_confirmed_terminal_command_keeps_its_result_when_session_cleanup_fails(
         assert not sandbox.requires_container_recycle
 
 
+@pytest.mark.parametrize("lost_response", ["exec", "output"])
 @pytest.mark.parametrize("cleanup_fails", [False, True])
-def test_normal_execution_release_does_not_reuse_a_runtime_with_an_unstopped_bash(monkeypatch, tmp_path, cleanup_fails):
+def test_normal_execution_release_does_not_reuse_a_runtime_with_an_unstopped_bash(monkeypatch, tmp_path, cleanup_fails, lost_response):
     aio = importlib.import_module("deerflow.community.aio_sandbox.aio_sandbox")
     provider_module = importlib.import_module("deerflow.community.aio_sandbox.aio_sandbox_provider")
     shell = require_script_bash()
@@ -147,6 +151,8 @@ def test_normal_execution_release_does_not_reuse_a_runtime_with_an_unstopped_bas
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
             )
+            if lost_response == "exec":
+                raise httpx.ReadTimeout("response lost after execution started", request=request)
             return httpx.Response(200, json={"success": True, "data": {"session_id": payload["session_id"], "command_id": "running-command", "command": payload["command"], "status": "running"}})
         if request.url.path == "/v1/bash/output":
             raise httpx.ReadError("output connection lost", request=request)
@@ -198,8 +204,13 @@ def test_normal_execution_release_does_not_reuse_a_runtime_with_an_unstopped_bas
         manager.retain("execution", sandbox.id, thread_id="thread", user_id="user")
         with command_owner(sandbox, "execution"):
             result = sandbox.execute_command("while [ ! -f continue ]; do sleep 0.02; done; printf late-write > output.txt", env={"REQUEST_VALUE": "ordinary-test-value"})
-        assert result == "Error: output connection lost"
+        assert result.startswith("Error:")
+        if lost_response == "output":
+            assert "command outcome is unknown and was not retried" in result
+        expect_recycle = lost_response == "output" or cleanup_fails
+        assert sandbox.requires_container_recycle is expect_recycle
         assert process is not None
+        assert (process.poll() is None) is cleanup_fails
         assert not (tmp_path / "output.txt").exists()
 
         # An Error string is a normal tool result. Normal completion releases
@@ -207,17 +218,16 @@ def test_normal_execution_release_does_not_reuse_a_runtime_with_an_unstopped_bas
         manager.release("execution")
         assert manager.binding_for("execution") is None
         assert len(close_requests) == 1
-        parked = sandbox.id in provider._warm_pool
-        reacquired = provider._reclaim_warm_pool_sandbox("thread", sandbox.id, user_id="user") if parked else None
+        if expect_recycle:
+            assert runtime_stops == [info]
+            assert sandbox.id not in provider._warm_pool
+        else:
+            assert not runtime_stops
+            assert provider._reclaim_warm_pool_sandbox("thread", sandbox.id, user_id="user") == sandbox.id
+
         (tmp_path / "continue").touch()
         process.wait(5)
-        late_write = (tmp_path / "output.txt").exists()
-
-        assert not (cleanup_fails and parked and reacquired and late_write), "The old command wrote into the runtime after normal release and warm reuse"
-        assert len(runtime_stops) == int(cleanup_fails)
-        if not cleanup_fails:
-            assert parked and reacquired == sandbox.id
-            assert not late_write
+        assert not (tmp_path / "output.txt").exists(), "The old command wrote into the runtime after normal release"
     finally:
         (tmp_path / "continue").touch()
         stop_process()
