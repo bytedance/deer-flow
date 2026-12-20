@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import pytest
-from deerflow_extension_api import CapabilityLookup, RunEventStoreRegistry, lookup_capability, require_capability
+from deerflow_extension_api import CapabilityLookup, DocumentConverterRegistry, RunEventStoreRegistry, lookup_capability, require_capability
 
 from deerflow.extensions.registry import EMPTY_EXTENSIONS, ExtensionRegistry
 
@@ -257,3 +257,80 @@ def test_run_event_store_rejects_bad_name(name):
     with registry.attributed_to("ext-a"), pytest.raises(ValueError, match="Invalid or reserved"):
         registry.run_event_store(name, _factory)
     assert registry.build().run_event_store_factories == ()
+
+
+def _to_markdown(path):
+    return "# converted"
+
+
+def test_document_converter_handle_is_scoped_and_uses_the_active_install():
+    registry = ExtensionRegistry()
+    converters = lookup_capability(registry, DocumentConverterRegistry)
+    assert converters is not None
+    assert {name for name in dir(converters) if not name.startswith("_")} == {"document_converter"}
+    # Not part of the baseline registry: only the looked-up handle registers.
+    assert not hasattr(registry, "document_converter")
+    with pytest.raises(RuntimeError, match="attributed_to"):
+        converters.document_converter("outside", [".hwp"], _to_markdown)
+
+    with registry.attributed_to("ext-a"):
+        assert converters.document_converter("first", [".hwp", ".hwpx"], _to_markdown) is None
+    mark = registry.mark()
+    with registry.attributed_to("ext-a"):
+        converters.document_converter("second", [".rtf"], _to_markdown)
+    registry.rollback_to(mark)
+    with registry.attributed_to("ext-b"):
+        converters.document_converter("second", [".rtf"], _to_markdown)
+    assert registry.build().document_converters == (("ext-a", ("first", (".hwp", ".hwpx"), _to_markdown)), ("ext-b", ("second", (".rtf",), _to_markdown)))
+    registry.discard("ext-a")
+    assert registry.build().document_converters == (("ext-b", ("second", (".rtf",), _to_markdown)),)
+    assert EMPTY_EXTENSIONS.document_converters == ()
+
+
+async def _async_to_markdown(path):
+    return "# converted"
+
+
+class _AsyncCallable:
+    async def __call__(self, path):
+        return "# converted"
+
+
+@pytest.mark.parametrize(
+    ("name", "suffixes", "convert", "message"),
+    [
+        ("Bad Name", [".hwp"], _to_markdown, "Invalid document converter name"),
+        (None, [".hwp"], _to_markdown, "Invalid document converter name"),
+        ("demo", ".hwp", _to_markdown, "needs a sequence of suffixes"),
+        ("demo", [], _to_markdown, "needs a sequence of suffixes"),
+        ("demo", ["hwp"], _to_markdown, "Invalid document suffix 'hwp'"),
+        ("demo", [".HWP"], _to_markdown, "Invalid document suffix '.HWP'"),
+        ("demo", [".tar.gz"], _to_markdown, "Invalid document suffix '.tar.gz'"),
+        ("demo", [".hwp", 7], _to_markdown, "Invalid document suffix 7"),
+        ("demo", [".hwp", ".pdf"], _to_markdown, r"'\.pdf' is converted by DeerFlow itself"),
+        ("demo", [".md"], _to_markdown, r"'\.md' is converted by DeerFlow itself"),
+        ("demo", [".hwp", ".hwp"], _to_markdown, "lists a suffix twice"),
+        ("demo", [".hwp"], "not callable", "needs a synchronous callable"),
+        ("demo", [".hwp"], _async_to_markdown, "needs a synchronous callable"),
+        ("demo", [".hwp"], _AsyncCallable(), "needs a synchronous callable"),
+    ],
+)
+def test_document_converter_rejections_name_the_cause_and_register_nothing(name, suffixes, convert, message):
+    registry = ExtensionRegistry()
+    converters = require_capability(registry, DocumentConverterRegistry)
+    with registry.attributed_to("ext-a"), pytest.raises(ValueError, match=message):
+        converters.document_converter(name, suffixes, convert)
+    assert registry.build().document_converters == ()
+
+
+def test_document_converter_conflicts_name_the_first_registrant():
+    registry = ExtensionRegistry()
+    converters = require_capability(registry, DocumentConverterRegistry)
+    with registry.attributed_to("ext-a"):
+        converters.document_converter("first", [".hwp", ".rtf"], _to_markdown)
+    with registry.attributed_to("ext-b"), pytest.raises(ValueError, match="Duplicate document converter name 'first'.*ext-a"):
+        converters.document_converter("first", [".odt"], _to_markdown)
+    # Load order must not decide which converter takes a suffix.
+    with registry.attributed_to("ext-b"), pytest.raises(ValueError, match=r"'\.rtf' of converter 'second' is already converted by 'first' from extension ext-a"):
+        converters.document_converter("second", [".odt", ".rtf"], _to_markdown)
+    assert [name for _, (name, _, _) in registry.build().document_converters] == ["first"]

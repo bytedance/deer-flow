@@ -318,6 +318,11 @@ apply.
 On an ordinary Web thread, if the current turn or a queued follow-up asks the user a question, remaining
 queued inputs stay available as `not_applied`. Answer the question, then retry
 or remove those inputs. Their text and staged attachments are retained.
+The same recovery applies if the thread is busy, an approval is pending,
+the selected tool approval mode is unavailable or the model is no longer
+configured. The input returns to `not_applied` only after every dispatch
+attempt is known to have failed before admission. An uncertain attempt
+stays `dispatching` so a retry can reconcile the original run.
 
 Managed worker threads use a task inbox for queued text. While the worker is
 waiting for clarification, those entries remain pending. Answer in the worker
@@ -1528,6 +1533,8 @@ Automatic Office/PDF-to-Markdown conversion is disabled by default. To enable
 host-side parsing in a trusted deployment, set
 `uploads.auto_convert_documents: true` in `config.yaml`. See
 [document conversion configuration](FILE_UPLOAD.md#支持的文档格式).
+The same setting gates formats converted by an extension that registers a
+document converter.
 
 ```http
 POST /api/threads/{thread_id}/uploads
