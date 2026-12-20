@@ -45,12 +45,14 @@ afterEach(() => {
 function setup(history = false, { allowLive = true, rejoining = false } = {}) {
   const key = getSubtaskKey("message-1", "group-1", 0, "task-1");
   let markAmbiguous: () => void;
+  let changeRun: (run: string) => void;
   let finishTask: (status: "completed" | "failed") => void;
   let completeArguments: () => void;
   let publish: ReturnType<typeof useUpdateSubtask>;
   let readTask: () => Subtask;
   function Messages() {
     const [ambiguous, setAmbiguous] = useState(false);
+    const [runId, setRunId] = useState("run-1");
     const [result, setResult] = useState<Message>();
     const [args, setArgs] = useState({ description: "Res", prompt: "" });
     const update = useUpdateSubtask();
@@ -90,6 +92,7 @@ function setup(history = false, { allowLive = true, rejoining = false } = {}) {
     }, [rendered, update]);
     useEffect(() => {
       markAmbiguous = () => setAmbiguous(true);
+      changeRun = setRunId;
       finishTask = (status) =>
         setResult({
           type: "tool",
@@ -117,7 +120,7 @@ function setup(history = false, { allowLive = true, rejoining = false } = {}) {
         taskId="task-1"
         allowLive={allowLive && !ambiguous}
         threadId={history ? "thread-1" : undefined}
-        runId={history && !ambiguous ? "run-1" : undefined}
+        runId={history && !ambiguous ? runId : undefined}
         isLoading={!result && !rejoining}
         fallbackTask={rendered.byGroup.get(0)!.get("task-1")!.task}
         resultMessage={result}
@@ -145,6 +148,7 @@ function setup(history = false, { allowLive = true, rejoining = false } = {}) {
   return {
     ...view,
     markAmbiguous: () => markAmbiguous(),
+    changeRun: (run: string) => changeRun(run),
     finishTask: (status: "completed" | "failed") => finishTask(status),
     complete: () => completeArguments!(),
     publish: (task: Partial<Subtask> & { id: string }) => publish!(task),
@@ -170,6 +174,23 @@ describe("SubtaskCard message synchronization", () => {
     );
     return finish;
   }
+
+  it("replaces cached steps when history identifies a different execution run", async () => {
+    rs.mocked(fetchSubtaskSteps)
+      .mockResolvedValueOnce([read])
+      .mockResolvedValueOnce([write]);
+    const view = setup(true);
+    fireEvent.click(screen.getByRole("button"));
+    await screen.findByText("read_file");
+    await act(async () => view.changeRun("run-2"));
+    expect(fetchSubtaskSteps).toHaveBeenLastCalledWith(
+      "thread-1",
+      "run-2",
+      "task-1",
+    );
+    expect(screen.getByText("write_file")).toBeTruthy();
+    expect(screen.queryByText("read_file")).toBeNull();
+  });
 
   it("refreshes partial history once when a reused task ID finishes", async () => {
     rs.mocked(fetchSubtaskSteps)
