@@ -145,6 +145,11 @@ and readiness and Pod identity come from one Pod snapshot. An unverified binding
 is reported as null. Status reads never derive or overwrite a binding from a
 current Pod observation.
 
+For new and repeated creates, the provisioner uses the first usable Service
+snapshot for both the URL and binding. Once it has that snapshot, only a Pod
+lookup returning 404 can send a repeated create down the creation path.
+New creates retry transient Service reads within the URL wait.
+
 Missing response fields require a provisioner-first upgrade. Missing or stale
 creation proof requires operator-coordinated draining and replacement of the
 affected Pod and Service, respecting active users and ownership leases. Retrying

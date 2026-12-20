@@ -440,7 +440,11 @@ def test_existing_capacity_check_falls_back_to_status_when_reason_is_missing(pro
 
     assert exc_info.value.status_code == 500
     assert exc_info.value.detail == "Could not verify existing sandbox shell capacity: HTTP 503"
-    assert len(state.calls) == 3
+    root = f"/api/v1/namespaces/{mod.K8S_NAMESPACE}"
+    assert state.calls == [
+        ("GET", f"{root}/services/{mod._svc_name(sid)}", None),
+        ("GET", f"{root}/pods/{mod._pod_name(sid)}", None),
+    ]
 
 
 def test_api_error_reason_passes_through_other_errors(provisioner_module):

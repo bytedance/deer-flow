@@ -1720,6 +1720,109 @@ def test_acquire_takes_over_ownership_so_a_thread_can_move_instances():
     assert shared.owner("thread01") == "worker-b"
 
 
+@pytest.mark.parametrize("race", ["reap-before-take", "reap-during-status", "peer-takeover", "lease-expired", "local-teardown", "newer-acquire"])
+def test_cold_handoff_protects_final_status_from_previous_owner(monkeypatch, tmp_path, race):
+    """Pause at each side of the handoff, including after a healthy status was captured."""
+    import requests
+
+    from deerflow.community.aio_sandbox.quarantine import SandboxQuarantine
+    from deerflow.community.aio_sandbox.remote_backend import RemoteSandboxBackend
+    from deerflow.sandbox.exceptions import SandboxRecoveryDeferredError
+
+    now = 0
+    shared = _make_shared_ownership_store(time_source=lambda: now)
+    previous = _make_provider_for_reconciliation(worker_id="previous", store=shared)
+    incoming = _make_provider_for_reconciliation(worker_id="incoming", store=shared)
+    previous._backend = RemoteSandboxBackend("http://provisioner.test")
+    incoming._backend = RemoteSandboxBackend("http://provisioner.test")
+    incoming._quarantine = SandboxQuarantine(tmp_path / "quarantine", "handoff")
+    monkeypatch.setattr(incoming, "_lark_integration_active", lambda *_args: False)
+    sid = "handoff"
+    status_url = f"http://provisioner.test/api/sandboxes/{sid}"
+    pod = dict(sandbox_id=sid, sandbox_url="http://sandbox.test", status="Running", pod_ready=True, container_id="pod-a", service_pod_uid="pod-a", sandbox_crash_looping=False, lark_cli_broker=False)
+    events = []
+
+    def send(adapter, request, **kwargs):
+        nonlocal now
+        code, payload = 200, {}
+        if request.method == "DELETE":
+            assert request.url == status_url
+            events.append("delete")
+        elif request.method == "GET" and request.url == status_url:
+            if "delete" in events:
+                code = 404
+            else:
+                payload = dict(pod)
+            events.append("status")
+            if events.count("status") == 2:
+                if race == "reap-during-status":
+                    previous._reap_expired_warm(idle_timeout=1)
+                elif race == "peer-takeover":
+                    previous._publish_ownership(sid)
+                elif race == "lease-expired":
+                    now += 601
+                elif race == "newer-acquire":
+                    incoming._publish_ownership(sid)
+                elif race == "local-teardown":
+                    assert incoming._reserve_local_teardown(sid, lambda: True)
+                    assert incoming._claim_ownership(sid, for_destroy=True)
+        elif request.method == "GET" and request.url == f"{status_url}/presence":
+            events.append("presence")
+            payload = {"sandbox_id": sid, "exists": "delete" not in events}
+        else:
+            assert (request.method, request.url) == ("GET", "http://sandbox.test/v1/sandbox")
+            events.append("probe")
+        response = requests.Response()
+        response.status_code = code
+        response.request = request
+        response.url = request.url
+        response._content = json.dumps(payload).encode()
+        return response
+
+    monkeypatch.setattr(requests.adapters.HTTPAdapter, "send", send)
+    previous._publish_ownership(sid)
+    info = incoming._backend.discover(sid)
+    previous._warm_pool[sid] = (info, time.monotonic() - 60)
+    take = incoming._ownership.take
+
+    def handoff(sandbox_id):
+        if race == "reap-before-take":
+            previous._reap_expired_warm(idle_timeout=1)
+            assert shared.owner(sid) is None
+        events.append("take")
+        return take(sandbox_id)
+
+    monkeypatch.setattr(incoming._ownership, "take", handoff)
+    client = incoming._new_client(info)
+    monkeypatch.setattr(incoming, "_new_client", lambda candidate: client)
+    try:
+        if race == "reap-during-status":
+            assert incoming._register_discovered_sandbox("t1", info, user_id="u") == sid
+            assert incoming.get(sid) is client
+            assert shared.owner(sid) == "incoming"
+            assert sid in previous._warm_pool
+        else:
+            with pytest.raises((SandboxRecoveryDeferredError, SandboxBeingDestroyedError)):
+                incoming._register_discovered_sandbox("t1", info, user_id="u")
+            assert incoming.get(sid) is None
+            assert client._closed
+            if race == "local-teardown":
+                assert not previous._ownership.take(sid)
+            elif race == "newer-acquire":
+                assert shared.owner(sid) == "incoming"
+            else:
+                assert shared.owner(sid) == ("previous" if race == "peer-takeover" else None)
+        if race == "reap-before-take":
+            assert events == ["status", "probe", "delete", "take", "status", "presence"]
+        elif race == "newer-acquire":
+            assert events == ["status", "probe", "take", "status", "take"]
+        else:
+            assert events == ["status", "probe", "take", "status"]
+    finally:
+        client.close()
+        shared.close()
+
+
 def test_store_losing_all_state_does_not_evict_live_sandboxes():
     """A Redis restart must not drop every in-flight sandbox fleet-wide.
 

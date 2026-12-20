@@ -2391,6 +2391,7 @@ async def test_first_tool_requires_a_serving_pod(cold_pod, managed, asynchronous
             with pytest.raises(SandboxRecoveryDeferredError):
                 await first_tool()
             assert state.provider.get("cold-pod") is None
+            assert state.provider._ownership.owner("cold-pod") is None
         assert state.probes == (["a"] if case in ("healthy", "unreachable", "successor", "changed-readiness", "changed-address", "changed-broker", "probe-redirect") else [])
         if case == "successor":
             assert await first_tool() is state.provider.get("cold-pod")

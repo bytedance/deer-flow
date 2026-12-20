@@ -613,10 +613,13 @@ class RemoteSandboxBackend(SandboxBackend):
         """
         return self._provisioner_discover(sandbox_id)
 
-    def verify_discovered(self, info: SandboxInfo) -> None:
-        """Check the data plane after policy admission, then recheck its target."""
+    def probe_discovered(self, info: SandboxInfo) -> None:
+        """Check the data plane before taking ownership from the previous Gateway."""
         if probe_endpoint(info) != "ready":
             raise SandboxRecoveryDeferredError(info.sandbox_id, "the sandbox endpoint is not ready")
+
+    def recheck_discovered(self, info: SandboxInfo) -> None:
+        """Verify the probed Pod and Service again under the new owner's lease."""
         current = self.discover(info.sandbox_id)
         if current is None:
             changed_fields = ["presence"]

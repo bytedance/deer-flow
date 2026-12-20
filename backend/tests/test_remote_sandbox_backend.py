@@ -1870,12 +1870,13 @@ def test_cold_recheck_logs_changed_fields_without_snapshot_values(remote_http, c
     backend = RemoteSandboxBackend("http://provisioner:8002", api_key=api_key)
     candidate = backend.discover("abc123")
     assert candidate is not None
+    backend.probe_discovered(candidate)
 
     if expected_fields:
         with pytest.raises(SandboxRecoveryDeferredError, match="changed during the readiness probe"):
-            backend.verify_discovered(candidate)
+            backend.recheck_discovered(candidate)
     else:
-        backend.verify_discovered(candidate)
+        backend.recheck_discovered(candidate)
 
     records = [record for record in caplog.records if record.name == remote_backend_mod.__name__]
     if expected_fields:

@@ -1812,9 +1812,11 @@ the ownership lease before acquiring a replacement.
 
 For remote AIO, a cold acquire that misses the active and warm pools verifies
 an existing Pod before the first tool call. It checks the Pod UID, Service
-binding and readiness, probes `GET /v1/sandbox`, then confirms the same Pod
-still serves that URL. If the state is uncertain, acquisition returns a
-retryable error. A missing Service permits creation only after the provisioner
+binding and readiness, probes `GET /v1/sandbox`, then takes the ownership lease
+before rechecking that the same ready Pod still serves that URL. This blocks
+the previous Gateway's idle reaper during the final check. If verification
+fails or the lease lapses or changes hands, the Gateway discards the client
+and defers acquisition. A missing Service permits creation only after the provisioner
 confirms the Pod is absent. This cold-admission gate does not extend to warm-pool
 reclaim or startup orphan adoption, which retain their existing liveness policy.
 

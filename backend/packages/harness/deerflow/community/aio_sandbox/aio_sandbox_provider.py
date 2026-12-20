@@ -503,8 +503,8 @@ class AioSandboxProvider(WarmPoolLifecycleMixin[SandboxInfo], SandboxProvider):
 
     # ── Cross-instance ownership leases ───────────────────────────────────
 
-    def _publish_ownership(self, sandbox_id: str) -> None:
-        """Take responsibility for *sandbox_id* on the acquire path.
+    def _publish_ownership(self, sandbox_id: str) -> int:
+        """Take responsibility for *sandbox_id* and return this acquire's epoch.
 
         Takes over from whichever instance served this thread last — the
         container is deterministic per (user, thread), so a turn routing here is
@@ -538,6 +538,8 @@ class AioSandboxProvider(WarmPoolLifecycleMixin[SandboxInfo], SandboxProvider):
             OwnershipBackendError: ownership could not be published.
         """
         with self._lock:
+            if self._being_torn_down_locally(sandbox_id):
+                raise SandboxBeingDestroyedError(sandbox_id)
             self._acquire_inflight[sandbox_id] = self._acquire_inflight.get(sandbox_id, 0) + 1
         try:
             if not self._ownership.take(sandbox_id):
@@ -546,6 +548,7 @@ class AioSandboxProvider(WarmPoolLifecycleMixin[SandboxInfo], SandboxProvider):
                 self._acquire_epoch_counter += 1
                 self._acquire_epoch[sandbox_id] = self._acquire_epoch_counter
                 self._clear_grace_locked(sandbox_id)
+                return self._acquire_epoch_counter
         finally:
             # A count rather than a set: acquires for one id are serialized by
             # the per-thread lock today, so a set would be equivalent — but that
@@ -2221,6 +2224,21 @@ class AioSandboxProvider(WarmPoolLifecycleMixin[SandboxInfo], SandboxProvider):
             post_lock=True,
         )
 
+    def _release_failed_discovery(self, sandbox_id: str, epoch: int) -> None:
+        """Release only this handoff's lease, never a local teardown or a newer acquire."""
+        if not self._reserve_untracked_teardown(sandbox_id):
+            return
+        try:
+            with self._lock:
+                if sandbox_id in self._acquire_inflight or self._acquire_epoch.get(sandbox_id) != epoch:
+                    return
+                self._acquire_epoch.pop(sandbox_id)
+            # Store release is owner-conditional. The reservation excludes a
+            # same-process take or destroy while the release is in flight.
+            self._release_ownership(sandbox_id)
+        finally:
+            self._finish_local_teardown(sandbox_id)
+
     def _register_discovered_sandbox(self, thread_id: str, info: SandboxInfo, *, user_id: str) -> str:
         """Track a sandbox discovered through the backend.
 
@@ -2247,18 +2265,25 @@ class AioSandboxProvider(WarmPoolLifecycleMixin[SandboxInfo], SandboxProvider):
             self._assert_active_identity_available_locked(info.sandbox_id, key)
             self._assert_warm_identity_available_locked(info.sandbox_id, key)
 
-        if isinstance(self._backend, RemoteSandboxBackend):
-            self._backend.verify_discovered(info)
+        remote = self._backend if isinstance(self._backend, RemoteSandboxBackend) else None
+        if remote is not None:
+            remote.probe_discovered(info)
         sandbox = self._new_client(info)
-        # Ownership first, so a failure cannot leave a tracked-but-unowned sandbox.
-        # There is no container to roll back (we did not create it), but the
-        # host-side HTTP client constructed above is ours and must not leak —
-        # same close-on-failure as `_register_created_sandbox`.
+        epoch = None
         try:
-            self._publish_ownership(info.sandbox_id)
+            # A previous owner's idle reaper can finish and release its
+            # teardown marker after the probe. Only trust a subsequent read
+            # once take() excludes that reaper.
+            epoch = self._publish_ownership(info.sandbox_id)
+            if remote is not None:
+                remote.recheck_discovered(info)
             self._check_sandbox_reuse_policy(info, user_id)
             if info.requires_replacement:
                 raise SandboxPolicyReplacementDeferredError(info.sandbox_id)
+            # A slow read may outlive our lease. Reclaiming a lapsed lease
+            # would open the same window again.
+            if remote is not None and self._ownership.renew(info.sandbox_id) is not RenewOutcome.RENEWED:
+                raise SandboxRecoveryDeferredError(info.sandbox_id, "ownership changed during cold adoption")
             with self._lock:
                 if self._being_torn_down_locally(info.sandbox_id):
                     # The pre-publish reservation check is only an early-out: a
@@ -2266,6 +2291,8 @@ class AioSandboxProvider(WarmPoolLifecycleMixin[SandboxInfo], SandboxProvider):
                     # trip. Do not install a client for a container that reaper
                     # has already committed to stopping.
                     raise SandboxBeingDestroyedError(info.sandbox_id)
+                if remote is not None and self._acquire_epoch.get(info.sandbox_id) != epoch:
+                    raise SandboxRecoveryDeferredError(info.sandbox_id, "another acquire superseded cold adoption")
                 self._assert_active_identity_available_locked(info.sandbox_id, key)
                 self._assert_warm_identity_available_locked(info.sandbox_id, key)
                 self._raise_if_shutting_down()
@@ -2288,7 +2315,9 @@ class AioSandboxProvider(WarmPoolLifecycleMixin[SandboxInfo], SandboxProvider):
             try:
                 sandbox.close()
             except Exception as e:
-                logger.warning(f"Error closing sandbox {info.sandbox_id} after failed ownership publish: {e}")
+                logger.warning(f"Error closing sandbox {info.sandbox_id} after failed discovery: {e}")
+            if remote is not None and epoch is not None:
+                self._release_failed_discovery(info.sandbox_id, epoch)
             raise
 
         logger.info(f"Discovered existing sandbox {info.sandbox_id} for user/thread {user_id}/{thread_id} at {info.sandbox_url}")

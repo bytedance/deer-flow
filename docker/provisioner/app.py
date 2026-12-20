@@ -1661,8 +1661,8 @@ def _api_error_reason(exc) -> str:
     return exc.reason or f"HTTP {exc.status}"
 
 
-def _sandbox_access_url(sandbox_id: str, *, tolerate_read_errors: bool = False) -> str | None:
-    """Read the sandbox Service and return its backend-facing URL when ready."""
+def _read_service_endpoint(sandbox_id: str, *, tolerate_read_errors: bool = False) -> tuple[k8s_client.V1Service, str] | None:
+    """Keep the Service snapshot that supplied the URL for binding verification."""
     try:
         svc = core_v1.read_namespaced_service(_svc_name(sandbox_id), K8S_NAMESPACE)
     except ApiException as exc:
@@ -1678,7 +1678,8 @@ def _sandbox_access_url(sandbox_id: str, *, tolerate_read_errors: bool = False) 
             return None
         raise
 
-    return _url_from_service(svc, sandbox_id)
+    url = _url_from_service(svc, sandbox_id)
+    return (svc, url) if url else None
 
 
 def _service_confirmed_absent(sandbox_id: str) -> bool:
@@ -1988,29 +1989,6 @@ def _sandbox_response(
     )
 
 
-
-def _read_sandbox_response(
-    sandbox_id: str,
-    *,
-    required_capacity: int | None = None,
-    required_bash_capacity: int | None = None,
-    required_broker: bool | None = None,
-) -> SandboxResponse:
-    """Read URL, creation proof and Pod readiness without mutating resources."""
-    service = core_v1.read_namespaced_service(_svc_name(sandbox_id), K8S_NAMESPACE)
-    sandbox_url = _url_from_service(service, sandbox_id)
-    if not sandbox_url:
-        raise HTTPException(status_code=404, detail=f"Sandbox '{sandbox_id}' not found")
-    return _sandbox_response(
-        sandbox_id,
-        sandbox_url,
-        service=service,
-        required_capacity=required_capacity,
-        required_bash_capacity=required_bash_capacity,
-        required_broker=required_broker,
-    )
-
-
 # ── API endpoints ────────────────────────────────────────────────────────
 
 
@@ -2067,11 +2045,14 @@ def create_sandbox(req: CreateSandboxRequest):
     )
 
     # ── Fast path: sandbox already exists ────────────────────────────
-    existing_url = _sandbox_access_url(sandbox_id, tolerate_read_errors=True)
-    if existing_url:
+    endpoint = _read_service_endpoint(sandbox_id, tolerate_read_errors=True)
+    if endpoint is not None:
+        service, sandbox_url = endpoint
         try:
-            response = _read_sandbox_response(
+            response = _sandbox_response(
                 sandbox_id,
+                sandbox_url,
+                service=service,
                 required_capacity=max_shell_sessions,
                 required_bash_capacity=max_bash_sessions,
                 required_broker=required_broker,
@@ -2144,21 +2125,22 @@ def create_sandbox(req: CreateSandboxRequest):
         _pre_adopt_racing_pod(sandbox_id)
 
     # ── Wait until the Service has a usable access URL ───────────────
-    sandbox_url: str | None = None
     for _ in range(20):
-        sandbox_url = _sandbox_access_url(sandbox_id, tolerate_read_errors=True)
-        if sandbox_url:
+        endpoint = _read_service_endpoint(sandbox_id, tolerate_read_errors=True)
+        if endpoint is not None:
+            service, sandbox_url = endpoint
             break
         time.sleep(0.5)
-
-    if not sandbox_url:
+    else:
         raise HTTPException(status_code=500, detail="Service access URL was not available in time")
 
     # A concurrent creator can win the 409 race with a lower-capacity Pod.
     # Never claim that the requested value was applied without reading it back.
     try:
-        response = _read_sandbox_response(
+        response = _sandbox_response(
             sandbox_id,
+            sandbox_url,
+            service=service,
             required_capacity=max_shell_sessions,
             required_bash_capacity=max_bash_sessions,
             required_broker=required_broker,
@@ -2270,7 +2252,11 @@ def sandbox_presence(sandbox_id: str):
 def get_sandbox(sandbox_id: str):
     """Return current status and URL for a sandbox."""
     try:
-        return _read_sandbox_response(sandbox_id)
+        endpoint = _read_service_endpoint(sandbox_id)
+        if endpoint is None:
+            raise HTTPException(status_code=404, detail=f"Sandbox '{sandbox_id}' not found")
+        service, sandbox_url = endpoint
+        return _sandbox_response(sandbox_id, sandbox_url, service=service)
     except ApiException as exc:
         # A Service can outlive its Pod. Only a Kubernetes 404 means that
         # one of them is missing. The presence route checks the Pod alone.
