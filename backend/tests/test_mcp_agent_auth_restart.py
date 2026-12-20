@@ -109,7 +109,7 @@ def _remote_service(operation):
 
 
 @contextmanager
-def _gateway(tmp_path, client, port, generation):
+def _gateway(tmp_path, client, listener, generation):
     # Exclude ambient provider credentials and point dotenv/config/home at
     # temporary files. The child resolves its model through normal config.
     env = {key: os.environ[key] for key in ("PATH", "HOME", "TMPDIR", "LANG") if key in os.environ}
@@ -128,14 +128,23 @@ def _gateway(tmp_path, client, port, generation):
         PYTHONIOENCODING="utf-8",
     )
     log_path = tmp_path / f"gateway-{generation}.log"
+    fd = listener.fileno()
     with log_path.open("w", encoding="utf-8") as log:
-        process = subprocess.Popen([sys.executable, "-m", "uvicorn", "app.gateway.app:app", "--host", "127.0.0.1", "--port", str(port), "--log-level", "warning"], cwd=tmp_path, env=env, stdout=log, stderr=subprocess.STDOUT)
+        process = subprocess.Popen(
+            [sys.executable, "-m", "uvicorn", "app.gateway.app:app", "--fd", str(fd), "--log-level", "warning"],
+            pass_fds=(fd,),
+            cwd=tmp_path,
+            env=env,
+            stdout=log,
+            stderr=subprocess.STDOUT,
+        )
         try:
 
             def healthy():
                 assert process.poll() is None, log_path.read_text(encoding="utf-8")[-8000:]
                 try:
-                    return client.get("/health").status_code == 200
+                    # The listener can queue connections before Uvicorn is ready.
+                    return client.get("/health", timeout=1).status_code == 200
                 except httpx.TransportError:
                     return False
 
@@ -159,10 +168,12 @@ def test_gateway_process_restart_keeps_task_identity_and_enforces_revocation(age
     revoked = policy_change == "revocation"
     denied = policy_change != "definition"
     env = agent_auth_env
-    with socket.socket() as sock:
-        sock.bind(("127.0.0.1", 0))
-        port = sock.getsockname()[1]
-    with _remote_service(operation) as (remote_url, remote), httpx.Client(base_url=f"http://127.0.0.1:{port}", timeout=30, trust_env=False) as client:
+    # Keep the same port reserved through startup, SIGKILL and restart.
+    with (
+        socket.create_server(("127.0.0.1", 0)) as listener,
+        _remote_service(operation) as (remote_url, remote),
+        httpx.Client(base_url=f"http://127.0.0.1:{listener.getsockname()[1]}", timeout=30, trust_env=False) as client,
+    ):
         data = env.config.model_dump(mode="json", exclude={"extensions"})
         data.update(
             models=[{"name": "offline", "use": "support.mcp_agent_auth:AgentAuthModel", "model": "offline", "supports_tool_calling": True}],
@@ -188,7 +199,7 @@ def test_gateway_process_restart_keeps_task_identity_and_enforces_revocation(age
             assert response.status_code == expected, response.text
             return response.json()
 
-        with _gateway(tmp_path, client, port, 1) as first:
+        with _gateway(tmp_path, client, listener, 1) as first:
             owner = request("POST", "/api/v1/auth/register", expected=201, json={"email": "restart@example.com", "password": "isolated-test-password-123"})["id"]
             client.headers["X-CSRF-Token"] = client.cookies["csrf_token"]
             request("POST", "/api/agents", expected=201, json={"name": env.agent.name, "soul": env.soul, "tool_groups": ["mcp"], "skills": []})
@@ -228,7 +239,7 @@ def test_gateway_process_restart_keeps_task_identity_and_enforces_revocation(age
             _write_config(tmp_path / "extensions.json", {"mcpServers": {"tickets": server}})
         remote.generation = 2
         remote.release.set()
-        with _gateway(tmp_path, client, port, 2) as second:
+        with _gateway(tmp_path, client, listener, 2) as second:
             assert second.pid != first.pid
             target_status = "failed" if denied else "cancelled" if operation == "cancel" else "working"
 

@@ -318,6 +318,11 @@ apply.
 On an ordinary Web thread, if the current turn or a queued follow-up asks the user a question, remaining
 queued inputs stay available as `not_applied`. Answer the question, then retry
 or remove those inputs. Their text and staged attachments are retained.
+The same recovery applies if the thread is busy, an approval is pending,
+the selected tool approval mode is unavailable or the model is no longer
+configured. The input returns to `not_applied` only after every dispatch
+attempt is known to have failed before admission. An uncertain attempt
+stays `dispatching` so a retry can reconcile the original run.
 
 Managed worker threads use a task inbox for queued text. While the worker is
 waiting for clarification, those entries remain pending. Answer in the worker

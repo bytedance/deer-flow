@@ -18,6 +18,7 @@ import logging
 import shutil
 import uuid
 from collections.abc import Awaitable, Callable
+from itertools import batched
 from pathlib import Path
 from typing import Any
 
@@ -2243,11 +2244,10 @@ async def _load_run_durations(
         limit=max(100, len(run_ids)),
     )
     known_run_ids = {run.run_id for run in runs}
-    for run_id in sorted(run_ids - known_run_ids):
-        run = await run_manager.get(run_id, user_id=user_id)
-        if run is not None:
-            runs.append(run)
-            known_run_ids.add(run_id)
+    # Bound IN parameters for long histories, including on older SQLite builds.
+    for chunk in batched(sorted(run_ids - known_run_ids), 500):
+        older_runs = await run_manager.get_many_by_thread(thread_id, set(chunk), user_id=user_id)
+        runs.extend(older_runs.values())
 
     computed_durations = compute_run_durations(runs)
     return {run_id: duration for run_id, duration in computed_durations.items() if run_id in run_ids}

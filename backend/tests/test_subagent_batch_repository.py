@@ -1261,6 +1261,40 @@ async def test_sqlite_rechecks_capacity_if_another_worker_promotes_a_retry(tmp_p
 
 
 @pytest.mark.asyncio
+async def test_sqlite_rechecks_capacity_if_another_worker_claims_the_slot(tmp_path, monkeypatch) -> None:
+    repo = await _repo(tmp_path)
+    await _create(repo, count=3, max_live=3, max_running=1)
+    now = datetime.now(UTC)
+    first = (await _claim_one(repo, now))[0]
+    assert await repo.requeue_item_after_admission_failure(first["id"], lease_owner="worker-1", error=None, now=now)
+
+    # SQLite leaves the first worker's count unlocked. Let another worker take
+    # the slot after the first worker's final count read, then resume it.
+    stale = SubagentBatchRepository(repo._sf)
+    read_counts = stale._counts
+    winner = []
+    calls = 0
+    claim_time = now + timedelta(seconds=1)
+
+    async def claim_after_count(session, batch_id):
+        nonlocal calls
+        counts = await read_counts(session, batch_id)
+        calls += 1
+        if calls == 2:
+            winner.extend(await _claim_one(repo, claim_time, owner="worker-2"))
+            assert await repo.mark_item_running(winner[0]["id"], lease_owner="worker-2", now=claim_time)
+        return counts
+
+    monkeypatch.setattr(stale, "_counts", claim_after_count)
+    assert await _claim_one(stale, now + timedelta(seconds=2)) == []
+    assert calls == 2
+    assert [item["id"] for item in winner] == [first["id"]]
+    batch = await repo.get_batch("batch-1", user_id="user-1")
+    counts = batch["counts"]
+    assert (counts["queued"], counts["leased"], counts["running"]) == (2, 0, 1)
+
+
+@pytest.mark.asyncio
 async def test_a_backing_off_item_releases_its_live_slot(tmp_path) -> None:
     """A delayed item must not starve a ready item of its live slot.
 

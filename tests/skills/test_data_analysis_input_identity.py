@@ -111,11 +111,16 @@ def test_cache_identity_preserves_file_boundaries(analysis, tmp_path):
 
 
 def test_relocating_the_same_named_inputs_reuses_cache(analysis, tmp_path):
-    first = csv_file(tmp_path / "first", "report.csv", 1)
-    relocated = csv_file(tmp_path / "other", "report.csv", 1)
-    assert analysis["compute_files_hash"]([first]) == analysis["compute_files_hash"](
-        [relocated]
-    )
+    first = tmp_path / "year=2025" / "sales.csv"
+    first.parent.mkdir()
+    first.write_bytes(b"id,year\n1,2020\n2,2021\n")
+    relocated = tmp_path / first.name
+    relocated.write_bytes(first.read_bytes())
+    key = analysis["compute_files_hash"]([str(first)])
+    # The pre-#9215 loader cached two 2025 rows under this key for these bytes.
+    legacy_key = "c7c61b7761d92a6173ad13c644ade10132e26384be48da6769d9e56604d6c279"
+    assert key != legacy_key
+    assert key == analysis["compute_files_hash"]([str(relocated)])
 
 
 @pytest.mark.skipif(os.name == "nt", reason="POSIX surrogateescaped filenames")

@@ -5767,8 +5767,8 @@ class TestUploadDuplicateFilenames:
     includes original_filename so the agent / caller can see what happened.
     """
 
-    @pytest.mark.parametrize("companion", [False, True])
-    def test_rejects_substituted_upload_copy(self, client, tmp_path, monkeypatch, companion):
+    @pytest.mark.parametrize("companion,existing", [(False, False), (False, True), (True, False)])
+    def test_rejects_substituted_upload_copy(self, client, tmp_path, monkeypatch, companion, existing):
         from support.symlinks import symlink_or_skip
 
         from deerflow.uploads import manager
@@ -5777,6 +5777,8 @@ class TestUploadDuplicateFilenames:
         uploads.mkdir()
         source = tmp_path / ("notes.pdf" if companion else "notes.txt")
         source.write_bytes(b"original upload")
+        if existing:
+            (uploads / source.name).write_bytes(b"previous upload")
         outside = tmp_path / "outside.txt"
         outside.write_bytes(b"private test fixture")
         real_copy = manager.shutil.copyfileobj
@@ -5825,7 +5827,10 @@ class TestUploadDuplicateFilenames:
             assert result["success"] is False
             assert result["files"] == []
             assert result["skipped_files"] == ["notes.txt"]
-            assert not os.path.lexists(uploads / "notes.txt")
+            if existing:
+                assert (uploads / source.name).read_bytes() == b"previous upload"
+            else:
+                assert not os.path.lexists(uploads / "notes.txt")
 
     @pytest.mark.parametrize("count", [2, 3])
     @pytest.mark.parametrize("suffix", [".txt", ".pdf"])
@@ -5927,7 +5932,10 @@ class TestUploadDuplicateFilenames:
             assert companion.read_bytes() == source.read_bytes()
         assert len(list(uploads_dir.iterdir())) == 4
 
-    def test_sequential_upload_preserves_existing_file_and_reports_claimed_name(self, client, tmp_path):
+    @pytest.mark.parametrize("occupied", [None, "directory", "symlink"])
+    def test_sequential_upload_preserves_existing_file_and_reports_claimed_name(self, client, tmp_path, occupied):
+        from support.symlinks import symlink_or_skip
+
         uploads_dir = tmp_path / "uploads"
         uploads_dir.mkdir()
         first = tmp_path / "first" / "data.txt"
@@ -5939,16 +5947,40 @@ class TestUploadDuplicateFilenames:
 
         with patch("deerflow.client.ensure_uploads_dir", return_value=uploads_dir):
             client.upload_files("t-dup", [first])
+            suffix = uploads_dir / "data_1.txt"
+            if occupied == "directory":
+                suffix.mkdir()
+            elif occupied == "symlink":
+                symlink_or_skip(suffix, uploads_dir / "data.txt")
             result = client.upload_files("t-dup", [second])
 
+        assert result["success"]
+        expected = "data_2.txt" if occupied else "data_1.txt"
         info = result["files"][0]
-        assert info["filename"] == "data_1.txt"
+        assert info["filename"] == expected
         assert info["original_filename"] == "data.txt"
-        assert info["virtual_path"] == "/mnt/user-data/uploads/data_1.txt"
-        assert info["artifact_url"].endswith("/uploads/data_1.txt")
+        assert info["virtual_path"] == f"/mnt/user-data/uploads/{expected}"
+        assert info["artifact_url"].endswith(f"/uploads/{expected}")
         assert (uploads_dir / "data.txt").read_bytes() == b"first"
-        assert (uploads_dir / "data_1.txt").read_bytes() == b"second"
-        assert len(list(uploads_dir.iterdir())) == 2
+        assert (uploads_dir / expected).read_bytes() == b"second"
+        assert len(list(uploads_dir.iterdir())) == (3 if occupied else 2)
+
+    def test_batch_avoids_case_variants_of_previous_uploads(self, client, tmp_path):
+        uploads = tmp_path / "uploads"
+        uploads.mkdir()
+        (uploads / "Report.txt").write_bytes(b"first")
+        second = tmp_path / "report.txt"
+        third = tmp_path / "other" / "REPORT.txt"
+        third.parent.mkdir()
+        second.write_bytes(b"second")
+        third.write_bytes(b"third")
+
+        with patch("deerflow.client.ensure_uploads_dir", return_value=uploads):
+            result = client.upload_files("t-dup", [second, third])
+
+        assert [f["filename"] for f in result["files"]] == ["report_1.txt", "REPORT_2.txt"]
+        assert [f["original_filename"] for f in result["files"]] == ["report.txt", "REPORT.txt"]
+        assert {p.name: p.read_bytes() for p in uploads.iterdir()} == {"Report.txt": b"first", "report_1.txt": b"second", "REPORT_2.txt": b"third"}
 
     def test_duplicate_filenames_auto_renamed(self, client):
         """Two files with same basename → second gets _1 suffix."""
