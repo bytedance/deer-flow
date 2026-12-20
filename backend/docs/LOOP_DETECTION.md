@@ -75,7 +75,11 @@ The jitter layer covers two stagnation modes on `_JITTER_TRACKED_TOOLS`:
    `jitter_similarity_threshold` (0.55) calls count as the same attempt when the
    outcome adds nothing (same concrete error signature, or unchanged non-error
    result for `web_search` rewordings or matching normalized targets on
-   command/file/URL tools).
+   command/file/URL tools). Tokenization preserves Unicode words
+   (including accented Latin, Cyrillic, and Korean) and splits BMP CJK/Kana
+   runs into character bigrams (with single-character fallback) so mixed or
+   pure CJK queries neither collapse onto shared ASCII tokens nor drop to
+   empty token sets.
 2. **Consecutive identical-error stagnation**: even when a model varies shell
    commands or queries widely (Jaccard below threshold), repeatedly hitting the
    exact same concrete error signature (e.g. `ModuleNotFoundError`, `HTTP_403`)

@@ -2547,3 +2547,149 @@ class TestStagnationCycleAndJitterDetection:
         messages.append(pwd_ai)
         assert mw._track_and_check({"messages": list(messages)}, runtime) is None
         assert mw.consume_stop_reason("unk-r") is None
+
+    def test_distinct_cjk_web_searches_sharing_ascii_token_are_not_stopped(self):
+        ran: list[str] = []
+
+        @as_tool
+        def web_search(query: str) -> str:
+            """Search the web."""
+            ran.append(query)
+            return "No results found."
+
+        queries = [
+            "2026年 比亚迪 财报",
+            "2026年 宁德时代 营收",
+            "2026年 蔚来 销量",
+            "2026年 小鹏 交付量",
+            "2026年 理想 利润",
+        ]
+        responses = [AIMessage(content="", tool_calls=[{"id": f"cn{i}", "name": "web_search", "args": {"query": q}}]) for i, q in enumerate(queries)] + [AIMessage(content="Finished all 5 queries.")]
+        model = _CapturingFakeMessagesListChatModel(responses=responses)
+        mw = LoopDetectionMiddleware()
+        graph = create_agent(model=model, tools=[web_search], middleware=[mw])
+        result = graph.invoke({"messages": [("user", "调研2026年五家新能源车企财报")]}, context={"thread_id": "cjk-fp-t", "run_id": "cjk-fp-r"})
+
+        assert result["messages"][-1].content == "Finished all 5 queries."
+        assert ran == queries
+        assert mw.consume_stop_reason("cjk-fp-r") is None
+        assert [m for msgs in model.seen_messages for m in msgs if isinstance(m, HumanMessage) and m.name == "loop_warning"] == []
+
+    def test_pure_cjk_web_search_jitter_loop_warns_and_hard_stops(self):
+        ran: list[str] = []
+
+        @as_tool
+        def web_search(query: str) -> str:
+            """Search the web."""
+            ran.append(query)
+            return "No results found."
+
+        queries = [
+            "北京今日天气预报",
+            "北京今日天气预报 查询",
+            "北京今日天气预报 最新",
+            "北京今日天气预报 实时",
+            "北京今日天气预报 详情",
+        ]
+        responses = [AIMessage(content="", tool_calls=[{"id": f"jcn{i}", "name": "web_search", "args": {"query": q}}]) for i, q in enumerate(queries)] + [AIMessage(content="Should not reach.")]
+        model = _CapturingFakeMessagesListChatModel(responses=responses)
+        mw = LoopDetectionMiddleware()
+        graph = create_agent(model=model, tools=[web_search], middleware=[mw])
+        result = graph.invoke({"messages": [("user", "查北京天气")]}, context={"thread_id": "cjk-fn-t", "run_id": "cjk-fn-r"})
+
+        warnings = [m for msgs in model.seen_messages for m in msgs if isinstance(m, HumanMessage) and m.name == "loop_warning"]
+        assert len(warnings) == 1
+        assert "jitter" in str(warnings[0].content).lower()
+        assert len(ran) == 4
+        assert mw.consume_stop_reason("cjk-fn-r") == "loop_capped"
+        assert "[FORCED STOP]" in str(result["messages"][-1].content)
+
+    @pytest.mark.parametrize(
+        ("raw", "expected_present", "expected_absent"),
+        [
+            ("src/app.py --output-dir=reports https://example.com/a/b", {"src/app.py", "--output-dir", "report", "https://example.com/a/b"}, {"a"}),
+            ("running tests boxes class x", {"runn", "test", "box", "class"}, {"x"}),
+            ("café über москва 한국어 테스트", {"café", "über", "москва", "한국어", "테스트"}, {"caf"}),
+            ("東京タワー テスト", {"東京", "京タ", "タワ", "ワー", "テス", "スト"}, set()),
+        ],
+    )
+    def test_jitter_tokenizer_preserves_ascii_parity_and_multilingual_tokens(self, raw, expected_present, expected_absent):
+        from deerflow.agents.middlewares.loop_detection_middleware import _extract_jitter_feature
+
+        feat = _extract_jitter_feature([{"name": "web_search", "args": {"query": raw}}])
+        assert feat is not None
+        _, tokens = feat
+        assert expected_present <= tokens
+        assert tokens.isdisjoint(expected_absent)
+
+    def test_distinct_cjk_grep_patterns_in_same_dir_do_not_trigger_jitter(self):
+        from deerflow.agents.middlewares.loop_detection_middleware import (
+            _CallObservation,
+            _extract_jitter_feature,
+            _extract_target_signature,
+            _jaccard_similarity,
+        )
+
+        patterns = ["用户认证流程", "订单支付结算", "权限角色校验"]
+        calls = [[{"name": "grep", "args": {"path": "docs", "pattern": pat}}] for pat in patterns]
+        feats = [_extract_jitter_feature(c) for c in calls]
+        assert all(f is not None for f in feats)
+        assert _jaccard_similarity(feats[0][1], feats[1][1]) < 0.55
+        assert _jaccard_similarity(feats[0][1], feats[2][1]) < 0.55
+
+        mw = LoopDetectionMiddleware()
+        history = [
+            _CallObservation(
+                call_hash=f"h{i}",
+                message_id=f"m{i}",
+                result_hash="err",
+                raw_result_hash="err",
+                tool_names=("grep",),
+                jitter_feature=feats[i],
+                target_signature=_extract_target_signature(calls[i]),
+                is_error=True,
+                error_signature="EmptyOrNotFound",
+                settled=(i < 2),
+            )
+            for i in range(3)
+        ]
+        decision, warn_key = mw._check_jitter_stagnation(history, history[-1], ("grep-t", "grep-r"))
+        assert decision is None and warn_key is None
+
+    @pytest.mark.parametrize(
+        ("next_query", "expect_pingpong"),
+        [
+            ("比亚迪财务数据", True),
+            ("宁德时代产能规划", False),
+        ],
+    )
+    def test_cjk_target_signatures_are_distinct_and_control_pingpong_breakout(self, next_query, expect_pingpong):
+        from deerflow.agents.middlewares.loop_detection_middleware import _extract_target_signature
+
+        sig_a = _extract_target_signature([{"name": "web_search", "args": {"query": "比亚迪财务数据"}}])
+        sig_b = _extract_target_signature([{"name": "web_search", "args": {"query": "宁德时代产能规划"}}])
+        assert sig_a is not None and sig_b is not None
+        assert sig_a != sig_b
+
+        mw = LoopDetectionMiddleware(warn_threshold=5, jitter_warn_threshold=5)
+        runtime = _make_runtime(f"cjk-pp-t-{expect_pingpong}", f"cjk-pp-r-{expect_pingpong}")
+        messages = []
+        # Establish 2 cycles of web_search(error on query A) <-> read_file(same content)
+        for cycle in range(2):
+            ws_id = f"ws-{cycle}"
+            rf_id = f"rf-{cycle}"
+            messages.append(AIMessage(id=f"ai-ws-{cycle}", content="", tool_calls=[{"id": ws_id, "name": "web_search", "args": {"query": "比亚迪财务数据"}}]))
+            mw._track_and_check({"messages": list(messages)}, runtime)
+            messages.append(ToolMessage(content="TimeoutError: search timed out", tool_call_id=ws_id, name="web_search", status="error"))
+            messages.append(AIMessage(id=f"ai-rf-{cycle}", content="", tool_calls=[{"id": rf_id, "name": "read_file", "args": {"path": "/notes.md"}}]))
+            mw._track_and_check({"messages": list(messages)}, runtime)
+            messages.append(ToolMessage(content="notes content", tool_call_id=rf_id, name="read_file", status="success"))
+
+        messages.append(AIMessage(id="ai-next", content="", tool_calls=[{"id": "ws-next", "name": "web_search", "args": {"query": next_query}}]))
+        decision = mw._track_and_check({"messages": list(messages)}, runtime)
+        if expect_pingpong:
+            assert decision is not None
+            assert decision.detection_layer == "pingpong_cycle"
+            assert decision.action == "warn"
+        else:
+            assert decision is None

@@ -137,7 +137,8 @@ _ERROR_RESULT_HASH = "error"
 
 _EXCEPTION_CLASS_RE = re.compile(r"\b([A-Z][A-Za-z0-9_]*(?:Error|Exception|Failure))\b")
 _HTTP_STATUS_RE = re.compile(r"\bHTTP\s+([45]\d\d)\b", re.IGNORECASE)
-_TOKEN_RE = re.compile(r"[a-z0-9_./:-]+")
+_CJK_KANA_CLASS = r"\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\u3041-\u3096\u30a1-\u30fa\u30fc"
+_TOKEN_RE = re.compile(rf"(?P<cjk>[{_CJK_KANA_CLASS}]+)|(?P<word>(?:(?![{_CJK_KANA_CLASS}])[\w./:-])+)")
 _BASH_NOISE_FLAGS = frozenset({"-q", "-v", "-vv", "-vvv", "-s", "-x", "--quiet", "--verbose", "--no-header"})
 _BASH_NOISE_PREFIXES = ("--tb=", "--color=", "-k")
 
@@ -341,6 +342,24 @@ def _normalize_stem(token: str) -> str:
     return token
 
 
+def _tokenize_jitter_text(raw: str) -> frozenset[str]:
+    """Extract normalized Unicode/CJK-aware tokens for jitter similarity."""
+    tokens: set[str] = set()
+    for match in _TOKEN_RE.finditer(raw.lower()):
+        cjk_run = match.group("cjk")
+        if cjk_run is not None:
+            if len(cjk_run) == 1:
+                tokens.add(cjk_run)
+            else:
+                for index in range(len(cjk_run) - 1):
+                    tokens.add(cjk_run[index : index + 2])
+            continue
+        word = match.group("word")
+        if word is not None and len(word) >= 2:
+            tokens.add(_normalize_stem(word) if word.isascii() else word)
+    return frozenset(tokens)
+
+
 def _extract_jitter_feature(tool_calls: Sequence[dict]) -> tuple[str, frozenset[str]] | None:
     """Extract normalized (tool_name, token_set) for single-tool jitter detection."""
     if len(tool_calls) != 1:
@@ -368,7 +387,7 @@ def _extract_jitter_feature(tool_calls: Sequence[dict]) -> tuple[str, frozenset[
     else:
         raw = f"{args.get('path', '')} {args.get('pattern', '')}"
 
-    tokens = frozenset(_normalize_stem(tok) for tok in _TOKEN_RE.findall(raw.lower()) if len(tok) >= 2)
+    tokens = _tokenize_jitter_text(raw)
     if not tokens:
         return None
     return name, tokens
