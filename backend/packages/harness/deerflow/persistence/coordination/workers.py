@@ -16,7 +16,7 @@ from deerflow.persistence.coordination.model import CoordinationArtifactRow as A
 from deerflow.persistence.coordination.model import CoordinationAssignmentRow as Assignment
 from deerflow.persistence.coordination.model import CoordinationExecutionRow as Execution
 from deerflow.persistence.coordination.model import CoordinationGrantRow as Grant
-from deerflow.persistence.coordination.sql import CoordinationTaskRepository, TaskConflict, TaskNotFound, _snapshot, _touch
+from deerflow.persistence.coordination.sql import CoordinationTaskRepository, TaskConflict, TaskNotFound, _ensure_parent_thread_not_deleting, _snapshot, _touch
 from deerflow.persistence.run.model import RunRow
 from deerflow.persistence.thread_meta.base import PROJECT_FILTER_UNSET
 from deerflow.utils.time import coerce_iso
@@ -66,6 +66,10 @@ async def bind_admitted_worker(session, thread_id, owner_id, key, run_id, *, gra
         or execution.status != "admitting"
     ):
         raise ConflictError("Managed worker admission no longer matches the task")
+    try:
+        await _ensure_parent_thread_not_deleting(session, task.parent_thread_id)
+    except TaskConflict as exc:
+        raise ConflictError(str(exc)) from exc
     grant = await session.get(Grant, await _grant_task_id(session, task))
     # Old tasks and older Gateways have no grant. Once a grant is installed,
     # only its current generation may admit the next Run under the tree lock.
@@ -842,6 +846,7 @@ class CoordinationWorkerRepository(CoordinationTaskRepository):
                 raise TaskConflict("Task is closed")
             if expected_execution_id is not None and previous.id != expected_execution_id:
                 raise TaskConflict("Worker pause changed")
+            await _ensure_parent_thread_not_deleting(session, task.parent_thread_id)
             frozen_input = {**payload, "resumed_execution_id": previous.id}
             if expected_interrupt_id is not None:
                 frozen_input["resumed_interrupt_id"] = expected_interrupt_id
