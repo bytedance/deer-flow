@@ -407,8 +407,12 @@ class _ArchiveReviewRead:
     async def read(self, path: Path, location: str) -> str:
         loop = asyncio.get_running_loop()
         with self._lock:
-            worker = loop.run_in_executor(None, self._read, path, location)
             self._reading = True
+            try:
+                worker = loop.run_in_executor(None, self._read, path, location)
+            except BaseException:
+                self._reading = False
+                raise
         # Keep the worker queued or running even when the review times out.
         try:
             return await asyncio.shield(worker)
@@ -443,8 +447,9 @@ async def _scan_skill_file_or_raise(content: str, rel_path: str, skill_name: str
     except Exception as e:
         raise SkillSecurityScanError(f"Security scan failed for {location}: {e}") from e
 
-    # Synchronous verdict processing can finish before the loop delivers the timeout.
-    if asyncio.get_running_loop().time() >= deadline:
+    # A late usable verdict violates the archive deadline. An unavailable result
+    # already applied the configured fail-closed/fail-open policy.
+    if asyncio.get_running_loop().time() >= deadline and getattr(result, "available", True):
         raise TimeoutError
     decision = getattr(result, "decision", None)
     reason = str(getattr(result, "reason", "") or "No reason provided.")

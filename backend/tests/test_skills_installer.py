@@ -1409,6 +1409,48 @@ async def test_archive_review_recomputes_sdk_timeout_after_admission(tmp_path, m
     assert storage.custom_skill_exists("reviewed") is bool(expected_timeouts)
 
 
+@pytest.mark.asyncio
+async def test_archive_review_accepts_configured_fail_open_result_after_deadline(monkeypatch):
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() - 1
+
+    async def _fail_open_scan(*args, **kwargs):
+        return ScanResult(decision="warn", reason="provider unavailable", available=False)
+
+    monkeypatch.setattr(installer, "scan_skill_content", _fail_open_scan)
+
+    await installer._scan_skill_file_or_raise(
+        "---\nname: reviewed\ndescription: test\n---\n",
+        "SKILL.md",
+        "reviewed",
+        executable=False,
+        static_findings=[],
+        deadline=deadline,
+    )
+
+
+@pytest.mark.asyncio
+async def test_archive_review_read_marks_worker_active_before_starting_it(monkeypatch, tmp_path):
+    path = tmp_path / "guide.md"
+    path.write_text("# Guide\n", encoding="utf-8")
+    deferred_read = installer._ArchiveReviewRead()
+    loop = asyncio.get_running_loop()
+    original_run_in_executor = loop.run_in_executor
+
+    async def run_worker(function, *args):
+        return function(*args)
+
+    def observe_worker_state(executor, function, *args):
+        assert deferred_read._reading
+        return asyncio.create_task(run_worker(function, *args))
+
+    monkeypatch.setattr(loop, "run_in_executor", observe_worker_state)
+
+    assert await deferred_read.read(path, "reviewed/references/guide.md") == "# Guide\n"
+    assert not deferred_read._reading
+    monkeypatch.setattr(loop, "run_in_executor", original_run_in_executor)
+
+
 def test_safe_extract_allows_explicit_directory_before_nested_file(tmp_path):
     zip_path = tmp_path / "ok.zip"
     with zipfile.ZipFile(zip_path, "w") as zf:

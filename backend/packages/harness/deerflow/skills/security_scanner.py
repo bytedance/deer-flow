@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import asyncio
 import json
 import logging
 import os
@@ -191,8 +190,6 @@ async def scan_skill_content(
         else:
             logger.warning("Security scan produced unparseable output: %s", raw[:200])
     except Exception:
-        if model_review_deadline is not None and asyncio.get_running_loop().time() >= model_review_deadline:
-            raise TimeoutError from None
         logger.warning("Skill security scan model call failed; applying configured fail-closed/fail-open policy", exc_info=not redact_diagnostics)
 
     if model_responded:

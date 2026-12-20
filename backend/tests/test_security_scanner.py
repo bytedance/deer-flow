@@ -345,3 +345,24 @@ async def test_fail_open_logs_operator_visible_warning(monkeypatch, caplog):
         result = await scan_skill_content(SKILL_CONTENT, executable=False)
     assert result.decision == "warn"
     assert "failing open" in caplog.text
+
+
+@pytest.mark.anyio
+async def test_late_provider_failure_uses_fail_open_policy(monkeypatch):
+    config = SimpleNamespace(
+        skill_evolution=SimpleNamespace(
+            moderation_model_name="moderation-model",
+            security_fail_closed=False,
+        )
+    )
+
+    async def _late_failure(*args, **kwargs):
+        raise RuntimeError("provider returned 503")
+
+    monkeypatch.setattr("deerflow.skills.security_scanner.ainvoke_chat_model_before_deadline", _late_failure)
+
+    result = await scan_skill_content(SKILL_CONTENT, executable=False, app_config=config, model_review_deadline=0)
+
+    assert result.decision == "warn"
+    assert result.available is False
+    assert "unavailable" in result.reason
