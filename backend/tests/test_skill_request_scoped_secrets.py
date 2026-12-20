@@ -402,102 +402,34 @@ class TestAioSandboxEnvInjection:
             "max_retries": 0,
         }
 
-    def test_env_path_retries_on_error_observation_signature(self, sandbox):
-        """The env path shares the legacy persistent-shell recovery contract: if
-        the (unlikely, fresh-session) corruption marker appears, the call is
-        retried rather than returned verbatim."""
-        from deerflow.community.aio_sandbox.aio_sandbox import _ERROR_OBSERVATION_SIGNATURE
-
-        corrupted = SimpleNamespace(data=SimpleNamespace(stdout=_ERROR_OBSERVATION_SIGNATURE, stderr=None))
-        clean = SimpleNamespace(data=SimpleNamespace(stdout="recovered", stderr=None))
-        sandbox._client.bash.exec = MagicMock(side_effect=[corrupted, clean])
-        out = sandbox.execute_command("script", env={"TOK": "v"})
-        assert sandbox._client.bash.exec.call_count == 2
-        assert "recovered" in out
-        assert _ERROR_OBSERVATION_SIGNATURE not in out
-
     @pytest.mark.parametrize(
-        ("retry_result", "expected_fragments", "expected_suffix"),
+        ("prefix", "exit_code", "unknown"),
         [
-            pytest.param(
-                SimpleNamespace(
-                    data=SimpleNamespace(
-                        stdout="authoritative timeout output",
-                        stderr=None,
-                        exit_code=-1,
-                        status="timed_out",
-                    )
-                ),
-                ("Command timed out after 3 seconds and was terminated.",),
-                "Exit Code: 124",
-                id="timed-out",
-            ),
-            pytest.param(
-                SimpleNamespace(
-                    data=SimpleNamespace(
-                        stdout="authoritative killed output",
-                        stderr=None,
-                        exit_code=-1,
-                        status="killed",
-                    )
-                ),
-                ("Command was killed before completion.",),
-                None,
-                id="killed",
-            ),
-            pytest.param(
-                SimpleNamespace(
-                    data=SimpleNamespace(
-                        stdout="authoritative running output",
-                        stderr=None,
-                        exit_code=-1,
-                        status="running",
-                    )
-                ),
-                (
-                    "non-terminal running status",
-                    "outcome is unknown",
-                    "not retried",
-                ),
-                None,
-                id="running",
-            ),
-            pytest.param(
-                httpx.ReadTimeout("response stalled"),
-                ("outcome is unknown", "not retried"),
-                None,
-                id="transport-timeout",
-            ),
+            ("", None, True),
+            ("", 0, False),
+            ("stdout: ", None, False),
+            ("stdout: ", 2, False),
         ],
     )
-    def test_env_error_observation_retry_returns_authoritative_outcome(
-        self,
-        sandbox,
-        retry_result,
-        expected_fragments,
-        expected_suffix,
-    ):
+    def test_env_output_marker_never_replays_a_submitted_command(self, sandbox, prefix, exit_code, unknown):
         from deerflow.community.aio_sandbox.aio_sandbox import _ERROR_OBSERVATION_SIGNATURE
 
-        corrupted = SimpleNamespace(
-            data=SimpleNamespace(
-                stdout=f"corrupted: {_ERROR_OBSERVATION_SIGNATURE}",
-                stderr=None,
-                exit_code=0,
-                status="completed",
-            )
-        )
-        sandbox._client.bash.exec = MagicMock(side_effect=[corrupted, retry_result])
+        stdout = f"{prefix}{_ERROR_OBSERVATION_SIGNATURE}"
+        sandbox._client.bash.exec.return_value = SimpleNamespace(data=SimpleNamespace(stdout=stdout, stderr=None, exit_code=exit_code, status="completed"))
 
-        out = sandbox.execute_command("unsafe-to-repeat", env={"X": "1"}, timeout=3)
+        result = sandbox.execute_command("printf append >> report", env={"TOKEN": "secret"})
 
-        assert sandbox._client.bash.exec.call_count == 2
-        assert "corrupted:" not in out
-        assert _ERROR_OBSERVATION_SIGNATURE not in out
-        for expected_fragment in expected_fragments:
-            assert expected_fragment in out
-        if expected_suffix is not None:
-            assert out.endswith(expected_suffix)
+        sandbox._client.bash.exec.assert_called_once()
+        kwargs = sandbox._client.bash.exec.call_args.kwargs
+        assert kwargs["command"].splitlines()[-1] == "printf append >> report"
+        assert kwargs["env"] == {"TOKEN": "secret"}
+        assert kwargs["request_options"]["max_retries"] == 0
+        sandbox._client.bash.close_session.assert_called_once()
+        assert sandbox._client.bash.close_session.call_args.args[0] == kwargs["session_id"]
+        assert stdout in result
+        assert ("outcome is unknown and was not retried" in result) is unknown
+        if exit_code:
+            assert result.endswith(f"Exit Code: {exit_code}")
 
 
 class TestEnvPolicy:

@@ -80,11 +80,13 @@ model request.
 
 ### Sandbox System
 
-With lazy initialization, a fresh AIO run prepares its authorized Agent skill
-view without acquiring a container until a sandbox-backed tool needs one.
-Existing sandbox state still requires eager policy rebinding; upload-based
-providers still acquire and synchronize skills eagerly. Explicit sandbox
-prewarming remains a separate opt-in behavior.
+With lazy initialization, a fresh AIO or OpenSandbox run prepares its
+authorized Agent skill view without acquiring a sandbox until a sandbox-backed
+tool needs one. OpenSandbox installs that view when the tool acquires the
+remote. A run with existing sandbox state still rebinds eagerly. OpenSandbox
+also synchronizes eagerly when another operation holds or is initializing the
+thread's remote. Other upload-based providers acquire and synchronize skills
+eagerly. Explicit sandbox prewarming remains a separate opt-in behavior.
 
 Per-thread isolated execution with virtual path translation:
 
@@ -175,7 +177,7 @@ to a boundary (SQLite) or causing the search to fail (PostgreSQL).
 | `GET /api/memory/config` | Memory configuration; credential values in `backend_config` are masked |
 | `GET /api/memory/status` | Combined config (masked the same way) + data |
 | `GET /api/threads/{id}/runs/{run_id}/events` | Debug/audit events for one run; filter `event_types=context:memory` for effective memory identity |
-| `POST /api/threads/{id}/uploads` | Upload files (optional PDF/PPT/Excel/Word-to-Markdown conversion, rejects directory paths, auto-renames duplicate filenames in one request) |
+| `POST /api/threads/{id}/uploads` | Upload files (optional PDF/PPTX/XLS/XLSX/DOCX-to-Markdown conversion, rejects directory paths, auto-renames duplicate filenames in one request) |
 | `GET /api/threads/{id}/uploads/list` | List uploaded files |
 | `DELETE /api/threads/{id}` | Delete DeerFlow-managed local thread data after LangGraph thread deletion; unexpected failures are logged server-side and return a generic 500 detail |
 | `GET /api/threads/{id}/artifacts/{path}` | Serve generated artifacts |
@@ -553,7 +555,8 @@ the only execution path, which keeps operational mistakes off the table. See
 ### Testing
 
 ```bash
-# Default offline backend suite (four parallel shards; excludes live and blocking-I/O tests)
+# Default offline backend suite (eight parallel shards matching CI; excludes live,
+# blocking-I/O, bundled-extension and benchmark tests)
 make test
 
 # Run the same shards sequentially
@@ -607,7 +610,7 @@ reachability.
 - [Path Examples](docs/PATH_EXAMPLES.md)
 - [Context Summarization](docs/summarization.md)
 - [Plan Mode](docs/plan_mode_usage.md)
-- [Setup Guide](docs/SETUP.md)
+- [Deployment Guide](../docs/guide/deployment.md)
 
 ---
 

@@ -1,5 +1,7 @@
 import type { LucideIcon } from "lucide-react";
 
+import type { ThreadExecutionStatus } from "@/core/threads/types";
+
 export interface Translations {
   sharing: {
     title: string;
@@ -71,6 +73,7 @@ export interface Translations {
     allStatuses: string;
     pending: string;
     running: string;
+    waitingForInput: string;
     success: string;
     error: string;
     timeout: string;
@@ -133,10 +136,39 @@ export interface Translations {
       noPageHint: string;
       guideHint: string;
       technicalDetails: string;
+      category: string;
       package: string;
       namespace: string;
       refresh: string;
       refreshHint: string;
+    };
+    directory: {
+      allCategories: string;
+      installed: string;
+      installedTitle: string;
+      installedHint: string;
+      installedEmpty: string;
+      installedFilteredEmpty: string;
+      catalogTitle: string;
+      catalogHint: string;
+      examplesTitle: string;
+      examplesHint: string;
+      openAction: string;
+      categories: {
+        orchestration: string;
+        knowledge: string;
+        workspace: string;
+        governance: string;
+        examples: string;
+        other: string;
+      };
+      hints: {
+        orchestration: string;
+        knowledge: string;
+        workspace: string;
+        governance: string;
+        other: string;
+      };
     };
     catalog: Record<
       | "officePreview"
@@ -325,6 +357,86 @@ export interface Translations {
     connectionFailed: string;
   };
 
+  computerUse: {
+    panel: {
+      title: string;
+      controller: {
+        idle: string;
+        agent: string;
+        you: string;
+        human: string;
+        unknown: string;
+      };
+      leaseRemaining: (time: string) => string;
+      takeOver: string;
+      takingOver: string;
+      release: string;
+      endSession: string;
+      ending: string;
+      sessionEndedToast: string;
+      endFailed: string;
+      expand: string;
+      collapse: string;
+      connecting: string;
+      waitingForFrame: string;
+      reconnect: string;
+      retrying: string;
+      handshakeTimeout: string;
+      connectionFailed: string;
+      sessionEnded: string;
+      unavailableTitle: string;
+      unavailableLocal: string;
+      unavailableStream: string;
+      viewOnly: string;
+      takeOverHint: string;
+      controlHint: string;
+      stageLabel: string;
+      frameAlt: string;
+      pasteTooLong: (max: number) => string;
+      dismiss: string;
+      rejected: {
+        CONTROLLER_BUSY: string;
+        NOT_CONTROLLER: string;
+        NO_FRAME: string;
+        INVALID: string;
+        BACKEND_ERROR: string;
+        UNSUPPORTED: string;
+      };
+    };
+    takeover: {
+      title: string;
+      instructions: string;
+      instructionsUnavailable: string;
+      instructionsStreamDisabled: string;
+      sessionInactive: string;
+      youHaveControl: string;
+      releaseFailed: string;
+      takeOver: string;
+      release: string;
+      done: string;
+      cancel: string;
+      answeredDone: string;
+      answeredCancel: string;
+    };
+    tools: {
+      setupStatus: string;
+      sessionStart: string;
+      install: string;
+      observe: string;
+      click: string;
+      type: string;
+      typeSecret: string;
+      key: (key: string) => string;
+      keyGeneric: string;
+      scroll: string;
+      drag: string;
+      requestTakeover: string;
+      sessionClose: string;
+      generic: string;
+      showLiveDesktop: string;
+    };
+  };
+
   skillUsage: {
     used: string;
     title: string;
@@ -502,6 +614,14 @@ export interface Translations {
     mentionSearch: string;
     mentionSkills: string;
     mentionFiles: string;
+    mentionWorkers: string;
+    mentionWorkersLimit: string;
+    referencedWorkers: string;
+    reselectEditedWorkers: string;
+    removeEditedWorker: (name: string) => string;
+    addEditedWorker: (name: string) => string;
+    addEditedWorkerAt: (name: string, occurrence: number) => string;
+    keepWorkerMentionsAsText: string;
     mentionExtensions: string;
     mentionExtensionsLimit: string;
     mentionConversations: string;
@@ -533,6 +653,7 @@ export interface Translations {
     inputPolishing: string;
     inputPolishNoChanges: string;
     inputPolishFailed: string;
+    inputPolishReferenceMismatch: string;
     inputPolishUndo: string;
     inputPolishCancel: string;
     voiceInputStartLabel: string;
@@ -654,6 +775,7 @@ export interface Translations {
         }
     )[];
     pleaseWaitStreaming: string;
+    send: string;
     runInputMode: string;
     queueMode: string;
     steerMode: string;
@@ -661,6 +783,7 @@ export interface Translations {
     steerModeHelp: string;
     runInputSend: string;
     runInputTextOnly: string;
+    runInputUnsupported: string;
     runInputUnavailable: string;
     stopRun: string;
     runInputQueued: string;
@@ -682,8 +805,59 @@ export interface Translations {
     demoChats: string;
     agents: string;
     scheduledTasks: string;
-    agentsDisabledTooltip: string;
+    featureDisabledTooltip: string;
     channels: string;
+    more: string;
+    customize: string;
+    customizeDescription: string;
+    menuGroup: string;
+    moreGroup: string;
+    dragToReorder: (name: string) => string;
+    moveToMore: (name: string) => string;
+    moveToMenu: (name: string) => string;
+    pinnedHint: string;
+    emptyMoreGroup: string;
+    dragInstructions: string;
+    dragRoleDescription: string;
+    dragAnnounceStart: (name: string) => string;
+    dragAnnounceOver: (name: string, target: string | null) => string;
+    dragAnnounceEnd: (name: string, group: string | null) => string;
+    dragAnnounceEndInPlace: (name: string) => string;
+    dragAnnounceCancel: (name: string) => string;
+  };
+  coordinationTasks: {
+    referenceInChat: string;
+    referenceWorker: (title: string) => string;
+    relations: string;
+    previous: string;
+    waiting: string;
+    view: string;
+    cancel: string;
+    expand: string;
+    back: string;
+    switchWorker: string;
+    artifacts: string;
+    needsApproval: string;
+    authorizationRequired: string;
+    authorizationExpired: string;
+    renewAuthorization: string;
+    followUp: string;
+    replyToWorker: string;
+    replyPlaceholder: string;
+    continueWorker: string;
+    sendingReopensWorker: string;
+    textOnly: string;
+    loadFailed: string;
+    actionFailed: string;
+    retry: string;
+    status: {
+      queued: string;
+      running: string;
+      succeeded: string;
+      failed: string;
+      cancelling: string;
+      cancelled: string;
+    };
   };
   // Sidebar projects section
   projects: {
@@ -726,6 +900,11 @@ export interface Translations {
     instructionsTooLong: (max: number) => string;
     instructionsSaved: string;
     instructionsSaveFailed: string;
+    instructionsConflict: string;
+    instructionsReloadRequired: string;
+    instructionsReload: string;
+    instructionsEmpty: string;
+    instructionsReviewed: string;
     // Project page — Documents tab shelf (Phase 2 Slice E)
     documentsShelf: string;
     documentsShelfHint: string;
@@ -768,6 +947,31 @@ export interface Translations {
     memorySaveFirst: string;
     memoryLoadFailed: string;
     memoryActionFailed: string;
+    ruleTracking: {
+      track: string;
+      tracked: string;
+      history: string;
+      pending: string;
+      pendingHint: string;
+      current: string;
+      quote: string;
+      effectiveDate: string;
+      retirementDate: string;
+      replacement: string;
+      replacementHint: string;
+      replace: string;
+      withdraw: string;
+      ignore: string;
+      more: string;
+      unavailable: string;
+      active: string;
+      superseded: string;
+      withdrawn: string;
+      delete: string;
+      deleteLabel: (content: string | null) => string;
+      deleteTitle: string;
+      deleteDescription: string;
+    };
   };
 
   // Trash view (Projects Phase 2)
@@ -1445,6 +1649,7 @@ export interface Translations {
     branchCreated: string;
     branchFailed: string;
     streamReplayGap: string;
+    sandboxBusy: string;
     streamServerError: (status: number) => string;
     outlineLabel: string;
     outlineAttachmentFallback: string;
@@ -1452,6 +1657,10 @@ export interface Translations {
 
   // Chats
   chats: {
+    runStatus: Record<
+      Exclude<ThreadExecutionStatus, "stopped"> | "scheduled",
+      string
+    >;
     deleteChat: string;
     deleteConfirm: (title: string) => string;
     deleteFailed: string;
@@ -1543,7 +1752,18 @@ export interface Translations {
     connect: string;
     modify: string;
     reconnect: string;
-    disconnect: string;
+    addConnection: string;
+    reconnectForNotifications: string;
+    unlinkMyAccount: string;
+    accountUnlinked: string;
+    channelAdministration: string;
+    disableChannel: string;
+    disableTitle: (name: string) => string;
+    disableDescription: (name: string) => string;
+    adminSetupRequired: string;
+    providerListUnavailable: string;
+    connectionListUnavailable: string;
+    runtimeSaved: string;
     connected: string;
     notConnected: string;
     pending: string;
@@ -1617,6 +1837,7 @@ export interface Translations {
       copyFailed: string;
       expiresAt: (time: string) => string;
       waiting: (provider: string) => string;
+      checkConnections: string;
       connected: (provider: string) => string;
       done: string;
       expired: string;
@@ -1628,7 +1849,6 @@ export interface Translations {
     saveAndConnect: string;
     saveChanges: string;
     descriptions: Record<string, string>;
-    connectedAs: (name: string) => string;
     /** Whether scheduled-task updates reach this app (one muted line on the provider card). */
     scheduledUpdates: {
       supported: string;
@@ -1821,6 +2041,32 @@ export interface Translations {
     label: string;
     title: string;
     badgeAriaLabel: (percentage: string) => string;
+    breakdownTitle: string;
+    ringAriaLabel: (percentage: string) => string;
+    ringAriaLabelNoWindow: (tokens: string) => string;
+    ringAriaLabelEmpty: string;
+    usedOfWindow: (used: string, total: string) => string;
+    usedOnly: (used: string) => string;
+    remaining: (remaining: string) => string;
+    shareOfWindow: string;
+    shareOfUsed: string;
+    empty: string;
+    categories: {
+      systemPrompt: string;
+      tools: string;
+      skills: string;
+      memoryContext: string;
+      conversation: string;
+    };
+    subcategories: {
+      builtinTools: string;
+      mcpTools: string;
+      memory: string;
+      taskState: string;
+      otherInjection: string;
+      conversationMessages: string;
+      toolResults: string;
+    };
   };
 
   // Shortcuts

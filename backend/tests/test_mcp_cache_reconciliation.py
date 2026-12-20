@@ -38,6 +38,7 @@ import json
 import logging
 import threading
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 from fastapi import HTTPException
@@ -45,7 +46,7 @@ from fastapi import HTTPException
 import deerflow.mcp.cache as cache_module
 from app.gateway.routers import mcp as mcp_router
 from app.gateway.routers.mcp import McpServerStateUpdateRequest
-from deerflow.config.extensions_config import ExtensionsConfig, atomic_write_extensions_config, extensions_config_write_lock
+from deerflow.config.extensions_config import ExtensionsConfig, atomic_write_extensions_config, extensions_config_write_lock, reset_extensions_config
 from deerflow.config.file_signature import get_config_signature
 from deerflow.mcp import session_pool as session_pool_module
 from deerflow.mcp.client import build_server_params, build_servers_config
@@ -1576,28 +1577,208 @@ async def test_shared_reset_outranks_selective_reconciliation(reconciler, monkey
 
 @pytest.mark.asyncio
 async def test_committed_handoff_does_not_swallow_shared_reset(reconciler, monkeypatch, tmp_path):
-    """A committed writer cannot consume a shared reset that already happened."""
+    """A warm committed writer cannot consume a shared reset that already happened."""
     cfg = tmp_path / "extensions_config.json"
     pool = MCPSessionPool()
     session_pool_module._pool = pool
     log = _session_log()
-    await _initialize(monkeypatch, cfg, {"A": _stdio("cmd-A1")}, log)
+    await _initialize(monkeypatch, cfg, {"A": _stdio("cmd-A1"), "B": _stdio("cmd-B1")}, log)
+    binding_b = _binding(pool, "B")
+    session_b = _entry(pool, "B")[0]
 
     _write_remote_marker(cfg, "remote-worker-reset")
-    cache_module.reset_mcp_tools_cache()
-    assert session_pool_module.get_session_pool() is not pool
-    assert cache_module._applied_mcp_revision is None
 
-    _write_config(cfg, {"A": _stdio("cmd-A2")})
+    _write_config(cfg, {"A": _stdio("cmd-A2"), "B": _stdio("cmd-B1")})
     committed = ExtensionsConfig.from_file(str(cfg))
     cache_module.finish_mcp_reconciliation(cache_module.prepare_mcp_reconciliation(committed, config_path=cfg))
-    handoff_pool = session_pool_module.get_session_pool()
-    assert handoff_pool is not pool
+    # The warm selective handoff keeps B's binding and session while it applies.
+    assert session_pool_module.get_session_pool() is pool
+    assert _binding(pool, "B") is binding_b
+    assert _entry(pool, "B")[0] is session_b
     assert cache_module._applied_mcp_revision is not None
 
     assert cache_module.refresh_mcp_cache_if_active() is True
-    assert session_pool_module.get_session_pool() is not handoff_pool
-    assert handoff_pool._retired is True
+    assert session_pool_module.get_session_pool() is not pool
+    assert pool._retired is True
+    assert cache_module._applied_mcp_revision is None
+    await _wait_until(lambda: log["exited"].get("cmd-B1") == 1)
+
+
+@pytest.mark.asyncio
+async def test_cold_committed_handoff_adopts_preexisting_reset_marker_and_preserves_personal_session(reconciler, monkeypatch, tmp_path):
+    """A cold committed handoff adopts an existing reset marker like a fresh init.
+
+    With no local deployment state, the marker generation already on disk has
+    nothing left to retire. Recording it with the applied revision keeps the next
+    lookup from spuriously taking the full-reset path and retiring the fresh pool
+    together with any personal-domain session it holds.
+    """
+    cfg = tmp_path / "extensions_config.json"
+    _write_config(cfg, {"A": _stdio("cmd-A1")})
+    monkeypatch.setenv("DEER_FLOW_EXTENSIONS_CONFIG_PATH", str(cfg))
+    marker_path = _write_remote_marker(cfg, "preexisting-reset")
+
+    pool = MCPSessionPool()
+    session_pool_module._pool = pool
+    log = _session_log()
+    _record_sessions(monkeypatch, log)
+    _install_discovery(monkeypatch)
+
+    personal_binding = pool.ensure_binding("personal_demo", "personal-fingerprint", domain="personal")
+    personal_session = await pool.get_session(
+        "personal_demo",
+        "u:t",
+        {"transport": "stdio", "command": "cmd-personal-A"},
+        binding=personal_binding,
+    )
+
+    candidate = ExtensionsConfig.from_file(str(cfg))
+    pending = cache_module.prepare_mcp_reconciliation(candidate, config_path=cfg)
+    cache_module.finish_mcp_reconciliation(pending)
+
+    assert cache_module._applied_mcp_revision is not None
+    assert cache_module._cache_reset_marker_signature == get_config_signature(marker_path)
+    assert session_pool_module.get_session_pool() is pool
+    assert pool._retired is False
+
+    # No config or marker change: the refresh must be a no-op.
+    assert cache_module.refresh_mcp_cache_if_active() is False
+    assert session_pool_module.get_session_pool() is pool
+    assert pool._retired is False
+    assert pool._bindings[("personal", "personal_demo")] is personal_binding
+    assert _entry(pool, "personal_demo", domain="personal")[0] is personal_session
+    assert log["exited"] == {}
+
+    # Lazy initialization through get_cached_mcp_tools() must also reuse the pool
+    # and leave the personal session untouched.
+    tools = await asyncio.to_thread(cache_module.get_cached_mcp_tools)
+    assert [tool.name for tool in tools] == ["A"]
+    assert session_pool_module.get_session_pool() is pool
+    assert pool._retired is False
+    assert pool._bindings[("personal", "personal_demo")] is personal_binding
+    assert _entry(pool, "personal_demo", domain="personal")[0] is personal_session
+    assert log["exited"].get("cmd-personal-A") is None
+
+
+@pytest.mark.asyncio
+async def test_cold_committed_handoff_during_preclaim_init_adopts_reset_marker_and_supersedes_initializer(reconciler, monkeypatch, tmp_path):
+    """A cold writer must adopt the reset marker even while a pre-claim init is parked.
+
+    ``initialize_mcp_tools()`` parses the config before claiming under
+    ``_init_condition``. A committed writer running in that window has no local
+    deployment state to retire, so it must adopt the pre-existing reset marker
+    and fence the parked initializer instead of leaving the marker unrecorded
+    for the next lookup to trigger a full reset.
+    """
+    cfg = tmp_path / "extensions_config.json"
+    _write_config(cfg, {"A": _stdio("cmd-A1")})
+    monkeypatch.setenv("DEER_FLOW_EXTENSIONS_CONFIG_PATH", str(cfg))
+    marker_path = _write_remote_marker(cfg, "preexisting-reset")
+
+    pool = MCPSessionPool()
+    session_pool_module._pool = pool
+    log = _session_log()
+    _record_sessions(monkeypatch, log)
+    _install_discovery(monkeypatch)
+
+    personal_binding = pool.ensure_binding("personal_demo", "personal-fingerprint", domain="personal")
+    personal_session = await pool.get_session(
+        "personal_demo",
+        "u:t",
+        {"transport": "stdio", "command": "cmd-personal-A"},
+        binding=personal_binding,
+    )
+
+    real_from_file = ExtensionsConfig.from_file
+    old_config = real_from_file(str(cfg))
+    parsed_old_config = threading.Event()
+    resume_init = threading.Event()
+
+    def _from_file(cls, config_path=None):
+        # Park the initializer after it claims _initializing_generation but
+        # before it can enter the claim critical section with the stale config.
+        if config_path is None and not parsed_old_config.is_set():
+            parsed_old_config.set()
+            if not resume_init.wait(timeout=5):
+                raise TimeoutError("pre-claim initializer was not resumed")
+            return old_config
+        return real_from_file(config_path)
+
+    monkeypatch.setattr(ExtensionsConfig, "from_file", classmethod(_from_file))
+
+    result: dict = {}
+
+    def _run_initializer():
+        try:
+            result["tools"] = asyncio.run(cache_module.initialize_mcp_tools())
+        except BaseException as exc:
+            result["error"] = exc
+
+    initializer = threading.Thread(target=_run_initializer, name="mcp-preclaim-initializer")
+    initializer.start()
+    try:
+        assert parsed_old_config.wait(timeout=5), "initializer did not reach config parsing"
+        assert cache_module._initializing_generation is not None
+        assert cache_module._applied_mcp_revision is None
+
+        _write_config(cfg, {"A": _stdio("cmd-A2")})
+        committed = real_from_file(str(cfg))
+        cache_module.finish_mcp_reconciliation(cache_module.prepare_mcp_reconciliation(committed, config_path=cfg))
+    finally:
+        resume_init.set()
+        initializer.join(timeout=5)
+    assert not initializer.is_alive()
+    assert "error" not in result, f"initializer raised: {result.get('error')!r}"
+    assert result["tools"] == []
+
+    assert cache_module._initializing_generation is None
+    assert cache_module._applied_mcp_revision is not None
+    assert _binding(pool, "A").fingerprint == _fingerprint({"A": _stdio("cmd-A2")}, "A")
+    assert cache_module._cache_reset_marker_signature == get_config_signature(marker_path)
+    assert cache_module.refresh_mcp_cache_if_active() is False
+    assert session_pool_module.get_session_pool() is pool
+    assert pool._retired is False
+    assert pool._bindings[("personal", "personal_demo")] is personal_binding
+    assert _entry(pool, "personal_demo", domain="personal")[0] is personal_session
+    assert log["exited"] == {}
+
+    tools = await asyncio.to_thread(cache_module.get_cached_mcp_tools)
+    assert [tool.name for tool in tools] == ["A"]
+    assert session_pool_module.get_session_pool() is pool
+    assert pool._retired is False
+    assert _binding(pool, "A").fingerprint == _fingerprint({"A": _stdio("cmd-A2")}, "A")
+    assert log["exited"].get("cmd-personal-A") is None
+
+    _write_remote_marker(cfg, "subsequent-peer-reset")
+    assert cache_module.refresh_mcp_cache_if_active() is True
+    assert pool._retired is True
+
+
+@pytest.mark.asyncio
+async def test_cold_committed_handoff_still_resets_on_subsequent_peer_reset_marker(reconciler, monkeypatch, tmp_path):
+    """Adopting a pre-existing marker must not swallow a newer peer reset."""
+    cfg = tmp_path / "extensions_config.json"
+    _write_config(cfg, {"A": _stdio("cmd-A1")})
+    monkeypatch.setenv("DEER_FLOW_EXTENSIONS_CONFIG_PATH", str(cfg))
+    marker_1 = _write_remote_marker(cfg, "preexisting-reset")
+
+    pool = MCPSessionPool()
+    session_pool_module._pool = pool
+    log = _session_log()
+    _record_sessions(monkeypatch, log)
+    _install_discovery(monkeypatch)
+
+    candidate = ExtensionsConfig.from_file(str(cfg))
+    pending = cache_module.prepare_mcp_reconciliation(candidate, config_path=cfg)
+    cache_module.finish_mcp_reconciliation(pending)
+    assert cache_module._cache_reset_marker_signature == get_config_signature(marker_1)
+    assert cache_module.refresh_mcp_cache_if_active() is False
+    assert session_pool_module.get_session_pool() is pool
+
+    _write_remote_marker(cfg, "subsequent-peer-reset")
+    assert cache_module.refresh_mcp_cache_if_active() is True
+    assert pool._retired is True
+    assert session_pool_module.get_session_pool() is not pool
     assert cache_module._applied_mcp_revision is None
 
 
@@ -1624,6 +1805,53 @@ async def test_stale_wrapper_cannot_open_a_session_after_reconciliation(reconcil
             binding=stale_binding,
         )
     assert log["created"]["cmd-A1"] == created_before
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("transition", ["enable", "disable", "rename", "case"])
+async def test_stdio_auth_policy_change_retires_open_sessions(reconciler, monkeypatch, tmp_path, transition):
+    from deerflow.mcp.lifecycle import _stdio_fingerprints
+    from deerflow.mcp.tools import _prepare_server_discovery
+
+    cfg = tmp_path / "extensions_config.json"
+    auth = {"env_var": "SERVICE_TOKEN", "users": {"alice": "same-secret"}}
+    previous = {"A": _stdio("cmd-A", env={"MODE": "read"}), "B": _stdio("cmd-B")}
+    if transition != "enable":
+        previous["A"]["user_auth"] = auth
+    _write_config(cfg, previous)
+    monkeypatch.setenv("DEER_FLOW_EXTENSIONS_CONFIG_PATH", str(cfg))
+    pool = session_pool_module.get_session_pool()
+    log = _session_log()
+    _record_sessions(monkeypatch, log)
+    config = ExtensionsConfig.from_file()
+    prepared = _prepare_server_discovery(config, server_names=None, personal_user_id=None, stdio_user_id="alice", session_pool=pool)
+    old_binding = prepared.bindings["A"]
+    try:
+        old_session = await pool.get_session("A", "alice:thread", prepared.connections["A"], binding=old_binding)
+        other_session = await pool.get_session("B", "alice:thread", prepared.connections["B"], binding=prepared.bindings["B"])
+        cache_module._applied_mcp_revision = cache_module._mcp_revision_from_config(config)
+        cache_module._config_path = cfg
+        cache_module._config_signature = get_config_signature(cfg)
+        candidate = json.loads(json.dumps(previous))
+        if transition == "disable":
+            candidate["A"].pop("user_auth")
+        else:
+            candidate["A"]["user_auth"] = {**auth, "env_var": {"rename": "NEW_TOKEN", "case": "service_token"}.get(transition, "SERVICE_TOKEN")}
+        _write_config(cfg, candidate)
+        assert cache_module.refresh_mcp_cache_if_active() is True
+        assert _binding(pool, "A") is not old_binding
+        assert _entry(pool, "A", "alice:thread") is None
+        assert _entry(pool, "B", "alice:thread")[0] is other_session
+        with pytest.raises(StaleMCPBindingError):
+            await pool.get_session("A", "alice:thread", prepared.connections["A"], binding=old_binding)
+        updated = ExtensionsConfig.from_file()
+        fresh = _prepare_server_discovery(updated, server_names=None, personal_user_id=None, stdio_user_id="alice", session_pool=pool)
+        assert fresh.bindings["A"].fingerprint == _stdio_fingerprints(updated)["A"]
+        assert await pool.get_session("A", "alice:thread", fresh.connections["A"], binding=fresh.bindings["A"]) is not old_session
+        assert log["created"]["cmd-A"] == 2
+        await _wait_until(lambda: log["exited"].get("cmd-A", 0) == 1)
+    finally:
+        await pool.close_all()
 
 
 # ---------------------------------------------------------------------------
@@ -2808,3 +3036,129 @@ async def test_metadata_change_reuses_b_and_keeps_a_session(reconciler, monkeypa
     assert _entry(pool, "A")[0] is session_a
     assert log["created"]["cmd-A"] == 1  # A's stdio process was not respawned
     assert session_pool_module.get_session_pool() is pool
+
+
+# ---------------------------------------------------------------------------
+# Embedded client MCP config updates converge peers selectively
+# ---------------------------------------------------------------------------
+
+
+@pytest.fixture()
+def embedded_client(monkeypatch):
+    """A ``DeerFlowClient`` on the same shared config directory as the cache."""
+    from deerflow.client import DeerFlowClient
+    from deerflow.config.database_config import DatabaseConfig
+
+    config = SimpleNamespace(database=DatabaseConfig(backend="memory"))
+    monkeypatch.setattr("deerflow.client.get_app_config", lambda: config)
+    reset_extensions_config()
+    try:
+        yield DeerFlowClient()
+    finally:
+        reset_extensions_config()
+
+
+def _stub_writer_committed_reconciliation(monkeypatch) -> list[str]:
+    """Make ``update_mcp_config`` behave like a writer in *another* process.
+
+    The only cross-process channel for an MCP config change is the committed
+    ``extensions_config.json`` (content signature + ``mcpLifecycle`` ledger):
+    the writing Gateway reconciles its own cache, and every peer reacts to the
+    file, never to the writer's local teardown. Stubbing the writer's local
+    committed-reconciliation hooks keeps this process's warm peer image alive
+    so the peer-side read path below runs exactly as a second Gateway would.
+    """
+    calls: list[str] = []
+
+    def _prepare(*_args, **_kwargs):
+        calls.append("prepare")
+        return None
+
+    monkeypatch.setattr(cache_module, "prepare_mcp_reconciliation", _prepare)
+    monkeypatch.setattr(cache_module, "finish_mcp_reconciliation", lambda _pending: calls.append("finish"))
+    return calls
+
+
+@pytest.mark.asyncio
+async def test_update_mcp_config_converges_peers_selectively(reconciler, embedded_client, monkeypatch, tmp_path):
+    """An embedded-SDK update propagates through the file and retires only A.
+
+    A change to server ``A`` must show up on a peer Gateway as a *selective*
+    transition: the unchanged deployment server ``B`` keeps its binding and
+    pooled session, and a same-named ``domain="personal"`` stdio session is
+    untouched. Publishing a shared reset marker would instead force the peer's
+    conservative full retirement and close both.
+    """
+    cfg = tmp_path / "extensions_config.json"
+    pool = MCPSessionPool()
+    session_pool_module._pool = pool
+    log = _session_log()
+
+    await _initialize(monkeypatch, cfg, {"A": _stdio("cmd-A1"), "B": _stdio("cmd-B1")}, log)
+
+    binding_b = _binding(pool, "B")
+    session_b = _entry(pool, "B")[0]
+    binding_a = _binding(pool, "A")
+    personal_binding = pool.ensure_binding("B", "personal-fingerprint", domain="personal")
+    personal_session = await pool.get_session(
+        "B",
+        "u:t",
+        {"transport": "stdio", "command": "cmd-personal"},
+        binding=personal_binding,
+    )
+    marker_path = cache_module._cache_reset_marker_path(cfg)
+    assert not marker_path.exists()
+
+    writer_calls = _stub_writer_committed_reconciliation(monkeypatch)
+    result = embedded_client.update_mcp_config({"A": _stdio("cmd-A2"), "B": _stdio("cmd-B1")})
+    assert writer_calls == ["prepare", "finish"]
+
+    assert result["mcp_servers"]["A"]["command"] == "cmd-A2"
+    assert result["mcp_servers"]["B"]["command"] == "cmd-B1"
+    committed = json.loads(cfg.read_text(encoding="utf-8"))
+    assert committed["mcpServers"]["A"]["command"] == "cmd-A2"
+    assert committed["mcpServers"]["B"]["command"] == "cmd-B1"
+    assert committed["mcpLifecycle"]["servers"]["A"]
+    # The committed file is the peer's only notification channel.
+    assert not marker_path.exists(), "update_mcp_config must not publish a shared MCP cache reset marker"
+
+    # Peer Gateway observes the committed revision on its next lookup.
+    assert cache_module.refresh_mcp_cache_if_active() is True
+
+    assert session_pool_module.get_session_pool() is pool
+    assert pool._retired is False
+    assert _binding(pool, "A").fingerprint == _fingerprint({"A": _stdio("cmd-A2"), "B": _stdio("cmd-B1")}, "A")
+    assert _binding(pool, "A") is not binding_a
+    assert _binding(pool, "B") is binding_b
+    assert _entry(pool, "B")[0] is session_b
+    assert pool._bindings[("personal", "B")] is personal_binding
+    assert _entry(pool, "B", domain="personal")[0] is personal_session
+
+    await _wait_until(lambda: log["exited"].get("cmd-A1") == 1, message="A's superseded session was never retired")
+    assert _entry(pool, "A") is None
+    assert log["cms"]["cmd-A1"][0].closed is True
+    assert log["exited"].get("cmd-B1") is None
+    assert log["exited"].get("cmd-personal") is None
+
+
+def test_update_mcp_config_does_not_publish_shared_reset(reconciler, embedded_client, monkeypatch, tmp_path):
+    """A config write relies on the file revision, never on a reset marker.
+
+    ``publish_mcp_tools_cache_reset()`` resets the whole session pool in this
+    process and forces every peer into the conservative full retirement, which
+    closes unaffected deployment servers and all personal stdio sessions. The
+    Gateway's own config-write handlers do not publish it either.
+    """
+    cfg = tmp_path / "extensions_config.json"
+    _write_config(cfg, {"A": _stdio("cmd-A1"), "B": _stdio("cmd-B1")})
+    monkeypatch.setenv("DEER_FLOW_EXTENSIONS_CONFIG_PATH", str(cfg))
+    marker_path = cache_module._cache_reset_marker_path(cfg)
+    publications: list[bool] = []
+    monkeypatch.setattr(cache_module, "publish_mcp_tools_cache_reset", lambda: publications.append(True))
+
+    result = embedded_client.update_mcp_config({"A": _stdio("cmd-A2"), "B": _stdio("cmd-B1")})
+
+    assert publications == [], "update_mcp_config must not publish the shared MCP cache reset"
+    assert not marker_path.exists()
+    assert result["mcp_servers"]["A"]["command"] == "cmd-A2"
+    assert json.loads(cfg.read_text(encoding="utf-8"))["mcpServers"]["A"]["command"] == "cmd-A2"

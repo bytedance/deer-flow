@@ -19,7 +19,7 @@ from pathlib import Path
 MAX_SKILL_NAME_LENGTH = 40
 
 SKILL_TEMPLATE = """---
-name: {skill_name}
+name: "{skill_name}"
 description: [TODO: Complete and informative explanation of what the skill does and when to use it. Include WHEN to use this skill - specific scenarios, file types, or tasks that trigger it.]
 ---
 
@@ -215,6 +215,12 @@ def init_skill(skill_name, path):
             "lowercase ASCII letters or digits separated by optional single hyphens.",
             file=sys.stderr,
         )
+        return None
+
+    # Keep the standalone initializer aligned with SkillStorage creation.
+    # The name grammar above excludes the other Windows device spellings.
+    if re.fullmatch(r"con|prn|aux|nul|com[1-9]|lpt[1-9]", skill_name):
+        print(f"❌ Error: Skill name {skill_name!r} is a reserved Windows device name.", file=sys.stderr)
         return None
 
     try:

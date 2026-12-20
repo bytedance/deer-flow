@@ -198,6 +198,124 @@ def test_mcp_server_config_type_takes_precedence_over_transport():
     assert config.type == "http"
 
 
+@pytest.mark.parametrize("field", ["type", "transport"])
+@pytest.mark.parametrize(
+    ("spelling", "canonical"),
+    [
+        ("streamable_http", "http"),
+        ("streamable-http", "http"),
+        ("streamableHttp", "http"),
+        ("HTTP", "http"),
+        (" sse ", "sse"),
+        ("SSE", "sse"),
+    ],
+)
+def test_mcp_server_config_canonicalizes_remote_transport_spellings(field: str, spelling: str, canonical: str):
+    """Spellings the Gateway and the frontend parser accept must reach a runnable transport.
+
+    ``streamable_http`` is the name many MCP server READMEs use, and the
+    frontend parser accepts it. Before canonicalization the runtime rejected it
+    as an unsupported transport, and build_servers_config silently dropped the
+    server.
+    """
+    config = McpServerConfig.model_validate({field: spelling, "url": "https://example.com/mcp", "headers": {"Authorization": "Bearer token"}})
+
+    assert config.type == canonical
+
+    params = build_server_params("remote", config)
+    assert params["transport"] == canonical
+    assert params["url"] == "https://example.com/mcp"
+    assert params["headers"] == {"Authorization": "Bearer token"}
+
+
+@pytest.mark.parametrize("blank_type", ["", "   ", "\t\n"])
+def test_mcp_server_config_blank_type_falls_back_to_transport_consistently(blank_type: str):
+    """A whitespace-only ``type`` must not shadow ``transport``.
+
+    Routing has to be the same on the first parse and after the config has been
+    dumped and read back.
+    """
+    raw = {"type": blank_type, "transport": "http", "url": "https://example.org/mcp"}
+
+    first = McpServerConfig.model_validate(raw)
+    round_tripped = McpServerConfig.model_validate(first.model_dump())
+
+    assert first.type == "http"
+    assert round_tripped.type == first.type
+    assert build_server_params("remote", first) == build_server_params("remote", round_tripped)
+
+
+@pytest.mark.parametrize(
+    ("transport_fields", "expected"),
+    [
+        # Whitespace-only fields name no transport: canonical stdio default.
+        ({"type": "   "}, "stdio"),
+        ({"transport": "   "}, "stdio"),
+        ({"type": "\t", "transport": " "}, "stdio"),
+        ({"type": None, "transport": "   "}, "stdio"),
+        ({"type": "   ", "transport": 1}, "stdio"),
+        # Recognized literals are canonicalized; ``type`` wins unless blank.
+        ({"type": " STDIO "}, "stdio"),
+        ({"type": "sse", "transport": "http"}, "sse"),
+        ({"type": "   ", "transport": "Streamable-HTTP"}, "http"),
+        ({"type": "", "transport": " SSE "}, "sse"),
+        # Anything else keeps its exact spelling.
+        ({"type": "$EXAMPLE_MCP_TRANSPORT", "transport": "http"}, "$EXAMPLE_MCP_TRANSPORT"),
+        ({"type": "", "transport": "$EXAMPLE_MCP_TRANSPORT"}, "$EXAMPLE_MCP_TRANSPORT"),
+        ({"type": " WebSocket "}, " WebSocket "),
+    ],
+)
+def test_mcp_server_config_resolves_transport_and_survives_round_trip(transport_fields: dict, expected: str):
+    first = McpServerConfig.model_validate({**transport_fields, "command": "npx", "url": "https://example.com/mcp"})
+    round_tripped = McpServerConfig.model_validate(first.model_dump())
+
+    assert first.type == expected
+    assert round_tripped.type == expected
+
+
+@pytest.mark.parametrize("transport_fields", [{"type": "   "}, {"transport": "   "}])
+def test_mcp_server_config_whitespace_default_selects_stdio_user_credential_mode(transport_fields: dict):
+    """The whitespace default must behave like an explicit ``stdio`` server.
+
+    ``uses_user_scoped_stdio_auth`` decides whether discovery injects the
+    per-user credential, so it has to agree with the connection that is built.
+    """
+    server = {"command": "npx", "user_auth": {"env_var": "API_TOKEN", "users": {"u1": "secret"}}}
+
+    explicit = McpServerConfig.model_validate({**server, "type": "stdio"})
+    defaulted = McpServerConfig.model_validate({**server, **transport_fields})
+
+    assert explicit.uses_user_scoped_stdio_auth is True
+    assert defaulted.uses_user_scoped_stdio_auth is True
+    assert defaulted.type == explicit.type
+    assert build_server_params("local", defaulted) == build_server_params("local", explicit)
+
+
+@pytest.mark.parametrize("field", ["type", "transport"])
+@pytest.mark.parametrize("value", ["$EXAMPLE_MCP_TRANSPORT", " $Example_Mcp_Transport ", "WebSocket"])
+def test_mcp_server_config_preserves_unrecognized_transport_values(field: str, value: str):
+    """Only recognized transport literals are rewritten.
+
+    An unresolved ``$ENV_VAR`` placeholder has to keep its exact spelling so it
+    still resolves after the Gateway writes the config back.
+    """
+    config = McpServerConfig.model_validate({field: value, "url": "https://example.com/mcp"})
+
+    assert config.type == value
+
+
+def test_build_servers_config_keeps_streamable_http_server():
+    extensions = ExtensionsConfig(
+        mcp_servers={
+            "remote": McpServerConfig.model_validate({"type": "streamable_http", "url": "https://example.com/mcp"}),
+        }
+    )
+
+    result = build_servers_config(extensions)
+
+    assert result["remote"]["transport"] == "http"
+
+
 def test_build_servers_config_returns_empty_when_no_enabled_servers():
     extensions = ExtensionsConfig(
         mcp_servers={

@@ -528,7 +528,7 @@ class TestModeGating:
         monkeypatch.setattr("deerflow.tools.get_available_tools", lambda **kwargs: [_NamedTool("memory_search"), _NamedTool("bash")])
 
         app_config = SimpleNamespace(
-            get_model_config=lambda name: SimpleNamespace(supports_thinking=False, supports_vision=False),
+            get_model_config=lambda name: SimpleNamespace(supports_thinking=False, supports_vision=False, fallbacks=[]),
             memory=MemoryConfig(enabled=True, mode="tool"),
             skills=SimpleNamespace(deferred_discovery=False, container_path="/tmp/skills"),
             tool_search=SimpleNamespace(enabled=False, auto_promote_top_k=0),
@@ -564,7 +564,7 @@ class TestModeGating:
         monkeypatch.setattr("deerflow.tools.get_available_tools", lambda **kwargs: [_NamedTool("bash"), _NamedTool("bash")])
 
         app_config = SimpleNamespace(
-            get_model_config=lambda name: SimpleNamespace(supports_thinking=False, supports_vision=False),
+            get_model_config=lambda name: SimpleNamespace(supports_thinking=False, supports_vision=False, fallbacks=[]),
             memory=MemoryConfig(enabled=True, mode="tool"),
             skills=SimpleNamespace(deferred_discovery=False, container_path="/tmp/skills"),
             tool_search=SimpleNamespace(enabled=False, auto_promote_top_k=0),

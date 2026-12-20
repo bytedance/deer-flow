@@ -12,7 +12,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 from deerflow.sandbox.local.local_sandbox import LocalSandbox, PathMapping
-from deerflow.sandbox.tools import read_file_tool
+from deerflow.sandbox.tools import read_file_tool, str_replace_tool
 
 
 def _local_runtime(tmp_path: Path) -> SimpleNamespace:
@@ -47,6 +47,31 @@ def test_read_file_tool_binary_file_returns_actionable_hint(tmp_path, monkeypatc
     assert "binary" in result.lower(), result
     # The model must be steered to bash + pandas/openpyxl, not another read_file.
     assert "bash" in result.lower(), result
+
+
+def test_str_replace_tool_binary_file_returns_actionable_hint_without_writing(tmp_path, monkeypatch) -> None:
+    # str_replace reads the current file before writing. Drive the real local
+    # sandbox over a real non-UTF-8 file: the edit must fail with the same
+    # binary hint as read_file, and the original bytes must stay untouched
+    # (a write would persist U+FFFD).
+    runtime = _local_runtime(tmp_path)
+    target = tmp_path / "workspace" / "gbk.csv"
+    original = "省份,城市\n".encode("gbk")
+    target.write_bytes(original)
+    monkeypatch.setattr("deerflow.sandbox.tools.ensure_sandbox_initialized", lambda runtime: LocalSandbox("t1"))
+    monkeypatch.setattr("deerflow.sandbox.tools.ensure_thread_directories_exist", lambda runtime: None)
+
+    result = str_replace_tool.func(
+        runtime=runtime,
+        description="edit binary",
+        path="/mnt/user-data/workspace/gbk.csv",
+        old_str=",",
+        new_str=";",
+    )
+
+    assert "binary" in result.lower(), result
+    assert "bash" in result.lower(), result
+    assert target.read_bytes() == original
 
 
 def test_read_file_tool_text_file_unaffected(tmp_path, monkeypatch) -> None:

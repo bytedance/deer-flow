@@ -2,6 +2,15 @@ import { fetch } from "@/core/api/fetcher";
 
 export const MAX_BINARY_PREVIEW_BYTES = 25 * 1024 * 1024;
 
+export function previewDataUrl(buffer: ArrayBuffer, mediaType: string) {
+  const bytes = new Uint8Array(buffer);
+  let binary = "";
+  for (let start = 0; start < bytes.length; start += 0x8000) {
+    binary += String.fromCharCode(...bytes.subarray(start, start + 0x8000));
+  }
+  return `data:${mediaType};base64,${btoa(binary)}`;
+}
+
 /** Bounded even when Content-Length is absent or misleading. */
 export async function readPreviewFile(
   url: string,

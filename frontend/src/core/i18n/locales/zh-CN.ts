@@ -76,7 +76,7 @@ export const zhCN: Translations = {
     models: "模型用量分布",
     noUsage: "此周期内暂无用量记录。",
     unknown: "未知",
-    timezoneNote: "每日统计使用浏览器当前的 UTC 时区偏移。",
+    timezoneNote: "每日统计按浏览器所在时区的本地日期计算。",
     date: "日期",
     model: "模型",
     noModels: "此周期内暂无模型用量记录。",
@@ -87,6 +87,7 @@ export const zhCN: Translations = {
     allStatuses: "全部状态",
     pending: "排队中",
     running: "运行中",
+    waitingForInput: "等待输入",
     success: "已完成",
     error: "失败",
     timeout: "超时",
@@ -133,7 +134,7 @@ export const zhCN: Translations = {
       "界面和浏览器功能在手动刷新后更新；安装、启停和配置由部署管理员通过配置文件或 CLI 管理。",
     moduleUnavailable: "当前页面加载失败",
     noResults: "没有匹配的扩展。",
-    catalogEntry: "扩展目录",
+    catalogEntry: "可选扩展",
     catalogHint:
       "此条目来自仓库扩展目录；实际安装和启用状态请由部署管理员确认。",
     installationGuide: "查看安装说明",
@@ -153,17 +154,48 @@ export const zhCN: Translations = {
         "此扩展没有独立工作页面。请查看使用说明，了解它在对话或任务中的使用方式。",
       guideHint: "通过使用说明，了解此扩展提供的功能和使用方式。",
       technicalDetails: "技术信息",
+      category: "所属分类",
       package: "安装包",
       namespace: "扩展标识",
       refresh: "刷新扩展",
       refreshHint: "管理员更新扩展后，刷新页面以获取最新状态。",
     },
+    directory: {
+      allCategories: "全部分类",
+      installed: "已安装",
+      installedTitle: "当前环境已安装",
+      installedHint:
+        "由部署管理员安装配置，包含已启用、已停用和异常状态的扩展。",
+      installedEmpty:
+        "当前部署暂未安装任何扩展插件。可浏览下方目录了解可用扩展，或联系管理员按需配置。",
+      installedFilteredEmpty: "当前筛选条件下没有已安装的扩展。",
+      catalogTitle: "可选扩展目录",
+      catalogHint: "按使用场景整理的仓库扩展，可联系部署管理员按需安装启用。",
+      examplesTitle: "开发与演示示例",
+      examplesHint: "面向开发者的接口参考与虚构数据演示，不连接真实业务数据。",
+      openAction: "打开",
+      categories: {
+        orchestration: "协作与编排",
+        knowledge: "知识与检索",
+        workspace: "工作区与内容",
+        governance: "运行与治理",
+        examples: "开发示例",
+        other: "其他扩展",
+      },
+      hints: {
+        orchestration: "多 Agent 协同与可控流程编排",
+        knowledge: "连接外部知识库、管理知识空间与文档入库",
+        workspace: "文件预览、会话搜索、书签与文本写作/分类",
+        governance: "运行复盘、上下文裁剪、内容风控与技能治理",
+        other: "未声明分类的扩展",
+      },
+    },
     catalog: {
       officePreview: bundledCopy("deerflow-extension-office-preview", "zh-CN"),
-      workspaceSearch: {
-        title: "会话全文搜索",
-        description: "检索历史消息正文，并跳转到命中的对话轮次。",
-      },
+      workspaceSearch: bundledCopy(
+        "deerflow-extension-workspace-search",
+        "zh-CN",
+      ),
       agentTeams: bundledCopy("deerflow-extension-agent-teams", "zh-CN"),
       bookmarks: bundledCopy("deerflow-extension-bookmarks", "zh-CN"),
       context: bundledCopy("deerflow-extension-jev-context", "zh-CN"),
@@ -365,6 +397,93 @@ export const zhCN: Translations = {
       "实时浏览器连接失败或已关闭。请检查网络连接和访问权限，然后关闭并重新开启 Live 以重试。",
   },
 
+  computerUse: {
+    panel: {
+      title: "桌面",
+      controller: {
+        idle: "空闲",
+        agent: "Agent 正在操作",
+        you: "你正在控制",
+        human: "有人正在控制",
+        unknown: "状态未知",
+      },
+      leaseRemaining: (time: string) => `租约剩余 ${time}`,
+      takeOver: "接管",
+      takingOver: "正在接管…",
+      release: "交还控制",
+      endSession: "结束会话",
+      ending: "正在结束…",
+      sessionEndedToast: "桌面会话已结束",
+      endFailed: "无法结束桌面会话，请重试。",
+      expand: "显示实时桌面",
+      collapse: "隐藏实时桌面",
+      connecting: "正在连接桌面…",
+      waitingForFrame: "正在等待第一帧画面…",
+      reconnect: "重新连接",
+      retrying: "正在重试…",
+      handshakeTimeout:
+        "实时桌面连接超时。请检查网络或代理设置，然后重新连接。",
+      connectionFailed:
+        "实时桌面连接失败或已关闭。同一时间只能有一个查看者观看桌面；请关闭其他正在显示它的标签页，然后重新连接。",
+      sessionEnded: "桌面会话已结束。",
+      unavailableTitle: "实时画面不可用",
+      unavailableLocal:
+        "此桌面运行在 DeerFlow 主机上。请直接在那台机器上观看和接管。",
+      unavailableStream: "此会话未启用实时桌面流。Agent 仍可以使用桌面。",
+      viewOnly: "此桌面仅供观看，不支持接管。",
+      takeOverHint: "接管后即可用你的鼠标和键盘操作桌面。",
+      controlHint:
+        "你的鼠标和键盘输入会发送到桌面。按 Shift+Esc 可将焦点移出，完成后请交还控制。",
+      stageLabel: "远程桌面",
+      frameAlt: "实时桌面",
+      pasteTooLong: (max: number) =>
+        `每次最多粘贴 ${max.toLocaleString()} 个字符。`,
+      dismiss: "关闭",
+      rejected: {
+        CONTROLLER_BUSY: "桌面正忙，Agent 可能正在操作，请稍后重试。",
+        NOT_CONTROLLER: "你已不再控制桌面。",
+        NO_FRAME: "请等第一帧画面出现后再使用鼠标。",
+        INVALID: "该输入无法发送到桌面。",
+        BACKEND_ERROR: "桌面未能接受该输入。",
+        UNSUPPORTED: "此桌面不支持接管或输入。",
+      },
+    },
+    takeover: {
+      title: "请求接管桌面",
+      instructions: "请接管桌面完成该步骤，交还控制后选择“完成”。",
+      instructionsUnavailable:
+        "此桌面没有实时画面。请直接在 DeerFlow 主机上完成该步骤，然后选择“完成”。",
+      instructionsStreamDisabled:
+        "此桌面未启用实时桌面流，无法在浏览器中接管。请选择“取消”，或请管理员启用桌面流。",
+      sessionInactive: "桌面会话已不再活跃。请选择“完成”或“取消”告知 Agent。",
+      youHaveControl: "你正在控制桌面。",
+      releaseFailed: "无法确认桌面控制权已释放，请检查桌面后重试。",
+      takeOver: "接管",
+      release: "交还控制",
+      done: "完成",
+      cancel: "取消",
+      answeredDone: "已标记为完成",
+      answeredCancel: "已取消",
+    },
+    tools: {
+      setupStatus: "检查桌面配置",
+      sessionStart: "启动桌面会话",
+      install: "安装桌面驱动",
+      observe: "查看桌面",
+      click: "在桌面上点击",
+      type: "在桌面上输入文字",
+      typeSecret: "在桌面上输入已保存的密钥",
+      key: (key: string) => `在桌面上按下 ${key}`,
+      keyGeneric: "在桌面上按键",
+      scroll: "在桌面上滚动",
+      drag: "在桌面上拖动",
+      requestTakeover: "请你接管桌面",
+      sessionClose: "结束桌面会话",
+      generic: "使用桌面",
+      showLiveDesktop: "显示实时桌面",
+    },
+  },
+
   skillUsage: {
     used: "使用的技能",
     title: "技能",
@@ -551,9 +670,18 @@ export const zhCN: Translations = {
   // Input Box
   inputBox: {
     mentionPicker: "添加引用",
-    mentionSearch: "搜索技能、项目文件、对话和插件",
+    mentionSearch: "搜索技能、后台智能体、项目文件、对话和插件",
     mentionSkills: "技能",
     mentionFiles: "项目文件",
+    mentionWorkers: "后台智能体",
+    mentionWorkersLimit: "最多选择 8 个后台智能体引用。",
+    referencedWorkers: "引用的后台智能体",
+    reselectEditedWorkers: "请重新选择剩余提及对应的后台智能体。",
+    removeEditedWorker: (name) => `移除对 ${name} 的引用`,
+    addEditedWorker: (name) => `引用 ${name}`,
+    addEditedWorkerAt: (name, occurrence) =>
+      `在第 ${occurrence} 处提及中引用 ${name}`,
+    keepWorkerMentionsAsText: "将未分配的提及保留为文本",
     mentionExtensions: "插件",
     mentionExtensionsLimit: "最多选择 16 个插件引用。",
     mentionConversations: "对话",
@@ -588,6 +716,7 @@ export const zhCN: Translations = {
     inputPolishing: "正在优化输入...",
     inputPolishNoChanges: "当前输入已经足够清晰。",
     inputPolishFailed: "优化输入失败。",
+    inputPolishReferenceMismatch: "优化后的文本无法匹配已选引用。",
     inputPolishUndo: "撤销优化",
     inputPolishCancel: "取消优化",
     voiceInputStartLabel: "语音输入",
@@ -755,14 +884,15 @@ export const zhCN: Translations = {
       },
     ],
     pleaseWaitStreaming: "请等待当前响应完成。",
+    send: "发送",
     runInputMode: "运行中发送方式",
     queueMode: "排队执行",
     steerMode: "调整当前任务",
     queueModeHelp: "当前任务结束后再执行",
     steerModeHelp: "在下一处可处理的位置调整当前任务",
     runInputSend: "发送补充消息",
-    runInputTextOnly:
-      "运行中请发送纯文字，附件和斜杠命令请等当前任务结束后发送。",
+    runInputTextOnly: "调整当前任务时请发送纯文字。发送附件请选择排队执行。",
+    runInputUnsupported: "请等当前任务结束后再发送引用和斜杠命令。",
     runInputUnavailable:
       "尚未确认消息是否送达，请检查任务状态后重试，输入内容已保留。",
     stopRun: "停止当前任务",
@@ -787,7 +917,32 @@ export const zhCN: Translations = {
     demoChats: "演示对话",
     agents: "智能体",
     scheduledTasks: "定时任务",
-    agentsDisabledTooltip: "功能未启用",
+    featureDisabledTooltip: "功能未启用",
+    more: "更多",
+    customize: "自定义菜单栏",
+    customizeDescription:
+      "拖动条目调整顺序，或在一级菜单与「更多」之间移动条目。",
+    menuGroup: "一级菜单",
+    moreGroup: "更多",
+    dragToReorder: (name) => `调整 ${name} 的顺序`,
+    moveToMore: (name) => `将 ${name} 移到更多`,
+    moveToMenu: (name) => `将 ${name} 移到一级菜单`,
+    pinnedHint: "新对话固定在一级菜单顶部，无法移动。",
+    emptyMoreGroup: "拖动条目到这里，将其收进「更多」。",
+    dragInstructions:
+      "按空格键拿起条目，用方向键移动，再按空格键放下，或按 Esc 键取消。",
+    dragRoleDescription: "可排序条目",
+    dragAnnounceStart: (name) => `已拿起「${name}」。`,
+    dragAnnounceOver: (name, target) =>
+      target
+        ? `已将「${name}」移到「${target}」上。`
+        : `已将「${name}」移出菜单分组。`,
+    dragAnnounceEnd: (name, group) =>
+      group
+        ? `已将「${name}」放入「${group}」分组。`
+        : `已在菜单分组外松开「${name}」，顺序未改变。`,
+    dragAnnounceEndInPlace: (name) => `已将「${name}」放回原位。`,
+    dragAnnounceCancel: (name) => `已取消拖动「${name}」。`,
   },
 
   // 自定义智能体聊天中的知识库范围
@@ -822,6 +977,40 @@ export const zhCN: Translations = {
         documents > 0
           ? `知识库：${datasets}库 · ${documents}文件`
           : `知识库：${datasets}库`,
+    },
+  },
+  coordinationTasks: {
+    referenceInChat: "引用到主对话",
+    referenceWorker: (title: string) => `在主对话中引用 ${title}`,
+    relations: "会话关系",
+    previous: "之前的智能体",
+    waiting: "等待回复",
+    view: "查看",
+    cancel: "取消任务",
+    expand: "打开完整对话",
+    back: "返回父对话",
+    switchWorker: "切换智能体",
+    artifacts: "产物",
+    needsApproval: "请先完成上方的工具审批。",
+    authorizationRequired: "授权已过期",
+    authorizationExpired: "此智能体的授权已过期。",
+    renewAuthorization: "重新授权",
+    followUp: "给智能体发消息",
+    replyToWorker: "回复智能体",
+    replyPlaceholder: "输入你的回复…",
+    continueWorker: "继续此智能体",
+    sendingReopensWorker: "发送消息将重新打开此智能体",
+    textOnly: "智能体仅接收文本。请移除附件和引用后再发送。",
+    loadFailed: "无法加载此智能体。",
+    actionFailed: "无法更新任务。",
+    retry: "重试",
+    status: {
+      queued: "排队中",
+      running: "运行中",
+      succeeded: "已完成",
+      failed: "失败",
+      cancelling: "正在取消",
+      cancelled: "已取消",
     },
   },
   // Sidebar projects section
@@ -863,6 +1052,13 @@ export const zhCN: Translations = {
     instructionsTooLong: (max) => `指令超过 ${max} 字节上限，请精简后再保存。`,
     instructionsSaved: "已保存",
     instructionsSaveFailed: "保存指令失败",
+    instructionsConflict:
+      "开始编辑后，项目指令已有更新。请查看下方已保存的版本，将需要保留的改动合并进草稿。",
+    instructionsReloadRequired:
+      "开始编辑后，项目指令已有更新。请重新加载已保存的版本后继续。",
+    instructionsReload: "重新加载已保存的指令",
+    instructionsEmpty: "已保存的指令为空。",
+    instructionsReviewed: "我已核对已保存的指令",
     documentsShelf: "文件架",
     documentsShelfHint: "拖放文件到此处即可加入文件架",
     uploadDocuments: "上传",
@@ -907,6 +1103,33 @@ export const zhCN: Translations = {
     memorySaveFirst: "请先保存上方的指令修改，再转入记忆。",
     memoryLoadFailed: "无法加载项目记忆。",
     memoryActionFailed: "项目记忆更新失败，请刷新后重试。",
+    ruleTracking: {
+      track: "跟踪为规则",
+      tracked: "已跟踪此规则",
+      history: "已跟踪的规则",
+      pending: "待审核的变更",
+      pendingHint: "确认变更之前，现有规则继续生效。",
+      current: "当前规则",
+      quote: "对话原文",
+      effectiveDate: "生效日期",
+      retirementDate: "撤回日期",
+      replacement: "替换文本",
+      replacementHint:
+        "若要替换规则，请使用上方引用中的原文片段，最多 300 个字符。",
+      replace: "替换规则",
+      withdraw: "仅撤回",
+      ignore: "忽略建议",
+      more: "加载更多规则和变更",
+      unavailable: "源文本已不可用。",
+      active: "生效中",
+      superseded: "已替换",
+      withdrawn: "已撤回",
+      delete: "删除已跟踪的规则",
+      deleteLabel: (content) =>
+        content ? `删除已跟踪的规则：${content}` : "删除源文本不可用的规则",
+      deleteTitle: "要删除这条已跟踪的规则吗？",
+      deleteDescription: "此版本将从项目记忆和历史记录中删除，无法撤销。",
+    },
   },
 
   trash: {
@@ -1618,6 +1841,7 @@ export const zhCN: Translations = {
     branchCreated: "已创建分叉对话",
     branchFailed: "创建分叉对话失败。",
     streamReplayGap: "部分实时更新已过期，已从持久化状态恢复对话。",
+    sandboxBusy: "沙箱暂时不可用，请稍后重试。",
     streamServerError: (status) =>
       `服务暂时不可用（HTTP ${status}），请稍后重试。`,
     outlineLabel: "对话章节",
@@ -1626,6 +1850,14 @@ export const zhCN: Translations = {
 
   // Chats
   chats: {
+    runStatus: {
+      scheduled: "已设置定时任务",
+      queued: "排队中",
+      running: "运行中",
+      waiting: "等你回复",
+      completed: "已完成",
+      failed: "执行失败",
+    },
     deleteChat: "删除对话",
     deleteConfirm: (title) =>
       `确定删除“${title}”吗？这将删除对话及其文件，此操作不可撤销。`,
@@ -1715,7 +1947,19 @@ export const zhCN: Translations = {
     connect: "连接",
     modify: "修改",
     reconnect: "重新连接",
-    disconnect: "断开连接",
+    addConnection: "添加连接",
+    reconnectForNotifications: "重新绑定以接收通知",
+    unlinkMyAccount: "解绑我的账号",
+    accountUnlinked: "账号已解绑",
+    channelAdministration: "渠道管理",
+    disableChannel: "停用整个渠道",
+    disableTitle: (name: string) => `停用“${name}”渠道？`,
+    disableDescription: (name: string) =>
+      `这将停止“${name}”机器人，移除其运行配置，并解绑此服务器上连接到该机器人的所有账号。`,
+    adminSetupRequired: "请联系管理员配置此渠道。",
+    providerListUnavailable: "无法加载渠道列表。",
+    connectionListUnavailable: "无法加载已绑定的账号。",
+    runtimeSaved: "渠道设置已保存",
     connected: "已连接",
     notConnected: "未连接",
     pending: "待完成",
@@ -1798,6 +2042,7 @@ export const zhCN: Translations = {
         /^[A-Za-z0-9]/.test(provider)
           ? `正在等待 ${provider} 中的绑定消息…`
           : `正在等待${provider}中的绑定消息…`,
+      checkConnections: "发送命令后，可在设置中查看已绑定的账号。",
       connected: (provider: string) =>
         /^[A-Za-z0-9]/.test(provider)
           ? `${provider} 已连接`
@@ -1825,7 +2070,6 @@ export const zhCN: Translations = {
       wechat: "通过 DeerFlow Bot 接收微信 iLink 消息。",
       wecom: "通过 DeerFlow AI Bot 接收企业微信消息。",
     },
-    connectedAs: (name: string) => `已连接为 ${name}。`,
     scheduledUpdates: {
       supported: "定时任务通知：已支持，可在通知设置中管理",
       supportedAfterConnect: "定时任务通知：已支持，连接后可管理通知",
@@ -2019,6 +2263,34 @@ export const zhCN: Translations = {
     label: "上下文",
     title: "上下文窗口",
     badgeAriaLabel: (percentage: string) => `上下文窗口已使用 ${percentage}%`,
+    breakdownTitle: "上下文构成",
+    ringAriaLabel: (percentage: string) =>
+      `上下文构成，已占用窗口 ${percentage}%`,
+    ringAriaLabelNoWindow: (tokens: string) =>
+      `上下文构成，已使用 ${tokens} tokens`,
+    ringAriaLabelEmpty: "上下文构成，暂无数据",
+    usedOfWindow: (used: string, total: string) => `已使用 ${used} / ${total}`,
+    usedOnly: (used: string) => `已使用 ${used} tokens`,
+    remaining: (remaining: string) => `剩余 ${remaining}`,
+    shareOfWindow: "占上下文窗口",
+    shareOfUsed: "占已使用",
+    empty: "暂无统计数据；发送一条消息后生成。",
+    categories: {
+      systemPrompt: "系统提示词",
+      tools: "工具",
+      skills: "技能",
+      memoryContext: "记忆与上下文",
+      conversation: "会话内容",
+    },
+    subcategories: {
+      builtinTools: "内置",
+      mcpTools: "MCP",
+      memory: "记忆",
+      taskState: "任务状态",
+      otherInjection: "系统附加信息",
+      conversationMessages: "对话消息",
+      toolResults: "工具结果",
+    },
   },
 
   // Shortcuts

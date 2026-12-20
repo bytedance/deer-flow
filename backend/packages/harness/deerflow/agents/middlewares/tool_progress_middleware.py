@@ -62,6 +62,7 @@ from langchain.agents import AgentState
 from langchain.agents.middleware import AgentMiddleware
 from langchain.agents.middleware.types import ModelCallResult, ModelRequest, ModelResponse
 from langchain_core.messages import HumanMessage, ToolMessage
+from langgraph.config import get_config
 from langgraph.prebuilt.tool_node import ToolCallRequest
 from langgraph.runtime import Runtime
 from langgraph.types import Command
@@ -81,6 +82,7 @@ from deerflow.agents.middlewares.tool_result_meta import (
     ToolResultMeta,
 )
 from deerflow.runtime.events.catalog import MIDDLEWARE_TOOL_PROGRESS_TAG
+from deerflow.utils.messages import PROGRESS_HINT_MESSAGE_NAME
 
 if TYPE_CHECKING:
     from deerflow.config.tool_progress_config import ToolProgressConfig
@@ -214,6 +216,7 @@ def _format_hint(meta: ToolResultMeta) -> str:
     action_map = {
         "rewrite_query": "Try rephrasing your search query with different keywords or approach.",
         "try_alternative": "Consider using a different tool or strategy.",
+        "retry_later": "Wait before retrying. If the failure persists, tell the user to try again later.",
         "summarize": "Consider summarizing your current findings and moving forward.",
         "stop": "Do not retry this operation — it is not recoverable.",
         # Near-duplicate success results: recommended_next_action is "continue" by default,
@@ -225,6 +228,7 @@ def _format_hint(meta: ToolResultMeta) -> str:
         "not_found": "[PROGRESS HINT] The resource was not found repeatedly.",
         "rate_limited": "[PROGRESS HINT] The tool is being rate-limited.",
         "transient": "[PROGRESS HINT] The tool encountered repeated transient failures.",
+        "capacity": "[PROGRESS HINT] Sandbox capacity is temporarily unavailable.",
         "partial_success": "[PROGRESS HINT] The tool has returned incomplete results multiple times.",
         # Jaccard near-duplicate success: the tool is returning the same content repeatedly.
         "success": "[PROGRESS HINT] The tool is returning duplicate results.",
@@ -274,7 +278,7 @@ class ToolProgressMiddleware(AgentMiddleware[AgentState]):
         self._inject_assessment = inject_assessment
         self._jaccard_threshold = jaccard_threshold
         self._min_words = min_words
-        self._exempt_tools: set[str] = exempt_tools if exempt_tools is not None else {"ask_clarification", "write_todos", "present_files", "task"}
+        self._exempt_tools: set[str] = exempt_tools if exempt_tools is not None else {"ask_clarification", "write_todos", "present_files", "task", "computer_observe"}
         self._max_tracked_threads = max_tracked_threads
 
         # threading.Lock (not asyncio.Lock) also protects embedded callers that use the
@@ -308,6 +312,12 @@ class ToolProgressMiddleware(AgentMiddleware[AgentState]):
     @staticmethod
     def _thread_id(runtime: Runtime) -> str:
         tid = runtime.context.get("thread_id") if runtime.context else None
+        if not tid:
+            try:
+                config = get_config()
+            except RuntimeError:
+                config = {}
+            tid = config.get("configurable", {}).get("thread_id")
         return str(tid) if tid else "default"
 
     @staticmethod
@@ -758,7 +768,7 @@ class ToolProgressMiddleware(AgentMiddleware[AgentState]):
         )
         new_messages = [
             *request.messages,
-            HumanMessage(content="\n\n".join(deduped), name="progress_hint"),
+            HumanMessage(content="\n\n".join(deduped), name=PROGRESS_HINT_MESSAGE_NAME),
         ]
         return request.override(messages=new_messages)
 

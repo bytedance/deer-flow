@@ -25,7 +25,7 @@ from app.gateway.authz import resolve_route_permissions
 from app.gateway.deps import get_config, get_local_provider, get_scheduled_task_repo, get_scheduled_task_run_repo, get_scheduled_task_service, get_thread_store
 from app.gateway.internal_auth import INTERNAL_SYSTEM_ROLE
 from app.gateway.scheduled_task_errors import active_occurrence_error, repository_error, scheduler_error, tool_error_payload
-from app.gateway.scheduled_task_validation import prepare_resume_updates, validate_scheduled_task_create, validate_scheduled_task_update
+from app.gateway.scheduled_task_validation import expected_schedule_for_update, prepare_resume_updates, validate_scheduled_task_create, validate_scheduled_task_update
 from deerflow.agents.interaction_policy import RunInteractionMode, RunInteractionPolicy
 from deerflow.persistence.scheduled_tasks import ActiveScheduledTaskMutationConflict
 from deerflow.scheduler import host_notes
@@ -212,7 +212,7 @@ async def _owner(owner_id: str, token_version: int, *, auth_disabled_owner: bool
         user = get_auth_disabled_user() if is_auth_disabled() and owner_id == AUTH_DISABLED_USER_ID else None
     else:
         user = await get_local_provider().get_user(owner_id)
-    if user is None or str(user.id) != owner_id or getattr(user, "token_version", 0) != token_version or getattr(user, "needs_setup", False) or getattr(user, "system_role", None) == INTERNAL_SYSTEM_ROLE:
+    if user is None or str(user.id) != owner_id or getattr(user, "disabled", False) or getattr(user, "token_version", 0) != token_version or getattr(user, "needs_setup", False) or getattr(user, "system_role", None) == INTERNAL_SYSTEM_ROLE:
         return None
     return user
 
@@ -406,7 +406,13 @@ class _SchedulerCapability:
             )
         except HTTPException as exc:
             raise _with_now_local(exc, timezone) from None
-        updated = await self._task_repo.update(task["id"], user_id=self._owner_id, updates=updates, require_mutable=True)
+        updated = await self._task_repo.update(
+            task["id"],
+            user_id=self._owner_id,
+            updates=updates,
+            require_mutable=True,
+            expected_schedule=expected_schedule_for_update(task, updates),
+        )
         if updated is None:
             raise scheduler_error(404, "task_not_found", "Scheduled task not found")
         source = "explicit" if explicit is not None else "saved"
@@ -436,7 +442,7 @@ class _SchedulerCapability:
             updates = await asyncio.to_thread(prepare_resume_updates, task, renewal, used=used, now=datetime.now(UTC))
         except HTTPException as exc:
             raise _with_now_local(exc, task.get("timezone")) from None
-        updated = await self._task_repo.update(task["id"], user_id=self._owner_id, updates=updates, require_mutable=True)
+        updated = await self._task_repo.update(task["id"], user_id=self._owner_id, updates=updates, require_mutable=True, expected_schedule=task)
         if updated is None:
             raise scheduler_error(404, "task_not_found", "Scheduled task not found")
         return self._result("resume", task=await self._view(updated))
