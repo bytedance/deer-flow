@@ -219,13 +219,21 @@ def is_blocked_env_value(value: str, *, name: str = "") -> bool:
     """
     if "@" not in value:
         return False
-    value = _fold_separators(value)
-    if any(_carries_password(url) for url in _authorities(value)):
+    folded = _fold_separators(value)
+    if any(_carries_password(url) for url in _authorities(folded)):
         return True
     upper = name.upper()
     if not upper.endswith("_PROXY") or upper == "NO_PROXY":
         return False
-    stripped = value.strip()
+    # Read the proxy value both as written and folded. Folding turns
+    # ``http:TOKEN@proxy`` into ``http://TOKEN@proxy``, a bare username, while
+    # clients that do not repair the separator read the unfolded text with
+    # ``TOKEN`` as the password. Each reading only ever adds a block.
+    return any(_proxy_carries_password(v.strip()) for v in (value, folded))
+
+
+def _proxy_carries_password(stripped: str) -> bool:
+    """True when a proxy client reading ``stripped`` would find a password."""
     if not _SCHEME_PREFIX_RE.match(stripped) and _carries_password("http://" + stripped):
         return True
     return ":" in unquote(_stdlib_proxy_userinfo(stripped))

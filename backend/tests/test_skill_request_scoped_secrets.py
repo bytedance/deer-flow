@@ -1827,3 +1827,45 @@ class TestEndToEndRealSubprocess:
         # 6. Per-call scope: a later command without injection cannot see the token.
         leaked = sandbox.execute_command("echo [$ERP_TOKEN]")
         assert _SECRET not in leaked
+
+
+# --- PR #9480 review comment 4992925365 -------------------------------------
+# A username-only token behind a mangled proxy separator is the password for
+# clients that do not repair the separator; folding alone made it a bare username.
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        "http:TOKEN@proxy.example:3128",
+        "https:TOKEN@proxy.example:3128",
+        "http:%2f%2fTOKEN@proxy.example:3128",
+        "http:\\TOKEN@proxy.example:3128",
+    ],
+)
+@pytest.mark.parametrize("name", ["HTTPS_PROXY", "http_proxy", "ALL_PROXY"])
+def test_proxy_token_behind_unrepaired_separator_is_blocked(value, name):
+    from deerflow.sandbox.env_policy import is_blocked_env_value
+
+    assert is_blocked_env_value(value, name=name) is True
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        "http:/user@proxy.example:3128",
+        "https://user@proxy.example:3128",
+        "user@proxy.example:3128",
+    ],
+)
+def test_proxy_bare_username_still_passes(value):
+    from deerflow.sandbox.env_policy import is_blocked_env_value
+
+    assert is_blocked_env_value(value, name="HTTPS_PROXY") is False
+
+
+def test_unrepaired_proxy_token_is_dropped_from_sandbox_env(monkeypatch):
+    from deerflow.sandbox.env_policy import build_sandbox_env
+
+    monkeypatch.setenv("HTTPS_PROXY", "http:TOKEN@proxy.example:3128")
+    assert "HTTPS_PROXY" not in build_sandbox_env()
