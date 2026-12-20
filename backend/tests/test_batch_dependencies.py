@@ -8,13 +8,13 @@ from uuid import uuid4
 
 import pytest
 import pytest_asyncio
-from sqlalchemy import event, select
+from sqlalchemy import event, select, update
 from sqlalchemy.schema import DropSchema
 
 from deerflow.config.database_config import DatabaseConfig
 from deerflow.persistence.engine import close_engine, get_engine, get_session_factory, init_engine_from_config
 from deerflow.persistence.subagent_batches import SubagentBatchRepository
-from deerflow.persistence.subagent_batches.model import SubagentBatchItemRow
+from deerflow.persistence.subagent_batches.model import SubagentBatchItemRow, SubagentBatchRow
 
 
 @pytest_asyncio.fixture(params=["sqlite", "postgres"])
@@ -104,11 +104,43 @@ async def test_claim_leaves_unvisited_batches_available_to_another_worker(repo, 
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("repo", ["postgres"], indirect=True)
+async def test_claim_skips_locked_prefix_in_one_query(repo):
+    now = datetime.now(UTC)
+    engine = get_engine().sync_engine
+    statements = []
+
+    def record_statement(conn, cursor, statement, parameters, context, executemany):
+        statements.append(statement)
+
+    async with get_session_factory().begin() as holder:
+        for start, size in ((0, 1), (1, 10)):
+            for i in range(start, size):
+                key = f"locked-{i}"
+                await create(repo, [{"key": key, "prompt": key}], batch_id=key, submission_key=key)
+            await holder.execute(select(SubagentBatchRow.id).with_for_update())
+            statements.clear()
+            event.listen(engine, "before_cursor_execute", record_statement)
+            try:
+                async with asyncio.timeout(10):
+                    assert await claim(repo, now=now, limit=1) == []
+            finally:
+                event.remove(engine, "before_cursor_execute", record_statement)
+            assert len(statements) == 1
+
+        await create(repo, [{"key": "ready", "prompt": "ready"}], batch_id="ready")
+        assert [item["batch_id"] for item in await claim(repo, now=now, limit=1)] == ["ready"]
+
+
+@pytest.mark.asyncio
 async def test_claim_scans_past_a_full_batch_to_fill_one_slot(repo):
     await create(repo, [{"key": "a", "prompt": "A"}], batch_id="a", max_running_items=1)
     now = datetime.now(UTC)
     assert [item["batch_id"] for item in await claim(repo, now=now, limit=1)] == ["a"]
     await create(repo, [{"key": "b", "prompt": "B"}], batch_id="b", submission_key="run:b")
+    # Tied creation times must advance by ID past the full parent.
+    async with get_session_factory().begin() as session:
+        await session.execute(update(SubagentBatchRow).values(created_at=now))
     assert [item["batch_id"] for item in await claim(repo, now=now, limit=1)] == ["b"]
 
 
