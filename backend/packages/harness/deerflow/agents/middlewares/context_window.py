@@ -109,7 +109,12 @@ def _has_dict_entries(value: Any) -> bool:
 
 
 def _has_tool_calls(message: Any) -> bool:
-    """Return True when an AIMessage carries any tool-call payload paired with ToolMessages."""
+    """Return True when an AIMessage carries any tool-call payload.
+
+    Checks structured ``tool_calls``, ``invalid_tool_calls``, and the raw
+    provider payload in ``additional_kwargs["tool_calls"]`` on the message
+    itself so ``message_units`` keeps it grouped with following tool results.
+    """
     if not isinstance(message, AIMessage):
         return False
     if _has_dict_entries(getattr(message, "tool_calls", None)) or _has_dict_entries(getattr(message, "invalid_tool_calls", None)):
