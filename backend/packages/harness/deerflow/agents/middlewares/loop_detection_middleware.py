@@ -451,26 +451,34 @@ def _jitter_tokens_similar(left: frozenset[str], right: frozenset[str], threshol
 # Treat unknown terms as part of the target, regardless of capitalization.
 _CJK_SEARCH_QUALIFIERS = frozenset("查询 搜索 最新 实时 详情 详细 汇总 概览 介绍 解説 詳細 検索 即時".split())
 _EN_SEARCH_QUALIFIERS = frozenset("tips docs overview reference examples tutorial documentation summary details latest pdf".split())
+_EN_QUALIFIER_STEMS = frozenset(_normalize_stem(word) for word in _EN_SEARCH_QUALIFIERS)
 _MIXED_SEARCH_QUALIFIERS = _CJK_SEARCH_QUALIFIERS | _EN_SEARCH_QUALIFIERS
 
 
-def _cjk_search_key(signature: str | None) -> str | None:
+def _has_quoted_phrase(query: str) -> bool:
+    # Apostrophes inside English words are not quotation marks.
+    text = re.sub(r"(?<=[a-zA-Z])['’](?=[a-zA-Z])", "", query)
+    return any(0 <= text.find(left) < text.rfind(right) for left, right in ('""', "''", "“”", "‘’", "「」", "『』"))
+
+
+def _cjk_search_key(signature: str | None, tokens: frozenset[str]) -> str | None:
     """Compare ordered targets, keeping filters and quoted phrases intact."""
     if not signature or not signature.startswith("web_search:") or not _CJK_SEARCH_RE.search(signature):
         return None
     # CJK target signatures are web_search:<filter digest>:<query>.
     scope, _, query = signature.removeprefix("web_search:").partition(":")
-    if any(mark in query for mark in "\"'“”‘’「」『』"):
+    if _has_quoted_phrase(query):
         return signature
 
     words = query.lower().split()
-    # Only ignore English qualifiers in a phrase. A single other word
-    # might just be a region or exchange code (e.g. US DOCS 2026).
-    english_words = {word for word in words if word.isascii() and word.isalpha() and word not in _EN_SEARCH_QUALIFIERS}
-    qualifiers = _MIXED_SEARCH_QUALIFIERS if len(english_words) >= 2 else _CJK_SEARCH_QUALIFIERS
+    # Only drop English modifiers when the remaining English words make
+    # up most of the query. Shared CJK text alone can make distinct names
+    # such as "route docs" and "route examples" look nearly identical.
+    english_words = {t for t in tokens if t.isascii() and t.isalpha() and len(t) > 1 and t not in _EN_QUALIFIER_STEMS}
+    qualifiers = _MIXED_SEARCH_QUALIFIERS if len(english_words) > len(tokens) // 2 else _CJK_SEARCH_QUALIFIERS
     terms = [word for word in words if word not in qualifiers]
     # A trailing PDF request can qualify an otherwise all-Chinese query.
-    if len(terms) > 1 and terms[-1] == "pdf":
+    if not english_words and len(terms) > 1 and terms[-1] == "pdf":
         terms.pop()
     # Only trim a joined qualifier at the edge of a single CJK phrase.
     # Preserve compounds inside longer queries and operators such as site:.
@@ -1111,7 +1119,7 @@ class LoopDetectionMiddleware(AgentMiddleware[AgentState]):
         tool_name, curr_tokens = current.jitter_feature
 
         similar_settled = []
-        search_key = _cjk_search_key(current.target_signature) if tool_name == "web_search" else None
+        search_key = _cjk_search_key(current.target_signature, curr_tokens) if tool_name == "web_search" else None
         for entry in history[:-1]:
             if not entry.settled or entry.jitter_feature is None or entry.jitter_feature[0] != tool_name:
                 continue
@@ -1121,7 +1129,7 @@ class LoopDetectionMiddleware(AgentMiddleware[AgentState]):
                 # alone cannot group independent targets under one result.
                 if _jaccard_similarity(prior_tokens, curr_tokens) < self.jitter_similarity_threshold:
                     continue
-                if _cjk_search_key(entry.target_signature) != search_key:
+                if _cjk_search_key(entry.target_signature, prior_tokens) != search_key:
                     continue
             elif not _jitter_tokens_similar(prior_tokens, curr_tokens, self.jitter_similarity_threshold):
                 continue

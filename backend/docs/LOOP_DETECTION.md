@@ -88,7 +88,11 @@ The jitter layer covers three stagnation modes on `_JITTER_TRACKED_TOOLS`:
 
    The comparison ignores case and a small set of common qualifiers, such as
    `最新` before or after a weather query and `tips` in an English phrase.
-   Quoted searches keep their exact spelling after whitespace normalization.
+   English modifiers are ignored only when other English words account for
+   most of the distinct tokens, so a shared CJK template is less likely to
+   hide different page names. A trailing PDF can also specify the file format
+   for a Chinese search. Paired quotes preserve the query after whitespace
+   normalization. Apostrophes inside English words do not count as quotes.
    Unknown words remain part of the target. This conservative heuristic can miss
    paraphrases and can mistake a qualifier used as a name for a modifier.
    Qualifier removal applies only to jitter, leaving the original tool arguments
