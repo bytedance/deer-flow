@@ -58,7 +58,7 @@ logger = logging.getLogger(__name__)
 # framework prompt structure. Canonicalizing at the load boundary constrains
 # both bound and deferred names to the same safe identifier charset, mirroring
 # the load-time validation skill names get (skills/storage/skill_storage.py).
-_VALID_MCP_TOOL_NAME = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
+_VALID_MCP_TOOL_NAME = re.compile(r"^[A-Za-z0-9_-]+$")
 
 # Matches local-file references embedded in free text returned by an MCP server.
 # Some servers (notably Playwright's ``browser_take_screenshot``) report saved
@@ -1358,7 +1358,7 @@ def _wrap_discovered_server_tools(
     for tool in raw_discovery.tools:
         if not _VALID_MCP_TOOL_NAME.fullmatch(tool.name or ""):
             logger.warning(
-                "Dropping MCP tool from server '%s' with invalid name %r: tool names must match %s (1-64 ASCII letters, digits, underscores, or hyphens, including any server prefix).",
+                "Dropping MCP tool from server '%s' with invalid name %r: tool names must match %s. A name outside this charset cannot be bound as a function tool and could forge prompt structure when listed as a deferred tool.",
                 server_name,
                 tool.name,
                 _VALID_MCP_TOOL_NAME.pattern,
@@ -1405,6 +1405,20 @@ def _wrap_discovered_server_tools(
             tool_name_prefix=tool_name_prefix,
             connection_scope=connection_scope,
         )
+
+    # Task status/cancel controls are hidden by configuration and never bound
+    # to the model, so apply its name-length limit only after that step.
+    model_tools: list[BaseTool] = []
+    for tool in current_server_tools:
+        if len(tool.name) > 64:
+            logger.warning(
+                "Dropping MCP tool from server '%s' with invalid name %r: model-facing tool names must contain at most 64 characters, including any server prefix.",
+                server_name,
+                tool.name,
+            )
+            continue
+        model_tools.append(tool)
+    current_server_tools = model_tools
 
     # Grouped results are directly usable by the cache/adapters that consume
     # them, so sync invocation is patched inside each server's group.

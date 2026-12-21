@@ -15,6 +15,7 @@ from __future__ import annotations
 import asyncio
 import json
 import sys
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import httpx
@@ -107,7 +108,8 @@ def test_drops_only_the_invalid_tool_in_a_mixed_batch():
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("prefix", [True, False])
-async def test_bound_name_limit_preserves_callable_stdio_tools(tmp_path, monkeypatch, caplog, prefix):
+@pytest.mark.parametrize("task_control_length", [None, 56, 57, 65], ids=["ordinary", "control-64", "control-65", "raw-control-65"])
+async def test_bound_name_limit_preserves_callable_stdio_tools(tmp_path, monkeypatch, caplog, prefix, task_control_length):
     server = tmp_path / "name_boundary_server.py"
     server.write_text(
         """import asyncio
@@ -136,8 +138,22 @@ asyncio.run(main())
     too_long = boundary_name + "x"
     remote_names = ["x" * length for length in (60, 61, 64, 65)] + ["query"]
     expected_names = ["srv_" + "x" * 60, "srv_query"] if prefix else ["x" * 60, "x" * 61, "x" * 64, "query"]
-    config = ExtensionsConfig(mcp_servers={"srv": {"type": "stdio", "command": sys.executable, "args": [str(server), json.dumps(remote_names)], "tool_name_prefix": prefix}})
+    servers = {"srv": {"type": "stdio", "command": sys.executable, "args": [str(server), json.dumps(remote_names)], "tool_name_prefix": prefix}}
+    if task_control_length is not None:
+        status_name = "s" * task_control_length
+        cancel_name = "c" * task_control_length
+        servers["reports"] = {
+            "type": "stdio",
+            "command": sys.executable,
+            "args": [str(server), json.dumps(["submit", status_name, cancel_name, "find"])],
+            "tool_name_prefix": prefix,
+            "task_toolsets": [{"name": "reports", "submit_tool": "submit", "status_tool": status_name, "cancel_tool": cancel_name}],
+        }
+        expected_names.extend(["reports_submit", "reports_find"] if prefix else ["submit", "find"])
+    config = ExtensionsConfig(mcp_servers=servers)
     monkeypatch.setattr("deerflow.mcp.tools.get_paths", lambda: Paths(tmp_path / "home"))
+    submitter = SimpleNamespace(submit=AsyncMock(return_value={"id": "local-task", "status": "submitted"}))
+    monkeypatch.setattr("deerflow.mcp.tasks.runtime._submitter", submitter)
     payloads = []
 
     def respond(request):
@@ -146,6 +162,8 @@ asyncio.run(main())
         message = {"role": "assistant", "content": "done"}
         if len(payloads) == 1:
             message = {"role": "assistant", "content": None, "tool_calls": [{"id": "call_boundary", "type": "function", "function": {"name": bound_prefix + boundary_name, "arguments": "{}"}}]}
+            if task_control_length is not None:
+                message["tool_calls"].append({"id": "call_submit", "type": "function", "function": {"name": "reports_submit" if prefix else "submit", "arguments": "{}"}})
         return httpx.Response(
             200, json={"id": "chatcmpl-fixture", "object": "chat.completion", "created": 0, "model": "gpt-4.1-mini", "choices": [{"index": 0, "finish_reason": "tool_calls" if len(payloads) == 1 else "stop", "message": message}]}
         )
@@ -163,11 +181,19 @@ asyncio.run(main())
     assert len(payloads) == 2
     for payload in payloads:
         assert [tool["function"]["name"] for tool in payload["tools"]] == expected_names
-    (result,) = [message for message in state["messages"] if isinstance(message, ToolMessage)]
+    (result,) = [message for message in state["messages"] if isinstance(message, ToolMessage) and message.tool_call_id == "call_boundary"]
     assert result.status == "success"
     assert json.loads(result.content[0]["text"]) == {"called_name": boundary_name}
     assert state["messages"][-1].content == "done"
     assert bound_prefix + too_long in caplog.text
+    if task_control_length is not None:
+        submitter.submit.assert_awaited_once()
+        request = submitter.submit.call_args.kwargs["request"]
+        assert request.driver_data["status_tool"] == status_name
+        assert request.driver_data["cancel_tool"] == cancel_name
+        (submitted,) = [message for message in state["messages"] if isinstance(message, ToolMessage) and message.tool_call_id == "call_submit"]
+        assert submitted.status == "success"
+        assert json.loads(submitted.content)["task_id"] == "local-task"
 
 
 def test_publishes_one_declaration_per_bound_name_across_servers():

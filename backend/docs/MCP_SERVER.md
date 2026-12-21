@@ -338,7 +338,9 @@ persistent per-thread session pool regardless of this setting.
 For function-calling compatibility, the final tool name, including any server
 prefix, must contain 1–64 ASCII letters, digits, underscores, or hyphens.
 Discovery drops tools with incompatible names and logs a warning while keeping
-valid siblings. If the prefix makes a name too long, shorten the server name or
+valid siblings. The length limit applies after task toolsets hide their internal
+status and cancellation controls; those controls are not exposed to the model.
+If the prefix makes a model-facing name too long, shorten the server name or
 disable the prefix when the resulting names remain unique.
 
 Session reuse also requires the same owning event loop. Parallel synchronous
