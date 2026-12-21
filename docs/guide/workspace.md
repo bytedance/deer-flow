@@ -34,6 +34,13 @@ The Console API returns `null` for the affected run's cost and for cost
 totals that include the missing report, including the model, day, selected
 period and overall statistics.
 
+For subagent batches, a missing usage report also makes these costs unknown.
+A retry with reported usage cannot fill in the earlier attempt's cost.
+Only windows that include the missing report are affected. Batch item counts
+and token summaries still reflect measured usage only. A batch model with
+only missing usage reports does not add a row to the per-model breakdown.
+Previously discarded reports cannot be recovered.
+
 ## Workspace
 
 The workspace keeps a collapsed icon sidebar visible on narrow screens. Its

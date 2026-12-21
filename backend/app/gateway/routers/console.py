@@ -402,7 +402,10 @@ async def console_stats(request: Request) -> ConsoleStatsResponse:
     # Subagent batch items are not runs; their tokens and spend still count.
     # Each entry is one model's tokens of one item attempt, priced at that
     # model's rate with its cache hits.
-    for item in await SubagentBatchRepository(sf).list_item_token_usage(user_id=user_id or None):
+    for item in await SubagentBatchRepository(sf).list_item_token_usage(user_id=user_id or None, include_missing=True):
+        if _usage_is_missing(item):
+            total_cost = None
+            continue
         total_tokens += item["total_tokens"]
         price = _lookup_pricing(pricing, item["model_name"])
         if total_cost is not None and price is not None:
@@ -548,6 +551,14 @@ async def console_usage(
     total_cost = 0.0 if pricing else None
     missing_models: set[str] = set()
     missing_model_prices: set[int] = set()
+
+    def mark_missing_model(model: str, price: _ModelPricing | None) -> None:
+        missing_models.add(model.lower())
+        if price is not None:
+            # Configured name/provider-ID aliases share this entry. Equal
+            # rates on an unrelated model are not aliases.
+            missing_model_prices.add(id(price))
+
     for row in rows:
         created = _as_utc(row.created_at)
         if created is None:
@@ -593,11 +604,7 @@ async def console_usage(
                 entry.cache_read_tokens += _token_count(usage.get("cache_read_tokens"))
                 price = _lookup_pricing(pricing, model)
                 if _usage_is_missing(usage):
-                    missing_models.add(model.lower())
-                    if price is not None:
-                        # Configured name/provider-ID aliases share this entry;
-                        # equal rates on an unrelated model are not aliases.
-                        missing_model_prices.add(id(price))
+                    mark_missing_model(model, price)
                 if price is not None:
                     model_cost = _token_cost(_token_count(usage.get("input_tokens")), _token_count(usage.get("output_tokens")), price, _token_count(usage.get("cache_read_tokens")))
                     entry.cost = round((entry.cost or 0.0) + model_cost, 6)
@@ -613,7 +620,7 @@ async def console_usage(
     # Subagent batch items run outside any run. Each entry is one model's
     # tokens of one item attempt, dated by when that attempt's usage was
     # written and priced at that model's rate with its cache hits.
-    batch_items = await SubagentBatchRepository(sf).list_item_token_usage(user_id=user_id or None, updated_since=window_start_utc)
+    batch_items = await SubagentBatchRepository(sf).list_item_token_usage(user_id=user_id or None, updated_since=window_start_utc, include_missing=True)
     window_items: set[str] = set()
     day_items: dict[str, set[str]] = {}
     for item in batch_items:
@@ -622,6 +629,13 @@ async def console_usage(
         bucket = day_buckets.get(day) if day is not None else None
         if bucket is None:
             continue
+        model = item["model_name"] or "unknown"
+        price = _lookup_pricing(pricing, item["model_name"])
+        if _usage_is_missing(item):
+            mark_missing_model(model, price)
+            bucket.cost = None
+            total_cost = None
+            continue
         bucket.total_tokens += item["total_tokens"]
         bucket.input_tokens += item["input_tokens"]
         bucket.output_tokens += item["output_tokens"]
@@ -629,12 +643,10 @@ async def console_usage(
         bucket.batch_items = len(day_items[day])
         total_tokens += item["total_tokens"]
         window_items.add(item["item_id"])
-        model = item["model_name"] or "unknown"
         entry = by_model.setdefault(model, ConsoleUsageModelBreakdown())
         entry.tokens += item["total_tokens"]
         entry.input_tokens += item["input_tokens"]
         entry.cache_read_tokens += item["cache_read_tokens"]
-        price = _lookup_pricing(pricing, item["model_name"])
         if price is not None:
             item_cost = _token_cost(item["input_tokens"], item["output_tokens"], price, item["cache_read_tokens"])
             entry.cost = round((entry.cost or 0.0) + item_cost, 6)
