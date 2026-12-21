@@ -478,6 +478,8 @@ def main():
     # Determine output paths
     output_json = args.output or (args.benchmark_dir / "benchmark.json")
     output_md = output_json.with_suffix(".md")
+    if output_json.resolve() == output_md.resolve():
+        parser.error("JSON and Markdown outputs resolve to the same file")
 
     # Write benchmark.json
     with open(output_json, "w", encoding="utf-8") as f:

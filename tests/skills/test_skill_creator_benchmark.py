@@ -462,7 +462,9 @@ def test_cli_without_run_results_fails_without_writing_files(
 
 
 @pytest.mark.parametrize("filename", ["report.md", "report.MD"])
-def test_cli_rejects_markdown_output_before_writing(tmp_path, benchmark_script, filename):
+def test_cli_rejects_markdown_output_before_writing(
+    tmp_path, benchmark_script, filename
+):
     write_run(tmp_path)
     output = tmp_path / filename
     output.write_text("keep me", encoding="utf-8")
@@ -472,6 +474,28 @@ def test_cli_rejects_markdown_output_before_writing(tmp_path, benchmark_script, 
     assert completed.returncode == 2
     assert "--output must not end in .md" in completed.stderr
     assert output.read_text(encoding="utf-8") == "keep me"
+
+
+@pytest.mark.parametrize("target_exists", [True, False])
+def test_cli_rejects_symlink_to_markdown_report(
+    tmp_path, benchmark_script, target_exists
+):
+    write_run(tmp_path)
+    report = tmp_path / "latest.md"
+    if target_exists:
+        report.write_text("keep me", encoding="utf-8")
+    output = tmp_path / "latest"
+    output.symlink_to(report.name)
+
+    completed = run_cli(benchmark_script, tmp_path, "-o", output)
+
+    assert completed.returncode == 2
+    assert "same file" in completed.stderr
+    assert output.is_symlink()
+    if target_exists:
+        assert report.read_text(encoding="utf-8") == "keep me"
+    else:
+        assert not report.exists()
 
 
 def test_cli_missing_benchmark_dir_reports_on_stderr(tmp_path, benchmark_script):
