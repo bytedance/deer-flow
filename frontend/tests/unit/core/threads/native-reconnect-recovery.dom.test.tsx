@@ -954,6 +954,56 @@ test.each([
   "approval gap reduced advance peer first history",
   "full gap reduced rollback peer busy",
   "approval gap reduced rollback peer busy",
+  "full gap reduced advance handover active",
+  "full gap reduced advance peer handover active",
+  "full gap reduced advance handover closed",
+  "full gap reduced advance peer handover closed",
+  "full gap reduced advance handover distant",
+  "full gap reduced advance peer handover distant",
+  "full gap reduced advance handover bare",
+  "full gap reduced advance peer handover bare",
+  "full gap reduced rollback handover running",
+  "full gap reduced rollback peer handover running",
+  "full gap reduced rollback handover foreign",
+  "full gap reduced rollback peer handover foreign",
+  "full gap reduced rollback handover earlier",
+  "full gap reduced rollback peer handover earlier",
+  "full gap reduced rollback handover seq",
+  "full gap reduced rollback peer handover seq",
+  "approval gap reduced advance handover active",
+  "approval gap reduced advance peer handover active",
+  "approval gap reduced advance handover closed",
+  "approval gap reduced advance peer handover closed",
+  "approval gap reduced advance handover distant",
+  "approval gap reduced advance peer handover distant",
+  "approval gap reduced advance handover bare",
+  "approval gap reduced advance peer handover bare",
+  "approval gap reduced rollback handover running",
+  "approval gap reduced rollback peer handover running",
+  "approval gap reduced rollback handover foreign",
+  "approval gap reduced rollback peer handover foreign",
+  "approval gap reduced rollback handover earlier",
+  "approval gap reduced rollback peer handover earlier",
+  "approval gap reduced rollback handover seq",
+  "approval gap reduced rollback peer handover seq",
+  "full gap reduced advance handover distant bare",
+  "full gap reduced advance handover empty",
+  "full gap reduced advance handover anonymous",
+  "full gap reduced advance handover indexed",
+  "full gap reduced advance peer handover distant bare",
+  "full gap reduced advance peer handover empty",
+  "full gap reduced advance peer handover anonymous",
+  "full gap reduced advance peer handover indexed",
+  "approval gap reduced advance handover distant bare",
+  "approval gap reduced advance handover empty",
+  "approval gap reduced advance handover anonymous",
+  "approval gap reduced advance handover indexed",
+  "approval gap reduced advance peer handover distant bare",
+  "approval gap reduced advance peer handover empty",
+  "approval gap reduced advance peer handover anonymous",
+  "approval gap reduced advance peer handover indexed",
+  "approval gap reduced advance peer handover legacy",
+  "approval gap reduced advance handover legacy",
   "full gap reduced advance peer handoff",
   "approval gap reduced advance peer handoff",
   "full gap reduced advance peer offline",
@@ -1046,6 +1096,7 @@ test.each([
   const reduced = mode.includes("gap reduced");
   const advances = mode.includes("reduced advance");
   const peer = mode.includes(" peer");
+  const handover = mode.includes(" handover ");
   const recovered =
     peer && advances && !mode.includes("terminal") && !mode.endsWith("retry");
   const keepsSteer = mode.includes(" keep");
@@ -1129,6 +1180,46 @@ test.each([
     if (!durable.length) return [];
     reads++;
     if (posts === 1 && reads > 1 && mode.endsWith("first history")) return [];
+    // The next run can be admitted before the SDK reads the first
+    // history head. Its busy flag belongs to the successor.
+    if (handover && posts === 1) {
+      if (mode.endsWith("handover empty")) return [];
+      const nextPrompt = {
+        type: "human",
+        id: "next-tab",
+        content: "next task",
+        additional_kwargs: mode.endsWith("anonymous")
+          ? {}
+          : { run_id: "new-run" },
+      };
+      const ended = mode.endsWith("closed");
+      return [
+        {
+          checkpoint_id: "next",
+          parent_checkpoint_id: mode.includes("distant") ? "middle" : "head",
+          created_at: "2026-06-01T00:00:07Z",
+          values: {
+            messages: [
+              ...(mode.endsWith("bare") ? [] : durable),
+              nextPrompt,
+              ...(ended
+                ? [
+                    {
+                      type: "ai",
+                      id: "outside",
+                      run_id: "new-run",
+                      content: "next task result",
+                    },
+                  ]
+                : []),
+            ],
+          },
+          next: ended ? [] : ["model"],
+          tasks: ended ? [] : [{ id: "t", name: "model" }],
+          metadata: {},
+        },
+      ];
+    }
     const older =
       mode.includes("rollback dated") || mode.includes("invalid seq");
     const marker = mode.endsWith("marker") && durable.at(-1) === previousReply;
@@ -1184,6 +1275,8 @@ test.each([
         stateReads++;
         // The successful gap read can be the last opportunity to see
         // this state. Later reads can fail or belong to another run.
+        if (stateReads > 1 && handover && !mode.endsWith("empty"))
+          return Response.json(historyEntries()[0]);
         if (stateReads > 1 && mode.endsWith("offline"))
           return Response.json({}, { status: 503 });
         if (
@@ -1209,12 +1302,15 @@ test.each([
         return Response.json({
           values: snapshot,
           checkpoint_id: changed ? "other" : "head",
-          created_at: "2026-06-01T00:00:04Z",
-          next: [],
+          created_at: mode.endsWith("handover earlier")
+            ? "2026-05-31T23:58:00Z"
+            : "2026-06-01T00:00:04Z",
+          next: mode.endsWith("handover running") ? ["model"] : [],
           tasks: [],
-          metadata: mode.endsWith("untagged")
-            ? { run_message_ids: { final: run } }
-            : {},
+          metadata:
+            mode.endsWith("untagged") || mode.endsWith("indexed")
+              ? { run_message_ids: { final: run } }
+              : {},
         });
       }
       if ((gap || reattach) && url.includes("/runs/run-active/stream")) {
@@ -1558,14 +1654,19 @@ test.each([
         advances || mode.endsWith("fresh") || mode.includes("reduced history");
       const coversLast =
         !mode.endsWith("rollback peer") &&
+        !mode.endsWith("handover foreign") &&
+        !mode.endsWith("peer handover earlier") &&
         (freshState || versioned || mode.includes("complete marker"));
       snapshot = reduced
         ? {
-            messages: mode.endsWith("untagged")
-              ? [{ ...final, run_id: undefined }]
-              : freshState
-                ? reducedFinal
-                : [previous],
+            messages:
+              mode.endsWith("untagged") ||
+              mode.endsWith("handover legacy") ||
+              mode.endsWith("indexed")
+                ? [{ ...final, run_id: undefined }]
+                : freshState
+                  ? reducedFinal
+                  : [previous],
             ...(mode.endsWith("peer missing") ? {} : graph(coversLast ? 2 : 1)),
           }
         : {
@@ -1797,7 +1898,7 @@ test.each([
       "next answer",
     ]);
     if (peer) {
-      if (ordered || recovered || mode.endsWith("peer busy"))
+      if (handover || ordered || recovered || mode.endsWith("peer busy"))
         expect(stateReads).toBe(1);
       else if (mode.endsWith("peer retry")) expect(stateReads).toBe(3);
       else expect(stateReads).toBeGreaterThan(terminalOnly ? 0 : 1);

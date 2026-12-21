@@ -110,11 +110,18 @@ export function isRestoredInput(message: object) {
 
 // Keep checkpoint identity off the wire and out of graph values. Only
 // recovery frames from this adapter can carry a full state observation.
-const recoveryIds = new WeakMap<object, string>();
+const recoveryFrames = new WeakMap<
+  object,
+  {
+    id: string;
+    idle: boolean;
+    createdAt?: string;
+  }
+>();
 
 export function recoveryCheckpoint(values: unknown) {
   return values && typeof values === "object"
-    ? recoveryIds.get(values)
+    ? recoveryFrames.get(values)
     : undefined;
 }
 
@@ -132,7 +139,12 @@ export async function readRecoveryState(
   if (!values || typeof values !== "object") return values;
   const id: unknown =
     Reflect.get(state, "checkpoint_id") ?? state.checkpoint?.checkpoint_id;
-  if (typeof id === "string" && id) recoveryIds.set(values, id);
+  if (typeof id === "string" && id)
+    recoveryFrames.set(values, {
+      id,
+      idle: state.next?.length === 0 && !state.tasks?.length,
+      createdAt: state.created_at ?? undefined,
+    });
 
   // Unlike /history, /state can return the message-to-run index only
   // in metadata. Restore exact AI ownership before inserting the prompt.
@@ -272,7 +284,7 @@ async function loadReconnectInputSnapshot(
       messages,
     } as ReconnectInputSnapshot;
     const checkpoint = recoveryCheckpoint(normalizedDurableValues);
-    if (checkpoint) recoveryIds.set(snapshot, checkpoint);
+    if (checkpoint) recoveryFrames.set(snapshot, checkpoint);
     return snapshot;
   } catch (error) {
     if (error instanceof Error && error.name === "AbortError") {

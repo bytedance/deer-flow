@@ -754,9 +754,11 @@ function precedesSteer(
 }
 
 // An SDK reader can see the full checkpoint before the projected history.
-// Keep only IDs on its run receipt. Later reads may already be for another run.
+// Retain the last reply of an idle checkpoint on this receipt only.
+// The next history read can already describe a different run.
 type RecoveryProof = {
   checkpoint: string;
+  terminal?: { reply: AIMessage; time: number };
   replies: Set<string>;
   inputs: Set<string>;
 };
@@ -787,14 +789,31 @@ function recoveryProof(
       if (isNonEmptyString(id)) inputs.add(id);
     }
   }
-  if (inputs.size && replies.size) return { checkpoint, replies, inputs };
+  if (!inputs.size || !replies.size) return;
+  const reply = state.messages
+    .filter((message) => !isRestoredInput(message))
+    .at(-1);
+  const time = runStartMicros(checkpoint.createdAt);
+  const terminal =
+    checkpoint.idle &&
+    time !== null &&
+    reply?.type === "ai" &&
+    reply.id &&
+    replies.has(reply.id) &&
+    !hasToolCalls(reply) &&
+    !isHiddenFromUIMessage(reply) &&
+    extractContentFromMessage(reply)
+      ? { reply, time }
+      : undefined;
+  return { checkpoint: checkpoint.id, replies, inputs, terminal };
 }
 
-function idleCheckpoint(state: ThreadState<AgentThreadState> | undefined) {
-  if (state?.next?.length !== 0 || state.tasks?.length) return;
+function historyCheckpoint(state: ThreadState<AgentThreadState> | undefined) {
+  if (!state) return;
   const id: unknown =
     Reflect.get(state, "checkpoint_id") ?? state.checkpoint?.checkpoint_id;
   return {
+    idle: state.next?.length === 0 && !state.tasks?.length,
     id: isNonEmptyString(id) ? id : undefined,
     time: runStartMicros(state.created_at ?? undefined),
   };
@@ -3299,7 +3318,7 @@ export function useThreadStream({
     rejoined?: boolean;
     continuation?: Continuation;
     deferredHead?: AgentThreadState;
-    deferredCheckpoint?: ReturnType<typeof idleCheckpoint>;
+    deferredCheckpoint?: ReturnType<typeof historyCheckpoint>;
     live?: { current?: AgentThreadState; proof?: RecoveryProof };
     unavailable?: boolean;
     preflightStart?: number | null;
@@ -4249,7 +4268,7 @@ export function useThreadStream({
       )
         return;
       const values = state.values;
-      const deferredCheckpoint = idleCheckpoint(state);
+      const deferredCheckpoint = historyCheckpoint(state);
       if (current?.unavailable && current.run_id === run?.run_id) {
         // A late SDK callback must not restart the terminal read.
         if (
@@ -4499,8 +4518,82 @@ export function useThreadStream({
         : values;
     };
     const liveHead = select(receipt.live?.current);
-    const historyHead = select(receipt.deferredHead);
     const boundary = receipt.continuation;
+    // Evaluate the old run's own idle checkpoint. The next admission can
+    // replace the history head before the SDK's first read, and compaction
+    // may already have dropped the preceding turn.
+    const forRun = (
+      values?: AgentThreadState,
+      checkpoint?: ReturnType<typeof historyCheckpoint>,
+    ) => {
+      const original = {
+        values,
+        checkpoint: checkpoint?.idle ? checkpoint : undefined,
+      };
+      const proof = receipt.live?.proof;
+      const runId = receipt.run_id;
+      if (
+        !proof?.terminal ||
+        !runId ||
+        bootstrap ||
+        boundary?.paused ||
+        checkpoint?.id === proof.checkpoint
+      )
+        return original;
+      const { reply, time } = proof.terminal;
+      const { inputs } = steering();
+      if (
+        !confirmsReply(proof, proof.checkpoint, reply.id, inputs) ||
+        (checkpoint?.time != null && checkpoint.time < time)
+      )
+        return original;
+
+      let answer = getMessageRunId(reply) === runId ? reply : undefined;
+      if (values?.messages?.length) {
+        // Never discard a competing version of the same turn. Either its
+        // exact reply precedes a different prompt, or only later runs remain.
+        const messages = completionMessages(values, runId);
+        const index = messages.findIndex(
+          (m) => m.id === reply.id && getMessageRunId(m) === runId,
+        );
+        // Only /history may carry the exact run ID of a legacy AI.
+        const attributed = messages[index];
+        if (attributed?.type === "ai") answer = attributed;
+        const laterPrompt = messages.findIndex(
+          (m, i) =>
+            i > index &&
+            m.type === "human" &&
+            taskRunId(m) !== runId &&
+            (!messageId || !matchesSubmission(m, messageId)) &&
+            (index >= 0 || !!taskRunId(m)),
+        );
+        if (
+          laterPrompt < 0 ||
+          messages.some(
+            (m, i) =>
+              i > index &&
+              (getMessageRunId(m) === runId || taskRunId(m) === runId),
+          )
+        )
+          return original;
+      }
+      if (!answer) return original;
+      if (
+        inputs.some((input) => {
+          const posted = runStartMicros(input.created_at);
+          return posted !== null && posted >= time;
+        })
+      )
+        return { values, checkpoint: undefined };
+      return {
+        values: { ...EMPTY_THREAD_VALUES, messages: [answer] },
+        checkpoint: { id: proof.checkpoint, idle: true, time },
+      };
+    };
+    const history = receipt.deferredHead
+      ? forRun(receipt.deferredHead, receipt.deferredCheckpoint)
+      : { values: undefined, checkpoint: undefined };
+    const historyHead = select(history.values);
     const ownsRun = (head: AgentThreadState) =>
       !!receipt.run_id &&
       head.messages.some(
@@ -4615,7 +4708,7 @@ export function useThreadStream({
     const orderOf = (
       raw?: AgentThreadState,
       head?: AgentThreadState,
-      checkpoint?: ReturnType<typeof idleCheckpoint>,
+      checkpoint?: ReturnType<typeof historyCheckpoint>,
     ) => {
       if (
         bootstrap ||
@@ -4655,9 +4748,9 @@ export function useThreadStream({
       return order;
     };
     const initialOrder = orderOf(
-      receipt.deferredHead,
+      history.values,
       historyHead,
-      receipt.deferredCheckpoint,
+      history.checkpoint,
     );
     const latestSubmission = () => {
       if (initialOrder === "newer") return historyHead;
@@ -4680,6 +4773,22 @@ export function useThreadStream({
       return historyHead;
     };
     const deferredHead = latestSubmission();
+    // A timed out or empty history cannot erase a fully attributed idle
+    // recovery. A contrary history or reliable sequence still takes priority.
+    const recovered = forRun();
+    const savedHead = select(recovered.values);
+    const savedOrder = orderOf(
+      recovered.values,
+      savedHead,
+      recovered.checkpoint,
+    );
+    let observedHistory = !!receipt.deferredHead?.messages?.length;
+    const recoveredFallback = () =>
+      !observedHistory &&
+      complete(savedHead) &&
+      (!complete(deferredHead) || savedOrder === "newer")
+        ? savedHead
+        : undefined;
     const deliver = (head?: AgentThreadState) => {
       if (!bootstrap) setChatFinishes((pending) => pending.slice(1));
       else if (lostSetup) setLostSetup(undefined);
@@ -4708,7 +4817,7 @@ export function useThreadStream({
       initialOrder !== "unresolved" &&
       complete(deferredHead)
     ) {
-      deliver(deferredHead);
+      deliver(recoveredFallback() ?? deferredHead);
       return;
     }
 
@@ -4740,7 +4849,7 @@ export function useThreadStream({
       };
     }
     const deadline = setTimeout(
-      () => finish(resolvePause(true)),
+      () => finish(resolvePause(true) ?? recoveredFallback()),
       POLLING_READ_TIMEOUT_MS,
     );
     // A pending input polls every five seconds after EOF. Allow the
@@ -4755,15 +4864,19 @@ export function useThreadStream({
         : 1;
     const read = async () => {
       let checkpoint: AgentThreadState | undefined;
-      let idle: ReturnType<typeof idleCheckpoint>;
+      let idle: ReturnType<typeof historyCheckpoint>;
       try {
         const [latest] =
           await getAPIClient().threads.getHistory<AgentThreadState>(
             receipt.thread_id,
             { limit: 1, signal },
           );
-        checkpoint = latest?.values;
-        idle = idleCheckpoint(latest);
+        if (latest?.values?.messages?.length) observedHistory = true;
+        const projected = latest?.values?.messages?.length
+          ? forRun(latest.values, historyCheckpoint(latest))
+          : { values: latest?.values, checkpoint: undefined };
+        checkpoint = projected.values;
+        idle = projected.checkpoint;
       } catch {
         // A failed read and an incomplete checkpoint share the same budget.
       }
@@ -4814,8 +4927,10 @@ export function useThreadStream({
         )
           return;
         // A partial read cannot override a complete result of this turn.
-        if (complete(deferredHead)) head = deferredHead;
-        else if (!bootstrap) head = EMPTY_THREAD_VALUES;
+        head =
+          recoveredFallback() ??
+          (complete(deferredHead) ? deferredHead : undefined);
+        if (!head && !bootstrap) head = EMPTY_THREAD_VALUES;
       }
       finish(head);
     };
