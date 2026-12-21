@@ -51,6 +51,10 @@ STARTUP_ONLY_FIELDS: dict[str, str] = {
     "stream_bridge": ("make_stream_bridge() constructs the stream-bridge singleton once during startup."),
     "sandbox": ("get_sandbox_provider() caches the provider singleton (``_default_sandbox_provider``); a different ``sandbox.use`` class path only takes effect on next process start."),
     "sandbox.auto_restart": "AioSandboxProvider captures its cached-container liveness setting when the provider starts.",
+    "sandbox.options": (
+        "resolve_and_validate_sandbox_config() validates and captures provider-specific sandbox.options once when the sandbox provider is bound at host startup; "
+        "editing sandbox.options in config.yaml requires a process restart to take effect."
+    ),
     "skills.container_path": (
         "AioSandboxProvider and E2BSandboxProvider normalize and capture the skills mount root when their provider singleton starts; "
         "sandbox identity, mounts, remote metadata, and skill synchronization must keep using that one root until the Gateway restarts."

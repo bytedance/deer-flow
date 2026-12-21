@@ -1744,6 +1744,8 @@ externalized to `.tool-results`. To allow larger pages, raise
 
 DeerFlow supports multiple sandbox execution modes. Configure your preferred mode in `config.yaml`:
 
+> **Provider-specific options (`sandbox.options`)**: `sandbox.options` is an optional **startup-only** mapping (default `{}`) for new, external, and future migrated sandbox providers. Built-in providers keep their existing top-level `sandbox.*` fields and reject unknown keys under `sandbox.options`; changing `sandbox.options` requires restarting the Gateway.
+
 **Local Workspace** (provides workspace file tools):
 ```yaml
 sandbox:

@@ -174,13 +174,21 @@ def test_builtin_descriptors_match_all_eight_providers():
         expected_factory, expected_aliases = _EXPECTED_BUILTINS[desc.id]
         assert desc.factory == expected_factory
         assert desc.class_path_aliases == expected_aliases
-        assert desc.validate_config is None
+        if desc.id == "aio":
+            assert desc.validate_config == "deerflow.community.aio_sandbox.remote_backend:validate_aio_sandbox_config"
+        else:
+            assert desc.validate_config is None
         assert desc.probe_readiness is None
+        assert desc.accepted_option_keys == frozenset()
+        assert desc.legacy_option_mappings == {}
+        assert hash(desc) == hash(resolve_sandbox_descriptor(desc.factory))
+        assert {desc: desc.id}[desc] == desc.id
         assert resolve_sandbox_descriptor(desc.id) is desc
         assert resolve_sandbox_descriptor(f"  {desc.id}  ") is desc
         assert resolve_sandbox_descriptor(desc.factory) is desc
         for alias in desc.class_path_aliases:
             assert resolve_sandbox_descriptor(alias) is desc
+    assert len(set(descriptors)) == 8
 
 
 def test_build_descriptor_lookup_rejects_duplicate_keys():
@@ -226,6 +234,9 @@ def test_resolve_sandbox_factory_path_resolves_short_ids_aliases_and_custom_path
             assert resolve_sandbox_factory_path(alias) == factory
 
     assert resolve_sandbox_factory_path("  acme.sandbox:CustomProvider  ") == "acme.sandbox:CustomProvider"
+    assert resolve_sandbox_factory_path("acme.sandbox.__init__:CustomProvider") == "acme.sandbox:CustomProvider"
+    assert resolve_sandbox_descriptor("deerflow.community.aio_sandbox.__init__:AioSandboxProvider") is resolve_sandbox_descriptor("aio")
+    assert resolve_sandbox_factory_path("deerflow.community.aio_sandbox.__init__:AioSandboxProvider") == "deerflow.community.aio_sandbox:AioSandboxProvider"
 
 
 @pytest.mark.parametrize(
