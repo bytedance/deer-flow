@@ -82,6 +82,7 @@ def test_format_flags_emits_one_flag_per_extra():
 def test_strip_comment_preserves_quoted_hash():
     assert detect._strip_comment("backend: postgres  # trailing") == "backend: postgres"
     assert detect._strip_comment('name: "value#with-hash"') == 'name: "value#with-hash"'
+    assert detect._strip_comment("postgres_url: postgres://u:p#ss@host/db # trailing") == "postgres_url: postgres://u:p#ss@host/db"
     assert detect._strip_comment("# whole line comment") == ""
 
 
@@ -613,3 +614,76 @@ def test_resolve_extras_project_without_config_keeps_legacy_fallback(isolated_cw
     monkeypatch.setenv("DEER_FLOW_PROJECT_ROOT", str(project))
 
     assert detect.resolve_extras() == ["postgres"]
+
+
+@pytest.mark.parametrize(
+    ("yaml_text", "expected"),
+    [
+        ("database: {backend: postgres}\n", ["postgres"]),
+        ("checkpointer: {type: postgres}\n", ["postgres"]),
+        ("stream_bridge: {type: redis}\n", ["redis"]),
+        ('database: {"dsn": "postgres://u:p,x@host/db", "backend": "postgres"}\n', ["postgres"]),
+        ("database: {backend: 'postgres',}\n", ["postgres"]),
+        ("database: {backend: postgres}  # inline comment\n", ["postgres"]),
+        ("database: {dsn: 'a}b', backend: postgres}\n", ["postgres"]),
+        ('database: {dsn: "a\\"b,c:d", backend: postgres}\n', ["postgres"]),
+        ("database: {postgres_url: postgresql://user:'demo@host/db, backend: postgres} # local\n", ["postgres"]),
+        ("database: {postgres_url: postgres://u:p#ss@host/db, backend: postgres} # trailing\n", ["postgres"]),
+        ('database: {3" drive: local, backend: postgres}\n', ["postgres"]),
+        ("sandbox: {ownership: {label: team's cache, type: redis}} # shared\n", ["redis"]),
+        ("database: {note: 'team''s #1', backend: postgres} # local\n", ["postgres"]),
+        ('database: {"backend":"postgres", "note":"a, #b"}\n', ["postgres"]),
+        ("sandbox: {ownership: {type: redis}}\n", ["redis"]),
+        ("sandbox:\n  ownership: {type: redis}\n", ["redis"]),
+        ("channels:\n  discord: {enabled: true}\n", ["discord"]),
+        ("channel_connections: {enabled: true, discord: {enabled: true}}\n", ["discord"]),
+        ("channel_connections: {enabled: false, discord: {enabled: true}}\n", []),
+        ("database: {nested: {backend: postgres}}\n", []),
+        ("other:\n  database: {backend: postgres}\n", []),
+        ("database: {backend: {nested: postgres}}\n", []),
+        ("database: {}\n", []),
+        ("database: {backend: postgres\n", []),
+        ("database: {a: 1} {backend: postgres}\n", []),
+        ("database: {\n  backend: postgres\n}\n", []),
+    ],
+    ids=[
+        "database-flow",
+        "checkpointer-flow",
+        "stream-bridge-flow",
+        "quoted-comma-colon",
+        "single-quoted-trailing-comma",
+        "trailing-comment",
+        "single-quoted-brace",
+        "double-quoted-escaped-quote",
+        "apostrophe-after-url-colon",
+        "hash-in-plain-url",
+        "double-quote-in-plain-key",
+        "apostrophe-in-nested-value-before-comment",
+        "doubled-quote-before-hash",
+        "compact-quoted-json-keys",
+        "nested-flow-sandbox",
+        "block-parent-flow-child-sandbox",
+        "block-parent-flow-child-discord",
+        "nested-flow-channel-connections-enabled",
+        "nested-flow-channel-connections-disabled",
+        "ignores-deeper-nested-key",
+        "ignores-indented-top-level-flow-section",
+        "ignores-container-scalar-value",
+        "empty-mapping",
+        "unbalanced-brace",
+        "trailing-garbage-after-close-brace",
+        "multiline-flow-ignored",
+    ],
+)
+def test_detect_from_config_single_line_flow_mappings(tmp_path, yaml_text, expected):
+    cfg = tmp_path / "config.yaml"
+    cfg.write_text(yaml_text, encoding="utf-8")
+    assert detect.detect_from_config(cfg) == expected
+
+
+def test_resolve_extras_same_version_flow_yaml_cli_stdlib_only(isolated_cwd, monkeypatch):
+    cfg = isolated_cwd / "config.yaml"
+    cfg.write_text("config_version: 99\ndatabase: {backend: postgres, postgres_url: postgresql://user:p'ass@host/db}\n", encoding="utf-8")
+    monkeypatch.setenv("DEER_FLOW_CONFIG_PATH", str(cfg))
+    result = subprocess.run([sys.executable, "-S", str(DETECT_SCRIPT_PATH)], capture_output=True, text=True, check=True)
+    assert result.stdout == "--extra postgres"

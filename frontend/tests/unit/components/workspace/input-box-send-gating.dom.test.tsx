@@ -124,6 +124,14 @@ function renderComposer({
     switchTo: (id: string, status: "ready" | "streaming" | "error") =>
       rendered.rerender(tree(status, id)),
     finishStreaming: () => rendered.rerender(tree("ready")),
+    waitForConfig: () =>
+      waitFor(() =>
+        expect(queryClient.getQueryData(["suggestionsConfig"])).toMatchObject({
+          enabled: true,
+        }),
+      ),
+    showThread: (...args: Parameters<typeof tree>) =>
+      rendered.rerender(tree(...args)),
   };
 }
 
@@ -146,9 +154,18 @@ function submitForm(container: HTMLElement, text: string) {
   fireEvent.submit(form);
 }
 
+function deferred<T>() {
+  let resolve!: (value: T) => void;
+  const promise = new Promise<T>((done) => {
+    resolve = done;
+  });
+  return { promise, resolve };
+}
+
 function mockCommandRequests(
   events: string[] = [],
   followup?: string | Promise<string>,
+  configReady?: Promise<void>,
   mode?: "inline",
 ) {
   const fetchMock = rs.fn(
@@ -166,9 +183,11 @@ function mockCommandRequests(
       }
       if (url.endsWith("/skills")) return Response.json({ skills: [] });
       if (followup && url.endsWith("/suggestions/config")) {
+        if (configReady) await configReady;
         return Response.json({ enabled: true, max_suggestions: 3, mode });
       }
       if (followup && url.endsWith("/suggestions")) {
+        events.push(url);
         return Response.json({ suggestions: [await followup] });
       }
       return Response.json({});
@@ -181,12 +200,97 @@ function mockCommandRequests(
 const UNFINISHED_TEMPLATE_MESSAGE =
   "Replace the suggestion placeholder before sending.";
 
+describe("InputBox follow-up suggestions", () => {
+  it("requests follow-ups once when config arrives after the reply", async () => {
+    const config = deferred<void>();
+    const requests: string[] = [];
+    mockCommandRequests(requests, "What next?", config.promise);
+    const { showThread } = renderComposer({
+      onSubmit: rs.fn(),
+      latestReply: "Done",
+    });
+
+    showThread("ready");
+    expect(requests).toEqual([]);
+    config.resolve();
+    await screen.findByRole("button", { name: "What next?" });
+    expect(requests).toEqual([
+      expect.stringContaining("/threads/thread-1/suggestions"),
+    ]);
+  });
+
+  it("drops a pending reply when switching threads before config loads", async () => {
+    const config = deferred<void>();
+    const requests: string[] = [];
+    mockCommandRequests(requests, "What next?", config.promise);
+    const { showThread, waitForConfig } = renderComposer({
+      onSubmit: rs.fn(),
+      latestReply: "Done",
+    });
+
+    showThread("ready");
+    showThread("ready", "thread-2");
+    config.resolve();
+    await waitForConfig();
+    expect(requests).toEqual([]);
+
+    showThread("streaming", "thread-2");
+    showThread("ready", "thread-2");
+    await screen.findByRole("button", { name: "What next?" });
+    expect(requests).toEqual([
+      expect.stringContaining("/threads/thread-2/suggestions"),
+    ]);
+  });
+
+  it.each(["error", "stop"] as const)(
+    "skips follow-ups after %s",
+    async (reason) => {
+      const requests: string[] = [];
+      mockCommandRequests(requests, "What next?");
+      const { showThread, waitForConfig } = renderComposer({
+        onSubmit: rs.fn(),
+        latestReply: "Partial",
+      });
+      await waitForConfig();
+
+      if (reason === "stop") {
+        fireEvent.click(
+          screen.getByRole("button", { name: "Stop current task" }),
+        );
+      } else {
+        showThread("error");
+      }
+      showThread("ready");
+      expect(requests).toEqual([]);
+    },
+  );
+
+  it("does not apply a late follow-up response to another thread", async () => {
+    const reply = deferred<string>();
+    const requests: string[] = [];
+    mockCommandRequests(requests, reply.promise);
+    const { showThread, waitForConfig } = renderComposer({
+      onSubmit: rs.fn(),
+      latestReply: "Done",
+    });
+    await waitForConfig();
+    showThread("ready");
+    await waitFor(() => expect(requests).toHaveLength(1));
+    showThread("ready", "thread-2");
+    await act(async () => {
+      reply.resolve("Old question");
+    });
+    expect(screen.queryByRole("button", { name: "Old question" })).toBeNull();
+    expect(screen.queryByText("Generating follow-up questions...")).toBeNull();
+  });
+});
+
 describe("InputBox send gating (runs:create)", () => {
   it.each(["Tab", "click", "Escape", "type"])(
     "keeps inline suggestions out of the draft: %s",
     async (action) => {
       const text = "Show another example";
-      const fetchMock = mockCommandRequests([], text, "inline");
+      const fetchMock = mockCommandRequests([], text, undefined, "inline");
       const onSubmit = rs.fn();
       const { finishStreaming } = renderComposer({
         onSubmit,
@@ -236,7 +340,7 @@ describe("InputBox send gating (runs:create)", () => {
       const pending = new Promise<string>((resolve) => {
         release = resolve;
       });
-      const fetchMock = mockCommandRequests([], pending, "inline");
+      const fetchMock = mockCommandRequests([], pending, undefined, "inline");
       const { finishStreaming } = renderComposer({
         onSubmit: rs.fn(),
         latestReply: "Answer",
@@ -272,7 +376,7 @@ describe("InputBox send gating (runs:create)", () => {
   );
 
   it("resets suggestion deduplication when leaving a thread", async () => {
-    const requests = mockCommandRequests([], "Follow up", "inline");
+    const requests = mockCommandRequests([], "Follow up", undefined, "inline");
     const { finishStreaming, switchTo } = renderComposer({
       onSubmit: rs.fn(),
       latestReply: "Answer",
@@ -298,7 +402,7 @@ describe("InputBox send gating (runs:create)", () => {
     const pending = new Promise<string>((resolve) => {
       release = resolve;
     });
-    const fetchMock = mockCommandRequests([], pending, "inline");
+    const fetchMock = mockCommandRequests([], pending, undefined, "inline");
     const { finishStreaming, switchTo } = renderComposer({
       onSubmit: rs.fn(),
       latestReply: "Answer",
@@ -311,7 +415,7 @@ describe("InputBox send gating (runs:create)", () => {
         ),
       ).toBe(true),
     );
-    mockCommandRequests([], "Second thread", "inline");
+    mockCommandRequests([], "Second thread", undefined, "inline");
     switchTo("thread-2", "streaming");
     switchTo("thread-2", "ready");
     const input = await screen.findByPlaceholderText("Second thread");
@@ -325,7 +429,7 @@ describe("InputBox send gating (runs:create)", () => {
   it.each(["error", "draft", "history"])(
     "skips inline generation for %s",
     async (scenario) => {
-      const fetchMock = mockCommandRequests([], "Ignored", "inline");
+      const fetchMock = mockCommandRequests([], "Ignored", undefined, "inline");
       if (scenario === "draft")
         writeComposerDraft(
           window.sessionStorage,
@@ -378,18 +482,14 @@ describe("InputBox send gating (runs:create)", () => {
     mockCommandRequests([], followup);
     const warn = rs.spyOn(toast, "warning");
     const onSubmit = rs.fn();
-    const { finishStreaming, queryClient } = renderComposer({
+    const { showThread, waitForConfig } = renderComposer({
       onSubmit,
       latestReply: "Happy to help.",
     });
     const textarea = screen.getByRole<HTMLTextAreaElement>("textbox");
     await waitFor(() => expect(textarea.value).toBe(text));
-    await waitFor(() =>
-      expect(queryClient.getQueryData(["suggestionsConfig"])).toMatchObject({
-        enabled: true,
-      }),
-    );
-    finishStreaming();
+    await waitForConfig();
+    showThread("ready");
     fireEvent.click(await screen.findByRole("button", { name: followup }));
     fireEvent.click(screen.getByRole("button", { name: "Append & send" }));
 

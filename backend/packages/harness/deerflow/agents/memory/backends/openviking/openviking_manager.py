@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import copy
+import html
 import json
 import logging
 import os
@@ -1140,7 +1141,14 @@ def _format_documents(documents: list[Any], *, max_chars: int) -> str:
             continue
         seen.add(key)
         metadata = getattr(document, "metadata", {}) or {}
-        category = metadata.get("openviking_category") or "memory"
+        category = str(metadata.get("openviking_category") or "memory")
+        # Escape before assembling the line: this text renders into element-text
+        # position of the lead-agent <memory> block, so a value like "</memory>"
+        # must not pass through raw (DeerMem escapes the same block; see #4097).
+        # Truncation below may split an escaped entity but can no longer emit a
+        # bare "<". Dedup keys off the unescaped content, which is unaffected.
+        content = html.escape(content, quote=False)
+        category = html.escape(category, quote=False)
         line = f"- [{category}] {content}"
         candidate = "\n".join([*lines, line])
         if len(candidate) > max_chars:
