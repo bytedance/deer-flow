@@ -384,7 +384,10 @@ async def test_str_replace_rejects_placeholder_before_acquisition(monkeypatch, n
     assert (message.name, message.tool_call_id) == ("str_replace", call_id)
     assert "str_replace new_str" in message.content
     assert "placeholder" in message.content
-    assert WRITE_BLOCK_KEY not in message.additional_kwargs
+    if use_gate:
+        assert message.additional_kwargs[WRITE_BLOCK_KEY] == {"path": args["path"], "tool": "str_replace"}
+    else:
+        assert WRITE_BLOCK_KEY not in message.additional_kwargs
 
 
 def test_str_replace_still_applies_a_real_edit() -> None:
