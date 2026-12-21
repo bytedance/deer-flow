@@ -51,6 +51,9 @@ a running task when those controls are available.
 A steer pending at the final check before tool dispatch sends the agent back
 to the model with the new input so it can reconsider the planned actions.
 
+When a chat recovers a gap in its live stream, it keeps the submitted question
+visible while it reloads the saved conversation and resumes the same run.
+
 If a chat cannot reconnect to a running task's live output, it keeps checking
 the task's status. When the task ends, the chat stops showing it as running and
 loads its final messages without a page reload.
