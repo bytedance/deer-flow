@@ -1114,6 +1114,16 @@ def test_normalize_input_rejects_human_id_with_reminder_suffix_with_400():
     assert [m.id for m in normalize_input(raw, trusted_internal=True)["messages"]] == ["turn", "turn__user"]
 
 
+def test_state_values_keep_human_id_with_reminder_suffix():
+    """The thread-state route overwrites ``messages`` instead of merging by id,
+    and the state it returns already holds server-made ``X__user`` copies, so a
+    read-modify-write round trip must keep them (#7881)."""
+    from app.gateway.services import strip_server_owned_state_metadata
+
+    values = {"messages": [{"role": "user", "id": "turn__user", "content": "first"}]}
+    assert [m.id for m in strip_server_owned_state_metadata(values)["messages"]] == ["turn__user"]
+
+
 @pytest.mark.parametrize("channel", ["artifacts", "tool_artifact_processed"])
 @pytest.mark.parametrize(
     "value",

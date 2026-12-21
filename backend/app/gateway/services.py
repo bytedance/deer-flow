@@ -977,6 +977,9 @@ def strip_server_owned_state_metadata(values: Mapping[str, Any]) -> dict[str, An
             # per-entry metadata strip the generic list branch applies.
             stripped[channel] = None if normalized_todos is None else [_strip_external_metadata_from_message_like(item) for item in normalized_todos]
         elif channel == "messages" and value is not None:
+            # No reserved-id check here, unlike ``normalize_input``: this route
+            # overwrites the whole list instead of merging by id, and state read
+            # back from the Gateway already holds server-made ``X__user`` copies.
             stripped[channel] = _normalize_input_messages(value, location="values.messages")
         elif channel == "delegations":
             normalized_delegations = _normalize_external_delegations(value, location="values.delegations")
