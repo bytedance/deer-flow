@@ -114,15 +114,16 @@ async def test_run_event_pages_do_not_mix_dispatches_that_share_call_zero(tmp_pa
     app.include_router(thread_runs.router)
     app.state.run_event_store = store
     url = "/api/threads/t1/runs/r1/events"
+    second_dispatch_id = "dispatch-b's + notes & review"
     token = set_current_user(user)
     try:
         for task_id, dispatch_id, step in [
             ("call_0", "dispatch-a", "first dispatch"),
-            ("call_0", "dispatch-b", "second dispatch, first step"),
-            ("call_1", "dispatch-b", "another call in the same dispatch"),
+            ("call_0", second_dispatch_id, "second dispatch, first step"),
+            ("call_1", second_dispatch_id, "another call in the same dispatch"),
             ("call_0", "dispatch-a", "first dispatch, late step"),
             ("call_0", None, "legacy step"),
-            ("call_0", "dispatch-b", "second dispatch, second step"),
+            ("call_0", second_dispatch_id, "second dispatch, second step"),
         ]:
             identity = {"task_id": task_id}
             if dispatch_id is not None:
@@ -138,9 +139,10 @@ async def test_run_event_pages_do_not_mix_dispatches_that_share_call_zero(tmp_pa
 
         async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
             params = {"task_id": "call_0", "event_types": "subagent.step"}
-            first_page = (await client.get(url, params={**params, "dispatch_message_id": "dispatch-b", "limit": 1})).raise_for_status().json()
+            dispatch_params = {**params, "dispatch_message_id": second_dispatch_id}
+            first_page = (await client.get(url, params={**dispatch_params, "limit": 1})).raise_for_status().json()
             assert [event["content"]["text"] for event in first_page] == ["second dispatch, first step"]
-            next_page = (await client.get(url, params={**params, "dispatch_message_id": "dispatch-b", "after_seq": first_page[0]["seq"]})).raise_for_status().json()
+            next_page = (await client.get(url, params={**dispatch_params, "after_seq": first_page[0]["seq"]})).raise_for_status().json()
             assert [event["content"]["text"] for event in next_page] == ["second dispatch, second step"]
             earlier = (await client.get(url, params={**params, "dispatch_message_id": "dispatch-a"})).raise_for_status().json()
             assert [event["content"]["text"] for event in earlier] == ["first dispatch", "first dispatch, late step"]
