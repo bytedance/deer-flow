@@ -634,6 +634,14 @@ with or without an API key. See
 [You.com source filters](../../backend/docs/CONFIGURATION.md#youcom-source-filters)
 for limits and empty results.
 
+For Serply `web_search`, set `include_domains` and `exclude_domains` in
+`config.yaml` to filter `search`, `news` and `scholar` results before applying
+`max_results`. Each list accepts up to 10 domains. Omit it or use `[]` for
+no restriction. Exclusions take priority and cover subdomains. Scholar keeps
+matching articles even when it must clear an out-of-scope PDF link. See
+[Serply source filters](../../backend/docs/CONFIGURATION.md#serply-source-filters)
+for an example and details on empty results.
+
 Serper web and image search can use another Serper-compatible provider through
 `SERPER_BASE_URL` and that provider's `SERPER_API_KEY`. Each tool can instead set
 its own `base_url` and `api_key` in `config.yaml`; each request reads them from
