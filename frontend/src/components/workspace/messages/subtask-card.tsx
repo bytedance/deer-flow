@@ -90,7 +90,10 @@ export function SubtaskCard({
   const live = useSubtask(taskId);
   // A cached failure may have been inferred before the stream rejoined.
   // For reused IDs only the steps come from the run-scoped cache.
-  const cached = runId ? history : undefined;
+  const cached =
+    runId && (!history?.stepsRunId || history.stepsRunId === runId)
+      ? history
+      : undefined;
   const task = allowLive
     ? resolveRenderedSubtask(
         resolveRenderedSubtask(live, cached),
@@ -142,7 +145,10 @@ export function SubtaskCard({
     request
       .then((steps) => {
         if (backfillRef.current === request && steps.length > 0) {
-          updateSubtask({ id: taskKey, steps }, { stepSource: "history" });
+          updateSubtask(
+            { id: taskKey, steps, stepsRunId: runId },
+            { stepSource: "history" },
+          );
         }
       })
       .catch(() => {

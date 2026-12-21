@@ -6,6 +6,7 @@ import json
 import logging
 import socket
 import uuid
+from collections import Counter
 from collections.abc import Awaitable, Callable, Collection, Coroutine
 from concurrent.futures import Future
 from datetime import UTC, datetime
@@ -18,6 +19,7 @@ from deerflow.config.subagent_batches_config import SubagentBatchesConfig
 from deerflow.config.subagent_runtime_config import SubagentRuntimeConfig
 from deerflow.extensions import LoadedExtensions, get_loaded_extensions
 from deerflow.mcp_scope import THREAD_INCARNATION_CONTEXT_KEY
+from deerflow.sandbox.exceptions import SandboxAuthorizationError
 from deerflow.skills.projection import ThreadSkillViewPin, ThreadSkillViewRevision, pin_thread_skill_view
 from deerflow.subagents.batch_acceptance import check_batch_acceptance
 from deerflow.subagents.batch_lease import BatchItemLease
@@ -164,6 +166,16 @@ def _has_provider_unavailable_fallback(result: object) -> bool:
             return False
         return True
     return False
+
+
+def _missing_usage_by_model(records: list[dict[str, Any]] | None, model_name: str | None) -> dict[str, int]:
+    """Keep incomplete prices separate from measured token summaries."""
+    missing: Counter[str] = Counter()
+    for row in records or ():
+        if row.get("usage_missing") == 1 and not row.get("batch_retry"):
+            model = row.get("model_name") or row.get("batch_model") or model_name or "unknown"
+            missing[str(model)] += 1
+    return missing
 
 
 def _usage(records: list[dict[str, Any]] | None, model_name: str | None = None) -> dict[str, Any] | None:
@@ -1161,13 +1173,16 @@ class SubagentBatchService:
                     now=datetime.now(UTC),
                 )
                 return
-            usage = _usage(getattr(result, "token_usage_records", None), effective_model)
+            records = getattr(result, "token_usage_records", None)
+            usage = _usage(records, effective_model)
+            missing_usage = _missing_usage_by_model(records, effective_model)
             if conservative and result.status is SubagentStatus.TIMED_OUT:
                 await self._repository.mark_item_outcome_unknown(
                     item_id,
                     lease_owner=lease.owner,
                     error="Execution timed out after dispatch; external effects may have occurred. Automatic replay is blocked.",
                     token_usage=usage,
+                    missing_usage=missing_usage,
                     model_name=effective_model,
                     now=datetime.now(UTC),
                 )
@@ -1182,6 +1197,7 @@ class SubagentBatchService:
                     error=result.error,
                     now=datetime.now(UTC),
                     token_usage=usage,
+                    missing_usage=missing_usage,
                     model_name=effective_model,
                     # Waiting out a rate limit is about this item; pausing the
                     # batch is a claim the endpoint is down for everyone, and it
@@ -1205,9 +1221,20 @@ class SubagentBatchService:
             acceptance_verdict = None
             if result.status is SubagentStatus.COMPLETED and item.get("acceptance_criteria"):
                 try:
-                    valid, acceptance_verdict = await self._check_acceptance_with_lease(item, result, app_config, lease)
+                    valid, acceptance_verdict = await self._check_acceptance_with_lease(item, result, app_config, lease, principal_resolver=principal_resolver)
                     if not valid:
                         return
+                except (PermissionError, SandboxAuthorizationError) as exc:
+                    # Advisory like ordinary task acceptance, but log authorization
+                    # denials separately from unexpected checker failures so mid-run
+                    # revocations remain distinguishable in logs.
+                    logger.warning(
+                        "Batch acceptance check denied by authorization; result remains unchecked (item_id=%s, batch_id=%s, user_id=%s, error=%s)",
+                        item_id,
+                        batch["id"],
+                        batch["user_id"],
+                        type(exc).__name__,
+                    )
                 except Exception:
                     # Advisory like ordinary task acceptance: an unavailable
                     # checker must not discard useful work or trigger a retry.
@@ -1222,6 +1249,7 @@ class SubagentBatchService:
                 error=result.error,
                 stop_reason=result.stop_reason,
                 token_usage=usage,
+                missing_usage=missing_usage,
                 model_name=effective_model,
                 completed_at=datetime.now(UTC),
                 acceptance_verdict=acceptance_verdict,
@@ -1243,7 +1271,9 @@ class SubagentBatchService:
             )
             # A failed acknowledgement may follow a rollback. Both writes below
             # fence on the lease, so an already committed attempt cannot count twice.
-            usage = _usage(getattr(result, "token_usage_records", None), effective_model)
+            records = getattr(result, "token_usage_records", None)
+            usage = _usage(records, effective_model)
+            missing_usage = _missing_usage_by_model(records, effective_model)
             if conservative and dispatch_attempted:
                 # Do not convert missing execution state or a failed result
                 # acknowledgement into an ordinary retry. A committed result
@@ -1253,6 +1283,7 @@ class SubagentBatchService:
                     lease_owner=lease.owner,
                     error="Execution outcome could not be recorded after dispatch; external effects may have occurred. Automatic replay is blocked.",
                     token_usage=usage,
+                    missing_usage=missing_usage,
                     model_name=effective_model if usage else None,
                     now=datetime.now(UTC),
                 )
@@ -1267,6 +1298,7 @@ class SubagentBatchService:
                 error=str(exc)[:4_000],
                 stop_reason=None,
                 token_usage=usage,
+                missing_usage=missing_usage,
                 model_name=effective_model if usage else None,
                 completed_at=datetime.now(UTC),
             )
@@ -1316,7 +1348,15 @@ class SubagentBatchService:
         )
         return False
 
-    async def _check_acceptance_with_lease(self, item, result, app_config, lease: BatchItemLease):
+    async def _check_acceptance_with_lease(
+        self,
+        item,
+        result,
+        app_config,
+        lease: BatchItemLease,
+        *,
+        principal_resolver: Callable[[], Awaitable[Principal]] | None = None,
+    ):
         """Keep a completed execution leased until its advisory check drains."""
 
         if not await lease.renew():
@@ -1327,6 +1367,7 @@ class SubagentBatchService:
                 batch=item["batch"],
                 app_config=app_config,
                 bash_executions=getattr(result, "bash_executions", None),
+                principal_resolver=principal_resolver,
             )
         )
         try:

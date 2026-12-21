@@ -32,16 +32,14 @@ export function getSubtaskKey(
 
 interface SubtaskCardData {
   task: Subtask;
+  executionRunId?: string;
   resultMessage?: Message;
   awaitingHistory?: boolean;
 }
 
 export interface RenderedSubtasks {
   canUseLive: (taskId: string) => boolean;
-  backfillRunId: (
-    runId: string | undefined,
-    taskId: string,
-  ) => string | undefined;
+  backfillRunId: (groupIndex: number, taskId: string) => string | undefined;
   byGroup: Map<number, Map<string, SubtaskCardData>>;
   updates: Subtask[];
 }
@@ -104,28 +102,35 @@ export function collectRenderedSubtasks(
     }
 
     const dispatch = group.messages[0];
-    if (!dispatch) continue;
+    if (dispatch?.type !== "ai") continue;
     const input = groups[groupIndex + 1]?.messages[0];
     const steer =
       input?.type === "human" && input.additional_kwargs?.run_input_id
         ? input
         : undefined;
-    // A reconnect can omit every pending slot. Use the adjacent Steer
-    // only when the dispatch and its tools have no run of their own.
-    const owner =
-      group.messages.map(taskRunId).find(Boolean) ??
-      (steer && taskRunId(steer));
-    const groupIsLoading =
-      isLoading &&
-      (groupIndex === groups.length - 1 ||
-        (!!activeRunId && owner === activeRunId) ||
-        (group.messages.length === 1 &&
-          isUnmarkedTaskInput(
-            activeRunId,
-            groups[groupIndex - 1]?.messages.at(-1),
-            dispatch,
-            input,
-          )));
+    // Approval can move one call to a new run. Prefer its result over a
+    // replayed pending slot. The adjacent Steer is only a loading hint.
+    const executionRuns = new Map<string, string>();
+    for (const slot of group.messages) {
+      if (slot.type !== "tool" || (slot.name && slot.name !== "task")) continue;
+      if (
+        slot.additional_kwargs?.subagent_pending === true &&
+        executionRuns.has(slot.tool_call_id)
+      )
+        continue;
+      const run = taskRunId(slot);
+      if (run) executionRuns.set(slot.tool_call_id, run);
+    }
+    const fallbackRun = taskRunId(dispatch) ?? (steer && taskRunId(steer));
+    const groupIsCurrent =
+      groupIndex === groups.length - 1 ||
+      (group.messages.length === 1 &&
+        isUnmarkedTaskInput(
+          activeRunId,
+          groups[groupIndex - 1]?.messages.at(-1),
+          dispatch,
+          input,
+        ));
 
     // getMessageGroups opens a separate group for every task dispatch.
     const calls = new Map<string, SubtaskCardData>();
@@ -133,7 +138,6 @@ export function collectRenderedSubtasks(
 
     for (const message of group.messages) {
       if (message.type === "ai") {
-        const runId = getMessageRunId(message);
         for (const toolCall of getToolCalls(message)) {
           if (toolCall.name !== "task" || !toolCall.id) {
             continue;
@@ -141,15 +145,19 @@ export function collectRenderedSubtasks(
           const taskId = toolCall.id;
           const key = getSubtaskKey(message.id, group.id, groupIndex, taskId);
           liveCounts.set(taskId, (liveCounts.get(taskId) ?? 0) + 1);
-          const historyKey = JSON.stringify([runId, taskId]);
+          const executionRunId =
+            executionRuns.get(taskId) ?? getMessageRunId(message);
+          const historyKey = JSON.stringify([executionRunId, taskId]);
           historyCounts.set(
             historyKey,
             (historyCounts.get(historyKey) ?? 0) + 1,
           );
+          const owner = executionRunId ?? fallbackRun;
           const status = derivePendingSubtaskStatus(
-            toolCall.id,
+            taskId,
             group.messages,
-            groupIsLoading,
+            isLoading &&
+              (groupIsCurrent || (!!activeRunId && owner === activeRunId)),
           );
           // Persisted or mid-stream calls can arrive without an args object.
           const args = (toolCall.args ?? {}) as Record<string, unknown>;
@@ -165,7 +173,7 @@ export function collectRenderedSubtasks(
             status,
             ...(status === "failed" ? { error: failedLabel } : {}),
           };
-          calls.set(taskId, { task });
+          calls.set(taskId, { task, executionRunId });
         }
         continue;
       }
@@ -211,10 +219,13 @@ export function collectRenderedSubtasks(
     byGroup,
     updates,
     canUseLive: (taskId) => liveCounts.get(taskId) === 1,
-    backfillRunId: (runId, taskId) =>
-      !historyCounts.has(JSON.stringify([null, taskId])) &&
-      historyCounts.get(JSON.stringify([runId, taskId])) === 1
+    backfillRunId: (groupIndex, taskId) => {
+      const runId = byGroup.get(groupIndex)?.get(taskId)?.executionRunId;
+      return runId &&
+        !historyCounts.has(JSON.stringify([null, taskId])) &&
+        historyCounts.get(JSON.stringify([runId, taskId])) === 1
         ? runId
-        : undefined,
+        : undefined;
+    },
   };
 }

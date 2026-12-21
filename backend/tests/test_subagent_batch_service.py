@@ -568,7 +568,7 @@ async def test_failed_finalize_keeps_the_attempts_token_usage(monkeypatch) -> No
         result="done",
         error=None,
         stop_reason=None,
-        token_usage_records=[{"input_tokens": 30, "output_tokens": 15, "total_tokens": 45}],
+        token_usage_records=[{"usage_missing": 1}, {"input_tokens": 30, "output_tokens": 15, "total_tokens": 45}],
     )
 
     class Repository:
@@ -628,6 +628,7 @@ async def test_failed_finalize_keeps_the_attempts_token_usage(monkeypatch) -> No
     await asyncio.wait_for(asyncio.gather(*list(service._executions.values())), timeout=1)
 
     assert len(repository.calls) == 2
+    assert all(call["missing_usage"] == {"model-a": 1} for call in repository.calls)
     retry = repository.calls[1]
     assert retry["succeeded"] is False
     assert retry["token_usage"] == {
@@ -942,7 +943,7 @@ async def test_executor_provider_outage_respects_recovery_policy(batch_repositor
         result=None,
         error="The configured LLM provider is temporarily unavailable after multiple retries.",
         stop_reason=None,
-        token_usage_records=[{"model_name": "model-a", "input_tokens": 13, "output_tokens": 7, "total_tokens": 20}],
+        token_usage_records=[{"model_name": "provider", "usage_missing": 1}, {"model_name": "model-a", "input_tokens": 13, "output_tokens": 7, "total_tokens": 20}],
         ai_messages=[
             {
                 "type": "ai",
@@ -1010,6 +1011,9 @@ async def test_executor_provider_outage_respects_recovery_policy(batch_repositor
     usage = await repository.list_item_token_usage(user_id="user-1")
     assert [(entry["input_tokens"], entry["output_tokens"], entry["total_tokens"]) for entry in usage] == [(13, 7, 20)]
     assert usage[0]["model_name"] == "model-a"
+    priced = await repository.list_item_token_usage(user_id="user-1", include_missing=True)
+    assert [(entry["model_name"], entry["missing_usage_calls"]) for entry in priced if "missing_usage_calls" in entry] == [("provider", 1)]
+    assert "_missing_usage" not in item["token_usage"]
 
 
 @pytest.mark.asyncio
@@ -1498,6 +1502,7 @@ def test_usage_keeps_each_models_tokens_and_cache_hits() -> None:
     }
     assert service_module._usage([], "model-a") is None
     assert service_module._usage([unmetered], "model-a") is None
+    assert service_module._missing_usage_by_model([unmetered, {"count_call": 1, "total_tokens": 0}, unmetered], "model-a") == {"unmetered": 2}
 
 
 _RECORDED_VIEW = {"skills": ["my-skill"], "revision": {"policy": ["my-skill"], "source_signature": "src", "view_signature": "view"}}

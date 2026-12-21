@@ -209,12 +209,13 @@ async def test_uncertain_dispatch_never_enters_ordinary_retry(execution, monkeyp
     else:
         result.status = service_module.SubagentStatus.TIMED_OUT
         result.error = "execution timed out"
-    result.token_usage_records = [{"total_tokens": 17, "model_name": "provider-model"}]
+    result.token_usage_records = [{"total_tokens": 17, "model_name": "provider-model"}, {"usage_missing": 1, "model_name": "other-model"}]
     await service._execute_item(item, lease_owner="claim-1")
     repository.mark_item_outcome_unknown.assert_awaited_once()
     usage = repository.mark_item_outcome_unknown.await_args.kwargs["token_usage"]
     if failure in {"result_commit", "timeout"}:
         assert usage["total_tokens"] == usage["by_model"]["provider-model"]["total_tokens"] == 17
+        assert repository.mark_item_outcome_unknown.await_args.kwargs["missing_usage"] == {"other-model": 1}
     else:
         assert usage is None
     repository.requeue_item_after_admission_failure.assert_not_awaited()

@@ -159,6 +159,80 @@ describe("worker references", () => {
     ]);
   });
 
+  it("keeps repeated legacy labels unplaced until an occurrence is chosen", () => {
+    const workers = [{ task_id: "w1", title: "Alice" }];
+    const original = readWorkerReferences({ worker_references: workers });
+    const initial = startWorkerReferenceEdit(
+      "Ask @Alice and @Alice then notify @Alice",
+      original,
+    );
+    const text = "Please ask @Alice and @Alice then notify @Alice";
+    const edited = updateWorkerReferenceEdit(initial, text, original);
+    expect(edited.ambiguous).toEqual([]);
+    expect(buildWorkerReferenceMetadata(edited.references)).toEqual(workers);
+    const removed = removeEditedWorkerReference(edited, "w1");
+    const { reference, span } = selectableWorkerReferences(
+      removed,
+      original,
+    )[2]!;
+    const selected = selectEditedWorkerReference(
+      removed,
+      reference,
+      span,
+      original,
+    );
+    expect(buildWorkerReferenceMetadata(selected.references)).toEqual([
+      {
+        ...workers[0],
+        mention_spans: [{ start: text.lastIndexOf("@"), end: text.length }],
+      },
+    ]);
+    const deleted = updateWorkerReferenceEdit(edited, "Ask @Alice", original);
+    expect(deleted.references).toEqual([]);
+    expect(deleted.ambiguous).toEqual(original);
+  });
+
+  it("never offers a shorter legacy worker in place of a longer member label", () => {
+    const original = [{ taskId: "w1", title: "Alice" }];
+    const initial = startWorkerReferenceEdit(
+      "Ask @Alice and @Alice Chen",
+      original,
+      {
+        extension_mentions: [{ label: "Alice Chen" }],
+      },
+    );
+    const edited = updateWorkerReferenceEdit(
+      initial,
+      "Notify @Alice Chen",
+      original,
+    );
+    expect(edited.references).toEqual([]);
+    expect(edited.ambiguous).toEqual([]);
+    expect(selectableWorkerReferences(edited, original)).toEqual([]);
+  });
+
+  it("keeps a confirmed shorter worker selectable alongside a detached worker", () => {
+    const text = "Ask @Alice Chen then @Alice Chen";
+    const start = text.lastIndexOf("@");
+    const original = [
+      {
+        taskId: "w1",
+        title: "Alice",
+        mentionSpans: [{ start, end: start + 6 }],
+      },
+      { taskId: "w2", title: "Review" },
+    ];
+    const initial = startWorkerReferenceEdit(text, original, {
+      extension_mentions: [{ label: "Alice Chen" }],
+    });
+    const removed = removeEditedWorkerReference(initial, "w1");
+    expect(selectableWorkerReferences(removed, original)).toContainEqual({
+      reference: original[0],
+      span: { start, end: start + 6 },
+      occurrence: 2,
+    });
+  });
+
   it("asks which legacy worker to keep when a same-title mention is deleted", () => {
     const refs = [
       { taskId: "first", title: "Build" },

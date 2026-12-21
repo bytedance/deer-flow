@@ -136,6 +136,14 @@ The Gateway continues confirming in the background and publishes
 `cancelled` once the runs have stopped and batch cancellation is requested.
 Poll `GET /api/coordination/tasks/{task_id}` for the status.
 
+To refresh `expected_revision`, read `task.revision` from
+`GET /api/coordination/tasks/{task_id}` or from the matching entry in
+`GET /api/threads/{thread_id}/coordination-tasks`. Each request reads the
+task revision and execution state from one database snapshot.
+`GET /api/coordination/tasks` returns summaries without either field.
+The task can still change after the read. If cancellation returns HTTP 409,
+fetch the task again before deciding whether to retry.
+
 A completed task links to the producing run's messages. For presented output
 files, the Gateway stores the captured bytes with their SHA-256 hashes and
 producing execution. The owner's task artifact URL continues to serve those

@@ -241,7 +241,7 @@ async def test_finalize_retries_then_terminalizes_and_completes_batch(tmp_path) 
     assert batch["counts"]["succeeded"] == 1
 
 
-async def _finalize(repo: SubagentBatchRepository, item_id: str, owner: str, *, succeeded: bool, token_usage, at: datetime) -> None:
+async def _finalize(repo: SubagentBatchRepository, item_id: str, owner: str, *, succeeded: bool, token_usage, at: datetime, missing_usage=None) -> None:
     assert await repo.finalize_item(
         item_id,
         lease_owner=owner,
@@ -252,6 +252,7 @@ async def _finalize(repo: SubagentBatchRepository, item_id: str, owner: str, *, 
         error=None if succeeded else "temporary",
         stop_reason=None,
         token_usage=token_usage,
+        missing_usage=missing_usage,
         model_name="model-a",
         completed_at=at,
     )
@@ -260,11 +261,15 @@ async def _finalize(repo: SubagentBatchRepository, item_id: str, owner: str, *, 
 @pytest.mark.asyncio
 async def test_finalize_accumulates_token_usage_over_retried_attempts(tmp_path) -> None:
     repo = await _repo(tmp_path)
-    await _create(repo, count=1, max_live=1, max_running=1, max_attempts=3)
-    now = datetime.now(UTC)
+    await _create(repo, count=1, max_live=1, max_running=1, max_attempts=4)
+    start = datetime.now(UTC)
+    [unmetered] = await _claim_one(repo, start, owner="worker-0")
+    await _finalize(repo, unmetered["id"], "worker-0", succeeded=False, token_usage=None, missing_usage={"provider-a": 1}, at=start)
+    assert (await repo.list_items("batch-1", user_id="user-1"))[0]["token_usage"] is None
 
+    now = start + timedelta(days=1)
     first = (await repo.claim_items(now=now, lease_owner="worker-1", lease_seconds=60, limit=1))[0]
-    await _finalize(repo, first["id"], "worker-1", succeeded=False, token_usage={"input_tokens": 100, "output_tokens": 20, "total_tokens": 120}, at=now)
+    await _finalize(repo, first["id"], "worker-1", succeeded=False, token_usage={"input_tokens": 100, "output_tokens": 20, "total_tokens": 120}, missing_usage={"model-a": 1}, at=now)
     # An attempt without usage (the service's exception path) keeps what is stored.
     second = (await repo.claim_items(now=now + timedelta(seconds=1), lease_owner="worker-2", lease_seconds=60, limit=1))[0]
     await _finalize(repo, second["id"], "worker-2", succeeded=False, token_usage=None, at=now + timedelta(seconds=2))
@@ -280,6 +285,15 @@ async def test_finalize_accumulates_token_usage_over_retried_attempts(tmp_path) 
         (now.isoformat(), {"model-a": {"input_tokens": 100, "output_tokens": 20, "total_tokens": 120}}),
         ((now + timedelta(seconds=4)).isoformat(), {"model-a": {"input_tokens": 40, "output_tokens": 5, "total_tokens": 45}}),
     ]
+    assert "_missing_usage" not in usage
+    retry, final = await repo.list_item_token_usage(user_id="user-1", thread_id="thread-1")
+    assert (retry["at"], retry["total_tokens"]) == (now, 120)
+    assert (final["at"], final["total_tokens"]) == (now + timedelta(seconds=4), 45)
+    priced = await repo.list_item_token_usage(user_id="user-1", include_missing=True)
+    mixed = {"at": now, "item_id": first["id"], "model_name": "model-a", "missing_usage_calls": 1}
+    assert [row for row in priced if "missing_usage_calls" in row] == [{"at": start, "item_id": unmetered["id"], "model_name": "provider-a", "missing_usage_calls": 1}, mixed]
+    assert await repo.list_item_token_usage(user_id="user-1", updated_since=now, include_missing=True) == [retry, final, mixed]
+    assert await repo.list_item_token_usage(user_id="user-1", updated_since=final["at"]) == [final]
 
 
 @pytest.mark.asyncio

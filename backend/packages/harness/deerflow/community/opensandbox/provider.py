@@ -829,7 +829,12 @@ class OpenSandboxProvider(WarmPoolLifecycleMixin[OpenSandboxSandbox], SandboxPro
                 (deletions / filename).unlink(missing_ok=True)
 
     def delete_thread_storage(self, thread_id: str, *, user_id: str | None) -> None:
-        """Empty the thread's workspace claim and destroy the remote that mounts it.
+        with self.prepare_thread_storage_deletion(thread_id, user_id=user_id) as purge:
+            purge()
+
+    @contextmanager
+    def prepare_thread_storage_deletion(self, thread_id: str, *, user_id: str | None) -> Iterator[Callable[[], None]]:
+        """Reserve a remote for the purge without emptying the workspace claim.
 
         Without ``thread_workspace`` the files live only in the remote, which ends
         with its lifetime. With it, the claim outlives every remote: the scope's
@@ -838,6 +843,7 @@ class OpenSandboxProvider(WarmPoolLifecycleMixin[OpenSandboxSandbox], SandboxPro
         claim is left to the operator's retention job.
         """
         if self._config["thread_workspace"] is None:
+            yield lambda: None
             return
         sandbox_id = self._sandbox_id(thread_id, user_id or "")
         with self._acquire_serializer.hold(sandbox_id):
@@ -855,13 +861,17 @@ class OpenSandboxProvider(WarmPoolLifecycleMixin[OpenSandboxSandbox], SandboxPro
                 if retiring:
                     key, sandbox = retiring[0]
                 else:
-                    # Keep the slot reserved until the short-lived remote is gone.
                     stack.enter_context(self._create_capacity(sandbox_id))
                     sandbox = self._create_sandbox(sandbox_id, thread_id=thread_id, user_id=user_id, purge=True)
                     with self._lock:
+                        # Transfer the slot to retiring without charging twice during shutdown.
                         key = self._mark_retiring_locked(sandbox)
+                        self._reserved_creates.discard(sandbox_id)
                 try:
-                    self._run_strict(
+                    if retiring and not sandbox.ping():
+                        raise RuntimeError("OpenSandbox workspace is unavailable for deletion")
+                    yield partial(
+                        self._run_strict,
                         sandbox,
                         f"find {shlex.quote(VIRTUAL_PATH_PREFIX)} -mindepth 1 -delete",
                         failure="OpenSandbox could not delete the thread workspace files",
