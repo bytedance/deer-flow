@@ -83,9 +83,57 @@ A namespace with only writes or conflicting execution metadata still appears
 with its counts and a null execution ID. Both counts measure logical rows at
 the same instant, even if another delegation commits during the read.
 
-`unknown / retained` means the database has no conclusive record that the
-execution's checkpoint writer has finished. A completed or timed-out task can
-therefore still have this status. The inventory leaves the history in place.
+The report checks the writer and its guards in the same read snapshot. Both
+statuses leave the history in place.
+
+| Status | Meaning |
+| --- | --- |
+| `closed / retained` | A verified durable closure record confirms that the writer finished. SQLite rejects later writes to this exact namespace. |
+| `unknown / retained` | The writer may still be running, or the evidence is incomplete or inconsistent. See `reason` for details. |
+
+Only verified rows include `closure_seq` and `closed_at_ms`. The sequence orders
+closure commits within the current incarnation of one thread. The timestamp
+is Unix time in milliseconds. Neither field determines task success or
+eligibility for cleanup. A task can return a result before its writer closes,
+so a subsequent inspection may show a new status. Repeated execution or
+parent run ID keys in one checkpoint make the evidence ambiguous, even if
+the values agree. Such histories remain unverified.
+
+### SQLite writer guards
+
+With optional checkpoint history enabled and both stores in the same SQLite
+file, the Gateway installs four persistent triggers on `checkpoints` and
+`writes` after both schemas are ready. They track write attempts for registered
+child namespaces and reject writes to closed ones, including from other
+connections. Startup checks the trigger definitions. If a registered writer
+has lost its guards, startup fails. Reinstalling them could hide an earlier
+unprotected write. Embedded hosts using the default checkpoint runtime can
+store history without installing triggers or requiring the Gateway schema.
+Existing SQLite guards still apply to their writes.
+
+For a new top-level `task` with a server-owned thread incarnation, the Gateway
+registers the execution before its first write. The first write fixes the
+exact namespace, including any numeric suffix. Switching namespaces in the
+same execution rejects the new write and prevents closure.
+
+Once the stream ends naturally
+and closes, the executor stops accepting writes, waits for outstanding commits
+and checks the acknowledged item count against SQLite's revision. A matching
+writer can then commit its closure. Registration and closure each add one
+transaction per eligible execution. The per-item counter updates in the same
+transaction as the checkpoint or write.
+
+An interrupted stream, an unconfirmed write, or a crash before closure can
+leave the writer unverified indefinitely. A handled provider error can still
+end a stream cleanly and produce a closure record. Old histories, direct
+executor calls, unversioned threads and separate legacy checkpoint files
+remain unverified. There is no backfill. Disabling history stops new tracking
+after restart and preserves existing guards. Migration `0069` refuses a
+downgrade while registrations exist, to avoid removing their protection.
+Deleting a whole thread removes its checkpoint history but leaves these
+registrations, including the thread and execution identifiers. They keep
+closed addresses fenced and can still prevent a downgrade even when the
+inventory is empty.
 
 ### Checkpoint resource ownership
 
@@ -100,6 +148,9 @@ Extend the ambient checkpoint namespace with the server execution ID and retain
 its parent map. Keep checkpoint coordinates out of the explicit child invocation
 config, which can reset the namespace on newer LangGraph versions. Drain complete
 child execution and cleanup before closing the saver or stopping its owner loop.
+For tracked writers, seal admission and drain pending operations before the
+execution leaves its scope. A timeout can publish a result while cleanup
+is still in progress.
 Delta schema normalization can copy middleware; audit both global authorization
 and subagent tool restrictions on the final instances before creating the graph.
 

@@ -36,6 +36,15 @@ make test-blocking-io
 - Channel mode is fixed for process lifetime; full readers reject delta state.
 - Use `CheckpointStateAccessor` with the effective thread schema; preserve mode,
   parentage and pending writes.
+- Only top-level Gateway `task` writers in the same SQLite file as the app
+  can close. Register before first write. After uninterrupted stream cleanup,
+  seal and drain while registered. Use the acknowledged item count, never
+  row counts or task status. Preserve the four [guards](../../../../../docs/guide/subagents.md#sqlite-writer-guards)
+  and the inventory's versioned digest across restarts.
+- Reject a second address and duplicate identity keys. Order synchronous
+  dispatch with sealing and drain queued calls before stopping the loop.
+  Serialize peer writes through commit or rollback. Clones share the writer
+  and scope delta cache entries by allowlist, keeping the thread prefix.
 - If pre-run snapshot capture fails, the first values frame sets replay baseline;
   only later message IDs determine LLM-error fallback.
 - Delta resume/rollback rewrites the current head, not a fork. Reject missing
