@@ -82,6 +82,11 @@ class LocalAuthProvider(AuthProvider):
         Returns:
             Created User instance
         """
+        # Fast path only: avoid spending bcrypt CPU when the email is already
+        # registered (the endpoint already reports EMAIL_ALREADY_EXISTS).
+        # The repository insert still enforces uniqueness for concurrent races.
+        if await self._repo.get_user_by_email(email) is not None:
+            raise ValueError(f"Email already registered: {email.strip().lower()}")
         password_hash = await hash_password_async(password) if password else None
         user = User(
             email=email,
