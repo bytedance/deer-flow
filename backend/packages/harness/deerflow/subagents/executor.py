@@ -364,6 +364,13 @@ def _terminal_direct_results(final_state: Any, return_direct_tools: set[str]) ->
     return None
 
 
+def _safety_notice_only(message: AIMessage) -> bool:
+    from deerflow.agents.middlewares.safety_finish_reason_middleware import SAFETY_TERMINATION_MARKER
+
+    marker = message.additional_kwargs.get(SAFETY_TERMINATION_MARKER)
+    return isinstance(marker, dict) and marker.get("has_visible_answer") is False
+
+
 def _terminal_provider_cap(final_state: Any) -> SubagentStopReasonValue | None:
     """A steer can supersede a filtered or truncated response in the same run."""
     from deerflow.agents.middlewares.model_length_finish_reason_middleware import MODEL_LENGTH_TERMINATION_MARKER
@@ -371,8 +378,8 @@ def _terminal_provider_cap(final_state: Any) -> SubagentStopReasonValue | None:
     from deerflow.agents.middlewares.safety_finish_reason_middleware import SAFETY_TERMINATION_MARKER
 
     messages = final_state.get("messages") if isinstance(final_state, dict) else None
-    last = next((message for message in reversed(messages or []) if isinstance(message, AIMessage)), None)
-    if last is None:
+    last = next((message for message in reversed(messages or []) if isinstance(message, (HumanMessage, AIMessage))), None)
+    if not isinstance(last, AIMessage):
         return None
     if last.additional_kwargs.get(SAFETY_TERMINATION_MARKER):
         return "safety_capped"
@@ -2279,6 +2286,16 @@ class SubagentExecutor:
                     )
                     return result
                 stop_reason = self._consume_guard_stop_reason(execution_context, final_state)
+                last = next((m for m in reversed((final_state or {}).get("messages", [])) if isinstance(m, (HumanMessage, AIMessage))), None)
+                if isinstance(last, AIMessage) and _safety_notice_only(last):
+                    result.try_set_terminal(
+                        SubagentStatus.FAILED,
+                        error=final_result,
+                        stop_reason=stop_reason,
+                        token_usage_records=token_usage_records,
+                        tool_receipts=terminal_receipts(),
+                    )
+                    return result
                 result.try_set_terminal(
                     SubagentStatus.COMPLETED,
                     result=final_result,
@@ -2334,7 +2351,7 @@ class SubagentExecutor:
                 for m in reversed(messages):
                     if isinstance(m, AIMessage):
                         text = message_content_to_text(m.content).strip()
-                        if text:
+                        if text and not _safety_notice_only(m):
                             usable_partial = text
                         break
                 if usable_partial is not None:

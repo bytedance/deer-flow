@@ -9,8 +9,11 @@ from langchain_core.messages import AIMessage, HumanMessage, RemoveMessage, Tool
 from langchain_core.outputs import ChatGeneration, ChatResult
 from langchain_core.tools import tool
 
+from deerflow.agents.middlewares.clarification_middleware import ClarificationMiddleware
+from deerflow.agents.middlewares.dangling_tool_call_middleware import DanglingToolCallMiddleware
 from deerflow.agents.middlewares.terminal_response_middleware import TerminalResponseMiddleware
 from deerflow.runtime.runs.worker import _extract_llm_error_fallback_message
+from deerflow.subagents.executor import _extract_llm_error_fallback
 
 
 @tool
@@ -56,6 +59,41 @@ def _agent(model: BaseChatModel):
 
 def _runtime(run_id: str = "run-1"):
     return type("RuntimeStub", (), {"context": {"thread_id": "thread-1", "run_id": run_id}})()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("lead", "invalid_names"),
+    [
+        pytest.param(True, ["write_file"], id="lead"),
+        pytest.param(False, ["write_file"], id="subagent"),
+        pytest.param(True, ["ask_clarification"], id="invalid-clarification"),
+        pytest.param(True, ["ask_clarification", "write_file"], id="two-invalid-calls"),
+    ],
+)
+async def test_invalid_only_response_reports_failure_without_repeating_the_tool(lead, invalid_names):
+    response = AIMessage(
+        content="",
+        invalid_tool_calls=[{"id": f"call-{i}", "name": name, "args": "{", "error": "JSONDecodeError"} for i, name in enumerate(invalid_names, start=2)],
+        response_metadata={"finish_reason": "tool_calls"},
+    )
+    model = _PostToolResponseModel(response=response)
+    middleware = [DanglingToolCallMiddleware()]
+    if lead:
+        middleware.extend([TerminalResponseMiddleware(), ClarificationMiddleware()])
+    agent = create_agent(model=model, tools=[lookup_status], middleware=middleware)
+    result = await agent.ainvoke({"messages": [HumanMessage(content="Check and save the status")]}, context={"thread_id": "thread-1", "run_id": "run-1"})
+
+    assert model.call_count == 2
+    assert [m.tool_call_id for m in result["messages"] if isinstance(m, ToolMessage)] == ["call-1"]
+    final = result["messages"][-1]
+    assert final.content
+    assert final.additional_kwargs["error_reason"] == "invalid_tool_call"
+    assert final.invalid_tool_calls == response.invalid_tool_calls
+    if lead:
+        assert _extract_llm_error_fallback_message(result)
+    else:
+        assert _extract_llm_error_fallback(result)
 
 
 def test_empty_post_tool_response_becomes_fallback_without_graph_retry():

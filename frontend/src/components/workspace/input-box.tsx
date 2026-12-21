@@ -110,7 +110,9 @@ import {
   useStagedProjectAttachments,
 } from "@/core/projects/composer-attach";
 import {
+  getSavedContextSnapshot,
   getThreadEffortOverride,
+  getThreadModelSnapshot,
   reconcileThreadEffort,
   subscribe,
 } from "@/core/settings/store";
@@ -140,6 +142,7 @@ import {
   type ComposerDraft,
   writeComposerDraft,
 } from "@/core/threads/composer-draft";
+import type { SendMessageOptions } from "@/core/threads/hooks";
 import type { RunInputMode } from "@/core/threads/run-inputs";
 import {
   threadTokenUsageQueryKey,
@@ -191,6 +194,7 @@ import {
   MAX_GOAL_OBJECTIVE_CHARS,
   readGoalResponseError,
   type SlashCommandSuggestion,
+  startsRun,
 } from "./input-box-helpers";
 import {
   extensionMentionMetadata,
@@ -287,14 +291,7 @@ function escapeXmlAttribute(value: string) {
     .replace(/>/g, "&gt;");
 }
 
-export type InputBoxSubmitOptions = {
-  attachmentUploads?: AttachmentUploadSession;
-  additionalKwargs?: Record<string, unknown>;
-  additionalInputMessages?: Message[];
-  /** Thread IDs attached through the conversation picker; sent as run context. */
-  conversationReferences?: string[];
-  onSent?: () => void;
-};
+export type InputBoxSubmitOptions = SendMessageOptions;
 
 function buildHiddenConversationQuoteMessage({
   contexts,
@@ -928,65 +925,68 @@ export function InputBox({
     () => getThreadEffortOverride(threadId),
     () => undefined,
   );
-  useEffect(() => {
-    if (managedWorkerMode || models.length === 0) {
-      return;
-    }
-    const currentModel = models.find((m) => m.name === context.model_name);
-    // Prefer the active agent's configured default model over models[0] as the
-    // auto-selection fallback, so an agent chat respects the agent's own
-    // default instead of snapping to the first model (issue #4336).
-    const agentDefaultModel = defaultModelName
-      ? models.find((m) => m.name === defaultModelName)
-      : undefined;
-    const fallbackModel = currentModel ?? agentDefaultModel ?? models[0]!;
-    if (threadEffort && typeof context.model_name === "string") {
-      reconcileThreadEffort(threadId, context.model_name, fallbackModel);
-    }
-    const nextModelName = fallbackModel.name;
-    const nextMode = getResolvedMode(context.mode, fallbackModel);
-    // A remembered effort may not exist in this model's contract (issue #5073);
-    // map it through the aliases / default instead of sending it verbatim.
-    const nextEffort = resolveReasoningEffort(
-      fallbackModel,
-      context.reasoning_effort,
-    );
+  const isCustomAgentChat = Boolean(draftAgentName);
+  // The shared context can still contain the previous chat's automatic
+  // model. Only explicit choices take precedence over this chat's defaults.
+  const threadModelName = useSyncExternalStore(
+    subscribe,
+    () => getThreadModelSnapshot(threadId),
+    () => undefined,
+  );
+  const savedContext = useSyncExternalStore(
+    subscribe,
+    getSavedContextSnapshot,
+    () => undefined,
+  );
+  const savedModelName = savedContext?.model_name;
+  const selectedModel = useMemo(() => {
+    const preferred =
+      models.find((model) => model.name === threadModelName) ??
+      models.find((model) => model.name === savedModelName);
+    if (preferred || agentSkillsLoading) return preferred;
+    return models.find((model) => model.name === defaultModelName) ?? models[0];
+  }, [
+    models,
+    threadModelName,
+    savedModelName,
+    agentSkillsLoading,
+    defaultModelName,
+  ]);
+  const agentModelUnavailable =
+    !managedWorkerMode && isCustomAgentChat && !selectedModel;
 
+  // Resolve from the user's choices, never from the previous model's limits.
+  // The effect and an early submit must apply the same mode and effort.
+  const pendingSelection = useMemo(() => {
+    if (managedWorkerMode || !selectedModel) return;
+    const mode = getResolvedMode(savedContext?.mode, selectedModel);
+    const effort = resolveReasoningEffort(
+      selectedModel,
+      savedContext?.reasoning_effort,
+    );
     if (
-      context.model_name === nextModelName &&
-      context.mode === nextMode &&
-      context.reasoning_effort === nextEffort
+      context.model_name === selectedModel.name &&
+      context.mode === mode &&
+      context.reasoning_effort === effort
     ) {
       return;
     }
+    return { model_name: selectedModel.name, mode, reasoning_effort: effort };
+  }, [context, managedWorkerMode, savedContext, selectedModel]);
 
-    onContextChange?.(
-      {
-        ...context,
-        model_name: nextModelName,
-        mode: nextMode,
-        reasoning_effort: nextEffort,
-      },
-      { automatic: true },
-    );
+  useEffect(() => {
+    if (managedWorkerMode || !selectedModel) return;
+    if (threadEffort) reconcileThreadEffort(threadId, selectedModel);
+    if (pendingSelection)
+      onContextChange?.(pendingSelection, { automatic: true });
   }, [
-    context,
-    models,
-    defaultModelName,
     managedWorkerMode,
     onContextChange,
+    pendingSelection,
+    selectedModel,
     threadId,
     threadEffort,
   ]);
-
-  const selectedModel = useMemo(() => {
-    if (models.length === 0) {
-      return undefined;
-    }
-    return models.find((m) => m.name === context.model_name) ?? models[0];
-  }, [context.model_name, models]);
-
-  const resolvedModelName = selectedModel?.name;
 
   const supportThinking = useMemo(
     () => modelSupportsThinking(selectedModel),
@@ -1421,25 +1421,12 @@ export function InputBox({
       if (disabled || polishingInput) {
         return;
       }
-      const model = models.find((m) => m.name === model_name);
-      if (!model) {
-        return;
-      }
-      const mode = getResolvedMode(context.mode, model);
-      const reasoning_effort = resolveReasoningEffort(
-        model,
-        context.reasoning_effort,
-      );
-      onContextChange?.({
-        model_name,
-        ...(mode !== context.mode ? { mode } : {}),
-        ...(reasoning_effort !== context.reasoning_effort
-          ? { reasoning_effort }
-          : {}),
-      });
+      if (!models.some((model) => model.name === model_name)) return;
+      // The selected model's limits apply only to the resolved run context.
+      onContextChange?.({ model_name });
       setModelDialogOpen(false);
     },
-    [disabled, onContextChange, context, models, polishingInput],
+    [disabled, onContextChange, models, polishingInput],
   );
 
   const handleModeSelect = useCallback(
@@ -1762,6 +1749,8 @@ export function InputBox({
       };
       const submitOptions: InputBoxSubmitOptions = {
         attachmentUploads,
+        // Enter can precede the effect that updates the chat's run context.
+        resolvedSelection: pendingSelection,
         ...(Object.keys(additionalKwargs).length ? { additionalKwargs } : {}),
         ...(quotes.length
           ? {
@@ -1814,47 +1803,19 @@ export function InputBox({
           );
         },
       };
-      const submit = () => onSubmit?.(message, submitOptions);
-
-      // Guard against submitting before the initial model auto-selection
-      // effect has flushed thread settings to storage/state.
-      if (
-        !managedWorkerMode &&
-        resolvedModelName &&
-        context.model_name !== resolvedModelName
-      ) {
-        onContextChange?.(
-          {
-            ...context,
-            model_name: resolvedModelName,
-            mode: getResolvedMode(context.mode, selectedModel),
-          },
-          { automatic: true },
-        );
-        return new Promise<void>((resolve, reject) => {
-          setTimeout(() => {
-            Promise.resolve(submit()).then(resolve).catch(reject);
-          }, 0);
-        });
-      }
-
-      return submit();
+      return onSubmit?.(message, submitOptions);
     },
     [
-      context,
       textInput.value,
       conversationReferences,
       draftKey,
-      managedWorkerMode,
       attachmentUploads,
       invalidateDraftSaveTimer,
-      onContextChange,
       onSubmit,
       projectAttachments,
       setProjectAttachments,
       reportUploadLimitViolations,
-      resolvedModelName,
-      selectedModel,
+      pendingSelection,
       sidecar,
       t.inputBox.mentionMultipleSkills,
       t.inputBox.mentionExtensionsLimit,
@@ -1884,6 +1845,22 @@ export function InputBox({
     setFollowupsLoading(false);
     onStop?.();
   }, [canStopStreaming, onStop]);
+
+  // Staged files and references travel with a message just like uploads.
+  // A command with any of them attached starts a run.
+  const stagedCount =
+    projectAttachments.length +
+    conversationReferences.length +
+    inlineRefs.length;
+  const classifySubmit = useCallback(
+    (text: string, fileCount: number) =>
+      getInputSubmitAction({
+        text,
+        fileCount: fileCount + stagedCount,
+        status,
+      }),
+    [stagedCount, status],
+  );
 
   const handleSubmit = useCallback(
     async (message: PromptInputMessage, event: FormEvent<HTMLFormElement>) => {
@@ -1973,31 +1950,18 @@ export function InputBox({
         return;
       }
       message = { ...message, text: readableReferences(message.text) };
-      const submitAction = getInputSubmitAction({
-        text: message.text,
-        // Staged project-shelf attachments count exactly like uploaded
-        // files: submitThreadMessage maps them into the outgoing message's
-        // ``additional_kwargs.files``, so an attachment-only submit must not
-        // read as empty, and /goal or /compact must not intercept while an
-        // attach chip or explicit conversation reference is present.
-        fileCount:
-          message.files.length +
-          projectAttachments.length +
-          conversationReferences.length +
-          inlineRefs.length,
-        status,
-      });
-      // Check run-starting actions before goal preparation or persistence:
-      // saving a goal also clears the draft and announces success. Status,
-      // clear, and compact commands do not start runs and keep their own gates.
-      const startsRun =
-        submitAction.kind === "message" ||
-        (submitAction.kind === "goal" && submitAction.command.kind === "set");
-      if (startsRun && !canCreateRuns) {
+      const submitAction = classifySubmit(message.text, message.files.length);
+      // Check before goal preparation or persistence, which can clear the draft.
+      const willStartRun = startsRun(submitAction);
+      if (willStartRun && !canCreateRuns) {
         toast.info(t.inputBox.startTurnUnavailable);
         return Promise.reject(new Error("runs-create-denied"));
       }
-      if (startsRun && unfinishedSuggestion) {
+      if (willStartRun && agentModelUnavailable) {
+        // Enter can submit the form directly. Reject to preserve the draft.
+        return Promise.reject(new Error("Agent model unavailable"));
+      }
+      if (willStartRun && unfinishedSuggestion) {
         rejectUnfinishedSuggestion(draftText);
       }
       if (submitAction.kind === "goal") {
@@ -2089,6 +2053,8 @@ export function InputBox({
       rejectUnfinishedSuggestion,
       voiceListening,
       canCreateRuns,
+      agentModelUnavailable,
+      classifySubmit,
       canSendBusyInput,
       onBusySubmit,
       runInputMode,
@@ -2623,6 +2589,17 @@ export function InputBox({
   // the stop affordance (gated above), so the send denial only applies to
   // the send state.
   const sendDenied = status !== "streaming" && !canCreateRuns;
+  // Enter checks the button before submitting, so allow commands that can
+  // run without a model even while the catalog is unavailable.
+  const draftAction = agentModelUnavailable
+    ? classifySubmit(
+        readableReferences(textInput.value),
+        attachmentParts.length,
+      )
+    : undefined;
+  const modelBlocksSubmit =
+    draftAction !== undefined &&
+    (draftAction.kind === "empty" || startsRun(draftAction));
   const submitTitle = stopDenied
     ? t.inputBox.stopStreamingUnavailable
     : sendDenied
@@ -4197,7 +4174,9 @@ export function InputBox({
                   >
                     <div className="flex min-w-0 flex-col text-left">
                       <span className="flex-1 truncate text-left text-xs font-normal">
-                        {selectedModel?.display_name}
+                        {agentModelUnavailable
+                          ? t.modelPicker.title
+                          : selectedModel?.display_name}
                       </span>
                     </div>
                   </PromptInputButton>
@@ -4302,7 +4281,8 @@ export function InputBox({
                   : composerLocked || voiceListening) ||
                 stopDenied ||
                 sendDenied ||
-                (status !== "streaming" && conversationReferencesUnavailable)
+                (status !== "streaming" &&
+                  (modelBlocksSubmit || conversationReferencesUnavailable))
               }
               variant="outline"
               status={status}

@@ -24,6 +24,16 @@ The page reuses the existing `/api/console` APIs; their optional cost and curren
 fields and server-side pricing configuration remain supported.
 See [dashboard behavior and design](../../frontend/docs/token-usage-dashboard.md).
 
+With token tracking enabled, `llm_call_count` includes completed calls from
+the lead agent and middleware such as title generation and summarization.
+For these calls, an explicit zero counts as known usage. A later report
+updates the token totals without counting the call again.
+
+When a provider omits usage, token totals still include all reported tokens.
+The Console API returns `null` for the affected run's cost and for cost
+totals that include the missing report, including the model, day, selected
+period and overall statistics.
+
 ## Workspace
 
 The workspace keeps a collapsed icon sidebar visible on narrow screens. Its

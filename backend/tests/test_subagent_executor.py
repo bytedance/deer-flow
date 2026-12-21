@@ -2763,7 +2763,7 @@ class TestAsyncExecutionPath:
         assert read_subagent_result_metadata(metadata)["stop_reason"] == expected_reason
 
     @pytest.mark.anyio
-    @pytest.mark.parametrize(("finish", "expected"), [("stop", None), ("length", "model_length_capped")])
+    @pytest.mark.parametrize(("finish", "expected"), [("stop", None), ("length", "model_length_capped"), (None, "turn_capped")])
     async def test_steer_reports_only_terminal_provider_cap(self, classes, base_config, finish, expected):
         from _agent_e2e_helpers import FakeToolCallingModel
         from langchain.agents import create_agent
@@ -2781,16 +2781,36 @@ class TestAsyncExecutionPath:
             classes["AIMessage"](content="4", response_metadata={"finish_reason": finish}),
         ]
         graph = create_agent(model=FakeToolCallingModel(responses=responses), middleware=[SafetyFinishReasonMiddleware(), length, ChildInputContinuationMiddleware(gate)], context_schema=dict)
+        if finish is None:
+            base_config.max_turns = 1
         executor = classes["SubagentExecutor"](config=base_config, tools=[], thread_id="steer-thread")
         executor._stop_reason_middlewares = [length]
         with patch.object(executor, "_create_agent", side_effect=_async_create_agent_double(graph)):
             result = await executor._aexecute("Task")
 
-        assert gate.closed
+        if finish is not None:
+            assert gate.closed
         assert result.status == classes["SubagentStatus"].COMPLETED
-        assert result.result == "4"
+        assert result.result == ("4" if finish else "partial")
         assert result.stop_reason == expected
         assert length.consume_stop_reason(executor.run_id) is None
+
+    @pytest.mark.anyio
+    @pytest.mark.parametrize("answer", ["", "partial"])
+    async def test_safety_notice_is_not_a_partial_answer(self, classes, base_config, answer):
+        from _agent_e2e_helpers import FakeToolCallingModel
+        from langchain.agents import create_agent
+
+        from deerflow.agents.middlewares.safety_finish_reason_middleware import SafetyFinishReasonMiddleware
+
+        response = classes["AIMessage"](content=answer, response_metadata={"finish_reason": "content_filter"})
+        graph = create_agent(model=FakeToolCallingModel(responses=[response]), middleware=[SafetyFinishReasonMiddleware()], context_schema=dict)
+        executor = classes["SubagentExecutor"](config=base_config, tools=[], thread_id="safety-thread")
+        with patch.object(executor, "_create_agent", side_effect=_async_create_agent_double(graph)):
+            result = await executor._aexecute("Task")
+        assert result.stop_reason == "safety_capped"
+        assert result.status == (classes["SubagentStatus"].COMPLETED if answer else classes["SubagentStatus"].FAILED)
+        assert result.result == (answer or None)
 
     @pytest.mark.anyio
     async def test_aexecute_consumes_all_guards_and_prefers_higher_priority_stop_reason(self, classes, base_config, mock_agent, msg):

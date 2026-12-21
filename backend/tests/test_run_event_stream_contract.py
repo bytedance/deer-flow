@@ -97,14 +97,17 @@ async def _persist_subagent_batch(store) -> list[dict]:
 
 
 async def _record_run_end(store) -> dict:
-    journal = RunJournal("run-output", "thread-output", store, flush_threshold=100)
-    journal.on_chain_end(
-        {"messages": [AIMessage(content="final answer", id="final-message")]},
-        run_id=uuid4(),
-        parent_run_id=None,
+    from deerflow.runtime.events.terminal import publish_run_end
+
+    await publish_run_end(
+        store,
+        thread_id="thread-output",
+        run_id="run-output",
+        user_id="alice",
+        status="success",
+        content={"messages": [AIMessage(content="final answer", id="final-message")]},
     )
-    await journal.flush()
-    events = await store.list_events("thread-output", "run-output", event_types=["run.end"])
+    events = await store.list_events("thread-output", "run-output", event_types=["run.end"], user_id="alice")
     assert len(events) == 1
     return events[0]
 

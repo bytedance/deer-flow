@@ -416,17 +416,21 @@ stays in place. That protects the conversation but can leave the next request
 larger than the model's input window. DeerFlow handles that case at the model
 boundary without changing stored history.
 
-Before the call, `ContextBudgetMiddleware` compares an approximate token count
-for the request messages and the static system prompt with the model entry's
-`context_window`, less room for the completion and provider framing. If the
-request is over budget, the middleware edits only the outgoing request copy. It
-keeps leading system messages, injected memory and language preferences, the
-latest durable context, and the current user turn. Quotes and sidecar context
-stay with the current question and can be trimmed with older turns. A hidden
-Save Agent command starts a new turn. The guard shortens older tool output
-first, then drops old messages in order, keeping each tool call with its
-results. Checkpoints, saved messages, and the UI keep
-the original history, so the next request starts from the same state.
+Before the call, `ContextBudgetMiddleware` estimates the request's token cost
+and compares it with the model entry's `context_window`, less room for the
+completion and provider framing. The estimate covers the request messages, the
+static system prompt, and the bound tool schemas. When a prior assistant message
+carries the provider's reported usage totals, the estimate is calibrated against
+those totals (scaled up and clamped to 1.25×) so multibyte text that the raw
+character estimate undercounts is caught before the provider rejects with a
+400. If the request is over budget, the middleware edits only the outgoing
+request copy. It keeps leading system messages, injected memory and language
+preferences, the latest durable context, and the current user turn. Quotes and
+sidecar context stay with the current question and can be trimmed with older
+turns. A hidden Save Agent command starts a new turn. The guard shortens older
+tool output first, then drops old messages in order, keeping each tool call
+with its results. Checkpoints, saved messages, and the UI keep the original
+history, so the next request starts from the same state.
 
 If a provider still rejects a request with a context-overflow error, the LLM
 error middleware recognizes the status and error code and retries once with the
