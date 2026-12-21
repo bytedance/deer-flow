@@ -7,6 +7,8 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationInfo, field_validat
 
 from deerflow.config._boolean_guards import reject_boolean
 from deerflow.config.redis_config import RedisTopologyConfig
+from deerflow.config.redis_config import parse_cluster_node as parse_cluster_node
+from deerflow.config.redis_config import validate_cluster_redis_url as validate_cluster_redis_url
 
 logger = logging.getLogger(__name__)
 
@@ -21,9 +23,18 @@ SandboxNetworkApproval = Literal["deny", "prompt"]
 _REDIS_MAX_SAFE_TTL_MILLISECONDS = (2**63 - 1) // 2
 
 
-def is_local_sandbox_use(use: str) -> bool:
-    """Identify the built-in local provider by its configured class path."""
-    return use.endswith(":LocalSandboxProvider") and "deerflow.sandbox.local" in use
+def is_local_sandbox_use(use: object) -> bool:
+    """Identify the built-in local provider by short ID or class path."""
+    if not isinstance(use, str):
+        return False
+    # Local import avoids an import-time cycle with `deerflow.sandbox`.
+    from deerflow.sandbox.catalog import is_local_namespace_module, resolve_sandbox_descriptor
+
+    descriptor = resolve_sandbox_descriptor(use)
+    if descriptor is not None:
+        return descriptor.id == "local"
+    module_path, separator, _attr_name = use.strip().partition(":")
+    return bool(separator) and is_local_namespace_module(module_path)
 
 
 def normalize_container_path(value: str) -> str:

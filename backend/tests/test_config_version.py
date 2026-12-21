@@ -480,9 +480,12 @@ def _merge_missing(target: dict, source: dict) -> None:
 @pytest.mark.parametrize(
     ("provider", "legacy_opt_in", "warns"),
     [
+        ("local", True, True),
+        ("local", False, False),
         ("deerflow.sandbox.local:LocalSandboxProvider", True, True),
         ("deerflow.sandbox.local.local_sandbox_provider:LocalSandboxProvider", "$ENABLE_LEGACY_BASH", True),
         ("deerflow.sandbox.local:LocalSandboxProvider", False, False),
+        ("aio", True, False),
         ("deerflow.community.aio_sandbox:AioSandboxProvider", True, False),
     ],
 )

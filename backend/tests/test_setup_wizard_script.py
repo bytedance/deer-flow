@@ -163,9 +163,12 @@ def test_native_gemini_default_omits_unsupported_parameters(wizard_checkout, mon
     assert {"candidateCount", "temperature"}.isdisjoint(payload.get("generationConfig", {}))
 
 
-@pytest.mark.parametrize("bind_tools", [True, False], ids=["bound-tools", "request-tools"])
+@pytest.mark.parametrize(
+    "mode",
+    ["bound-raw", "bound-dict", "request-raw", "request-dict"],
+)
 @pytest.mark.parametrize("model_input", ["", "  gemini-2.5-flash  "], ids=["default-model", "custom-model"])
-def test_native_gemini_serializes_str_replace_argument_contract(wizard_checkout, monkeypatch, model_input, bind_tools):
+def test_native_gemini_serializes_str_replace_argument_contract(wizard_checkout, monkeypatch, model_input, mode):
     from jsonschema import Draft202012Validator
     from langchain_core.utils.function_calling import convert_to_openai_tool
 
@@ -173,10 +176,11 @@ def test_native_gemini_serializes_str_replace_argument_contract(wizard_checkout,
 
     client = _native_gemini_client(wizard_checkout, monkeypatch, model_input)
     requests = _capture_gemini_requests(monkeypatch, [{"text": "Done"}])
-    if bind_tools:
-        client.bind_tools([read_file_tool, str_replace_tool], tool_choice="str_replace").invoke("Edit the file")
+    replacement = convert_to_openai_tool(str_replace_tool) if mode.endswith("dict") else str_replace_tool
+    if mode.startswith("bound"):
+        client.bind_tools([read_file_tool, replacement], tool_choice="str_replace").invoke("Edit the file")
     else:
-        client.invoke("Edit the file", tools=[convert_to_openai_tool(read_file_tool), str_replace_tool], tool_choice="str_replace")
+        client.invoke("Edit the file", tools=[convert_to_openai_tool(read_file_tool), replacement], tool_choice="str_replace")
 
     [payload] = requests
     declarations = {decl["name"]: decl for tool in payload["tools"] for decl in tool["functionDeclarations"]}

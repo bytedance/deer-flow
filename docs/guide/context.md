@@ -138,6 +138,10 @@ The token budget counts separate accepted model calls even when their response m
 
 **Strict Tool-Call Recovery**: When a provider or middleware interrupts a tool-call loop, DeerFlow now strips provider-level raw tool-call metadata on forced-stop assistant messages and injects placeholder tool results for dangling calls before the next model invocation. This keeps OpenAI-compatible reasoning models that strictly validate `tool_call_id` sequences from failing with malformed history errors. Some providers number every response's tool calls from `call_0`, so a stored result answers the most recent call that issued its ID: an interrupted call from an earlier turn receives the placeholder instead of a later turn's result. When different tools reuse one ID, the result's tool name decides which call it answers, so results that arrive out of order still reach their own calls.
 
+When parallel tool calls lack IDs, DeerFlow reserves a matching call for each named result before assigning unnamed results by position. For example, if a `bash` call and an `ls` call receive an unnamed result followed by a `bash` result, the model sees the `bash` output first and the unnamed output with `ls`. Ambiguous matches in an incomplete turn keep the interruption placeholder.
+
+With Responses chaining enabled, DeerFlow can resume from the last valid response before the first change and replay the rest of the history. Stored messages stay unchanged, so subsequent requests that still contain the malformed turn repeat this repair.
+
 **Provider Safety Stops**: With `safety_finish_reason.enabled`, native OpenAI Responses `status=incomplete` with `incomplete_details.reason=content_filter` suppresses tool calls, including malformed calls, and removes their native frames from subsequent requests. Empty filtered responses receive an explanation; visible partial answers without tool calls are preserved.
 
 **Visible Tool-Run Completion**: For interactive turns, DeerFlow retries an empty post-tool final response once, then surfaces a visible error instead of reporting a silent successful run.
@@ -184,7 +188,10 @@ become available in the next batch, when rejected additions can be retried.
 
 ## Evidence-based agent decisions
 
-Tool-result and model-error policies use producer metadata, native exit status, actual exception types and structured HTTP/provider fields. Page titles, quoted errors and words such as “timeout” or “no results” do not establish a failure category or permanent tool unavailability. Browserless passes the target HTTP status in the tool artifact; providers without that evidence preserve page text without guessing from it. Repeated-call and resource budgets still apply.
+Tool-result and model-error policies use producer metadata, native exit status, actual exception types and structured HTTP/provider fields. Page titles, quoted errors and words such as “timeout” or “no results” do not establish a failure category or permanent tool unavailability. Providers without HTTP status evidence preserve page text without guessing from it. Repeated-call and resource budgets still apply.
+
+Browserless `web_fetch` reports the target page's HTTP status after a successful render. If Browserless itself returns a 4xx or 5xx response, `web_fetch` and `web_capture` report that provider status in the tool artifact.
+
 File reads report actual failures and truncation at the producer; producer-stamped successful reads preserve document examples, including text beginning with `Error:`.
 When `view_image` encounters a missing image or a filesystem error during local metadata lookup, the model receives an error and artifact capture skips the path. This also covers an image that disappears during a local read. For stamped text results, the model receives a JSON object separating reported execution status from `content`, with whitespace preserved by JSON escaping. Checkpoints and tool receipts retain the original result. This exposes existing status to providers that omit message metadata; it does not validate the document's claims or guarantee the model's final answer.
 
