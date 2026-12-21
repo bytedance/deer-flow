@@ -802,8 +802,11 @@ class RedisStreamBridge(StreamBridge):
     async def _resolve_start_stream_id(self, key: str, last_event_id: str | None) -> str:
         if last_event_id is None:
             return "0-0"
-        if self._parse_stream_id(last_event_id) is not None:
-            return last_event_id
+        parts = self._parse_stream_id(last_event_id)
+        if parts is not None:
+            # Redis returns canonical IDs. A millisecond-only cursor must
+            # match the same END marker as its explicit "-0" form.
+            return f"{parts[0]}-{parts[1]}"
         entries = await self._redis.xrevrange(key, count=1)
         if not entries:
             return "0-0"
@@ -849,6 +852,8 @@ class RedisStreamBridge(StreamBridge):
         if self._closing:
             raise RuntimeError("Stream bridge is closing")
         gap_detection_enabled = self.is_replay_cursor(last_event_id)
+        # Gaps report the original client cursor until we deliver an event.
+        cursor_event_id = last_event_id if gap_detection_enabled else stream_id
         pending_initial_response: list[Any] | None = None
         block_ms = max(1, int(heartbeat_interval * 1000)) if heartbeat_interval > 0 else 1
         consecutive_errors = 0
@@ -910,7 +915,7 @@ class RedisStreamBridge(StreamBridge):
                 # subscriber drains its fetched batch. An absent observed stream
                 # is lost history, not an idle stream waiting for its producer.
                 yield StreamGap(
-                    requested_event_id=stream_id if pending_initial_response is None else None,
+                    requested_event_id=cursor_event_id if pending_initial_response is None else None,
                     earliest_available_event_id=None,
                     latest_available_event_id=None,
                 )
@@ -926,7 +931,7 @@ class RedisStreamBridge(StreamBridge):
                         snapshot_stream_id,
                     )
                     yield StreamGap(
-                        requested_event_id=None if pending_initial_tail_id is not None else stream_id,
+                        requested_event_id=None if pending_initial_tail_id is not None else cursor_event_id,
                         earliest_available_event_id=earliest_id,
                         latest_available_event_id=latest_id,
                     )
@@ -946,7 +951,7 @@ class RedisStreamBridge(StreamBridge):
                         latest_id,
                     )
                     yield StreamGap(
-                        requested_event_id=stream_id,
+                        requested_event_id=cursor_event_id,
                         earliest_available_event_id=earliest_id,
                         latest_available_event_id=latest_id,
                     )
@@ -1009,6 +1014,7 @@ class RedisStreamBridge(StreamBridge):
                     for event_id, fields in entries:
                         event_id = self._decode(event_id)
                         stream_id = event_id
+                        cursor_event_id = event_id
                         gap_detection_enabled = True
                         entry = self._entry_from_redis(event_id, fields)
                         if entry is END_SENTINEL:

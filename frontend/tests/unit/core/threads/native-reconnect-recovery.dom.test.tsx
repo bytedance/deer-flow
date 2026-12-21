@@ -852,44 +852,148 @@ test.each(["terminal", "Stop", "stale preflight"])(
   },
 );
 
-test.each(["success", "error", "stale"])(
-  "a bootstrap save reconciles %s history after early EOF",
-  async (mode) => {
-    clientMockState.listRuns.mockResolvedValue([]);
-    let currentId = "";
-    clientMockState.stream.mockImplementationOnce(async function* (
-      _thread,
-      _assistant,
-      options: {
-        input: { messages: { id: string }[] };
-        onRunCreated: (meta: { thread_id: string; run_id: string }) => void;
-      },
-    ) {
-      currentId = options.input.messages[0]!.id;
+test("reports a declined bootstrap submission without a false finish or automatic retry", async () => {
+  clientMockState.listRuns.mockResolvedValue([]);
+  clientMockState.stream.mockImplementationOnce(() => {
+    throw Object.assign(new Error("not admitted"), { status: 409 });
+  });
+  const client = new QueryClient();
+  const onFinish = rs.fn();
+  const onAdmission = rs.fn();
+  const { result, unmount } = renderHook(
+    () =>
+      useThreadStream({
+        threadId: "thread-1",
+        context: { mode: "flash", is_bootstrap: true },
+        onFinish,
+      }),
+    { wrapper: createWrapper(client) },
+  );
+  try {
+    await flushFrames();
+    await act(async () =>
+      result.current.sendMessage(
+        "thread-1",
+        { text: "save", files: [] },
+        undefined,
+        { onAdmission },
+      ),
+    );
+    await flushFrames();
+    expect(onAdmission).toHaveBeenCalledTimes(1);
+    expect(onAdmission).toHaveBeenCalledWith(false);
+    expect(onFinish).not.toHaveBeenCalled();
+    expect(result.current.isResolvingRun).toBe(false);
+    expect(clientMockState.stream).toHaveBeenCalledTimes(1);
+  } finally {
+    unmount();
+    client.clear();
+  }
+});
+
+test.each([
+  "prior",
+  "held",
+  "early EOF",
+  "successor",
+  "joined",
+  "native",
+  "native successor",
+  "native delayed",
+  "fast",
+  "offline",
+  "lost",
+])("delivers the admitted chat turn once with %s history", async (mode) => {
+  const joined = mode === "joined" || mode.startsWith("native");
+  if (mode.startsWith("native"))
+    window.sessionStorage.setItem("lg:stream:thread-1", "run-active");
+  const concurrent = mode === "held" || mode === "early EOF";
+  let release!: () => void;
+  const held = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  let id = joined ? "remote" : "";
+  let followUp = "";
+  let ended = false;
+  let reads = 0;
+  const row = () =>
+    ({
+      ...ACTIVE_RUN,
+      thread_id: "thread-1",
+      status: ended ? "success" : "running",
+      kwargs: { input: { messages: [{ type: "human", id }] } },
+    }) as Run;
+  clientMockState.listRuns.mockImplementation(async () =>
+    concurrent && ended
+      ? [
+          {
+            ...ACTIVE_RUN,
+            run_id: "next",
+            thread_id: "thread-1",
+            kwargs: { input: { messages: [{ type: "human", id: "next" }] } },
+          } as Run,
+          row(),
+        ]
+      : (joined && mode !== "native delayed") || ended
+        ? [row()]
+        : [],
+  );
+  clientMockState.joinStream.mockImplementation(async function* () {
+    if (concurrent) {
+      followUp = "next";
+      yield { event: "custom", data: new RunStreamEnded("thread-1", "next") };
+      return;
+    }
+    yield {
+      event: "custom",
+      data: mode.startsWith("native ")
+        ? new RunStreamEnded("thread-1", "run-active")
+        : new RunStreamUnavailable("thread-1", "run-active"),
+    };
+  });
+  clientMockState.stream.mockImplementationOnce(
+    async function* (_thread, _assistant, options) {
+      id = options.input.messages[0].id;
+      if (mode === "lost") throw new TypeError("headers lost");
       options.onRunCreated({ thread_id: "thread-1", run_id: "run-active" });
+      if (mode === "offline") throw new TypeError("connection lost");
       yield {
         event: "custom",
-        data: new RunStreamUnavailable("thread-1", "run-active"),
+        data:
+          mode === "early EOF"
+            ? new RunStreamUnavailable("thread-1", "run-active")
+            : new RunStreamEnded("thread-1", "run-active"),
       };
-    });
-    clientMockState.getHistory.mockImplementation(async () => [
+    },
+  );
+  clientMockState.getHistory.mockImplementation(async () => {
+    if (!id) return [];
+    if (mode === "held") await held;
+    const prior = [
+      { type: "human", id: "old", content: "ask" },
+      { type: "ai", content: "old" },
+    ];
+    const current = [
+      { type: "human", id, content: "ask" },
+      { type: "ai", content: "answer" },
+    ];
+    const next = [
+      { type: "human", id: followUp || "next", content: "ask" },
+      { type: "ai", content: "other" },
+    ];
+    const messages =
+      (mode === "prior" && !reads++) || (mode === "fast" && !followUp)
+        ? prior
+        : [
+            ...prior,
+            ...current,
+            ...(mode === "successor" || mode.startsWith("native ") || followUp
+              ? next
+              : []),
+          ];
+    return [
       {
-        values: {
-          messages: [
-            {
-              type: "human",
-              id: mode === "stale" ? "old" : currentId,
-              content: "save",
-            },
-            {
-              type: "tool",
-              name: "setup_agent",
-              tool_call_id: "save",
-              content: mode,
-              status: mode === "error" ? "error" : "success",
-            },
-          ],
-        },
+        values: { messages },
         next: [],
         tasks: [],
         metadata: {},
@@ -901,17 +1005,1326 @@ test.each(["success", "error", "stale"])(
         },
         parent_checkpoint: null,
       },
-    ]);
+    ];
+  });
+  const finish = rs.fn();
+  const { result, unmount, queryClient } = renderThread(finish);
+  try {
+    await flushFrames();
+    if (!joined)
+      await act(async () =>
+        result.current.sendMessage("thread-1", { text: "ask", files: [] }),
+      );
+    await flushFrames();
+    ended = true;
+    await act(async () => {
+      await queryClient.invalidateQueries({
+        queryKey: ["thread", "thread-1"],
+      });
+    });
+    await flushFrames();
+    if (concurrent) {
+      release();
+      await flushFrames();
+      expect(
+        clientMockState.joinStream.mock.calls.map((call) => call[1]),
+      ).toEqual(["next"]);
+    }
+    if (mode === "fast") {
+      await act(async () => {
+        await rs.advanceTimersByTimeAsync(250);
+      });
+      expect(finish).not.toHaveBeenCalled();
+      clientMockState.stream.mockImplementationOnce(
+        async function* (_thread, _assistant, options) {
+          followUp = options.input.messages[0].id;
+          options.onRunCreated({ thread_id: "thread-1", run_id: "next" });
+          yield {
+            event: "custom",
+            data: new RunStreamEnded("thread-1", "next"),
+          };
+        },
+      );
+      await act(async () =>
+        result.current.sendMessage("thread-1", { text: "again", files: [] }),
+      );
+      await flushFrames();
+    }
+    await act(async () => {
+      await rs.advanceTimersByTimeAsync(3200);
+    });
+    await flushFrames();
+    expect(finish).toHaveBeenCalledTimes(mode === "fast" || concurrent ? 2 : 1);
+    if (mode === "fast" || concurrent)
+      expect(finish.mock.calls[1]?.[0].messages.at(-1)?.content).toBe("other");
+    expect(finish.mock.calls[0]?.[0].messages.at(-1)?.content).toBe("answer");
+    expect(clientMockState.stream).toHaveBeenCalledTimes(
+      joined ? 0 : mode === "fast" ? 2 : 1,
+    );
+  } finally {
+    unmount();
+    queryClient.clear();
+  }
+});
+
+test.each([
+  "end",
+  "early EOF",
+  "overlap",
+  "paused head",
+  "lagging REST",
+  "single answer",
+  "next turn",
+  "external turn",
+  "older than pause",
+  "compacted",
+  "unrelated head",
+  "repeated unrelated head",
+  "late attribution",
+  "foreign run",
+  "boundary fallback",
+  "pause tool call",
+  "next approval",
+  "inherited waiting",
+  "only older turns",
+  "different older progress",
+  "older progress",
+  "inherited extension EOF",
+  "answered pause extension EOF",
+  "pause extension EOF",
+  "unlisted delay",
+  "older listing EOF",
+  "second pause EOF",
+  "later lookup EOF",
+  "permanently old",
+  "delayed reuse",
+  "successor reuse EOF",
+  "partial rollback EOF",
+  "tool rollback EOF",
+  "previously reused EOF",
+  "older visible EOF",
+  "detail pause EOF",
+  "indexed lookup EOF",
+  "inherited successor EOF",
+  "two approvals EOF",
+  "reused tool EOF",
+  "partial index EOF",
+  "compacted handoff EOF",
+  "compacted marker EOF",
+  "approved tool fallback EOF",
+  "unrelated tool fallback EOF",
+  "unowned end",
+  "tagged after end",
+  "unowned EOF",
+  "tagged after EOF",
+  "stream values before EOF",
+])(
+  "delivers the approved continuation once after %s without a new human message",
+  async (ending) => {
+    clientMockState.listRuns.mockResolvedValue(
+      ending === "unlisted delay"
+        ? []
+        : [
+            {
+              ...ACTIVE_RUN,
+              run_id: ["second pause EOF", "older listing EOF"].includes(ending)
+                ? "other-pause"
+                : "paused",
+              status: "waiting_for_input",
+            } as unknown as Run,
+          ],
+    );
+    const request = {
+      version: 1 as const,
+      kind: "hitl_approval" as const,
+      request_id: "approval-1",
+      actions: [
+        {
+          tool_call_id: "tool-1",
+          tool_name: "fixture_tool",
+          request_id: "approval-1",
+          args_summary: "fictional approval",
+        },
+      ],
+      allowed_decisions: ["approve" as const],
+      pending_tool_call_ids: ["tool-1"],
+    };
+    const response = {
+      version: 1 as const,
+      kind: "human_input_response" as const,
+      source: "hitl_approval" as const,
+      request_id: "approval-1",
+      tool_call_id: "tool-1",
+      response_kind: "option" as const,
+      option_id: "approve" as const,
+      value: "",
+    };
+    const disconnected = ending.endsWith("EOF") || ending === "lagging REST";
+    const unreadable = [
+      "unowned end",
+      "tagged after end",
+      "unowned EOF",
+      "tagged after EOF",
+      "stream values before EOF",
+    ].includes(ending);
+    const answer = {
+      type: "ai",
+      id: "resume-answer",
+      content: "Approved continuation finished",
+      ...(ending === "next approval"
+        ? {
+            run_id: "resumed",
+            tool_calls: [{ id: "tool-2", name: "fixture_tool", args: {} }],
+          }
+        : {}),
+      ...([
+        "late attribution",
+        "unrelated head",
+        "end",
+        "early EOF",
+        "tagged after end",
+        "tagged after EOF",
+      ].includes(ending)
+        ? { run_id: "resumed" }
+        : {}),
+      ...(ending === "boundary fallback" ? { run_id: "paused" } : {}),
+    };
+    let readingExtension = false;
+    let humanId = "old";
+    let release!: () => void;
+    const held = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    if (ending === "overlap") {
+      clientMockState.listRuns.mockResolvedValue([]);
+      clientMockState.stream.mockImplementationOnce(
+        async function* (_thread, _assistant, options) {
+          humanId = options.input.messages[0].id;
+          options.onRunCreated({ thread_id: "thread-1", run_id: "paused" });
+          yield {
+            event: "custom",
+            data: new RunStreamEnded("thread-1", "paused"),
+          };
+        },
+      );
+    }
+    clientMockState.stream.mockImplementationOnce(async function* (
+      _thread: string,
+      _assistant: string,
+      options: {
+        input?: unknown;
+        command?: unknown;
+        onRunCreated: (meta: { thread_id: string; run_id: string }) => void;
+      },
+    ) {
+      expect(options.input ?? null).toBeNull();
+      expect(options.command).toEqual({ resume: { responses: [response] } });
+      options.onRunCreated({ thread_id: "thread-1", run_id: "resumed" });
+      if (ending === "inherited waiting") {
+        const pending = {
+          ...ACTIVE_RUN,
+          thread_id: "thread-1",
+          run_id: "resumed",
+          status: "waiting_for_input",
+        } as unknown as Run;
+        clientMockState.listRuns.mockResolvedValue([pending]);
+        clientMockState.getRun.mockResolvedValue(pending);
+      }
+      if (ending === "stream values before EOF")
+        yield {
+          event: "values",
+          data: {
+            messages: [
+              { type: "human", id: "paused", content: "paused" },
+              {
+                type: "tool",
+                id: "approved",
+                tool_call_id: "tool-1",
+                content: "ok",
+              },
+              answer,
+            ],
+          },
+        };
+      yield {
+        event: "custom",
+        data: !disconnected
+          ? new RunStreamEnded("thread-1", "resumed")
+          : new RunStreamUnavailable("thread-1", "resumed"),
+      };
+    });
+    const paused = [
+      {
+        type: "human",
+        id: humanId,
+        content: "paused",
+        additional_kwargs: { run_id: "paused" },
+      },
+      { type: "ai", id: "previous", content: "earlier answer" },
+      { type: "ai", id: "explanation", content: "approval needed" },
+    ];
+    const checkpoint = (messages: unknown[]) => [
+      { values: { messages }, next: [], tasks: [], metadata: {} },
+    ];
+    const prior = [
+      "successor reuse EOF",
+      "paused head",
+      "lagging REST",
+      "older than pause",
+      "compacted",
+      "foreign run",
+      "boundary fallback",
+    ].includes(ending);
+    const delayed = [
+      "paused head",
+      "older than pause",
+      "unrelated head",
+      "foreign run",
+    ].includes(ending);
+    const handoff = ending === "next turn" || ending === "external turn";
+    if (ending === "pause tool call")
+      clientMockState.getHistory.mockResolvedValue(
+        checkpoint(paused.slice(0, 1)),
+      );
+    const earlier = {
+      type: "human",
+      id: "earlier",
+      content: "older question",
+      additional_kwargs: { run_id: "older" },
+    };
+    if (ending.endsWith("rollback EOF") || ending === "older visible EOF")
+      clientMockState.getHistory.mockResolvedValue(checkpoint([earlier]));
+    if (prior) clientMockState.getHistory.mockResolvedValue(checkpoint(paused));
+    const readbacks: string[][] = [];
+    const { result, queryClient, unmount } = renderThread((state) => {
+      readbacks.push(state.messages.map((message) => message.id ?? ""));
+    });
+    try {
+      await flushFrames();
+      const total = ending === "overlap" ? 2 : 1;
+      if (ending === "overlap") {
+        const history = (ready: boolean) => [
+          {
+            values: {
+              messages: [
+                { type: "human", id: humanId, content: "paused" },
+                ...(ready
+                  ? [
+                      {
+                        type: "ai",
+                        id: "requested",
+                        content: "approval requested",
+                      },
+                    ]
+                  : []),
+              ],
+            },
+            next: [],
+            tasks: [],
+            metadata: {},
+          },
+        ];
+        clientMockState.getHistory
+          .mockImplementationOnce(async () => history(false))
+          .mockImplementationOnce(async () => {
+            await held;
+            return history(true);
+          });
+        await act(async () =>
+          result.current.sendMessage("thread-1", { text: "ask", files: [] }),
+        );
+        await flushFrames();
+        expect(
+          clientMockState.getHistory.mock.calls.length,
+        ).toBeGreaterThanOrEqual(2);
+      }
+      const resumed = ["single answer", "compacted"].includes(ending)
+        ? [answer]
+        : [
+            ...(prior
+              ? paused
+              : [{ type: "human", id: humanId, content: "paused" }]),
+            answer,
+          ];
+      let successor: unknown[] = [];
+      if (
+        [
+          "inherited waiting",
+          "only older turns",
+          "different older progress",
+          "older progress",
+          "inherited extension EOF",
+          "answered pause extension EOF",
+          "pause extension EOF",
+          "unlisted delay",
+          "older listing EOF",
+          "second pause EOF",
+          "later lookup EOF",
+          "permanently old",
+          "delayed reuse",
+          "successor reuse EOF",
+          "partial rollback EOF",
+          "tool rollback EOF",
+          "previously reused EOF",
+          "older visible EOF",
+          "detail pause EOF",
+          "indexed lookup EOF",
+          "inherited successor EOF",
+          "two approvals EOF",
+          "reused tool EOF",
+          "partial index EOF",
+          "compacted handoff EOF",
+          "compacted marker EOF",
+        ].includes(ending)
+      ) {
+        const tool = {
+          type: "tool",
+          id: "executed",
+          tool_call_id: "tool-1",
+          content: "approved",
+        };
+        const original = [paused[0], tool, { ...answer, run_id: "paused" }];
+        const earlierAnswer = {
+          type: "ai",
+          id: "prior",
+          run_id: "older",
+          content: "older answer",
+        };
+        const old = [earlier, { ...tool, id: "old-tool" }, earlierAnswer];
+        if (
+          ending === "different older progress" ||
+          ending === "only older turns"
+        ) {
+          clientMockState.getHistory
+            .mockResolvedValueOnce([])
+            .mockResolvedValueOnce(checkpoint([{ ...earlier, id: "oldest" }]))
+            .mockResolvedValue(checkpoint(old));
+        } else if (ending === "older progress") {
+          clientMockState.getHistory
+            .mockResolvedValueOnce([])
+            .mockResolvedValueOnce(checkpoint([earlier]))
+            .mockResolvedValue(checkpoint(old));
+        } else if (ending.endsWith("extension EOF")) {
+          const pause = [
+            paused[0],
+            tool,
+            {
+              ...answer,
+              run_id:
+                ending === "inherited extension EOF" ? "paused" : "resumed",
+              tool_calls: [
+                { id: "pending-tool", name: "fixture_tool", args: {} },
+              ],
+            },
+          ];
+          clientMockState.getHistory
+            .mockResolvedValueOnce(checkpoint(pause))
+            .mockImplementation(async () => {
+              if (ending === "answered pause extension EOF") {
+                readingExtension = true;
+                await held;
+              }
+              return checkpoint([
+                ...pause,
+                { ...tool, id: "pending-result", tool_call_id: "pending-tool" },
+                {
+                  ...answer,
+                  id: "foreign",
+                  run_id: "paused",
+                  tool_calls: [
+                    { id: "later-tool", name: "fixture_tool", args: {} },
+                  ],
+                },
+              ]);
+            });
+        } else if (ending === "inherited waiting") {
+          clientMockState.getHistory
+            .mockResolvedValueOnce([])
+            .mockResolvedValue(
+              checkpoint([
+                paused[0],
+                tool,
+                {
+                  ...answer,
+                  run_id: "paused",
+                  tool_calls: [
+                    { id: "next-call", name: "fixture_tool", args: {} },
+                  ],
+                },
+              ]),
+            );
+        } else if (
+          ending === "second pause EOF" ||
+          ending === "older listing EOF"
+        ) {
+          clientMockState.getHistory.mockResolvedValue(
+            checkpoint([
+              paused[0],
+              ...(ending === "second pause EOF"
+                ? [
+                    {
+                      ...answer,
+                      id: "prior-request",
+                      run_id: "paused",
+                      tool_calls: [
+                        { id: "prior-tool", name: "fixture_tool", args: {} },
+                      ],
+                    },
+                    {
+                      ...tool,
+                      id: "prior-result",
+                      tool_call_id: "prior-tool",
+                      run_id: "paused",
+                    },
+                    {
+                      ...answer,
+                      id: "request",
+                      run_id: "paused",
+                      tool_calls: [
+                        { id: "tool-1", name: "fixture_tool", args: {} },
+                      ],
+                    },
+                  ]
+                : []),
+              ...original.slice(1),
+            ]),
+          );
+        } else if (
+          ending === "delayed reuse" ||
+          ending === "permanently old" ||
+          ending === "unlisted delay"
+        ) {
+          clientMockState.getHistory
+            .mockResolvedValueOnce([])
+            .mockResolvedValue(checkpoint(old));
+        } else if (ending === "successor reuse EOF") {
+          clientMockState.getHistory.mockResolvedValue(
+            checkpoint([...paused, ...original.slice(1), ...old]),
+          );
+        } else if (ending.endsWith("rollback EOF")) {
+          clientMockState.getHistory
+            .mockResolvedValueOnce(
+              checkpoint([
+                earlier,
+                earlierAnswer,
+                paused[0],
+                tool,
+                ...(ending.startsWith("partial")
+                  ? [{ ...answer, id: "intermediate", run_id: "resumed" }]
+                  : []),
+                { ...answer, run_id: "paused" },
+              ]),
+            )
+            .mockResolvedValue(checkpoint([earlier, earlierAnswer]));
+        } else if (ending === "previously reused EOF") {
+          clientMockState.getHistory.mockResolvedValue(
+            checkpoint([
+              earlier,
+              { ...tool, id: "old-tool" },
+              earlierAnswer,
+              ...original,
+            ]),
+          );
+        } else if (ending === "older visible EOF") {
+          clientMockState.getHistory
+            .mockResolvedValueOnce(
+              checkpoint([
+                earlier,
+                earlierAnswer,
+                paused[0],
+                tool,
+                { ...answer, run_id: "resumed" },
+              ]),
+            )
+            .mockResolvedValue(checkpoint([earlier, earlierAnswer]));
+        } else if (
+          ending === "detail pause EOF" ||
+          ending === "later lookup EOF" ||
+          ending === "two approvals EOF" ||
+          ending === "inherited successor EOF"
+        ) {
+          clientMockState.getHistory.mockResolvedValue(
+            checkpoint([
+              paused[0],
+              tool,
+              {
+                ...answer,
+                run_id: "resumed",
+                tool_calls: [
+                  { id: "next-call", name: "fixture_tool", args: {} },
+                ],
+              },
+              {
+                ...tool,
+                id: "next-result",
+                tool_call_id: "next-call",
+                run_id: "paused",
+              },
+              ...(ending === "later lookup EOF"
+                ? [
+                    {
+                      ...answer,
+                      id: "after",
+                      run_id: "paused",
+                      tool_calls: [
+                        { id: "later-lookup", name: "search", args: {} },
+                      ],
+                    },
+                    {
+                      ...tool,
+                      id: "after-result",
+                      tool_call_id: "later-lookup",
+                      run_id: "paused",
+                    },
+                  ]
+                : []),
+              {
+                ...answer,
+                id: "second-answer",
+                run_id:
+                  ending === "two approvals EOF" ? "other-session" : "paused",
+              },
+            ]),
+          );
+        } else if (ending === "indexed lookup EOF") {
+          clientMockState.getHistory.mockResolvedValue(
+            checkpoint([
+              paused[0],
+              tool,
+              {
+                ...answer,
+                id: "looking",
+                run_id: "resumed",
+                tool_calls: [{ id: "lookup", name: "search", args: {} }],
+              },
+              {
+                ...tool,
+                id: "looked-up",
+                tool_call_id: "lookup",
+                run_id: "paused",
+              },
+              {
+                ...answer,
+                run_id: "paused",
+                tool_calls: [
+                  { id: "next-call", name: "fixture_tool", args: {} },
+                ],
+              },
+            ]),
+          );
+        } else if (ending === "compacted marker EOF") {
+          clientMockState.getHistory.mockResolvedValue(
+            checkpoint([
+              { ...tool, run_id: "paused" },
+              { ...answer, run_id: "paused" },
+            ]),
+          );
+        } else if (ending === "compacted handoff EOF") {
+          clientMockState.getHistory
+            .mockResolvedValueOnce(checkpoint(original))
+            .mockResolvedValue(
+              checkpoint([
+                tool,
+                answer,
+                { type: "human", id: "later", content: "follow-up" },
+                { type: "ai", id: "foreign", content: "other answer" },
+              ]),
+            );
+        } else {
+          const lookup = { id: "lookup", name: "search", args: {} };
+          clientMockState.getHistory.mockResolvedValue(
+            checkpoint([
+              paused[0],
+              tool,
+              ...(ending === "reused tool EOF"
+                ? [
+                    {
+                      ...answer,
+                      run_id: "resumed",
+                      tool_calls: [{ ...lookup, id: "tool-1" }],
+                    },
+                  ]
+                : [
+                    {
+                      type: "ai",
+                      id: "intermediate",
+                      run_id: "resumed",
+                      content: "looking up",
+                      tool_calls: [lookup],
+                    },
+                    {
+                      type: "tool",
+                      id: "searched",
+                      tool_call_id: lookup.id,
+                      content: "found",
+                    },
+                    { ...answer, run_id: "paused" },
+                  ]),
+            ]),
+          );
+        }
+      } else if (ending.endsWith("tool fallback EOF")) {
+        clientMockState.getHistory.mockResolvedValue(
+          checkpoint([
+            paused[0],
+            {
+              type: "tool",
+              id: "result",
+              tool_call_id: ending.startsWith("approved")
+                ? "tool-1"
+                : "unrelated",
+              content: "ok",
+              run_id: "paused",
+            },
+            { ...answer, run_id: "paused" },
+          ]),
+        );
+      } else if (unreadable) {
+        clientMockState.getHistory.mockResolvedValue(
+          checkpoint([
+            { type: "human", id: "previous-human", content: "previous" },
+            { type: "ai", id: "previous-answer", content: "unrelated" },
+          ]),
+        );
+      } else if (ending === "pause tool call") {
+        clientMockState.getHistory.mockResolvedValueOnce([]).mockResolvedValue(
+          checkpoint([
+            paused[0],
+            {
+              type: "ai",
+              id: "pending",
+              content: "approval required",
+              run_id: "paused",
+              tool_calls: [{ id: "tool-1", name: "fixture_tool", args: {} }],
+            },
+          ]),
+        );
+      } else if (handoff) {
+        clientMockState.getHistory
+          .mockResolvedValueOnce([])
+          .mockImplementation(async () => {
+            await held;
+            return checkpoint([...resumed, ...successor]);
+          });
+      } else if (ending === "lagging REST") {
+        clientMockState.getHistory
+          .mockResolvedValueOnce(checkpoint(resumed))
+          .mockResolvedValue(checkpoint(paused));
+      } else if (ending === "older than pause") {
+        clientMockState.getHistory.mockResolvedValue(
+          checkpoint(paused.slice(0, -1)),
+        );
+      } else if (ending === "foreign run") {
+        clientMockState.getHistory.mockResolvedValue(
+          checkpoint([
+            ...paused,
+            { ...answer, id: "foreign", run_id: "previous-run" },
+          ]),
+        );
+      } else if (
+        [
+          "unrelated head",
+          "repeated unrelated head",
+          "late attribution",
+        ].includes(ending)
+      ) {
+        clientMockState.getHistory.mockResolvedValueOnce([]).mockResolvedValue(
+          checkpoint([
+            { type: "human", id: "other", content: "other" },
+            { type: "ai", id: "previous", content: "previous" },
+          ]),
+        );
+      } else if (ending !== "paused head")
+        clientMockState.getHistory.mockResolvedValue(checkpoint(resumed));
+      let accepted!: boolean;
+      await act(async () => {
+        accepted = await result.current.submitHitlApproval(
+          "thread-1",
+          request,
+          [response],
+        );
+      });
+      await flushFrames();
+      expect(accepted).toBe(true);
+      expect(clientMockState.stream).toHaveBeenCalledTimes(total);
+      if (handoff) {
+        expect(readbacks).toEqual([]);
+        if (ending === "external turn") {
+          successor = [
+            { type: "human", id: "external", content: "another question" },
+            { type: "ai", id: "followup", content: "another answer" },
+          ];
+          clientMockState.listRuns.mockResolvedValue([
+            {
+              ...ACTIVE_RUN,
+              run_id: "following",
+              kwargs: { input: { messages: [successor[0]] } },
+            } as Run,
+            { ...ACTIVE_RUN, run_id: "resumed", status: "success" } as Run,
+          ]);
+          clientMockState.joinStream.mockImplementationOnce(async function* () {
+            yield {
+              event: "custom",
+              data: new RunStreamEnded("thread-1", "following"),
+            };
+          });
+          await act(async () =>
+            queryClient.invalidateQueries({
+              queryKey: ["thread", "thread-1"],
+              exact: true,
+            }),
+          );
+          await flushFrames();
+          expect(clientMockState.joinStream).toHaveBeenCalledTimes(1);
+        } else {
+          clientMockState.stream.mockImplementationOnce(
+            async function* (_thread, _assistant, options) {
+              successor = [
+                options.input.messages[0],
+                { type: "ai", id: "followup", content: "next answer" },
+              ];
+              options.onRunCreated({
+                thread_id: "thread-1",
+                run_id: "following",
+              });
+              yield {
+                event: "custom",
+                data: new RunStreamEnded("thread-1", "following"),
+              };
+            },
+          );
+          await act(async () =>
+            result.current.sendMessage("thread-1", { text: "next", files: [] }),
+          );
+        }
+        release();
+        await flushFrames();
+        expect(clientMockState.stream).toHaveBeenCalledTimes(
+          ending === "external turn" ? 1 : 2,
+        );
+        expect(readbacks.map((messages) => messages.at(-1))).toEqual([
+          "resume-answer",
+          "followup",
+        ]);
+        return;
+      }
+      if (ending !== "answered pause extension EOF") release();
+      await flushFrames();
+      if (["single answer", "compacted"].includes(ending))
+        expect(readbacks).toEqual([["resume-answer"]]);
+      if (
+        ending === "late attribution" ||
+        ending === "repeated unrelated head"
+      ) {
+        await act(async () => {
+          await rs.advanceTimersByTimeAsync(3100);
+        });
+        await flushFrames();
+        expect(readbacks).toEqual([]);
+        if (ending === "late attribution")
+          clientMockState.getHistory.mockResolvedValue(checkpoint(resumed));
+      }
+      if (delayed || ending === "pause tool call") {
+        expect(readbacks).toEqual([]);
+        clientMockState.getHistory.mockResolvedValue(checkpoint(resumed));
+      }
+      const waiting = [
+        "inherited extension EOF",
+        "answered pause extension EOF",
+        "pause extension EOF",
+        "inherited waiting",
+        "later lookup EOF",
+        "inherited successor EOF",
+        "indexed lookup EOF",
+        "detail pause EOF",
+      ].includes(ending);
+      const done = {
+        ...ACTIVE_RUN,
+        thread_id: "thread-1",
+        run_id: "resumed",
+        status: waiting ? "waiting_for_input" : "success",
+      } as unknown as Run;
+      if (ending === "detail pause EOF")
+        clientMockState.getRun.mockResolvedValue(done);
+      clientMockState.listRuns.mockResolvedValue(
+        ending === "detail pause EOF" ? [] : [done],
+      );
+      await act(async () => {
+        await queryClient.invalidateQueries({
+          queryKey: ["thread", "thread-1"],
+        });
+      });
+      await flushFrames();
+      if (ending === "answered pause extension EOF") {
+        expect(readbacks).toEqual([]);
+        expect(readingExtension).toBe(true);
+        const runStatus = () =>
+          queryClient.getQueryData<Run[]>(["thread", "thread-1"])?.[0]?.status;
+        expect(runStatus()).toBe("waiting_for_input");
+        clientMockState.listRuns.mockResolvedValue([
+          { ...done, status: "success" } as Run,
+        ]);
+        await act(async () =>
+          queryClient.invalidateQueries({ queryKey: ["thread", "thread-1"] }),
+        );
+        await flushFrames();
+        expect(runStatus()).toBe("success");
+        release();
+        await flushFrames();
+      }
+      if (
+        ending === "delayed reuse" ||
+        ending === "unlisted delay" ||
+        ending.endsWith("older progress")
+      ) {
+        await act(async () => {
+          await rs.advanceTimersByTimeAsync(3500);
+        });
+        expect(readbacks).toEqual([]);
+        clientMockState.getHistory.mockResolvedValue(
+          checkpoint([
+            earlier,
+            {
+              type: "tool",
+              id: "old-tool",
+              tool_call_id: "tool-1",
+              content: "prior",
+            },
+            { type: "ai", id: "prior", content: "older answer" },
+            paused[0],
+            {
+              type: "tool",
+              id: "executed",
+              tool_call_id: "tool-1",
+              content: "approved",
+            },
+            answer,
+          ]),
+        );
+      }
+      if (ending === "tagged after EOF" || ending === "tagged after end") {
+        expect(readbacks).toEqual([]);
+        clientMockState.getHistory.mockResolvedValue(checkpoint(resumed));
+      }
+      await act(async () => {
+        await rs.advanceTimersByTimeAsync(46000);
+      });
+      await flushFrames();
+      expect(result.current.tokenUsageRun.settledRunId).toBe("resumed");
+      expect(result.current.thread.isLoading).toBe(false);
+      clientMockState.stream.mockImplementationOnce(() => {
+        throw Object.assign(new Error("Fixture rejects next request"), {
+          status: 409,
+        });
+      });
+      await act(async () =>
+        result.current.sendMessage("thread-1", {
+          text: "next ordinary prompt",
+          files: [],
+        }),
+      );
+      await flushFrames();
+      expect(clientMockState.stream).toHaveBeenCalledTimes(total + 1);
+      expect(readbacks).toHaveLength(total);
+      if (ending === "overlap") expect(readbacks[0]).toContain("requested");
+      if (
+        ending === "repeated unrelated head" ||
+        ending === "unowned EOF" ||
+        ending === "unowned end" ||
+        ending === "only older turns" ||
+        ending === "permanently old" ||
+        ending === "unrelated tool fallback EOF"
+      )
+        expect(readbacks).toEqual([[]]);
+      else expect(readbacks.at(-1)?.at(-1)).toBe("resume-answer");
+    } finally {
+      unmount();
+      queryClient.clear();
+    }
+  },
+);
+
+// The same run markers can describe a lookup on either side of the pause.
+// Only the second accepted approval identifies the request it answered.
+test.each([
+  "before",
+  "after",
+  "before (another tab)",
+  "before (late signal)",
+  "after (late signal)",
+  "before (metadata)",
+  "after (metadata)",
+])(
+  "keeps the first pause when the lookup runs %s a second approval",
+  async (order) => {
+    const request = (id: string) => ({
+      version: 1 as const,
+      kind: "hitl_approval" as const,
+      request_id: id,
+      actions: [
+        {
+          tool_call_id: id,
+          tool_name: "fixture_tool",
+          request_id: id,
+          args_summary: "fixture",
+        },
+      ],
+      allowed_decisions: ["approve" as const],
+      pending_tool_call_ids: [id],
+    });
+    const response = (id: string) => ({
+      version: 1 as const,
+      kind: "human_input_response" as const,
+      source: "hitl_approval" as const,
+      request_id: id,
+      tool_call_id: id,
+      response_kind: "option" as const,
+      option_id: "approve" as const,
+      value: "",
+    });
+    const waiting = (run_id: string) =>
+      ({
+        ...ACTIVE_RUN,
+        thread_id: "thread-1",
+        run_id,
+        status: "waiting_for_input",
+      }) as unknown as Run;
+    const step = (id: string, run_id: string) => [
+      {
+        type: "ai",
+        id,
+        content: id,
+        run_id,
+        tool_calls: [{ id, name: "fixture_tool", args: {} }],
+      },
+      {
+        type: "tool",
+        id: id + "-result",
+        content: "ok",
+        tool_call_id: id,
+        run_id: "parent",
+      },
+    ];
+    const next = order.startsWith("after") ? "left" : "right";
+    const paused = waiting("first-run");
+    if (order.includes("metadata"))
+      paused.metadata = { hitl_approval: request(next) };
+    const queued: Array<() => void> = [];
+    if (order.includes("(")) {
+      // Separate documents have no shared window listeners.
+      const dispatch = window.dispatchEvent.bind(window);
+      rs.spyOn(window, "dispatchEvent").mockImplementation((event) =>
+        event.type.startsWith("deerflow:approval:") ? true : dispatch(event),
+      );
+      const channels = new Set<TabChannel>();
+      class TabChannel {
+        onmessage?: (event: MessageEvent) => void;
+        constructor(readonly name: string) {
+          channels.add(this);
+        }
+        postMessage(data: unknown) {
+          for (const channel of channels) {
+            if (channel === this || channel.name !== this.name) continue;
+            const emit = () => {
+              if (channels.has(channel))
+                channel.onmessage?.(new MessageEvent("message", { data }));
+            };
+            if (order.includes("metadata")) continue;
+            if (order.includes("late signal")) queued.push(emit);
+            else emit();
+          }
+        }
+        close() {
+          channels.delete(this);
+        }
+      }
+      rs.stubGlobal("BroadcastChannel", TabChannel);
+    }
+    const messages = [
+      {
+        type: "human",
+        id: "user",
+        content: "go",
+        additional_kwargs: { run_id: "parent" },
+      },
+      {
+        type: "tool",
+        id: "done",
+        tool_call_id: "first",
+        content: "ok",
+        run_id: "parent",
+      },
+      ...step("left", "first-run"),
+      ...step("right", "parent"),
+      { type: "ai", id: "answer", content: "complete", run_id: "parent" },
+    ];
+    let release!: () => void;
+    const held = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    clientMockState.listRuns.mockResolvedValue([waiting("parent")]);
+    const received: string[] = [];
+    const first = renderThread((state) =>
+      received.push(state.messages.at(-1)?.id ?? ""),
+    );
+    let second: ReturnType<typeof renderThread> | undefined;
+    try {
+      await flushFrames();
+      clientMockState.stream.mockImplementationOnce(
+        async function* (_t, _a, options) {
+          options.onRunCreated({ thread_id: "thread-1", run_id: "first-run" });
+          clientMockState.listRuns.mockResolvedValue([paused]);
+          clientMockState.getHistory.mockImplementation(async () => {
+            await held;
+            return [
+              { values: { messages }, next: [], tasks: [], metadata: {} },
+            ];
+          });
+          yield {
+            event: "custom",
+            data: new RunStreamEnded("thread-1", "first-run"),
+          };
+        },
+      );
+      await act(async () => {
+        expect(
+          await first.result.current.submitHitlApproval(
+            "thread-1",
+            request("first"),
+            [response("first")],
+          ),
+        ).toBe(true);
+      });
+      await flushFrames();
+      second = renderThread();
+      await flushFrames();
+      clientMockState.stream.mockImplementationOnce(
+        async function* (_t, _a, options) {
+          options.onRunCreated({ thread_id: "thread-1", run_id: "second-run" });
+          clientMockState.listRuns.mockResolvedValue([
+            { ...paused, run_id: "second-run", status: "success" } as Run,
+            paused,
+          ]);
+          yield {
+            event: "custom",
+            data: new RunStreamEnded("thread-1", "second-run"),
+          };
+        },
+      );
+      await act(async () => {
+        expect(
+          await second!.result.current.submitHitlApproval(
+            "thread-1",
+            request(next),
+            [response(next)],
+          ),
+        ).toBe(true);
+      });
+      release();
+      await flushFrames();
+      if (order.includes("late signal")) {
+        expect(queued.length).toBeGreaterThan(0);
+        expect(received).toEqual([]);
+        await act(async () => {
+          await rs.advanceTimersByTimeAsync(500);
+          queued.forEach((emit) => emit());
+        });
+      }
+      await act(async () => {
+        await rs.advanceTimersByTimeAsync(46000);
+      });
+      expect(clientMockState.stream).toHaveBeenCalledTimes(2);
+      expect(received).toEqual([next]);
+    } finally {
+      release();
+      second?.unmount();
+      second?.queryClient.clear();
+      first.unmount();
+      first.queryClient.clear();
+    }
+  },
+);
+
+const saveHistoryCases = [
+  "success",
+  "error",
+  "stale",
+  "partial",
+  "empty",
+  "previous",
+  "revised",
+  "final error",
+  "late write",
+  "late empty",
+  "lost headers unbound",
+  "lost headers delayed",
+  "lost headers idle",
+  "lost headers detail",
+  "lost headers rejoin",
+  "end empty",
+  "end partial",
+  "stream error",
+  "silent",
+  "lost headers",
+  "next turn",
+  "concurrent admission",
+  "slow SDK",
+  "failed read",
+  "transient failure",
+  "cached success",
+  "busy",
+  "superseded",
+  "unmounted",
+  "timeout",
+];
+test.each(saveHistoryCases)(
+  "a bootstrap save reconciles %s history at completion",
+  async (mode) => {
+    clientMockState.listRuns.mockResolvedValue([]);
+    let terminal = false;
+    let failed = false;
+    let written = false;
+    const cleanEnd = mode.startsWith("end ");
+    let release!: () => void;
+    const pending = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    let currentId = "";
+    if (mode === "lost headers rejoin") {
+      clientMockState.joinStream.mockImplementationOnce(async function* () {
+        yield {
+          event: "custom",
+          data: new RunStreamEnded("thread-1", "run-active"),
+        };
+      });
+    }
+    if (mode === "concurrent admission") {
+      clientMockState.joinStream.mockImplementationOnce(async function* () {
+        yield {
+          event: "custom",
+          data: new RunStreamEnded("thread-1", "next"),
+        };
+      });
+    }
+    clientMockState.stream.mockImplementationOnce(async function* (
+      _thread,
+      _assistant,
+      options: {
+        signal: AbortSignal;
+        input: { messages: { id: string }[] };
+        onRunCreated: (meta: { thread_id: string; run_id: string }) => void;
+      },
+    ) {
+      currentId = options.input.messages[0]!.id;
+      if (mode.startsWith("lost headers")) throw new TypeError("lost response");
+      options.onRunCreated({ thread_id: "thread-1", run_id: "run-active" });
+      if (mode === "stream error") throw new TypeError("connection lost");
+      if (mode === "silent") {
+        await new Promise<void>((_, reject) =>
+          options.signal.addEventListener(
+            "abort",
+            () => reject(new DOMException("Aborted", "AbortError")),
+            { once: true },
+          ),
+        );
+      }
+      yield {
+        event: "custom",
+        data: cleanEnd
+          ? new RunStreamEnded("thread-1", "run-active")
+          : new RunStreamUnavailable("thread-1", "run-active"),
+      };
+    });
+    clientMockState.getHistory.mockImplementation(async () => {
+      if (
+        !currentId ||
+        (!written && (mode === "end empty" || mode === "late empty"))
+      )
+        return [];
+      if (!terminal && mode === "slow SDK") {
+        await pending;
+        return [
+          {
+            values: {
+              messages: [{ type: "human", id: currentId, content: "save" }],
+            },
+          },
+        ];
+      }
+      if (!terminal && mode === "empty") return [];
+      if (terminal && mode === "transient failure" && !failed) {
+        failed = true;
+        throw new Error("temporarily unavailable");
+      }
+      if (terminal && mode === "failed read")
+        throw new Error("history unavailable");
+      if (terminal && ["superseded", "unmounted", "timeout"].includes(mode))
+        await pending;
+      const previous = mode === "stale" || (!terminal && mode === "previous");
+      const complete =
+        (written && mode !== "cached success") ||
+        (!terminal &&
+          (mode === "cached success" || mode === "transient failure")) ||
+        previous ||
+        mode === "success" ||
+        mode === "error" ||
+        mode === "revised" ||
+        mode === "final error";
+      return [
+        {
+          values: {
+            messages: [
+              {
+                type: "human",
+                id: previous ? "old" : currentId + "__user",
+                content: "save",
+              },
+              ...(mode === "next turn" && terminal
+                ? [{ type: "human", id: "next", content: "another save" }]
+                : []),
+              {
+                type: "tool",
+                name: "setup_agent",
+                tool_call_id: "save",
+                content: mode,
+                status:
+                  previous ||
+                  (terminal &&
+                    (mode === "final error" || mode === "transient failure")) ||
+                  mode === "error" ||
+                  (!terminal && mode === "revised")
+                    ? "error"
+                    : "success",
+              },
+            ].slice(0, complete ? undefined : 1),
+          },
+          next: [],
+          tasks: [],
+          metadata: {},
+          created_at: "2026-11-27T00:00:00Z",
+          checkpoint: {
+            thread_id: "thread-1",
+            checkpoint_ns: "",
+            checkpoint_id: "c",
+          },
+          parent_checkpoint: null,
+        },
+      ];
+    });
     const client = new QueryClient();
     const onFinish = rs.fn();
-    const { result, unmount } = renderHook(
-      () =>
+    const onAdmission = rs.fn();
+    const { result, unmount, rerender } = renderHook(
+      (view: string | undefined) =>
         useThreadStream({
-          threadId: undefined,
+          threadId: view,
           context: { mode: "flash", is_bootstrap: true },
           onFinish,
         }),
-      { wrapper: createWrapper(client) },
+      {
+        wrapper: createWrapper(client),
+        initialProps: mode === "lost headers" ? "thread-1" : undefined,
+      },
     );
     try {
       await flushFrames();
@@ -920,23 +2333,253 @@ test.each(["success", "error", "stale"])(
           "thread-1",
           { text: "save", files: [] },
           undefined,
-          { additionalKwargs: { hide_from_ui: true } },
+          { additionalKwargs: { hide_from_ui: true }, onAdmission },
         ),
       );
       await flushFrames();
       expect(onFinish).not.toHaveBeenCalled();
-      clientMockState.listRuns.mockResolvedValue([
-        { ...ACTIVE_RUN, status: "success" },
-      ]);
+      if (mode === "stream error") {
+        expect(result.current.isResolvingRun).toBe(true);
+        await act(async () =>
+          result.current.sendMessage("thread-1", { text: "next", files: [] }),
+        );
+        expect(clientMockState.stream).toHaveBeenCalledTimes(1);
+      } else if (mode !== "silent" && !mode.startsWith("lost headers"))
+        expect(clientMockState.getHistory).toHaveBeenCalled();
+      if (mode.startsWith("lost headers")) {
+        expect(result.current.isResolvingRun).toBe(true);
+        await act(async () =>
+          result.current.sendMessage("thread-1", { text: "next", files: [] }),
+        );
+        expect(clientMockState.stream).toHaveBeenCalledTimes(1);
+        expect(onAdmission).not.toHaveBeenCalled();
+        if (
+          mode === "lost headers delayed" ||
+          mode === "lost headers detail" ||
+          mode === "lost headers idle"
+        ) {
+          for (const ms of [2100, 4100, 8100, 16100]) {
+            await act(async () => {
+              await rs.advanceTimersByTimeAsync(ms);
+            });
+            await flushFrames();
+          }
+          expect(result.current.isResolvingRun).toBe(false);
+          if (mode === "lost headers detail") {
+            clientMockState.stream.mockImplementationOnce(
+              async function* (_thread, _assistant, options) {
+                options.onRunCreated({ thread_id: "thread-1", run_id: "next" });
+                await pending;
+                yield {
+                  event: "custom",
+                  data: new RunStreamEnded("thread-1", "next"),
+                };
+              },
+            );
+          } else if (mode === "lost headers delayed") {
+            clientMockState.stream.mockImplementationOnce(() => {
+              throw Object.assign(new Error("busy"), { status: 409 });
+            });
+          }
+          if (mode !== "lost headers idle") {
+            await act(async () =>
+              result.current.sendMessage("thread-1", {
+                text: "next",
+                files: [],
+              }),
+            );
+            await flushFrames();
+            expect(clientMockState.stream).toHaveBeenCalledTimes(2);
+            expect(onFinish).not.toHaveBeenCalled();
+          }
+        }
+      } else {
+        expect(onAdmission).toHaveBeenCalledTimes(1);
+        expect(onAdmission).toHaveBeenCalledWith(true);
+      }
+      clientMockState.listRuns.mockImplementation(async () => {
+        terminal = true;
+        if (!mode.startsWith("late ") && mode !== "busy") written = true;
+        return [
+          ...(mode === "concurrent admission"
+            ? [{ ...ACTIVE_RUN, run_id: "next", thread_id: "thread-1" }]
+            : []),
+          {
+            ...ACTIVE_RUN,
+            thread_id: "thread-1",
+            status: mode === "lost headers rejoin" ? "running" : "success",
+            kwargs: { input: { messages: [{ id: currentId }] } },
+          } as Run,
+        ];
+      });
+      if (cleanEnd) written = true;
+      if (mode === "lost headers idle") {
+        await act(async () => {
+          await rs.advanceTimersByTimeAsync(31_000);
+        });
+      } else if (mode === "lost headers detail") {
+        const save = {
+          ...ACTIVE_RUN,
+          thread_id: "thread-1",
+          kwargs: { input: { messages: [{ id: currentId }] } },
+        } as Run;
+        const next = { ...ACTIVE_RUN, thread_id: "thread-1", run_id: "next" };
+        clientMockState.getRun.mockResolvedValue(save);
+        for (const list of [[next, save], [next]]) {
+          clientMockState.listRuns.mockResolvedValue(list);
+          await act(async () => {
+            await client.invalidateQueries({
+              queryKey: ["thread", "thread-1"],
+              exact: true,
+            });
+          });
+          await flushFrames();
+          expect(onFinish).not.toHaveBeenCalled();
+        }
+        terminal = written = true;
+        clientMockState.getRun.mockResolvedValue({
+          ...save,
+          status: "success",
+        });
+      } else if (
+        mode === "silent" ||
+        mode === "stream error" ||
+        mode.startsWith("lost headers")
+      ) {
+        await act(async () => {
+          await client.invalidateQueries({
+            queryKey: ["thread", "thread-1"],
+            exact: true,
+          });
+        });
+        await flushFrames();
+      }
       await act(async () => {
-        await rs.advanceTimersByTimeAsync(4100);
+        await rs.advanceTimersByTimeAsync(mode === "silent" ? 46000 : 4100);
       });
       await flushFrames();
+      if (!cleanEnd) expect(terminal).toBe(true);
+      if (mode === "busy") {
+        expect(result.current.isResolvingRun).toBe(true);
+        const sent = rs.fn();
+        await act(async () => {
+          await result.current.sendMessage(
+            "thread-1",
+            { text: "next", files: [] },
+            undefined,
+            { onSent: sent },
+          );
+        });
+        expect(sent).not.toHaveBeenCalled();
+      }
+      if (mode.startsWith("late ") || mode === "busy") {
+        expect(onFinish).not.toHaveBeenCalled();
+        written = true;
+        await act(async () => {
+          await rs.advanceTimersByTimeAsync(3100);
+        });
+        await flushFrames();
+      }
+      if (
+        [
+          "stale",
+          "next turn",
+          "failed read",
+          "transient failure",
+          "cached success",
+        ].includes(mode)
+      ) {
+        await act(async () => {
+          await rs.advanceTimersByTimeAsync(3100);
+        });
+        await flushFrames();
+      }
+      expect(clientMockState.stream).toHaveBeenCalledTimes(
+        mode === "lost headers delayed" || mode === "lost headers detail"
+          ? 2
+          : 1,
+      );
+      if (mode === "slow SDK") {
+        expect(onFinish).toHaveBeenCalledTimes(1);
+        release();
+        await flushFrames();
+      }
+      if (["unmounted", "superseded", "timeout"].includes(mode)) {
+        expect(onFinish).not.toHaveBeenCalled();
+        expect(clientMockState.getHistory.mock.calls.length).toBeGreaterThan(1);
+        if (mode === "unmounted") unmount();
+        if (mode === "superseded") {
+          rerender("another-thread");
+          await flushFrames();
+        }
+        if (mode === "timeout") {
+          await act(async () => {
+            await rs.advanceTimersByTimeAsync(45_000);
+          });
+          expect(onFinish).toHaveBeenCalledTimes(1);
+        }
+        release();
+        await flushFrames();
+        if (mode !== "timeout") {
+          expect(onFinish).not.toHaveBeenCalled();
+          return;
+        }
+      }
       expect(onFinish).toHaveBeenCalledTimes(1);
+      expect(result.current.isResolvingRun).toBe(false);
       const head = onFinish.mock.calls[0]![0] as { messages: Message[] };
       expect(getToolResultStatus(head.messages, "setup_agent")).toBe(
-        mode === "stale" ? "pending" : mode,
+        ["stale", "next turn", "failed read", "timeout"].includes(mode)
+          ? "pending"
+          : ["error", "final error", "transient failure"].includes(mode)
+            ? "error"
+            : "success",
       );
+      if (mode === "concurrent admission") {
+        expect(clientMockState.joinStream).toHaveBeenCalledWith(
+          "thread-1",
+          "next",
+          expect.anything(),
+        );
+      }
+      if (mode === "lost headers detail") {
+        expect(
+          clientMockState.getRun.mock.calls.some(
+            ([, id]) => id === "run-active",
+          ),
+        ).toBe(true);
+        release();
+        await flushFrames();
+        // A stale list must not reconnect the already completed Save.
+        clientMockState.listRuns.mockResolvedValue([
+          { ...ACTIVE_RUN, thread_id: "thread-1" },
+        ]);
+        await act(async () => {
+          await client.invalidateQueries({
+            queryKey: ["thread", "thread-1"],
+            exact: true,
+          });
+        });
+        await flushFrames();
+        expect(clientMockState.joinStream).not.toHaveBeenCalled();
+        expect(onFinish).toHaveBeenCalledTimes(1);
+      }
+      if (mode === "busy") {
+        clientMockState.stream.mockImplementationOnce(
+          async function* (_thread, _assistant, options) {
+            options.onRunCreated({ thread_id: "thread-1", run_id: "next" });
+            yield {
+              event: "custom",
+              data: new RunStreamUnavailable("thread-1", "next"),
+            };
+          },
+        );
+        await act(async () =>
+          result.current.sendMessage("thread-1", { text: "next", files: [] }),
+        );
+        expect(clientMockState.stream).toHaveBeenCalledTimes(2);
+        expect(onFinish).toHaveBeenCalledTimes(1);
+      }
     } finally {
       unmount();
       client.clear();

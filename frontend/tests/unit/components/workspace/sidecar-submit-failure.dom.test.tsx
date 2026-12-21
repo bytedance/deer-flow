@@ -58,6 +58,15 @@ rs.mock("@/core/models/hooks", () => ({
   }),
 }));
 
+// The panel loads limits for the parent and then the newly created side chat.
+rs.mock("@/core/uploads/api", () => ({
+  getUploadLimits: async () => ({
+    max_files: 5,
+    max_file_size: 1024,
+    max_total_size: 5120,
+  }),
+}));
+
 rs.mock("@/core/sidecar/api", () => ({
   createSidecarThread: mocks.createSidecarThread,
   findLatestSidecarThread: async () => null,

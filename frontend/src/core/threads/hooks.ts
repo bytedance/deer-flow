@@ -1,4 +1,9 @@
-import type { AIMessage, Message, Run } from "@langchain/langgraph-sdk";
+import type {
+  AIMessage,
+  Message,
+  Run,
+  ThreadState,
+} from "@langchain/langgraph-sdk";
 import type { ThreadsClient } from "@langchain/langgraph-sdk/client";
 import { useStream } from "@langchain/langgraph-sdk/react";
 import {
@@ -62,6 +67,7 @@ import {
   isHiddenFromUIMessage,
 } from "../messages/utils";
 import type { FileInMessage } from "../messages/utils";
+import type { InputMode, ReasoningEffortValue } from "../models/reasoning";
 import { PROJECTS_QUERY_KEY } from "../projects/api";
 import type { LocalSettings } from "../settings";
 import { getThreadEffortOverride } from "../settings/store";
@@ -86,7 +92,10 @@ import {
 } from "./api";
 import {
   dedupeMessagesByIdentity,
+  groupCheckpointTaskResults,
   insertByTrustedSeq,
+  isStaleTaskPlaceholder,
+  isUnmarkedTaskInput,
   isValidMessageSeq,
   MESSAGE_SEQ_KEY,
   mergeMessages,
@@ -161,9 +170,16 @@ export type ThreadStreamOptions = {
   restInterrupts?: unknown;
   restInterruptsLoading?: boolean;
   restInterruptsError?: boolean;
+  restInterruptsUpdatedAt?: number;
 };
 
-type SendMessageOptions = {
+export type SendMessageOptions = {
+  /** Selection for this send, including an explicit clear of stale effort. */
+  resolvedSelection?: {
+    model_name: string;
+    mode: InputMode;
+    reasoning_effort: ReasoningEffortValue | undefined;
+  };
   attachmentUploads?: AttachmentUploadSession;
   additionalKwargs?: Record<string, unknown>;
   additionalInputMessages?: Message[];
@@ -186,6 +202,8 @@ type SendMessageOptions = {
    * `onError`), so the send resolves and the composer is cleared as a whole.
    */
   onSent?: () => void;
+  /** The SDK resolves submit even for an explicit pre-admission rejection. */
+  onAdmission?: (accepted: boolean) => void;
 };
 
 export const THREAD_RUN_RECURSION_LIMIT = 1000;
@@ -203,6 +221,8 @@ type PendingApprovalSubmission = {
   resolve: (accepted: boolean) => void;
   timeout: number | undefined;
 };
+
+const APPROVAL_NODE = "HitlApprovalMiddleware.after_model";
 
 export function deriveHitlApprovalState({
   liveInterrupt,
@@ -233,8 +253,7 @@ export function deriveHitlApprovalState({
     hasPendingApproval:
       pendingRequests.length > 0 ||
       ((historyLoading || restInterruptsError) &&
-        (pendingApprovalRun ||
-          next.includes("HitlApprovalMiddleware.after_model"))),
+        (pendingApprovalRun || next.includes(APPROVAL_NODE))),
   };
 }
 
@@ -576,7 +595,174 @@ function matchesSubmission(message: unknown, id: string) {
   return value === id || value === id + "__user";
 }
 
-function includesSubmission(run: AppRun, id: string) {
+// A checkpoint may include older turns and a successor. Tool names and
+// call IDs can repeat across them, so only expose this submission's turn.
+function submissionHead(values: AgentThreadState | undefined, id: string) {
+  const messages = values?.messages ?? [];
+  const start = messages.findIndex((message) => matchesSubmission(message, id));
+  if (!values || start < 0) return undefined;
+  const turn = messages.slice(start);
+  const next = turn.findIndex(
+    (message, index) => index > 0 && message.type === "human",
+  );
+  return { ...values, messages: next < 0 ? turn : turn.slice(0, next) };
+}
+
+// A resume appends to a turn instead of submitting a new human message.
+// A delayed checkpoint can still end at the pause, or include the next POST.
+type Continuation = {
+  seen: Set<string>;
+  humanId?: string;
+  approvalTools?: Set<string>;
+  paused?: boolean;
+  pendingTools?: Set<string>;
+  onHandoff?: () => void;
+};
+
+// Two mounted consumers can resume the same turn. The accepted request,
+// unlike the checkpoint's inherited run IDs, identifies the handoff. Only
+// pending readers listen, and no thread history or responses are retained.
+function approvalChannel(account: string | null | undefined, thread: string) {
+  return (
+    "deerflow:approval:" + JSON.stringify([typeof account, account, thread])
+  );
+}
+
+function openApprovalChannel(name: string) {
+  try {
+    return new window.BroadcastChannel(name);
+  } catch {
+    // A restricted browser can still deliver same-document admissions.
+    return undefined;
+  }
+}
+
+function isApprovalResult(message: Message, boundary: Continuation) {
+  return (
+    message.type === "tool" &&
+    !!boundary.approvalTools?.has(message.tool_call_id) &&
+    !(message.id && boundary.seen.has(message.id))
+  );
+}
+
+function continuationHead(
+  values: AgentThreadState | undefined,
+  boundary: Continuation,
+  runId: string | null | undefined,
+  beforeId?: string,
+  allowAnsweredPause = false,
+) {
+  if (!values) return undefined;
+  const messages = values.messages ?? [];
+  const end = beforeId
+    ? messages.findIndex((m) => matchesSubmission(m, beforeId))
+    : -1;
+  const turn = end < 0 ? messages : messages.slice(0, end);
+  const { humanId, approvalTools, seen } = boundary;
+
+  // Locate the turn first. Run attribution can be partial: a tool call
+  // may have the exact run ID while the final answer inherits the human's.
+  const approved = (m: Message) => isApprovalResult(m, boundary);
+  // The same provider call ID can occur in several earlier turns. Resolve
+  // from the newest evidence before the known successor, preferring the
+  // admitted run over tool results and the previously visible human.
+  let exact = -1;
+  let tool = -1;
+  let human = -1;
+  for (const [i, message] of turn.entries()) {
+    if (runId && message.type === "ai" && getMessageRunId(message) === runId)
+      exact = i;
+    if (approved(message)) tool = i;
+    if (humanId && matchesSubmission(message, humanId)) human = i;
+  }
+  // A known turn with its own tool result outranks later occurrences
+  // of that provider ID. A human alone can be stale at metadata arrival.
+  let anchored = false;
+  for (let i = human + 1; human >= 0 && i < turn.length; i++) {
+    const message = turn[i]!;
+    if (message.type === "human") break;
+    if (approved(message)) anchored = true;
+  }
+  const anchor = exact >= 0 ? exact : anchored ? human : Math.max(tool, human);
+  let start = anchor;
+  while (start >= 0 && turn[start]?.type !== "human") start--;
+  // Even a compacted prefix without a human must stop at the next human.
+  const tail = turn.slice(start + 1);
+  const stop = anchor >= 0 ? tail.findIndex((m) => m.type === "human") : -1;
+  let result = stop < 0 ? tail : tail.slice(0, stop);
+  const proof = result.find(approved);
+  const inherited =
+    start >= 0
+      ? turn[start]?.additional_kwargs?.run_id
+      : proof && getMessageRunId(proof);
+  // Another approval can resume the same human turn in another session.
+  // Its own AI marker ends this run, whereas a parent marker is a fallback.
+  if (exact >= 0) {
+    const successor = result.findIndex((m, i) => {
+      if (i + start + 1 <= exact || m.type !== "ai") return false;
+      const marker = getMessageRunId(m);
+      return !!marker && marker !== runId && marker !== inherited;
+    });
+    if (successor >= 0) {
+      let end = successor;
+      while (end > 0 && result[end - 1]?.type !== "ai") end--;
+      result = result.slice(0, end);
+    }
+  }
+  // waiting_for_input identifies a request, not the last indexed AI.
+  // A lookup with a result can precede the actual request in this run.
+  if (boundary.paused && approvalTools) {
+    // An outstanding request at the head is the pause. If another
+    // consumer already answered it, ignore that consumer's lookups.
+    const tail = result.at(-1);
+    const next = boundary.pendingTools;
+    const first =
+      exact >= 0 ? exact - start - 1 : result.findIndex(approved) + 1;
+    const requests = result.flatMap((message, index) => {
+      if (index < first || message.type !== "ai") return [];
+      const calls = getToolCalls(message);
+      if (next && !calls.some((call) => call.id && next.has(call.id)))
+        return [];
+      return calls.length ? [index] : [];
+    });
+    // One possible request is unambiguous. Several completed calls can
+    // straddle the pause. Give the accepted handoff a chance to identify it.
+    if (
+      !next &&
+      requests.length > 1 &&
+      !allowAnsweredPause &&
+      !(tail?.type === "ai" && getToolCalls(tail).length)
+    )
+      return undefined;
+    const request =
+      !next && tail?.type === "ai" && getToolCalls(tail).length
+        ? result.length - 1
+        : (requests[0] ?? -1);
+    if (request < 0 || (exact < 0 && !result.slice(0, request).some(approved)))
+      return undefined;
+    result = result.slice(0, request + 1);
+  }
+  const last = result.at(-1);
+  if (!last || last.type === "human" || (last.id && seen.has(last.id)))
+    return undefined;
+  if (humanId && anchor < 0 && result.some((m) => m.type === "human"))
+    return undefined;
+
+  const marker = getMessageRunId(last);
+  if (marker && marker !== runId && marker !== inherited) return undefined;
+  // Provider call IDs can recur on the next approval. Reject the original
+  // request only when neither its result nor the new run identifies the reply.
+  if (
+    approvalTools &&
+    exact < 0 &&
+    !proof &&
+    getToolCalls(last).some((call) => call.id && approvalTools.has(call.id))
+  )
+    return undefined;
+  return { ...values, messages: result };
+}
+
+function runInputMessages(run: AppRun): unknown[] {
   const kwargs: unknown = Reflect.get(run, "kwargs");
   const input: unknown =
     kwargs && typeof kwargs === "object"
@@ -586,10 +772,32 @@ function includesSubmission(run: AppRun, id: string) {
     input && typeof input === "object"
       ? Reflect.get(input, "messages")
       : undefined;
-  return (
-    Array.isArray(messages) &&
-    messages.some((message) => matchesSubmission(message, id))
+  return Array.isArray(messages) ? messages : [];
+}
+
+function includesSubmission(run: AppRun, id: string) {
+  return runInputMessages(run).some((message) =>
+    matchesSubmission(message, id),
   );
+}
+
+function joinedMessageId(run: AppRun | undefined) {
+  if (!run) return undefined;
+  return lastHumanId(runInputMessages(run));
+}
+
+function lastHumanId(messages: readonly unknown[]) {
+  for (let i = messages.length - 1; i >= 0; i--) {
+    const item = messages[i];
+    if (
+      item &&
+      typeof item === "object" &&
+      "type" in item &&
+      item.type === "human"
+    )
+      return "id" in item && typeof item.id === "string" ? item.id : undefined;
+  }
+  return undefined;
 }
 
 type ActiveRunRejoinState = {
@@ -733,12 +941,31 @@ function findMessageRunIdByIdentity(
   return undefined;
 }
 
+function isStaleTaskRow(previous: RunMessage | undefined, next: RunMessage) {
+  return (
+    previous !== undefined &&
+    isStaleTaskPlaceholder(
+      previous.content,
+      next.content,
+      previous.run_id,
+      next.run_id,
+    )
+  );
+}
+
 function dedupeRunMessagesByIdentity(messages: RunMessage[]): RunMessage[] {
   const lastIndexByIdentity = new Map<string, number>();
   messages.forEach((message, index) => {
     const identity = messageIdentity(message.content);
     if (identity) {
-      lastIndexByIdentity.set(`${message.run_id}:${identity}`, index);
+      const key = `${message.run_id}:${identity}`;
+      const previous = lastIndexByIdentity.get(key);
+      if (
+        previous === undefined ||
+        !isStaleTaskRow(messages[previous], message)
+      ) {
+        lastIndexByIdentity.set(key, index);
+      }
     }
   });
 
@@ -926,12 +1153,12 @@ export function buildThreadMessagesPageUrl(
 export function flattenThreadHistoryPages(
   pages: ThreadMessagesPageResponse[],
 ): RunMessage[] {
-  return dedupeRunMessagesByIdentity(
-    pages
-      .slice()
-      .reverse()
-      .flatMap((page) => page.data),
-  );
+  // Reconciliation and export need both copies to pair the latest content
+  // with its earliest seq, e.g. a task result arriving after Steer.
+  return pages
+    .slice()
+    .reverse()
+    .flatMap((page) => page.data);
 }
 
 /** Read persisted history independently of the loaded UI and compacted state. */
@@ -998,7 +1225,10 @@ export function reconcileThreadHistoryRows(
 
   const rowsBySeq = new Map<number, RunMessage>();
   for (const row of sourceRows) {
-    rowsBySeq.set(row.seq, row);
+    // A retained result may already be anchored at its placeholder's seq.
+    if (!isStaleTaskRow(rowsBySeq.get(row.seq), row)) {
+      rowsBySeq.set(row.seq, row);
+    }
   }
 
   const sortedRows = [...rowsBySeq.values()].sort(
@@ -1284,6 +1514,8 @@ export function restoreLocalTurnMessageOrder(
  */
 export function restoreReconnectedTurnMessageOrder(
   messages: Message[],
+  checkpoint = messages,
+  activeRunId?: string,
 ): Message[] {
   let humanIndex = -1;
   for (let index = messages.length - 1; index >= 0; index--) {
@@ -1296,6 +1528,31 @@ export function restoreReconnectedTurnMessageOrder(
   if (humanIndex <= 0) {
     return messages;
   }
+
+  // Steer is input within the running turn. Older snapshots may only
+  // identify it by the pending task slot immediately before that input.
+  // Check the original slot before history replaces it with a result.
+  const human = messages[humanIndex]!;
+  if (
+    human.additional_kwargs?.run_input_id ||
+    isUnmarkedTaskInput(
+      activeRunId,
+      messages[humanIndex - 2],
+      messages[humanIndex - 1],
+      human,
+    )
+  )
+    return messages;
+  if (
+    human.id &&
+    checkpoint.some(
+      (m, index) =>
+        m.type === "human" &&
+        m.id === human.id &&
+        checkpoint[index - 1]?.additional_kwargs?.subagent_pending === true,
+    )
+  )
+    return messages;
 
   // Only the segment since the previous visible human can belong to the
   // active turn; older turns are anchored by their own human message.
@@ -2234,6 +2491,42 @@ function runStartMicros(value?: string) {
   return ms * 1000 + Number(fraction.padEnd(6, "0").slice(3, 6));
 }
 
+type InterruptRead = { threadId: string; started: number; received: number };
+let threadInterruptSeq = 0;
+
+// Only snapshots actually exposed by the SDK or Query can affect approval order.
+const interruptReads = new WeakMap<object, InterruptRead>();
+
+function nextThreadInterruptSeq(): number {
+  return ++threadInterruptSeq;
+}
+
+function getInterruptRead(
+  snapshot: unknown,
+  threadId: string | null | undefined,
+) {
+  if (!snapshot || typeof snapshot !== "object") return undefined;
+  const read = interruptReads.get(snapshot);
+  return read?.threadId === threadId ? read : undefined;
+}
+
+function conflictingApprovals(
+  head: ThreadState<AgentThreadState>,
+  restInterrupts: unknown,
+): boolean {
+  const historyIds = new Set(
+    extractHitlApprovalRequests(
+      head.tasks?.flatMap((task) => task.interrupts),
+    ).map((request) => request.request_id),
+  );
+  const rest = extractHitlApprovalRequests(restInterrupts);
+  return (
+    historyIds.size !== rest.length ||
+    rest.some((request) => !historyIds.has(request.request_id)) ||
+    (rest.length === 0 && head.next?.includes(APPROVAL_NODE))
+  );
+}
+
 // The SDK only checks session storage on mount. A response can arrive
 // between mounting the returning view and processing the old POST headers.
 const lateAdmissions = new Set<(threadId: string, runId: string) => void>();
@@ -2243,10 +2536,14 @@ function withUnmountAbortClient<T extends ReturnType<typeof getAPIClient>>(
   getUnmountSignal: () => AbortSignal | undefined,
 ): T {
   const runs = baseClient?.runs;
-  if (
-    !runs ||
-    (typeof runs.joinStream !== "function" && typeof runs.stream !== "function")
-  ) {
+  const threads = baseClient?.threads;
+  const wrapRuns =
+    !!runs &&
+    (typeof runs.joinStream === "function" ||
+      typeof runs.stream === "function");
+  const wrapHistory = !!threads && typeof threads.getHistory === "function";
+  const wrapCreate = !!threads && typeof threads.create === "function";
+  if (!wrapRuns && !wrapHistory && !wrapCreate) {
     return baseClient;
   }
   async function* scopedStream<TPart>(
@@ -2267,81 +2564,101 @@ function withUnmountAbortClient<T extends ReturnType<typeof getAPIClient>>(
       lifetime.abort();
     }
   }
-  const wrappedRuns = Object.create(runs) as typeof runs;
-  if (typeof runs.joinStream === "function") {
-    wrappedRuns.joinStream = ((
-      threadId: Parameters<typeof runs.joinStream>[0],
-      runId: Parameters<typeof runs.joinStream>[1],
-      options?: Parameters<typeof runs.joinStream>[2],
-    ) => {
-      const nextOptions =
-        options instanceof AbortSignal ? { signal: options } : options;
-      return scopedStream(nextOptions?.signal, (signal) =>
-        runs.joinStream(threadId, runId, { ...nextOptions, signal }),
-      );
-    }) as typeof runs.joinStream;
-  }
-  if (typeof runs.stream === "function") {
-    wrappedRuns.stream = ((
-      threadId: Parameters<typeof runs.stream>[0],
-      assistantId: Parameters<typeof runs.stream>[1],
-      payload?: Parameters<typeof runs.stream>[2],
-    ) =>
-      scopedStream(payload?.signal, (signal) =>
-        runs.stream(threadId, assistantId, {
-          ...payload,
-          signal,
-          onRunCreated(meta) {
-            if (!signal?.aborted) return payload?.onRunCreated?.(meta);
-            // Admission can win the race with unmount. Preserve the server
-            // run for a return visit without invoking the abandoned page or
-            // overwriting another reader's pointer. Explicit Stop is separate.
-            if (
-              threadId &&
-              getUnmountSignal()?.aborted &&
-              !payload?.signal?.aborted &&
-              (!meta.thread_id || meta.thread_id === threadId) &&
-              !readReconnectRun(threadId)
-            ) {
-              rememberReconnectRun(threadId, meta.run_id);
-              for (const receive of lateAdmissions)
-                receive(threadId, meta.run_id);
-            }
-            throw new DOMException("Aborted", "AbortError");
-          },
-        }),
-      )) as typeof runs.stream;
-  }
   const wrappedClient = Object.create(baseClient) as T;
-  wrappedClient.runs = wrappedRuns;
-  const threads = baseClient.threads;
-  if (threads?.create) {
+  if (wrapRuns) {
+    const wrappedRuns = Object.create(runs) as typeof runs;
+    if (typeof runs.joinStream === "function") {
+      wrappedRuns.joinStream = ((
+        threadId: Parameters<typeof runs.joinStream>[0],
+        runId: Parameters<typeof runs.joinStream>[1],
+        options?: Parameters<typeof runs.joinStream>[2],
+      ) => {
+        const nextOptions =
+          options instanceof AbortSignal ? { signal: options } : options;
+        return scopedStream(nextOptions?.signal, (signal) =>
+          runs.joinStream(threadId, runId, { ...nextOptions, signal }),
+        );
+      }) as typeof runs.joinStream;
+    }
+    if (typeof runs.stream === "function") {
+      wrappedRuns.stream = ((
+        threadId: Parameters<typeof runs.stream>[0],
+        assistantId: Parameters<typeof runs.stream>[1],
+        payload?: Parameters<typeof runs.stream>[2],
+      ) =>
+        scopedStream(payload?.signal, (signal) =>
+          runs.stream(threadId, assistantId, {
+            ...payload,
+            signal,
+            onRunCreated(meta) {
+              if (!signal?.aborted) return payload?.onRunCreated?.(meta);
+              // Admission can win the race with unmount. Preserve the server
+              // run for a return visit without invoking the abandoned page or
+              // overwriting another reader's pointer. Explicit Stop is separate.
+              if (
+                threadId &&
+                getUnmountSignal()?.aborted &&
+                !payload?.signal?.aborted &&
+                (!meta.thread_id || meta.thread_id === threadId) &&
+                !readReconnectRun(threadId)
+              ) {
+                rememberReconnectRun(threadId, meta.run_id);
+                for (const receive of lateAdmissions)
+                  receive(threadId, meta.run_id);
+              }
+              throw new DOMException("Aborted", "AbortError");
+            },
+          }),
+        )) as typeof runs.stream;
+    }
+    wrappedClient.runs = wrappedRuns;
+  }
+  if (wrapHistory || wrapCreate) {
     const wrappedThreads = Object.create(threads) as typeof threads;
-    wrappedThreads.create = async (payload) => {
-      // A late create would bind the abandoned view and submit its message.
-      // The SDK retries browser aborts unless the message starts with AbortError.
-      const controller = new AbortController();
-      const cancelled = new DOMException(
-        "AbortError: thread creation cancelled",
-        "AbortError",
-      );
-      const abort = () => controller.abort(cancelled);
-      const signals = [payload?.signal, getUnmountSignal()];
-      if (signals.some((signal) => signal?.aborted)) throw cancelled;
-      for (const signal of signals)
-        signal?.addEventListener("abort", abort, { once: true });
-      try {
-        const created = await threads.create({
-          ...payload,
-          signal: controller.signal,
-        });
-        if (controller.signal.aborted) throw cancelled;
-        return created;
-      } finally {
+    if (wrapHistory) {
+      wrappedThreads.getHistory = (async (
+        historyThreadId: Parameters<typeof threads.getHistory>[0],
+        options?: Parameters<typeof threads.getHistory>[1],
+      ) => {
+        const started = nextThreadInterruptSeq();
+        const result = await threads.getHistory(historyThreadId, options);
+        if (result[0]) {
+          interruptReads.set(result[0], {
+            threadId: historyThreadId,
+            started,
+            received: nextThreadInterruptSeq(),
+          });
+        }
+        return result;
+      }) as typeof threads.getHistory;
+    }
+    if (wrapCreate) {
+      wrappedThreads.create = async (payload) => {
+        // A late create would bind the abandoned view and submit its message.
+        // The SDK retries browser aborts unless the message starts with AbortError.
+        const controller = new AbortController();
+        const cancelled = new DOMException(
+          "AbortError: thread creation cancelled",
+          "AbortError",
+        );
+        const abort = () => controller.abort(cancelled);
+        const signals = [payload?.signal, getUnmountSignal()];
+        if (signals.some((signal) => signal?.aborted)) throw cancelled;
         for (const signal of signals)
-          signal?.removeEventListener("abort", abort);
-      }
-    };
+          signal?.addEventListener("abort", abort, { once: true });
+        try {
+          const created = await threads.create({
+            ...payload,
+            signal: controller.signal,
+          });
+          if (controller.signal.aborted) throw cancelled;
+          return created;
+        } finally {
+          for (const signal of signals)
+            signal?.removeEventListener("abort", abort);
+        }
+      };
+    }
     wrappedClient.threads = wrappedThreads;
   }
   return wrappedClient;
@@ -2360,8 +2677,10 @@ export function useThreadStream({
   restInterrupts,
   restInterruptsLoading = false,
   restInterruptsError = false,
+  restInterruptsUpdatedAt,
 }: ThreadStreamOptions) {
   const { t, locale } = useI18n();
+  const bootstrap = context.is_bootstrap === true;
   const currentViewThreadId = displayThreadId ?? threadId ?? null;
   const currentViewThreadIdRef = useRef(currentViewThreadId);
   currentViewThreadIdRef.current = currentViewThreadId;
@@ -2428,10 +2747,6 @@ export function useThreadStream({
   });
   const queryClient = useQueryClient();
   const [statusInterval, setStatusInterval] = useState<number | false>(false);
-  const runsQuery = useThreadRuns(onStreamThreadId ?? undefined, {
-    enabled: !isMock,
-    refetchInterval: statusInterval,
-  });
   const runInputAccount = useContext(AuthQueryScopeContext);
   const completedRunIdsRef = useRef(new Set<string>());
   // One snapshot for the render and for callbacks captured by the SDK.
@@ -2444,8 +2759,16 @@ export function useThreadStream({
     anonymousFinish?: symbol;
     messageId?: string;
     // Admission of a new POST is independent of progress on the prior run.
-    submission?: { phase: "posting" | "uncertain"; messageId?: string };
+    submission?: {
+      phase: "posting" | "uncertain";
+      continuation?: Continuation;
+      messageId?: string;
+      onAdmission?: SendMessageOptions["onAdmission"];
+    };
+    rejoined?: boolean;
+    continuation?: Continuation;
     deferredHead?: AgentThreadState;
+    liveHead?: AgentThreadState;
     unavailable?: boolean;
     preflightStart?: number | null;
     source:
@@ -2459,8 +2782,58 @@ export function useThreadStream({
     priorRuns?: number;
     priorInputs?: Awaited<ReturnType<typeof fetchRunInputState>>;
   };
+  // A lost Save receipt can outlive the bounded admission search. Keep
+  // its identity independent of whichever run the reader joins next.
+  const [lostSetup, setLostSetup] = useState<RunWatch>();
+  const [chatFinishes, setChatFinishes] = useState<RunWatch[]>([]);
+  // After the fast search ends, release the composer but keep looking
+  // for the pending Save while this page remains in the foreground.
+  const trackingSetup =
+    lostSetup?.source === "status" && lostSetup.thread_id === onStreamThreadId;
+  const pollInterval = statusInterval || (trackingSetup ? 30_000 : false);
+  const runsQuery = useThreadRuns(onStreamThreadId ?? undefined, {
+    enabled: !isMock,
+    refetchInterval: pollInterval,
+  });
   const [watch, setWatch] = useState<RunWatch>();
   const watchRef = useRef<RunWatch | undefined>(undefined);
+  const approvalReaders = useRef<RunWatch[]>([]);
+  const observingApproval =
+    !!watch?.continuation?.approvalTools ||
+    chatFinishes.some((run) => run.continuation?.approvalTools);
+  useEffect(() => {
+    approvalReaders.current = watch ? [...chatFinishes, watch] : chatFinishes;
+  }, [chatFinishes, watch]);
+  // Keep queued events when a live reader becomes a pending notification.
+  useEffect(() => {
+    if (!observingApproval || !onStreamThreadId) return;
+    const name = approvalChannel(runInputAccount, onStreamThreadId);
+    const markNext = (data: unknown) => {
+      if (!Array.isArray(data) || !data.length || !data.every(isNonEmptyString))
+        return;
+      for (const run of approvalReaders.current) {
+        const boundary = run.continuation;
+        if (
+          run.thread_id === onStreamThreadId &&
+          boundary?.approvalTools &&
+          !boundary.pendingTools
+        ) {
+          boundary.pendingTools = new Set(data);
+          boundary.onHandoff?.();
+        }
+      }
+    };
+    const local = (event: Event) => {
+      if (event instanceof CustomEvent) markNext(event.detail);
+    };
+    window.addEventListener(name, local);
+    const channel = openApprovalChannel(name);
+    if (channel) channel.onmessage = (event) => markNext(event.data);
+    return () => {
+      window.removeEventListener(name, local);
+      channel?.close();
+    };
+  }, [observingApproval, runInputAccount, onStreamThreadId]);
   const publish = useCallback((next?: RunWatch) => {
     watchRef.current = next;
     setWatch(next);
@@ -2482,7 +2855,11 @@ export function useThreadStream({
     clearReconnectRun(threadId, runId);
   }, []);
   const observeRun = useCallback(
-    (run: RunIdentity, source: RunWatch["source"] = "status") => {
+    (
+      run: RunIdentity,
+      source: RunWatch["source"] = "status",
+      recoveredMessageId?: string,
+    ) => {
       const previous = watchRef.current;
       const same =
         previous?.thread_id === run.thread_id &&
@@ -2507,20 +2884,33 @@ export function useThreadStream({
         // needs a fresh identity even if the last run also had no ID.
         anonymousFinish: run.run_id === null ? Symbol() : undefined,
         source,
+        // Approval resumes and prepared replays can be admitted without
+        // a new human message. They still own a completion.
+        continuation:
+          source === "submitted"
+            ? previous?.submission?.continuation
+            : same
+              ? previous.continuation
+              : undefined,
+        rejoined:
+          source === "joined" ||
+          source === "native" ||
+          (same && previous.rejoined),
         submission:
           same && source !== "submitted" && source !== "joined"
             ? previous.submission
             : undefined,
-        messageId:
-          source === "submitted"
-            ? previous?.submission?.messageId
+        messageId: lostSetup
+          ? undefined
+          : source === "submitted"
+            ? (previous?.submission?.messageId ?? recoveredMessageId)
             : same
-              ? previous.messageId
-              : undefined,
+              ? (previous.messageId ?? recoveredMessageId)
+              : recoveredMessageId,
+        deferredHead: same ? previous.deferredHead : undefined,
+        liveHead: same ? previous.liveHead : undefined,
         unavailable: source === "unavailable" || (same && previous.unavailable),
       };
-      if (same && source === "finished" && previous.deferredHead)
-        deliverFinish(previous.deferredHead);
       if (
         !isMock &&
         (source === "submitted" ||
@@ -2547,11 +2937,16 @@ export function useThreadStream({
       }
       publish(next);
     },
-    [deliverFinish, isMock, publish, queryClient, retireRun, runInputAccount],
+    [isMock, lostSetup, publish, queryClient, retireRun, runInputAccount],
   );
   const resolvingThread = useRef<string | null>(null);
   const beginSubmission = useCallback(
-    (id: string, messageId?: string) => {
+    (
+      id: string,
+      messageId?: string,
+      onAdmission?: SendMessageOptions["onAdmission"],
+      approvalTools?: Set<string>,
+    ) => {
       const previous = watchRef.current;
       // Upload or replay preparation can outlive the view or a new join.
       // Recheck before onSent, while the caller can still keep the draft.
@@ -2572,7 +2967,25 @@ export function useThreadStream({
         // Keep this thread's observation (including its source) until the
         // new POST has its own run ID.
         ...(previous ?? { thread_id: id, source: "status" }),
-        submission: { phase: "posting", messageId },
+        // A subsequent rejection must not re-deliver a settled turn.
+        messageId:
+          previous?.source === "finished" ? undefined : previous?.messageId,
+        submission: {
+          phase: "posting",
+          messageId,
+          onAdmission,
+          continuation: messageId
+            ? undefined
+            : {
+                seen: new Set(
+                  messagesRef.current.map((m) => m.id).filter(isNonEmptyString),
+                ),
+                humanId: approvalTools
+                  ? lastHumanId(messagesRef.current)
+                  : undefined,
+                approvalTools,
+              },
+        },
       });
     },
     [currentViewThreadId, publish, t.inputBox.runInputUnavailable, watch],
@@ -2651,6 +3064,8 @@ export function useThreadStream({
       setOnStreamThreadId(normalizedThreadId);
     }
     if (threadIdRef.current !== normalizedThreadId) {
+      setLostSetup(undefined);
+      setChatFinishes([]);
       publish();
     }
     threadIdRef.current = normalizedThreadId;
@@ -2661,6 +3076,7 @@ export function useThreadStream({
           thread_id: normalizedThreadId,
           run_id: id,
           source: "native",
+          rejoined: true,
         });
       }
     }
@@ -2803,6 +3219,34 @@ export function useThreadStream({
     // Queued SDK work must also see the abort after cleanup.
     return () => controller.abort();
   }, []);
+  const liveInterruptSnapshotSeqRef = useRef<{
+    threadId: string | null;
+    seq: number;
+  }>({ threadId: onStreamThreadId ?? null, seq: 0 });
+  if (
+    liveInterruptSnapshotSeqRef.current.threadId !== (onStreamThreadId ?? null)
+  ) {
+    liveInterruptSnapshotSeqRef.current = {
+      threadId: onStreamThreadId ?? null,
+      seq: 0,
+    };
+  }
+  const recordLiveInterruptSeq = useCallback(
+    (targetThreadId: string, seq: number) => {
+      if (liveInterruptSnapshotSeqRef.current.threadId === targetThreadId) {
+        liveInterruptSnapshotSeqRef.current.seq = Math.max(
+          liveInterruptSnapshotSeqRef.current.seq,
+          seq,
+        );
+      } else {
+        liveInterruptSnapshotSeqRef.current = {
+          threadId: targetThreadId,
+          seq,
+        };
+      }
+    },
+    [],
+  );
   const baseClient = useMemo(
     () => getAPIClient(isMock, completedRunIdsRef.current),
     [isMock],
@@ -2867,6 +3311,7 @@ export function useThreadStream({
         threadIdRef.current !== meta.thread_id
       )
         return;
+      recordLiveInterruptSeq(meta.thread_id, nextThreadInterruptSeq());
       const pendingApproval = pendingApprovalSubmissionRef.current;
       const timedOutApproval = timedOutApprovalSubmissionRef.current;
       const acceptedRequestId =
@@ -2889,6 +3334,30 @@ export function useThreadStream({
             requestIds.add(id);
           return { threadId: meta.thread_id, requestIds };
         });
+      }
+      const pending = watchRef.current;
+      if (
+        pending?.thread_id === meta.thread_id &&
+        pending.submission?.phase === "posting"
+      )
+        pending.submission.onAdmission?.(true);
+      const approved = pending?.submission?.continuation?.approvalTools;
+      if (
+        acceptedRequestId &&
+        approved &&
+        pending.thread_id === meta.thread_id
+      ) {
+        const name = approvalChannel(runInputAccount, meta.thread_id);
+        const ids = [...approved];
+        window.dispatchEvent(new CustomEvent(name, { detail: ids }));
+        const channel = openApprovalChannel(name);
+        try {
+          channel?.postMessage(ids);
+        } catch {
+          // Cross-tab notification must never interfere with admission.
+        } finally {
+          channel?.close();
+        }
       }
       observeRun(meta, "submitted");
       handleStreamStart(meta.thread_id, meta.run_id);
@@ -2921,6 +3390,10 @@ export function useThreadStream({
       }
     },
     onUpdateEvent(data, { mutate }) {
+      const eventThreadId = threadIdRef.current;
+      if (eventThreadId) {
+        recordLiveInterruptSeq(eventThreadId, nextThreadInterruptSeq());
+      }
       if (hasRenderedThreadStateUpdate(data)) {
         mutate((previous) => reduceThreadStateUpdates(previous, data) ?? {});
       }
@@ -2967,7 +3440,28 @@ export function useThreadStream({
         }
       }
     },
-    onCustomEvent(event: unknown) {
+    onCustomEvent(event: unknown, context) {
+      // The SDK refreshes history after EOF. Preserve the admitted stream's
+      // final values before an older checkpoint can replace them.
+      if (
+        event instanceof RunStreamUnavailable ||
+        event instanceof RunStreamEnded
+      ) {
+        const active = watchRef.current;
+        if (
+          active?.continuation?.approvalTools &&
+          active.thread_id === event.thread_id &&
+          active.run_id === event.run_id &&
+          !completedRunIdsRef.current.has(event.run_id)
+        ) {
+          let liveHead: AgentThreadState | undefined;
+          context?.mutate((values) => {
+            if (values.messages?.length) liveHead = values;
+            return {};
+          });
+          if (liveHead) publish({ ...active, liveHead });
+        }
+      }
       // SDK onFinish requires a history head. The Gateway end event or
       // terminal preflight is sufficient even if history is delayed or fails.
       if (event instanceof RunStreamEnded) {
@@ -3112,12 +3606,31 @@ export function useThreadStream({
       setPendingSupersededRunIds(new Set());
       setPendingSupersededMessageIds(new Set());
       toast.error(getStreamErrorToastMessage(error, t, true));
+      const submitted = watchRef.current;
+      const status = getHttpStatus(error);
+      const uncertain =
+        !run &&
+        submitted?.submission?.phase === "posting" &&
+        !!submitted.submission.messageId &&
+        (!status || status >= 500);
+      if (
+        !run &&
+        submitted?.submission?.phase === "posting" &&
+        status &&
+        status >= 400 &&
+        status < 500
+      ) {
+        submitted.submission.onAdmission?.(false);
+      }
+      // Bootstrap has no route ID. After a lost creation response, use
+      // the submitted thread solely to look up the exact human message.
+      if (bootstrap && !isMock && !threadIdRef.current && uncertain) {
+        threadIdRef.current = submitted.thread_id;
+        setOnStreamThreadId(submitted.thread_id);
+      }
       if (threadIdRef.current && !isMock) {
-        const submitted = watchRef.current;
         if (!run && submitted?.submission?.phase === "posting") {
-          const status = getHttpStatus(error);
           const { messageId } = submitted.submission;
-          const uncertain = !!messageId && (!status || status >= 500);
           publish({
             ...submitted,
             submission: uncertain
@@ -3125,6 +3638,14 @@ export function useThreadStream({
               : undefined,
           });
           if (uncertain) {
+            if (bootstrap && submitted.submission.onAdmission) {
+              setLostSetup({
+                thread_id: submitted.thread_id,
+                messageId,
+                source: "status",
+                unavailable: true,
+              });
+            }
             // A lost POST response can hide an admitted run. Discover it by
             // its exact human message ID without repeating the POST.
 
@@ -3172,28 +3693,20 @@ export function useThreadStream({
             current?.run_id !== run.run_id))
       )
         return;
-      let values = state.values;
-      if (
-        current?.unavailable &&
-        current.submission?.phase !== "posting" &&
-        current.run_id === run?.run_id
-      ) {
-        // A disconnected SDK can return a previous history head. Only
-        // deliver this submission's messages, and only after a durable end.
-        const messageId = current.messageId;
-        if (!messageId) return;
-        const messages = values.messages ?? [];
-        const start = messages.findIndex((message) =>
-          matchesSubmission(message, messageId),
-        );
-        values = {
-          ...values,
-          messages: start < 0 ? [] : messages.slice(start),
-        };
-        if (current.source !== "finished") {
-          publish({ ...current, deferredHead: values });
-          return;
+      const values = state.values;
+      if (current?.unavailable && current.run_id === run?.run_id) {
+        // A late SDK callback must not restart the terminal read.
+        if (
+          current.source !== "finished" &&
+          (current.messageId || current.continuation) &&
+          !current.submission
+        ) {
+          const deferredHead = current.messageId
+            ? submissionHead(values, current.messageId)
+            : values;
+          if (deferredHead) publish({ ...current, deferredHead });
         }
+        return;
       }
       settlePendingApproval(false);
       const alreadyConfirmed =
@@ -3207,12 +3720,32 @@ export function useThreadStream({
         );
       }
       settleActiveRunRejoin();
-      deliverFinish(values);
+      const owner = watchRef.current;
+      if (owner?.messageId && owner.run_id === run?.run_id) {
+        if (!owner.submission)
+          publish({
+            ...owner,
+            deferredHead: submissionHead(values, owner.messageId),
+          });
+      } else if (!bootstrap) {
+        // Native reconnect can finish before the first status render
+        // associates its run with a human input. Keep this head untrusted.
+        if (
+          (owner?.rejoined || owner?.continuation) &&
+          owner.run_id === run?.run_id
+        )
+          publish({ ...owner, deferredHead: values });
+        else deliverFinish(values);
+      }
       pendingPreparedReplayRef.current = null;
+      const finishedThreadId = threadIdRef.current;
+      if (finishedThreadId) {
+        recordLiveInterruptSeq(finishedThreadId, nextThreadInterruptSeq());
+      }
       if (!alreadyConfirmed)
         invalidateStoppedThreadCaches(
           queryClient,
-          run?.thread_id ?? threadIdRef.current,
+          run?.thread_id ?? finishedThreadId,
           isMock,
         );
     },
@@ -3220,6 +3753,405 @@ export function useThreadStream({
   liveInterruptRef.current = thread.interrupt;
 
   const { isLoading: isThreadLoading, joinStream, stop: stopReader } = thread;
+  // The active reader's detail query follows its own ID. If a successor
+  // took over, a dropped Save row still needs confirmation by its exact ID.
+  const setupDetail = useObservedRun(
+    onStreamThreadId,
+    trackingSetup && lostSetup.run_id && lostSetup.run_id !== observedId
+      ? lostSetup.run_id
+      : undefined,
+    UNFOLLOWED_ACTIVE_RUN_POLL_MS,
+  ).data;
+  useEffect(() => {
+    const id = lostSetup?.messageId;
+    if (
+      !id ||
+      lostSetup.source === "finished" ||
+      lostSetup.thread_id !== onStreamThreadId
+    )
+      return;
+    const runId =
+      lostSetup.run_id ??
+      runs?.find((row) => includesSubmission(row, id))?.run_id;
+    if (!runId) return;
+    const terminal =
+      endedRunIds.has(runId) ||
+      (setupDetail?.run_id === runId &&
+        TERMINAL_RUN_STATUSES.has(setupDetail.status)) ||
+      (watch?.run_id === runId && watch.source === "finished");
+    // A terminal detail can arrive without any matching list row.
+    // Retire it before a stale list can offer it for rejoin.
+    if (terminal) retireRun(lostSetup.thread_id, runId);
+    if (terminal || !lostSetup.run_id)
+      setLostSetup({
+        ...lostSetup,
+        run_id: runId,
+        source: terminal ? "finished" : "status",
+      });
+  }, [
+    endedRunIds,
+    lostSetup,
+    onStreamThreadId,
+    retireRun,
+    runs,
+    setupDetail,
+    watch,
+  ]);
+  // An admitted follow-up may start before the previous checkpoint is
+  // readable. Keep confirmed chat notifications in order, without tying
+  // their lifetime to the active reader or delaying the next send.
+  const readerDone = watch?.unavailable === true || !isThreadLoading;
+  useEffect(() => {
+    if (
+      bootstrap ||
+      !readerDone ||
+      (!watch?.messageId && !watch?.rejoined && !watch?.continuation) ||
+      watch.source !== "finished" ||
+      watch.submission ||
+      watchRef.current !== watch ||
+      !listeners.current.onFinish
+    )
+      return;
+    publish({
+      ...watch,
+      messageId: undefined,
+      rejoined: false,
+      continuation: undefined,
+      liveHead: undefined,
+      deferredHead: undefined,
+    });
+    setChatFinishes((pending) => [...pending, watch]);
+  }, [bootstrap, publish, readerDone, watch]);
+  const receipt = bootstrap ? (lostSetup ?? watch) : chatFinishes[0];
+  // Both a local POST and an external join can acquire their identity after
+  // the previous finish was queued. Use the next reader or queued receipt.
+  // Reading it at delivery time must not cancel a pending checkpoint read.
+  const nextHumanId = useRef<string | undefined>(undefined);
+  // A detail query is released as soon as the run retires. Retain the
+  // confirmed pause through the reader-to-notification handoff.
+  const approvalRunId = receipt?.continuation?.approvalTools
+    ? receipt.run_id
+    : undefined;
+  const approvalDetail = useObservedRun(
+    onStreamThreadId,
+    approvalRunId &&
+      !runsQuery.data?.some((row) => row.run_id === approvalRunId)
+      ? approvalRunId
+      : undefined,
+    false,
+  );
+  useEffect(() => {
+    // Answering an approval changes its run to success and removes its
+    // request metadata. Keep the pause on its own continuation, even
+    // while an older notification is still at the front of the queue.
+    for (const run of approvalReaders.current) {
+      const boundary = run.continuation;
+      if (!boundary?.approvalTools || !run.run_id) continue;
+      const paused =
+        runs?.find((row) => row.run_id === run.run_id) ??
+        (approvalDetail.data?.run_id === run.run_id
+          ? approvalDetail.data
+          : undefined);
+      if (paused?.status !== "waiting_for_input") continue;
+      boundary.paused = true;
+      const tools = extractHitlApprovalRequests(
+        paused.metadata?.hitl_approval,
+      ).flatMap((request) => request.pending_tool_call_ids);
+      if (tools.length && !boundary.pendingTools) {
+        boundary.pendingTools = new Set(tools);
+        boundary.onHandoff?.();
+      }
+    }
+    const nextReceipt = chatFinishes[1] ?? watch;
+    nextHumanId.current =
+      receipt?.continuation &&
+      nextReceipt &&
+      nextReceipt.run_id !== receipt.run_id
+        ? (nextReceipt.messageId ??
+          joinedMessageId(
+            runs?.find((row) => row.run_id === nextReceipt.run_id),
+          ))
+        : undefined;
+  }, [chatFinishes, watch, receipt, runs, approvalDetail.data]);
+  const reconcileFinish = bootstrap
+    ? !!lostSetup || readerDone
+    : !approvalRunId || !approvalDetail.isFetching || !!approvalDetail.data;
+  const lookupId =
+    !bootstrap &&
+    receipt?.rejoined &&
+    !receipt.continuation &&
+    !receipt.messageId
+      ? receipt.run_id
+      : undefined;
+  const listedId = lookupId
+    ? joinedMessageId(runs?.find((row) => row.run_id === lookupId))
+    : undefined;
+  const joinedDetail = useObservedRun(
+    onStreamThreadId,
+    lookupId && !listedId ? lookupId : undefined,
+    false,
+  );
+  const messageId =
+    receipt?.messageId ??
+    listedId ??
+    joinedMessageId(joinedDetail.data ?? undefined);
+  // The SDK only calls onFinish for nonempty history. Status may also
+  // retire a silent reader without an SDK callback. Reconcile once for the
+  // admitted submission, independently of whether EOF supplied a checkpoint.
+  useEffect(() => {
+    const isCurrent = () =>
+      !bootstrap || lostSetup
+        ? threadIdRef.current === receipt?.thread_id
+        : watchRef.current === receipt;
+    if (
+      !receipt ||
+      (!messageId && !lookupId && !receipt.continuation) ||
+      receipt.source !== "finished" ||
+      receipt.submission ||
+      !reconcileFinish ||
+      !listeners.current.onFinish ||
+      !isCurrent()
+    )
+      return;
+
+    const select = (values?: AgentThreadState, allowAnsweredPause = false) => {
+      if (receipt.continuation)
+        return continuationHead(
+          values,
+          receipt.continuation,
+          receipt.run_id,
+          nextHumanId.current,
+          allowAnsweredPause,
+        );
+      return messageId ? submissionHead(values, messageId) : values;
+    };
+    const liveHead = select(receipt.liveHead);
+    const historyHead = select(receipt.deferredHead);
+    const boundary = receipt.continuation;
+    const ownsRun = (head: AgentThreadState) =>
+      !!receipt.run_id &&
+      head.messages.some(
+        (m) => m.type === "ai" && getMessageRunId(m) === receipt.run_id,
+      );
+    const ownsTool = (head: AgentThreadState) =>
+      !!boundary && head.messages.some((m) => isApprovalResult(m, boundary));
+    const complete = (
+      head?: AgentThreadState,
+      checkpoint?: AgentThreadState,
+    ) => {
+      if (!head) return false;
+      if (bootstrap) return hasToolResult(head.messages, "setup_agent");
+      if (!boundary) return head.messages.length > 1;
+      if (head.messages.at(-1)?.type !== "ai") return false;
+      return (
+        !boundary.approvalTools ||
+        !!boundary.humanId ||
+        ownsRun(head) ||
+        head === liveHead ||
+        ownsTool(head) ||
+        !!checkpoint?.messages.some(
+          (m) =>
+            nextHumanId.current && matchesSubmission(m, nextHumanId.current),
+        ) ||
+        (!receipt.unavailable &&
+          head === historyHead &&
+          head.messages.length === 1)
+      );
+    };
+    // Compare the entire interval, including intermediate tool calls. A
+    // shorter prefix or a disjoint weaker checkpoint cannot replace it.
+    const prefer = (known?: AgentThreadState, candidate?: AgentThreadState) => {
+      if (!boundary || !known || !complete(known)) return candidate;
+      if (!candidate) return known;
+      const contains = (a: AgentThreadState, b: AgentThreadState) => {
+        const id = b.messages.at(-1)?.id;
+        return id && a.messages.some((m) => m.id === id);
+      };
+      if (contains(candidate, known)) {
+        // A confirmed pause ends at the request. A later result for that
+        // request belongs to another approval, even under the same human.
+        const pause = known.messages.at(-1);
+        if (
+          boundary.paused &&
+          pause?.type === "ai" &&
+          (ownsRun(known) || ownsTool(known))
+        ) {
+          const index = candidate.messages.findIndex((m) => m.id === pause.id);
+          const calls = getToolCalls(pause);
+          if (
+            candidate.messages
+              .slice(index + 1)
+              .some(
+                (m) =>
+                  m.type === "tool" &&
+                  calls.some((call) => call.id === m.tool_call_id),
+              )
+          )
+            return known;
+        }
+        return candidate;
+      }
+      if (contains(known, candidate)) return known;
+      if (ownsRun(known) !== ownsRun(candidate))
+        return ownsRun(known) ? known : candidate;
+      if (known === liveHead || (ownsTool(known) && !ownsTool(candidate)))
+        return known;
+      return candidate;
+    };
+    // A waiting row need not be the submitted approval's parent. A
+    // second approval can inherit the original human run.
+    const priorHumans = new Set<string>();
+    const unverifiedRecovery = (
+      head: AgentThreadState | undefined,
+      checkpoint: AgentThreadState | undefined,
+      readsRemaining: number,
+    ) => {
+      if (
+        !boundary?.approvalTools ||
+        boundary.humanId ||
+        boundary.paused ||
+        historyHead ||
+        liveHead ||
+        !checkpoint ||
+        (head && ownsRun(head))
+      )
+        return false;
+      // Multiple disjoint old turns can arrive even on the last read.
+      // Require a new turn extending a previously seen one before using
+      // a matching provider slot without any other attribution.
+      const humans = checkpoint.messages.filter((m) => m.type === "human");
+      const current = humans.at(-1)?.id;
+      const advances =
+        !!current &&
+        !priorHumans.has(current) &&
+        humans.some((m) => m.id && priorHumans.has(m.id));
+      for (const human of humans) if (human.id) priorHumans.add(human.id);
+      return !!head && ownsTool(head) && (readsRemaining > 0 || !advances);
+    };
+    const deferredHead = prefer(liveHead, historyHead);
+    const deliver = (head?: AgentThreadState) => {
+      if (!bootstrap) setChatFinishes((pending) => pending.slice(1));
+      else if (lostSetup) setLostSetup(undefined);
+      else
+        publish({ ...receipt, messageId: undefined, deferredHead: undefined });
+      const fallback =
+        receipt.continuation && !complete(deferredHead)
+          ? undefined
+          : deferredHead;
+      deliverFinish(head ?? fallback ?? EMPTY_THREAD_VALUES);
+    };
+    if (!messageId && !receipt.continuation) {
+      // Missing identity cannot authorize showing some other turn's text.
+      // Allow the post-finish status refresh to supply it before notifying.
+      const fallback = () =>
+        deliver({ ...(deferredHead ?? EMPTY_THREAD_VALUES), messages: [] });
+      if (deferredHead?.messages.length === 0) {
+        fallback();
+        return;
+      }
+      const timer = setTimeout(() => {
+        if (isCurrent()) fallback();
+      }, 3000);
+      return () => clearTimeout(timer);
+    }
+    if (!receipt.unavailable && complete(deferredHead)) {
+      deliver(deferredHead);
+      return;
+    }
+
+    const controller = new AbortController();
+    const { signal } = controller;
+    let retry: ReturnType<typeof setTimeout> | undefined;
+    const finish = (head?: AgentThreadState) => {
+      if (signal.aborted || !isCurrent()) return;
+      clearTimeout(deadline);
+      clearTimeout(retry);
+      controller.abort();
+      deliver(head);
+    };
+    // The history response can beat a second tab's admission event.
+    // Revisit the same checkpoint on handoff without another network read.
+    let pendingCheckpoint: AgentThreadState | undefined;
+    const resolvePause = (expired: boolean) => {
+      if (!boundary?.paused) return undefined;
+      const resolved = prefer(
+        select(receipt.liveHead, expired),
+        select(receipt.deferredHead, expired),
+      );
+      return prefer(resolved, select(pendingCheckpoint, expired));
+    };
+    if (boundary?.approvalTools) {
+      boundary.onHandoff = () => {
+        const resolved = resolvePause(false);
+        if (complete(resolved)) finish(resolved);
+      };
+    }
+    const deadline = setTimeout(
+      () => finish(resolvePause(true)),
+      POLLING_READ_TIMEOUT_MS,
+    );
+    // With no SDK head and no visible human, the checkpoint may still be
+    // untagged. Give the Gateway one extra refresh to establish ownership.
+    let retries =
+      receipt.continuation &&
+      !receipt.continuation.humanId &&
+      !complete(deferredHead)
+        ? 2
+        : 1;
+    const read = async () => {
+      let checkpoint: AgentThreadState | undefined;
+      try {
+        const [latest] =
+          await getAPIClient().threads.getHistory<AgentThreadState>(
+            receipt.thread_id,
+            { limit: 1, signal },
+          );
+        checkpoint = latest?.values;
+      } catch {
+        // A failed read and an incomplete checkpoint share the same budget.
+      }
+      if (signal.aborted || !isCurrent()) return;
+      if (checkpoint) pendingCheckpoint = checkpoint;
+      let head = select(checkpoint);
+      if (unverifiedRecovery(head, checkpoint, retries)) head = undefined;
+      if (complete(head, checkpoint)) head = prefer(deferredHead, head);
+      if (!complete(head, checkpoint)) {
+        if (retries-- > 0) {
+          retry = setTimeout(() => void read(), 3000);
+          return;
+        }
+        // Keep listening for the handoff within the original deadline.
+        if (
+          !complete(deferredHead) &&
+          boundary?.paused &&
+          !boundary.pendingTools &&
+          resolvePause(true)
+        )
+          return;
+        // A partial read cannot override a complete result of this turn.
+        if (complete(deferredHead)) head = deferredHead;
+        else if (receipt.continuation) head = EMPTY_THREAD_VALUES;
+      }
+      finish(head);
+    };
+    void read();
+    return () => {
+      if (boundary) boundary.onHandoff = undefined;
+      controller.abort();
+      clearTimeout(deadline);
+      clearTimeout(retry);
+    };
+  }, [
+    bootstrap,
+    deliverFinish,
+    lookupId,
+    lostSetup,
+    messageId,
+    publish,
+    receipt,
+    reconcileFinish,
+  ]);
+
   useEffect(() => {
     if (isMock || !onStreamThreadId || isThreadLoading) return;
     const receive = (id: string, runId: string) => {
@@ -3464,22 +4396,31 @@ export function useThreadStream({
           ? observedId
           : undefined
         : (activeRunId ?? activeFromInputs);
-  // Preserve drafts while neither Send nor Stop has a confirmed target.
+  // Do not let an ordinary message (even a rejected POST) displace the
+  // Save receipt while the creation page is waiting for its checkpoint.
+  const [completedSearch, setCompletedSearch] = useState<string>();
+  const waitingForSetup =
+    bootstrap &&
+    !!onFinish &&
+    (!!watch?.messageId ||
+      (watch?.submission?.phase === "uncertain" &&
+        watch.submission.messageId !== completedSearch));
   const isResolvingRun =
-    watch?.source === "unavailable" &&
-    !knownActiveRunId &&
-    !usageRunEnded &&
-    !conflictEnded &&
-    !missingConflict &&
-    (!!conflictId ||
-      (staleRuns &&
-        !!runs?.some(
-          (row) =>
-            row.thread_id === onStreamThreadId &&
-            row.run_id !== observedId &&
-            ACTIVE_RUN_STATUSES.has(row.status) &&
-            !completedRunIdsRef.current.has(row.run_id),
-        )));
+    waitingForSetup ||
+    (watch?.source === "unavailable" &&
+      !knownActiveRunId &&
+      !usageRunEnded &&
+      !conflictEnded &&
+      !missingConflict &&
+      (!!conflictId ||
+        (staleRuns &&
+          !!runs?.some(
+            (row) =>
+              row.thread_id === onStreamThreadId &&
+              row.run_id !== observedId &&
+              ACTIVE_RUN_STATUSES.has(row.status) &&
+              !completedRunIdsRef.current.has(row.run_id),
+          ))));
   resolvingThread.current = isResolvingRun ? (onStreamThreadId ?? null) : null;
   const inputTarget =
     inputCapability && !posting && activeFromInputs === knownActiveRunId
@@ -3657,6 +4598,14 @@ export function useThreadStream({
     return () => clearTimeout(timer);
   }, [drainingReader, isThreadLoading, posting, statusThreadId]);
 
+  // A list can end one run and advertise its successor. Preserve the
+  // reader until its notification is queued (or Save has read its result).
+  const finishingTurn =
+    !!onFinish &&
+    usageRunEnded &&
+    !watch?.submission &&
+    (!!watch?.messageId ||
+      (!bootstrap && (watch?.rejoined === true || !!watch?.continuation)));
   // Record terminal IDs even if a later list drops them. Fence a pending
   // Inputs read before it can claim a previous turn after this transition.
   useEffect(() => {
@@ -3670,10 +4619,30 @@ export function useThreadStream({
       observeRun(
         { thread_id: onStreamThreadId, run_id: admitted.run_id },
         terminal ? "finished" : "status",
+        uncertainId,
       );
       if (terminal)
         invalidateStoppedThreadCaches(queryClient, onStreamThreadId);
       return;
+    }
+    // A same-tab SDK reconnect can bypass joinStream below.
+    if (
+      !bootstrap &&
+      observedId &&
+      watch &&
+      !watch.messageId &&
+      !watch.submission &&
+      (watch.source === "native" ||
+        watch.source === "unavailable" ||
+        watch.source === "joined")
+    ) {
+      const messageId = joinedMessageId(
+        runs?.find((row) => row.run_id === observedId),
+      );
+      if (messageId) {
+        publish({ ...watch, messageId });
+        return;
+      }
     }
     const newlyEnded =
       observedId &&
@@ -3706,7 +4675,9 @@ export function useThreadStream({
           : false,
     );
     if (
+      !finishingTurn &&
       unfollowedActiveRunId &&
+      !completedRunIdsRef.current.has(unfollowedActiveRunId) &&
       (!newlyEnded || activeRunId === unfollowedActiveRunId)
     ) {
       observeRun({
@@ -3716,7 +4687,10 @@ export function useThreadStream({
     }
   }, [
     activeRunId,
+    bootstrap,
+    publish,
     endedRunIds,
+    finishingTurn,
     isMock,
     observedId,
     observeRun,
@@ -3773,6 +4747,7 @@ export function useThreadStream({
     }
 
     if (
+      finishingTurn ||
       !resolvedThreadId ||
       !resolvedRunId ||
       completedRunIdsRef.current.has(resolvedRunId) ||
@@ -3798,11 +4773,15 @@ export function useThreadStream({
     observeRun(
       { thread_id: resolvedThreadId, run_id: resolvedRunId },
       "joined",
+      bootstrap ? undefined : joinedMessageId(knownActiveRun),
     );
     rememberReconnectRun(resolvedThreadId, resolvedRunId);
     void joinStream(resolvedRunId);
   }, [
+    bootstrap,
     endedRunIds,
+    finishingTurn,
+    knownActiveRun,
     knownActiveRunId,
     observeRun,
     watch,
@@ -3836,11 +4815,7 @@ export function useThreadStream({
       ? observedId
       : undefined;
   const probeId = missingRunId ?? uncertainId;
-  useRunPollingDeadline(
-    statusThreadId,
-    !!probeId || !!statusInterval,
-    runsQuery,
-  );
+  useRunPollingDeadline(statusThreadId, !!probeId || !!pollInterval, runsQuery);
   useEffect(() => {
     if (
       !statusThreadId ||
@@ -3874,7 +4849,14 @@ export function useThreadStream({
         );
         // Only an ambiguous POST has a bounded search. Count completed
         // attempts for it, not ticks sharing a single stalled request.
-        if (!missingRunId && delay === 16_000) return;
+        if (!missingRunId && delay === 16_000) {
+          // Do not lock the composer indefinitely if admission stays unknown.
+          if (bootstrap)
+            void list.then(() => {
+              if (!cancelled) setCompletedSearch(probeId);
+            });
+          return;
+        }
         delay = Math.min(delay * 2, 16_000);
         if (missingRunId) schedule();
         else
@@ -3889,6 +4871,7 @@ export function useThreadStream({
       clearTimeout(timer);
     };
   }, [
+    bootstrap,
     isMock,
     missingRunId,
     probeId,
@@ -4312,7 +5295,7 @@ export function useThreadStream({
             ? [...options.conversationReferences]
             : undefined,
         });
-        beginSubmission(threadId, humanMessageId);
+        beginSubmission(threadId, humanMessageId, options?.onAdmission);
         options?.onSent?.();
         await thread.submit(
           {
@@ -4334,7 +5317,7 @@ export function useThreadStream({
               recursion_limit: THREAD_RUN_RECURSION_LIMIT,
             },
             context: buildRunContext({
-              settings: context,
+              settings: { ...context, ...options?.resolvedSelection },
               threadId,
               locale,
               extraContext,
@@ -4472,7 +5455,7 @@ export function useThreadStream({
         const pausedContext = pausedRunContextsRef.current.get(threadId);
         // assistantId is fixed on this useStream instance and is therefore the
         // same lead/custom agent used by the paused run.
-        beginSubmission(threadId);
+        beginSubmission(threadId, undefined, undefined, expected);
         const queued = thread.submit(
           null,
           buildHitlApprovalSubmitOptions({
@@ -4827,6 +5810,7 @@ export function useThreadStream({
     }
   }, [persistedMessages, threadId]);
 
+  const streamingRunId = thread.isLoading ? knownActiveRunId : undefined;
   // The transient-bridge refs mutate in lockstep with stream/history updates
   // already captured by these deps, and resolveTransientHistoryBridge is
   // idempotent for entries canonical history has absorbed, so memoizing on the
@@ -4888,7 +5872,11 @@ export function useThreadStream({
       }
     }
     return localTurnAnchor === null
-      ? restoreReconnectedTurnMessageOrder(merged)
+      ? restoreReconnectedTurnMessageOrder(
+          merged,
+          renderMessages,
+          streamingRunId,
+        )
       : restoreLocalTurnMessageOrder(
           merged,
           localTurnAnchor.baselineIdentities,
@@ -4901,6 +5889,7 @@ export function useThreadStream({
     currentViewThreadId,
     previouslyRenderedOrder,
     renderMessages,
+    streamingRunId,
     threadId,
     transientHistoryOrder,
     visibleHistory,
@@ -4961,12 +5950,72 @@ export function useThreadStream({
         : new Set<string>(),
     [answeredApprovalState, currentViewThreadId],
   );
+  const historyHead = thread.history?.[0];
+  const historyRead = getInterruptRead(historyHead, onStreamThreadId);
+  const restRead = getInterruptRead(restInterrupts, onStreamThreadId);
+  const liveSeq = liveInterruptSnapshotSeqRef.current.seq;
+  // A GET started after the last checkpoint or stream event can clear a
+  // stale SDK pause, even if a subsequent refetch failed.
+  const restInterruptsSupersedesLive =
+    !thread.isLoading &&
+    !restInterruptsLoading &&
+    (restInterruptsUpdatedAt === undefined || restInterruptsUpdatedAt > 0) &&
+    !!restRead &&
+    restRead.started > Math.max(liveSeq, historyRead?.received ?? 0);
+
+  // Neither endpoint exposes a shared revision. Keep a possible new pause
+  // visible until a GET started after both reads settles the disagreement.
+  const overlap =
+    !thread.isLoading &&
+    historyRead &&
+    restRead &&
+    historyRead.received > liveSeq &&
+    restRead.started < historyRead.received &&
+    historyRead.started < restRead.received;
+  const recheckedHistory = useRef<InterruptRead | undefined>(undefined);
+  useEffect(() => {
+    if (
+      !overlap ||
+      !threadId ||
+      threadId !== onStreamThreadId ||
+      !historyHead ||
+      recheckedHistory.current === historyRead ||
+      !conflictingApprovals(historyHead, restInterrupts)
+    ) {
+      return;
+    }
+    const queryKey = ["thread", "metadata", threadId, Boolean(isMock)];
+    // An in-flight GET may itself overlap. Check its accepted snapshot first.
+    const cached = queryClient.getQueryState<AgentThread | null>(queryKey);
+    if (
+      cached?.fetchStatus !== "idle" ||
+      cached.data?.interrupts !== restInterrupts
+    ) {
+      return;
+    }
+    recheckedHistory.current = historyRead;
+    void queryClient.refetchQueries({ queryKey, exact: true, type: "active" });
+  }, [
+    historyHead,
+    historyRead,
+    isMock,
+    onStreamThreadId,
+    overlap,
+    queryClient,
+    restInterrupts,
+    restInterruptsError,
+    threadId,
+  ]);
+
   const approvalState = useMemo(
     () =>
       deriveHitlApprovalState({
-        liveInterrupt: thread.interrupt,
+        liveInterrupt: restInterruptsSupersedesLive
+          ? undefined
+          : thread.interrupt,
         restInterrupts,
-        restInterruptsError,
+        restInterruptsError:
+          restInterruptsError && !restInterruptsSupersedesLive,
         pendingApprovalRun: (runs ?? []).some(
           (run) =>
             run.status === "waiting_for_input" &&
@@ -4976,20 +6025,29 @@ export function useThreadStream({
         ),
         historyLoading:
           isHistoryLoading || restInterruptsLoading || thread.isThreadLoading,
-        next: thread.history?.[0]?.next ?? [],
+        next: restInterruptsSupersedesLive ? [] : (historyHead?.next ?? []),
         answeredRequestIds: answeredApprovalRequestIds,
       }),
     [
       answeredApprovalRequestIds,
+      historyHead,
       isHistoryLoading,
       restInterrupts,
       restInterruptsError,
       restInterruptsLoading,
+      restInterruptsSupersedesLive,
       runs,
-      thread.history,
       thread.interrupt,
       thread.isThreadLoading,
     ],
+  );
+
+  const displayMessages = useMemo(
+    () =>
+      hasMoreHistory
+        ? groupCheckpointTaskResults(mergedMessages, renderMessages)
+        : mergedMessages,
+    [hasMoreHistory, mergedMessages, renderMessages],
   );
 
   // Merge history, live stream, and optimistic messages for display
@@ -5006,7 +6064,7 @@ export function useThreadStream({
         !completedRunIdsRef.current.has(knownActiveRunId)),
     stop: stopThread,
     values: hasVisibleStreamState ? thread.values : EMPTY_THREAD_VALUES,
-    messages: mergedMessages,
+    messages: displayMessages,
   } as typeof thread;
 
   return {
@@ -5497,13 +6555,25 @@ export function useThreadMetadata(
   const apiClient = getAPIClient(isMock);
   return useQuery<AgentThread | null>({
     queryKey: ["thread", "metadata", threadId, isMock],
-    queryFn: async () => {
+    // Equal JSON from a later GET must carry its own read interval.
+    structuralSharing: false,
+    queryFn: async ({ signal }) => {
       if (!threadId) {
         return null;
       }
+      const started = nextThreadInterruptSeq();
       try {
-        const response = await apiClient.threads.get(threadId);
-        return response as AgentThread;
+        const response = (await apiClient.threads.get(threadId, {
+          signal,
+        })) as AgentThread;
+        if (!response.interrupts || signal.aborted) return response;
+        const interrupts = { ...response.interrupts };
+        interruptReads.set(interrupts, {
+          threadId,
+          started,
+          received: nextThreadInterruptSeq(),
+        });
+        return { ...response, interrupts };
       } catch (error) {
         if (isThreadMissingError(error)) {
           return null;

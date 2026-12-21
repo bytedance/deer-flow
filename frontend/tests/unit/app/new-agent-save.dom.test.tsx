@@ -193,6 +193,18 @@ afterEach(() => {
 });
 
 describe("New-Agent Save read-back ownership", () => {
+  it("waits for a setup result only while a Save is requested", async () => {
+    await openSetup();
+    expect(mocks.onFinish).toBeUndefined();
+    await save();
+    expect(mocks.onFinish).toBeDefined();
+    await finish("pending");
+    expect(mocks.onFinish).toBeUndefined();
+    expect(
+      screen.getByRole<HTMLButtonElement>("button", { name: "Send" }).disabled,
+    ).toBe(false);
+  });
+
   it("blocks Send and Save while resolving an earlier setup run", async () => {
     mocks.isResolvingRun = true;
     await openSetup();
@@ -241,6 +253,31 @@ describe("New-Agent Save read-back ownership", () => {
       expect(screen.getByText(enUS.agents.agentCreated)).toBeTruthy();
     },
   );
+
+  it("keeps the Save read-back when an ordinary reply finishes", async () => {
+    const read = deferred<Agent>();
+    mocks.getAgent.mockReturnValueOnce(read.promise);
+    await openSetup();
+    await save();
+    await finish("success");
+    fireEvent.click(screen.getByRole("button", { name: "Send" }));
+    expect(mocks.sendMessage).toHaveBeenCalledTimes(3);
+    await act(async () => {
+      mocks.onFinish!({
+        messages: [{ type: "ai", content: "ordinary reply" }],
+      });
+    });
+    expect(
+      screen.getByRole<HTMLButtonElement>("button", {
+        name: enUS.agents.saving,
+      }).disabled,
+    ).toBe(true);
+    await act(async () => {
+      read.resolve(savedAgent);
+    });
+    expect(mocks.getAgent).toHaveBeenCalledTimes(1);
+    expect(screen.getByText(enUS.agents.agentCreated)).toBeTruthy();
+  });
 
   it("does not confirm an old read after a newer setup error restores Save", async () => {
     const oldRead = deferred<Agent>();
@@ -341,6 +378,34 @@ describe("New-Agent Save read-back ownership", () => {
       });
     },
   );
+
+  it("restores Save without claiming success when the SDK reports rejection", async () => {
+    await openSetup();
+    let admission!: (accepted: boolean) => void;
+    const capture = async (
+      _id: unknown,
+      _message: unknown,
+      _context: unknown,
+      options: { onAdmission: typeof admission },
+    ) => {
+      admission = options.onAdmission;
+    };
+    mocks.sendMessage.mockImplementationOnce(capture);
+    await save();
+    expect(mocks.toastSuccess).not.toHaveBeenCalled();
+    await act(async () => admission(false));
+    expect(mocks.toastSuccess).not.toHaveBeenCalled();
+    expect(
+      screen.getByRole<HTMLButtonElement>("button", { name: enUS.agents.save })
+        .disabled,
+    ).toBe(false);
+    mocks.sendMessage.mockImplementationOnce(capture);
+    await save();
+    expect(mocks.sendMessage).toHaveBeenCalledTimes(3);
+    await act(async () => admission(true));
+    expect(mocks.toastSuccess).toHaveBeenCalledTimes(1);
+    expect(mocks.toastSuccess).toHaveBeenCalledWith(enUS.agents.saveRequested);
+  });
 
   it("restores Save and reports a current send failure", async () => {
     await openSetup();

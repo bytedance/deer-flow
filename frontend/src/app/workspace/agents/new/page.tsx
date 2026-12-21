@@ -45,12 +45,13 @@ import {
 } from "@/core/messages/human-input";
 import { safeLocalStorage } from "@/core/settings/local";
 import { getToolResultStatus, useThreadStream } from "@/core/threads/hooks";
+import type { AgentThreadState } from "@/core/threads/types";
 import { uuid } from "@/core/utils/uuid";
 import { isIMEComposing } from "@/lib/ime";
 import { cn } from "@/lib/utils";
 
 type Step = "name" | "chat";
-type SetupAgentStatus = "idle" | "requested" | "completed";
+type SetupAgentStatus = "idle" | "requested" | "reading" | "completed";
 
 const NAME_RE = /^[A-Za-z0-9-]+$/;
 const SAVE_HINT_STORAGE_KEY = "deerflow.agent-create.save-hint-seen";
@@ -101,41 +102,48 @@ export default function NewAgentPage() {
 
   const threadId = useMemo(() => uuid(), []);
 
+  const saving =
+    setupAgentStatus === "requested" || setupAgentStatus === "reading";
+  function handleSaveFinish(state: AgentThreadState) {
+    if (agent || !saving) {
+      return;
+    }
+    const resultStatus = getToolResultStatus(state.messages, "setup_agent");
+    // An ordinary reply cannot supersede an in-flight agent read-back.
+    if (setupAgentStatus === "reading" && resultStatus === "pending") return;
+    const attempt = ++saveAttempt.current;
+    if (!agentName || resultStatus === "pending") {
+      setSetupAgentStatus("idle");
+      return;
+    }
+    if (resultStatus === "error") {
+      setSetupAgentStatus("idle");
+      toast.error(t.agents.agentSaveFailed);
+      return;
+    }
+    setSetupAgentStatus("reading");
+    void getAgentWithRetry(agentName).then((fetched) => {
+      if (saveAttempt.current !== attempt) {
+        return;
+      }
+      if (fetched) {
+        setSetupAgentStatus("completed");
+        setAgent(fetched);
+        return;
+      }
+
+      setSetupAgentStatus("idle");
+      toast.error(t.agents.agentCreatedPendingRefresh);
+    });
+  }
+
   const { thread, sendMessage, isResolvingRun } = useThreadStream({
     threadId: undefined,
     context: {
       mode: "flash",
       is_bootstrap: true,
     },
-    onFinish(state) {
-      if (agent || setupAgentStatus !== "requested") {
-        return;
-      }
-      const attempt = ++saveAttempt.current;
-      const resultStatus = getToolResultStatus(state.messages, "setup_agent");
-      if (!agentName || resultStatus === "pending") {
-        setSetupAgentStatus("idle");
-        return;
-      }
-      if (resultStatus === "error") {
-        setSetupAgentStatus("idle");
-        toast.error(t.agents.agentSaveFailed);
-        return;
-      }
-      void getAgentWithRetry(agentName).then((fetched) => {
-        if (saveAttempt.current !== attempt) {
-          return;
-        }
-        if (fetched) {
-          setSetupAgentStatus("completed");
-          setAgent(fetched);
-          return;
-        }
-
-        setSetupAgentStatus("idle");
-        toast.error(t.agents.agentCreatedPendingRefresh);
-      });
-    },
+    onFinish: saving ? handleSaveFinish : undefined,
   });
   useEffect(() => {
     if (typeof window === "undefined" || step !== "chat") {
@@ -287,11 +295,19 @@ export default function NewAgentPage() {
         threadId,
         { text: t.agents.saveCommandMessage, files: [] },
         { agent_name: agentName },
-        { additionalKwargs: { hide_from_ui: true } },
+        {
+          additionalKwargs: { hide_from_ui: true },
+          onAdmission(accepted) {
+            if (saveAttempt.current !== attempt) return;
+            if (accepted) {
+              toast.success(t.agents.saveRequested);
+              return;
+            }
+            saveAttempt.current += 1;
+            setSetupAgentStatus("idle");
+          },
+        },
       );
-      if (saveAttempt.current === attempt) {
-        toast.success(t.agents.saveRequested);
-      }
     } catch (error) {
       if (saveAttempt.current !== attempt) {
         return;
@@ -341,9 +357,7 @@ export default function NewAgentPage() {
               ].some(Boolean)}
             >
               <SaveIcon className="h-4 w-4" />
-              {setupAgentStatus === "requested"
-                ? t.agents.saving
-                : t.agents.save}
+              {saving ? t.agents.saving : t.agents.save}
             </DropdownMenuItem>
           </DropdownMenuContent>
         </DropdownMenu>
