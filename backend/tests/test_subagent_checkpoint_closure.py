@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
+import json
 import sqlite3
 import threading
 from concurrent.futures import ThreadPoolExecutor
@@ -21,8 +23,8 @@ from deerflow.config.checkpointer_config import CheckpointerConfig
 from deerflow.persistence.bootstrap import bootstrap_schema
 from deerflow.persistence.thread_meta.sql import ThreadMetaRepository
 from deerflow.runtime.checkpointer.async_provider import make_checkpointer
-from deerflow.runtime.checkpointer.subagent_closure import ClosureError, SubagentClosureStore, WriterIdentity
-from scripts.subagent_history_inventory import inspect_thread
+from deerflow.runtime.checkpointer.subagent_closure import _GUARDS, ClosureError, SubagentClosureStore, WriterIdentity
+from scripts.subagent_history_inventory import _GUARD_DIGEST, inspect_thread
 
 pytestmark = pytest.mark.asyncio
 
@@ -529,6 +531,12 @@ async def test_writer_rolls_back_failed_batch_and_latches_failure_across_later_s
             assert _state(db, owner) == (2, None, None)
 
 
+async def test_inventory_guard_digest_matches_checkpoint_triggers():
+    guards = sorted((name, table, sql) for name, (table, sql) in _GUARDS.items())
+    payload = json.dumps(guards, separators=(",", ":")).encode("utf-8")
+    assert hashlib.sha256(payload).hexdigest() == _GUARD_DIGEST
+
+
 async def test_inventory_reports_only_committed_evidence_in_the_same_wal_snapshot(history, monkeypatch):
     config, owner = history
     path = Path(config.database.sqlite_path)
@@ -680,7 +688,6 @@ async def test_cancelled_write_waiter_does_not_let_scope_abandon_sqlite_commit(h
 @pytest.mark.parametrize("committed", [False, True], ids=["before_commit", "after_commit"])
 async def test_process_exit_at_closure_commit(history, tmp_path, committed):
     """Crash a disposable writer process while it owns the transaction, or just after COMMIT."""
-    import json
     import subprocess
     import sys
     from dataclasses import asdict
