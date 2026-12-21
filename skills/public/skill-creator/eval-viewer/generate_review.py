@@ -22,6 +22,7 @@ import webbrowser
 from functools import partial
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
+from typing import Any
 
 # Files to exclude from output listings
 METADATA_FILES = {"transcript.md", "user_notes.md", "metrics.json"}
@@ -243,7 +244,7 @@ def load_previous_iteration(workspace: Path) -> dict[str, dict]:
     return result
 
 
-def script_safe_json(data) -> str:
+def script_safe_json(data: Any) -> str:
     """Serialize embedded data for a ``<script>`` block.
 
     The payload carries eval output text, and an output of an HTML-generating
