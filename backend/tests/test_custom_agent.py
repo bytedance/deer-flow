@@ -845,7 +845,9 @@ class TestAgentsAPI:
 
     @pytest.mark.parametrize("name", ["NUL", "nul", "CON", "COM1", "LPT9"])
     def test_reserved_agent_name_is_rejected_before_create(self, agent_client, tmp_path, name):
-        """Creating a Windows device name used to reach the store and return 500."""
+        """Creating a Windows device name used to fail with a 500 on Windows hosts,
+        and to silently create a directory POSIX hosts can create but Windows cannot open.
+        """
         created = agent_client.post("/api/agents", json={"name": name, "soul": "x"})
         assert created.status_code == 422
         assert "reserved Windows device name" in created.json()["detail"]
