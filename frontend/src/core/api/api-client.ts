@@ -108,6 +108,52 @@ export function isRestoredInput(message: object) {
   return restoredInputs.has(message);
 }
 
+// Keep checkpoint identity off the wire and out of graph values. Only
+// recovery frames from this adapter can carry a full state observation.
+const recoveryIds = new WeakMap<object, string>();
+
+export function recoveryCheckpoint(values: unknown) {
+  return values && typeof values === "object"
+    ? recoveryIds.get(values)
+    : undefined;
+}
+
+export async function readRecoveryState(
+  client: LangGraphClient,
+  threadId: string,
+  signal?: AbortSignal,
+) {
+  const state = await client.threads.getState<AgentThreadState>(
+    threadId,
+    undefined,
+    { signal },
+  );
+  const values = state.values;
+  if (!values || typeof values !== "object") return values;
+  const id: unknown =
+    Reflect.get(state, "checkpoint_id") ?? state.checkpoint?.checkpoint_id;
+  if (typeof id === "string" && id) recoveryIds.set(values, id);
+
+  // Unlike /history, /state can return the message-to-run index only
+  // in metadata. Restore exact AI ownership before inserting the prompt.
+  const owners: unknown = state.metadata?.run_message_ids;
+  if (owners && typeof owners === "object" && Array.isArray(values.messages)) {
+    values.messages = values.messages.map((message) => {
+      if (
+        message?.type !== "ai" ||
+        !message.id ||
+        !Object.hasOwn(owners, message.id)
+      )
+        return message;
+      const owner: unknown = Reflect.get(owners, message.id);
+      return typeof owner === "string" && owner
+        ? { ...message, run_id: owner }
+        : message;
+    });
+  }
+  return values;
+}
+
 function checkStreamAbort(signal?: AbortSignal) {
   if (signal?.aborted)
     throw signal.reason ?? new DOMException("Aborted", "AbortError");
@@ -167,8 +213,7 @@ async function loadReconnectInputSnapshot(
     }
 
     const resolvedDurableValues =
-      durableValues ??
-      (await client.threads.getState(threadId, undefined, { signal })).values;
+      durableValues ?? (await readRecoveryState(client, threadId, signal));
     const normalizedDurableValues =
       typeof resolvedDurableValues === "object" &&
       resolvedDurableValues !== null
@@ -222,7 +267,13 @@ async function loadReconnectInputSnapshot(
     });
     const messages = [...durableMessages];
     messages.splice(first < 0 ? messages.length : first, 0, ...restored);
-    return { ...normalizedDurableValues, messages } as ReconnectInputSnapshot;
+    const snapshot = {
+      ...normalizedDurableValues,
+      messages,
+    } as ReconnectInputSnapshot;
+    const checkpoint = recoveryCheckpoint(normalizedDurableValues);
+    if (checkpoint) recoveryIds.set(snapshot, checkpoint);
+    return snapshot;
   } catch (error) {
     if (error instanceof Error && error.name === "AbortError") {
       throw error;
@@ -452,17 +503,19 @@ async function* recoverStreamReplayGaps({
     // The consumer may have yielded control to a status update.
     checkStreamAbort(signal);
     if (completed?.has(runId)) return;
-    const durableState = await client.threads
-      .getState(threadId, undefined, { signal })
-      .catch((error: unknown) => {
-        if (error instanceof Error && error.name === "AbortError") {
-          throw error;
-        }
-        throw new StreamReplayGapError(gap, recoveryAttempts, error);
-      });
+    const durableValues = await readRecoveryState(
+      client,
+      threadId,
+      signal,
+    ).catch((error: unknown) => {
+      if (error instanceof Error && error.name === "AbortError") {
+        throw error;
+      }
+      throw new StreamReplayGapError(gap, recoveryAttempts, error);
+    });
     checkStreamAbort(signal);
     if (completed?.has(runId)) return;
-    if (durableState.values != null) {
+    if (durableValues != null) {
       // A gap can arrive after the initial hydration frame but before the
       // input reaches the checkpoint. Rebuild the snapshot from submitted or
       // saved run input so recovery cannot overwrite the human message.
@@ -473,7 +526,7 @@ async function* recoverStreamReplayGaps({
               threadId,
               runId,
               reconnectRun,
-              durableState.values,
+              durableValues,
               signal,
               submittedInput,
             )
@@ -482,7 +535,7 @@ async function* recoverStreamReplayGaps({
       if (completed?.has(runId)) return;
       yield {
         event: "values",
-        data: recoveredSnapshot ?? durableState.values,
+        data: recoveredSnapshot ?? durableValues,
       };
     }
 

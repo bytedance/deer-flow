@@ -948,6 +948,18 @@ test.each([
   "full gap reduced advance peer",
   "approval gap reduced advance peer",
   "full gap reduced advance peer EOF",
+  "full gap reduced advance first history",
+  "approval gap reduced advance first history",
+  "full gap reduced advance peer first history",
+  "approval gap reduced advance peer first history",
+  "full gap reduced rollback peer busy",
+  "approval gap reduced rollback peer busy",
+  "full gap reduced advance peer handoff",
+  "approval gap reduced advance peer handoff",
+  "full gap reduced advance peer offline",
+  "approval gap reduced advance peer offline",
+  "full gap reduced advance peer untagged",
+  "approval gap reduced advance peer untagged",
   "full gap reduced rollback peer",
   "approval gap reduced rollback peer",
   "full gap reduced rollback peer mismatch",
@@ -1034,6 +1046,8 @@ test.each([
   const reduced = mode.includes("gap reduced");
   const advances = mode.includes("reduced advance");
   const peer = mode.includes(" peer");
+  const recovered =
+    peer && advances && !mode.includes("terminal") && !mode.endsWith("retry");
   const keepsSteer = mode.includes(" keep");
   const feedOrder = mode.endsWith("feed");
   const pendingCheckpoint = mode.endsWith("rollback pending");
@@ -1114,6 +1128,7 @@ test.each([
   const historyEntries = () => {
     if (!durable.length) return [];
     reads++;
+    if (posts === 1 && reads > 1 && mode.endsWith("first history")) return [];
     const older =
       mode.includes("rollback dated") || mode.includes("invalid seq");
     const marker = mode.endsWith("marker") && durable.at(-1) === previousReply;
@@ -1141,7 +1156,9 @@ test.each([
             : {}),
         },
         next:
-          pendingCheckpoint || (mode.endsWith("terminal pending") && reads <= 2)
+          pendingCheckpoint ||
+          mode.endsWith("peer busy") ||
+          (mode.endsWith("terminal pending") && reads <= 2)
             ? ["model"]
             : [],
         tasks: [],
@@ -1165,18 +1182,39 @@ test.each([
         return Response.json(row());
       if ((gap || reattach) && url.includes("/thread-1/state")) {
         stateReads++;
-        // A second checkpoint may have replaced the one returned by
-        // /history before its applied inputs can be correlated.
+        // The successful gap read can be the last opportunity to see
+        // this state. Later reads can fail or belong to another run.
+        if (stateReads > 1 && mode.endsWith("offline"))
+          return Response.json({}, { status: 503 });
+        if (
+          stateReads > 1 &&
+          (mode.endsWith("handoff") || mode.endsWith("untagged"))
+        )
+          return Response.json({
+            checkpoint_id: "next",
+            parent_checkpoint_id: "head",
+            values: {
+              messages: [
+                { type: "human", id: "another", content: "new request" },
+              ],
+            },
+            created_at: "2026-06-01T00:00:06Z",
+            next: ["model"],
+            tasks: [],
+            metadata: {},
+          });
         const changed =
           mode.endsWith("mismatch") ||
-          (mode.endsWith("peer retry") && stateReads === 2);
+          (mode.endsWith("peer retry") && stateReads <= 2);
         return Response.json({
           values: snapshot,
           checkpoint_id: changed ? "other" : "head",
           created_at: "2026-06-01T00:00:04Z",
           next: [],
           tasks: [],
-          metadata: {},
+          metadata: mode.endsWith("untagged")
+            ? { run_message_ids: { final: run } }
+            : {},
         });
       }
       if ((gap || reattach) && url.includes("/runs/run-active/stream")) {
@@ -1523,7 +1561,11 @@ test.each([
         (freshState || versioned || mode.includes("complete marker"));
       snapshot = reduced
         ? {
-            messages: freshState ? reducedFinal : [previous],
+            messages: mode.endsWith("untagged")
+              ? [{ ...final, run_id: undefined }]
+              : freshState
+                ? reducedFinal
+                : [previous],
             ...(mode.endsWith("peer missing") ? {} : graph(coversLast ? 2 : 1)),
           }
         : {
@@ -1738,7 +1780,9 @@ test.each([
     )
       durable = complete;
     await act(async () => {
-      await rs.advanceTimersByTimeAsync(8500);
+      await rs.advanceTimersByTimeAsync(
+        mode.endsWith("offline") ? 65000 : 8500,
+      );
     });
     await flushFrames();
     expect(window.sessionStorage.getItem("lg:stream:thread-1")).toBeNull();
@@ -1748,15 +1792,16 @@ test.each([
     await flushFrames();
     expect(posts).toBe(2);
     if (feedOrder) expect(feedReads).toBeGreaterThan(0);
-    if (peer) {
-      if (ordered) expect(stateReads).toBe(1);
-      else if (mode.endsWith("peer retry")) expect(stateReads).toBe(3);
-      else expect(stateReads).toBeGreaterThan(terminalOnly ? 0 : 1);
-    }
     expect(notices).toEqual([
       mode === "approval foreign" ? notificationBody(null) : "final answer",
       "next answer",
     ]);
+    if (peer) {
+      if (ordered || recovered || mode.endsWith("peer busy"))
+        expect(stateReads).toBe(1);
+      else if (mode.endsWith("peer retry")) expect(stateReads).toBe(3);
+      else expect(stateReads).toBeGreaterThan(terminalOnly ? 0 : 1);
+    }
   } finally {
     unmount();
     queryClient.clear();

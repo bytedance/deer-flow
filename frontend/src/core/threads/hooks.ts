@@ -34,6 +34,8 @@ import { combineAbortSignals } from "../api/abort";
 import {
   clearReconnectRun,
   isRestoredInput,
+  recoveryCheckpoint,
+  readRecoveryState,
   StreamHistoryTimeout,
   RunStreamEnded,
   RunStreamUnavailable,
@@ -751,6 +753,69 @@ function precedesSteer(
   return prefix;
 }
 
+// An SDK reader can see the full checkpoint before the projected history.
+// Keep only IDs on its run receipt. Later reads may already be for another run.
+type RecoveryProof = {
+  checkpoint: string;
+  replies: Set<string>;
+  inputs: Set<string>;
+};
+
+function recoveryProof(
+  data: unknown,
+  runId: string,
+): RecoveryProof | undefined {
+  const checkpoint = recoveryCheckpoint(data);
+  if (!checkpoint) return;
+  const state = data as AgentThreadState;
+  const progress = state.applied_run_inputs;
+  const inputs = new Set<string>(
+    progress?.run_id === runId ? progress.ids : [],
+  );
+  const replies = new Set<string>();
+  for (const message of state.messages ?? []) {
+    if (message.type === "ai" && message.id) {
+      const owner = getMessageRunId(message);
+      if (!owner || owner === runId) replies.add(message.id);
+    }
+    if (
+      message.type === "human" &&
+      !isRestoredInput(message) &&
+      taskRunId(message) === runId
+    ) {
+      const id = message.additional_kwargs?.run_input_id;
+      if (isNonEmptyString(id)) inputs.add(id);
+    }
+  }
+  if (inputs.size && replies.size) return { checkpoint, replies, inputs };
+}
+
+function idleCheckpoint(state: ThreadState<AgentThreadState> | undefined) {
+  if (state?.next?.length !== 0 || state.tasks?.length) return;
+  const id: unknown =
+    Reflect.get(state, "checkpoint_id") ?? state.checkpoint?.checkpoint_id;
+  return {
+    id: isNonEmptyString(id) ? id : undefined,
+    time: runStartMicros(state.created_at ?? undefined),
+  };
+}
+
+function confirmsReply(
+  proof: RecoveryProof | undefined,
+  checkpoint: unknown,
+  reply: string | undefined,
+  inputs: SteerReceipt[],
+) {
+  return !!(
+    proof &&
+    proof.checkpoint === checkpoint &&
+    reply &&
+    proof.replies.has(reply) &&
+    inputs.length &&
+    inputs.every((input) => proof.inputs.has(input.id))
+  );
+}
+
 // Another tab can supply a steer outside the input list. Without its
 // timestamp, correlate the two Gateway projections by exact checkpoint ID.
 // A read racing a different checkpoint shares the original retry budget.
@@ -761,22 +826,15 @@ async function confirmCheckpointInputs(
   inputs: SteerReceipt[],
   signal: AbortSignal,
 ) {
-  if (!replyId) return false;
+  const runId = inputs[0]?.target_run_id;
+  if (!replyId || !runId) return false;
   try {
-    const state = await getAPIClient().threads.getState<AgentThreadState>(
-      threadId,
-      undefined,
-      { signal },
-    );
-    const id: unknown =
-      Reflect.get(state, "checkpoint_id") ?? state.checkpoint?.checkpoint_id;
-    const messages = state.values.messages ?? [];
-    return (
-      id === checkpointId &&
-      messages.some((m) => m.type === "ai" && m.id === replyId) &&
-      inputs.every((input) =>
-        hasAppliedInput(input, state.values.applied_run_inputs, messages),
-      )
+    const values = await readRecoveryState(getAPIClient(), threadId, signal);
+    return confirmsReply(
+      recoveryProof(values, runId),
+      checkpointId,
+      replyId,
+      inputs,
     );
   } catch {
     return false;
@@ -2947,6 +3005,7 @@ class ReaderSnapshot {
   constructor(
     readonly thread_id: string,
     readonly run_id: string,
+    readonly proof?: RecoveryProof,
   ) {}
 }
 
@@ -2979,11 +3038,11 @@ function withUnmountAbortClient<T extends ReturnType<typeof getAPIClient>>(
       // Abandoned sends must not report the previous answer as a new one.
       if (unmount?.aborted) throw new DOMException("Aborted", "AbortError");
       const signal = combineAbortSignals(parent, unmount, lifetime.signal);
-      const snapshot = () =>
+      const snapshot = (proof?: RecoveryProof) =>
         owner.thread_id && owner.run_id && !signal?.aborted
           ? {
               event: "custom" as const,
-              data: new ReaderSnapshot(owner.thread_id, owner.run_id),
+              data: new ReaderSnapshot(owner.thread_id, owner.run_id, proof),
             }
           : undefined;
       // Capture full replacements immediately. Coalesce incremental frames
@@ -2998,10 +3057,14 @@ function withUnmountAbortClient<T extends ReturnType<typeof getAPIClient>>(
             const prior = snapshot();
             if (prior) yield prior;
           }
+          const proof =
+            part.event === "values" && owner.run_id
+              ? recoveryProof(Reflect.get(part, "data"), owner.run_id)
+              : undefined;
           yield part;
           if (part.event === "values") {
             incremental = false;
-            const current = snapshot();
+            const current = snapshot(proof);
             if (current) yield current;
           } else if (part.event === "messages" || part.event === "updates")
             incremental = true;
@@ -3236,7 +3299,8 @@ export function useThreadStream({
     rejoined?: boolean;
     continuation?: Continuation;
     deferredHead?: AgentThreadState;
-    live?: { current?: AgentThreadState };
+    deferredCheckpoint?: ReturnType<typeof idleCheckpoint>;
+    live?: { current?: AgentThreadState; proof?: RecoveryProof };
     unavailable?: boolean;
     preflightStart?: number | null;
     source:
@@ -3377,6 +3441,7 @@ export function useThreadStream({
               ? (previous.messageId ?? recoveredMessageId)
               : recoveredMessageId,
         deferredHead: same ? previous.deferredHead : undefined,
+        deferredCheckpoint: same ? previous.deferredCheckpoint : undefined,
         live: same && previous.live ? previous.live : {},
         postedSteers: same ? previous.postedSteers : undefined,
         unavailable: source === "unavailable" || (same && previous.unavailable),
@@ -3928,6 +3993,8 @@ export function useThreadStream({
           active.run_id === event.run_id &&
           active.live
         ) {
+          if (event instanceof ReaderSnapshot && event.proof)
+            active.live.proof = event.proof;
           let liveHead: AgentThreadState | undefined;
           context?.mutate((values) => {
             if (values.messages?.length) liveHead = values;
@@ -4182,6 +4249,7 @@ export function useThreadStream({
       )
         return;
       const values = state.values;
+      const deferredCheckpoint = idleCheckpoint(state);
       if (current?.unavailable && current.run_id === run?.run_id) {
         // A late SDK callback must not restart the terminal read.
         if (
@@ -4189,7 +4257,7 @@ export function useThreadStream({
           (current.messageId || current.continuation) &&
           !current.submission
         ) {
-          publish({ ...current, deferredHead: values });
+          publish({ ...current, deferredHead: values, deferredCheckpoint });
         }
         return;
       }
@@ -4207,7 +4275,8 @@ export function useThreadStream({
       settleActiveRunRejoin();
       const owner = watchRef.current;
       if (owner?.messageId && owner.run_id === run?.run_id) {
-        if (!owner.submission) publish({ ...owner, deferredHead: values });
+        if (!owner.submission)
+          publish({ ...owner, deferredHead: values, deferredCheckpoint });
       } else if (!bootstrap) {
         // Native reconnect can finish before the first status render
         // associates its run with a human input. Keep this head untrusted.
@@ -4215,7 +4284,7 @@ export function useThreadStream({
           (owner?.rejoined || owner?.continuation) &&
           owner.run_id === run?.run_id
         )
-          publish({ ...owner, deferredHead: values });
+          publish({ ...owner, deferredHead: values, deferredCheckpoint });
         else deliverFinish(values);
       }
       pendingPreparedReplayRef.current = null;
@@ -4301,6 +4370,7 @@ export function useThreadStream({
       live: undefined,
       postedSteers: undefined,
       deferredHead: undefined,
+      deferredCheckpoint: undefined,
     });
     setChatFinishes((pending) => [...pending, watch]);
   }, [bootstrap, publish, readerDone, watch]);
@@ -4540,21 +4610,55 @@ export function useThreadStream({
       for (const human of humans) if (human.id) priorHumans.add(human.id);
       return !!head && ownsTool(head) && (readsRemaining > 0 || !advances);
     };
-    const orderOf = (raw?: AgentThreadState, head?: AgentThreadState) =>
-      !bootstrap && !boundary?.paused && complete(liveHead) && complete(head)
-        ? compareRunReplies(
-            receipt.run_id,
-            receipt.live?.current,
-            raw,
-            steering().inputs,
-            replyPosition(queryClient, receipt.thread_id, receipt.run_id),
-            liveHead?.messages.at(-1),
-            head?.messages.at(-1),
-          )
-        : undefined;
-    // Apply the same ordering to the SDK callback and any later read,
-    // including the status-only completion after an unexpected EOF.
-    const initialOrder = orderOf(receipt.deferredHead, historyHead);
+    // A single matching idle history entry suffices, whether the SDK
+    // or our explicit read saw it. A later request may see a successor.
+    const orderOf = (
+      raw?: AgentThreadState,
+      head?: AgentThreadState,
+      checkpoint?: ReturnType<typeof idleCheckpoint>,
+    ) => {
+      if (
+        bootstrap ||
+        boundary?.paused ||
+        !complete(liveHead) ||
+        !complete(head)
+      )
+        return;
+      const { inputs } = steering();
+      const order = compareRunReplies(
+        receipt.run_id,
+        receipt.live?.current,
+        raw,
+        inputs,
+        replyPosition(queryClient, receipt.thread_id, receipt.run_id),
+        liveHead?.messages.at(-1),
+        head?.messages.at(-1),
+      );
+      if (
+        order === "unresolved" &&
+        checkpoint &&
+        inputs.every((input) => {
+          const posted = runStartMicros(input.created_at);
+          return (
+            posted === null ||
+            (checkpoint.time !== null && checkpoint.time > posted)
+          );
+        }) &&
+        confirmsReply(
+          receipt.live?.proof,
+          checkpoint.id,
+          head?.messages.at(-1)?.id,
+          inputs,
+        )
+      )
+        return "newer";
+      return order;
+    };
+    const initialOrder = orderOf(
+      receipt.deferredHead,
+      historyHead,
+      receipt.deferredCheckpoint,
+    );
     const latestSubmission = () => {
       if (initialOrder === "newer") return historyHead;
       if (initialOrder === "older" || initialOrder === "unresolved")
@@ -4651,8 +4755,7 @@ export function useThreadStream({
         : 1;
     const read = async () => {
       let checkpoint: AgentThreadState | undefined;
-      let finishedAt: number | null = null;
-      let checkpointId: unknown;
+      let idle: ReturnType<typeof idleCheckpoint>;
       try {
         const [latest] =
           await getAPIClient().threads.getHistory<AgentThreadState>(
@@ -4660,12 +4763,7 @@ export function useThreadStream({
             { limit: 1, signal },
           );
         checkpoint = latest?.values;
-        if (latest?.next?.length === 0 && !latest.tasks?.length) {
-          finishedAt = runStartMicros(latest.created_at ?? undefined);
-          checkpointId =
-            Reflect.get(latest, "checkpoint_id") ??
-            latest.checkpoint?.checkpoint_id;
-        }
+        idle = idleCheckpoint(latest);
       } catch {
         // A failed read and an incomplete checkpoint share the same budget.
       }
@@ -4674,13 +4772,15 @@ export function useThreadStream({
       let head = select(checkpoint);
       if (unverifiedRecovery(head, checkpoint, retries)) head = undefined;
       if (complete(head, checkpoint)) {
-        const order = orderOf(checkpoint, head);
+        const order = orderOf(checkpoint, head, idle);
         if (order === "older") head = liveHead;
         else if (order === "unresolved") {
           // A bare snapshot or a write preceding the input cannot settle
           // this conflict. Require an idle, post-input history head read
           // after completion, independently of the SDK finish callback.
           const { inputs } = steering();
+          const finishedAt = idle?.time ?? null;
+          const checkpointId = idle?.id;
           const posted = inputs.map((input) =>
             runStartMicros(input.created_at),
           );
