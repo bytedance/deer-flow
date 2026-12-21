@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import inspect
 from typing import Any, Literal, Protocol
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
@@ -47,7 +48,6 @@ class McpTaskToolCaller(Protocol):
         thread_id: str,
         thread_incarnation: str | None = None,
         request_scoped_headers: bool = False,
-        submit_runtime: Any | None = None,
         connection_scope: Literal["deployment", "personal"] = "deployment",
         agent_auth: dict[str, Any] | None = None,
     ) -> Any: ...
@@ -183,6 +183,14 @@ class OrdinaryMcpTaskDriver:
 
     def __init__(self, caller: McpTaskToolCaller) -> None:
         self._caller = caller
+        # Older callers implement the original keyword-only protocol. Decide
+        # before dispatch because retrying a TypeError can submit a job twice.
+        try:
+            inspect.signature(caller.call_tool).bind_partial(submit_runtime=None)
+        except (TypeError, ValueError):
+            self._accepts_runtime = False
+        else:
+            self._accepts_runtime = True
 
     async def submit(self, request: TaskSubmitRequest) -> TaskSubmission:
         tool_name = _tool_name(request.driver_data, "submit_tool")
@@ -197,7 +205,7 @@ class OrdinaryMcpTaskDriver:
             # durable-task call that can carry the run's request-scoped
             # credentials; status and cancel run after that run ended.
             request_scoped_headers=True,
-            **({"submit_runtime": request.submit_runtime} if request.submit_runtime is not None else {}),
+            **({"submit_runtime": request.submit_runtime} if self._accepts_runtime and request.submit_runtime is not None else {}),
             connection_scope=_connection_scope(request.driver_data),
             **({"agent_auth": request.driver_data["agent_auth"]} if "agent_auth" in request.driver_data else {}),
         )

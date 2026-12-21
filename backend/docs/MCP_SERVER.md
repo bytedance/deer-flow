@@ -594,6 +594,10 @@ incarnation and event loop. New tasks record whether the caller was anonymous
 so a worker can select the correct session even when the storage owner is
 `default`. Older records keep their stored owner. A restart or another event
 loop opens a new session, so the server must still persist its task handles.
+Remote task IDs must be unique per server and storage owner across sessions
+and threads. This includes anonymous and named `default` calls that share a
+storage bucket. DeerFlow rejects a duplicate ID without cancelling the
+original task.
 If the server starts requiring owner credentials, outstanding anonymous tasks
 fail without using the named user's credentials. Check anonymous task status
 with `list_background_tasks` in an anonymous turn. Listing and cancellation

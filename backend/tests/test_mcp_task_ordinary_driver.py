@@ -87,6 +87,48 @@ async def test_submit_uses_structured_content_and_keeps_remote_id_out_of_driver_
 
 
 @pytest.mark.asyncio
+async def test_submit_with_live_runtime_keeps_legacy_caller_signature() -> None:
+    calls = []
+
+    class LegacyCaller:
+        async def call_tool(self, *, server_name, tool_name, arguments, user_id, thread_id, thread_incarnation=None, request_scoped_headers=False, connection_scope="deployment", agent_auth=None):
+            calls.append((user_id, thread_id, tool_name, arguments, request_scoped_headers))
+            return _result({"task_id": "remote-1", "status": "running"})
+
+    driver = OrdinaryMcpTaskDriver(LegacyCaller())
+    submission = await driver.submit(replace(_request(), submit_runtime=object()))
+
+    assert submission.remote_task_id == "remote-1"
+    assert calls == [("user-1", "thread-1", "submit_report", {"topic": "MCP"}, True)]
+
+
+@pytest.mark.asyncio
+async def test_submit_forwards_runtime_to_keyword_caller_without_persisting_it() -> None:
+    caller = FakeCaller(_result({"task_id": "remote-1", "status": "running"}))
+    request = replace(_request(), submit_runtime=object())
+    submission = await OrdinaryMcpTaskDriver(caller).submit(request)
+
+    assert caller.calls[0]["submit_runtime"] is request.submit_runtime
+    assert submission.driver_data == _request().driver_data
+
+
+@pytest.mark.asyncio
+async def test_submit_forwards_live_runtime_once_even_if_caller_raises_type_error() -> None:
+    calls = []
+
+    class RuntimeCaller:
+        async def call_tool(self, *, submit_runtime=None, **kwargs):
+            calls.append(submit_runtime)
+            raise TypeError("error after sending submit")
+
+    runtime = object()
+    driver = OrdinaryMcpTaskDriver(RuntimeCaller())
+    with pytest.raises(TypeError, match="error after sending submit"):
+        await driver.submit(replace(_request(), submit_runtime=runtime))
+    assert calls == [runtime]
+
+
+@pytest.mark.asyncio
 async def test_personal_connection_scope_survives_submit_status_and_cancel() -> None:
     caller = FakeCaller(
         _result({"task_id": "remote-1", "status": "running"}),
