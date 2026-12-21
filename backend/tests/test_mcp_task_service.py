@@ -12,6 +12,7 @@ import app.mcp_tasks.service as service_module
 from app.mcp_tasks.errors import PermanentNotificationError
 from app.mcp_tasks.service import McpTaskService
 from deerflow.mcp.tasks import (
+    ORDINARY_MCP_TASK_DRIVER,
     McpTaskDriverRegistry,
     TaskSnapshot,
     TaskStatus,
@@ -668,6 +669,57 @@ async def test_cancel_recovery_failures_are_isolated_and_later_phases_continue(c
     repo.claim_notification_work.assert_awaited_once()
     assert "task-broken" in caplog.text
     assert "cancel recovery store unavailable" in caplog.text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("driver", "data", "expected_launch"),
+    [
+        (ORDINARY_MCP_TASK_DRIVER, {}, True),
+        (ORDINARY_MCP_TASK_DRIVER, {"anonymous": False}, True),
+        (ORDINARY_MCP_TASK_DRIVER, {"anonymous": True}, False),
+        (ORDINARY_MCP_TASK_DRIVER, {"anonymous": None}, False),
+        (ORDINARY_MCP_TASK_DRIVER, {"anonymous": 0}, False),
+        (ORDINARY_MCP_TASK_DRIVER, {"anonymous": "false"}, False),
+        ("custom", {"anonymous": True}, True),
+    ],
+)
+async def test_notification_requires_a_named_ordinary_task(driver, data, expected_launch):
+    repo = SimpleNamespace(
+        begin_notification_launch=AsyncMock(return_value=True),
+        mark_notification_dispatched=AsyncMock(return_value=True),
+        dead_letter_notification=AsyncMock(return_value=True),
+    )
+    launch = AsyncMock(return_value={"run_id": "notify-run-1"})
+    service = McpTaskService(
+        repository=repo,
+        drivers=McpTaskDriverRegistry(),
+        poll_interval_seconds=5,
+        lease_seconds=120,
+        max_concurrent_polls=3,
+        launch_notification=launch,
+        get_run=AsyncMock(return_value=SimpleNamespace(status=RunStatus.success)),
+    )
+    record = {
+        **_claimed_row(driver_name=driver),
+        "driver_data": data,
+        "user_id": "default",
+        "notification_status": "claimed",
+        "dispatch_version": 2,
+        "dispatch_attempt": 0,
+        "dispatch_event": {"status": "completed"},
+    }
+    await service._notify_one_claimed(record, now=datetime.now(UTC))
+
+    if expected_launch:
+        launch.assert_awaited_once()
+        assert launch.await_args.kwargs["owner_user_id"] == "default"
+        repo.mark_notification_dispatched.assert_awaited_once()
+        repo.dead_letter_notification.assert_not_awaited()
+    else:
+        launch.assert_not_awaited()
+        repo.mark_notification_dispatched.assert_not_awaited()
+        repo.dead_letter_notification.assert_awaited_once()
 
 
 @pytest.mark.asyncio

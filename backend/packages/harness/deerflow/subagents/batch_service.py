@@ -18,7 +18,7 @@ from deerflow.config.subagent_batches_config import SubagentBatchesConfig
 from deerflow.config.subagent_runtime_config import SubagentRuntimeConfig
 from deerflow.extensions import LoadedExtensions, get_loaded_extensions
 from deerflow.mcp_scope import THREAD_INCARNATION_CONTEXT_KEY
-from deerflow.runtime.user_context import resolve_runtime_user_id
+from deerflow.runtime.user_context import bind_authenticated_user, resolve_runtime_user_id
 from deerflow.sandbox.exceptions import SandboxAuthorizationError
 from deerflow.skills.projection import ThreadSkillViewPin, ThreadSkillViewRevision, pin_thread_skill_view
 from deerflow.subagents.batch_acceptance import check_batch_acceptance
@@ -931,7 +931,10 @@ class SubagentBatchService:
             async with BatchItemLease(self._repository, item_id=item["id"], owner=lease_owner, seconds=self._config.lease_seconds) as lease:
                 entered = True
                 if lease.valid:
-                    await self._execute_leased_item(item, lease)
+                    # The polling host's foreground request did not authenticate
+                    # this durable item, even if both have the same user ID.
+                    with bind_authenticated_user(None):
+                        await self._execute_leased_item(item, lease)
         except asyncio.CancelledError:
             if not entered:
                 await self._release_unstarted_claims([(item["id"], lease_owner)])

@@ -376,7 +376,7 @@ async def test_batch_keeps_legacy_personal_discovery_separate_from_stdio(owner_c
     from langchain_core.messages import AIMessage
 
     from deerflow.config.app_config import AppConfig, reset_app_config, set_app_config
-    from deerflow.runtime.user_context import reset_current_user, set_current_user
+    from deerflow.runtime.user_context import bind_authenticated_user, get_authenticated_user_id, reset_current_user, set_current_user
     from deerflow.tools.builtins.batch_task_tool import bind_batch_tools
 
     storage = owner or "default"
@@ -395,7 +395,7 @@ async def test_batch_keeps_legacy_personal_discovery_separate_from_stdio(owner_c
         def bind_tools(self, tools, **kwargs):
             from langgraph.runtime import get_runtime
 
-            callers.append(get_runtime().context["user_id"])
+            callers.append((get_runtime().context["user_id"], get_authenticated_user_id()))
             catalogs.append({tool.name for tool in tools})
             return self
 
@@ -417,11 +417,13 @@ async def test_batch_keeps_legacy_personal_discovery_separate_from_stdio(owner_c
             context={"user_id": owner, "thread_id": "thread-1", "run_id": "run-1", THREAD_INCARNATION_CONTEXT_KEY: "batch-thread"},
         )
         batch_id = result["messages"][-1].additional_kwargs["subagent_batch_id"]
-        await service.run_once(now=datetime.now(UTC))
-        await asyncio.wait_for(asyncio.gather(*list(service._executions.values())), timeout=30)
+        with bind_authenticated_user(ambient or storage):
+            await service.run_once(now=datetime.now(UTC))
+            await asyncio.wait_for(asyncio.gather(*list(service._executions.values())), timeout=30)
+            assert get_authenticated_user_id() == (ambient or storage)
         saved = await batch_repository.get_batch(batch_id, user_id=storage)
         assert saved["counts"]["succeeded"] == 1, saved
-        assert set(callers) == {owner}
+        assert set(callers) == {(owner, None)}
         if owner is None:
             assert all("mapped_search" not in names and not any(name.startswith("personal_") for name in names) for names in catalogs)
             assert "sse" not in discovery_session.opened
