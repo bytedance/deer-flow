@@ -2607,6 +2607,10 @@ async def test_cluster_bridge_validates_resolved_seed_and_colocates_each_run(mon
 # cover what _FakeRedis only approximates: real XADD/XREAD semantics, live-tail
 # reconnects for malformed Last-Event-ID values, the server <ms>-<seq> ID
 # format, and MAXLEN trimming.
+#
+# TEST_REDIS_CLUSTER_URL enables cross-worker replay. The redirect test also
+# moves an empty slot, so only give TEST_DISPOSABLE_REDIS_CLUSTER_URL a fresh
+# three-primary cluster that will be discarded after the test run.
 
 REDIS_TEST_URL = os.environ.get("DEER_FLOW_TEST_REDIS_URL", "redis://localhost:6379/15")
 
@@ -2643,6 +2647,52 @@ async def real_redis_bridge():
         async for key in client.scan_iter(f"{key_prefix}:*"):
             await client.delete(key)
         await client.aclose()
+
+
+@pytest.mark.integration
+@pytest.mark.skipif(not os.getenv("TEST_DISPOSABLE_REDIS_CLUSTER_URL"), reason="slot migration requires a disposable Redis Cluster")
+@pytest.mark.anyio
+async def test_cluster_follows_ask_and_moved_during_slot_migration():
+    config = StreamBridgeConfig(type="redis", redis_mode="cluster", redis_url=os.environ["TEST_DISPOSABLE_REDIS_CLUSTER_URL"])
+    async with make_stream_bridge(SimpleNamespace(stream_bridge=config)) as bridge:
+        assert await bridge.ping()
+        client = bridge._redis
+        run_id = uuid.uuid4().hex
+        key = bridge._stream_key(run_id)
+        slot = client.keyslot(key)
+        source = client.get_node_from_key(key)
+        target, *peers = (node for node in client.get_primaries() if node != source)
+        assert await source.execute_command("CLUSTER", "COUNTKEYSINSLOT", slot) == 0
+        source_id = await source.execute_command("CLUSTER", "MYID")
+        target_id = await target.execute_command("CLUSTER", "MYID")
+
+        async def redirects(kind):
+            stats = await source.execute_command("INFO", "errorstats")
+            return stats.get(f"errorstat_{kind}", {}).get("count", 0)
+
+        # A missing key is temporarily served by the importing node via ASK.
+        await target.execute_command("CLUSTER", "SETSLOT", slot, "IMPORTING", source_id)
+        await source.execute_command("CLUSTER", "SETSLOT", slot, "MIGRATING", target_id)
+        asks = await redirects("ASK")
+        assert not await bridge.stream_exists(run_id)
+        assert await redirects("ASK") > asks
+        assert client.get_node_from_key(key) == source
+
+        # Complete the empty slot move without refreshing the bridge's slot map.
+        for node in (target, source, *peers):
+            await node.execute_command("CLUSTER", "SETSLOT", slot, "NODE", target_id)
+        moved = await redirects("MOVED")
+        try:
+            await bridge.publish(run_id, "metadata", {"run_id": run_id})
+            assert await redirects("MOVED") > moved
+            assert client.get_node_from_key(key) == target
+            await bridge.publish_end(run_id)
+            with anyio.fail_after(3):
+                event, end = [item async for item in bridge.subscribe(run_id)]
+            assert event.data == {"run_id": run_id}
+            assert end is END_SENTINEL
+        finally:
+            await bridge.cleanup(run_id)
 
 
 @pytest.mark.integration
