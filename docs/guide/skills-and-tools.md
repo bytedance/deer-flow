@@ -340,10 +340,10 @@ every digit as text.
 JSON exports write DATE, TIME and TIMESTAMP values as ISO 8601 text and BLOB
 values as hex text, also inside lists, structs and maps. A MAP key that is a
 date, timestamp, decimal, or blob is written as its text form, because JSON
-object keys are text. A result column whose MAP keys have a UNION or TIMESTAMP_NS
-type, at any depth, stops the export before the output file is opened, because the
-DuckDB Python client can merge keys that DuckDB keeps apart, such as a DECIMAL key
-`1.50` and a DOUBLE key `1.5`, and the merged entry would be lost without an error.
+object keys are text. JSON export stops before opening the output file if a MAP
+at any depth has UNION, TIMESTAMP_NS or TIMETZ (TIME WITH TIME ZONE) keys.
+The DuckDB Python client can silently merge distinct keys, such as a DECIMAL
+`1.50` and a DOUBLE `1.5` in a UNION, or the times `12:00+01` and `11:00+00`.
 Use `map_entries(<column>)` to export the key-value pairs as a list, or CAST the
 keys to one plain type, such as `VARCHAR`. Two keys that would be written as the
 same JSON text also stop the export.

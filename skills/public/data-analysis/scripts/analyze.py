@@ -692,7 +692,8 @@ def _lossy_map_key_type(column_type: object) -> str | None:
     children = list(column_type.children)
     # UNION keys that DuckDB keeps apart (1.50 and 1.5) become one equal Python
     # key, and so do TIMESTAMP_NS keys within a microsecond.
-    if type_id == "map" and children[0][1].id in ("union", "timestamp_ns"):
+    # Python also compares TIMETZ keys like 12:00+01 and 11:00+00 as equal.
+    if type_id == "map" and children[0][1].id in ("union", "timestamp_ns", "time with time zone"):
         return str(children[0][1])
     for _, child in children:
         found = _lossy_map_key_type(child)
@@ -780,9 +781,8 @@ def _export_results(
                 hint = f"map_entries({_quote_identifier(col)})"
                 raise ValueError(
                     "JSON export requires MAP keys that Python keeps apart; "
-                    f"column {col!r} has keys of type {key_type}, where keys such "
-                    "as 1.50 and 1.5 in a UNION, or timestamps a nanosecond apart, "
-                    f"merge and lose entries. Use {hint} in SQL to export "
+                    f"column {col!r} has keys of type {key_type}, which can merge "
+                    f"and lose entries during fetch. Use {hint} in SQL to export "
                     "key-value pairs as a list, or CAST the keys to one plain "
                     "type, such as VARCHAR."
                 )
