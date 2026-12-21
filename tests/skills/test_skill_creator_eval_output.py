@@ -74,3 +74,23 @@ def test_evaluator_import_preserves_bytecode_setting(monkeypatch, tmp_path):
     _load_evaluator(isolated)
     assert not list(isolated.rglob("*.pyc"))
     assert sys.dont_write_bytecode is False
+
+
+@pytest.mark.parametrize("second_label", [True, False])
+def test_optimizer_rejects_duplicate_queries_before_evaluation(tmp_path, second_label):
+    eval_set = tmp_path / "eval.json"
+    rows = [{"query": "Summarize this PDF", "should_trigger": label} for label in (True, second_label)]
+    eval_set.write_text(json.dumps(rows), encoding="utf-8")
+    args = ["--skill-path", str(SKILL_ROOT), "--eval-set", str(eval_set), "--model", "offline-test", "--report", "none", "--max-iterations", "1"]
+    result = subprocess.run(
+        [sys.executable, "-B", "-m", "scripts.run_loop", *args],
+        cwd=tmp_path,
+        env={**os.environ, "PATH": "", "PYTHONPATH": str(SKILL_ROOT)},
+        capture_output=True,
+        text=True,
+        timeout=15,
+    )
+    assert result.returncode != 0
+    assert "duplicate query" in result.stderr
+    assert "use --runs-per-query" in result.stderr
+    assert not result.stdout

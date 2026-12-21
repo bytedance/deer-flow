@@ -254,7 +254,7 @@ async def test_gateway_emits_recovery_gap_after_stream_cleanup(cleanup_bridge):
 @pytest.mark.anyio
 @pytest.mark.parametrize("cleanup_bridge", ["fake"], indirect=True)
 @pytest.mark.parametrize("endpoint", ["join", "stream"])
-async def test_redis_run_reconnect_after_cleanup_reports_gap(cleanup_bridge, endpoint):
+async def test_redis_run_reconnect_after_cleanup_reports_gap(cleanup_bridge, endpoint, monkeypatch):
     bridge = cleanup_bridge
     manager = RunManager()
     record = await manager.create("cleanup-gap-thread")
@@ -271,13 +271,22 @@ async def test_redis_run_reconnect_after_cleanup_reports_gap(cleanup_bridge, end
         await manager.set_status(run_id, RunStatus.success)
         await bridge.publish_end(run_id)
 
+        # A completed run can replay retained events or report missing history.
+        # Waiting for a new event would hang the reconnect.
+        xread = bridge._redis.xread
+
+        async def read_retained(streams, count=None, block=None):
+            assert block is None, f"/{endpoint} attempted a blocking XREAD on a completed run"
+            return await xread(streams, count=count, block=block)
+
+        monkeypatch.setattr(bridge._redis, "xread", read_retained)
         app = make_authed_test_app()
         app.include_router(thread_runs.router)
         app.state.run_manager = manager
         app.state.stream_bridge = bridge
         async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
             headers = {"Last-Event-ID": cursor}
-            with anyio.fail_after(2):
+            with anyio.fail_after(10):
                 retained = await client.get(path, headers=headers)
                 assert retained.status_code == 200
                 assert [line for line in retained.text.splitlines() if line.startswith("event: ")] == ["event: messages", "event: end"]

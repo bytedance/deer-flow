@@ -1,10 +1,9 @@
 # Sandbox (`deerflow/sandbox/`)
 
-The `Sandbox` and `SandboxProvider` interfaces, the local provider, the sandbox
-tools (`bash`, `ls`, `glob`, `grep`, `read_file`, `write_file`, `str_replace`) and
-the pieces every provider shares: identity, leases, environment policy and bounded
-downloads. Remote providers live in `deerflow/community/<provider>/` and have
-their own guides.
+`Sandbox`, `SandboxProvider`, the local provider, the sandbox tools and pieces all
+providers share: identity, leases, environment policy and bounded downloads.
+Existing remote providers live in `deerflow/community/<provider>/`; some have
+guides.
 
 ## Verify
 
@@ -14,15 +13,15 @@ python -m pytest tests -q -k "sandbox or local_grep or env_policy"
 make test-blocking-io     # provider lookups run on the event loop
 ```
 
-A change to shell quoting, encodings or path mapping also needs a run on native
-Windows. The portable string assertions do not replace it.
+Changes to shell quoting, encoding or path mapping also need a native Windows
+run; portable string assertions do not replace it.
 
 ## Paths
 
 - The agent sees `/mnt/user-data/{workspace,uploads,outputs}` and `/mnt/skills`.
-  The provider's mount table is the only place that maps them to host paths. Tool
+  Virtual paths map to host paths only through the provider's mount table. Tool
   code resolves `/mnt/user-data/...` only and leaves skills, ACP workspaces and
-  custom mounts virtual, so that there is one source of truth per acquire.
+  custom mounts virtual, so there is one source of truth per acquire.
 - A virtual parent that has no host directory (the default skills root) is searched
   through its mounts only. Falling back to the host parent would expose unrelated
   host files.
@@ -78,7 +77,7 @@ Windows. The portable string assertions do not replace it.
 - Preserve subprocess working directory handling for direct `LocalSandbox`
   calls that use the `cmd.exe` fallback.
 - Local writes publish a new file revision atomically and keep symlink targets and
-  file metadata. Check write access without truncating the file.
+  metadata. Check write access without truncating the file.
 - Line endings are data. Full reads return the stored endings, and `str_replace`
   matches the endings of the file. Remote providers split with `split_file_lines`,
   because `splitlines()` also splits on other Unicode separators.
@@ -101,11 +100,14 @@ Windows. The portable string assertions do not replace it.
 
 ## Adding a provider
 
-Reuse the shared pieces: `derive_sandbox_scope_token`, `AcquireSerializer`,
+New third-party providers ship as independent external packages
+(`sandbox: {use: "pkg.mod:Class"}`), not `deerflow/community/`.
+
+In-tree providers use `derive_sandbox_scope_token`, `AcquireSerializer`,
 `WarmPoolLifecycleMixin` and the ownership store in
 [aio_sandbox](../community/aio_sandbox/AGENTS.md). Scoped command hooks default to
 pass-through, so a provider without server-side sessions needs no change.
 
-- **A provider that reports a failed read as text returns `ReadFailureText`
+- **A provider reporting a failed read as text returns `ReadFailureText`
   and sets `marks_read_failures`.** Otherwise `str_replace` refuses an
   unmarked remote `Error: ...` result on it.

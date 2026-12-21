@@ -2315,3 +2315,169 @@ async def test_reuse_thread_launch_has_no_title_and_survives_a_missing_run_numbe
     assert launch["title"] is None
     assert launch["origin"]["run_number"] is None
     assert (launch["origin"]["stop_condition"], launch["origin"]["standing_notes"]) == (None, [])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("multi_instance", [False, True], ids=["single-instance", "multi-instance"])
+async def test_stop_during_start_recovery_fences_poller_startup(monkeypatch, multi_instance):
+    task_repo = DummyTaskRepo([])
+    run_repo = DummyRunRepo()
+    service = ScheduledTaskService(
+        task_repo=task_repo,
+        task_run_repo=run_repo,
+        launch_run=lambda **_kwargs: None,
+        poll_interval_seconds=60,
+        lease_seconds=300,
+        max_concurrent_runs=4,
+        multi_instance=multi_instance,
+        own_stop_available=False,
+    )
+
+    entered_recovery = asyncio.Event()
+    release_recovery = asyncio.Event()
+    recovery_gated = False
+
+    if multi_instance:
+        orig = run_repo.reconcile_active_runs
+
+        async def gated_recovery(*args, **kwargs):
+            nonlocal recovery_gated
+            recovery_gated = True
+            entered_recovery.set()
+            await release_recovery.wait()
+            return await orig(*args, **kwargs)
+
+        monkeypatch.setattr(run_repo, "reconcile_active_runs", gated_recovery)
+    else:
+        orig = run_repo.mark_stale_active_runs
+
+        async def gated_recovery(*args, **kwargs):
+            nonlocal recovery_gated
+            recovery_gated = True
+            entered_recovery.set()
+            await release_recovery.wait()
+            return await orig(*args, **kwargs)
+
+        monkeypatch.setattr(run_repo, "mark_stale_active_runs", gated_recovery)
+
+    start_task: asyncio.Task | None = None
+    try:
+        start_task = asyncio.create_task(service.start())
+        await asyncio.wait_for(entered_recovery.wait(), timeout=5.0)
+        assert recovery_gated is True
+
+        await service.stop()
+        release_recovery.set()
+        await asyncio.wait_for(start_task, timeout=5.0)
+
+        assert not service.is_running
+        assert service._task is None
+        assert service._stop.is_set()
+
+        # A subsequent start() after stop() completed must still work cleanly.
+        await service.start()
+        assert service.is_running
+        assert service._task is not None
+    finally:
+        release_recovery.set()
+        if start_task is not None and not start_task.done():
+            await asyncio.wait_for(start_task, timeout=5.0)
+        await service.stop()
+    assert not service.is_running
+    assert service._task is None
+
+
+@pytest.mark.asyncio
+async def test_timed_out_stop_bounds_restart_wait_and_allows_restart_after_unwind():
+    task_row = {
+        "id": "task-hang",
+        "user_id": "user-1",
+        "thread_id": None,
+        "context_mode": "fresh_thread_per_run",
+        "assistant_id": "lead_agent",
+        "title": "task-hang",
+        "prompt": "do the thing",
+        "schedule_type": "cron",
+        "schedule_spec": {"cron": "*/5 * * * *"},
+        "timezone": "UTC",
+        "status": "enabled",
+        "next_run_at": datetime(2026, 1, 1, tzinfo=UTC),
+        "updated_at": datetime(2026, 1, 1, tzinfo=UTC),
+    }
+    task_repo = DummyTaskRepo([task_row])
+    run_repo = DummyRunRepo()
+
+    entered_launch = asyncio.Event()
+    unwind_entered = asyncio.Event()
+    release_launch = asyncio.Event()
+    release_unwind = asyncio.Event()
+    launch_blocked = False
+    launched: list[dict] = []
+
+    async def blocking_launch(**kwargs):
+        nonlocal launch_blocked
+        launched.append(kwargs)
+        launch_blocked = True
+        entered_launch.set()
+        try:
+            await release_launch.wait()
+        except asyncio.CancelledError:
+            unwind_entered.set()
+            # Keep the cancelled poller unwinding under an explicit test gate
+            # rather than a wall-clock sleep.
+            while not release_unwind.is_set():
+                try:
+                    await asyncio.shield(release_unwind.wait())
+                except asyncio.CancelledError:
+                    continue
+            raise
+        return {"run_id": f"run-{len(launched)}", "thread_id": kwargs["thread_id"]}
+
+    service = ScheduledTaskService(
+        task_repo=task_repo,
+        task_run_repo=run_repo,
+        launch_run=blocking_launch,
+        poll_interval_seconds=60,
+        lease_seconds=300,
+        max_concurrent_runs=4,
+        own_stop_available=False,
+    )
+    service._poller_drain_timeout_seconds = 0.05
+
+    old_poller: asyncio.Task | None = None
+    await service.start()
+    try:
+        await asyncio.wait_for(entered_launch.wait(), timeout=5.0)
+        assert launch_blocked is True
+        old_poller = service._task
+        assert old_poller is not None
+
+        with pytest.raises(TimeoutError):
+            await asyncio.wait_for(service.stop(), timeout=0.02)
+
+        await asyncio.wait_for(unwind_entered.wait(), timeout=5.0)
+
+        # While the previous poller is still unwinding, start() must bound its
+        # wait and refuse to spawn a second poller rather than hang forever.
+        with pytest.raises(RuntimeError, match="still stopping"):
+            await asyncio.wait_for(service.start(), timeout=2.0)
+        assert service._task is old_poller
+
+        # Once the old poller finishes unwinding, _on_poller_done clears _task
+        # and a subsequent start() succeeds cleanly.
+        release_unwind.set()
+        await asyncio.wait_for(asyncio.wait({old_poller}), timeout=5.0)
+        assert old_poller.done()
+        assert service._task is None
+        assert not service.is_running
+
+        await service.start()
+        assert service.is_running
+        assert service._task is not None
+        assert service._task is not old_poller
+    finally:
+        release_launch.set()
+        release_unwind.set()
+        if old_poller is not None and not old_poller.done():
+            await asyncio.wait_for(asyncio.wait({old_poller}), timeout=5.0)
+        await service.stop()

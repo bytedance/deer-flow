@@ -86,25 +86,31 @@ def _subagent_batch() -> list[dict]:
         },
         {"type": "task_completed", "task_id": "call-batch", "result": "done"},
     ]
-    events = [subagent_run_event(chunk) for chunk in chunks]
+    events = [subagent_run_event({**chunk, "dispatch_message_id": "dispatch-batch"}) for chunk in chunks]
     assert all(event is not None for event in events)
     return [{"thread_id": "thread-batch", "run_id": "run-batch", **event} for event in events if event is not None]
 
 
 async def _persist_subagent_batch(store) -> list[dict]:
     await store.put_batch(_subagent_batch())
-    return await store.list_events("thread-batch", "run-batch")
+    records = await store.list_events("thread-batch", "run-batch", dispatch_message_id="dispatch-batch")
+    for record in records:
+        assert record["content"]["dispatch_message_id"] == record["metadata"]["dispatch_message_id"] == "dispatch-batch"
+    return records
 
 
 async def _record_run_end(store) -> dict:
-    journal = RunJournal("run-output", "thread-output", store, flush_threshold=100)
-    journal.on_chain_end(
-        {"messages": [AIMessage(content="final answer", id="final-message")]},
-        run_id=uuid4(),
-        parent_run_id=None,
+    from deerflow.runtime.events.terminal import publish_run_end
+
+    await publish_run_end(
+        store,
+        thread_id="thread-output",
+        run_id="run-output",
+        user_id="alice",
+        status="success",
+        content={"messages": [AIMessage(content="final answer", id="final-message")]},
     )
-    await journal.flush()
-    events = await store.list_events("thread-output", "run-output", event_types=["run.end"])
+    events = await store.list_events("thread-output", "run-output", event_types=["run.end"], user_id="alice")
     assert len(events) == 1
     return events[0]
 
