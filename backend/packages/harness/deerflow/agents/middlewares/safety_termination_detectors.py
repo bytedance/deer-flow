@@ -163,6 +163,31 @@ class AnthropicRefusalDetector:
         )
 
 
+class CodexRefusalDetector:
+    """Codex Responses refusal content signal.
+
+    ``CodexChatModel`` keeps the refusal explanation in
+    ``additional_kwargs["refusal"]`` and marks the message with
+    ``finish_reason="refusal"``. Treat it as a safety termination so any
+    tool calls returned in the same frame are not executed.
+    """
+
+    name = "codex_refusal"
+
+    def detect(self, message: AIMessage) -> SafetyTermination | None:
+        finish_reason = _get_metadata_value(message, "finish_reason")
+        refusal = _get_metadata_value(message, "refusal")
+        if finish_reason is None or finish_reason.lower() != "refusal":
+            return None
+        if refusal is None or not refusal.strip():
+            return None
+        return SafetyTermination(
+            detector=self.name,
+            reason_field="finish_reason",
+            reason_value=finish_reason,
+        )
+
+
 class GeminiSafetyDetector:
     """Gemini / Vertex AI safety-related finish reasons.
 
@@ -243,12 +268,14 @@ def default_detectors() -> list[SafetyTerminationDetector]:
         OpenAICompatibleContentFilterDetector(),
         OpenAIResponsesContentFilterDetector(),
         AnthropicRefusalDetector(),
+        CodexRefusalDetector(),
         GeminiSafetyDetector(),
     ]
 
 
 __all__ = [
     "AnthropicRefusalDetector",
+    "CodexRefusalDetector",
     "GeminiSafetyDetector",
     "OpenAICompatibleContentFilterDetector",
     "OpenAIResponsesContentFilterDetector",

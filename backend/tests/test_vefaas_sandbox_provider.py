@@ -37,7 +37,6 @@ from support.vefaas_sandbox import (
     make_vefaas_app_config as _make_app_config,
 )
 
-from deerflow.community.provider_credentials import REDACTION_MARKER
 from deerflow.community.vefaas_sandbox import (
     VeFaaSApiError,
     VeFaaSClient,
@@ -52,6 +51,7 @@ from deerflow.community.vefaas_sandbox import (
 from deerflow.community.vefaas_sandbox import provider as provider_mod
 from deerflow.sandbox.identity import derive_sandbox_scope_token
 from deerflow.sandbox.ownership import MemoryOwnershipStore, OwnershipBackendError, RenewOutcome
+from deerflow.utils.provider_credentials import REDACTION_MARKER
 
 # ── 1. SigV4 Signing ─────────────────────────────────────────────────────
 
