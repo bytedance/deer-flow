@@ -81,10 +81,13 @@ event retains its original marker. The marker describes evidence origin and
 grants no publication authority. Field definitions remain in the
 [JSON contract](../../contracts/run_event_stream_contract.json).
 
-`run.start` and `run.end` retain their root-invocation producers, counts,
-categories, callback timing, and opaque output contract. A Run may produce
-several `run.end` events with success metadata before its business outcome
-becomes error. Use `run.terminal` for the confirmed Run outcome.
+`run.start` retains its root-invocation producer, timing, and metadata. `run.end`
+is published at most once by the owning Worker's finalization, after the RunRow
+terminal commit and the Journal drain, so its `metadata.status` mirrors the
+confirmed outcome (`success`, `error`, `interrupted`, or `timeout`). A paused
+(`waiting_for_input`) run publishes no `run.end`; the resumed run publishes the
+end when it terminates. Content is the latest captured root graph output and
+remains opaque. Use `run.terminal` for the confirmed Run outcome singleton.
 
 ### Publication Authority
 
@@ -218,7 +221,6 @@ not gate SSE recovery.
 | Event type | Category | Producer |
 | --- | --- | --- |
 | `run.start` | `trace` | Root `on_chain_start()` |
-| `run.end` | `outputs` | Root `on_chain_end()` |
 | `run.error` | `error` | `on_chain_error()` |
 | `llm.human.input` | `message` | First eligible human prompt admitted to this run, plus each Steer update once in the run that received it. A run paused before its first model call records the prompt when it pauses. Hidden wakeups and continuations skip earlier prompts. |
 | `llm.ai.response` | `message` | `on_llm_end()` |
@@ -226,6 +228,10 @@ not gate SSE recovery.
 | `llm.error` | `trace` | `on_llm_error()` |
 | `context:memory` | `context` | `record_memory_context()` |
 | `middleware:{tag}` | `middleware` | `record_middleware()` |
+
+`run.end` is not a Journal callback: the Run worker publishes it during
+finalization, after the terminal commit, through the same idempotent singleton
+switch as `run.terminal`.
 
 Current middleware tags are `guardrail`, `loop_detection`,
 `safety_termination`, `skill_activation`, `skill_secrets`, `tool_promotion`,
@@ -305,10 +311,13 @@ nested representation is not currently identical across storage backends:
   `json.dumps(default=str)`, so nested values that are not directly JSON
   serializable are read back as strings.
 
-Consumers may use `run.end` as root-invocation completion evidence, but must
-not infer the final Run outcome or depend on backend-identical nested output
-values. Normalizing those values would be a separate runtime compatibility
-change rather than part of this current-state contract.
+Consumers may read `run.end` as the run's terminal frame and its
+`metadata.status` as the confirmed outcome. The content is only the latest
+captured root output: an empty object means none was captured, and a nil or
+absent content does not mean the graph succeeded. Consumers must not depend on
+backend-identical nested output values. Normalizing those values would be a
+separate runtime compatibility change rather than part of this current-state
+contract.
 
 `subagents/step_events.py::subagent_run_event()` maps streamed `task_*` chunks
 to persisted events. The worker batches them through `put_batch()`:
@@ -321,6 +330,12 @@ to persisted events. The worker batches them through `put_batch()`:
 
 Terminal subagent status is one of `completed`, `failed`, `cancelled`, or
 `timed_out`.
+
+The live `task_*` chunks carry `dispatch_message_id` when the issuing assistant
+message has an ID. Its value is copied to the persisted event's content and
+metadata. Together with `task_id` it identifies the dispatch even when a model
+reuses a tool-call ID in a later message. The event row's `run_id` identifies
+the run that executed the task, including when execution resumes after approval.
 
 Malformed lifecycle chunks are not persisted. Every chunk requires a non-empty
 string `task_id`; `task_running` additionally requires a non-negative integer
@@ -340,10 +355,18 @@ Schema. It is the authoritative field-level reference.
 | --- | --- |
 | Frontend thread history | `GET /api/threads/{thread_id}/messages/page` scans `list_messages()`, removes middleware rows, subagent AI responses, and superseded regenerate runs, then applies frontend message visibility rules. |
 | Per-run message clients | Thread-scoped and stateless run message endpoints call `list_messages_by_run()`. |
-| Run debug/audit | `GET /api/threads/{thread_id}/runs/{run_id}/events` calls `list_events()` and supports `event_types`, `task_id`, `limit`, and `after_seq`. |
-| Historical subtask cards | Fetch `subagent.step` through the run-events endpoint, filtered and paginated by `task_id`. |
+| Run debug/audit | `GET /api/threads/{thread_id}/runs/{run_id}/events` calls `list_events()` and supports `event_types`, `task_id`, `dispatch_message_id`, `limit`, and `after_seq`. |
+| Historical subtask cards | Fetch `subagent.step` through the run-events endpoint, filtered and paginated by `task_id`. A dispatch-specific client can also supply `dispatch_message_id`. |
 | Memory audit | Filters run events to `context:memory` and compares `content_sha256`; full memory text is not duplicated into the event store. |
 | Workspace review | `GET /api/threads/{thread_id}/runs/{run_id}/workspace-changes` projects the latest `workspace_changes` payload. |
+
+The run-events endpoint combines all provided filters before applying the
+page limit. Older rows without a dispatch ID are only eligible when the
+`dispatch_message_id` filter is omitted.
+
+Extension-provided stores opt in by declaring the `dispatch_message_id` keyword
+parameter in `list_events()` and applying it before pagination. The endpoint
+returns HTTP 501 for a dispatch query on an older store.
 
 Token and cost summaries are not reconstructed by reading event rows.
 `RunJournal` accumulates usage while callbacks fire, and the worker writes the
@@ -383,9 +406,9 @@ be used by new producers.
 - Tool-call intent is embedded in `llm.ai.response.content.tool_calls`; it is
   not a first-class event. A missing or timed-out result may have no dedicated
   outcome event.
-- `run.end.metadata.status` is only a root graph completion marker and is
-  always `success`. `RunRow.status` remains authoritative for lifecycle state,
-  and worker loss may leave no terminal event.
+- `run.end` mirrors the confirmed RunRow outcome, but it is publication, not
+  proof: a fenced worker, a crash before finalization, or a paused run can leave
+  no terminal frame. `RunRow.status` remains authoritative for lifecycle state.
 - Nested non-JSON values in `run.end.content` have backend-dependent
   representations: memory retains Python values, while JSONL and database
   stores read them back as strings.

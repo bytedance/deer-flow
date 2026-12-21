@@ -153,6 +153,46 @@ def test_computer_use_adapter_list_and_install_guards(monkeypatch):
         assert item["health"] == "unknown"
         assert item["description"] == "List the applications the agent may control in computer_use.local_driver.apps."
         assert item["version"] == "0.68.0"
+        assert item["computer_use"] == {
+            "backend": "local_cua_driver",
+            "ready": False,
+            "blockers": [{"code": "LOCAL_APPS_NOT_CONFIGURED", "message": "List the applications the agent may control in computer_use.local_driver.apps."}],
+            "pinned_driver_version": "0.68.0",
+            # The panel's install gate follows install() (config is disabled here), not the agent's install_allowed.
+            "host_install_available": False,
+            "host_install_refusal": "DISABLED",
+            "permissions": {"accessibility": None, "screen_recording": None},
+        }
+
+        def listed_projection():
+            response = client.get("/api/capabilities/installations/computer_use")
+            assert response.status_code == 200
+            return response.json()["items"][0]["computer_use"]
+
+        # Single-user local mode with no driver yet: the Install button is offered.
+        status_obj.installed = False
+        status_obj.driver_version = None
+        current_config.computer_use = ComputerUseConfig(enabled=True, backend="local_cua_driver", local_driver=ComputerLocalDriverConfig())
+        monkeypatch.setattr(capabilities, "local_driver_refusal", lambda _cfg: None)
+        assert (listed_projection()["host_install_available"], listed_projection()["host_install_refusal"]) == (True, None)
+
+        # A refused deployment reports the policy code instead.
+        monkeypatch.setattr(capabilities, "local_driver_refusal", lambda _cfg: ComputerBlocker("LOCAL_MULTI_USER", "refused"))
+        assert (listed_projection()["host_install_available"], listed_projection()["host_install_refusal"]) == (False, "LOCAL_MULTI_USER")
+
+        # An unsupported platform is refused before the user clicks.
+        monkeypatch.setattr(capabilities, "local_driver_refusal", lambda _cfg: None)
+        status_obj.blockers = (ComputerBlocker("LOCAL_UNSUPPORTED_PLATFORM", "This platform has no pinned cua-driver build."),)
+        assert (listed_projection()["host_install_available"], listed_projection()["host_install_refusal"]) == (False, "LOCAL_UNSUPPORTED_PLATFORM")
+
+        # Already installed: nothing to install and no refusal to explain.
+        status_obj.installed = True
+        assert (listed_projection()["host_install_available"], listed_projection()["host_install_refusal"]) == (False, None)
+
+        # Remote runtime: nothing is installed on the Gateway host.
+        current_config.computer_use = ComputerUseConfig(enabled=True, backend="remote_cua")
+        assert listed_projection()["host_install_refusal"] == "BACKEND_NOT_LOCAL"
+        current_config.computer_use = ComputerUseConfig(enabled=False)
 
         install_body = {"plugin_id": "computer-use", "name": "computer-use", "configuration": {}}
 

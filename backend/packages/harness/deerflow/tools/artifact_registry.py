@@ -520,7 +520,9 @@ def extract_artifacts_from_result(
         return entries
 
     for block in content:
-        if not isinstance(block, dict):
+        if isinstance(block, str):
+            block = {"type": "text", "text": block}
+        elif not isinstance(block, dict):
             continue
         block_type = block.get("type", "")
 

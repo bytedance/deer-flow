@@ -83,8 +83,9 @@ The `.xlsx` reader continues to use the spatial extension. Legacy workbooks that
 cannot be opened are reported and skipped while other input files continue;
 analysis fails if no tables can be loaded.
 
-The data-analysis console preview displays carriage returns and line feeds in
-column names and values as `\r` and `\n` so each result row fits on one line.
+The data-analysis console displays carriage returns and line feeds as `\r`
+and `\n` in table and column names, sample rows (`inspect`), query results
+(`query`), and top values (`summary`). Literal `\r` and `\n` text looks the same.
 Export to CSV or JSON to preserve the original line breaks.
 
 Administrators can see **Could not load** warnings in Capability Center > Skills
@@ -632,6 +633,14 @@ For You.com `web_search`, set `include_domains` and `exclude_domains` in
 with or without an API key. See
 [You.com source filters](../../backend/docs/CONFIGURATION.md#youcom-source-filters)
 for limits and empty results.
+
+For Serply `web_search`, set `include_domains` and `exclude_domains` in
+`config.yaml` to filter `search`, `news` and `scholar` results before applying
+`max_results`. Each list accepts up to 10 domains. Omit it or use `[]` for
+no restriction. Exclusions take priority and cover subdomains. Scholar keeps
+matching articles even when it must clear an out-of-scope PDF link. See
+[Serply source filters](../../backend/docs/CONFIGURATION.md#serply-source-filters)
+for an example and details on empty results.
 
 Serper web and image search can use another Serper-compatible provider through
 `SERPER_BASE_URL` and that provider's `SERPER_API_KEY`. Each tool can instead set
