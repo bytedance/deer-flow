@@ -298,10 +298,11 @@ def _replace_unencodable_stdout() -> None:
         reconfigure(errors="replace")
 
 
-def _json_dumps(payload: object) -> str:
+def _json_dumps(payload: object, *, fallback_encoding: str = "ascii") -> str:
     """Escape non-ASCII unless stdout is UTF-8, so a JSON record stays lossless on any code page."""
     try:
-        utf8 = codecs.lookup(getattr(sys.stdout, "encoding", None) or "ascii").name in {"utf-8", "utf-8-sig"}
+        encoding = getattr(sys.stdout, "encoding", None) or fallback_encoding
+        utf8 = codecs.lookup(encoding).name in {"utf-8", "utf-8-sig"}
     except LookupError:
         utf8 = False
     return json.dumps(payload, ensure_ascii=not utf8, default=str)
@@ -460,13 +461,8 @@ def _threads_main(argv: Sequence[str]) -> int:
         threads = []
 
     if args.json:
-        # A redirected Windows stdout may use a code page that cannot encode every title.
-        encoding = getattr(sys.stdout, "encoding", None) or "utf-8"
-        try:
-            utf8 = codecs.lookup(encoding).name == "utf-8"
-        except LookupError:
-            utf8 = False
-        payload = json.dumps({"thread_list": threads}, ensure_ascii=not utf8, default=str)
+        # Keep literal titles on in-memory streams that report no encoding.
+        payload = _json_dumps({"thread_list": threads}, fallback_encoding="utf-8")
         try:
             print(payload, flush=True)
         except BrokenPipeError:
