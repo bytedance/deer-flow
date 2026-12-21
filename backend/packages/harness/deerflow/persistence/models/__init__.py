@@ -9,9 +9,8 @@ The actual ORM classes have moved to entity-specific subpackages:
 - ``deerflow.persistence.feedback``
 - ``deerflow.persistence.user``
 
-``RunEventRow`` remains in ``deerflow.persistence.models.run_event`` because
-its storage implementation lives in ``deerflow.runtime.events.store.db`` and
-there is no matching entity directory.
+Run-event and subagent checkpoint writer models stay here because their
+storage implementations live in ``deerflow.runtime``.
 """
 
 from deerflow.persistence.agents.model import AgentRow
@@ -33,6 +32,7 @@ from deerflow.persistence.mcp_agent_grants.model import McpAgentGrantRow
 from deerflow.persistence.mcp_oauth_tokens.model import McpOAuthTokenRow
 from deerflow.persistence.mcp_tasks.model import McpTaskRow
 from deerflow.persistence.models.run_event import RunEventRow, RunEventThreadSeqRow
+from deerflow.persistence.models.subagent_checkpoint_writer import SubagentCheckpointWriterRow
 from deerflow.persistence.notification_deliveries.model import NotificationDeliveryRow
 from deerflow.persistence.personal_access_tokens.model import PersonalAccessTokenRow
 from deerflow.persistence.projects.model import ProjectDocumentRow, ProjectRow
@@ -92,6 +92,7 @@ __all__ = [
     "ScheduledTaskRunRow",
     "SubagentBatchRow",
     "SubagentBatchItemRow",
+    "SubagentCheckpointWriterRow",
     "ThreadMetaRow",
     "ThreadReadMarkerRow",
     "ThreadReadVersionRow",

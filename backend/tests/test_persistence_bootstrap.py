@@ -150,6 +150,7 @@ async def test_empty_branch_creates_all_and_stamps_head(tmp_path: Path) -> None:
             "feedback",
             "users",
             "run_events",
+            "subagent_checkpoint_writers",
             "channel_connections",
             "channel_credentials",
             "channel_conversations",
@@ -436,6 +437,94 @@ async def test_scheduled_task_delegation_upgrade_retry_and_downgrade(tmp_path, b
                     await conn.execute(sa.text(f'DROP SCHEMA "{schema}" CASCADE'))
         finally:
             await engine.dispose()
+
+
+@asyncio_test
+@pytest.mark.parametrize("backend", ["sqlite", "postgres"])
+@pytest.mark.parametrize("fresh", [True, False], ids=["create_all", "upgrade"])
+async def test_subagent_checkpoint_writer_constraints_and_downgrade(tmp_path, backend, fresh):
+    previous, revision = "0068_coordination_parent_thread", "0069_subagent_checkpoint_writers"
+    engine, schema = await _drift_engine(tmp_path, backend)
+    try:
+        cfg = _get_alembic_config(engine, postgres_schema=schema)
+        if fresh:
+            await bootstrap_schema(engine, backend=backend, postgres_schema=schema)
+        else:
+            await asyncio.to_thread(command.upgrade, cfg, previous)
+            await asyncio.to_thread(command.upgrade, cfg, revision)
+
+        table = Base.metadata.tables["subagent_checkpoint_writers"]
+        first = dict(thread_id="thread", checkpoint_ns="child", thread_incarnation="generation", execution_id="one", protocol_version=1, write_revision=0)
+        second = dict(first, checkpoint_ns="sibling", execution_id="two")
+        third = dict(first, checkpoint_ns="third", execution_id="three")
+        async with engine.begin() as conn:
+            assert await conn.scalar(sa.select(sa.func.count()).select_from(table)) == 0
+            # NULL sequences permit multiple open children of the same thread.
+            await conn.execute(table.insert(), [first, second])
+            await conn.execute(table.update().where(table.c.execution_id == "one").values(write_revision=1, closure_seq=1, closed_at_ms=123))
+            for invalid in (
+                dict(first, execution_id="other"),
+                dict(first, checkpoint_ns="other"),
+                dict(third, closure_seq=1, write_revision=1, closed_at_ms=124),
+                dict(third, protocol_version=2),
+                dict(third, write_revision=-1),
+                dict(third, closure_seq=0, write_revision=1, closed_at_ms=124),
+                dict(third, closure_seq=2, closed_at_ms=124),
+                dict(third, closure_seq=2, write_revision=1),
+                dict(third, closed_at_ms=124),
+            ):
+                with pytest.raises(sa.exc.IntegrityError):
+                    async with conn.begin_nested():
+                        await conn.execute(table.insert(), invalid)
+
+        if not fresh:
+            # The table may already exist if upgrade stopped before stamping.
+            await asyncio.to_thread(command.stamp, cfg, previous)
+            await asyncio.to_thread(command.upgrade, cfg, revision)
+            with pytest.raises(RuntimeError, match="Cannot downgrade"):
+                await asyncio.to_thread(command.downgrade, cfg, previous)
+            assert await _alembic_version(engine) == revision
+            async with engine.connect() as conn:
+                assert (await conn.execute(sa.select(table.c.closure_seq).order_by(table.c.execution_id))).scalars().all() == [1, None]
+    finally:
+        try:
+            if schema:
+                async with engine.begin() as conn:
+                    await conn.execute(sa.text(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE'))
+        finally:
+            await engine.dispose()
+
+
+@asyncio_test
+async def test_empty_writer_downgrade_removes_only_its_sqlite_guards(tmp_path):
+    previous, revision = "0068_coordination_parent_thread", "0069_subagent_checkpoint_writers"
+    engine = create_async_engine(_url(tmp_path))
+    cfg = _get_alembic_config(engine)
+    try:
+        await asyncio.to_thread(command.upgrade, cfg, previous)
+        # These tables belong to LangGraph and have independent lifetimes.
+        async with engine.begin() as conn:
+            for name in ("checkpoints", "writes"):
+                await conn.exec_driver_sql(f"CREATE TABLE {name} (thread_id TEXT)")
+                await conn.exec_driver_sql(f"INSERT INTO {name} VALUES ('existing')")
+        await asyncio.to_thread(command.upgrade, cfg, revision)
+        async with engine.begin() as conn:
+            assert await conn.scalar(sa.text("SELECT count(*) FROM subagent_checkpoint_writers")) == 0
+            for name in ("checkpoints", "writes"):
+                for action in ("insert", "update"):
+                    await conn.exec_driver_sql(f"CREATE TRIGGER df_dcr_v1_{name}_{action} BEFORE {action} ON {name} BEGIN SELECT 1 FROM subagent_checkpoint_writers; END")
+            await conn.exec_driver_sql("CREATE TRIGGER unrelated AFTER INSERT ON writes BEGIN SELECT 1; END")
+        await asyncio.to_thread(command.downgrade, cfg, previous)
+        assert "subagent_checkpoint_writers" not in await _table_names(engine)
+        async with engine.begin() as conn:
+            assert (await conn.execute(sa.text("SELECT name FROM sqlite_schema WHERE type='trigger' AND tbl_name IN ('checkpoints','writes')"))).scalars().all() == ["unrelated"]
+            for name in ("checkpoints", "writes"):
+                assert await conn.scalar(sa.text(f"SELECT thread_id FROM {name}")) == "existing"
+                await conn.exec_driver_sql(f"INSERT INTO {name} VALUES ('next')")
+        await asyncio.to_thread(command.upgrade, cfg, revision)
+        assert "subagent_checkpoint_writers" in await _table_names(engine)
+    finally:
+        await engine.dispose()
 
 
 def _seed_at_revision(revision: str, *, drop_version_row: bool):

@@ -31,7 +31,7 @@ from deerflow.persistence.postgres_schema import build_asyncpg_connect_args
 from deerflow.persistence.user.im_notifications import DISABLED_BY_OWNER, ImNotificationPreferencesRepository
 
 _FEISHU_ORIGIN = {"provider": "feishu", "account_id": "ou_owner", "chat_id": "oc_private"}
-HEAD = "0068_coordination_parent_thread"
+HEAD = "0069_subagent_checkpoint_writers"
 
 
 @pytest_asyncio.fixture(params=["sqlite", "postgres"])
@@ -395,7 +395,8 @@ async def test_coordination_migration_matches_model_and_downgrades(database):
     script = ScriptDirectory.from_config(config)
     assert script.get_current_head() == HEAD
     assert bootstrap._get_head_revision() == HEAD
-    assert script.get_revision(HEAD).down_revision == provider_backoff_revision
+    assert script.get_revision(HEAD).down_revision == "0068_coordination_parent_thread"
+    assert script.get_revision("0068_coordination_parent_thread").down_revision == provider_backoff_revision
     assert script.get_revision(provider_backoff_revision).down_revision == task_list_index_revision
     assert script.get_revision(task_list_index_revision).down_revision == batch_item_retry_revision
     revision = HEAD
@@ -457,7 +458,7 @@ async def test_coordination_migration_matches_model_and_downgrades(database):
         tables_after = await conn.run_sync(lambda sync: set(inspect(sync).get_table_names()))
         columns_after = await conn.run_sync(lambda sync: {item["name"] for item in inspect(sync).get_columns("coord_tasks")})
         indexes_after = await conn.run_sync(lambda sync: {index["name"] for index in inspect(sync).get_indexes("coord_tasks")})
-        assert tables_after == tables_before
+        assert tables_after == tables_before - {"subagent_checkpoint_writers"}
         assert columns_after == columns_at_0066
         assert indexes_after == indexes_at_0066 - {task_list_index.name}
         assert "channel_origin" in columns_after
