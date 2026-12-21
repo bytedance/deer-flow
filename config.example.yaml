@@ -1051,6 +1051,7 @@ tools:
   #   # vertical: search             # search (default), news, or scholar; time_range applies to search and news only
   #   # gl: us                       # Optional country code for the results
   #   # hl: en                       # Optional interface language
+  #   # resolve_links: true          # Swap Google redirect links for publisher URLs (one extra request); false keeps the redirects
   #   # api_key: $SEARCHAPI_API_KEY  # Optional if the env var is set
 
   # News search tool (uses Webz.io News Search, requires WEBZ_API_KEY)

@@ -433,3 +433,132 @@ class TestWebSearchTool:
 
         assert result["total_results"] == 1
         assert mock_get.call_args.kwargs["headers"]["Authorization"] == "Bearer env-key"
+
+
+def _redirect_rows(n: int) -> list[dict]:
+    return [
+        {
+            "position": i,
+            "title": f"Story {i}",
+            "link": f"https://www.google.com/goto?url=CAESredirect{i}",
+            "link_token": f"token-{i}",
+            "snippet": f"Summary {i}",
+        }
+        for i in range(1, n + 1)
+    ]
+
+
+class TestRedirectResolution:
+    def test_redirects_are_resolved_in_one_batch_for_the_selected_rows(self):
+        patcher, _ = _patch_config({"api_key": "k", "vertical": "news", "max_results": 3})
+        try:
+            with patch("deerflow.community.searchapi.tools.httpx.Client") as mock_client:
+                client = mock_client.return_value.__enter__.return_value
+                client.get.return_value = _make_response({"organic_results": _redirect_rows(10)})
+                client.post.return_value = _make_response({"results": [{"id": str(i), "link": f"https://publisher.example.com/{i + 1}"} for i in range(3)]})
+                result = _run("q", max_results=3)
+        finally:
+            patcher.stop()
+
+        assert client.post.call_count == 1
+        call = client.post.call_args
+        assert call.args[0] == ENDPOINT
+        assert call.kwargs["params"] == {"engine": "google_resolve"}
+        assert call.kwargs["headers"]["Authorization"] == "Bearer k"
+        # Only the three rows selected for output are sent.
+        assert call.kwargs["json"] == {"results": [{"link_token": f"token-{i}", "id": str(i - 1)} for i in range(1, 4)]}
+        assert [r["url"] for r in result["results"]] == [f"https://publisher.example.com/{i}" for i in range(1, 4)]
+        assert all("url_is_redirect" not in r for r in result["results"])
+
+    def test_rows_without_a_token_are_left_alone(self, mock_config_with_key):
+        rows = _search_rows(2) + _redirect_rows(1)
+        with patch("deerflow.community.searchapi.tools.httpx.Client") as mock_client:
+            client = mock_client.return_value.__enter__.return_value
+            client.get.return_value = _make_response({"organic_results": rows})
+            client.post.return_value = _make_response({"results": [{"id": "2", "link": "https://publisher.example.com/1"}]})
+            result = _run("q")
+
+        assert client.post.call_args.kwargs["json"] == {"results": [{"link_token": "token-1", "id": "2"}]}
+        assert [r["url"] for r in result["results"]] == ["https://example.com/1", "https://example.com/2", "https://publisher.example.com/1"]
+
+    def test_no_resolver_call_when_no_row_has_a_token(self, mock_config_with_key):
+        with patch("deerflow.community.searchapi.tools.httpx.Client") as mock_client:
+            client = mock_client.return_value.__enter__.return_value
+            client.get.return_value = _make_response({"organic_results": _search_rows(3)})
+            _run("q")
+
+        client.post.assert_not_called()
+
+    def test_unresolved_rows_keep_the_redirect_and_say_so(self, mock_config_with_key):
+        resolver_answer = {
+            "results": [
+                {"id": "0", "link": "https://publisher.example.com/1"},
+                # Not ready yet: the resolver hands the token back.
+                {"id": "1", "link_token": "token-2"},
+            ],
+            "retry_after": 17,
+        }
+        with patch("deerflow.community.searchapi.tools.httpx.Client") as mock_client:
+            client = mock_client.return_value.__enter__.return_value
+            client.get.return_value = _make_response({"organic_results": _redirect_rows(2)})
+            client.post.return_value = _make_response(resolver_answer)
+            result = _run("q")
+
+        first, second = result["results"]
+        assert first["url"] == "https://publisher.example.com/1"
+        assert "url_is_redirect" not in first
+        assert second["url"] == "https://www.google.com/goto?url=CAESredirect2"
+        assert second["url_is_redirect"] is True
+
+    def test_resolved_destination_goes_through_url_screening(self, mock_config_with_key):
+        with patch("deerflow.community.searchapi.tools.httpx.Client") as mock_client:
+            client = mock_client.return_value.__enter__.return_value
+            client.get.return_value = _make_response({"organic_results": _redirect_rows(1)})
+            client.post.return_value = _make_response({"results": [{"id": "0", "link": "http://169.254.169.254/latest/meta-data"}]})
+            result = _run("q")
+
+        assert result["results"][0]["url"] == ""
+        assert "url_is_redirect" not in result["results"][0]
+
+    def test_resolver_http_error_keeps_the_search_results(self, mock_config_with_key, caplog):
+        failing = MagicMock()
+        failing.status_code = 503
+        failing.text = '{"error": "echo secret-query-text"}'
+        failing.raise_for_status.side_effect = httpx.HTTPStatusError("503", request=MagicMock(), response=failing)
+        with patch("deerflow.community.searchapi.tools.httpx.Client") as mock_client, caplog.at_level(logging.WARNING):
+            client = mock_client.return_value.__enter__.return_value
+            client.get.return_value = _make_response({"organic_results": _redirect_rows(2)})
+            client.post.return_value = failing
+            result = _run("q")
+
+        assert result["total_results"] == 2
+        assert all(r["url_is_redirect"] is True for r in result["results"])
+        assert "HTTP 503" in caplog.text
+        assert "secret-query-text" not in caplog.text
+
+    def test_resolver_network_error_or_bad_payload_keeps_the_search_results(self, mock_config_with_key):
+        for side_effect, payload in ((httpx.ReadTimeout("slow"), None), (None, {"results": "nope"}), (None, ["not", "a", "dict"])):
+            with patch("deerflow.community.searchapi.tools.httpx.Client") as mock_client:
+                client = mock_client.return_value.__enter__.return_value
+                client.get.return_value = _make_response({"organic_results": _redirect_rows(1)})
+                if side_effect is not None:
+                    client.post.side_effect = side_effect
+                else:
+                    client.post.return_value = _make_response(payload)
+                result = _run("q")
+
+            assert result["results"][0]["url"] == "https://www.google.com/goto?url=CAESredirect1"
+            assert result["results"][0]["url_is_redirect"] is True
+
+    def test_resolve_links_false_skips_the_request(self):
+        patcher, _ = _patch_config({"api_key": "k", "resolve_links": False})
+        try:
+            with patch("deerflow.community.searchapi.tools.httpx.Client") as mock_client:
+                client = mock_client.return_value.__enter__.return_value
+                client.get.return_value = _make_response({"organic_results": _redirect_rows(1)})
+                result = _run("q")
+        finally:
+            patcher.stop()
+
+        client.post.assert_not_called()
+        assert result["results"][0]["url_is_redirect"] is True

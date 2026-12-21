@@ -6,6 +6,12 @@ web SERP plus the Google News and Google Scholar verticals, so a research run
 can be pointed at recent coverage or at papers by switching ``vertical`` in
 config.yaml. An API key is required. Sign up at https://www.searchapi.io and
 see https://www.searchapi.io/docs/google for the endpoint reference.
+
+Google News, and Google Search for some rows, answer with an encrypted
+``google.com/goto`` redirect plus a ``link_token`` instead of the publisher
+URL. The rows picked for output are sent in one batch to SearchApi's Google
+Resolve API (https://www.searchapi.io/docs/google-resolve-api), and each
+resolved destination goes through the same URL screening as any other link.
 """
 
 import json
@@ -38,6 +44,9 @@ _ENGINES: dict[str, str] = {
     "scholar": "google_scholar",
 }
 _RESULTS_KEY = "organic_results"
+_RESOLVE_ENGINE = "google_resolve"
+# The resolver takes at most 25 tokens per request; one page never carries more than 20 rows.
+_RESOLVE_BATCH = 25
 # Optional request parameters that are passed through from config.yaml as-is.
 _PASSTHROUGH_PARAMS = ("gl", "hl")
 _TIME_PERIOD_BY_TIME_RANGE: dict[SearchTimeRange, str] = {
@@ -128,6 +137,14 @@ def _response_rows(data: dict, query: str) -> tuple[list[dict], str | None]:
     return usable, None
 
 
+def _request_headers(api_key: str) -> dict[str, str]:
+    return {
+        "Authorization": f"Bearer {api_key}",
+        "Accept": "application/json",
+        "User-Agent": "deerflow",
+    }
+
+
 def _searchapi_get(api_key: str, query: str, params: dict[str, object]) -> tuple[dict | None, str | None]:
     """Send a GET request to the SearchApi endpoint.
 
@@ -136,14 +153,9 @@ def _searchapi_get(api_key: str, query: str, params: dict[str, object]) -> tuple
     and ``error_json`` is a serialized structured error ready to return. The key
     travels in the Authorization header, never in the URL.
     """
-    headers = {
-        "Authorization": f"Bearer {api_key}",
-        "Accept": "application/json",
-        "User-Agent": "deerflow",
-    }
     try:
         with httpx.Client(timeout=30) as client:
-            response = client.get(_SEARCHAPI_ENDPOINT, headers=headers, params=params)
+            response = client.get(_SEARCHAPI_ENDPOINT, headers=_request_headers(api_key), params=params)
         response.raise_for_status()
         data = response.json()
         if not isinstance(data, dict):
@@ -158,6 +170,53 @@ def _searchapi_get(api_key: str, query: str, params: dict[str, object]) -> tuple
         # The exception class only, for the same reason.
         logger.error("SearchApi request failed: %s", type(e).__name__)
         return None, json.dumps({"error": str(e)[:500], "query": query}, ensure_ascii=False)
+
+
+def _resolve_redirect_urls(api_key: str, rows: list[dict], results: list[dict]) -> None:
+    """Replace Google redirect URLs in ``results`` with their publisher URLs, in place.
+
+    ``rows`` are the raw rows behind ``results``, in the same order. Every row
+    that carries a ``link_token`` goes into one batch request to the Google
+    Resolve API. A destination that comes back replaces the redirect after the
+    usual URL screening. A row the resolver leaves unresolved (it returns the
+    token again, for a link that is not ready yet or cannot be resolved), or
+    any HTTP or network failure, keeps the redirect and its ``url_is_redirect``
+    flag: resolution never turns a successful search into an error.
+    """
+    items = [{"link_token": row["link_token"], "id": str(index)} for index, row in enumerate(rows) if isinstance(row.get("link_token"), str) and row["link_token"]][:_RESOLVE_BATCH]
+    if not items:
+        return
+    try:
+        with httpx.Client(timeout=30) as client:
+            response = client.post(_SEARCHAPI_ENDPOINT, headers=_request_headers(api_key), params={"engine": _RESOLVE_ENGINE}, json={"results": items})
+        response.raise_for_status()
+        data = response.json()
+    except httpx.HTTPStatusError as e:
+        # The status code only, as for the search request.
+        logger.warning("SearchApi link resolution returned HTTP %s; keeping the Google redirect URLs", e.response.status_code)
+        return
+    except Exception as e:
+        logger.warning("SearchApi link resolution failed: %s; keeping the Google redirect URLs", type(e).__name__)
+        return
+    entries = data.get("results") if isinstance(data, dict) else None
+    if not isinstance(entries, list):
+        logger.warning("SearchApi link resolution returned an unexpected response format; keeping the Google redirect URLs")
+        return
+
+    resolved = 0
+    for entry in entries:
+        # An entry that still carries its token was not resolved.
+        if not isinstance(entry, dict) or entry.get("link_token") or not isinstance(entry.get("link"), str):
+            continue
+        try:
+            index = int(entry.get("id"))
+        except (TypeError, ValueError):
+            continue
+        if 0 <= index < len(results) and results[index].pop("url_is_redirect", False):
+            results[index]["url"] = safe_public_result_url(entry["link"])
+            resolved += 1
+    if resolved < len(items):
+        logger.info("SearchApi resolved %d of %d Google redirect URLs; the rest keep the redirect", resolved, len(items))
 
 
 def _resource_url(value: object) -> str:
@@ -177,6 +236,9 @@ def _normalize_row(vertical: str, row: dict) -> dict:
         "url": safe_public_result_url(row.get("link")),
         "content": _text(row.get("snippet")),
     }
+    if isinstance(row.get("link_token"), str) and row["link_token"]:
+        # ``link`` is a google.com/goto redirect, not the publisher URL; cleared once resolved.
+        result["url_is_redirect"] = True
     if vertical == "news":
         result["published"] = _text(row.get("iso_date")) or _text(row.get("date"))
         result["source"] = _text(row.get("source"))
@@ -238,7 +300,11 @@ def web_search_tool(query: str, max_results: int = 5, time_range: SearchTimeRang
         return json.dumps({"error": "No results found", "query": query}, ensure_ascii=False)
 
     # A page can carry more rows than asked for, so the cap is also applied here.
-    normalized_results = [_normalize_row(vertical, row) for row in rows[:max_results]]
+    selected = rows[:max_results]
+    normalized_results = [_normalize_row(vertical, row) for row in selected]
+    # Only the rows selected for output are resolved. ``resolve_links: false`` skips the extra request.
+    if extra.get("resolve_links", True) is not False:
+        _resolve_redirect_urls(api_key, selected, normalized_results)
 
     output: dict[str, object] = {"query": query, "total_results": len(normalized_results)}
     if time_range is not None:
