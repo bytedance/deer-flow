@@ -808,6 +808,7 @@ async def test_start_run_rejects_reused_key_with_different_request(_stub_app_con
     )
 
     with (
+        # Without a valid 'ops' config, the retry returns 422 before the 409 check at admission.
         patch("app.gateway.services.load_agent_config", side_effect=lambda name, **_: agents[name]),
         patch("app.gateway.services.resolve_agent_factory", return_value=object()),
         patch("app.gateway.services.run_agent", side_effect=AssertionError("worker must not attach")),
