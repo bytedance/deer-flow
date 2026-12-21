@@ -72,12 +72,14 @@ import hashlib
 import json
 import logging
 import posixpath
+import re
 import threading
 import uuid
 from collections import Counter, OrderedDict, defaultdict, deque
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Literal, override
+from urllib.parse import urlsplit
 
 from langchain.agents import AgentState
 from langchain.agents.middleware import AgentMiddleware
@@ -113,6 +115,12 @@ _DEFAULT_WINDOW_SIZE = 20  # track last N tool calls
 _DEFAULT_MAX_TRACKED_THREADS = 100  # LRU limit for tracked thread/run scopes
 _DEFAULT_TOOL_FREQ_WARN = 30  # record a metric after 30 calls to one tool type
 _DEFAULT_TOOL_FREQ_HARD_LIMIT = 50  # record a second metric after 50 calls
+_DEFAULT_STAGNATION_ENABLED = True
+_DEFAULT_PINGPONG_WARN_CYCLES = 2
+_DEFAULT_PINGPONG_HARD_CYCLES = 3
+_DEFAULT_JITTER_WARN_THRESHOLD = 3
+_DEFAULT_JITTER_HARD_LIMIT = 5
+_DEFAULT_JITTER_SIMILARITY_THRESHOLD = 0.55
 _MAX_PENDING_WARNINGS_PER_RUN = 4
 # Stands in for ``read_file``'s omitted ``end_line`` in a call key: the read
 # runs to the last line, which is not the same window as any numbered bound.
@@ -123,7 +131,15 @@ _OPEN_ENDED_READ = "end"
 # ``create_issue`` send it), so it stays in the key.
 _UI_NARRATION_TOOLS = frozenset({"bash", "ls", "glob", "grep"})
 _FILE_WRITE_TOOLS = frozenset({"write_file", "str_replace"})
+_BASH_TOOL_NAMES = frozenset({"bash", "bash_tool"})
+_JITTER_TRACKED_TOOLS = frozenset({"web_search", "web_fetch", "bash", "bash_tool", "grep", "glob"})
 _ERROR_RESULT_HASH = "error"
+
+_EXCEPTION_CLASS_RE = re.compile(r"\b([A-Z][A-Za-z0-9_]*(?:Error|Exception|Failure))\b")
+_HTTP_STATUS_RE = re.compile(r"\bHTTP\s+([45]\d\d)\b", re.IGNORECASE)
+_TOKEN_RE = re.compile(r"[a-z0-9_./:-]+")
+_BASH_NOISE_FLAGS = frozenset({"-q", "-v", "-vv", "-vvv", "-s", "-x", "--quiet", "--verbose", "--no-header"})
+_BASH_NOISE_PREFIXES = ("--tb=", "--color=", "-k")
 
 type _RunScopeKey = tuple[str, str | None]
 type _ObservationKey = tuple[str, str | None]
@@ -268,6 +284,129 @@ def _hash_tool_calls(tool_calls: list[dict]) -> str:
     return hashlib.md5(blob.encode()).hexdigest()[:12]
 
 
+def _extract_error_signature(result: ToolMessage) -> str | None:
+    """Extract a normalized error class/code from an error ToolMessage.
+
+    Ignores attempt counters, line numbers, and transient prose so identical
+    failure modes match across retries while genuine progress across a code
+    edit (e.g. ``ImportError`` -> ``AssertionError``) stays distinguishable.
+    """
+    text = result.content if isinstance(result.content, str) else str(result.content or "")
+    # Prefer the most specific Python/runtime exception class mentioned after
+    # ToolErrorHandlingMiddleware's outer wrapper (e.g. "failed with RuntimeError: AssertionError: ...").
+    # Non-fatal ``*Warning`` classes (e.g. ``DeprecationWarning``) are excluded by
+    # ``_EXCEPTION_CLASS_RE`` so trailing warning noise cannot mask the real failure.
+    exc_matches = _EXCEPTION_CLASS_RE.findall(text)
+    generic_fallback: str | None = None
+    if exc_matches:
+        non_generic = [name for name in exc_matches if name not in {"RuntimeError", "ToolException", "Exception"}]
+        if non_generic:
+            return non_generic[-1]
+        generic_fallback = exc_matches[-1]
+
+    http_match = _HTTP_STATUS_RE.search(text)
+    if http_match:
+        return f"HTTP_{http_match.group(1)}"
+
+    lowered = text.lower()
+    if "0 results" in lowered or "no results" in lowered or "not found" in lowered:
+        return "EmptyOrNotFound"
+    if "timeout" in lowered or "timed out" in lowered:
+        return "Timeout"
+    if "permission denied" in lowered or "forbidden" in lowered:
+        return "PermissionDenied"
+
+    metadata = result.additional_kwargs if isinstance(result.additional_kwargs, dict) else {}
+    meta = metadata.get(TOOL_META_KEY)
+    if isinstance(meta, dict):
+        err_type = meta.get("error_type")
+        if isinstance(err_type, str):
+            normalized_err = err_type.strip()
+            # Built-in bash nonzero exits default to error_type="unknown"; keep
+            # unclassified failures on Layer 1 exact-call detection instead of
+            # merging unrelated commands under one cross-command bucket.
+            if normalized_err and normalized_err.lower() != "unknown":
+                return f"meta:{normalized_err}"
+    return generic_fallback
+
+
+def _normalize_stem(token: str) -> str:
+    """Lightweight deterministic stemmer for English query/command tokens."""
+    if len(token) > 5 and token.endswith("ing"):
+        return token[:-3]
+    if len(token) > 4 and token.endswith("es"):
+        return token[:-2]
+    if len(token) > 4 and token.endswith("s") and not token.endswith("ss"):
+        return token[:-1]
+    return token
+
+
+def _extract_jitter_feature(tool_calls: Sequence[dict]) -> tuple[str, frozenset[str]] | None:
+    """Extract normalized (tool_name, token_set) for single-tool jitter detection."""
+    if len(tool_calls) != 1:
+        return None
+    tc = tool_calls[0]
+    name = str(tc.get("name") or "")
+    if name not in _JITTER_TRACKED_TOOLS:
+        return None
+    args, fallback_key = _normalize_tool_call_args(tc.get("args", {}))
+    if fallback_key is not None:
+        raw = fallback_key
+    elif name == "web_search":
+        raw = str(args.get("query") or "")
+    elif name == "web_fetch":
+        url = str(args.get("url") or "")
+        try:
+            parsed = urlsplit(url)
+        except ValueError:
+            return None
+        raw = f"{parsed.netloc} {parsed.path}"
+    elif name in _BASH_TOOL_NAMES:
+        cmd = str(args.get("command") or "")
+        kept = [part for part in cmd.split() if part not in _BASH_NOISE_FLAGS and not any(part.startswith(prefix) for prefix in _BASH_NOISE_PREFIXES)]
+        raw = " ".join(kept)
+    else:
+        raw = f"{args.get('path', '')} {args.get('pattern', '')}"
+
+    tokens = frozenset(_normalize_stem(tok) for tok in _TOKEN_RE.findall(raw.lower()) if len(tok) >= 2)
+    if not tokens:
+        return None
+    return name, tokens
+
+
+def _extract_target_signature(tool_calls: Sequence[dict]) -> str | None:
+    """Summarize the target file/command/url for semantic ping-pong cycle matching."""
+    if len(tool_calls) != 1:
+        return None
+    tc = tool_calls[0]
+    name = str(tc.get("name") or "")
+    args, _ = _normalize_tool_call_args(tc.get("args", {}))
+    if name in _FILE_WRITE_TOOLS or name == "read_file":
+        path = _tool_file_path(tc)
+        return f"{name}:{path}" if path else None
+    if name in _BASH_TOOL_NAMES:
+        feat = _extract_jitter_feature(tool_calls)
+        return f"bash:{' '.join(sorted(feat[1]))}" if feat else None
+    if name == "web_fetch":
+        url = str(args.get("url") or "").rstrip("/")
+        return f"web_fetch:{url}" if url else None
+    if name == "web_search":
+        feat = _extract_jitter_feature(tool_calls)
+        return f"web_search:{' '.join(sorted(feat[1]))}" if feat else None
+    if name in {"grep", "glob"}:
+        path = _tool_file_path(tc) or ""
+        pattern = str(args.get("pattern") or "")
+        return f"{name}:{path}:{pattern}" if (path or pattern) else None
+    return None
+
+
+def _jaccard_similarity(left: frozenset[str], right: frozenset[str]) -> float:
+    if not left or not right:
+        return 0.0
+    union = len(left | right)
+    return (len(left & right) / union) if union else 0.0
+
+
 @dataclass(frozen=True, slots=True)
 class _CallObservation:
     """Bounded process state; result fingerprints are never persisted or logged."""
@@ -275,20 +414,46 @@ class _CallObservation:
     call_hash: str
     message_id: str | None
     result_hash: str | None = None
+    raw_result_hash: str | None = None
     written_paths: frozenset[str] = frozenset()
+    tool_names: tuple[str, ...] = ()
+    jitter_feature: tuple[str, frozenset[str]] | None = None
+    target_signature: str | None = None
+    is_error: bool = False
+    error_signature: str | None = None
+    failed_tools: frozenset[str] = frozenset()
+    tool_error_signatures: tuple[tuple[str, str], ...] = ()
+    settled: bool = False
 
     @property
     def key(self) -> _ObservationKey:
         return self.call_hash, self.result_hash
 
+    @property
+    def cycle_signature(self) -> tuple[object, ...]:
+        """Semantic step key used for period-k ping-pong cycle detection."""
+        if self.is_error:
+            return ("error", self.tool_names, self.target_signature or self.call_hash, self.error_signature or _ERROR_RESULT_HASH)
+        if self.written_paths:
+            return ("write", self.tool_names, tuple(sorted(self.written_paths)))
+        return ("exact", self.call_hash, self.result_hash)
 
-def _tool_result_hash(result: ToolMessage) -> str | None:
+
+def _tool_result_hash(result: ToolMessage, *, distinguish_error_signature: bool = False) -> str | None:
     """Fingerprint successful data, ignoring receipt IDs and diagnostic churn."""
     metadata = result.additional_kwargs if isinstance(result.additional_kwargs, dict) else {}
     meta = metadata.get(TOOL_META_KEY)
-    # Repeated failures are not progress, even if diagnostics or classifications
-    # change. Read structured producer status, never infer errors from prose.
+    # Read structured producer status, never infer errors from prose.
+    # Without an intervening file write, repeated failures collapse to
+    # ``_ERROR_RESULT_HASH`` so changing attempt numbers never look like progress.
+    # After a file edit, distinguishing structured exception classes (e.g.
+    # ``ImportError`` -> ``AssertionError``) prevents false loop warnings during
+    # legitimate iterative debugging.
     if result.status == "error" or (isinstance(meta, dict) and meta.get("status") == "error"):
+        if distinguish_error_signature:
+            sig = _extract_error_signature(result)
+            if sig is not None:
+                return f"{_ERROR_RESULT_HASH}:{sig}"
         return _ERROR_RESULT_HASH
 
     # Ranged reads may return identical lines while the rest of a file changes.
@@ -317,7 +482,7 @@ def _tool_file_path(tool_call: dict) -> str | None:
     return posixpath.normpath(path) if isinstance(path, str) and path else None
 
 
-def _previous_observation(messages: Sequence) -> _CallObservation | None:
+def _previous_observation(messages: Sequence, *, distinguish_error_signature: bool = False) -> _CallObservation | None:
     """Read only the preceding response's results, pairing reused IDs per turn."""
     for index in range(len(messages) - 2, -1, -1):
         message = messages[index]
@@ -325,7 +490,16 @@ def _previous_observation(messages: Sequence) -> _CallObservation | None:
             continue
         if not message.tool_calls or not isinstance(message.id, str) or not message.id:
             return None
-        observation = _CallObservation(_hash_tool_calls(message.tool_calls), message.id)
+        tool_names = tuple(str(tc.get("name") or "?") for tc in message.tool_calls)
+        jitter_feature = _extract_jitter_feature(message.tool_calls)
+        target_sig = _extract_target_signature(message.tool_calls)
+        observation = _CallObservation(
+            _hash_tool_calls(message.tool_calls),
+            message.id,
+            tool_names=tool_names,
+            jitter_feature=jitter_feature,
+            target_signature=target_sig,
+        )
         occurrences = pair_tool_call_results(messages[index:-1])
         # Unaddressable calls and incomplete batches cannot establish progress.
         ids = [call.get("id") for call in message.tool_calls]
@@ -333,29 +507,66 @@ def _previous_observation(messages: Sequence) -> _CallObservation | None:
             return observation
         outcomes = []
         written_paths: set[str] = set()
+        any_error = False
+        error_sigs: list[str] = []
+        failed_tools: set[str] = set()
+        tool_error_pairs: set[tuple[str, str]] = set()
         for occurrence in occurrences:
             result = occurrence.result
             if result is None:
                 continue
-            result_hash = _tool_result_hash(result)
+            metadata = result.additional_kwargs if isinstance(result.additional_kwargs, dict) else {}
+            meta = metadata.get(TOOL_META_KEY)
+            is_err = result.status == "error" or (isinstance(meta, dict) and meta.get("status") == "error")
+            result_hash = _tool_result_hash(result, distinguish_error_signature=distinguish_error_signature)
             if result_hash is None:
                 continue
             call = occurrence.tool_call
+            call_name = str(call.get("name") or "")
             outcomes.append((_hash_tool_calls([call]), result_hash))
-            if result.status == "success" and result_hash != _ERROR_RESULT_HASH and call.get("name") in _FILE_WRITE_TOOLS:
+            if is_err:
+                any_error = True
+                if call_name:
+                    failed_tools.add(call_name)
+                sig = _extract_error_signature(result)
+                if sig is not None:
+                    error_sigs.append(sig)
+                    if call_name:
+                        tool_error_pairs.add((call_name, sig))
+            if result.status == "success" and not is_err and call_name in _FILE_WRITE_TOOLS:
                 path = _tool_file_path(call)
                 if path is not None:
                     written_paths.add(path)
         result_hash = hashlib.sha256(json.dumps(sorted(outcomes)).encode()).hexdigest() if len(outcomes) == len(ids) else None
-        return replace(observation, result_hash=result_hash, written_paths=frozenset(written_paths))
+        raw_result_hash = outcomes[0][1] if len(outcomes) == 1 and len(ids) == 1 else None
+        merged_err_sig = ",".join(sorted(set(error_sigs))) if error_sigs else None
+        return replace(
+            observation,
+            result_hash=result_hash,
+            raw_result_hash=raw_result_hash,
+            written_paths=frozenset(written_paths),
+            is_error=any_error,
+            error_signature=merged_err_sig,
+            failed_tools=frozenset(failed_tools),
+            tool_error_signatures=tuple(sorted(tool_error_pairs)),
+            settled=(len(outcomes) == len(ids)),
+        )
     return None
 
 
-def _predict_result_hash(history: Sequence[_CallObservation], call_hash: str, read_paths: set[str]) -> str | None:
+def _predict_result_hash(
+    history: Sequence[_CallObservation],
+    call_hash: str,
+    read_paths: set[str],
+    *,
+    has_bash: bool = False,
+) -> str | None:
     for entry in reversed(history):
-        # A completed write can invalidate an older read result. Let the next
-        # read see the file and keep the completed observations for counting.
+        # A completed write can invalidate an older read result or alter the
+        # outcome of a subsequent verification command (e.g. pytest after str_replace).
         if not read_paths.isdisjoint(entry.written_paths):
+            return None
+        if has_bash and entry.written_paths:
             return None
         if entry.call_hash == call_hash:
             return entry.result_hash
@@ -390,13 +601,36 @@ _WARNING_MSG = "[LOOP DETECTED] You are repeating the same tool calls. Stop repe
 _HARD_STOP_MSG = "[FORCED STOP] Repeated tool calls exceeded the safety limit. Producing final answer with results collected so far."
 
 
+def _format_pingpong_warning(cycle_tools: Sequence[str], cycles: int, error_sig: str | None) -> str:
+    cycle_desc = " -> ".join(cycle_tools)
+    err_detail = f" while repeatedly hitting '{error_sig}'" if error_sig else " with no observable state progress"
+    return f"[LOOP DETECTED] Stagnant alternating cycle ({cycle_desc}) repeated {cycles} times{err_detail}. Change your strategy, inspect the underlying root cause, or use a different tool instead of cycling. " + _WRAP_UP_INSTRUCTIONS
+
+
+def _format_jitter_warning(tool_name: str, count: int, error_sig: str | None) -> str:
+    err_detail = f" (repeated error: {error_sig})" if error_sig else " with identical stagnant results"
+    return (
+        f"[LOOP DETECTED] Stagnant argument-jitter loop on '{tool_name}': {count} near-identical calls{err_detail}. "
+        "Tweaking minor query or flag variations is not making progress — switch approach or choose another tool. " + _WRAP_UP_INSTRUCTIONS
+    )
+
+
+def _format_error_churn_warning(tool_name: str, count: int, error_sigs: Sequence[str]) -> str:
+    classes = ", ".join(sorted(dict.fromkeys(error_sigs))[:4])
+    detail = f" rotating across error classes ({classes})" if classes else ""
+    return (
+        f"[LOOP DETECTED] Unconverged error churn on '{tool_name}': {count} consecutive failing attempts{detail} with no passing run. "
+        "Step back, verify the root cause, or try a different strategy instead of oscillating edits. " + _WRAP_UP_INSTRUCTIONS
+    )
+
+
 @dataclass(frozen=True)
 class _LoopDecision:
     """A loop-detection transition that may be persisted for audit."""
 
     message: str
     action: Literal["warn", "hard_stop"]
-    detection_layer: Literal["identical_call_set"]
+    detection_layer: Literal["identical_call_set", "pingpong_cycle", "jitter_stagnation"]
     tool_names: tuple[str, ...]
     count: int
     threshold: int
@@ -445,6 +679,12 @@ class LoopDetectionMiddleware(AgentMiddleware[AgentState]):
         tool_freq_warn: int = _DEFAULT_TOOL_FREQ_WARN,
         tool_freq_hard_limit: int = _DEFAULT_TOOL_FREQ_HARD_LIMIT,
         tool_freq_overrides: dict[str, tuple[int, int]] | None = None,
+        stagnation_detection_enabled: bool = _DEFAULT_STAGNATION_ENABLED,
+        pingpong_warn_cycles: int = _DEFAULT_PINGPONG_WARN_CYCLES,
+        pingpong_hard_cycles: int = _DEFAULT_PINGPONG_HARD_CYCLES,
+        jitter_warn_threshold: int = _DEFAULT_JITTER_WARN_THRESHOLD,
+        jitter_hard_limit: int = _DEFAULT_JITTER_HARD_LIMIT,
+        jitter_similarity_threshold: float = _DEFAULT_JITTER_SIMILARITY_THRESHOLD,
     ):
         super().__init__()
         self.warn_threshold = warn_threshold
@@ -453,6 +693,12 @@ class LoopDetectionMiddleware(AgentMiddleware[AgentState]):
         self.max_tracked_threads = max_tracked_threads
         self.tool_freq_warn = tool_freq_warn
         self.tool_freq_hard_limit = tool_freq_hard_limit
+        self.stagnation_detection_enabled = stagnation_detection_enabled
+        self.pingpong_warn_cycles = pingpong_warn_cycles
+        self.pingpong_hard_cycles = pingpong_hard_cycles
+        self.jitter_warn_threshold = jitter_warn_threshold
+        self.jitter_hard_limit = jitter_hard_limit
+        self.jitter_similarity_threshold = jitter_similarity_threshold
         self._default_tool_freq_thresholds = (tool_freq_warn, tool_freq_hard_limit)
         self._tool_freq_overrides: dict[str, tuple[int, int]] = tool_freq_overrides or {}
         # Layer 2's windowed frequency metrics must be able to reach their
@@ -474,6 +720,7 @@ class LoopDetectionMiddleware(AgentMiddleware[AgentState]):
         self._max_fallback_run_ids = max(1, self.max_tracked_threads * 2)
         self._history: OrderedDict[_RunScopeKey, list[_CallObservation]] = OrderedDict()
         self._warned: dict[_RunScopeKey, set[_ObservationKey]] = defaultdict(set)
+        self._stagnation_warned: dict[_RunScopeKey, set[str]] = defaultdict(set)
         # Windowed per-tool-type frequency: recent tool names per run scope,
         # trimmed to ``window_size`` so the count decays instead of growing
         # monotonically (replaces the old monotonic ``_tool_freq`` integer).
@@ -518,6 +765,12 @@ class LoopDetectionMiddleware(AgentMiddleware[AgentState]):
             "tool_freq_hard_limit": self.tool_freq_hard_limit,
             "tool_freq_overrides": self._tool_freq_overrides,
             "frequency_action": "observe_only",
+            "stagnation_detection_enabled": self.stagnation_detection_enabled,
+            "pingpong_warn_cycles": self.pingpong_warn_cycles,
+            "pingpong_hard_cycles": self.pingpong_hard_cycles,
+            "jitter_warn_threshold": self.jitter_warn_threshold,
+            "jitter_hard_limit": self.jitter_hard_limit,
+            "jitter_similarity_threshold": self.jitter_similarity_threshold,
         }
 
     @classmethod
@@ -531,6 +784,12 @@ class LoopDetectionMiddleware(AgentMiddleware[AgentState]):
             tool_freq_warn=config.tool_freq_warn,
             tool_freq_hard_limit=config.tool_freq_hard_limit,
             tool_freq_overrides={name: (o.warn, o.hard_limit) for name, o in config.tool_freq_overrides.items()},
+            stagnation_detection_enabled=config.stagnation_detection_enabled,
+            pingpong_warn_cycles=config.pingpong_warn_cycles,
+            pingpong_hard_cycles=config.pingpong_hard_cycles,
+            jitter_warn_threshold=config.jitter_warn_threshold,
+            jitter_hard_limit=config.jitter_hard_limit,
+            jitter_similarity_threshold=config.jitter_similarity_threshold,
         )
 
     def _get_thread_id(self, runtime: Runtime) -> str:
@@ -632,6 +891,7 @@ class LoopDetectionMiddleware(AgentMiddleware[AgentState]):
         while len(self._history) > self.max_tracked_threads:
             evicted_key, _ = self._history.popitem(last=False)
             self._warned.pop(evicted_key, None)
+            self._stagnation_warned.pop(evicted_key, None)
             self._tool_name_history.pop(evicted_key, None)
             self._tool_name_counter.pop(evicted_key, None)
             self._tool_freq_reported.pop(evicted_key, None)
@@ -682,19 +942,310 @@ class LoopDetectionMiddleware(AgentMiddleware[AgentState]):
             self._touch_pending_warning_key_locked(pending_key)
             self._prune_pending_warning_state_locked(protected_key=pending_key)
 
+    def _check_pingpong_cycle(
+        self,
+        history: Sequence[_CallObservation],
+        current: _CallObservation,
+        scope_key: _RunScopeKey,
+    ) -> tuple[_LoopDecision | None, str | None]:
+        """Detect consecutive stagnant period-k (k=2, 3) alternating call cycles."""
+        settled = [entry for entry in history[:-1] if entry.settled]
+        for period in (2, 3):
+            if len(settled) < period * self.pingpong_warn_cycles:
+                continue
+            tail_cycle = settled[-period:]
+            pattern = tuple(entry.cycle_signature for entry in tail_cycle)
+            # Single-tool repetition (including oscillating single-tool output) belongs to Layer 1.
+            if len(set(pattern)) <= 1 or len({entry.tool_names for entry in tail_cycle}) <= 1:
+                continue
+            # Only fire when the current pending call is actually continuing the cycle
+            # (never interrupt an agent that just broke out to save/wrap up).
+            if current.tool_names != tail_cycle[0].tool_names:
+                continue
+            if tail_cycle[0].target_signature is not None and current.target_signature is not None:
+                if current.target_signature != tail_cycle[0].target_signature:
+                    continue
+
+            cycles = 1
+            pos = len(settled) - 2 * period
+            while pos >= 0:
+                candidate = tuple(entry.cycle_signature for entry in settled[pos : pos + period])
+                if candidate == pattern:
+                    cycles += 1
+                    pos -= period
+                else:
+                    break
+
+            if cycles < self.pingpong_warn_cycles:
+                continue
+
+            # Anti-false-positive guardrail: require at least one repeating error step in
+            # the alternating cycle. Purely successful exact-repeat cycles remain handled
+            # by Layer 1 so legitimate polling/workflow loops are never prematurely cut.
+            has_repeating_error = any(entry.is_error for entry in tail_cycle)
+            if not has_repeating_error:
+                continue
+
+            cycle_tools = tuple(entry.tool_names[0] if entry.tool_names else "?" for entry in tail_cycle)
+            err_sigs = [entry.error_signature for entry in tail_cycle if entry.is_error and entry.error_signature]
+            primary_err = err_sigs[0] if err_sigs else None
+
+            if cycles >= self.pingpong_hard_cycles:
+                return (
+                    _LoopDecision(
+                        message=_HARD_STOP_MSG,
+                        action="hard_stop",
+                        detection_layer="pingpong_cycle",
+                        tool_names=current.tool_names,
+                        count=cycles,
+                        threshold=self.pingpong_hard_cycles,
+                    ),
+                    None,
+                )
+
+            # Canonicalize across cyclic rotations so (A, B, C), (B, C, A), and
+            # (C, A, B) share one warn-once key instead of warning on every phase.
+            canonical_pattern = min((pattern[i:] + pattern[:i] for i in range(period)), key=repr)
+            warn_key = f"pingpong:{period}:{canonical_pattern}"
+            if warn_key not in self._stagnation_warned.get(scope_key, set()):
+                return (
+                    _LoopDecision(
+                        message=_format_pingpong_warning(cycle_tools, cycles, primary_err),
+                        action="warn",
+                        detection_layer="pingpong_cycle",
+                        tool_names=current.tool_names,
+                        count=cycles,
+                        threshold=self.pingpong_warn_cycles,
+                    ),
+                    warn_key,
+                )
+        return None, None
+
+    def _check_jitter_stagnation(
+        self,
+        history: Sequence[_CallObservation],
+        current: _CallObservation,
+        scope_key: _RunScopeKey,
+    ) -> tuple[_LoopDecision | None, str | None]:
+        """Detect argument-jitter loops hitting the same failure or empty result."""
+        if current.jitter_feature is None:
+            return None, None
+        tool_name, curr_tokens = current.jitter_feature
+
+        similar_settled = [
+            entry for entry in history[:-1] if entry.settled and entry.jitter_feature is not None and entry.jitter_feature[0] == tool_name and _jaccard_similarity(entry.jitter_feature[1], curr_tokens) >= self.jitter_similarity_threshold
+        ]
+        if len(similar_settled) < 2:
+            return None, None
+
+        # Exact identical call sets belong to Layer 1; jitter requires at least one varied call hash.
+        if all(entry.call_hash == current.call_hash for entry in similar_settled):
+            return None, None
+
+        # Cluster stagnant outcomes: either same error signature or identical unchanged non-error result.
+        # For non-search tools (bash, grep, glob, web_fetch), require a matching normalized target
+        # before treating successful identical output (e.g. "done") as stagnation so batch processing
+        # over distinct files/inputs is never interrupted.
+        error_clusters: Counter[str] = Counter()
+        same_result_clusters: Counter[str] = Counter()
+        for entry in similar_settled:
+            if entry.is_error:
+                if entry.error_signature is not None or (current.target_signature is not None and entry.target_signature == current.target_signature):
+                    error_clusters[entry.error_signature or _ERROR_RESULT_HASH] += 1
+            elif entry.raw_result_hash is not None:
+                if tool_name == "web_search" or (current.target_signature is not None and entry.target_signature == current.target_signature):
+                    same_result_clusters[entry.raw_result_hash] += 1
+
+        best_kind: str | None = None
+        best_sig: str | None = None
+        best_prior_count = 0
+
+        if error_clusters:
+            sig, cnt = error_clusters.most_common(1)[0]
+            if cnt >= 2:
+                best_kind, best_sig, best_prior_count = "error", sig, cnt
+
+        if same_result_clusters:
+            sig, cnt = same_result_clusters.most_common(1)[0]
+            if cnt >= 2 and cnt > best_prior_count:
+                best_kind, best_sig, best_prior_count = "unchanged", sig, cnt
+
+        if best_kind is None:
+            return None, None
+
+        stagnant_count = best_prior_count + 1
+        err_label = best_sig if best_kind == "error" and best_sig != _ERROR_RESULT_HASH else None
+
+        if stagnant_count >= self.jitter_hard_limit:
+            return (
+                _LoopDecision(
+                    message=_HARD_STOP_MSG,
+                    action="hard_stop",
+                    detection_layer="jitter_stagnation",
+                    tool_names=current.tool_names,
+                    count=stagnant_count,
+                    threshold=self.jitter_hard_limit,
+                ),
+                None,
+            )
+
+        if stagnant_count >= self.jitter_warn_threshold:
+            warn_key = f"jitter:{tool_name}:{best_kind}:{best_sig}"
+            if warn_key not in self._stagnation_warned.get(scope_key, set()):
+                return (
+                    _LoopDecision(
+                        message=_format_jitter_warning(tool_name, stagnant_count, err_label),
+                        action="warn",
+                        detection_layer="jitter_stagnation",
+                        tool_names=current.tool_names,
+                        count=stagnant_count,
+                        threshold=self.jitter_warn_threshold,
+                    ),
+                    warn_key,
+                )
+        return None, None
+
+    def _check_error_stagnation(
+        self,
+        history: Sequence[_CallObservation],
+        current: _CallObservation,
+        scope_key: _RunScopeKey,
+    ) -> tuple[_LoopDecision | None, str | None]:
+        """Detect repeated identical-error stagnation and unconverged cross-edit error churn.
+
+        Covers two stagnation shapes on tracked tools:
+        1. Divergent commands/queries (Jaccard < threshold) hitting the exact same
+           concrete error class with no intervening file write or tool success.
+        2. Unconverged edit->verify error churn where repeated edits on the same
+           target oscillate back to earlier error classes (e.g. ``TypeError`` ->
+           ``KeyError`` -> ``TypeError``) or accumulate distinct failing classes
+           with zero passing runs in between.
+        """
+        if not current.tool_names:
+            return None, None
+        tracked = [name for name in dict.fromkeys(current.tool_names) if name in _JITTER_TRACKED_TOOLS]
+        if not tracked:
+            return None, None
+
+        for tool_name in tracked:
+            prior_errors_no_write: list[tuple[_CallObservation, list[str]]] = []
+            target_errors_unconverged: list[tuple[_CallObservation, list[str]]] = []
+            saw_write = False
+
+            for entry in reversed(history[:-1]):
+                if not entry.settled:
+                    continue
+                if entry.written_paths:
+                    saw_write = True
+                    continue
+                if tool_name not in entry.tool_names:
+                    continue
+                # Attribute errors strictly to the paired tool that failed; if
+                # *tool_name* succeeded in a mixed batch, reset its streak.
+                if tool_name not in entry.failed_tools:
+                    break
+                sigs_for_tool = [sig for t_name, sig in entry.tool_error_signatures if t_name == tool_name]
+                if not sigs_for_tool:
+                    continue
+                if not saw_write:
+                    prior_errors_no_write.append((entry, sigs_for_tool))
+                if current.target_signature is None or entry.target_signature == current.target_signature:
+                    target_errors_unconverged.append((entry, sigs_for_tool))
+
+            # Mode 1: divergent-command identical-error stagnation without intervening edits.
+            if len(prior_errors_no_write) >= 2 and not all(entry.call_hash == current.call_hash for entry, _ in prior_errors_no_write):
+                sig_counts = Counter(sig for _, entry_sigs in prior_errors_no_write for sig in set(entry_sigs))
+                if sig_counts:
+                    best_sig, prior_count = sig_counts.most_common(1)[0]
+                    if prior_count >= 2:
+                        stagnant_count = prior_count + 1
+                        if stagnant_count >= self.jitter_hard_limit:
+                            return (
+                                _LoopDecision(
+                                    message=_HARD_STOP_MSG,
+                                    action="hard_stop",
+                                    detection_layer="jitter_stagnation",
+                                    tool_names=current.tool_names,
+                                    count=stagnant_count,
+                                    threshold=self.jitter_hard_limit,
+                                ),
+                                None,
+                            )
+
+                        if stagnant_count >= self.jitter_warn_threshold:
+                            # Share warn_key with _check_jitter_stagnation's error cluster so
+                            # the same (tool, error_sig) pattern warns strictly once before hard-stop.
+                            warn_key = f"jitter:{tool_name}:error:{best_sig}"
+                            if warn_key not in self._stagnation_warned.get(scope_key, set()):
+                                return (
+                                    _LoopDecision(
+                                        message=_format_jitter_warning(tool_name, stagnant_count, best_sig),
+                                        action="warn",
+                                        detection_layer="jitter_stagnation",
+                                        tool_names=current.tool_names,
+                                        count=stagnant_count,
+                                        threshold=self.jitter_warn_threshold,
+                                    ),
+                                    warn_key,
+                                )
+
+            # Mode 2: unconverged error-class churn across intervening edits (zero successes).
+            if saw_write and len(target_errors_unconverged) >= 3:
+                sigs = [sig for _, entry_sigs in target_errors_unconverged for sig in entry_sigs]
+                distinct_sigs = set(sigs)
+                revisited_error = len(sigs) > len(distinct_sigs)
+                if revisited_error:
+                    churn_warn = max(self.jitter_warn_threshold + 1, 4)
+                    churn_hard = churn_warn if self.jitter_hard_limit == self.jitter_warn_threshold else max(churn_warn + 1, self.jitter_hard_limit)
+                else:
+                    churn_warn = self.jitter_warn_threshold + 2
+                    churn_hard = churn_warn if self.jitter_hard_limit == self.jitter_warn_threshold else max(churn_warn + 1, self.jitter_hard_limit + 2)
+
+                churn_count = len(target_errors_unconverged) + 1
+                if churn_count >= churn_hard:
+                    return (
+                        _LoopDecision(
+                            message=_HARD_STOP_MSG,
+                            action="hard_stop",
+                            detection_layer="jitter_stagnation",
+                            tool_names=current.tool_names,
+                            count=churn_count,
+                            threshold=churn_hard,
+                        ),
+                        None,
+                    )
+
+                if churn_count >= churn_warn:
+                    warn_target = current.target_signature or tool_name
+                    warn_key = f"error_churn:{tool_name}:{warn_target}"
+                    if warn_key not in self._stagnation_warned.get(scope_key, set()):
+                        return (
+                            _LoopDecision(
+                                message=_format_error_churn_warning(tool_name, churn_count, sigs),
+                                action="warn",
+                                detection_layer="jitter_stagnation",
+                                tool_names=current.tool_names,
+                                count=churn_count,
+                                threshold=churn_warn,
+                            ),
+                            warn_key,
+                        )
+        return None, None
+
     def _track_and_check(
         self,
         state: AgentState,
         runtime: Runtime,
     ) -> _LoopDecision | None:
-        """Track tool calls and check for loops.
+        """Track tool calls and check for loops and multi-turn stagnation.
 
-        The hash-based layer catches repeated call sets with unchanged results.
-        Tool-name frequency is tracked alongside it as an observation metric;
-        it cannot create a warning or hard-stop decision.
+        Layer 1 catches identical call sets with unchanged results.
+        Layer 1.5 catches stagnant period-k ping-pong cycles and argument-jitter
+        stagnation when ``stagnation_detection_enabled`` is true.
+        Layer 2 tracks tool-name frequency as an observation-only metric.
 
         Returns:
-            A structured decision when the hash-based detector triggers.
+            A structured decision when Layer 1 or Layer 1.5 triggers.
         """
         messages = state.get("messages", [])
         if not messages:
@@ -706,12 +1257,16 @@ class LoopDetectionMiddleware(AgentMiddleware[AgentState]):
 
         scope_key = self._run_scope_key(runtime)
         thread_id, run_id = scope_key
-        previous = _previous_observation(messages)
         tool_calls = getattr(last_msg, "tool_calls", None)
         call_hash = _hash_tool_calls(tool_calls) if tool_calls else ""
         read_paths = {path for call in tool_calls or () if call.get("name") == "read_file" and (path := _tool_file_path(call)) is not None}
+        has_bash = any((call.get("name") in _BASH_TOOL_NAMES) for call in tool_calls or ())
 
         with self._lock:
+            existing_history = self._history.get(scope_key)
+            has_prior_write = any(bool(entry.written_paths) for entry in existing_history) if existing_history else False
+            previous = _previous_observation(messages, distinguish_error_signature=has_prior_write)
+
             history = self._history.get(scope_key)
             if history and previous is not None and history[-1].message_id == previous.message_id and history[-1].call_hash == previous.call_hash:
                 history[-1] = previous
@@ -731,9 +1286,17 @@ class LoopDetectionMiddleware(AgentMiddleware[AgentState]):
             # This preserves warning/stop timing for stagnant calls while a new
             # successful outcome separates prior observations instead of resetting
             # the entire budget (so repeated result cycles still accumulate).
-            result_hash = _predict_result_hash(history, call_hash, read_paths)
+            result_hash = _predict_result_hash(history, call_hash, read_paths, has_bash=has_bash)
             message_id = last_msg.id if isinstance(last_msg.id, str) and last_msg.id else None
-            observation = _CallObservation(call_hash, message_id, result_hash)
+            tool_names_tuple = tuple(str(tc.get("name") or "?") for tc in tool_calls)
+            observation = _CallObservation(
+                call_hash,
+                message_id,
+                result_hash,
+                tool_names=tool_names_tuple,
+                jitter_feature=_extract_jitter_feature(tool_calls),
+                target_signature=_extract_target_signature(tool_calls),
+            )
             history.append(observation)
             if len(history) > self.window_size:
                 history[:] = history[-self.window_size :]
@@ -745,7 +1308,7 @@ class LoopDetectionMiddleware(AgentMiddleware[AgentState]):
                     self._warned.pop(scope_key, None)
 
             count = sum(entry.key == observation.key for entry in history)
-            tool_names = [str(tc.get("name") or "?") for tc in tool_calls]
+            tool_names = list(tool_names_tuple)
 
             # --- Layer 1: hash-based (identical call sets) ---
             if count >= self.hard_limit:
@@ -763,24 +1326,47 @@ class LoopDetectionMiddleware(AgentMiddleware[AgentState]):
                     message=_HARD_STOP_MSG,
                     action="hard_stop",
                     detection_layer="identical_call_set",
-                    tool_names=tuple(tool_names),
+                    tool_names=tool_names_tuple,
                     count=count,
                     threshold=self.hard_limit,
                 )
 
             # Warnings admit the whole batch, so they must not skip frequency
-            # accounting. Keep one hash-warning candidate until every admitted
+            # accounting. Keep one warning candidate until every admitted
             # call has been checked. Only the selected warning is marked/logged.
             warning: _LoopDecision | None = None
+            stagnation_warn_key: str | None = None
             if count >= self.warn_threshold and observation.key not in self._warned.get(scope_key, set()):
                 warning = _LoopDecision(
                     message=_WARNING_MSG,
                     action="warn",
                     detection_layer="identical_call_set",
-                    tool_names=tuple(tool_names),
+                    tool_names=tool_names_tuple,
                     count=count,
                     threshold=self.warn_threshold,
                 )
+
+            # --- Layer 1.5: stagnant period-k ping-pong, argument-jitter, & identical-error stagnation ---
+            if self.stagnation_detection_enabled:
+                for detector in (self._check_pingpong_cycle, self._check_jitter_stagnation, self._check_error_stagnation):
+                    decision, warn_key = detector(history, observation, scope_key)
+                    if decision is None:
+                        continue
+                    if decision.hard_stop:
+                        logger.error(
+                            "Stagnation hard limit reached — forcing stop",
+                            extra={
+                                "thread_id": thread_id,
+                                "run_id": run_id,
+                                "detection_layer": decision.detection_layer,
+                                "count": decision.count,
+                                "tools": tool_names,
+                            },
+                        )
+                        return decision
+                    if warning is None:
+                        warning = decision
+                        stagnation_warn_key = warn_key
 
             # --- Layer 2: per-tool-type frequency (windowed observation) ---
             # Count tool names for cost/workload metrics, but never turn this
@@ -797,15 +1383,15 @@ class LoopDetectionMiddleware(AgentMiddleware[AgentState]):
                 name_counter[name] += 1
                 while len(tool_name_history) > self._tool_freq_window:
                     old = tool_name_history.popleft()
-                    count = name_counter[old] - 1
-                    if count <= 0:
+                    rem = name_counter[old] - 1
+                    if rem <= 0:
                         del name_counter[old]
                     else:
-                        name_counter[old] = count
+                        name_counter[old] = rem
                     old_warn, old_hard = self._tool_freq_overrides.get(old, self._default_tool_freq_thresholds)
-                    if count < old_warn:
+                    if rem < old_warn:
                         reported_metrics.discard((old, "warn"))
-                    if count < old_hard:
+                    if rem < old_hard:
                         reported_metrics.discard((old, "hard_limit"))
 
                 freq_count = name_counter[name]
@@ -828,13 +1414,17 @@ class LoopDetectionMiddleware(AgentMiddleware[AgentState]):
                         reported_metrics.add(metric_key)
 
             if warning is not None:
-                self._warned[scope_key].add(observation.key)
+                if warning.detection_layer == "identical_call_set":
+                    self._warned[scope_key].add(observation.key)
+                elif stagnation_warn_key is not None:
+                    self._stagnation_warned[scope_key].add(stagnation_warn_key)
                 logger.warning(
                     "Repetitive tool calls detected — injecting warning",
                     extra={
                         "thread_id": thread_id,
                         "run_id": run_id,
                         "call_hash": call_hash,
+                        "detection_layer": warning.detection_layer,
                         "count": warning.count,
                         "tools": list(warning.tool_names),
                     },
@@ -1073,6 +1663,7 @@ class LoopDetectionMiddleware(AgentMiddleware[AgentState]):
                 for mapping in (
                     self._history,
                     self._warned,
+                    self._stagnation_warned,
                     self._tool_name_history,
                     self._tool_name_counter,
                     self._tool_freq_reported,
@@ -1091,6 +1682,7 @@ class LoopDetectionMiddleware(AgentMiddleware[AgentState]):
             else:
                 self._history.clear()
                 self._warned.clear()
+                self._stagnation_warned.clear()
                 self._tool_name_history.clear()
                 self._tool_name_counter.clear()
                 self._tool_freq_reported.clear()

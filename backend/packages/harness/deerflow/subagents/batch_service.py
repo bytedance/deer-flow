@@ -18,6 +18,7 @@ from deerflow.config.subagent_batches_config import SubagentBatchesConfig
 from deerflow.config.subagent_runtime_config import SubagentRuntimeConfig
 from deerflow.extensions import LoadedExtensions, get_loaded_extensions
 from deerflow.mcp_scope import THREAD_INCARNATION_CONTEXT_KEY
+from deerflow.sandbox.exceptions import SandboxAuthorizationError
 from deerflow.skills.projection import ThreadSkillViewPin, ThreadSkillViewRevision, pin_thread_skill_view
 from deerflow.subagents.batch_acceptance import check_batch_acceptance
 from deerflow.subagents.batch_lease import BatchItemLease
@@ -1172,9 +1173,20 @@ class SubagentBatchService:
             acceptance_verdict = None
             if result.status is SubagentStatus.COMPLETED and item.get("acceptance_criteria"):
                 try:
-                    valid, acceptance_verdict = await self._check_acceptance_with_lease(item, result, app_config, lease)
+                    valid, acceptance_verdict = await self._check_acceptance_with_lease(item, result, app_config, lease, principal_resolver=principal_resolver)
                     if not valid:
                         return
+                except (PermissionError, SandboxAuthorizationError) as exc:
+                    # Advisory like ordinary task acceptance, but log authorization
+                    # denials separately from unexpected checker failures so mid-run
+                    # revocations remain distinguishable in logs.
+                    logger.warning(
+                        "Batch acceptance check denied by authorization; result remains unchecked (item_id=%s, batch_id=%s, user_id=%s, error=%s)",
+                        item_id,
+                        batch["id"],
+                        batch["user_id"],
+                        type(exc).__name__,
+                    )
                 except Exception:
                     # Advisory like ordinary task acceptance: an unavailable
                     # checker must not discard useful work or trigger a retry.
@@ -1269,7 +1281,15 @@ class SubagentBatchService:
         )
         return False
 
-    async def _check_acceptance_with_lease(self, item, result, app_config, lease: BatchItemLease):
+    async def _check_acceptance_with_lease(
+        self,
+        item,
+        result,
+        app_config,
+        lease: BatchItemLease,
+        *,
+        principal_resolver: Callable[[], Awaitable[Principal]] | None = None,
+    ):
         """Keep a completed execution leased until its advisory check drains."""
 
         if not await lease.renew():
@@ -1280,6 +1300,7 @@ class SubagentBatchService:
                 batch=item["batch"],
                 app_config=app_config,
                 bash_executions=getattr(result, "bash_executions", None),
+                principal_resolver=principal_resolver,
             )
         )
         try:

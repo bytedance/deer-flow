@@ -556,9 +556,14 @@ class ScheduledTaskRepository:
 
         The lease-owner guard is only as fresh as the row it reads, so the
         read takes the writer first (``_lock_task``): on SQLite a plain
-        ``SELECT`` sees a pre-pause snapshot, and the unconditional
-        ``row.status = status`` below would then write the caller's
-        ``"enabled"`` over a pause that had already committed.
+        ``SELECT`` sees a pre-pause snapshot, and writing the caller's
+        ``"enabled"`` would otherwise revive a pause that had already committed.
+
+        Even when ``lease_owner`` still matches (for example, a concurrent
+        manual trial finalized and paused or completed the task while retaining
+        the parent's dispatch lease), only restore ``status`` from the
+        transient ``"running"`` claim state so newer paused or terminal states
+        are never overwritten.
         """
         async with self._sf() as session:
             row = await self._lock_task(session, task_id)
@@ -567,7 +572,8 @@ class ScheduledTaskRepository:
             if expected_lease_owner is not None and row.lease_owner != expected_lease_owner:
                 await session.rollback()
                 return False
-            row.status = status
+            if row.status == "running":
+                row.status = status
             row.lease_owner = None
             row.lease_expires_at = None
             row.updated_at = datetime.now(UTC)

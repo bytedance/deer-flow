@@ -24,7 +24,7 @@ from deerflow_extension_api.auth import (
     require_plugin_management,
     resolve_principal,
 )
-from deerflow_extension_api.capabilities import CapabilityLookup, CapabilityUnavailableError, RunEventStoreRegistry, lookup_capability, require_capability
+from deerflow_extension_api.capabilities import CapabilityLookup, CapabilityUnavailableError, DocumentConverter, DocumentConverterRegistry, RunEventStoreRegistry, lookup_capability, require_capability
 from deerflow_extension_api.compaction import (
     CompactionEvent,
     ContextCompactionObserver,
@@ -145,6 +145,8 @@ __all__ = [
     "HostCapabilityError",
     "CapabilityLookup",
     "CapabilityUnavailableError",
+    "DocumentConverter",
+    "DocumentConverterRegistry",
     "lookup_capability",
     "require_capability",
     "TestRegistry",
