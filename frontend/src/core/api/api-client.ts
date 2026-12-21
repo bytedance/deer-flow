@@ -100,6 +100,14 @@ type ReconnectInputSnapshot = Record<string, unknown> & {
   messages: unknown[];
 };
 
+// Synthetic prompts participate in display and deduplication, but are
+// not evidence of the prefix that survived checkpoint compaction.
+const restoredInputs = new WeakSet<object>();
+
+export function isRestoredInput(message: object) {
+  return restoredInputs.has(message);
+}
+
 function checkStreamAbort(signal?: AbortSignal) {
   if (signal?.aborted)
     throw signal.reason ?? new DOMException("Aborted", "AbortError");
@@ -180,19 +188,40 @@ async function loadReconnectInputSnapshot(
         return typeof id === "string" && id.length > 0 ? [id] : [];
       }),
     );
-    const messages = [
-      ...durableMessages,
-      ...inputMessages.filter((message) => {
-        const id =
-          typeof message === "object" && message !== null
-            ? Reflect.get(message, "id")
-            : undefined;
-        if (typeof id !== "string" || id.length === 0) return true;
-        if (seenIds.has(id)) return false;
-        seenIds.add(id);
-        return true;
-      }),
-    ];
+    const missing = inputMessages.filter((message) => {
+      const id =
+        typeof message === "object" && message !== null
+          ? Reflect.get(message, "id")
+          : undefined;
+      if (typeof id !== "string" || id.length === 0) return true;
+      if (
+        seenIds.has(id) ||
+        (Reflect.get(message, "type") === "human" && seenIds.has(id + "__user"))
+      )
+        return false;
+      seenIds.add(id);
+      return true;
+    });
+    // Compaction can drop the original prompt while retaining this run's
+    // later steers and replies. Restore it before the first surviving step.
+    const first = durableMessages.findIndex((message) => {
+      if (!message || typeof message !== "object") return false;
+      const extra: unknown = Reflect.get(message, "additional_kwargs");
+      const owner: unknown =
+        Reflect.get(message, "run_id") ??
+        (extra && typeof extra === "object"
+          ? Reflect.get(extra, "run_id")
+          : undefined);
+      return owner === runId;
+    });
+    const restored = missing.map((message: unknown) => {
+      if (!message || typeof message !== "object") return message;
+      const copy = { ...message };
+      restoredInputs.add(copy);
+      return copy;
+    });
+    const messages = [...durableMessages];
+    messages.splice(first < 0 ? messages.length : first, 0, ...restored);
     return { ...normalizedDurableValues, messages } as ReconnectInputSnapshot;
   } catch (error) {
     if (error instanceof Error && error.name === "AbortError") {

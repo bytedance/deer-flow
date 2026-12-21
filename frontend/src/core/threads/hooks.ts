@@ -33,6 +33,7 @@ import { getAPIClient } from "../api";
 import { combineAbortSignals } from "../api/abort";
 import {
   clearReconnectRun,
+  isRestoredInput,
   StreamHistoryTimeout,
   RunStreamEnded,
   RunStreamUnavailable,
@@ -707,6 +708,14 @@ function precedesSteer(
   // An applied ID may survive while visible messages still end at an
   // older input. The message sequence determines which answer we can quote.
   if (hasAppliedInput(last, undefined, messages)) return false;
+  // The Gateway records cumulative delivered IDs for one run. Missing
+  // membership proves a rollback, membership alone cannot date an answer.
+  const progress = values.applied_run_inputs;
+  if (
+    progress?.run_id === last.target_run_id &&
+    !progress.ids.includes(last.id)
+  )
+    return true;
   // Approval resumes have no new prompt. A fully compacted, precisely
   // attributed response must still reach continuationHead for validation.
   let prefix = !messageId;
@@ -721,6 +730,7 @@ function precedesSteer(
         prefix = false;
       continue;
     }
+    if (isRestoredInput(message)) continue;
     beforeHuman = false;
     if (last.message_id && matchesSubmission(message, last.message_id))
       return false;
@@ -733,6 +743,37 @@ function precedesSteer(
   }
   // With no prompt the selection below still requires exact run ownership.
   return prefix;
+}
+
+// Disjoint replies from the same run may be on opposite sides of a
+// steer. A progress set dates the checkpoint, not the reply inside it.
+// Keep the observed answer unless the candidate retains the boundary,
+// extends that answer or proves that the run advanced to a new input.
+function losesSteer(
+  known: AgentThreadState | undefined,
+  candidate: AgentThreadState | undefined,
+  input: SteerReceipt,
+) {
+  const reply = known?.messages?.at(-1);
+  if (
+    !known ||
+    !candidate ||
+    reply?.type !== "ai" ||
+    hasToolCalls(reply) ||
+    !extractContentFromMessage(reply) ||
+    !hasAppliedInput(input, known.applied_run_inputs, known.messages) ||
+    hasAppliedInput(input, undefined, candidate.messages ?? []) ||
+    (reply.id && candidate.messages?.some((m) => m.id === reply.id))
+  )
+    return false;
+  const before = known.applied_run_inputs;
+  const after = candidate.applied_run_inputs;
+  return !(
+    before?.run_id === input.target_run_id &&
+    after?.run_id === input.target_run_id &&
+    after.ids.includes(input.id) &&
+    after.ids.some((id) => !before.ids.includes(id))
+  );
 }
 
 // A single admitted run can attach multiple SDK readers. Compare both
@@ -750,6 +791,7 @@ function advanceReader(
   const { inputs } = steerBoundary(runId, prior, posted, receipts);
   const progress = incoming.applied_run_inputs;
   for (const input of inputs) {
+    if (losesSteer(prior, incoming, input)) return prior;
     if (!precedesSteer(incoming, input, messageId)) continue;
     if (precedesSteer(prior, input, messageId)) continue;
     // Another tab's later input can be absent from the receipt window.
@@ -858,7 +900,16 @@ function submissionHead(
     }
     return owned.length ? { ...values, messages: owned } : undefined;
   }
-  const turn = messages.slice(start);
+  // The SDK can echo the locally submitted human in a messages frame.
+  // Only a different submission starts the next turn.
+  const turn = messages
+    .slice(start)
+    .filter(
+      (message, index) =>
+        index === 0 ||
+        message.type !== "human" ||
+        !matchesSubmission(message, id),
+    );
   const next = turn.findIndex(
     (message, index) => index > 0 && message.type === "human",
   );
@@ -4401,6 +4452,9 @@ export function useThreadStream({
       const previousId = historyHead?.messages.at(-1)?.id;
       if (
         !complete(historyHead) ||
+        steering().inputs.some((input) =>
+          losesSteer(receipt.live?.current, receipt.deferredHead, input),
+        ) ||
         (previousId && liveHead?.messages.some((m) => m.id === previousId))
       )
         return liveHead;
