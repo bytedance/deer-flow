@@ -1,6 +1,10 @@
 import { expect, test } from "@playwright/test";
 
-import { mockLangGraphAPI, MOCK_THREAD_ID } from "./utils/mock-api";
+import {
+  mockLangGraphAPI,
+  MOCK_RUN_ID,
+  MOCK_THREAD_ID,
+} from "./utils/mock-api";
 
 for (const { status, body, message } of [
   {
@@ -150,4 +154,146 @@ test("shows the answer of a run that ends after rejoining it failed", async ({
     page.getByRole("button", { name: "Stop current task" }),
   ).toHaveCount(0);
   expect(joins).toBe(3);
+});
+
+test("keeps the submitted question through an SSE replay gap", async ({
+  page,
+}) => {
+  const title = "Budget review";
+  const history = [
+    {
+      type: "human",
+      id: "first-question",
+      content: "What did we spend last week?",
+    },
+    { type: "ai", id: "first-answer", content: "Last week’s total was $120." },
+  ];
+  const question = "What did we spend this week?";
+  const reply = {
+    type: "ai",
+    id: "budget-answer",
+    content: "This week’s total was $96.",
+  };
+  const finalReply = {
+    ...reply,
+    content: "We spent $96 this week, including shipping.",
+  };
+  const mock = mockLangGraphAPI(page, {
+    threads: [{ thread_id: MOCK_THREAD_ID, title, messages: history }],
+  });
+  await page.route("**/api/threads/*/coordination-tasks?**", (route) =>
+    route.fulfill({ json: { tasks: [], total: 0, limit: 100, offset: 0 } }),
+  );
+  const thread = `**/api/langgraph/threads/${MOCK_THREAD_ID}`;
+  const frame = (event: string, data: unknown) =>
+    `event: ${event}\ndata: ${JSON.stringify(data)}\n\n`;
+  let submitted: { type: "human"; id: string; content: string };
+  let posts = 0;
+  let stateReads = 0;
+  const cursors: (string | undefined)[] = [];
+  let deliverGap!: () => void;
+  let deliverEcho!: () => void;
+  const beforeGap = new Promise<void>((resolve) => {
+    deliverGap = resolve;
+  });
+  const beforeEcho = new Promise<void>((resolve) => {
+    deliverEcho = resolve;
+  });
+  let deliveredEcho = false;
+
+  await page.route(`${thread}/runs/stream`, async (route) => {
+    submitted = route.request().postDataJSON().input.messages.at(-1);
+    posts++;
+    await beforeGap;
+    return route.fulfill({
+      contentType: "text/event-stream",
+      headers: {
+        "Content-Location": `/threads/${MOCK_THREAD_ID}/runs/${MOCK_RUN_ID}`,
+      },
+      body:
+        frame("metadata", { run_id: MOCK_RUN_ID, thread_id: MOCK_THREAD_ID }) +
+        frame("gap", {
+          code: "stream_replay_gap",
+          run_id: MOCK_RUN_ID,
+          requested_event_id: null,
+          earliest_available_event_id: "2-0",
+          latest_available_event_id: "3-0",
+          recovery: "reload_durable_state",
+        }),
+    });
+  });
+
+  await page.route(`${thread}/state*`, (route) => {
+    if (!submitted || deliveredEcho) return route.fallback();
+    stateReads++;
+    const hidden = {
+      type: "system",
+      id: submitted.id,
+      content: "Hidden context",
+      additional_kwargs: { hide_from_ui: true },
+    };
+    return route.fulfill({
+      json: {
+        values: { messages: [...history, hidden, reply] },
+      },
+    });
+  });
+
+  await page.route(`${thread}/runs/${MOCK_RUN_ID}/stream*`, async (route) => {
+    cursors.push(route.request().headers()["last-event-id"]);
+    await beforeEcho;
+    const echoed = { ...submitted, id: submitted.id + "__user" };
+    deliveredEcho = true;
+    mock.upsertThread({
+      thread_id: MOCK_THREAD_ID,
+      title,
+      messages: [...history, echoed, finalReply],
+    });
+    return route.fulfill({
+      contentType: "text/event-stream",
+      body:
+        frame("messages", [echoed, {}]) +
+        frame("messages", [finalReply, {}]) +
+        frame("end", {}),
+    });
+  });
+
+  const log = page.getByRole("log");
+  const turn = async (answer: string) => {
+    const text = await log.innerText();
+    return {
+      questions: text.split(question).length - 1,
+      answerFollows:
+        text.includes(question) &&
+        text.indexOf(answer) > text.indexOf(question),
+    };
+  };
+  try {
+    await page.goto(`/workspace/chats/${MOCK_THREAD_ID}`);
+    await expect(log.getByText(history[1]!.content)).toBeVisible();
+    const composer = page.getByRole("textbox", {
+      name: /how can i assist you/i,
+    });
+    await composer.fill(question);
+    await composer.press("Enter");
+    await expect(log.getByText(question, { exact: true })).toBeVisible();
+    deliverGap();
+
+    await expect.poll(() => cursors).toEqual(["3-0"]);
+    await expect(log.getByText(reply.content, { exact: true })).toBeVisible();
+    await expect
+      .poll(() => turn(reply.content))
+      .toEqual({ questions: 1, answerFollows: true });
+    expect(stateReads).toBe(1);
+
+    deliverEcho();
+    await expect
+      .poll(() => turn(finalReply.content))
+      .toEqual({ questions: 1, answerFollows: true });
+    expect(posts).toBe(1);
+    expect(cursors).toEqual(["3-0"]);
+  } finally {
+    deliverGap();
+    deliverEcho();
+  }
 });
