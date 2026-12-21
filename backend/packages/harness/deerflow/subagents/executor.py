@@ -2078,6 +2078,7 @@ class SubagentExecutor:
             # the ambient parent run so this execution keeps its subgraph
             # namespace. Business consumers receive thread_id via ``context``
             # below instead.
+            parent_metadata = (var_child_runnable_config.get() or {}).get("metadata") or {}
             run_config: RunnableConfig = {
                 # Super-steps, not turns: ``_create_agent`` (just above) scaled
                 # ``max_turns`` by the compiled chain's per-turn node count.
@@ -2085,9 +2086,9 @@ class SubagentExecutor:
                 "recursion_limit": self._recursion_limit if self._recursion_limit is not None else self.config.max_turns,
                 "callbacks": [collector],
                 "tags": [collector_caller],
-                # LangGraph merges these keys into the parent's metadata so
-                # nested delegation keeps the caller's scope and tracing.
+                # Preserve scope and tracing even for runners that replace metadata.
                 "metadata": {
+                    **parent_metadata,
                     "model_name": self.model_name,
                     "thinking_enabled": self._effective_reasoning.thinking_enabled if self._effective_reasoning else self.thinking_enabled,
                     "reasoning_effort": self._effective_reasoning.reasoning_effort if self._effective_reasoning else self.reasoning_effort,

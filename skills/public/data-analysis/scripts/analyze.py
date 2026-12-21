@@ -59,8 +59,8 @@ def compute_files_hash(files: list[str]) -> str:
         hasher.update(name)
         extension = os.path.splitext(file_path)[1].lower()
         if extension == ".csv":
-            # Older generations may contain rows from a glob-matched neighbor.
-            hasher.update(b"literal-csv-path\0")
+            # Older imports could take rows from a glob match or values from Hive paths.
+            hasher.update(b"literal-csv-path-v2\0")
         elif extension == ".xls":
             # Rebuild legacy caches that might have dropped a mixed-type sheet.
             hasher.update(b"legacy-xls-v2\0")
@@ -440,13 +440,22 @@ def _is_readable_non_utf8(file_path: str) -> bool:
     return False
 
 
+_CONSOLE_ESCAPES = str.maketrans({"\r": r"\r", "\n": r"\n"})
+
+
+def _console_text(text: str) -> str:
+    return text.translate(_CONSOLE_ESCAPES)
+
+
 def action_inspect(con: duckdb.DuckDBPyConnection, table_map: dict[str, str]) -> str:
     """Inspect the schema of all loaded tables."""
     output_parts = []
 
     for original_name, table_name in table_map.items():
         output_parts.append(f"\n{'=' * 60}")
-        output_parts.append(f'Table: {original_name} (SQL name: "{table_name}")')
+        output_parts.append(
+            f'Table: {_console_text(original_name)} (SQL name: "{_console_text(table_name)}")'
+        )
         output_parts.append(f"{'=' * 60}")
 
         # Get row count
@@ -462,7 +471,7 @@ def action_inspect(con: duckdb.DuckDBPyConnection, table_map: dict[str, str]) ->
         output_parts.append(f"{'-' * 30} {'-' * 15} {'-' * 8}")
         for col in columns:
             col_name, col_type, nullable = col[0], col[1], col[2]
-            output_parts.append(f"{col_name:<30} {col_type:<15} {nullable}")
+            output_parts.append(f"{_console_text(col_name):<30} {col_type:<15} {nullable}")
 
         # Get non-null counts per column
         col_names = [col[0] for col in columns]
@@ -476,7 +485,7 @@ def action_inspect(con: duckdb.DuckDBPyConnection, table_map: dict[str, str]) ->
             non_null_counts = con.execute(non_null_sql).fetchone()
             output_parts.append("\nNon-null counts:")
             for i, c in enumerate(col_names):
-                output_parts.append(f"  {c}: {non_null_counts[i]} / {row_count}")
+                output_parts.append(f"  {_console_text(c)}: {non_null_counts[i]} / {row_count}")
         except Exception:
             pass
 
@@ -491,10 +500,10 @@ def action_inspect(con: duckdb.DuckDBPyConnection, table_map: dict[str, str]) ->
             sample = con.execute(
                 f"SELECT * FROM {_quote_identifier(table_name)} LIMIT 5"
             ).fetchall()
-            header = [col[0] for col in columns]
+            header = [_console_text(col[0]) for col in columns]
             output_parts.append("  " + " | ".join(header))
             for row in sample:
-                output_parts.append("  " + " | ".join(str(v) for v in row))
+                output_parts.append("  " + " | ".join(_console_text(str(v)) for v in row))
 
     result = "\n".join(output_parts)
     print(result)
@@ -554,10 +563,9 @@ def _format_table(columns: list[str], rows: list[tuple]) -> str:
         return msg
 
     # Keep each console row on one line and measure the visible escapes.
-    escapes = str.maketrans({"\r": r"\r", "\n": r"\n"})
-    columns = [str(c).translate(escapes) for c in columns]
+    columns = [_console_text(str(c)) for c in columns]
     rows = [
-        ["NULL" if v is None else _text_cell(v).translate(escapes) for v in row]
+        ["NULL" if v is None else _console_text(_text_cell(v)) for v in row]
         for row in rows
     ]
 
@@ -832,7 +840,7 @@ def action_summary(
     row_count = con.execute(f"SELECT COUNT(*) FROM {resolved}").fetchone()[0]
 
     output_parts = []
-    output_parts.append(f"\nStatistical Summary: {table_name}")
+    output_parts.append(f"\nStatistical Summary: {_console_text(table_name)}")
     output_parts.append(f"Total rows: {row_count}")
     output_parts.append(f"{'=' * 70}")
 
@@ -852,7 +860,7 @@ def action_summary(
     for col in columns:
         col_name, col_type = col[0], col[1].upper()
         quoted_col = _quote_identifier(col_name)
-        output_parts.append(f"\n--- {col_name} ({col[1]}) ---")
+        output_parts.append(f"\n--- {_console_text(col_name)} ({col[1]}) ---")
 
         # Check base type (strip parameterized parts)
         base_type = re.sub(r"\(.*\)", "", col_type).strip()
@@ -902,7 +910,7 @@ def action_summary(
                 """).fetchone()
                 output_parts.append(f"  count   : {stats[0]}")
                 output_parts.append(f"  unique  : {stats[1]}")
-                output_parts.append(f"  top     : {stats[2]}")
+                output_parts.append(f"  top     : {_console_text(str(stats[2]))}")
                 output_parts.append(f"  nulls   : {stats[3]}")
 
                 # Show top 5 values
@@ -918,7 +926,9 @@ def action_summary(
                     output_parts.append("  top values:")
                     for val, freq in top_vals:
                         pct = (freq / row_count * 100) if row_count > 0 else 0
-                        output_parts.append(f"    {val}: {freq} ({pct:.1f}%)")
+                        output_parts.append(
+                            f"    {_console_text(str(val))}: {freq} ({pct:.1f}%)"
+                        )
             except Exception as e:
                 output_parts.append(f"  Error computing stats: {e}")
 

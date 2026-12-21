@@ -660,7 +660,7 @@ def create_chat_model(name: str | None = None, thinking_enabled: bool | None = F
     if model_config is None:
         raise ValueError(f"Model {name} not found in config") from None
     model_class = resolve_class(model_config.use, BaseChatModel)
-    if model_config.use == "langchain_openai:ChatOpenAI" and model_class is ChatOpenAI:
+    if model_class is ChatOpenAI:
         model_class = GuardedChatOpenAI
     if model_config.use == "langchain_deepseek:ChatDeepSeek":
         from langchain_deepseek import ChatDeepSeek
@@ -669,6 +669,13 @@ def create_chat_model(name: str | None = None, thinking_enabled: bool | None = F
 
         if model_class is ChatDeepSeek:
             model_class = GuardedChatDeepSeek
+    if getattr(model_class, "__name__", "") == "ChatAnthropic" and getattr(model_class, "__module__", "").startswith("langchain_anthropic"):
+        from langchain_anthropic import ChatAnthropic
+
+        from deerflow.models.claude_provider import GuardedChatAnthropic
+
+        if model_class is ChatAnthropic:
+            model_class = GuardedChatAnthropic
     model_settings_from_config = model_config.model_dump(exclude_none=True, exclude=set(_MODEL_METADATA_FIELDS))
     if isinstance(model_config.reasoning, bool | str):
         # Before the capability contract, ``reasoning`` was an unrestricted

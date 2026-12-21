@@ -506,10 +506,19 @@ class TestAgentConstruction:
         assert app_config.model_dump() == unchanged
         # The next permitted delegation sees this child's effective settings,
         # including normalized effort and explicit False, not its ancestor's.
-        with patch.object(executor, "_create_agent", return_value=graph):
-            asyncio.run(executor._aexecute("Check nested delegation metadata"))
+        from langchain_core.runnables.config import var_child_runnable_config
+
+        parent = {"allowed_subagents": ["reviewer"], "model_name": "parent"}
+        token = var_child_runnable_config.set({"metadata": parent})
+        try:
+            with patch.object(executor, "_create_agent", return_value=graph):
+                asyncio.run(executor._aexecute("Check nested delegation metadata"))
+        finally:
+            var_child_runnable_config.reset(token)
+        assert parent["model_name"] == "parent"
         assert graph.captured_config is not None
         metadata = graph.captured_config["metadata"]
+        assert metadata["allowed_subagents"] == ["reviewer"]
         assert metadata["model_name"] == "child-model"
         assert metadata["thinking_enabled"] is expected_thinking
         assert metadata["reasoning_effort"] == expected_effort

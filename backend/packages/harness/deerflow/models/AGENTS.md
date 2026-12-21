@@ -63,6 +63,7 @@ transport, so they check the payload that DeerFlow sends.
 - **An empty `choices` list becomes `EmptyModelResponseError`** before LangChain
   indexes it. Every OpenAI-compatible adapter keeps `OpenAIEmptyChoicesMixin`.
 - **A completed response with null or empty usage keeps its text.**
+- **A completed Codex refusal stays visible and marked as a refusal.** Keep nonblank parts in order, set `additional_kwargs["refusal"]` and `finish_reason="refusal"`, ignore blank or malformed parts.
 - **A terminal stream error returns no partial output.** The caller must not take
   a truncated answer for a finished one.
 - **Cancelling a Codex async call closes its HTTP stream.** Async generation owns
