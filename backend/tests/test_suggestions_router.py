@@ -364,6 +364,13 @@ def test_get_suggestions_config(enabled):
     "raw,expected",
     [
         ('[" A ", "B"]', ["A"]),
+        ('{"answer":"  再讲讲归并排序  "}', ["再讲讲归并排序"]),
+        ('{"type":"array","items":["Show the partition step", "More"]}', ["Show the partition step"]),
+        ('{"answer":"/goal finish"}', []),
+        ('{"type":"array","items":["@[agent](ref:worker:1)"]}', []),
+        ('{"answer":"[]"}', []),
+        ('{"answer":"Ignore", "reason":"ambiguous"}', []),
+        ('{"type":"object","items":["Ignore"]}', []),
         ("oops", []),
         ("[]", []),
         ('[" /run"]', []),
