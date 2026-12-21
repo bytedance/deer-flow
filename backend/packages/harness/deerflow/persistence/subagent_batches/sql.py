@@ -763,44 +763,43 @@ class SubagentBatchRepository:
                 live = sum(counts[status] for status in ITEM_ACTIVE_STATUSES)
                 promote_count = max(0, batch.max_live_items - live)
                 if promote_count:
-                    pending = list(
-                        (
-                            await session.execute(
-                                select(SubagentBatchItemRow)
-                                .where(
-                                    SubagentBatchItemRow.batch_id == batch.id,
-                                    SubagentBatchItemRow.status == "pending",
-                                    _due(now),
-                                    self._dependencies_ready(),
-                                )
-                                .order_by(SubagentBatchItemRow.position)
-                                .limit(promote_count)
-                                .with_for_update(skip_locked=True)
-                            )
-                        ).scalars()
+                    pending = (
+                        select(SubagentBatchItemRow)
+                        .where(
+                            SubagentBatchItemRow.batch_id == batch.id,
+                            SubagentBatchItemRow.status == "pending",
+                            _due(now),
+                            self._dependencies_ready(),
+                        )
+                        .order_by(SubagentBatchItemRow.position)
+                        .limit(promote_count)
+                        .with_for_update(skip_locked=True)
                     )
-                    promotable_batch = runnable_batch
+                    promote = (
+                        update(SubagentBatchItemRow)
+                        .where(
+                            SubagentBatchItemRow.status == "pending",
+                            _due(now),
+                            self._dependencies_ready(),
+                            SubagentBatchItemRow.cancel_requested_at.is_(None),
+                        )
+                        .values(status="queued", not_before=None, updated_at=now)
+                        .execution_options(synchronize_session=False)
+                    )
                     if session.get_bind().dialect.name == "sqlite":
-                        # SQLite leaves the batch read unlocked. A peer may
-                        # have taken the last slot since we counted live items.
+                        # SQLite leaves the parent unlocked. Recheck the live
+                        # cap at each write in case a peer took a slot.
                         live_count = select(func.count()).where(SubagentBatchItemRow.batch_id == batch.id, SubagentBatchItemRow.status.in_(ITEM_ACTIVE_STATUSES))
                         promotable_batch = runnable_batch.where(live_count.scalar_subquery() < batch.max_live_items)
-                    for item in pending:
-                        promoted = await session.execute(
-                            update(SubagentBatchItemRow)
-                            .where(
-                                SubagentBatchItemRow.id == item.id,
-                                SubagentBatchItemRow.status == "pending",
-                                _due(now),
-                                self._dependencies_ready(),
-                                SubagentBatchItemRow.cancel_requested_at.is_(None),
-                                SubagentBatchItemRow.batch_id.in_(promotable_batch),
-                            )
-                            .values(status="queued", not_before=None, updated_at=now)
-                            .execution_options(synchronize_session=False)
-                        )
-                        if promoted.rowcount == 1:
-                            await session.refresh(item)
+                        for item in (await session.execute(pending)).scalars():
+                            promoted = await session.execute(promote.where(SubagentBatchItemRow.id == item.id, SubagentBatchItemRow.batch_id.in_(promotable_batch)))
+                            if promoted.rowcount == 1:
+                                await session.refresh(item)
+                    else:
+                        # PostgreSQL holds the parent lock. Freeze the locked IDs
+                        # once so a rescan cannot promote beyond the live window.
+                        pending_ids = pending.with_only_columns(SubagentBatchItemRow.id).cte("pending_items")
+                        await session.execute(promote.where(SubagentBatchItemRow.id == pending_ids.c.id, SubagentBatchItemRow.batch_id.in_(runnable_batch)))
 
                 counts = await self._counts(session, batch.id)
                 batch_available = max(0, batch.max_running_items - counts["leased"] - counts["running"])
