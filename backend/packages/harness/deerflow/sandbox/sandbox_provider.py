@@ -2,8 +2,9 @@ import asyncio
 import signal
 import threading
 from abc import ABC, abstractmethod
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
+from functools import partial
 from typing import TYPE_CHECKING
 
 from deerflow.config import get_app_config
@@ -209,6 +210,15 @@ class SandboxProvider(ABC):
         removed so the deletion can be retried.
         """
         del thread_id, user_id
+
+    @contextmanager
+    def prepare_thread_storage_deletion(self, thread_id: str, *, user_id: str | None) -> Iterator[Callable[[], None]]:
+        """Reserve cleanup resources without deleting files. Release even if the purge is skipped.
+
+        Providers that need capacity should acquire it before yielding. The
+        Gateway calls the yielded purge only after worker shutdown.
+        """
+        yield partial(self.delete_thread_storage, thread_id, user_id=user_id)
 
     @abstractmethod
     def release(self, sandbox_id: str) -> None:

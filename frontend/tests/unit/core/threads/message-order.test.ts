@@ -2,6 +2,8 @@ import type { Message } from "@langchain/langgraph-sdk";
 import { expect, test } from "@rstest/core";
 
 import { getMessageRunId } from "@/core/messages/run-duration";
+import { getMessageGroups } from "@/core/messages/utils";
+import { collectRenderedSubtasks } from "@/core/tasks/subtask-render";
 import {
   buildVisibleHistoryMessages,
   mergeRenderedMessageLedger,
@@ -107,9 +109,82 @@ test("only matching checkpoint slots can display a result on a live dispatch", (
       groupCheckpointTaskResults(merged, [dispatch, mismatch, steer]),
     ).toBe(merged);
   }
+  const mixed = msg("dispatch", "ai", "", undefined, {
+    tool_calls: [
+      { name: "task", id: "call_0", args: {} },
+      { name: "read_file", id: "read", args: {} },
+    ],
+  });
+  // A sibling without a stable message ID must not be stranded before its caller.
+  for (const id of ["file", ""]) {
+    const read = msg(id, "tool", "file contents", undefined, {
+      tool_call_id: "read",
+    });
+    const view = groupCheckpointTaskResults(
+      [mixed, read, steer, result],
+      [mixed, pending, read, steer],
+    );
+    expect(view).toEqual([mixed, result, read, steer]);
+  }
   const anchored = [withKwargs(dispatch, { deerflow_seq: 12 }), steer, result];
   expect(groupCheckpointTaskResults(anchored, checkpoint)).toBe(anchored);
 });
+
+test.each(["delayed", "reused ID"])(
+  "a mixed task keeps its result above Steer after merging a partial page (%s)",
+  (scenario) => {
+    const task = { name: "task", id: "call_0", args: {} };
+    const read = { name: "read_file", id: "read", args: {} };
+    const dispatch = msg("dispatch", "ai", "", undefined, {
+      tool_calls: [task, read],
+    });
+    const slot = msg("result", "tool", "", undefined, {
+      tool_call_id: task.id,
+    });
+    const pending = withKwargs(slot, { run_id: "r", subagent_pending: true });
+    const file = msg("file", "tool", "file contents", undefined, {
+      tool_call_id: read.id,
+    });
+    const steer = withKwargs(msg("steer", "human", "Change format"), {
+      run_input_id: "input",
+    });
+    const checkpoint = [dispatch, pending, file, steer];
+    const done = withKwargs(slot, { subagent_status: "completed" });
+    const failed = withKwargs(
+      { ...slot, id: "other" },
+      { subagent_status: "failed" },
+    );
+    const next = msg("next", "ai", "", undefined, { tool_calls: [task] });
+    const page =
+      scenario === "delayed" ? [file, steer, done] : [done, failed, next];
+    const history = buildVisibleHistoryMessages(
+      page.map((m, i) => row("r", 17 + i, m)),
+      new Set(),
+    );
+    const merged = mergeMessages(history, checkpoint, []);
+    const display = groupCheckpointTaskResults(merged, checkpoint);
+    const groups = getMessageGroups(display);
+    const rendered = collectRenderedSubtasks(
+      groups,
+      { isLoading: false, hasMoreHistory: true },
+      "Failed",
+      "Task",
+    );
+    const index = groups.findIndex((group) => group.id === dispatch.id);
+    const card = rendered.byGroup.get(index)?.get(task.id);
+    expect(card?.task.status).toBe("completed");
+    expect(card?.resultMessage?.id).toBe(done.id);
+    expect(idsOf(display.slice(-4))).toEqual([
+      "dispatch",
+      "result",
+      "file",
+      "steer",
+    ]);
+    if (scenario === "delayed")
+      expect(seqsOf(display)).toEqual([undefined, 19, 17, 18]);
+    else expect(idsOf(display.slice(0, -4))).toEqual(["other", "next"]);
+  },
+);
 
 function taskResult(seq?: number) {
   return msg("result", "tool", "", seq, { name: "task", tool_call_id: "call" });

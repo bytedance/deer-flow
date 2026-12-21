@@ -164,16 +164,21 @@ export function groupCheckpointTaskResults(
       !tools.some((slot) => slot.additional_kwargs?.subagent_pending === true)
     )
       continue;
+    const calls = getToolCalls(dispatch);
     const taskIds = new Set(
-      getToolCalls(dispatch)
-        .filter((call) => call.name === "task")
-        .map((call) => call.id),
+      calls.filter((call) => call.name === "task").map((call) => call.id),
+    );
+    if (!taskIds.size) continue;
+    const siblings = new Set(
+      calls.filter((call) => call.name !== "task").map((call) => call.id),
     );
     const run = taskRunId(dispatch);
-    const results: Message[] = [];
+    const results = new Set<Message>();
+    let hasTask = false;
     for (const slot of tools) {
-      if (slot.type !== "tool" || !slot.id || !taskIds.has(slot.tool_call_id))
-        continue;
+      if (slot.type !== "tool" || !slot.id) continue;
+      const isTask = taskIds.has(slot.tool_call_id);
+      if (!isTask && !siblings.has(slot.tool_call_id)) continue;
       const result = byId.get(slot.id);
       if (
         !result ||
@@ -190,18 +195,23 @@ export function groupCheckpointTaskResults(
         continue;
       if (taskRunId(slot) && taskRunId(slot) !== taskRunId(result)) continue;
       if (run && run !== taskRunId(result)) continue;
-      results.push(result);
-      moved.add(result);
+      results.add(result);
+      if (isTask) hasTask = true;
+      else siblings.delete(slot.tool_call_id);
     }
-    if (!results.length) continue;
-    // The first result can arrive after Steer or next to an unrelated
-    // result reusing the call ID. End the exact checkpoint group at Steer.
+    if (!hasTask) continue;
+    // Steer bounds the group even if a delayed result sorted the dispatch
+    // after it. Keep the dispatch in place if a sibling cannot move with it.
     const anchor =
-      steer && steer.type === "human" && !isHiddenFromUIMessage(steer)
+      siblings.size === 0 &&
+      steer &&
+      steer.type === "human" &&
+      !isHiddenFromUIMessage(steer)
         ? steer
         : dispatch;
     groups.set(anchor, [dispatch, ...results]);
     moved.add(dispatch);
+    for (const result of results) moved.add(result);
   }
   if (!moved.size) return merged;
   const display: Message[] = [];

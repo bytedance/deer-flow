@@ -40,12 +40,20 @@ export function computeNextSubtask(
   } as Subtask;
 
   if (task.steps) {
+    // Step indices restart in each run. A late change of execution run
+    // invalidates the previous timeline, even at non-overlapping indices.
+    const prior =
+      previous?.stepsRunId &&
+      task.stepsRunId &&
+      previous.stepsRunId !== task.stepsRunId
+        ? []
+        : (previous?.steps ?? []);
     // Persisted steps are bounded previews. A delayed backfill must not
     // replace a complete live step that arrived while the read was pending.
     next.steps =
       stepSource === "history"
-        ? mergeSteps(task.steps, previous?.steps ?? [])
-        : mergeSteps(previous?.steps ?? [], task.steps);
+        ? mergeSteps(task.steps, prior)
+        : mergeSteps(prior, task.steps);
   }
 
   // Usage events are cumulative snapshots. A delayed older frame must never
