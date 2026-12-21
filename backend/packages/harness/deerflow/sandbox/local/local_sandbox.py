@@ -815,6 +815,19 @@ class LocalSandbox(Sandbox):
         return (st.st_dev, st.st_ino)
 
     @staticmethod
+    def _descriptor_identity(fileobj) -> tuple[int, int] | None:
+        """Identity of an open file's descriptor, or ``None`` when unavailable.
+
+        File-like test doubles (``io.BytesIO``) have no OS file descriptor;
+        ``fileno()`` then raises and no recorded range can be verified, so
+        nothing is restored.
+        """
+        try:
+            return LocalSandbox._stat_identity(os.fstat(fileobj.fileno()))
+        except (OSError, ValueError, AttributeError, TypeError):
+            return None
+
+    @staticmethod
     def _agent_written_identity(resolved_path: str) -> tuple[int, int] | None:
         """Return the filesystem identity of the current file at ``resolved_path``."""
         try:
@@ -845,7 +858,10 @@ class LocalSandbox(Sandbox):
         the read budget and are skipped, so a sliced read restores only the
         verified prefix.
         """
-        recorded = self._agent_written_paths.get(resolved_path)
+        recorded_map = getattr(self, "_agent_written_paths", None)
+        if not recorded_map:
+            return []
+        recorded = recorded_map.get(resolved_path)
         if recorded is None:
             return []
         if identity is None:
@@ -1498,7 +1514,7 @@ class LocalSandbox(Sandbox):
                     # prefix and restore within the bytes already read: reopening
                     # the path could hash a different revision with no byte
                     # limit (review P2).
-                    restored_prefix = self._restore_agent_written_bytes(bytes(prefix), resolved_path, self._stat_identity(os.fstat(f.fileno())))
+                    restored_prefix = self._restore_agent_written_bytes(bytes(prefix), resolved_path, self._descriptor_identity(f))
                     # Split on LF to keep readline's line semantics, then select
                     # and decode as before.
                     raw_lines = restored_prefix.split(b"\n")
@@ -1511,7 +1527,7 @@ class LocalSandbox(Sandbox):
                     data = f.read(limit + 1)
                     check_size(len(data))
                     # Full reads preserve stored line endings for str_replace.
-                    restored = self._restore_agent_written_bytes(data, resolved_path, self._stat_identity(os.fstat(f.fileno())))
+                    restored = self._restore_agent_written_bytes(data, resolved_path, self._descriptor_identity(f))
                     content = restored.decode("utf-8")
             return content
         except OSError as e:
@@ -1535,7 +1551,7 @@ class LocalSandbox(Sandbox):
             with open(resolved_path, "rb", opener=_open_regular_file) as f:
                 # Verify the revision on the descriptor that produces ``data``:
                 # reopening the path could hash a different revision (review P2).
-                file_identity = self._stat_identity(os.fstat(f.fileno()))
+                file_identity = self._descriptor_identity(f)
                 data = f.read(max_download_size + 1)
             if len(data) > max_download_size:
                 raise OSError(errno.EFBIG, f"File exceeds maximum download size of {max_download_size} bytes", path)
