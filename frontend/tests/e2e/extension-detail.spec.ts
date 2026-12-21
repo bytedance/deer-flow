@@ -3,6 +3,8 @@ import path from "node:path";
 
 import { expect, test } from "@playwright/test";
 
+import { DEFAULT_EXTENSION_REGISTRY_URL } from "../../src/env";
+
 import { mockLangGraphAPI } from "./utils/mock-api";
 
 const modulePath = `/api/plugins/modules/teams.v1/${"a".repeat(64)}.mjs`;
@@ -31,40 +33,38 @@ for (const locale of ["zh-CN", "en-US"]) {
       .context()
       .addCookies([{ name: "locale", value: locale, url: baseURL! }]);
     mockLangGraphAPI(page, { threads: [] });
-    await page.route(
-      "https://deer-flow.github.io/deer-flow-registry/catalog.json",
-      (route) =>
-        route.fulfill({
-          json: {
-            schema_version: 1,
-            entries: [
-              {
-                kind: "extension",
-                id: "deer-flow/deerflow-extension-agent-teams",
-                namespace: "community.agent-teams",
-                icon: "users",
-                distribution: {
-                  type: "pypi",
-                  package: "deerflow-extension-agent-teams",
+    await page.route(DEFAULT_EXTENSION_REGISTRY_URL, (route) =>
+      route.fulfill({
+        json: {
+          schema_version: 1,
+          entries: [
+            {
+              kind: "extension",
+              id: "deer-flow/deerflow-extension-agent-teams",
+              namespace: "community.agent-teams",
+              icon: "users",
+              distribution: {
+                type: "pypi",
+                package: "deerflow-extension-agent-teams",
+              },
+              repository_url:
+                "https://github.com/deer-flow/deerflow-extension-agent-teams",
+              locales: {
+                en: {
+                  title: "Agent teams",
+                  description: "Teams",
+                  usage: [{ title: "Build your team", description: "Start" }],
                 },
-                repository_url:
-                  "https://github.com/deer-flow/deerflow-extension-agent-teams",
-                locales: {
-                  en: {
-                    title: "Agent teams",
-                    description: "Teams",
-                    usage: [{ title: "Build your team", description: "Start" }],
-                  },
-                  zh: {
-                    title: "Agent 团队",
-                    description: "团队",
-                    usage: [{ title: "组建你的团队", description: "开始" }],
-                  },
+                zh: {
+                  title: "Agent 团队",
+                  description: "团队",
+                  usage: [{ title: "组建你的团队", description: "开始" }],
                 },
               },
-            ],
-          },
-        }),
+            },
+          ],
+        },
+      }),
     );
     await page.route("**/api/plugins", (route) =>
       route.fulfill({
