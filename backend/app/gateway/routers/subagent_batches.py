@@ -60,7 +60,7 @@ async def list_batch_items(
     thread_id: ThreadId,
     batch_id: str,
     request: Request,
-    offset: int = Query(0, ge=0),
+    offset: int = Query(0, ge=0, le=2**63 - 1),
     limit: int = Query(100, ge=1, le=500),
     status: str | None = Query(None),
 ) -> list[dict]:

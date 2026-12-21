@@ -271,6 +271,11 @@ class TestTrashListing:
         # Foreign users see none of it.
         assert client.get("/api/trash/documents", headers=_as_user("user-b")).json()["total"] == 0
 
+    def test_list_offset_beyond_sql_integer_range_is_422(self, tmp_path):
+        client = TestClient(_build_app(tmp_path))
+        assert client.get("/api/trash/documents", params={"offset": 2**63 - 1}).status_code == 200
+        assert client.get("/api/trash/documents", params={"offset": 2**63}).status_code == 422
+
     def test_project_delete_moves_shelf_into_the_same_trash_listing(self, tmp_path):
         app = _build_app(tmp_path)
         client = TestClient(app)
