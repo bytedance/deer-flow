@@ -280,8 +280,13 @@ class EffectiveSandboxBindingSpec:
     """Immutable, secret-safe validated sandbox startup binding specification.
 
     Equality and hashing are defined over ``(provider_id, factory_path,
-    capabilities, config_fingerprint)`` (``effective_options`` is excluded from
-    comparison so binding equivalence always matches ``config_fingerprint``).
+    capabilities, config_fingerprint)``. Excluding ``effective_options`` from
+    comparison ensures that specs for the same descriptor differing only in
+    legacy-vs-``sandbox.options`` spelling (or JSON-equivalent numeric types
+    such as ``120`` vs ``120.0``) compare equal. Because ``provider_id`` and
+    ``capabilities`` sit outside the fingerprint payload, ``config_fingerprint``
+    alone is only a sufficient cache key per descriptor; callers caching across
+    descriptors should key on the spec itself.
     """
 
     provider_id: str | None
