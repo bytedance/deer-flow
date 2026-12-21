@@ -35,6 +35,7 @@ import { AttachmentUploadSession } from "@/core/uploads/attachment-upload-sessio
 const clientMockState = rs.hoisted(() => ({
   getHistory: rs.fn(async () => [] as unknown[]),
   useAdapter: false,
+  useHttpHistory: false,
   createThread: rs.fn(async (_payload: { signal?: AbortSignal }) => ({
     thread_id: "thread-1",
   })),
@@ -62,6 +63,9 @@ rs.mock("@/core/api", () => ({
       clientMockState.useAdapter && completed
         ? getAPIClient(true, completed).runs
         : undefined;
+    const history = clientMockState.useHttpHistory
+      ? getAPIClient(true).threads
+      : undefined;
     return {
       runs: {
         cancel: clientMockState.cancel,
@@ -73,8 +77,10 @@ rs.mock("@/core/api", () => ({
       },
       threads: {
         create: clientMockState.createThread,
-        getHistory: clientMockState.getHistory,
-        getState: async () => ({ values: {} }),
+        getHistory:
+          history?.getHistory.bind(history) ?? clientMockState.getHistory,
+        getState:
+          history?.getState.bind(history) ?? (async () => ({ values: {} })),
       },
     };
   },
@@ -153,6 +159,7 @@ beforeEach(() => {
   });
   window.sessionStorage.clear();
   clientMockState.useAdapter = false;
+  clientMockState.useHttpHistory = false;
   clientMockState.listRuns.mockReset();
   clientMockState.getRun.mockReset();
   clientMockState.listRuns.mockResolvedValue([ACTIVE_RUN]);
@@ -937,6 +944,23 @@ test.each([
   "full gap reduced successor EOF",
   "approval gap reduced EOF",
   "full gap reduced advance",
+  "full gap reduced advance stamped",
+  "full gap reduced advance peer",
+  "approval gap reduced advance peer",
+  "full gap reduced advance peer EOF",
+  "full gap reduced rollback peer",
+  "approval gap reduced rollback peer",
+  "full gap reduced rollback peer mismatch",
+  "approval gap reduced rollback peer mismatch",
+  "full gap reduced rollback peer missing",
+  "full gap reduced advance peer retry",
+  "approval gap reduced advance peer retry",
+  "full gap reduced rollback peer seq",
+  "approval gap reduced rollback peer seq",
+  "full gap reduced advance terminal peer",
+  "approval gap reduced advance stamped",
+  "full gap reduced advance terminal stamped",
+  "approval gap reduced advance terminal stamped",
   "approval gap reduced advance",
   "full gap reduced advance terminal",
   "approval gap reduced advance terminal",
@@ -1009,12 +1033,14 @@ test.each([
   const reattach = mode.startsWith("reattach");
   const reduced = mode.includes("gap reduced");
   const advances = mode.includes("reduced advance");
+  const peer = mode.includes(" peer");
   const keepsSteer = mode.includes(" keep");
   const feedOrder = mode.endsWith("feed");
   const pendingCheckpoint = mode.endsWith("rollback pending");
   const ordered = mode.includes(" seq");
   const plain = mode.endsWith(" plain");
   const versioned =
+    peer ||
     advances ||
     mode.includes("rollback dated") ||
     ordered ||
@@ -1026,6 +1052,7 @@ test.each([
   const statusFirst = mode.startsWith("full status first");
   let replays = 0;
   let snapshot: unknown;
+  let stateReads = 0;
   const row = () =>
     ({
       ...ACTIVE_RUN,
@@ -1061,6 +1088,7 @@ test.each([
     );
   const notices: string[] = [];
   clientMockState.useAdapter = true;
+  clientMockState.useHttpHistory = true;
   clientMockState.listRuns.mockImplementation(async () =>
     !posts
       ? approval
@@ -1080,39 +1108,34 @@ test.each([
           } as Run,
         ],
   );
-  clientMockState.getHistory.mockImplementation(async () => {
+  // The Gateway projects /history onto a subset of the graph. Unlike
+  // /state it does not include applied_run_inputs. Retain the explicit
+  // marker cases only as compatibility coverage for richer deployments.
+  const historyEntries = () => {
     if (!durable.length) return [];
     reads++;
+    const older =
+      mode.includes("rollback dated") || mode.includes("invalid seq");
+    const marker = mode.endsWith("marker") && durable.at(-1) === previousReply;
     return [
       {
-        ...(versioned
-          ? {
-              created_at:
-                mode.includes("rollback dated") || mode.includes("invalid seq")
-                  ? "2026-05-31T23:59:59Z"
-                  : "2026-06-01T00:00:04Z",
-              checkpoint_id: "checkpoint",
-            }
-          : {}),
+        checkpoint_id: "head",
+        parent_checkpoint_id: null,
+        created_at: versioned
+          ? older
+            ? "2026-05-31T23:59:59Z"
+            : "2026-06-01T00:00:04Z"
+          : null,
         values: {
           messages: durable,
-          ...(reduced && (versioned || mode.endsWith("marker"))
+          ...(marker
             ? {
                 applied_run_inputs: {
                   run_id: run,
                   ids:
-                    versioned || mode.includes("complete marker")
-                      ? items.map((item) => item.id)
-                      : [items[0]!.id],
-                },
-              }
-            : {}),
-          ...(mode === "full gap history marker" &&
-          durable.at(-1) === previousReply
-            ? {
-                applied_run_inputs: {
-                  run_id: run,
-                  ids: items.map((item) => item.id).sort(),
+                    reduced && !mode.includes("complete marker")
+                      ? [items[0]!.id]
+                      : items.map((item) => item.id).sort(),
                 },
               }
             : {}),
@@ -1125,19 +1148,37 @@ test.each([
         metadata: {},
       },
     ];
-  });
+  };
   rs.stubGlobal(
     "fetch",
     async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = input instanceof Request ? input.url : String(input);
+      if (url.includes("/thread-1/history")) {
+        expect(init?.method).toBe("POST");
+        return Response.json(historyEntries());
+      }
       if (feedPages.length && url.includes("/thread-1/messages/page")) {
         feedReads++;
         return Response.json(feedPages[url.includes("before_seq=12") ? 1 : 0]);
       }
       if (reattach && url.endsWith("/runs/run-active"))
         return Response.json(row());
-      if ((gap || reattach) && url.includes("/thread-1/state"))
-        return Response.json({ values: snapshot });
+      if ((gap || reattach) && url.includes("/thread-1/state")) {
+        stateReads++;
+        // A second checkpoint may have replaced the one returned by
+        // /history before its applied inputs can be correlated.
+        const changed =
+          mode.endsWith("mismatch") ||
+          (mode.endsWith("peer retry") && stateReads === 2);
+        return Response.json({
+          values: snapshot,
+          checkpoint_id: changed ? "other" : "head",
+          created_at: "2026-06-01T00:00:04Z",
+          next: [],
+          tasks: [],
+          metadata: {},
+        });
+      }
       if ((gap || reattach) && url.includes("/runs/run-active/stream")) {
         replays++;
         return new Response(
@@ -1230,7 +1271,7 @@ test.each([
           active_run_id: posts && !stopped ? run : null,
           items: omitted
             ? []
-            : mode.endsWith("external") && compacted
+            : peer || (mode.endsWith("external") && compacted)
               ? items.slice(0, 1)
               : mode === "compacted disjoint" && items.length === 2
                 ? stopped
@@ -1308,7 +1349,7 @@ test.each([
         });
         break;
       }
-      if (i === 1 && mode.endsWith("external") && compacted) {
+      if (i === 1 && (peer || (mode.endsWith("external") && compacted))) {
         items.push({
           ...items[0]!,
           id: "external",
@@ -1338,7 +1379,7 @@ test.each([
           : items
               .slice(
                 0,
-                hold || (mode.endsWith("external") && compacted)
+                hold || peer || (mode.endsWith("external") && compacted)
                   ? 1
                   : items.length,
               )
@@ -1367,7 +1408,9 @@ test.each([
     const final = {
       type: "ai",
       id: "final",
-      ...(ordered ? { additional_kwargs: { deerflow_seq: 12 } } : {}),
+      ...(ordered || mode.endsWith("stamped")
+        ? { additional_kwargs: { deerflow_seq: 12 } }
+        : {}),
       content: "final answer",
       run_id: mode === "approval foreign" ? "unrelated" : run,
     };
@@ -1471,17 +1514,17 @@ test.each([
         expect(result.current.thread.messages.at(-1)?.id).toBe("outside");
       }
     }
+    if (terminalOnly && peer) snapshot = { messages: [final], ...graph(2) };
     if (gap && !terminalOnly) {
       const freshState =
         advances || mode.endsWith("fresh") || mode.includes("reduced history");
+      const coversLast =
+        !mode.endsWith("rollback peer") &&
+        (freshState || versioned || mode.includes("complete marker"));
       snapshot = reduced
         ? {
             messages: freshState ? reducedFinal : [previous],
-            ...graph(
-              freshState || versioned || mode.includes("complete marker")
-                ? 2
-                : 1,
-            ),
+            ...(mode.endsWith("peer missing") ? {} : graph(coversLast ? 2 : 1)),
           }
         : {
             messages: mode === "full gap fresh" ? complete : stale,
@@ -1705,6 +1748,11 @@ test.each([
     await flushFrames();
     expect(posts).toBe(2);
     if (feedOrder) expect(feedReads).toBeGreaterThan(0);
+    if (peer) {
+      if (ordered) expect(stateReads).toBe(1);
+      else if (mode.endsWith("peer retry")) expect(stateReads).toBe(3);
+      else expect(stateReads).toBeGreaterThan(terminalOnly ? 0 : 1);
+    }
     expect(notices).toEqual([
       mode === "approval foreign" ? notificationBody(null) : "final answer",
       "next answer",

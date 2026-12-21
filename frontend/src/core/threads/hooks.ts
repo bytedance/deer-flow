@@ -751,6 +751,38 @@ function precedesSteer(
   return prefix;
 }
 
+// Another tab can supply a steer outside the input list. Without its
+// timestamp, correlate the two Gateway projections by exact checkpoint ID.
+// A read racing a different checkpoint shares the original retry budget.
+async function confirmCheckpointInputs(
+  threadId: string,
+  checkpointId: string,
+  replyId: string | undefined,
+  inputs: SteerReceipt[],
+  signal: AbortSignal,
+) {
+  if (!replyId) return false;
+  try {
+    const state = await getAPIClient().threads.getState<AgentThreadState>(
+      threadId,
+      undefined,
+      { signal },
+    );
+    const id: unknown =
+      Reflect.get(state, "checkpoint_id") ?? state.checkpoint?.checkpoint_id;
+    const messages = state.values.messages ?? [];
+    return (
+      id === checkpointId &&
+      messages.some((m) => m.type === "ai" && m.id === replyId) &&
+      inputs.every((input) =>
+        hasAppliedInput(input, state.values.applied_run_inputs, messages),
+      )
+    );
+  } catch {
+    return false;
+  }
+}
+
 // A delta may arrive before its feed position was stamped. As in the
 // visible history, a republished message keeps its earliest position.
 function replyPosition(
@@ -830,8 +862,12 @@ function compareRunReplies(
     after.ids.some((id) => !before.ids.includes(id))
   )
     return;
+  if (getMessageRunId(next) !== runId) return "older";
+  // /history serializes a projection, unlike /state. Only a progress
+  // record for this run can contradict an applied input. Missing progress
+  // leaves a disjoint reply for the terminal checkpoint check.
   if (
-    getMessageRunId(next) !== runId ||
+    after?.run_id === runId &&
     !inputs.every((input) =>
       hasAppliedInput(input, after, candidate.messages ?? []),
     )
@@ -4616,6 +4652,7 @@ export function useThreadStream({
     const read = async () => {
       let checkpoint: AgentThreadState | undefined;
       let finishedAt: number | null = null;
+      let checkpointId: unknown;
       try {
         const [latest] =
           await getAPIClient().threads.getHistory<AgentThreadState>(
@@ -4623,8 +4660,12 @@ export function useThreadStream({
             { limit: 1, signal },
           );
         checkpoint = latest?.values;
-        if (latest?.next?.length === 0 && !latest.tasks?.length)
+        if (latest?.next?.length === 0 && !latest.tasks?.length) {
           finishedAt = runStartMicros(latest.created_at ?? undefined);
+          checkpointId =
+            Reflect.get(latest, "checkpoint_id") ??
+            latest.checkpoint?.checkpoint_id;
+        }
       } catch {
         // A failed read and an incomplete checkpoint share the same budget.
       }
@@ -4639,12 +4680,23 @@ export function useThreadStream({
           // A bare snapshot or a write preceding the input cannot settle
           // this conflict. Require an idle, post-input history head read
           // after completion, independently of the SDK finish callback.
-          const settled = steering().inputs.every((input) => {
-            const posted = runStartMicros(input.created_at);
-            return (
-              posted !== null && finishedAt !== null && finishedAt > posted
+          const { inputs } = steering();
+          const posted = inputs.map((input) =>
+            runStartMicros(input.created_at),
+          );
+          let settled = posted.every(
+            (time) => time !== null && finishedAt !== null && finishedAt > time,
+          );
+          if (posted.includes(null) && isNonEmptyString(checkpointId)) {
+            settled = await confirmCheckpointInputs(
+              receipt.thread_id,
+              checkpointId,
+              head?.messages.at(-1)?.id,
+              inputs,
+              signal,
             );
-          });
+            if (signal.aborted || !isCurrent()) return;
+          }
           if (!settled) head = undefined;
         } else if (order !== "newer") head = prefer(deferredHead, head);
       }
