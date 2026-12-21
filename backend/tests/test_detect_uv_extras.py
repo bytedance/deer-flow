@@ -85,6 +85,27 @@ def test_strip_comment_preserves_quoted_hash():
     assert detect._strip_comment("# whole line comment") == ""
 
 
+def test_strip_comment_preserves_hash_after_escaped_quote():
+    """A YAML-escaped quote inside a double-quoted scalar must not end the string.
+
+    In YAML, ``\"`` is a literal double quote. Treating it as the closing quote
+    made the following ``#`` look like a comment start, truncating the value and
+    leaving the quote state inconsistent for the rest of the line.
+    """
+    line = r'  backend: "postgres\"#tag"  # real comment'
+    assert detect._strip_comment(line) == r'  backend: "postgres\"#tag"'
+
+    # The truncated value must not leak into config detection.
+    yaml_lines = ["database:", line]
+    assert detect.section_value(yaml_lines, "database", "backend") == r'postgres\"#tag'
+
+
+def test_strip_comment_escaped_quote_then_real_comment():
+    """An escaped quote must not swallow the genuine trailing comment that follows."""
+    line = r'  name: "say \"hi\""  # trailing comment'
+    assert detect._strip_comment(line) == r'  name: "say \"hi\""'
+
+
 def test_section_value_finds_nested_key():
     yaml_lines = [
         "database:",
