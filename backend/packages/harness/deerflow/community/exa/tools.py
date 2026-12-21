@@ -7,6 +7,7 @@ from exa_py import Exa
 from langchain.tools import tool
 
 from deerflow.community.provider_credentials import resolve_api_key
+from deerflow.community.search_filters import domain_list, matches_domain_scope
 from deerflow.community.url_safety import safe_public_result_url, validate_delegated_backend_url, validate_hosted_fetch_url
 from deerflow.config import get_app_config
 
@@ -76,9 +77,10 @@ def _resolve_base_url(extra: dict) -> str | None:
     return base_url.rstrip("/")
 
 
-def _get_exa_client(tool_name: str = "web_search") -> Exa:
-    config = get_app_config().get_tool_config(tool_name)
-    extra = config.model_extra if config is not None else {}
+def _get_exa_client(tool_name: str = "web_search", *, extra: dict | None = None) -> Exa:
+    if extra is None:
+        config = get_app_config().get_tool_config(tool_name)
+        extra = (config.model_extra or {}) if config is not None else {}
     return _build_exa_client(extra, _resolve_base_url(extra))
 
 
@@ -110,25 +112,46 @@ def web_search_tool(query: str) -> str:
     """
     try:
         config = get_app_config().get_tool_config("web_search")
+        extra = (config.model_extra or {}) if config is not None else {}
+        try:
+            include = domain_list(extra, "include_domains")
+            exclude = domain_list(extra, "exclude_domains")
+        except ValueError as exc:
+            logger.error("Invalid Exa domain filters: %s", exc)
+            return f"Error: {exc}"
+
         max_results = DEFAULT_MAX_RESULTS
         search_type = "auto"
         contents_max_characters = DEFAULT_CONTENTS_MAX_CHARACTERS
         if config is not None:
-            max_results = _coerce_positive_int(config.model_extra.get("max_results", max_results), DEFAULT_MAX_RESULTS, "max_results")
-            search_type = config.model_extra.get("search_type", search_type)
+            max_results = _coerce_positive_int(extra.get("max_results", max_results), DEFAULT_MAX_RESULTS, "max_results")
+            search_type = extra.get("search_type", search_type)
             contents_max_characters = _coerce_positive_int(
-                config.model_extra.get("contents_max_characters", contents_max_characters),
+                extra.get("contents_max_characters", contents_max_characters),
                 DEFAULT_CONTENTS_MAX_CHARACTERS,
                 "contents_max_characters",
             )
 
-        client = _get_exa_client()
-        res = client.search(
-            query,
-            type=search_type,
-            num_results=max_results,
-            contents={"highlights": {"max_characters": contents_max_characters}},
-        )
+        client = _get_exa_client(extra=extra)
+        upstream_include = [domain for domain in include if matches_domain_scope(f"https://{domain}/", include, exclude)]
+        if include and not upstream_include:
+            return "[]"
+
+        search_kwargs: dict[str, object] = {
+            "type": search_type,
+            "num_results": max_results,
+            "contents": {"highlights": {"max_characters": contents_max_characters}},
+        }
+        if upstream_include:
+            search_kwargs["include_domains"] = upstream_include
+        if exclude:
+            search_kwargs["exclude_domains"] = exclude
+
+        res = client.search(query, **search_kwargs)
+
+        results = res.results
+        if include or exclude:
+            results = [result for result in results if matches_domain_scope(result.url, include, exclude)]
 
         normalized_results = [
             {
@@ -136,7 +159,7 @@ def web_search_tool(query: str) -> str:
                 "url": safe_public_result_url(result.url),
                 "snippet": "\n".join(result.highlights) if result.highlights else "",
             }
-            for result in res.results
+            for result in results
         ]
         json_results = json.dumps(normalized_results, indent=2, ensure_ascii=False)
         return json_results
