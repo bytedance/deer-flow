@@ -11,7 +11,6 @@ import yaml
 REPO_ROOT = Path(__file__).resolve().parents[2]
 TESTS_DIR = REPO_ROOT / "backend/tests"
 WORKFLOW = REPO_ROOT / ".github/workflows/backend-benchmark-tests.yml"
-MAKEFILE = REPO_ROOT / "backend/Makefile"
 MARKER = "benchmark"
 
 REQUIRED_PATHS = [
@@ -73,11 +72,9 @@ def test_the_job_runs_the_benchmark_target_in_the_backend() -> None:
     assert step["working-directory"] == "backend"
 
 
-def test_core_and_benchmark_selections_stay_complementary() -> None:
-    makefile = MAKEFILE.read_text(encoding="utf-8")
-
-    assert makefile.count('-m "not live and not bundled_extension and not benchmark"') == 2
-    assert makefile.count('-m "benchmark and not live"') == 1
+def test_core_and_benchmark_selections_stay_complementary(ci_pytest_markers: dict[str, str]) -> None:
+    assert ci_pytest_markers["test-shard"] == "not live and not bundled_extension and not benchmark"
+    assert ci_pytest_markers["test-benchmark"] == "benchmark and not live"
 
 
 def test_marker_is_registered() -> None:

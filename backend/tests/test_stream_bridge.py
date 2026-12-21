@@ -1025,8 +1025,10 @@ async def test_redis_initial_subscriber_yields_gap_when_first_wake_falls_behind(
 
 
 @pytest.mark.anyio
+@pytest.mark.parametrize("cursor_format", ["{ms}-0", "{ms}", "0{ms}-00"])
 async def test_redis_recovery_cursor_at_end_yields_end_immediately(
     redis_bridge: RedisStreamBridge,
+    cursor_format: str,
 ):
     """The latest gap cursor may be the internal end marker."""
     run_id = "redis-run-end-cursor"
@@ -1035,16 +1037,13 @@ async def test_redis_recovery_cursor_at_end_yields_end_immediately(
     key = redis_bridge._stream_key(run_id)
     end_id = redis_bridge._redis.streams[key][-1][0]
 
-    received = [
-        entry
-        async for entry in redis_bridge.subscribe(
-            run_id,
-            last_event_id=end_id,
-            heartbeat_interval=0.01,
-        )
-    ]
-
-    assert received == [END_SENTINEL]
+    milliseconds, sequence = end_id.split("-")
+    assert sequence == "0"
+    cursor = cursor_format.format(ms=milliseconds)
+    subscriber = redis_bridge.subscribe(run_id, last_event_id=cursor, heartbeat_interval=0.01)
+    assert await anext(subscriber) is END_SENTINEL
+    with pytest.raises(StopAsyncIteration):
+        await anext(subscriber)
 
 
 @pytest.mark.anyio
@@ -2340,6 +2339,8 @@ async def test_redis_is_replay_cursor_matches_subscribe_gap_detection(redis_brid
         entries = [entry async for entry in redis_bridge.subscribe(run_id, last_event_id=event_id)]
 
     assert isinstance(entries[0], StreamGap) is expected
+    if expected:
+        assert entries[0].requested_event_id == event_id
     assert redis_bridge.is_replay_cursor(event_id) is expected
 
 

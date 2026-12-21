@@ -17,6 +17,13 @@ Thank you for your interest in contributing to DeerFlow! This guide will help yo
 See the [Extension guide](examples/README.md) for the package contract, validation
 commands and links to published extensions.
 
+New third-party sandbox providers follow the same default: develop and ship them
+as independent packages rather than new `deerflow/community/` directories. You
+can configure an external provider today with `sandbox: {use: "pkg.mod:Class"}`
+in `config.yaml`. External packages are planned to integrate with the extension
+registry and `deer-flow-registry` after the sandbox control plane and
+[#9188](https://github.com/bytedance/deer-flow/issues/9188) settle.
+
 ## Development Environment Setup
 
 We offer two development environments. **Docker is recommended** for the most consistent and hassle-free experience.
@@ -470,6 +477,11 @@ Pull requests trigger the following CI workflows:
 - **Frontend unit tests** — [.github/workflows/frontend-unit-tests.yml](.github/workflows/frontend-unit-tests.yml) (run when `frontend/` or a file it reads changes)
 - **Frontend E2E tests** — [.github/workflows/e2e-tests.yml](.github/workflows/e2e-tests.yml) (triggered only when `frontend/` files change)
 
+Workflows that skip draft PRs use a separate concurrency group for drafts.
+Approval can release a draft run after the PR is ready for review. Keeping
+those runs separate prevents a skipped draft from cancelling the ready checks.
+New commits to a ready PR still cancel superseded runs.
+
 [scripts/ci_changed_scopes.py](scripts/ci_changed_scopes.py) holds the path rules
 for the unit test and lint workflows. Pushes to `main` and changes under
 `.github/` run every scope. When a test starts reading a file outside its own
@@ -500,6 +512,29 @@ from `backend/` or enable **Assign whole files before pytest collection** in a m
 baseline and estimates new files at the median measured file duration. Compare
 the slowest shard and the full set of outcomes on the same commit. Push and PR
 runs continue to balance individual cases.
+
+The [Maintain backend test durations](.github/workflows/backend-test-durations.yml)
+workflow checks `main` every Monday at 03:17 UTC. It measures the suite when
+more than 5% of collected cases lack a timing, when no commit has rewritten at
+least half of the baseline in 30 days, or when the slowest test step exceeds
+the fastest by more than 20% in each of the last three successful **Unit Tests**
+push runs on `main`. The comparison excludes setup and queue time.
+
+Scheduled refreshes upload the results as an artifact only. To measure on demand,
+run the workflow on upstream `main`. Manual runs also default to an artifact.
+Every job checks out the triggering commit. All three samples must pass and match
+the independent collection before the workflow computes per-test medians and
+estimates the new shard loads. Rerun failed jobs to replace missing samples.
+The estimates exclude collection and runner overhead.
+
+To publish, select **Open a draft refresh PR** on a manual run. This option
+skips measurement if a refresh PR is already open. If `main` advances during
+measurement, publication stops. Start a new run on `main` to measure the new commit.
+Only the publication job can write to the repository. It needs permission for
+GitHub Actions to create pull requests. The `backend-durations` artifact is
+available for seven days and includes `durations.json` and a `report.md` with
+the measured commit. If PR creation is disabled, use `durations.json` as
+`backend/.test_durations` in a PR against that revision.
 
 Run `cd backend && make test-blocking-io` for strict blocking-I/O checks.
 Maintainers can run the real `DeerFlowClient` suite with `cd backend && make test-live`.
@@ -543,7 +578,7 @@ and writes the detailed result to `.next/performance-results.json`.
 ## Documentation
 
 - [Configuration Guide](backend/docs/CONFIGURATION.md) - Setup and configuration
-- [Architecture Overview](backend/CLAUDE.md) - Technical architecture
+- [Architecture Overview](docs/ARCHITECTURE.md) - Technical architecture
 - [MCP Setup Guide](backend/docs/MCP_SERVER.md) - Model Context Protocol configuration
 
 ## Troubleshooting Bundle

@@ -59,8 +59,8 @@ make test-blocking-io
   `exec < /dev/null` to give the command an immediate EOF. Do not wrap the command
   in a brace group or `eval`: that changes top-level parsing, `PIPESTATUS` and
   `ERR` traps.
-- **Execution is never retried.** A command may have had effects. Missing command
-  state or a missing cleanup receipt quarantines the sandbox.
+- **Never replay commands.** Recycle if polling loses command status or if
+  neither termination nor cleanup is confirmed. A terminal result permits reuse.
 - **Cleanup markers support cooperative cleanup.** They do not isolate hostile
   code.
 - **Cleanup interrupts the marked process groups before it terminates them.**

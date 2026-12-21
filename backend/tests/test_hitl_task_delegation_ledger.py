@@ -9,13 +9,16 @@ reports the delegation as running forever and compaction loses its result.
 A rejected or denied call never executes and must settle as cancelled.
 """
 
+from importlib import import_module
+from types import SimpleNamespace
 from typing import Annotated
+from unittest.mock import Mock
 
 import pytest
 from langchain.agents import create_agent
 from langchain_core.language_models.fake_chat_models import GenericFakeChatModel
 from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
-from langchain_core.tools import InjectedToolCallId, tool
+from langchain_core.tools import BaseTool, InjectedToolCallId, tool
 from langgraph.checkpoint.memory import InMemorySaver
 from langgraph.types import Command
 
@@ -25,6 +28,7 @@ from deerflow.approvals.middleware import ToolApprovalMiddleware
 from deerflow.config.app_config import AppConfig
 from deerflow.config.hitl_approval_config import HitlApprovalConfig
 from deerflow.runtime.context_keys import CURRENT_RUN_PRE_EXISTING_MESSAGE_IDS_KEY
+from deerflow.subagents.config import SubagentConfig
 from deerflow.subagents.status_contract import make_subagent_additional_kwargs
 
 
@@ -38,7 +42,7 @@ def _dispatch(job: int, call_id: str = "call_0") -> AIMessage:
     return AIMessage(content="", id=f"ai-{job}", tool_calls=[{"name": "task", "id": call_id, "args": args}])
 
 
-def _build_graph(responses: list[AIMessage], executed: list[str]):
+def _build_graph(responses: list[AIMessage], executed: list[str], *, task_override: BaseTool | None = None):
     @tool("task")
     def task(description: str, prompt: str, subagent_type: str, tool_call_id: Annotated[str, InjectedToolCallId]) -> ToolMessage:
         """Delegate one job."""
@@ -56,7 +60,7 @@ def _build_graph(responses: list[AIMessage], executed: list[str]):
     app_config = AppConfig(sandbox={"use": "deerflow.sandbox.local:LocalSandboxProvider"}, hitl_approval=policy)
     return create_agent(
         model=ScriptedModel(messages=iter(responses)),
-        tools=[task],
+        tools=[task_override or task],
         middleware=[ToolApprovalMiddleware(policy, app_config=app_config), DurableContextMiddleware()],
         state_schema=ThreadState,
         checkpointer=InMemorySaver(),
@@ -75,25 +79,57 @@ def _pause(graph, config) -> dict:
     return out
 
 
-def _resume(graph, config, paused, option_id: str, **extra) -> dict:
+def _resume_input(graph, config, paused, option_id: str, **extra):
     action = paused["__interrupt__"][0].value["actions"][0]
     response = {"option_id": option_id, "tool_call_id": action["tool_call_id"], "request_id": action["request_id"], **extra}
     # The worker hands the resume Run the ids of the messages that predate it.
     pre_existing = frozenset(message.id for message in graph.get_state(config).values["messages"])
     context = {"run_id": "run-B", "thread_id": "thread-1", CURRENT_RUN_PRE_EXISTING_MESSAGE_IDS_KEY: pre_existing}
-    return graph.invoke(Command(resume={"responses": [response]}), config, context=context)
+    return Command(resume={"responses": [response]}), context
 
 
-def test_approved_task_settles_the_paused_runs_delegation():
-    executed: list[str] = []
-    graph = _build_graph([_dispatch(1), AIMessage(content="final", id="ai-final")], executed)
-    config = {"configurable": {"thread_id": "thread-1"}}
+def _resume(graph, config, paused, option_id: str, **extra) -> dict:
+    command, context = _resume_input(graph, config, paused, option_id, **extra)
+    return graph.invoke(command, config, context=context)
 
-    state = _resume(graph, config, _pause(graph, config), "approve")
 
-    assert executed == ["job 1"]
+@pytest.mark.anyio
+async def test_approved_task_settles_the_paused_runs_delegation_and_stamps_its_events(monkeypatch):
+    native_task = import_module("deerflow.tools.builtins.task_tool")
+    executor = Mock()
+    executor.execute_async.return_value = "execution-1"
+    executor_factory = Mock(return_value=executor)
+    completed = SimpleNamespace(value="completed")
+    result = SimpleNamespace(
+        status=completed,
+        ai_messages=[{"type": "ai", "content": "checking job 1"}],
+        result="result of job 1",
+        stop_reason=None,
+    )
+    monkeypatch.setattr(native_task, "SubagentStatus", SimpleNamespace(COMPLETED=completed))
+    monkeypatch.setattr(native_task, "SubagentExecutor", executor_factory)
+    monkeypatch.setattr(native_task, "get_background_task_result", lambda _: result)
+    monkeypatch.setattr(native_task, "cleanup_background_task", Mock())
+    monkeypatch.setattr(native_task, "get_subagent_config", lambda *args, **kwargs: SubagentConfig(name="general-purpose", description="Helper", system_prompt="Help."))
+    monkeypatch.setattr("deerflow.tools.get_available_tools", lambda **kwargs: [])
+
+    graph = _build_graph([_dispatch(1), AIMessage(content="final", id="ai-final")], [], task_override=native_task.task_tool)
+    config = {"configurable": {"thread_id": "thread-1"}, "metadata": {"model_name": "test-model"}}
+    command, context = _resume_input(graph, config, _pause(graph, config), "approve")
+    executor_factory.assert_not_called()
+
+    events = [event async for event in graph.astream(command, config, context=context, stream_mode="custom") if event.get("type", "").startswith("task_")]
+
+    assert executor_factory.call_args.kwargs["run_id"] == "run-B"
+    executor.execute_async.assert_called_once_with("do job 1", task_id="call_0")
+    assert [(event["type"], event["task_id"], event.get("dispatch_message_id")) for event in events] == [
+        ("task_started", "call_0", "ai-1"),
+        ("task_running", "call_0", "ai-1"),
+        ("task_completed", "call_0", "ai-1"),
+    ]
     # The result settles the entry the paused Run recorded; it is not re-tagged
     # as a delegation of the resume Run.
+    state = (await graph.aget_state(config)).values
     assert _ledger(state) == [("run-A", "call_0", "ai-1", "completed", "result of job 1")]
 
 

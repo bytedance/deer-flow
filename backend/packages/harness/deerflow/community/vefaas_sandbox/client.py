@@ -21,7 +21,7 @@ from urllib.parse import quote, urlsplit
 import httpx
 from pydantic import AnyHttpUrl, TypeAdapter
 
-from deerflow.community.provider_credentials import redact_secret, reject_url_userinfo
+from deerflow.utils.provider_credentials import redact_secret, reject_url_userinfo
 
 logger = logging.getLogger(__name__)
 
