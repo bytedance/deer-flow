@@ -110,13 +110,18 @@ def _strip_comment(line: str) -> str:
     """Drop trailing `#` comments while preserving `#` inside quoted strings."""
     in_quote: str | None = None
     out: list[str] = []
-    for ch in line:
+    chars = enumerate(line)
+    for i, ch in chars:
+        if in_quote == "'" and line.startswith("''", i):
+            out.append("''")
+            next(chars)
+            continue
         if in_quote is not None:
             out.append(ch)
             if ch == in_quote:
                 in_quote = None
             continue
-        if ch in ("'", '"'):
+        if ch in ("'", '"') and _at_scalar_start(line, i):
             in_quote = ch
             out.append(ch)
         elif ch == "#":
@@ -130,6 +135,20 @@ def _unquote(value: str) -> str:
     if len(value) >= 2 and value[0] == value[-1] and value[0] in ("'", '"'):
         return value[1:-1]
     return value
+
+
+def _at_scalar_start(text: str, index: int) -> bool:
+    """A quote inside a plain YAML key or value is literal."""
+    prev = index - 1
+    while prev >= 0 and text[prev].isspace():
+        prev -= 1
+    if prev < 0 or text[prev] in "{[,":
+        return True
+    if text[prev] == ":":
+        # Compact JSON-style pairs allow "key":"value". A colon inside
+        # a plain URL such as postgresql://user:'demo@host/db is data.
+        return prev + 1 < index or (prev > 0 and text[prev - 1] in ("'", '"'))
+    return text[prev] == "-" and prev + 1 < index and not text[:prev].strip()
 
 
 def _find_flow_colon(entry: str) -> int:
@@ -151,7 +170,7 @@ def _find_flow_colon(entry: str) -> int:
                 in_quote = None
             i += 1
             continue
-        if ch in ("'", '"'):
+        if ch in ("'", '"') and _at_scalar_start(entry, i):
             in_quote = ch
         elif ch == "{":
             brace_depth += 1
@@ -191,7 +210,7 @@ def _parse_flow_mapping(text: str) -> dict[str, str] | None:
                 in_quote = None
             i += 1
             continue
-        if ch in ("'", '"'):
+        if ch in ("'", '"') and _at_scalar_start(text, i):
             in_quote = ch
         elif ch == "{":
             brace_depth += 1

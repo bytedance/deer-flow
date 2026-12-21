@@ -626,6 +626,11 @@ def test_resolve_extras_project_without_config_keeps_legacy_fallback(isolated_cw
         ("database: {backend: postgres}  # inline comment\n", ["postgres"]),
         ("database: {dsn: 'a}b', backend: postgres}\n", ["postgres"]),
         ('database: {dsn: "a\\"b,c:d", backend: postgres}\n', ["postgres"]),
+        ("database: {postgres_url: postgresql://user:'demo@host/db, backend: postgres} # local\n", ["postgres"]),
+        ('database: {3" drive: local, backend: postgres}\n', ["postgres"]),
+        ("sandbox: {ownership: {label: team's cache, type: redis}} # shared\n", ["redis"]),
+        ("database: {note: 'team''s #1', backend: postgres} # local\n", ["postgres"]),
+        ('database: {"backend":"postgres", "note":"a, #b"}\n', ["postgres"]),
         ("sandbox: {ownership: {type: redis}}\n", ["redis"]),
         ("sandbox:\n  ownership: {type: redis}\n", ["redis"]),
         ("channels:\n  discord: {enabled: true}\n", ["discord"]),
@@ -648,6 +653,11 @@ def test_resolve_extras_project_without_config_keeps_legacy_fallback(isolated_cw
         "trailing-comment",
         "single-quoted-brace",
         "double-quoted-escaped-quote",
+        "apostrophe-after-url-colon",
+        "double-quote-in-plain-key",
+        "apostrophe-in-nested-value-before-comment",
+        "doubled-quote-before-hash",
+        "compact-quoted-json-keys",
         "nested-flow-sandbox",
         "block-parent-flow-child-sandbox",
         "block-parent-flow-child-discord",
@@ -670,7 +680,7 @@ def test_detect_from_config_single_line_flow_mappings(tmp_path, yaml_text, expec
 
 def test_resolve_extras_same_version_flow_yaml_cli_stdlib_only(isolated_cwd, monkeypatch):
     cfg = isolated_cwd / "config.yaml"
-    cfg.write_text("config_version: 99\ndatabase: {backend: postgres}\n", encoding="utf-8")
+    cfg.write_text("config_version: 99\ndatabase: {backend: postgres, postgres_url: postgresql://user:p'ass@host/db}\n", encoding="utf-8")
     monkeypatch.setenv("DEER_FLOW_CONFIG_PATH", str(cfg))
     result = subprocess.run([sys.executable, "-S", str(DETECT_SCRIPT_PATH)], capture_output=True, text=True, check=True)
     assert result.stdout == "--extra postgres"
