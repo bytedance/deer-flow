@@ -559,6 +559,23 @@ LLM_PROVIDERS: list[LLMProvider] = [
         },
     ),
     LLMProvider(
+        name="fluence",
+        display_name="Fluence",
+        description="OpenAI-compatible inference API with models from many labs",
+        use="langchain_openai:ChatOpenAI",
+        models=["deepseek/deepseek-v4.1-flash", "z-ai/glm-5.3-flashx", "openai/gpt-oss-120b"],
+        default_model="deepseek/deepseek-v4.1-flash",
+        env_var="FLUENCE_API_KEY",
+        package="langchain-openai",
+        extra_config={
+            "base_url": "https://api.fluence.cloud/v1",
+            "request_timeout": 600.0,
+            "max_retries": 2,
+            "max_tokens": 8192,
+            "temperature": 0.7,
+        },
+    ),
+    LLMProvider(
         name="nvidia",
         display_name="NVIDIA NIM",
         description="OpenAI-compatible NVIDIA-hosted and self-hosted NIM endpoints",
