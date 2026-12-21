@@ -221,6 +221,27 @@ test("sanitize step preserves legitimate artifact HTML", () => {
   expect(html).toContain('width="100"');
 });
 
+test("keeps prices literal alongside inline equations", () => {
+  const prices = "At $20M post-money, those risks are priced. Invest $5,000.";
+  for (const render of [renderSharedMarkdown, renderArtifactMarkdown]) {
+    expect(render(prices)).toContain(prices);
+    const html = render(
+      String.raw`Pay $3.50 for $2 + 2 = 4$ and $x^2$, then $10 for \(3x\).`,
+    );
+    expect(html).toContain("Pay $3.50 for ");
+    expect(html).toContain("then $10 for ");
+    expect(html.match(/class="katex"/g)).toHaveLength(3);
+    const mixed = render("From $5\nup to $10. Then $5$, $10^3$ and $2 + 2 $.");
+    expect(mixed).toContain("From $5");
+    expect(mixed).toContain("up to $10.");
+    expect(mixed.match(/class="katex"/g)).toHaveLength(3);
+    const grouped = render("Pay $8 ($x$ per unit).\n\n$$\n2x = 8\n$$");
+    expect(grouped).toContain("Pay $8 (");
+    expect(grouped.match(/class="katex"/g)).toHaveLength(2);
+    expect(render("$5–$10 or $12.50")).toContain("$5–$10 or $12.50");
+  }
+});
+
 test("sanitize step does not break KaTeX math rendering", () => {
   const html = renderArtifactMarkdown(
     ["Inline $x^2$ math", "", "$$", "E=mc^2", "$$"].join("\n"),

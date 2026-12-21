@@ -107,7 +107,7 @@ export function capMarkdownNesting(markdown: string): string {
 }
 
 type MathDelimiter = {
-  close: "\\)" | "\\]";
+  close: "\\)" | "\\]" | "$$";
   replacement: "$" | "$$";
 };
 
@@ -124,9 +124,38 @@ function consumeBacktickRun(line: string, index: number): number {
   return runLength;
 }
 
+type Dollar = { offset: number; explicit: boolean };
+
+// Use only delimiters seen outside code and explicit math. A price can
+// otherwise steal the opener of another price or equation across a soft
+// line break. Prefer math if the second dollar looks like a closer.
+function escapeCurrency(markdown: string, dollars: Dollar[]): string {
+  let result = "";
+  let start = 0;
+  for (let i = 0; i + 1 < dollars.length; i++) {
+    const { offset: current, explicit } = dollars[i]!;
+    const { offset: next, explicit: nextExplicit } = dollars[i + 1]!;
+    if (explicit || !/\d/.test(markdown[current + 1] ?? "")) {
+      continue;
+    }
+    const after = markdown[next + 1] ?? "";
+    if (
+      nextExplicit ||
+      /\d/.test(after) ||
+      (/[\s(*_]/.test(markdown[next - 1]!) && /[^\s.,;:!?)]/.test(after))
+    ) {
+      result += markdown.slice(start, current) + "\\";
+      start = current;
+    }
+  }
+  return result + markdown.slice(start);
+}
+
 function convertLatexDelimitersInLine(
   line: string,
   state: DelimiterState,
+  dollars: Dollar[],
+  offset: number,
 ): { line: string; state: DelimiterState } {
   let result = "";
   let i = 0;
@@ -151,10 +180,8 @@ function convertLatexDelimitersInLine(
     const two = line.slice(i, i + 2);
     const inInlineCode = inlineCodeDelimiterLength !== null;
 
-    // Consume escaped backslash as a unit — `\\` is never part of a math
-    // delimiter, so skip past both characters to avoid the second `\` being
-    // mis-paired with a following `(` or `[`.
-    if (two === "\\\\" && !inInlineCode) {
+    // Consume escapes together so neither character starts a delimiter.
+    if (!inInlineCode && (two === "\\\\" || two === "\\$")) {
       result += two;
       i += 2;
       continue;
@@ -168,16 +195,20 @@ function convertLatexDelimitersInLine(
       continue;
     }
 
-    // Open a new math block
-    if (!inInlineCode && !currentBlock && (two === "\\(" || two === "\\[")) {
-      const isDisplay = two === "\\[";
-      currentBlock = {
-        close: isDisplay ? "\\]" : "\\)",
-        replacement: isDisplay ? "$$" : "$",
-      };
-      result += currentBlock.replacement;
-      i += 2;
-      continue;
+    if (!inInlineCode && !currentBlock) {
+      if (two === "$$" || two === "\\(" || two === "\\[") {
+        dollars.push({ offset: offset + result.length, explicit: true });
+        currentBlock = {
+          close: two === "$$" ? "$$" : two === "\\[" ? "\\]" : "\\)",
+          replacement: two === "\\(" ? "$" : "$$",
+        };
+        result += currentBlock.replacement;
+        i += 2;
+        continue;
+      }
+      if (line[i] === "$") {
+        dollars.push({ offset: offset + result.length, explicit: false });
+      }
     }
 
     result += line[i];
@@ -204,7 +235,7 @@ function convertLatexDelimitersInLine(
  *   \]
  */
 export function normalizeLatexMathDelimiters(markdown: string): string {
-  if (!/[\\][([\])]/.test(markdown)) {
+  if (!/[\\][([\])]|\$\d/.test(markdown)) {
     return markdown;
   }
 
@@ -214,24 +245,30 @@ export function normalizeLatexMathDelimiters(markdown: string): string {
     inlineCodeDelimiterLength: null,
   };
 
-  return markdown
-    .split("\n")
-    .map((line) => {
-      if (CODE_FENCE_RE.test(line) && !mathState.openBlock) {
-        insideFence = !insideFence;
-        return line;
-      }
-      if (
-        insideFence ||
-        (INDENTED_CODE_RE.test(line) && !mathState.openBlock)
-      ) {
-        return line;
-      }
-      const converted = convertLatexDelimitersInLine(line, mathState);
+  const dollars: Dollar[] = [];
+  let normalized = "";
+  for (const [index, line] of markdown.split("\n").entries()) {
+    if (index > 0) normalized += "\n";
+    if (CODE_FENCE_RE.test(line) && !mathState.openBlock) {
+      insideFence = !insideFence;
+      normalized += line;
+    } else if (
+      insideFence ||
+      (INDENTED_CODE_RE.test(line) && !mathState.openBlock)
+    ) {
+      normalized += line;
+    } else {
+      const converted = convertLatexDelimitersInLine(
+        line,
+        mathState,
+        dollars,
+        normalized.length,
+      );
       mathState = converted.state;
-      return converted.line;
-    })
-    .join("\n");
+      normalized += converted.line;
+    }
+  }
+  return escapeCurrency(normalized, dollars);
 }
 
 function hasUnescapedTexComment(line: string): boolean {
