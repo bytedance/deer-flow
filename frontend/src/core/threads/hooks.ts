@@ -596,26 +596,47 @@ function matchesSubmission(message: unknown, id: string) {
   return value === id || value === id + "__user";
 }
 
-// Steer writes a human message inside the admitted run. It is neither a
-// successor nor a reply to show in a notification. Queue starts a new run.
+// Normalize Gateway context before looking for a turn. Dynamic context
+// borrows the original ID for a system reminder and moves the actual human
+// to {id}__user. Conversation references add a hidden hint to that human.
+// Keep hidden submissions (including Save) as real turn boundaries.
 function completionMessages(
   values: AgentThreadState,
   runId: string | null | undefined,
 ) {
-  const messages = values.messages ?? [];
-  if (!runId) return messages;
-  const steering = (message: Message) =>
-    message.type === "human" &&
-    isNonEmptyString(message.additional_kwargs?.run_input_id) &&
-    taskRunId(message) === runId;
-  let lastInput = messages.length - 1;
-  while (lastInput >= 0 && !steering(messages[lastInput]!)) lastInput--;
-  if (lastInput < 0) return messages;
-  // A checkpoint ending at the input still lacks its response. Never
-  // promote an earlier progress update when removing that input.
-  const following = messages[lastInput + 1];
-  if (!following || following.type === "human") return [];
-  return messages.filter((message) => !steering(message));
+  const result: Message[] = [];
+  let awaitingReply = false;
+  for (const message of values.messages ?? []) {
+    if (
+      message.type === "system" ||
+      message.additional_kwargs?.dynamic_context_reminder === true
+    )
+      continue;
+    if (message.type === "human") {
+      if (
+        runId &&
+        isNonEmptyString(message.additional_kwargs?.run_input_id) &&
+        taskRunId(message) === runId
+      ) {
+        awaitingReply = true;
+        continue;
+      }
+      const previous = result.at(-1);
+      if (
+        previous?.type === "human" &&
+        !isHiddenFromUIMessage(previous) &&
+        isHiddenFromUIMessage(message) &&
+        (!taskRunId(message) || taskRunId(message) === runId)
+      )
+        continue;
+      if (awaitingReply) return [];
+    } else if (message.type === "ai" || message.type === "tool") {
+      awaitingReply = false;
+    }
+    result.push(message);
+  }
+  // An input at the end must not promote an earlier progress update.
+  return awaitingReply ? [] : result;
 }
 
 // A checkpoint may include older turns and a successor. Tool names and
@@ -627,7 +648,9 @@ function submissionHead(
 ) {
   if (!values) return undefined;
   const messages = completionMessages(values, runId);
-  const start = messages.findIndex((message) => matchesSubmission(message, id));
+  const start = messages.findIndex(
+    (message) => message.type === "human" && matchesSubmission(message, id),
+  );
   if (start < 0) {
     // Compaction may have removed the prompt. Only keep responses with
     // explicit ownership, never an unlabelled tail or the next turn.
@@ -3491,7 +3514,9 @@ export function useThreadStream({
       ) {
         const active = watchRef.current;
         if (
-          active?.continuation?.approvalTools &&
+          (active?.continuation?.approvalTools ||
+            active?.messageId ||
+            active?.rejoined) &&
           active.thread_id === event.thread_id &&
           active.run_id === event.run_id &&
           !completedRunIdsRef.current.has(event.run_id)
@@ -3743,10 +3768,7 @@ export function useThreadStream({
           (current.messageId || current.continuation) &&
           !current.submission
         ) {
-          const deferredHead = current.messageId
-            ? submissionHead(values, current.messageId, current.run_id)
-            : values;
-          if (deferredHead) publish({ ...current, deferredHead });
+          publish({ ...current, deferredHead: values });
         }
         return;
       }
@@ -3764,11 +3786,7 @@ export function useThreadStream({
       settleActiveRunRejoin();
       const owner = watchRef.current;
       if (owner?.messageId && owner.run_id === run?.run_id) {
-        if (!owner.submission)
-          publish({
-            ...owner,
-            deferredHead: submissionHead(values, owner.messageId, owner.run_id),
-          });
+        if (!owner.submission) publish({ ...owner, deferredHead: values });
       } else if (!bootstrap) {
         // Native reconnect can finish before the first status render
         // associates its run with a human input. Keep this head untrusted.
@@ -3956,7 +3974,29 @@ export function useThreadStream({
     )
       return;
 
+    // The SDK can replace final stream values with a replica that has
+    // not persisted an applied steer yet. An earlier answer in that same
+    // run cannot complete the turn, even if its run ID matches.
+    const applied = receipt.priorInputs?.items.filter(
+      (item) =>
+        item.target_run_id === receipt.run_id &&
+        item.mode === "steer" &&
+        item.status === "applied",
+    );
     const select = (values?: AgentThreadState, allowAnsweredPause = false) => {
+      if (!values) return undefined;
+      if (
+        applied?.some(
+          (item) =>
+            !values.messages?.some(
+              (message) =>
+                message.type === "human" &&
+                (message.additional_kwargs?.run_input_id === item.id ||
+                  matchesSubmission(message, item.message_id)),
+            ),
+        )
+      )
+        return undefined;
       if (receipt.continuation)
         return continuationHead(
           values,
@@ -3985,7 +4025,16 @@ export function useThreadStream({
     ) => {
       if (!head) return false;
       if (bootstrap) return hasToolResult(head.messages, "setup_agent");
-      if (!boundary) return head.messages.length > 1 || ownsRun(head);
+      if (!boundary) {
+        const last = head.messages.at(-1);
+        return (
+          !!last &&
+          last.type === "ai" &&
+          !isHiddenFromUIMessage(last) &&
+          !hasToolCalls(last) &&
+          extractContentFromMessage(last).length > 0
+        );
+      }
       if (head.messages.at(-1)?.type !== "ai") return false;
       return (
         !boundary.approvalTools ||
@@ -4072,16 +4121,34 @@ export function useThreadStream({
       for (const human of humans) if (human.id) priorHumans.add(human.id);
       return !!head && ownsTool(head) && (readsRemaining > 0 || !advances);
     };
-    const deferredHead = prefer(liveHead, historyHead);
+    // A final stream response can already be on screen while history
+    // still ends at an earlier reply. Conversely, a checkpoint extending
+    // the stream (even with a still unanswered input) supersedes its tail.
+    const latestSubmission = () => {
+      if (bootstrap || boundary || !complete(liveHead))
+        return prefer(liveHead, historyHead);
+      const liveId = liveHead?.messages.at(-1)?.id;
+      if (
+        liveId &&
+        receipt.deferredHead?.messages?.some((m) => m.id === liveId)
+      )
+        return historyHead;
+      const previousId = historyHead?.messages.at(-1)?.id;
+      if (
+        !complete(historyHead) ||
+        (previousId && liveHead?.messages.some((m) => m.id === previousId))
+      )
+        return liveHead;
+      return historyHead;
+    };
+    const deferredHead = latestSubmission();
     const deliver = (head?: AgentThreadState) => {
       if (!bootstrap) setChatFinishes((pending) => pending.slice(1));
       else if (lostSetup) setLostSetup(undefined);
       else
         publish({ ...receipt, messageId: undefined, deferredHead: undefined });
       const fallback =
-        receipt.continuation && !complete(deferredHead)
-          ? undefined
-          : deferredHead;
+        !bootstrap && !complete(deferredHead) ? undefined : deferredHead;
       deliverFinish(head ?? fallback ?? EMPTY_THREAD_VALUES);
     };
     if (!messageId && !receipt.continuation) {
@@ -4174,7 +4241,7 @@ export function useThreadStream({
           return;
         // A partial read cannot override a complete result of this turn.
         if (complete(deferredHead)) head = deferredHead;
-        else if (receipt.continuation) head = EMPTY_THREAD_VALUES;
+        else if (!bootstrap) head = EMPTY_THREAD_VALUES;
       }
       finish(head);
     };

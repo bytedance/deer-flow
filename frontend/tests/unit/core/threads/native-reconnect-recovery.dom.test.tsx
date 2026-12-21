@@ -907,7 +907,47 @@ function steerReceipt(runId: string, hidden = false) {
   };
 }
 
+function injectedContext(id: string, memory: boolean) {
+  const additional_kwargs = {
+    hide_from_ui: true,
+    dynamic_context_reminder: true,
+  };
+  return [
+    { type: "system", id, content: "date reminder", additional_kwargs },
+    ...(memory
+      ? [
+          {
+            type: "human",
+            id: id + "__memory",
+            content: "private context",
+            additional_kwargs,
+          },
+        ]
+      : []),
+  ];
+}
+
 test.each([
+  "dynamic",
+  "dynamic memory",
+  "reference",
+  "reference dynamic",
+  "reference stamped",
+  "native dynamic",
+  "post stale delta",
+  "live steer lag",
+  "live progress",
+  "live progress then steer",
+  "live progress then pending",
+  "only prompt",
+  "tool lag",
+  "tool only",
+  "early call",
+  "post stale",
+  "post tool",
+  "post stale live",
+  "post unapplied",
+  "post applied missing",
   "compacted answer",
   "native compacted answer",
   "compacted foreign",
@@ -934,6 +974,11 @@ test.each([
   "offline",
   "lost",
 ])("delivers the admitted chat turn once with %s history", async (mode) => {
+  const posting =
+    mode === "steer" || mode === "queue" || mode.startsWith("post ");
+  const dynamic = mode.includes("dynamic");
+  const reference = mode.startsWith("reference");
+  let received: Record<string, unknown> | undefined;
   const joined = mode === "joined" || mode.startsWith("native");
   if (mode.startsWith("native"))
     window.sessionStorage.setItem("lg:stream:thread-1", "run-active");
@@ -946,7 +991,7 @@ test.each([
   let followUp = "";
   let ended = false;
   let applied = steerReceipt("run-active", mode === "hidden steer");
-  if (mode === "steer" || mode === "queue") {
+  if (posting) {
     rs.stubGlobal(
       "fetch",
       async (input: RequestInfo | URL, init?: RequestInit) => {
@@ -956,7 +1001,15 @@ test.each([
         if (url.endsWith("/threads/thread-1/inputs")) {
           return Response.json({
             active_run_id: id && !ended ? "run-active" : null,
-            items: [],
+            items: received
+              ? [
+                  {
+                    ...received,
+                    status:
+                      mode === "post unapplied" ? "not_applied" : "applied",
+                  },
+                ]
+              : [],
           });
         }
         if (
@@ -970,7 +1023,7 @@ test.each([
             text: string;
             mode: string;
           };
-          return Response.json({
+          received = {
             id: body.request_id,
             message_id: "applied",
             target_run_id: "run-active",
@@ -978,7 +1031,8 @@ test.each([
             text: body.text,
             status: "pending",
             created_at: "2026-11-27T00:00:00Z",
-          });
+          };
+          return Response.json(received);
         }
         return Response.json({
           data: [],
@@ -1024,22 +1078,57 @@ test.each([
         : new RunStreamUnavailable("thread-1", "run-active"),
     };
   });
-  clientMockState.stream.mockImplementationOnce(
-    async function* (_thread, _assistant, options) {
-      id = options.input.messages[0].id;
-      if (mode === "lost") throw new TypeError("headers lost");
-      options.onRunCreated({ thread_id: "thread-1", run_id: "run-active" });
-      if (mode === "steer" || mode === "queue") await held;
-      if (mode === "offline") throw new TypeError("connection lost");
-      yield {
-        event: "custom",
-        data:
-          mode === "early EOF"
-            ? new RunStreamUnavailable("thread-1", "run-active")
-            : new RunStreamEnded("thread-1", "run-active"),
-      };
-    },
-  );
+  if (!joined)
+    clientMockState.stream.mockImplementationOnce(
+      async function* (_thread, _assistant, options) {
+        id = options.input.messages[0].id;
+        if (mode === "lost") throw new TypeError("headers lost");
+        options.onRunCreated({ thread_id: "thread-1", run_id: "run-active" });
+        if (reference)
+          expect(options.context.conversation_references).toEqual([
+            "thread-reference",
+          ]);
+        if (posting) await held;
+        if (mode.startsWith("live progress"))
+          yield {
+            event: "values",
+            data: {
+              messages: [
+                { type: "human", id, content: "ask" },
+                { type: "ai", id: "early", content: "working" },
+              ],
+            },
+          };
+        if (mode === "post stale live" || mode === "live steer lag")
+          yield {
+            event: "values",
+            data: {
+              messages: [
+                { type: "human", id, content: "ask" },
+                { type: "ai", id: "early", content: "working" },
+                applied,
+                { type: "ai", id: "final", content: "answer" },
+              ],
+            },
+          };
+        if (mode === "post stale delta") {
+          for (const msg of [
+            { type: "ai", id: "early", content: "working" },
+            applied,
+            { type: "ai", id: "final", content: "answer" },
+          ])
+            yield { event: "messages", data: [msg, {}] };
+        }
+        if (mode === "offline") throw new TypeError("connection lost");
+        yield {
+          event: "custom",
+          data:
+            mode === "early EOF"
+              ? new RunStreamUnavailable("thread-1", "run-active")
+              : new RunStreamEnded("thread-1", "run-active"),
+        };
+      },
+    );
   clientMockState.getHistory.mockImplementation(async () => {
     if (!id) return [];
     if (mode === "held") await held;
@@ -1047,13 +1136,84 @@ test.each([
       { type: "human", id: "old", content: "ask" },
       { type: "ai", content: "old" },
     ];
+    const first = reads === 0;
+    const omitInput =
+      mode === "post stale live" ||
+      mode === "live steer lag" ||
+      mode === "post unapplied" ||
+      mode === "post applied missing" ||
+      (first && mode.startsWith("post stale"));
+    const tool =
+      mode === "tool only" ||
+      (first && ["tool lag", "post tool", "early call"].includes(mode));
+    const incomplete =
+      omitInput ||
+      tool ||
+      mode === "only prompt" ||
+      mode === "live progress then pending";
+    if (
+      mode.startsWith("post ") ||
+      tool ||
+      mode === "tool lag" ||
+      mode === "early call"
+    )
+      reads++;
     const current = [
-      { type: "human", id, content: "ask" },
+      ...(dynamic ? injectedContext(id, mode === "dynamic memory") : []),
+      { type: "human", id: dynamic ? id + "__user" : id, content: "ask" },
+      ...(reference
+        ? [
+            {
+              type: "human",
+              id: "ref",
+              content:
+                'Read-only conversation references for this run: ["thread-reference"]',
+              additional_kwargs: {
+                hide_from_ui: true,
+                ...(mode === "reference stamped"
+                  ? { run_id: "run-active" }
+                  : {}),
+              },
+            },
+          ]
+        : []),
+      ...(mode === "live progress" || mode === "live progress then pending"
+        ? [
+            { type: "ai", id: "early", content: "working" },
+            ...(mode === "live progress then pending" ? [applied] : []),
+          ]
+        : []),
+      ...(mode.startsWith("post ") || mode === "live steer lag"
+        ? [
+            { type: "ai", id: "early", content: "working" },
+            ...(omitInput ? [] : [applied]),
+          ]
+        : []),
+      ...(tool
+        ? [
+            {
+              type: "ai",
+              id: "call",
+              content: "working",
+              tool_calls: [{ id: "t", name: "search", args: {} }],
+            },
+            ...(mode === "early call"
+              ? []
+              : [
+                  {
+                    type: "tool",
+                    name: "search",
+                    tool_call_id: "t",
+                    content: "intermediate",
+                  },
+                ]),
+          ]
+        : []),
       ...(mode.endsWith("steer") || mode === "queue"
         ? [
             ...(mode === "initial steer"
               ? []
-              : [{ type: "ai", content: "working" }]),
+              : [{ type: "ai", id: "early", content: "working" }]),
             mode === "queue"
               ? { ...applied, additional_kwargs: { run_id: "next" } }
               : mode === "top level steer"
@@ -1072,7 +1232,9 @@ test.each([
       ((mode === "steer pending" || mode === "steer after progress") &&
         !reads++)
         ? [steerReceipt("run-active")]
-        : [{ type: "ai", content: "answer" }]),
+        : incomplete
+          ? []
+          : [{ type: "ai", id: "final", content: "answer" }]),
       ...(mode === "foreign input"
         ? [steerReceipt("next"), { type: "ai", content: "other" }]
         : []),
@@ -1134,16 +1296,23 @@ test.each([
   const { result, unmount, queryClient } = renderThread(
     finish,
     undefined,
-    mode === "steer" || mode === "queue" ? "fixture" : undefined,
+    posting ? "fixture" : undefined,
   );
   try {
     await flushFrames();
     if (!joined)
       await act(async () =>
-        result.current.sendMessage("thread-1", { text: "ask", files: [] }),
+        result.current.sendMessage(
+          "thread-1",
+          { text: "ask", files: [] },
+          undefined,
+          reference
+            ? { conversationReferences: ["thread-reference"] }
+            : undefined,
+        ),
       );
     await flushFrames();
-    if (mode === "steer" || mode === "queue") {
+    if (posting) {
       await act(async () => {
         await queryClient.invalidateQueries({
           queryKey: ["threads", "thread-1", "inputs"],
@@ -1151,13 +1320,14 @@ test.each([
       });
       await flushFrames();
       await act(async () => {
+        const inputMode = mode === "queue" ? "queue" : "steer";
         const item = await result.current.sendInput(
           "adjust the response",
-          mode,
+          inputMode,
         );
         expect(item).toMatchObject({
           target_run_id: "run-active",
-          mode,
+          mode: inputMode,
           message_id: "applied",
           text: "adjust the response",
         });
@@ -1171,6 +1341,17 @@ test.each([
           },
         };
       });
+      await flushFrames();
+      const state = queryClient.getQueryData<{ items: { status: string }[] }>([
+        "threads",
+        "thread-1",
+        "inputs",
+        "fixture",
+      ]);
+      const confirmed =
+        state?.items[0]?.status ===
+        (mode === "post unapplied" ? "not_applied" : "applied");
+      expect(confirmed).toBe(true);
       release();
       await flushFrames();
     }
@@ -1188,11 +1369,7 @@ test.each([
         clientMockState.joinStream.mock.calls.map((call) => call[1]),
       ).toEqual(["next"]);
     }
-    if (mode === "fast") {
-      await act(async () => {
-        await rs.advanceTimersByTimeAsync(250);
-      });
-      expect(finish).not.toHaveBeenCalled();
+    const sendAgain = async () => {
       clientMockState.stream.mockImplementationOnce(
         async function* (_thread, _assistant, options) {
           followUp = options.input.messages[0].id;
@@ -1207,6 +1384,13 @@ test.each([
         result.current.sendMessage("thread-1", { text: "again", files: [] }),
       );
       await flushFrames();
+    };
+    if (mode === "fast") {
+      await act(async () => {
+        await rs.advanceTimersByTimeAsync(250);
+      });
+      expect(finish).not.toHaveBeenCalled();
+      await sendAgain();
     }
     await act(async () => {
       await rs.advanceTimersByTimeAsync(3200);
@@ -1218,9 +1402,16 @@ test.each([
     const last = (
       finish.mock.calls[0]?.[0] as { messages: Message[] }
     ).messages.at(-1);
-    const expected = ["compacted foreign", "steer no answer"].includes(mode)
+    const expected = [
+      "compacted foreign",
+      "steer no answer",
+      "only prompt",
+      "tool only",
+      "post applied missing",
+      "live progress then pending",
+    ].includes(mode)
       ? undefined
-      : mode === "queue"
+      : mode === "queue" || mode === "post unapplied"
         ? "working"
         : "answer";
     expect(last?.content).toBe(expected);
@@ -1230,6 +1421,18 @@ test.each([
     expect(clientMockState.stream).toHaveBeenCalledTimes(
       joined ? 0 : mode === "fast" ? 2 : 1,
     );
+    if (
+      mode.startsWith("post ") ||
+      dynamic ||
+      reference ||
+      mode === "tool lag"
+    ) {
+      expect(window.sessionStorage.getItem("lg:stream:thread-1")).toBeNull();
+      await sendAgain();
+      expect(clientMockState.stream).toHaveBeenCalledTimes(joined ? 1 : 2);
+      expect(finish).toHaveBeenCalledTimes(2);
+      expect(finish.mock.calls[1]?.[0].messages.at(-1)?.content).toBe("other");
+    }
   } finally {
     unmount();
     queryClient.clear();
@@ -2338,6 +2541,9 @@ test.each([
 );
 
 const saveHistoryCases = [
+  "dynamic save",
+  "hidden next turn",
+  "after hidden prompt",
   "steered save",
   "success",
   "error",
@@ -2467,13 +2673,37 @@ test.each(saveHistoryCases)(
         {
           values: {
             messages: [
+              ...(mode === "after hidden prompt"
+                ? [
+                    {
+                      type: "human",
+                      id: "old",
+                      content: "save",
+                      additional_kwargs: { hide_from_ui: true },
+                    },
+                  ]
+                : []),
+              ...(mode === "dynamic save"
+                ? injectedContext(currentId, true)
+                : []),
               {
                 type: "human",
                 id: previous ? "old" : currentId + "__user",
                 content: "save",
+                additional_kwargs: { hide_from_ui: true },
               },
               ...(mode === "steered save"
                 ? [steerReceipt("run-active", true)]
+                : []),
+              ...(mode === "hidden next turn" && terminal
+                ? [
+                    {
+                      type: "human",
+                      id: "next",
+                      content: "save",
+                      additional_kwargs: { hide_from_ui: true },
+                    },
+                  ]
                 : []),
               ...(mode === "next turn" && terminal
                 ? [{ type: "human", id: "next", content: "another save" }]
@@ -2680,6 +2910,7 @@ test.each(saveHistoryCases)(
         [
           "stale",
           "next turn",
+          "hidden next turn",
           "failed read",
           "transient failure",
           "cached success",
@@ -2725,7 +2956,13 @@ test.each(saveHistoryCases)(
       expect(result.current.isResolvingRun).toBe(false);
       const head = onFinish.mock.calls[0]![0] as { messages: Message[] };
       expect(getToolResultStatus(head.messages, "setup_agent")).toBe(
-        ["stale", "next turn", "failed read", "timeout"].includes(mode)
+        [
+          "stale",
+          "next turn",
+          "hidden next turn",
+          "failed read",
+          "timeout",
+        ].includes(mode)
           ? "pending"
           : ["error", "final error", "transient failure"].includes(mode)
             ? "error"
