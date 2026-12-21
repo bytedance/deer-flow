@@ -192,6 +192,8 @@ Tool-result and model-error policies use producer metadata, native exit status, 
 
 Browserless `web_fetch` reports the target page's HTTP status after a successful render. If Browserless itself returns a 4xx or 5xx response, `web_fetch` and `web_capture` report that provider status in the tool artifact.
 
+When Webz returns a non-2xx response, `web_search` records only the HTTP status code in the tool artifact. The agent uses this code to distinguish authentication failures (401), rate limits (429) and temporary outages (503). An empty result list is a successful search.
+
 File reads report actual failures and truncation at the producer; producer-stamped successful reads preserve document examples, including text beginning with `Error:`.
 When `view_image` encounters a missing image or a filesystem error during local metadata lookup, the model receives an error and artifact capture skips the path. This also covers an image that disappears during a local read. For stamped text results, the model receives a JSON object separating reported execution status from `content`, with whitespace preserved by JSON escaping. Checkpoints and tool receipts retain the original result. This exposes existing status to providers that omit message metadata; it does not validate the document's claims or guarantee the model's final answer.
 

@@ -58,7 +58,25 @@ error even when the referenced sandbox is cached.
 Local workspaces use the dedicated file tools. Switch to an isolated sandbox
 provider for workflows that need Bash. A config that opts into host Bash with
 `allow_host_bash: true` still loads with the local provider and logs a migration
-warning.
+warning. The Python sandbox catalog also recognizes the 8 built-in short IDs
+(`local`, `aio`, `vefaas`, `opensandbox`, `e2b`, `boxlite`, `boxd`, `tenki`)
+alongside canonical `pkg.mod:Class` paths; however, the standard Docker Compose
+launcher (`make docker-start` / `scripts/sandbox-mode.sh`), helper scripts
+(such as `scripts/doctor.py` and `scripts/setup_wizard.py`), sandbox prewarm,
+`lark-cli` sandbox detection, and provisioner startup checks still require full
+`pkg.mod:Class` paths during Phase 1 (the short `aio` ID works in the Python
+catalog, but is not supported by `make docker-start` yet), so keep full
+`pkg.mod:Class` values in `config.yaml` when using those features. Blank, unknown, or malformed
+`sandbox.use` values — as well as any class path inside the
+`deerflow.sandbox.local` namespace — fail closed and keep Bash disabled. Unregistered external `pkg.mod:Class` providers
+can set a boolean `supports_isolated_bash` class attribute on their
+`SandboxProvider` subclass to declare whether Bash is isolated; because
+capability checks do not import modules on the event loop, this declaration
+takes effect once the provider's module is loaded or the provider is
+initialized (before first load, or without an explicit declaration, unregistered
+providers log a one-time transitional warning and remain temporarily allowed).
+Changing `sandbox.use` requires restarting the Gateway so the active provider
+instance and capability checks remain consistent.
 
 Local `read_file` and `download_file` accept only regular files. They reject
 named pipes without waiting for a writer. `write_file(append=True)` can append
