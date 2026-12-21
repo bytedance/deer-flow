@@ -983,7 +983,7 @@ async def test_lifespan_warms_cluster_sandbox_provider_off_loop(monkeypatch, red
     config.memory.enabled = False
     config.sandbox.use = "aio"
     config.sandbox.ownership = None if infer_ownership else SandboxOwnershipConfig(type="redis", redis_mode=redis_mode)
-    config.stream_bridge = StreamBridgeConfig(type="redis", redis_mode=redis_mode if infer_ownership else "cluster")
+    config.stream_bridge = StreamBridgeConfig(type="redis", redis_url="redis://seed:7000/0", redis_mode=redis_mode if infer_ownership else "cluster")
     loop_thread = threading.get_ident()
     construction_threads = []
     provider = MagicMock()

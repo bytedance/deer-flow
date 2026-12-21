@@ -183,6 +183,13 @@ def _parse_lua_entries(entries: list[Any]) -> list[Any]:
     return [(entry_id, dict(zip(fields[::2], fields[1::2], strict=True))) for entry_id, fields in entries]
 
 
+def _normalise_xread(response: list[Any] | Mapping[Any, list[Any]]) -> list[Any]:
+    """redis-py returns stream/batch pairs for RESP2 and a map of streams to batches for RESP3."""
+    if isinstance(response, Mapping):
+        return [(name, entries) for name, batches in response.items() for entries in batches]
+    return response
+
+
 class RedisStreamBridge(StreamBridge):
     """Per-run stream bridge backed by Redis Streams.
 
@@ -867,7 +874,7 @@ class RedisStreamBridge(StreamBridge):
             pipe.xrevrange(key, count=1)
             pipe.xread({key: stream_id}, count=_XREAD_COUNT)
             earliest, latest, response = await pipe.execute()
-        return earliest, latest, response
+        return earliest, latest, _normalise_xread(response)
 
     async def subscribe(
         self,
@@ -1039,7 +1046,7 @@ class RedisStreamBridge(StreamBridge):
                     # stream. Holding it until the next atomic bounds check
                     # gives no-cursor subscribers the same fell-behind signal
                     # as Memory without changing malformed-cursor live tailing.
-                    pending_initial_response = wake_response
+                    pending_initial_response = _normalise_xread(wake_response)
                 continue
 
             for retained_response in responses_to_process:
