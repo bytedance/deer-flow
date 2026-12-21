@@ -82,6 +82,7 @@ def test_format_flags_emits_one_flag_per_extra():
 def test_strip_comment_preserves_quoted_hash():
     assert detect._strip_comment("backend: postgres  # trailing") == "backend: postgres"
     assert detect._strip_comment('name: "value#with-hash"') == 'name: "value#with-hash"'
+    assert detect._strip_comment("postgres_url: postgres://u:p#ss@host/db # trailing") == "postgres_url: postgres://u:p#ss@host/db"
     assert detect._strip_comment("# whole line comment") == ""
 
 
@@ -627,6 +628,7 @@ def test_resolve_extras_project_without_config_keeps_legacy_fallback(isolated_cw
         ("database: {dsn: 'a}b', backend: postgres}\n", ["postgres"]),
         ('database: {dsn: "a\\"b,c:d", backend: postgres}\n', ["postgres"]),
         ("database: {postgres_url: postgresql://user:'demo@host/db, backend: postgres} # local\n", ["postgres"]),
+        ("database: {postgres_url: postgres://u:p#ss@host/db, backend: postgres} # trailing\n", ["postgres"]),
         ('database: {3" drive: local, backend: postgres}\n', ["postgres"]),
         ("sandbox: {ownership: {label: team's cache, type: redis}} # shared\n", ["redis"]),
         ("database: {note: 'team''s #1', backend: postgres} # local\n", ["postgres"]),
@@ -654,6 +656,7 @@ def test_resolve_extras_project_without_config_keeps_legacy_fallback(isolated_cw
         "single-quoted-brace",
         "double-quoted-escaped-quote",
         "apostrophe-after-url-colon",
+        "hash-in-plain-url",
         "double-quote-in-plain-key",
         "apostrophe-in-nested-value-before-comment",
         "doubled-quote-before-hash",

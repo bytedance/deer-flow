@@ -107,7 +107,7 @@ _PROVIDER_EXTRAS = {"langchain_ollama": "ollama"}
 
 
 def _strip_comment(line: str) -> str:
-    """Drop trailing `#` comments while preserving `#` inside quoted strings."""
+    """Drop trailing `#` comments while preserving quoted and mid-scalar `#`."""
     in_quote: str | None = None
     out: list[str] = []
     chars = enumerate(line)
@@ -124,7 +124,7 @@ def _strip_comment(line: str) -> str:
         if ch in ("'", '"') and _at_scalar_start(line, i):
             in_quote = ch
             out.append(ch)
-        elif ch == "#":
+        elif ch == "#" and (i == 0 or line[i - 1].isspace()):
             break
         else:
             out.append(ch)
