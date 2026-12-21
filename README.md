@@ -25,11 +25,11 @@ The landing-page case studies open as allowlisted, read-only showcases without r
 
 - [**LLM Space**](https://github.com/deer-flow/llm-space) - Meet our secret weapon behind DeerFlow — one desktop tool to prototype agent ideas, inspect each harness step, replay failures, and benchmark performance.
 
-## Coding Plan from ByteDance Volcengine
+## BytePlus Agent Plan
 
-- We strongly recommend using Doubao-Seed-2.0-Code, DeepSeek v3.2 and Kimi 2.5 to run DeerFlow
-- [Learn more](https://www.byteplus.com/en/activity/codingplan?utm_campaign=deer_flow&utm_content=deer_flow&utm_medium=devrel&utm_source=OWO&utm_term=deer_flow)
-- [中国大陆地区的开发者请点击这里](https://www.volcengine.com/activity/codingplan?utm_campaign=deer_flow&utm_content=deer_flow&utm_medium=devrel&utm_source=OWO&utm_term=deer_flow)
+- One key for LLMs, Seedream images/slides & Seedance 2.5 video
+- [BytePlus Agent Plan](https://www.byteplus.com/en/activity/agentplan?utm_campaign=deer_flow&utm_content=deer_flow&utm_medium=devrel&utm_source=OWO&utm_term=deer_flow)
+- [中国大陆地区请点击这里](https://www.volcengine.com/activity/codingplan?utm_campaign=deer_flow&utm_content=deer_flow&utm_medium=devrel&utm_source=OWO&utm_term=deer_flow)
 
 ## InfoQuest
 
@@ -111,6 +111,7 @@ Each guide is the full reference for its topic. Open the one you need.
 | --- | --- |
 | Models, providers, `config.yaml`, environment variables | [Configuration](docs/guide/configuration.md) |
 | DeepSeek web search, thinking mode and citation excerpts | [DeepSeek Web Search](backend/docs/CONFIGURATION.md#deepseek-web-search) |
+| DDG web search source filters | [DuckDuckGo source filters](backend/docs/CONFIGURATION.md#duckduckgo-source-filters) |
 | Docker, local development, upgrades, production deployment | [Running the Application](docs/guide/deployment.md) |
 | Workspace file tools, isolated shell providers, uploads and outputs | [Sandbox](docs/guide/sandbox.md) |
 | boxd machines, bounded output copies and cleanup retries | [boxd sandbox provider](backend/packages/harness/deerflow/community/boxd_sandbox/README.md) |
@@ -118,8 +119,10 @@ Each guide is the full reference for its topic. Open the one you need.
 | Skills, built-in tools, script workflows, Claude Code integration | [Skills & Tools](docs/guide/skills-and-tools.md) |
 | MCP servers and model-specific image handling | [MCP Server](docs/guide/mcp.md), [Image results](backend/docs/MCP_SERVER.md#image-results-and-model-capabilities) |
 | Sub-agents, task delegation and optional SQLite checkpoint history | [Sub-Agents](docs/guide/subagents.md), [Inspect one thread's child history](docs/guide/subagents.md#inspect-one-threads-child-history), [Tool restrictions](docs/guide/subagents.md#tool-restrictions) |
-| Agent teams, SQLite/PostgreSQL persistence and shutdown behavior | [Agent teams extension](examples/deerflow-extension-agent-teams/README.md) |
+| Published extensions and installation | [Extension directory](examples/README.md#published-extensions) |
+| Agent teams, SQLite/PostgreSQL persistence and shutdown behavior | [Agent teams extension](https://github.com/deer-flow/deerflow-extension-agent-teams#readme) |
 | Long-term memory | [Long-Term Memory](docs/guide/memory.md) |
+| OpenViking memory backend and OpenViking SuperAgent runtime | [OpenViking Integration](docs/OPENVIKING.md) |
 | Session goals, context compaction, todo counters, task notes, evidence-based decisions | [Context, Goals and Agent Decisions](docs/guide/context.md) |
 | Private knowledge retrieval (RAGFlow) | [Private Knowledge Retrieval](docs/guide/knowledge-retrieval.md) |
 | Agentic browser control | [Agentic Browser Control](docs/guide/browser-control.md) |

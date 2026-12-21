@@ -41,7 +41,7 @@ class _AppliedMcpRevision:
     back to the conservative full reset instead of a selective one.
 
     ``stdio_connections`` maps every enabled stdio server to
-    ``normalized_connection_fingerprint(build_server_params(...))`` — the exact
+    ``stdio_binding_fingerprint(build_server_params(...), env_var)`` — the exact
     digest ``ensure_binding``/``reconcile_bindings`` consume. Those values
     are one-way digests, so resolved ``$VAR`` credentials never appear there.
 
@@ -294,7 +294,7 @@ def _mcp_revision_from_config(config) -> _AppliedMcpRevision:
     """Build the applied-reconciliation revision for a parsed config.
 
     Connection identity is derived through ``build_server_params`` +
-    ``normalized_connection_fingerprint`` — never a ``model_dump()`` of the whole
+    ``stdio_binding_fingerprint`` — never a ``model_dump()`` of the whole
     server — so presentation-only fields (``description``/``routing``/``tools``/
     ``tool_name_prefix``) cannot masquerade as a connection change.
     """
@@ -758,21 +758,35 @@ def _plan_committed_mcp_reconciliation_locked(
     own binding transition instead of coalescing to the final file state.
     """
     global _applied_mcp_revision, _config_path, _config_signature, _initialized_without_config
+    global _cache_reset_marker_signature
 
     from deerflow.mcp.session_pool import get_session_pool
 
     pool = get_session_pool()
-    has_local_state = _cache_initialized or _applied_mcp_revision is not None or _initializing_generation is not None or bool(_server_tool_cache) or bool(pool.retained_server_names(domain="deployment"))
-    if not has_local_state:
-        # No visible local state, but a durable-task caller can bind between this
-        # observation and the record below (``ensure_binding`` takes only the pool
-        # lock). Install this revision's deployment epochs under the pool lock
-        # first, so an insertion in that window is re-epoched or tombstoned rather
-        # than recorded as applied without ever being fenced.
+    if not _shared_reset_has_local_state_locked(pool):
+        # No visible local deployment state, but a durable-task caller can bind
+        # between this observation and the record below (``ensure_binding`` takes
+        # only the pool lock). Install this revision's deployment epochs under
+        # the pool lock first, so an insertion in that window is re-epoched or
+        # tombstoned rather than recorded as applied without ever being fenced.
+        # With no local deployment state (and after force-rebinding/tombstoning any
+        # racing durable binding), a pre-existing reset-marker generation has
+        # nothing left to retire, so adopt it like ``initialize_mcp_tools()``
+        # does — even when a cold lazy initializer is still parsing config
+        # pre-claim (``_initializing_generation is not None``); otherwise the
+        # next lookup/refresh would spuriously trigger ``_RECONCILE_FULL`` and
+        # retire the fresh pool along with personal sessions. Read the marker
+        # before epoch installation so a newer marker published afterwards is
+        # never swallowed, then invalidate any pre-claim initializer so it
+        # cannot resume and overwrite the committed epochs with stale config.
+        reset_marker_signature = _current_cache_reset_marker_signature(path)
         _install_claimed_revision_locked(pool, revision, previous=None)
         _applied_mcp_revision = revision
         _config_path, _config_signature = path, signature
         _initialized_without_config = path is None
+        _cache_reset_marker_signature = reset_marker_signature
+        if _initializing_generation is not None:
+            _invalidate_published_tools_locked()
         return None
 
     applied = _applied_mcp_revision
@@ -1054,7 +1068,7 @@ async def initialize_mcp_tools() -> list[BaseTool]:
             if retired_before_claim is not None:
                 retired_before_claim.close_all_sync()
 
-        enabled_names = list(loaded_config.get_discoverable_mcp_servers())
+        enabled_names = [name for name, server in loaded_config.get_discoverable_mcp_servers().items() if not server.uses_user_scoped_stdio_auth]
         missing_names = [name for name in enabled_names if name not in reusable_entries]
         discovered_groups: dict[str, ServerDiscoveryResult] = {}
         try:

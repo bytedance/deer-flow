@@ -54,7 +54,23 @@ def _staging_dir(thread_id: str, user_id: str, staging_id: str) -> Path:
 
 def _staged_file(directory: Path, index: int, filename: str) -> Path:
     suffix = Path(filename).suffix.lower()
-    return directory / (f"{index}{suffix}" if suffix in uploads.CONVERTIBLE_EXTENSIONS else str(index))
+    return directory / (f"{index}{suffix}" if uploads.is_convertible_suffix(suffix) else str(index))
+
+
+def _existing_staged_file(directory: Path, index: int, filename: str) -> Path:
+    """Worker-thread: the name this batch's file was staged under.
+
+    ``_staged_file`` follows the convertible suffixes of the running process.
+    An extension converter installed or removed across a restart changes them,
+    so a batch staged before it lies under the other name.
+    """
+    expected = _staged_file(directory, index, filename)
+    if expected.is_file():
+        return expected
+    suffix = Path(filename).suffix.lower()
+    # ``{index}.md`` is the conversion companion, never a staged original.
+    other = directory / (str(index) if expected.name != str(index) or suffix == ".md" else f"{index}{suffix}")
+    return other if other.is_file() else expected
 
 
 def _stage_files(directory: Path, files: list[UploadFile], limits: uploads.UploadLimits) -> list[StagedInputFile]:
@@ -236,6 +252,8 @@ print(prefix)
 
 def _publish_remote_uploads(sandbox, paths: list[Path]) -> None:
     """Transfer private files before publishing their names in a remote sandbox."""
+    if not paths:
+        return
     prefix = f"{UPLOAD_STAGING_PREFIX}{uuid4().hex}"
     root = getattr(sandbox, "artifact_root", None)
     directory = f"{root.rstrip('/')}/uploads" if isinstance(root, str) and root else uploads.upload_virtual_path("").rstrip("/")
@@ -248,28 +266,29 @@ def _publish_remote_uploads(sandbox, paths: list[Path]) -> None:
                 raise OSError("Remote sandbox does not support queued upload publication with Python 3")
             raise OSError("Remote queued upload reconciliation was not acknowledged")
 
-    checked_command("probe")
-    action = "discard"
-    try:
-        for index, path in enumerate(paths):
-            staged_name = f"{prefix}-{index}{UPLOAD_STAGING_SUFFIX}"
-            uploads._sync_upload_to_sandbox(sandbox, path, uploads.upload_virtual_path(staged_name))
-        action = "rollback"
-        checked_command("promote")
-    except BaseException:
-        for retry in (False, True):
-            try:
-                checked_command(action)
-                break
-            except Exception:
-                if retry:
-                    logger.exception("Failed to reconcile remote queued upload before releasing the sandbox")
-        raise
-    else:
+    with uploads._upload_copy_lock(paths[0].parent):
+        checked_command("probe")
+        action = "discard"
         try:
-            checked_command("discard")
-        except Exception:
-            logger.exception("Failed to remove temporary remote queued upload files")
+            for index, path in enumerate(paths):
+                staged_name = f"{prefix}-{index}{UPLOAD_STAGING_SUFFIX}"
+                uploads._sync_upload_to_sandbox(sandbox, path, uploads.upload_virtual_path(staged_name))
+            action = "rollback"
+            checked_command("promote")
+        except BaseException:
+            for retry in (False, True):
+                try:
+                    checked_command(action)
+                    break
+                except Exception:
+                    if retry:
+                        logger.exception("Failed to reconcile remote queued upload before releasing the sandbox")
+            raise
+        else:
+            try:
+                checked_command("discard")
+            except Exception:
+                logger.exception("Failed to remove temporary remote queued upload files")
 
 
 async def publish_input_files(thread_id: str, user_id: str, staging_id: str, files: list[StagedInputFile], *, request: Request, config: AppConfig, on_published: Callable[[], Awaitable[None]] | None = None) -> list[dict]:
@@ -279,9 +298,9 @@ async def publish_input_files(thread_id: str, user_id: str, staging_id: str, fil
     converted: dict[int, Path] = {}
     convert = uploads._auto_convert_documents_enabled(config)
     for index, file in enumerate(files):
-        source = _staged_file(directory, index, file["filename"])
+        source = await run_file_io(_existing_staged_file, directory, index, file["filename"])
         targets.append((source, file["filename"]))
-        if convert and source.suffix in uploads.CONVERTIBLE_EXTENSIONS:
+        if convert and uploads.is_convertible_suffix(source.suffix):
             # Convert while the source is still private. The final staged
             # pathname is reserved for a fully written conversion.
             companion = directory / f"{index}.md"

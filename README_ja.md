@@ -147,6 +147,14 @@ DeerFlow がまだ clone されていなければ先に clone してから、htt
        api_key: $OPPER_API_KEY
        base_url: https://api.opper.ai/v3/compat
 
+     - name: nvidia-nemotron-3.5-super-vl
+       display_name: Nemotron 3.5 Super VL 120B (NVIDIA NIM)
+       use: langchain_openai:ChatOpenAI
+       model: nvidia/nemotron-3.5-super-vl-120b-a12b
+       api_key: $NVIDIA_API_KEY
+       base_url: https://integrate.api.nvidia.com/v1
+       supports_vision: true
+
      - name: gpt-5-responses
        display_name: GPT-5 (Responses API)
        use: langchain_openai:ChatOpenAI
@@ -772,7 +780,7 @@ deerflow --json  "hello"                       # ヘッドレスで改行区切�
 
 - [コントリビュートガイド](CONTRIBUTING.md) - 開発環境のセットアップとワークフロー
 - [設定ガイド](backend/docs/CONFIGURATION.md) - セットアップと設定の手順
-- [アーキテクチャ概要](backend/CLAUDE.md) - 技術的なアーキテクチャの詳細
+- [アーキテクチャ概要](docs/ARCHITECTURE.md) - 技術的なアーキテクチャの詳細
 - [バックエンドアーキテクチャ](backend/README.md) - バックエンドアーキテクチャとAPIリファレンス
 
 ## ⚠️ セキュリティに関する注意

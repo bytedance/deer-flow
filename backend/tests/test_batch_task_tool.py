@@ -1,24 +1,44 @@
 import importlib
+import json
+import os
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
+from uuid import uuid4
 
 import pytest
-from langchain_core.messages import ToolMessage
+import pytest_asyncio
+from langchain.agents import create_agent
+from langchain.agents.middleware import wrap_tool_call
+from langchain_core.language_models.fake_chat_models import GenericFakeChatModel
+from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 from langchain_core.utils.function_calling import convert_to_openai_tool
+from langgraph.checkpoint.memory import InMemorySaver
 from langgraph.types import Command
+from sqlalchemy.schema import DropSchema
 
+from deerflow.agents.factory import create_deerflow_agent
+from deerflow.agents.features import RuntimeFeatures
+from deerflow.config.app_config import AppConfig
+from deerflow.config.database_config import DatabaseConfig
+from deerflow.config.subagent_batches_config import SubagentBatchesConfig
+from deerflow.config.subagent_runtime_config import SubagentRuntimeConfig
 from deerflow.mcp_scope import (
     THREAD_INCARNATION_CONTEXT_KEY,
     THREAD_INCARNATION_METADATA_GUARD_KEY,
 )
+from deerflow.persistence.engine import close_engine, get_engine, get_session_factory, init_engine_from_config
+from deerflow.persistence.subagent_batches import SubagentBatchRepository
+from deerflow.subagents.batch_runtime import BatchSubmitRequest
+from deerflow.subagents.batch_service import SubagentBatchService
 from deerflow.subagents.config import SubagentConfig
+from deerflow.subagents.runtime import SubagentRuntime
 from deerflow.tools.builtins.batch_task_tool import BatchTaskItem
 
 tool_module = importlib.import_module("deerflow.tools.builtins.batch_task_tool")
 _MISSING = object()
 
 
-def _runtime(thread_incarnation=_MISSING):
+def _runtime(thread_incarnation=_MISSING, *, call_id="call-1"):
     context = {
         "thread_id": "thread-1",
         "run_id": "run-1",
@@ -33,7 +53,7 @@ def _runtime(thread_incarnation=_MISSING):
     if thread_incarnation is not _MISSING:
         context[THREAD_INCARNATION_CONTEXT_KEY] = thread_incarnation
     return SimpleNamespace(
-        state={},
+        state={"messages": [_dispatch(1, call_id=call_id)]},
         context=context,
         config={
             "metadata": {
@@ -53,6 +73,323 @@ def _message(command: Command) -> ToolMessage:
     return messages[0]
 
 
+class _ScriptedModel(GenericFakeChatModel):
+    def bind_tools(self, tools, **kwargs):
+        return self
+
+
+def _dispatch(job: int, *, call_id: str = "call_0") -> AIMessage:
+    return AIMessage(
+        content="",
+        id=f"ai-{job}",
+        tool_calls=[{"name": "batch_task", "id": call_id, "args": {"title": f"Job {job}", "items": [{"key": f"job-{job}", "prompt": f"Do job {job}"}], "subagent_type": "general-purpose"}}],
+    )
+
+
+@pytest_asyncio.fixture(params=["sqlite", "postgres"])
+async def batch_service(monkeypatch, tmp_path, request):
+    _mock_subagent_catalog(monkeypatch)
+    config = DatabaseConfig(backend="sqlite", sqlite_dir=str(tmp_path))
+    if request.param == "postgres":
+        uri = os.environ.get("TEST_POSTGRES_URI")
+        if not uri:
+            pytest.skip("requires TEST_POSTGRES_URI")
+        config = DatabaseConfig(backend="postgres", postgres_url=uri, postgres_schema="batch_submission_" + uuid4().hex)
+    await init_engine_from_config(config)
+    try:
+        repository = SubagentBatchRepository(get_session_factory())
+        service = SubagentBatchService(repository=repository, config=SubagentBatchesConfig(), runtime_config=SubagentRuntimeConfig())
+        yield service, repository
+    finally:
+        if config.backend == "postgres":
+            async with get_engine().begin() as connection:
+                await connection.execute(DropSchema(config.postgres_schema, cascade=True))
+        await close_engine()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("sdk", [False, True], ids=["one-run", "sdk-invocations"])
+async def test_reused_call_id_submits_both_model_responses(batch_service, sdk) -> None:
+    service, repository = batch_service
+    final = AIMessage(content="Done", id="ai-final")
+    responses = [_dispatch(1), AIMessage(content="First done", id="ai-first-done"), _dispatch(2), final] if sdk else [_dispatch(1), _dispatch(2), final]
+    model = _ScriptedModel(messages=iter(responses))
+    checkpointer = InMemorySaver()
+    if sdk:
+        runtime = SubagentRuntime(
+            SubagentRuntimeConfig(),
+            batch_submitter=service,
+            app_config=AppConfig(sandbox={"use": "deerflow.sandbox.local:LocalSandboxProvider"}),
+        )
+        graph = create_deerflow_agent(model, features=RuntimeFeatures(subagent=True, sandbox=False, loop_detection=False), subagent_runtime=runtime, checkpointer=checkpointer)
+    else:
+        graph = create_agent(model=model, tools=tool_module.bind_batch_tools(service), checkpointer=checkpointer)
+    config = {"configurable": {"thread_id": "thread-1"}}
+    context = {"user_id": "user-1"} if sdk else {"user_id": "user-1", "run_id": "run-1"}
+    state = await graph.ainvoke({"messages": [HumanMessage("Submit jobs")]}, config, context=context)
+    if sdk:
+        state = await graph.ainvoke({"messages": [HumanMessage("Submit another job")]}, config, context=context)
+
+    receipts = [message for message in state["messages"] if isinstance(message, ToolMessage)]
+    assert [(receipt.tool_call_id, receipt.status) for receipt in receipts] == [("call_0", "success"), ("call_0", "success")]
+    batch_ids = [receipt.additional_kwargs["subagent_batch_id"] for receipt in receipts]
+    batches = await repository.list_by_thread("thread-1", user_id="user-1")
+    assert len(batches) == 2, f"Received two successful receipts for {batch_ids}, but stored {len(batches)} batch(es)"
+    assert {batch["id"] for batch in batches} == set(batch_ids)
+    for job, batch_id in enumerate(batch_ids, start=1):
+        items = await repository.list_items(batch_id, user_id="user-1", include_prompt=True)
+        assert [(item["batch_id"], item["item_key"], item["prompt"]) for item in items] == [(batch_id, f"job-{job}", f"Do job {job}")]
+
+
+@pytest.mark.asyncio
+async def test_checkpoint_replay_under_new_run_returns_original_batch(batch_service) -> None:
+    service, repository = batch_service
+    receipts = []
+
+    @wrap_tool_call
+    async def lose_first_receipt(request, handler):
+        command = await handler(request)
+        receipts.append(_message(command))
+        if len(receipts) == 1:
+            raise RuntimeError("Lost receipt before checkpoint")
+        return command
+
+    graph = create_agent(
+        model=_ScriptedModel(messages=iter([_dispatch(1), AIMessage(content="Done")])),
+        tools=tool_module.bind_batch_tools(service),
+        checkpointer=InMemorySaver(),
+        middleware=[lose_first_receipt],
+    )
+    config = {"configurable": {"thread_id": "thread-1"}}
+    with pytest.raises(RuntimeError, match="Lost receipt before checkpoint"):
+        await graph.ainvoke({"messages": [HumanMessage("Submit job")]}, config, context={"user_id": "user-1", "run_id": "run-1"})
+    state = await graph.ainvoke(None, config, context={"user_id": "user-1", "run_id": "resumed-run"})
+
+    assert [receipt.status for receipt in receipts] == ["success", "success"]
+    batch_id = receipts[0].additional_kwargs["subagent_batch_id"]
+    assert [message.additional_kwargs["subagent_batch_id"] for message in state["messages"] if isinstance(message, ToolMessage)] == [batch_id]
+    assert [batch["id"] for batch in await repository.list_by_thread("thread-1", user_id="user-1")] == [batch_id]
+    assert [item["item_key"] for item in await repository.list_items(batch_id, user_id="user-1")] == ["job-1"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("legacy", [False, True], ids=["changed-request", "legacy-key"])
+async def test_batch_task_conflicts_without_creating_another_batch(batch_service, legacy) -> None:
+    service, repository = batch_service
+    config = {"configurable": {"thread_id": "thread-1"}}
+    tools = tool_module.bind_batch_tools(service)
+
+    async def submit(dispatch, run_id):
+        graph = create_agent(model=_ScriptedModel(messages=iter([dispatch, AIMessage(content="Done")])), tools=tools)
+        state = await graph.ainvoke(
+            {"messages": [HumanMessage("Submit a batch")]},
+            config,
+            context={"user_id": "user-1", "run_id": run_id, THREAD_INCARNATION_CONTEXT_KEY: "incarnation-1"},
+        )
+        return next(message for message in state["messages"] if isinstance(message, ToolMessage))
+
+    if legacy:
+        original = await service.submit(
+            BatchSubmitRequest(
+                user_id="user-1",
+                thread_id="thread-1",
+                run_id="run-1",
+                tool_call_id="call_0",
+                submission_key="run-1:call_0",
+                title="Job 1",
+                subagent_type="general-purpose",
+                items=[{"key": "job-1", "prompt": "Do job 1"}],
+                max_live_items=None,
+                max_running_items=None,
+                execution_spec={},
+            )
+        )
+        batch_id = original["id"]
+    else:
+        receipt = await submit(_dispatch(1), "run-1")
+        assert receipt.status == "success"
+        batch_id = receipt.additional_kwargs["subagent_batch_id"]
+
+    retry = _dispatch(1)
+    if not legacy:
+        retry.tool_calls[0]["args"]["items"][0]["prompt"] = "Do different work"
+    conflict = await submit(retry, "resumed-run")
+
+    assert conflict.status == "error"
+    assert "submission conflict" in conflict.content.lower()
+    assert [batch["id"] for batch in await repository.list_by_thread("thread-1", user_id="user-1")] == [batch_id]
+    items = await repository.list_items(batch_id, user_id="user-1", include_prompt=True)
+    assert [(item["item_key"], item["prompt"]) for item in items] == [("job-1", "Do job 1")]
+
+
+def _template_dispatch(args: dict, *, message_id: str = "ai-template") -> AIMessage:
+    return AIMessage(content="", id=message_id, tool_calls=[{"name": "batch_task", "id": "call_0", "args": {"title": "Chunks", "subagent_type": "general-purpose", **args}}])
+
+
+async def _submit_through_graph(service, dispatch: AIMessage, run_id: str = "run-1") -> ToolMessage:
+    graph = create_agent(model=_ScriptedModel(messages=iter([dispatch, AIMessage(content="Done")])), tools=tool_module.bind_batch_tools(service))
+    state = await graph.ainvoke({"messages": [HumanMessage("Process the chunks")]}, {"configurable": {"thread_id": "thread-1"}}, context={"user_id": "user-1", "run_id": run_id})
+    return next(message for message in state["messages"] if isinstance(message, ToolMessage))
+
+
+_CHUNK_TEMPLATE = {
+    "key": "chunk-{n}",
+    "prompt": "Process chunk-{n}.csv; keep {placeholders} as written",
+    "acceptance_criteria": ["file:/mnt/user-data/outputs/result-{n}.csv non-empty"],
+    "count": 3,
+    "first": 2,
+}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("args", "expected"),
+    [
+        (
+            {"item_template": _CHUNK_TEMPLATE},
+            [(f"chunk-{n}", f"Process chunk-{n}.csv; keep {{placeholders}} as written", [f"file:/mnt/user-data/outputs/result-{n}.csv non-empty"]) for n in (2, 3, 4)],
+        ),
+        ({"items": [], "item_template": {"prompt": "Do {n}", "count": 2}}, [("item-1", "Do 1", None), ("item-2", "Do 2", None)]),
+        ({"item_template": {"key": "only", "prompt": "Do it", "count": 1}}, [("only", "Do it", None)]),
+    ],
+    ids=["chunks", "empty-items-list", "single-item-without-placeholder"],
+)
+async def test_item_template_submits_the_built_items(batch_service, args, expected) -> None:
+    service, repository = batch_service
+
+    receipt = await _submit_through_graph(service, _template_dispatch(args))
+
+    assert receipt.status == "success", receipt.content
+    items = await repository.list_items(receipt.additional_kwargs["subagent_batch_id"], user_id="user-1", include_prompt=True)
+    assert [(item["item_key"], item["prompt"], item["acceptance_criteria"]) for item in items] == expected
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("args", "error"),
+    [
+        ({}, "at least one item"),
+        ({"items": [{"key": "a", "prompt": "one"}], "item_template": {"prompt": "Do {n}", "count": 2}}, "not both"),
+        ({"item_template": {"key": "same", "prompt": "Do {n}", "count": 2}}, "{n} in key"),
+        ({"item_template": {"prompt": "Same work", "count": 2}}, "{n} in prompt"),
+        ({"item_template": {"key": "k" * 125 + "{n}", "prompt": "Do {n}", "count": 2, "first": 999}}, "Item 1000 of the template is invalid: key"),
+        ({"item_template": {"prompt": "Do {n}", "count": SubagentBatchesConfig().max_items_per_batch + 1}}, "at most 5000 items per batch"),
+        ({"item_template": {"prompt": "x" * 3_000 + "{n}", "count": 5_000}}, "would expand to more than"),
+        ({"item_template": {"key": "{n}", "prompt": "{n}", "count": 1_001, "first": 999_000_000, "acceptance_criteria": ["{n}" + "x" * 490] * 20}}, "would expand to more than"),
+        ({"item_template": {"prompt": "Do {n}", "count": 2, "first": 1_000_000_001}}, "first"),
+        ({"item_template": {"prompt": "Do {n}", "count": 2, "first": 999_999_000, "acceptance_criteria": ["{n}" * 166]}}, "longer than 500 characters once {n} is replaced"),
+        ({"item_template": {"prompt": "Do {n}", "count": 2, "acceptance_criteria": ["file:a-{n} exists"] * 21}}, "acceptance_criteria"),
+        ({"item_template": {"prompt": "Do {n}", "count": 0}}, "count"),
+        ({"item_template": {"prompt": "Do {n}", "count": "3"}}, "count"),
+        ({"item_template": {"prompt": "Do {n}", "count": 2, "first": -1}}, "first"),
+        ({"item_template": {"prompt": "Do {n}", "count": 2, "depends_on": ["item-1"]}}, "depends_on"),
+    ],
+    ids=[
+        "neither",
+        "both",
+        "constant-key",
+        "constant-prompt",
+        "key-too-long",
+        "over-configured-limit",
+        "too-large",
+        "too-large-by-numbers-and-criteria",
+        "first-too-large",
+        "criterion-too-long-once-built",
+        "too-many-criteria",
+        "zero-count",
+        "string-count",
+        "negative-first",
+        "depends-on",
+    ],
+)
+async def test_batch_task_rejects_unusable_item_input_without_submitting(batch_service, args, error) -> None:
+    service, repository = batch_service
+
+    receipt = await _submit_through_graph(service, _template_dispatch(args))
+
+    assert receipt.status == "error"
+    assert error in receipt.content
+    assert await repository.list_by_thread("thread-1", user_id="user-1") == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("changed", [False, True], ids=["same-template", "changed-count"])
+async def test_item_template_replay_returns_the_batch_or_conflicts(batch_service, changed) -> None:
+    service, repository = batch_service
+    tools = tool_module.bind_batch_tools(service)
+    config = {"configurable": {"thread_id": "thread-1"}}
+
+    async def submit(dispatch, run_id):
+        graph = create_agent(model=_ScriptedModel(messages=iter([dispatch, AIMessage(content="Done")])), tools=tools)
+        state = await graph.ainvoke(
+            {"messages": [HumanMessage("Process the chunks")]},
+            config,
+            context={"user_id": "user-1", "run_id": run_id, THREAD_INCARNATION_CONTEXT_KEY: "incarnation-1"},
+        )
+        return next(message for message in state["messages"] if isinstance(message, ToolMessage))
+
+    first = await submit(_template_dispatch({"item_template": _CHUNK_TEMPLATE}), "run-1")
+    replay = await submit(_template_dispatch({"item_template": {**_CHUNK_TEMPLATE, "count": 4} if changed else _CHUNK_TEMPLATE}), "resumed-run")
+
+    batch_id = first.additional_kwargs["subagent_batch_id"]
+    if changed:
+        assert replay.status == "error" and "submission conflict" in replay.content.lower()
+    else:
+        assert replay.status == "success" and replay.additional_kwargs["subagent_batch_id"] == batch_id
+    assert [batch["id"] for batch in await repository.list_by_thread("thread-1", user_id="user-1")] == [batch_id]
+    assert [item["item_key"] for item in await repository.list_items(batch_id, user_id="user-1")] == ["chunk-2", "chunk-3", "chunk-4"]
+
+
+@pytest.mark.asyncio
+async def test_item_template_checkpoint_replay_survives_a_lowered_limit(batch_service) -> None:
+    service, repository = batch_service
+    receipts = []
+
+    @wrap_tool_call
+    async def lose_first_receipt(request, handler):
+        command = await handler(request)
+        receipts.append(_message(command))
+        if len(receipts) == 1:
+            raise RuntimeError("Lost receipt before checkpoint")
+        return command
+
+    checkpointer = InMemorySaver()
+    config = {"configurable": {"thread_id": "thread-1"}}
+    model = _ScriptedModel(messages=iter([_template_dispatch({"item_template": _CHUNK_TEMPLATE}), AIMessage(content="Done")]))
+
+    def graph(submitter):
+        return create_agent(
+            model=model,
+            tools=tool_module.bind_batch_tools(submitter),
+            checkpointer=checkpointer,
+            middleware=[lose_first_receipt],
+        )
+
+    with pytest.raises(RuntimeError, match="Lost receipt before checkpoint"):
+        await graph(service).ainvoke({"messages": [HumanMessage("Process the chunks")]}, config, context={"user_id": "user-1", "run_id": "run-1"})
+    # The Gateway restarts with a limit below the accepted batch's three items.
+    lowered = SubagentBatchService(repository=repository, config=SubagentBatchesConfig(max_items_per_batch=2), runtime_config=SubagentRuntimeConfig())
+    await graph(lowered).ainvoke(None, config, context={"user_id": "user-1", "run_id": "resumed-run"})
+
+    batch_id = receipts[0].additional_kwargs["subagent_batch_id"]
+    assert [receipt.status for receipt in receipts] == ["success", "success"], receipts[1].content
+    assert receipts[1].additional_kwargs["subagent_batch_id"] == batch_id
+    assert [batch["id"] for batch in await repository.list_by_thread("thread-1", user_id="user-1")] == [batch_id]
+    assert [item["item_key"] for item in await repository.list_items(batch_id, user_id="user-1")] == ["chunk-2", "chunk-3", "chunk-4"]
+
+
+@pytest.mark.asyncio
+async def test_new_over_limit_template_is_rejected_before_building_items(batch_service, monkeypatch) -> None:
+    service, repository = batch_service
+    monkeypatch.setattr(tool_module, "expand_item_template", lambda template: pytest.fail("built items for a rejected template"))
+    lowered = SubagentBatchService(repository=repository, config=SubagentBatchesConfig(max_items_per_batch=2), runtime_config=SubagentRuntimeConfig())
+
+    receipt = await _submit_through_graph(lowered, _template_dispatch({"item_template": _CHUNK_TEMPLATE}))
+
+    assert receipt.status == "error" and "at most 2 items per batch" in receipt.content
+    assert await repository.list_by_thread("thread-1", user_id="user-1") == []
+
+
 def test_batch_schema_advertises_continuation_only_with_run_capability():
     tools = list(tool_module.bind_batch_tools(AsyncMock()))
     limited = tool_module.restrict_batch_continuation(tools, available=False)
@@ -65,6 +402,7 @@ def test_batch_schema_advertises_continuation_only_with_run_capability():
     assert "continuation" in properties(interactive)
     assert properties(limited) == {name: field for name, field in properties(interactive).items() if name != "continuation"}
     assert "continuation" in properties(tools)
+    assert {"items", "item_template"} <= set(properties(limited))
 
 
 @pytest.mark.asyncio
@@ -119,7 +457,7 @@ async def test_batch_task_is_explicit_idempotent_submission(
 
     message = _message(command)
     request = submitter.submit.await_args.args[0]
-    assert request.submission_key == "run-1:call-1"
+    assert request.run_id == "run-1"
     assert request.execution_spec["mcp_plugins"] == ["stable-plugin"]
     assert "ask_clarification" in request.execution_spec["subagent_config"]["disallowed_tools"]
     assert request.user_id == "user-1"
@@ -252,7 +590,7 @@ async def test_bound_batch_task_uses_the_explicit_app_config(monkeypatch) -> Non
         )
     }
     await tools["batch_task"].coroutine(
-        runtime=_runtime(),
+        runtime=_runtime(call_id="call-explicit"),
         title="Explicit config",
         items=[BatchTaskItem(key="record-1", prompt="Process one")],
         subagent_type="general-purpose",
@@ -317,7 +655,7 @@ async def test_followup_captures_configurable_settings_with_context_precedence(m
     _mock_subagent_catalog(monkeypatch)
     submitter = _explicit_submitter()
     monkeypatch.setattr(tool_module, "get_subagent_batch_submitter", lambda: submitter)
-    runtime = _runtime()
+    runtime = _runtime(call_id="batch-call")
     runtime.config["configurable"].update(thinking_enabled=False, reasoning_effort="high", max_concurrent_subagents=2, max_total_subagents=4)
     runtime.context["reasoning_effort"] = "low"
     await tool_module.batch_task.coroutine(
@@ -358,7 +696,7 @@ def test_bound_batch_tools_sync_path_uses_the_explicit_submitter(monkeypatch) ->
     explicit = _explicit_submitter()
     tools = {tool.name: tool for tool in tool_module.bind_batch_tools(explicit)}
     command = tools["batch_task"].func(
-        runtime=_runtime(),
+        runtime=_runtime(call_id="call-sync"),
         title="Sync path",
         items=[BatchTaskItem(key="record-1", prompt="Process one")],
         subagent_type="general-purpose",
@@ -385,7 +723,7 @@ def test_bound_batch_tools_expose_a_sync_invocation_path(monkeypatch) -> None:
     assert all(tool.func is not None for tool in tools.values())
 
     command = tools["batch_task"].func(
-        runtime=_runtime(),
+        runtime=_runtime(call_id="call-sync-fresh"),
         title="Sync path",
         items=[BatchTaskItem(key="record-1", prompt="Process one")],
         subagent_type="general-purpose",
@@ -396,3 +734,118 @@ def test_bound_batch_tools_expose_a_sync_invocation_path(monkeypatch) -> None:
     assert message.status == "success"
     assert message.additional_kwargs["subagent_batch_id"] == "subagent-batch-explicit"
     explicit.submit.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("parent_skills", "subagent_skills", "expected_skills"),
+    [
+        (["safe-skill"], None, ["safe-skill"]),
+        (None, None, None),
+        (["safe-skill"], [], []),
+        (["safe-skill"], ["safe-skill", "other-skill"], ["safe-skill", "other-skill"]),
+        ([], ["specialist-skill"], ["specialist-skill"]),
+    ],
+    ids=[
+        "unset-inherits-restricted-parent",
+        "unset-inherits-unrestricted-parent",
+        "explicit-empty-disables",
+        "explicit-widens-beyond-parent",
+        "empty-parent-specialist-subagent",
+    ],
+)
+async def test_batch_task_resolves_subagent_skills_tri_state(
+    monkeypatch,
+    parent_skills,
+    subagent_skills,
+    expected_skills,
+) -> None:
+    submitter = _explicit_submitter()
+    monkeypatch.setattr(tool_module, "get_subagent_batch_submitter", lambda: submitter)
+    monkeypatch.setattr(
+        tool_module,
+        "get_available_subagent_names",
+        lambda **_kwargs: ["general-purpose"],
+    )
+    monkeypatch.setattr(
+        tool_module,
+        "get_subagent_config",
+        lambda *_args, **_kwargs: SubagentConfig(
+            name="general-purpose",
+            description="General purpose",
+            skills=subagent_skills,
+        ),
+    )
+
+    tool_call_id = "call-skills"
+    runtime = _runtime(call_id=tool_call_id)
+    if parent_skills is not None:
+        runtime.config["metadata"]["available_skills"] = parent_skills
+    else:
+        runtime.config["metadata"].pop("available_skills", None)
+
+    command = await tool_module.batch_task.coroutine(
+        runtime=runtime,
+        title="Tri-state skills",
+        items=[BatchTaskItem(key="record-1", prompt="Process one")],
+        subagent_type="general-purpose",
+        tool_call_id=tool_call_id,
+    )
+
+    assert _message(command).status == "success"
+    request = submitter.submit.await_args.args[0]
+    assert request.execution_spec["subagent_config"]["skills"] == expected_skills
+
+
+def _revision():
+    from deerflow.skills.projection import ThreadSkillViewRevision
+
+    return ThreadSkillViewRevision(policy=("my-skill",), source_signature="src", view_signature="view")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("shared_view", "with_revision", "expected_skills"),
+    [
+        (("my-skill",), True, ["my-skill"]),
+        ((), True, []),
+        (("my-skill",), False, _MISSING),
+        (None, True, _MISSING),
+        (["my-skill"], True, _MISSING),
+    ],
+)
+async def test_batch_task_records_the_lead_shared_skill_view(monkeypatch, shared_view, with_revision, expected_skills) -> None:
+    from deerflow.sandbox.skill_view import SHARED_THREAD_SKILL_VIEW_KEY, SHARED_THREAD_SKILL_VIEW_REVISION_KEY
+
+    submitter = AsyncMock()
+    submitter.submit.return_value = {"id": "subagent-batch-1", "status": "queued", "total_items": 1}
+    monkeypatch.setattr(tool_module, "get_subagent_batch_submitter", lambda: submitter)
+    monkeypatch.setattr(tool_module, "get_available_subagent_names", lambda **_kwargs: ["general-purpose"])
+    monkeypatch.setattr(
+        tool_module,
+        "get_subagent_config",
+        lambda *_args, **_kwargs: SubagentConfig(name="general-purpose", description="General purpose"),
+    )
+
+    runtime = _runtime(call_id="call-view")
+    if shared_view is not None:
+        runtime.context[SHARED_THREAD_SKILL_VIEW_KEY] = shared_view
+    if with_revision:
+        runtime.context[SHARED_THREAD_SKILL_VIEW_REVISION_KEY] = _revision()
+
+    command = await tool_module.batch_task.coroutine(
+        runtime=runtime,
+        title="Shared view",
+        items=[BatchTaskItem(key="record-1", prompt="Process one")],
+        subagent_type="general-purpose",
+        tool_call_id="call-view",
+    )
+
+    assert _message(command).status == "success"
+    spec = submitter.submit.await_args.args[0].execution_spec
+    recorded = spec.get("parent_sandbox_skill_view", _MISSING)
+    if expected_skills is _MISSING:
+        assert recorded is _MISSING
+    else:
+        assert recorded == {"skills": expected_skills, "revision": _revision().to_json()}
+    json.dumps(spec)

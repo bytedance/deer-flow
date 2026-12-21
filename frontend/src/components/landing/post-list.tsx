@@ -1,7 +1,9 @@
 import Link from "next/link";
 
-import { getBlogRoute, normalizeTagSlug, type BlogPost } from "@/core/blog";
+import { type BlogPost, getBlogRoute, normalizeTagSlug } from "@/core/blog";
 import { cn } from "@/lib/utils";
+
+import { PostByline } from "./post-byline";
 
 type PostListProps = {
   description?: string;
@@ -146,10 +148,11 @@ export function PostList({ description, posts, title }: PostListProps) {
                 >
                   {post.title}
                 </Link>
+                <PostByline authors={post.metadata.authors} />
               </div>
 
               {post.metadata.description ? (
-                <p className="text-secondary-foreground leading-10">
+                <p className="text-secondary-foreground leading-7">
                   {post.metadata.description}
                 </p>
               ) : null}

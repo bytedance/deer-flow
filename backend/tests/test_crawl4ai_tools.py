@@ -267,6 +267,7 @@ class TestCrawl4AiTools:
             (None, 5000, 4096),  # default cap
             ({"max_chars": 8000}, 9000, 8000),
             ({"max_chars": "8000"}, 9000, 8000),
+            pytest.param({"max_chars": "８０００"}, 9000, 8000, id="fullwidth-decimal"),
             ({"max_chars": 0}, 5000, 4096),  # invalid values keep the default
             ({"max_chars": True}, 5000, 4096),
             ({"max_chars": "lots"}, 5000, 4096),

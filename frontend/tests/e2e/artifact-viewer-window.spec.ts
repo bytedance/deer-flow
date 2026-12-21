@@ -1,3 +1,5 @@
+import { readFile } from "node:fs/promises";
+
 import { expect, test, type Page } from "@playwright/test";
 
 import { mockLangGraphAPI } from "./utils/mock-api";
@@ -22,11 +24,11 @@ async function stubUnmockedThreadEndpoints(page: Page, threadId: string) {
 }
 
 const MARKDOWN_ARTIFACT_PATH = "/mnt/user-data/outputs/presented-report.md";
-const HTML_ARTIFACT_PATH = "/mnt/user-data/outputs/presented-report.html";
 const MARKDOWN_THREAD_ID = "00000000-0000-0000-0000-000000003130";
-const HTML_THREAD_ID = "00000000-0000-0000-0000-000000003131";
 const EXPIRED_THREAD_ID = "00000000-0000-0000-0000-000000003132";
 const ARTIFACT_VIEWER_PATH = "/artifacts/view";
+const CHART_SVG =
+  '<svg xmlns="http://www.w3.org/2000/svg" width="120" height="80"><circle cx="60" cy="40" r="24" fill="blue"/></svg>';
 
 function presentFilesMessages(path: string) {
   return [
@@ -113,57 +115,121 @@ test.describe("Artifact viewer window", () => {
     await viewer.close();
   });
 
-  test("keeps html artifacts on the gateway URL so they stay downloads", async ({
-    page,
-  }) => {
-    mockLangGraphAPI(page, {
-      threads: [
-        {
-          thread_id: HTML_THREAD_ID,
-          title: "Html artifact viewer window",
-          messages: presentFilesMessages(HTML_ARTIFACT_PATH),
-          artifacts: [HTML_ARTIFACT_PATH],
-        },
-      ],
-    });
-    await stubUnmockedThreadEndpoints(page, HTML_THREAD_ID);
-    await page
-      .context()
-      .route(
-        `**/api/threads/${HTML_THREAD_ID}/artifacts/mnt/user-data/outputs/presented-report.html`,
-        (route) =>
-          route.fulfill({
-            status: 200,
-            contentType: "text/html",
-            body: "<!doctype html><html><body><h1>Report draft</h1></body></html>",
-          }),
+  for (const artifact of [
+    {
+      filename: "presented-report.html",
+      contentType: "text/html",
+      threadId: "00000000-0000-0000-0000-000000003131",
+      body: Buffer.from(
+        '<!doctype html><html><body><h1>Report draft</h1><img src="./chart.svg" alt="Chart"></body></html>',
+      ),
+    },
+    {
+      filename: "presented-chart.svg",
+      contentType: "image/svg+xml",
+      threadId: "00000000-0000-0000-0000-000000003133",
+      body: Buffer.from(
+        `\uFEFF<?xml version="1.0" encoding="UTF-16"?>${CHART_SVG}`,
+        "utf16le",
+      ),
+    },
+  ]) {
+    test(`previews ${artifact.filename} safely and downloads the original separately`, async ({
+      page,
+      context,
+    }) => {
+      const { filename, contentType, threadId, body } = artifact;
+      const filepath = `/mnt/user-data/outputs/${filename}`;
+      const endpoint = `/api/threads/${threadId}/artifacts${filepath}`;
+      mockLangGraphAPI(page, {
+        threads: [
+          {
+            thread_id: threadId,
+            messages: presentFilesMessages(filepath),
+            artifacts: [filepath],
+          },
+        ],
+      });
+      await stubUnmockedThreadEndpoints(page, threadId);
+      if (contentType === "text/html") {
+        await context.route(
+          `**/api/threads/${threadId}/artifacts/mnt/user-data/outputs/chart.svg`,
+          (route) =>
+            route.fulfill({
+              contentType: "image/svg+xml",
+              headers: {
+                "Content-Disposition": 'attachment; filename="chart.svg"',
+              },
+              body: CHART_SVG,
+            }),
+        );
+      }
+      // The Gateway serves these formats as attachments even for preview reads.
+      const downloadRequests: string[] = [];
+      await context.route(`**${endpoint}*`, (route) => {
+        const url = new URL(route.request().url());
+        if (url.searchParams.get("download") === "true") {
+          downloadRequests.push(url.pathname);
+        }
+        return route.fulfill({
+          contentType,
+          headers: {
+            "Content-Disposition": `attachment; filename="${filename}"`,
+            "X-Content-Type-Options": "nosniff",
+          },
+          body,
+        });
+      });
+
+      await page.goto(`/workspace/chats/${threadId}`);
+      await page.getByText(filename, { exact: true }).first().click();
+      const viewerPromise = context.waitForEvent("page");
+      await page
+        .locator("#artifacts")
+        .getByRole("button", { name: "Open in new window" })
+        .click();
+      const viewer = await viewerPromise;
+      await expect(viewer).toHaveURL(
+        (url) =>
+          url.pathname === ARTIFACT_VIEWER_PATH &&
+          url.searchParams.get("path") === filepath &&
+          url.searchParams.get("thread_id") === threadId,
       );
 
-    await page.goto(`/workspace/chats/${HTML_THREAD_ID}`);
-    await expect(page.getByText("presented-report.html")).toBeVisible({
-      timeout: 15_000,
+      if (contentType === "text/html") {
+        const frame = viewer.locator('iframe[title="Artifact preview"]');
+        await expect(frame).toHaveAttribute(
+          "sandbox",
+          "allow-scripts allow-forms",
+        );
+        await expect(frame).toHaveAttribute("src", /^data:text\/html[;,]/);
+        await expect(
+          frame.contentFrame().getByRole("heading", { name: "Report draft" }),
+        ).toBeVisible();
+        await expect(
+          frame.contentFrame().getByRole("img", { name: "Chart" }),
+        ).toHaveJSProperty("naturalWidth", 120);
+      } else {
+        const image = viewer.getByRole("img", { name: filename, exact: true });
+        await expect(image).toBeVisible();
+        await expect(image).toHaveJSProperty("naturalWidth", 120);
+      }
+      await expect(
+        viewer.getByRole("link", { name: "View source" }),
+      ).toHaveCount(0);
+      expect(downloadRequests).toEqual([]);
+
+      const received = viewer.waitForEvent("download");
+      await viewer
+        .getByRole("button", { name: `Download ${filename}`, exact: true })
+        .click();
+      const download = await received;
+      expect(download.suggestedFilename()).toBe(filename);
+      expect(await readFile(await download.path())).toEqual(body);
+      expect(downloadRequests).toEqual([endpoint]);
+      await viewer.close();
     });
-    await page.getByText("presented-report.html").first().click();
-
-    const artifactsPanel = page.locator("#artifacts");
-    await expect(
-      artifactsPanel.locator('iframe[title="Artifact preview"]'),
-    ).toBeVisible();
-
-    const openedPromise = page.context().waitForEvent("page");
-    await artifactsPanel
-      .getByRole("button", { name: "Open in new window" })
-      .click();
-    const opened = await openedPromise;
-
-    await expect
-      .poll(() => new URL(opened.url(), "http://localhost").pathname)
-      .toBe(
-        `/api/threads/${HTML_THREAD_ID}/artifacts/mnt/user-data/outputs/presented-report.html`,
-      );
-
-    await opened.close();
-  });
+  }
 
   test("returns to the same artifact after an expired session", async ({
     page,

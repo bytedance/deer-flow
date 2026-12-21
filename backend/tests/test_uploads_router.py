@@ -1996,6 +1996,139 @@ def test_delete_uploaded_file_keeps_the_converted_markdown(tmp_path):
     assert (thread_uploads_dir / "report_1.md").read_text(encoding="utf-8") == "converted from the pdf"
 
 
+def test_delete_uploaded_file_drops_the_sandbox_copy(tmp_path):
+    thread_uploads_dir = tmp_path / "uploads"
+    thread_uploads_dir.mkdir(parents=True)
+    (thread_uploads_dir / "report.pdf").write_bytes(b"pdf-bytes")
+    provider = MagicMock(uses_thread_data_mounts=False)
+
+    with patch.object(uploads, "get_uploads_dir", return_value=thread_uploads_dir), patch.object(uploads, "get_sandbox_provider", return_value=provider):
+        result = asyncio.run(call_unwrapped(uploads.delete_uploaded_file, "thread-remote", "report.pdf", request=MagicMock()))
+
+    assert result == {"success": True, "message": "Deleted report.pdf"}
+    provider.delete_thread_upload.assert_called_once()
+    assert provider.delete_thread_upload.call_args.args[:2] == ("thread-remote", "report.pdf")
+
+
+@pytest.mark.skipif(os.name == "nt", reason="Observes POSIX advisory lock acquisition")
+@pytest.mark.asyncio
+async def test_delete_uploaded_file_preserves_a_concurrent_same_name_replacement(tmp_path, monkeypatch):
+    import fcntl
+
+    host = tmp_path / "host" / "uploads"
+    host.mkdir(parents=True)
+    (host / "report.txt").write_bytes(b"previous")
+    remote = tmp_path / "remote"
+    sandbox = _remote_upload_sandbox(remote)
+    remote_file = remote / "uploads" / "report.txt"
+    remote_file.write_bytes(b"previous")
+    delete_started = threading.Event()
+    replacement_sync_reached = threading.Event()
+    allow_remote_delete = threading.Event()
+    provider = MagicMock(uses_thread_data_mounts=False)
+    remote_operations = []
+
+    def drop_remote_copy(thread_id, filename, *, user_id):
+        delete_started.set()
+        assert allow_remote_delete.wait(5), "test did not release remote deletion"
+        (remote_file.parent / filename).unlink()
+        remote_operations.append("delete")
+
+    def sync_remote_copy(path, content):
+        remote_file.write_bytes(content)
+        remote_operations.append("sync")
+        replacement_sync_reached.set()
+
+    # A replacement either reaches the lock, or writes immediately if the
+    # lock is missing. Both outcomes let the test release the paused delete.
+    flock = fcntl.flock
+
+    def observe_flock(fd, operation):
+        if operation == fcntl.LOCK_EX and delete_started.is_set():
+            replacement_sync_reached.set()
+        return flock(fd, operation)
+
+    monkeypatch.setattr(fcntl, "flock", observe_flock)
+    provider.delete_thread_upload.side_effect = drop_remote_copy
+    sandbox.update_file.side_effect = sync_remote_copy
+    monkeypatch.setattr(uploads, "get_uploads_dir", lambda *args, **kwargs: host)
+    monkeypatch.setattr(uploads, "ensure_uploads_dir", lambda *args, **kwargs: host)
+    monkeypatch.setattr(uploads, "get_sandbox_provider", lambda: provider)
+    lease = SimpleNamespace(sandbox=sandbox, denied=False, release=AsyncMock())
+    monkeypatch.setattr(uploads, "try_acquire_sandbox_for_request", AsyncMock(return_value=lease))
+
+    delete = asyncio.create_task(call_unwrapped(uploads.delete_uploaded_file, "thread-remote", "report.txt", request=MagicMock()))
+    replacement = None
+    try:
+        assert await asyncio.to_thread(delete_started.wait, 5)
+        file = UploadFile(filename="report.txt", file=BytesIO(b"replacement"))
+        replacement = asyncio.create_task(call_unwrapped(uploads.upload_files, "thread-remote", request=MagicMock(), files=[file], config=SimpleNamespace()))
+        assert await asyncio.to_thread(replacement_sync_reached.wait, 5)
+    finally:
+        allow_remote_delete.set()
+        result = await delete
+        if replacement is not None:
+            uploaded = await replacement
+
+    assert result["success"]
+    assert [file.filename for file in uploaded.files] == ["report.txt"]
+    assert (host / "report.txt").read_bytes() == b"replacement"
+    assert remote_operations == ["delete", "sync"]
+    assert remote_file.read_bytes() == b"replacement"
+
+
+def test_delete_uploaded_file_leaves_mounted_sandboxes_alone(tmp_path):
+    thread_uploads_dir = tmp_path / "uploads"
+    thread_uploads_dir.mkdir(parents=True)
+    (thread_uploads_dir / "report.pdf").write_bytes(b"pdf-bytes")
+    provider = MagicMock(uses_thread_data_mounts=True)
+
+    with patch.object(uploads, "get_uploads_dir", return_value=thread_uploads_dir), patch.object(uploads, "get_sandbox_provider", return_value=provider):
+        asyncio.run(call_unwrapped(uploads.delete_uploaded_file, "thread-mounted", "report.pdf", request=MagicMock()))
+
+    provider.delete_thread_upload.assert_not_called()
+
+
+def test_delete_uploaded_file_forwards_the_stored_name_on_a_case_insensitive_filesystem(tmp_path, monkeypatch):
+    thread_uploads_dir = tmp_path / "uploads"
+    thread_uploads_dir.mkdir(parents=True)
+    (thread_uploads_dir / "Report.txt").write_bytes(b"report")
+    real_lstat = Path.lstat
+
+    def case_insensitive_lstat(self, *args, **kwargs):
+        # The request spelling resolves to the stored entry, as on macOS or Windows.
+        if self.name == "report.txt":
+            self = self.with_name("Report.txt")
+        return real_lstat(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "lstat", case_insensitive_lstat)
+    provider = MagicMock(uses_thread_data_mounts=False)
+
+    with patch.object(uploads, "get_uploads_dir", return_value=thread_uploads_dir), patch.object(uploads, "get_sandbox_provider", return_value=provider):
+        result = asyncio.run(call_unwrapped(uploads.delete_uploaded_file, "thread-remote", "report.txt", request=MagicMock()))
+
+    assert result == {"success": True, "message": "Deleted Report.txt"}
+    assert not (thread_uploads_dir / "Report.txt").exists()
+    # The case-sensitive remote copy is removed under its published name.
+    assert provider.delete_thread_upload.call_args.args[:2] == ("thread-remote", "Report.txt")
+
+
+def test_delete_uploaded_file_succeeds_when_the_sandbox_copy_cannot_be_dropped(tmp_path, caplog):
+    thread_uploads_dir = tmp_path / "uploads"
+    thread_uploads_dir.mkdir(parents=True)
+    (thread_uploads_dir / "report.pdf").write_bytes(b"pdf-bytes")
+    provider = MagicMock(uses_thread_data_mounts=False)
+    provider.delete_thread_upload.side_effect = RuntimeError("remote unreachable")
+
+    with patch.object(uploads, "get_uploads_dir", return_value=thread_uploads_dir), patch.object(uploads, "get_sandbox_provider", return_value=provider):
+        result = asyncio.run(call_unwrapped(uploads.delete_uploaded_file, "thread-remote", "report.pdf", request=MagicMock()))
+
+    # The Gateway copy is gone; a later sandbox drops its copy on start.
+    assert result == {"success": True, "message": "Deleted report.pdf"}
+    assert not (thread_uploads_dir / "report.pdf").exists()
+    assert "Failed to delete the sandbox copy" in caplog.text
+
+
 def test_delete_uploaded_file_rejects_symlink_to_sibling_upload(tmp_path):
     thread_uploads_dir = tmp_path / "uploads"
     thread_uploads_dir.mkdir(parents=True)
@@ -2247,6 +2380,136 @@ def test_upload_files_two_convertibles_get_distinct_markdown_companions(tmp_path
     assert (thread_uploads_dir / result.files[1].markdown_file).read_text(encoding="utf-8") == "FROM_PDF"
 
 
+def test_upload_files_converts_a_suffix_registered_by_an_extension(tmp_path, load_document_converter):
+    """The real conversion path: only the extension's converter is a stand-in."""
+    thread_uploads_dir = tmp_path / "uploads"
+    thread_uploads_dir.mkdir(parents=True)
+    load_document_converter(lambda path: f"# {path.name}: {path.read_bytes().decode()}")
+
+    def upload(auto_convert: bool):
+        with (
+            patch.object(uploads, "get_uploads_dir", return_value=thread_uploads_dir),
+            patch.object(uploads, "ensure_uploads_dir", return_value=thread_uploads_dir),
+            patch.object(uploads, "get_sandbox_provider", return_value=_mounted_provider()),
+            patch.object(uploads, "_auto_convert_documents_enabled", return_value=auto_convert),
+        ):
+            return asyncio.run(
+                call_unwrapped(
+                    uploads.upload_files,
+                    "thread-local",
+                    request=MagicMock(),
+                    files=[
+                        UploadFile(filename="report.hwp", file=BytesIO(b"hangul")),
+                        UploadFile(filename="notes.odt", file=BytesIO(b"no converter")),
+                    ],
+                    config=SimpleNamespace(),
+                )
+            )
+
+    result = upload(auto_convert=True)
+    assert result.success is True
+    assert [file.filename for file in result.files] == ["report.hwp", "notes.odt"]
+    assert result.files[0].markdown_file == "report.md"
+    assert (thread_uploads_dir / "report.md").read_text(encoding="utf-8") == "# report.hwp: hangul"
+    assert result.files[1].markdown_file is None
+
+    # The operator's switch still decides whether anything is converted.
+    result = upload(auto_convert=False)
+    assert [file.markdown_file for file in result.files] == [None, None]
+
+
+def _converter_cancelled_by_its_own_operation(path):
+    raise asyncio.CancelledError
+
+
+def _converter_that_fails(path):
+    raise RuntimeError("damaged document")
+
+
+@pytest.mark.parametrize("convert", [_converter_that_fails, _converter_cancelled_by_its_own_operation])
+def test_upload_keeps_the_original_when_an_extension_converter_fails(tmp_path, load_document_converter, convert):
+    """A converter's own cancellation is a failed conversion, not a cancelled upload."""
+    thread_uploads_dir = tmp_path / "uploads"
+    thread_uploads_dir.mkdir(parents=True)
+    load_document_converter(convert)
+
+    with (
+        patch.object(uploads, "get_uploads_dir", return_value=thread_uploads_dir),
+        patch.object(uploads, "ensure_uploads_dir", return_value=thread_uploads_dir),
+        patch.object(uploads, "get_sandbox_provider", return_value=_mounted_provider()),
+        patch.object(uploads, "_auto_convert_documents_enabled", return_value=True),
+    ):
+        result = asyncio.run(
+            call_unwrapped(
+                uploads.upload_files,
+                "thread-local",
+                request=MagicMock(),
+                files=[UploadFile(filename="report.hwp", file=BytesIO(b"hangul")), UploadFile(filename="notes.txt", file=BytesIO(b"plain"))],
+                config=SimpleNamespace(),
+            )
+        )
+
+    assert result.success is True
+    assert [(file.filename, file.markdown_file) for file in result.files] == [("report.hwp", None), ("notes.txt", None)]
+    assert (thread_uploads_dir / "report.hwp").read_bytes() == b"hangul"
+    assert sorted(path.name for path in thread_uploads_dir.iterdir()) == ["notes.txt", "report.hwp"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("staged_with_converter", [True, False])
+async def test_queued_upload_survives_a_converter_installed_or_removed_before_publish(tmp_path, monkeypatch, load_document_converter, staged_with_converter):
+    """A restart can change the convertible suffixes between staging and publishing."""
+    from deerflow.extensions import reset_loaded_extensions
+
+    paths = Paths(tmp_path)
+    monkeypatch.setattr("deerflow.config.paths._paths", paths)
+    monkeypatch.setattr(uploads, "get_sandbox_provider", lambda: _mounted_provider())
+    config = SimpleNamespace(uploads={"auto_convert_documents": True})
+    thread_id, user_id = "thread-queue", "user-queue"
+    attachments = [UploadFile(filename="report.hwp", file=BytesIO(b"hangul")), UploadFile(filename="notes.md", file=BytesIO(b"# Notes\n"))]
+
+    def install() -> None:
+        load_document_converter(lambda path: "# Converted\n")
+
+    install() if staged_with_converter else reset_loaded_extensions()
+    stage_id, files = await run_input_files.stage_input_files(thread_id, user_id, attachments, config)
+    staging = paths.thread_dir(thread_id, user_id=user_id) / ".queued-uploads" / stage_id
+    assert sorted(entry.name for entry in staging.iterdir()) == (["0.hwp", "1"] if staged_with_converter else ["0", "1"])
+
+    reset_loaded_extensions() if staged_with_converter else install()
+    metadata = await run_input_files.publish_input_files(thread_id, user_id, stage_id, files, request=MagicMock(), config=config)
+
+    destination = paths.sandbox_uploads_dir(thread_id, user_id=user_id)
+    assert [item["filename"] for item in metadata] == ["report.hwp", "notes.md"]
+    assert (destination / "report.hwp").read_bytes() == b"hangul"
+    assert (destination / "notes.md").read_bytes() == b"# Notes\n"
+    # Published as stored: the batch is not converted under a name it was not staged with.
+    assert resolve_companion(destination / "report.hwp") is None
+
+
+def test_staged_original_is_never_looked_up_under_its_companion_name(tmp_path):
+    (tmp_path / "0.md").write_text("# companion of another batch layout", encoding="utf-8")
+    assert run_input_files._existing_staged_file(tmp_path, 0, "notes.md") == tmp_path / "0"
+    (tmp_path / "1.txt").write_text("staged while .txt had a converter", encoding="utf-8")
+    assert run_input_files._existing_staged_file(tmp_path, 1, "notes.txt") == tmp_path / "1.txt"
+
+
+@pytest.mark.asyncio
+async def test_queued_upload_is_converted_by_an_extension_converter(tmp_path, monkeypatch, load_document_converter):
+    paths = Paths(tmp_path)
+    monkeypatch.setattr("deerflow.config.paths._paths", paths)
+    monkeypatch.setattr(uploads, "get_sandbox_provider", lambda: _mounted_provider())
+    load_document_converter(lambda path: f"# {path.suffix}: {path.read_bytes().decode()}\n")
+    config = SimpleNamespace(uploads={"auto_convert_documents": True})
+    thread_id, user_id = "thread-queue", "user-queue"
+    stage_id, files = await run_input_files.stage_input_files(thread_id, user_id, [UploadFile(filename="report.hwp", file=BytesIO(b"hangul"))], config)
+    metadata = await run_input_files.publish_input_files(thread_id, user_id, stage_id, files, request=MagicMock(), config=config)
+    destination = paths.sandbox_uploads_dir(thread_id, user_id=user_id)
+    companion = resolve_companion(destination / metadata[0]["filename"])
+    assert companion is not None
+    assert companion.read_text(encoding="utf-8") == "# .hwp: hangul\n"
+
+
 def test_upload_files_user_markdown_after_convertible_is_renamed_not_overwritten(tmp_path):
     """If convert claims stem.md first, a later same-request .md is renamed."""
     thread_uploads_dir = tmp_path / "uploads"
@@ -2355,3 +2618,29 @@ def test_upload_files_failed_conversion_does_not_push_the_next_companion_to_suff
     assert result.files[1].markdown_file == "notes.md"
     assert (thread_uploads_dir / "notes.md").read_text(encoding="utf-8") == "FROM:notes.pdf"
     assert not (thread_uploads_dir / "notes_1.md").exists()
+
+
+def test_upload_legacy_doc_stays_raw_even_when_conversion_is_enabled(tmp_path):
+    thread_uploads_dir = tmp_path / "uploads"
+    thread_uploads_dir.mkdir(parents=True)
+
+    provider = MagicMock()
+    provider.uses_thread_data_mounts = True
+    provider.acquire.return_value = "local"
+    provider.get.return_value = MagicMock()
+
+    with (
+        patch.object(uploads, "get_uploads_dir", return_value=thread_uploads_dir),
+        patch.object(uploads, "ensure_uploads_dir", return_value=thread_uploads_dir),
+        patch.object(uploads, "get_sandbox_provider", return_value=provider),
+        patch.object(uploads, "_auto_convert_documents_enabled", return_value=True),
+        patch.object(uploads, "convert_file_to_markdown", AsyncMock()) as convert_mock,
+    ):
+        file = UploadFile(filename="legacy.doc", file=BytesIO(b"legacy-word-bytes"))
+        result = asyncio.run(call_unwrapped(uploads.upload_files, "thread-local", request=MagicMock(), files=[file], config=SimpleNamespace()))
+
+    assert result.success is True
+    assert result.files[0].markdown_file is None
+    convert_mock.assert_not_called()
+    assert (thread_uploads_dir / "legacy.doc").read_bytes() == b"legacy-word-bytes"
+    assert not (thread_uploads_dir / "legacy.md").exists()

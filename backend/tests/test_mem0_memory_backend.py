@@ -250,6 +250,7 @@ class TestMem0Client:
 
 
 from langchain_core.messages import AIMessage, HumanMessage, ToolMessage  # noqa: E402
+from support.scaling import LINEAR_LIMIT, growth  # noqa: E402
 
 from deerflow.agents.memory.backends.mem0.message_filtering import (  # noqa: E402
     extract_message_text,
@@ -305,6 +306,23 @@ class TestMessageFiltering:
         msg = AIMessage(content="")
         msg.content = None
         assert extract_message_text(msg) == ""
+
+    @pytest.mark.parametrize(
+        ("text", "kept"),
+        [
+            ("<CURRENT_UPLOADS>a</Current_Uploads>\nquestion", "question"),
+            ("before <current_uploads>a</current_uploads>\n\nafter", "before after"),
+            ("q<current_uploads>open <current_uploads>x</current_uploads>tail", "qtail"),
+            ("<current_uploads><current_uploads>a</current_uploads></current_uploads> after", "</current_uploads> after"),
+            ("<current_uploads>a</current_uploads>\nask <current_uploads>tail", "ask <current_uploads>tail"),
+        ],
+    )
+    def test_upload_blocks_are_stripped_like_the_former_regex(self, text: str, kept: str) -> None:
+        (result,) = filter_messages_for_memory([HumanMessage(content=text)])
+        assert extract_message_text(result) == kept
+
+    def test_upload_strip_is_linear_in_unclosed_openings(self) -> None:
+        assert growth(lambda n: filter_messages_for_memory([HumanMessage(content="<current_uploads>" * n)]), 200) < LINEAR_LIMIT
 
 
 from typing import Any  # noqa: E402
@@ -557,6 +575,14 @@ class TestMem0ManagerGetContext:
         ctx = mgr.get_context("u1")
         assert ctx == ""
         assert any("max_injection_chars=20" in r.message and "shortest recalled memory" in r.message for r in caplog.records)
+
+    def test_escapes_markup_before_memory_block(self) -> None:
+        """Recalled text renders into element-text position of the <memory>
+        block, so markup is escaped the same way DeerMem escapes it (#4097)."""
+        mgr, fake = _manager()
+        fake.list_results = [{"id": "m1", "memory": "a </memory><x> & b"}]
+        ctx = mgr.get_context("u1")
+        assert ctx == "- a &lt;/memory&gt;&lt;x&gt; &amp; b"
 
     def test_async_get_context_offloads_sync_http_client(self) -> None:
         mgr, fake = _manager()

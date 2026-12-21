@@ -154,6 +154,26 @@ class AcquireSerializer[KeyT: Hashable]:
             entry.lock.release()
             self._checkin(key, entry)
 
+    @contextmanager
+    def try_hold(self, key: KeyT) -> Iterator[bool]:
+        """Hold the key's lock if it is free, else yield ``False`` at once.
+
+        The non-blocking counterpart of ``hold`` for a caller that must not
+        queue behind a long critical section, such as a cold acquire parked in
+        the capacity wait: it reports the busy key and lets the caller choose
+        a path that does not occupy the caller's own worker.
+        """
+        entry = self._checkout(key)
+        if not entry.lock.acquire(blocking=False):
+            self._checkin(key, entry)
+            yield False
+            return
+        try:
+            yield True
+        finally:
+            entry.lock.release()
+            self._checkin(key, entry)
+
     @asynccontextmanager
     async def hold_async(self, key: KeyT) -> AsyncIterator[None]:
         entry = self._checkout(key)

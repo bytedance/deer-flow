@@ -80,7 +80,12 @@ def client(mock_app_config, tmp_path):
 
 
 @pytest.fixture
-def allow_skill_security_scan():
+def allow_skill_security_scan(tmp_path, monkeypatch):
+    # Successful installs publish a reset beside the extensions config.
+    extensions = tmp_path / "extensions_config.json"
+    extensions.write_text("{}", encoding="utf-8")
+    monkeypatch.setenv("DEER_FLOW_EXTENSIONS_CONFIG_PATH", str(extensions))
+
     async def _scan(*args, **kwargs):
         from deerflow.skills.security_scanner import ScanResult
 
@@ -1423,33 +1428,6 @@ class TestChat:
 
 
 # ---------------------------------------------------------------------------
-# _extract_text
-# ---------------------------------------------------------------------------
-
-
-class TestExtractText:
-    def test_string(self):
-        assert DeerFlowClient._extract_text("hello") == "hello"
-
-    def test_list_text_blocks(self):
-        content = [
-            {"type": "text", "text": "first"},
-            {"type": "thinking", "thinking": "skip"},
-            {"type": "text", "text": "second"},
-        ]
-        assert DeerFlowClient._extract_text(content) == "first\nsecond"
-
-    def test_list_plain_strings(self):
-        assert DeerFlowClient._extract_text(["a", "b"]) == "a\nb"
-
-    def test_empty_list(self):
-        assert DeerFlowClient._extract_text([]) == ""
-
-    def test_other_type(self):
-        assert DeerFlowClient._extract_text(42) == "42"
-
-
-# ---------------------------------------------------------------------------
 # _ensure_agent
 # ---------------------------------------------------------------------------
 
@@ -1475,8 +1453,6 @@ class TestClientMcpSelection:
             patch("deerflow.client.apply_prompt_template", return_value="prompt"),
             patch("deerflow.client.get_enabled_skills_for_config", return_value=[]),
             patch("deerflow.client.load_agent_config") as load_config,
-            patch("deerflow.tools.tools.get_app_config", return_value=app_config),
-            patch("deerflow.config.acp_config.get_acp_agents", return_value={}),
             patch.object(ExtensionsConfig, "from_file", return_value=extensions),
             patch("deerflow.mcp.cache.get_cached_mcp_tools", return_value=cached_tools),
             patch("deerflow.runtime.checkpointer.get_checkpointer", return_value=None),
@@ -1836,12 +1812,13 @@ class TestEnsureAgent:
             patch("deerflow.client.build_middlewares", return_value=[]),
             patch("deerflow.client.apply_prompt_template", return_value="prompt") as mock_apply_prompt,
             patch("deerflow.client.get_enabled_skills_for_config", return_value=[]),
-            patch.object(client, "_get_tools", return_value=tools),
+            patch.object(client, "_get_tools", return_value=tools) as mock_get_tools,
             patch("deerflow.runtime.checkpointer.get_checkpointer", return_value=None),
         ):
             client._ensure_agent(config, context={"user_id": "owner-1"})
 
         assert mock_apply_prompt.call_args.kwargs["bash_available"] is expected
+        assert mock_get_tools.call_args.kwargs["mcp_user_id"] == "owner-1"
 
     def test_reuses_named_agent_config_on_cached_agent_fast_path(self, client):
         client._agent_name = "stateful-agent"
@@ -2225,6 +2202,7 @@ class TestEnsureAgent:
             "full",
             10,
             get_effective_user_id(),
+            None,
             None,
         )
 
@@ -2702,6 +2680,33 @@ class TestThreadQueries:
         assert checkpoints[2]["pending_writes"][0]["task_id"] == "task_1"
         assert checkpoints[2]["pending_writes"][0]["channel"] == "messages"
 
+    def test_get_thread_orders_goal_changes_with_the_same_timestamp(self, saver, tmp_path, monkeypatch):
+        from _replay_fixture import prepare_hermetic_extras
+
+        from deerflow.config import app_config
+
+        monkeypatch.setattr("deerflow.config.paths._paths", Paths(tmp_path))
+        monkeypatch.setenv("DEER_FLOW_EXTENSIONS_CONFIG_PATH", str(prepare_hermetic_extras(tmp_path)))
+        config = app_config.AppConfig(
+            models=[{"name": "fake", "model": "fake", "use": "langchain_core.language_models.fake_chat_models:FakeListChatModel", "responses": ["unused"]}],
+            sandbox={"use": "deerflow.sandbox.local:LocalSandboxProvider"},
+            skills={"path": str(tmp_path / "skills")},
+        )
+        monkeypatch.setattr(app_config, "_app_config", config)
+        monkeypatch.setattr(app_config, "_app_config_is_custom", True)
+        client = DeerFlowClient(checkpointer=saver)
+
+        client.set_goal("t1", "outline")
+        client.clear_goal("t1")
+        client.set_goal("t1", "review")
+
+        checkpoints = client.get_thread("t1")["checkpoints"]
+        assert len({cp["ts"] for cp in checkpoints}) == 1
+        objectives = [(cp["values"].get("goal") or {}).get("objective") for cp in checkpoints]
+        assert objectives == [None, "outline", None, "review"]
+        assert [cp["parent_checkpoint_id"] for cp in checkpoints[1:]] == [cp["checkpoint_id"] for cp in checkpoints[:-1]]
+        assert checkpoints[-1]["checkpoint_id"] == client.list_threads()["thread_list"][0]["latest_checkpoint_id"]
+
     def test_get_thread_uses_materialized_snapshot_values(self, client):
         mock_checkpointer = MagicMock()
         raw_checkpoint = self._make_mock_checkpoint_tuple(
@@ -3140,34 +3145,77 @@ class TestSkillsManagement:
             with pytest.raises(ValueError, match="not found"):
                 client.update_skill("nonexistent", enabled=True)
 
-    def test_install_skill(self, client, allow_skill_security_scan):
-        with tempfile.TemporaryDirectory() as tmp:
-            tmp_path = Path(tmp)
+    @pytest.mark.parametrize("deferred", [False, True])
+    def test_install_skill(self, tmp_path, monkeypatch, deferred):
+        """The next turn on the same thread discovers a newly installed skill."""
+        import httpx
+        from langgraph.checkpoint.memory import InMemorySaver
 
-            # Create a valid .skill archive
-            skill_dir = tmp_path / "my-skill"
-            skill_dir.mkdir()
-            (skill_dir / "SKILL.md").write_text("---\nname: my-skill\ndescription: A skill\n---\nContent")
+        from deerflow.config.app_config import AppConfig
+        from deerflow.runtime.user_context import get_effective_user_id
 
-            archive_path = tmp_path / "my-skill.skill"
-            with zipfile.ZipFile(archive_path, "w") as zf:
-                zf.write(skill_dir / "SKILL.md", "my-skill/SKILL.md")
+        paths = Paths(tmp_path)
+        monkeypatch.setattr("deerflow.config.paths._paths", paths)
+        extensions = tmp_path / "extensions_config.json"
+        extensions.write_text("{}", encoding="utf-8", newline="\n")
+        monkeypatch.setenv("DEER_FLOW_EXTENSIONS_CONFIG_PATH", str(extensions))
+        archive_path = tmp_path / "fresh-skill.skill"
+        with zipfile.ZipFile(archive_path, "w") as zf:
+            zf.writestr("fresh-skill/SKILL.md", "---\nname: fresh-skill\ndescription: Inspect fresh produce\n---\nContent")
 
-            skills_root = tmp_path / "skills"
-            (skills_root / "custom").mkdir(parents=True)
+        requests = []
 
-            from deerflow.skills.storage.local_skill_storage import LocalSkillStorage
+        def offers_describe_skill(payload):
+            return any(tool["function"]["name"] == "describe_skill" for tool in payload.get("tools", []))
 
-            local_storage = LocalSkillStorage(host_path=str(skills_root))
-            with (
-                patch("deerflow.skills.storage._default_skill_storage", local_storage),
-                patch("deerflow.client.get_or_new_user_skill_storage", lambda user_id, **kwargs: local_storage),
-            ):
-                result = client.install_skill(archive_path)
+        def respond(request):
+            payload = json.loads(request.content)
+            requests.append(payload)
+            delta = {"content": "Ready" if len(requests) == 1 else "Done"}
+            if len(requests) == 2 and offers_describe_skill(payload):
+                function = {"name": "describe_skill", "arguments": json.dumps({"name": "select:fresh-skill"})}
+                delta = {"tool_calls": [{"index": 0, "id": "call-skill", "type": "function", "function": function}]}
+            choice = {"index": 0, "delta": delta, "finish_reason": "tool_calls" if "tool_calls" in delta else "stop"}
+            chunk = {"id": f"chatcmpl-{len(requests)}", "choices": [choice]}
+            return httpx.Response(200, headers={"content-type": "text/event-stream"}, text=f"data: {json.dumps(chunk)}\n\ndata: [DONE]\n\n")
 
+        with httpx.Client(transport=httpx.MockTransport(respond)) as transport:
+            config = AppConfig(
+                models=[
+                    {"name": "offline", "use": "langchain_openai:ChatOpenAI", "model": "offline", "api_key": "test", "http_client": transport, "use_responses_api": False},
+                    {"name": "scanner", "use": "langchain_core.language_models.fake_chat_models:FakeListChatModel", "model": "scanner", "responses": ['{"decision":"allow","reason":"ok"}']},
+                ],
+                sandbox={"use": "deerflow.sandbox.local:LocalSandboxProvider"},
+                skills={"path": str(tmp_path / "skills"), "deferred_discovery": deferred},
+                skill_evolution={"moderation_model_name": "scanner"},
+                memory={"enabled": False},
+                title={"enabled": False},
+            )
+            monkeypatch.setattr("deerflow.config.app_config._app_config", config)
+            monkeypatch.setattr("deerflow.config.app_config._app_config_is_custom", True)
+            client = DeerFlowClient(checkpointer=InMemorySaver(), thinking_enabled=False)
+            assert client.chat("Hello", thread_id="t1") == "Ready"
+            assert "fresh-skill" not in requests[0]["messages"][0]["content"]
+            assert not offers_describe_skill(requests[0])
+
+            result = client.install_skill(archive_path)
             assert result["success"] is True
-            assert result["skill_name"] == "my-skill"
-            assert (skills_root / "custom" / "my-skill").exists()
+            assert result["skill_name"] == "fresh-skill"
+            assert (paths.user_custom_skills_dir(get_effective_user_id()) / "fresh-skill" / "SKILL.md").is_file()
+            assert client.chat("What skills are available?", thread_id="t1") == "Done"
+
+        messages = requests[1]["messages"]
+        assert any(m["role"] == "assistant" and m["content"] == "Ready" for m in messages)
+        assert messages[0]["role"] == "system"
+        prompt = messages[0]["content"]
+        assert "fresh-skill" in prompt
+        assert offers_describe_skill(requests[1]) is deferred
+        if deferred:
+            assert "Inspect fresh produce" not in prompt
+            assert len(requests) == 3
+            assert any(m["role"] == "tool" and m["tool_call_id"] == "call-skill" and "Inspect fresh produce" in m["content"] for m in requests[2]["messages"])
+        else:
+            assert "Inspect fresh produce" in prompt
 
     def test_install_skill_not_found(self, client):
         with pytest.raises(FileNotFoundError):
@@ -3578,6 +3626,58 @@ class TestUploads:
             assert created_executors[0].shutdown_calls == [True]
             assert result["files"][0]["markdown_file"] == "first.md"
             assert result["files"][1]["markdown_file"] == "second.md"
+
+    def test_upload_files_converts_a_suffix_registered_by_an_extension(self, client, tmp_path, load_document_converter):
+        """The embedded client converts each file in an event loop of its own."""
+        uploads_dir = tmp_path / "uploads"
+        uploads_dir.mkdir()
+        sources = []
+        for name in ("first.hwp", "second.hwp", "plain.odt"):
+            source = tmp_path / name
+            source.write_bytes(name.encode())
+            sources.append(source)
+        load_document_converter(lambda path: f"# {path.read_bytes().decode()}")
+        client._app_config.uploads = {"auto_convert_documents": True}
+
+        with patch("deerflow.client.get_uploads_dir", return_value=uploads_dir), patch("deerflow.client.ensure_uploads_dir", return_value=uploads_dir):
+            result = client.upload_files("thread-extension", sources)
+
+        assert result["success"] is True
+        assert [file.get("markdown_file") for file in result["files"]] == ["first.md", "second.md", None]
+        assert (uploads_dir / "first.md").read_text(encoding="utf-8") == "# first.hwp"
+        assert (uploads_dir / "second.md").read_text(encoding="utf-8") == "# second.hwp"
+
+    @pytest.mark.parametrize("uploads", [{"auto_convert_documents": False}, {}, None])
+    def test_upload_files_leaves_an_extension_suffix_alone_unless_conversion_is_on(self, client, tmp_path, load_document_converter, uploads):
+        """A third-party parser needs the operator's opt-in; DeerFlow's own formats convert as before."""
+        uploads_dir = tmp_path / "uploads"
+        uploads_dir.mkdir()
+        hwp = tmp_path / "report.hwp"
+        hwp.write_bytes(b"hwp bytes")
+        docx = tmp_path / "notes.docx"
+        docx.write_bytes(b"docx bytes")
+        called = []
+        load_document_converter(lambda path: called.append(path) or "# From the extension")
+        client._app_config.uploads = uploads
+
+        async def built_in(path, output_path=None):
+            assert path.suffix == ".docx"
+            output_path.write_text("# From DeerFlow", encoding="utf-8")
+            return output_path
+
+        with (
+            patch("deerflow.client.get_uploads_dir", return_value=uploads_dir),
+            patch("deerflow.client.ensure_uploads_dir", return_value=uploads_dir),
+            patch("deerflow.utils.file_conversion.convert_file_to_markdown", side_effect=built_in) as convert,
+        ):
+            result = client.upload_files("thread-extension-off", [hwp, docx])
+
+        assert result["success"] is True
+        assert [(file["filename"], file.get("markdown_file")) for file in result["files"]] == [("report.hwp", None), ("notes.docx", "notes.md")]
+        assert called == []
+        assert convert.call_count == 1
+        assert (uploads_dir / "report.hwp").read_bytes() == b"hwp bytes"
+        assert sorted(path.name for path in uploads_dir.iterdir()) == ["notes.docx", "notes.md", "report.hwp"]
 
     def test_upload_files_converted_markdown_uses_unique_names_on_stem_collision(self, client):
         """Companion .md from convert must not clobber another same-stem companion."""
@@ -4260,6 +4360,75 @@ class TestScenarioAgentRecreation:
             client._ensure_agent(config)
 
         assert len(agents_created) == 1
+
+    def test_user_stdio_catalog_change_rebuilds_agent(self, client):
+        """A user's changed stdio credential must refresh the cached tool catalog."""
+        agents_created = []
+
+        def fake_create_agent(**kwargs):
+            agent = MagicMock()
+            agents_created.append(agent)
+            return agent
+
+        config = client._get_runnable_config("t1", model_name="gpt-4")
+
+        with (
+            patch("deerflow.client.create_chat_model"),
+            patch("deerflow.client.create_agent", side_effect=fake_create_agent),
+            patch("deerflow.client.build_middlewares", return_value=[]),
+            patch("deerflow.client.apply_prompt_template", return_value="prompt"),
+            patch("deerflow.client.get_enabled_skills_for_config", return_value=[]),
+            patch.object(client, "_get_tools", return_value=[]),
+            patch("deerflow.runtime.checkpointer.get_checkpointer", return_value=MagicMock()),
+            patch(
+                "deerflow.mcp.user_scoped_auth.user_scoped_stdio_catalog_revision",
+                side_effect=["catalog-a", "catalog-b"],
+            ),
+        ):
+            client._ensure_agent(config, context={"user_id": "alice"})
+            first_agent = client._agent_cache.graph
+            client._ensure_agent(config, context={"user_id": "alice"})
+            second_agent = client._agent_cache.graph
+
+        assert len(agents_created) == 2
+        assert first_agent is not second_agent
+
+    def test_incomplete_user_stdio_discovery_is_retried(self, client):
+        """A partial MCP catalog must not be cached across embedded runs."""
+        agents_created = []
+        discovery_attempts = []
+
+        def fake_create_agent(**kwargs):
+            agent = MagicMock()
+            agents_created.append(agent)
+            return agent
+
+        def fake_get_tools(**kwargs):
+            status = kwargs["mcp_discovery_status"]
+            discovery_attempts.append(status)
+            status["complete"] = len(discovery_attempts) > 1
+            return []
+
+        config = client._get_runnable_config("t1", model_name="gpt-4")
+
+        with (
+            patch("deerflow.client.create_chat_model"),
+            patch("deerflow.client.create_agent", side_effect=fake_create_agent),
+            patch("deerflow.client.build_middlewares", return_value=[]),
+            patch("deerflow.client.apply_prompt_template", return_value="prompt"),
+            patch("deerflow.client.get_enabled_skills_for_config", return_value=[]),
+            patch.object(client, "_get_tools", side_effect=fake_get_tools),
+            patch("deerflow.runtime.checkpointer.get_checkpointer", return_value=MagicMock()),
+            patch("deerflow.mcp.user_scoped_auth.user_scoped_stdio_catalog_revision", return_value="catalog-a"),
+        ):
+            client._ensure_agent(config, context={"user_id": "alice"})
+            assert client._agent_cache is None
+
+            client._ensure_agent(config, context={"user_id": "alice"})
+
+        assert len(discovery_attempts) == 2
+        assert len(agents_created) == 2
+        assert client._agent_cache is not None
 
     def test_reset_agent_forces_rebuild(self, client):
         """reset_agent() clears cache, next call rebuilds."""
@@ -5598,8 +5767,8 @@ class TestUploadDuplicateFilenames:
     includes original_filename so the agent / caller can see what happened.
     """
 
-    @pytest.mark.parametrize("companion", [False, True])
-    def test_rejects_substituted_upload_copy(self, client, tmp_path, monkeypatch, companion):
+    @pytest.mark.parametrize("companion,existing", [(False, False), (False, True), (True, False)])
+    def test_rejects_substituted_upload_copy(self, client, tmp_path, monkeypatch, companion, existing):
         from support.symlinks import symlink_or_skip
 
         from deerflow.uploads import manager
@@ -5608,6 +5777,8 @@ class TestUploadDuplicateFilenames:
         uploads.mkdir()
         source = tmp_path / ("notes.pdf" if companion else "notes.txt")
         source.write_bytes(b"original upload")
+        if existing:
+            (uploads / source.name).write_bytes(b"previous upload")
         outside = tmp_path / "outside.txt"
         outside.write_bytes(b"private test fixture")
         real_copy = manager.shutil.copyfileobj
@@ -5656,7 +5827,10 @@ class TestUploadDuplicateFilenames:
             assert result["success"] is False
             assert result["files"] == []
             assert result["skipped_files"] == ["notes.txt"]
-            assert not os.path.lexists(uploads / "notes.txt")
+            if existing:
+                assert (uploads / source.name).read_bytes() == b"previous upload"
+            else:
+                assert not os.path.lexists(uploads / "notes.txt")
 
     @pytest.mark.parametrize("count", [2, 3])
     @pytest.mark.parametrize("suffix", [".txt", ".pdf"])
@@ -5758,7 +5932,10 @@ class TestUploadDuplicateFilenames:
             assert companion.read_bytes() == source.read_bytes()
         assert len(list(uploads_dir.iterdir())) == 4
 
-    def test_sequential_upload_preserves_existing_file_and_reports_claimed_name(self, client, tmp_path):
+    @pytest.mark.parametrize("occupied", [None, "directory", "symlink"])
+    def test_sequential_upload_preserves_existing_file_and_reports_claimed_name(self, client, tmp_path, occupied):
+        from support.symlinks import symlink_or_skip
+
         uploads_dir = tmp_path / "uploads"
         uploads_dir.mkdir()
         first = tmp_path / "first" / "data.txt"
@@ -5770,16 +5947,40 @@ class TestUploadDuplicateFilenames:
 
         with patch("deerflow.client.ensure_uploads_dir", return_value=uploads_dir):
             client.upload_files("t-dup", [first])
+            suffix = uploads_dir / "data_1.txt"
+            if occupied == "directory":
+                suffix.mkdir()
+            elif occupied == "symlink":
+                symlink_or_skip(suffix, uploads_dir / "data.txt")
             result = client.upload_files("t-dup", [second])
 
+        assert result["success"]
+        expected = "data_2.txt" if occupied else "data_1.txt"
         info = result["files"][0]
-        assert info["filename"] == "data_1.txt"
+        assert info["filename"] == expected
         assert info["original_filename"] == "data.txt"
-        assert info["virtual_path"] == "/mnt/user-data/uploads/data_1.txt"
-        assert info["artifact_url"].endswith("/uploads/data_1.txt")
+        assert info["virtual_path"] == f"/mnt/user-data/uploads/{expected}"
+        assert info["artifact_url"].endswith(f"/uploads/{expected}")
         assert (uploads_dir / "data.txt").read_bytes() == b"first"
-        assert (uploads_dir / "data_1.txt").read_bytes() == b"second"
-        assert len(list(uploads_dir.iterdir())) == 2
+        assert (uploads_dir / expected).read_bytes() == b"second"
+        assert len(list(uploads_dir.iterdir())) == (3 if occupied else 2)
+
+    def test_batch_avoids_case_variants_of_previous_uploads(self, client, tmp_path):
+        uploads = tmp_path / "uploads"
+        uploads.mkdir()
+        (uploads / "Report.txt").write_bytes(b"first")
+        second = tmp_path / "report.txt"
+        third = tmp_path / "other" / "REPORT.txt"
+        third.parent.mkdir()
+        second.write_bytes(b"second")
+        third.write_bytes(b"third")
+
+        with patch("deerflow.client.ensure_uploads_dir", return_value=uploads):
+            result = client.upload_files("t-dup", [second, third])
+
+        assert [f["filename"] for f in result["files"]] == ["report_1.txt", "REPORT_2.txt"]
+        assert [f["original_filename"] for f in result["files"]] == ["report.txt", "REPORT.txt"]
+        assert {p.name: p.read_bytes() for p in uploads.iterdir()} == {"Report.txt": b"first", "report_1.txt": b"second", "REPORT_2.txt": b"third"}
 
     def test_duplicate_filenames_auto_renamed(self, client):
         """Two files with same basename → second gets _1 suffix."""

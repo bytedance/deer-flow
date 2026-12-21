@@ -107,6 +107,12 @@ and subagent tool restrictions on the final instances before creating the graph.
 
 Web chats accept direct model choices such as “ask MODEL to handle this”, “use MODEL for this turn”, and “from now on use MODEL”; Chinese equivalents are supported too. A child choice leaves the main model unchanged, a one-turn choice leaves defaults unchanged, and a conversation choice uses the existing browser-local thread override without changing account preferences. Choices resolve against available configurations and optional `models[].aliases`; ambiguous names or scopes show a selection card before execution, while delegation still requires enabled subagents (Ultra mode).
 
+If you use Steer while sub-agents are running, the original task cards keep showing progress while the run is active, including after reconnecting. The cards stay above your Steer message, even when tasks finish out of order. If a result cannot yet be matched to a task, its title stays visible. **Loading...** appears beside the title only while the chat fetches earlier messages. The cards keep the final status and any reported token usage when you reopen the chat.
+
+When a task starts after approval, its card stays at the original request. The status and expanded steps follow the run that executes the task. If the same message also calls another tool, loading older history keeps that tool’s output with its call.
+
+Each dispatch keeps its own card even when the model reuses a tool call ID. When multiple dispatches in the loaded chat share that ID, the cards omit live updates that cannot be attributed to one dispatch. Expanding a card can still recover steps from a distinct run. If you expand the card while the task is running, it refreshes those steps when the task ends or when you next expand it. If the ID repeats within the same run, the cards omit the shared step history.
+
 When a sub-agent ends with `return_direct=True` tools, including tools contributed by extension middleware, their outputs are returned in tool-call order. A failed tool marks the task as failed while preserving the batch outputs.
 
 After its stream closes, a cancelled sub-agent keeps its execution slot until
@@ -140,7 +146,8 @@ require a retained matching result, including calls alongside the current task.
 Valid hidden user clarification responses remain part of the conversation. The child
 keeps its own role, model, tools, and skill restrictions. Parent tool records
 cannot satisfy child execution checks. Parent and child histories evolve
-independently afterward; shared sandbox/filesystem behavior is unchanged.
+independently afterward. The same skill-file isolation and workspace-sharing
+rules apply in both modes.
 Snapshot mode does not restore already-compacted messages or promise prompt
 cache reuse. Durable `batch_task` items still require self-contained prompts.
 
@@ -178,6 +185,24 @@ a different known model clears defaults that the new model cannot support.
 Saving a model switch waits until the selected model is available; unrelated
 edits remain saveable without the catalog. Incompatible saved reasoning values
 are shown explicitly so they can be replaced with Inherit or a supported value.
+
+Regular and custom Agent chats first use the model you chose for the
+conversation if it is still available. Next they try your saved account model
+(or your saved browser choice when authentication is disabled). If neither
+is available, a regular chat uses the first available model. A custom Agent
+chat waits for the Agent's configuration and uses its model if available,
+then falls back to the first available model. Automatic choices do not change
+your saved preference or carry over when you switch chats.
+
+In a custom Agent chat, the composer waits for the model catalog before
+starting a run. If the catalog is empty or fails to load, the composer keeps
+your draft and waits for a model before sending a message or starting a new
+goal. In an existing chat you can still use `/goal`, `/goal clear` and
+`/context compact` without attachments.
+
+If a model requires or does not support thinking, the composer adapts the
+mode for that model. Returning to a compatible model restores your preferred
+mode, including when you switch chats from the sidebar.
 
 In web chats, an Agent's thinking and effort settings take precedence over the
 mode preset. A dispatch-only Agent can turn thinking off and still delegate in
@@ -217,7 +242,65 @@ per-run delegation cap. A `task` call that needs approval keeps its ledger entry
 across the pause: the approved call records its result there, and a rejected or
 denied call is recorded as cancelled.
 
-The lead agent can spawn sub-agents on the fly — each with its own scoped context, tools, and termination conditions — when delegation has clear net benefit from real parallel latency, specialist capability, or context isolation. It keeps interdependent scopes and overlapping side effects out of parallel dispatch; a bounded sequential chain can still run in one sub-agent when specialist or context-isolation benefit clearly wins. The lead uses the fewest useful sub-agents and re-evaluates later batches instead of fanning out solely because a task is large or multi-step. Sub-agents report back structured results, and the lead agent verifies and synthesizes them into a coherent output. Deterministic tool receipts cover both direct tool messages and state-updating `Command` results such as delegated `task` responses; when the receipt ledger reaches its context budget, it retains the newest actions and their original receipt IDs. Operators can disable this provenance layer with `verification.receipts_enabled: false`. Their configured skills are resolved from the same user-scoped catalog as the lead agent, so user-owned custom skills remain available without exposing another user's version. Their internal AI and tool messages stay scoped to the delegated graph instead of entering the parent chat stream. Reloaded thread history enforces the same boundary: callback-captured sub-agent AI responses remain available in run-event diagnostics but are excluded from the parent transcript, while the parent `task` result remains attached to its subtask card. Long-running sub-agents compact older history when summarization is enabled and re-inject the summary as guarded, hidden durable context before continuing, so recent assistant/tool activity remains grounded in the task. Their system instructions, including the role and report contract, survive compaction; if only those instructions and the current request would be summarized, compaction is skipped. Provider/model request failures are reported as failed sub-agent tasks rather than successful results, so the lead agent and Web UI can react to them correctly. Concurrent parent runs also receive independent server-side sub-agent execution IDs, so a provider that reuses a tool-call ID cannot make one run poll, cancel, or clean up another run's background task. Collapsed sub-agent cards show the effective model and, when the provider returns usage metadata, a cumulative token total that updates after each completed sub-agent LLM call and persists after a reload. When token usage tracking is enabled, completed sub-agent usage is attributed back to the dispatching step from that run's terminal tool-message metadata rather than a process-global provider-ID cache.
+The lead agent can spawn sub-agents on the fly — each with its own scoped context, tools, and termination conditions — when delegation has clear net benefit from real parallel latency, specialist capability, or context isolation. It keeps interdependent scopes and overlapping side effects out of parallel dispatch; a bounded sequential chain can still run in one sub-agent when specialist or context-isolation benefit clearly wins. The lead uses the fewest useful sub-agents and re-evaluates later batches instead of fanning out solely because a task is large or multi-step. Sub-agents report back structured results, and the lead agent verifies and synthesizes them into a coherent output. Deterministic tool receipts cover both direct tool messages and state-updating `Command` results such as delegated `task` responses; when the receipt ledger reaches its context budget, it retains the newest actions and their original receipt IDs. Operators can disable this provenance layer with `verification.receipts_enabled: false`. Their configured skills are resolved from the same user-scoped catalog as the lead agent, so user-owned custom skills remain available without exposing another user's version. An unset sub-agent `skills` list inherits the lead agent's `available_skills`, an empty list (`[]`) disables skills for that sub-agent, and an explicit non-empty list applies independently of the lead agent's skill list while still enforcing the caller's skill authorization. Their allowed skill files are available to their tools, including shell commands where enabled.
+
+A `task` sub-agent can reuse the lead's sandbox when their effective skill
+views match. A restricted sub-agent that needs its own skill view initializes
+it on its first sandbox tool call. This requires a provider that can isolate
+skill files and share the thread's workspace, uploads, and outputs across
+sandboxes. Local file-tool sandboxes and AIO with shared thread mounts support
+separate views. Copy-based providers such as OpenSandbox, Boxd, E2B, and veFaaS
+return a sandbox tool error when a separate view is required.
+
+On these copy-based providers, a live `task` can share the lead's sandbox when
+both agents use the default shared skill catalog and the lead has an explicit
+`skills` list that produces the same effective view as the restricted
+sub-agent. For example, if the child has `skills: ["data-analysis"]`, set the
+lead Agent's `skills` to `["data-analysis"]` too. The default unrestricted lead
+leaves its skill view unverified for reuse, even when the installed files happen
+to match.
+
+A `task` resumed from a checkpoint can share the lead's sandbox when the
+provider confirms that it still has the recorded skill projection revision.
+The task pins that revision through execution and sandbox cleanup. If the
+revision is missing or cannot be verified, the sub-agent needs a separate
+skill view.
+
+Durable `batch_task` items follow the same matching-view rule on OpenSandbox,
+although they run after the lead's run has ended. `batch_task` records the
+lead's view and the thread skill projection revision it was published as.
+Before an item starts, its worker checks that the thread still shows that
+revision with exactly the lead's recorded skills, all of which the item may
+use, that none of them was disabled or removed since, and that the sandbox holds a copy of that revision. If so, the
+worker pins the revision for the item's run and the item shares the lead's
+sandbox.
+
+While a pin is held, the thread's skill view does not change. A run of an
+Agent with the same `skills` list keeps using the pinned view: a skill
+installed, edited, or enabled meanwhile reaches the sandbox after the batch's
+items finish, although that run's prompt may already list the change. A run
+with a different `skills` list, or with none, fails with an error that names
+the batch; retry after its items finish, or cancel the batch. So does any run
+once one of the pinned skills was disabled or removed. A running item is
+cancelled when one of its skills is disabled or removed,
+or when its worker cannot renew the pin before it expires. An item keeps its pin
+until its run and the sandbox cleanup after it have ended, also when it was
+cancelled or timed out. A worker that dies leaves its pin to expire after two batch lease periods
+(`subagent_batches.lease_seconds`).
+
+When the recorded view is missing or no longer current, the item gets a
+separate skill view, which needs a provider with shared thread storage. On
+OpenSandbox, and on every other provider without shared thread storage, such
+as Boxd, E2B, or veFaaS, that item fails at its first sandbox tool call; only
+OpenSandbox pins views so far. Providers with shared thread storage give batch
+items their own view, as before.
+
+Embedded hosts that inject request-scoped `skill_storage` into
+`assemble_lead_agent()` need a provider with shared thread storage for restricted
+sub-agents, even with matching explicit lists. A provider with shared thread
+storage is also required for agents with different skill views.
+
+Their internal AI and tool messages stay scoped to the delegated graph instead of entering the parent chat stream. Reloaded thread history enforces the same boundary: callback-captured sub-agent AI responses remain available in run-event diagnostics but are excluded from the parent transcript, while the parent `task` result remains attached to its subtask card. Long-running sub-agents compact older history when summarization is enabled and re-inject the summary as guarded, hidden durable context before continuing, so recent assistant/tool activity remains grounded in the task. Their system instructions, including the role and report contract, survive compaction; if only those instructions and the current request would be summarized, compaction is skipped. Provider/model request failures are reported as failed sub-agent tasks rather than successful results, so the lead agent and Web UI can react to them correctly. Concurrent parent runs also receive independent server-side sub-agent execution IDs, so a provider that reuses a tool-call ID cannot make one run poll, cancel, or clean up another run's background task. Collapsed sub-agent cards show the effective model and, when the provider returns usage metadata, a cumulative token total that updates after each completed sub-agent LLM call and persists after a reload. When token usage tracking is enabled, completed sub-agent usage is attributed back to the dispatching step from that run's terminal tool-message metadata rather than a process-global provider-ID cache.
 
 When expanded sub-agent cards load persisted steps, delayed history responses
 fill missing timeline entries without replacing complete steps already received
@@ -226,7 +309,15 @@ from the live stream with truncated previews.
 Sub-agent cards keep unrecognized structured task statuses in progress. Accompanying
 result text does not turn an unknown status into success or failure.
 
-Cancelled or timed-out background sub-agent executions retain provider-reported token usage from completed model calls, including responses received before their next progress update. Final usage delivery to the parent run does not count earlier progress snapshots twice.
+With token tracking enabled, the parent run's `llm_call_count` includes each
+completed model call by a `task` sub-agent, even when the provider omits token
+usage. If usage is still missing when the task ends, the parent increments
+`missing_usage_calls` for that model and the run's cost stays unknown.
+An explicit zero counts as a call without marking usage as missing.
+
+The parent retains completed calls even if the sub-agent is cancelled or
+times out before its next progress update. The parent counts each call and
+its tokens once, even if the final report repeats a progress snapshot.
 
 For `tests_passed:go test ./...`, packages marked `[no test files]` or `[no tests to run]` do not veto a passing summary from another package. Runs with only zero-test package summaries remain `UNVERIFIED`; failures still take precedence. Under `-v`, a record whose per-case lines are all `--- SKIP` also remains `UNVERIFIED`: Go exits 0 and prints the same `ok` banner, so nothing ran to pass. Non-verbose output cannot separate an all-skipped package from a passing one and stays trusted as recorded. This checks recorded execution evidence, not claim correctness.
 
@@ -316,6 +407,31 @@ checked automatically. This criterion standardizes verdicts, path boundaries, an
 instead of requiring ad hoc bash/Python checks, and makes insufficient evidence explicit.
 Execution completion status and automatic retry policy are unchanged.
 
+For an object whose required fields are known, use
+`file:../outputs/grading.json json-keys:["summary","expectations"]` with either
+`task` or `batch_task`. Names are case-sensitive, literal top-level keys. Extra keys
+and values such as `null` are allowed. Missing keys and non-object roots return
+`does not hold`. The list must be a nonempty JSON array of unique, nonempty
+strings. An invalid list is `UNVERIFIED`. The same complete-read, authorization,
+and size limits apply. The verdict does not validate values or change execution status.
+
+Use `file:../outputs/report.md markdown-headings:["Executive Summary","Risks"]`
+with `task` or `batch_task` to require headings in a Markdown deliverable. Supply a
+nonempty JSON array of unique, nonempty strings. The check matches ATX headings
+with one to six `#` markers, up to three leading spaces, and a space or tab
+after the markers. It trims surrounding spaces, tabs, and optional closing
+markers. Matching is case-sensitive and includes literal inline
+Markdown. Headings can appear in any order and use levels one through six.
+The scan skips opening YAML frontmatter, fenced code blocks (including fences
+inside lists), and HTML blocks such as comments. Setext headings and section
+body text are outside the check's scope.
+
+The file must be valid UTF-8, may include a BOM, and must be read completely
+within 50,000 bytes. Missing files, invalid UTF-8, or missing headings return
+`does not hold`. Invalid lists, unauthorized paths, oversize files, and
+incomplete reads return `UNVERIFIED`. Reaching the Markdown parser's nesting
+limit also leaves headings `UNVERIFIED`. The verdict leaves the execution status intact.
+
 Content-less sub-agent final messages report `No response generated` instead of the literal text `None`. A content-less provider-error fallback reports its structured error detail when available.
 
 An ordinary `task` also receives a defensive snapshot of the dispatching run's current uploads. This lets eligible sub-agents use `list_uploaded_files` to find earlier-turn files without returning same-turn attachments as historical. Delayed or recovered `batch_task` workers leave this tool disabled because they have no valid turn-local upload boundary.
@@ -338,10 +454,32 @@ slot. For a user-requested summary or delivery after background work, the option
 keeps ownership when active. See [batch dependencies and follow-up](../../backend/docs/BATCH_CONTINUATION.md)
 for authorization, cancellation, recovery and result semantics.
 
-When a source run fails or hits a hard stop, the Gateway attempts each batch
-cancellation independently. A failed cancellation logs the batch and run IDs.
+After an ordinary source run failure, including at the step limit, accepted
+batch items continue. The Gateway suppresses pending or dispatching automatic
+follow-ups and stops any run those follow-ups already launched.
+
+On source run interruption, user rollback, or a token or loop hard stop, the
+Gateway cancels batches with a pending or dispatching automatic follow-up. Each
+cancellation is attempted independently. Use the batch panel to stop batches
+submitted without a follow-up.
 
 Ordinary `task` delegation and explicit durable `batch_task` execution share the startup-scoped `subagent_runtime` process capacity. Batch mode keeps large independent item sets in SQL with separate total, live, and running limits, restart recovery, bounded results, and a thread-scoped Web UI panel. The panel pages through bounded previews on demand and opens a selected item’s stored report and captured evidence for review. Citations open the matching saved excerpt without contacting the provider, and an open result refreshes until the item finishes and when the item list observes a later retry. Closed result dialogs do not fetch full details. Bulk stored results remain available through the owner-scoped JSONL export, while internal execution and authorization context never enters owner-facing responses. If the batch worker is later stopped or disabled, threads with persisted batches retain read-only item inspection and JSONL export; execution controls remain disabled until the worker is running again. See `config.example.yaml` and [the implementation contract](../../docs/plans/2026-08-24-subagent-batch-capacity-implementation.md) for limits and recovery semantics.
+
+When the items of a batch differ only by a number, such as chunk files `chunk-1.csv` to `chunk-M.csv`, the lead passes `item_template` instead of `items`: one `prompt`, an optional `key` (default `item-{n}`) and optional `acceptance_criteria`, each with `{n}` where the item number goes, plus `count` and an optional `first` (default 1). `batch_task` builds the items in code before submission, so the tool call has the same size for any count and the model does not write out a long list, which its output limit would cut short. The built items are submitted, stored and shown exactly like listed ones. Before any item is built, `count` is checked against `max_items_per_batch`; the item with the highest number is built first, and `count` times its size (key, prompt and criteria) must stay within 10,000,000 characters, about 100 characters per item at the 100,000-item ceiling. Longer shared instructions go in a file the prompt names, or the work is split into several batches. `first` is at most 1,000,000,000, and the template's criteria have the same 20 × 500 character bound as `task`, checked again after `{n}` is replaced. The build runs off the event loop. Only the literal `{n}` is replaced, template items carry no `depends_on`, and a call gives either `items` or `item_template` (an empty `items` list counts as absent).
+
+Each model response can create a batch even when the provider reuses a tool-call
+ID. A new batch's submission receipt counts its items as pending.
+Replaying the same call with the same request returns the stored batch ID
+and status. Replaying it with different work returns a submission conflict.
+
+Before upgrading, pause new submissions, let in-flight submissions finish, and
+check any missing receipts in the thread's batch list. Switch all Gateway or SDK
+processes submitting to the same database to the new version before resuming
+submissions. Existing batches remain available by their
+original IDs. A call that matches an older batch's tool-call ID on the same
+thread may return a conflict because the old record cannot identify the model
+response that submitted it. Check the existing batch before retrying. To submit
+new work when an old ID keeps conflicting, start a new thread.
 
 Queued requests finish removing their queue entry and returning any transferred
 slot before cancellation propagates. The cleanup waits for the capacity lock
@@ -362,9 +500,41 @@ Snapshots preserve whole excerpts, not freshly fetched provider content. They in
 
 Explicitly enabled nested `task` delegation propagates omitted opaque source IDs in its captured artifact. Each outer report filters and deduplicates those IDs, and independently captured evidence can restore an omitted source. The durable snapshot publishes only the final count. Legacy task artifacts without omission IDs cannot reconstruct earlier forwarding losses; unknown prose citations are not treated as captured evidence.
 
+During a graceful shutdown, the worker returns claimed items that have not started to the queue without using a retry, provided it still owns their leases. Items that already started keep their attempts.
+
 If an item's final lease expires after exhausting the retry budget, the batch reaches a terminal state once all items are terminal: `failed` when none succeeded, or `completed` when at least one succeeded. The item remains `failed` in both cases so partial results stay visible.
 
 Paused batches also reconcile expired attempts after a worker exits. Retryable items remain queued without starting new work until you explicitly resume the batch; exhausted attempts become failed and can be retried individually.
+
+When a provider outage or rate limit delays a retry, the item returns to
+`pending` so another ready item can run. After the delay, it still needs a
+free slot in `max_live_items`. An attempt counts toward `max_attempts` if a
+tool ran, even if the tool raised an error after writing data. A call rejected
+before execution leaves the attempt refundable.
+
+Durable batches also pause automatically after three consecutive item attempts
+end with a framework-classified provider-unavailable error (transient, busy, or
+circuit-open). Quota and burst-rate failures do not trigger this pause, and a
+successful item or another failure type resets the consecutive-failure count.
+The batch response exposes `pause_reason`. Already-running items may finish,
+but queued items stop being claimed; the pause survives Gateway restarts and
+does not clear automatically when the provider recovers.
+
+After confirming that the model endpoint works again, use the batch panel's
+resume action or `POST /api/threads/{thread_id}/subagent-batches/{batch_id}/resume`.
+Resuming clears the pause reason and failure count and permits queued items to
+run again. It does not reset exhausted items: retry those individually through
+the item retry action before or after resuming the batch.
+
+Explicit item retries atomically check the item's failed status and the retry
+generation observed during the request's repository read. If another request
+retries that observed generation first, the stale request returns HTTP 409,
+preserving the newer attempt and its result even if it has already failed again.
+
+The retry POST carries no client-supplied generation or idempotency key. A delayed
+or replayed POST whose first item read sees a subsequent failure can admit another
+retry and return HTTP 200. Retrying an item in a paused batch still waits for
+explicit resume. Cancelled batches retain their cancelled state.
 
 Direct `create_deerflow_agent(...)` integrations can own the same boundary explicitly instead of relying on Gateway startup. Construct one `SubagentRuntime` and share it across every graph in that application; its `max_running`, ordinary per-run total, bound `task` tool, and optional durable-batch tools then use the same caller-owned snapshot and execution controller. A runtime with a batch repository owns a worker and must be started before graph construction and stopped during application shutdown:
 
