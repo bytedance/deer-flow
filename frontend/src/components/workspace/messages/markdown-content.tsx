@@ -25,6 +25,7 @@ import {
   type StreamdownComponentOverrides,
   toStreamdownComponents,
 } from "@/core/streamdown/components";
+import { truncateToCodePoints } from "@/core/utils/text";
 import { cn } from "@/lib/utils";
 
 import { createMarkdownLinkComponent } from "./markdown-link";
@@ -52,7 +53,9 @@ const StreamingCodeBlockContext = createContext(false);
 
 function useSmoothStreamingContent(content: string, isLoading: boolean) {
   const initialContent =
-    isLoading && content.length >= SMOOTH_REVEAL_MIN_DELTA ? "" : content;
+    isLoading && Array.from(content).length >= SMOOTH_REVEAL_MIN_DELTA
+      ? ""
+      : content;
   const [displayContent, setDisplayContent] = useState(initialContent);
   const displayContentRef = useRef(initialContent);
   const targetContentRef = useRef(content);
@@ -89,7 +92,9 @@ function useSmoothStreamingContent(content: string, isLoading: boolean) {
       timerRef.current = null;
       const target = targetContentRef.current;
       const latest = displayContentRef.current;
-      if (!target.startsWith(latest) || latest.length >= target.length) {
+      const targetLength = Array.from(target).length;
+      const latestLength = Array.from(latest).length;
+      if (!target.startsWith(latest) || latestLength >= targetLength) {
         revealStartedAtRef.current = null;
         return;
       }
@@ -105,18 +110,18 @@ function useSmoothStreamingContent(content: string, isLoading: boolean) {
         Math.ceil(remainingDuration / SMOOTH_REVEAL_CADENCE_MS),
       );
       const nextLength = Math.min(
-        target.length,
-        latest.length +
+        targetLength,
+        latestLength +
           Math.max(
             SMOOTH_REVEAL_MIN_CHARS_PER_COMMIT,
-            Math.ceil((target.length - latest.length) / remainingCommits),
+            Math.ceil((targetLength - latestLength) / remainingCommits),
           ),
       );
-      const next = target.slice(0, nextLength);
+      const next = truncateToCodePoints(target, nextLength);
       displayContentRef.current = next;
       setDisplayContent(next);
 
-      if (next.length < target.length) {
+      if (next !== target) {
         scheduleTick();
       } else {
         revealStartedAtRef.current = null;

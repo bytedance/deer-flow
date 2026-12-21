@@ -116,6 +116,43 @@ test("builds compact parent conversation context from visible messages", () => {
   ]);
 });
 
+test("truncates parent conversation content by code points without splitting a surrogate pair", () => {
+  const fits = `${"a".repeat(4)}😀`;
+  const overflows = `${fits}bc`;
+  const parentContext = buildParentConversationContext(
+    [
+      { type: "human", id: "fits", content: fits },
+      { type: "ai", id: "overflows", content: overflows },
+    ] as never,
+    { maxCharsPerMessage: 5 },
+  );
+
+  expect(parentContext).toEqual([
+    { role: "user", messageId: "fits", content: fits },
+    {
+      role: "assistant",
+      messageId: "overflows",
+      content: `${fits}\n[truncated]`,
+    },
+  ]);
+});
+
+test("counts the parent conversation total budget in code points", () => {
+  const content = "😀😀😀";
+  const parentContext = buildParentConversationContext(
+    [
+      { type: "human", id: "older", content },
+      { type: "ai", id: "newer", content },
+    ] as never,
+    { maxCharsPerMessage: 3, maxTotalChars: 6 },
+  );
+
+  expect(parentContext).toEqual([
+    { role: "user", messageId: "older", content },
+    { role: "assistant", messageId: "newer", content },
+  ]);
+});
+
 test("renders parent conversation as read-only background in sidecar prompt", () => {
   const prompt = buildSidecarContextPrompt(
     [

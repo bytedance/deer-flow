@@ -3,6 +3,9 @@ import { act, cleanup, render, waitFor } from "@testing-library/react";
 
 import { MarkdownContent } from "@/components/workspace/messages/markdown-content";
 
+const LONE_SURROGATE =
+  /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/;
+
 afterEach(() => {
   cleanup();
   rs.useRealTimers();
@@ -36,6 +39,60 @@ describe("MarkdownContent bounded streaming cadence", () => {
     act(() =>
       rerender(<MarkdownContent content={content} isLoading={false} />),
     );
+    expect(container.textContent).toBe(content);
+  });
+  it("reveals a streaming prefix without splitting a surrogate pair", () => {
+    rs.useFakeTimers();
+    const content = `${"x".repeat(63)}😀${"y".repeat(100)}`;
+    const { container, rerender } = render(
+      <MarkdownContent content={content} isLoading={true} />,
+    );
+
+    act(() => {
+      void rs.advanceTimersByTime(50);
+    });
+    const revealed = container.textContent ?? "";
+    expect(revealed).toBe(`${"x".repeat(63)}😀`);
+    expect(LONE_SURROGATE.test(revealed)).toBe(false);
+
+    act(() =>
+      rerender(<MarkdownContent content={content} isLoading={false} />),
+    );
+    expect(container.textContent).toBe(content);
+  });
+  it("reveals astral content in code-point steps across ticks", () => {
+    rs.useFakeTimers();
+    const content = `${"😀".repeat(100)}${"x".repeat(100)}`;
+    const { container, rerender } = render(
+      <MarkdownContent content={content} isLoading={true} />,
+    );
+
+    expect(container.textContent).toBe("");
+    act(() => {
+      void rs.advanceTimersByTime(50);
+    });
+    const firstReveal = container.textContent ?? "";
+    expect(firstReveal).toBe("😀".repeat(64));
+    expect(LONE_SURROGATE.test(firstReveal)).toBe(false);
+
+    act(() => {
+      void rs.advanceTimersByTime(50);
+    });
+    const secondReveal = container.textContent ?? "";
+    expect(secondReveal).toBe(`${"😀".repeat(100)}${"x".repeat(28)}`);
+    expect(LONE_SURROGATE.test(secondReveal)).toBe(false);
+
+    act(() =>
+      rerender(<MarkdownContent content={content} isLoading={false} />),
+    );
+    expect(container.textContent).toBe(content);
+  });
+  it("does not animate content below the code-point threshold", () => {
+    const content = "😀".repeat(50);
+    const { container } = render(
+      <MarkdownContent content={content} isLoading={true} />,
+    );
+
     expect(container.textContent).toBe(content);
   });
 });
