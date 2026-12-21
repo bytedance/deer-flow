@@ -45,15 +45,12 @@ make test-blocking-io                                  # channels share the Gate
   only when Slack reports a 429 because an ambiguous failure can follow a
   successful share. Text replies and attachments bound each rate-limit wait so
   a long `Retry-After` cannot tie up a shared inbound worker.
-- **Telegram photo fallback is narrow.** Only a photo `BadRequest` with
-  `PHOTO_INVALID_DIMENSIONS` or `IMAGE_PROCESS_FAILED` is retried, once, as a
-  document with the same bytes, file name and reply target. Other errors and
-  cancellation keep their behavior. Count only the delivery that succeeds.
-- **Telegram attachment retries require a confirmed bounded `RetryAfter`.**
-  `send_photo` and `send_document` retry once only when the Bot API returns a
-  `RetryAfter` hint within the 60 s inline wait budget. A flood-wait rejection
-  means the upload was not delivered; transport errors and long hints may have
-  an unknown outcome and keep their single attempt.
+- **Telegram attachment fallback and retry stay narrow.** A photo `BadRequest`
+  with `PHOTO_INVALID_DIMENSIONS` or `IMAGE_PROCESS_FAILED` retries once as a
+  document with the same bytes, file name and reply target. Uploads retry once
+  only on a `RetryAfter` within the 60 s inline wait budget: a flood-wait
+  means it was not delivered. Transport errors, long hints and cancellation
+  keep one attempt. Count only the delivery that succeeds.
 - **Docker networking.** Channels run inside the `gateway` container, so
   `localhost` in `channels.langgraph_url` / `channels.gateway_url` points at that
   container. Compose deployments use `http://gateway:8001`.
