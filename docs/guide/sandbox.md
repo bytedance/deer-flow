@@ -623,9 +623,12 @@ Uploaded Markdown outlines recognize ATX heading syntax, clean closing markers w
 crowd out real document sections from the agent's heading preview. Indented bold examples are also excluded; PDF-style bold headings with up to three leading spaces remain supported.
 Whole-title bold wrappers and adjacent PDF bold spans are cleaned; separate bold
 spans joined by ordinary text retain their markers instead of losing only the outer pair.
-Split-bold numeric table rows, including parenthesized years, signed values, and
-currency-prefixed amounts, are excluded when any block after the section number
-is a numeric column, so they do not consume the outline's heading budget.
+Split-bold numeric table rows, including parenthesized years, signed values,
+currency-prefixed amounts, Unicode numeric categories (`Nd`, `Nl`, `No`), and
+fullwidth punctuation or currency, are excluded when any block after the section
+number is a numeric or punctuation-only column, so they do not consume the
+outline's heading budget; a punctuation-only connector span (such as `&`, `・`,
+or `/`) sitting between two text-bearing spans keeps the title.
 UTF-8 Markdown files with or without a byte-order mark (BOM) produce the same
 outlines and fallback previews, with original line numbers preserved.
 Outline titles are limited to 200 characters and fallback previews to 2,000

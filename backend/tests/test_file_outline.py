@@ -395,6 +395,10 @@ def test_existing_fenced_code_and_heading_styles_are_preserved(tmp_path):
         "₩10,000",
         "₹500",
         "12.5‰",
+        "Ⅰ",
+        "Ⅱ",
+        "Ⅻ",
+        "〇",
     ],
 )
 def test_numeric_or_punctuation_columns_are_not_headings(tmp_path: Path, column: str) -> None:
@@ -402,6 +406,38 @@ def test_numeric_or_punctuation_columns_are_not_headings(tmp_path: Path, column:
     document.write_text(f"# Financial Summary\n**2024** **{column}**\n## Results\n", encoding="utf-8")
 
     assert extract_outline(document) == [{"title": "Financial Summary", "line": 1}, {"title": "Results", "line": 3}]
+
+
+@pytest.mark.parametrize(
+    "row",
+    [
+        "**3.2** **Ⅰ**",
+        "**1** **Ⅱ**",
+        "**1** **Ⅻ**",
+        "**1** **Ⅰ** **Overview**",
+    ],
+)
+def test_unicode_letter_number_columns_are_not_headings(tmp_path: Path, row: str) -> None:
+    document = tmp_path / "annual.md"
+    document.write_text(f"# Financial Summary\n{row}\n## Results\n", encoding="utf-8")
+
+    assert extract_outline(document) == [{"title": "Financial Summary", "line": 1}, {"title": "Results", "line": 3}]
+
+
+@pytest.mark.parametrize(
+    ("heading_line", "expected_title"),
+    [
+        ("**I** **Overview**", "I Overview"),
+        ("**1** **I** **Overview**", "1 I Overview"),
+        ("**1** **Ⅰ Overview**", "1 Ⅰ Overview"),
+        ("**1** **二〇二四年度报告**", "1 二〇二四年度报告"),
+    ],
+)
+def test_ascii_roman_numerals_and_text_with_letter_numbers_remain_headings(tmp_path: Path, heading_line: str, expected_title: str) -> None:
+    document = tmp_path / "paper.md"
+    document.write_text(f"{heading_line}\n", encoding="utf-8")
+
+    assert extract_outline(document) == [{"title": expected_title, "line": 1}]
 
 
 @pytest.mark.parametrize(

@@ -40,7 +40,7 @@ _BOLD_HEADING_RE = re.compile(r"^\*\*((ITEM|PART|SECTION|SCHEDULE|EXHIBIT|APPEND
 #      **Development**, or accented words
 _SPLIT_BOLD_HEADING_RE = re.compile(r"^\*\*[\dA-Z][\d\.]*\*\*(?:\s+\*\*[^*]+\*\*){1,3}\s*$")
 _BOLD_BLOCK_RE = re.compile(r"\*\*([^*]+)\*\*")
-_NUMERIC_BLOCK_CATEGORIES = frozenset({"Nd", "No", "Sc", "Sm", "Cf"})
+_NUMERIC_BLOCK_CATEGORIES = frozenset({"Nd", "Nl", "No", "Sc", "Sm", "Cf"})
 
 # Maximum number of outline entries injected into the agent context.
 # Keeps prompt size bounded even for very long documents.
