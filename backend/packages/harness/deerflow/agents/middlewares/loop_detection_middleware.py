@@ -499,13 +499,15 @@ def _search_jitter_key(call: dict, tokens: frozenset[str], history: Sequence[_Ca
 
 def _optional_search_word(terms: list[str], core: list[str], tokens: frozenset[str], prior: Sequence[_CallObservation]) -> bool:
     """Keep changing identifiers distinct even after a generic query."""
-    detached = terms[-1] in _EN_SEARCH_QUALIFIERS and (core[-1].isdecimal() or _CJK_SEARCH_RE.search(core[-1]) is not None)
+    detached = terms[-1] in _EN_SEARCH_QUALIFIERS and (_CJK_SEARCH_RE.search(core[-1]) is not None or re.fullmatch(r"\d+(?:\.\d+)*", core[-1]) is not None)
     # Exclude the proposed modifier itself from the English context.
     english = sum(t.isascii() and t.isalpha() and len(t) > 1 for t in tokens) - 1
-    # A detached modifier can vary on an English phrase. Inside a phrase
-    # require the actual bare search, not just several matching templates.
-    if detached and english >= 2 and not any(t.isdecimal() for t in tokens):
-        return True
+    if detached and english >= 2:
+        # Count letters in the base, not overlapping bigrams. Numbers stay
+        # in the target but do not change which language predominates.
+        letters = [c for word in core for c in word if c.isalpha()]
+        if sum(c.isascii() for c in letters) > len(letters) // 2:
+            return True
     if not any(e.target_signature == e.search_key for e in prior):
         return False
     prior_tokens = [e.jitter_feature[1] for e in prior if e.jitter_feature]

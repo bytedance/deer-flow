@@ -95,12 +95,13 @@ The jitter layer covers three stagnation modes on `_JITTER_TRACKED_TOOLS`:
 
    An English word embedded in the query can be a name. Dropping it
    requires a matching successful search without that word in the current
-   window and enough English context. A separate suffix after a CJK title
-   can vary without a prior bare search in an English phrase without numbers.
-   For numbered reports, adding a format to a known query is different from
-   replacing one ticker with another. Paired quotes preserve the query after
-   whitespace normalization. Apostrophes inside English words do not count
-   as quotes.
+   window and enough English context. A separate suffix after a CJK
+   title or version can vary when the base contains at least two distinct
+   English words and more English letters than other letters. Years and
+   versions stay in the target but do not count toward either language.
+   Otherwise a suffix can extend a known query without replacing a previous
+   identifier. Paired quotes preserve the query after whitespace normalization.
+   Apostrophes inside English words do not count as quotes.
 
    This heuristic can miss rewordings, especially when the first search
    already contains an ambiguous name. The jitter comparison never edits
