@@ -416,7 +416,7 @@ def test_main_threads_list_json_emits_one_thread_list_document(monkeypatch, caps
     assert session.calls == [(20, "updated_at")]
 
 
-@pytest.mark.parametrize("encoding", ["gbk", "utf-8"])
+@pytest.mark.parametrize("encoding", ["gbk", "utf-8", "cp65001"])
 def test_main_threads_list_json_preserves_unicode_titles(monkeypatch, encoding):
     title = "测试 📊"
     document = {"thread_list": [{"thread_id": "work", "title": title}]}
@@ -427,7 +427,7 @@ def test_main_threads_list_json_preserves_unicode_titles(monkeypatch, encoding):
         output = buffer.getvalue().decode(encoding)
 
     assert json.loads(output) == document
-    if encoding == "utf-8":
+    if encoding in {"utf-8", "cp65001"}:
         assert title in output
 
 
