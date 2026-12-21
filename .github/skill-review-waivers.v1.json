@@ -21,7 +21,7 @@
       "source": "skillscan",
       "rule_id": "python-subprocess",
       "path": "scripts/run_eval.py",
-      "line": 90,
+      "line": 85,
       "evidence": "subprocess.Popen",
       "file_sha256": "sha256:43e3b8f80dbf69c343967ba77e268fae991d9fa3ed68b32a0ff02532cd48657f",
       "preapproved_file_sha256s": [
@@ -29,8 +29,7 @@
         "sha256:f86a5c9a3339ae90ffd59635201d09f2c8019dc35b72e517228d31d6b3e1912c",
         "sha256:bd7bc409540265f91eac3f2c82e104b6db0e0aeb12b3aa7ef4d79116cff8791b",
         "sha256:9de295d782b3d8e88b03c2489ea2bac64c894bab1f88302ce68b8fc61f72c535",
-        "sha256:ebca7710761902003e92d9c712f83d8a74b887ed9ac92669b6925529b1f1d4ae",
-        "sha256:7d470c7a28cf39dcccfa52a04fce8ac10bc6c41b645edf1a8dbec9da112509a8"
+        "sha256:fef076491f15ca25211959aa540a9df2ecc8e131eef93b2eec580902fd76cfb4"
       ],
       "reason": "Required Claude CLI invocation uses a fixed executable, an argv list, captured output streams, and shell=False.",
       "expires_on": "2027-02-28"
