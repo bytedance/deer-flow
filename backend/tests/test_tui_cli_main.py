@@ -1,5 +1,6 @@
 """Integration tests for ``main`` dispatch (headless paths), with a fake session."""
 
+import io
 import json
 import os
 from contextlib import suppress
@@ -335,6 +336,30 @@ def test_headless_detects_fallback_flag_sent_as_metadata_only_followup(mode, run
 def test_headless_exits_zero_on_normal_answer(mode, run_headless, capsys):
     assert run_headless([mode, "hello"], [_ai("m1", "4")]) == 0
     assert capsys.readouterr().err == ""
+
+
+@pytest.mark.parametrize("mode", ["--print", "--json"])
+def test_headless_output_survives_a_stdout_that_is_not_utf8(mode, run_headless, monkeypatch):
+    # Redirected or piped, stdout on Windows uses the ANSI code page, not UTF-8.
+    raw = io.BytesIO()
+    monkeypatch.setattr(cli.sys, "stdout", io.TextIOWrapper(raw, encoding="cp1252", newline="\n"))
+    assert run_headless([mode, "hello"], [_ai("m1", "✅ 完成")]) == 0
+    cli.sys.stdout.flush()
+    out = raw.getvalue().decode("cp1252")
+    if mode == "--json":
+        assert json.loads(out.splitlines()[0])["data"]["content"] == "✅ 完成"
+    else:
+        assert out == "? ??\n"
+
+
+@pytest.mark.parametrize("encoding", ["utf-8", "utf-8-sig"])
+def test_json_output_keeps_non_ascii_raw_on_a_utf8_stdout(encoding, run_headless, monkeypatch):
+    # json.loads reads escaped and raw text alike, so check the bytes: UTF-8 output is not escaped.
+    raw = io.BytesIO()
+    monkeypatch.setattr(cli.sys, "stdout", io.TextIOWrapper(raw, encoding=encoding, newline="\n"))
+    assert run_headless(["--json", "hello"], [_ai("m1", "✅ 完成")]) == 0
+    cli.sys.stdout.flush()
+    assert "✅ 完成" in raw.getvalue().decode(encoding).splitlines()[0]
 
 
 def test_print_outputs_only_last_ai_message(run_headless, capsys):
