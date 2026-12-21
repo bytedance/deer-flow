@@ -452,13 +452,24 @@ def _jitter_tokens_similar(left: frozenset[str], right: frozenset[str], threshol
 _CJK_SEARCH_QUALIFIERS = frozenset("查询 搜索 最新 实时 详情 详细 汇总 概览 介绍 解説 詳細 検索 即時".split())
 _EN_SEARCH_QUALIFIERS = frozenset("tips docs overview reference examples tutorial documentation summary details latest pdf".split())
 _EN_QUALIFIER_STEMS = frozenset(_normalize_stem(word) for word in _EN_SEARCH_QUALIFIERS)
-_MIXED_SEARCH_QUALIFIERS = _CJK_SEARCH_QUALIFIERS | _EN_SEARCH_QUALIFIERS
+_SEARCH_NAME_LABELS = frozenset({"route", "page", "module", "endpoint"})
 
 
 def _has_quoted_phrase(query: str) -> bool:
     # Apostrophes inside English words are not quotation marks.
     text = re.sub(r"(?<=[a-zA-Z])['’](?=[a-zA-Z])", "", query)
     return any(0 <= text.find(left) < text.rfind(right) for left, right in ('""', "''", "“”", "‘’", "「」", "『』"))
+
+
+def _trim_cjk_qualifier(word: str) -> str:
+    """Trim a joined qualifier only if a complete CJK phrase remains."""
+    if word[:2] in _CJK_SEARCH_QUALIFIERS:
+        core = word[2:].lstrip("：:")
+    elif word[-2:] in _CJK_SEARCH_QUALIFIERS:
+        core = word[:-2].rstrip("：:")
+    else:
+        return word
+    return core if len(core) >= 2 and _CJK_KANA_RE.fullmatch(core) else word
 
 
 def _cjk_search_key(signature: str | None, tokens: frozenset[str]) -> str | None:
@@ -471,25 +482,29 @@ def _cjk_search_key(signature: str | None, tokens: frozenset[str]) -> str | None
         return signature
 
     words = query.lower().split()
-    # Only drop English modifiers when the remaining English words make
-    # up most of the query. Shared CJK text alone can make distinct names
-    # such as "route docs" and "route examples" look nearly identical.
+    # Separate numbers (e.g. a year) still identify the target, but do
+    # not turn a single phrase into a compound name.
+    if sum(not word.isdecimal() for word in words) == 1:
+        return scope + ":" + " ".join(_trim_cjk_qualifier(word) for word in words)
+
     english_words = {t for t in tokens if t.isascii() and t.isalpha() and len(t) > 1 and t not in _EN_QUALIFIER_STEMS}
-    qualifiers = _MIXED_SEARCH_QUALIFIERS if len(english_words) > len(tokens) // 2 else _CJK_SEARCH_QUALIFIERS
-    terms = [word for word in words if word not in qualifiers]
-    # A trailing PDF request can qualify an otherwise all-Chinese query.
-    if not english_words and len(terms) > 1 and terms[-1] == "pdf":
-        terms.pop()
-    # Only trim a joined qualifier at the edge of a single CJK phrase.
-    # Preserve compounds inside longer queries and operators such as site:.
-    if len(words) == 1:
-        word = words[0]
-        if word[:2] in _CJK_SEARCH_QUALIFIERS:
-            word = word[2:].lstrip("：:")
-        elif word[-2:] in _CJK_SEARCH_QUALIFIERS:
-            word = word[:-2].rstrip("：:")
-        if len(word) >= 2 and _CJK_KANA_RE.fullmatch(word):
-            terms = [word]
+    english_phrase = len(english_words) > len(tokens) // 2
+    terms = []
+    for i, word in enumerate(words):
+        previous = words[i - 1] if i else ""
+        if previous.rstrip(":：") in _SEARCH_NAME_LABELS:
+            # In "route docs", docs identifies the route.
+            terms.append(word)
+            continue
+        if word in _CJK_SEARCH_QUALIFIERS:
+            continue
+        if word in _EN_SEARCH_QUALIFIERS:
+            # A detached suffix after a CJK title can qualify even a long
+            # title. Inside the query, keep possible symbols (US NYSE DOCS).
+            after_title = i == len(words) - 1 and (previous.isdecimal() or _CJK_SEARCH_RE.search(previous) is not None)
+            if english_phrase or (after_title and (word == "pdf" or len(english_words) >= 2)):
+                continue
+        terms.append(word)
     return scope + ":" + " ".join(terms or words)
 
 

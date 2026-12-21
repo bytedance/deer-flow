@@ -88,10 +88,16 @@ The jitter layer covers three stagnation modes on `_JITTER_TRACKED_TOOLS`:
 
    The comparison ignores case and a small set of common qualifiers, such as
    `最新` before or after a weather query and `tips` in an English phrase.
-   English modifiers are ignored only when other English words account for
-   most of the distinct tokens, so a shared CJK template is less likely to
-   hide different page names. A trailing PDF can also specify the file format
-   for a Chinese search. Paired quotes preserve the query after whitespace
+   A separate year stays in the target when a qualifier is joined to a
+   single CJK phrase. For example, `最新北京今日天气预报 2026` matches
+   `北京今日天气预报 2026` but not the same search for another year.
+   Short rewrites can still fall below the similarity threshold.
+
+   Inside a query, most tokens must be other English words before an
+   English qualifier can be dropped. After a CJK title or number, a final
+   qualifier needs two distinct English content words, except for the
+   file format `pdf`. Names following `route`, `page`, `module` or `endpoint`
+   stay in the target. Paired quotes preserve the query after whitespace
    normalization. Apostrophes inside English words do not count as quotes.
    Unknown words remain part of the target. This conservative heuristic can miss
    paraphrases and can mistake a qualifier used as a name for a modifier.

@@ -2208,6 +2208,10 @@ class TestStagnationCycleAndJitterDetection:
         [
             pytest.param([f"deerflow prompt cache guide{suffix}" for suffix in ("", " tips", " docs", " overview", " reference")], id="ascii"),
             pytest.param([f"deerflow prompt cache guide 中文{suffix}" for suffix in ("", " tips", " docs", " overview", " reference")], id="mixed"),
+            pytest.param([f"deerflow prompt cache guide 中文文档{suffix}" for suffix in ("", " tips", " docs", " overview", " reference")], id="long-cjk"),
+            pytest.param([f"prompt cache 中文{suffix}" for suffix in ("", " tips", " docs", " overview", " reference")], id="short-english"),
+            pytest.param([f"{prefix}北京今日天气预报 2026" for prefix in ("", "查询", "最新", "实时", "详情")], id="joined-with-year"),
+            pytest.param([f"2026 北京今日天气预报{suffix}" for suffix in ("", "查询", "最新", "实时", "详情")], id="year-with-joined-suffix"),
             pytest.param([f"deerflow prompt cache guide 中文 {s}" for s in ("tips", "docs", "overview", "reference", "examples")], id="no-base"),
             pytest.param([f"developer's prompt cache guide 中文 {s}" for s in ("docs", "overview", "examples", "tutorial", "reference")], id="possessive"),
             pytest.param([f"developer’s prompt cache guide 中文 {s}" for s in ("docs", "overview", "examples", "tutorial", "reference")], id="curly-possessive"),
@@ -2723,8 +2727,11 @@ class TestStagnationCycleAndJitterDetection:
             ("ambiguous-symbols", [f"{symbol} 年度财务报告" for symbol in ("TIPS", "DOCS", "PDF", "SUMMARY", "LATEST")]),
             ("ambiguous-symbols-year", [f"{symbol} 2026 年度财务报告" for symbol in ("TIPS", "DOCS", "PDF", "SUMMARY", "LATEST")]),
             ("symbols-region", [f"US {symbol} 2026 年度财务报告" for symbol in ("TIPS", "DOCS", "PDF", "SUMMARY", "LATEST")]),
+            ("exchange-symbols", [f"US NYSE {symbol} 2026 年度财务报告" for symbol in ("TIPS", "DOCS", "PDF", "SUMMARY", "LATEST")]),
+            ("marked-names", [f"deerflow web api endpoint: {word} 中文" for word in ("docs", "overview", "examples", "tutorial", "reference")]),
             ("supplementary", [f"{name} market analysis annual report statistics" for name in "𠮷𠀀𠮟𠀋𠜎"]),
             ("route-names", [f"deerflow route {word} 页面加载性能分析" for word in ("docs", "overview", "examples", "tutorial", "reference")]),
+            ("english-route-names", [f"deerflow web route {word} 中文" for word in ("docs", "overview", "examples", "tutorial", "reference")]),
             ("route-after-base", ["deerflow route 页面加载性能分析", *(f"deerflow route {word} 页面加载性能分析" for word in ("docs", "overview", "examples", "tutorial"))]),
             ("route-at-end", [f"页面加载性能分析 deerflow route {word}" for word in ("docs", "overview", "examples", "tutorial", "reference")]),
             ("module-names", [f"project api module {word} 使用说明" for word in ("docs", "overview", "examples", "tutorial", "reference")]),
@@ -2800,7 +2807,8 @@ class TestStagnationCycleAndJitterDetection:
         assert mw.consume_stop_reason("range-r") is None
         assert not any(isinstance(m, HumanMessage) and m.name == "loop_warning" for msgs in model.seen_messages for m in msgs)
 
-    def test_mixed_cjk_additive_jitter_still_warns_and_hard_stops(self):
+    @pytest.mark.parametrize("base", ["比亚迪 2026 财报", "AAPL 2026 财报", "AAPL 财报 2026"])
+    def test_mixed_cjk_additive_jitter_still_warns_and_hard_stops(self, base):
         ran: list[str] = []
 
         @as_tool
@@ -2809,22 +2817,17 @@ class TestStagnationCycleAndJitterDetection:
             ran.append(query)
             return "No results found."
 
-        queries = [
-            "比亚迪 2026 财报",
-            "比亚迪 2026 财报 pdf",
-            "比亚迪 2026 财报 详情",
-            "比亚迪 2026 财报 最新",
-            "比亚迪 2026 财报 汇总",
-        ]
+        queries = [base + suffix for suffix in ("", " pdf", " 详情", " 最新", " 汇总")]
         responses = [AIMessage(content="", tool_calls=[{"id": f"add-{i}", "name": "web_search", "args": {"query": q}}]) for i, q in enumerate(queries)] + [AIMessage(content="Should not reach.")]
         model = _CapturingFakeMessagesListChatModel(responses=responses)
         mw = LoopDetectionMiddleware()
         graph = create_agent(model=model, tools=[web_search], middleware=[mw])
-        result = graph.invoke({"messages": [("user", "查比亚迪财报")]}, context={"thread_id": "cjk-add-t", "run_id": "cjk-add-r"})
+        result = graph.invoke({"messages": [("user", f"查{base}")]}, context={"thread_id": "cjk-add-t", "run_id": "cjk-add-r"})
 
         warnings = [m for msgs in model.seen_messages for m in msgs if isinstance(m, HumanMessage) and m.name == "loop_warning"]
         assert len(warnings) == 1
         assert "jitter" in str(warnings[0].content).lower()
-        assert len(ran) == 4
+        assert ran == queries[:4]
+        assert [i for i, msgs in enumerate(model.seen_messages) if any(isinstance(m, HumanMessage) and m.name == "loop_warning" for m in msgs)] == [3]
         assert mw.consume_stop_reason("cjk-add-r") == "loop_capped"
         assert "[FORCED STOP]" in str(result["messages"][-1].content)
