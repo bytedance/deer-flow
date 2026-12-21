@@ -92,11 +92,14 @@ logger = logging.getLogger(__name__)
 _ADMITTED_SANDBOX: ContextVar[tuple[Runtime, Sandbox] | None] = ContextVar("admitted_tool_sandbox", default=None)
 
 
+_EXPIRED_SANDBOX_GRANT = object()
+
+
 @dataclass
 class _SandboxGrant:
     """Share a live decision across read-before-write and the tool's worker thread."""
 
-    runtime: Runtime | None
+    runtime: object
     owner: str | None
 
 
@@ -2237,7 +2240,7 @@ def _share_sandbox_grant(runtime: Runtime, owner: str | None) -> Iterator[None]:
         yield
     finally:
         # A child task may still hold a copy of this context after the call.
-        grant.runtime = None
+        grant.runtime = _EXPIRED_SANDBOX_GRANT
         _SANDBOX_GRANT.reset(token)
 
 

@@ -125,6 +125,15 @@ Anonymous turns also use a separate static stdio session from the named
 `default` user, even on the same thread. Hosts still need to isolate
 thread history and storage when serving unrelated callers.
 
+Durable `batch_task` workers also keep anonymous execution separate from
+the storage bucket. Anonymous items can use shared tools, skip personal
+and user-mapped stdio discovery, and retain an anonymous caller for file
+checks. Named batches keep the worker's existing personal catalog policy.
+A retry cannot switch between anonymous and named `default`. Automatic
+follow-up and workers that require account verification need a named owner.
+Older batches retain their recorded owner. Drain pending work and upgrade
+all workers together before submitting anonymous batches.
+
 An omitted caller can inherit the current request identity. An explicit
 `user_id=None` in run context keeps the turn anonymous even on a reused
 worker. Authenticated Agent Server identity still takes precedence.

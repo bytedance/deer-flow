@@ -1055,6 +1055,28 @@ def _install_composed_file_authz(monkeypatch, *, allow=True):
     return provider, sandbox, runtime
 
 
+@pytest.mark.no_auto_user
+def test_copied_sandbox_grant_expires_even_for_default_runtime(monkeypatch):
+    from contextvars import copy_context
+
+    from deerflow.sandbox import tools
+
+    provider, _, _ = _install_composed_file_authz(monkeypatch)
+    with tools.sandbox_authorization_scope(None):
+        saved = copy_context()
+        with tools.sandbox_authorization_scope(None):
+            provider.authorize.assert_called_once()
+
+    def enter_again():
+        with tools.sandbox_authorization_scope(None):
+            pass
+
+    provider.authorize.return_value = AuthzDecision(allow=False)
+    with pytest.raises(SandboxAuthorizationError):
+        saved.run(enter_again)
+    assert provider.authorize.call_count == 2
+
+
 @pytest.mark.parametrize("asynchronous", [False, True])
 @pytest.mark.parametrize("change", ["runtime", "owner", "expired"])
 def test_sandbox_grant_is_limited_to_the_admitted_call(monkeypatch, change, asynchronous):

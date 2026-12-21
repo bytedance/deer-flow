@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING, Any
 
 from deerflow.config.app_config import AppConfig
 from deerflow.subagents.acceptance_checks import AcceptanceVerdict, check_acceptance_criteria, parse_file_criterion
+from deerflow.subagents.batch_runtime import batch_execution_owner
 from deerflow.subagents.report_contract import normalize_acceptance_criteria
 
 if TYPE_CHECKING:
@@ -49,8 +50,9 @@ async def check_batch_acceptance(
         return None
     thread_id, user_id = batch["thread_id"], batch["user_id"]
     spec = batch["execution_spec"]
+    owner = batch_execution_owner(user_id, spec)
     context = {key: spec.get(key) for key in ("user_role", "oauth_provider", "oauth_id", "channel_user_id", "is_internal", "authz_attributes")}
-    context.update(thread_id=thread_id, user_id=user_id)
+    context.update(thread_id=thread_id, user_id=owner)
     thread_data = await run_sync_lifecycle_operation(_thread_data, thread_id, user_id)
     runtime = SimpleNamespace(state={"thread_data": thread_data}, context=context, config={"configurable": {"thread_id": thread_id}})
     lease = None
@@ -60,7 +62,7 @@ async def check_batch_acceptance(
         if any(parse_file_criterion(criterion) is not None for criterion in criteria):
             if principal_resolver is not None:
                 principal = await principal_resolver()
-                if not isinstance(principal, Principal) or principal.user_id != user_id:
+                if not isinstance(principal, Principal) or principal.user_id != owner:
                     raise PermissionError("Batch acceptance principal does not match its owner")
                 context.update(
                     user_role=principal.role,
@@ -86,7 +88,7 @@ async def check_batch_acceptance(
         # it into the worker (context variables propagate into the offload) so
         # neither the leaf gate nor the content read's re-authorization
         # reconstructs a loop-affine provider off-loop.
-        with _share_sandbox_grant(runtime, user_id) if lease is not None else nullcontext():
+        with _share_sandbox_grant(runtime, owner) if lease is not None else nullcontext():
             return await run_sync_lifecycle_operation(check_acceptance_criteria, criteria, runtime=runtime, thread_data=thread_data, bash_executions=bash_executions, admission_denied=False)
     finally:
         if lease is not None:

@@ -23,7 +23,7 @@ from deerflow.sandbox.exceptions import SandboxAuthorizationError
 from deerflow.skills.projection import ThreadSkillViewPin, ThreadSkillViewRevision, pin_thread_skill_view
 from deerflow.subagents.batch_acceptance import check_batch_acceptance
 from deerflow.subagents.batch_lease import BatchItemLease
-from deerflow.subagents.batch_runtime import BATCH_SUBMISSION_DIGEST_KEY, BATCH_SUBMISSION_KEY_PREFIX, BatchSubmitRequest
+from deerflow.subagents.batch_runtime import BATCH_SUBMISSION_DIGEST_KEY, BATCH_SUBMISSION_KEY_PREFIX, BatchSubmitRequest, batch_execution_owner
 from deerflow.subagents.capacity import SubagentExecutionCapacity
 from deerflow.subagents.config import SubagentConfig, resolve_subagent_model_name
 from deerflow.subagents.executor import (
@@ -71,6 +71,9 @@ def _submission_digest(request: BatchSubmitRequest) -> str:
         "max_running_items": request.max_running_items,
         "continuation": request.continuation,
     }
+    # Bind retries to the caller without changing any legacy named digest.
+    if request.execution_spec.get("anonymous") is True:
+        payload["anonymous"] = True
     digest = hashlib.sha256()
     for chunk in json.JSONEncoder(separators=(",", ":")).iterencode(payload):
         digest.update(chunk.encode("utf-8"))
@@ -741,6 +744,9 @@ class SubagentBatchService:
         return await has_submission(user_id=user_id, thread_id=thread_id, submission_key=submission_key)
 
     async def submit(self, request: BatchSubmitRequest) -> dict[str, Any]:
+        owner = batch_execution_owner(request.user_id, request.execution_spec)
+        if owner is None and (self._resolve_principal is not None or request.continuation):
+            raise ValueError("Account verification and automatic follow-up require a named batch owner")
         continuation = None
         if request.continuation:
             if self._prepare_continuation is None or self._dispatch_continuation is None:
@@ -968,6 +974,10 @@ class SubagentBatchService:
             batch = item["batch"]
             self._item_batches[item_id] = batch["id"]
             spec = batch["execution_spec"]
+            owner = batch_execution_owner(batch["user_id"], spec)
+            # A different worker may claim the item after submission or restart.
+            if owner is None and self._resolve_principal is not None:
+                raise PermissionError("Batch requires a named execution owner")
             principal_resolver = self._bind_principal_resolver(batch)
             principal = await principal_resolver() if principal_resolver is not None else None
             config_data = spec["subagent_config"]
@@ -995,10 +1005,9 @@ class SubagentBatchService:
                 include_upload_tool=False,
                 app_config=app_config,
                 extensions=self._extensions,
-                mcp_user_id=batch["user_id"],
-                # Preserve the worker's existing personal catalog lookup. The
-                # stored deployment mapping owner does not select that catalog.
-                personal_mcp_user_id=resolve_runtime_user_id(None),
+                mcp_user_id=owner,
+                # Only named batches retain the worker's legacy personal catalog.
+                personal_mcp_user_id=resolve_runtime_user_id(None) if owner is not None else None,
             )
             # The last awaited assembly step, so the lease check below covers
             # it: pin the lead's sandbox skill view for this item, if the
@@ -1039,10 +1048,10 @@ class SubagentBatchService:
             executor_kwargs = {}
             if principal_resolver is not None:
                 executor_kwargs["principal_resolver"] = principal_resolver
-            if "mcp_agent_auth" in spec:
+            if owner is not None and "mcp_agent_auth" in spec:
                 from deerflow.mcp.agent_auth import restore_agent_authority
 
-                executor_kwargs["agent_mcp_authority"] = restore_agent_authority(batch["user_id"], spec["mcp_agent_auth"])
+                executor_kwargs["agent_mcp_authority"] = restore_agent_authority(owner, spec["mcp_agent_auth"])
             if THREAD_INCARNATION_CONTEXT_KEY in spec:
                 executor_kwargs[THREAD_INCARNATION_CONTEXT_KEY] = spec[THREAD_INCARNATION_CONTEXT_KEY]
             if view_pin is not None:
@@ -1053,7 +1062,7 @@ class SubagentBatchService:
                 app_config=app_config,
                 parent_model=spec.get("parent_model"),
                 thread_id=batch["thread_id"],
-                user_id=batch["user_id"],
+                user_id=owner,
                 user_role=principal.role if principal is not None else spec.get("user_role"),
                 oauth_provider=principal.oauth_provider if principal is not None else spec.get("oauth_provider"),
                 oauth_id=principal.oauth_id if principal is not None else spec.get("oauth_id"),

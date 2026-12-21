@@ -344,9 +344,32 @@ async def test_submit_defaults_only_the_limits_the_caller_omitted(overrides: dic
     assert (kwargs["max_live_items"], kwargs["max_running_items"]) == (live, running)
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("case", ["continuation", "resolver", "agent", "invalid-flag", "other-bucket"])
+async def test_batch_rejects_inconsistent_anonymous_submission_before_writing(case):
+    repository = SimpleNamespace(create_batch=AsyncMock())
+    prepare = AsyncMock()
+    service = SubagentBatchService(
+        repository=repository,
+        config=SubagentBatchesConfig(),
+        runtime_config=SubagentRuntimeConfig(),
+        prepare_continuation=prepare,
+        dispatch_continuation=AsyncMock(),
+        resolve_principal=AsyncMock() if case == "resolver" else None,
+    )
+    request = _request(user_id="user-1" if case == "other-bucket" else "default", continuation="Continue" if case == "continuation" else None)
+    request.execution_spec["anonymous"] = "true" if case == "invalid-flag" else True
+    if case == "agent":
+        request.execution_spec["mcp_agent_auth"] = []
+    with pytest.raises(ValueError, match="batch (owner|execution identity)"):
+        await service.submit(request)
+    prepare.assert_not_awaited()
+    repository.create_batch.assert_not_awaited()
+
+
 @pytest.mark.no_auto_user
 @pytest.mark.asyncio
-@pytest.mark.parametrize("owner", ["user-1", "default"])
+@pytest.mark.parametrize("owner", ["user-1", "default", None])
 @pytest.mark.parametrize("ambient", [None, "host"])
 async def test_batch_keeps_legacy_personal_discovery_separate_from_stdio(owner_catalog, discovery_session, real_subagents, batch_repository, monkeypatch, owner, ambient):
     from _agent_e2e_helpers import FakeToolCallingModel, build_single_tool_call_model
@@ -356,7 +379,8 @@ async def test_batch_keeps_legacy_personal_discovery_separate_from_stdio(owner_c
     from deerflow.runtime.user_context import reset_current_user, set_current_user
     from deerflow.tools.builtins.batch_task_tool import bind_batch_tools
 
-    owner_catalog(owner, ambient or "default", other_owners=("host", "user-1", "default"))
+    storage = owner or "default"
+    owner_catalog(storage, ambient or "default", other_owners=("host", "user-1", "default"), shared={"type": "stdio", "command": "fixture"})
     app = AppConfig.model_validate(
         {
             "models": [{"name": "model-a", "model": "offline", "use": "langchain_openai:ChatOpenAI"}],
@@ -365,14 +389,19 @@ async def test_batch_keeps_legacy_personal_discovery_separate_from_stdio(owner_c
         }
     )
     catalogs = []
+    callers = []
 
     class ChildModel(FakeToolCallingModel):
         def bind_tools(self, tools, **kwargs):
+            from langgraph.runtime import get_runtime
+
+            callers.append(get_runtime().context["user_id"])
             catalogs.append({tool.name for tool in tools})
             return self
 
     def model(**kwargs):
-        return ChildModel(responses=build_single_tool_call_model(tool_name="mapped_search", tool_args={}).responses)
+        name = "mapped_search" if owner else "shared_search"
+        return ChildModel(responses=build_single_tool_call_model(tool_name=name, tool_args={}).responses)
 
     monkeypatch.setattr(real_subagents, "create_chat_model", model)
     service = SubagentBatchService(repository=batch_repository, config=app.subagent_batches, runtime_config=app.subagent_runtime, app_config=app)
@@ -390,10 +419,17 @@ async def test_batch_keeps_legacy_personal_discovery_separate_from_stdio(owner_c
         batch_id = result["messages"][-1].additional_kwargs["subagent_batch_id"]
         await service.run_once(now=datetime.now(UTC))
         await asyncio.wait_for(asyncio.gather(*list(service._executions.values())), timeout=30)
-        saved = await batch_repository.get_batch(batch_id, user_id=owner)
+        saved = await batch_repository.get_batch(batch_id, user_id=storage)
         assert saved["counts"]["succeeded"] == 1, saved
-        assert any("mapped_search" in names and any(name.startswith("personal_") for name in names) for names in catalogs)
-        assert discovery_session.calls == [("search", f"fixture-{owner}")]
+        assert set(callers) == {owner}
+        if owner is None:
+            assert all("mapped_search" not in names and not any(name.startswith("personal_") for name in names) for names in catalogs)
+            assert "sse" not in discovery_session.opened
+            assert set(discovery_session.stdio_tokens) == {None}
+            assert discovery_session.calls == [("search", None)]
+        else:
+            assert any("mapped_search" in names and any(name.startswith("personal_") for name in names) for names in catalogs)
+            assert discovery_session.calls == [("search", f"fixture-{owner}")]
     finally:
         await service.stop()
         reset_current_user(token)
