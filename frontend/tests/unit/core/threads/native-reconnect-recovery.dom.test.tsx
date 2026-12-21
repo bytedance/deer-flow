@@ -894,6 +894,358 @@ test("reports a declined bootstrap submission without a false finish or automati
   }
 });
 
+test.each([
+  "EOF",
+  "broken body",
+  "broken body with receipt",
+  "broken body with final",
+  "compacted",
+  "compacted while refreshing",
+  "compacted external",
+  "compacted disjoint",
+  "full while refreshing",
+  "compacted broken body",
+  "approval",
+  "approval compacted",
+  "approval stale",
+  "approval compacted successor",
+  "compacted no graph refreshing",
+  "broken body external",
+  "broken body external with final",
+  "approval foreign",
+])("reports the last steered reply after %s", async (mode) => {
+  const approval = mode.startsWith("approval");
+  const compacted = mode.startsWith("compacted") || mode.startsWith("full");
+  const hold = mode.includes("refreshing") || mode === "compacted broken body";
+  const broken = mode.includes("broken body");
+  const omitted = !approval && !compacted && !mode.includes("with receipt");
+  const run = "run-active";
+  const fallback = fetch;
+  const items: Parameters<typeof changeRunInput>[1][] = [];
+  let reader!: ReadableStreamDefaultController<Uint8Array>;
+  let prompt!: Message;
+  let posts = 0,
+    reads = 0;
+  let stopped = false;
+  let refreshing: AbortSignal | null | undefined;
+  let durable: unknown[] = [];
+  const emit = (event: string, data: unknown) =>
+    reader.enqueue(
+      new TextEncoder().encode(
+        "event: " + event + "\ndata: " + JSON.stringify(data) + "\n\n",
+      ),
+    );
+  const notices: string[] = [];
+  clientMockState.useAdapter = true;
+  clientMockState.listRuns.mockImplementation(async () =>
+    !posts
+      ? approval
+        ? [
+            {
+              ...ACTIVE_RUN,
+              run_id: "paused",
+              status: "waiting_for_input",
+            } as unknown as Run,
+          ]
+        : []
+      : [
+          {
+            ...ACTIVE_RUN,
+            thread_id: "thread-1",
+            status: stopped ? "success" : "running",
+          } as Run,
+        ],
+  );
+  clientMockState.getHistory.mockImplementation(async () => {
+    if (!durable.length) return [];
+    reads++;
+    return [
+      { values: { messages: durable }, next: [], tasks: [], metadata: {} },
+    ];
+  });
+  rs.stubGlobal(
+    "fetch",
+    async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = input instanceof Request ? input.url : String(input);
+      if (url.endsWith("/runs/stream")) {
+        posts++;
+        if (typeof init?.body !== "string")
+          throw new Error("Expected JSON request");
+        const payload = JSON.parse(init.body) as {
+          input?: { messages: Message[] };
+          command?: unknown;
+        };
+        if (approval && posts === 1) {
+          expect(payload.command).toHaveProperty("resume");
+          expect(payload.input ?? null).toBeNull();
+        } else prompt = payload.input!.messages[0]!;
+        const body = new ReadableStream<Uint8Array>({
+          start(c) {
+            reader = c;
+          },
+        });
+        if (posts === 2) {
+          durable = [
+            prompt,
+            {
+              type: "ai",
+              id: "next",
+              content: "next answer",
+              run_id: "next-run",
+            },
+          ];
+          emit("end", null);
+          reader.close();
+        } else if (!approval) emit("values", { messages: [prompt] });
+        return new Response(body, {
+          headers: {
+            "Content-Type": "text/event-stream",
+            "Content-Location":
+              "/threads/thread-1/runs/" + (posts === 1 ? run : "next-run"),
+          },
+        });
+      }
+      if (url.endsWith("/api/features"))
+        return Response.json({ run_inputs: true });
+      if (url.endsWith("/runs/run-active/inputs")) {
+        if (typeof init?.body !== "string")
+          throw new Error("Expected JSON request");
+        const body = JSON.parse(init.body) as {
+          request_id: string;
+          text: string;
+          mode: "steer";
+        };
+        const item = {
+          id: body.request_id,
+          mode: body.mode,
+          text: body.text,
+          target_run_id: run,
+          message_id: "change-" + items.length,
+          status: "pending" as const,
+          created_at: "2026-06-01T00:00:00Z",
+        };
+        items.push(item);
+        return Response.json(item);
+      }
+      if (url.endsWith("/threads/thread-1/inputs")) {
+        if (hold && items.length === 2) {
+          refreshing ??= init?.signal;
+          return new Promise<Response>((_, reject) =>
+            init?.signal?.addEventListener(
+              "abort",
+              () => reject(new DOMException("aborted", "AbortError")),
+              { once: true },
+            ),
+          );
+        }
+        return Response.json({
+          active_run_id: posts && !stopped ? run : null,
+          items: omitted
+            ? []
+            : mode === "compacted external"
+              ? items.slice(0, 1)
+              : mode === "compacted disjoint" && items.length === 2
+                ? stopped
+                  ? items.slice(0, 1)
+                  : items.slice(1)
+                : items,
+        });
+      }
+      return fallback(input, init);
+    },
+  );
+  const { result, queryClient, unmount } = renderThread(
+    (state) => {
+      const last = state.messages.at(-1);
+      notices.push(notificationBody(last ? textOfMessage(last) : null));
+    },
+    undefined,
+    "fixture",
+  );
+  try {
+    await flushFrames();
+    if (approval) {
+      const request = {
+        version: 1 as const,
+        kind: "hitl_approval" as const,
+        request_id: "approval-1",
+        actions: [
+          {
+            tool_call_id: "tool-1",
+            tool_name: "fixture_tool",
+            request_id: "approval-1",
+            args_summary: "fictional approval",
+          },
+        ],
+        allowed_decisions: ["approve" as const],
+        pending_tool_call_ids: ["tool-1"],
+      };
+      const response = {
+        version: 1 as const,
+        kind: "human_input_response" as const,
+        source: "hitl_approval" as const,
+        request_id: "approval-1",
+        tool_call_id: "tool-1",
+        response_kind: "option" as const,
+        option_id: "approve" as const,
+        value: "",
+      };
+
+      await act(async () => {
+        expect(
+          await result.current.submitHitlApproval("thread-1", request, [
+            response,
+          ]),
+        ).toBe(true);
+      });
+    } else
+      await act(async () =>
+        result.current.sendMessage("thread-1", { text: "start", files: [] }),
+      );
+    await flushFrames();
+    expect(window.sessionStorage.getItem("lg:stream:thread-1")).toBe(run);
+    for (let i = 0; i < (compacted ? 2 : 1); i++) {
+      if (mode.startsWith("broken body external")) {
+        items.push({
+          id: "external",
+          target_run_id: run,
+          message_id: "external-message",
+          text: "adjust",
+          mode: "steer",
+          status: "applied",
+          created_at: "2026-06-01T00:00:00Z",
+        });
+        break;
+      }
+      if (i === 1 && mode === "compacted external") {
+        items.push({
+          ...items[0]!,
+          id: "external",
+          message_id: "external-message",
+        });
+        break;
+      }
+      expect(result.current.canSendInput).toBe(true);
+      await act(async () => {
+        const posted = await result.current.sendInput("adjust", "steer");
+        expect(posted).toEqual(items[i]);
+        items[i]!.status = "applied";
+      });
+      if (!hold || i === 0)
+        await act(async () =>
+          queryClient.invalidateQueries({
+            queryKey: ["threads", "thread-1", "inputs"],
+          }),
+        );
+      await flushFrames();
+    }
+    expect(result.current.runInputs.map((i) => i.id)).toEqual(
+      omitted
+        ? []
+        : mode === "compacted disjoint"
+          ? [items[1]!.id]
+          : items
+              .slice(
+                0,
+                hold || mode === "compacted external" ? 1 : items.length,
+              )
+              .map((i) => i.id),
+    );
+    if (hold) expect(refreshing?.aborted).toBe(false);
+    const changes = items.map((item) => ({
+      type: "human",
+      id: item.message_id,
+      content: item.text,
+      additional_kwargs: { run_id: run, run_input_id: item.id },
+    }));
+    const previous = {
+      type: "ai",
+      id: "old",
+      content: "old progress",
+      run_id: run,
+    };
+    const final = {
+      type: "ai",
+      id: "final",
+      content: "final answer",
+      run_id: mode === "approval foreign" ? "unrelated" : run,
+    };
+    const stale = [prompt, ...changes.slice(0, -1), previous];
+    const complete = approval
+      ? mode === "approval"
+        ? [...changes, final]
+        : mode === "approval compacted successor"
+          ? [
+              final,
+              { type: "human", id: "another", content: "other" },
+              { type: "ai", id: "other", content: "foreign", run_id: "other" },
+            ]
+          : [final]
+      : mode.startsWith("compacted")
+        ? [changes.at(-1), final]
+        : [...stale, changes.at(-1), final];
+    const liveFinal = compacted || mode.includes("with final");
+    if (!approval) {
+      act(() =>
+        emit("values", {
+          messages: liveFinal ? complete : complete.slice(0, -1),
+          applied_run_inputs: mode.includes("no graph")
+            ? undefined
+            : {
+                run_id: run,
+                ids: items.map((i) => i.id).sort(),
+              },
+        }),
+      );
+      await flushFrames();
+      if (!mode.includes("no graph"))
+        expect(
+          result.current.thread.values.applied_run_inputs?.ids,
+        ).toHaveLength(items.length);
+    }
+    durable =
+      mode === "approval stale"
+        ? [{ type: "human", id: "paused", content: "earlier" }, previous]
+        : approval
+          ? complete
+          : stale;
+    stopped = true;
+    act(() => {
+      if (broken) reader.error(new TypeError("interrupted"));
+      else {
+        if (compacted || approval) emit("end", null);
+        reader.close();
+      }
+    });
+    await flushFrames();
+    for (let i = 0; !reads && i < 3; i++)
+      await act(async () => {
+        await rs.advanceTimersByTimeAsync(2100);
+      });
+    expect(reads).toBeGreaterThan(0);
+    if (hold) expect(refreshing?.aborted).toBe(true);
+    if (broken) expect(toastMockState.error).toHaveBeenCalled();
+    if (!liveFinal) durable = complete;
+    await act(async () => {
+      await rs.advanceTimersByTimeAsync(8500);
+    });
+    await flushFrames();
+    expect(window.sessionStorage.getItem("lg:stream:thread-1")).toBeNull();
+    await act(async () =>
+      result.current.sendMessage("thread-1", { text: "again", files: [] }),
+    );
+    await flushFrames();
+    expect(posts).toBe(2);
+    expect(notices).toEqual([
+      mode === "approval foreign" ? notificationBody(null) : "final answer",
+      "next answer",
+    ]);
+  } finally {
+    unmount();
+    queryClient.clear();
+  }
+});
+
 function steerReceipt(runId: string, hidden = false) {
   return {
     type: "human",

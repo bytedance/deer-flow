@@ -35,6 +35,7 @@ import {
   clearReconnectRun,
   StreamHistoryTimeout,
   RunStreamEnded,
+  RunStreamInterrupted,
   RunStreamUnavailable,
   TERMINAL_RUN_STATUSES,
 } from "../api/api-client";
@@ -618,39 +619,53 @@ function hasAppliedInput(
   );
 }
 
-// The Gateway returns recent receipts in order, but can drop older
-// confirmations. A stream with older inputs cannot move that boundary
-// backwards. It advances it only if it contains the listed input too.
+// POST establishes identity and order even if its list refresh is still in
+// flight at EOF. GET can confirm or cancel it. Neither source guarantees
+// that all earlier inputs survive compaction or the Gateway's list limit.
 function steerBoundary(
   runId: string | null | undefined,
   live: AgentThreadState | undefined,
+  posted: RunInput[] = [],
   prior: RunInput[] = [],
   current: RunInput[] = [],
 ): { inputs: SteerReceipt[]; pending: boolean } {
   if (!runId) return { inputs: [], pending: false };
   const receipts = new Map<string, RunInput>();
-  for (const item of [...prior, ...current]) {
+  for (const item of [...posted, ...prior, ...current]) {
     if (item.target_run_id !== runId || item.mode !== "steer") continue;
     const old = receipts.get(item.id);
     if (!old || old.status === "pending" || old.status === "applying")
       receipts.set(item.id, item);
   }
-  // When the window grows, older receipts can reappear at its front.
-  // Use the order within each response, never Map insertion order.
-  const lastIn = (items: RunInput[]) => {
+  // Prefer the ordering actually observed in a single response (including
+  // equal timestamps). A disjoint older window must not roll it back.
+  const windows = [current, prior, posted];
+  function newer(a: RunInput, b: RunInput) {
+    for (const items of windows) {
+      const left = items.findIndex((x) => x.id === a.id);
+      const right = items.findIndex((x) => x.id === b.id);
+      if (left >= 0 && right >= 0) return left > right;
+    }
+    return (
+      (runStartMicros(a.created_at) ?? 0) >= (runStartMicros(b.created_at) ?? 0)
+    );
+  }
+  let listed: RunInput | undefined;
+  for (const items of windows) {
     for (let i = items.length - 1; i >= 0; i--) {
       const item = receipts.get(items[i]!.id);
-      if (item && item.status !== "cancelled" && item.status !== "not_applied")
-        return item;
+      if (!item || item.status === "not_applied" || item.status === "cancelled")
+        continue;
+      if (!listed || newer(item, listed)) listed = item;
+      break;
     }
-  };
-  const refreshed = lastIn(current);
-  const listed =
-    refreshed && !prior.some((item) => item.id === refreshed.id)
-      ? refreshed
-      : lastIn(prior);
+  }
+  const progress = live?.applied_run_inputs;
   let latest: SteerReceipt | undefined = listed;
-  let reached = !listed;
+  // A compacted stream can prove it has already crossed the listed
+  // input without retaining its human message.
+  let reached =
+    !listed || (progress?.run_id === runId && progress.ids.includes(listed.id));
   for (const message of live?.messages ?? []) {
     const id = message.additional_kwargs?.run_input_id;
     if (
@@ -667,7 +682,6 @@ function steerBoundary(
     listed.status !== "applied" &&
     !hasAppliedInput(listed, live?.applied_run_inputs, live?.messages ?? []);
   if (latest) return { inputs: [latest], pending };
-  const progress = live?.applied_run_inputs;
   // Graph IDs are a set. Without messages or receipts we know no order.
   return {
     inputs:
@@ -688,9 +702,21 @@ function precedesSteer(
 ) {
   const messages = values.messages ?? [];
   if (hasAppliedInput(last, values.applied_run_inputs, messages)) return false;
+  // Approval resumes have no new prompt. A fully compacted, precisely
+  // attributed response must still reach continuationHead for validation.
   let prefix = !messageId;
+  let beforeHuman = true;
   for (const message of messages) {
-    if (message.type !== "human") continue;
+    if (message.type !== "human") {
+      if (
+        beforeHuman &&
+        message.type === "ai" &&
+        getMessageRunId(message) === last.target_run_id
+      )
+        prefix = false;
+      continue;
+    }
+    beforeHuman = false;
     if (last.message_id && matchesSubmission(message, last.message_id))
       return false;
     if (
@@ -2953,6 +2979,7 @@ export function useThreadStream({
       | "missing"
       | "finished";
     priorRuns?: number;
+    postedSteers?: RunInput[];
     priorInputs?: Awaited<ReturnType<typeof fetchRunInputState>>;
   };
   // A lost Save receipt can outlive the bounded admission search. Keep
@@ -3082,6 +3109,7 @@ export function useThreadStream({
               : recoveredMessageId,
         deferredHead: same ? previous.deferredHead : undefined,
         liveHead: same ? previous.liveHead : undefined,
+        postedSteers: same ? previous.postedSteers : undefined,
         unavailable: source === "unavailable" || (same && previous.unavailable),
       };
       if (
@@ -3617,6 +3645,7 @@ export function useThreadStream({
       // The SDK refreshes history after EOF. Preserve the admitted stream's
       // final values before an older checkpoint can replace them.
       if (
+        event instanceof RunStreamInterrupted ||
         event instanceof RunStreamUnavailable ||
         event instanceof RunStreamEnded
       ) {
@@ -3637,6 +3666,7 @@ export function useThreadStream({
           if (liveHead) publish({ ...active, liveHead });
         }
       }
+      if (event instanceof RunStreamInterrupted) return;
       // SDK onFinish requires a history head. The Gateway end event or
       // terminal preflight is sufficient even if history is delayed or fails.
       if (event instanceof RunStreamEnded) {
@@ -3986,6 +4016,7 @@ export function useThreadStream({
       rejoined: false,
       continuation: undefined,
       liveHead: undefined,
+      postedSteers: undefined,
       deferredHead: undefined,
     });
     setChatFinishes((pending) => [...pending, watch]);
@@ -4090,6 +4121,7 @@ export function useThreadStream({
       steerBoundary(
         receipt.run_id,
         receipt.liveHead,
+        receipt.postedSteers,
         receipt.priorInputs?.items,
         queryClient.getQueryData<RunWatch["priorInputs"]>(inputKey)?.items,
       );
@@ -4698,6 +4730,23 @@ export function useThreadStream({
       const controller = new AbortController();
       runInputAbortRef.current?.abort();
       runInputAbortRef.current = controller;
+      const remember = (item: RunInput) => {
+        const active = watchRef.current;
+        if (
+          item.mode === "steer" &&
+          active?.thread_id === targetThread &&
+          active.run_id === item.target_run_id
+        )
+          publish({
+            ...active,
+            postedSteers: [...(active.postedSteers ?? []), item],
+          });
+        runInputAttemptRef.current = null;
+        void queryClient.invalidateQueries({
+          queryKey: runInputsKey(targetThread),
+        });
+        return item;
+      };
       try {
         const item = await submitRunInput({
           threadId: targetThread,
@@ -4711,11 +4760,7 @@ export function useThreadStream({
         });
         if (controller.signal.aborted)
           throw new Error("thread-submission-stale");
-        runInputAttemptRef.current = null;
-        void queryClient.invalidateQueries({
-          queryKey: runInputsKey(targetThread),
-        });
-        return item;
+        return remember(item);
       } catch (error) {
         if (!controller.signal.aborted) {
           const accepted = await fetchRunInputs(targetThread, controller.signal)
@@ -4725,13 +4770,7 @@ export function useThreadStream({
               ),
             )
             .catch(() => undefined);
-          if (accepted && !controller.signal.aborted) {
-            runInputAttemptRef.current = null;
-            void queryClient.invalidateQueries({
-              queryKey: runInputsKey(targetThread),
-            });
-            return accepted;
-          }
+          if (accepted && !controller.signal.aborted) return remember(accepted);
           // A conflict rejects this submission. Let the next user attempt
           // target the current run, but retain the original identity for
           // uncertain failures: the recent-input list may omit its receipt.
@@ -4752,6 +4791,7 @@ export function useThreadStream({
       context,
       inputTarget,
       locale,
+      publish,
       onStreamThreadId,
       queryClient,
       t.inputBox.runInputUnavailable,
