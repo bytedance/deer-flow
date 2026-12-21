@@ -1471,6 +1471,42 @@ discarded results. With either filter enabled, the tool returns `[]` when
 You.com finds no results or filtering removes every result. Without filters,
 an empty response keeps the existing `No results found` error.
 
+#### Serply source filters
+
+Set `SERPLY_API_KEY` and configure the `web_search` entry in `config.yaml`.
+The same filters apply to the `search`, `news` and `scholar` verticals.
+
+```yaml
+tools:
+  - name: web_search
+    group: web
+    use: deerflow.community.serply.tools:web_search_tool
+    vertical: news
+    max_results: 2
+    include_domains: [example.com]
+    exclude_domains: [ads.example.com]
+```
+
+Each optional list accepts up to 10 domains before deduplication and follows
+the [DuckDuckGo domain rules](#duckduckgo-source-filters). Omit a list or use
+`[]` to leave it unrestricted. Explicit `null`, other non-list values and
+invalid domains cause a configuration error before any request.
+
+DeerFlow checks the original result URLs locally. Each domain matches the
+exact host and its subdomains, and exclusion takes precedence. DeerFlow keeps
+the original order and applies `max_results` after filtering. The query and
+requested count stay unchanged. Filtering can leave fewer matches than
+requested because DeerFlow makes no extra requests.
+
+For Scholar, the article link determines whether to keep the row. DeerFlow
+checks the PDF link separately and sets `pdf_url` to `""` if the link falls
+outside the filters or fails the usual URL safety checks.
+
+With either list active, the tool returns `results: []` and `total_results: 0`
+if Serply finds no results or every row is filtered out. With both filters
+disabled, an empty search still returns `No results found`. HTTP and response
+format errors remain errors.
+
 #### Serper source filters
 
 ```yaml
