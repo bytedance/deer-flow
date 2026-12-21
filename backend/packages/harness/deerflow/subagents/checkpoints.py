@@ -7,6 +7,7 @@ does not infer a database from a request or hot-reload infrastructure settings.
 from __future__ import annotations
 
 import asyncio
+import logging
 import threading
 from collections.abc import AsyncIterator, Callable, Coroutine
 from contextlib import AsyncExitStack, asynccontextmanager
@@ -20,7 +21,11 @@ from langgraph.checkpoint.memory import InMemorySaver
 
 from deerflow.config.app_config import AppConfig
 from deerflow.runtime.checkpointer import async_provider
+from deerflow.runtime.checkpointer.subagent_closure import ClosureError, SubagentClosureStore, WriterIdentity
+from deerflow.runtime.checkpointer.subagent_writer import CheckpointWriter
 from deerflow.utils.file_io import await_drained
+
+logger = logging.getLogger(__name__)
 
 _runtimes: dict[int, SubagentCheckpointRuntime] = {}
 _registry_lock = threading.Lock()
@@ -58,12 +63,14 @@ async def _on_isolated_loop[T](factory: Callable[[], Coroutine[Any, Any, T]], *,
 class SubagentCheckpointRuntime:
     """One saver shared by native children on their persistent execution loop."""
 
-    def __init__(self, config: AppConfig, parent_saver: BaseCheckpointSaver) -> None:
+    def __init__(self, config: AppConfig, parent_saver: BaseCheckpointSaver, *, allow_closure: bool = False) -> None:
         self.config = config.model_copy(deep=True)
+        self.allow_closure = allow_closure
         self.parent_saver = parent_saver
         self.mode = config.database.checkpoint_channel_mode
         self.loop: asyncio.AbstractEventLoop | None = None
         self.saver: BaseCheckpointSaver | None = None
+        self.closure_store: SubagentClosureStore | None = None
         self.closed = False
         self.closing = False
         self._stack: AsyncExitStack | None = None
@@ -84,6 +91,10 @@ class SubagentCheckpointRuntime:
         self.loop = asyncio.get_running_loop()
         self._stack = AsyncExitStack()
         self.saver = await self._stack.enter_async_context(async_provider.make_checkpointer(self.config))
+        # Embedded hosts own the LangGraph schema only. Existing persistent
+        # guards still apply to their writes without installing new ones.
+        if self.allow_closure:
+            self.closure_store = await SubagentClosureStore.install(self.saver, self.config)
 
     async def stop(self) -> None:
         if self.closed:
@@ -109,12 +120,13 @@ class SubagentCheckpointRuntime:
 
 
 @asynccontextmanager
-async def subagent_checkpoint_runtime(config: AppConfig, parent_saver: BaseCheckpointSaver) -> AsyncIterator[SubagentCheckpointRuntime | None]:
+async def subagent_checkpoint_runtime(config: AppConfig, parent_saver: BaseCheckpointSaver, *, allow_closure: bool = False) -> AsyncIterator[SubagentCheckpointRuntime | None]:
     """Own the isolated saver inside the parent saver's application lifetime.
 
     Admission is captured at dispatch; shutdown fences new leases, cancels and
     drains existing executions, and closes the peer on its owning loop. The
-    parent connection must remain open until this context exits.
+    parent connection must remain open until this context exits. Only the
+    Gateway supplies server-owned thread lifecycles for durable closure.
     """
     if getattr(getattr(config, "subagent_runtime", None), "checkpoint_enabled", False) is not True:
         yield None
@@ -127,7 +139,7 @@ async def subagent_checkpoint_runtime(config: AppConfig, parent_saver: BaseCheck
     if legacy is not None and legacy.type == "sqlite" and legacy.connection_string == ":memory:":
         raise ValueError("subagent_runtime.checkpoint_enabled requires file-backed SQLite, not :memory:")
 
-    runtime = SubagentCheckpointRuntime(config, parent_saver)
+    runtime = SubagentCheckpointRuntime(config, parent_saver, allow_closure=allow_closure)
     registered = False
     try:
         await await_drained(_on_isolated_loop(runtime.start))
@@ -182,10 +194,18 @@ def checkpoint_runtime() -> SubagentCheckpointRuntime | None:
 
 
 @asynccontextmanager
-async def subagent_checkpoint_scope(*, execution_id: str, run_id: str | None, tool_call_id: str | None, agent_name: str) -> AsyncIterator[None]:
+async def subagent_checkpoint_scope(
+    *,
+    execution_id: str,
+    run_id: str | None,
+    tool_call_id: str | None,
+    agent_name: str,
+    thread_id: str | None = None,
+    thread_incarnation: str | None = None,
+) -> AsyncIterator[CheckpointWriter | None]:
     runtime = _captured_runtime.get()
     if runtime is None:
-        yield
+        yield None
         return
     if runtime.closing or runtime.closed:
         raise SubagentCheckpointError("Subagent checkpoint runtime is shutting down")
@@ -207,6 +227,14 @@ async def subagent_checkpoint_scope(*, execution_id: str, run_id: str | None, to
         CONFIG_KEY_CHECKPOINTER: runtime.saver,
         "checkpoint_ns": NS_SEP.join((configurable["checkpoint_ns"], f"deerflow_subagent:{execution_id}")),
     }
+    writer = None
+    expected = None
+    if runtime.closure_store is not None and runtime.saver is not None:
+        if runtime.allow_closure and thread_id == configurable["thread_id"] and thread_incarnation:
+            expected = WriterIdentity(thread_id, thread_incarnation, execution_id, child_configurable["checkpoint_ns"], run_id)
+        # Even untracked peers must share the connection's rollback boundary.
+        writer = CheckpointWriter(runtime.closure_store, expected)
+        child_configurable[CONFIG_KEY_CHECKPOINTER] = writer.wrap(runtime.saver)
     metadata = {
         **inherited.get("metadata", {}),
         "deerflow_subagent_execution_id": execution_id,
@@ -221,8 +249,19 @@ async def subagent_checkpoint_scope(*, execution_id: str, run_id: str | None, to
     task = asyncio.current_task()
     runtime._executions.add(task)
     try:
-        yield
+        yield writer if expected is not None else None
     finally:
-        runtime._executions.discard(task)
-        _active_runtime.reset(runtime_token)
-        var_child_runnable_config.reset(config_token)
+        try:
+            if writer is not None:
+                writer.seal()
+                try:
+                    await writer.drain_and_close()
+                except Exception as exc:
+                    # Closure is evidence, never an admission or task failure.
+                    # Preserve any original exception or cancellation.
+                    reason = str(exc) if isinstance(exc, ClosureError) else type(exc).__name__
+                    logger.warning("Subagent checkpoint closure unverified execution=%s reason=%s", execution_id, reason)
+        finally:
+            runtime._executions.discard(task)
+            _active_runtime.reset(runtime_token)
+            var_child_runnable_config.reset(config_token)

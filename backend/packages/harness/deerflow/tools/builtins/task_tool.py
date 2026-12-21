@@ -1260,7 +1260,10 @@ async def task_tool(
     # Carry the host-captured lifecycle, including legacy None, without
     # inventing a legacy scope for missing context or re-reading thread state.
     if THREAD_INCARNATION_CONTEXT_KEY in parent_context:
-        executor_kwargs["thread_incarnation"] = parent_context[THREAD_INCARNATION_CONTEXT_KEY]
+        incarnation = parent_context[THREAD_INCARNATION_CONTEXT_KEY]
+        executor_kwargs["thread_incarnation"] = incarnation
+        if isinstance(incarnation, str) and incarnation and not parent_context.get("is_subagent"):
+            executor_kwargs["from_task_tool"] = True
     if context_snapshot is not None:
         executor_kwargs["context_snapshot"] = context_snapshot
     middleware_recorder = None

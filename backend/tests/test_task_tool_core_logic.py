@@ -4160,6 +4160,15 @@ def test_task_tool_forwards_captured_thread_incarnation(monkeypatch, incarnation
     runtime.context["thread_incarnation"] = incarnation
     executor_kwargs, _ = _capture_executor_call(monkeypatch, runtime=runtime)
     assert executor_kwargs["thread_incarnation"] is incarnation
+    assert bool(executor_kwargs.get("from_task_tool")) == (isinstance(incarnation, str) and bool(incarnation))
+
+
+def test_nested_task_cannot_claim_top_level_checkpoint_closure(monkeypatch):
+    runtime = _make_runtime()
+    runtime.context.update(thread_incarnation="server-captured", is_subagent=True, from_task_tool=True)
+    executor_kwargs, _ = _capture_executor_call(monkeypatch, runtime=runtime)
+    assert executor_kwargs["thread_incarnation"] == "server-captured"
+    assert not executor_kwargs.get("from_task_tool")
 
 
 def test_task_tool_does_not_invent_missing_thread_incarnation(monkeypatch):
@@ -4169,6 +4178,8 @@ def test_task_tool_does_not_invent_missing_thread_incarnation(monkeypatch):
     runtime.config.setdefault("configurable", {})["thread_incarnation"] = "untrusted-config"
     executor_kwargs, _ = _capture_executor_call(monkeypatch, runtime=runtime)
     assert "thread_incarnation" not in executor_kwargs
+    assert "from_task_tool" not in executor_kwargs
+    assert "from_task_tool" not in task_tool_module.task_tool.tool_call_schema.model_fields
     assert "thread_incarnation" not in task_tool_module.task_tool.tool_call_schema.model_fields
 
 

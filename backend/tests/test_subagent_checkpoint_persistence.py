@@ -637,6 +637,35 @@ async def test_partial_host_startup_closes_peer_before_parent(native_executor, t
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("schema", ["0068", "current", "guarded"])
+async def test_embedded_history_does_not_require_or_install_closure_guards(native_executor, tmp_path, schema):
+    from alembic import command
+    from sqlalchemy.ext.asyncio import create_async_engine
+
+    from deerflow.persistence.bootstrap import _get_alembic_config, bootstrap_schema
+    from deerflow.subagents.checkpoints import subagent_checkpoint_runtime
+
+    config = _config(tmp_path)
+    async with make_checkpointer(config) as parent:
+        engine = create_async_engine(config.database.app_sqlalchemy_url)
+        try:
+            if schema == "0068":
+                await asyncio.to_thread(command.upgrade, _get_alembic_config(engine), "0068_coordination_parent_thread")
+            else:
+                await bootstrap_schema(engine, backend="sqlite")
+        finally:
+            await engine.dispose()
+        if schema == "guarded":
+            async with subagent_checkpoint_runtime(config, parent, allow_closure=True) as gateway:
+                assert gateway.closure_store is not None
+        async with subagent_checkpoint_runtime(config, parent) as runtime:
+            assert runtime.saver is not None and runtime.closure_store is None
+        with closing(sqlite3.connect(config.database.sqlite_path)) as db:
+            guards = db.execute("SELECT count(*) FROM sqlite_schema WHERE type='trigger' AND name GLOB 'df_dcr_v1_*'").fetchone()[0]
+            assert guards == (4 if schema == "guarded" else 0)
+
+
+@pytest.mark.asyncio
 async def test_gateway_runtime_installs_and_closes_peer(native_executor, tmp_path):
     from fastapi import FastAPI
 
@@ -649,6 +678,10 @@ async def test_gateway_runtime_installs_and_closes_peer(native_executor, tmp_pat
         saver = app.state.checkpointer
         runtime = _runtimes[id(saver)]
         assert runtime.saver is not saver
+        assert runtime.closure_store is not None
+        with closing(sqlite3.connect(config.database.sqlite_path)) as reader:
+            assert reader.execute("SELECT count(*) FROM sqlite_schema WHERE type='trigger' AND name GLOB 'df_dcr_v1_*'").fetchone() == (4,)
+            assert reader.execute("SELECT count(*) FROM subagent_checkpoint_writers").fetchone() == (0,)
         assert runtime.loop is not asyncio.get_running_loop()
         assert config.run_events.backend == "memory"
         await saver.setup()
@@ -830,3 +863,364 @@ async def test_shutdown_drains_cancelled_child_and_fences_late_dispatch(native_e
             assert "shutting down" in after_close.error
         finally:
             native_executor.cleanup_background_task(after_close_id)
+
+
+class _DelegatingModel(_OfflineModel):
+    def _generate(self, messages, stop=None, run_manager=None, **kwargs):
+        if isinstance(messages[-1], ToolMessage):
+            answer = AIMessage(content="PARENT_FINAL")
+        else:
+            # Reuse both provider IDs on the second turn.
+            args = {"subagent_type": "general-purpose", "prompt": "Use echo once", "description": "Checkpoint siblings"}
+            answer = AIMessage(content="", tool_calls=[{"id": f"outer-{i}", "name": "task", "args": args} for i in range(2)])
+        return ChatResult(generations=[ChatGeneration(message=answer)])
+
+
+def _same_node_parent(task, schema, saver):
+    """Two graph invocations share one real node's LangGraph subgraph counter."""
+    from langchain.tools import ToolRuntime
+    from langgraph.runtime import Runtime
+
+    async def delegate(state, config: RunnableConfig, runtime: Runtime):
+        async def call(tool_id):
+            tool_runtime = ToolRuntime(state=state, context=runtime.context, config=config, stream_writer=runtime.stream_writer, store=runtime.store, tool_call_id=tool_id)
+            await task.coroutine(runtime=tool_runtime, tool_call_id=tool_id, prompt="Use echo once", description="Checkpoint siblings", subagent_type="general-purpose")
+
+        await asyncio.gather(call("outer-0"), call("outer-1"))
+        return {"messages": [AIMessage(content="PARENT_FINAL")]}
+
+    graph = StateGraph(schema, context_schema=dict)
+    graph.add_node("delegate", delegate)
+    graph.add_edge(START, "delegate")
+    graph.add_edge("delegate", END)
+    return graph.compile(checkpointer=saver)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["full", "delta"])
+@pytest.mark.parametrize("same_node", [False, True], ids=["tool_nodes", "shared_counter"])
+async def test_gateway_task_closes_siblings_independently_and_reopens(native_executor, native_task_tool, tmp_path, monkeypatch, mode, same_node):
+    from fastapi import FastAPI
+    from langchain.agents import create_agent
+
+    from app.gateway.deps import langgraph_runtime
+    from deerflow.agents.thread_state import get_thread_state_schema
+    from deerflow.runtime.checkpointer.subagent_closure import SubagentClosureStore
+    from deerflow.runtime.runs.worker import _build_runtime_context
+
+    config = _config(tmp_path, mode=mode)
+    for env, path, body in (
+        ("DEER_FLOW_CONFIG_PATH", tmp_path / "config.yaml", config.model_dump_json()),
+        ("DEER_FLOW_EXTENSIONS_CONFIG_PATH", tmp_path / "extensions_config.json", "{}"),
+    ):
+        path.write_text(body, encoding="utf-8", newline="\n")
+        monkeypatch.setenv(env, str(path))
+    thread_id = "gateway-closure"
+    app = FastAPI()
+    results = []
+    dispatch = native_executor.SubagentExecutor.execute_async
+    close = SubagentClosureStore.close_writer
+    observed = []
+
+    def capture(self, *args, **kwargs):
+        execution_id = dispatch(self, *args, **kwargs)
+        results.append(native_executor.get_background_task_result(execution_id))
+        return execution_id
+
+    @tool("echo")
+    async def gated_echo(text: str) -> str:
+        """Hold the first sibling to enter the tool until the other closes."""
+        if not arrived.is_set():
+            arrived.set()
+            await asyncio.wait_for(first_commit.wait(), 10)
+        return text
+
+    def count_writers():
+        with closing(sqlite3.connect(config.database.sqlite_path)) as db:
+            return db.execute("SELECT count(*), count(closure_seq) FROM subagent_checkpoint_writers").fetchone()
+
+    async def observe_commit(self, owner, **kwargs):
+        record = await close(self, owner, **kwargs)
+        if not first_commit.is_set():
+            try:
+                observed.append(await asyncio.to_thread(count_writers))
+            finally:
+                first_commit.set()
+        return record
+
+    monkeypatch.setattr(native_executor.SubagentExecutor, "execute_async", capture)
+    monkeypatch.setattr(SubagentClosureStore, "close_writer", observe_commit)
+    monkeypatch.setattr("deerflow.tools.get_available_tools", lambda **kwargs: [gated_echo])
+    async with langgraph_runtime(app, config):
+        thread = await app.state.thread_store.create(thread_id, user_id=None)
+        schema = get_thread_state_schema(mode)
+        if same_node:
+            parent = _same_node_parent(native_task_tool, schema, app.state.checkpointer)
+        else:
+            parent = create_agent(model=_DelegatingModel(), tools=[native_task_tool], checkpointer=app.state.checkpointer, context_schema=dict, state_schema=schema)
+        for turn in range(2):
+            arrived = asyncio.Event()
+            first_commit = asyncio.Event()
+            run_id = f"parent-{turn}"
+            context = _build_runtime_context(thread_id, run_id, {"thread_incarnation": "untrusted", "user_id": "task-user", "user_role": "admin"}, config, thread_incarnation=thread["incarnation"])
+            state = await asyncio.wait_for(
+                parent.ainvoke(
+                    {"messages": [HumanMessage(content=f"Delegate {turn}")]},
+                    config={"configurable": {"thread_id": thread_id}, "metadata": {"model_name": "offline", "run_id": run_id}},
+                    context=context,
+                ),
+                timeout=30,
+            )
+            assert state["messages"][-1].content == "PARENT_FINAL"
+            assert len(results) == (turn + 1) * 2
+            for result in results[-2:]:
+                assert await asyncio.to_thread(result.execution_done_event.wait, 10)
+                assert result.status.value == "completed", result.error
+            assert observed and observed[-1] == (2 * (turn + 1), 2 * turn + 1)
+
+    with closing(sqlite3.connect(config.database.sqlite_path)) as db:
+        rows = db.execute("SELECT checkpoint_ns, execution_id, parent_run_id, closure_seq, thread_incarnation FROM subagent_checkpoint_writers ORDER BY closure_seq").fetchall()
+    assert [row[3] for row in rows] == [1, 2, 3, 4]
+    assert {row[4] for row in rows} == {thread["incarnation"]}
+    assert {row[1] for row in rows} == {result.task_id for result in results}
+    assert [row[2] for row in rows] == ["parent-0", "parent-0", "parent-1", "parent-1"]
+    if same_node:
+        assert sorted(row[2] for row in rows if row[0].endswith("|1")) == ["parent-0", "parent-1"]
+    # Isolated Python with no site packages or repository on sys.path.
+    script = shutil.copy(Path(__file__).resolve().parents[1] / "scripts" / "subagent_history_inventory.py", tmp_path)
+    cli = await asyncio.to_thread(subprocess.run, [sys.executable, "-I", "-S", script, "--db", config.database.sqlite_path, "--thread-id", thread_id], cwd=tmp_path, capture_output=True, text=True, check=True, timeout=30)
+    report = json.loads(cli.stdout)["histories"]
+    assert {item["checkpoint_ns"] for item in report} == {row[0] for row in rows}
+    assert sorted(item["closure_seq"] for item in report) == [1, 2, 3, 4]
+    assert all(item["status"] == "closed / retained" and item["closed_at_ms"] > 0 for item in report)
+    async with make_checkpointer(config) as reader:
+        child = create_agent(model=_OfflineModel(), tools=[echo], state_schema=schema, checkpointer=reader)
+        entries = [entry async for entry in reader.alist({"configurable": {"thread_id": thread_id}})]
+        root_ids = {entry.checkpoint["id"] for entry in entries if not entry.config["configurable"].get("checkpoint_ns")}
+        assert root_ids
+        for ns, execution_id, run_id, *_ in rows:
+            assert f"|deerflow_subagent:{execution_id}" in ns
+            history = [entry for entry in entries if entry.config["configurable"].get("checkpoint_ns") == ns]
+            assert history and all(entry.metadata["parents"][""] in root_ids for entry in history)
+            assert all(entry.metadata["deerflow_parent_run_id"] == run_id for entry in history)
+            restored = await child.aget_state({"configurable": {"thread_id": thread_id, "checkpoint_ns": ns, "__pregel_checkpointer": reader}})
+            messages = restored.values["messages"]
+            assert any(isinstance(message, ToolMessage) and message.content == "child evidence" for message in messages)
+            assert messages[-1].content == "CHILD_FINAL"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("outcome", "terminal", "finished"),
+    [
+        ("normal", "completed", True),
+        ("business_failure", "failed", True),
+        ("interrupt", "completed", False),
+        ("recursion", "completed", False),
+        ("close_failure", "failed", False),
+        ("stream_failure", "failed", False),
+        ("cancel", "cancelled", False),
+    ],
+)
+async def test_executor_certifies_only_natural_exhaustion_and_acknowledged_close(native_executor, tmp_path, monkeypatch, outcome, terminal, finished):
+    from langgraph.errors import GraphRecursionError
+
+    from deerflow.subagents import checkpoints
+    from deerflow.subagents.config import SubagentConfig
+
+    events = []
+    executor = native_executor.SubagentExecutor(
+        config=SubagentConfig(name="test", description="Closure", system_prompt="Test"),
+        tools=[],
+        app_config=_config(tmp_path),
+        thread_id="thread",
+        parent_model="offline",
+    )
+    result = native_executor.SubagentResult(task_id=str(uuid4()), trace_id="test", status=native_executor.SubagentStatus.PENDING)
+
+    class Writer:
+        def producer_finished(self):
+            events.append("finished")
+
+    @asynccontextmanager
+    async def scope(**kwargs):
+        yield Writer()
+        assert not result.execution_done_event.is_set()
+        events.append("exit")
+
+    class Agent:
+        async def astream(self, *args, **kwargs):
+            message = AIMessage(content="partial", additional_kwargs={"deerflow_error_fallback": outcome == "business_failure"})
+            chunk = {"messages": [message]}
+            if outcome == "interrupt":
+                chunk["__interrupt__"] = ("resume",)
+            if outcome == "cancel":
+                result.cancel_event.set()
+            yield chunk
+            if outcome == "recursion":
+                raise GraphRecursionError("limit")
+            if outcome == "stream_failure":
+                raise RuntimeError("stream failed")
+
+    async def close(stream):
+        await stream.aclose()
+        events.append("close")
+        if outcome == "close_failure":
+            raise RuntimeError("close failed")
+
+    async def create(*args, **kwargs):
+        return Agent()
+
+    monkeypatch.setattr(checkpoints, "subagent_checkpoint_scope", scope)
+    monkeypatch.setattr(executor, "_create_agent", create)
+    monkeypatch.setattr(native_executor, "close_agent_stream", close)
+    await executor._aexecute("Task", result)
+    assert result.status.value == terminal, result.error
+    assert result.execution_done_event.is_set()
+    assert events == (["close", "finished", "exit"] if finished else ["close", "exit"])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("case", ["timeout", "shutdown", "close_failure", "capacity", "direct", "legacy"])
+async def test_gateway_execution_lifecycle_keeps_closure_separate_from_result(native_executor, tmp_path, monkeypatch, caplog, case):
+    from fastapi import FastAPI
+
+    from app.gateway.deps import langgraph_runtime
+    from deerflow.subagents.capacity import SubagentCapacityRejected
+    from deerflow.subagents.checkpoints import _on_isolated_loop, _runtimes
+    from deerflow.subagents.config import SubagentConfig
+
+    config = _config(tmp_path)
+    app = FastAPI()
+    thread_id = "closure-lifecycle"
+    entered = threading.Event()
+    parked = threading.Event()
+    release = threading.Event()
+    results = []
+
+    @tool("echo")
+    async def controlled_echo(text: str) -> str:
+        """Hold the tool open through timeout and pause its cancellation cleanup."""
+        if case == "timeout":
+            entered.set()
+            try:
+                await asyncio.Event().wait()
+            finally:
+                parked.set()
+                await asyncio.to_thread(release.wait, 15)
+        return text
+
+    def state():
+        with closing(sqlite3.connect(config.database.sqlite_path)) as db:
+            return db.execute("SELECT closure_seq FROM subagent_checkpoint_writers").fetchall()
+
+    async with langgraph_runtime(app, config):
+        saver = app.state.checkpointer
+        runtime = _runtimes[id(saver)]
+        thread = await app.state.thread_store.create(thread_id, user_id=None)
+        executor = native_executor.SubagentExecutor(
+            config=SubagentConfig(name="test", description="Closure boundaries", system_prompt="Use echo.", timeout_seconds=30),
+            tools=[controlled_echo],
+            parent_model="offline",
+            thread_id=thread_id,
+            thread_incarnation=None if case == "legacy" else thread["incarnation"],
+            from_task_tool=case != "direct",
+            run_id="parent",
+            app_config=config,
+        )
+        if case == "timeout":
+            wait = executor._await_admitted_execution
+            register = runtime.closure_store.register
+            registered = threading.Event()
+
+            async def observe_registration(owner):
+                await register(owner)
+                registered.set()
+
+            async def expire(task, result, timeout, **kwargs):
+                # LangGraph may enter a tool before its asynchronous checkpoint
+                # writes start. This case specifically observes an OPEN row.
+                assert await asyncio.to_thread(entered.wait, 10)
+                assert await asyncio.to_thread(registered.wait, 10)
+                timeout.deadline = 0
+                return await wait(task, result, timeout, **kwargs)
+
+            monkeypatch.setattr(runtime.closure_store, "register", observe_registration)
+            monkeypatch.setattr(executor, "_await_admitted_execution", expire)
+        if case == "capacity":
+
+            class Rejected:
+                @asynccontextmanager
+                async def slot(self):
+                    raise SubagentCapacityRejected("no slot")
+                    yield
+
+            executor.execution_capacity = Rejected()
+        if case == "close_failure":
+            with closing(sqlite3.connect(config.database.sqlite_path)) as db, db:
+                db.execute(
+                    """CREATE TRIGGER fail_close BEFORE UPDATE OF closure_seq ON subagent_checkpoint_writers
+                       BEGIN SELECT RAISE(ABORT, 'closure fault'); END"""
+                )
+        if case == "shutdown":
+            close = runtime.closure_store.close_writer
+
+            async def hold_commit(*args, **kwargs):
+                parked.set()
+                assert await asyncio.to_thread(release.wait, 15)
+                return await close(*args, **kwargs)
+
+            monkeypatch.setattr(runtime.closure_store, "close_writer", hold_commit)
+
+        async def delegate(_state):
+            execution_id = executor.execute_async("Use echo")
+            result = native_executor.get_background_task_result(execution_id)
+            results.append(result)
+            stop = None
+            try:
+                if case in {"shutdown", "timeout"}:
+                    assert await asyncio.to_thread(parked.wait, 12)
+                    assert result.status.value == ("completed" if case == "shutdown" else "timed_out")
+                    assert not result.execution_done_event.is_set()
+                    assert state() == [(None,)]
+                    if case == "shutdown":
+
+                        async def stop_peer():
+                            pending = asyncio.create_task(runtime.stop())
+                            try:
+                                await asyncio.sleep(0)
+                                assert runtime.closing and not runtime.closed
+                                assert runtime._executions
+                            finally:
+                                release.set()
+                                await pending
+
+                        stop = asyncio.create_task(_on_isolated_loop(stop_peer, loop=runtime.loop))
+                        await stop
+                        assert runtime.closed
+            finally:
+                release.set()
+                assert await asyncio.to_thread(result.execution_done_event.wait, 15)
+                native_executor.cleanup_background_task(execution_id)
+            return {"messages": [AIMessage(content="parent continues")]}
+
+        graph = StateGraph(MessagesState)
+        graph.add_node("delegate", delegate)
+        graph.add_edge(START, "delegate")
+        graph.add_edge("delegate", END)
+        parent = graph.compile(checkpointer=saver)
+        await asyncio.wait_for(parent.ainvoke({"messages": [HumanMessage(content="Delegate")]}, {"configurable": {"thread_id": thread_id}}), 40)
+        [result] = results
+        assert result.status.value == {"timeout": "timed_out", "capacity": "failed"}.get(case, "completed"), result.error
+        assert result.admission_failure == (case == "capacity")
+        if case == "close_failure":
+            assert any("closure unverified" in record.message and "IntegrityError" in record.message for record in caplog.records)
+            assert result.result == "CHILD_FINAL"
+        expected = {"shutdown": [(1,)], "timeout": [(None,)], "close_failure": [(None,)]}
+        assert state() == expected.get(case, [])
+    histories = inspect_thread(Path(config.database.sqlite_path), thread_id)
+    if case == "capacity":
+        assert not histories
+    else:
+        [history] = histories
+        assert history["status"] == ("closed / retained" if case == "shutdown" else "unknown / retained")
