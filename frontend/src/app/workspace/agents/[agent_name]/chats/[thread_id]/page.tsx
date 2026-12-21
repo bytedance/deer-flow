@@ -247,6 +247,7 @@ export default function AgentChatPage() {
     restInterrupts: threadMetadata.data?.interrupts,
     restInterruptsLoading: threadMetadata.isLoading,
     restInterruptsError: threadMetadata.isError,
+    restInterruptsUpdatedAt: threadMetadata.dataUpdatedAt,
   });
 
   useMarkOpenSidebarResult(
@@ -313,7 +314,10 @@ export default function AgentChatPage() {
       }
       if (choice?.model_name) {
         if (choice.scope === "task") {
-          if (settings.context.mode !== "ultra") {
+          if (
+            (options?.resolvedSelection?.mode ?? settings.context.mode) !==
+            "ultra"
+          ) {
             toast.error(
               locale.startsWith("zh")
                 ? "当前未启用子任务，请先启用 Ultra 模式。"

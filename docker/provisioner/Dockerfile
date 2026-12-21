@@ -22,7 +22,7 @@ RUN pip install --no-cache-dir \
     kubernetes
 
 WORKDIR /app
-COPY app.py .
+COPY app.py desktop.py ./
 
 EXPOSE 8002
 
