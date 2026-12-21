@@ -2670,19 +2670,21 @@ class TestStagnationCycleAndJitterDetection:
         assert decision is None and warn_key is None
 
     @pytest.mark.parametrize(
-        ("next_query", "expect_pingpong"),
+        ("query", "next_query", "expect_pingpong"),
         [
-            ("比亚迪财务数据", True),
-            ("宁德时代产能规划", False),
+            ("比亚迪财务数据", "比亚迪财务数据", True),
+            ("比亚迪财务数据", "宁德时代产能规划", False),
+            ("DeerFlow 中文文档", "deerflow 中文文档", True),
+            ("DeerFlow 中文文档", "deerflow 中文文档 tips", False),
         ],
     )
-    def test_cjk_target_signatures_are_distinct_and_control_pingpong_breakout(self, next_query, expect_pingpong):
+    def test_cjk_target_signatures_are_distinct_and_control_pingpong_breakout(self, query, next_query, expect_pingpong):
         from deerflow.agents.middlewares.loop_detection_middleware import _extract_target_signature
 
-        sig_a = _extract_target_signature([{"name": "web_search", "args": {"query": "比亚迪财务数据"}}])
-        sig_b = _extract_target_signature([{"name": "web_search", "args": {"query": "宁德时代产能规划"}}])
+        sig_a = _extract_target_signature([{"name": "web_search", "args": {"query": query}}])
+        sig_b = _extract_target_signature([{"name": "web_search", "args": {"query": next_query}}])
         assert sig_a is not None and sig_b is not None
-        assert sig_a != sig_b
+        assert (sig_a == sig_b) is expect_pingpong
 
         mw = LoopDetectionMiddleware(warn_threshold=5, jitter_warn_threshold=5)
         runtime = _make_runtime(f"cjk-pp-t-{expect_pingpong}", f"cjk-pp-r-{expect_pingpong}")
@@ -2691,7 +2693,7 @@ class TestStagnationCycleAndJitterDetection:
         for cycle in range(2):
             ws_id = f"ws-{cycle}"
             rf_id = f"rf-{cycle}"
-            messages.append(AIMessage(id=f"ai-ws-{cycle}", content="", tool_calls=[{"id": ws_id, "name": "web_search", "args": {"query": "比亚迪财务数据"}}]))
+            messages.append(AIMessage(id=f"ai-ws-{cycle}", content="", tool_calls=[{"id": ws_id, "name": "web_search", "args": {"query": query if cycle == 0 else query.lower()}}]))
             mw._track_and_check({"messages": list(messages)}, runtime)
             messages.append(ToolMessage(content="TimeoutError: search timed out", tool_call_id=ws_id, name="web_search", status="error"))
             messages.append(AIMessage(id=f"ai-rf-{cycle}", content="", tool_calls=[{"id": rf_id, "name": "read_file", "args": {"path": "/notes.md"}}]))
@@ -2728,10 +2730,18 @@ class TestStagnationCycleAndJitterDetection:
             ("ambiguous-symbols-year", [f"{symbol} 2026 年度财务报告" for symbol in ("TIPS", "DOCS", "PDF", "SUMMARY", "LATEST")]),
             ("symbols-region", [f"US {symbol} 2026 年度财务报告" for symbol in ("TIPS", "DOCS", "PDF", "SUMMARY", "LATEST")]),
             ("exchange-symbols", [f"US NYSE {symbol} 2026 年度财务报告" for symbol in ("TIPS", "DOCS", "PDF", "SUMMARY", "LATEST")]),
+            ("symbols-at-end", [f"US NYSE 2026 年度财务报告 {symbol}" for symbol in ("TIPS", "DOCS", "PDF", "SUMMARY", "LATEST")]),
+            ("symbols-after-base", ["US NYSE 2026 年度财务报告" + s for s in ("", " TIPS", " DOCS", " PDF", " SUMMARY")]),
+            ("symbols-after-title", ["年度财务报告" + s for s in ("", " tips", " docs", " pdf", " summary")]),
+            ("page-after-base", ["页面加载性能分析 deerflow route" + s for s in ("", " docs", " overview", " examples", " tutorial")]),
+            ("symbols-after-year", [f"年度财务报告 US NYSE 2026 {symbol}" for symbol in ("tips", "docs", "pdf", "summary", "latest")]),
+            ("spaced-label", [f"deerflow web api endpoint : {word} 中文" for word in ("docs", "overview", "examples", "tutorial", "reference")]),
+            ("other-names", [f"deerflow web api component {word} 中文" for word in ("docs", "overview", "examples", "tutorial", "reference")]),
             ("marked-names", [f"deerflow web api endpoint: {word} 中文" for word in ("docs", "overview", "examples", "tutorial", "reference")]),
             ("supplementary", [f"{name} market analysis annual report statistics" for name in "𠮷𠀀𠮟𠀋𠜎"]),
             ("route-names", [f"deerflow route {word} 页面加载性能分析" for word in ("docs", "overview", "examples", "tutorial", "reference")]),
             ("english-route-names", [f"deerflow web route {word} 中文" for word in ("docs", "overview", "examples", "tutorial", "reference")]),
+            ("english-route-after-base", [f"deerflow web route{suffix} 中文" for suffix in ("", " docs", " overview", " examples", " tutorial")]),
             ("route-after-base", ["deerflow route 页面加载性能分析", *(f"deerflow route {word} 页面加载性能分析" for word in ("docs", "overview", "examples", "tutorial"))]),
             ("route-at-end", [f"页面加载性能分析 deerflow route {word}" for word in ("docs", "overview", "examples", "tutorial", "reference")]),
             ("module-names", [f"project api module {word} 使用说明" for word in ("docs", "overview", "examples", "tutorial", "reference")]),

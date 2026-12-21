@@ -93,16 +93,19 @@ The jitter layer covers three stagnation modes on `_JITTER_TRACKED_TOOLS`:
    `北京今日天气预报 2026` but not the same search for another year.
    Short rewrites can still fall below the similarity threshold.
 
-   Inside a query, most tokens must be other English words before an
-   English qualifier can be dropped. After a CJK title or number, a final
-   qualifier needs two distinct English content words, except for the
-   file format `pdf`. Names following `route`, `page`, `module` or `endpoint`
-   stay in the target. Paired quotes preserve the query after whitespace
-   normalization. Apostrophes inside English words do not count as quotes.
-   Unknown words remain part of the target. This conservative heuristic can miss
-   paraphrases and can mistake a qualifier used as a name for a modifier.
-   Qualifier removal applies only to jitter, leaving the original tool arguments
-   and the more specific ping-pong signature intact.
+   An English word embedded in the query can be a name. Dropping it
+   requires a matching successful search without that word in the current
+   window and enough English context. A separate suffix after a CJK title
+   can vary without a prior bare search in an English phrase without numbers.
+   For numbered reports, adding a format to a known query is different from
+   replacing one ticker with another. Paired quotes preserve the query after
+   whitespace normalization. Apostrophes inside English words do not count
+   as quotes.
+
+   This heuristic can miss rewordings, especially when the first search
+   already contains an ambiguous name. The jitter comparison never edits
+   tool arguments. Cycle detection ignores case and retains the ordered words
+   and filters, including modifiers.
 2. **Consecutive identical-error stagnation**: even when a model varies shell
    commands or queries widely (Jaccard below threshold), repeatedly hitting the
    exact same concrete error signature (e.g. `ModuleNotFoundError`, `HTTP_403`)
