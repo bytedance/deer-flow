@@ -609,6 +609,12 @@ class TestClassifyCommand:
             "printf data | cat>/tmp/sh",
             "cat file | SHELL=/bin/sh cat",
             "make || /bin/bash fallback.sh",
+            "echo x || sh script.sh",
+            "make || bash fallback.sh",
+            "ls || sh -c 'echo ok'",
+            "make||sh script.sh",
+            "make||bash fallback.sh",
+            "echo x ||\nsh script.sh",
             "echo x >| /tmp/sh",
             # A lookup, a wrapper value, a non-shell group and a quoted pipe are
             # not a shell reading the pipe.
