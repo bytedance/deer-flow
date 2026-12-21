@@ -148,17 +148,18 @@ Run `make config-upgrade` to merge new fields into your config.
 ```yaml
 suggestions:
   enabled: true
-  mode: chips
-  max_suggestions: 3
 ```
 
-The default `chips` mode offers up to `max_suggestions` questions (1–5).
-Set `mode: inline` to predict at most one editable user message instead.
-The web client sends the last six nonempty visible user and assistant texts
-to the selected chat model after a successful reply, never the unsent draft.
-No suitable continuation means no suggestion. Older clients that omit the
-mode still receive questions. Set `enabled: false` to disable both modes.
-Reload open chat pages after changing these settings.
+After a successful reply, the web client can request one editable next
+message for the empty composer. It sends the six most recent nonempty,
+visible user and assistant messages to the selected chat model. The
+request excludes the unsent draft. The composer keeps its usual
+placeholder when there is no clear next step.
+
+Set `suggestions.enabled` to `false` to turn off suggestions and reload open
+chat pages. Existing `max_suggestions` settings and request counts (`n`) are
+ignored. The suggestions endpoint still returns an array with zero or one
+entry. The configuration endpoint returns only `enabled`.
 
 ### Extensions
 

@@ -1,16 +1,5 @@
 # Workspace UI
 
-## Next-message suggestions
-
-In regular and custom-agent chats, an operator can set
-[`suggestions.mode`](../../backend/docs/CONFIGURATION.md#follow-up-suggestions)
-to `inline` instead of the default `chips`. Reload the page and complete a new
-turn. A possible next message appears in gray only when the composer is empty.
-Press **Tab** or tap **Accept** to copy it into the draft. Edit it and press
-**Enter** to send. Clicking the text only focuses the editor. Press **Esc**
-or start typing to dismiss the suggestion for this turn, even if you later
-clear the draft. Setting `suggestions.enabled: false` disables both modes.
-
 ## Token usage dashboard
 
 Open **Token usage** in the workspace sidebar (`/workspace/usage`) to review
@@ -76,12 +65,18 @@ If a chat cannot reconnect to a running task's live output, it keeps checking
 the task's status. When the task ends, the chat stops showing it as running and
 loads its final messages without a page reload.
 
-When follow-up suggestions are enabled, they can appear after a successful
-reply even if the settings finish loading later. Stopped or failed replies
-do not trigger suggestions. Switching chats discards pending suggestions.
+After a successful reply in a regular or custom-agent chat, you may see a
+suggested next message in gray in the empty composer. Press **Tab** or click
+**Accept** to copy it into your draft. You can edit the text before pressing
+**Enter** to send. Press **Esc** or start typing to dismiss it for this turn.
 
-Fill in selected template fields before sending, appending a follow-up, or
-using **Send update**. You can send bracketed text you type yourself, including
+[Suggestions](../../backend/docs/CONFIGURATION.md#follow-up-suggestions)
+can appear even if the settings finish loading after the reply. Stopped or
+failed replies do not trigger suggestions. Switching chats or adding an
+attachment discards a pending suggestion.
+
+Fill in selected template fields before sending or using **Send update**.
+You can send bracketed text you type yourself, including
 a replacement of an entire field with the same spelling. An edit that covers
 only part of the field and preserves its text keeps the field unfinished.
 A partially changed field becomes unfinished again if consecutive edits in

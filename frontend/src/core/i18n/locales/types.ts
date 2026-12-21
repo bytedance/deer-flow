@@ -696,11 +696,6 @@ export interface Translations {
     surpriseMe: string;
     surpriseMePrompt: string;
     acceptSuggestion: string;
-    followupLoading: string;
-    followupConfirmTitle: string;
-    followupConfirmDescription: string;
-    followupConfirmAppend: string;
-    followupConfirmReplace: string;
     suggestionPlaceholderRequired: string;
     goalCommandDescription: string;
     compactCommandDescription: string;

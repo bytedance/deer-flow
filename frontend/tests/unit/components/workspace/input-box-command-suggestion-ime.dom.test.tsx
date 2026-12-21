@@ -110,7 +110,7 @@ describe("InputBox command suggestion IME handling", () => {
     rs.stubGlobal("fetch", async (url: string) =>
       Response.json(
         url.endsWith("/suggestions/config")
-          ? { enabled: true, mode: "inline", max_suggestions: 3 }
+          ? { enabled: true }
           : { suggestions: ["Next question"] },
       ),
     );

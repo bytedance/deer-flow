@@ -367,15 +367,14 @@ test.describe("Chat workspace", () => {
       });
       await page.route("**/api/suggestions/config", (route) =>
         route.fulfill({
-          json: { enabled: true, mode: "inline", max_suggestions: 3 },
+          json: { enabled: true },
         }),
       );
       await page.route("**/api/threads/*/suggestions", (route) => {
         requests++;
-        expect(route.request().postDataJSON()).toMatchObject({
-          mode: "inline",
-          n: 1,
-        });
+        const body = route.request().postDataJSON();
+        expect(body).not.toHaveProperty("mode");
+        expect(body).not.toHaveProperty("n");
         return route.fulfill({ json: { suggestions: [suggestion] } });
       });
       await page.goto(

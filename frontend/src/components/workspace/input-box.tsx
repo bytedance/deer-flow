@@ -58,14 +58,6 @@ import {
 import { Button } from "@/components/ui/button";
 import { ConfettiButton } from "@/components/ui/confetti-button";
 import {
-  Dialog,
-  DialogContent,
-  DialogDescription,
-  DialogFooter,
-  DialogHeader,
-  DialogTitle,
-} from "@/components/ui/dialog";
-import {
   DropdownMenuGroup,
   DropdownMenuLabel,
   DropdownMenuSeparator,
@@ -122,7 +114,7 @@ import {
 } from "@/core/sidecar";
 import { parseSlashSkillReference } from "@/core/skills";
 import { useSkills } from "@/core/skills/hooks";
-import { DEFAULT_MAX_SUGGESTIONS } from "@/core/suggestions/api";
+import { requestSuggestion } from "@/core/suggestions/api";
 import { useSuggestionsConfig } from "@/core/suggestions/hooks";
 import {
   moveSuggestionTemplatePlaceholder,
@@ -358,7 +350,6 @@ export function InputBox({
   knowledgeScopeControl,
   initialValue,
   onContextChange,
-  onFollowupsVisibilityChange,
   onGoalChange,
   onPrepareThread,
   onReferenceFileAttached,
@@ -428,7 +419,6 @@ export function InputBox({
     >,
     options?: { automatic: boolean },
   ) => void;
-  onFollowupsVisibilityChange?: (visible: boolean) => void;
   onGoalChange?: (goal: GoalState | null, kind: GoalChangeKind) => void;
   /**
    * Prepare a not-yet-materialized thread before a builtin command creates
@@ -776,14 +766,8 @@ export function InputBox({
   // the composer that sent it shows another conversation or is gone.
   const composerLifetimeRef = useRef(0);
 
-  const [followups, setFollowups] = useState<string[]>([]);
   const { data: suggestionsConfig } = useSuggestionsConfig();
-  const suggestionsConfigLoaded = suggestionsConfig !== undefined;
   const suggestionsEnabled = suggestionsConfig?.enabled;
-  const maxFollowupSuggestions =
-    suggestionsConfig?.max_suggestions ?? DEFAULT_MAX_SUGGESTIONS;
-  const [followupsHidden, setFollowupsHidden] = useState(false);
-  const [followupsLoading, setFollowupsLoading] = useState(false);
   const [polishingInput, setPolishingInput] = useState(false);
   const [inputPolishUndo, setInputPolishUndo] = useState<{
     originalText: string;
@@ -795,13 +779,12 @@ export function InputBox({
   const [hydratedDraftKey, setHydratedDraftKey] = useState<string | null>(null);
   const [dismissedCommandSuggestionValue, setDismissedCommandSuggestionValue] =
     useState<string | null>(null);
-  const inlineMode = suggestionsConfig?.mode === "inline";
-  const suggestionScope = JSON.stringify([user?.id, threadId]);
   const [candidate, setCandidate] = useState<string>();
-  const pendingTurn = useRef<{ id: string; edited: boolean } | null>(null);
-  const suggestionRequest = useRef<AbortController | null>(null);
+  const suggestionTurn = useRef<{
+    id: string;
+    request?: AbortController;
+  } | null>(null);
   const generatedTurns = useRef(new Set<string>());
-  const previousAnswer = useRef<string | null>(null);
   const wasStreamingRef = useRef(false);
   // Set when the user stops a streaming turn. Such a turn ends on a
   // half-finished response, so we must NOT generate follow-up suggestions for it.
@@ -847,10 +830,6 @@ export function InputBox({
       abortVoiceInput();
   }, [abortVoiceInput, textInput.value, voiceListening]);
 
-  const [confirmOpen, setConfirmOpen] = useState(false);
-  const [pendingSuggestion, setPendingSuggestion] = useState<string | null>(
-    null,
-  );
   const builtinSlashCommands = useMemo<SlashCommandSuggestion[]>(
     () => [
       {
@@ -1609,9 +1588,6 @@ export function InputBox({
       textInput.setInput("");
       promptHistoryIndexRef.current = null;
       promptHistoryDraftRef.current = "";
-      setFollowups([]);
-      setFollowupsHidden(false);
-      setFollowupsLoading(false);
 
       void queryClient.invalidateQueries({ queryKey: ["thread", threadId] });
       void queryClient.invalidateQueries({
@@ -1661,9 +1637,6 @@ export function InputBox({
       promptHistoryIndexRef.current = null;
       promptHistoryDraftRef.current = "";
       setInputPolishUndo(null);
-      setFollowups([]);
-      setFollowupsHidden(false);
-      setFollowupsLoading(false);
       const quotes = sidecar?.conversationQuotes ?? [];
       const quoteIds = quotes.map((quote) => quote.id);
       const quoteContexts = quotes.map((quote) => quote.context);
@@ -1845,9 +1818,6 @@ export function InputBox({
     // Mark the in-progress turn as user-interrupted so the next
     // streaming->ready transition does not suggest follow-ups for it.
     stoppedByUserRef.current = true;
-    setFollowups([]);
-    setFollowupsHidden(true);
-    setFollowupsLoading(false);
     onStop?.();
   }, [canStopStreaming, onStop]);
 
@@ -2014,9 +1984,6 @@ export function InputBox({
         }
         promptHistoryIndexRef.current = null;
         promptHistoryDraftRef.current = "";
-        setFollowups([]);
-        setFollowupsHidden(false);
-        setFollowupsLoading(false);
         const result = await handleGoalCommand(submitAction.command);
         if (result !== "saved") {
           // Reject so PromptInput leaves the composer alone: a failed command
@@ -2086,63 +2053,6 @@ export function InputBox({
       t.inputBox.startTurnUnavailable,
       t.uploads.notReady,
       uploadLimits,
-    ],
-  );
-
-  const requestFormSubmit = useCallback(() => {
-    const form = promptRootRef.current?.querySelector("form");
-    form?.requestSubmit();
-  }, []);
-
-  const handleFollowupClick = useCallback(
-    (suggestion: string) => {
-      if (status === "streaming") {
-        return;
-      }
-      const current = (textInput.value ?? "").trim();
-      if (current) {
-        setPendingSuggestion(suggestion);
-        setConfirmOpen(true);
-        return;
-      }
-      textInput.setInput(suggestion);
-      setFollowupsHidden(true);
-      setTimeout(() => requestFormSubmit(), 0);
-    },
-    [requestFormSubmit, status, textInput],
-  );
-
-  const confirmFollowupSend = useCallback(
-    (mode: "append" | "replace") => {
-      setConfirmOpen(false);
-      if (!pendingSuggestion) return;
-
-      const draft = textInput.value;
-      const current = mode === "append" ? draft.trim() : "";
-      const leadingWhitespace = draft.length - draft.trimStart().length;
-      const next = current
-        ? `${current}\n${pendingSuggestion}`
-        : pendingSuggestion;
-      setSuggestionPlaceholder(
-        next,
-        current
-          ? moveSuggestionTemplatePlaceholderThroughEdits(
-              suggestionPlaceholderFor(draft),
-              [{ start: 0, end: leadingWhitespace, delta: -leadingWhitespace }],
-            )
-          : undefined,
-      );
-      textInput.setInput(next);
-      setFollowupsHidden(true);
-      setPendingSuggestion(null);
-      setTimeout(() => requestFormSubmit(), 0);
-    },
-    [
-      pendingSuggestion,
-      requestFormSubmit,
-      setSuggestionPlaceholder,
-      suggestionPlaceholderFor,
-      textInput,
     ],
   );
 
@@ -2981,36 +2891,31 @@ export function InputBox({
     [promptHistory, setPromptHistoryValue, textInput.value],
   );
 
-  const draftOccupied =
-    textInput.value !== "" ||
-    attachmentParts.length > 0 ||
-    projectAttachments.length > 0 ||
-    voiceListening ||
-    showMentions ||
-    composerLocked;
-  const inlineSuggestion =
-    inlineMode &&
-    suggestionsEnabled &&
+  const canSuggest =
     status === "ready" &&
-    hydratedDraftKey === draftKey &&
-    !draftOccupied &&
+    !managedWorkerMode &&
+    !isMockThread &&
     canCreateRuns &&
-    !isMock
-      ? candidate
-      : undefined;
+    !composerLocked &&
+    !voiceListening &&
+    !showMentions &&
+    textInput.value === "" &&
+    attachmentParts.length === 0 &&
+    stagedCount === 0;
+  const draftReady = hydratedDraftKey === draftKey;
+  const inlineSuggestion =
+    canSuggest && draftReady && suggestionsEnabled ? candidate : undefined;
 
   const dismissInlineSuggestion = useCallback(() => {
-    if (pendingTurn.current) pendingTurn.current.edited = true;
-    if (inlineMode) {
-      suggestionRequest.current?.abort();
-      setCandidate(undefined);
-    }
-  }, [inlineMode]);
+    suggestionTurn.current?.request?.abort();
+    suggestionTurn.current = null;
+    setCandidate(undefined);
+  }, []);
 
   const acceptInlineSuggestion = useCallback(() => {
     if (
       !inlineSuggestion ||
-      suggestionRequest.current?.signal.aborted ||
+      !suggestionTurn.current ||
       textareaComposing.current ||
       inlineSkillComposingRef.current ||
       textareaRef.current?.value ||
@@ -3308,179 +3213,92 @@ export function InputBox({
     ],
   );
 
-  const showFollowups =
-    !inlineMode &&
-    !disabled &&
-    !isWelcomeMode &&
-    !showCommandSuggestions &&
-    !showMentions &&
-    !followupsHidden &&
-    status === "ready" &&
-    (followupsLoading || followups.length > 0);
-
-  useEffect(() => {
-    onFollowupsVisibilityChange?.(showFollowups);
-  }, [onFollowupsVisibilityChange, showFollowups]);
-
-  useEffect(() => {
-    return () => onFollowupsVisibilityChange?.(false);
-  }, [onFollowupsVisibilityChange]);
-
   // The display thread survives creation of the SDK thread and draft migration.
   useLayoutEffect(() => {
     wasStreamingRef.current = false;
     stoppedByUserRef.current = false;
-    previousAnswer.current = null;
-    pendingTurn.current = null;
     generatedTurns.current.clear();
-    setCandidate(undefined);
-    setFollowups([]);
-    setFollowupsLoading(false);
-    return () => suggestionRequest.current?.abort();
-  }, [suggestionScope]);
+    dismissInlineSuggestion();
+    return () => suggestionTurn.current?.request?.abort();
+  }, [dismissInlineSuggestion, threadId, user?.id]);
 
   useLayoutEffect(() => {
-    const streaming = status === "streaming";
     const wasStreaming = wasStreamingRef.current;
-    wasStreamingRef.current = streaming;
-    if (streaming) {
-      if (!wasStreaming) {
-        suggestionRequest.current?.abort();
-        pendingTurn.current = null;
-        setCandidate(undefined);
-        setFollowups([]);
-        setFollowupsLoading(false);
-      }
+    wasStreamingRef.current = status === "streaming";
+    const stopped = stoppedByUserRef.current;
+    if (status !== "streaming") stoppedByUserRef.current = false;
+
+    if (!wasStreaming && !suggestionTurn.current) return;
+    if (stopped || !canSuggest || suggestionsEnabled === false) {
+      dismissInlineSuggestion();
       return;
     }
 
-    const stopped = wasStreaming && stoppedByUserRef.current;
-    if (wasStreaming) stoppedByUserRef.current = false;
-    // Never search past the current user message for an older answer.
-    let answerId: string | null = null;
-    for (let i = thread.messages.length - 1; i >= 0; i--) {
-      const message = thread.messages[i]!;
-      if (message.type === "human") break;
-      if (
-        message.type === "ai" &&
-        !isHiddenFromUIMessage(message) &&
-        textOfMessage(message)?.trim()
-      ) {
-        answerId = message.id ?? null;
-        break;
-      }
-    }
-    const changed = answerId !== previousAnswer.current;
-    previousAnswer.current = answerId;
-    const blocked =
-      stopped ||
-      status !== "ready" ||
-      isComposerDisabled ||
-      inputLocked ||
-      isMockThread ||
-      !canCreateRuns ||
-      suggestionsEnabled === false;
-    if (wasStreaming || changed || blocked || !answerId) {
-      suggestionRequest.current?.abort();
-      pendingTurn.current = null;
-      setCandidate(undefined);
-      setFollowups((items) => (items.length ? [] : items));
-      setFollowupsLoading(false);
-      if (!wasStreaming || blocked || !answerId) return;
-      pendingTurn.current = { id: answerId, edited: false };
-    }
-    if (draftOccupied) dismissInlineSuggestion();
-    const pending = pendingTurn.current;
-    if (!pending || !suggestionsConfigLoaded || hydratedDraftKey !== draftKey)
-      return;
-    pendingTurn.current = null;
-    const key = JSON.stringify([suggestionScope, pending.id]);
+    // A turn without an answer must not reuse an earlier turn's reply.
+    const last = [...thread.messages]
+      .reverse()
+      .find(
+        (m) =>
+          m.type === "human" ||
+          (m.type === "ai" &&
+            !isHiddenFromUIMessage(m) &&
+            textOfMessage(m)?.trim()),
+      );
+    const answerId = last?.type === "ai" ? last.id : undefined;
     if (
-      !suggestionsEnabled ||
-      generatedTurns.current.has(key) ||
-      (inlineMode && pending.edited)
-    )
+      !answerId ||
+      (suggestionTurn.current && suggestionTurn.current.id !== answerId)
+    ) {
+      dismissInlineSuggestion();
       return;
-    generatedTurns.current.add(key);
+    }
 
+    // Only this completed reply may resume once config and the draft load.
+    if (wasStreaming && !generatedTurns.current.has(answerId)) {
+      suggestionTurn.current = { id: answerId };
+    }
+    const turn = suggestionTurn.current;
+    if (!turn || turn.request || !suggestionsEnabled || !draftReady) return;
+    generatedTurns.current.add(answerId);
+    const controller = new AbortController();
+    turn.request = controller;
     const recent = thread.messages
       .filter((m) => m.type === "human" || m.type === "ai")
       .filter((m) => !isHiddenFromUIMessage(m))
-      .map((m) => {
-        const role = m.type === "human" ? "user" : "assistant";
-        const content = textOfMessage(m) ?? "";
-        return { role, content };
-      })
+      .map((m) => ({
+        role: m.type === "human" ? "user" : "assistant",
+        content: textOfMessage(m) ?? "",
+      }))
       .filter((m) => m.content.trim().length > 0)
       .slice(-6);
 
-    if (recent.length === 0) {
-      return;
-    }
-
-    const controller = new AbortController();
-    suggestionRequest.current = controller;
-    setFollowupsHidden(false);
-    setFollowupsLoading(!inlineMode);
-
-    fetch(`${getBackendBaseURL()}/api/threads/${threadId}/suggestions`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        messages: recent,
-        ...(inlineMode
-          ? { mode: "inline", n: 1 }
-          : { n: maxFollowupSuggestions }),
-        model_name: context.model_name ?? undefined,
-      }),
-      signal: controller.signal,
-    })
-      .then(async (res) => {
-        if (!res.ok) {
-          return { suggestions: [] as string[] };
+    void requestSuggestion(
+      threadId,
+      recent,
+      typeof context.model_name === "string" ? context.model_name : undefined,
+      controller.signal,
+    )
+      .then((suggestion) => {
+        if (
+          !controller.signal.aborted &&
+          suggestion &&
+          !suggestion.startsWith("/") &&
+          !inlineReferences(suggestion).length
+        ) {
+          setCandidate(suggestion);
         }
-        return (await res.json()) as { suggestions?: string[] };
-      })
-      .then((data) => {
-        if (controller.signal.aborted) return;
-        const suggestions = (data.suggestions ?? [])
-          .map((s) => (typeof s === "string" ? s.trim() : ""))
-          .filter((s) => s.length > 0)
-          .slice(0, maxFollowupSuggestions);
-        if (controller.signal.aborted) return;
-        if (inlineMode) {
-          const first = suggestions[0];
-          if (
-            first &&
-            !first.startsWith("/") &&
-            !inlineReferences(first).length
-          )
-            setCandidate(first);
-        } else setFollowups(suggestions);
       })
       .catch(() => {
-        // Suggestions are optional; leave the ordinary placeholder in place.
-      })
-      .finally(() => {
-        if (!controller.signal.aborted) setFollowupsLoading(false);
+        // Suggestions are optional. Keep the ordinary placeholder on failure.
       });
   }, [
-    canCreateRuns,
-    dismissInlineSuggestion,
-    draftKey,
-    draftOccupied,
-    hydratedDraftKey,
-    inlineMode,
-    inputLocked,
-    suggestionScope,
-    thread.messages,
+    canSuggest,
     context.model_name,
-    isComposerDisabled,
-    isMockThread,
-    maxFollowupSuggestions,
+    dismissInlineSuggestion,
+    draftReady,
     status,
-    suggestionsConfigLoaded,
     suggestionsEnabled,
+    thread.messages,
     threadId,
     user?.id,
   ]);
@@ -3625,38 +3443,6 @@ export function InputBox({
         isWelcomeMode ? "gap-4" : "gap-2",
       )}
     >
-      {showFollowups && (
-        <div className="flex items-center justify-center pb-1">
-          <div className="flex items-center gap-2">
-            {followupsLoading ? (
-              <div className="text-muted-foreground bg-background/80 rounded-full border px-4 py-1.5 text-xs backdrop-blur-sm">
-                {t.inputBox.followupLoading}
-              </div>
-            ) : (
-              <Suggestions className="w-fit items-center">
-                {followups.map((s) => (
-                  <Suggestion
-                    key={s}
-                    className="py-1.5"
-                    suggestion={s}
-                    onClick={() => handleFollowupClick(s)}
-                  />
-                ))}
-                <Button
-                  aria-label={t.common.close}
-                  className="text-muted-foreground h-auto cursor-pointer rounded-full px-2.5 py-1.5 text-xs font-normal"
-                  variant="outline"
-                  size="sm"
-                  type="button"
-                  onClick={() => setFollowupsHidden(true)}
-                >
-                  <XIcon className="size-4" />
-                </Button>
-              </Suggestions>
-            )}
-          </div>
-        </div>
-      )}
       {showMentions && (
         <div
           className={cn(
@@ -3919,7 +3705,9 @@ export function InputBox({
               className="min-h-6! w-full min-w-0 p-0! leading-6!"
               disabled={composerLocked}
               aria-label={
-                managedWorkerMode ? t.coordinationTasks.followUp : t.inputBox.placeholder
+                managedWorkerMode
+                  ? t.coordinationTasks.followUp
+                  : t.inputBox.placeholder
               }
               placeholder={inlineSuggestion ?? t.inputBox.placeholder}
               maxLength={managedWorkerMode ? 16384 : undefined}
@@ -3965,7 +3753,7 @@ export function InputBox({
               type="button"
               variant="secondary"
               size="sm"
-              className="min-h-10 shrink-0 md:min-h-8"
+              className="min-h-11 shrink-0 md:min-h-8"
               onClick={acceptInlineSuggestion}
             >
               {t.inputBox.acceptSuggestion}
@@ -4462,31 +4250,6 @@ export function InputBox({
       >
         {t.inputBox.disclaimer}
       </p>
-
-      <Dialog open={confirmOpen} onOpenChange={setConfirmOpen}>
-        <DialogContent>
-          <DialogHeader>
-            <DialogTitle>{t.inputBox.followupConfirmTitle}</DialogTitle>
-            <DialogDescription>
-              {t.inputBox.followupConfirmDescription}
-            </DialogDescription>
-          </DialogHeader>
-          <DialogFooter>
-            <Button variant="outline" onClick={() => setConfirmOpen(false)}>
-              {t.common.cancel}
-            </Button>
-            <Button
-              variant="secondary"
-              onClick={() => confirmFollowupSend("append")}
-            >
-              {t.inputBox.followupConfirmAppend}
-            </Button>
-            <Button onClick={() => confirmFollowupSend("replace")}>
-              {t.inputBox.followupConfirmReplace}
-            </Button>
-          </DialogFooter>
-        </DialogContent>
-      </Dialog>
     </div>
   );
 }

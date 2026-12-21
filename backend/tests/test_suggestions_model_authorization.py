@@ -64,11 +64,9 @@ def _suggest(env, **body):
 
 
 @pytest.mark.parametrize("body", [{"model_name": "restricted"}, {}, {"model_name": None}])
-@pytest.mark.parametrize("mode", ["chips", "inline"])
-def test_denied_explicit_and_default_models_are_not_invoked(route_env, body, mode):
-    route_env.config.suggestions.mode = mode
+def test_denied_explicit_and_default_models_are_not_invoked(route_env, body):
     assert route_env.client.get("/api/models/restricted").status_code == 403
-    response = _suggest(route_env, mode=mode, **body)
+    response = _suggest(route_env, **body)
     assert response.status_code == 403
     assert route_env.invoked == []
     route_env.model.ainvoke.assert_not_awaited()
