@@ -23,6 +23,7 @@ import {
   useThreadStream,
   useThreadTokenUsage,
 } from "@/core/threads/hooks";
+import { changeRunInput } from "@/core/threads/run-inputs";
 import { textOfMessage } from "@/core/threads/utils";
 import { AttachmentUploadSession } from "@/core/uploads/attachment-upload-session";
 
@@ -949,8 +950,14 @@ test.each([
   "post stream marker",
   "post stream marker alone",
   "post late poll",
+  "post delayed applied",
+  "post delayed cancelled",
+  "post delayed EOF",
+  "post delayed EOF cancelled",
+  "post delayed unknown",
   "post stream omitted",
   "post stream foreign",
+  "post stream foreign late",
   "post double stream",
   "post compacted answer",
   "post compacted foreign",
@@ -959,6 +966,11 @@ test.each([
   "post double latest",
   "post double stale",
   "post double late",
+  "post double cap",
+  "post double cap full",
+  "post double cap restored",
+  "post double cap empty",
+  "post double cap older stream",
   "post tool",
   "post stale live",
   "post unapplied",
@@ -995,8 +1007,33 @@ test.each([
   const reference = mode.startsWith("reference");
   const received: Record<string, unknown>[] = [];
   const double = mode.startsWith("post double");
+  const capped = mode.startsWith("post double cap");
+  const unresolved = capped
+    ? Array.from(
+        {
+          length:
+            mode === "post double cap full"
+              ? 30
+              : mode === "post double cap empty"
+                ? 32
+                : 31,
+        },
+        (_, i) => ({
+          id: "pending-" + i,
+          message_id: "old-" + i,
+          target_run_id: "old-" + Math.floor(i / 16),
+          text: "prior",
+          mode: "queue",
+          status: "not_applied",
+          created_at: "2026-11-26T00:00:00Z",
+        }),
+      )
+    : [];
   const streamInput = mode.startsWith("post stream");
-  const late = mode.startsWith("post late ");
+  const delayed = mode.startsWith("post delayed ");
+  let cancelled = false;
+  const late =
+    mode.startsWith("post late ") || mode === "post double cap restored";
   const omitted =
     mode === "post stream omitted" || mode === "post stream marker alone";
   let releaseHistory!: () => void;
@@ -1006,13 +1043,15 @@ test.each([
   let historyPending = false;
   let updated = false;
   const receiptStatus = () =>
-    mode === "post unapplied"
+    mode === "post unapplied" || mode === "post stream foreign"
       ? "not_applied"
-      : late && !updated
+      : ((late && !capped) || delayed) && !updated
         ? "pending"
-        : streamInput
-          ? "applying"
-          : "applied";
+        : cancelled
+          ? "cancelled"
+          : streamInput
+            ? "applying"
+            : "applied";
   let earlier: ReturnType<typeof steerReceipt> | undefined;
   const joined = mode === "joined" || mode.startsWith("native");
   if (mode.startsWith("native"))
@@ -1033,15 +1072,29 @@ test.each([
         const url = input instanceof Request ? input.url : String(input);
         if (url.endsWith("/api/features"))
           return Response.json({ run_inputs: true });
+        if (
+          init?.method === "DELETE" &&
+          url.endsWith("/inputs/" + applied.additional_kwargs.run_input_id)
+        ) {
+          cancelled = true;
+          return Response.json({ status: "cancelled" });
+        }
         if (url.endsWith("/threads/thread-1/inputs")) {
           return Response.json({
             active_run_id: id && !ended ? "run-active" : null,
             items: omitted
               ? []
-              : received.map((item) => ({
-                  ...item,
-                  status: receiptStatus(),
-                })),
+              : [
+                  ...unresolved,
+                  ...received
+                    .slice(
+                      Math.max(0, received.length + unresolved.length - 32),
+                    )
+                    .map((item) => ({
+                      ...item,
+                      status: receiptStatus(),
+                    })),
+                ],
           });
         }
         if (
@@ -1122,6 +1175,20 @@ test.each([
             "thread-reference",
           ]);
         if (posting) await held;
+        if (capped)
+          yield {
+            event: "values",
+            data: {
+              messages: [
+                { type: "human", id, content: "ask" },
+                earlier,
+                ...(mode === "post double cap older stream" ||
+                mode === "post double cap restored"
+                  ? []
+                  : [applied]),
+              ],
+            },
+          };
         if (streamInput || mode === "post double stream")
           yield {
             event: "values",
@@ -1135,7 +1202,7 @@ test.each([
                   run_id: "run-active",
                 },
                 ...(mode.startsWith("post stream marker") ||
-                mode === "post stream foreign"
+                mode.startsWith("post stream foreign")
                   ? []
                   : [applied]),
                 ...(mode === "post double stream"
@@ -1154,10 +1221,9 @@ test.each([
                 ? {}
                 : {
                     applied_run_inputs: {
-                      run_id:
-                        mode === "post stream foreign"
-                          ? "foreign"
-                          : "run-active",
+                      run_id: mode.startsWith("post stream foreign")
+                        ? "foreign"
+                        : "run-active",
                       ids: [
                         ...(earlier
                           ? [earlier.additional_kwargs.run_input_id]
@@ -1202,7 +1268,7 @@ test.each([
         yield {
           event: "custom",
           data:
-            mode === "early EOF"
+            mode === "early EOF" || (delayed && mode.includes("EOF"))
               ? new RunStreamUnavailable("thread-1", "run-active")
               : new RunStreamEnded("thread-1", "run-active"),
         };
@@ -1221,9 +1287,11 @@ test.each([
       await historyGate;
     }
     const omitInput =
+      (delayed && (!updated || cancelled)) ||
       mode === "post stale live" ||
       mode === "live steer lag" ||
       mode === "post unapplied" ||
+      mode === "post stream foreign" ||
       mode === "post applied missing" ||
       (first && (mode.startsWith("post stale") || late || streamInput));
     const tool =
@@ -1327,7 +1395,8 @@ test.each([
       { type: "ai", content: "other" },
     ];
     const stale =
-      mode === "post double stale" || (mode === "post double late" && first);
+      mode === "post double stale" ||
+      ((mode === "post double late" || capped) && first);
     const messages = double
       ? [
           ...(mode === "post double latest"
@@ -1449,6 +1518,8 @@ test.each([
               run_input_id: item.id,
             },
           };
+          if (mode.endsWith("cancelled"))
+            await changeRunInput("thread-1", item, "cancel");
         });
         await flushFrames();
         const state = queryClient.getQueryData<{ items: { status: string }[] }>(
@@ -1456,8 +1527,16 @@ test.each([
         );
         if (omitted) expect(state?.items).toHaveLength(0);
         else {
-          expect(state?.items).toHaveLength(index + 1);
-          expect(state?.items[index]?.status).toBe(receiptStatus());
+          expect(state?.items).toHaveLength(
+            Math.min(unresolved.length + index + 1, 32),
+          );
+          if (unresolved.length < 32)
+            expect(state?.items.at(-1)).toMatchObject({
+              status: receiptStatus(),
+              id: applied.additional_kwargs.run_input_id,
+            });
+          if (earlier && unresolved.length === 31)
+            expect(state?.items.at(-2)?.status).toBe("not_applied");
         }
       }
       if (earlier)
@@ -1469,6 +1548,7 @@ test.each([
       if (late) {
         expect(historyPending).toBe(true);
         updated = true;
+        if (capped) unresolved.pop();
         await act(async () => {
           if (mode === "post late poll") {
             await rs.advanceTimersByTimeAsync(5100);
@@ -1481,7 +1561,12 @@ test.each([
         const state = queryClient.getQueryData<{ items: { status: string }[] }>(
           ["threads", "thread-1", "inputs", "fixture"],
         );
-        expect(state?.items[0]?.status).toBe("applied");
+        if (capped)
+          expect(state?.items.slice(-2).map((item) => item.status)).toEqual([
+            "applied",
+            "applied",
+          ]);
+        else expect(state?.items[0]?.status).toBe("applied");
         releaseHistory();
         await flushFrames();
       }
@@ -1499,6 +1584,18 @@ test.each([
       expect(
         clientMockState.joinStream.mock.calls.map((call) => call[1]),
       ).toEqual(["next"]);
+    }
+    if (delayed) {
+      expect(reads).toBeGreaterThan(0);
+      if (mode !== "post delayed unknown") updated = true;
+      await act(async () => {
+        await rs.advanceTimersByTimeAsync(5500);
+      });
+      await flushFrames();
+      if (updated)
+        expect(result.current.runInputs[0]?.status).toBe(
+          mode.endsWith("cancelled") ? "cancelled" : "applied",
+        );
     }
     const sendAgain = async () => {
       clientMockState.stream.mockImplementationOnce(
@@ -1541,10 +1638,12 @@ test.each([
       "only prompt",
       "tool only",
       "post applied missing",
+      "post delayed unknown",
       "live progress then pending",
     ].includes(mode)
       ? undefined
-      : mode === "queue" ||
+      : mode.endsWith("cancelled") ||
+          mode === "queue" ||
           mode === "post unapplied" ||
           mode === "post stream foreign"
         ? "working"

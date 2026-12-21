@@ -618,42 +618,64 @@ function hasAppliedInput(
   );
 }
 
-// The Gateway caps the Inputs list and returns retained items in order.
-// Keep earlier confirmations when a later poll drops an item or lags the
-// stream. The graph's applied IDs are a set, not an ordering.
-function appliedSteers(
+// The Gateway returns recent receipts in order, but can drop older
+// confirmations. A stream with older inputs cannot move that boundary
+// backwards. It advances it only if it contains the listed input too.
+function steerBoundary(
   runId: string | null | undefined,
   live: AgentThreadState | undefined,
   prior: RunInput[] = [],
   current: RunInput[] = [],
-): SteerReceipt[] {
-  if (!runId) return [];
-  const applied = new Map<string, SteerReceipt>();
+): { inputs: SteerReceipt[]; pending: boolean } {
+  if (!runId) return { inputs: [], pending: false };
+  const receipts = new Map<string, RunInput>();
   for (const item of [...prior, ...current]) {
     if (item.target_run_id !== runId || item.mode !== "steer") continue;
-    if (
-      item.status === "applied" ||
-      ((item.status === "pending" || item.status === "applying") &&
-        hasAppliedInput(item, live?.applied_run_inputs, live?.messages ?? []))
-    )
-      applied.set(item.id, item);
+    const old = receipts.get(item.id);
+    if (!old || old.status === "pending" || old.status === "applying")
+      receipts.set(item.id, item);
   }
+  // When the window grows, older receipts can reappear at its front.
+  // Use the order within each response, never Map insertion order.
+  const lastIn = (items: RunInput[]) => {
+    for (let i = items.length - 1; i >= 0; i--) {
+      const item = receipts.get(items[i]!.id);
+      if (item && item.status !== "cancelled" && item.status !== "not_applied")
+        return item;
+    }
+  };
+  const refreshed = lastIn(current);
+  const listed =
+    refreshed && !prior.some((item) => item.id === refreshed.id)
+      ? refreshed
+      : lastIn(prior);
+  let latest: SteerReceipt | undefined = listed;
+  let reached = !listed;
   for (const message of live?.messages ?? []) {
     const id = message.additional_kwargs?.run_input_id;
     if (
-      message.type === "human" &&
-      taskRunId(message) === runId &&
-      isNonEmptyString(id) &&
-      !applied.has(id)
+      message.type !== "human" ||
+      taskRunId(message) !== runId ||
+      !isNonEmptyString(id)
     )
-      applied.set(id, { id, target_run_id: runId, message_id: message.id });
+      continue;
+    if (id === listed?.id) reached = true;
+    if (reached) latest = { id, target_run_id: runId, message_id: message.id };
   }
-  const latest = Array.from(applied.values()).at(-1);
-  if (latest) return [latest];
+  const pending =
+    !!listed &&
+    listed.status !== "applied" &&
+    !hasAppliedInput(listed, live?.applied_run_inputs, live?.messages ?? []);
+  if (latest) return { inputs: [latest], pending };
   const progress = live?.applied_run_inputs;
-  return progress?.run_id === runId
-    ? progress.ids.map((id) => ({ id, target_run_id: runId }))
-    : [];
+  // Graph IDs are a set. Without messages or receipts we know no order.
+  return {
+    inputs:
+      progress?.run_id === runId
+        ? progress.ids.map((id) => ({ id, target_run_id: runId }))
+        : [],
+    pending: false,
+  };
 }
 
 // Input receipts are chronological. A summary may remove any earlier
@@ -4064,8 +4086,8 @@ export function useThreadStream({
     // not persisted an applied steer yet. An earlier answer in that same
     // run cannot complete the turn, even if its run ID matches.
     const inputKey = [...runInputsKey(receipt.thread_id), runInputAccount];
-    const appliedInputs = () =>
-      appliedSteers(
+    const steering = () =>
+      steerBoundary(
         receipt.run_id,
         receipt.liveHead,
         receipt.priorInputs?.items,
@@ -4074,7 +4096,9 @@ export function useThreadStream({
     const select = (values?: AgentThreadState, allowAnsweredPause = false) => {
       if (!values) return undefined;
       if (
-        appliedInputs().some((input) => precedesSteer(values, input, messageId))
+        steering().inputs.some((input) =>
+          precedesSteer(values, input, messageId),
+        )
       )
         return undefined;
       if (receipt.continuation)
@@ -4281,12 +4305,14 @@ export function useThreadStream({
       () => finish(resolvePause(true)),
       POLLING_READ_TIMEOUT_MS,
     );
-    // With no SDK head and no visible human, the checkpoint may still be
-    // untagged. Give the Gateway one extra refresh to establish ownership.
+    // A pending input polls every five seconds after EOF. Allow the
+    // following history read to see application or cancellation. Unanchored
+    // resumes likewise need an extra chance to establish ownership.
     let retries =
-      receipt.continuation &&
-      !receipt.continuation.humanId &&
-      !complete(deferredHead)
+      steering().pending ||
+      (receipt.continuation &&
+        !receipt.continuation.humanId &&
+        !complete(deferredHead))
         ? 2
         : 1;
     const read = async () => {
