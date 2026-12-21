@@ -37,8 +37,9 @@ period and overall statistics.
 For subagent batches, a missing usage report also makes these costs unknown.
 A retry with reported usage cannot fill in the earlier attempt's cost.
 Only windows that include the missing report are affected. Batch item counts
-and token summaries still reflect measured usage only. Previously discarded
-reports cannot be recovered.
+and token summaries still reflect measured usage only. A batch model with
+only missing usage reports does not add a row to the per-model breakdown.
+Previously discarded reports cannot be recovered.
 
 ## Workspace
 
