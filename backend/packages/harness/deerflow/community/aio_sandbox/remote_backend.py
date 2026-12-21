@@ -948,6 +948,12 @@ class RemoteSandboxBackend(SandboxBackend):
         origin = urlsplit(url)
         if origin.path not in ("", "/") or origin.query or origin.fragment:
             raise SandboxRecoveryDeferredError(sandbox_id, "expected a sandbox Service origin")
+        # Unknown capacity is neither permission to reuse nor proof of a
+        # policy mismatch. Only demand capacities the Gateway enforces.
+        for field, required in (("max_shell_sessions", self._required_shell_sessions > 0), ("max_bash_sessions", self._max_bash_sessions is not None)):
+            value = data.get(field)
+            if required and (type(value) is not int or value <= 0):
+                raise SandboxRecoveryDeferredError(sandbox_id, f"invalid or missing {field}. Check the Pod capacity and upgrade the provisioner before the Gateway")
         info = self._sandbox_info(data, sandbox_id)
         if phase in ("Failed", "Succeeded") or data.get("sandbox_crash_looping") is True:
             # Discovery is read-only. The provider rechecks this observation

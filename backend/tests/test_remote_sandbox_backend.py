@@ -2011,6 +2011,22 @@ def test_provisioner_discover_returns_info_on_success(monkeypatch):
     assert info.sandbox_url == "http://k3s:31001"
 
 
+@pytest.mark.parametrize("field", ["max_shell_sessions", "max_bash_sessions"])
+@pytest.mark.parametrize("value", [None, True, 0, -1, 1.5, "10", "missing"])
+def test_cold_capacity_requires_positive_integers(remote_http, field, value):
+    payload = _running_pod(max_shell_sessions=10, max_bash_sessions=50)
+    if value == "missing":
+        del payload[field]
+    else:
+        payload[field] = value
+    remote_http.responses = [("http://provisioner:8002/api/sandboxes/abc123", 200, payload)]
+    backend = RemoteSandboxBackend("http://provisioner:8002", required_shell_sessions=5, max_bash_sessions=50)
+    with pytest.raises(SandboxRecoveryDeferredError, match=field) as exc:
+        backend.discover("abc123")
+    assert exc.value.details["retryable"] is True
+    assert remote_http.responses == []
+
+
 def test_provisioner_discover_marks_insufficient_shell_capacity_for_replacement(monkeypatch):
     backend = RemoteSandboxBackend(
         "http://provisioner:8002",

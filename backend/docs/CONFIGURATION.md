@@ -1820,6 +1820,20 @@ and defers acquisition. A missing Service permits creation only after the provis
 confirms the Pod is absent. This cold-admission gate does not extend to warm-pool
 reclaim or startup orphan adoption, which retain their existing liveness policy.
 
+During a handoff, losing the reaping lease does not close a remote client
+while a local execution or SDK operation still holds it. If the new Gateway
+abandons the handoff and the lease lapses, the previous Gateway can reclaim
+it on renewal. Otherwise it drops the idle client on a later renewal.
+
+Cold replacement rechecks the Pod's failure or policy mismatch under the
+teardown lease. Enabled shell and Bash capacity checks require positive
+integer limits. Missing or invalid limits defer acquisition. Resuming a
+quarantined Pod deletion requires a record for its exact UID and follows
+the same cross-Gateway recovery grace as a new replacement. If the Service
+has already disappeared, periodic Service listings preserve that grace
+while the UID remains quarantined and unowned. A record for an older UID
+does not prevent adoption of a verified successor.
+
 Upgrade the [provisioner](../../docker/provisioner/README.md) before the Gateway.
 Single-sandbox status and list requests are read-only. Service binding proof
 comes from the UID returned during Pod creation. Status reads and idempotent
