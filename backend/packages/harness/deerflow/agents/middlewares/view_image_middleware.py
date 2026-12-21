@@ -13,6 +13,7 @@ from langchain.agents.middleware import AgentMiddleware
 from langchain.agents.middleware.types import ModelCallResult, ModelRequest, ModelResponse
 from langchain_core.messages import AIMessage, AnyMessage, HumanMessage, ToolMessage
 
+from deerflow.agents.middlewares.message_utils import is_genuine_user_message
 from deerflow.agents.thread_state import ThreadState
 from deerflow.config.paths import VIRTUAL_PATH_PREFIX, current_thread_file_path, thread_directory_name, thread_id_from_directory
 from deerflow.sandbox.download import MAX_IMAGE_BYTES as _MAX_IMAGE_BYTES
@@ -83,7 +84,7 @@ class ViewImageMiddleware(AgentMiddleware[ViewImageMiddlewareState]):
         return isinstance(message, HumanMessage) and bool(message.id) and message.id.startswith(_IMAGE_CONTEXT_MESSAGE_ID_PREFIX) and message.additional_kwargs.get(_IMAGE_CONTEXT_MESSAGE_MARKER_KEY) is True
 
     def _get_last_assistant_message(self, messages: list) -> AIMessage | None:
-        """Get the last assistant message from the message list.
+        """Get the last assistant message in the current user turn.
 
         Args:
             messages: List of messages
@@ -92,6 +93,8 @@ class ViewImageMiddleware(AgentMiddleware[ViewImageMiddlewareState]):
             Last AIMessage or None if not found
         """
         for msg in reversed(messages):
+            if is_genuine_user_message(msg):
+                break
             if isinstance(msg, AIMessage):
                 return msg
         return None

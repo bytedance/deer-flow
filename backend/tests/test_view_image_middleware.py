@@ -149,6 +149,25 @@ async def test_revisited_image_returns_to_model_context(budget_image_runtime, us
     assert list(saved) == paths
 
 
+@pytest.mark.anyio
+@pytest.mark.parametrize("use_async", [False, True])
+async def test_view_image_stops_at_next_user_turn(budget_image_runtime, use_async):
+    runtime, payloads = budget_image_runtime
+    path = next(iter(payloads))
+    request = _view_budget_image(runtime, path, "view")
+    hint = HumanMessage(content="Continue", additional_kwargs={"hide_from_ui": True})
+    messages = [HumanMessage(content="Describe this image"), *request.messages, hint]
+    request = request.override(messages=messages, state={**request.state, "messages": messages})
+    assert await _capture_budget_request(request, use_async) == ["data:image/png;base64," + base64.b64encode(payloads[path]).decode("ascii")]
+
+    # The run stopped after the tool result, before the assistant replied.
+    messages = [*messages, HumanMessage(content="What's the time?")]
+    snapshot = [message.model_copy(deep=True) for message in messages]
+    follow_up = request.override(messages=messages, state={**request.state, "messages": messages})
+    assert await _capture_budget_request(follow_up, use_async) == []
+    assert follow_up.messages == follow_up.state["messages"] == snapshot
+
+
 def _view_image_call(call_id: str = "call_1", path: str = "/mnt/user-data/uploads/img.png") -> dict:
     return {"name": "view_image", "id": call_id, "args": {"image_path": path}}
 
