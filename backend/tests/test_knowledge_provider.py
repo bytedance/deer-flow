@@ -1,3 +1,4 @@
+import threading
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -214,6 +215,33 @@ async def test_generic_tool_keeps_run_config_and_authenticated_identity(monkeypa
     assert not content.startswith("Error:")
     assert artifact is not None
     assert provider.search_scoped.await_args.kwargs["context"].user_id == "authenticated"
+
+
+@pytest.mark.asyncio
+async def test_generic_tool_fallback_config_read_runs_off_loop(monkeypatch):
+    from deerflow.knowledge import tools
+
+    provider = install_provider({"search"})
+    tool = SimpleNamespace(use=GENERIC_KNOWLEDGE_TOOL, model_extra={"provider": "test"})
+    config = SimpleNamespace(
+        knowledge_base=SimpleNamespace(enabled=True, scope_selection_enabled=True),
+        get_tool_config=lambda _name: tool,
+    )
+    loop_thread = threading.get_ident()
+    config_threads: list[int] = []
+
+    def load_config():
+        config_threads.append(threading.get_ident())
+        return config
+
+    monkeypatch.setattr(tools, "get_app_config", load_config)
+    runtime = SimpleNamespace(context={"user_id": "alice"})
+    content, _ = await tools._knowledge_search_entrypoint("q", runtime)
+
+    assert not content.startswith("Error:")
+    assert len(config_threads) == 1
+    assert config_threads[0] != loop_thread
+    provider.search_scoped.assert_awaited_once()
 
 
 @pytest.mark.asyncio
