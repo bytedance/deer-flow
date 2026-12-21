@@ -857,6 +857,18 @@ def build_middlewares(
 
         middlewares.append(ComputerTakeoverMiddleware(takeover_tool_registered=computer_takeover_registered))
 
+    # Enforce the operator-facing turn budget at the model boundary. The
+    # before_model check stops a looping model from borrowing the after_agent
+    # steps reserved in recursion_limit to start one more model call, and
+    # after_model counts each completed model call. No middleware is added
+    # when the turn budget is disabled (max_turns: null) or when the request
+    # carries an explicit recursion_limit raw-step override.
+    max_turns = getattr(getattr(resolved_app_config, "lead_agent", None), "max_turns", None)
+    if isinstance(max_turns, int) and not isinstance(max_turns, bool) and not _recursion_limit_is_explicit(config):
+        from deerflow.agents.middlewares.turn_budget_middleware import LeadAgentTurnLimitMiddleware
+
+        middlewares.append(LeadAgentTurnLimitMiddleware(max_turns))
+
     # ClarificationMiddleware should always be last
     middlewares.append(ClarificationMiddleware())
 
@@ -1086,6 +1098,12 @@ def _complete_assembly(
     return LeadAgentAssembly(graph=graph, descriptor=descriptor, effective_model=effective_model, recursion_limit=recursion_limit)
 
 
+def _recursion_limit_is_explicit(config: RunnableConfig) -> bool:
+    """Whether *config* carries an explicit raw super-step override."""
+    marker = config.get(RECURSION_LIMIT_EXPLICIT_CONFIG_KEY)
+    return bool(marker) if marker is not None else "recursion_limit" in config
+
+
 def _resolve_lead_recursion_limit(app_config: AppConfig, middlewares: list[Any], config: RunnableConfig) -> int | None:
     """Resolve the super-step budget the lead graph will actually run with.
 
@@ -1104,9 +1122,7 @@ def _resolve_lead_recursion_limit(app_config: AppConfig, middlewares: list[Any],
     """
     fallback = config.get("recursion_limit")
     fallback_limit = fallback if isinstance(fallback, int) and not isinstance(fallback, bool) and fallback > 0 else None
-    marker = config.get(RECURSION_LIMIT_EXPLICIT_CONFIG_KEY)
-    explicit = bool(marker) if marker is not None else "recursion_limit" in config
-    if explicit and fallback_limit is not None:
+    if _recursion_limit_is_explicit(config) and fallback_limit is not None:
         return fallback_limit
 
     max_turns = getattr(getattr(app_config, "lead_agent", None), "max_turns", None)

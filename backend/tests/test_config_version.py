@@ -969,3 +969,31 @@ def test_version_70_config_upgrade_preserves_custom_recursion_limits(tmp_path, l
     assert upgraded["recursion_limit"] == limits["recursion_limit"]
     assert upgraded["max_recursion_limit"] == limits["max_recursion_limit"]
     AppConfig.model_validate(upgraded)
+
+
+@pytest.mark.parametrize(
+    ("limits", "expected_max_turns"),
+    [
+        ({"recursion_limit": 20, "max_recursion_limit": 30}, None),
+        ({"recursion_limit": 100, "max_recursion_limit": 1000}, 50),
+        ({"recursion_limit": 20, "max_recursion_limit": 30, "lead_agent": {"max_turns": 5}}, 5),
+    ],
+)
+def test_unmigrated_config_load_preserves_custom_recursion_limits(tmp_path, monkeypatch, limits, expected_max_turns):
+    """Direct startup without config-upgrade must not let the new default override custom limits."""
+    config_path = tmp_path / "config.yaml"
+    extensions_path = tmp_path / "extensions_config.json"
+    extensions_path.write_text('{"mcpServers": {}, "skills": {}}', encoding="utf-8")
+    monkeypatch.setenv("DEER_FLOW_EXTENSIONS_CONFIG_PATH", str(extensions_path))
+    config_data = {
+        "config_version": 70,
+        "sandbox": {"use": "deerflow.sandbox.local:LocalSandboxProvider"},
+        **limits,
+    }
+    config_path.write_text(yaml.safe_dump(config_data), encoding="utf-8")
+
+    config = AppConfig.from_file(str(config_path))
+
+    assert config.lead_agent.max_turns == expected_max_turns
+    assert config.recursion_limit == limits["recursion_limit"]
+    assert config.max_recursion_limit == limits["max_recursion_limit"]

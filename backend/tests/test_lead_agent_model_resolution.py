@@ -851,18 +851,20 @@ def test_build_middlewares_uses_resolved_model_name_for_vision(monkeypatch):
     # verify the custom middleware is injected correctly.
     # With this test's default safety config enabled, the tail order is:
     #   ..., custom, TerminalResponseMiddleware, ModelLengthFinishReasonMiddleware,
-    #   SafetyFinishReasonMiddleware, ClarificationMiddleware, so the custom mock
-    #   sits at index [-5].
-    assert len(middlewares) > 0 and isinstance(middlewares[-5], MagicMock)
+    #   SafetyFinishReasonMiddleware, LeadAgentTurnLimitMiddleware,
+    #   ClarificationMiddleware, so the custom mock sits at index [-6].
+    assert len(middlewares) > 0 and isinstance(middlewares[-6], MagicMock)
 
     from deerflow.agents.middlewares.clarification_middleware import ClarificationMiddleware
     from deerflow.agents.middlewares.model_length_finish_reason_middleware import ModelLengthFinishReasonMiddleware
     from deerflow.agents.middlewares.safety_finish_reason_middleware import SafetyFinishReasonMiddleware
     from deerflow.agents.middlewares.terminal_response_middleware import TerminalResponseMiddleware
+    from deerflow.agents.middlewares.turn_budget_middleware import LeadAgentTurnLimitMiddleware
 
-    assert isinstance(middlewares[-4], TerminalResponseMiddleware)
-    assert isinstance(middlewares[-3], ModelLengthFinishReasonMiddleware)
-    assert isinstance(middlewares[-2], SafetyFinishReasonMiddleware)
+    assert isinstance(middlewares[-5], TerminalResponseMiddleware)
+    assert isinstance(middlewares[-4], ModelLengthFinishReasonMiddleware)
+    assert isinstance(middlewares[-3], SafetyFinishReasonMiddleware)
+    assert isinstance(middlewares[-2], LeadAgentTurnLimitMiddleware)
     assert isinstance(middlewares[-1], ClarificationMiddleware)
 
 
@@ -1129,12 +1131,13 @@ def test_build_middlewares_injects_configured_extension_middlewares(monkeypatch)
     )
 
     middleware_types = [type(m).__name__ for m in middlewares]
-    assert middleware_types[-6:] == [
+    assert middleware_types[-7:] == [
         "ConfiguredGuardMiddleware",
         "ConfiguredAuditMiddleware",
         "TerminalResponseMiddleware",
         "ModelLengthFinishReasonMiddleware",
         "SafetyFinishReasonMiddleware",
+        "LeadAgentTurnLimitMiddleware",
         "ClarificationMiddleware",
     ]
     assert middlewares[middleware_types.index("ConfiguredGuardMiddleware") - 1] is manual_middleware

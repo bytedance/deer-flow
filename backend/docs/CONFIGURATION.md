@@ -188,7 +188,10 @@ Precedence:
    applicable server default.
 
 All fields are read per run, so changes apply to the next request without a
-Gateway restart.
+Gateway restart. Unmigrated configs that customize `recursion_limit` or
+`max_recursion_limit` and omit `lead_agent.max_turns` load with the turn budget
+disabled (`max_turns: null`), matching the v71 upgrade migration, so their raw
+limits keep governing until the operator sets `lead_agent.max_turns` explicitly.
 
 A run that reaches its limit ends with status `error` and
 `stop_reason: recursion_capped`. Its error message lists up to five outputs it

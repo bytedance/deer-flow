@@ -143,6 +143,9 @@ max_recursion_limit: 1000
 # ~50-60 turns while staying under max_recursion_limit; raise it explicitly for
 # longer tasks (cost and runaway-loop exposure grow with it).
 # Set null to disable the turn budget and fall back to recursion_limit above.
+# Unmigrated configs that customize recursion_limit / max_recursion_limit and
+# omit lead_agent.max_turns load with the turn budget disabled so their raw
+# limits keep governing; set lead_agent.max_turns explicitly to opt in.
 lead_agent:
   max_turns: 50
 

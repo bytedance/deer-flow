@@ -548,6 +548,7 @@ class AppConfig(BaseModel):
 
         config_data = cls.resolve_env_variables(config_data)
         cls._apply_database_defaults(config_data)
+        cls._apply_legacy_lead_agent_budget_defaults(config_data)
 
         # Load circuit_breaker config if present
         if "circuit_breaker" in config_data:
@@ -625,6 +626,43 @@ class AppConfig(BaseModel):
             return
         for key, value in CONFIG_FILE_DATABASE_DEFAULTS.items():
             database_config.setdefault(key, value)
+
+    @classmethod
+    def _apply_legacy_lead_agent_budget_defaults(cls, config_data: dict[str, Any]) -> None:
+        """Preserve raw recursion limits in unmigrated pre-v71 configs.
+
+        ``lead_agent.max_turns`` (default 50) is new in v71. A legacy config
+        loaded directly (for example Docker Compose without running
+        ``config-upgrade``) that customized ``recursion_limit`` or
+        ``max_recursion_limit`` must keep its old raw-step behavior instead of
+        silently adopting the new turn budget. An explicit ``lead_agent`` or
+        ``lead_agent.max_turns`` value always wins.
+        """
+        lead_agent = config_data.get("lead_agent")
+        if isinstance(lead_agent, Mapping):
+            if "max_turns" in lead_agent:
+                return
+            merged = dict(lead_agent)
+        elif lead_agent is None:
+            merged = {}
+        else:
+            return
+        if not cls._has_custom_recursion_limits(config_data):
+            return
+        merged["max_turns"] = None
+        config_data["lead_agent"] = merged
+
+    @staticmethod
+    def _has_custom_recursion_limits(config_data: Mapping[str, Any]) -> bool:
+        def differs(value: Any, default: int) -> bool:
+            if value is None:
+                return False
+            try:
+                return int(value) != default
+            except (TypeError, ValueError):
+                return True
+
+        return differs(config_data.get("recursion_limit"), 100) or differs(config_data.get("max_recursion_limit"), 1000)
 
     @classmethod
     def _check_config_version(cls, config_data: dict, config_path: Path) -> None:
