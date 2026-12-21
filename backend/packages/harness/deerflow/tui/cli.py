@@ -434,7 +434,9 @@ def _threads_main(argv: Sequence[str]) -> int:
         threads = []
 
     if args.json:
-        payload = json.dumps({"thread_list": threads}, ensure_ascii=False, default=str)
+        # A redirected Windows stdout may use a code page that cannot encode every title.
+        encoding = getattr(sys.stdout, "encoding", None) or "utf-8"
+        payload = json.dumps({"thread_list": threads}, ensure_ascii=encoding.lower() not in {"utf-8", "utf8"}, default=str)
         try:
             print(payload, flush=True)
         except BrokenPipeError:

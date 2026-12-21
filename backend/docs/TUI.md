@@ -54,6 +54,10 @@ word is reserved for this command; use
 `deerflow chat "threads list"` or `deerflow --print "threads list"` to send
 those words to the model.
 
+On non-UTF-8 output streams, `deerflow threads list --json` escapes non-ASCII
+characters so that a JSON parser can recover the original titles even when the
+local code page cannot represent them.
+
 If the program reading a `--print` pipe closes it before the answer is written,
 DeerFlow exits quietly with status `1`.
 
