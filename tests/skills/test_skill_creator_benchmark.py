@@ -498,6 +498,21 @@ def test_cli_rejects_symlink_to_markdown_report(
         assert not report.exists()
 
 
+def test_cli_rejects_hard_linked_output_files(tmp_path, benchmark_script):
+    write_run(tmp_path)
+    report = tmp_path / "latest.md"
+    report.write_text("keep me", encoding="utf-8")
+    output = tmp_path / "latest.json"
+    output.hardlink_to(report)
+
+    completed = run_cli(benchmark_script, tmp_path, "-o", output)
+
+    assert completed.returncode == 2
+    assert "same file" in completed.stderr
+    assert output.samefile(report)
+    assert report.read_text(encoding="utf-8") == "keep me"
+
+
 def test_cli_missing_benchmark_dir_reports_on_stderr(tmp_path, benchmark_script):
     completed = run_cli(benchmark_script, tmp_path / "missing")
 

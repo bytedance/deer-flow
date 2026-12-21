@@ -478,7 +478,9 @@ def main():
     # Determine output paths
     output_json = args.output or (args.benchmark_dir / "benchmark.json")
     output_md = output_json.with_suffix(".md")
-    if output_json.resolve() == output_md.resolve():
+    if output_json.resolve() == output_md.resolve() or (
+        output_json.exists() and output_md.exists() and output_json.samefile(output_md)
+    ):
         parser.error("JSON and Markdown outputs resolve to the same file")
 
     # Write benchmark.json
