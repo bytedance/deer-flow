@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import inspect
 import logging
 import re
 import uuid
@@ -2224,11 +2225,12 @@ async def list_run_events(
     task_id: str | None = Query(default=None),
     limit: int = Query(default=500, ge=1, le=2000),
     after_seq: int | None = Query(default=None, ge=1),
+    dispatch_message_id: Annotated[str | None, Query(min_length=1, description="Assistant message that issued the subagent call.")] = None,
 ) -> list[dict]:
     """Return the full event stream for a run (debug/audit).
 
-    ``task_id`` + ``after_seq`` let the subtask card page through one subagent
-    task's persisted steps without the run-wide ``limit`` truncating the tail (#3779).
+    ``task_id`` and ``dispatch_message_id`` identify one subagent call's
+    persisted steps. Use ``after_seq`` to page through the matches.
     """
     await _require_run_visible_to_scope(run_id, thread_id, request)
     user_id = await _run_scope_user_id(request, thread_id)
@@ -2248,6 +2250,17 @@ async def list_run_events(
         types = types or None
     else:
         types = None
+    dispatch_filter = {}
+    if dispatch_message_id is not None:
+        # An explicit keyword declares that the store filters before paging.
+        try:
+            parameters = inspect.signature(event_store.list_events).parameters
+        except (TypeError, ValueError):
+            parameters = {}
+        parameter = parameters.get("dispatch_message_id")
+        if parameter is None or parameter.kind not in (inspect.Parameter.KEYWORD_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD):
+            raise HTTPException(status_code=501, detail="Dispatch filtering requires a compatible run event store.")
+        dispatch_filter["dispatch_message_id"] = dispatch_message_id
     events = await event_store.list_events(
         thread_id,
         run_id,
@@ -2256,6 +2269,7 @@ async def list_run_events(
         limit=limit,
         after_seq=after_seq,
         user_id=user_id,
+        **dispatch_filter,
     )
     return [
         {
