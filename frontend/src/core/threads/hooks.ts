@@ -599,6 +599,7 @@ function matchesSubmission(message: unknown, id: string) {
 }
 
 type SteerReceipt = Pick<RunInput, "id" | "target_run_id"> & {
+  created_at?: string;
   message_id?: string;
 };
 
@@ -679,7 +680,12 @@ function steerBoundary(
     // Progress is a set, not a position in messages. Only unseen inputs
     // can extend a compacted prefix without an explicit ordering.
     if (reached || (crossed && !receipts.has(id)))
-      latest = { id, target_run_id: runId, message_id: message.id };
+      latest = {
+        id,
+        target_run_id: runId,
+        message_id: message.id,
+        created_at: receipts.get(id)?.created_at,
+      };
   }
   const pending =
     !!listed &&
@@ -745,41 +751,100 @@ function precedesSteer(
   return prefix;
 }
 
-// Disjoint replies from the same run may be on opposite sides of a
-// steer. A progress set dates the checkpoint, not the reply inside it.
-// Keep the observed answer unless the candidate retains the boundary,
-// extends that answer or proves that the run advanced to a new input.
-function losesSteer(
+// A delta may arrive before its feed position was stamped. As in the
+// visible history, a republished message keeps its earliest position.
+function replyPosition(
+  client: QueryClient,
+  threadId: string,
+  runId?: string | null,
+) {
+  return (message: Message) => {
+    let seq = trustedMessageSeq(message);
+    if (!message.id || !runId) return seq;
+    const feed = client.getQueryData<InfiniteData<ThreadMessagesPageResponse>>(
+      threadHistoryQueryKey(threadId),
+    );
+    for (const page of feed?.pages ?? []) {
+      for (const row of page.data) {
+        if (
+          row.run_id === runId &&
+          row.content.id === message.id &&
+          isValidMessageSeq(row.seq) &&
+          (seq === undefined || row.seq < seq)
+        )
+          seq = row.seq;
+      }
+    }
+    return seq;
+  };
+}
+
+// Input receipts identify a turn, not a particular reply. One steer can
+// produce several assistant bubbles. Shared IDs or feed positions order them.
+// When compaction removes all anchors, retain the observation until we can
+// consult a terminal checkpoint, including its metadata, outside the reader.
+function compareRunReplies(
+  runId: string | null | undefined,
   known: AgentThreadState | undefined,
   candidate: AgentThreadState | undefined,
-  input: SteerReceipt,
+  inputs: SteerReceipt[],
+  position: ReturnType<typeof replyPosition>,
+  reply = known?.messages?.at(-1),
+  next = candidate?.messages?.at(-1),
 ) {
-  const reply = known?.messages?.at(-1);
   if (
+    !runId ||
     !known ||
     !candidate ||
     reply?.type !== "ai" ||
+    next?.type !== "ai" ||
+    !reply.id ||
+    !next.id ||
+    reply.id === next.id ||
     hasToolCalls(reply) ||
-    !extractContentFromMessage(reply) ||
-    !hasAppliedInput(input, known.applied_run_inputs, known.messages) ||
-    hasAppliedInput(input, undefined, candidate.messages ?? []) ||
-    (reply.id && candidate.messages?.some((m) => m.id === reply.id))
+    !extractContentFromMessage(reply)
   )
-    return false;
-  const before = known.applied_run_inputs;
-  const after = candidate.applied_run_inputs;
-  return !(
-    before?.run_id === input.target_run_id &&
-    after?.run_id === input.target_run_id &&
-    after.ids.includes(input.id) &&
+    return;
+  if (candidate.messages?.some((m) => m.id === reply.id)) return;
+  if (known.messages?.some((m) => m.id === next.id)) return "older";
+  if (getMessageRunId(next) === runId && getMessageRunId(reply) === runId) {
+    const a = position(reply),
+      b = position(next);
+    if (a !== undefined && b !== undefined && a !== b)
+      return a < b ? "newer" : "older";
+  }
+  if (
+    !inputs.length ||
+    !inputs.every((input) =>
+      hasAppliedInput(input, known.applied_run_inputs, known.messages),
+    )
+  )
+    return;
+  // A newly applied input can still advance the same reader.
+  const before = known.applied_run_inputs,
+    after = candidate.applied_run_inputs;
+  if (
+    before?.run_id === runId &&
+    after?.run_id === runId &&
+    before.ids.every((id) => after.ids.includes(id)) &&
     after.ids.some((id) => !before.ids.includes(id))
-  );
+  )
+    return;
+  if (
+    getMessageRunId(next) !== runId ||
+    !inputs.every((input) =>
+      hasAppliedInput(input, after, candidate.messages ?? []),
+    )
+  )
+    return "older";
+  return "unresolved";
 }
 
 // A single admitted run can attach multiple SDK readers. Compare both
 // snapshots against the same input boundary. A compacted reply can advance
 // past an earlier input even though it no longer contains that message.
 function advanceReader(
+  position: ReturnType<typeof replyPosition>,
   runId: string,
   prior: AgentThreadState | undefined,
   incoming: AgentThreadState,
@@ -790,8 +855,9 @@ function advanceReader(
   if (!prior) return incoming;
   const { inputs } = steerBoundary(runId, prior, posted, receipts);
   const progress = incoming.applied_run_inputs;
+  const order = compareRunReplies(runId, prior, incoming, inputs, position);
+  if (order === "older" || order === "unresolved") return prior;
   for (const input of inputs) {
-    if (losesSteer(prior, incoming, input)) return prior;
     if (!precedesSteer(incoming, input, messageId)) continue;
     if (precedesSteer(prior, input, messageId)) continue;
     // Another tab's later input can be absent from the receipt window.
@@ -3833,6 +3899,7 @@ export function useThreadStream({
           });
           if (liveHead) {
             active.live.current = advanceReader(
+              replyPosition(queryClient, event.thread_id, event.run_id),
               event.run_id,
               active.live.current,
               liveHead,
@@ -4437,10 +4504,25 @@ export function useThreadStream({
       for (const human of humans) if (human.id) priorHumans.add(human.id);
       return !!head && ownsTool(head) && (readsRemaining > 0 || !advances);
     };
-    // A final stream response can already be on screen while history
-    // still ends at an earlier reply. Conversely, a checkpoint extending
-    // the stream (even with a still unanswered input) supersedes its tail.
+    const orderOf = (raw?: AgentThreadState, head?: AgentThreadState) =>
+      !bootstrap && !boundary?.paused && complete(liveHead) && complete(head)
+        ? compareRunReplies(
+            receipt.run_id,
+            receipt.live?.current,
+            raw,
+            steering().inputs,
+            replyPosition(queryClient, receipt.thread_id, receipt.run_id),
+            liveHead?.messages.at(-1),
+            head?.messages.at(-1),
+          )
+        : undefined;
+    // Apply the same ordering to the SDK callback and any later read,
+    // including the status-only completion after an unexpected EOF.
+    const initialOrder = orderOf(receipt.deferredHead, historyHead);
     const latestSubmission = () => {
+      if (initialOrder === "newer") return historyHead;
+      if (initialOrder === "older" || initialOrder === "unresolved")
+        return liveHead;
       if (bootstrap || boundary || !complete(liveHead))
         return prefer(liveHead, historyHead);
       const liveId = liveHead?.messages.at(-1)?.id;
@@ -4452,9 +4534,6 @@ export function useThreadStream({
       const previousId = historyHead?.messages.at(-1)?.id;
       if (
         !complete(historyHead) ||
-        steering().inputs.some((input) =>
-          losesSteer(receipt.live?.current, receipt.deferredHead, input),
-        ) ||
         (previousId && liveHead?.messages.some((m) => m.id === previousId))
       )
         return liveHead;
@@ -4484,7 +4563,11 @@ export function useThreadStream({
       }, 3000);
       return () => clearTimeout(timer);
     }
-    if (!receipt.unavailable && complete(deferredHead)) {
+    if (
+      !receipt.unavailable &&
+      initialOrder !== "unresolved" &&
+      complete(deferredHead)
+    ) {
       deliver(deferredHead);
       return;
     }
@@ -4532,6 +4615,7 @@ export function useThreadStream({
         : 1;
     const read = async () => {
       let checkpoint: AgentThreadState | undefined;
+      let finishedAt: number | null = null;
       try {
         const [latest] =
           await getAPIClient().threads.getHistory<AgentThreadState>(
@@ -4539,6 +4623,8 @@ export function useThreadStream({
             { limit: 1, signal },
           );
         checkpoint = latest?.values;
+        if (latest?.next?.length === 0 && !latest.tasks?.length)
+          finishedAt = runStartMicros(latest.created_at ?? undefined);
       } catch {
         // A failed read and an incomplete checkpoint share the same budget.
       }
@@ -4546,7 +4632,22 @@ export function useThreadStream({
       if (checkpoint) pendingCheckpoint = checkpoint;
       let head = select(checkpoint);
       if (unverifiedRecovery(head, checkpoint, retries)) head = undefined;
-      if (complete(head, checkpoint)) head = prefer(deferredHead, head);
+      if (complete(head, checkpoint)) {
+        const order = orderOf(checkpoint, head);
+        if (order === "older") head = liveHead;
+        else if (order === "unresolved") {
+          // A bare snapshot or a write preceding the input cannot settle
+          // this conflict. Require an idle, post-input history head read
+          // after completion, independently of the SDK finish callback.
+          const settled = steering().inputs.every((input) => {
+            const posted = runStartMicros(input.created_at);
+            return (
+              posted !== null && finishedAt !== null && finishedAt > posted
+            );
+          });
+          if (!settled) head = undefined;
+        } else if (order !== "newer") head = prefer(deferredHead, head);
+      }
       if (!complete(head, checkpoint)) {
         if (retries-- > 0) {
           retry = setTimeout(() => void read(), 3000);
@@ -5033,6 +5134,7 @@ export function useThreadStream({
     )
       return;
     current.live.current = advanceReader(
+      replyPosition(queryClient, current.thread_id, current.run_id),
       drainingReader.runId,
       current.live.current,
       drainingValues,
@@ -5040,7 +5142,7 @@ export function useThreadStream({
       current.postedSteers,
       current.priorInputs?.items,
     );
-  }, [drainingReader, drainingValues, posting]);
+  }, [drainingReader, drainingValues, posting, queryClient]);
   useEffect(() => {
     if (!drainingReader) return;
     if (

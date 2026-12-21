@@ -932,6 +932,48 @@ test.each([
   "reattach forward compact answer only",
   "reattach forward compact dynamic",
   "full gap reduced",
+  "full gap reduced EOF",
+  "full gap reduced history EOF",
+  "full gap reduced successor EOF",
+  "approval gap reduced EOF",
+  "full gap reduced advance",
+  "approval gap reduced advance",
+  "full gap reduced advance terminal",
+  "approval gap reduced advance terminal",
+  "full gap reduced advance EOF",
+  "approval gap reduced advance EOF",
+  "full gap reduced advance keep",
+  "approval gap reduced advance keep",
+  "full gap reduced advance seq",
+  "approval gap reduced advance seq",
+  "full gap reduced rollback seq",
+  "approval gap reduced rollback seq",
+  "full gap reduced rollback seq EOF",
+  "full gap reduced advance terminal seq",
+  "full gap reduced advance terminal keep",
+  "full gap reduced advance terminal pending",
+  "approval gap reduced advance terminal pending",
+  "full gap reduced rollback seq plain",
+  "approval gap reduced rollback seq plain",
+  "full gap reduced advance terminal seq plain",
+  "approval gap reduced advance terminal seq plain",
+  "approval gap reduced advance terminal keep",
+  "approval gap reduced advance terminal keep EOF",
+  "full gap reduced rollback dated keep",
+  "approval gap reduced rollback dated keep",
+  "full gap reduced rollback seq keep",
+  "approval gap reduced rollback seq keep",
+  "full gap reduced rollback dated",
+  "approval gap reduced rollback dated",
+  "full gap reduced rollback dated EOF",
+  "full gap reduced advance seq EOF",
+  "full gap reduced advance terminal feed",
+  "approval gap reduced advance terminal feed",
+  "full gap reduced rollback feed",
+  "approval gap reduced rollback feed",
+  "full gap reduced rollback pending",
+  "approval gap reduced rollback pending",
+  "full gap reduced rollback invalid seq",
   "full gap reduced no graph",
   "approval gap reduced no graph",
   "full gap reduced no echo",
@@ -966,6 +1008,19 @@ test.each([
   const compacted = mode.startsWith("compacted") || mode.startsWith("full");
   const reattach = mode.startsWith("reattach");
   const reduced = mode.includes("gap reduced");
+  const advances = mode.includes("reduced advance");
+  const keepsSteer = mode.includes(" keep");
+  const feedOrder = mode.endsWith("feed");
+  const pendingCheckpoint = mode.endsWith("rollback pending");
+  const ordered = mode.includes(" seq");
+  const plain = mode.endsWith(" plain");
+  const versioned =
+    advances ||
+    mode.includes("rollback dated") ||
+    ordered ||
+    pendingCheckpoint ||
+    feedOrder;
+  const terminalOnly = mode.includes("advance terminal");
   const forward = mode.startsWith("reattach forward");
   const gap = mode.startsWith("full gap") || reduced;
   const statusFirst = mode.startsWith("full status first");
@@ -992,6 +1047,12 @@ test.each([
   let refreshing: AbortSignal | null | undefined;
   let durable: unknown[] = [];
   let previousReply: unknown;
+  let feedPages: {
+    data: unknown[];
+    has_more: boolean;
+    next_before_seq: number | null;
+  }[] = [];
+  let feedReads = 0;
   const emit = (event: string, data: unknown) =>
     reader.enqueue(
       new TextEncoder().encode(
@@ -1024,15 +1085,25 @@ test.each([
     reads++;
     return [
       {
+        ...(versioned
+          ? {
+              created_at:
+                mode.includes("rollback dated") || mode.includes("invalid seq")
+                  ? "2026-05-31T23:59:59Z"
+                  : "2026-06-01T00:00:04Z",
+              checkpoint_id: "checkpoint",
+            }
+          : {}),
         values: {
           messages: durable,
-          ...(reduced && mode.endsWith("marker")
+          ...(reduced && (versioned || mode.endsWith("marker"))
             ? {
                 applied_run_inputs: {
                   run_id: run,
-                  ids: mode.includes("complete marker")
-                    ? items.map((item) => item.id)
-                    : [items[0]!.id],
+                  ids:
+                    versioned || mode.includes("complete marker")
+                      ? items.map((item) => item.id)
+                      : [items[0]!.id],
                 },
               }
             : {}),
@@ -1046,7 +1117,10 @@ test.each([
               }
             : {}),
         },
-        next: [],
+        next:
+          pendingCheckpoint || (mode.endsWith("terminal pending") && reads <= 2)
+            ? ["model"]
+            : [],
         tasks: [],
         metadata: {},
       },
@@ -1056,6 +1130,10 @@ test.each([
     "fetch",
     async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = input instanceof Request ? input.url : String(input);
+      if (feedPages.length && url.includes("/thread-1/messages/page")) {
+        feedReads++;
+        return Response.json(feedPages[url.includes("before_seq=12") ? 1 : 0]);
+      }
       if (reattach && url.endsWith("/runs/run-active"))
         return Response.json(row());
       if ((gap || reattach) && url.includes("/thread-1/state"))
@@ -1216,7 +1294,8 @@ test.each([
       );
     await flushFrames();
     expect(window.sessionStorage.getItem("lg:stream:thread-1")).toBe(run);
-    for (let i = 0; i < (compacted || reduced || forward ? 2 : 1); i++) {
+    const inputCount = plain ? 0 : compacted || reduced || forward ? 2 : 1;
+    for (let i = 0; i < inputCount; i++) {
       if (mode.startsWith("broken body external")) {
         items.push({
           id: "external",
@@ -1275,12 +1354,20 @@ test.each([
     const previous = {
       type: "ai",
       id: "old",
+      ...(ordered
+        ? {
+            additional_kwargs: {
+              deerflow_seq: mode.includes("invalid seq") ? 0 : 10,
+            },
+          }
+        : {}),
       content: "old progress",
       run_id: run,
     };
     const final = {
       type: "ai",
       id: "final",
+      ...(ordered ? { additional_kwargs: { deerflow_seq: 12 } } : {}),
       content: "final answer",
       run_id: mode === "approval foreign" ? "unrelated" : run,
     };
@@ -1290,7 +1377,8 @@ test.each([
       ...changes,
       final,
     ];
-    const reducedFinal = [changes.at(-1), final];
+    const reducedFinal =
+      advances && !keepsSteer ? [final] : [changes.at(-1), final];
     const complete = reduced
       ? current
       : approval
@@ -1345,48 +1433,55 @@ test.each([
         mode === "full gap rollback" ? "final" : "old",
       );
     }
-    if (gap) {
-      if (reduced) {
+    if (reduced) {
+      const observed = advances ? [...current.slice(0, -1), previous] : current;
+      act(() => {
+        for (const message of mode.endsWith("no echo")
+          ? observed.slice(1)
+          : observed)
+          emit("messages", [message, { langgraph_node: "fixture" }]);
+      });
+      await act(async () => {
+        await rs.advanceTimersByTimeAsync(150);
+      });
+      await flushFrames();
+      expect(result.current.thread.messages.at(-1)?.id).toBe(
+        advances ? "old" : "final",
+      );
+      expect(result.current.thread.messages.map((m) => m.id)).not.toContain(
+        advances ? "final" : "old",
+      );
+      if (mode.includes("successor")) {
         act(() => {
-          for (const message of mode.endsWith("no echo")
-            ? current.slice(1)
-            : current)
+          for (const message of [
+            { type: "human", id: "successor", content: "another" },
+            {
+              type: "ai",
+              id: "outside",
+              run_id: "elsewhere",
+              content: "foreign",
+            },
+          ])
             emit("messages", [message, { langgraph_node: "fixture" }]);
         });
         await act(async () => {
           await rs.advanceTimersByTimeAsync(150);
         });
         await flushFrames();
-        expect(result.current.thread.messages.at(-1)?.id).toBe("final");
-        expect(result.current.thread.messages.map((m) => m.id)).not.toContain(
-          "old",
-        );
-        if (mode.endsWith("successor")) {
-          act(() => {
-            for (const message of [
-              { type: "human", id: "successor", content: "another" },
-              {
-                type: "ai",
-                id: "outside",
-                run_id: "elsewhere",
-                content: "foreign",
-              },
-            ])
-              emit("messages", [message, { langgraph_node: "fixture" }]);
-          });
-          await act(async () => {
-            await rs.advanceTimersByTimeAsync(150);
-          });
-          await flushFrames();
-          expect(result.current.thread.messages.at(-1)?.id).toBe("outside");
-        }
+        expect(result.current.thread.messages.at(-1)?.id).toBe("outside");
       }
+    }
+    if (gap && !terminalOnly) {
       const freshState =
-        mode.endsWith("fresh") || mode.includes("reduced history");
+        advances || mode.endsWith("fresh") || mode.includes("reduced history");
       snapshot = reduced
         ? {
             messages: freshState ? reducedFinal : [previous],
-            ...graph(freshState || mode.includes("complete marker") ? 2 : 1),
+            ...graph(
+              freshState || versioned || mode.includes("complete marker")
+                ? 2
+                : 1,
+            ),
           }
         : {
             messages: mode === "full gap fresh" ? complete : stale,
@@ -1417,7 +1512,7 @@ test.each([
       expect(result.current.thread.messages.at(-1)?.id).toBe(
         freshState ? "final" : "old",
       );
-    } else if (!approval) {
+    } else if (!approval && !terminalOnly) {
       act(() =>
         emit("values", {
           messages:
@@ -1512,7 +1607,13 @@ test.each([
         : approval
           ? complete
           : stale;
-    if (reduced) durable = mode.endsWith("fresh") ? reducedFinal : [previous];
+    if (reduced)
+      durable =
+        advances || mode.endsWith("fresh")
+          ? reducedFinal
+          : keepsSteer
+            ? [changes.at(-1), previous]
+            : [previous];
     if (forward) durable = mode.endsWith("fresh") ? reducedFinal : stale;
     if (statusFirst) {
       if (mode === "full status first fresh") durable = complete;
@@ -1521,6 +1622,30 @@ test.each([
       });
       if (!mode.includes("late values"))
         expect(result.current.thread.values.messages.at(-1)?.id).toBe("final");
+    }
+    if (feedOrder) {
+      // The earlier live delta has no seq yet. The persisted feed can
+      // already resolve both IDs, even if a later page repeated a row.
+      const entry = (content: typeof final, seq: number) => ({
+        run_id: run,
+        content,
+        seq,
+        metadata: { caller: "fixture" },
+        created_at: "2026-06-01T00:00:04Z",
+      });
+      const pages = [
+        {
+          data: [entry(final, 12), entry(previous, 16)],
+          has_more: true,
+          next_before_seq: 12,
+        },
+        { data: [entry(previous, 10)], has_more: false, next_before_seq: null },
+      ];
+      feedPages = pages;
+      queryClient.setQueryData(["thread-messages", "thread-1"], {
+        pages,
+        pageParams: [null, 12],
+      });
     }
     stopped = true;
     if (statusFirst) {
@@ -1562,7 +1687,12 @@ test.each([
     else expect(notices).toEqual(["final answer"]);
     if (hold) expect(refreshing?.aborted).toBe(true);
     if (broken) expect(toastMockState.error).toHaveBeenCalled();
-    if (!liveFinal && !forward && mode !== "full gap rollback")
+    if (
+      (!reduced || mode.endsWith("marker")) &&
+      !liveFinal &&
+      !forward &&
+      mode !== "full gap rollback"
+    )
       durable = complete;
     await act(async () => {
       await rs.advanceTimersByTimeAsync(8500);
@@ -1574,6 +1704,7 @@ test.each([
     );
     await flushFrames();
     expect(posts).toBe(2);
+    if (feedOrder) expect(feedReads).toBeGreaterThan(0);
     expect(notices).toEqual([
       mode === "approval foreign" ? notificationBody(null) : "final answer",
       "next answer",
