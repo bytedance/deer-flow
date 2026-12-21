@@ -294,6 +294,7 @@ The example below shows uniform run counts.
   - `evals_run`: List of eval names or IDs
   - `runs_per_configuration`: Number of accepted runs per eval and configuration when all counts are equal, or `null` when they differ.
   - `run_counts_by_eval`: Present only when counts differ. Maps eval IDs to accepted run counts by configuration, including zero for a configuration with no accepted runs in that eval.
+  - `skipped_runs_by_configuration`: Present only when numbered runs were discarded. Maps each affected configuration to its skipped run count. Only accepted runs contribute to scores.
   - `delta_method`: New reports declare `equal_weight_per_shared_eval`. The viewer shows the method in the delta heading when it recognizes this value. Legacy reports may omit the field and display `Delta`.
   - `delta_eval_ids`: Present only when `delta` covers a subset of `evals_run`. Lists the eval IDs measured in both configurations.
 - `runs[]`: Individual run results
