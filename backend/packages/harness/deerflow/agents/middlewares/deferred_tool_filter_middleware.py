@@ -24,6 +24,7 @@ from langgraph.prebuilt.tool_node import ToolCallRequest
 from langgraph.runtime import Runtime
 from langgraph.types import Command
 
+from deerflow.agents.middlewares.context_window import record_sent_tools
 from deerflow.agents.middlewares.message_utils import genuine_user_turn_id, has_ai_response_after_latest_user_message
 
 logger = logging.getLogger(__name__)
@@ -129,7 +130,14 @@ class DeferredToolFilterMiddleware(AgentMiddleware[AgentState]):
         request: ModelRequest,
         handler: Callable[[ModelRequest], ModelResponse],
     ) -> ModelCallResult:
-        return handler(self._filter_tools(request))
+        request = self._filter_tools(request)
+        # LLMErrorHandlingMiddleware wraps this filter: mark a failed call with the
+        # tools actually sent so its overflow retry does not reserve withheld schemas.
+        try:
+            return handler(request)
+        except Exception as exc:
+            record_sent_tools(exc, request.tools)
+            raise
 
     @override
     def wrap_tool_call(
@@ -148,7 +156,12 @@ class DeferredToolFilterMiddleware(AgentMiddleware[AgentState]):
         request: ModelRequest,
         handler: Callable[[ModelRequest], Awaitable[ModelResponse]],
     ) -> ModelCallResult:
-        return await handler(self._filter_tools(request))
+        request = self._filter_tools(request)
+        try:
+            return await handler(request)
+        except Exception as exc:
+            record_sent_tools(exc, request.tools)
+            raise
 
     @override
     async def awrap_tool_call(

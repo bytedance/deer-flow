@@ -1,8 +1,12 @@
 """Tests for DeferredToolFilterMiddleware (closure deferred-set + state promotion)."""
 
+from types import SimpleNamespace
+
+import pytest
 from langchain_core.messages import AIMessage, HumanMessage
 from langchain_core.tools import tool as as_tool
 
+from deerflow.agents.middlewares.context_window import sent_tools
 from deerflow.agents.middlewares.deferred_tool_filter_middleware import DeferredToolFilterMiddleware
 
 
@@ -185,3 +189,31 @@ def test_no_block_for_non_deferred_call():
         state = {}
 
     assert _mw()._blocked_tool_message(_TCReq()) is None
+
+
+class _FrozenError(RuntimeError):
+    def __setattr__(self, name, value):
+        raise AttributeError(name)
+
+
+@pytest.mark.parametrize("error_type", [RuntimeError, _FrozenError], ids=["plain", "rejects-attributes"])
+def test_failed_call_reraises_the_error_marked_with_the_tools_sent(error_type):
+    # The overflow retry wraps this filter and reads the mark to size its
+    # reserve; the provider error itself must propagate unchanged.
+    error = error_type("context length exceeded")
+    sent = []
+
+    def handler(request):
+        sent.append(request.tools)
+        raise error
+
+    req = SimpleNamespace(tools=[mcp_a, mcp_b, active_c], state={}, override=lambda tools: SimpleNamespace(tools=tools))
+    with pytest.raises(error_type) as raised:
+        _mw().wrap_model_call(req, handler)
+
+    assert raised.value is error
+    assert [t.name for t in sent[0]] == ["active_c"]
+    if error_type is _FrozenError:
+        assert sent_tools(error) is None
+    else:
+        assert sent_tools(error) == sent[0]

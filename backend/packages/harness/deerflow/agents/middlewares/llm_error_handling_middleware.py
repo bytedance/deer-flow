@@ -24,7 +24,7 @@ from langchain.agents.middleware.types import (
 from langchain_core.messages import AIMessage, SystemMessage
 from langgraph.errors import GraphBubbleUp
 
-from deerflow.agents.middlewares.context_window import CONTEXT_TRIM_POLICY, overflow_target_tokens, replace_request_messages, trim_messages_to_budget
+from deerflow.agents.middlewares.context_window import CONTEXT_TRIM_POLICY, overflow_target_tokens, replace_request_messages, sent_tools, tool_schema_tokens, trim_messages_to_budget
 from deerflow.agents.middlewares.model_response import append_visible_text, is_empty_stop_response, last_ai_message
 from deerflow.config.app_config import AppConfig
 from deerflow.models.request_admission import AdmissionError, RequestAdmission
@@ -491,6 +491,7 @@ class LLMErrorHandlingMiddleware(AgentMiddleware[AgentState]):
             "empty_response_retry_limit": 1,
             "empty_response_retry_scope": "run",
             "error_classification": "structured_evidence_v1",
+            "overflow_fixed_request_tokens": "system_prompt_and_sent_tools_v1",
             "overflow_retry_budget": "provider_scaled_v1",
             "fallback_chain": [self._fallback_policy_entry(fallback) for fallback in self.fallback_models],
         }
@@ -1129,13 +1130,23 @@ class LLMErrorHandlingMiddleware(AgentMiddleware[AgentState]):
         messages = getattr(request, "messages", None)
         if not isinstance(messages, list):
             return None
-        # The provider counts the static system prompt too, so it comes out of the
-        # budget before the history is trimmed; otherwise a large prompt leaves the
-        # retry over the same limit it was supposed to clear.
+        # The provider counts the system prompt and the tool schemas it received
+        # too; this middleware wraps the deferred-tool filter, so prefer its mark.
+        detail = _extract_error_detail(exc)
+        output_cap = self._declared_output_cap(request)
         system_message = getattr(request, "system_message", None)
         system_tokens = count_tokens_approximately([system_message]) if isinstance(system_message, SystemMessage) else 0
+        tools = sent_tools(exc)
+        tool_tokens = tool_schema_tokens(getattr(request, "tools", None) if tools is None else tools)
         current = count_tokens_approximately(list(messages)) + system_tokens
-        target = overflow_target_tokens(exc, _extract_error_detail(exc), current, output_reserve_tokens=self._declared_output_cap(request)) - system_tokens
+        target = overflow_target_tokens(exc, detail, current, output_reserve_tokens=output_cap) - system_tokens
+        if tool_tokens:
+            # Never keep more history than the tool-free retry; if the reserve leaves
+            # nothing to trim toward (the estimate can overcount), fall back to it.
+            tool_target = min(target, overflow_target_tokens(exc, detail, current + tool_tokens, output_reserve_tokens=output_cap) - system_tokens - tool_tokens)
+            trimmed = trim_messages_to_budget(messages, target_tokens=tool_target) if tool_target > 0 else None
+            if trimmed is not None:
+                return replace_request_messages(request, trimmed)
         if target <= 0:
             return None
         trimmed = trim_messages_to_budget(messages, target_tokens=target)

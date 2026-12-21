@@ -438,8 +438,14 @@ same request-only trim. It reserves space for output and uses the provider's
 reported prompt count, when available, to convert the remaining budget into
 local token estimates. If the provider omits the limit or the calculated budget
 would still fit the rejected request, the retry targets 60% of the original
-estimated token count. If the current turn alone exceeds the budget, the
-middleware reports the error without sending an unchanged request. The
+estimated token count. The static system prompt and the bound tool schemas are
+reserved before history is trimmed, since trimming cannot shrink them. With
+`tool_search` enabled, the deferred-tool filter records which schemas it sent on
+a failed call, so the retry reserves only those, not the deferred ones it
+withheld. The retry never keeps more history than it would with no tools bound,
+and falls back to that size when the reserve leaves nothing to trim toward. If
+the current turn alone exceeds the budget, the middleware reports the error
+without sending an unchanged request. The
 proactive guard also does nothing when the model entry has no
 `context_window`; in that deployment, the provider-specific recovery path is the
 only bound.
