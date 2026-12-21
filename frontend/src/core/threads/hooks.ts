@@ -100,6 +100,7 @@ import {
   MESSAGE_SEQ_KEY,
   mergeMessages,
   messageIdentity,
+  taskRunId,
   trustedMessageSeq,
 } from "./message-order";
 import {
@@ -595,12 +596,53 @@ function matchesSubmission(message: unknown, id: string) {
   return value === id || value === id + "__user";
 }
 
+// Steer writes a human message inside the admitted run. It is neither a
+// successor nor a reply to show in a notification. Queue starts a new run.
+function completionMessages(
+  values: AgentThreadState,
+  runId: string | null | undefined,
+) {
+  const messages = values.messages ?? [];
+  if (!runId) return messages;
+  const steering = (message: Message) =>
+    message.type === "human" &&
+    isNonEmptyString(message.additional_kwargs?.run_input_id) &&
+    taskRunId(message) === runId;
+  let lastInput = messages.length - 1;
+  while (lastInput >= 0 && !steering(messages[lastInput]!)) lastInput--;
+  if (lastInput < 0) return messages;
+  // A checkpoint ending at the input still lacks its response. Never
+  // promote an earlier progress update when removing that input.
+  const following = messages[lastInput + 1];
+  if (!following || following.type === "human") return [];
+  return messages.filter((message) => !steering(message));
+}
+
 // A checkpoint may include older turns and a successor. Tool names and
 // call IDs can repeat across them, so only expose this submission's turn.
-function submissionHead(values: AgentThreadState | undefined, id: string) {
-  const messages = values?.messages ?? [];
+function submissionHead(
+  values: AgentThreadState | undefined,
+  id: string,
+  runId: string | null | undefined,
+) {
+  if (!values) return undefined;
+  const messages = completionMessages(values, runId);
   const start = messages.findIndex((message) => matchesSubmission(message, id));
-  if (!values || start < 0) return undefined;
+  if (start < 0) {
+    // Compaction may have removed the prompt. Only keep responses with
+    // explicit ownership, never an unlabelled tail or the next turn.
+    if (!runId) return undefined;
+    const owned: Message[] = [];
+    for (const message of messages) {
+      if (message.type === "human") break;
+      if (
+        (message.type === "ai" || message.type === "tool") &&
+        getMessageRunId(message) === runId
+      )
+        owned.push(message);
+    }
+    return owned.length ? { ...values, messages: owned } : undefined;
+  }
   const turn = messages.slice(start);
   const next = turn.findIndex(
     (message, index) => index > 0 && message.type === "human",
@@ -653,7 +695,7 @@ function continuationHead(
   allowAnsweredPause = false,
 ) {
   if (!values) return undefined;
-  const messages = values.messages ?? [];
+  const messages = completionMessages(values, runId);
   const end = beforeId
     ? messages.findIndex((m) => matchesSubmission(m, beforeId))
     : -1;
@@ -873,7 +915,7 @@ export type LocalTurnAnchor = {
   preSubmitMaxSeq?: number;
 };
 
-function isNonEmptyString(value: string | undefined): value is string {
+function isNonEmptyString(value: unknown): value is string {
   return typeof value === "string" && value.length > 0;
 }
 
@@ -3702,7 +3744,7 @@ export function useThreadStream({
           !current.submission
         ) {
           const deferredHead = current.messageId
-            ? submissionHead(values, current.messageId)
+            ? submissionHead(values, current.messageId, current.run_id)
             : values;
           if (deferredHead) publish({ ...current, deferredHead });
         }
@@ -3725,7 +3767,7 @@ export function useThreadStream({
         if (!owner.submission)
           publish({
             ...owner,
-            deferredHead: submissionHead(values, owner.messageId),
+            deferredHead: submissionHead(values, owner.messageId, owner.run_id),
           });
       } else if (!bootstrap) {
         // Native reconnect can finish before the first status render
@@ -3923,7 +3965,9 @@ export function useThreadStream({
           nextHumanId.current,
           allowAnsweredPause,
         );
-      return messageId ? submissionHead(values, messageId) : values;
+      return messageId
+        ? submissionHead(values, messageId, receipt.run_id)
+        : values;
     };
     const liveHead = select(receipt.liveHead);
     const historyHead = select(receipt.deferredHead);
@@ -3941,7 +3985,7 @@ export function useThreadStream({
     ) => {
       if (!head) return false;
       if (bootstrap) return hasToolResult(head.messages, "setup_agent");
-      if (!boundary) return head.messages.length > 1;
+      if (!boundary) return head.messages.length > 1 || ownsRun(head);
       if (head.messages.at(-1)?.type !== "ai") return false;
       return (
         !boundary.approvalTools ||

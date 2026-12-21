@@ -16,12 +16,14 @@ import {
 import { AuthQueryScopeContext } from "@/core/auth/query-scope";
 import { I18nContext } from "@/core/i18n/context";
 import { enUS } from "@/core/i18n/locales/en-US";
+import { notificationBody } from "@/core/notification/body";
 import { DEFAULT_LOCAL_SETTINGS } from "@/core/settings/local";
 import {
   getToolResultStatus,
   useThreadStream,
   useThreadTokenUsage,
 } from "@/core/threads/hooks";
+import { textOfMessage } from "@/core/threads/utils";
 import { AttachmentUploadSession } from "@/core/uploads/attachment-upload-session";
 
 // Drives the real SDK useStream (not a mock) so the test pins the SDK
@@ -891,7 +893,35 @@ test("reports a declined bootstrap submission without a false finish or automati
   }
 });
 
+function steerReceipt(runId: string, hidden = false) {
+  return {
+    type: "human",
+    id: "steer",
+    content: "adjust the response",
+    additional_kwargs: {
+      run_id: runId,
+      run_input_id: "input",
+      run_input_source: hidden ? "extension" : "user",
+      hide_from_ui: hidden,
+    },
+  };
+}
+
 test.each([
+  "compacted answer",
+  "native compacted answer",
+  "compacted foreign",
+  "compacted successor",
+  "steer",
+  "queue",
+  "native steer",
+  "hidden steer",
+  "initial steer",
+  "foreign input",
+  "steer pending",
+  "steer after progress",
+  "steer no answer",
+  "top level steer",
   "prior",
   "held",
   "early EOF",
@@ -915,6 +945,49 @@ test.each([
   let id = joined ? "remote" : "";
   let followUp = "";
   let ended = false;
+  let applied = steerReceipt("run-active", mode === "hidden steer");
+  if (mode === "steer" || mode === "queue") {
+    rs.stubGlobal(
+      "fetch",
+      async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = input instanceof Request ? input.url : String(input);
+        if (url.endsWith("/api/features"))
+          return Response.json({ run_inputs: true });
+        if (url.endsWith("/threads/thread-1/inputs")) {
+          return Response.json({
+            active_run_id: id && !ended ? "run-active" : null,
+            items: [],
+          });
+        }
+        if (
+          url.endsWith("/runs/run-active/inputs") &&
+          init?.method === "POST"
+        ) {
+          if (typeof init.body !== "string")
+            throw new Error("Expected JSON input");
+          const body = JSON.parse(init.body) as {
+            request_id: string;
+            text: string;
+            mode: string;
+          };
+          return Response.json({
+            id: body.request_id,
+            message_id: "applied",
+            target_run_id: "run-active",
+            mode: body.mode,
+            text: body.text,
+            status: "pending",
+            created_at: "2026-11-27T00:00:00Z",
+          });
+        }
+        return Response.json({
+          data: [],
+          has_more: false,
+          next_before_seq: null,
+        });
+      },
+    );
+  }
   let reads = 0;
   const row = () =>
     ({
@@ -956,6 +1029,7 @@ test.each([
       id = options.input.messages[0].id;
       if (mode === "lost") throw new TypeError("headers lost");
       options.onRunCreated({ thread_id: "thread-1", run_id: "run-active" });
+      if (mode === "steer" || mode === "queue") await held;
       if (mode === "offline") throw new TypeError("connection lost");
       yield {
         event: "custom",
@@ -975,19 +1049,68 @@ test.each([
     ];
     const current = [
       { type: "human", id, content: "ask" },
-      { type: "ai", content: "answer" },
+      ...(mode.endsWith("steer") || mode === "queue"
+        ? [
+            ...(mode === "initial steer"
+              ? []
+              : [{ type: "ai", content: "working" }]),
+            mode === "queue"
+              ? { ...applied, additional_kwargs: { run_id: "next" } }
+              : mode === "top level steer"
+                ? {
+                    ...applied,
+                    run_id: "run-active",
+                    additional_kwargs: { run_input_id: "input" },
+                  }
+                : applied,
+          ]
+        : []),
+      ...(mode === "steer after progress" || mode === "steer no answer"
+        ? [{ type: "ai", content: "not final" }]
+        : []),
+      ...(mode === "steer no answer" ||
+      ((mode === "steer pending" || mode === "steer after progress") &&
+        !reads++)
+        ? [steerReceipt("run-active")]
+        : [{ type: "ai", content: "answer" }]),
+      ...(mode === "foreign input"
+        ? [steerReceipt("next"), { type: "ai", content: "other" }]
+        : []),
     ];
     const next = [
       { type: "human", id: followUp || "next", content: "ask" },
       { type: "ai", content: "other" },
     ];
-    const messages =
-      (mode === "prior" && !reads++) || (mode === "fast" && !followUp)
+    const messages = mode.includes("compacted")
+      ? [
+          {
+            type: "ai",
+            id: "tail",
+            run_id: mode === "compacted foreign" ? "other" : "run-active",
+            content: "answer",
+          },
+          ...next,
+          ...(mode === "compacted successor"
+            ? [
+                {
+                  type: "ai",
+                  id: "later",
+                  run_id: "run-active",
+                  content: "other",
+                },
+              ]
+            : []),
+        ]
+      : (mode === "prior" && !reads++) || (mode === "fast" && !followUp)
         ? prior
         : [
             ...prior,
             ...current,
-            ...(mode === "successor" || mode.startsWith("native ") || followUp
+            ...(mode === "successor" ||
+            mode.endsWith("steer") ||
+            mode === "queue" ||
+            mode.startsWith("native ") ||
+            followUp
               ? next
               : []),
           ];
@@ -1008,7 +1131,11 @@ test.each([
     ];
   });
   const finish = rs.fn();
-  const { result, unmount, queryClient } = renderThread(finish);
+  const { result, unmount, queryClient } = renderThread(
+    finish,
+    undefined,
+    mode === "steer" || mode === "queue" ? "fixture" : undefined,
+  );
   try {
     await flushFrames();
     if (!joined)
@@ -1016,6 +1143,37 @@ test.each([
         result.current.sendMessage("thread-1", { text: "ask", files: [] }),
       );
     await flushFrames();
+    if (mode === "steer" || mode === "queue") {
+      await act(async () => {
+        await queryClient.invalidateQueries({
+          queryKey: ["threads", "thread-1", "inputs"],
+        });
+      });
+      await flushFrames();
+      await act(async () => {
+        const item = await result.current.sendInput(
+          "adjust the response",
+          mode,
+        );
+        expect(item).toMatchObject({
+          target_run_id: "run-active",
+          mode,
+          message_id: "applied",
+          text: "adjust the response",
+        });
+        applied = {
+          ...applied,
+          id: item.message_id,
+          content: item.text,
+          additional_kwargs: {
+            ...applied.additional_kwargs,
+            run_input_id: item.id,
+          },
+        };
+      });
+      release();
+      await flushFrames();
+    }
     ended = true;
     await act(async () => {
       await queryClient.invalidateQueries({
@@ -1057,7 +1215,18 @@ test.each([
     expect(finish).toHaveBeenCalledTimes(mode === "fast" || concurrent ? 2 : 1);
     if (mode === "fast" || concurrent)
       expect(finish.mock.calls[1]?.[0].messages.at(-1)?.content).toBe("other");
-    expect(finish.mock.calls[0]?.[0].messages.at(-1)?.content).toBe("answer");
+    const last = (
+      finish.mock.calls[0]?.[0] as { messages: Message[] }
+    ).messages.at(-1);
+    const expected = ["compacted foreign", "steer no answer"].includes(mode)
+      ? undefined
+      : mode === "queue"
+        ? "working"
+        : "answer";
+    expect(last?.content).toBe(expected);
+    expect(notificationBody(last ? textOfMessage(last) : null)).toBe(
+      expected ?? "Conversation finished",
+    );
     expect(clientMockState.stream).toHaveBeenCalledTimes(
       joined ? 0 : mode === "fast" ? 2 : 1,
     );
@@ -1085,6 +1254,7 @@ test.each([
   "boundary fallback",
   "pause tool call",
   "next approval",
+  "steered approval EOF",
   "inherited waiting",
   "only older turns",
   "different older progress",
@@ -1663,6 +1833,28 @@ test.each([
             ]),
           );
         }
+      } else if (ending === "steered approval EOF") {
+        clientMockState.getHistory.mockResolvedValue(
+          checkpoint([
+            paused[0],
+            {
+              type: "tool",
+              id: "executed",
+              tool_call_id: "tool-1",
+              content: "approved",
+            },
+            {
+              type: "ai",
+              id: "working",
+              run_id: "resumed",
+              content: "working",
+            },
+            steerReceipt("resumed"),
+            { ...answer, run_id: "paused" },
+            { type: "human", id: "external", content: "next question" },
+            { type: "ai", id: "other", content: "other answer" },
+          ]),
+        );
       } else if (ending.endsWith("tool fallback EOF")) {
         clientMockState.getHistory.mockResolvedValue(
           checkpoint([
@@ -2146,6 +2338,7 @@ test.each([
 );
 
 const saveHistoryCases = [
+  "steered save",
   "success",
   "error",
   "stale",
@@ -2279,6 +2472,9 @@ test.each(saveHistoryCases)(
                 id: previous ? "old" : currentId + "__user",
                 content: "save",
               },
+              ...(mode === "steered save"
+                ? [steerReceipt("run-active", true)]
+                : []),
               ...(mode === "next turn" && terminal
                 ? [{ type: "human", id: "next", content: "another save" }]
                 : []),
