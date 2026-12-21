@@ -9,7 +9,11 @@ import {
 import { getLangGraphBaseURL } from "../config";
 import { isHiddenFromUIMessage } from "../messages/utils";
 import { isStaticWebsiteOnly } from "../static-mode";
-import { messageIdentity } from "../threads/message-order";
+import {
+  messageIdentity,
+  trustedMessageSeq,
+  withRecoveredInputSeq,
+} from "../threads/message-order";
 import {
   loadStaticDemoThread,
   loadStaticDemoThreads,
@@ -148,7 +152,9 @@ function mergeReconnectInput(durable: Message[], input: Message[]): Message[] {
     } else if (identity && isHiddenFromUIMessage(messages[index]!)) {
       // Dynamic context can leave the input's ID on a hidden message while
       // its visible echo is still missing. Restore the input at that position.
-      messages[index] = message;
+      const seq = trustedMessageSeq(messages[index]!);
+      messages[index] =
+        seq === undefined ? message : withRecoveredInputSeq(message, seq);
     } else {
       continue;
     }

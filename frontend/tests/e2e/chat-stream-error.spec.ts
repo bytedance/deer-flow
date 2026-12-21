@@ -1,4 +1,8 @@
-import { expect, test } from "@playwright/test";
+import { once } from "node:events";
+import { createServer, type ServerResponse } from "node:http";
+import type { AddressInfo } from "node:net";
+
+import { expect, test, type Page } from "@playwright/test";
 
 import {
   mockLangGraphAPI,
@@ -156,9 +160,7 @@ test("shows the answer of a run that ends after rejoining it failed", async ({
   expect(joins).toBe(3);
 });
 
-test("keeps the submitted question through an SSE replay gap", async ({
-  page,
-}) => {
+async function checkReplayGap(page: Page, paginated: boolean) {
   const title = "Budget review";
   const history = [
     {
@@ -169,6 +171,12 @@ test("keeps the submitted question through an SSE replay gap", async ({
     { type: "ai", id: "first-answer", content: "Last week’s total was $120." },
   ];
   const question = "What did we spend this week?";
+  const echoText = "What did our team spend this week?";
+  const firstStep = {
+    type: "ai",
+    id: "budget-step",
+    content: "I checked the expense ledger.",
+  };
   const reply = {
     type: "ai",
     id: "budget-answer",
@@ -187,19 +195,29 @@ test("keeps the submitted question through an SSE replay gap", async ({
   const thread = `**/api/langgraph/threads/${MOCK_THREAD_ID}`;
   const frame = (event: string, data: unknown) =>
     `event: ${event}\ndata: ${JSON.stringify(data)}\n\n`;
-  let submitted: { type: "human"; id: string; content: string };
+  let submitted: { type: "human"; id: string; content: string } | undefined;
   let posts = 0;
   let stateReads = 0;
   const cursors: (string | undefined)[] = [];
   let deliverGap!: () => void;
-  let deliverEcho!: () => void;
+  let releaseOlderPage!: () => void;
   const beforeGap = new Promise<void>((resolve) => {
     deliverGap = resolve;
   });
-  const beforeEcho = new Promise<void>((resolve) => {
-    deliverEcho = resolve;
+  const olderPagePending = new Promise<void>((resolve) => {
+    releaseOlderPage = resolve;
   });
-  let deliveredEcho = false;
+  let olderPageRequested = false;
+  let resumeUrl: string;
+  let resumedStream: ServerResponse | undefined;
+  const server = createServer((_request, response) => {
+    resumedStream = response;
+    response.writeHead(200, {
+      "Access-Control-Allow-Origin": "*",
+      "Content-Type": "text/event-stream",
+    });
+    response.flushHeaders();
+  });
 
   await page.route(`${thread}/runs/stream`, async (route) => {
     submitted = route.request().postDataJSON().input.messages.at(-1);
@@ -224,13 +242,16 @@ test("keeps the submitted question through an SSE replay gap", async ({
   });
 
   await page.route(`${thread}/state*`, (route) => {
-    if (!submitted || deliveredEcho) return route.fallback();
+    if (!submitted || resumedStream) return route.fallback();
     stateReads++;
     const hidden = {
       type: "system",
       id: submitted.id,
       content: "Hidden context",
-      additional_kwargs: { hide_from_ui: true },
+      additional_kwargs: {
+        hide_from_ui: true,
+        ...(paginated ? { deerflow_seq: 3 } : {}),
+      },
     };
     return route.fulfill({
       json: {
@@ -239,36 +260,58 @@ test("keeps the submitted question through an SSE replay gap", async ({
     });
   });
 
-  await page.route(`${thread}/runs/${MOCK_RUN_ID}/stream*`, async (route) => {
+  await page.route(`${thread}/runs/${MOCK_RUN_ID}/stream*`, (route) => {
     cursors.push(route.request().headers()["last-event-id"]);
-    await beforeEcho;
-    const echoed = { ...submitted, id: submitted.id + "__user" };
-    deliveredEcho = true;
-    mock.upsertThread({
-      thread_id: MOCK_THREAD_ID,
-      title,
-      messages: [...history, echoed, finalReply],
-    });
-    return route.fulfill({
-      contentType: "text/event-stream",
-      body:
-        frame("messages", [echoed, {}]) +
-        frame("messages", [finalReply, {}]) +
-        frame("end", {}),
-    });
+    return route.continue({ url: resumeUrl });
   });
 
+  if (paginated) {
+    await page.route(
+      `**/api/threads/${MOCK_THREAD_ID}/messages/page*`,
+      async (route) => {
+        if (!submitted) return route.fallback();
+        const older = new URL(route.request().url()).searchParams.has(
+          "before_seq",
+        );
+        if (older) {
+          olderPageRequested = true;
+          await olderPagePending;
+        }
+        const rows = older
+          ? history.map((content, index) => ({ content, seq: index + 1 }))
+          : [
+              { content: firstStep, seq: 4 },
+              { content: reply, seq: 53 },
+            ];
+        return route.fulfill({
+          json: {
+            data: rows.map((row) => ({
+              ...row,
+              run_id: MOCK_RUN_ID,
+              metadata: { caller: "lead_agent" },
+              created_at: "2026-01-01T00:00:00Z",
+            })),
+            has_more: !older,
+            next_before_seq: older ? null : 4,
+          },
+        });
+      },
+    );
+  }
+
   const log = page.getByRole("log");
-  const turn = async (answer: string) => {
+  const turn = async (answer: string, input = question) => {
     const text = await log.innerText();
     return {
-      questions: text.split(question).length - 1,
+      questions: text.split(question).length + text.split(echoText).length - 2,
       answerFollows:
-        text.includes(question) &&
-        text.indexOf(answer) > text.indexOf(question),
+        text.includes(input) && text.indexOf(answer) > text.indexOf(input),
     };
   };
   try {
+    server.listen(0, "127.0.0.1");
+    await once(server, "listening");
+    resumeUrl = `http://127.0.0.1:${(server.address() as AddressInfo).port}/stream`;
     await page.goto(`/workspace/chats/${MOCK_THREAD_ID}`);
     await expect(log.getByText(history[1]!.content)).toBeVisible();
     const composer = page.getByRole("textbox", {
@@ -280,20 +323,64 @@ test("keeps the submitted question through an SSE replay gap", async ({
     deliverGap();
 
     await expect.poll(() => cursors).toEqual(["3-0"]);
+    await expect.poll(() => resumedStream !== undefined).toBe(true);
     await expect(log.getByText(reply.content, { exact: true })).toBeVisible();
     await expect
       .poll(() => turn(reply.content))
       .toEqual({ questions: 1, answerFollows: true });
     expect(stateReads).toBe(1);
 
-    deliverEcho();
+    if (paginated) {
+      await expect.poll(() => olderPageRequested).toBe(true);
+      await expect
+        .poll(() => turn(firstStep.content))
+        .toEqual({
+          questions: 1,
+          answerFollows: true,
+        });
+    }
+
+    if (!submitted || !resumedStream) {
+      throw new Error("Expected a submitted question and a resumed stream.");
+    }
+    const echoed = {
+      ...submitted,
+      id: submitted.id + "__user",
+      content: echoText,
+    };
+    resumedStream.write(frame("messages", [echoed, {}]));
     await expect
-      .poll(() => turn(finalReply.content))
+      .poll(() => turn(reply.content, echoText))
+      .toEqual({
+        questions: 1,
+        answerFollows: true,
+      });
+
+    mock.upsertThread({
+      thread_id: MOCK_THREAD_ID,
+      title,
+      messages: [...history, echoed, finalReply],
+    });
+    resumedStream.end(frame("messages", [finalReply, {}]) + frame("end", {}));
+    await expect
+      .poll(() => turn(finalReply.content, echoText))
       .toEqual({ questions: 1, answerFollows: true });
     expect(posts).toBe(1);
     expect(cursors).toEqual(["3-0"]);
   } finally {
     deliverGap();
-    deliverEcho();
+    releaseOlderPage();
+    server.closeAllConnections();
+    await new Promise<void>((resolve, reject) => {
+      server.close((error) => (error ? reject(error) : resolve()));
+    });
   }
-});
+}
+
+test("keeps the recovered question in place as its rekeyed echo arrives", ({
+  page,
+}) => checkReplayGap(page, false));
+
+test("orders the recovered question before the first step while older history loads", ({
+  page,
+}) => checkReplayGap(page, true));

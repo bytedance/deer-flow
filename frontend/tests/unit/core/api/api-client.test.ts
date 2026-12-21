@@ -9,6 +9,7 @@ import {
   StreamReplayGapError,
 } from "@/core/api/api-client";
 import { getMessageGroups } from "@/core/messages/utils";
+import { withRecoveredInputSeq } from "@/core/threads/message-order";
 
 function makeSessionStorage() {
   const values = new Map<string, string>();
@@ -1116,7 +1117,11 @@ test.each([
   {
     name: "hidden copy",
     checkpoint: [previousAnswer, gapControl, restoredAnswer],
-    expected: [previousAnswer, gapQuestion, restoredAnswer],
+    expected: [
+      previousAnswer,
+      withRecoveredInputSeq(gapQuestion, 2),
+      restoredAnswer,
+    ],
   },
   {
     name: "visible echo with the original ID",
