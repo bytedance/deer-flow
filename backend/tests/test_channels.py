@@ -2772,7 +2772,7 @@ class TestChannelManager:
             assert serial_state is not None
             await serial_state.lock.acquire()
 
-            manager._get_client = MagicMock(return_value=object())
+            manager._build_langgraph_client = MagicMock(return_value=object())
             manager._get_or_create_thread = AsyncMock(return_value=(thread_id, False))
             manager._update_thread_channel_metadata = AsyncMock()
             manager._load_thread_agent = AsyncMock(return_value=None)
@@ -14276,7 +14276,7 @@ class TestHandleGoalCommand:
                 chats.append((msg, kwargs))
 
             monkeypatch.setattr(manager, "_create_first_thread", _create)
-            monkeypatch.setattr(manager, "_get_client", lambda: object())
+            monkeypatch.setattr(manager, "_build_langgraph_client", lambda: object())
             monkeypatch.setattr(manager, "_handle_chat", _handle_chat)
 
             reply = await manager._handle_goal_command(self._msg("/goal do X"), "do X")
