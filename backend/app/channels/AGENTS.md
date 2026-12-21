@@ -49,6 +49,11 @@ make test-blocking-io                                  # channels share the Gate
   `PHOTO_INVALID_DIMENSIONS` or `IMAGE_PROCESS_FAILED` is retried, once, as a
   document with the same bytes, file name and reply target. Other errors and
   cancellation keep their behavior. Count only the delivery that succeeds.
+- **Telegram attachment retries require a confirmed bounded `RetryAfter`.**
+  `send_photo` and `send_document` retry once only when the Bot API returns a
+  `RetryAfter` hint within the 60 s inline wait budget. A flood-wait rejection
+  means the upload was not delivered; transport errors and long hints may have
+  an unknown outcome and keep their single attempt.
 - **Docker networking.** Channels run inside the `gateway` container, so
   `localhost` in `channels.langgraph_url` / `channels.gateway_url` points at that
   container. Compose deployments use `http://gateway:8001`.
