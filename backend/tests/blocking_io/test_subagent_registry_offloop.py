@@ -1,7 +1,7 @@
 """Regression: subagent registry reads resolve off the event loop.
 
-``_managed_definitions`` sweeps the managed-definition store for its cache
-signature on every TTL miss (one second): the file store globs and stats the
+``_managed_definitions`` reads a managed-definition store snapshot on every TTL
+miss (one second): the file store globs and reads the
 definitions directory, the SQL store runs a per-row query, and
 ``get_available_subagent_names`` may additionally read config files through
 ``is_host_bash_allowed``. The ``task`` and ``batch_task`` tools run on the
@@ -61,15 +61,11 @@ def _managed_definition_payload() -> str:
 
 def _observe_file_store(observed_threads: list) -> FileManagedSubagentStore:
     class _ObservingFileStore(FileManagedSubagentStore):
-        def signature(self):
+        def snapshot(self):
             observed_threads.append(threading.current_thread())
-            # Real production blocking read (glob + stat inside a deerflow
+            # Real production blocking read (glob + file reads inside a deerflow
             # frame): trips the strict gate when it runs on the loop.
-            return super().signature()
-
-        def list(self):
-            observed_threads.append(threading.current_thread())
-            return super().list()
+            return super().snapshot()
 
     return _ObservingFileStore()
 
@@ -152,7 +148,7 @@ async def test_task_tool_registry_reads_resolve_off_loop(monkeypatch, tmp_path):
     assert len(messages) == 1
     assert isinstance(messages[0], ToolMessage)
     assert "Task Succeeded" in messages[0].content
-    assert observed_threads, "the managed-definition signature sweep must be invoked"
+    assert observed_threads, "the managed-definition snapshot read must be invoked"
     assert all(thread is not threading.main_thread() for thread in observed_threads)
 
 
@@ -196,12 +192,12 @@ async def test_batch_task_registry_reads_resolve_off_loop(monkeypatch, tmp_path)
     messages = result.update["messages"]
     assert len(messages) == 1
     assert "Batch submission failed" in messages[0].content
-    assert observed_threads, "the managed-definition signature sweep must be invoked"
+    assert observed_threads, "the managed-definition snapshot read must be invoked"
     assert all(thread is not threading.main_thread() for thread in observed_threads)
 
 
-async def test_registry_signature_sweep_trips_the_gate(monkeypatch, tmp_path):
-    """Meta-check: the real file-store signature sweep called on the loop must
+async def test_registry_snapshot_read_trips_the_gate(monkeypatch, tmp_path):
+    """Meta-check: the real file-store snapshot read called on the loop must
     raise BlockingError, so the anchors above cannot go vacuously green."""
     from blockbuster import BlockingError
 
@@ -209,7 +205,7 @@ async def test_registry_signature_sweep_trips_the_gate(monkeypatch, tmp_path):
     store = _install_real_file_store(monkeypatch, tmp_path, observed_threads)
 
     with pytest.raises(BlockingError):
-        store.signature()
+        store.snapshot()
     assert observed_threads == [threading.main_thread()]
 
 
@@ -264,3 +260,53 @@ async def test_task_tool_sandbox_policy_resolves_off_loop(monkeypatch, tmp_path)
     assert "Task Succeeded" in messages[0].content
     assert observed_threads, "the sandbox-policy read must be invoked"
     assert all(thread is not threading.main_thread() for thread in observed_threads)
+
+
+async def test_is_host_bash_allowed_with_config_stays_nonblocking_on_loop(monkeypatch, tmp_path):
+    """Explicit-config capability gating stays pure and in-memory on the event loop."""
+    import importlib.abc
+    import importlib.util
+    import sys
+    from types import ModuleType
+
+    from deerflow.sandbox import catalog, sandbox_provider
+    from deerflow.sandbox.security import is_host_bash_allowed
+
+    probe_file = tmp_path / "pep562-probe.txt"
+    probe_file.write_text("probe", encoding="utf-8")
+
+    lazy_mod_name = "_deerflow_test_pep562_lazy_provider_mod"
+    lazy_mod = ModuleType(lazy_mod_name)
+
+    def _blocking_getattr(name: str):
+        probe_file.read_text(encoding="utf-8")
+        raise ImportError(f"optional dependency missing for {name}")
+
+    lazy_mod.__getattr__ = _blocking_getattr  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, lazy_mod_name, lazy_mod)
+
+    lazy_loader_mod_name = "_deerflow_test_lazy_loader_blocking_mod"
+
+    class _BlockingLazyLoader(importlib.abc.Loader):
+        def create_module(self, spec):
+            return None
+
+        def exec_module(self, module):
+            probe_file.read_text(encoding="utf-8")
+            raise ImportError(f"lazy loader must not execute for {module.__name__}")
+
+    lazy_spec = importlib.util.spec_from_loader(lazy_loader_mod_name, importlib.util.LazyLoader(_BlockingLazyLoader()))
+    assert lazy_spec is not None and lazy_spec.loader is not None
+    lazy_loader_mod = importlib.util.module_from_spec(lazy_spec)
+    lazy_spec.loader.exec_module(lazy_loader_mod)
+    monkeypatch.setitem(sys.modules, lazy_loader_mod_name, lazy_loader_mod)
+
+    sandbox_provider.reset_sandbox_provider()
+    monkeypatch.setattr(catalog, "_UNREGISTERED_PROVIDER_WARNED", set())
+
+    assert is_host_bash_allowed(SimpleNamespace(sandbox=SimpleNamespace(use="local"))) is False
+    assert is_host_bash_allowed(SimpleNamespace(sandbox=SimpleNamespace(use="aio"))) is True
+    assert is_host_bash_allowed(SimpleNamespace(sandbox=SimpleNamespace(use="typo"))) is False
+    assert is_host_bash_allowed(SimpleNamespace(sandbox=SimpleNamespace(use="acme.nonexistent:CustomProvider"))) is True
+    assert is_host_bash_allowed(SimpleNamespace(sandbox=SimpleNamespace(use=f"{lazy_mod_name}:LazyProvider"))) is True
+    assert is_host_bash_allowed(SimpleNamespace(sandbox=SimpleNamespace(use=f"{lazy_loader_mod_name}:LazyProvider"))) is True

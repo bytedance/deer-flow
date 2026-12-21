@@ -642,7 +642,11 @@ def check_llm_auth(config_path: Path) -> list[CheckResult]:
             if use == "deerflow.models.claude_provider:ClaudeChatModel":
                 credential_paths = [Path(os.environ["CLAUDE_CODE_CREDENTIALS_PATH"]).expanduser() for env_name in ("CLAUDE_CODE_CREDENTIALS_PATH",) if os.environ.get(env_name)]
                 credential_paths.append(Path("~/.claude/.credentials.json").expanduser())
-                has_oauth_env = any(
+                configured_key = str(model.get("api_key") or "").strip()
+                if configured_key.startswith("$"):
+                    configured_key = (os.environ.get(configured_key[1:]) or "").strip()
+                has_configured_key = bool(configured_key) and configured_key != "your-anthropic-api-key"
+                has_oauth_env = has_configured_key or any(
                     (os.environ.get(name) or "").strip()
                     for name in (
                         "ANTHROPIC_API_KEY",
@@ -654,7 +658,7 @@ def check_llm_auth(config_path: Path) -> list[CheckResult]:
                 existing_path = next((path for path in credential_paths if path.exists()), None)
                 valid_path = next((path for path in credential_paths if _claude_credentials_file_has_access_token(path)), None)
                 if has_oauth_env or valid_path is not None:
-                    detail = "env var set" if has_oauth_env else str(valid_path)
+                    detail = "api_key configured" if has_configured_key else "env var set" if has_oauth_env else str(valid_path)
                     results.append(CheckResult(f"Claude auth available (model: {model_name})", "ok", detail))
                 else:
                     results.append(
@@ -767,7 +771,7 @@ def check_web_tool(config_path: Path, *, tool_name: str, label: str) -> CheckRes
             # value, so doctor must not report it as a configured key. Without
             # the harness, the config checks already fail with the fix.
             try:
-                from deerflow.community.provider_credentials import is_template_placeholder
+                from deerflow.utils.provider_credentials import is_template_placeholder
             except ImportError:
                 return False
             return isinstance(value, str) and is_template_placeholder(value)

@@ -118,10 +118,12 @@ async def _run_at_limit(tmp_path: Path, *, with_goal: bool, checkpoint_mode: Che
             recorded = await events.list_events(record.thread_id, record.run_id)
     finally:
         reset_current_user(token)
+    run_end = [event for event in recorded if event["event_type"] == "run.end"]
     return {
         "record": record,
         "exit_calls": exit_calls,
         "graph_outcomes": [event["event_type"] for event in recorded if event["event_type"] in {"run.end", "run.error"}],
+        "run_end_status": run_end[0]["metadata"]["status"] if run_end else None,
         "goal": goal,
         "error_frames": [data for event, data in published if event == "error"],
         "deliveries": [event["content"] for event in recorded if event["event_type"] == "run.delivery"],
@@ -171,11 +173,13 @@ async def test_final_answer_at_the_step_limit_waits_for_cleanup(tmp_path, checkp
     record = result["record"]
     assert result["model_calls"] == 3
     if limit == 5:
-        assert result["graph_outcomes"] == ["run.error"]
+        assert result["graph_outcomes"] == ["run.error", "run.end"]
+        assert result["run_end_status"] == "error"
         assert result["exit_calls"] == []
         assert record.status == RunStatus.error and record.stop_reason == "recursion_capped"
     else:
         assert result["graph_outcomes"] == ["run.end"]
+        assert result["run_end_status"] == "success"
         assert result["exit_calls"] == [True]
         assert record.status == RunStatus.success and record.stop_reason is None
         assert result["error_frames"] == []

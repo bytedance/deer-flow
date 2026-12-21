@@ -37,6 +37,7 @@ Four guards can end a run early. The run usually still counts as `completed`; wh
 | `token_capped`         | `token_budget` hard stop reached | `Task Succeeded (capped: token budget). Result: ...`                 |
 | `loop_capped`          | Loop-detection hard stop         | `Task Succeeded (capped: repeated tool-call loop). Result: ...`      |
 | `model_length_capped`  | Provider output-length limit     | `Task Succeeded (capped: model output length limit). Result: ...`    |
+| `model_stream_interrupted` | Streamed tool-call reply ended unfinished | `Task Succeeded (capped: model reply interrupted). Result: ...` |
 
 A capped report is a **partial result**: the tool calls of the final turn were stripped and the model was forced to answer. For `model_length_capped`, the provider cut the final response at its output limit (`finish_reason=length` or an equivalent signal); any tool call in that response is dropped instead of executed. When the turn budget runs out with no usable text at all, the status is `failed` and the text reads `Task failed (capped: turn budget). Error: Reached max_turns=N`. The legacy `max_turns_reached` status maps to `turn_capped` on read.
 

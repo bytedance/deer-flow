@@ -14,7 +14,29 @@ from collections.abc import Mapping
 from copy import copy
 from typing import Any
 
-_UPLOAD_BLOCK_RE = re.compile(r"<current_uploads>[\s\S]*?</current_uploads>\n*", re.IGNORECASE)
+_UPLOAD_OPENING_RE = re.compile(r"<current_uploads>", re.IGNORECASE)
+_UPLOAD_CLOSING_RE = re.compile(r"</current_uploads>\n*", re.IGNORECASE)
+
+
+def _remove_tag_blocks(text: str, opening: re.Pattern[str], closing: re.Pattern[str]) -> str:
+    r"""Remove each block from ``opening`` to the first ``closing`` after it.
+
+    The result is what ``re.sub(opening + r"[\s\S]*?" + closing, "", text)``
+    returns, in linear time. That lazy pattern scans to the end of the text from
+    every opening that is never closed, so many unclosed openings take quadratic
+    time. When one opening has no closing after it, no later opening has one
+    either, so the scan stops there.
+    """
+    parts: list[str] = []
+    kept_from = 0
+    while (start := opening.search(text, kept_from)) is not None:
+        end = closing.search(text, start.end())
+        if end is None:
+            break
+        parts.append(text[kept_from : start.start()])
+        kept_from = end.end()
+    parts.append(text[kept_from:])
+    return "".join(parts)
 
 
 def extract_message_text(message: Any) -> str:
@@ -71,7 +93,7 @@ def filter_messages_for_memory(messages: list[Any]) -> list[Any]:
                 continue
             text = extract_message_text(msg)
             if "<current_uploads>" in text.lower():
-                stripped = _UPLOAD_BLOCK_RE.sub("", text).strip()
+                stripped = _remove_tag_blocks(text, _UPLOAD_OPENING_RE, _UPLOAD_CLOSING_RE).strip()
                 if not stripped:
                     # Upload-only turn: the following AI ack carries no user content.
                     skip_next_ai = True

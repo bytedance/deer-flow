@@ -21,7 +21,6 @@ from blockbuster import BlockingError
 from langchain_core.messages import HumanMessage
 from support.vefaas_sandbox import FakeAioSandbox, FakeVeFaaSServer, install_vefaas_provider, make_vefaas_app_config
 
-from deerflow.community.aio_sandbox.ownership import RenewOutcome
 from deerflow.community.vefaas_sandbox import VeFaaSClient, VeFaaSSandboxProvider
 from deerflow.community.vefaas_sandbox import provider as provider_mod
 from deerflow.sandbox import prewarm
@@ -31,6 +30,7 @@ from deerflow.sandbox.lease import (
     register_sandbox_prewarm_cleanup,
     release_sandbox_execution_lease_async,
 )
+from deerflow.sandbox.ownership import RenewOutcome
 from deerflow.sandbox.sandbox_provider import hold_sandbox_shutdown_ownership, reset_sandbox_provider, set_sandbox_provider
 from deerflow.sandbox.tools import ensure_sandbox_initialized_async
 

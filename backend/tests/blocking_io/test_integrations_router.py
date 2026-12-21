@@ -31,7 +31,7 @@ def _skill_content(name: str) -> str:
 def _build_lark_archive(archive: Path) -> None:
     archive.parent.mkdir(parents=True, exist_ok=True)
     with zipfile.ZipFile(archive, "w") as zf:
-        for skill_name in lark_cli.LARK_SKILL_NAMES:
+        for skill_name in ("lark-shared", "lark-doc"):
             zf.writestr(f"cli-1.0.65/skills/{skill_name}/SKILL.md", _skill_content(skill_name))
             zf.writestr(f"cli-1.0.65/skills/{skill_name}/references/readme.md", f"# {skill_name}\n")
 

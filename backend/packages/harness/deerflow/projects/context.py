@@ -92,8 +92,18 @@ async def resolve_project_context(thread_store: Any, project_repo: Any, thread_i
             "instructions": str(row.get("instructions") or ""),
         }
         from deerflow.projects.memory import memory_state
+        from deerflow.projects.rules import DISMISSED_RULE_PROPOSALS, RULE_PROPOSALS, RULE_VERSIONS, thread_version
 
-        snapshot["memory"] = memory_state(row.get("memory"))
+        stored_memory = row.get("memory")
+        if isinstance(stored_memory, dict):
+            stored_memory = {key: value for key, value in stored_memory.items() if key not in {RULE_PROPOSALS, DISMISSED_RULE_PROPOSALS}}
+        memory = memory_state(stored_memory)
+        for fact in memory.get("facts", []):
+            if isinstance(fact, dict):
+                fact.pop("_source", None)
+        if memory.get(RULE_VERSIONS):
+            snapshot["source_thread_version"] = thread_version(record.get("incarnation"), record.get("created_at"))
+        snapshot["memory"] = memory
         if document_repo is not None:
             max_entries = _projects_config().shelf_index_max_entries
             rows, total = await document_repo.shelf_snapshot(snapshot["project_id"], limit=max_entries + 1)

@@ -1,8 +1,6 @@
 "use client";
 
 import { CheckIcon, LoaderCircleIcon } from "lucide-react";
-import { useState } from "react";
-import { toast } from "sonner";
 
 import { Button } from "@/components/ui/button";
 import {
@@ -12,102 +10,34 @@ import {
   SidebarMenuItem,
 } from "@/components/ui/sidebar";
 import { Skeleton } from "@/components/ui/skeleton";
-import {
-  useConfigureChannelProvider,
-  useChannelProviders,
-  useConnectChannelProvider,
-} from "@/core/channels/hooks";
-import {
-  closeConnectWindow,
-  openConnectUrl,
-  prepareConnectWindow,
-} from "@/core/channels/open-connect-url";
+import { useAuth } from "@/core/auth/AuthProvider";
+import { useChannelProviders } from "@/core/channels/hooks";
 import {
   channelProviderName,
+  channelProviderStatus,
   providerCanConnect,
   providerCanEditRuntimeConfig,
   providerNeedsRuntimeConfig,
+  providerUnavailableReason,
 } from "@/core/channels/provider-state";
-import type { ChannelProvider } from "@/core/channels/types";
 import { useI18n } from "@/core/i18n/hooks";
 import { cn } from "@/lib/utils";
 
+import { openSettingsDialog } from "../settings/settings-dialog-store";
 import { useWorkspaceSidebarExpanded } from "../workspace-sidebar-frame";
 
-import { ChannelBindingCodeDialog } from "./channel-binding-code-dialog";
 import { ChannelProviderIcon } from "./channel-provider-icon";
-import { ChannelRuntimeConfigDialog } from "./channel-runtime-config-dialog";
 import { ChannelScheduledUpdates } from "./channel-scheduled-updates";
-
-function getProviderUnavailableReason(
-  provider: ChannelProvider,
-  t: ReturnType<typeof useI18n>["t"],
-): string | undefined {
-  if (provider.unavailable_reason) {
-    return provider.unavailable_reason;
-  }
-  if (!provider.enabled) {
-    return t.channels.disabled;
-  }
-  if (!provider.configured) {
-    return t.channels.unconfigured;
-  }
-  return provider.unavailable_reason ?? undefined;
-}
+import { useChannelConnectFlow } from "./use-channel-connect-flow";
 
 export function WorkspaceChannelsList() {
   const isSidebarOpen = useWorkspaceSidebarExpanded();
   const { t } = useI18n();
+  const { user } = useAuth();
+  const isAdmin = user?.system_role === "admin";
   const { enabled, providers, isLoading, error } = useChannelProviders();
-  const connectMutation = useConnectChannelProvider();
-  const configureMutation = useConfigureChannelProvider();
-  const [setupStep, setSetupStep] = useState<"setup" | "binding">("setup");
-  const [setupProvider, setSetupProvider] = useState<ChannelProvider | null>(
-    null,
-  );
-  const [bindingProvider, setBindingProvider] =
-    useState<ChannelProvider | null>(null);
+  const flow = useChannelConnectFlow(isAdmin);
   const visibleProviders = providers.filter((provider) => provider.enabled);
-
-  const startConnect = (
-    provider: ChannelProvider,
-    preparedWindow?: Window | null,
-  ) => {
-    if (provider.provider === "wechat") {
-      closeConnectWindow(preparedWindow ?? null);
-      setSetupStep(provider.configured ? "binding" : "setup");
-      setSetupProvider(provider);
-      return;
-    }
-    // The command stays in a dialog with copy and expiry, not a passing toast.
-    if (provider.auth_mode === "binding_code") {
-      closeConnectWindow(preparedWindow ?? null);
-      setBindingProvider(provider);
-      return;
-    }
-    const connectWindow =
-      preparedWindow !== undefined
-        ? preparedWindow
-        : provider.auth_mode === "deep_link"
-          ? prepareConnectWindow()
-          : null;
-    void connectMutation
-      .mutateAsync(provider.provider)
-      .then((result) => {
-        if (result.url) {
-          openConnectUrl(result.url, connectWindow);
-          return;
-        }
-        closeConnectWindow(connectWindow);
-        toast.success(result.instruction);
-      })
-      .catch((error) => {
-        closeConnectWindow(connectWindow);
-        toast.error(
-          error instanceof Error ? error.message : t.channels.unavailable,
-        );
-      });
-  };
 
   if (!isSidebarOpen) {
     return null;
@@ -135,17 +65,15 @@ export function WorkspaceChannelsList() {
       <SidebarGroupLabel>{t.sidebar.channels}</SidebarGroupLabel>
       <SidebarMenu>
         {visibleProviders.map((provider) => {
-          const canEditRuntimeConfig = providerCanEditRuntimeConfig(provider);
-          const isConnected =
-            !provider.unavailable_reason &&
-            provider.connection_status === "connected";
-          const isPending =
-            (connectMutation.isPending &&
-              connectMutation.variables === provider.provider) ||
-            (configureMutation.isPending &&
-              configureMutation.variables?.provider === provider.provider);
+          const needsSetup = providerNeedsRuntimeConfig(provider, isAdmin);
+          const isConnected = channelProviderStatus(provider) === "connected";
+          const isPending = flow.isPending(provider.provider);
           const canConnect = providerCanConnect(provider);
-          const unavailableReason = getProviderUnavailableReason(provider, t);
+          const unavailableReason = providerUnavailableReason(
+            provider,
+            isAdmin,
+            t,
+          );
 
           return (
             <SidebarMenuItem key={provider.provider}>
@@ -170,22 +98,17 @@ export function WorkspaceChannelsList() {
                     title={unavailableReason}
                     onClick={() => {
                       if (
-                        providerNeedsRuntimeConfig(provider) ||
-                        (isConnected && canEditRuntimeConfig)
+                        needsSetup ||
+                        (isConnected &&
+                          provider.personal_binding_enabled !== true &&
+                          providerCanEditRuntimeConfig(provider, isAdmin))
                       ) {
-                        setSetupStep("setup");
-                        setSetupProvider(provider);
-                        return;
+                        flow.openRuntimeConfig(provider);
+                      } else if (isConnected || !canConnect) {
+                        openSettingsDialog("channels");
+                      } else {
+                        flow.startConnect(provider);
                       }
-
-                      if (!canConnect) {
-                        toast.error(
-                          unavailableReason ?? t.channels.unavailable,
-                        );
-                        return;
-                      }
-
-                      startConnect(provider);
                     }}
                   >
                     {isPending ? (
@@ -194,7 +117,11 @@ export function WorkspaceChannelsList() {
                       <CheckIcon className="size-3.5" />
                     ) : null}
                     <span>
-                      {isConnected ? t.channels.connected : t.channels.connect}
+                      {isConnected
+                        ? t.channels.connected
+                        : needsSetup || canConnect
+                          ? t.channels.connect
+                          : t.channels.unavailableShort}
                     </span>
                   </Button>
                 </div>
@@ -211,51 +138,7 @@ export function WorkspaceChannelsList() {
           );
         })}
       </SidebarMenu>
-      <ChannelRuntimeConfigDialog
-        onConfigured={() => {
-          setSetupProvider(null);
-        }}
-        provider={setupProvider}
-        initialStep={setupStep}
-        open={setupProvider !== null}
-        submitting={configureMutation.isPending}
-        onOpenChange={(open) => {
-          if (!open) {
-            setSetupProvider(null);
-          }
-        }}
-        onSubmit={(provider, values) => {
-          const connectWindow =
-            provider.auth_mode === "deep_link" ? prepareConnectWindow() : null;
-          return configureMutation
-            .mutateAsync({ provider: provider.provider, values })
-            .then((updated) => {
-              if (updated.provider === "wechat") return updated;
-              setSetupProvider(null);
-              if (providerCanConnect(updated)) {
-                startConnect(updated, connectWindow);
-                return;
-              }
-              closeConnectWindow(connectWindow);
-              toast.success(t.channels.connected);
-            })
-            .catch((error) => {
-              closeConnectWindow(connectWindow);
-              toast.error(
-                error instanceof Error ? error.message : t.channels.unavailable,
-              );
-            });
-        }}
-      />
-      <ChannelBindingCodeDialog
-        provider={bindingProvider}
-        open={bindingProvider !== null}
-        onOpenChange={(open) => {
-          if (!open) {
-            setBindingProvider(null);
-          }
-        }}
-      />
+      {flow.dialogs}
     </SidebarGroup>
   );
 }

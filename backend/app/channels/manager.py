@@ -14,7 +14,7 @@ import time
 import uuid
 from collections import OrderedDict
 from collections.abc import Awaitable, Callable, Iterator, Mapping
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from contextvars import ContextVar
 from dataclasses import dataclass
 from html import escape
@@ -29,7 +29,7 @@ from langgraph_sdk.errors import APIStatusError, ConflictError
 
 from app.channels import buzz_run_policy as _buzz_run_policy  # noqa: F401
 from app.channels import feishu_run_policy as _feishu_run_policy  # noqa: F401
-from app.channels.capabilities import CHANNEL_CAPABILITIES
+from app.channels.catalog import get_channel_definition
 from app.channels.commands import FEISHU_TASK_START_SUBCOMMAND, KNOWN_CHANNEL_COMMANDS, is_feishu_task_command
 from app.channels.connection_identity import fallback_store_channel, lookup_thread_id
 from app.channels.dedupe_store import InboundDedupeStore, MemoryInboundDedupeStore
@@ -1074,7 +1074,7 @@ def _extract_text_content(content: Any) -> str:
 
 
 def _merge_stream_text(existing: str, chunk: str) -> str:
-    """Merge either delta text or cumulative text into a single snapshot."""
+    """Handle assistant payloads that may contain cumulative text."""
     if not chunk:
         return existing
     if not existing:
@@ -1082,12 +1082,7 @@ def _merge_stream_text(existing: str, chunk: str) -> str:
     # Cumulative re-delivery: strictly longer and starts with existing.
     if len(chunk) > len(existing) and chunk.startswith(existing):
         return chunk
-    # Everything else is a delta — always append, even when the delta
-    # happens to match the buffer suffix (e.g. 'hel' + 'l') or equals
-    # the buffer (CJK reduplication: '谢' + '谢' = '谢谢'). Channels feed
-    # only delta ('messages-tuple') events to this function; 'values'
-    # snapshots are consumed via a separate branch, so a same-content
-    # delta (chunk == existing) still represents a fresh token to keep.
+    # Equal or suffix-matching text can still be a new token, e.g. '谢' + '谢'.
     return existing + chunk
 
 
@@ -1205,7 +1200,8 @@ def _accumulate_stream_text(
     if not isinstance(payload, Mapping):
         return None, current_message_id
 
-    if not _is_assistant_stream_type(_stream_payload_type(payload)):
+    payload_type = _stream_payload_type(payload)
+    if not _is_assistant_stream_type(payload_type):
         return None, current_message_id
 
     text = _extract_text_content(payload.get("content"))
@@ -1215,7 +1211,9 @@ def _accumulate_stream_text(
         return None, current_message_id
 
     message_id = _extract_stream_message_id(payload, metadata) or current_message_id or "__default__"
-    buffers[message_id] = _merge_stream_text(buffers.get(message_id, ""), text)
+    existing = buffers.get(message_id, "")
+    # AIMessageChunk is a delta even when it starts with the entire buffer ("1" + "12" = "112").
+    buffers[message_id] = existing + text if payload_type == "AIMessageChunk" else _merge_stream_text(existing, text)
     return buffers[message_id], message_id
 
 
@@ -1540,6 +1538,23 @@ def _make_inbound_file_sandbox_readable(file_path: Path) -> None:
     apply_upload_sandbox_permits(file_path, stat.S_IRGRP | stat.S_IROTH)
 
 
+async def _open_inbound_http_client() -> httpx.AsyncClient:
+    """Load TLS trust off-loop and close any client built after cancellation."""
+    construction = asyncio.create_task(asyncio.to_thread(httpx.AsyncClient, timeout=httpx.Timeout(20.0)))
+    try:
+        return await asyncio.shield(construction)
+    except asyncio.CancelledError:
+
+        async def close_late_client() -> None:
+            client = await construction
+            await client.aclose()
+
+        # Preserve the original cancellation even if construction or close fails.
+        with suppress(Exception, asyncio.CancelledError):
+            await await_drained(close_late_client())
+        raise
+
+
 async def _ingest_inbound_files(thread_id: str, msg: InboundMessage, *, user_id: str | None = None) -> list[dict[str, Any]]:
     try:
         return await _ingest_inbound_files_impl(thread_id, msg, user_id=user_id)
@@ -1570,7 +1585,8 @@ async def _ingest_inbound_files_impl(thread_id: str, msg: InboundMessage, *, use
 
     created: list[dict[str, Any]] = []
     file_reader = INBOUND_FILE_READERS.get(msg.channel_name, _read_http_inbound_file)
-    async with httpx.AsyncClient(timeout=httpx.Timeout(20.0)) as client:
+    client: httpx.AsyncClient | None = None
+    try:
         for idx, f in enumerate(msg.files):
             if not isinstance(f, dict):
                 continue
@@ -1585,6 +1601,8 @@ async def _ingest_inbound_files_impl(thread_id: str, msg: InboundMessage, *, use
                 data = bytes(inline_content)
             else:
                 try:
+                    if client is None:
+                        client = await _open_inbound_http_client()
                     data = await file_reader(f, client)
                 except Exception as exc:
                     # Sanitized on purpose: the URL-bearing exception message
@@ -1651,6 +1669,9 @@ async def _ingest_inbound_files_impl(thread_id: str, msg: InboundMessage, *, use
                     "is_image": ftype == "image",
                 }
             )
+    finally:
+        if client is not None:
+            await await_drained(client.aclose())
 
     return created
 
@@ -1801,7 +1822,8 @@ class ChannelManager:
             channel = service.get_channel(channel_name)
             if channel is not None:
                 return channel.supports_streaming
-        return CHANNEL_CAPABILITIES.get(channel_name, {}).get("supports_streaming", False)
+        definition = get_channel_definition(channel_name)
+        return definition is not None and definition.supports_streaming
 
     def _resolve_session_layer(self, msg: InboundMessage) -> tuple[dict[str, Any], dict[str, Any]]:
         channel_layer = _as_dict(self._channel_sessions.get(msg.channel_name))

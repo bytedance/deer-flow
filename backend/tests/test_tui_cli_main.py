@@ -1,8 +1,10 @@
 """Integration tests for ``main`` dispatch (headless paths), with a fake session."""
 
+import io
 import json
 import os
 from contextlib import suppress
+from io import StringIO
 from types import SimpleNamespace
 
 import pytest
@@ -37,6 +39,49 @@ def test_main_print_outputs_final_ai_answer(monkeypatch, capsys):
     rc = cli.main(["--print", "hello"])
     assert rc == 0
     assert capsys.readouterr().out == "hi\n"
+
+
+@pytest.mark.parametrize("mode", ["--print", "--json", "--cli"])
+def test_piped_message_preserves_indentation_and_trims_trailing_whitespace(monkeypatch, tmp_path, mode):
+    from _agent_e2e_helpers import FakeToolCallingModel
+    from _replay_fixture import prepare_hermetic_extras
+    from langchain_core.messages import AIMessage
+    from langgraph.checkpoint.memory import InMemorySaver
+
+    from deerflow.agents.middlewares.input_sanitization_middleware import frame_untrusted_text
+    from deerflow.config import app_config
+
+    prompts = []
+
+    class RecordingModel(FakeToolCallingModel):
+        def _generate(self, messages, *args, **kwargs):
+            prompts.append(messages[-1].content)
+            return super()._generate(messages, *args, **kwargs)
+
+    monkeypatch.setenv("DEER_FLOW_HOME", str(tmp_path))
+    monkeypatch.setenv("DEER_FLOW_EXTENSIONS_CONFIG_PATH", str(prepare_hermetic_extras(tmp_path)))
+    config = app_config.AppConfig(
+        models=[{"name": "offline", "model": "offline", "use": "langchain_openai:ChatOpenAI"}],
+        sandbox={"use": "deerflow.sandbox.local:LocalSandboxProvider"},
+        skills={"path": str(tmp_path / "skills")},
+        memory={"enabled": False, "injection_enabled": False},
+        database={"backend": "memory"},
+    )
+    # The skills loader also reads the config from a background thread.
+    monkeypatch.setattr(app_config, "_app_config", config)
+    monkeypatch.setattr(app_config, "_app_config_is_custom", True)
+    monkeypatch.setattr("deerflow.runtime.checkpointer.provider.get_checkpointer", InMemorySaver)
+    monkeypatch.setattr("deerflow.client.create_chat_model", lambda **kwargs: RecordingModel(responses=[AIMessage(content="ok")]))
+    monkeypatch.setattr(cli.sys, "stdin", StringIO("  - apple\n  - banana\n\n   \n"))
+    assert cli.main([mode]) == 0
+    assert prompts == [frame_untrusted_text("  - apple\n  - banana")]
+
+
+@pytest.mark.parametrize("mode", ["--print", "--json", "--cli"])
+def test_whitespace_only_piped_message_is_rejected(monkeypatch, capsys, mode):
+    monkeypatch.setattr(cli.sys, "stdin", StringIO(" \t\n"))
+    assert cli.main([mode]) == 2
+    assert "No message provided." in capsys.readouterr().err
 
 
 def test_main_print_passes_explicit_recursion_limit(monkeypatch, capsys):
@@ -293,6 +338,30 @@ def test_headless_exits_zero_on_normal_answer(mode, run_headless, capsys):
     assert capsys.readouterr().err == ""
 
 
+@pytest.mark.parametrize("mode", ["--print", "--json"])
+def test_headless_output_survives_a_stdout_that_is_not_utf8(mode, run_headless, monkeypatch):
+    # Redirected or piped, stdout on Windows uses the ANSI code page, not UTF-8.
+    raw = io.BytesIO()
+    monkeypatch.setattr(cli.sys, "stdout", io.TextIOWrapper(raw, encoding="cp1252", newline="\n"))
+    assert run_headless([mode, "hello"], [_ai("m1", "✅ 完成")]) == 0
+    cli.sys.stdout.flush()
+    out = raw.getvalue().decode("cp1252")
+    if mode == "--json":
+        assert json.loads(out.splitlines()[0])["data"]["content"] == "✅ 完成"
+    else:
+        assert out == "? ??\n"
+
+
+@pytest.mark.parametrize("encoding", ["utf-8", "utf-8-sig"])
+def test_json_output_keeps_non_ascii_raw_on_a_utf8_stdout(encoding, run_headless, monkeypatch):
+    # json.loads reads escaped and raw text alike, so check the bytes: UTF-8 output is not escaped.
+    raw = io.BytesIO()
+    monkeypatch.setattr(cli.sys, "stdout", io.TextIOWrapper(raw, encoding=encoding, newline="\n"))
+    assert run_headless(["--json", "hello"], [_ai("m1", "✅ 完成")]) == 0
+    cli.sys.stdout.flush()
+    assert "✅ 完成" in raw.getvalue().decode(encoding).splitlines()[0]
+
+
 def test_print_outputs_only_last_ai_message(run_headless, capsys):
     assert run_headless(["--print", "hello"], [_ai("m1", "draft"), _ai("m2", "fi"), _ai("m2", "nal")]) == 0
     assert capsys.readouterr().out == "final\n"
@@ -303,3 +372,227 @@ def test_headless_recovered_run_is_not_a_failure(mode, run_headless):
     # A fallback earlier in the thread does not fail a run whose final answer succeeded.
     events = [_ai("m1", "oops", deerflow_error_fallback=True, error_reason="auth"), _ai("m2", "real answer")]
     assert run_headless([mode, "hello"], events) == 0
+
+
+# --------------------------------------------------------------------------- #
+# Thread discovery: `deerflow threads list` reuses the embedded client's
+# paginated thread listing, so a script can find an id for --resume.
+# --------------------------------------------------------------------------- #
+
+_THREADS = {
+    "thread_list": [
+        {"thread_id": "thread-aaaa", "updated_at": "2026-11-30T09:00:00Z", "title": "Bug triage"},
+        {"thread_id": "thread-bbbb", "updated_at": "2026-11-29T18:30:00Z", "title": None},
+    ]
+}
+
+
+class _ThreadListingSession:
+    latest = None
+
+    def __init__(self, document=None, error=None):
+        self.document = document
+        self.error = error
+        self.calls = []
+        type(self).latest = self
+
+    def list_threads(self, limit=20, *, sort_by="updated_at"):
+        self.calls.append((limit, sort_by))
+        if self.error is not None:
+            raise self.error
+        return self.document
+
+
+def test_main_threads_list_prints_ids_titles_and_update_times(monkeypatch, capsys):
+    session = _ThreadListingSession(_THREADS)
+    monkeypatch.setattr(cli, "_make_session", lambda: session)
+
+    rc = cli.main(["threads", "list"])
+
+    assert rc == 0
+    lines = capsys.readouterr().out.splitlines()
+    assert lines[0].split() == ["THREAD", "ID", "UPDATED", "TITLE"]
+    assert "thread-aaaa" in lines[1]
+    assert "2026-11-30T09:00:00Z" in lines[1]
+    assert "Bug triage" in lines[1]
+    assert "thread-bbbb" in lines[2]
+    assert "(untitled)" in lines[2]
+    assert session.calls == [(20, "updated_at")]
+
+
+def test_main_help_advertises_thread_listing(capsys):
+    with pytest.raises(SystemExit) as exc:
+        cli.main(["--help"])
+
+    assert exc.value.code == 0
+    help_text = " ".join(capsys.readouterr().out.split())
+    assert "deerflow threads list" in help_text
+    assert "--resume=THREAD" in help_text
+
+
+def test_main_threads_list_json_emits_one_thread_list_document(monkeypatch, capsys):
+    session = _ThreadListingSession(_THREADS)
+    monkeypatch.setattr(cli, "_make_session", lambda: session)
+
+    rc = cli.main(["threads", "list", "--json"])
+
+    assert rc == 0
+    assert json.loads(capsys.readouterr().out) == _THREADS
+    assert session.calls == [(20, "updated_at")]
+
+
+def test_main_threads_list_passes_the_limit(monkeypatch, capsys):
+    session = _ThreadListingSession(_THREADS)
+    monkeypatch.setattr(cli, "_make_session", lambda: session)
+
+    assert cli.main(["threads", "list", "--limit", "5"]) == 0
+
+    assert session.calls == [(5, "updated_at")]
+    assert "thread-aaaa" in capsys.readouterr().out
+
+
+def test_main_threads_list_reports_an_empty_list(monkeypatch, capsys):
+    monkeypatch.setattr(cli, "_make_session", lambda: _ThreadListingSession({"thread_list": []}))
+
+    assert cli.main(["threads", "list"]) == 0
+
+    assert capsys.readouterr().out.strip() == "No threads found."
+
+
+def test_main_threads_list_reports_client_failure_without_traceback(monkeypatch, capsys):
+    monkeypatch.setattr(cli, "_make_session", lambda: _ThreadListingSession(error=RuntimeError("checkpointer unavailable")))
+
+    rc = cli.main(["threads", "list"])
+
+    captured = capsys.readouterr()
+    assert rc == 1
+    assert "checkpointer unavailable" in captured.err
+    assert "Traceback" not in captured.err
+
+
+def test_main_threads_list_rejects_a_non_positive_limit(monkeypatch):
+    def fail_if_called():
+        raise AssertionError("session should not be created for invalid input")
+
+    monkeypatch.setattr(cli, "_make_session", fail_if_called)
+    with pytest.raises(SystemExit):
+        cli.main(["threads", "list", "--limit", "0"])
+
+
+def test_main_chat_subcommand_keeps_threads_words_as_a_message(monkeypatch, capsys):
+    monkeypatch.setattr(cli, "_make_session", _FakeSession)
+
+    assert cli.main(["chat", "--print", "threads list"]) == 0
+
+    assert capsys.readouterr().out == "hi\n"
+
+
+def test_main_threads_list_reads_a_real_session_and_checkpointer(monkeypatch, capsys):
+    from _thread_checkpoint_helpers import make_saver, put_thread
+
+    from deerflow.client import DeerFlowClient
+    from deerflow.tui.session import Session
+
+    with make_saver("sqlite") as saver:
+        put_thread(saver, "thread-created-first", ["2023-01-01T10:00:00Z"], title="First")
+        put_thread(saver, "thread-created-second", ["2023-01-02T10:00:00Z"], title="Second")
+        # The first-created thread is the most recently written one.
+        put_thread(saver, "thread-created-first", ["2023-01-03T10:00:00Z"], title="First")
+        # list_threads only needs the checkpointer; __init__ would load config.
+        client = DeerFlowClient.__new__(DeerFlowClient)
+        client._checkpointer = saver
+        monkeypatch.setattr(cli, "_make_session", lambda: Session(client=client))
+
+        assert cli.main(["threads", "list", "--limit", "1"]) == 0
+
+    lines = capsys.readouterr().out.splitlines()
+    assert len(lines) == 2
+    assert "thread-created-first" in lines[1]
+    assert "First #0" in lines[1]
+    assert "thread-created-second" not in lines[1]
+
+
+@pytest.mark.parametrize(
+    ("exact_exists", "read_fails", "expected_thread"),
+    [
+        pytest.param(True, True, "planning", id="exact-id-in-fallback"),
+        pytest.param(False, True, None, id="unverified-id"),
+        pytest.param(False, False, "weekly-notes", id="verified-id-miss"),
+    ],
+)
+def test_main_resume_does_not_treat_a_failed_exact_lookup_as_a_miss(monkeypatch, capsys, exact_exists, read_fails, expected_thread):
+    from sqlite3 import OperationalError
+
+    from _thread_checkpoint_helpers import make_saver, put_thread
+    from langgraph.checkpoint.base import empty_checkpoint
+
+    from deerflow.client import DeerFlowClient
+    from deerflow.tui.session import Session
+
+    streamed_threads = []
+
+    def stream(_message, *, thread_id):
+        streamed_threads.append(thread_id)
+        yield _ai("m1", "Continued")
+
+    with make_saver("sqlite") as saver:
+        if exact_exists:
+            put_thread(saver, "planning", ["2023-01-01T10:00:00Z"], title="Planner")
+        checkpoint = empty_checkpoint()
+        checkpoint["channel_values"] = {"title": "planning"}
+        checkpoint["channel_versions"] = {"title": 1}
+        saver.put({"configurable": {"thread_id": "weekly-notes", "checkpoint_ns": ""}}, checkpoint, {"source": "input", "step": -1, "parents": {}}, {"title": 1})
+        original_get = saver.get_tuple
+
+        def get_tuple(config):
+            if read_fails and config["configurable"] == {"thread_id": "planning", "checkpoint_ns": ""}:
+                raise OperationalError("Exact checkpoint read failed")
+            return original_get(config)
+
+        monkeypatch.setattr(saver, "get_tuple", get_tuple)
+        client = DeerFlowClient.__new__(DeerFlowClient)
+        client._checkpointer = saver
+        monkeypatch.setattr(client, "stream", stream)
+        monkeypatch.setattr(cli, "_make_session", lambda: Session(client=client))
+
+        status = cli.main(["--resume=planning", "--print", "Continue"])
+
+    captured = capsys.readouterr()
+    if expected_thread is None:
+        assert status == 1
+        assert streamed_threads == []
+        assert captured.out == ""
+        assert "Could not verify saved thread ID" in captured.err
+    else:
+        assert status == 0
+        assert streamed_threads == [expected_thread]
+        assert captured.out == "Continued\n"
+
+
+class _BrokenFlushStdout:
+    def write(self, *_args, **_kwargs):
+        return 0
+
+    def flush(self):
+        raise BrokenPipeError
+
+    def fileno(self):
+        raise OSError
+
+
+def test_main_threads_list_flushes_inside_the_broken_pipe_boundary(monkeypatch):
+    monkeypatch.setattr(cli, "_make_session", lambda: _ThreadListingSession(_THREADS))
+    monkeypatch.setattr(cli.sys, "stdout", _BrokenFlushStdout())
+
+    assert cli.main(["threads", "list"]) == 1
+
+
+def test_main_threads_list_sizes_columns_to_include_headings(monkeypatch, capsys):
+    document = {"thread_list": [{"thread_id": "work", "updated_at": "2026-11-30T09:00:00Z", "title": "Short title"}]}
+    monkeypatch.setattr(cli, "_make_session", lambda: _ThreadListingSession(document))
+
+    assert cli.main(["threads", "list"]) == 0
+
+    header, row = capsys.readouterr().out.splitlines()
+    assert header.index("UPDATED") == row.index("2026-11-30T09:00:00Z")
+    assert header.index("TITLE") == row.index("Short title")
