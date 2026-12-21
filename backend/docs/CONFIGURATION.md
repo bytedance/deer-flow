@@ -2180,10 +2180,12 @@ configurations can still contain the deprecated `allow_host_bash` setting. The
 local provider ignores it and logs migration guidance when it is set to `true`.
 The Python provider loader resolves both canonical `pkg.mod:Class` paths and the
 8 built-in short IDs (`local`, `aio`, `vefaas`, `opensandbox`, `e2b`, `boxlite`,
-`boxd`, `tenki`), though helper scripts (such as `scripts/sandbox-mode.sh`,
-`scripts/doctor.py`, and `scripts/setup_wizard.py`), sandbox prewarm, `lark-cli`
-runtime detection, and provisioner startup checks still expect full
-`pkg.mod:Class` paths during the staged rollout. Blank, unknown, or malformed `sandbox.use` values — and any
+`boxd`, `tenki`), though the standard Docker Compose launcher
+(`make docker-start` / `scripts/sandbox-mode.sh`), helper scripts (such as
+`scripts/doctor.py` and `scripts/setup_wizard.py`), sandbox prewarm, `lark-cli`
+runtime detection, and provisioner startup checks still require full
+`pkg.mod:Class` paths during Phase 1 (the short `aio` ID works in the Python
+catalog, but is not supported by `make docker-start` yet). Blank, unknown, or malformed `sandbox.use` values — and any
 class path inside the `deerflow.sandbox.local` namespace — fail closed for Bash
 gating;
 unregistered external `pkg.mod:Class` providers should set `supports_isolated_bash`
