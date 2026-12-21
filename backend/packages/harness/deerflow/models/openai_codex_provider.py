@@ -481,6 +481,7 @@ class CodexChatModel(BaseChatModel):
         tool_calls = []
         invalid_tool_calls = []
         reasoning_content = ""
+        refusal_parts = []
 
         for output_item in response.get("output", []):
             if output_item.get("type") == "reasoning":
@@ -494,6 +495,13 @@ class CodexChatModel(BaseChatModel):
                 for part in output_item.get("content", []):
                     if part.get("type") == "output_text":
                         content += part.get("text", "")
+                    elif part.get("type") == "refusal":
+                        refusal = part.get("refusal")
+                        if isinstance(refusal, str) and refusal.strip():
+                            # A completed refusal is visible response text, not an
+                            # empty completion for the error middleware to retry.
+                            content += refusal
+                            refusal_parts.append(refusal)
             elif output_item.get("type") == "function_call":
                 parsed_arguments, invalid_tool_call = self._parse_tool_call_arguments(output_item)
                 if invalid_tool_call:
@@ -514,6 +522,15 @@ class CodexChatModel(BaseChatModel):
         additional_kwargs = {}
         if reasoning_content:
             additional_kwargs["reasoning_content"] = reasoning_content
+        if refusal_parts:
+            additional_kwargs["refusal"] = "".join(refusal_parts)
+
+        response_metadata = {
+            "model": response.get("model", self.model),
+            "usage": usage,
+        }
+        if refusal_parts:
+            response_metadata["finish_reason"] = "refusal"
 
         message = AIMessage(
             content=content,
@@ -521,10 +538,7 @@ class CodexChatModel(BaseChatModel):
             invalid_tool_calls=invalid_tool_calls,
             additional_kwargs=additional_kwargs,
             usage_metadata=usage_metadata,
-            response_metadata={
-                "model": response.get("model", self.model),
-                "usage": usage,
-            },
+            response_metadata=response_metadata,
         )
 
         return ChatResult(

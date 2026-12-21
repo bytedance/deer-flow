@@ -331,9 +331,10 @@ export function MessageListItem({
       workers: startWorkerReferenceEdit(
         text,
         shiftWorkerReferenceSpans(originalWorkers, text, -leading),
+        message.additional_kwargs,
       ),
     });
-  }, [editableText, originalWorkers]);
+  }, [editableText, originalWorkers, message.additional_kwargs]);
   const cancelEditing = useCallback(() => setEdit(null), []);
   const submitEdit = useCallback(async () => {
     if (editSubmitDisabled || !edit || !onEditAndRegenerate) return;

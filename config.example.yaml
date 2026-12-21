@@ -1807,7 +1807,7 @@ projects:
 #
 # Detectors are loaded by class path via reflection (same pattern as
 # guardrails / models / tools). The built-in set covers OpenAI-compatible
-# content_filter, Anthropic refusal, and Gemini SAFETY/BLOCKLIST/
+# content_filter, Anthropic and Codex refusal, and Gemini SAFETY/BLOCKLIST/
 # PROHIBITED_CONTENT/SPII/RECITATION.
 
 safety_finish_reason:
@@ -1823,6 +1823,7 @@ safety_finish_reason:
   #     config:
   #       finish_reasons: ["content_filter", "sensitive", "risk_control"]
   #   - use: deerflow.agents.middlewares.safety_termination_detectors:AnthropicRefusalDetector
+  #   - use: deerflow.agents.middlewares.safety_termination_detectors:CodexRefusalDetector
   #   - use: deerflow.agents.middlewares.safety_termination_detectors:GeminiSafetyDetector
   #
   # Example — add a custom detector for an in-house provider:
@@ -1848,6 +1849,7 @@ uploads:
   # Automatic Office/PDF conversion runs on the backend host before sandbox
   # isolation applies. Keep this disabled unless uploads come from a fully
   # trusted source and you intentionally accept host-side parser risk.
+  # It also gates converters that extensions register for further formats.
   auto_convert_documents: false
   # Controls which PDF-to-Markdown converter is used whenever PDF conversion
   # runs. Automatic upload conversion is gated separately by
@@ -2392,8 +2394,9 @@ hitl_approval:
 # Lets the agent operate desktop applications through a per-thread sidecar.
 # Off by default; nothing is installed until an operator opts in.
 # Tools are registered only when hitl_approval.enabled is true and
-# hitl_approval.always_ask_tools contains computer_session_start (and
-# computer_install when local_driver.allow_agent_install is true).
+# hitl_approval.always_ask_tools contains computer_session_start (plus
+# computer_install when local_driver.allow_agent_install is true, and
+# computer_type_secret when secrets is not empty).
 # To avoid a prompt on every step, list these in hitl_approval.allow_tools:
 #   computer_setup_status, computer_observe, computer_click, computer_type,
 #   computer_key, computer_scroll, computer_drag, computer_request_takeover,
@@ -2408,7 +2411,8 @@ computer_use:
   lease:
     default_ttl_minutes: 15  # Used when the agent does not ask for a TTL.
     max_ttl_minutes: 60  # Hard ceiling, also for values edited on the approval card.
-  # remote_cua: an operator-supplied isolated desktop runtime (cua-spacesd).
+  # remote_cua: an operator-supplied isolated desktop runtime (the image built
+  # from docker/desktop-bridge, or cua-spacesd).
   # One endpoint serves one conversation at a time.
   # remote:
   #   base_url: https://desktop.internal:3211
@@ -2421,6 +2425,13 @@ computer_use:
   #   apps:
   #     - bundle_id: com.apple.TextEdit        # macOS
   #     # - executable: /usr/bin/gnome-calculator  # Linux, Windows
+  # Secret references for the approval-gated computer_type_secret tool:
+  # reference name -> environment variable NAME. Write the bare name, never
+  # $NAME (that would load the value into config) and never the value itself.
+  # The Gateway reads the variable when the tool runs; the agent, the approval
+  # card, checkpoints, traces and logs only ever see the reference name.
+  # secrets:
+  #   crm_password: CRM_DESKTOP_PASSWORD
 
 # ============================================================================
 # ACP Agents Configuration

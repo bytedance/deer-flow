@@ -78,14 +78,15 @@ def test_separate_uploads_preserve_existing_markdown(upload_case, tmp_path, in_l
         assert resolve_companion(uploads / first.name) == original_markdown
 
 
-def test_reupload_preserves_original_and_occupied_companion_names(upload_case, tmp_path):
+@pytest.mark.parametrize("occupied_name", ["report_1.md", "REPORT_1.md"])
+def test_reupload_preserves_original_and_occupied_companion_names(upload_case, tmp_path, occupied_name):
     client, uploads = upload_case
     source = tmp_path / "report.xlsx"
     _document(source, "FIRST DOCUMENT")
     client.upload_files("companion-thread", [source])
     first_original = (uploads / source.name).read_bytes()
     first_markdown = (uploads / "report.md").read_bytes()
-    occupied = uploads / "report_1.md"
+    occupied = uploads / occupied_name
     occupied.write_text("INDEPENDENT NOTES", encoding="utf-8")
 
     _document(source, "REPLACEMENT DOCUMENT")
