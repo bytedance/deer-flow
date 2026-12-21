@@ -901,6 +901,36 @@ test.each([
   "broken body with final",
   "compacted",
   "compacted while refreshing",
+  "full status first",
+  "full status first messages stalled",
+  "full status first messages broken body",
+  "full status first messages EOF",
+  "full status first late values stalled",
+  "compacted advance external",
+  "compacted advance rollback external",
+  "full status first broken body",
+  "full status first stalled",
+  "full status first fresh",
+  "full status first late values",
+  "full gap current",
+  "full gap foreign",
+  "full gap unmarked",
+  "full gap history marker",
+  "full gap fresh",
+  "full gap rollback",
+  "compacted advance",
+  "compacted advance no graph",
+  "compacted rollback",
+  "compacted rollback no graph",
+  "compacted advance rollback",
+  "compacted advance rollback no graph",
+  "compacted interrupted rollback broken body",
+  "reattach stale",
+  "reattach fresh",
+  "reattach stale with final",
+  "full status first late values broken body",
+  "full status first EOF",
+  "full status first late values EOF",
   "compacted external",
   "compacted disjoint",
   "full while refreshing",
@@ -916,6 +946,18 @@ test.each([
 ])("reports the last steered reply after %s", async (mode) => {
   const approval = mode.startsWith("approval");
   const compacted = mode.startsWith("compacted") || mode.startsWith("full");
+  const reattach = mode.startsWith("reattach");
+  const gap = mode.startsWith("full gap");
+  const statusFirst = mode.startsWith("full status first");
+  let replays = 0;
+  let snapshot: unknown;
+  const row = () =>
+    ({
+      ...ACTIVE_RUN,
+      thread_id: "thread-1",
+      status: stopped ? "success" : "running",
+      kwargs: { input: { messages: [prompt] } },
+    }) as Run;
   const hold = mode.includes("refreshing") || mode === "compacted broken body";
   const broken = mode.includes("broken body");
   const omitted = !approval && !compacted && !mode.includes("with receipt");
@@ -929,6 +971,7 @@ test.each([
   let stopped = false;
   let refreshing: AbortSignal | null | undefined;
   let durable: unknown[] = [];
+  let previousReply: unknown;
   const emit = (event: string, data: unknown) =>
     reader.enqueue(
       new TextEncoder().encode(
@@ -960,13 +1003,44 @@ test.each([
     if (!durable.length) return [];
     reads++;
     return [
-      { values: { messages: durable }, next: [], tasks: [], metadata: {} },
+      {
+        values: {
+          messages: durable,
+          ...(mode === "full gap history marker" &&
+          durable.at(-1) === previousReply
+            ? {
+                applied_run_inputs: {
+                  run_id: run,
+                  ids: items.map((item) => item.id).sort(),
+                },
+              }
+            : {}),
+        },
+        next: [],
+        tasks: [],
+        metadata: {},
+      },
     ];
   });
   rs.stubGlobal(
     "fetch",
     async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = input instanceof Request ? input.url : String(input);
+      if (reattach && url.endsWith("/runs/run-active"))
+        return Response.json(row());
+      if ((gap || reattach) && url.includes("/thread-1/state"))
+        return Response.json({ values: snapshot });
+      if ((gap || reattach) && url.includes("/runs/run-active/stream")) {
+        replays++;
+        return new Response(
+          new ReadableStream<Uint8Array>({
+            start(c) {
+              reader = c;
+            },
+          }),
+          { headers: { "Content-Type": "text/event-stream" } },
+        );
+      }
       if (url.endsWith("/runs/stream")) {
         posts++;
         if (typeof init?.body !== "string")
@@ -982,6 +1056,12 @@ test.each([
         const body = new ReadableStream<Uint8Array>({
           start(c) {
             reader = c;
+            if ((reattach || mode.endsWith("stalled")) && posts === 1)
+              init?.signal?.addEventListener(
+                "abort",
+                () => c.error(new DOMException("aborted", "AbortError")),
+                { once: true },
+              );
           },
         });
         if (posts === 2) {
@@ -1042,7 +1122,7 @@ test.each([
           active_run_id: posts && !stopped ? run : null,
           items: omitted
             ? []
-            : mode === "compacted external"
+            : mode.endsWith("external") && compacted
               ? items.slice(0, 1)
               : mode === "compacted disjoint" && items.length === 2
                 ? stopped
@@ -1054,14 +1134,16 @@ test.each([
       return fallback(input, init);
     },
   );
-  const { result, queryClient, unmount } = renderThread(
-    (state) => {
-      const last = state.messages.at(-1);
-      notices.push(notificationBody(last ? textOfMessage(last) : null));
-    },
-    undefined,
-    "fixture",
-  );
+  const mount = (runs?: Run[]) =>
+    renderThread(
+      (state) => {
+        const last = state.messages.at(-1);
+        notices.push(notificationBody(last ? textOfMessage(last) : null));
+      },
+      runs,
+      "fixture",
+    );
+  let { result, queryClient, unmount } = mount();
   try {
     await flushFrames();
     if (approval) {
@@ -1117,7 +1199,7 @@ test.each([
         });
         break;
       }
-      if (i === 1 && mode === "compacted external") {
+      if (i === 1 && mode.endsWith("external") && compacted) {
         items.push({
           ...items[0]!,
           id: "external",
@@ -1147,7 +1229,9 @@ test.each([
           : items
               .slice(
                 0,
-                hold || mode === "compacted external" ? 1 : items.length,
+                hold || (mode.endsWith("external") && compacted)
+                  ? 1
+                  : items.length,
               )
               .map((i) => i.id),
     );
@@ -1184,11 +1268,79 @@ test.each([
       : mode.startsWith("compacted")
         ? [changes.at(-1), final]
         : [...stale, changes.at(-1), final];
-    const liveFinal = compacted || mode.includes("with final");
-    if (!approval) {
+    previousReply = previous;
+    const liveFinal = (compacted && !gap) || mode.includes("with final");
+    if (statusFirst) {
+      await act(async () => {
+        await rs.advanceTimersByTimeAsync(29700);
+      });
+      await flushFrames();
+    }
+    const graph = (count: number) =>
+      mode.includes("no graph")
+        ? {}
+        : {
+            applied_run_inputs: {
+              run_id: run,
+              ids: items
+                .slice(0, count)
+                .map((item) => item.id)
+                .sort(),
+            },
+          };
+    if (mode === "full gap rollback" || mode.startsWith("compacted advance")) {
+      act(() =>
+        emit(
+          "values",
+          mode === "full gap rollback"
+            ? { messages: complete, ...graph(2) }
+            : { messages: stale, ...graph(1) },
+        ),
+      );
+      await flushFrames();
+      expect(result.current.thread.values.messages.at(-1)?.id).toBe(
+        mode === "full gap rollback" ? "final" : "old",
+      );
+    }
+    if (gap) {
+      snapshot = {
+        messages: mode === "full gap fresh" ? complete : stale,
+        applied_run_inputs:
+          mode === "full gap unmarked"
+            ? undefined
+            : {
+                run_id: mode === "full gap foreign" ? "foreign" : run,
+                ids: items.map((x) => x.id).sort(),
+              },
+      };
+      act(() => {
+        emit("gap", {
+          code: "stream_replay_gap",
+          run_id: run,
+          requested_event_id: "1-0",
+          earliest_available_event_id: "2-0",
+          latest_available_event_id: "3-0",
+          recovery: "reload_durable_state",
+        });
+        reader.close();
+      });
+      await flushFrames();
+      expect(replays).toBe(1);
+      await act(async () => {
+        await rs.advanceTimersByTimeAsync(150);
+      });
+      expect(result.current.thread.messages.at(-1)?.id).toBe(
+        mode === "full gap fresh" ? "final" : "old",
+      );
+    } else if (!approval) {
       act(() =>
         emit("values", {
-          messages: liveFinal ? complete : complete.slice(0, -1),
+          messages:
+            liveFinal &&
+            !mode.includes("late values") &&
+            !mode.includes("messages")
+              ? complete
+              : complete.slice(0, -1),
           applied_run_inputs: mode.includes("no graph")
             ? undefined
             : {
@@ -1198,10 +1350,50 @@ test.each([
         }),
       );
       await flushFrames();
+      if (mode.includes("rollback")) {
+        expect(result.current.thread.values.messages.at(-1)?.id).toBe("final");
+        act(() => emit("values", { messages: stale, ...graph(2) }));
+        await flushFrames();
+        expect(result.current.thread.values.messages.at(-1)?.id).toBe("old");
+      }
       if (!mode.includes("no graph"))
         expect(
           result.current.thread.values.applied_run_inputs?.ids,
         ).toHaveLength(items.length);
+    }
+    if (mode.includes("messages")) {
+      act(() => emit("messages", [final, { langgraph_node: "fixture" }]));
+      await flushFrames();
+    }
+    if (reattach) {
+      snapshot = {
+        messages: liveFinal ? complete : complete.slice(0, -1),
+        applied_run_inputs: { run_id: run, ids: items.map((i) => i.id) },
+      };
+      unmount();
+      queryClient.clear();
+      await flushFrames();
+      clientMockState.listRuns.mockImplementation(async () => [row()]);
+      expect(window.sessionStorage.getItem("lg:stream:thread-1")).toBe(run);
+      ({ result, queryClient, unmount } = mount([row()]));
+      await flushFrames();
+      expect(replays).toBe(1);
+      expect(result.current.thread.values.applied_run_inputs?.ids).toEqual(
+        items.map((i) => i.id),
+      );
+      expect(result.current.runInputs).toEqual([]);
+      if (mode.includes("stale")) snapshot = { messages: stale };
+      act(() => reader.error(new TypeError("before first replay")));
+      await flushFrames();
+      for (let i = 0; replays < 2 && i < 3; i++) {
+        await act(async () => {
+          await rs.advanceTimersByTimeAsync(1100);
+        });
+        await flushFrames();
+      }
+      expect(replays).toBe(2);
+      expect(toastMockState.error).toHaveBeenCalled();
+      expect(notices).toEqual([]);
     }
     durable =
       mode === "approval stale"
@@ -1209,23 +1401,55 @@ test.each([
         : approval
           ? complete
           : stale;
+    if (statusFirst) {
+      if (mode === "full status first fresh") durable = complete;
+      await act(async () => {
+        await rs.advanceTimersByTimeAsync(150);
+      });
+      if (!mode.includes("late values"))
+        expect(result.current.thread.values.messages.at(-1)?.id).toBe("final");
+    }
     stopped = true;
-    act(() => {
-      if (broken) reader.error(new TypeError("interrupted"));
-      else {
-        if (compacted || approval) emit("end", null);
-        reader.close();
+    if (statusFirst) {
+      await act(async () => {
+        await rs.advanceTimersByTimeAsync(900);
+      });
+      await flushFrames();
+      expect(result.current.tokenUsageRun.settledRunId).toBe(run);
+      expect(result.current.isStreamActive).toBe(true);
+      expect(notices).toEqual([]);
+      expect(window.sessionStorage.getItem("lg:stream:thread-1")).toBeNull();
+      if (mode.includes("late values")) {
+        act(() => emit("values", { messages: complete }));
+        await flushFrames();
       }
-    });
+    }
+    if (mode.endsWith("stalled")) {
+      await act(async () => {
+        await rs.advanceTimersByTimeAsync(46000);
+      });
+    } else
+      act(() => {
+        if (broken) reader.error(new TypeError("interrupted"));
+        else {
+          if (!mode.endsWith("EOF") && (compacted || approval || reattach))
+            emit("end", null);
+          reader.close();
+        }
+      });
     await flushFrames();
     for (let i = 0; !reads && i < 3; i++)
       await act(async () => {
         await rs.advanceTimersByTimeAsync(2100);
       });
-    expect(reads).toBeGreaterThan(0);
+    // After a confirmed status an errored or timed-out reader can deliver
+    // its complete live reply directly, without triggering SDK onSuccess.
+    if (!statusFirst || (!broken && !mode.endsWith("stalled")))
+      expect(reads).toBeGreaterThan(0);
+    else expect(notices).toEqual(["final answer"]);
     if (hold) expect(refreshing?.aborted).toBe(true);
     if (broken) expect(toastMockState.error).toHaveBeenCalled();
-    if (!liveFinal) durable = complete;
+    if (!liveFinal && mode !== "full gap rollback") durable = complete;
     await act(async () => {
       await rs.advanceTimersByTimeAsync(8500);
     });

@@ -483,15 +483,6 @@ export class StreamHistoryTimeout extends Error {
   override name = "TimeoutError";
 }
 
-// Give the hook one chance to snapshot SDK values before onError clears
-// them. A broken reader does not establish the run's terminal status.
-export class RunStreamInterrupted {
-  constructor(
-    readonly thread_id: string,
-    readonly run_id: string,
-  ) {}
-}
-
 export class RunStreamUnavailable {
   constructor(
     readonly thread_id: string,
@@ -514,10 +505,8 @@ async function* handleInactiveRunStream({
   completed?: ReadonlySet<string>;
 }): AsyncGenerator<StreamPart> {
   let ended = false;
-  let received = false;
   try {
     for await (const entry of stream) {
-      received = true;
       // Gateway publishes an error frame only after persisting terminal
       // status. The SDK breaks at that frame, before reading the final end.
       if ((entry.event === "end" || entry.event === "error") && !ended) {
@@ -533,22 +522,7 @@ async function* handleInactiveRunStream({
     }
     if (ended) return;
   } catch (error) {
-    const runId = expectedRunId();
-    if (!runId || !isInactiveRunStreamError(error)) {
-      if (
-        !ended &&
-        received &&
-        threadId &&
-        runId &&
-        completed &&
-        !completed.has(runId)
-      )
-        yield {
-          event: "custom",
-          data: new RunStreamInterrupted(threadId, runId),
-        };
-      throw error;
-    }
+    if (!expectedRunId() || !isInactiveRunStreamError(error)) throw error;
   }
   const runId = expectedRunId();
   if (runId && threadId && !completed?.has(runId)) {

@@ -35,7 +35,6 @@ import {
   clearReconnectRun,
   StreamHistoryTimeout,
   RunStreamEnded,
-  RunStreamInterrupted,
   RunStreamUnavailable,
   TERMINAL_RUN_STATUSES,
 } from "../api/api-client";
@@ -664,8 +663,9 @@ function steerBoundary(
   let latest: SteerReceipt | undefined = listed;
   // A compacted stream can prove it has already crossed the listed
   // input without retaining its human message.
-  let reached =
+  const crossed =
     !listed || (progress?.run_id === runId && progress.ids.includes(listed.id));
+  let reached = !listed;
   for (const message of live?.messages ?? []) {
     const id = message.additional_kwargs?.run_input_id;
     if (
@@ -675,7 +675,10 @@ function steerBoundary(
     )
       continue;
     if (id === listed?.id) reached = true;
-    if (reached) latest = { id, target_run_id: runId, message_id: message.id };
+    // Progress is a set, not a position in messages. Only unseen inputs
+    // can extend a compacted prefix without an explicit ordering.
+    if (reached || (crossed && !receipts.has(id)))
+      latest = { id, target_run_id: runId, message_id: message.id };
   }
   const pending =
     !!listed &&
@@ -701,7 +704,9 @@ function precedesSteer(
   messageId?: string,
 ) {
   const messages = values.messages ?? [];
-  if (hasAppliedInput(last, values.applied_run_inputs, messages)) return false;
+  // An applied ID may survive while visible messages still end at an
+  // older input. The message sequence determines which answer we can quote.
+  if (hasAppliedInput(last, undefined, messages)) return false;
   // Approval resumes have no new prompt. A fully compacted, precisely
   // attributed response must still reach continuationHead for validation.
   let prefix = !messageId;
@@ -728,6 +733,59 @@ function precedesSteer(
   }
   // With no prompt the selection below still requires exact run ownership.
   return prefix;
+}
+
+// A single admitted run can attach multiple SDK readers. Compare both
+// snapshots against the same input boundary. A compacted reply can advance
+// past an earlier input even though it no longer contains that message.
+function advanceReader(
+  runId: string,
+  prior: AgentThreadState | undefined,
+  incoming: AgentThreadState,
+  messageId?: string,
+  posted?: RunInput[],
+  receipts?: RunInput[],
+) {
+  if (!prior) return incoming;
+  const { inputs } = steerBoundary(runId, prior, posted, receipts);
+  const progress = incoming.applied_run_inputs;
+  for (const input of inputs) {
+    if (!precedesSteer(incoming, input, messageId)) continue;
+    if (precedesSteer(prior, input, messageId)) continue;
+    // Another tab's later input can be absent from the receipt window.
+    // Only a new applied ID can move beyond an already observed input.
+    const seen = prior.applied_run_inputs;
+    if (
+      progress?.run_id === runId &&
+      seen?.run_id === runId &&
+      progress.ids.includes(input.id)
+    ) {
+      const added = new Set(
+        progress.ids.filter((id) => !seen.ids.includes(id)),
+      );
+      if (
+        incoming.messages.some((message) => {
+          const id = message.additional_kwargs?.run_input_id;
+          return (
+            message.type === "human" &&
+            taskRunId(message) === runId &&
+            isNonEmptyString(id) &&
+            added.has(id)
+          );
+        })
+      )
+        continue;
+    }
+    return prior;
+  }
+  const before = incoming.messages.at(-1)?.id;
+  if (
+    before &&
+    prior.messages.at(-1)?.id !== before &&
+    prior.messages.some((m) => m.id === before)
+  )
+    return prior;
+  return incoming;
 }
 
 // Normalize Gateway context before looking for a turn. Dynamic context
@@ -2730,6 +2788,15 @@ function conflictingApprovals(
 // between mounting the returning view and processing the old POST headers.
 const lateAdmissions = new Set<(threadId: string, runId: string) => void>();
 
+// Only the SDK can reconstruct messages from incremental frames. Sample its
+// values while the reader owns them, including hydration before a rejoin.
+class ReaderSnapshot {
+  constructor(
+    readonly thread_id: string,
+    readonly run_id: string,
+  ) {}
+}
+
 function withUnmountAbortClient<T extends ReturnType<typeof getAPIClient>>(
   baseClient: T,
   getUnmountSignal: () => AbortSignal | undefined,
@@ -2745,9 +2812,10 @@ function withUnmountAbortClient<T extends ReturnType<typeof getAPIClient>>(
   if (!wrapRuns && !wrapHistory && !wrapCreate) {
     return baseClient;
   }
-  async function* scopedStream<TPart>(
+  async function* scopedStream<TPart extends { event: string }>(
     parent: AbortSignal | undefined,
     open: (signal?: AbortSignal) => AsyncIterable<TPart>,
+    owner: { thread_id: string | null; run_id?: string },
   ) {
     // The fallback for AbortSignal.any removes its listeners on abort.
     // End this subscription when the iterator closes, even on success.
@@ -2757,7 +2825,41 @@ function withUnmountAbortClient<T extends ReturnType<typeof getAPIClient>>(
       // A clean EOF makes the SDK refresh history and deliver onFinish.
       // Abandoned sends must not report the previous answer as a new one.
       if (unmount?.aborted) throw new DOMException("Aborted", "AbortError");
-      yield* open(combineAbortSignals(parent, unmount, lifetime.signal));
+      const signal = combineAbortSignals(parent, unmount, lifetime.signal);
+      const snapshot = () =>
+        owner.thread_id && owner.run_id && !signal?.aborted
+          ? {
+              event: "custom" as const,
+              data: new ReaderSnapshot(owner.thread_id, owner.run_id),
+            }
+          : undefined;
+      // Capture full replacements immediately. Coalesce incremental frames
+      // until the next replacement or disconnect, never per token.
+      let incremental = false;
+      try {
+        for await (const part of open(signal)) {
+          if (
+            incremental &&
+            (part.event === "values" || part.event === "error")
+          ) {
+            const prior = snapshot();
+            if (prior) yield prior;
+          }
+          yield part;
+          if (part.event === "values") {
+            incremental = false;
+            const current = snapshot();
+            if (current) yield current;
+          } else if (part.event === "messages" || part.event === "updates")
+            incremental = true;
+        }
+      } catch (error) {
+        const current = incremental && snapshot();
+        if (current) yield current;
+        throw error;
+      }
+      const current = incremental && snapshot();
+      if (current) yield current;
       if (unmount?.aborted) throw new DOMException("Aborted", "AbortError");
     } finally {
       lifetime.abort();
@@ -2774,8 +2876,11 @@ function withUnmountAbortClient<T extends ReturnType<typeof getAPIClient>>(
       ) => {
         const nextOptions =
           options instanceof AbortSignal ? { signal: options } : options;
-        return scopedStream(nextOptions?.signal, (signal) =>
-          runs.joinStream(threadId, runId, { ...nextOptions, signal }),
+        return scopedStream(
+          nextOptions?.signal,
+          (signal) =>
+            runs.joinStream(threadId, runId, { ...nextOptions, signal }),
+          { thread_id: threadId ?? null, run_id: runId },
         );
       }) as typeof runs.joinStream;
     }
@@ -2784,31 +2889,42 @@ function withUnmountAbortClient<T extends ReturnType<typeof getAPIClient>>(
         threadId: Parameters<typeof runs.stream>[0],
         assistantId: Parameters<typeof runs.stream>[1],
         payload?: Parameters<typeof runs.stream>[2],
-      ) =>
-        scopedStream(payload?.signal, (signal) =>
-          runs.stream(threadId, assistantId, {
-            ...payload,
-            signal,
-            onRunCreated(meta) {
-              if (!signal?.aborted) return payload?.onRunCreated?.(meta);
-              // Admission can win the race with unmount. Preserve the server
-              // run for a return visit without invoking the abandoned page or
-              // overwriting another reader's pointer. Explicit Stop is separate.
-              if (
-                threadId &&
-                getUnmountSignal()?.aborted &&
-                !payload?.signal?.aborted &&
-                (!meta.thread_id || meta.thread_id === threadId) &&
-                !readReconnectRun(threadId)
-              ) {
-                rememberReconnectRun(threadId, meta.run_id);
-                for (const receive of lateAdmissions)
-                  receive(threadId, meta.run_id);
-              }
-              throw new DOMException("Aborted", "AbortError");
-            },
-          }),
-        )) as typeof runs.stream;
+      ) => {
+        const owner: { thread_id: string | null; run_id?: string } = {
+          thread_id: threadId,
+        };
+        return scopedStream(
+          payload?.signal,
+          (signal) =>
+            runs.stream(threadId, assistantId, {
+              ...payload,
+              signal,
+              onRunCreated(meta) {
+                if (!signal?.aborted) {
+                  owner.thread_id = meta.thread_id ?? threadId;
+                  owner.run_id = meta.run_id;
+                  return payload?.onRunCreated?.(meta);
+                }
+                // Admission can win the race with unmount. Preserve the server
+                // run for a return visit without invoking the abandoned page or
+                // overwriting another reader's pointer. Explicit Stop is separate.
+                if (
+                  threadId &&
+                  getUnmountSignal()?.aborted &&
+                  !payload?.signal?.aborted &&
+                  (!meta.thread_id || meta.thread_id === threadId) &&
+                  !readReconnectRun(threadId)
+                ) {
+                  rememberReconnectRun(threadId, meta.run_id);
+                  for (const receive of lateAdmissions)
+                    receive(threadId, meta.run_id);
+                }
+                throw new DOMException("Aborted", "AbortError");
+              },
+            }),
+          owner,
+        );
+      }) as typeof runs.stream;
     }
     wrappedClient.runs = wrappedRuns;
   }
@@ -2967,7 +3083,7 @@ export function useThreadStream({
     rejoined?: boolean;
     continuation?: Continuation;
     deferredHead?: AgentThreadState;
-    liveHead?: AgentThreadState;
+    live?: { current?: AgentThreadState };
     unavailable?: boolean;
     preflightStart?: number | null;
     source:
@@ -3108,7 +3224,7 @@ export function useThreadStream({
               ? (previous.messageId ?? recoveredMessageId)
               : recoveredMessageId,
         deferredHead: same ? previous.deferredHead : undefined,
-        liveHead: same ? previous.liveHead : undefined,
+        live: same && previous.live ? previous.live : {},
         postedSteers: same ? previous.postedSteers : undefined,
         unavailable: source === "unavailable" || (same && previous.unavailable),
       };
@@ -3278,6 +3394,7 @@ export function useThreadStream({
           run_id: id,
           source: "native",
           rejoined: true,
+          live: {},
         });
       }
     }
@@ -3645,7 +3762,7 @@ export function useThreadStream({
       // The SDK refreshes history after EOF. Preserve the admitted stream's
       // final values before an older checkpoint can replace them.
       if (
-        event instanceof RunStreamInterrupted ||
+        event instanceof ReaderSnapshot ||
         event instanceof RunStreamUnavailable ||
         event instanceof RunStreamEnded
       ) {
@@ -3656,17 +3773,29 @@ export function useThreadStream({
             active?.rejoined) &&
           active.thread_id === event.thread_id &&
           active.run_id === event.run_id &&
-          !completedRunIdsRef.current.has(event.run_id)
+          active.live
         ) {
           let liveHead: AgentThreadState | undefined;
           context?.mutate((values) => {
             if (values.messages?.length) liveHead = values;
             return {};
           });
-          if (liveHead) publish({ ...active, liveHead });
+          if (liveHead) {
+            active.live.current = advanceReader(
+              event.run_id,
+              active.live.current,
+              liveHead,
+              active.messageId,
+              active.postedSteers,
+              queryClient.getQueryData<RunWatch["priorInputs"]>([
+                ...runInputsKey(event.thread_id),
+                runInputAccount,
+              ])?.items,
+            );
+          }
         }
       }
-      if (event instanceof RunStreamInterrupted) return;
+      if (event instanceof ReaderSnapshot) return;
       // SDK onFinish requires a history head. The Gateway end event or
       // terminal preflight is sufficient even if history is delayed or fails.
       if (event instanceof RunStreamEnded) {
@@ -4015,7 +4144,7 @@ export function useThreadStream({
       messageId: undefined,
       rejoined: false,
       continuation: undefined,
-      liveHead: undefined,
+      live: undefined,
       postedSteers: undefined,
       deferredHead: undefined,
     });
@@ -4120,7 +4249,7 @@ export function useThreadStream({
     const steering = () =>
       steerBoundary(
         receipt.run_id,
-        receipt.liveHead,
+        receipt.live?.current,
         receipt.postedSteers,
         receipt.priorInputs?.items,
         queryClient.getQueryData<RunWatch["priorInputs"]>(inputKey)?.items,
@@ -4145,7 +4274,7 @@ export function useThreadStream({
         ? submissionHead(values, messageId, receipt.run_id)
         : values;
     };
-    const liveHead = select(receipt.liveHead);
+    const liveHead = select(receipt.live?.current);
     const historyHead = select(receipt.deferredHead);
     const boundary = receipt.continuation;
     const ownsRun = (head: AgentThreadState) =>
@@ -4322,7 +4451,7 @@ export function useThreadStream({
     const resolvePause = (expired: boolean) => {
       if (!boundary?.paused) return undefined;
       const resolved = prefer(
-        select(receipt.liveHead, expired),
+        select(receipt.live?.current, expired),
         select(receipt.deferredHead, expired),
       );
       return prefer(resolved, select(pendingCheckpoint, expired));
@@ -4831,8 +4960,33 @@ export function useThreadStream({
   // result before releasing a silent reader that blocks the SDK queue.
   const [drainingReader, setDrainingReader] = useState<{
     threadId: string;
+    runId: string;
     stop: typeof stopReader;
   }>();
+  // A silent connection can be closed by the deadline without another
+  // frame. Keep the SDK's assembled message while that reader drains.
+  const drainingValues =
+    drainingReader && isThreadLoading ? thread.values : undefined;
+  useEffect(() => {
+    const current = watchRef.current;
+    if (
+      !drainingReader ||
+      !drainingValues?.messages?.length ||
+      posting ||
+      current?.thread_id !== drainingReader.threadId ||
+      current.run_id !== drainingReader.runId ||
+      !current.live
+    )
+      return;
+    current.live.current = advanceReader(
+      drainingReader.runId,
+      current.live.current,
+      drainingValues,
+      current.messageId,
+      current.postedSteers,
+      current.priorInputs?.items,
+    );
+  }, [drainingReader, drainingValues, posting]);
   useEffect(() => {
     if (!drainingReader) return;
     if (
@@ -4845,7 +4999,8 @@ export function useThreadStream({
     }
     const timer = setTimeout(() => {
       const current = watchRef.current;
-      // The scoped SDK storage hides the successor from the old reader.
+      // The list may already identify a successor while this reader still
+      // occupies the SDK queue. Its scoped storage hides that successor.
       if (
         current?.thread_id === drainingReader.threadId &&
         (current.source === "finished" || current.source === "status") &&
@@ -4921,7 +5076,11 @@ export function useThreadStream({
           watch?.source === "native" ||
           watch?.source === "submitted")
       )
-        setDrainingReader({ threadId: onStreamThreadId, stop: stopReader });
+        setDrainingReader({
+          threadId: onStreamThreadId,
+          runId: observedId,
+          stop: stopReader,
+        });
       invalidateStoppedThreadCaches(queryClient, onStreamThreadId);
     }
     // Any stream can stall, including the SDK's implicit reconnect after
