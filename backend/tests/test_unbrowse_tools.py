@@ -1,5 +1,6 @@
 """Unit tests for the Unbrowse community web fetch tool."""
 
+import copy
 import json
 import logging
 from functools import partial
@@ -8,6 +9,8 @@ from unittest.mock import MagicMock, patch
 
 import httpx
 import pytest
+
+from deerflow.agents.middlewares.tool_result_meta import TOOL_META_KEY, normalize_tool_result
 
 
 @pytest.fixture(autouse=True)
@@ -348,3 +351,95 @@ class TestWebFetchTool:
 
         assert result == "Error: UNBROWSE_API_KEY is not configured"
         mock_client_cls.assert_not_called()
+
+    def test_unbrowse_http_failure_requires_status_and_survives_deepcopy(self):
+        from deerflow.community.unbrowse.tools import UnbrowseHTTPFailure
+
+        with pytest.raises(TypeError):
+            UnbrowseHTTPFailure("Error: missing status")  # type: ignore[call-arg]
+
+        failure = UnbrowseHTTPFailure("Unbrowse API error: HTTP 429", 429)
+        copied = copy.deepcopy(failure)
+        assert isinstance(failure, str)
+        assert failure.status_code == 429
+        assert str(copied) == str(failure)
+        assert copied.status_code == 429
+
+    def test_web_fetch_tool_uses_content_and_artifact_response_format(self):
+        from deerflow.community.unbrowse.tools import web_fetch_tool
+
+        assert web_fetch_tool.response_format == "content_and_artifact"
+
+    @pytest.mark.parametrize(
+        ("status", "category"),
+        [(401, "auth"), (403, "auth"), (429, "rate_limited"), (503, "transient"), (500, "internal")],
+    )
+    def test_provider_http_failure_preserves_status_and_classification(self, mock_config_with_key, monkeypatch, status, category):
+        from deerflow.community.unbrowse import tools
+
+        def respond(request):
+            return httpx.Response(status, text='{"error":"upstream"}', request=request)
+
+        real_client = httpx.Client
+        transport = httpx.MockTransport(respond)
+        monkeypatch.setattr(tools.httpx, "Client", lambda **kwargs: real_client(transport=transport, **kwargs))
+
+        msg = tools.web_fetch_tool.invoke({"name": "web_fetch", "args": {"url": "https://example.com"}, "id": "tc-1", "type": "tool_call"})
+        normalize_tool_result(msg, tool_call_id="tc-1")
+        meta = msg.additional_kwargs[TOOL_META_KEY]
+        assert msg.content == f"Error: Unbrowse API error: HTTP {status}"
+        assert msg.artifact == {"deerflow_http_response": {"status_code": status}}
+        assert (meta["status"], meta["error_type"]) == ("error", category)
+
+    def test_provider_redirect_http_error_carries_no_http_artifact(self, mock_config_with_key, monkeypatch):
+        from deerflow.community.unbrowse import tools
+
+        def respond(request):
+            return httpx.Response(302, headers={"Location": "https://example.invalid/login"}, request=request)
+
+        real_client = httpx.Client
+        transport = httpx.MockTransport(respond)
+        monkeypatch.setattr(tools.httpx, "Client", lambda **kwargs: real_client(transport=transport, **kwargs))
+
+        msg = tools.web_fetch_tool.invoke({"name": "web_fetch", "args": {"url": "https://example.com"}, "id": "tc-1", "type": "tool_call"})
+        normalize_tool_result(msg, tool_call_id="tc-1")
+        meta = msg.additional_kwargs[TOOL_META_KEY]
+        assert msg.content == "Error: Unbrowse API error: HTTP 302"
+        assert msg.artifact is None
+        assert (meta["status"], meta["error_type"]) == ("error", "unknown")
+
+    @pytest.mark.parametrize(
+        ("scenario", "url"),
+        [
+            ("jsonrpc-error", "https://example.com"),
+            ("mcp-is-error", "https://example.com"),
+            ("connect-error", "https://example.com"),
+            ("missing-key", "https://example.com"),
+            ("blocked-url", "https://unbrowse-test-marker.localhost/article"),
+        ],
+    )
+    def test_non_http_errors_carry_no_http_artifact(self, monkeypatch, scenario, url):
+        from deerflow.community.unbrowse import tools
+
+        if scenario == "missing-key":
+            monkeypatch.delenv("UNBROWSE_API_KEY", raising=False)
+            monkeypatch.setattr(tools, "get_app_config", lambda: SimpleNamespace(get_tool_config=lambda _: SimpleNamespace(model_extra={})))
+        else:
+            monkeypatch.setattr(tools, "get_app_config", lambda: SimpleNamespace(get_tool_config=lambda _: SimpleNamespace(model_extra={"api_key": "k"})))
+
+        def respond(request):
+            if scenario == "jsonrpc-error":
+                return httpx.Response(200, json={"jsonrpc": "2.0", "id": 1, "error": {"code": -32000, "message": "HTTP 429 quoted"}})
+            if scenario == "mcp-is-error":
+                return httpx.Response(200, json={"jsonrpc": "2.0", "id": 1, "result": {"content": [{"type": "text", "text": "HTTP 401 quoted"}], "isError": True}})
+            raise httpx.ConnectError("HTTP 503", request=request)
+
+        real_client = httpx.Client
+        transport = httpx.MockTransport(respond)
+        monkeypatch.setattr(tools.httpx, "Client", lambda **kwargs: real_client(transport=transport, **kwargs))
+
+        msg = tools.web_fetch_tool.invoke({"name": "web_fetch", "args": {"url": url}, "id": "tc-1", "type": "tool_call"})
+        normalize_tool_result(msg, tool_call_id="tc-1")
+        meta = msg.additional_kwargs[TOOL_META_KEY]
+        assert msg.artifact is None
+        assert (meta["status"], meta["error_type"]) == ("error", "unknown")
