@@ -2,12 +2,19 @@
 
 from __future__ import annotations
 
+import logging
+from collections.abc import Awaitable, Callable
 from types import SimpleNamespace
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from deerflow.config.app_config import AppConfig
 from deerflow.subagents.acceptance_checks import AcceptanceVerdict, check_acceptance_criteria, parse_file_criterion
 from deerflow.subagents.report_contract import normalize_acceptance_criteria
+
+if TYPE_CHECKING:
+    from deerflow.authz.provider import Principal
+
+logger = logging.getLogger(__name__)
 
 
 def _thread_data(thread_id: str, user_id: str) -> dict[str, str]:
@@ -27,7 +34,10 @@ async def check_batch_acceptance(
     batch: dict[str, Any],
     app_config: AppConfig,
     bash_executions: list[dict[str, Any]] | None,
+    principal_resolver: Callable[[], Awaitable[Principal]] | None = None,
 ) -> AcceptanceVerdict | None:
+    from deerflow.authz.principal import normalize_authz_attributes
+    from deerflow.authz.provider import Principal
     from deerflow.authz.sandbox_authz import authorize_sandbox_execution_async
     from deerflow.sandbox.lease import SANDBOX_LEASE_OWNER_CONTEXT_KEY, acquire_sandbox_client_lease, run_sync_lifecycle_operation
     from deerflow.sandbox.sandbox_provider import get_sandbox_provider
@@ -47,6 +57,24 @@ async def check_batch_acceptance(
         # Evidence-only / unsupported conditions need no sandbox. File checks
         # use an authorized, owner-scoped holder of the shared thread sandbox.
         if any(parse_file_criterion(criterion) is not None for criterion in criteria):
+            if principal_resolver is not None:
+                principal = await principal_resolver()
+                if not isinstance(principal, Principal) or principal.user_id != user_id:
+                    raise PermissionError("Batch acceptance principal does not match its owner")
+                context.update(
+                    user_role=principal.role,
+                    oauth_provider=principal.oauth_provider,
+                    oauth_id=principal.oauth_id,
+                    channel_user_id=principal.channel_user_id,
+                    is_internal=principal.is_internal,
+                    authz_attributes=normalize_authz_attributes(principal.attributes),
+                )
+            else:
+                logger.warning(
+                    "Batch file acceptance running without a principal resolver; falling back to submission-time claims (thread_id=%s, user_id=%s)",
+                    thread_id,
+                    user_id,
+                )
             await authorize_sandbox_execution_async(context=context, app_config=app_config)
             provider = await run_sync_lifecycle_operation(get_sandbox_provider)
             lease = await acquire_sandbox_client_lease(provider, thread_id, user_id=user_id, owner_prefix="batch-acceptance")

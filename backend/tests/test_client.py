@@ -3661,6 +3661,58 @@ class TestUploads:
             assert result["files"][0]["markdown_file"] == "first.md"
             assert result["files"][1]["markdown_file"] == "second.md"
 
+    def test_upload_files_converts_a_suffix_registered_by_an_extension(self, client, tmp_path, load_document_converter):
+        """The embedded client converts each file in an event loop of its own."""
+        uploads_dir = tmp_path / "uploads"
+        uploads_dir.mkdir()
+        sources = []
+        for name in ("first.hwp", "second.hwp", "plain.odt"):
+            source = tmp_path / name
+            source.write_bytes(name.encode())
+            sources.append(source)
+        load_document_converter(lambda path: f"# {path.read_bytes().decode()}")
+        client._app_config.uploads = {"auto_convert_documents": True}
+
+        with patch("deerflow.client.get_uploads_dir", return_value=uploads_dir), patch("deerflow.client.ensure_uploads_dir", return_value=uploads_dir):
+            result = client.upload_files("thread-extension", sources)
+
+        assert result["success"] is True
+        assert [file.get("markdown_file") for file in result["files"]] == ["first.md", "second.md", None]
+        assert (uploads_dir / "first.md").read_text(encoding="utf-8") == "# first.hwp"
+        assert (uploads_dir / "second.md").read_text(encoding="utf-8") == "# second.hwp"
+
+    @pytest.mark.parametrize("uploads", [{"auto_convert_documents": False}, {}, None])
+    def test_upload_files_leaves_an_extension_suffix_alone_unless_conversion_is_on(self, client, tmp_path, load_document_converter, uploads):
+        """A third-party parser needs the operator's opt-in; DeerFlow's own formats convert as before."""
+        uploads_dir = tmp_path / "uploads"
+        uploads_dir.mkdir()
+        hwp = tmp_path / "report.hwp"
+        hwp.write_bytes(b"hwp bytes")
+        docx = tmp_path / "notes.docx"
+        docx.write_bytes(b"docx bytes")
+        called = []
+        load_document_converter(lambda path: called.append(path) or "# From the extension")
+        client._app_config.uploads = uploads
+
+        async def built_in(path, output_path=None):
+            assert path.suffix == ".docx"
+            output_path.write_text("# From DeerFlow", encoding="utf-8")
+            return output_path
+
+        with (
+            patch("deerflow.client.get_uploads_dir", return_value=uploads_dir),
+            patch("deerflow.client.ensure_uploads_dir", return_value=uploads_dir),
+            patch("deerflow.utils.file_conversion.convert_file_to_markdown", side_effect=built_in) as convert,
+        ):
+            result = client.upload_files("thread-extension-off", [hwp, docx])
+
+        assert result["success"] is True
+        assert [(file["filename"], file.get("markdown_file")) for file in result["files"]] == [("report.hwp", None), ("notes.docx", "notes.md")]
+        assert called == []
+        assert convert.call_count == 1
+        assert (uploads_dir / "report.hwp").read_bytes() == b"hwp bytes"
+        assert sorted(path.name for path in uploads_dir.iterdir()) == ["notes.docx", "notes.md", "report.hwp"]
+
     def test_upload_files_converted_markdown_uses_unique_names_on_stem_collision(self, client):
         """Companion .md from convert must not clobber another same-stem companion."""
         with tempfile.TemporaryDirectory() as tmp:
@@ -5749,8 +5801,8 @@ class TestUploadDuplicateFilenames:
     includes original_filename so the agent / caller can see what happened.
     """
 
-    @pytest.mark.parametrize("companion", [False, True])
-    def test_rejects_substituted_upload_copy(self, client, tmp_path, monkeypatch, companion):
+    @pytest.mark.parametrize("companion,existing", [(False, False), (False, True), (True, False)])
+    def test_rejects_substituted_upload_copy(self, client, tmp_path, monkeypatch, companion, existing):
         from support.symlinks import symlink_or_skip
 
         from deerflow.uploads import manager
@@ -5759,6 +5811,8 @@ class TestUploadDuplicateFilenames:
         uploads.mkdir()
         source = tmp_path / ("notes.pdf" if companion else "notes.txt")
         source.write_bytes(b"original upload")
+        if existing:
+            (uploads / source.name).write_bytes(b"previous upload")
         outside = tmp_path / "outside.txt"
         outside.write_bytes(b"private test fixture")
         real_copy = manager.shutil.copyfileobj
@@ -5807,7 +5861,10 @@ class TestUploadDuplicateFilenames:
             assert result["success"] is False
             assert result["files"] == []
             assert result["skipped_files"] == ["notes.txt"]
-            assert not os.path.lexists(uploads / "notes.txt")
+            if existing:
+                assert (uploads / source.name).read_bytes() == b"previous upload"
+            else:
+                assert not os.path.lexists(uploads / "notes.txt")
 
     @pytest.mark.parametrize("count", [2, 3])
     @pytest.mark.parametrize("suffix", [".txt", ".pdf"])
@@ -5909,7 +5966,10 @@ class TestUploadDuplicateFilenames:
             assert companion.read_bytes() == source.read_bytes()
         assert len(list(uploads_dir.iterdir())) == 4
 
-    def test_sequential_upload_preserves_existing_file_and_reports_claimed_name(self, client, tmp_path):
+    @pytest.mark.parametrize("occupied", [None, "directory", "symlink"])
+    def test_sequential_upload_preserves_existing_file_and_reports_claimed_name(self, client, tmp_path, occupied):
+        from support.symlinks import symlink_or_skip
+
         uploads_dir = tmp_path / "uploads"
         uploads_dir.mkdir()
         first = tmp_path / "first" / "data.txt"
@@ -5921,16 +5981,40 @@ class TestUploadDuplicateFilenames:
 
         with patch("deerflow.client.ensure_uploads_dir", return_value=uploads_dir):
             client.upload_files("t-dup", [first])
+            suffix = uploads_dir / "data_1.txt"
+            if occupied == "directory":
+                suffix.mkdir()
+            elif occupied == "symlink":
+                symlink_or_skip(suffix, uploads_dir / "data.txt")
             result = client.upload_files("t-dup", [second])
 
+        assert result["success"]
+        expected = "data_2.txt" if occupied else "data_1.txt"
         info = result["files"][0]
-        assert info["filename"] == "data_1.txt"
+        assert info["filename"] == expected
         assert info["original_filename"] == "data.txt"
-        assert info["virtual_path"] == "/mnt/user-data/uploads/data_1.txt"
-        assert info["artifact_url"].endswith("/uploads/data_1.txt")
+        assert info["virtual_path"] == f"/mnt/user-data/uploads/{expected}"
+        assert info["artifact_url"].endswith(f"/uploads/{expected}")
         assert (uploads_dir / "data.txt").read_bytes() == b"first"
-        assert (uploads_dir / "data_1.txt").read_bytes() == b"second"
-        assert len(list(uploads_dir.iterdir())) == 2
+        assert (uploads_dir / expected).read_bytes() == b"second"
+        assert len(list(uploads_dir.iterdir())) == (3 if occupied else 2)
+
+    def test_batch_avoids_case_variants_of_previous_uploads(self, client, tmp_path):
+        uploads = tmp_path / "uploads"
+        uploads.mkdir()
+        (uploads / "Report.txt").write_bytes(b"first")
+        second = tmp_path / "report.txt"
+        third = tmp_path / "other" / "REPORT.txt"
+        third.parent.mkdir()
+        second.write_bytes(b"second")
+        third.write_bytes(b"third")
+
+        with patch("deerflow.client.ensure_uploads_dir", return_value=uploads):
+            result = client.upload_files("t-dup", [second, third])
+
+        assert [f["filename"] for f in result["files"]] == ["report_1.txt", "REPORT_2.txt"]
+        assert [f["original_filename"] for f in result["files"]] == ["report.txt", "REPORT.txt"]
+        assert {p.name: p.read_bytes() for p in uploads.iterdir()} == {"Report.txt": b"first", "report_1.txt": b"second", "REPORT_2.txt": b"third"}
 
     def test_duplicate_filenames_auto_renamed(self, client):
         """Two files with same basename → second gets _1 suffix."""

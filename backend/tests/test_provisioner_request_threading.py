@@ -1,4 +1,4 @@
-"""Regression tests for provisioner request-path K8s IO threading."""
+"""Regression tests for provisioner request-path K8s IO threading and Pod specs."""
 
 from __future__ import annotations
 
@@ -193,6 +193,73 @@ def test_sandbox_pod_disables_default_service_account_token_and_service_links(pr
     spec = provisioner_module.k8s_client.ApiClient().sanitize_for_serialization(provisioner_module._build_pod("sandbox-1", "thread-1"))["spec"]
     assert spec["automountServiceAccountToken"] is False
     assert spec["enableServiceLinks"] is False
+
+
+def test_sandbox_container_drops_capabilities_and_blocks_privilege_escalation(provisioner_module):
+    """Sandbox code is untrusted; match the local Docker hardening defaults."""
+    spec = provisioner_module.k8s_client.ApiClient().sanitize_for_serialization(provisioner_module._build_pod("sandbox-1", "thread-1"))["spec"]
+    sandbox = next(container for container in spec["containers"] if container["name"] == "sandbox")
+    security_context = sandbox["securityContext"]
+    assert security_context["privileged"] is False
+    assert security_context["allowPrivilegeEscalation"] is False
+    capabilities = security_context["capabilities"]
+    assert capabilities["drop"] == ["ALL"]
+    assert set(capabilities["add"]) == {"CHOWN", "FOWNER", "SETUID", "SETGID", "DAC_OVERRIDE"}
+
+
+def test_sandbox_capability_allowlist_matches_local_docker_backend(provisioner_module):
+    """The provisioner and local Docker allowlists must not drift apart.
+
+    The docs promise both backends add the same compatibility capabilities, but
+    each list is maintained in its own file, so a one-sided change would pass
+    every other test.
+    """
+    local_backend = Path(__file__).resolve().parents[1] / "packages/harness/deerflow/community/aio_sandbox/local_backend.py"
+    docker_caps = set(re.findall(r"--cap-add=([A-Z0-9_]+)", local_backend.read_text(encoding="utf-8")))
+    spec = provisioner_module.k8s_client.ApiClient().sanitize_for_serialization(provisioner_module._build_pod("sandbox-1", "thread-1"))["spec"]
+    sandbox = next(container for container in spec["containers"] if container["name"] == "sandbox")
+    pod_caps = set(sandbox["securityContext"]["capabilities"]["add"])
+
+    assert docker_caps, "no --cap-add flags found in local_backend.py; update this guard's extraction"
+    assert pod_caps == docker_caps, f"provisioner allowlist {sorted(pod_caps)} drifted from local Docker allowlist {sorted(docker_caps)}"
+
+
+@pytest.mark.parametrize("port", ["1", "80", "1023"])
+def test_low_sandbox_container_port_propagates_and_lowers_the_port_floor(monkeypatch, request, port):
+    """A low port reaches every consumer, and the Pod can bind it without NET_BIND_SERVICE."""
+    monkeypatch.setenv("SANDBOX_CONTAINER_PORT", port)
+    sandbox_port = int(port)
+    module = request.getfixturevalue("provisioner_module")
+    assert module.SANDBOX_CONTAINER_PORT == sandbox_port
+
+    spec = module.k8s_client.ApiClient().sanitize_for_serialization(module._build_pod("sandbox-1", "thread-1"))["spec"]
+    assert spec["securityContext"]["sysctls"] == [{"name": "net.ipv4.ip_unprivileged_port_start", "value": "0"}]
+    sandbox = next(container for container in spec["containers"] if container["name"] == "sandbox")
+    assert sandbox["ports"] == [{"name": "http", "containerPort": sandbox_port, "protocol": "TCP"}]
+    assert sandbox["readinessProbe"]["httpGet"]["port"] == sandbox_port
+    assert sandbox["livenessProbe"]["httpGet"]["port"] == sandbox_port
+    assert "NET_BIND_SERVICE" not in sandbox["securityContext"]["capabilities"]["add"]
+
+    service_port = module.k8s_client.ApiClient().sanitize_for_serialization(module._build_service("sandbox-1"))["spec"]["ports"][0]
+    assert service_port["port"] == sandbox_port
+    assert service_port["targetPort"] == sandbox_port
+
+
+@pytest.mark.parametrize("port", ["1024", "8080", "65535"])
+def test_unprivileged_sandbox_container_port_needs_no_sysctl(monkeypatch, request, port):
+    """A port at or above 1024 binds without the capability or a sysctl override."""
+    monkeypatch.setenv("SANDBOX_CONTAINER_PORT", port)
+    module = request.getfixturevalue("provisioner_module")
+    spec = module.k8s_client.ApiClient().sanitize_for_serialization(module._build_pod("sandbox-1", "thread-1"))["spec"]
+    assert "sysctls" not in spec.get("securityContext", {})
+
+
+@pytest.mark.parametrize("port", ["0", "65536", "not-a-port"])
+def test_out_of_range_sandbox_container_port_fails_at_startup(monkeypatch, request, port):
+    """Outside 1..65535 or non-integer input fails at startup."""
+    monkeypatch.setenv("SANDBOX_CONTAINER_PORT", port)
+    with pytest.raises(RuntimeError, match="SANDBOX_CONTAINER_PORT"):
+        request.getfixturevalue("provisioner_module")
 
 
 @pytest.mark.parametrize(
@@ -1123,7 +1190,7 @@ def test_capacity_read_failure_does_not_authorize_creation(monkeypatch, provisio
     assert "sandbox-existing" in core.service_sandboxes
 
 
-def test_list_sandboxes_skips_invalid_capacity_metadata(
+def test_list_sandboxes_raises_on_invalid_capacity_metadata(
     monkeypatch: pytest.MonkeyPatch,
     provisioner_module,
 ) -> None:
@@ -1139,9 +1206,13 @@ def test_list_sandboxes_skips_invalid_capacity_metadata(
         invalid_capacity,
     )
 
-    response = provisioner_module.list_sandboxes()
+    with pytest.raises(provisioner_module.HTTPException) as exc_info:
+        provisioner_module.list_sandboxes()
 
-    assert response == {"sandboxes": [], "count": 0}
+    assert exc_info.value.status_code == 500
+    assert "invalid capacity" in exc_info.value.detail
+    assert exc_info.value.error_code == "pod_metadata_invalid"
+    assert exc_info.value.sandbox_id == "sandbox-listed"
 
 
 @pytest.mark.asyncio
@@ -1152,8 +1223,8 @@ async def test_capacity_upgrade_preserves_peer_pod_after_discovery_error(monkeyp
 
     from deerflow.community.aio_sandbox import aio_sandbox_provider as provider_mod
     from deerflow.community.aio_sandbox import remote_backend as remote_mod
-    from deerflow.community.aio_sandbox.ownership import compute_lease_ttl
     from deerflow.config.paths import Paths
+    from deerflow.sandbox.ownership import compute_lease_ttl
 
     shared = _make_shared_ownership_store()
     old = _make_provider_for_reconciliation(worker_id="old-gateway", store=shared)
@@ -1222,7 +1293,7 @@ async def test_capacity_upgrade_preserves_peer_pod_after_discovery_error(monkeyp
             await acquire()
         assert deleted_under_lease == []
 
-        new._unowned_since[sid] = time.time() - compute_lease_ttl(new._ownership_config) - 1
+        new._unowned_since[sid] = (time.time() - compute_lease_ttl(new._ownership_config) - 1, core.pod_uids[sid])
         assert await acquire() == sid
         assert deleted_under_lease == [("new-gateway", False)]
         assert core.created_pods == [sid]
