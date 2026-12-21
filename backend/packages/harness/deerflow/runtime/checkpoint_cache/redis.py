@@ -11,6 +11,7 @@ The redis import is lazy (module is importable without the optional
 
 from __future__ import annotations
 
+import copy
 import logging
 from contextlib import suppress
 from typing import Any
@@ -66,9 +67,15 @@ class RedisCheckpointHistoryCache:
         # default, and leaked/orphaned keys then rely on redis maxmemory only.
         self._ttl = ttl_seconds if ttl_seconds > 0 else None
         self._legacy_key_prefix = legacy_key_prefix
-        self._hits = 0
-        self._misses = 0
-        self._write_serialization_failures = 0
+        self._stats = CheckpointCacheStats()
+
+    def with_serde(self, serde: Any) -> RedisCheckpointHistoryCache:
+        """Share the owner's client and counters without changing its codec."""
+        if serde is self._serde:
+            return self
+        view = copy.copy(self)
+        view._serde = serde
+        return view
 
     async def aget_many(self, keys: list[str]) -> dict[str, dict[str, Any]]:
         if not keys:
@@ -78,12 +85,12 @@ class RedisCheckpointHistoryCache:
         except _redis_error() as exc:
             # Performance-only bypass: a redis outage costs hits, never availability.
             _warn("checkpoint history cache mget failed; treating as all-miss: %s", exc)
-            self._misses += len(keys)
+            self._stats.misses += len(keys)
             return {}
         found: dict[str, dict[str, Any]] = {}
         for key, raw in zip(keys, raws, strict=True):
             if raw is None:
-                self._misses += 1
+                self._stats.misses += 1
                 continue
             try:
                 tag, payload = raw.split(_TAG_SEPARATOR, 1)
@@ -101,9 +108,9 @@ class RedisCheckpointHistoryCache:
                     key,
                     type(exc).__name__,
                 )
-                self._misses += 1
+                self._stats.misses += 1
                 continue
-            self._hits += 1
+            self._stats.hits += 1
             found[key] = entry
         return found
 
@@ -119,7 +126,7 @@ class RedisCheckpointHistoryCache:
                 try:
                     tag, data = self._serde.dumps_typed(entry)
                 except Exception as exc:
-                    self._write_serialization_failures += 1
+                    self._stats.write_serialization_failures += 1
                     # Cache writes are optional; one unserializable entry must not
                     # abort authoritative history reads or discard other entries.
                     _warn(
@@ -160,11 +167,7 @@ class RedisCheckpointHistoryCache:
             _warn("checkpoint history cache thread purge failed; cached entries may remain: %s", exc)
 
     def stats(self) -> CheckpointCacheStats:
-        return CheckpointCacheStats(
-            hits=self._hits,
-            misses=self._misses,
-            write_serialization_failures=self._write_serialization_failures,
-        )
+        return copy.copy(self._stats)
 
     async def aclose(self) -> None:
         await self._client.aclose()

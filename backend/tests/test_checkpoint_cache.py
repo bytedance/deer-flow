@@ -634,6 +634,52 @@ def _redis_app_config(database: dict) -> AppConfig:
     )
 
 
+@pytest.mark.parametrize("backend", ["memory", "redis"])
+@pytest.mark.asyncio
+async def test_delta_clones_reuse_history_only_under_the_same_allowlist(monkeypatch, backend):
+    serde = JsonPlusSerializer(allowed_msgpack_modules=None)
+    inner = InMemorySaver(serde=serde)
+    cache = MemoryCheckpointHistoryCache() if backend == "memory" else _make_cache(monkeypatch, _FakeRedis(), serde=serde)
+    saver = CachedHistorySaver(inner, cache, key_prefix="strict")
+    allowed = (CheckpointCacheStats.__module__, CheckpointCacheStats.__name__)
+    other = ("builtins", "frozenset")
+    permissive = saver.with_allowlist({allowed}).with_allowlist({other})
+    seed = CheckpointCacheStats(hits=42)
+    checkpoint = empty_checkpoint()
+    checkpoint["channel_values"]["item"] = seed
+    checkpoint["channel_versions"]["item"] = "1"
+    head = await permissive.aput({"configurable": {"thread_id": "strict", "checkpoint_ns": ""}}, checkpoint, {}, {"item": "1"})
+    target = await permissive.aput(head, empty_checkpoint(), {}, {})
+
+    async def read(reader):
+        history = await reader.aget_delta_channel_history(config=target, channels=["item"])
+        return history["item"]["seed"]
+
+    assert await read(permissive) == seed
+    equivalent = saver.with_allowlist([other, allowed])
+    assert await read(equivalent) == seed
+    assert cache.stats().hits == 1
+    limited = saver.with_allowlist({other})
+    assert not isinstance(await read(limited), CheckpointCacheStats)
+    assert not isinstance(await read(saver), CheckpointCacheStats)
+    assert cache.stats().hits == 1
+    # A host may supply an already restricted source saver. Its initial
+    # grants are part of the policy even before this wrapper is constructed.
+    configured = CachedHistorySaver(inner.with_allowlist({allowed}), cache, key_prefix="strict")
+    assert await read(configured.with_allowlist({other})) == seed
+    assert cache.stats().hits == 2
+    assert await read(configured) == seed
+    assert not isinstance(await read(saver), CheckpointCacheStats)
+    if backend == "memory":
+        hits = cache.stats().hits
+        assert equivalent.get_delta_channel_history(config=target, channels=["item"])["item"]["seed"] == seed
+        assert cache.stats().hits == hits + 1
+    await saver.ainvalidate_history_cache("strict")
+    hits = cache.stats().hits
+    assert await read(permissive) == seed
+    assert cache.stats().hits == hits
+
+
 @pytest.mark.anyio
 async def test_redis_roundtrip_preserves_types(monkeypatch: pytest.MonkeyPatch):
     fake = _FakeRedis()
