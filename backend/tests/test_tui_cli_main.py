@@ -352,6 +352,16 @@ def test_headless_output_survives_a_stdout_that_is_not_utf8(mode, run_headless, 
         assert out == "? ??\n"
 
 
+@pytest.mark.parametrize("encoding", ["utf-8", "utf-8-sig"])
+def test_json_output_keeps_non_ascii_raw_on_a_utf8_stdout(encoding, run_headless, monkeypatch):
+    # json.loads reads escaped and raw text alike, so check the bytes: UTF-8 output is not escaped.
+    raw = io.BytesIO()
+    monkeypatch.setattr(cli.sys, "stdout", io.TextIOWrapper(raw, encoding=encoding, newline="\n"))
+    assert run_headless(["--json", "hello"], [_ai("m1", "✅ 完成")]) == 0
+    cli.sys.stdout.flush()
+    assert "✅ 完成" in raw.getvalue().decode(encoding).splitlines()[0]
+
+
 def test_print_outputs_only_last_ai_message(run_headless, capsys):
     assert run_headless(["--print", "hello"], [_ai("m1", "draft"), _ai("m2", "fi"), _ai("m2", "nal")]) == 0
     assert capsys.readouterr().out == "final\n"

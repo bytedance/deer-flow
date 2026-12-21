@@ -301,7 +301,7 @@ def _replace_unencodable_stdout() -> None:
 def _json_dumps(payload: object) -> str:
     """Escape non-ASCII unless stdout is UTF-8, so a JSON record stays lossless on any code page."""
     try:
-        utf8 = codecs.lookup(getattr(sys.stdout, "encoding", None) or "ascii").name == "utf-8"
+        utf8 = codecs.lookup(getattr(sys.stdout, "encoding", None) or "ascii").name in {"utf-8", "utf-8-sig"}
     except LookupError:
         utf8 = False
     return json.dumps(payload, ensure_ascii=not utf8, default=str)
