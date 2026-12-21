@@ -83,8 +83,9 @@ In an embedded host, an anonymous batch shares the `default` storage bucket
 with the named `default` user. Workers preserve the submitting caller across
 retries and restarts. Anonymous items can use shared tools and remain
 anonymous for file checks. They skip personal tools and user-mapped stdio
-servers. A worker never inherits proof of authentication from the request
-that happens to drive its polling loop.
+servers. A graph that calls `run_once` keeps its own identity. Its Agent Server
+identity and request authentication stay outside the claimed items and
+follow-ups, even when the polling graph and the batch have the same owner.
 
 Automatic follow-up and workers configured with `resolve_principal` require
 a named caller. Such workers cannot run an anonymous item as `default`.

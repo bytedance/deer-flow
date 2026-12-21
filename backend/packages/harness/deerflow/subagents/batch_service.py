@@ -11,6 +11,8 @@ from concurrent.futures import Future
 from datetime import UTC, datetime
 from typing import Any
 
+from langchain_core.runnables.config import var_child_runnable_config
+
 from deerflow.authz.provider import Principal
 from deerflow.community.ragflow.sources import durable_source_artifact
 from deerflow.config.app_config import AppConfig, get_app_config
@@ -575,6 +577,16 @@ class SubagentBatchService:
                 pass
 
     async def run_once(self, *, now: datetime) -> None:
+        # A host may poll from inside an unrelated graph. Detach its server
+        # identity, callbacks and checkpoint before any child task is created.
+        token = var_child_runnable_config.set({})
+        try:
+            with bind_authenticated_user(None):
+                await self._poll_once(now=now)
+        finally:
+            var_child_runnable_config.reset(token)
+
+    async def _poll_once(self, *, now: datetime) -> None:
         if self._stopping or self._stop.is_set():
             return
         pass_epoch = getattr(self, "_stop_epoch", 0)
@@ -931,10 +943,7 @@ class SubagentBatchService:
             async with BatchItemLease(self._repository, item_id=item["id"], owner=lease_owner, seconds=self._config.lease_seconds) as lease:
                 entered = True
                 if lease.valid:
-                    # The polling host's foreground request did not authenticate
-                    # this durable item, even if both have the same user ID.
-                    with bind_authenticated_user(None):
-                        await self._execute_leased_item(item, lease)
+                    await self._execute_leased_item(item, lease)
         except asyncio.CancelledError:
             if not entered:
                 await self._release_unstarted_claims([(item["id"], lease_owner)])
