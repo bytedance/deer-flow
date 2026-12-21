@@ -108,6 +108,7 @@ import {
   fetchRunInputs,
   runInputsKey,
   submitRunInput,
+  type RunInput,
   type RunInputMode,
 } from "./run-inputs";
 import {
@@ -594,6 +595,91 @@ function matchesSubmission(message: unknown, id: string) {
   if (!message || typeof message !== "object") return false;
   const value: unknown = Reflect.get(message, "id");
   return value === id || value === id + "__user";
+}
+
+type SteerReceipt = Pick<RunInput, "id" | "target_run_id"> & {
+  message_id?: string;
+};
+
+function hasAppliedInput(
+  item: SteerReceipt,
+  progress: AgentThreadState["applied_run_inputs"],
+  messages: readonly Message[],
+) {
+  return (
+    (progress?.run_id === item.target_run_id &&
+      progress.ids.includes(item.id)) ||
+    messages.some(
+      (message) =>
+        message.type === "human" &&
+        taskRunId(message) === item.target_run_id &&
+        message.additional_kwargs?.run_input_id === item.id,
+    )
+  );
+}
+
+// The Gateway caps the Inputs list and returns retained items in order.
+// Keep earlier confirmations when a later poll drops an item or lags the
+// stream. The graph's applied IDs are a set, not an ordering.
+function appliedSteers(
+  runId: string | null | undefined,
+  live: AgentThreadState | undefined,
+  prior: RunInput[] = [],
+  current: RunInput[] = [],
+): SteerReceipt[] {
+  if (!runId) return [];
+  const applied = new Map<string, SteerReceipt>();
+  for (const item of [...prior, ...current]) {
+    if (item.target_run_id !== runId || item.mode !== "steer") continue;
+    if (
+      item.status === "applied" ||
+      ((item.status === "pending" || item.status === "applying") &&
+        hasAppliedInput(item, live?.applied_run_inputs, live?.messages ?? []))
+    )
+      applied.set(item.id, item);
+  }
+  for (const message of live?.messages ?? []) {
+    const id = message.additional_kwargs?.run_input_id;
+    if (
+      message.type === "human" &&
+      taskRunId(message) === runId &&
+      isNonEmptyString(id) &&
+      !applied.has(id)
+    )
+      applied.set(id, { id, target_run_id: runId, message_id: message.id });
+  }
+  const latest = Array.from(applied.values()).at(-1);
+  if (latest) return [latest];
+  const progress = live?.applied_run_inputs;
+  return progress?.run_id === runId
+    ? progress.ids.map((id) => ({ id, target_run_id: runId }))
+    : [];
+}
+
+// Input receipts are chronological. A summary may remove any earlier
+// steering messages, or the entire prompt. Only a retained prefix that
+// still precedes the last applied input makes the answer stale.
+function precedesSteer(
+  values: AgentThreadState,
+  last: SteerReceipt,
+  messageId?: string,
+) {
+  const messages = values.messages ?? [];
+  if (hasAppliedInput(last, values.applied_run_inputs, messages)) return false;
+  let prefix = !messageId;
+  for (const message of messages) {
+    if (message.type !== "human") continue;
+    if (last.message_id && matchesSubmission(message, last.message_id))
+      return false;
+    if (
+      (messageId && matchesSubmission(message, messageId)) ||
+      (taskRunId(message) === last.target_run_id &&
+        message.additional_kwargs?.run_input_id)
+    )
+      prefix = true;
+  }
+  // With no prompt the selection below still requires exact run ownership.
+  return prefix;
 }
 
 // Normalize Gateway context before looking for a turn. Dynamic context
@@ -3977,24 +4063,18 @@ export function useThreadStream({
     // The SDK can replace final stream values with a replica that has
     // not persisted an applied steer yet. An earlier answer in that same
     // run cannot complete the turn, even if its run ID matches.
-    const applied = receipt.priorInputs?.items.filter(
-      (item) =>
-        item.target_run_id === receipt.run_id &&
-        item.mode === "steer" &&
-        item.status === "applied",
-    );
+    const inputKey = [...runInputsKey(receipt.thread_id), runInputAccount];
+    const appliedInputs = () =>
+      appliedSteers(
+        receipt.run_id,
+        receipt.liveHead,
+        receipt.priorInputs?.items,
+        queryClient.getQueryData<RunWatch["priorInputs"]>(inputKey)?.items,
+      );
     const select = (values?: AgentThreadState, allowAnsweredPause = false) => {
       if (!values) return undefined;
       if (
-        applied?.some(
-          (item) =>
-            !values.messages?.some(
-              (message) =>
-                message.type === "human" &&
-                (message.additional_kwargs?.run_input_id === item.id ||
-                  matchesSubmission(message, item.message_id)),
-            ),
-        )
+        appliedInputs().some((input) => precedesSteer(values, input, messageId))
       )
         return undefined;
       if (receipt.continuation)
@@ -4259,8 +4339,10 @@ export function useThreadStream({
     lostSetup,
     messageId,
     publish,
+    queryClient,
     receipt,
     reconcileFinish,
+    runInputAccount,
   ]);
 
   useEffect(() => {
@@ -6218,14 +6300,7 @@ export function useThreadStream({
     runInputs: (inputQuery.data?.items ?? []).map((item) =>
       item.mode === "steer" &&
       (item.status === "pending" || item.status === "applying") &&
-      ((thread.values.applied_run_inputs?.run_id === item.target_run_id &&
-        thread.values.applied_run_inputs.ids.includes(item.id)) ||
-        thread.messages.some(
-          (message) =>
-            message.type === "human" &&
-            getMessageRunId(message) === item.target_run_id &&
-            message.additional_kwargs?.run_input_id === item.id,
-        ))
+      hasAppliedInput(item, thread.values.applied_run_inputs, thread.messages)
         ? { ...item, status: "applied" as const }
         : item,
     ),

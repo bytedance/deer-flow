@@ -944,6 +944,21 @@ test.each([
   "tool only",
   "early call",
   "post stale",
+  "post late receipt",
+  "post stream applying",
+  "post stream marker",
+  "post stream marker alone",
+  "post late poll",
+  "post stream omitted",
+  "post stream foreign",
+  "post double stream",
+  "post compacted answer",
+  "post compacted foreign",
+  "post double full",
+  "post double trimmed",
+  "post double latest",
+  "post double stale",
+  "post double late",
   "post tool",
   "post stale live",
   "post unapplied",
@@ -978,7 +993,27 @@ test.each([
     mode === "steer" || mode === "queue" || mode.startsWith("post ");
   const dynamic = mode.includes("dynamic");
   const reference = mode.startsWith("reference");
-  let received: Record<string, unknown> | undefined;
+  const received: Record<string, unknown>[] = [];
+  const double = mode.startsWith("post double");
+  const streamInput = mode.startsWith("post stream");
+  const late = mode.startsWith("post late ");
+  const omitted =
+    mode === "post stream omitted" || mode === "post stream marker alone";
+  let releaseHistory!: () => void;
+  const historyGate = new Promise<void>((resolve) => {
+    releaseHistory = resolve;
+  });
+  let historyPending = false;
+  let updated = false;
+  const receiptStatus = () =>
+    mode === "post unapplied"
+      ? "not_applied"
+      : late && !updated
+        ? "pending"
+        : streamInput
+          ? "applying"
+          : "applied";
+  let earlier: ReturnType<typeof steerReceipt> | undefined;
   const joined = mode === "joined" || mode.startsWith("native");
   if (mode.startsWith("native"))
     window.sessionStorage.setItem("lg:stream:thread-1", "run-active");
@@ -1001,15 +1036,12 @@ test.each([
         if (url.endsWith("/threads/thread-1/inputs")) {
           return Response.json({
             active_run_id: id && !ended ? "run-active" : null,
-            items: received
-              ? [
-                  {
-                    ...received,
-                    status:
-                      mode === "post unapplied" ? "not_applied" : "applied",
-                  },
-                ]
-              : [],
+            items: omitted
+              ? []
+              : received.map((item) => ({
+                  ...item,
+                  status: receiptStatus(),
+                })),
           });
         }
         if (
@@ -1023,16 +1055,17 @@ test.each([
             text: string;
             mode: string;
           };
-          received = {
+          const receipt = {
             id: body.request_id,
-            message_id: "applied",
+            message_id: received.length === 0 ? "applied" : "second",
             target_run_id: "run-active",
             mode: body.mode,
             text: body.text,
             status: "pending",
             created_at: "2026-11-27T00:00:00Z",
           };
-          return Response.json(received);
+          received.push(receipt);
+          return Response.json(receipt);
         }
         return Response.json({
           data: [],
@@ -1089,6 +1122,52 @@ test.each([
             "thread-reference",
           ]);
         if (posting) await held;
+        if (streamInput || mode === "post double stream")
+          yield {
+            event: "values",
+            data: {
+              messages: [
+                { type: "human", id, content: "ask" },
+                {
+                  type: "ai",
+                  id: "early",
+                  content: "working",
+                  run_id: "run-active",
+                },
+                ...(mode.startsWith("post stream marker") ||
+                mode === "post stream foreign"
+                  ? []
+                  : [applied]),
+                ...(mode === "post double stream"
+                  ? [
+                      {
+                        type: "ai",
+                        id: "last",
+                        run_id: "run-active",
+                        content: "answer",
+                      },
+                    ]
+                  : []),
+              ],
+              ...(mode === "post stream applying" ||
+              mode === "post stream omitted"
+                ? {}
+                : {
+                    applied_run_inputs: {
+                      run_id:
+                        mode === "post stream foreign"
+                          ? "foreign"
+                          : "run-active",
+                      ids: [
+                        ...(earlier
+                          ? [earlier.additional_kwargs.run_input_id]
+                          : []),
+                        applied.additional_kwargs.run_input_id,
+                      ],
+                    },
+                  }),
+            },
+          };
         if (mode.startsWith("live progress"))
           yield {
             event: "values",
@@ -1137,12 +1216,16 @@ test.each([
       { type: "ai", content: "old" },
     ];
     const first = reads === 0;
+    if (late && first) {
+      historyPending = true;
+      await historyGate;
+    }
     const omitInput =
       mode === "post stale live" ||
       mode === "live steer lag" ||
       mode === "post unapplied" ||
       mode === "post applied missing" ||
-      (first && mode.startsWith("post stale"));
+      (first && (mode.startsWith("post stale") || late || streamInput));
     const tool =
       mode === "tool only" ||
       (first && ["tool lag", "post tool", "early call"].includes(mode));
@@ -1243,39 +1326,63 @@ test.each([
       { type: "human", id: followUp || "next", content: "ask" },
       { type: "ai", content: "other" },
     ];
-    const messages = mode.includes("compacted")
+    const stale =
+      mode === "post double stale" || (mode === "post double late" && first);
+    const messages = double
       ? [
+          ...(mode === "post double latest"
+            ? []
+            : [{ type: "human", id, content: "ask" }]),
+          ...(earlier &&
+          mode !== "post double trimmed" &&
+          mode !== "post double latest" &&
+          mode !== "post double stream"
+            ? [earlier]
+            : []),
+          ...(stale ? [] : [applied]),
           {
             type: "ai",
-            id: "tail",
-            run_id: mode === "compacted foreign" ? "other" : "run-active",
-            content: "answer",
+            id: stale ? "early" : "last",
+            run_id: "run-active",
+            content: stale ? "working" : "answer",
           },
           ...next,
-          ...(mode === "compacted successor"
-            ? [
-                {
-                  type: "ai",
-                  id: "later",
-                  run_id: "run-active",
-                  content: "other",
-                },
-              ]
-            : []),
         ]
-      : (mode === "prior" && !reads++) || (mode === "fast" && !followUp)
-        ? prior
-        : [
-            ...prior,
-            ...current,
-            ...(mode === "successor" ||
-            mode.endsWith("steer") ||
-            mode === "queue" ||
-            mode.startsWith("native ") ||
-            followUp
-              ? next
+      : mode.includes("compacted")
+        ? [
+            {
+              type: "ai",
+              id: "tail",
+              run_id: mode.endsWith("compacted foreign")
+                ? "other"
+                : "run-active",
+              content: "answer",
+            },
+            ...next,
+            ...(mode === "compacted successor"
+              ? [
+                  {
+                    type: "ai",
+                    id: "later",
+                    run_id: "run-active",
+                    content: "other",
+                  },
+                ]
               : []),
-          ];
+          ]
+        : (mode === "prior" && !reads++) || (mode === "fast" && !followUp)
+          ? prior
+          : [
+              ...prior,
+              ...current,
+              ...(mode === "successor" ||
+              mode.endsWith("steer") ||
+              mode === "queue" ||
+              mode.startsWith("native ") ||
+              followUp
+                ? next
+                : []),
+            ];
     return [
       {
         values: { messages },
@@ -1319,41 +1426,65 @@ test.each([
         });
       });
       await flushFrames();
-      await act(async () => {
-        const inputMode = mode === "queue" ? "queue" : "steer";
-        const item = await result.current.sendInput(
-          "adjust the response",
-          inputMode,
-        );
-        expect(item).toMatchObject({
-          target_run_id: "run-active",
-          mode: inputMode,
-          message_id: "applied",
-          text: "adjust the response",
+      for (let index = 0; index < (double ? 2 : 1); index++) {
+        await act(async () => {
+          const inputMode = mode === "queue" ? "queue" : "steer";
+          const item = await result.current.sendInput(
+            "adjust the response",
+            inputMode,
+          );
+          expect(item).toMatchObject({
+            target_run_id: "run-active",
+            mode: inputMode,
+            message_id: index === 0 ? "applied" : "second",
+            text: "adjust the response",
+          });
+          if (index === 1) earlier = applied;
+          applied = {
+            ...applied,
+            id: item.message_id,
+            content: item.text,
+            additional_kwargs: {
+              ...applied.additional_kwargs,
+              run_input_id: item.id,
+            },
+          };
         });
-        applied = {
-          ...applied,
-          id: item.message_id,
-          content: item.text,
-          additional_kwargs: {
-            ...applied.additional_kwargs,
-            run_input_id: item.id,
-          },
-        };
-      });
-      await flushFrames();
-      const state = queryClient.getQueryData<{ items: { status: string }[] }>([
-        "threads",
-        "thread-1",
-        "inputs",
-        "fixture",
-      ]);
-      const confirmed =
-        state?.items[0]?.status ===
-        (mode === "post unapplied" ? "not_applied" : "applied");
-      expect(confirmed).toBe(true);
+        await flushFrames();
+        const state = queryClient.getQueryData<{ items: { status: string }[] }>(
+          ["threads", "thread-1", "inputs", "fixture"],
+        );
+        if (omitted) expect(state?.items).toHaveLength(0);
+        else {
+          expect(state?.items).toHaveLength(index + 1);
+          expect(state?.items[index]?.status).toBe(receiptStatus());
+        }
+      }
+      if (earlier)
+        expect(earlier.additional_kwargs.run_input_id).not.toBe(
+          applied.additional_kwargs.run_input_id,
+        );
       release();
       await flushFrames();
+      if (late) {
+        expect(historyPending).toBe(true);
+        updated = true;
+        await act(async () => {
+          if (mode === "post late poll") {
+            await rs.advanceTimersByTimeAsync(5100);
+            return;
+          }
+          await queryClient.invalidateQueries({
+            queryKey: ["threads", "thread-1", "inputs"],
+          });
+        });
+        const state = queryClient.getQueryData<{ items: { status: string }[] }>(
+          ["threads", "thread-1", "inputs", "fixture"],
+        );
+        expect(state?.items[0]?.status).toBe("applied");
+        releaseHistory();
+        await flushFrames();
+      }
     }
     ended = true;
     await act(async () => {
@@ -1404,6 +1535,8 @@ test.each([
     ).messages.at(-1);
     const expected = [
       "compacted foreign",
+      "post compacted foreign",
+      "post double stale",
       "steer no answer",
       "only prompt",
       "tool only",
@@ -1411,7 +1544,9 @@ test.each([
       "live progress then pending",
     ].includes(mode)
       ? undefined
-      : mode === "queue" || mode === "post unapplied"
+      : mode === "queue" ||
+          mode === "post unapplied" ||
+          mode === "post stream foreign"
         ? "working"
         : "answer";
     expect(last?.content).toBe(expected);
@@ -1434,6 +1569,8 @@ test.each([
       expect(finish.mock.calls[1]?.[0].messages.at(-1)?.content).toBe("other");
     }
   } finally {
+    releaseHistory();
+    release();
     unmount();
     queryClient.clear();
   }
