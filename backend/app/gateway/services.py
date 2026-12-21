@@ -124,7 +124,7 @@ from deerflow.trace_context import DEERFLOW_TRACE_METADATA_KEY, ensure_trace_con
 from deerflow.utils.assembly_io import run_assembly
 from deerflow.utils.file_io import await_drained
 from deerflow.utils.goal_objective import normalize_goal_objective
-from deerflow.utils.messages import IMPORTED_HISTORY_CHANNEL, IMPORTED_HISTORY_KEY, ORIGINAL_USER_CONTENT_KEY, UNTRUSTED_INPUT_KEY, is_synthetic_hint_metadata, message_to_text
+from deerflow.utils.messages import IMPORTED_HISTORY_CHANNEL, IMPORTED_HISTORY_KEY, INJECTED_USER_MESSAGE_ID_SUFFIX, ORIGINAL_USER_CONTENT_KEY, UNTRUSTED_INPUT_KEY, is_synthetic_hint_metadata, message_to_text
 from deerflow.utils.thread_id import validate_thread_id
 
 if TYPE_CHECKING:
@@ -694,6 +694,23 @@ def _normalize_input_messages(
     return converted
 
 
+def _reject_reserved_human_message_ids(messages: list[BaseMessage], *, location: str) -> None:
+    """Refuse caller human-message ids that end with the reminder ID-swap suffix.
+
+    ``DynamicContextMiddleware`` moves the first user message from ``X`` to
+    ``X__user``. A caller that also sends ``X__user`` collides with that copy:
+    ``add_messages`` replaces the caller's message with the swapped one, so the
+    turn silently loses an input. The suffix is server-owned, like the other
+    reminder markers, so the run input boundary refuses it.
+    """
+    for index, message in enumerate(messages):
+        if isinstance(message, HumanMessage) and isinstance(message.id, str) and message.id.endswith(INJECTED_USER_MESSAGE_ID_SUFFIX):
+            raise HTTPException(
+                status_code=400,
+                detail=f"Message id ending with {INJECTED_USER_MESSAGE_ID_SUFFIX!r} is reserved at {location}[{index}]",
+            )
+
+
 #: State channels only the server writes. ``goal_outcome`` is the "goal met"
 #: record that clearing a satisfied goal writes; a caller copy would forge one.
 #: ``durable_context_snapshot`` is the durable-context anchor; a caller copy
@@ -1043,6 +1060,8 @@ def normalize_input(raw_input: dict[str, Any] | None, *, trusted_internal: bool 
     messages = raw_input.get("messages")
     if messages is not None:
         converted = _normalize_input_messages(messages, location="input.messages", trusted_internal=trusted_internal)
+        if not trusted_internal:
+            _reject_reserved_human_message_ids(converted, location="input.messages")
         result = {**raw_input, "messages": converted}
     if not trusted_internal:
         if "delegations" in result:
