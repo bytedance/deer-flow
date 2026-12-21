@@ -1,12 +1,11 @@
 """Unit tests for ViewImageMiddleware.
 
-Tests cover the middleware's ability to inject image details (including base64
-payloads) into the model request, triggered only when the previous assistant
-turn contained `view_image` tool calls that have all been completed with
-corresponding ToolMessages.
+Image details (including base64 payloads) are injected only when the last
+AIMessage of the current user turn contains `view_image` tool calls and all
+tool calls in that message have corresponding ToolMessages.
 
 Covered behavior:
-- `_get_last_assistant_message` returns the most recent AIMessage (or None).
+- `_get_last_assistant_message` returns the last AIMessage of the current user turn (or None).
 - `_has_view_image_tool` only matches assistant messages with `view_image` tool calls.
 - `_all_tools_completed` verifies every tool call id has a matching ToolMessage.
 - `_create_image_details_message` produces correctly structured content blocks,

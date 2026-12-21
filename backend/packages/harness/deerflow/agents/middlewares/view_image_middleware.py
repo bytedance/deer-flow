@@ -36,7 +36,7 @@ class ViewImageMiddleware(AgentMiddleware[ViewImageMiddlewareState]):
 
     This middleware:
     1. Wraps each LLM call
-    2. Checks if the last assistant message contains view_image tool calls
+    2. Checks whether the last AIMessage of the current user turn contains view_image tool calls
     3. Verifies all tool calls in that message have been completed (have corresponding ToolMessages)
     4. If conditions are met, appends a human message with recent viewed image details (including base64 data)
     5. Hands the augmented request to the model so it can see and analyze the images
