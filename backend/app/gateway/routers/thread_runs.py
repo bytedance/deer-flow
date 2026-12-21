@@ -13,12 +13,12 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import inspect
 import logging
 import re
-import unicodedata
 import uuid
 from collections import Counter
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from copy import deepcopy
 from datetime import UTC, datetime
 from typing import Annotated, Any, Literal
@@ -65,6 +65,7 @@ from app.gateway.conversation_reader import (
 )
 from app.gateway.deps import get_current_user, get_feedback_repo, get_run_event_store, get_run_manager, get_run_store, get_stream_bridge
 from app.gateway.internal_auth import INTERNAL_SYSTEM_ROLE, get_trusted_internal_owner_user_id
+from app.gateway.mention_edits import ends_mention_label, iter_mention_starts
 from app.gateway.pagination import trim_run_message_page
 from app.gateway.run_inputs import RunInputRequest, change_run_input, list_thread_inputs, submit_http_run_input
 from app.gateway.run_models import RunCreateRequest
@@ -80,11 +81,13 @@ from app.gateway.services import (
 from app.gateway.sse_headers import sse_response_headers
 from app.gateway.tool_approvals import ApprovalResponseBody, answer_approval, list_approvals, revoke_approval_grants
 from app.gateway.utils import sanitize_log_param
+from app.gateway.worker_reference_edits import AmbiguousWorkerMentions, EditWorkerReference, resolve_edit_worker_references, worker_mention_spans
 from deerflow.agents.human_input import extract_unanswered_human_input_request, read_human_input_response
 from deerflow.agents.middlewares.dynamic_context_middleware import strip_injected_user_message_id_suffix
 from deerflow.authz.sandbox_authz import safe_app_config_async
 from deerflow.config.paths import get_paths, make_safe_user_id
 from deerflow.constants import DELIVERY_PRESENTATION_TOOL_NAMES
+from deerflow.coordination_references import MAX_WORKER_REFERENCES
 from deerflow.knowledge_scope import KNOWLEDGE_SCOPE_KEY
 from deerflow.runtime import CancelOutcome, ConflictError, RunManager, RunRecord, RunStatus, ThreadOperationKind
 from deerflow.runtime.goal import is_active_goal
@@ -258,8 +261,8 @@ def compute_run_durations(runs) -> dict[str, int]:
             try:
                 created = datetime.fromisoformat(r.created_at.replace("Z", "+00:00"))
                 updated = datetime.fromisoformat(r.updated_at.replace("Z", "+00:00"))
-                # Note: updated_at - created_at represents the row's total lifetime,
-                # which can slightly overshoot the actual AI turn end if the row is mutated later.
+                # Duration includes admission time. The store preserves the last
+                # lifecycle timestamp across evidence and queued input updates.
                 durations[r.run_id] = int((updated - created).total_seconds())
             except Exception:
                 logger.warning("Failed to parse timestamps for run %s", r.run_id, exc_info=True)
@@ -347,6 +350,7 @@ class RegeneratePrepareResponse(BaseModel):
 class EditRegeneratePrepareRequest(BaseModel):
     human_message_id: str = Field(..., min_length=1, description="Source human message id to edit and rerun")
     replacement_text: str = Field(..., min_length=1, description="Replacement user-visible text")
+    worker_references: list[EditWorkerReference] | None = Field(default=None, max_length=MAX_WORKER_REFERENCES)
 
 
 class EditRegeneratePrepareResponse(RegeneratePrepareResponse):
@@ -406,10 +410,36 @@ class ThreadTokenUsageCallerBreakdown(BaseModel):
     middleware: int = 0
 
 
+class ThreadContextUsageBreakdown(BaseModel):
+    """Approximate composition of the last model request, by source.
+
+    Counts only: percentages are relative to ``context_window`` when the model
+    declares one, and the frontend derives the per-category share when it does
+    not. ``percentage``/``remaining_tokens`` are null in that case.
+    """
+
+    total_tokens: int = 0
+    percentage: float | None = None
+    remaining_tokens: int | None = None
+    system_prompt_tokens: int = 0
+    builtin_tools_tokens: int = 0
+    mcp_tools_tokens: int = 0
+    skill_body_tokens: int = 0
+    memory_tokens: int = 0
+    task_state_tokens: int = 0
+    other_injection_tokens: int = 0
+    conversation_tokens: int = 0
+    tool_result_tokens: int = 0
+    model_name: str | None = None
+    context_window: int | None = None
+    captured_at: str | None = None
+
+
 class ThreadContextUsage(BaseModel):
     token_count: int = 0
     max_context_tokens: int | None = None
     percentage: float | None = None
+    breakdown: ThreadContextUsageBreakdown | None = None
 
 
 class ThreadTokenUsageResponse(BaseModel):
@@ -693,53 +723,46 @@ def _clean_human_message_for_regenerate(message: Any) -> dict[str, Any]:
     return clean_message
 
 
-# The composer's mention picker opens on an "@" at the start of the text or after
-# one of these characters (mentions/query.ts), so an "@" inside an email
-# address or URL is not a mention. A selected mention may later be wrapped in
-# Markdown emphasis, strikethrough or code, so those markers may sit between
-# the boundary and the "@".
-_MENTION_AT = re.compile(r"(?:^|(?<=[\s（(，,。:：]))([*_~`]*)@")
+def _mention_selections(source_kwargs: dict[str, Any]) -> list[tuple[str, str, Any]]:
+    skills = source_kwargs.get("skill_references")
+    mentions = source_kwargs.get("extension_mentions")
+    selections = [("skill_references", name, name) for name in (skills if isinstance(skills, list) else []) if isinstance(name, str) and name]
+    selections += [("extension_mentions", item["label"], item) for item in (mentions if isinstance(mentions, list) else []) if isinstance(item, Mapping) and isinstance(item.get("label"), str) and item["label"]]
+    return selections
 
 
-def _continues_label(char: str) -> bool:
-    # The composer's right boundary: a letter, mark, number, "_" or "-".
-    return char in "_-" or unicodedata.category(char)[0] in "LMN"
-
-
-def _ends_label(text: str, end: int, opening: str) -> bool:
-    """Whether a label that stops at end is the whole mention.
-
-    The markers that close an opening run, as in "_@name_", also end it, but
-    "_@name_extra" is still a longer name.
-    """
-    if end == len(text) or not _continues_label(text[end]):
-        return True
-    closing = opening[::-1]
-    after = end + len(closing)
-    return bool(closing) and text.startswith(closing, end) and (after == len(text) or not _continues_label(text[after]))
-
-
-def _mentioned_labels(text: str, labels: list[str]) -> Counter[str]:
+def _mentioned_labels(text: str, labels: list[str], *, excluded_spans: Sequence[tuple[int, int]] = ()) -> Counter[str]:
     """Count the "@label" spans in text, matching the longest label first.
 
     Like restoreReferenceLabels in the composer, each span counts once, so
-    "@Alice Chen" is not also a mention of "Alice".
+    "@Alice Chen" is not also a mention of "Alice". Spans already claimed by
+    background worker references are excluded so a surviving worker mention
+    cannot keep a removed skill or extension with the same or shorter label.
     """
     found: Counter[str] = Counter()
     position = 0
-    for match in _MENTION_AT.finditer(text):
-        if match.start() < position:
+    for at, opening in iter_mention_starts(text):
+        if at - len(opening) < position:
             continue
         for label in labels:
-            end = match.end() + len(label)
-            if text.startswith(label, match.end()) and _ends_label(text, end, match.group(1)):
+            end = at + 1 + len(label)
+            if text.startswith(label, at + 1) and ends_mention_label(text, end, opening):
+                if any(at < span_end and end > span_start for span_start, span_end in excluded_spans):
+                    break
                 found[label] += 1
                 position = end
                 break
     return found
 
 
-def _edited_mention_metadata(source_kwargs: dict[str, Any], source_text: str, replacement_text: str) -> dict[str, Any]:
+def _edited_mention_metadata(
+    selections: list[tuple[str, str, Any]],
+    source_text: str,
+    replacement_text: str,
+    *,
+    source_worker_references: Any,
+    kept_worker_references: list[dict],
+) -> dict[str, Any]:
     """Keep the @ selections whose "@label" text survived the edit.
 
     The composer sends each @ selection as metadata and replaces its token
@@ -751,16 +774,14 @@ def _edited_mention_metadata(source_kwargs: dict[str, Any], source_text: str, re
     while the edited text still has every "@label" the source text had;
     otherwise all of them are dropped rather than guessing which one stays.
     """
-    skills = source_kwargs.get("skill_references")
-    mentions = source_kwargs.get("extension_mentions")
-    selections = [("skill_references", name, name) for name in (skills if isinstance(skills, list) else []) if isinstance(name, str) and name]
-    selections += [("extension_mentions", item["label"], item) for item in (mentions if isinstance(mentions, list) else []) if isinstance(item, Mapping) and isinstance(item.get("label"), str) and item["label"]]
     if not selections:
         return {}
     shared = Counter(label for _, label, _ in selections)
     labels = sorted(shared, key=len, reverse=True)
-    before = _mentioned_labels(source_text, labels)
-    after = _mentioned_labels(replacement_text, labels)
+    source_worker_spans, source_counts = worker_mention_spans(source_text, source_worker_references, shared)
+    kept_worker_spans, _ = worker_mention_spans(replacement_text, kept_worker_references, shared, source_counts=source_counts)
+    before = _mentioned_labels(source_text, labels, excluded_spans=source_worker_spans)
+    after = _mentioned_labels(replacement_text, labels, excluded_spans=kept_worker_spans)
     kept: dict[str, Any] = {}
     for key, label, value in selections:
         if after[label] and (shared[label] == 1 or after[label] >= max(before[label], shared[label])):
@@ -773,16 +794,28 @@ def _clean_human_message_for_edit(
     *,
     replacement_id: str,
     content: list,
+    replacement_text: str,
     edited_text: str,
-    preserve_unchanged_context: bool,
+    preserve_unchanged_context: bool = False,
+    worker_references: list[EditWorkerReference] | None = None,
 ) -> dict[str, Any]:
     source_kwargs = _message_additional_kwargs(message)
     context_keys = ("files", "referenced_message_contexts")
     if preserve_unchanged_context:
         context_keys += ("skill_references", "extension_mentions", KNOWLEDGE_SCOPE_KEY)
     additional_kwargs = {key: deepcopy(source_kwargs[key]) for key in context_keys if key in source_kwargs}
+
+    _, original_text = _replay_source(message)
+    selections = _mention_selections(source_kwargs)
+    original_workers = source_kwargs.get("worker_references")
+    try:
+        kept = resolve_edit_worker_references(original_workers, original_text, replacement_text, worker_references, replay_text=edited_text, other_labels={label for _, label, _ in selections})
+    except AmbiguousWorkerMentions as exc:
+        raise HTTPException(status_code=409, detail="Edited worker mentions are ambiguous; reselect the referenced workers before rerunning.") from exc
     if not preserve_unchanged_context:
-        additional_kwargs.update(_edited_mention_metadata(source_kwargs, _message_text(message), edited_text))
+        additional_kwargs.update(_edited_mention_metadata(selections, original_text, edited_text, source_worker_references=original_workers, kept_worker_references=kept))
+    if kept:
+        additional_kwargs["worker_references"] = kept
 
     clean_message: dict[str, Any] = {
         "type": "human",
@@ -1196,6 +1229,8 @@ async def _prepare_edit_regenerate_payload(
     human_message_id: str,
     replacement_text: str,
     request: Request,
+    *,
+    worker_references: list[EditWorkerReference] | None = None,
 ) -> EditRegeneratePrepareResponse:
     normalized_text = replacement_text.strip()
     if not normalized_text:
@@ -1241,6 +1276,20 @@ async def _prepare_edit_regenerate_payload(
         checkpoint_message_ids = [message_id for message in messages[latest_human_index:] if (message_id := _message_id(message))]
         source_message_ids = list(dict.fromkeys([*checkpoint_message_ids, source_ai_id]))
 
+    replacement_human_message_id = str(uuid.uuid4())
+    source_content, original_text = _replay_source(source_human)
+    is_unchanged_text = original_text.strip() == normalized_text
+    replay_text = original_text if is_unchanged_text and isinstance(source_content, list) else normalized_text
+    replacement = _clean_human_message_for_edit(
+        source_human,
+        replacement_id=replacement_human_message_id,
+        content=_replay_content(source_content, replay_text),
+        replacement_text=replacement_text,
+        edited_text=replay_text,
+        preserve_unchanged_context=is_unchanged_text,
+        worker_references=worker_references,
+    )
+
     base_checkpoint_tuple = await _find_base_checkpoint_before_human(
         thread_id,
         human_message_id,
@@ -1251,7 +1300,6 @@ async def _prepare_edit_regenerate_payload(
         target_run_id = await _find_target_run_id(thread_id, source_ai_id, source_ai, source_human, request)
     source_record = await _require_terminal_source_run(thread_id, target_run_id, request)
     checkpoint = _checkpoint_response(base_checkpoint_tuple)
-    replacement_human_message_id = str(uuid.uuid4())
     source_metadata = getattr(source_record, "metadata", None) or {}
     existing_group_id = source_metadata.get("edit_version_group_id") if isinstance(source_metadata, dict) else None
     # Reserved for future edit-chain grouping across repeated edits of the same
@@ -1266,20 +1314,7 @@ async def _prepare_edit_regenerate_payload(
         "edit_message_id": replacement_human_message_id,
         "edit_version_group_id": edit_version_group_id,
     }
-    source_content, original_text = _replay_source(source_human)
-    is_unchanged_text = original_text.strip() == normalized_text
-    replay_text = original_text if is_unchanged_text and isinstance(source_content, list) else normalized_text
-    edit_input: dict[str, Any] = {
-        "messages": [
-            _clean_human_message_for_edit(
-                source_human,
-                replacement_id=replacement_human_message_id,
-                content=_replay_content(source_content, replay_text),
-                edited_text=replay_text,
-                preserve_unchanged_context=is_unchanged_text,
-            )
-        ]
-    }
+    edit_input: dict[str, Any] = {"messages": [replacement]}
     base_values = base_checkpoint_tuple.values if isinstance(getattr(base_checkpoint_tuple, "values", None), dict) else {}
     latest_values = latest_checkpoint.values if isinstance(latest_checkpoint.values, dict) else {}
     latest_title = latest_values.get("title")
@@ -1322,7 +1357,7 @@ async def prepare_edit_regenerate_run(
     request: Request,
 ) -> EditRegeneratePrepareResponse:
     """Prepare input and checkpoint for editing then rerunning the latest user turn."""
-    return await _prepare_edit_regenerate_payload(thread_id, body.human_message_id, body.replacement_text, request)
+    return await _prepare_edit_regenerate_payload(thread_id, body.human_message_id, body.replacement_text, request, worker_references=body.worker_references)
 
 
 @router.post("/{thread_id}/runs", response_model=RunResponse)
@@ -2190,11 +2225,12 @@ async def list_run_events(
     task_id: str | None = Query(default=None),
     limit: int = Query(default=500, ge=1, le=2000),
     after_seq: int | None = Query(default=None, ge=1),
+    dispatch_message_id: Annotated[str | None, Query(min_length=1, description="Assistant message that issued the subagent call.")] = None,
 ) -> list[dict]:
     """Return the full event stream for a run (debug/audit).
 
-    ``task_id`` + ``after_seq`` let the subtask card page through one subagent
-    task's persisted steps without the run-wide ``limit`` truncating the tail (#3779).
+    ``task_id`` and ``dispatch_message_id`` identify one subagent call's
+    persisted steps. Use ``after_seq`` to page through the matches.
     """
     await _require_run_visible_to_scope(run_id, thread_id, request)
     user_id = await _run_scope_user_id(request, thread_id)
@@ -2214,6 +2250,17 @@ async def list_run_events(
         types = types or None
     else:
         types = None
+    dispatch_filter = {}
+    if dispatch_message_id is not None:
+        # An explicit keyword declares that the store filters before paging.
+        try:
+            parameters = inspect.signature(event_store.list_events).parameters
+        except (TypeError, ValueError):
+            parameters = {}
+        parameter = parameters.get("dispatch_message_id")
+        if parameter is None or parameter.kind not in (inspect.Parameter.KEYWORD_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD):
+            raise HTTPException(status_code=501, detail="Dispatch filtering requires a compatible run event store.")
+        dispatch_filter["dispatch_message_id"] = dispatch_message_id
     events = await event_store.list_events(
         thread_id,
         run_id,
@@ -2222,6 +2269,7 @@ async def list_run_events(
         limit=limit,
         after_seq=after_seq,
         user_id=user_id,
+        **dispatch_filter,
     )
     return [
         {

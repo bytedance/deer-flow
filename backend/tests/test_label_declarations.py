@@ -100,6 +100,14 @@ def test_javascript_comments_are_not_labels(files, comment):
     assert checker.main() == 0
 
 
+def test_regex_tokens_require_complete_character_classes():
+    literal = r"/[a-z][/][\]]\[/gi"
+    token = checker.JS_TOKEN.match(literal + ".test(path)")
+    assert token is not None and token.lastgroup == "regex"
+    assert token.group() == literal
+    assert checker.JS_TOKEN.fullmatch("/[abc/") is None
+
+
 def test_yaml_comments_are_not_labels(files):
     _, triage = files
     triage.write_text("# someday maybe add 'needs-changes' here\n" + workflow("addLabels({labels: ['label-0']});"), encoding="utf-8")

@@ -12,7 +12,9 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 import pytest
-from langchain_core.messages import ToolMessage
+from langchain.agents import create_agent
+from langchain_core.language_models.fake_chat_models import GenericFakeChatModel
+from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 from langgraph.types import Command
 
 from deerflow.config.subagent_runtime_config import SubagentRuntimeConfig
@@ -1316,6 +1318,55 @@ def test_task_tool_emits_running_and_completed_events(monkeypatch):
     assert events[0]["description"] == "collect diagnostics"
     assert events[0]["model_name"] == "ark-model"
     assert events[-1]["result"] == "all done"
+    assert all("dispatch_message_id" not in event for event in events)
+
+
+@pytest.mark.anyio
+async def test_task_events_keep_the_dispatch_message_when_a_run_reuses_call_id(monkeypatch):
+    class ScriptedModel(GenericFakeChatModel):
+        def bind_tools(self, tools, **kwargs):
+            return self
+
+    class Executor:
+        def __init__(self, **kwargs):
+            pass
+
+        def execute_async(self, prompt, task_id):
+            assert task_id == "call_0"
+            return prompt
+
+    monkeypatch.setattr(task_tool_module, "SubagentStatus", FakeSubagentStatus)
+    monkeypatch.setattr(task_tool_module, "SubagentExecutor", Executor)
+    monkeypatch.setattr(task_tool_module, "get_subagent_config", lambda *args, **kwargs: _make_subagent_config())
+    monkeypatch.setattr(
+        task_tool_module,
+        "get_background_task_result",
+        lambda prompt: _make_result(FakeSubagentStatus.COMPLETED, ai_messages=[{"type": "ai", "content": prompt}], result="done"),
+    )
+    monkeypatch.setattr(task_tool_module, "cleanup_background_task", lambda _: None)
+    monkeypatch.setattr("deerflow.tools.get_available_tools", lambda **kwargs: [])
+    dispatches = [
+        AIMessage(
+            content="",
+            id=f"dispatch-{job}",
+            tool_calls=[{"name": "task", "id": "call_0", "args": {"prompt": job, "subagent_type": "general-purpose"}}],
+        )
+        for job in ("first", "second")
+    ]
+    graph = create_agent(model=ScriptedModel(messages=iter([*dispatches, AIMessage(content="done")])), tools=[task_tool_module.task_tool])
+    events = [
+        event
+        async for event in graph.astream(
+            {"messages": [HumanMessage("run both jobs")]},
+            config={"metadata": {"model_name": "test-model"}},
+            context={"thread_id": "thread-1", "run_id": "run-1"},
+            stream_mode="custom",
+        )
+        if event["type"].startswith("task_")
+    ]
+    lifecycle = ["task_started", "task_running", "task_completed"]
+    assert [(event["type"], event["task_id"], event.get("dispatch_message_id")) for event in events] == [(event_type, "call_0", dispatch.id) for dispatch in dispatches for event_type in lifecycle]
+    assert [event["message"]["content"] for event in events if event["type"] == "task_running"] == ["first", "second"]
 
 
 def test_task_tool_emits_cumulative_usage_on_running_event(monkeypatch):
@@ -3809,13 +3860,13 @@ def test_terminal_events_include_usage(monkeypatch, status, expected_type):
     }
 
 
-def test_terminal_event_usage_none_when_no_records(monkeypatch):
-    """Terminal event has usage=None when token_usage_records is empty."""
+@pytest.mark.parametrize("records", [[], [{"count_call": 1, "usage_missing": 1, "total_tokens": 0}]])
+def test_terminal_event_omits_usage_without_measured_tokens(monkeypatch, records):
     config = _make_subagent_config()
     runtime = _make_runtime()
     events = []
 
-    result = _make_result(FakeSubagentStatus.COMPLETED, result="done", token_usage_records=[])
+    result = _make_result(FakeSubagentStatus.COMPLETED, result="done", token_usage_records=records)
 
     monkeypatch.setattr(task_tool_module, "SubagentStatus", FakeSubagentStatus)
     monkeypatch.setattr(task_tool_module, "get_subagent_config", lambda _name, **_kwargs: config)
@@ -3826,7 +3877,7 @@ def test_terminal_event_usage_none_when_no_records(monkeypatch):
     monkeypatch.setattr(task_tool_module, "cleanup_background_task", lambda _: None)
     monkeypatch.setattr("deerflow.tools.get_available_tools", MagicMock(return_value=[]))
 
-    _run_task_tool(
+    command = _run_task_tool(
         runtime=runtime,
         description="test",
         prompt="do work",
@@ -3837,6 +3888,7 @@ def test_terminal_event_usage_none_when_no_records(monkeypatch):
     completed = [e for e in events if e["type"] == "task_completed"]
     assert len(completed) == 1
     assert completed[0]["usage"] is None
+    assert SUBAGENT_TOKEN_USAGE_KEY not in _task_tool_message(command).additional_kwargs
 
 
 @pytest.mark.asyncio

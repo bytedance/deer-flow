@@ -24,7 +24,6 @@ from deerflow.config.paths import Paths
 from deerflow.persistence.engine import close_engine, get_session_factory, init_engine
 from deerflow.persistence.projects import ProjectRepository
 from deerflow.persistence.thread_meta import (
-    PROJECT_FILTER_UNSET,
     THREAD_PINNED_METADATA_KEY,
     THREAD_PROJECT_METADATA_KEY,
     InvalidMetadataFilterError,
@@ -70,8 +69,8 @@ class _PermissiveThreadMetaStore(MemoryThreadMetaStore):
     async def create(self, thread_id, *, assistant_id=None, user_id=None, display_name=None, metadata=None, project_id=None):  # type: ignore[override]
         return await super().create(thread_id, assistant_id=assistant_id, user_id=None, display_name=display_name, metadata=metadata, project_id=project_id)
 
-    async def search(self, *, metadata=None, status=None, limit=100, offset=0, user_id=None, archived=None, project_id=PROJECT_FILTER_UNSET):  # type: ignore[override]
-        return await super().search(metadata=metadata, status=status, limit=limit, offset=offset, user_id=None, archived=archived, project_id=project_id)
+    async def search(self, **kwargs):
+        return await super().search(**{**kwargs, "user_id": None})
 
 
 class _ThreadTestRunManager(RunManager):
@@ -3149,15 +3148,16 @@ def test_get_thread_history_fetches_exact_run_older_than_default_run_page() -> N
         created_at="2026-06-01T00:00:00+00:00",
         updated_at="2026-06-01T00:00:09+00:00",
     )
-    get_calls: list[str] = []
+    get_calls: list[set[str]] = []
 
     async def list_by_thread(_: str, *, user_id=None, limit: int = 100) -> list[SimpleNamespace]:
         assert limit == 100
         return [boundary_run]
 
-    async def get(run_id: str, *, user_id=None) -> SimpleNamespace | None:
-        get_calls.append(run_id)
-        return exact_run if run_id == exact_run.run_id else None
+    async def get_many_by_thread(thread: str, run_ids: set[str], *, user_id=None) -> dict[str, SimpleNamespace]:
+        assert thread == thread_id
+        get_calls.append(run_ids)
+        return {exact_run.run_id: exact_run}
 
     async def find_latest_ai_message_run_ids(_: str, message_ids: set[str], *, user_id=None) -> dict[str, str]:
         assert message_ids == {"ai-1"}
@@ -3165,7 +3165,7 @@ def test_get_thread_history_fetches_exact_run_older_than_default_run_page() -> N
 
     app.state.run_manager = SimpleNamespace(
         list_by_thread=list_by_thread,
-        get=get,
+        get_many_by_thread=get_many_by_thread,
         reserve_thread_operation=app.state.run_manager.reserve_thread_operation,
     )
     app.state.run_event_store = SimpleNamespace(find_latest_ai_message_run_ids=find_latest_ai_message_run_ids)
@@ -3177,7 +3177,7 @@ def test_get_thread_history_fetches_exact_run_older_than_default_run_page() -> N
     history_messages = response.json()[0]["values"]["messages"]
     assert history_messages[1]["run_id"] == exact_run.run_id
     assert history_messages[1]["additional_kwargs"]["turn_duration"] == 9
-    assert get_calls == [exact_run.run_id, exact_run.run_id]
+    assert get_calls == [{exact_run.run_id}, {exact_run.run_id}]
 
 
 def test_get_thread_history_injects_turn_duration_once_per_run() -> None:
