@@ -170,8 +170,10 @@ node, so one turn costs the model and tools nodes plus one node per
 Lead Agent runs use `lead_agent.max_turns` (default `50`; one turn is one model
 call plus the tools it runs). The runtime converts it into super-steps from the
 middleware chain the run actually assembled, so built-in, config-declared and
-extension middlewares are counted. Set `lead_agent.max_turns: null` to disable
-the turn budget.
+extension middlewares are counted. It also enforces the turn budget at the model
+boundary: a looping model stops before starting a model call beyond
+`max_turns`, while a final response still runs its exit hooks. Set
+`lead_agent.max_turns: null` to disable the turn budget.
 
 Precedence:
 
