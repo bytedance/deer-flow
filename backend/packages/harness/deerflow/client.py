@@ -69,6 +69,7 @@ from deerflow.runtime.checkpoint_mode import (
 )
 from deerflow.runtime.goal import DEFAULT_MAX_GOAL_CONTINUATIONS, build_goal_state, goal_thread_lock, read_thread_goal, write_thread_goal
 from deerflow.runtime.user_context import DEFAULT_USER_ID, bind_embedded_user, get_authenticated_user_id, get_current_user, get_effective_user_id, resolve_context_owner
+from deerflow.sandbox.security import is_host_bash_allowed
 from deerflow.skills.describe import build_skill_search_setup
 from deerflow.skills.storage import get_or_new_user_skill_storage
 from deerflow.subagents.capacity import configure_subagent_execution_capacity
@@ -409,6 +410,7 @@ class DeerFlowClient:
             owner,
             mcp_catalog_revision,
             authorization_identity,
+            is_host_bash_allowed(self._app_config),
         )
 
         # Snapshot the key and graph together; another turn may replace the

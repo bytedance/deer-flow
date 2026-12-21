@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING
 
 from deerflow.config import get_app_config
 from deerflow.reflection import resolve_class
+from deerflow.sandbox.catalog import resolve_sandbox_factory_path
 from deerflow.sandbox.exceptions import SandboxRuntimeError
 from deerflow.sandbox.lease import run_sync_lifecycle_operation
 from deerflow.sandbox.recovery import SandboxFailureEvidence, SandboxInstanceRef
@@ -24,6 +25,9 @@ class SandboxProvider(ABC):
     uses_thread_data_mounts: bool = False
     supports_instance_recovery: bool = False
     needs_upload_permission_adjustment: bool = True
+    # Optional isolation declaration for unregistered external providers during
+    # transition. Registered providers use their catalog descriptor instead.
+    supports_isolated_bash: bool | None = None
     # Capability for enforcing a lead Agent's physical skill view across the
     # provider's current Agent-accessible tool surface. Host-backed providers
     # must return False whenever shell access can bypass managed path mappings.
@@ -283,7 +287,9 @@ class SandboxProvider(ABC):
 
 
 _default_sandbox_provider: SandboxProvider | None = None
-# Guards every read and write of `_default_sandbox_provider`. The singleton is
+_default_sandbox_factory_path: str | None = None
+# Guards every read and write of `(_default_sandbox_provider, _default_sandbox_factory_path)`
+# as a single atomic pair. The singleton is
 # reachable from more than one OS thread (e.g. the main event loop and the Feishu
 # channel thread, which runs its own loop), so a bare check-then-create can double
 # initialize the provider, and an unsynchronized reset/shutdown racing a get can
@@ -337,6 +343,12 @@ def get_initialized_sandbox_provider() -> SandboxProvider | None:
         return _default_sandbox_provider
 
 
+def get_initialized_sandbox_provider_with_factory() -> tuple[SandboxProvider | None, str | None]:
+    """Return the initialized provider together with the factory path that constructed it."""
+    with _provider_lock:
+        return _default_sandbox_provider, _default_sandbox_factory_path
+
+
 def get_sandbox_provider(**kwargs) -> SandboxProvider:
     """Get the sandbox provider singleton.
 
@@ -346,7 +358,7 @@ def get_sandbox_provider(**kwargs) -> SandboxProvider:
     Returns:
         A sandbox provider instance.
     """
-    global _default_sandbox_provider
+    global _default_sandbox_provider, _default_sandbox_factory_path
     # Fast path: a single locked read so a concurrent reset/shutdown can't null
     # the global between the check and the return.
     with _provider_lock:
@@ -357,12 +369,14 @@ def get_sandbox_provider(**kwargs) -> SandboxProvider:
     # provider constructor are plugin code and must not run under a non-reentrant
     # lock. The construction may race another caller; we reconcile under the lock.
     config = get_app_config()
-    cls = resolve_class(config.sandbox.use, SandboxProvider)
+    factory_path = resolve_sandbox_factory_path(config.sandbox.use)
+    cls = resolve_class(factory_path, SandboxProvider)
     provider = cls(**kwargs)
 
     with _provider_lock:
         if _default_sandbox_provider is None:
             _default_sandbox_provider = provider
+            _default_sandbox_factory_path = factory_path
             return provider
         # We lost the install race: another thread got there first. `winner` is
         # read under the same lock, so it is always a live instance, never None.
@@ -393,12 +407,13 @@ def reset_sandbox_provider() -> None:
     Do not reuse the detached provider after reset.
     Use `shutdown_sandbox_provider()` for proper cleanup.
     """
-    global _default_sandbox_provider
+    global _default_sandbox_provider, _default_sandbox_factory_path
     # Detach the reference under the lock, then run the provider's `reset()`
     # callback outside it (see the `_provider_lock` note).
     with _provider_lock:
         provider = _default_sandbox_provider
         _default_sandbox_provider = None
+        _default_sandbox_factory_path = None
     if provider is not None:
         from deerflow.sandbox.lease import discard_sandbox_lease_manager
 
@@ -413,12 +428,14 @@ def shutdown_sandbox_provider() -> None:
     Provider callbacks run outside the registry lock; discard execution leases
     only after successful shutdown.
     """
-    global _default_sandbox_provider
+    global _default_sandbox_provider, _default_sandbox_factory_path
     # Detach the reference under the lock, then run the (potentially slow)
     # `shutdown()` callback outside it (see the `_provider_lock` note).
     with _provider_lock:
         provider = _default_sandbox_provider
+        factory_path = _default_sandbox_factory_path
         _default_sandbox_provider = None
+        _default_sandbox_factory_path = None
     if provider is not None and hasattr(provider, "shutdown"):
         from deerflow.sandbox.lease import discard_sandbox_lease_manager
 
@@ -430,12 +447,13 @@ def shutdown_sandbox_provider() -> None:
             with _provider_lock:
                 if _default_sandbox_provider is None:
                     _default_sandbox_provider = provider
+                    _default_sandbox_factory_path = factory_path
             raise
         else:
             discard_sandbox_lease_manager(provider)
 
 
-def set_sandbox_provider(provider: SandboxProvider) -> None:
+def set_sandbox_provider(provider: SandboxProvider, *, factory_path: str | None = None) -> None:
     """Set a custom sandbox provider instance.
 
     This allows injecting a custom or mock provider for testing purposes.
@@ -445,11 +463,13 @@ def set_sandbox_provider(provider: SandboxProvider) -> None:
 
     Args:
         provider: The SandboxProvider instance to use.
+        factory_path: Optional ``pkg.mod:Class`` path associated with ``provider``.
     """
-    global _default_sandbox_provider
+    global _default_sandbox_provider, _default_sandbox_factory_path
     with _provider_lock:
         previous = _default_sandbox_provider
         _default_sandbox_provider = provider
+        _default_sandbox_factory_path = factory_path
     if previous is not None and previous is not provider:
         from deerflow.sandbox.lease import discard_sandbox_lease_manager
 
