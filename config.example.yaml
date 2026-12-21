@@ -1037,6 +1037,8 @@ tools:
   #   use: deerflow.community.serply.tools:web_search_tool
   #   max_results: 5                 # Serply accepts 1-100 per request
   #   # vertical: search             # search (default), news, or scholar
+  #   # include_domains: [example.com]     # Optional local filters for all verticals, up to 10 domains per list
+  #   # exclude_domains: [ads.example.com] # Exclusion wins for domains and subdomains. Omit or use [] to disable each list.
   #   # gl: us                       # Optional country code for the results
   #   # hl: en                       # Optional interface language
   #   # api_key: $SERPLY_API_KEY     # Optional if the env var is set

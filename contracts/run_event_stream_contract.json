@@ -274,6 +274,7 @@
         "required": ["task_id", "description"],
         "properties": {
           "task_id": {"type": "string", "minLength": 1},
+          "dispatch_message_id": {"type": "string", "minLength": 1},
           "description": {"type": ["string", "null"]}
         },
         "additionalProperties": true
@@ -281,7 +282,10 @@
       "metadata_schema": {
         "type": "object",
         "required": ["task_id"],
-        "properties": {"task_id": {"type": "string", "minLength": 1}},
+        "properties": {
+          "task_id": {"type": "string", "minLength": 1},
+          "dispatch_message_id": {"type": "string", "minLength": 1}
+        },
         "additionalProperties": true
       }
     },
@@ -294,6 +298,7 @@
         "required": ["task_id", "message_index", "kind", "text", "truncated"],
         "properties": {
           "task_id": {"type": "string", "minLength": 1},
+          "dispatch_message_id": {"type": "string", "minLength": 1},
           "message_index": {"type": "integer", "minimum": 0},
           "kind": {"enum": ["ai", "tool"]},
           "text": {"type": "string"},
@@ -330,6 +335,7 @@
         "required": ["task_id", "message_index"],
         "properties": {
           "task_id": {"type": "string", "minLength": 1},
+          "dispatch_message_id": {"type": "string", "minLength": 1},
           "message_index": {"type": "integer", "minimum": 0}
         },
         "additionalProperties": true
@@ -344,6 +350,7 @@
         "required": ["task_id", "status"],
         "properties": {
           "task_id": {"type": "string", "minLength": 1},
+          "dispatch_message_id": {"type": "string", "minLength": 1},
           "status": {"enum": ["completed", "failed", "cancelled", "timed_out"]},
           "model_name": {"type": "string"},
           "usage": {"type": "object"},
@@ -357,7 +364,10 @@
       "metadata_schema": {
         "type": "object",
         "required": ["task_id"],
-        "properties": {"task_id": {"type": "string", "minLength": 1}},
+        "properties": {
+          "task_id": {"type": "string", "minLength": 1},
+          "dispatch_message_id": {"type": "string", "minLength": 1}
+        },
         "additionalProperties": true
       }
     },
