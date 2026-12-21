@@ -564,7 +564,7 @@ Frozen dataclass: `name: str`, `handler: Callable[[Mapping[str, Any], ActionCont
 
 ### `ModelTool`
 
-Frozen dataclass: `name: str`, `description: str`, `input_schema: Mapping[str, Any]` (an inline object schema), `handler: Callable[[Mapping[str, Any], ToolContext], Awaitable[Any]]`, `group: str = "extensions"`.
+Frozen dataclass: `name: str`, `description: str`, `input_schema: Mapping[str, Any]` (an inline object schema), `handler: Callable[[Mapping[str, Any], ToolContext], Awaitable[Any]]`, `group: str = "extensions"`, keyword-only `response_format: Literal["content", "content_and_artifact"] = "content"`, and keyword-only `deferred: bool = False`.
 
 ### `ActionContext` / `ToolContext`
 
@@ -625,5 +625,6 @@ The host's contract version as a dotted string, such as `"0.2.10"`. Always equal
 | 0.2.14 | [#9178](https://github.com/bytedance/deer-flow/pull/9178) | `run_event_store` registration with `RunEventStoreFactory` |
 | 0.2.15 | [#9374](https://github.com/bytedance/deer-flow/pull/9374) | [Optional capabilities](#optional-capabilities) with `RunEventStoreRegistry` and `TestRegistry` |
 | 0.2.16 | [#9465](https://github.com/bytedance/deer-flow/pull/9465) | [`DocumentConverterRegistry`](#document-converters) with `DocumentConverter`, and `TestRegistry(document_converters=True)` |
+| 0.2.17 | [#9069](https://github.com/bytedance/deer-flow/pull/9069) | `ModelTool.deferred` for opt-in deferred tool discovery via `tool_search` |
 
 No release has removed a public name.

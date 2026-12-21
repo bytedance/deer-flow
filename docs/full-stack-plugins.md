@@ -74,7 +74,7 @@ rollback of external effects or already-running worker-thread operations.
 ### Deferred tool discovery
 
 Declare `ModelTool(..., deferred=True)` to opt into schema discovery with
-`deerflow-extension-api>=0.2.16`. With `tool_search.enabled: true`, the lead
+`deerflow-extension-api>=0.2.17`. With `tool_search.enabled: true`, the lead
 agent, subagents and embedded client list authorized deferred tools by name.
 The model calls `tool_search` to retrieve a tool's schema and enable calls to
 that tool for the current user turn. The next user turn starts with its schema
