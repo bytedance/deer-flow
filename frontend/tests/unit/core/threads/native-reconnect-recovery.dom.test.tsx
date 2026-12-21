@@ -1004,6 +1004,22 @@ test.each([
   "approval gap reduced advance peer handover indexed",
   "approval gap reduced advance peer handover legacy",
   "approval gap reduced advance handover legacy",
+  "full gap reduced advance handover web",
+  "full gap reduced advance handover web active",
+  "full gap reduced advance handover renamed",
+  "full gap reduced advance handover title late",
+  "full gap reduced advance peer handover web",
+  "full gap reduced advance peer handover web active",
+  "full gap reduced advance peer handover renamed",
+  "full gap reduced advance peer handover title late",
+  "approval gap reduced advance handover web",
+  "approval gap reduced advance handover web active",
+  "approval gap reduced advance handover renamed",
+  "approval gap reduced advance handover title late",
+  "approval gap reduced advance peer handover web",
+  "approval gap reduced advance peer handover web active",
+  "approval gap reduced advance peer handover renamed",
+  "approval gap reduced advance peer handover title late",
   "full gap reduced advance peer handoff",
   "approval gap reduced advance peer handoff",
   "full gap reduced advance peer offline",
@@ -1152,6 +1168,7 @@ test.each([
       ),
     );
   const notices: string[] = [];
+  const titles: string[] = [];
   clientMockState.useAdapter = true;
   clientMockState.useHttpHistory = true;
   clientMockState.listRuns.mockImplementation(async () =>
@@ -1188,19 +1205,23 @@ test.each([
         type: "human",
         id: "next-tab",
         content: "next task",
-        additional_kwargs: mode.endsWith("anonymous")
-          ? {}
-          : { run_id: "new-run" },
+        additional_kwargs:
+          mode.endsWith("anonymous") || mode.includes("handover web")
+            ? {}
+            : { run_id: "new-run" },
       };
-      const ended = mode.endsWith("closed");
+      const ended = mode.endsWith("closed") || mode.endsWith("handover web");
       return [
         {
           checkpoint_id: "next",
           parent_checkpoint_id: mode.includes("distant") ? "middle" : "head",
           created_at: "2026-06-01T00:00:07Z",
           values: {
+            title: mode.endsWith("renamed") ? "Another task" : "Project notes",
             messages: [
-              ...(mode.endsWith("bare") ? [] : durable),
+              ...(mode.endsWith("bare") || mode.includes("handover web")
+                ? []
+                : durable),
               nextPrompt,
               ...(ended
                 ? [
@@ -1421,6 +1442,7 @@ test.each([
     renderThread(
       (state) => {
         const last = state.messages.at(-1);
+        titles.push(state.title);
         notices.push(notificationBody(last ? textOfMessage(last) : null));
       },
       runs,
@@ -1659,6 +1681,7 @@ test.each([
         (freshState || versioned || mode.includes("complete marker"));
       snapshot = reduced
         ? {
+            ...(mode.endsWith("title late") ? {} : { title: "Project notes" }),
             messages:
               mode.endsWith("untagged") ||
               mode.endsWith("handover legacy") ||
@@ -1897,6 +1920,7 @@ test.each([
       mode === "approval foreign" ? notificationBody(null) : "final answer",
       "next answer",
     ]);
+    if (handover && advances) expect(titles[0]).toBe("Project notes");
     if (peer) {
       if (handover || ordered || recovered || mode.endsWith("peer busy"))
         expect(stateReads).toBe(1);

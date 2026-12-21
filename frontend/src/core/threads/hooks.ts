@@ -758,7 +758,7 @@ function precedesSteer(
 // The next history read can already describe a different run.
 type RecoveryProof = {
   checkpoint: string;
-  terminal?: { reply: AIMessage; time: number };
+  terminal?: { reply: AIMessage; time: number; values: AgentThreadState };
   replies: Set<string>;
   inputs: Set<string>;
 };
@@ -803,7 +803,7 @@ function recoveryProof(
     !hasToolCalls(reply) &&
     !isHiddenFromUIMessage(reply) &&
     extractContentFromMessage(reply)
-      ? { reply, time }
+      ? { reply, time, values: { ...state, messages: [reply] } }
       : undefined;
   return { checkpoint: checkpoint.id, replies, inputs, terminal };
 }
@@ -4559,23 +4559,20 @@ export function useThreadStream({
         // Only /history may carry the exact run ID of a legacy AI.
         const attributed = messages[index];
         if (attributed?.type === "ai") answer = attributed;
-        const laterPrompt = messages.findIndex(
-          (m, i) =>
-            i > index &&
-            m.type === "human" &&
-            taskRunId(m) !== runId &&
-            (!messageId || !matchesSubmission(m, messageId)) &&
-            (index >= 0 || !!taskRunId(m)),
-        );
-        if (
-          laterPrompt < 0 ||
-          messages.some(
-            (m, i) =>
-              i > index &&
-              (getMessageRunId(m) === runId || taskRunId(m) === runId),
-          )
-        )
-          return original;
+        // Web prompts need not have a run ID. Compaction can also drop
+        // the preceding reply. Compare the actual surviving identities
+        // and the checkpoint chronology before accepting a distinct turn.
+        const tail = messages.slice(index + 1);
+        if (tail.some((m) => taskRunId(m) === runId)) return original;
+        const later = checkpoint?.time != null && checkpoint.time > time;
+        const successor = tail.some((m) => {
+          if (m.type === "human") {
+            if (messageId && matchesSubmission(m, messageId)) return false;
+            return index >= 0 || !!taskRunId(m) || (later && !!m.id);
+          }
+          return later && m.type === "ai" && !!getMessageRunId(m);
+        });
+        if (!successor) return original;
       }
       if (!answer) return original;
       if (
@@ -4586,7 +4583,16 @@ export function useThreadStream({
       )
         return { values, checkpoint: undefined };
       return {
-        values: { ...EMPTY_THREAD_VALUES, messages: [answer] },
+        values: {
+          ...proof.terminal.values,
+          title:
+            [
+              proof.terminal.values.title,
+              values?.title,
+              receipt.live?.current?.title,
+            ].find(isNonEmptyString) ?? "",
+          messages: [answer],
+        },
         checkpoint: { id: proof.checkpoint, idle: true, time },
       };
     };
