@@ -20,14 +20,12 @@ judge completion but the objective does not need to state.
 from __future__ import annotations
 
 import logging
-from collections.abc import Mapping
 from typing import Any
 
-from deerflow.agents.human_input import read_human_input_response
-from deerflow.runtime.goal import GOAL_CARD_ANSWER_PREFIX, _additional_kwargs, _is_visible_message, _message_type
+from deerflow.runtime.goal import GOAL_CARD_ANSWER_PREFIX
+from deerflow.runtime.visible_conversation import project_visible_message
 from deerflow.utils.goal_objective import normalize_goal_objective
 from deerflow.utils.llm_text import decode_json_payload
-from deerflow.utils.messages import message_to_text
 from deerflow.utils.oneshot_llm import run_oneshot_llm
 
 logger = logging.getLogger(__name__)
@@ -74,52 +72,20 @@ class GoalSynthesisUnclear(RuntimeError):
     """
 
 
-def _human_input_question(message: Any) -> str | None:
-    """The question carried by a human-input protocol ToolMessage, else None.
-
-    Keyed on the artifact, not the tool name: ``ask_clarification`` also emits
-    a same-named ToolMessage when the interaction policy disables it, and that
-    one instructs the model rather than asking the user. The sandbox network
-    approval and extension prompts carry the same artifact under other names.
-    """
-    if _message_type(message) != "tool":
-        return None
-    artifact = getattr(message, "artifact", None)
-    if artifact is None and isinstance(message, Mapping):
-        artifact = message.get("artifact")
-    human_input = artifact.get("human_input") if isinstance(artifact, Mapping) else None
-    if not isinstance(human_input, Mapping) or human_input.get("kind") != "human_input_request":
-        return None
-    question = human_input.get("question")
-    if isinstance(question, str) and question.strip():
-        return " ".join(question.split())
-    text = " ".join(message_to_text(message).split())
-    return text or None
-
-
 def _context_line(message: Any) -> str | None:
-    """One context line for an agreement or human-input turn, else None.
+    """Render one turn from the canonical visible-conversation projection."""
 
-    Visible user/assistant text is the agreement itself. Two protocol turns
-    carry agreement from outside those roles: the assistant's clarification
-    question (a ToolMessage with a ``human_input_request`` artifact) and the
-    user's answer to it (a hidden human message carrying a
-    ``human_input_response``). Evidence tool results and framework-hidden
-    messages stay out — see the module docstring.
-    """
-    if _is_visible_message(message):
-        text = " ".join(message_to_text(message).split())
-        if not text:
-            return None
-        role = "User" if _message_type(message) == "human" else "Assistant"
-        return f"{role}: {text}"
-    if _message_type(message) == "human":
-        response = read_human_input_response(_additional_kwargs(message))
-        if response is not None:
-            return GOAL_CARD_ANSWER_PREFIX + " ".join(response["value"].split())
+    visible = project_visible_message(message, include_provider_text=True)
+    if visible is None:
         return None
-    question = _human_input_question(message)
-    return f"Assistant (waiting for input): {question}" if question is not None else None
+    text = " ".join(visible.text.split())
+    if visible.kind == "human_input_response":
+        return GOAL_CARD_ANSWER_PREFIX + text
+    if visible.kind == "human_input_question":
+        return f"Assistant (waiting for input): {text}"
+    if not text:
+        return None
+    return f"{'User' if visible.role == 'user' else 'Assistant'}: {text}"
 
 
 def build_synthesis_context(

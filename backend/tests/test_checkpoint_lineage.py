@@ -12,6 +12,8 @@ from types import SimpleNamespace
 
 import pytest
 from langchain_core.messages import AIMessage, HumanMessage, SystemMessage
+from langgraph._internal._constants import NO_WRITES
+from langgraph.checkpoint.base import CheckpointTuple, empty_checkpoint
 
 from app.gateway.checkpoint_lineage import (
     CheckpointLineageIntegrityError,
@@ -22,6 +24,7 @@ from app.gateway.checkpoint_lineage import (
     resolve_channel_versions,
     resolve_stamp_candidate_versions,
 )
+from deerflow.runtime.checkpoint_state import CheckpointStateUnavailable
 
 THREAD_ID = "thread-1"
 
@@ -154,6 +157,32 @@ def test_lineage_walk_only_reports_missing_parent_for_unlinked_head(parent_confi
 
     with pytest.raises(expected_error):
         asyncio.run(find_checkpoint_before_message(accessor, history[0], "h1__user", max_depth=10))
+
+
+def test_missing_pinned_parent_is_a_lineage_integrity_error():
+    head = _snapshot("ckpt-head", [HumanMessage(id="target", content="question")], parent_id="missing-parent")
+
+    class MissingParentAccessor:
+        async def aget(self, config):
+            raise CheckpointStateUnavailable("Delta pinned checkpoint target is unavailable")
+
+    with pytest.raises(CheckpointLineageIntegrityError, match="parent link is not addressable"):
+        asyncio.run(find_checkpoint_before_message(MissingParentAccessor(), head, "target", max_depth=10))
+
+
+def test_missing_optional_grandparent_keeps_stamped_parent_addressable():
+    parent = _snapshot("ckpt-parent", [], metadata=_POSTGRES_DURATION_METADATA, parent_id="missing-grandparent")
+    head = _snapshot("ckpt-head", [HumanMessage(id="target", content="question")], parent_id="ckpt-parent")
+
+    class Accessor:
+        async def aget(self, config):
+            if config["configurable"]["checkpoint_id"] == "ckpt-parent":
+                return parent
+            raise CheckpointStateUnavailable("Delta pinned checkpoint target is unavailable")
+
+    base = asyncio.run(find_checkpoint_before_message(Accessor(), head, "target", max_depth=10))
+
+    assert base is parent
 
 
 def test_unknown_pending_tasks_do_not_block_selection():
@@ -536,6 +565,116 @@ def test_degraded_raw_read_accessor_classifies_via_carried_versions() -> None:
         parent_snap = await raw.aget(parent_config) if isinstance(parent_config, dict) else None
         assert leaf_snap.channel_versions is not None
         assert is_duration_only_checkpoint(leaf_snap, parent=parent_snap, versions=_snapshot_versions_of(leaf_snap), parent_versions=_snapshot_versions_of(parent_snap)) is True
+
+    asyncio.run(scenario())
+
+
+_RAW_HEAD_ID = "1" * 32
+_RAW_PARENT_ID = "2" * 32
+
+
+def _raw_pending_tuple(*, checkpoint_id=_RAW_HEAD_ID, metadata=None, parent_id=None, versions=None, pending_writes=None):
+    checkpoint = empty_checkpoint()
+    checkpoint["id"] = checkpoint_id
+    checkpoint["channel_values"] = {"messages": [HumanMessage(content="visible")]}
+    checkpoint["channel_versions"] = dict(versions or {"messages": 1})
+    parent_config = {"configurable": {"thread_id": THREAD_ID, "checkpoint_ns": "", "checkpoint_id": parent_id}} if parent_id is not None else None
+    return CheckpointTuple(
+        config={"configurable": {"thread_id": THREAD_ID, "checkpoint_ns": "", "checkpoint_id": checkpoint_id}},
+        checkpoint=checkpoint,
+        metadata=metadata if metadata is not None else {"source": "input", "step": 0},
+        parent_config=parent_config,
+        pending_writes=pending_writes,
+    )
+
+
+def test_degraded_raw_pending_read_happy_path_projects_valid_writes() -> None:
+    async def scenario() -> None:
+        tup = _raw_pending_tuple(pending_writes=[("task", NO_WRITES, None)])
+
+        class Saver:
+            def __init__(self) -> None:
+                self.reads = []
+
+            async def aget_tuple(self, config):
+                self.reads.append(config.get("configurable", {}).get("checkpoint_id"))
+                return tup
+
+        from app.gateway.services import _RawCheckpointReadAccessor
+
+        saver = Saver()
+        read = await _RawCheckpointReadAccessor(saver, "full").aget_with_pending_writes({})
+
+        assert read.snapshot.values["messages"][0].content == "visible"
+        assert read.checkpoint_id == _RAW_HEAD_ID
+        assert read.head_classification == "normal"
+        assert read.materialized is False
+        assert read.tasks_known is False
+        assert read.pending_writes_known is True
+        assert read.task_statuses["task"].output == ((NO_WRITES, None),)
+        assert saver.reads == [None]
+
+    asyncio.run(scenario())
+
+
+def test_degraded_raw_pending_read_reads_duration_parent_at_most_once() -> None:
+    async def scenario() -> None:
+        parent = _raw_pending_tuple(checkpoint_id=_RAW_PARENT_ID)
+        head = _raw_pending_tuple(metadata={"source": "update", "step": 1, "run_durations": {"run": 1}}, parent_id=_RAW_PARENT_ID)
+
+        class Saver:
+            def __init__(self) -> None:
+                self.reads = []
+
+            async def aget_tuple(self, config):
+                checkpoint_id = config.get("configurable", {}).get("checkpoint_id")
+                self.reads.append(checkpoint_id)
+                return parent if checkpoint_id == _RAW_PARENT_ID else head
+
+        from app.gateway.services import _RawCheckpointReadAccessor
+
+        saver = Saver()
+        read = await _RawCheckpointReadAccessor(saver, "full").aget_with_pending_writes({})
+
+        assert read.head_classification == "duration_only"
+        assert saver.reads == [None, _RAW_PARENT_ID]
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize(
+    ("config_value", "checkpoint", "expected_checkpoint_id"),
+    [
+        (None, None, None),
+        ([], {"id": "checkpoint-from-raw-tuple"}, "checkpoint-from-raw-tuple"),
+        ({"configurable": None}, {"id": "checkpoint-from-raw-tuple"}, "checkpoint-from-raw-tuple"),
+        ({"configurable": []}, [], None),
+        ({"configurable": {}}, None, None),
+        ({"configurable": {}}, [], None),
+        ({"configurable": {}}, {"id": "checkpoint-from-raw-tuple", "channel_values": []}, "checkpoint-from-raw-tuple"),
+    ],
+)
+def test_degraded_raw_pending_read_tolerates_malformed_shapes(config_value, checkpoint, expected_checkpoint_id) -> None:
+    async def scenario() -> None:
+        tup = SimpleNamespace(
+            config=config_value,
+            checkpoint=checkpoint,
+            metadata={"source": "update", "run_durations": {}},
+            pending_writes=[],
+            parent_config={"configurable": {"thread_id": "thread", "checkpoint_ns": "", "checkpoint_id": "parent"}},
+        )
+
+        class Saver:
+            async def aget_tuple(self, _config):
+                return tup
+
+        from app.gateway.services import _RawCheckpointReadAccessor
+
+        read = await _RawCheckpointReadAccessor(Saver(), "full").aget_with_pending_writes({})
+
+        assert read.snapshot is not None
+        assert read.head_classification == "unresolved"
+        assert read.checkpoint_id == expected_checkpoint_id
 
     asyncio.run(scenario())
 

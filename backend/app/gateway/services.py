@@ -98,7 +98,7 @@ from deerflow.runtime.checkpoint_mode import (
     checkpoint_tuple_uses_delta,
     inject_checkpoint_mode,
 )
-from deerflow.runtime.checkpoint_state import graph_state_schema
+from deerflow.runtime.checkpoint_state import CheckpointStateRead, graph_state_schema
 from deerflow.runtime.client_context import sanitize_client_context
 from deerflow.runtime.context_keys import AGENT_AUTH_CONTEXT_KEY, MCP_BROWSER_USER_CONTEXT_KEY, PROJECT_CONTEXT_KEY
 from deerflow.runtime.events.message_identity import MESSAGE_SEQ_KEY
@@ -2009,10 +2009,14 @@ class _RawCheckpointSnapshot:
 
     def __init__(self, config: dict[str, Any], tup: Any | None) -> None:
         self.checkpoint_exists = tup is not None
-        self.config = getattr(tup, "config", None) or config
-        checkpoint = getattr(tup, "checkpoint", None) or {}
-        self.values = dict(checkpoint.get("channel_values") or {})
-        self.metadata = dict(getattr(tup, "metadata", None) or {})
+        saved_config = getattr(tup, "config", None)
+        self.config = (saved_config if isinstance(saved_config, Mapping) else None) or config
+        raw_checkpoint = getattr(tup, "checkpoint", None)
+        checkpoint = raw_checkpoint if isinstance(raw_checkpoint, Mapping) else {}
+        channel_values = checkpoint.get("channel_values")
+        self.values = dict(channel_values) if isinstance(channel_values, Mapping) else {}
+        raw_metadata = getattr(tup, "metadata", None)
+        self.metadata = dict(raw_metadata) if isinstance(raw_metadata, Mapping) else {}
         self.parent_config = getattr(tup, "parent_config", None)
         self.created_at = checkpoint.get("ts") or self.metadata.get("created_at", "")
         self.tasks: tuple = ()
@@ -2038,6 +2042,9 @@ class _RawCheckpointReadAccessor:
 
     @staticmethod
     def _gate(tup: Any) -> None:
+        metadata = getattr(tup, "metadata", None)
+        if metadata is not None and not isinstance(metadata, Mapping):
+            return
         if checkpoint_tuple_uses_delta(tup):
             raise CheckpointModeMismatchError("Thread requires delta mode; materialize and convert its checkpoints before using full mode.")
 
@@ -2045,6 +2052,26 @@ class _RawCheckpointReadAccessor:
         tup = await self.checkpointer.aget_tuple(config)
         self._gate(tup)
         return _RawCheckpointSnapshot(config, tup)
+
+    async def aget_with_pending_writes(self, config: dict[str, Any]) -> CheckpointStateRead:
+        """Full-mode degraded read retaining task confidence from the same tuple."""
+
+        tup = await self.checkpointer.aget_tuple(config)
+        self._gate(tup)
+        if tup is None:
+            return CheckpointStateRead(None, None, (), True, True, False, "empty", {})
+        helper = CheckpointStateAccessor(graph=None, checkpointer=self.checkpointer, mode="full")
+        snapshot = _RawCheckpointSnapshot(config, tup)
+        materializable = helper._has_materializable_shape(tup)
+        classification = await helper._classify_head(tup) if materializable else "unresolved"
+        writes, writes_known, statuses = helper._read_pending_task_statuses(tup, snapshot)
+        raw_config = getattr(tup, "config", None)
+        raw_configurable = raw_config.get("configurable", {}) if isinstance(raw_config, Mapping) else {}
+        configurable = raw_configurable if isinstance(raw_configurable, Mapping) else {}
+        raw_checkpoint = getattr(tup, "checkpoint", None)
+        checkpoint = raw_checkpoint if isinstance(raw_checkpoint, Mapping) else {}
+        checkpoint_id = configurable.get("checkpoint_id") or checkpoint.get("id")
+        return CheckpointStateRead(snapshot, checkpoint_id if isinstance(checkpoint_id, str) else None, writes, writes_known, False, False, classification, statuses)
 
     async def ahistory(self, config: dict[str, Any], *, limit: int | None = None) -> list[_RawCheckpointSnapshot]:
         if limit is not None and limit <= 0:
