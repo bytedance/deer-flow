@@ -6,14 +6,14 @@ import path from "node:path";
 
 import { expect, test, type Locator, type Page } from "@playwright/test";
 
+import { E2E_EXTENSION_REGISTRY_URL } from "../../playwright.config";
 import { extensionCatalog } from "../../src/core/extensions/catalog";
 import { bundledMetadata } from "../../src/core/extensions/documentation";
-import { DEFAULT_EXTENSION_REGISTRY_URL } from "../../src/env";
 
 import { mockLangGraphAPI, MOCK_THREAD_ID } from "./utils/mock-api";
 
 test.beforeEach(async ({ page }) => {
-  await page.route(DEFAULT_EXTENSION_REGISTRY_URL, (route) => route.abort());
+  await page.route(E2E_EXTENSION_REGISTRY_URL, (route) => route.abort());
 });
 
 // Found by computed style, so renaming the scroller's classes cannot break it.

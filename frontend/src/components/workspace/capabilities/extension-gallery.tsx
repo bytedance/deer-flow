@@ -365,8 +365,12 @@ export function ExtensionGallery({ query = "" }: { query?: string }) {
     installedVisible.length > 0 || (scope === "installed" && discoveryReady);
   const showCatalogSection = catalogVisible.length > 0;
   const showExamplesSection = examplesVisible.length > 0;
+  // Gate on the Registry request too: with a slow catalog, the rows seen so far
+  // are partial data and an "empty result" announcement would be a lie.
   const nothingMatched =
     scope === "all" &&
+    discoveryReady &&
+    !catalog.isPending &&
     !installedVisible.length &&
     !catalogVisible.length &&
     !examplesVisible.length;

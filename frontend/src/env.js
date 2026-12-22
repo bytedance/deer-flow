@@ -1,12 +1,6 @@
 import { createEnv } from "@t3-oss/env-nextjs";
 import { z } from "zod";
 
-// Single source of the default Registry catalog URL: the runtimeEnv fallback
-// below and the e2e route mocks both use it, so a default change cannot leave
-// the mocks pointing at a URL the app no longer requests.
-export const DEFAULT_EXTENSION_REGISTRY_URL =
-  "https://deer-flow.github.io/deer-flow-registry/catalog.json";
-
 export const env = createEnv({
   /**
    * Specify your server-side environment variables schema here. This way you can ensure the app
@@ -40,9 +34,11 @@ export const env = createEnv({
 
     NEXT_PUBLIC_BACKEND_BASE_URL: process.env.NEXT_PUBLIC_BACKEND_BASE_URL,
     // Default before emptyStringAsUndefined so an explicit empty value disables discovery.
+    // The browser test suite pins its own fixture URL in playwright.config.ts,
+    // so these mocks never depend on this default.
     NEXT_PUBLIC_EXTENSION_REGISTRY_URL:
       process.env.NEXT_PUBLIC_EXTENSION_REGISTRY_URL?.trim() ??
-      DEFAULT_EXTENSION_REGISTRY_URL,
+      "https://deer-flow.github.io/deer-flow-registry/catalog.json",
     NEXT_PUBLIC_LANGGRAPH_BASE_URL: process.env.NEXT_PUBLIC_LANGGRAPH_BASE_URL,
     NEXT_PUBLIC_STATIC_WEBSITE_ONLY:
       process.env.NEXT_PUBLIC_STATIC_WEBSITE_ONLY,

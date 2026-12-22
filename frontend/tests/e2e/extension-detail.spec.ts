@@ -3,7 +3,7 @@ import path from "node:path";
 
 import { expect, test } from "@playwright/test";
 
-import { DEFAULT_EXTENSION_REGISTRY_URL } from "../../src/env";
+import { E2E_EXTENSION_REGISTRY_URL } from "../../playwright.config";
 
 import { mockLangGraphAPI } from "./utils/mock-api";
 
@@ -21,6 +21,30 @@ const moduleSource = `export default {
   }]
 };`;
 
+const agentTeamsListing = {
+  kind: "extension",
+  id: "deer-flow/deerflow-extension-agent-teams",
+  namespace: "community.agent-teams",
+  icon: "users",
+  distribution: {
+    type: "pypi",
+    package: "deerflow-extension-agent-teams",
+  },
+  repository_url: "https://github.com/deer-flow/deerflow-extension-agent-teams",
+  locales: {
+    en: {
+      title: "Agent teams",
+      description: "Teams",
+      usage: [{ title: "Build your team", description: "Start" }],
+    },
+    zh: {
+      title: "Agent 团队",
+      description: "团队",
+      usage: [{ title: "组建你的团队", description: "开始" }],
+    },
+  },
+};
+
 for (const locale of ["zh-CN", "en-US"]) {
   test(`extension detail opens its installed page and fits desktop/mobile (${locale})`, async ({
     page,
@@ -33,36 +57,11 @@ for (const locale of ["zh-CN", "en-US"]) {
       .context()
       .addCookies([{ name: "locale", value: locale, url: baseURL! }]);
     mockLangGraphAPI(page, { threads: [] });
-    await page.route(DEFAULT_EXTENSION_REGISTRY_URL, (route) =>
+    await page.route(E2E_EXTENSION_REGISTRY_URL, (route) =>
       route.fulfill({
         json: {
           schema_version: 1,
-          entries: [
-            {
-              kind: "extension",
-              id: "deer-flow/deerflow-extension-agent-teams",
-              namespace: "community.agent-teams",
-              icon: "users",
-              distribution: {
-                type: "pypi",
-                package: "deerflow-extension-agent-teams",
-              },
-              repository_url:
-                "https://github.com/deer-flow/deerflow-extension-agent-teams",
-              locales: {
-                en: {
-                  title: "Agent teams",
-                  description: "Teams",
-                  usage: [{ title: "Build your team", description: "Start" }],
-                },
-                zh: {
-                  title: "Agent 团队",
-                  description: "团队",
-                  usage: [{ title: "组建你的团队", description: "开始" }],
-                },
-              },
-            },
-          ],
+          entries: [agentTeamsListing],
         },
       }),
     );
@@ -117,7 +116,7 @@ for (const locale of ["zh-CN", "en-US"]) {
     }
     await open.click();
     await expect(page).toHaveURL(
-      /\/workspace\/extensions\/community.agent-teams\/teams$/,
+      /\/workspace\/extensions\/community\.agent-teams\/teams$/,
       { timeout: 30_000 },
     );
     await expect(
@@ -170,3 +169,43 @@ for (const locale of ["zh-CN", "en-US"]) {
     expect(errors).toEqual([]);
   });
 }
+
+test("the empty search result waits for the Registry response", async ({
+  page,
+  baseURL,
+}) => {
+  await page
+    .context()
+    .addCookies([{ name: "locale", value: "en-US", url: baseURL! }]);
+  mockLangGraphAPI(page, { threads: [] });
+  await page.route("**/api/plugins", (route) => route.fulfill({ json: [] }));
+  let releaseRegistry: (() => void) | undefined;
+  await page.route(E2E_EXTENSION_REGISTRY_URL, async (route) => {
+    await new Promise<void>((resolve) => {
+      releaseRegistry = resolve;
+    });
+    await route.fulfill({
+      json: { schema_version: 1, entries: [agentTeamsListing] },
+    });
+  });
+  await page.goto("/workspace/capabilities?tab=extensions");
+  const search = page.getByPlaceholder("Search extensions by name or purpose");
+  await expect(search).toBeVisible();
+  // The catalog request stays parked, so the gallery is still waiting on it.
+  await expect.poll(() => releaseRegistry !== undefined).toBeTruthy();
+  await expect(
+    page.getByText("Loading extensions…", { exact: true }).first(),
+  ).toBeVisible();
+  // The term matches no bundled or installed entry; with the Registry response
+  // still in flight, the gallery must not announce an empty result yet.
+  await search.fill("deerflow-extension-agent-teams");
+  await expect(
+    page.getByText("No matching extensions.", { exact: true }),
+  ).toBeHidden();
+  const release = releaseRegistry;
+  if (!release) throw new Error("The Registry request never arrived");
+  release();
+  await expect(
+    page.getByRole("article").filter({ hasText: "Agent teams" }),
+  ).toBeVisible();
+});
