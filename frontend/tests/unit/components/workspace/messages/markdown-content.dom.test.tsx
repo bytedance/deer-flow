@@ -101,7 +101,9 @@ describe("MarkdownContent bounded streaming cadence", () => {
     });
     expect(container.textContent).toBe(partial);
 
-    act(() => rerender(<MarkdownContent content={completed} isLoading={true} />));
+    act(() =>
+      rerender(<MarkdownContent content={completed} isLoading={true} />),
+    );
     act(() => {
       void rs.advanceTimersByTime(50);
     });
