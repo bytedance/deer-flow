@@ -2802,7 +2802,8 @@ class TestStagnationCycleAndJitterDetection:
         assert [i for i, msgs in enumerate(model.seen_messages) if any(isinstance(m, HumanMessage) and m.name == "loop_warning" for m in msgs)] == [3, 7]
         assert mw.consume_stop_reason("cities-r") is None
 
-    def test_cjk_search_time_ranges_are_distinct_targets(self):
+    @pytest.mark.parametrize("query", ["北京天气预报", "Beijing weather forecast"])
+    def test_search_time_ranges_are_distinct_targets(self, query):
         ran = []
 
         @as_tool
@@ -2812,7 +2813,7 @@ class TestStagnationCycleAndJitterDetection:
             return "No results found."
 
         ranges = [None, "day", "week", "month", "year"]
-        calls = [{"id": f"range-{i}", "name": "web_search", "args": {"query": "北京天气预报", "time_range": period}} for i, period in enumerate(ranges)]
+        calls = [{"id": f"range-{i}", "name": "web_search", "args": {"query": query, "time_range": period}} for i, period in enumerate(ranges)]
         model = _CapturingFakeMessagesListChatModel(responses=[AIMessage(content="", tool_calls=[call]) for call in calls] + [AIMessage(content="Done.")])
         mw = LoopDetectionMiddleware()
         graph = create_agent(model=model, tools=[web_search], middleware=[mw])
