@@ -836,14 +836,37 @@ class OpenSandboxProvider(WarmPoolLifecycleMixin[OpenSandboxSandbox], SandboxPro
     def prepare_thread_storage_deletion(self, thread_id: str, *, user_id: str | None) -> Iterator[Callable[[], None]]:
         """Reserve a remote for the purge without emptying the workspace claim.
 
-        Without ``thread_workspace`` the files live only in the remote, which ends
-        with its lifetime. With it, the claim outlives every remote: the scope's
-        live remote, or a short-lived one, deletes the files. A claim that the
-        short-lived remote had to create is deleted with it; an emptied existing
-        claim is left to the operator's retention job.
+        Without ``thread_workspace`` the files live only in the remote, so the
+        yielded purge destroys any live remote without starting a new one. With
+        it, the claim outlives every remote: the scope's live remote, or a
+        short-lived one, deletes the files. A claim that the short-lived remote
+        had to create is deleted with it; an emptied existing claim is left to
+        the operator's retention job.
         """
         if self._config["thread_workspace"] is None:
-            yield lambda: None
+            sandbox_id = self._sandbox_id(thread_id, user_id or "")
+
+            def destroy_live_remotes() -> None:
+                with self._acquire_serializer.hold(sandbox_id):
+                    with self._lock:
+                        active = self._sandboxes.get(sandbox_id)
+                        warm = self._warm_pool.get(sandbox_id)
+                        remotes = [r for r in (active, warm[0] if warm is not None else None) if r is not None]
+                        if len(remotes) == 2 and remotes[0] is remotes[1]:
+                            remotes = remotes[:1]
+                    for sandbox in remotes:
+                        sandbox.destroy()
+                        with self._lock:
+                            if self._sandboxes.get(sandbox_id) is sandbox:
+                                self._sandboxes.pop(sandbox_id)
+                            warm_entry = self._warm_pool.get(sandbox_id)
+                            if warm_entry is not None and warm_entry[0] is sandbox:
+                                self._warm_pool.pop(sandbox_id)
+                            if sandbox_id not in self._sandboxes and sandbox_id not in self._warm_pool:
+                                for key in [key for key, value in self._thread_sandboxes.items() if value == sandbox_id]:
+                                    self._thread_sandboxes.pop(key, None)
+
+            yield destroy_live_remotes
             return
         sandbox_id = self._sandbox_id(thread_id, user_id or "")
         with self._acquire_serializer.hold(sandbox_id):

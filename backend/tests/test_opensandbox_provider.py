@@ -1142,6 +1142,72 @@ def test_thread_deletion_without_workspace_starts_no_sandbox(opensandbox_server)
     assert opensandbox_server.server.requests == []
 
 
+@pytest.mark.parametrize("released", [False, True])
+def test_thread_deletion_without_workspace_destroys_live_sandbox(monkeypatch: pytest.MonkeyPatch, released: bool) -> None:
+    provider, sdk = _install(monkeypatch)
+    try:
+        sandbox_id = provider.acquire("thread-1", user_id="user-1")
+        if released:
+            provider.release(sandbox_id)
+
+        provider.delete_thread_storage("thread-1", user_id="user-1")
+
+        assert len(sdk.create_calls) == 1
+        assert sdk.remotes[0].destroy_calls == 1
+        assert provider._sandboxes == {} and provider._warm_pool == {} and provider._thread_sandboxes == {}
+        assert provider._reserved_creates == set() and provider._retiring == {}
+    finally:
+        provider.shutdown()
+
+
+def test_abandoned_thread_deletion_without_workspace_preserves_live_sandbox(monkeypatch: pytest.MonkeyPatch) -> None:
+    provider, sdk = _install(monkeypatch)
+    try:
+        sandbox_id = provider.acquire("thread-1", user_id="user-1")
+
+        with provider.prepare_thread_storage_deletion("thread-1", user_id="user-1"):
+            pass
+
+        assert sdk.remotes[0].destroy_calls == 0
+        assert sandbox_id in provider._sandboxes
+    finally:
+        provider.shutdown()
+
+
+def test_thread_deletion_without_workspace_propagates_destroy_failure_and_allows_retry(monkeypatch: pytest.MonkeyPatch) -> None:
+    provider, sdk = _install(monkeypatch)
+    destroy_error = RuntimeError("server unavailable")
+    try:
+        sandbox_id = provider.acquire("thread-1", user_id="user-1")
+        sandbox = provider._sandboxes[sandbox_id]
+        real_destroy = sandbox.destroy
+        attempts = 0
+
+        def flaky_destroy() -> None:
+            nonlocal attempts
+            attempts += 1
+            if attempts == 1:
+                raise destroy_error
+            real_destroy()
+
+        sandbox.destroy = flaky_destroy
+
+        with pytest.raises(RuntimeError, match="server unavailable") as caught:
+            provider.delete_thread_storage("thread-1", user_id="user-1")
+
+        assert caught.value is destroy_error
+        assert attempts == 1
+        assert sandbox_id in provider._sandboxes
+
+        provider.delete_thread_storage("thread-1", user_id="user-1")
+
+        assert attempts == 2
+        assert sdk.remotes[0].destroy_calls == 1
+        assert provider._sandboxes == {} and provider._warm_pool == {} and provider._thread_sandboxes == {}
+    finally:
+        provider.shutdown()
+
+
 @pytest.mark.parametrize("filename", ["", ".", "..", "a/b"])
 def test_delete_thread_upload_rejects_paths(monkeypatch: pytest.MonkeyPatch, filename: str) -> None:
     provider, _ = _install(monkeypatch)
