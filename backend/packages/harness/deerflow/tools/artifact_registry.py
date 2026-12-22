@@ -20,6 +20,7 @@ from typing import Any
 from urllib.parse import urlsplit
 
 from langchain_core.messages import ToolMessage
+from markdown_it.helpers import parseLinkDestination
 
 from deerflow.agents.thread_state import ArtifactEntry
 
@@ -211,6 +212,22 @@ def _is_referenceable_sandbox_path(raw: str) -> bool:
         return False
 
 
+def _is_markdown_destination(text: str, start: int) -> bool:
+    while start and text[start - 1] in " \t\r\n":
+        start -= 1
+    return text.endswith("](", 0, start)
+
+
+def _sandbox_link_destination(text: str, start: int) -> tuple[str, int] | None:
+    if not _is_markdown_destination(text, start):
+        return None
+    # Parse one destination before the greedy bare-path scan can consume the next link.
+    destination = parseLinkDestination(text, start, len(text))
+    if not destination.ok or not text.startswith(")", destination.pos):
+        return None
+    return destination.str, destination.pos
+
+
 def _remote_url_spans(text: str) -> list[tuple[int, int]]:
     """Find complete URL tokens without swallowing an adjacent quoted or Markdown reference."""
     spans: list[tuple[int, int]] = []
@@ -237,10 +254,7 @@ def _remote_url_spans(text: str) -> list[tuple[int, int]]:
             assert span_end is not None
             end = min(end, span_end)
         else:
-            destination_start = start
-            while destination_start and text[destination_start - 1] in " \t\r\n":
-                destination_start -= 1
-            if text.endswith("](", 0, destination_start):
+            if _is_markdown_destination(text, start):
                 opener, closer = "(", ")"
             elif label_depth:
                 opener, closer = "[", "]"
@@ -289,6 +303,8 @@ def _detect_refs_in_text(text: str) -> list[dict[str, str]]:
             assert span_end is not None
             raw = text[start:span_end]
             cursor = span_end
+        elif (destination := _sandbox_link_destination(text, start)) is not None:
+            raw, cursor = destination
         else:
             match = _SANDBOX_PATH_PATTERN.match(text, start)
             if match is None:
