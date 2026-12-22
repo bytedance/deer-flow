@@ -70,7 +70,10 @@ from app.gateway.pagination import trim_run_message_page
 from app.gateway.run_inputs import RunInputRequest, change_run_input, list_thread_inputs, submit_http_run_input
 from app.gateway.run_models import RunCreateRequest
 from app.gateway.services import (
+    RUN_FAILED_FALLBACK_MESSAGE,
+    STEP_LIMIT_FALLBACK_MESSAGE,
     build_thread_checkpoint_state_accessor,
+    format_step_limit_fallback_message,
     read_wait_run_result,
     serialize_wait_run_status,
     sse_consumer,
@@ -542,14 +545,13 @@ def _public_run_error(record: RunRecord) -> str | None:
     if record.status != RunStatus.error:
         return None
     if record.stop_reason != "recursion_capped":
-        return "Run failed."
+        return RUN_FAILED_FALLBACK_MESSAGE
 
     # The requested limit in kwargs may have been clamped. Only carry over
     # the effective number from the worker's summary, never paths or details.
     message = record.error if isinstance(record.error, str) else ""
     match = re.match(r"The run stopped at its step limit \(recursion_limit=([0-9]{1,10})\) before finishing\.", message)
-    limit = f" (recursion_limit={match[1]})" if match else ""
-    return f"The run stopped at its step limit{limit} before finishing. Send a message to continue."
+    return format_step_limit_fallback_message(int(match[1])) if match else STEP_LIMIT_FALLBACK_MESSAGE
 
 
 def _record_to_response(record: RunRecord) -> RunResponse:

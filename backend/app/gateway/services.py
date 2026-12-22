@@ -3964,16 +3964,29 @@ async def read_wait_run_result(request: Request, record: RunRecord) -> dict[str,
     return serialize_wait_run_status(record)
 
 
+RUN_FAILED_FALLBACK_MESSAGE = "Run failed."
+STEP_LIMIT_FALLBACK_MESSAGE = "The run stopped at its step limit before finishing. Send a message to continue."
+
+
+def format_step_limit_fallback_message(recursion_limit: int | None = None) -> str:
+    if recursion_limit is None:
+        return STEP_LIMIT_FALLBACK_MESSAGE
+    return f"The run stopped at its step limit (recursion_limit={recursion_limit}) before finishing. Send a message to continue."
+
+
 def serialize_wait_run_status(record: RunRecord) -> dict[str, Any]:
     """Return durable status and the error envelope recognized by the SDK."""
-    result: dict[str, Any] = {"status": record.status.value, "error": record.error}
-    if record.status == RunStatus.error:
-        # A run stopped at its step limit keeps the error name of its stream
-        # error frame, so callers such as IM channels can show its message
-        # instead of a generic failure.
-        name = "GraphRecursionError" if getattr(record, "stop_reason", None) == "recursion_capped" else "RunError"
-        result["__error__"] = {"error": name, "message": record.error or "Run failed."}
-    return result
+    if record.status != RunStatus.error:
+        return {"status": record.status.value, "error": record.error}
+    is_step_limit = getattr(record, "stop_reason", None) == "recursion_capped"
+    error = record.error if isinstance(record.error, str) and record.error.strip() else None
+    if error is None:
+        error = format_step_limit_fallback_message() if is_step_limit else RUN_FAILED_FALLBACK_MESSAGE
+    # A run stopped at its step limit keeps the error name of its stream
+    # error frame, so callers such as IM channels can show its message
+    # instead of a generic failure.
+    name = "GraphRecursionError" if is_step_limit else "RunError"
+    return {"status": record.status.value, "error": error, "__error__": {"error": name, "message": error}}
 
 
 async def _wait_for_client_disconnect(request: Request, stop: asyncio.Event) -> None:
