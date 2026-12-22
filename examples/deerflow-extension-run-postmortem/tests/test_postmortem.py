@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import json
+from dataclasses import replace
 
+import pytest
 from deerflow_extension_api import CompletedRunEvent, CompletedRunSnapshot
 
 from deerflow_extension_run_postmortem.postmortem import build_postmortem, render_markdown, to_dict
@@ -149,3 +151,159 @@ def test_prose_starting_with_error_is_not_a_tool_failure():
 
     assert prose_only.tool_failures == 0
     assert marker_only.tool_failures == 1
+
+
+def test_tool_transitions_keep_error_success_and_unknown_outcomes():
+    events = []
+    for index, (name, status) in enumerate([("fetch", "error"), ("fetch", "success"), ("parse", None)]):
+        seq = 2 * index + 1
+        call_id = f"call-{index}"
+        events.extend(
+            [
+                event(seq, "llm.ai.response", "message", {"tool_calls": [{"id": call_id, "name": name}]}),
+                event(seq + 1, "llm.tool.result", "message", {"tool_call_id": call_id, "status": status}),
+            ]
+        )
+
+    report = build_postmortem(snapshot(event_count=len(events)), events)
+    assert to_dict(report)["tool_transitions"] == [
+        {"from_tool": "fetch", "from_outcome": "error", "to_tool": "fetch", "to_outcome": "success", "count": 1},
+        {"from_tool": "fetch", "from_outcome": "success", "to_tool": "parse", "to_outcome": "unknown", "count": 1},
+    ]
+    assert "fetch (error) → fetch (success)" in render_markdown(report)
+
+
+@pytest.mark.parametrize(
+    "boundary",
+    [
+        pytest.param(event(3, "llm.human.input", "message", {"content": "new task"}), id="new-user-turn"),
+        pytest.param(event(3, "llm.tool.result", "message", {"tool_call_id": "unmatched"}), id="unmatched-result"),
+        pytest.param(event(3, "llm.ai.response", "message", {"tool_calls": [{"id": "x", "name": "x"}, {"id": "y", "name": "y"}]}), id="parallel-calls"),
+        pytest.param(event(3, "llm.ai.response", "message", {"tool_calls": [{"id": "lost", "name": "lookup"}]}), id="missing-result"),
+        pytest.param(event(3, "llm.error", "error", {}), id="model-error"),
+        pytest.param(event(3, "run.error", "error", {}), id="run-error"),
+        pytest.param(replace(event(3, "workspace_changes", "outputs", {}), truncated=True), id="truncated-payload"),
+    ],
+)
+def test_tool_transitions_break_at_ambiguous_evidence(boundary):
+    events = [
+        event(1, "llm.ai.response", "message", {"tool_calls": [{"id": "a", "name": "fetch"}]}),
+        event(2, "llm.tool.result", "message", {"tool_call_id": "a", "status": "error"}),
+        boundary,
+        event(4, "llm.ai.response", "message", {"tool_calls": [{"id": "b", "name": "parse"}]}),
+        event(5, "llm.tool.result", "message", {"tool_call_id": "b", "status": "success"}),
+        event(6, "llm.ai.response", "message", {"tool_calls": [{"id": "c", "name": "validate"}]}),
+        event(7, "llm.tool.result", "message", {"tool_call_id": "c", "status": "success"}),
+    ]
+    report = build_postmortem(snapshot(event_count=len(events)), events)
+    assert to_dict(report)["tool_transitions"] == [
+        {"from_tool": "parse", "from_outcome": "success", "to_tool": "validate", "to_outcome": "success", "count": 1},
+    ]
+
+
+@pytest.mark.parametrize(
+    ("call_id", "result_id"),
+    [
+        pytest.param("fetch-id", "fetch-id", id="reused-call-id"),
+        pytest.param("lookup-id", "wrong-id", id="pending-result-id-mismatch"),
+    ],
+)
+def test_tool_transitions_resume_after_invalid_call_result_pair(call_id, result_id):
+    events = [
+        event(1, "llm.ai.response", "message", {"tool_calls": [{"id": "fetch-id", "name": "fetch"}]}),
+        event(2, "llm.tool.result", "message", {"tool_call_id": "fetch-id", "status": "error"}),
+        event(3, "llm.ai.response", "message", {"tool_calls": [{"id": call_id, "name": "lookup"}]}),
+        event(4, "llm.tool.result", "message", {"tool_call_id": result_id, "status": "success"}),
+        event(5, "llm.ai.response", "message", {"tool_calls": [{"id": "parse-id", "name": "parse"}]}),
+        event(6, "llm.tool.result", "message", {"tool_call_id": "parse-id", "status": "success"}),
+        event(7, "llm.ai.response", "message", {"tool_calls": [{"id": "validate-id", "name": "validate"}]}),
+        event(8, "llm.tool.result", "message", {"tool_call_id": "validate-id", "status": "success"}),
+    ]
+    report = build_postmortem(snapshot(event_count=len(events)), events)
+    assert to_dict(report)["tool_transitions"] == [
+        {"from_tool": "parse", "from_outcome": "success", "to_tool": "validate", "to_outcome": "success", "count": 1},
+    ]
+
+
+def tool_turn(seq, name, call_id, *, caller="lead_agent", invalid=None, result_name=None, body="ok"):
+    response = event(
+        seq,
+        "llm.ai.response",
+        "message",
+        {
+            "tool_calls": [{"id": call_id, "name": name}],
+            "invalid_tool_calls": invalid or [],
+        },
+    )
+    result = event(
+        seq + 1,
+        "llm.tool.result",
+        "message",
+        {
+            "tool_call_id": call_id,
+            "name": result_name or name,
+            "content": body,
+            "status": "success",
+        },
+    )
+    return [replace(response, metadata_json=json.dumps({"caller": caller})), result]
+
+
+@pytest.mark.parametrize("reuse", [False, True])
+def test_invalid_call_breaks_mixed_turn_and_reserves_id(reuse):
+    events = [
+        *tool_turn(1, "fetch", "a"),
+        *tool_turn(3, "parse", "b", invalid=[{"id": "invalid", "name": "lookup", "args": "{"}]),
+        *tool_turn(5, "validate", "invalid" if reuse else "c"),
+        *tool_turn(7, "save", "d"),
+    ]
+    edges = build_postmortem(snapshot(event_count=len(events)), events).tool_transitions
+    assert [(e.from_tool, e.to_tool) for e in edges] == ([] if reuse else [("validate", "save")])
+
+
+def test_other_callers_leave_pending_lead_call_intact():
+    fetch, result = tool_turn(1, "fetch", "a")
+    middleware = event(4, "llm.ai.response", "message", {"tool_calls": []})
+    events = [fetch, *tool_turn(2, "lookup", "child", caller="subagent:research"), replace(middleware, metadata_json='{"caller":"middleware:summarization"}'), replace(result, seq=5), *tool_turn(6, "save", "c")]
+    edges = build_postmortem(snapshot(event_count=len(events)), events).tool_transitions
+    assert [(e.from_tool, e.to_tool) for e in edges] == [("fetch", "save")]
+
+
+def test_conflicting_result_name_breaks_sequence():
+    events = [*tool_turn(1, "fetch", "a"), *tool_turn(3, "parse", "b", result_name="delete"), *tool_turn(5, "validate", "c"), *tool_turn(7, "save", "d")]
+    edges = build_postmortem(snapshot(event_count=len(events)), events).tool_transitions
+    assert [(e.from_tool, e.to_tool) for e in edges] == [("validate", "save")]
+
+
+def test_json_preserves_full_tool_names_and_structured_success():
+    prefix = "x" * 128
+    events = [*tool_turn(1, "read", "a", body="Error: quoted log line"), *tool_turn(3, prefix + "A", "b"), *tool_turn(5, "read", "c"), *tool_turn(7, prefix + "B", "d")]
+    report = to_dict(build_postmortem(snapshot(event_count=len(events)), events))
+    assert report["tool_failures"] == 0
+    assert [(e["to_tool"], e["from_outcome"], e["count"]) for e in report["tool_transitions"] if e["from_tool"] == "read"] == [(prefix + "A", "success", 1), (prefix + "B", "success", 1)]
+
+
+@pytest.mark.parametrize(
+    ("status", "body", "is_error", "expected"),
+    [
+        ("Success", "ok", False, "success"),
+        ("SUCCESS", "Error: quoted log", False, "success"),
+        ("SUCCESS", "ok", True, "error"),
+    ],
+)
+def test_result_status_agrees_with_failure_count(status, body, is_error, expected):
+    call, _ = tool_turn(1, "fetch", "a")
+    result = event(2, "llm.tool.result", "message", {"tool_call_id": "a", "content": body, "status": status, "is_error": is_error})
+    report = build_postmortem(snapshot(event_count=4), [call, result, *tool_turn(3, "save", "b")])
+    assert report.tool_failures == int(expected == "error")
+    assert [edge.from_outcome for edge in report.tool_transitions] == [expected]
+
+
+@pytest.mark.parametrize("alias", ["fetch", "delete"])
+def test_result_tool_alias_matches_or_breaks_sequence(alias):
+    call, _ = tool_turn(1, "fetch", "a")
+    result = event(2, "llm.tool.result", "message", {"tool_call_id": "a", "tool": alias, "status": "success"})
+    events = [call, result, *tool_turn(3, "validate", "b"), *tool_turn(5, "save", "c")]
+    edges = build_postmortem(snapshot(event_count=len(events)), events).tool_transitions
+    expected = [("fetch", "validate")] if alias == "fetch" else []
+    assert [(edge.from_tool, edge.to_tool) for edge in edges] == [*expected, ("validate", "save")]
