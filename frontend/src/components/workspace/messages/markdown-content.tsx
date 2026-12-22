@@ -94,7 +94,7 @@ function useSmoothStreamingContent(content: string, isLoading: boolean) {
       const latest = displayContentRef.current;
       const targetLength = Array.from(target).length;
       const latestLength = Array.from(latest).length;
-      if (!target.startsWith(latest) || latestLength >= targetLength) {
+      if (!target.startsWith(latest) || latest === target) {
         revealStartedAtRef.current = null;
         return;
       }

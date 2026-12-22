@@ -87,6 +87,27 @@ describe("MarkdownContent bounded streaming cadence", () => {
     );
     expect(container.textContent).toBe(content);
   });
+  it("completes a surrogate pair that arrives after its lone half was revealed", () => {
+    rs.useFakeTimers();
+    // A stream chunk boundary can leave a lone high surrogate at the end.
+    const partial = `${"x".repeat(80)}\uD83D`;
+    const completed = `${"x".repeat(80)}😀`;
+    const { container, rerender } = render(
+      <MarkdownContent content={partial} isLoading={true} />,
+    );
+
+    act(() => {
+      void rs.advanceTimersByTime(1000);
+    });
+    expect(container.textContent).toBe(partial);
+
+    act(() => rerender(<MarkdownContent content={completed} isLoading={true} />));
+    act(() => {
+      void rs.advanceTimersByTime(50);
+    });
+    expect(container.textContent).toBe(completed);
+    expect(LONE_SURROGATE.test(container.textContent ?? "")).toBe(false);
+  });
   it("does not animate content below the code-point threshold", () => {
     const content = "😀".repeat(50);
     const { container } = render(
