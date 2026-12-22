@@ -92,6 +92,9 @@ def _default_tools() -> list[dict[str, Any]]:
     ]
 
 
+_ANYSEARCH_ADVANCED_TOOLS = ("anysearch_capabilities", "anysearch_batch_search")
+
+
 def _build_tools(
     *,
     base_tools: list[dict[str, Any]] | None,
@@ -101,6 +104,7 @@ def _build_tools(
     web_fetch_use: str | None,
     web_fetch_tool_name: str,
     web_fetch_extra_config: dict | None,
+    include_anysearch_advanced: bool,
     include_bash_tool: bool,
     include_write_tools: bool,
 ) -> list[dict[str, Any]]:
@@ -108,7 +112,7 @@ def _build_tools(
     tools = [
         tool
         for tool in tools
-        if tool.get("name") not in {search_tool_name, web_fetch_tool_name, "write_file", "str_replace", "bash"}
+        if tool.get("name") not in {search_tool_name, web_fetch_tool_name, *_ANYSEARCH_ADVANCED_TOOLS, "write_file", "str_replace", "bash"}
     ]
 
     web_group = "web"
@@ -133,6 +137,12 @@ def _build_tools(
             fetch_tool.update(web_fetch_extra_config)
         insert_idx = 1 if search_use else 0
         tools.insert(insert_idx, fetch_tool)
+
+    if include_anysearch_advanced:
+        tools.extend(
+            {"name": name, "use": f"deerflow.community.anysearch.advanced:{name}_tool", "group": web_group}
+            for name in _ANYSEARCH_ADVANCED_TOOLS
+        )
 
     if include_write_tools:
         tools.extend(
@@ -188,6 +198,7 @@ def build_minimal_config(
     web_fetch_use: str | None = None,
     web_fetch_tool_name: str = "web_fetch",
     web_fetch_extra_config: dict | None = None,
+    include_anysearch_advanced: bool = False,
     sandbox_use: str = "deerflow.sandbox.local:LocalSandboxProvider",
     sandbox_env_vars: list[str] | tuple[str, ...] | None = None,
     include_bash_tool: bool = False,
@@ -231,6 +242,7 @@ def build_minimal_config(
         web_fetch_use=web_fetch_use,
         web_fetch_tool_name=web_fetch_tool_name,
         web_fetch_extra_config=web_fetch_extra_config,
+        include_anysearch_advanced=include_anysearch_advanced,
         include_bash_tool=include_bash_tool and not sandbox_use.endswith(":LocalSandboxProvider"),
         include_write_tools=include_write_tools,
     )
@@ -274,6 +286,7 @@ def write_config_yaml(
     web_fetch_use: str | None = None,
     web_fetch_tool_name: str = "web_fetch",
     web_fetch_extra_config: dict | None = None,
+    include_anysearch_advanced: bool = False,
     sandbox_use: str = "deerflow.sandbox.local:LocalSandboxProvider",
     sandbox_env_vars: list[str] | tuple[str, ...] | None = None,
     include_bash_tool: bool = False,
@@ -309,6 +322,7 @@ def write_config_yaml(
         web_fetch_use=web_fetch_use,
         web_fetch_tool_name=web_fetch_tool_name,
         web_fetch_extra_config=web_fetch_extra_config,
+        include_anysearch_advanced=include_anysearch_advanced,
         sandbox_use=sandbox_use,
         sandbox_env_vars=sandbox_env_vars,
         include_bash_tool=include_bash_tool,

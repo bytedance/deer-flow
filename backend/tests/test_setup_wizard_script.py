@@ -14,7 +14,7 @@ import httpx
 import pytest
 import yaml
 from dotenv import dotenv_values
-from wizard.providers import LLM_PROVIDERS
+from wizard.providers import LLM_PROVIDERS, SEARCH_PROVIDERS, WEB_FETCH_PROVIDERS
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 
@@ -236,3 +236,29 @@ async def test_native_gemini_default_round_trips_tool_call_ids(wizard_checkout, 
         {"id": "call-b", "name": "lookup", "response": {"output": "XYZ"}},
         {"id": "call-a", "name": "lookup", "response": {"output": "ABC"}},
     ]
+
+
+@pytest.mark.parametrize(("answer", "enable_advanced"), [("y", True), ("", False)])
+def test_anysearch_advanced_tools_are_opt_in_from_setup_wizard(wizard_checkout, answer, enable_advanced):
+    shutil.copytree(REPO_ROOT / "scripts" / "wizard", wizard_checkout / "scripts" / "wizard")
+    shutil.copyfile(REPO_ROOT / "config.example.yaml", wizard_checkout / "config.example.yaml")
+    model_number = next(i for i, provider in enumerate(LLM_PROVIDERS, 1) if provider.name == "google")
+    search_number = next(i for i, provider in enumerate(SEARCH_PROVIDERS, 1) if provider.name == "anysearch")
+    fetch_number = next(i for i, provider in enumerate(WEB_FETCH_PROVIDERS, 1) if provider.name == "anysearch")
+    # Select the native providers, answer only the additional feature prompt,
+    # and accept defaults for the unrelated prompts.
+    answers = f"{model_number}\n\n{search_number}\n{fetch_number}\n{answer}\n" + "\n" * 8
+    result = _run_wizard(wizard_checkout, answers=answers)
+    assert result.returncode == 0, result.stderr
+    assert "Enable AnySearch capability discovery and parallel search?" in result.stdout
+    config = yaml.safe_load((wizard_checkout / "config.yaml").read_text(encoding="utf-8"))
+    tools = {entry["name"]: entry for entry in config["tools"]}
+    for name in ("web_search", "web_fetch"):
+        assert tools[name]["use"] == f"deerflow.community.anysearch.tools:{name}_tool"
+        assert "api_key" not in tools[name]
+    for name in ("anysearch_capabilities", "anysearch_batch_search"):
+        if enable_advanced:
+            assert tools[name]["use"] == f"deerflow.community.anysearch.advanced:{name}_tool"
+            assert "api_key" not in tools[name]
+        else:
+            assert name not in tools

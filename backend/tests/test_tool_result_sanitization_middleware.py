@@ -60,6 +60,10 @@ class TestRemoteToolResultsNeutralized:
         assert "&lt;system-reminder&gt;" in result.content
         assert "<system-reminder>" not in result.content
 
+    @pytest.mark.parametrize("name", ["anysearch_capabilities", "anysearch_batch_search"])
+    def test_anysearch_advanced_results_use_the_remote_content_guard(self, name):
+        assert ToolResultSanitizationMiddleware()._should_sanitize(_request(name))
+
     def test_image_search_result_is_sanitized(self):
         mw = ToolResultSanitizationMiddleware()
         result = mw.wrap_tool_call(_request("image_search"), lambda _: _msg(_MALICIOUS_PAGE, name="image_search"))

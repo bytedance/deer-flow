@@ -659,6 +659,14 @@ class TestCheckWebSearch:
         monkeypatch.setenv("GROUNDROUTE_API_KEY", "gr-real-key")
         assert check(cfg).status == "ok"
 
+    @pytest.mark.parametrize("tool_name", ["web_search", "web_fetch"])
+    def test_anysearch_key_is_optional(self, tmp_path, monkeypatch, tool_name):
+        monkeypatch.delenv("ANYSEARCH_API_KEY", raising=False)
+        config = tmp_path / "config.yaml"
+        config.write_text(f"config_version: 5\ntools:\n  - name: {tool_name}\n    use: deerflow.community.anysearch.tools:{tool_name}_tool\n")
+        check = doctor.check_web_search if tool_name == "web_search" else doctor.check_web_fetch
+        assert check(config).status == "ok"
+
     def test_youcom_names_an_ignored_placeholder_in_config(self, tmp_path, monkeypatch):
         """You.com drops it and uses the keyless endpoint, so the status stays ok but the field is named."""
         from types import SimpleNamespace

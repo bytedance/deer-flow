@@ -1110,7 +1110,7 @@ and `time_range`; the filters do not apply to `web_fetch` or other search provid
 
 #### Hosted reader URLs
 
-GroundRoute, InfoQuest, Jina, Sofya, SpecStream, Tavily, Unbrowse and the
+AnySearch, GroundRoute, InfoQuest, Jina, Sofya, SpecStream, Tavily, Unbrowse and the
 official Exa API accept absolute HTTP(S) URLs for `web_fetch`. The tool checks
 the URL locally before contacting the reader.
 Malformed URLs, embedded user credentials, local hostnames such as `localhost`,
@@ -1560,6 +1560,43 @@ operator handling has not been verified here. Upstream operators are best-effort
 offline mocked tests verify request composition and local filtering, not provider
 retrieval behavior. No paid API calls are needed for the regression suite.
 
+#### AnySearch
+
+Select **AnySearch** for web search, web fetch, or both in `make setup`.
+It uses AnySearch's hosted REST API only for the selected tools and does not
+change DeerFlow's default provider. Web search returns public result URLs
+with titles and snippets, and web fetch extracts text from a public URL.
+
+No key is required to enable either tool. To authenticate, set
+`ANYSEARCH_API_KEY` in the environment or set an `api_key` in the matching
+tool config using an environment reference. Leave the key absent to use
+anonymous access. Tool invocation `max_results` takes precedence over the
+configured value; the default is 5 and the largest request is 10.
+
+For optional targeted and batched search, choose **AnySearch** for web search
+in `make setup`, then enable **AnySearch capability discovery and
+parallel search** (off by default). On an existing deployment, enable the
+bundled `anysearch_capabilities` and `anysearch_batch_search` entries under
+`tools` (see `config.example.yaml`). The discovery tool reads the current provider
+catalog. Use a returned tag and its parameter names in `web_search` or a batch
+item. Include required parameters, passing an explicit empty string only when
+the current query doesn't use that field. Batches run one to five independent
+searches in parallel and keep results or errors for each item in input order.
+Model-facing `params` is a JSON object encoded as a string, so dynamically
+discovered fields work with strict tool schemas and Gemini. The provider
+decodes that string before sending the REST request. Existing programmatic
+callers may also pass a parameter dictionary.
+Tagged searches label structured results without a source URL as
+`provider_data` rather than presenting them as citations. The optional tools
+use their own settings when configured, then the AnySearch web search
+settings, then `ANYSEARCH_API_KEY` for authentication. The advanced search tools
+also work when a different web fetch provider is selected.
+
+Web fetch reads up to 4,096 characters by default. Set `max_chars` on its tool
+entry to a positive integer to retain more text; truncated output includes a
+length notice. AnySearch may itself shorten extracted content. Extraction has
+a 60-second read timeout; search and discovery requests use 15 seconds.
+
 #### DeepSeek Web Search
 
 DeepSeek's `web_search` provider calls the official Chat Completions endpoint
@@ -1635,8 +1672,8 @@ DEER_FLOW_RUN_LIVE_TESTS=1 uv run pytest tests/test_deepseek_search_live.py -q
 ```
 
 **Built-in Tools**:
-- `web_search` - Search the web (DuckDuckGo, Tavily, Brave, Serper, Serply, Exa, InfoQuest, Tencent Cloud WSA, DeepSeek, Firecrawl, fastCRW, GroundRoute, Sofya, SpecStream, You.com)
-- `web_fetch` - Fetch web pages (Jina AI, Crawl4AI, Exa, InfoQuest, Firecrawl, fastCRW, GroundRoute, Browserless, Sofya, SpecStream, Tavily, Unbrowse)
+- `web_search` - Search the web (AnySearch, DuckDuckGo, Tavily, Brave, Serper, Serply, Exa, InfoQuest, Tencent Cloud WSA, DeepSeek, Firecrawl, fastCRW, GroundRoute, Sofya, SpecStream, You.com)
+- `web_fetch` - Fetch web pages (AnySearch, Jina AI, Crawl4AI, Exa, InfoQuest, Firecrawl, fastCRW, GroundRoute, Browserless, Sofya, SpecStream, Tavily, Unbrowse)
 - `web_capture` - Capture rendered webpage screenshots as artifacts (Browserless)
 - `image_search` - Search for reference images (DuckDuckGo, InfoQuest, Serper, Brave)
 - `ls` - List directory contents
@@ -2654,6 +2691,7 @@ models:
 - `EXA_API_KEY` - [Exa](https://exa.ai) key for `web_search` and `web_fetch`
 - `EXA_BASE_URL` - Optional operator-controlled Exa-compatible base URL for both Exa tools; each tool's `base_url` takes precedence. See [Exa endpoints](#exa-endpoints).
 - `SERPLY_API_KEY` - [Serply](https://serply.io) key for `web_search` (Google Search, plus Google News and Google Scholar via `vertical`)
+- `ANYSEARCH_API_KEY` - Optional AnySearch key for `web_search` and `web_fetch`
 - `GROUNDROUTE_API_KEY` - GroundRoute meta-search API key for `web_search` and `web_fetch` (routes across Serper, Brave, Exa, Tavily, Firecrawl, Perplexity with gain-share pricing)
 - `SOFYA_API_KEY` - [Sofya](https://sofya.co) key for `web_search` and `web_fetch`
 - `SPECSTREAM_API_KEY` - [SpecStream](https://specstream.ai) key for `web_search` and `web_fetch`

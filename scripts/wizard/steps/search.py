@@ -5,7 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 from wizard.providers import SEARCH_PROVIDERS, WEB_FETCH_PROVIDERS, SearchProvider, WebProvider
-from wizard.ui import ask_choice, ask_secret, print_header, print_info, print_success
+from wizard.ui import ask_choice, ask_secret, ask_yes_no, print_header, print_info, print_success
 
 
 @dataclass
@@ -14,6 +14,7 @@ class SearchStepResult:
     search_api_key: str | None
     fetch_provider: WebProvider | None  # None = skip
     fetch_api_key: str | None
+    include_anysearch_advanced: bool = False
 
 
 def run_search_step(step_label: str = "Step 3/3") -> SearchStepResult:
@@ -58,9 +59,14 @@ def run_search_step(step_label: str = "Step 3/3") -> SearchStepResult:
                 provided_keys[fetch_provider.env_var] = fetch_api_key
                 print_success(f"Key will be saved to .env as {fetch_provider.env_var}")
 
+    include_anysearch_advanced = False
+    if search_provider and search_provider.name == "anysearch":
+        include_anysearch_advanced = ask_yes_no("Enable AnySearch capability discovery and parallel search?", default=False)
+
     return SearchStepResult(
         search_provider=search_provider,
         search_api_key=search_api_key,
         fetch_provider=fetch_provider,
         fetch_api_key=fetch_api_key,
+        include_anysearch_advanced=include_anysearch_advanced,
     )

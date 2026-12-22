@@ -99,6 +99,7 @@ def main() -> int:
             web_fetch_use=fetch_provider.use if fetch_provider else None,
             web_fetch_tool_name=fetch_provider.tool_name if fetch_provider else "web_fetch",
             web_fetch_extra_config=fetch_provider.extra_config if fetch_provider else None,
+            include_anysearch_advanced=search.include_anysearch_advanced,
             sandbox_use=execution.sandbox_use,
             sandbox_env_vars=llm.sandbox_env_vars or None,
             include_bash_tool=execution.include_bash_tool,
@@ -144,6 +145,8 @@ def main() -> int:
             print(f"  {green('✓')} Web fetch:  {fetch_provider.display_name}")
         else:
             print(f"  {'—':>3} Web fetch:  not configured")
+        if search.include_anysearch_advanced:
+            print_success("AnySearch capability discovery and parallel search enabled")
         sandbox_label = "Local sandbox" if execution.sandbox_use.endswith("LocalSandboxProvider") else "Container sandbox"
         print(f"  {green('✓')} Execution:  {sandbox_label}")
         if execution.include_bash_tool:

@@ -819,6 +819,14 @@ SEARCH_PROVIDERS: list[SearchProvider] = [
         env_var="SPECSTREAM_API_KEY",
         extra_config={"max_results": 5},
     ),
+    SearchProvider(
+        name="anysearch",
+        display_name="AnySearch",
+        description="General and specialized web search, optional API key",
+        use="deerflow.community.anysearch.tools:web_search_tool",
+        env_var=None,
+        extra_config={"max_results": 5},
+    ),
 ]
 
 WEB_FETCH_PROVIDERS: list[WebProvider] = [
@@ -903,6 +911,14 @@ WEB_FETCH_PROVIDERS: list[WebProvider] = [
         description="Page text as markdown, also PDF, Word and Excel, API key required",
         use="deerflow.community.specstream.tools:web_fetch_tool",
         env_var="SPECSTREAM_API_KEY",
+        tool_name="web_fetch",
+    ),
+    WebProvider(
+        name="anysearch",
+        display_name="AnySearch",
+        description="Extract text from public web pages, optional API key",
+        use="deerflow.community.anysearch.tools:web_fetch_tool",
+        env_var=None,
         tool_name="web_fetch",
     ),
 ]
