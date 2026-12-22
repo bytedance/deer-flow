@@ -106,6 +106,25 @@ class TestLexicalRelevance:
         assert {"你好", "世界"} <= set(tokenize("你好 世界"))
         assert lexical_relevance("数据库升级", "Python数据库迁移") > 0
 
+    def test_non_ascii_words_without_jieba(self, monkeypatch):
+        from deerflow.agents.memory.backends.deermem.deermem.core import relevance
+
+        monkeypatch.setattr(relevance, "_jieba_available", False)
+        assert tokenize("Пользователь любит Python и память") == ["пользователь", "любит", "python", "и", "память"]
+        assert tokenize("서울에서 일하는 개발자") == ["서울에서", "일하는", "개발자"]
+        assert tokenize("البيانات والذاكرة") == ["البيانات", "والذاكرة"]
+        assert tokenize("café déjà vu naïve") == ["café", "déjà", "vu", "naïve"]
+        # CJK runs still become bigrams next to non-ASCII words.
+        assert tokenize("café 数据库") == ["café", "数据", "据库"]
+
+    def test_relevance_ranks_non_latin_facts_without_jieba(self, monkeypatch):
+        from deerflow.agents.memory.backends.deermem.deermem.core import relevance
+
+        monkeypatch.setattr(relevance, "_jieba_available", False)
+        query = "Какой язык программирования любит пользователь"
+        assert lexical_relevance(query, "Пользователь любит язык программирования Rust") > 0.0
+        assert lexical_relevance(query, "Пользователь живёт в Берлине") < lexical_relevance(query, "Пользователь любит язык программирования Rust")
+
     @pytest.mark.parametrize("confidence", [None, "invalid", float("nan"), float("inf")])
     def test_invalid_confidence_does_not_outrank_low_confidence(self, confidence):
         invalid = _make_fact("unrelated first", confidence=confidence)

@@ -486,14 +486,18 @@ def _fact_content_key(content: Any) -> str | None:
 
 
 _FACT_CJK_RANGE = "\u3400-\u4dbf\u4e00-\u9fff\U00020000-\U0002fa1f"
-_FACT_TOKEN_RE = re.compile(rf"[a-zA-Z0-9_]+|[{_FACT_CJK_RANGE}]+(?:\s+[{_FACT_CJK_RANGE}]+)*")
+# A word is any run of Unicode word characters that is not CJK, so Cyrillic,
+# Hangul, Arabic and accented Latin words stay whole instead of vanishing
+# (leaving only embedded ASCII words) and making distinct facts look identical.
+_FACT_TOKEN_RE = re.compile(rf"(?:(?![{_FACT_CJK_RANGE}])\w)+|[{_FACT_CJK_RANGE}]+(?:\s+[{_FACT_CJK_RANGE}]+)*")
+_FACT_CJK_CHAR_RE = re.compile(rf"[{_FACT_CJK_RANGE}]")
 _FACT_SIMILARITY_TOKEN_BUDGET = 128
 
 
 def _fact_content_tokens(content: str) -> list[str]:
     """Deterministic, network-free tokenization for fact similarity.
 
-    Latin words and CJK bigrams coexist in mixed-script text. Whitespace
+    Words (Latin, Cyrillic, Hangul, Arabic, ...) and CJK bigrams coexist in mixed-script text. Whitespace
     between CJK runs is ignored, retaining adjacent-character order even
     for spaced Chinese text, without joining across Latin words/punctuation.
     """
@@ -503,7 +507,7 @@ def _fact_content_tokens(content: str) -> list[str]:
     tokens: list[str] = []
     for match in _FACT_TOKEN_RE.finditer(lowered):
         run = match.group()
-        if run[0].isascii():
+        if _FACT_CJK_CHAR_RE.match(run) is None:
             tokens.append(run)
         else:
             run = "".join(run.split())

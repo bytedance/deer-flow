@@ -32,7 +32,10 @@ try:
 except ImportError:  # pragma: no cover - exercised via the tokenizer fallback
     _jieba_available = False
 
-_WORD_RE = re.compile(r"[a-zA-Z0-9_]+|[\u3400-\u4dbf\u4e00-\u9fff]+")
+# CJK runs, or any other run of Unicode word characters (Cyrillic, Hangul,
+# Arabic, accented Latin, ...); matching only ASCII words made every other
+# script tokenize to nothing.
+_WORD_RE = re.compile(r"[\u3400-\u4dbf\u4e00-\u9fff]+|(?:(?![\u3400-\u4dbf\u4e00-\u9fff])\w)+")
 
 #: A token pair overlaps when the tokens are equal or one is a prefix of the
 #: other (minimum 4 characters so short words do not over-match).
