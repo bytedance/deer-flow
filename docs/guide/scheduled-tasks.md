@@ -68,6 +68,8 @@ Enable background polling with `config.yaml -> scheduler.enabled`. Manual trigge
 
 In the task form, switching an hourly, daily, weekly, or monthly schedule to **Custom cron** starts from its current timing, including selected weekdays or day of the month. Switching back to Custom cron after preset edits uses those edits rather than an older expression.
 
+For Mondays only, use `0 9 * * 1`. The scheduler treats `0 9 * * 1-1` as every day at 09:00. Saved tasks with a weekday range like `1-1` show **Custom schedule** so the summary does not imply a single weekday.
+
 Presets cover minute 0-59, hour 0-23 and day of month 1-31. An expression outside those ranges stays Custom and keeps its original text. Creating or duplicating a task with an invalid expression, or updating its schedule configuration while the expression is invalid, returns `422` from the Gateway. Editing only other fields, such as the title, leaves the schedule configuration out of the update request and does not revalidate the unchanged expression.
 
 ## Control proactive IM notifications

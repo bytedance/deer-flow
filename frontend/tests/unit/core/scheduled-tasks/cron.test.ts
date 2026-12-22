@@ -709,15 +709,21 @@ describe("describeTaskSchedule", () => {
     );
   });
 
-  test.each(["60 9 * * 1-5", "0 24 * * 1-5"])(
-    "does not describe the out-of-range cron %j as a preset",
-    (cron) => {
-      expect(describeTaskSchedule(cronTask(cron), "en-US")).toEqual({
-        text: "Custom schedule (Asia/Shanghai)",
-        raw: cron,
-      });
-    },
-  );
+  test.each([
+    "60 9 * * 1-5",
+    "0 24 * * 1-5",
+    "0 9 * * 1-1",
+    "0 9 * * 0-0",
+    "0 9 * * 7-7",
+    "0 9 * * 1-1,3",
+    "0 9 * * 1,3-3",
+    "0 9 * * 1-5,6-6",
+  ])("keeps %j custom instead of showing a misleading preset", (cron) => {
+    expect(describeTaskSchedule(cronTask(cron), "en-US")).toEqual({
+      text: "Custom schedule (Asia/Shanghai)",
+      raw: cron,
+    });
+  });
 
   test("a custom cron never shows the expression in text", () => {
     const { text, raw } = describeTaskSchedule(
