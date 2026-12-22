@@ -180,6 +180,24 @@ async def test_wait_generic_failure_without_stored_message_returns_nonempty_erro
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("stop_reason", "expected"),
+    [("recursion_capped", services.STEP_LIMIT_FALLBACK_MESSAGE), (None, services.RUN_FAILED_FALLBACK_MESSAGE)],
+    ids=["step-limit", "generic"],
+)
+async def test_wait_and_polling_share_fallback_messages(wait_client, stop_reason, expected):
+    state = wait_client
+    state.record.status = RunStatus.error
+    state.record.stop_reason = stop_reason
+    state.record.error = None
+
+    payload = thread_runs.serialize_wait_run_status(state.record)
+
+    assert payload["error"] == expected
+    assert thread_runs._public_run_error(state.record) == expected
+
+
+@pytest.mark.asyncio
 async def test_store_backed_wait_without_stored_step_limit_message_returns_step_limit_error():
     record = RunRecord(run_id="run-1", thread_id="thread-1", assistant_id=None, status=RunStatus.running, on_disconnect=DisconnectMode.continue_, store_only=True)
     store = SimpleNamespace(get=AsyncMock(return_value={"status": "error", "error": None, "stop_reason": "recursion_capped"}))

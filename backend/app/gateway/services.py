@@ -3937,6 +3937,16 @@ async def read_wait_run_result(request: Request, record: RunRecord) -> dict[str,
     return serialize_wait_run_status(record)
 
 
+RUN_FAILED_FALLBACK_MESSAGE = "Run failed."
+STEP_LIMIT_FALLBACK_MESSAGE = "The run stopped at its step limit before finishing. Send a message to continue."
+
+
+def format_step_limit_fallback_message(recursion_limit: int | None = None) -> str:
+    if recursion_limit is None:
+        return STEP_LIMIT_FALLBACK_MESSAGE
+    return f"The run stopped at its step limit (recursion_limit={recursion_limit}) before finishing. Send a message to continue."
+
+
 def serialize_wait_run_status(record: RunRecord) -> dict[str, Any]:
     """Return durable status and the error envelope recognized by the SDK."""
     if record.status != RunStatus.error:
@@ -3944,10 +3954,7 @@ def serialize_wait_run_status(record: RunRecord) -> dict[str, Any]:
     is_step_limit = getattr(record, "stop_reason", None) == "recursion_capped"
     error = record.error if isinstance(record.error, str) and record.error.strip() else None
     if error is None:
-        if is_step_limit:
-            error = "The run stopped at its step limit before finishing. Send a message to continue."
-        else:
-            error = "Run failed."
+        error = format_step_limit_fallback_message() if is_step_limit else RUN_FAILED_FALLBACK_MESSAGE
     # A run stopped at its step limit keeps the error name of its stream
     # error frame, so callers such as IM channels can show its message
     # instead of a generic failure.
