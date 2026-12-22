@@ -2364,7 +2364,19 @@ export function mockLangGraphAPI(
         status: 200,
         contentType: "application/json",
         body: JSON.stringify({
-          models: [],
+          // Custom-agent chats need a usable model to start a run. Catalog
+          // tests override this route to control availability and timing.
+          models: agents.length
+            ? [
+                {
+                  id: "test-model",
+                  name: "test-model",
+                  model: "test-model",
+                  display_name: "Test Model",
+                  supports_thinking: true,
+                },
+              ]
+            : [],
           token_usage: { enabled: false },
         }),
       });
@@ -2373,7 +2385,7 @@ export function mockLangGraphAPI(
   });
 
   // General UI specs do not choose a model. Model-control specs can override
-  // this preview just as they override the empty model list above.
+  // this preview just as they override the model list above.
   void page.route("**/api/models/resolve", (route) => {
     if (route.request().method() === "POST") {
       return route.fulfill({

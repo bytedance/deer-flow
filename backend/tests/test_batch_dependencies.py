@@ -1,5 +1,6 @@
 """Native batch dependencies use committed outcomes without occupying worker slots."""
 
+import asyncio
 import os
 import re
 from datetime import UTC, datetime, timedelta
@@ -143,6 +144,49 @@ async def test_manual_retry_before_next_poll_keeps_descendants_failed(repo, fail
     assert await claim(repo) == []
     rows = await repo.list_items("batch", user_id="owner")
     assert [(row["item_key"], row["status"], row["attempt"]) for row in rows] == [("a", "succeeded", 1), ("b", "failed", 0), ("c", "failed", 0)]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("repo", ["postgres"], indirect=True)
+async def test_promotion_query_count_is_independent_of_live_window(repo):
+    engine = get_engine().sync_engine
+    statements = []
+
+    def record(conn, cursor, statement, parameters, context, executemany):
+        statements.append(statement)
+
+    totals = []
+    for window in (1, 100):
+        key = f"batch-{window}"
+        items = [{"key": f"item-{i}", "prompt": "Read"} for i in range(102)]
+        items[0]["depends_on"] = ["item-1"]
+        await create(repo, items, batch_id=key, submission_key=key, max_live_items=window, max_running_items=1)
+        statements.clear()
+        event.listen(engine, "before_cursor_execute", record)
+        try:
+            claimed = await claim(repo, limit=1)
+        finally:
+            event.remove(engine, "before_cursor_execute", record)
+        totals.append(len(statements))
+        assert [(row["position"], row["attempt"]) for row in claimed] == [(1, 1)]
+        rows = await repo.list_items(key, user_id="owner", limit=102)
+        assert [row["status"] for row in rows] == ["pending", "leased"] + ["queued"] * (window - 1) + ["pending"] * (101 - window)
+        await repo.cancel_batch(key, user_id="owner")
+
+    assert totals[1] == totals[0]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("repo", ["postgres"], indirect=True)
+async def test_promotion_skips_locked_item_and_fills_only_free_slots(repo):
+    await create(repo, [{"key": str(i), "prompt": "Read"} for i in range(5)], max_live_items=2, max_running_items=1)
+    async with get_session_factory().begin() as holder:
+        await holder.execute(select(SubagentBatchItemRow.id).where(SubagentBatchItemRow.position == 0).with_for_update())
+        async with asyncio.timeout(10):
+            claimed = await claim(repo, limit=1)
+        assert [row["position"] for row in claimed] == [1]
+    rows = await repo.list_items("batch", user_id="owner")
+    assert [row["status"] for row in rows] == ["pending", "leased", "queued", "pending", "pending"]
 
 
 @pytest.mark.asyncio

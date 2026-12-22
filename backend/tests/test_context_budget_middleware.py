@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+from functools import partial
 from types import SimpleNamespace
 
 import pytest
@@ -462,6 +463,90 @@ def test_usage_metadata_scaling_trims_singleton_history_without_tool_calls() -> 
     assert "x" * 2000 in str(delivered_plain[0].content)
 
 
+def test_long_history_skips_recounts_but_keeps_the_first_fitting_calibrated_suffix(monkeypatch) -> None:
+    from deerflow.agents.middlewares import context_window
+
+    history = []
+    for i in range(128):
+        history.append(HumanMessage(f"Check batch {i}"))
+        call, result = _tool_pair(size=80)
+        call.response_metadata["model_provider"] = "openai"
+        history.extend([call, result])
+        history.append(AIMessage("Done", response_metadata={"model_provider": "openai"}, usage_metadata={"input_tokens": 8000, "output_tokens": 10, "total_tokens": 8010}))
+    messages = [*history, HumanMessage("Compare the last two batches")]
+    # Keep half the batches and the current request. Even after the raw count
+    # fits, a sizeable part of the history must go to fit the calibrated count.
+    expected = messages[64 * 4 :]
+    budget = count_tokens_approximately(expected, use_usage_metadata_scaling=True)
+    assert budget > count_tokens_approximately(expected)
+    visits = 0
+
+    def tracked(items, **kwargs):
+        nonlocal visits
+        visits += len(items)
+        return count_tokens_approximately(items, **kwargs)
+
+    monkeypatch.setattr(context_window, "count_tokens_approximately", tracked)
+    counter = partial(tracked, use_usage_metadata_scaling=True)
+    assert context_window.trim_messages_to_budget(messages, target_tokens=budget, token_counter=counter) == expected
+    assert visits < 12 * len(messages)
+
+
+def test_first_drop_that_fits_needs_no_unscaled_pass(monkeypatch) -> None:
+    from deerflow.agents.middlewares import context_window
+
+    messages = [HumanMessage("old" * 100), AIMessage("previous answer"), HumanMessage("latest")]
+    budget = count_tokens_approximately(messages[1:], use_usage_metadata_scaling=True)
+    unscaled_calls = []
+
+    def tracked(items, **kwargs):
+        if not kwargs.get("use_usage_metadata_scaling"):
+            unscaled_calls.append(len(items))
+        return count_tokens_approximately(items, **kwargs)
+
+    monkeypatch.setattr(context_window, "count_tokens_approximately", tracked)
+    counter = partial(tracked, use_usage_metadata_scaling=True)
+    assert context_window.trim_messages_to_budget(messages, target_tokens=budget, token_counter=counter) == messages[1:]
+    assert not unscaled_calls
+
+
+@pytest.mark.parametrize("shortfall", [0, 1], ids=["exact-fit", "one-token-over"])
+def test_dropping_a_foreign_provider_can_activate_usage_scaling(shortfall: int) -> None:
+    foreign = AIMessage("a" * 400, response_metadata={"model_provider": "anthropic"})
+    report = AIMessage("b" * 400, response_metadata={"model_provider": "openai"}, usage_metadata={"input_tokens": 950, "output_tokens": 50, "total_tokens": 1000})
+    messages = [HumanMessage("old"), foreign, HumanMessage("question"), report, HumanMessage("latest")]
+    scaled = partial(count_tokens_approximately, use_usage_metadata_scaling=True)
+    budget = scaled(messages[-2:]) - shortfall
+    # Removing the first provider makes the estimate rise above the raw count.
+    assert scaled(messages[1:]) == count_tokens_approximately(messages[1:]) > budget
+    assert count_tokens_approximately(messages[2:]) <= budget < scaled(messages[2:])
+
+    seen, _ = _run(ContextBudgetMiddleware(budget + 1, output_reserve_tokens=1), messages)
+    assert seen == [messages[-2:] if not shortfall else messages[-1:]]
+
+
+def test_dropping_last_usage_report_resets_the_scale_before_dropping_more_history() -> None:
+    report = AIMessage("ok", response_metadata={"model_provider": "openai"}, usage_metadata={"input_tokens": 950, "output_tokens": 50, "total_tokens": 1000})
+    tail = [HumanMessage("q" * 400), AIMessage("a" * 400, response_metadata={"model_provider": "openai"}), HumanMessage("latest")]
+    messages = [HumanMessage("old"), report, *tail]
+    budget = count_tokens_approximately([report, *tail])
+    assert count_tokens_approximately([report, *tail], use_usage_metadata_scaling=True) > budget
+
+    seen, _ = _run(ContextBudgetMiddleware(budget + 1, output_reserve_tokens=1), messages)
+    assert seen == [tail]
+
+
+def test_partial_subclass_can_override_the_builtin_count() -> None:
+    class MessageCounter(partial):
+        def __call__(self, messages):
+            return len(messages)
+
+    messages = [HumanMessage("old"), AIMessage("answer"), HumanMessage("x" * 50), AIMessage("y" * 50), HumanMessage("new")]
+    counter = MessageCounter(count_tokens_approximately, use_usage_metadata_scaling=True)
+    seen, _ = _run(ContextBudgetMiddleware(3, output_reserve_tokens=1, token_counter=counter), messages)
+    assert seen == [messages[-2:]]
+
+
 def test_plain_callable_counter_does_not_crash_when_request_carries_tools() -> None:
     # Reviewer: _count_tools routed tool-schema counting through the injected
     # token_counter using langchain-core's tools= keyword. The repo convention
@@ -498,3 +583,105 @@ def test_plain_callable_counter_does_not_crash_when_request_carries_tools() -> N
     tool_tokens = count_tokens_approximately([], tools=[read_file])
     over_budget = asyncio.run(deliver(ContextBudgetMiddleware(tool_tokens + 6, output_reserve_tokens=1, token_counter=len), _history(turns=4)))
     assert len(over_budget) < len(_history(turns=4))
+
+
+def test_message_units_groups_invalid_and_raw_tool_calls_with_tool_results() -> None:
+    from deerflow.agents.middlewares.context_window import message_units
+
+    invalid_ai = AIMessage(
+        content="",
+        tool_calls=[],
+        invalid_tool_calls=[{"id": "call_bad", "name": "write_file", "args": "{bad", "error": "invalid json"}],
+    )
+    invalid_result = ToolMessage(content="error", tool_call_id="call_bad", name="write_file")
+    next_user = HumanMessage(content="next")
+    assert message_units([invalid_ai, invalid_result, next_user]) == [[invalid_ai, invalid_result], [next_user]]
+
+    raw_ai = AIMessage.model_construct(
+        content="",
+        type="ai",
+        tool_calls=[],
+        invalid_tool_calls=[],
+        additional_kwargs={"tool_calls": [{"id": "call_raw", "type": "function", "function": {"name": "bash", "arguments": "{}"}}]},
+        response_metadata={},
+    )
+    raw_result = ToolMessage(content="ok", tool_call_id="call_raw", name="bash")
+    assert message_units([raw_ai, raw_result, next_user]) == [[raw_ai, raw_result], [next_user]]
+
+    empty_raw_ai = AIMessage(content="plain", tool_calls=[], additional_kwargs={"tool_calls": []})
+    non_list_raw_ai = AIMessage(content="plain", tool_calls=[], additional_kwargs={"tool_calls": "none"})
+    stray_result = ToolMessage(content="stray", tool_call_id="call_stray", name="bash")
+    assert message_units([empty_raw_ai, stray_result]) == [[empty_raw_ai], [stray_result]]
+    assert message_units([non_list_raw_ai, stray_result]) == [[non_list_raw_ai], [stray_result]]
+
+
+def test_dangling_repair_and_context_budget_do_not_leave_orphan_tool_message_for_invalid_tool_calls() -> None:
+    from deerflow.agents.middlewares.dangling_tool_call_middleware import DanglingToolCallMiddleware
+
+    class _Request:
+        def __init__(self, messages: list) -> None:
+            self.messages = messages
+            self.system_message = None
+            self.model = None
+            self.tools = []
+
+        def override(self, **kwargs):
+            updated = _Request(kwargs.get("messages", self.messages))
+            updated.system_message = kwargs.get("system_message", self.system_message)
+            updated.model = kwargs.get("model", self.model)
+            updated.tools = kwargs.get("tools", self.tools)
+            return updated
+
+    dangling = DanglingToolCallMiddleware()
+    budget = ContextBudgetMiddleware(5, output_reserve_tokens=1, token_counter=len)
+    messages = [
+        SystemMessage(content="sys"),
+        AIMessage(
+            content="bad call",
+            tool_calls=[],
+            invalid_tool_calls=[{"id": "call_bad", "name": "write_file", "args": "{bad", "error": "invalid json"}],
+        ),
+        HumanMessage(content="older"),
+        HumanMessage(content="latest"),
+    ]
+
+    sync_seen: list[list] = []
+
+    def sync_leaf(req):
+        sync_seen.append(list(req.messages))
+        return AIMessage(content="ok")
+
+    dangling.wrap_model_call(_Request(messages), lambda req: budget.wrap_model_call(req, sync_leaf))
+
+    async_seen: list[list] = []
+
+    async def async_leaf(req):
+        async_seen.append(list(req.messages))
+        return AIMessage(content="ok")
+
+    asyncio.run(dangling.awrap_model_call(_Request(messages), lambda req: budget.awrap_model_call(req, async_leaf)))
+
+    for delivered in (sync_seen[0], async_seen[0]):
+        assert not [message for message in delivered if isinstance(message, ToolMessage)]
+        assert isinstance(delivered[0], SystemMessage)
+        assert delivered[-1].content == "latest"
+
+
+def test_overflow_trim_drops_raw_tool_call_and_tool_result_together() -> None:
+    from deerflow.agents.middlewares.context_window import trim_messages_to_budget
+
+    sys_msg = SystemMessage(content="sys")
+    raw_ai = AIMessage.model_construct(
+        content="",
+        type="ai",
+        tool_calls=[],
+        invalid_tool_calls=[],
+        additional_kwargs={"tool_calls": [{"id": "call_raw", "type": "function", "function": {"name": "bash", "arguments": "{}"}}]},
+        response_metadata={},
+    )
+    raw_result = ToolMessage(content="out", tool_call_id="call_raw", name="bash")
+    latest = HumanMessage(content="latest")
+
+    trimmed = trim_messages_to_budget([sys_msg, raw_ai, raw_result, latest], target_tokens=3, token_counter=len)
+
+    assert trimmed == [sys_msg, latest]

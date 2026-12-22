@@ -10,6 +10,7 @@ and lazily imports the Textual app only when actually launching the UI, so the
 from __future__ import annotations
 
 import argparse
+import codecs
 import json
 import os
 import sys
@@ -282,6 +283,30 @@ def _make_session():
     return open_session(persistence=False)
 
 
+def _replace_unencodable_stdout() -> None:
+    """Keep a redirected stdout from raising on characters it cannot encode.
+
+    Redirected or piped on Windows, stdout uses the ANSI code page (cp936,
+    cp1252, ...), which has no emoji and often no CJK, so printing such an
+    answer raised ``UnicodeEncodeError`` after the run had finished. Plain
+    text only: JSON output escapes instead, so a script never reads a ``?``
+    in place of the original character. Captured streams have no
+    ``reconfigure``.
+    """
+    reconfigure = getattr(sys.stdout, "reconfigure", None)
+    if callable(reconfigure):
+        reconfigure(errors="replace")
+
+
+def _json_dumps(payload: object) -> str:
+    """Escape non-ASCII unless stdout is UTF-8, so a JSON record stays lossless on any code page."""
+    try:
+        utf8 = codecs.lookup(getattr(sys.stdout, "encoding", None) or "ascii").name in {"utf-8", "utf-8-sig"}
+    except LookupError:
+        utf8 = False
+    return json.dumps(payload, ensure_ascii=not utf8, default=str)
+
+
 def _error_text(exc: Exception) -> str:
     """One-line user-facing error, matching the TUI's AssistantError convention."""
     return str(exc) or type(exc).__name__
@@ -343,7 +368,7 @@ class _RunOutcome:
 def _report_json_error(error_text: str) -> int:
     print(f"Error: {error_text}", file=sys.stderr)
     try:
-        sys.stdout.write(json.dumps({"type": "error", "data": {"message": error_text}}, ensure_ascii=False, default=str) + "\n")
+        sys.stdout.write(_json_dumps({"type": "error", "data": {"message": error_text}}) + "\n")
         sys.stdout.flush()
     except BrokenPipeError:
         _silence_closed_stdout()
@@ -351,6 +376,7 @@ def _report_json_error(error_text: str) -> int:
 
 
 def _run_print(plan: LaunchPlan) -> int:
+    _replace_unencodable_stdout()
     message = _resolve_message(plan)
     if not message:
         print("No message provided.", file=sys.stderr)
@@ -387,7 +413,7 @@ def _run_json(plan: LaunchPlan) -> int:
         for event in session.client.stream(message, thread_id=thread_id, **_run_overrides(plan)):
             outcome.observe(event)
             payload = {"type": event.type, "data": event.data}
-            sys.stdout.write(json.dumps(payload, ensure_ascii=False, default=str) + "\n")
+            sys.stdout.write(_json_dumps(payload) + "\n")
             sys.stdout.flush()
     except Exception as exc:  # noqa: BLE001 - headless boundary: report, never traceback
         return _report_json_error(_error_text(exc))

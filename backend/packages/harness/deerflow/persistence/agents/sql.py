@@ -25,7 +25,7 @@ from sqlalchemy import Engine, create_engine, delete, event, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, sessionmaker
 
-from deerflow.config.agents_config import AgentConfig
+from deerflow.config.agents_config import AgentConfig, validate_agent_name
 from deerflow.config.paths import get_paths
 from deerflow.persistence.agents.base import (
     AgentDeleteOutcome,
@@ -143,6 +143,7 @@ class SqlAgentStore(AgentStore):
         return [(r.user_id, parse_agent_config(r.config or {}, r.name)) for r in rows]
 
     def create(self, name: str, config: dict, soul: str, *, user_id: str | None = None) -> None:
+        name = validate_agent_name(name, for_creation=True)
         effective_user = user_id or get_effective_user_id()
         now = datetime.now(UTC)
         row = AgentRow(
@@ -163,6 +164,9 @@ class SqlAgentStore(AgentStore):
             raise AgentExistsError(f"Agent '{name}' already exists for user '{effective_user}'") from e
 
     def update(self, name: str, config: dict | None, soul: str | None, *, user_id: str | None = None) -> None:
+        # Loose check first so a legacy reserved-name row stays editable. The
+        # strict rule runs only on the insert path below, after the lookup.
+        name = validate_agent_name(name)
         effective_user = user_id or get_effective_user_id()
         with self._Session() as session:
             row = self._row(session, name, effective_user)
@@ -170,6 +174,7 @@ class SqlAgentStore(AgentStore):
                 self._apply_update(row, config, soul)
                 session.commit()
                 return
+            name = validate_agent_name(name, for_creation=True)
             # Upsert: setup_agent and any first-time write land here. Two
             # concurrent first-time updates (e.g. two setup_agent handshakes) can
             # both see row is None and both insert; UNIQUE(user_id, name) rejects

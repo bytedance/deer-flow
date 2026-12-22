@@ -205,6 +205,10 @@ sequenceDiagram
 
 LangGraph `messages` mode 给出的是 **delta**：每个 `AIMessageChunk.content` 只包含这一次新 yield 的 token，**不是**从头的累计文本。
 
+IM 渠道按消息 ID 逐段追加 `AIMessageChunk`，即使新分片以已有文本开头也会保留。例如 `"1"` 和 `"12 records"` 拼成 `"112 records"`。推理块不会进入预览或最终回复。纯空白分片保留在缓冲区中，用于后续正文的排版。
+
+没有 `values` 快照时，渠道使用累加的正文。已有快照时，只有后续收到可见正文且 Gateway 以 `end` 正常结束流，才会用新正文替换快照中的回答。取消或提前断流时保留已保存的回答。待澄清的问题和附件仍以快照为准。
+
 这个语义和 LangChain 的 `fs2 Stream` 风格一致：**上游发增量，下游负责累加**。Gateway 路径里前端 `useStream` React hook 自己维护累加器；DeerFlowClient 路径里 `chat()` 方法替调用者做累加。
 
 ### `DeerFlowClient.chat()` 的 O(n) 累加器
@@ -382,6 +386,6 @@ assert "messages" in agent.stream.call_args.kwargs["stream_mode"]
 | 序列化到 wire 格式 | `packages/harness/deerflow/runtime/serialization.py` |
 | LangGraph mode 命名翻译 | `packages/harness/deerflow/runtime/stream_modes.py::to_langgraph_stream_modes`（调用点 `packages/harness/deerflow/runtime/runs/worker.py::run_agent`） |
 | 飞书渠道的增量卡片更新 | `app/channels/manager.py::_handle_streaming_chat` |
-| Channels 自带的 delta/cumulative 防御性累加 | `app/channels/manager.py::_merge_stream_text` |
+| IM 分片累加与累计文本兼容 | `app/channels/manager.py::_accumulate_stream_text`、`_merge_stream_text` |
 | Frontend useStream 支持的 mode 集合 | `frontend/src/core/api/stream-mode.ts` |
 | 核心回归测试 | `backend/tests/test_client.py::TestStream::test_messages_mode_emits_token_deltas` |

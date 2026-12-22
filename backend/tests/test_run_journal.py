@@ -855,7 +855,7 @@ def _make_llm_response(content="Hello", usage=None, tool_calls=None, additional_
 
     model_dump() returns checkpoint-aligned format matching real AIMessage.
     """
-    msg = MagicMock()
+    msg = MagicMock(spec=AIMessage)
     msg.type = "ai"
     msg.content = content
     msg.id = f"msg-{id(msg)}"
@@ -1363,7 +1363,7 @@ class TestLlmCallbacks:
         j, store = journal_setup
         run_id = uuid4()
         j.on_llm_end(
-            _make_llm_response("Let me search", tool_calls=[{"id": "call_1", "name": "search", "args": {}}]),
+            _make_llm_response("", tool_calls=[{"id": "call_1", "name": "search", "args": {}}]),
             run_id=run_id,
             parent_run_id=None,
             tags=["lead_agent"],
@@ -1373,6 +1373,7 @@ class TestLlmCallbacks:
         assert len(messages) == 1
         assert messages[0]["event_type"] == "llm.ai.response"
         assert len(messages[0]["content"]["tool_calls"]) == 1
+        assert j.get_completion_data()["llm_call_count"] == 1
 
     @pytest.mark.anyio
     async def test_on_llm_end_subagent_no_ai_message(self, journal_setup):
@@ -1421,10 +1422,16 @@ class TestLlmCallbacks:
         assert j._llm_call_count == 3
 
     @pytest.mark.anyio
-    async def test_usage_metadata_none_no_crash(self, journal_setup):
-        j, store = journal_setup
-        j.on_llm_end(_make_llm_response("No usage", usage=None), run_id=uuid4(), parent_run_id=None, tags=["lead_agent"])
+    async def test_failed_and_empty_responses_do_not_count_as_completed_calls(self, journal_setup):
+        j, _ = journal_setup
+        j.on_llm_error(RuntimeError("provider unavailable"), run_id=uuid4())
+        j.on_llm_end(_make_llm_response("Unavailable", additional_kwargs={"deerflow_error_fallback": True}), run_id=uuid4())
+        j.on_llm_end(LLMResult(generations=[]), run_id=uuid4())
+        empty = AIMessage(content=" ", response_metadata={"finish_reason": "stop"})
+        j.on_llm_end(LLMResult(generations=[[ChatGeneration(message=empty)]]), run_id=uuid4())
         await j.flush()
+        assert j.get_completion_data()["llm_call_count"] == 0
+        assert j.get_completion_data()["token_usage_by_model"] == {}
 
     @pytest.mark.anyio
     async def test_latency_tracking(self, journal_setup):
@@ -2028,6 +2035,7 @@ class TestTokenTrackingDisabled:
     async def test_track_token_usage_false(self):
         store = MemoryRunEventStore()
         j = RunJournal("r1", "t1", store, track_token_usage=False, flush_threshold=100)
+        j.on_llm_end(_make_llm_response("No report"), run_id=uuid4())
         j.on_llm_end(
             _make_llm_response("X", usage={"input_tokens": 50, "output_tokens": 50, "total_tokens": 100}),
             run_id=uuid4(),
@@ -2037,6 +2045,7 @@ class TestTokenTrackingDisabled:
         data = j.get_completion_data()
         assert data["total_tokens"] == 0
         assert data["llm_call_count"] == 0
+        assert data["token_usage_by_model"] == {}
 
 
 class TestConvenienceFields:
@@ -2312,6 +2321,9 @@ class TestCallerBucketing:
         assert await store.count_messages("t1") == 1
         # The run summary counts the message exactly once as well.
         assert j._msg_count == 1
+        data = j.get_completion_data()
+        assert data["llm_call_count"] == 1
+        assert data["token_usage_by_model"]["test-model"]["missing_usage_calls"] == 1
 
     @pytest.mark.anyio
     async def test_adjacent_late_usage_enriches_canonical_response_only(self, journal_setup):
@@ -2395,6 +2407,7 @@ class TestCallerBucketing:
         }
         assert messages[0]["metadata"]["usage"] == expected_usage
         assert messages[0]["content"]["usage_metadata"] == expected_usage
+        assert j.get_completion_data()["token_usage_by_model"]["unknown"]["cache_read_tokens"] == 3
         assert j.get_completion_data()["message_count"] == 1
         assert j.get_completion_data()["last_ai_message"] == "Canonical answer"
 
@@ -2466,8 +2479,11 @@ class TestCallerBucketing:
         assert j._buffer == []
         assert j._pending_llm_response is not None
         assert j.get_completion_data()["message_count"] == 0
+        assert j.get_completion_data()["llm_call_count"] == 1
+        assert j.get_completion_data()["token_usage_by_model"] == {}
 
-        j.on_llm_end(_make_llm_response("Replay payload", usage=positive_usage), run_id=run_id, parent_run_id=None, tags=["lead_agent"])
+        replay = AIMessage(content="", usage_metadata=positive_usage)
+        j.on_llm_end(LLMResult(generations=[[ChatGeneration(message=replay)]]), run_id=run_id, parent_run_id=None, tags=["lead_agent"])
         await j.flush()
 
         messages = await store.list_messages("t1")
@@ -2477,6 +2493,8 @@ class TestCallerBucketing:
         assert messages[0]["metadata"]["usage"] == positive_usage
         assert j.get_completion_data()["message_count"] == 1
         assert j.get_completion_data()["last_ai_message"] == "Zero usage"
+        assert j.get_completion_data()["llm_call_count"] == 1
+        assert j.get_completion_data()["token_usage_by_model"] == {"test-model": positive_usage}
 
     @pytest.mark.anyio
     async def test_replay_generation_length_cannot_change_canonical_set(self, journal_setup):
@@ -2529,6 +2547,8 @@ class TestCallerBucketing:
         assert messages[2]["content"]["usage_metadata"] == extra_usage
         assert j.get_completion_data()["message_count"] == 3
         assert j.get_completion_data()["last_ai_message"] == "Single canonical"
+        assert j.get_completion_data()["llm_call_count"] == 2
+        assert j.get_completion_data()["total_tokens"] == 13
 
     @pytest.mark.anyio
     async def test_interleaved_late_usage_updates_summary_only(self, journal_setup):
@@ -2539,6 +2559,7 @@ class TestCallerBucketing:
 
         j.on_llm_end(_make_llm_response("First canonical"), run_id=first_run_id, parent_run_id=None, tags=["lead_agent"])
         j.on_llm_end(_make_llm_response("Second canonical"), run_id=second_run_id, parent_run_id=None, tags=["lead_agent"])
+        before = j.get_completion_data()
         j.on_llm_end(
             _make_llm_response(
                 "Late replay",
@@ -2556,6 +2577,9 @@ class TestCallerBucketing:
         assert [message["content"]["content"] for message in messages] == ["First canonical", "Second canonical"]
         assert messages[0]["metadata"]["usage"] == {}
         assert messages[0]["content"]["usage_metadata"] is None
+        assert before["token_usage_by_model"]["test-model"]["missing_usage_calls"] == 2
+        assert j.get_completion_data()["llm_call_count"] == 2
+        assert j.get_completion_data()["token_usage_by_model"] == {"test-model": {**usage, "missing_usage_calls": 1}}
         assert j.get_completion_data()["total_tokens"] == 13
         assert j.get_completion_data()["lead_agent_tokens"] == 13
         assert j.get_completion_data()["subagent_tokens"] == 0
@@ -2797,6 +2821,18 @@ class TestProgressSnapshots:
         assert snapshots[-1]["llm_call_count"] == 1
         assert snapshots[-1]["message_count"] == 1
         assert snapshots[-1]["last_ai_message"] == "Answer"
+
+        rid = uuid4()
+        j.on_llm_end(_make_llm_response("No usage"), run_id=rid)
+        await j.flush()
+        partial = snapshots[-1]
+        assert partial["llm_call_count"] == 2
+
+        j.on_llm_end(_make_llm_response("", usage={"input_tokens": 0, "output_tokens": 0, "total_tokens": 0}), run_id=rid)
+        await j.flush()
+        assert partial["token_usage_by_model"] == {"test-model": {**usage, "missing_usage_calls": 1}}
+        assert snapshots[-1]["llm_call_count"] == 2
+        assert snapshots[-1]["token_usage_by_model"] == {"test-model": usage}
 
     @pytest.mark.anyio
     async def test_throttled_progress_flush_emits_trailing_snapshot(self):

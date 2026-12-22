@@ -170,7 +170,7 @@ async def submit_run_input(
 
 
 def _input_receipt(item: dict, run_id: str) -> dict:
-    receipt = {key: value for key, value in item.items() if key not in ("attachment_stage", "attachment_attempt")}
+    receipt = {key: value for key, value in item.items() if key not in ("attachment_stage", "attachment_attempt", "dispatch_claims")}
     stage = item.get("attachment_stage")
     if stage is not None and item["status"] != "cancelled":
         receipt["files"] = [{"filename": file["filename"], "size": file["size"]} for file in stage["files"]]
@@ -324,8 +324,7 @@ async def dispatch_one_input(thread_id, run_id, input_id, request, *, retry=Fals
     from deerflow_extension_api.agent_runs import AgentRun
 
     from app.gateway.routers.thread_runs import create_run, get_run
-    from app.gateway.run_models import RunCreateRequest
-    from app.gateway.services import resolve_thread_assistant_id
+    from app.gateway.services import BusyThreadConflict, ModelNotConfigured
 
     user_id = await get_current_user(request)
     if user_id is None:
@@ -343,6 +342,34 @@ async def dispatch_one_input(thread_id, run_id, input_id, request, *, retry=Fals
     if entry.get("run_id"):
         run = await get_run(thread_id, entry["run_id"], request)
         return AgentRun(thread_id, run.run_id, run.status, run.assistant_id, run.stop_reason)
+    attempt = entry.get("attachment_attempt", 0)
+    try:
+        body = await _prepare_dispatch(inputs, entry, source, request, retry=retry)
+    except BaseException:
+        # No admission has started, even if assistant resolution was cancelled.
+        await await_drained(inputs.reject_dispatch(input_id, attempt=attempt))
+        raise
+
+    # A new key is safe only when the earlier run failed before entering the graph.
+    key = f"run-input-retry:{run_id}:{attempt}:{input_id}" if attempt else f"run-input:{run_id}:{input_id}"
+    try:
+        run = await create_run(thread_id, body, request, idempotency_key=key)
+    except HTTPException as exc:
+        # Only compensate known pre-admission rejections. A generic 409 can
+        # also be an idempotency conflict with an already admitted child.
+        code = exc.detail.get("code") if isinstance(exc.detail, dict) else None
+        if isinstance(exc, (BusyThreadConflict, ModelNotConfigured)) or (exc.status_code, code) in ((409, "approval_pending"), (422, "invalid_approval_mode")):
+            await await_drained(inputs.reject_dispatch(input_id, attempt=attempt))
+        raise
+    await inputs.dispatched(input_id, run.run_id, attempt=attempt)
+    return AgentRun(thread_id, run.run_id, run.status, run.assistant_id, run.stop_reason)
+
+
+async def _prepare_dispatch(inputs: RunInputs, entry: dict, source: dict, request: Request, *, retry: bool):
+    from app.gateway.run_models import RunCreateRequest
+    from app.gateway.services import resolve_thread_assistant_id
+
+    thread_id, run_id, input_id = source["thread_id"], inputs.run_id, entry["id"]
     message_id = str(uuid5(NAMESPACE_URL, f"deerflow-dispatch:{inputs.run_id}:{input_id}"))
     context = entry.get("context", {})
     source_config = (source.get("kwargs") or {}).get("config") or {}
@@ -376,12 +403,7 @@ async def dispatch_one_input(thread_id, run_id, input_id, request, *, retry=Fals
         # This fact comes from the stored, authenticated input, not from text
         # or an arbitrary extension-supplied metadata flag.
         request.state.run_origin = None
-    body = RunCreateRequest(assistant_id=await resolve_thread_assistant_id(request, thread_id, fail_closed=True), input={"messages": [message]}, context=context, config=config, on_disconnect="continue")
-    # A new key is safe only when the earlier run failed before entering the graph.
-    key = f"run-input-retry:{run_id}:{attempt}:{input_id}" if attempt else f"run-input:{run_id}:{input_id}"
-    run = await create_run(thread_id, body, request, idempotency_key=key)
-    await inputs.dispatched(input_id, run.run_id, attempt=attempt)
-    return AgentRun(thread_id, run.run_id, run.status, run.assistant_id, run.stop_reason)
+    return RunCreateRequest(assistant_id=await resolve_thread_assistant_id(request, thread_id, fail_closed=True), input={"messages": [message]}, context=context, config=config, on_disconnect="continue")
 
 
 async def change_run_input(thread_id: str, run_id: str, input_id: str, request: Request, *, retry=False):
