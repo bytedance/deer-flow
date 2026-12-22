@@ -3939,14 +3939,20 @@ async def read_wait_run_result(request: Request, record: RunRecord) -> dict[str,
 
 def serialize_wait_run_status(record: RunRecord) -> dict[str, Any]:
     """Return durable status and the error envelope recognized by the SDK."""
-    result: dict[str, Any] = {"status": record.status.value, "error": record.error}
-    if record.status == RunStatus.error:
-        # A run stopped at its step limit keeps the error name of its stream
-        # error frame, so callers such as IM channels can show its message
-        # instead of a generic failure.
-        name = "GraphRecursionError" if getattr(record, "stop_reason", None) == "recursion_capped" else "RunError"
-        result["__error__"] = {"error": name, "message": record.error or "Run failed."}
-    return result
+    if record.status != RunStatus.error:
+        return {"status": record.status.value, "error": record.error}
+    is_step_limit = getattr(record, "stop_reason", None) == "recursion_capped"
+    error = record.error if isinstance(record.error, str) and record.error.strip() else None
+    if error is None:
+        if is_step_limit:
+            error = "The run stopped at its step limit before finishing. Send a message to continue."
+        else:
+            error = "Run failed."
+    # A run stopped at its step limit keeps the error name of its stream
+    # error frame, so callers such as IM channels can show its message
+    # instead of a generic failure.
+    name = "GraphRecursionError" if is_step_limit else "RunError"
+    return {"status": record.status.value, "error": error, "__error__": {"error": name, "message": error}}
 
 
 async def _wait_for_client_disconnect(request: Request, stop: asyncio.Event) -> None:
