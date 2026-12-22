@@ -1,12 +1,16 @@
 """Unit tests for the SpecStream community web search and fetch tools."""
 
+import copy
 import json
 import logging
+from functools import partial
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import httpx
 import pytest
+
+from deerflow.agents.middlewares.tool_result_meta import TOOL_META_KEY, normalize_tool_result
 
 _MODULE = "deerflow.community.specstream.tools"
 
@@ -48,6 +52,11 @@ def _make_response(data: object) -> MagicMock:
 
 def _source(n: int, **extra) -> dict:
     return {"url": f"https://example.com/{n}", "title": f"Result {n}", "site": "example.com", "snippet": f"Snippet {n}", "cited": False, **extra}
+
+
+def _patch_specstream_httpx(monkeypatch, tools_mod, respond):
+    client = partial(httpx.Client, transport=httpx.MockTransport(respond))
+    monkeypatch.setattr(tools_mod, "httpx", SimpleNamespace(Client=client, HTTPStatusError=httpx.HTTPStatusError))
 
 
 class TestGetApiKey:
@@ -348,3 +357,154 @@ class TestWebFetchTool:
             result = web_fetch_tool.invoke({"url": "https://example.com"})
 
         assert result == "Error: SPECSTREAM_API_KEY is not configured"
+
+
+class TestStructuredHTTPStatusArtifacts:
+    def test_specstream_http_failure_requires_status_and_survives_deepcopy(self):
+        from deerflow.community.specstream.tools import SpecStreamHTTPFailure
+
+        with pytest.raises(TypeError):
+            SpecStreamHTTPFailure("SpecStream API error: missing status")  # type: ignore[call-arg]
+
+        failure = SpecStreamHTTPFailure("SpecStream API error: HTTP 429", 429)
+        copied = copy.deepcopy(failure)
+        assert isinstance(failure, str)
+        assert failure.status_code == 429
+        assert str(copied) == str(failure)
+        assert copied.status_code == 429
+
+    def test_tools_use_content_and_artifact_response_format(self):
+        from deerflow.community.specstream.tools import web_fetch_tool, web_search_tool
+
+        assert web_search_tool.response_format == "content_and_artifact"
+        assert web_fetch_tool.response_format == "content_and_artifact"
+
+    @pytest.mark.parametrize("tool_name", ["web_search", "web_fetch"])
+    @pytest.mark.parametrize(
+        ("status", "category"),
+        [(401, "auth"), (403, "auth"), (429, "rate_limited"), (500, "internal"), (503, "transient")],
+    )
+    def test_provider_http_failure_preserves_status_and_classification(self, mock_config_with_key, monkeypatch, tool_name, status, category):
+        from deerflow.community.specstream import tools
+
+        requests = []
+
+        def respond(request):
+            requests.append(request)
+            return httpx.Response(status, text="upstream error", request=request)
+
+        _patch_specstream_httpx(monkeypatch, tools, respond)
+        target = tools.web_search_tool if tool_name == "web_search" else tools.web_fetch_tool
+        args = {"query": "test"} if tool_name == "web_search" else {"url": "https://example.com"}
+
+        msg = target.invoke({"name": tool_name, "args": args, "id": "tc-1", "type": "tool_call"})
+        normalize_tool_result(msg, tool_call_id="tc-1")
+        meta = msg.additional_kwargs[TOOL_META_KEY]
+
+        assert len(requests) == 1
+        if tool_name == "web_search":
+            assert json.loads(msg.content) == {"error": f"SpecStream API error: HTTP {status}", "query": "test"}
+        else:
+            assert msg.content == f"Error: SpecStream API error: HTTP {status}"
+        assert msg.artifact == {"deerflow_http_response": {"status_code": status}}
+        assert (meta["status"], meta["error_type"]) == ("error", category)
+
+    @pytest.mark.parametrize("tool_name", ["web_search", "web_fetch"])
+    def test_provider_redirect_carries_no_http_artifact(self, mock_config_with_key, monkeypatch, tool_name):
+        from deerflow.community.specstream import tools
+
+        requests = []
+
+        def respond(request):
+            requests.append(request)
+            return httpx.Response(302, headers={"Location": "https://example.invalid/login"}, request=request)
+
+        _patch_specstream_httpx(monkeypatch, tools, respond)
+        with httpx.Client(transport=httpx.MockTransport(lambda req: httpx.Response(200))) as unrelated:
+            assert unrelated.get("https://unrelated.invalid").status_code == 200
+
+        target = tools.web_search_tool if tool_name == "web_search" else tools.web_fetch_tool
+        args = {"query": "test"} if tool_name == "web_search" else {"url": "https://example.com"}
+        msg = target.invoke({"name": tool_name, "args": args, "id": "tc-1", "type": "tool_call"})
+        normalize_tool_result(msg, tool_call_id="tc-1")
+        meta = msg.additional_kwargs[TOOL_META_KEY]
+
+        assert len(requests) == 1
+        if tool_name == "web_search":
+            assert json.loads(msg.content) == {"error": "SpecStream API error: HTTP 302", "query": "test"}
+        else:
+            assert msg.content == "Error: SpecStream API error: HTTP 302"
+        assert msg.artifact is None
+        assert (meta["status"], meta["error_type"]) == ("error", "unknown")
+
+    @pytest.mark.parametrize(
+        ("tool_name", "scenario", "args", "expected_requests", "expected_error"),
+        [
+            ("web_search", "connect-error", {"query": "test"}, 1, "HTTP 503"),
+            ("web_fetch", "connect-error", {"url": "https://example.com"}, 1, "Error: HTTP 503"),
+            ("web_search", "malformed-payload", {"query": "test"}, 1, "SpecStream returned an unexpected response format"),
+            ("web_fetch", "malformed-payload", {"url": "https://example.com"}, 1, "Error: SpecStream returned an unexpected response format"),
+            ("web_fetch", "page-not-read", {"url": "https://example.com"}, 1, "Error: SpecStream could not read the page (not_found)"),
+            ("web_search", "missing-key", {"query": "test"}, 0, "SPECSTREAM_API_KEY is not configured"),
+            ("web_fetch", "missing-key", {"url": "https://example.com"}, 0, "Error: SPECSTREAM_API_KEY is not configured"),
+            ("web_fetch", "blocked-url", {"url": "https://specstream-test-marker.localhost/page"}, 0, None),
+        ],
+    )
+    def test_non_http_errors_carry_no_http_artifact(self, monkeypatch, tool_name, scenario, args, expected_requests, expected_error):
+        from deerflow.community.specstream import tools
+
+        if scenario == "missing-key":
+            monkeypatch.delenv("SPECSTREAM_API_KEY", raising=False)
+            monkeypatch.setattr(tools, "get_app_config", lambda: SimpleNamespace(get_tool_config=lambda _: SimpleNamespace(model_extra={})))
+        else:
+            monkeypatch.setattr(tools, "get_app_config", lambda: SimpleNamespace(get_tool_config=lambda _: SimpleNamespace(model_extra={"api_key": "k"})))
+
+        requests = []
+
+        def respond(request):
+            requests.append(request)
+            if scenario == "connect-error":
+                raise httpx.ConnectError("HTTP 503", request=request)
+            if scenario == "malformed-payload":
+                return httpx.Response(200, json=["not", "a", "dict"])
+            return httpx.Response(200, json={"data": {"results": [{"status": "not_found", "text": ""}]}})
+
+        _patch_specstream_httpx(monkeypatch, tools, respond)
+        target = tools.web_search_tool if tool_name == "web_search" else tools.web_fetch_tool
+        msg = target.invoke({"name": tool_name, "args": args, "id": "tc-1", "type": "tool_call"})
+        normalize_tool_result(msg, tool_call_id="tc-1")
+        meta = msg.additional_kwargs[TOOL_META_KEY]
+
+        assert len(requests) == expected_requests
+        if tool_name == "web_search":
+            assert json.loads(msg.content)["error"] == expected_error
+        elif expected_error is not None:
+            assert msg.content == expected_error
+        else:
+            assert msg.content.startswith("Error:")
+            assert "specstream-test-marker" not in msg.content
+        assert msg.artifact is None
+        assert (meta["status"], meta["error_type"]) == ("error", "unknown")
+
+    @pytest.mark.parametrize("tool_name", ["web_search", "web_fetch"])
+    def test_success_tool_call_carries_no_http_artifact(self, mock_config_with_key, monkeypatch, tool_name):
+        from deerflow.community.specstream import tools
+
+        requests = []
+
+        def respond(request):
+            requests.append(request)
+            if tool_name == "web_search":
+                return httpx.Response(200, json={"data": {"sources": [_source(1)], "answer": None}})
+            return httpx.Response(200, json={"data": {"results": [{"status": "ok", "title": "Page", "text": "Hello"}]}})
+
+        _patch_specstream_httpx(monkeypatch, tools, respond)
+        target = tools.web_search_tool if tool_name == "web_search" else tools.web_fetch_tool
+        args = {"query": "test"} if tool_name == "web_search" else {"url": "https://example.com"}
+        msg = target.invoke({"name": tool_name, "args": args, "id": "tc-1", "type": "tool_call"})
+        normalize_tool_result(msg, tool_call_id="tc-1")
+        meta = msg.additional_kwargs[TOOL_META_KEY]
+
+        assert len(requests) == 1
+        assert msg.artifact is None
+        assert (meta["status"], meta["error_type"]) == ("success", None)
