@@ -144,11 +144,24 @@ class SqlAgentStore(AgentStore):
 
     def create(self, name: str, config: dict, soul: str, *, user_id: str | None = None) -> None:
         name = validate_agent_name(name, for_creation=True)
-        effective_user = user_id or get_effective_user_id()
+        self._insert(name, config, soul, user_id=user_id or get_effective_user_id())
+
+    def import_existing(self, name: str, config: dict, soul: str, *, user_id: str) -> None:
+        """Copy an existing file definition during the operator's file-to-db migration.
+
+        Preserve historical Windows device names without relaxing the name
+        grammar or exposing the exception through normal create/upsert paths.
+        An existing row is still a conflict, so rerunning the import cannot
+        overwrite edits to an already imported definition.
+        """
+        name = validate_agent_name(name)
+        self._insert(name, config, soul, user_id=user_id)
+
+    def _insert(self, name: str, config: dict, soul: str, *, user_id: str) -> None:
         now = datetime.now(UTC)
         row = AgentRow(
             id=uuid.uuid4().hex,
-            user_id=effective_user,
+            user_id=user_id,
             name=name.lower(),
             config=_config_document(config),
             soul=soul or "",
@@ -161,7 +174,7 @@ class SqlAgentStore(AgentStore):
                 session.commit()
         except IntegrityError as e:
             # UNIQUE(user_id, name) turns the check-then-write race into a clean conflict.
-            raise AgentExistsError(f"Agent '{name}' already exists for user '{effective_user}'") from e
+            raise AgentExistsError(f"Agent '{name}' already exists for user '{user_id}'") from e
 
     def update(self, name: str, config: dict | None, soul: str | None, *, user_id: str | None = None) -> None:
         # Loose check first so a legacy reserved-name row stays editable. The
