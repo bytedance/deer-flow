@@ -91,6 +91,22 @@ class GatewayAgentRunsHost:
             raise AgentRunError(403, "Background tasks require a user session")
         return authority
 
+    async def authorize_cancellation(self, runs, *, user_id: str, required_permissions: frozenset[str]) -> None:
+        """Check a caller's live authority before an irreversible cancellation fence is committed.
+
+        A fence outlives the request that asked for it, so the caller's own
+        handle must still pass the checks every run operation makes, and must
+        hold every permission the cancellation needs afterwards. The handle
+        must be one this host issued for the owner. Its issued ceiling is
+        intersected with the current policy, and a delegated handle stays
+        bound by its grant validator.
+        """
+        if not isinstance(runs, _BoundAgentRuns) or runs._host is not self or runs._user_id != user_id:
+            raise AgentRunError(403, "Cancellation requires the caller's Agent run authority")
+        for permission in sorted(required_permissions):
+            async with runs._request(permission):
+                pass
+
     async def restore_batch_authority(self, *, user_id: str, grant: dict):
         """Restore a persisted native batch grant with its original permission ceiling."""
         source, version, permissions = grant.get("source"), grant.get("token_version"), grant.get("permissions")
