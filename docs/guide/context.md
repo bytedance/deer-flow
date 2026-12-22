@@ -192,6 +192,7 @@ Tool-result and model-error policies use producer metadata, native exit status, 
 
 Browserless `web_fetch` reports the target page's HTTP status after a successful render. If Browserless itself returns a 4xx or 5xx response, `web_fetch` and `web_capture` report that provider status in the tool artifact.
 
+Unbrowse `web_fetch` follows the same contract: target-page HTTP statuses from `metadata.statusCode` and 4xx/5xx responses from the Unbrowse API are reported in `deerflow_http_response`.
 When Webz returns a non-2xx response, `web_search` records only the HTTP status code in the tool artifact. The agent uses this code to distinguish authentication failures (401), rate limits (429) and temporary outages (503). An empty result list is a successful search.
 
 When Sofya returns a non-2xx response, `web_search` and `web_fetch` record only the HTTP status code in the tool artifact. The agent uses this code to distinguish authentication failures (401/403), rate limits (429) and temporary outages (503). A 2xx response with an empty result list is reported as an error (`No results found`), and a malformed 2xx payload keeps its existing format-error result; neither includes a status artifact.
