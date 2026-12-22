@@ -48,18 +48,23 @@ This section accumulates work toward the **2.3.0** milestone
   Center gains a Computer Use panel with the runtime, readiness, every blocker under a stable
   code and an Install button only where the backend allows a host install; the capability
   listing carries an optional `computer_use` object whose install gate both the listing and
-  `install()` share. `computer_type_secret` types an operator-configured secret by reference:
-  `computer_use.secrets` maps a reference name to an environment variable name, the Gateway
-  reads the value when the tool runs, and the value never appears in tool arguments, the
-  approval card, `ToolMessage` content, checkpoints, guardrail input, traces or logs — exact
-  occurrences are redacted from later observations, and registration requires
-  `computer_type_secret` in `hitl_approval.always_ask_tools`. `config_version` bumps to 70.
-  For Kubernetes, `docker/provisioner/desktop.py` and its Helm twin under
-  `computerUse.desktop` render one unprivileged desktop Deployment, a Service and egress and
-  ingress NetworkPolicies that cannot be disabled: egress admits DNS and the public internet
-  but blocks cluster-internal, link-local, metadata, loopback and NAT64-mapped ranges, and
-  the desktop image is operator-supplied with no default. `docker/desktop-bridge/` adds a
-  pure-MIT `remote_cua` runtime — Firefox ESR on Xvfb driving the MIT `cua-driver` behind a
+  `install()` share. Operators map secret references to environment variable names in
+  `computer_use.secrets`. When `computer_type_secret` runs, the Gateway reads the referenced
+  value and sends it to the desktop runtime. The typing tool keeps the value out of its
+  arguments, approval card, `ToolMessage`, checkpoints, guardrail input, traces and logs.
+  In later observations, DeerFlow redacts only exact matches of current secret values in
+  accessibility-tree text. Screenshots can still show secrets, and changing or unsetting the
+  variable stops redaction of its old value. Registration requires `computer_type_secret` in
+  `hitl_approval.always_ask_tools`.
+  For Kubernetes, `docker/provisioner/desktop.py` and the Helm chart under `computerUse.desktop`
+  render an unprivileged desktop Deployment and a Service. Both always include ingress and
+  egress NetworkPolicies. Isolation depends on the cluster's CNI enforcing them. Egress
+  allows DNS and public internet access with built-in exclusions for private, link-local,
+  metadata, loopback and NAT64-mapped ranges. Add any Pod or Service CIDRs outside those
+  ranges to `computerUse.desktop.networkPolicy.extraBlockedCIDRs` in Helm or
+  `DESKTOP_EGRESS_BLOCKED_CIDRS` in the provisioner. Operators supply the desktop image.
+  `docker/desktop-bridge/` adds a pure-MIT `remote_cua` runtime
+  — Firefox ESR on Xvfb driving the MIT `cua-driver` behind a
   bridge that serves the surface `CuaRemoteBackend` already speaks, keeps one driver
   connection per session label, forwards only the eight tools with their arguments, delivers
   input in the foreground, turns typing by element token into click-then-type, and resets the
@@ -76,10 +81,11 @@ This section accumulates work toward the **2.3.0** milestone
   extension load with the cause. Converted suffixes get the same Markdown-companion flow as
   the built-in formats across Gateway uploads, the embedded client's `upload_files` and
   project-document reading, while `CONVERTIBLE_EXTENSIONS` formats are still always converted
-  by DeerFlow itself; a third-party parser runs only when the operator opts in with
-  `uploads.auto_convert_documents: true`, and files staged before a converter was installed
-  or removed still convert after a restart. `TestRegistry(document_converters=True)` records
-  registrations for extension tests. Documented in `backend/docs/FILE_UPLOAD.md`,
+  by DeerFlow itself. Third-party parsers require `uploads.auto_convert_documents: true`.
+  If a converter is installed or removed between staging and publication, queued uploads
+  still publish the original files. No Markdown companion is generated for those files.
+  `TestRegistry(document_converters=True)` records registrations for extension tests.
+  Documented in `backend/docs/FILE_UPLOAD.md`,
   `backend/docs/API.md` and the frontend extensions reference. ([#9465])
 
 - **middleware:** The context-budget guard calibrates its token estimate with the provider's
@@ -92,11 +98,9 @@ This section accumulates work toward the **2.3.0** milestone
   estimate up (clamped to 1.25x) the same way `SummarizationMiddleware` already does, so
   undercounted requests are trimmed before they reach the provider instead of failing the
   turn. `trim_messages_to_budget` and the tool-output digest step accept the guard's counter
-  so the whole trim loop measures on one scale, recounting the full surviving list after each
-  drop instead of summing per-slice counts, and a plain callable counter (the
-  `token_counter=` convention `DeerFlowSummarizationMiddleware` already uses) keeps working
-  whether the request passes through or is trimmed. Documented in
-  `backend/docs/summarization.md`. ([#9415])
+  to keep estimates consistent throughout trimming. Built-in counters can skip full recounts
+  after dropping a unit. Custom `token_counter=` callables still receive the complete list
+  of remaining messages. Documented in `backend/docs/summarization.md`. ([#9415])
 
 - **extensions:** Extensions can now discover optional host registration capabilities
   explicitly instead of stubbing unrelated registry methods, and test that path without the
@@ -123,10 +127,10 @@ This section accumulates work toward the **2.3.0** milestone
   after a transient failure exhausts its retry budget, a burst-rate limit hits, an empty
   response is returned, or the circuit breaker opens; context-overflow, authentication, quota
   and generic errors never switch, because they are deterministic for the request rather than
-  proof of an outage. The chain is resolved once per agent assembly: unknown names, the model
-  itself and duplicates are skipped with a warning, every entry is re-checked against the
-  caller's `model:use` authorization so a fallback is never a bypass, and each backup model is
-  built up front so the error path never constructs a provider mid-failure. A switch is sticky
+  proof of an outage. Config validation rejects blank names, duplicates and self-references
+  at load time. During agent assembly, DeerFlow warns about unknown model names and skips
+  them. It checks each remaining fallback against the caller's `model:use` authorization
+  and builds the authorized backups up front. A switch is sticky
   for the rest of the run even if the primary recovers, and its progress lives in the run
   context, so runs sharing a cached compiled graph do not inherit each other's fallback. The
   switch honors the model it lands on: a smaller `context_window` is re-applied to the outbound
@@ -138,9 +142,8 @@ This section accumulates work toward the **2.3.0** milestone
   chain. Fallbacks inherit the run's thinking and reasoning-effort request but not the primary
   profile's sampling overrides; the middleware release policy carries the ordered chain as
   name, provider, model and a hash of the provider settings — never a credential value. Scope
-  covers the lead agent, embedded `DeerFlowClient` runs and subagents. Config validation
-  rejects empty, duplicate and self-referencing entries, and `config_version` bumps to 70.
-  Documented in `backend/docs/CONFIGURATION.md`. ([#9252])
+  covers the lead agent, embedded `DeerFlowClient` runs and subagents. This change raises
+  `config_version` to 70. Documented in `backend/docs/CONFIGURATION.md`. ([#9252])
 
 - **models:** The managed provider list gains `minimax-token-plan` and `minimax-cn-token-plan`
   presets for MiniMax's Token Plan endpoints (`https://api.minimax.io/v1` and
@@ -1252,11 +1255,10 @@ This section accumulates work toward the **2.3.0** milestone
   into request-only JSON so it survives provider serialization, and receipt and skill conclusions
   are no longer predetermined.
   ([#7986])
-- **deps:** Installing `deerflow-harness` no longer pulls in the Kubernetes client:
-  `kubernetes>=30.0.0` is removed from its default dependencies because no harness runtime
-  module imports it — only `docker/provisioner/app.py` and the provisioner tests do, and the
-  provisioner image installs the client directly. The backend root package keeps it in the
-  `dev` group so provisioner tests still run without forcing it onto every harness consumer.
+- **deps:** Installing `deerflow-harness` no longer pulls in `kubernetes>=30.0.0`. The
+  provisioner uses the client in both `docker/provisioner/app.py` and
+  `docker/provisioner/desktop.py` and installs it directly in its image. The backend root
+  package keeps the client in its `dev` group for provisioner tests.
   ([#9437])
 
 
@@ -1371,8 +1373,8 @@ This section accumulates work toward the **2.3.0** milestone
   `["Saved", "/mnt/user-data/uploads/notes.txt"]`; both strings used to be skipped while
   the result was recorded as processed, so later tool calls had no persistent handle for
   the file once the original message left context. String items now go through the same
-  text scanner as explicit text blocks, mixed results keep reference order without
-  duplicates, and `detect_refs_in_text` still suppresses text extraction. ([#9575])
+  text scanner as explicit text blocks. Mixed results preserve reference order and omit
+  duplicates. Setting `detect_refs_in_text=false` disables text scanning. ([#9575])
 
 - **webz:** The Webz.io `web_search` tool keeps the provider's HTTP status machine-readable on
   failures. It now returns the status code as a tool artifact (`deerflow_http_response`), so
@@ -1438,19 +1440,17 @@ This section accumulates work toward the **2.3.0** milestone
   splitting a row across several output lines; DuckDB still receives the original identifiers.
   Documented in `docs/guide/skills-and-tools.md`. ([#9402])
 
-- **coordination:** Deleting a parent conversation keeps its child workers intact when sandbox
-  cleanup fails. The delete previously cancelled active workers, detached completed ones and
-  cleared pending wakeups before touching sandbox storage, so a failed cleanup (for example an
-  OpenSandbox capacity 503) left the thread alive but its workers already torn down. Sandbox
-  providers can now reserve cleanup capacity up front through an optional
-  `prepare_thread_storage_deletion` hook: OpenSandbox prepares and health-checks the remote
-  before worker shutdown and purges it only afterwards, one-shot providers still delete after
-  worker shutdown, and the Gateway stops active workers only once the reservation holds. Parent
-  links and pending wakeups detach only after storage and checkpoint cleanup succeed, so a
-  failed delete leaves the workers, links and wakeups intact for a retry. While the delete
-  reservation is held, fresh worker inputs, pause replies, completed-worker reopens, new tasks
-  under the parent and run admissions answer HTTP 409 ("Parent conversation is being deleted"),
-  while replays of already-accepted inputs keep returning their original receipts. ([#9501])
+- **coordination:** When deleting a parent conversation, the Gateway now leaves active child
+  workers running if OpenSandbox cannot reserve cleanup capacity (HTTP 503). The optional
+  `prepare_thread_storage_deletion` hook lets OpenSandbox reserve capacity and check the
+  remote sandbox before worker shutdown. Storage is purged after shutdown. With a legacy
+  provider that lacks this hook, a capacity error during the purge also yields HTTP 503,
+  but the worker task is already `cancelled` and its run is `interrupted`. Both failures
+  preserve parent links and pending wakeups for retry. The Gateway clears them only after
+  storage and checkpoint cleanup succeed. While the deletion reservation is held, fresh
+  worker inputs, pause replies, completed-worker reopens, new tasks under the parent and
+  run admissions return HTTP 409 ("Parent conversation is being deleted"). Replays of
+  already-accepted inputs still return their original receipts. ([#9501])
 
 - **artifacts:** Artifact capture works for SDK callers that pass the thread id through
   `RunnableConfig`. `ArtifactCaptureMiddleware` read the thread id only from runtime context —
@@ -1726,8 +1726,9 @@ This section accumulates work toward the **2.3.0** milestone
   breakpoints survive, and caller-owned tool dicts stay untouched. The model factory routes
   any resolved `ChatAnthropic` class to the guard, so managed and wizard Claude profiles plus
   direct `langchain_anthropic:ChatAnthropic` and
-  `langchain_anthropic.chat_models:ChatAnthropic` configurations are covered; the full schema
-  still reaches OpenAI, Gemini and runtime validation. ([#9442])
+  `langchain_anthropic.chat_models:ChatAnthropic` configurations are covered. Gemini and
+  runtime validation retain the full schema. `GuardedChatOpenAI` separately removes the
+  root `oneOf` from `str_replace` in outgoing OpenAI requests. ([#9442])
 
 - **runtime:** A batch wake-up now starts a new Goal turn instead of reusing the
   waiting Goal's previous turn. When a completed batch woke a Goal in `external_wait`
@@ -6808,15 +6809,14 @@ This section accumulates work toward the **2.3.0** milestone
   mid-run revocation denies the check: the completed item keeps its result without an
   acceptance verdict, and the denial is logged separately from ordinary checker failures. ([#9313])
 
-- **sandbox:** The bash audit blocks a pipe into any shell spelling, not only `| sh` and
-  `| bash`. The audit's pipe rule recognized just those two names, so `| zsh`, `| dash` and
-  `| ksh` passed, as did `| /bin/sh`, `|& sh` and the same pipe behind `env`, `command`, `exec`
-  or a `VAR=value` assignment; the piped bytes ran as a shell program. `_classify_command` now
-  lexes the command the way bash does and blocks when any stage would run its pipe as a shell:
-  quotes, escapes and here-document bodies are honored, piped groups and command or process
-  substitutions inherit the pipe, `eval` and `-c` strings are re-checked, and zsh precommand
-  modifiers, `emulate` and stdin redirections are resolved. Lookalikes such as `| shellcheck`
-  or `| sha256sum` still pass, and the scan stays linear on long input. ([#9492])
+- **sandbox:** The bash audit blocks pipelines that feed shell commands to `sh`, `bash`,
+  `dash`, `ksh` or `zsh`. The check now recognizes absolute paths such as `/bin/sh`,
+  `|&` and commands wrapped in `env`, `command`, `exec` or a `VAR=value` assignment.
+  `_classify_command` respects quotes, escapes and here-document bodies. It tracks piped
+  input through groups and command or process substitutions, rechecks `eval` and `-c`
+  strings, and resolves zsh precommand modifiers, `emulate` and stdin redirections.
+  Lookalikes such as `| shellcheck` or `| sha256sum` still pass, and the scan stays linear
+  on long input. ([#9492])
 
 - **provisioner:** The sandbox container in provisioner-created Kubernetes Pods can no longer
   regain privileges. It runs untrusted, model-generated code but was created with
@@ -7187,9 +7187,10 @@ This section accumulates work toward the **2.3.0** milestone
   `SubagentExecutor` worker, which reads the file once and returns its byte and line
   counts; the grader checks the actual file and counts reads independently of the
   worker's report. `report.json` records per-stage token usage, wall time and tool
-  counts, and the run exits 1 when any check fails. Run it with
-  `uv run python -m scripts.benchmark.context_snapshot.handoff`; the benchmark README
-  documents the scope and limits. ([#9541])
+  counts, and the run exits 1 when any check fails. Configure the provider as described in
+  the benchmark README. From `backend/` in a clean checkout, run
+  `uv run python -m scripts.benchmark.context_snapshot.handoff --output-dir ../.handoff-run --repetitions 2`.
+  ([#9541])
 
 - **tests:** The MCP agent-auth restart test keeps one loopback listener open across Gateway
   startup, SIGKILL and restart and passes its file descriptor to both Uvicorn processes,
