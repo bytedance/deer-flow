@@ -611,6 +611,11 @@ separate anonymous and named tasks even on the same thread. The Gateway
 requires an owner to launch a notification run, so it marks anonymous
 notifications as `dead_letter` and leaves the task result intact.
 Upgrade all workers together before accepting anonymous tasks.
+Hosts that inject a repository can keep their existing list and cancel
+signatures for users outside the shared bucket. For the shared bucket,
+`list_by_thread` and `request_cancel` must distinguish `anonymous=True`
+from the named `default` user (`anonymous=False`) before sorting or
+cancelling a task. The built-in SQL repository applies this distinction.
 
 When `user_auth` is enabled on an HTTP/SSE server, submitting a durable
 task requires an identified caller, even with `on_missing: "passthrough"`.

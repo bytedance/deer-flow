@@ -69,6 +69,12 @@ _current_batch_record: ContextVar[_BatchRecordState | None] = ContextVar(
 _control_lease_lost: ContextVar[asyncio.Event | None] = ContextVar("mcp_control_lease_lost", default=None)
 
 
+def _task_caller_filter(user_id: str | None) -> dict[str, bool]:
+    # Only the shared bucket requires the new discriminator. Keep the
+    # original repository signature for unambiguous named callers.
+    return {"anonymous": user_id is None} if user_id in (None, DEFAULT_USER_ID) else {}
+
+
 def _require_control_lease() -> None:
     lost = _control_lease_lost.get()
     if lost is not None and lost.is_set():
@@ -846,7 +852,7 @@ class McpTaskService:
         return await self._repository.list_by_thread(
             thread_id,
             user_id=DEFAULT_USER_ID if user_id is None else user_id,
-            anonymous=user_id is None,
+            **_task_caller_filter(user_id),
             thread_incarnation=thread_incarnation,
             limit=limit,
             active_only=active_only,
@@ -865,7 +871,7 @@ class McpTaskService:
         return await self._repository.request_cancel(
             task_id,
             user_id=DEFAULT_USER_ID if user_id is None else user_id,
-            anonymous=user_id is None,
+            **_task_caller_filter(user_id),
             thread_id=thread_id,
             thread_incarnation=thread_incarnation,
             requested_at=now or datetime.now(UTC),

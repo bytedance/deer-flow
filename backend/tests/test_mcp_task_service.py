@@ -554,6 +554,57 @@ async def test_duplicate_remote_handle_is_rejected_without_cancelling_existing_t
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("operation", ["list", "cancel", "match"])
+async def test_named_controls_accept_legacy_repository(operation):
+    calls = []
+    record = _claimed_row()
+
+    class LegacyRepository:
+        async def list_by_thread(self, thread_id, *, user_id, thread_incarnation, limit=50, active_only=False, status=None):
+            calls.append(("list", user_id, thread_id, thread_incarnation, active_only, status))
+            return [record]
+
+        async def request_cancel(self, task_id, *, user_id, thread_id, thread_incarnation, requested_at):
+            calls.append(("cancel", user_id, thread_id, thread_incarnation, task_id))
+            return record
+
+    service = _task_service(LegacyRepository(), McpTaskDriverRegistry())
+    scope = {"user_id": "user-1", "thread_id": "thread-1", "thread_incarnation": "incarnation-1"}
+    expected = []
+    if operation != "cancel":
+        expected.append(("list", "user-1", "thread-1", "incarnation-1", operation == "match", TaskStatus.WORKING if operation == "list" else None))
+    if operation != "list":
+        expected.append(("cancel", "user-1", "thread-1", "incarnation-1", record["id"]))
+    if operation == "list":
+        assert await service.list_tasks(**scope, status=TaskStatus.WORKING) == [record]
+    elif operation == "cancel":
+        assert await service.cancel_task(**scope, task_id=record["id"]) == record
+    else:
+        assert await service.cancel_matching_task(**scope, task=record["id"]) == record
+    assert calls == expected
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("user_id", [None, "default"])
+async def test_shared_bucket_requires_explicit_task_identity(user_id):
+    calls = []
+    record = _claimed_row()
+
+    class SharedRepository:
+        async def list_by_thread(self, thread_id, *, user_id, anonymous, **kwargs):
+            calls.append(("list", user_id, anonymous))
+            return [record]
+
+        async def request_cancel(self, task_id, *, user_id, anonymous, **kwargs):
+            calls.append(("cancel", user_id, anonymous))
+            return record
+
+    service = _task_service(SharedRepository(), McpTaskDriverRegistry())
+    assert await service.cancel_matching_task(thread_id="thread-1", user_id=user_id, thread_incarnation="incarnation-1") == record
+    assert calls == [("list", "default", user_id is None), ("cancel", "default", user_id is None)]
+
+
+@pytest.mark.asyncio
 async def test_cancel_task_persists_request_without_calling_remote():
     record = {**_claimed_row(), "cancel_requested_at": datetime.now(UTC).isoformat()}
     repo = SimpleNamespace(
