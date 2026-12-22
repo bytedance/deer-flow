@@ -31,10 +31,10 @@ def control_plane_trust_env(url: str) -> bool:
         return True
     if not hostname:
         return True
-    if hostname == "localhost" or hostname.endswith(".localhost") or hostname.endswith(".docker.internal") or hostname.endswith(".containers.internal"):
+    if hostname == "localhost" or hostname.endswith(".localhost") or hostname.endswith(".docker.internal") or hostname.endswith(".containers.internal") or hostname.endswith(".cluster.local"):
         return False
     try:
         address = ipaddress.ip_address(hostname)
     except ValueError:
         return "." in hostname
-    return not (address.is_loopback or address.is_private or address.is_link_local)
+    return address.is_global and not (address.is_loopback or address.is_private or address.is_link_local)
