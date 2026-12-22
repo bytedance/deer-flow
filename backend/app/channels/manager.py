@@ -3657,6 +3657,7 @@ class ChannelManager:
         streamed_buffers: dict[str, str] = {}
         current_message_id: str | None = None
         latest_text = ""
+        text_after_values = False
         last_published_text = ""
         last_published_len = 0
         last_publish_at = 0.0
@@ -3694,6 +3695,7 @@ class ChannelManager:
                     accumulated_text, current_message_id = _accumulate_stream_text(streamed_buffers, current_message_id, data)
                     if accumulated_text:
                         latest_text = accumulated_text
+                        text_after_values = True
                 elif event == "error":
                     error_data = data if isinstance(data, dict) else {}
                     logger.warning(
@@ -3711,6 +3713,7 @@ class ChannelManager:
                     replay_gap = True
                 elif event == "values" and isinstance(data, (dict, list)):
                     last_values = data
+                    text_after_values = False
                     # Clarification text is only in the values snapshot;
                     # publish it so the user sees the question mid-stream.
                     if _has_current_turn_clarification(data):
@@ -3765,9 +3768,14 @@ class ChannelManager:
                 _note_run_error(stream_error)
             if replay_gap and last_values is None and not latest_text and stream_error is None:
                 last_values = await self._admitted_turn(client, msg, thread_id)
-            result = last_values if last_values is not None else {"messages": [{"type": "ai", "content": latest_text}]}
-            response_text = _extract_response_text(result, thread_id=thread_id)
+            result = last_values if last_values is not None else {}
             pending_clarification = _has_current_turn_clarification(result)
+            # A tool-step snapshot can precede the entire answer. Keep it for
+            # attachments even when the stream ends with newer assistant text.
+            if last_values is None or (text_after_values and not pending_clarification and stream_error is None and not replay_gap):
+                response_text = latest_text
+            else:
+                response_text = _extract_response_text(result, thread_id=thread_id)
             artifacts = _extract_artifacts(result, thread_id=thread_id)
             # Reuse the storage owner resolved by _handle_chat so artifact delivery
             # matches the upload bucket and we avoid re-running _safe_user_id_for_run

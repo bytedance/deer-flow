@@ -2501,6 +2501,7 @@ class TestChannelManager:
         _run(go())
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("early_snapshot", [False, True], ids=["no-early-state", "after-tool"])
     @pytest.mark.parametrize(
         "event, parts, expected, snapshot",
         [
@@ -2509,7 +2510,7 @@ class TestChannelManager:
         ],
         ids=["numeric-fallback", "cjk-progress"],
     )
-    async def test_streaming_chat_preserves_prefix_overlapping_deltas(self, tmp_path, monkeypatch, event, parts, expected, snapshot):
+    async def test_streaming_chat_preserves_prefix_overlapping_deltas(self, tmp_path, monkeypatch, event, parts, expected, snapshot, early_snapshot):
         from langchain_core.messages import AIMessageChunk
         from langgraph_sdk.client import LangGraphClient
 
@@ -2524,9 +2525,18 @@ class TestChannelManager:
             outbound.append((message.text, message.is_final))
 
         bus.subscribe_outbound(capture)
-        frames = [format_sse(event, serialize_messages_tuple((AIMessageChunk(id="answer", content=part), {}))) for part in parts]
+        frames = []
+        if early_snapshot:
+            messages = [
+                {"type": "human", "content": "Hello"},
+                {"type": "ai", "id": "plan", "content": "Let me check.", "tool_calls": [{"name": "read_file", "id": "lookup"}]},
+                {"type": "tool", "name": "read_file", "tool_call_id": "lookup", "content": "ok"},
+            ]
+            frames.append(format_sse("values", {"messages": messages}))
+        frames.extend(format_sse(event, serialize_messages_tuple((AIMessageChunk(id="answer", content=part), {}))) for part in parts)
         if snapshot is not None:
             frames.append(format_sse("values", {"messages": [{"type": "ai", "id": "answer", "content": snapshot}]}))
+            frames.append(format_sse(event, serialize_messages_tuple((AIMessageChunk(id="answer", content=""), {}))))
         frames.append(format_sse("end", None))
 
         def stream(request):
