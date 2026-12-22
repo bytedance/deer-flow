@@ -1997,6 +1997,7 @@ export interface Translations {
   // Subtasks
   subtasks: {
     subtask: string;
+    stepsUnavailable: string;
     executing: (count: number) => string;
     in_progress: string;
     completed: string;
