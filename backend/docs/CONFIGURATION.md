@@ -983,7 +983,7 @@ scripts/dev_multi_instance.sh down
 Run `scripts/dev_multi_instance.sh up --smoke-model` followed by `scripts/dev_multi_instance.sh check` for two additional checks. Each verifies that A and B reach distinct Gateway processes and explicitly selects the local fixture model. Both skip if the harness has a managed model catalog or cannot confirm the fixture is the only model.
 
 - **Cancellation.** The model blocks a run on A. The check sends an interrupt to B, verifies `interrupted` on both Gateways and a terminal marker in Redis, then compares the SSE replay from B with the stream from A. Smoke mode sets the test run lease to 30 seconds so the owner checks for cancellation every 10 seconds.
-- **Agent artifact.** In a fresh thread on A, the model calls `write_file` and then `present_files` for a unique text file under `/mnt/user-data/outputs`. After the run succeeds, B reads the run's `run.delivery` receipt and downloads the verified path through the artifacts API. The bytes must match exactly. This check is independent of the upload check and skips with `check --with-llm`.
+- **Agent artifact.** Smoke mode keeps the sandbox provider from the base config. To avoid remote writes, this check runs only when `sandbox.use` explicitly selects the built-in `LocalSandboxProvider` (`local` or a registered class path). In a fresh thread on A, the model calls `write_file` and then `present_files` for a unique text file under `/mnt/user-data/outputs`. After the run succeeds, B reads the run's `run.delivery` receipt and downloads the verified path through the artifacts API. The bytes must match exactly. This check is independent of the upload check and skips with `check --with-llm`.
 
 These still need a manual pass:
 

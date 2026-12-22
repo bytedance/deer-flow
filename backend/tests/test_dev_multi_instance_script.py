@@ -619,6 +619,19 @@ def test_cross_gateway_checks_never_start_a_provider_model(tmp_path, mode, check
         check(h)
 
 
+@pytest.mark.parametrize("base", ["sandbox:\n  use: deerflow.community.e2b_sandbox:E2BSandboxProvider", "sandbox:\n  use: deerflow.sandbox.local:OtherProvider", "sandbox:\n  use: [local]", "sandbox: {}", "{}"])
+def test_agent_artifact_requires_an_explicit_local_sandbox_before_any_request(tmp_path, base):
+    def unexpected(request):
+        pytest.fail(f"unexpected request {request.method} {request.url}")
+
+    h = _offline_harness(tmp_path, unexpected, models=[{"name": mi.SMOKE_MODEL_NAME}])
+    source = tmp_path / "base.yaml"
+    source.write_text(base, encoding="utf-8", newline="\n")
+    mi.render_config(source, tmp_path / "config.yaml", database_url=DATABASE_URL, redis_url=REDIS_URL, state_dir=tmp_path, smoke_model=True)
+    with pytest.raises(mi.CheckSkipped, match="LocalSandboxProvider"):
+        mi._check_agent_artifact(h)
+
+
 @pytest.mark.asyncio
 async def test_smoke_model_writes_once_then_presents_only_its_successful_write(tmp_path, monkeypatch):
     monkeypatch.syspath_prepend(str(REPO_ROOT))
@@ -665,8 +678,12 @@ def _record_smoke_worker(request, barrier_dir, owner_prefix, failure):
     return token
 
 
-@pytest.mark.parametrize("failure", [None, "with-llm", "same-worker", "timeout", "error", "missing", "duplicate", "run_id", "thread_id", "event_type", "stale", "unsatisfied", "extra-path", "mismatch", "missing-file", "extra-byte"])
-def test_agent_artifact_from_peer_receipt(tmp_path, monkeypatch, failure):
+@pytest.mark.parametrize(
+    ("failure", "sandbox_use"),
+    [(None, "deerflow.sandbox.local:LocalSandboxProvider"), (None, "deerflow.sandbox.local.local_sandbox_provider:LocalSandboxProvider")]
+    + [(failure, "local") for failure in (None, "with-llm", "same-worker", "timeout", "error", "missing", "duplicate", "run_id", "thread_id", "event_type", "stale", "unsatisfied", "extra-path", "mismatch", "missing-file", "extra-byte")],
+)
+def test_agent_artifact_from_peer_receipt(tmp_path, monkeypatch, failure, sandbox_use):
     import httpx
 
     monkeypatch.setattr(mi, "time", SimpleNamespace(monotonic=iter(range(1000)).__next__, sleep=lambda _: None))
@@ -714,7 +731,7 @@ def test_agent_artifact_from_peer_receipt(tmp_path, monkeypatch, failure):
         return httpx.Response(200, content=text.encode() + (b"!" if failure == "extra-byte" else b""))
 
     h = _offline_harness(tmp_path, response, models=[{"name": mi.SMOKE_MODEL_NAME}])
-    (tmp_path / "config.yaml").write_text(f"models:\n- use: {mi.SMOKE_MODEL_USE}\n", encoding="utf-8")
+    (tmp_path / "config.yaml").write_text(f"models:\n- use: {mi.SMOKE_MODEL_USE}\nsandbox:\n  use: {sandbox_use}\n", encoding="utf-8", newline="\n")
     if failure == "with-llm":
         h.with_llm = True
         with pytest.raises(mi.CheckSkipped, match="without --with-llm"):
