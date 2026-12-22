@@ -4492,11 +4492,11 @@ export function useThreadHistory(
   return {
     messages,
     loading: historyQuery.isLoading || historyQuery.isFetchingNextPage,
-    // New chats have no earlier turns. A failed read on an existing thread
-    // cannot establish that a legacy call ID is unique.
+    // A cached cursor still permits a retry after a failed page fetch.
+    // A failed read without one cannot establish that a legacy call ID is unique.
     hasMore:
-      !threadId || historyQuery.isSuccess
-        ? Boolean(historyQuery.hasNextPage)
+      historyQuery.hasNextPage || historyQuery.isSuccess || !threadId
+        ? historyQuery.hasNextPage
         : undefined,
     loadMore: historyQuery.fetchNextPage,
   };
