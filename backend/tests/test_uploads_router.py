@@ -2644,3 +2644,44 @@ def test_upload_legacy_doc_stays_raw_even_when_conversion_is_enabled(tmp_path):
     convert_mock.assert_not_called()
     assert (thread_uploads_dir / "legacy.doc").read_bytes() == b"legacy-word-bytes"
     assert not (thread_uploads_dir / "legacy.md").exists()
+
+
+def test_upload_files_returns_500_without_leaking_invalid_server_sandbox_selector(tmp_path, monkeypatch):
+    """Invalid server-side ``sandbox.use`` must fail as HTTP 500 without echoing the selector."""
+    from deerflow.sandbox import sandbox_provider as sandbox_provider_module
+
+    thread_uploads_dir = tmp_path / "uploads"
+    thread_uploads_dir.mkdir(parents=True)
+    invalid_selector = "secret-misconfigured-provider"
+    sandbox_provider_module.reset_sandbox_provider()
+    monkeypatch.setattr(
+        sandbox_provider_module,
+        "get_app_config",
+        lambda: SimpleNamespace(sandbox=SimpleNamespace(use=invalid_selector)),
+    )
+
+    try:
+        with (
+            patch.object(uploads, "get_uploads_dir", return_value=thread_uploads_dir),
+            patch.object(uploads, "ensure_uploads_dir", return_value=thread_uploads_dir),
+        ):
+            file = UploadFile(filename="notes.txt", file=BytesIO(b"hello uploads"))
+            with pytest.raises(HTTPException) as exc_info:
+                asyncio.run(call_unwrapped(uploads.upload_files, "thread-valid", request=MagicMock(), files=[file], config=SimpleNamespace()))
+
+        assert exc_info.value.status_code == 500
+        assert invalid_selector not in str(exc_info.value.detail)
+        assert exc_info.value.detail == "Failed to initialize sandbox provider"
+    finally:
+        sandbox_provider_module.reset_sandbox_provider()
+
+
+def test_upload_files_still_returns_400_for_invalid_client_thread_id():
+    """Client-side ``ValueError`` from thread-id validation still maps to HTTP 400."""
+    with patch.object(uploads, "ensure_uploads_dir", side_effect=ValueError("Invalid thread_id")):
+        file = UploadFile(filename="notes.txt", file=BytesIO(b"hello uploads"))
+        with pytest.raises(HTTPException) as exc_info:
+            asyncio.run(call_unwrapped(uploads.upload_files, "thread-bad", request=MagicMock(), files=[file], config=SimpleNamespace()))
+
+    assert exc_info.value.status_code == 400
+    assert exc_info.value.detail == "Invalid thread_id"

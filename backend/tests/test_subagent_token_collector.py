@@ -9,6 +9,7 @@ from langchain.agents import create_agent
 from langchain.agents.middleware import AgentMiddleware
 from langchain_core.language_models.fake_chat_models import FakeMessagesListChatModel
 from langchain_core.messages import AIMessage, HumanMessage, RemoveMessage, ToolMessage
+from langchain_core.outputs import ChatGeneration, LLMResult
 from langchain_core.tools import tool
 from pydantic import TypeAdapter
 from support.subagent_batches import batch_repository as batch_repository
@@ -18,8 +19,13 @@ from deerflow.agents.middlewares.deferred_tool_filter_middleware import (
     DeferredToolFilterMiddleware,
 )
 from deerflow.agents.middlewares.tool_error_handling_middleware import ToolErrorHandlingMiddleware
+from deerflow.subagents.batch_service import _missing_usage_by_model, _usage
 from deerflow.subagents.provider_failures import is_provider_outage
 from deerflow.subagents.token_collector import SubagentTokenCollector
+
+
+def _response(*messages: AIMessage) -> LLMResult:
+    return LLMResult(generations=[[ChatGeneration(message=msg) for msg in messages]])
 
 
 def _make_llm_response(content="Hello", usage=None, response_metadata=None):
@@ -122,12 +128,13 @@ class TestSubagentTokenCollector:
     def test_missing_usage_counts_once_without_inventing_tokens(self):
         collector = SubagentTokenCollector(caller="subagent:test")
         run_id = uuid4()
-        response = _make_llm_response(usage=None, response_metadata={"model_name": "worker"})
+        response = _response(AIMessage(content="answer", response_metadata={"model_name": "worker"}))
         collector.on_llm_end(response, run_id=run_id)
         collector.on_llm_end(response, run_id=run_id)
         [record] = collector.snapshot_records()
         assert record["source_run_id"] == str(run_id)
         assert record["model_name"] == "worker"
+        assert _missing_usage_by_model([record], "configured") == {"worker": 1}
         assert record["count_call"] == record["usage_missing"] == 1
         assert record["input_tokens"] == record["output_tokens"] == record["total_tokens"] == 0
 
@@ -139,6 +146,53 @@ class TestSubagentTokenCollector:
         assert record["count_call"] == 1
         assert record["total_tokens"] == 0
         assert not record.get("usage_missing")
+
+    @pytest.mark.parametrize(
+        ("message", "tokens", "missing"),
+        [
+            (AIMessage(content=" ", response_metadata={"finish_reason": "stop"}), 0, False),
+            (AIMessage(content="Unavailable", additional_kwargs={"deerflow_error_fallback": True}), 0, False),
+            (AIMessage(content="Unavailable", additional_kwargs={"deerflow_error_fallback": True}, usage_metadata={"input_tokens": 12, "output_tokens": 0, "total_tokens": 12}), 12, False),
+            (AIMessage(content="", usage_metadata={"input_tokens": 12, "output_tokens": 0, "total_tokens": 12}), 12, False),
+            (AIMessage(content="", tool_calls=[{"name": "search", "args": {}, "id": "1"}]), 0, True),
+        ],
+        ids=["empty-stop", "fallback", "paid-fallback", "paid-empty", "tool-only"],
+    )
+    def test_batch_pricing_keeps_parent_accounting(self, message, tokens, missing):
+        collector = SubagentTokenCollector(caller="subagent:test")
+        collector.on_llm_end(_response(message), run_id=uuid4())
+        collector.on_llm_end(_make_llm_response(usage={"input_tokens": 12, "output_tokens": 1, "total_tokens": 13}), run_id=uuid4())
+        records = collector.snapshot_records()
+        assert [(r["count_call"], r["total_tokens"]) for r in records] == [(1, tokens), (1, 13)]
+        assert _usage(records)["total_tokens"] == tokens + 13
+        assert _missing_usage_by_model(records, "worker") == ({"worker": 1} if missing else {})
+
+    def test_tool_only_reply_after_paid_empty_reply(self):
+        collector = SubagentTokenCollector(caller="subagent:test")
+        collector.on_llm_end(_make_llm_response("", usage={"input_tokens": 12, "output_tokens": 0, "total_tokens": 12}), run_id=uuid4())
+        collector.on_llm_end(_response(AIMessage(content="", tool_calls=[{"name": "search", "args": {}, "id": "1"}])), run_id=uuid4())
+        assert _missing_usage_by_model(collector.snapshot_records(), "worker") == {"worker": 1}
+
+    @pytest.mark.parametrize("replay", [False, True], ids=["generations", "callbacks"])
+    @pytest.mark.parametrize("named_first", [False, True], ids=["model-last", "model-first"])
+    @pytest.mark.parametrize("reported_zero", [False, True], ids=["missing", "zero"])
+    def test_batch_pricing_with_separate_model_metadata(self, reported_zero, named_first, replay):
+        collector = SubagentTokenCollector(caller="subagent:test")
+        run_id = uuid4()
+        usage = {"input_tokens": 0, "output_tokens": 0, "total_tokens": 0} if reported_zero else None
+        named = AIMessage(content="", usage_metadata=usage, response_metadata={"model": "actual"})
+        answer = AIMessage(content="answer")
+        first, second = (named, answer) if named_first else (answer, named)
+        if replay:
+            collector.on_llm_end(_response(first), run_id=run_id)
+            collector.on_llm_end(_response(second), run_id=run_id)
+        else:
+            collector.on_llm_end(_response(first, second), run_id=run_id)
+        [record] = collector.snapshot_records()
+        assert record["count_call"] == 1
+        assert record["model_name"] == ("actual" if named_first or reported_zero else None)
+        assert record.get("usage_missing") == (None if reported_zero else 1)
+        assert _missing_usage_by_model([record], "worker") == ({} if reported_zero else {"actual": 1})
 
     def test_skips_empty_generation_and_records_later_usage(self):
         collector = SubagentTokenCollector(caller="subagent:test")
@@ -190,14 +244,16 @@ class TestSubagentTokenCollector:
     def test_late_usage_replaces_a_missing_usage_record(self):
         collector = SubagentTokenCollector(caller="subagent:test")
         run_id = uuid4()
-        response = _make_llm_response()
+        response = _response(AIMessage(content="answer", response_metadata={"model_name": "actual"}))
         del response.generations[0][0].message.usage_metadata
         collector.on_llm_end(response, run_id=run_id)
         [pending] = collector.snapshot_records()
-        usage = {"input_tokens": 10, "output_tokens": 5, "total_tokens": 15}
-        collector.on_llm_end(_make_llm_response(usage=usage), run_id=run_id)
-        [record] = collector.snapshot_records()
         assert pending["usage_missing"] == 1
+        assert _missing_usage_by_model([pending], "worker") == {"actual": 1}
+        usage = {"input_tokens": 10, "output_tokens": 5, "total_tokens": 15}
+        collector.on_llm_end(_response(AIMessage(content="", usage_metadata=usage)), run_id=run_id)
+        [record] = collector.snapshot_records()
+        assert _missing_usage_by_model([record], "worker") == {}
         assert record["total_tokens"] == 15
         assert not record.get("usage_missing")
 

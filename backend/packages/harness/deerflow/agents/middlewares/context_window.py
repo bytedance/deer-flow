@@ -11,7 +11,8 @@ Nothing here mutates the messages it receives; callers pass request copies.
 from __future__ import annotations
 
 import re
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
+from functools import partial
 from typing import Any
 
 from deerflow_extension_api import read_provenance
@@ -103,6 +104,25 @@ def overflow_target_tokens(exc: BaseException, detail: str, current_tokens: int,
     return max(1, allowed)
 
 
+def _has_dict_entries(value: Any) -> bool:
+    return isinstance(value, (list, tuple)) and any(isinstance(item, dict) for item in value)
+
+
+def _has_tool_calls(message: Any) -> bool:
+    """Return True when an AIMessage carries any tool-call payload.
+
+    Checks structured ``tool_calls``, ``invalid_tool_calls``, and the raw
+    provider payload in ``additional_kwargs["tool_calls"]`` on the message
+    itself so ``message_units`` keeps it grouped with following tool results.
+    """
+    if not isinstance(message, AIMessage):
+        return False
+    if _has_dict_entries(getattr(message, "tool_calls", None)) or _has_dict_entries(getattr(message, "invalid_tool_calls", None)):
+        return True
+    additional_kwargs = getattr(message, "additional_kwargs", None)
+    return isinstance(additional_kwargs, Mapping) and _has_dict_entries(additional_kwargs.get("tool_calls"))
+
+
 def message_units(messages: list[Any]) -> list[list[Any]]:
     """Group an assistant tool-call message with the tool results answering it.
 
@@ -115,7 +135,7 @@ def message_units(messages: list[Any]) -> list[list[Any]]:
         message = messages[index]
         unit = [message]
         index += 1
-        if isinstance(message, AIMessage) and getattr(message, "tool_calls", None):
+        if _has_tool_calls(message):
             while index < len(messages) and isinstance(messages[index], ToolMessage):
                 unit.append(messages[index])
                 index += 1
@@ -215,6 +235,11 @@ def _pinned_context_ids(history: list[Any], protected: list[Any]) -> set[int]:
     return pinned
 
 
+def _is_builtin_scaled_counter(counter: Callable[..., int]) -> bool:
+    # A partial subclass can override __call__ and count in different units.
+    return type(counter) is partial and counter.func is count_tokens_approximately and not counter.args and counter.keywords == {"use_usage_metadata_scaling": True}
+
+
 def trim_messages_to_budget(
     messages: list[Any],
     *,
@@ -267,11 +292,10 @@ def trim_messages_to_budget(
     def _surviving(dropped: set[int]) -> list:
         return head + [message for index, unit in enumerate(units) if index not in dropped for message in unit] + protected
 
-    # Recount the whole surviving list after each drop. A usage_metadata-scaled
-    # counter is not additive over slices, so summing per-unit counts (or
-    # subtracting a dropped unit's slice) would undercount and let an oversized
-    # request slip through the loop's break condition.
-    total = token_counter(_surviving(set()))
+    total = token_counter(head + history + protected)
+    raw = None
+    last_report = None
+    raw_budget = target_tokens
     dropped: set[int] = set()
     for index, unit in enumerate(units):
         if total <= target_tokens:
@@ -279,7 +303,35 @@ def trim_messages_to_budget(
         if len(unit) == 1 and id(unit[0]) in pinned:
             continue
         dropped.add(index)
-        total = token_counter(_surviving(dropped))
+        # LangChain rounds each message separately before applying any scaling.
+        if token_counter is count_tokens_approximately:
+            total -= count_tokens_approximately(unit)
+            continue
+        if raw is not None:
+            raw -= count_tokens_approximately(unit)
+            if unit[0] is last_report:
+                raw_budget = target_tokens
+            if raw > raw_budget:
+                continue
+        # Always check the first drop directly. A one-unit trim needs no extra
+        # pass, and custom counters always get the complete surviving history.
+        remaining = _surviving(dropped)
+        total = token_counter(remaining)
+        if total <= target_tokens:
+            break
+        if len(dropped) == 1 and _is_builtin_scaled_counter(token_counter):
+            # LangChain's usage scaling only increases the raw estimate.
+            raw = count_tokens_approximately(remaining)
+            for message in reversed(remaining):
+                if isinstance(message, AIMessage) and message.usage_metadata and isinstance(message.usage_metadata.get("total_tokens"), int):
+                    last_report = message
+                    break
+        if raw is not None and total > raw:
+            # For T = ceil(raw * scale), (T - 1) / raw is a lower bound on
+            # scale. While the same usage report survives, dropping earlier
+            # units only shrinks its prefix, so the scale cannot decrease.
+            # Skip only definite misses and recheck every possible fit above.
+            raw_budget = target_tokens * raw // (total - 1)
     trimmed = _surviving(dropped)
     if len(trimmed) >= len(messages) and not any(isinstance(a, ToolMessage) and a.content != b.content for a, b in zip(trimmed, messages)):
         return None
