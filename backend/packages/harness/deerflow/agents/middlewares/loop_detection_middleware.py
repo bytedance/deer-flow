@@ -137,7 +137,11 @@ _ERROR_RESULT_HASH = "error"
 
 _EXCEPTION_CLASS_RE = re.compile(r"\b([A-Z][A-Za-z0-9_]*(?:Error|Exception|Failure))\b")
 _HTTP_STATUS_RE = re.compile(r"\bHTTP\s+([45]\d\d)\b", re.IGNORECASE)
-_TOKEN_RE = re.compile(r"[a-z0-9_./:-]+")
+_CJK_KANA_CLASS = r"\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\U00020000-\U0002a6df\U0002a700-\U0002ee5f\U0002f800-\U0002fa1f\U00030000-\U0003347f\u3041-\u3096\u30a1-\u30fa\u30fc"
+_CJK_KANA_RE = re.compile(rf"[{_CJK_KANA_CLASS}]+")
+# Keep Hangul words intact during tokenization, but distinguish their search targets too.
+_CJK_SEARCH_RE = re.compile(rf"[{_CJK_KANA_CLASS}\uac00-\ud7a3]")
+_TOKEN_RE = re.compile(rf"(?P<cjk>[{_CJK_KANA_CLASS}]+)|(?P<word>(?:(?![{_CJK_KANA_CLASS}])[\w./:-])+)")
 _BASH_NOISE_FLAGS = frozenset({"-q", "-v", "-vv", "-vvv", "-s", "-x", "--quiet", "--verbose", "--no-header"})
 _BASH_NOISE_PREFIXES = ("--tb=", "--color=", "-k")
 
@@ -341,6 +345,25 @@ def _normalize_stem(token: str) -> str:
     return token
 
 
+def _tokenize_jitter_text(raw: str) -> frozenset[str]:
+    """Extract normalized Unicode/CJK-aware tokens for jitter similarity."""
+    tokens: set[str] = set()
+    has_cjk = _CJK_SEARCH_RE.search(raw) is not None
+    for match in _TOKEN_RE.finditer(raw.lower()):
+        cjk_run = match.group("cjk")
+        if cjk_run is not None:
+            if len(cjk_run) == 1:
+                tokens.add(cjk_run)
+            else:
+                for index in range(len(cjk_run) - 1):
+                    tokens.add(cjk_run[index : index + 2])
+            continue
+        word = match.group("word")
+        if word is not None and (len(word) >= 2 or (has_cjk and word.isalnum())):
+            tokens.add(_normalize_stem(word) if word.isascii() else word)
+    return frozenset(tokens)
+
+
 def _extract_jitter_feature(tool_calls: Sequence[dict]) -> tuple[str, frozenset[str]] | None:
     """Extract normalized (tool_name, token_set) for single-tool jitter detection."""
     if len(tool_calls) != 1:
@@ -368,7 +391,7 @@ def _extract_jitter_feature(tool_calls: Sequence[dict]) -> tuple[str, frozenset[
     else:
         raw = f"{args.get('path', '')} {args.get('pattern', '')}"
 
-    tokens = frozenset(_normalize_stem(tok) for tok in _TOKEN_RE.findall(raw.lower()) if len(tok) >= 2)
+    tokens = _tokenize_jitter_text(raw)
     if not tokens:
         return None
     return name, tokens
@@ -391,6 +414,11 @@ def _extract_target_signature(tool_calls: Sequence[dict]) -> str | None:
         url = str(args.get("url") or "").rstrip("/")
         return f"web_fetch:{url}" if url else None
     if name == "web_search":
+        query = str(args.get("query") or "")
+        if _CJK_SEARCH_RE.search(query):
+            # Preserve word order and filters, but keep case-only retries
+            # equivalent for cycle detection, as in ASCII searches.
+            return _search_signature(args, " ".join(query.lower().split()))
         feat = _extract_jitter_feature(tool_calls)
         return f"web_search:{' '.join(sorted(feat[1]))}" if feat else None
     if name in {"grep", "glob"}:
@@ -405,6 +433,90 @@ def _jaccard_similarity(left: frozenset[str], right: frozenset[str]) -> float:
         return 0.0
     union = len(left | right)
     return (len(left & right) / union) if union else 0.0
+
+
+def _compatible_identifiers(left: frozenset[str], right: frozenset[str]) -> bool:
+    """Allow additions without replacing a non-CJK identifier in a shared template."""
+    left_non_cjk = frozenset(tok for tok in left if not _CJK_KANA_RE.match(tok))
+    right_non_cjk = frozenset(tok for tok in right if not _CJK_KANA_RE.match(tok))
+    if left_non_cjk and right_non_cjk and (len(left_non_cjk) < len(left) or len(right_non_cjk) < len(right)):
+        return left_non_cjk <= right_non_cjk or right_non_cjk <= left_non_cjk
+    return True
+
+
+# Treat unknown terms as part of the target, regardless of capitalization.
+_CJK_SEARCH_QUALIFIERS = frozenset("查询 搜索 最新 实时 详情 详细 汇总 概览 介绍 解説 詳細 検索 即時".split())
+_EN_SEARCH_QUALIFIERS = frozenset("tips docs overview reference examples tutorial documentation summary details latest pdf".split())
+
+
+def _search_signature(args: dict, query: str) -> str:
+    filters = {k: v for k, v in args.items() if k != "query" and v is not None}
+    scope = _hash_tool_calls([{"name": "web_search", "args": filters}]) if filters else ""
+    return f"web_search:{scope}:{query}"
+
+
+def _has_quoted_phrase(query: str) -> bool:
+    # Apostrophes inside English words are not quotation marks.
+    text = re.sub(r"(?<=[a-zA-Z])['’](?=[a-zA-Z])", "", query)
+    return any(0 <= text.find(left) < text.rfind(right) for left, right in ('""', "''", "“”", "‘’", "「」", "『』"))
+
+
+def _trim_cjk_qualifier(word: str) -> str:
+    """Trim a joined qualifier only if a complete CJK phrase remains."""
+    if word[:2] in _CJK_SEARCH_QUALIFIERS:
+        core = word[2:].lstrip("：:")
+    elif word[-2:] in _CJK_SEARCH_QUALIFIERS:
+        core = word[:-2].rstrip("：:")
+    else:
+        return word
+    return core if len(core) >= 2 and _CJK_KANA_RE.fullmatch(core) else word
+
+
+def _search_jitter_key(call: dict, tokens: frozenset[str], history: Sequence[_CallObservation]) -> str | None:
+    """Group CJK retries once at admission, without weakening cycle detection."""
+    args, _ = _normalize_tool_call_args(call.get("args", {}))
+    query = str(args.get("query") or "")
+    if not _CJK_SEARCH_RE.search(query):
+        return None
+    if _has_quoted_phrase(query):
+        return _search_signature(args, " ".join(query.split()))
+
+    words = query.lower().split()
+    # A separate year still belongs to the target.
+    if sum(not word.isdecimal() for word in words) == 1:
+        return _search_signature(args, " ".join(_trim_cjk_qualifier(word) for word in words))
+
+    terms = [word for i, word in enumerate(words) if 0 < i < len(words) - 1 or word not in _CJK_SEARCH_QUALIFIERS] or words
+    # Consider at most one addition, keeping names already in the base.
+    core = terms[:-1] if terms[-1] in _EN_SEARCH_QUALIFIERS else [w for w in terms if w not in _EN_SEARCH_QUALIFIERS]
+    if core and len(core) + 1 == len(terms):
+        base = _search_signature(args, " ".join(core))
+        prior = [e for e in history if e.settled and not e.is_error and e.search_key == base]
+        if _optional_search_word(terms, core, tokens, prior):
+            return base
+    return _search_signature(args, " ".join(terms))
+
+
+def _optional_search_word(terms: list[str], core: list[str], tokens: frozenset[str], prior: Sequence[_CallObservation]) -> bool:
+    """Keep changing identifiers distinct even after a generic query."""
+    detached = terms[-1] in _EN_SEARCH_QUALIFIERS and (_CJK_SEARCH_RE.search(core[-1]) is not None or re.fullmatch(r"\d+(?:\.\d+)*", core[-1]) is not None)
+    # Exclude the proposed modifier itself from the English context.
+    english = sum(t.isascii() and t.isalpha() and len(t) > 1 for t in tokens) - 1
+    if detached and english >= 2:
+        # Count letters in the base, not overlapping bigrams. Numbers stay
+        # in the target but do not change which language predominates.
+        letters = [c for word in core for c in word if c.isalpha()]
+        if sum(c.isascii() for c in letters) > len(letters) // 2:
+            return True
+    if not any(e.target_signature == e.search_key for e in prior):
+        return False
+    prior_tokens = [e.jitter_feature[1] for e in prior if e.jitter_feature]
+    if not detached:
+        # Judge the stable English context against both versions, including
+        # the words being swapped. A shared CJK template cannot supply it.
+        return all(english > len(tokens | other) // 2 for other in prior_tokens)
+    # A suffix can extend the base, but cannot replace another identifier.
+    return all(_compatible_identifiers(other, tokens) for other in prior_tokens)
 
 
 @dataclass(frozen=True, slots=True)
@@ -424,6 +536,18 @@ class _CallObservation:
     failed_tools: frozenset[str] = frozenset()
     tool_error_signatures: tuple[tuple[str, str], ...] = ()
     settled: bool = False
+    search_key: str | None = None
+
+    def matches_jitter(self, current: _CallObservation, threshold: float) -> bool:
+        if not self.settled or self.jitter_feature is None or current.jitter_feature is None:
+            return False
+        tool, prior = self.jitter_feature
+        current_tool, tokens = current.jitter_feature
+        if tool != current_tool or _jaccard_similarity(prior, tokens) < threshold:
+            return False
+        if tool == "web_search" and not self.is_error:
+            return self.search_key == current.search_key
+        return _compatible_identifiers(prior, tokens)
 
     @property
     def key(self) -> _ObservationKey:
@@ -1030,11 +1154,9 @@ class LoopDetectionMiddleware(AgentMiddleware[AgentState]):
         """Detect argument-jitter loops hitting the same failure or empty result."""
         if current.jitter_feature is None:
             return None, None
-        tool_name, curr_tokens = current.jitter_feature
+        tool_name = current.jitter_feature[0]
 
-        similar_settled = [
-            entry for entry in history[:-1] if entry.settled and entry.jitter_feature is not None and entry.jitter_feature[0] == tool_name and _jaccard_similarity(entry.jitter_feature[1], curr_tokens) >= self.jitter_similarity_threshold
-        ]
+        similar_settled = [entry for entry in history[:-1] if entry.matches_jitter(current, self.jitter_similarity_threshold)]
         if len(similar_settled) < 2:
             return None, None
 
@@ -1091,6 +1213,9 @@ class LoopDetectionMiddleware(AgentMiddleware[AgentState]):
 
         if stagnant_count >= self.jitter_warn_threshold:
             warn_key = f"jitter:{tool_name}:{best_kind}:{best_sig}"
+            if best_kind == "unchanged" and current.search_key is not None:
+                # Independent searches can return the same empty result.
+                warn_key += ":" + hashlib.sha256(current.search_key.encode("utf-8", "surrogatepass")).hexdigest()
             if warn_key not in self._stagnation_warned.get(scope_key, set()):
                 return (
                     _LoopDecision(
@@ -1269,7 +1394,8 @@ class LoopDetectionMiddleware(AgentMiddleware[AgentState]):
 
             history = self._history.get(scope_key)
             if history and previous is not None and history[-1].message_id == previous.message_id and history[-1].call_hash == previous.call_hash:
-                history[-1] = previous
+                # Keep the grouping chosen before this call ran.
+                history[-1] = replace(previous, search_key=history[-1].search_key)
             if not tool_calls:
                 return None
 
@@ -1289,13 +1415,15 @@ class LoopDetectionMiddleware(AgentMiddleware[AgentState]):
             result_hash = _predict_result_hash(history, call_hash, read_paths, has_bash=has_bash)
             message_id = last_msg.id if isinstance(last_msg.id, str) and last_msg.id else None
             tool_names_tuple = tuple(str(tc.get("name") or "?") for tc in tool_calls)
+            feature = _extract_jitter_feature(tool_calls)
             observation = _CallObservation(
                 call_hash,
                 message_id,
                 result_hash,
                 tool_names=tool_names_tuple,
-                jitter_feature=_extract_jitter_feature(tool_calls),
+                jitter_feature=feature,
                 target_signature=_extract_target_signature(tool_calls),
+                search_key=_search_jitter_key(tool_calls[0], feature[1], history) if feature and feature[0] == "web_search" else None,
             )
             history.append(observation)
             if len(history) > self.window_size:
