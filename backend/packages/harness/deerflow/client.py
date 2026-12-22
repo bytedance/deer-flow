@@ -57,6 +57,7 @@ from deerflow.config.extensions_config import (
 from deerflow.config.paths import get_paths
 from deerflow.config.subagent_runtime_config import SubagentRuntimeConfig
 from deerflow.mcp.lifecycle import LIFECYCLE_KEY, plan_mcp_lifecycle
+from deerflow.mcp.user_config import McpDiscoveryStatus, load_user_mcp_config
 from deerflow.mcp_scope import THREAD_INCARNATION_CONTEXT_KEY
 from deerflow.models import create_chat_model
 from deerflow.models.reasoning import reasoning_capabilities_payload, resolve_reasoning_contract
@@ -183,6 +184,18 @@ class _CachedAgent:
     key: tuple
     graph: CompiledStateGraph
     model_name: str | None
+    personal_servers: tuple[str, ...] = ()
+
+    def matches_personal_catalog(self, owner: str | None) -> bool:
+        if not owner:
+            return not self.personal_servers
+        try:
+            # Runtime names include the owner and a digest of the literal
+            # connection definition, even across equal-size, same-mtime edits.
+            return self.personal_servers == tuple(load_user_mcp_config(owner).get_enabled_mcp_servers())
+        except Exception:
+            # Let normal discovery handle an unreadable or invalid file.
+            return False
 
 
 class DeerFlowClient:
@@ -416,7 +429,7 @@ class DeerFlowClient:
         # Snapshot the key and graph together; another turn may replace the
         # cache entry without affecting the graph this turn has selected.
         cached = self._agent_cache
-        if cached is not None and cached.key == key:
+        if cached is not None and cached.key == key and cached.matches_personal_catalog(owner):
             return cached.graph, cached.model_name
 
         thinking_enabled = cfg.get("thinking_enabled", True)
@@ -503,7 +516,7 @@ class DeerFlowClient:
         # produces one trace with correct session_id / user_id propagation.
         # Attaching them again on the model would emit duplicate spans.
         chat_model = create_chat_model(name=model_name, thinking_enabled=thinking_enabled, reasoning_effort=reasoning_effort, app_config=self._app_config, attach_tracing=False, model_overrides=agent_model_overrides)
-        mcp_discovery_status = {"complete": True}
+        mcp_discovery_status: McpDiscoveryStatus = {"complete": True}
         tools = self._get_tools(
             model_name=model_name,
             subagent_enabled=subagent_enabled,
@@ -615,11 +628,11 @@ class DeerFlowClient:
 
         graph = create_agent(**kwargs)
         if mcp_discovery_status["complete"]:
-            self._agent_cache = _CachedAgent(key, graph, model_name)
+            self._agent_cache = _CachedAgent(key, graph, model_name, mcp_discovery_status.get("personal_servers", ()))
         else:
             # A partial per-user catalog must not become sticky. Leave the
             # graph available for this invocation, then retry discovery on the
-            # next one in case a selected stdio server has recovered.
+            # next one in case a selected server has recovered.
             self._agent_cache = None
             logger.warning("Not caching embedded agent after incomplete user-scoped MCP discovery")
         logger.info("Agent created: agent_name=%s, model=%s, thinking=%s", self._agent_name, model_name, thinking_enabled)
@@ -634,7 +647,7 @@ class DeerFlowClient:
         mcp_plugins: list[str] | None = None,
         groups: list[str] | None = None,
         mcp_user_id: str | None = None,
-        mcp_discovery_status: dict[str, bool] | None = None,
+        mcp_discovery_status: McpDiscoveryStatus | None = None,
     ):
         """Lazy import to avoid circular dependency at module level."""
         from deerflow.tools import get_available_tools

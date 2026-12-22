@@ -2171,12 +2171,17 @@ async def test_check_acceptance_with_lease_drains_check_across_repeated_cancella
 async def test_run_once_detaches_followup_and_restores_polling_graph_on_error():
     from langchain_core.runnables import RunnableLambda
 
-    from deerflow.runtime.user_context import bind_authenticated_user, get_authenticated_user_id, resolve_runtime_owner
+    from deerflow.runtime.user_context import AUTO, bind_embedded_user, get_authenticated_user_id, get_current_user, get_effective_user_id, resolve_runtime_owner, resolve_user_id
 
     observed = []
+    host = SimpleNamespace(id="poller")
 
     async def dispatch(batch):
-        observed.append((batch["user_id"], resolve_runtime_owner(None), get_authenticated_user_id()))
+        observed.append((batch["user_id"], resolve_runtime_owner(None), get_authenticated_user_id(), get_effective_user_id()))
+        try:
+            observed.append(resolve_user_id(AUTO))
+        except RuntimeError:
+            observed.append("unbound")
         return {"status": "dispatched"}
 
     repo = SimpleNamespace(
@@ -2191,13 +2196,15 @@ async def test_run_once_detaches_followup_and_restores_polling_graph_on_error():
             await service.run_once(now=datetime.now(UTC))
         assert resolve_runtime_owner(None) == "poller"
         assert get_authenticated_user_id() == "poller"
+        assert get_current_user() is host
+        assert get_effective_user_id() == "poller"
 
     try:
-        with bind_authenticated_user("poller"):
+        with bind_embedded_user(host, "poller", "poller"):
             await RunnableLambda(poll).ainvoke(None, config={"configurable": {"langgraph_auth_user_id": "poller"}})
         await asyncio.gather(*list(service._continuations.values()))
+        assert observed == [("owner", None, None, "default"), "unbound"]
         repo.finish_continuation.assert_awaited_once()
-        assert observed == [("owner", None, None)]
     finally:
         await service.stop()
 

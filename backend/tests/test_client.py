@@ -1494,6 +1494,61 @@ class TestClientMcpSelection:
         personal.write_text(json.dumps({"mcpServers": {"mine": {"type": "sse", "url": "https://mcp.example", "personal_public_network": True}}}), encoding="utf-8", newline="\n")
 
     @pytest.mark.no_auto_user
+    @pytest.mark.parametrize("change", ["replace", "recover", "role"])
+    def test_personal_catalog_tracks_same_owner_edits(self, offline_client, discovery_session, monkeypatch, change):
+        from _agent_e2e_helpers import FakeToolCallingModel
+
+        from deerflow.mcp.user_config import personal_server_name, user_mcp_config_path
+
+        client, deployment = offline_client
+        deployment.write_text("{}", encoding="utf-8", newline="\n")
+        path = user_mcp_config_path("alice")
+        path.parent.mkdir(parents=True, exist_ok=True)
+        catalogs = []
+
+        class CatalogModel(FakeToolCallingModel):
+            def bind_tools(self, tools, **kwargs):
+                catalogs.append({tool.name for tool in tools if tool.name.startswith("personal_")})
+                return self
+
+        monkeypatch.setattr("deerflow.client.create_chat_model", lambda **kwargs: CatalogModel(responses=[AIMessage(content="done")]))
+
+        def save(url):
+            server = {"type": "sse", "url": url, "personal_public_network": change != "role"}
+            path.write_text(json.dumps({"mcpServers": {"mine": server}}), encoding="utf-8", newline="\n")
+            return {personal_server_name("alice", "mine", server) + "_search"}
+
+        def turn(expected):
+            catalogs.clear()
+            client.chat("catalog", user_id="alice")
+            assert catalogs == [expected]
+            return client._agent
+
+        first = save("https://one.example")
+        if change == "recover":
+            with patch("langchain_mcp_adapters.sessions.sse_client", side_effect=OSError("offline")) as unavailable:
+                turn(set())
+                unavailable.assert_called_once()
+            turn(first)
+            return
+        if change == "role":
+            checker = AsyncMock(side_effect=[True, False, True])
+            monkeypatch.setattr("deerflow.mcp.personal_access._admin_checker", checker)
+            turn(first)
+            turn(set())
+            turn(first)
+            return
+        graph = turn(first)
+        assert graph is not None and turn(first) is graph
+        stamp = path.stat().st_mtime_ns
+        second = save("https://two.example")
+        os.utime(path, ns=(stamp, stamp))
+        assert turn(second) is not graph
+        path.unlink()
+        turn(set())
+        turn(save("https://one.example"))
+
+    @pytest.mark.no_auto_user
     @pytest.mark.parametrize("server_auth", [False, True])
     @pytest.mark.parametrize("owners", [(None, "default", None), ("default", None, "default"), ("alice", "bob", "alice")])
     def test_direct_task_keeps_execution_owner_across_turns(self, offline_client, real_subagents, agent_mcp_transport, discovery_session, monkeypatch, owners, server_auth):

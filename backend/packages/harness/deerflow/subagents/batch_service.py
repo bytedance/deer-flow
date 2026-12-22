@@ -21,7 +21,7 @@ from deerflow.config.subagent_batches_config import SubagentBatchesConfig
 from deerflow.config.subagent_runtime_config import SubagentRuntimeConfig
 from deerflow.extensions import LoadedExtensions, get_loaded_extensions
 from deerflow.mcp_scope import THREAD_INCARNATION_CONTEXT_KEY
-from deerflow.runtime.user_context import bind_authenticated_user, resolve_runtime_user_id
+from deerflow.runtime.user_context import bind_authenticated_user, bind_embedded_user, resolve_runtime_user_id
 from deerflow.sandbox.exceptions import SandboxAuthorizationError
 from deerflow.skills.projection import ThreadSkillViewPin, ThreadSkillViewRevision, pin_thread_skill_view
 from deerflow.subagents.batch_acceptance import check_batch_acceptance
@@ -627,7 +627,11 @@ class SubagentBatchService:
                     batch_id = batch["id"]
                     if batch_id in self._continuations:
                         continue
-                    task = asyncio.create_task(self._continue_batch(batch, owner), name=f"subagent-batch-followup-{batch_id}")
+                    # A follow-up resolves its own principal from the batch.
+                    # Clear both implicit repository and SDK storage ownership
+                    # before asyncio copies the context into the child task.
+                    with bind_embedded_user(None, None, None):
+                        task = asyncio.create_task(self._continue_batch(batch, owner), name=f"subagent-batch-followup-{batch_id}")
                     self._continuations[batch_id] = task
                     task.add_done_callback(lambda done, key=batch_id: self._continuations.pop(key, None) if self._continuations.get(key) is done else None)
             if self._stopping or self._stop.is_set() or getattr(self, "_stop_epoch", 0) != pass_epoch:

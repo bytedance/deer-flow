@@ -6,13 +6,20 @@ import hashlib
 import json
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, TypedDict
 
 from deerflow.config.extensions_config import ExtensionsConfig, read_raw_extensions_config
 from deerflow.config.paths import get_paths
 
 PERSONAL_SERVER_PREFIX = "personal_"
 _FileSignature = tuple[int, int, int, int, int] | None
+
+
+class McpDiscoveryStatus(TypedDict, total=False):
+    """Catalog inputs captured during embedded graph assembly."""
+
+    complete: bool
+    personal_servers: tuple[str, ...]
 
 
 @dataclass(frozen=True)

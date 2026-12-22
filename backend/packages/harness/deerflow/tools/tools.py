@@ -12,6 +12,7 @@ from deerflow.config.app_config import AppConfig
 from deerflow.config.tool_config import ToolConfig
 from deerflow.constants import CONVERSATION_TOOL_USE
 from deerflow.mcp.tasks.runtime import is_mcp_task_runtime_available
+from deerflow.mcp.user_config import McpDiscoveryStatus
 from deerflow.reflection import resolve_variable
 from deerflow.runtime.user_context import AUTO, _AutoSentinel, resolve_runtime_owner
 from deerflow.sandbox.security import is_host_bash_allowed
@@ -177,7 +178,7 @@ def get_available_tools(
     chat_model: BaseChatModel | None = None,
     mcp_browser_user: str | None = None,
     mcp_user_id: str | None | _AutoSentinel = AUTO,
-    mcp_discovery_status: dict[str, bool] | None = None,
+    mcp_discovery_status: McpDiscoveryStatus | None = None,
     include_computer_tools: bool = False,
     personal_mcp_user_id: str | None | _AutoSentinel = AUTO,
 ) -> list[BaseTool]:
@@ -345,12 +346,14 @@ def get_available_tools(
                     refresh_mcp_cache_if_active()
                 from deerflow.mcp.user_tools import get_user_mcp_tools
 
+                personal_complete = True
                 try:
                     personal_tools, personal_config = get_user_mcp_tools(personal_owner)
                 except Exception as exc:
                     # Invalid personal credentials must neither be logged nor
                     # bypass explicit selection of the platform tools.
                     logger.warning("Could not load personal MCP tools (%s)", type(exc).__name__)
+                    personal_complete = False
                     personal_tools, personal_config = [], ExtensionsConfig()
                 if owner and any(server.uses_user_scoped_stdio_auth for server in extensions_config.get_discoverable_mcp_servers().values()):
                     from deerflow.capabilities.runtime import selected_mcp_server_names
@@ -373,6 +376,16 @@ def get_available_tools(
                         logger.warning("Could not discover user-scoped stdio MCP tools (%s)", type(exc).__name__)
                         user_stdio_tools = []
                     mcp_tools.extend(user_stdio_tools)
+                if mcp_discovery_status is not None:
+                    from deerflow.mcp.personal_access import requires_admin
+
+                    # Record the actual discovery snapshot, not a second file
+                    # read. A role check can change independently of the file.
+                    enabled = personal_config.get_enabled_mcp_servers()
+                    mcp_discovery_status["personal_servers"] = tuple(enabled)
+                    discovered = {source["server_name"] for tool in personal_tools if (source := get_mcp_source(tool))}
+                    if not personal_complete or enabled.keys() - discovered or any(requires_admin(server) for server in enabled.values()):
+                        mcp_discovery_status["complete"] = False
                 colliding_names = extensions_config.mcp_servers.keys() & personal_config.mcp_servers.keys()
                 if colliding_names:
                     # A deployment name can match a generated personal runtime
@@ -394,8 +407,12 @@ def get_available_tools(
 
                     mcp_tools = filter_mcp_plugins(mcp_tools, mcp_plugins, extensions_config)
         except ImportError:
+            if mcp_discovery_status is not None:
+                mcp_discovery_status["complete"] = False
             logger.warning("MCP module not available. Install 'langchain-mcp-adapters' package to enable MCP tools.")
         except Exception:
+            if mcp_discovery_status is not None:
+                mcp_discovery_status["complete"] = False
             # Tool caching, pool cleanup and plugin filtering raise ordinary
             # exceptions whose messages are safe and needed for debugging.
             logger.exception("Failed to get cached MCP tools")

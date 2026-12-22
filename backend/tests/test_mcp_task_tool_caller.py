@@ -571,9 +571,38 @@ async def test_remote_task_uses_persisted_user_for_user_scoped_auth(transport: s
         remote_task_id="remote-1",
         driver_data={"status_tool": "status_report", "cancel_tool": "cancel_report"},
     )
-    previous_user = get_current_user()
-    with patch("langchain_mcp_adapters.sessions.create_session", create_session):
+    from langgraph.graph import END, START, StateGraph
+    from langgraph.runtime import get_runtime
+
+    from deerflow.mcp.context_headers import _current_runtime
+    from deerflow.runtime.user_context import bind_authenticated_user, get_authenticated_user_id, resolve_runtime_owner
+
+    observed = []
+
+    async def inspect_call(request, handler):
+        runtime = request.runtime or _current_runtime()
+        observed.append((runtime, resolve_runtime_owner(runtime), get_authenticated_user_id()))
+        return await handler(request)
+
+    caller._interceptors.append(inspect_call)
+
+    async def poll(state):
+        runtime = get_runtime()
+        assert runtime.context["user_id"] == "poller"
         snapshot = await getattr(driver, operation)(reference)
+        assert get_runtime() is runtime
+        assert get_authenticated_user_id() == "poller"
+        return {"snapshot": snapshot}
+
+    graph = StateGraph(dict)
+    graph.add_node("poll", poll)
+    graph.add_edge(START, "poll")
+    graph.add_edge("poll", END)
+    previous_user = get_current_user()
+    with patch("langchain_mcp_adapters.sessions.create_session", create_session), bind_authenticated_user("poller"):
+        output = await graph.compile().ainvoke({}, context={"user_id": "poller"}, config={"configurable": {"langgraph_auth_user_id": "poller"}})
+    snapshot = output["snapshot"]
+    assert observed == [(None, "user-1", None)]
 
     assert get_current_user() is previous_user
     assert snapshot.status == (TaskStatus.WORKING if operation == "get_status" else TaskStatus.CANCELLED)
@@ -683,11 +712,20 @@ async def test_task_user_context_restored_after_remote_error(transport: str, pha
     getattr(session, phase).side_effect = original_error
     previous_user = get_current_user()
 
-    with patch("langchain_mcp_adapters.sessions.create_session", return_value=_SessionContext(session)):
+    from langchain_core.runnables import RunnableLambda
+    from langgraph.config import get_config
+
+    async def poll(_):
+        config_before = get_config()
         with pytest.raises(RuntimeError) as error:
             await _remote_status_call(config)
+        assert error.value is original_error
+        assert get_config() is config_before
+        assert get_current_user() is previous_user
 
-    assert error.value is original_error
+    with patch("langchain_mcp_adapters.sessions.create_session", return_value=_SessionContext(session)):
+        await RunnableLambda(poll).ainvoke(None, config={"configurable": {"thread_id": "poller"}})
+
     assert get_current_user() is previous_user
 
 
@@ -753,25 +791,32 @@ async def test_task_user_auth_passthrough_keeps_server_credential(transport: str
 @pytest.mark.asyncio
 @pytest.mark.parametrize("transport", ["http", "sse"])
 async def test_task_submit_preserves_the_foreground_user_context(transport: str) -> None:
+    from langchain_core.runnables import RunnableLambda
+    from langgraph.config import get_config
+
     config = _remote_config(transport)
     config.mcp_servers["reports"].user_auth = McpUserScopedAuthConfig(users={"user-1": "Bearer user-token"})
     foreground_user = SimpleNamespace(id="user-1", system_role="member")
 
     async def initialize():
         assert get_current_user() is foreground_user
+        assert get_config()["configurable"]["thread_id"] == "thread-1"
+
+    async def submit(_):
+        return await McpTaskToolCaller(config).call_tool(
+            server_name="reports",
+            tool_name="submit_report",
+            arguments={},
+            user_id="user-1",
+            thread_id="thread-1",
+            request_scoped_headers=True,
+        )
 
     session = SimpleNamespace(initialize=initialize, call_tool=AsyncMock(return_value="submitted"))
     token = set_current_user(foreground_user)
     try:
         with patch("langchain_mcp_adapters.sessions.create_session", return_value=_SessionContext(session)):
-            result = await McpTaskToolCaller(config).call_tool(
-                server_name="reports",
-                tool_name="submit_report",
-                arguments={},
-                user_id="user-1",
-                thread_id="thread-1",
-                request_scoped_headers=True,
-            )
+            result = await RunnableLambda(submit).ainvoke(None, config={"configurable": {"thread_id": "thread-1"}})
         assert result == "submitted"
         assert get_current_user() is foreground_user
     finally:

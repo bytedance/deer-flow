@@ -39,6 +39,7 @@ from deerflow.mcp.tasks.runtime import (
     get_mcp_task_submitter,
     validate_mcp_task_config_snapshot,
 )
+from deerflow.mcp.user_config import McpDiscoveryStatus
 from deerflow.mcp.user_scoped_auth import get_http_user_auth, resolve_stdio_user_connection
 from deerflow.mcp_scope import mcp_session_scope_key, runtime_thread_incarnation
 from deerflow.reflection import resolve_variable
@@ -1764,7 +1765,7 @@ async def get_user_scoped_stdio_mcp_tools(
     extensions_config: ExtensionsConfig,
     user_id: str,
     selected: set[str] | None = None,
-    discovery_status: dict[str, bool] | None = None,
+    discovery_status: McpDiscoveryStatus | None = None,
 ) -> list[BaseTool]:
     """Discover deployment stdio servers whose credentials belong to one user."""
     server_names = [name for name, server in extensions_config.get_discoverable_mcp_servers().items() if server.uses_user_scoped_stdio_auth and (selected is None or name in selected)]

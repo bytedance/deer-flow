@@ -12,6 +12,8 @@ from datetime import timedelta
 from functools import partial
 from typing import Any, Literal
 
+from langchain_core.runnables.config import var_child_runnable_config
+
 from deerflow.config.extensions_config import ExtensionsConfig
 from deerflow.config.paths import get_paths
 from deerflow.constants import MCP_TMP_SUBDIR
@@ -128,6 +130,9 @@ class McpTaskToolCaller:
         run after that run ended. ``connection_scope`` is captured in the task
         binding, so an equal deployment server name cannot change its owner.
         """
+        # Interceptors may fall back to get_runtime() when request.runtime
+        # is absent. Only inline submission belongs to the driving graph.
+        graph_token = None if request_scoped_headers else var_child_runnable_config.set({})
         anonymous_token = set_current_user(None) if user_id is None else None
         try:
             if connection_scope == "personal" and agent_auth is not None:
@@ -163,6 +168,8 @@ class McpTaskToolCaller:
         finally:
             if anonymous_token is not None:
                 reset_current_user(anonymous_token)
+            if graph_token is not None:
+                var_child_runnable_config.reset(graph_token)
 
     def _personal_caller_for(self, user_id: str, server_name: str) -> McpTaskToolCaller:
         with self._personal_callers_lock:

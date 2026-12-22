@@ -156,6 +156,12 @@ that proof. Each step restores the host's context before returning control.
 An agent credential grant also requires its own execution owner, even if
 an anonymous turn shares the same storage bucket.
 
+Before reusing a graph, the embedded client compares the caller's enabled
+personal connections with those used for discovery. Editing, enabling or
+removing a connection takes effect on the next turn. The client retries
+incomplete personal discovery and rebuilds catalogs that depend on a live
+administrator check, even if the file has not changed.
+
 For standalone graphs, pass the caller in the run context. The legacy
 `configurable.user_id` field alone selects storage during graph assembly
 and does not supply an MCP caller or authorization principal.
@@ -1062,7 +1068,10 @@ node injects the runtime into any tool parameter named `runtime`, which is how
 both the pooled stdio wrapper and `langchain-mcp-adapters`' HTTP/SSE tool
 receive it. When the call originates outside a tool node, fall back to
 `langgraph.runtime.get_runtime()` (see
-`deerflow/mcp/context_headers.py::_current_runtime`).
+`deerflow/mcp/context_headers.py::_current_runtime`). Durable status and cancel
+calls run outside the polling graph. Both runtime sources are absent there,
+so handle the missing runtime explicitly. Inline submission still has access
+to the submitting run.
 
 Supply the credential on each run request through `config.context.secrets`:
 
