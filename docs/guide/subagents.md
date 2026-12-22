@@ -123,6 +123,10 @@ writer can then commit its closure. Registration and closure each add one
 transaction per eligible execution. The per-item counter updates in the same
 transaction as the checkpoint or write.
 
+If a write batch fails, other tasks sharing that SQLite connection wait for
+rollback before reading or writing. A failed rollback disables both operations
+on the affected connection until the Gateway restarts.
+
 An interrupted stream, an unconfirmed write, or a crash before closure can
 leave the writer unverified indefinitely. A handled provider error can still
 end a stream cleanly and produce a closure record. Old histories, direct

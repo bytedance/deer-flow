@@ -6,8 +6,9 @@ import asyncio
 import logging
 import threading
 import time
-from collections.abc import Callable, Collection, Coroutine, Iterator, Sequence
+from collections.abc import AsyncGenerator, Callable, Collection, Coroutine, Iterator, Sequence
 from concurrent.futures import Future
+from contextlib import aclosing
 from dataclasses import replace
 from typing import Any
 
@@ -29,7 +30,7 @@ class CheckpointWriter:
 
     def __init__(self, store: SubagentClosureStore, expected: WriterIdentity | None) -> None:
         self.loop = asyncio.get_running_loop()
-        self._store = store
+        self.store = store
         self._expected = expected
         self._owner: WriterIdentity | None = None
         self._registration: asyncio.Task[None] | None = None
@@ -67,7 +68,7 @@ class CheckpointWriter:
 
     async def _register(self, owner: WriterIdentity) -> None:
         try:
-            await self._store.register(owner)
+            await self.store.register(owner)
         except RegistrationRolledBack:
             # All concurrent first writes share this one decision. Never retry
             # registration after untracked history may have been written.
@@ -97,7 +98,7 @@ class CheckpointWriter:
             async def write() -> T:
                 if self._registration is not None:
                     await self._registration
-                async with self._store.write_unit():
+                async with self.store.write_unit():
                     result = await operation(bound, batch)
                 self._acknowledged += items
                 self._has_checkpoint |= writes is None
@@ -174,7 +175,7 @@ class CheckpointWriter:
             reason = self._failure or ("producer_incomplete" if not self._finished else "no_checkpoint")
             logger.info("Subagent checkpoint closure unverified execution=%s reason=%s", self._owner.execution_id, reason)
             return None
-        record = await self._store.close_writer(self._owner, expected_revision=self._acknowledged)
+        record = await self.store.close_writer(self._owner, expected_revision=self._acknowledged)
         logger.debug(
             "Subagent checkpoint closed execution=%s revision=%d drain_ms=%.2f commit_ms=%.2f",
             self._owner.execution_id,
@@ -209,22 +210,32 @@ class _ExecutionSaver(BaseCheckpointSaver):
         self._writer.run_sync(lambda: self.aput_writes(config, writes, task_id, task_path))
 
     def get_tuple(self, config: RunnableConfig) -> CheckpointTuple | None:
-        return self._saver.get_tuple(config)
+        return self._writer.run_sync(lambda: self.aget_tuple(config))
 
     async def aget_tuple(self, config: RunnableConfig) -> CheckpointTuple | None:
-        return await self._saver.aget_tuple(config)
+        async with self._writer.store.connection_unit():
+            return await self._saver.aget_tuple(config)
 
     def list(self, config: RunnableConfig | None, *, filter=None, before=None, limit=None) -> Iterator[CheckpointTuple]:
-        return self._saver.list(config, filter=filter, before=before, limit=limit)
+        # Finish the cursor on the owner loop. A synchronous caller may stop
+        # iterating after seal, when it can no longer submit aclose().
+        async def collect():
+            return [row async for row in self.alist(config, filter=filter, before=before, limit=limit)]
 
-    def alist(self, config: RunnableConfig | None, *, filter=None, before=None, limit=None):
-        return self._saver.alist(config, filter=filter, before=before, limit=limit)
+        yield from self._writer.run_sync(collect)
+
+    async def alist(self, config: RunnableConfig | None, *, filter=None, before=None, limit=None) -> AsyncGenerator[CheckpointTuple, None]:
+        async with self._writer.store.connection_unit():
+            async with aclosing(self._saver.alist(config, filter=filter, before=before, limit=limit)) as rows:
+                async for row in rows:
+                    yield row
 
     def get_next_version(self, current, channel):
         return self._saver.get_next_version(current, channel)
 
     def get_delta_channel_history(self, *, config: RunnableConfig, channels: Sequence[str]):
-        return self._saver.get_delta_channel_history(config=config, channels=channels)
+        return self._writer.run_sync(lambda: self.aget_delta_channel_history(config=config, channels=channels))
 
     async def aget_delta_channel_history(self, *, config: RunnableConfig, channels: Sequence[str]):
-        return await self._saver.aget_delta_channel_history(config=config, channels=channels)
+        async with self._writer.store.connection_unit():
+            return await self._saver.aget_delta_channel_history(config=config, channels=channels)

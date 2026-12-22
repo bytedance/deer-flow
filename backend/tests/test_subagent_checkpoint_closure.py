@@ -8,7 +8,7 @@ import json
 import sqlite3
 import threading
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import closing
+from contextlib import aclosing, closing
 from dataclasses import replace
 from pathlib import Path
 from uuid import uuid4
@@ -412,13 +412,18 @@ async def test_writer_tracks_clones_sync_and_async_and_seals_delayed_calls(histo
         await asyncio.to_thread(tracked.put, _config(owner), cp, _metadata(owner), {})
         assert (await clone.aget_tuple(head)).checkpoint["id"] == cp["id"]
         assert (await asyncio.to_thread(tracked.get_tuple, head)).checkpoint["id"] == cp["id"]
+        async with aclosing(tracked.alist(_config(owner))) as async_rows:
+            assert (await anext(async_rows)).checkpoint["id"] == cp["id"]
         assert len([row async for row in tracked.alist(_config(owner))]) == 1
         assert len(await asyncio.to_thread(lambda: list(clone.list(_config(owner))))) == 1
+        rows = clone.list(_config(owner))
+        assert (await asyncio.to_thread(next, rows)).checkpoint["id"] == cp["id"]
         delayed = clone.aput_writes(head, [("messages", "late")], "late")
         writer.producer_finished()
         writer.seal()
         with pytest.raises(ClosureError, match="sealed"):
             await delayed
+        await asyncio.to_thread(rows.close)
         with pytest.raises(ClosureError, match="sealed"):
             await clone.aput_writes(head, [], "empty-late")
         with pytest.raises(ClosureError, match="sealed"):
@@ -529,6 +534,39 @@ async def test_writer_rolls_back_failed_batch_and_latches_failure_across_later_s
         with closing(sqlite3.connect(config.database.sqlite_path)) as db:
             assert db.execute("SELECT count(*) FROM writes").fetchone() == (0,)
             assert _state(db, owner) == (2, None, None)
+
+
+@pytest.mark.parametrize("mode", ["full", "delta"])
+async def test_reader_waits_for_failed_batch_rollback(history, mode):
+    from deerflow.runtime.checkpointer.subagent_writer import CheckpointWriter
+
+    config, owner = history
+    config.database.checkpoint_channel_mode = mode
+    async with make_checkpointer(config) as saver:
+        store = await SubagentClosureStore.install(saver, config)
+        reader = CheckpointWriter(store, None).wrap(saver).with_allowlist({("builtins", "dict")})
+        head = await saver.aput(_config(owner), empty_checkpoint(), _metadata(owner), {})
+        await saver.conn.execute("CREATE TEMP TRIGGER fail_batch BEFORE INSERT ON writes WHEN NEW.idx = 1 BEGIN SELECT RAISE(ABORT, 'second item'); END")
+        started = asyncio.Event()
+
+        async def read():
+            started.set()
+            return await reader.aget_tuple(head)
+
+        # Let a sibling enter the read path in the gap between the saver
+        # releasing its lock on ABORT and the store rolling back the batch.
+        async with asyncio.TaskGroup() as tasks:
+            with pytest.raises(sqlite3.IntegrityError, match="second item"):
+                async with store.write_unit():
+                    try:
+                        await saver.aput_writes(head, [("first", 1), ("second", 2)], "task")
+                    except sqlite3.IntegrityError:
+                        assert saver.conn.in_transaction
+                        pending = tasks.create_task(read())
+                        await started.wait()
+                        raise
+        assert not saver.conn.in_transaction
+        assert pending.result().pending_writes == (await reader.aget_tuple(head)).pending_writes == []
 
 
 async def test_inventory_guard_digest_matches_checkpoint_triggers():
@@ -837,15 +875,18 @@ async def test_close_rejects_nontext_parent_even_if_json_value_matches(history):
             await store.close_writer(owner, expected_revision=1)
 
 
-async def test_unconfirmed_batch_rollback_fences_untracked_siblings_too(history, monkeypatch):
+@pytest.mark.parametrize("mode", ["full", "delta"])
+async def test_unconfirmed_batch_rollback_fences_untracked_siblings_too(history, monkeypatch, mode):
     from deerflow.runtime.checkpointer.subagent_writer import CheckpointWriter
 
     config, owner = history
+    config.database.checkpoint_channel_mode = mode
     async with make_checkpointer(config) as saver:
         store = await SubagentClosureStore.install(saver, config)
         writer = CheckpointWriter(store, owner)
         tracked = writer.wrap(saver)
         head = await tracked.aput(_config(owner), empty_checkpoint(), _metadata(owner), {})
+        target = await tracked.aput(head, empty_checkpoint(), _metadata(owner), {})
         await saver.conn.execute("CREATE TEMP TRIGGER fail_batch BEFORE INSERT ON writes WHEN NEW.idx = 1 BEGIN SELECT RAISE(ABORT, 'second item'); END")
 
         async def unavailable():
@@ -857,16 +898,33 @@ async def test_unconfirmed_batch_rollback_fences_untracked_siblings_too(history,
                 await tracked.aput_writes(head, [("first", 1), ("second", 2)], "task")
         assert saver.conn.in_transaction
         sibling = CheckpointWriter(store, None)
+        reader = sibling.wrap(saver)
+        delta = {"config": target, "channels": ["first"]}
         with pytest.raises(ClosureError, match="restart"):
-            await sibling.wrap(saver).aput({"configurable": {"thread_id": "thread", "checkpoint_ns": "other"}}, empty_checkpoint(), {}, {})
+            await reader.aget_delta_channel_history(**delta)
+        with pytest.raises(ClosureError, match="restart"):
+            await reader.aget_tuple(head)
+        with pytest.raises(ClosureError, match="restart"):
+            await anext(reader.alist(_config(owner)))
+        with pytest.raises(ClosureError, match="restart"):
+            await asyncio.to_thread(reader.get_delta_channel_history, **delta)
+        with pytest.raises(ClosureError, match="restart"):
+            await asyncio.to_thread(reader.get_tuple, head)
+        with pytest.raises(ClosureError, match="restart"):
+            await asyncio.to_thread(lambda: next(reader.list(_config(owner))))
+        # A later rollback cannot repair a contaminated delta cache.
+        await saver.conn.rollback()
+        assert (await saver.aget_delta_channel_history(**delta))["first"]["writes"] == []
+        with pytest.raises(ClosureError, match="restart"):
+            await reader.aput({"configurable": {"thread_id": "thread", "checkpoint_ns": "other"}}, empty_checkpoint(), {}, {})
         for pending in (writer, sibling):
             pending.producer_finished()
             pending.seal()
             assert await pending.drain_and_close() is None
     with closing(sqlite3.connect(config.database.sqlite_path)) as db:
         assert db.execute("SELECT count(*) FROM writes").fetchone() == (0,)
-        assert db.execute("SELECT count(*) FROM checkpoints").fetchone() == (1,)
-        assert _state(db, owner) == (1, None, None)
+        assert db.execute("SELECT count(*) FROM checkpoints").fetchone() == (2,)
+        assert _state(db, owner) == (2, None, None)
 
 
 async def test_closure_waits_for_sync_call_queued_before_seal(history, monkeypatch):

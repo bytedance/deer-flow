@@ -125,20 +125,25 @@ class SubagentClosureStore:
 
     def __init__(self, source: AsyncSqliteSaver) -> None:
         self._source = source
-        self._write_lock = asyncio.Lock()
+        self._connection_lock = asyncio.Lock()
         self._unusable = False
 
     @asynccontextmanager
-    async def write_unit(self) -> AsyncIterator[None]:
-        """Keep other peer writers out until a failed saver batch has rolled back.
-
-        The SQLite saver drops its own lock on error even if a partially
-        executed batch left an open transaction. Its next put would commit
-        that batch. Callers drain this entire unit through cancellation.
-        """
-        async with self._write_lock:
+    async def connection_unit(self) -> AsyncIterator[None]:
+        """Serialize peer access through rollback, checking health after waiting."""
+        async with self._connection_lock:
             if self._unusable:
                 raise ClosureError("Subagent checkpoint connection needs restart")
+            yield
+
+    @asynccontextmanager
+    async def write_unit(self) -> AsyncIterator[None]:
+        """The saver releases its lock on error with a partial batch still open.
+
+        A peer on the same connection could read and cache that batch or
+        commit it on its next put. Keep the connection until rollback settles.
+        """
+        async with self.connection_unit():
             try:
                 yield
             except BaseException:
