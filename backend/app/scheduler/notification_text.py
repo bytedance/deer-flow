@@ -57,8 +57,13 @@ _EGRESS_SECRET_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(r"\bxox[baprs]-[A-Za-z0-9-]{20,}\b"),
     re.compile(r"\bsk-[A-Za-z0-9_-]{20,}\b"),
     re.compile(r"\bAIza[0-9A-Za-z_-]{35}\b"),
-    re.compile(r"(?im)\b(token|password|passwd|api[_-]?key|secret|credential|signature)s?\b\s*[:=]\s*[\"']?([^\"'\s#]+)"),
 )
+# A quoted key or a separator-prefixed name (`access_token`, `client_secret`,
+# `MY_API_KEY`) still binds a credential. The leading guard is not `\b` so the
+# separator before the credential word is allowed, while `tokenizer` and
+# `secretive` stay quiet. Matching starts at the credential word, leaving any
+# prefix such as `ACCESS_` in place; quoted keys and values keep their quotes.
+_EGRESS_CREDENTIAL_ASSIGNMENT_RE = re.compile(r"(?im)(?<![A-Za-z0-9])((?:token|password|passwd|api[_-]?key|secret|credential|signature)s?[\"']?\s*[:=]\s*)([\"']?)([^\"'\s#]+)\2?")
 # The patterns above only reach a value that follows a secret-like key. Two
 # credential carriers have no such key: a URL's user info
 # (``postgres://user:pass@host``) and an ``Authorization``/``Cookie`` header
@@ -98,6 +103,11 @@ def _redact_cookie_header(match: re.Match[str]) -> str:
     return f"{match.group(1)}{_EGRESS_REDACTION}"
 
 
+def _redact_credential_assignment(match: re.Match[str]) -> str:
+    quote = match.group(2)
+    return f"{match.group(1)}{quote}{_EGRESS_REDACTION}{quote}"
+
+
 def redact_egress_text(text: str) -> str:
     """Scrub likely secrets from text before it is pushed to external IM."""
     if not text:
@@ -109,11 +119,9 @@ def redact_egress_text(text: str) -> str:
     redacted = _DIGEST_HEADER_RE.sub(_redact_digest_header, redacted)
     redacted = _AUTH_HEADER_RE.sub(_redact_auth_header, redacted)
     redacted = _COOKIE_HEADER_RE.sub(_redact_cookie_header, redacted)
+    redacted = _EGRESS_CREDENTIAL_ASSIGNMENT_RE.sub(_redact_credential_assignment, redacted)
     for pattern in _EGRESS_SECRET_PATTERNS:
-        if pattern.groups:
-            redacted = pattern.sub(lambda match: f"{match.group(1)}={_EGRESS_REDACTION}", redacted)
-        else:
-            redacted = pattern.sub(_EGRESS_REDACTION, redacted)
+        redacted = pattern.sub(_EGRESS_REDACTION, redacted)
     return redacted
 
 

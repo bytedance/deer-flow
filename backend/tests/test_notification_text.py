@@ -220,6 +220,37 @@ def test_redact_egress_text_scrubs_seeded_secret():
     assert "[redacted]" in redacted
 
 
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        ("ACCESS_TOKEN=oauth-secret", "ACCESS_TOKEN=[redacted]"),
+        ("GITHUB_TOKEN=token-secret", "GITHUB_TOKEN=[redacted]"),
+        (
+            '{"api_key": "api-secret", "next": 1}',
+            '{"api_key": "[redacted]", "next": 1}',
+        ),
+        ('{"client_secret": "client-secret"}', '{"client_secret": "[redacted]"}'),
+        ("client_secret: 'client-secret'", "client_secret: '[redacted]'"),
+        ('token="quoted-secret"', 'token="[redacted]"'),
+    ],
+)
+def test_redact_egress_text_scrubs_quoted_and_separator_credential_bindings(text: str, expected: str):
+    assert redact_egress_text(text) == expected
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "tokenizer=fine-value",
+        "secretive=stays",
+        "token_count=3",
+        '{"next": 1}',
+    ],
+)
+def test_redact_egress_text_keeps_non_credential_bindings(text: str):
+    assert redact_egress_text(text) == text
+
+
 def test_redact_egress_text_scrubs_entire_pem_block():
     pem_body = "ABCDEFSECRETKEYBODY"
     pem = "-----BEGIN PRIVATE KEY-----\n" + pem_body + "\n-----END PRIVATE KEY-----"
