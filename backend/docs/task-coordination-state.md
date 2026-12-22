@@ -138,8 +138,10 @@ longer than five seconds after the fence is committed, the response is HTTP 202
 with status `cancelling`. The Gateway continues confirming in the background
 and publishes `cancelled` once the runs have stopped and batch cancellation is
 requested. A permission withdrawn between the check and the fence leaves the
-task `cancelling` until the permission is restored and recovery or a later
-authorized cancellation completes it. Poll
+task `cancelling` only if a remaining run or native batch operation needs that
+permission; it then stays `cancelling` until the permission is restored and
+recovery or a later authorized cancellation completes it. A fenced task with no
+active runs or batches still finishes. Poll
 `GET /api/coordination/tasks/{task_id}` for the status.
 
 To refresh `expected_revision`, read `task.revision` from
