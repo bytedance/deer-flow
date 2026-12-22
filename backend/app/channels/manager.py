@@ -12,7 +12,7 @@ import re
 import stat
 import time
 import uuid
-from collections import OrderedDict
+from collections import Counter, OrderedDict
 from collections.abc import Awaitable, Callable, Iterator, Mapping
 from contextlib import contextmanager, suppress
 from contextvars import ContextVar
@@ -949,13 +949,15 @@ def _messages_from_result(result: dict | list) -> list[Any]:
     return []
 
 
-def _current_turn_messages(result: dict | list) -> list[dict[str, Any]]:
+def _current_turn_messages(result: dict | list, *, skip_hidden_controls: bool = False, thread_id: str | None = None) -> list[dict[str, Any]]:
     messages = _messages_from_result(result)
     current_turn: list[dict[str, Any]] = []
     for msg in reversed(messages):
         if not isinstance(msg, dict):
             continue
         if msg.get("type") == "human":
+            if skip_hidden_controls and _is_hidden_human_control_message(msg, thread_id=thread_id):
+                continue
             break
         current_turn.append(msg)
     current_turn.reverse()
@@ -1212,43 +1214,73 @@ def _accumulate_stream_text(
     return buffers[message_id], message_id
 
 
-def _extract_artifacts(result: dict | list, *, thread_id: str | None = None) -> list[str]:
-    """Extract artifact paths from the last AI response cycle only.
+def _presentation_id(value: Any) -> str:
+    # Match the missing-ID spellings used by DanglingToolCallMiddleware.
+    if not isinstance(value, str) or not value.strip() or value in ("None", "missing_tool_call_id"):
+        return ""
+    return value
 
-    Instead of reading the full accumulated ``artifacts`` state (which contains
-    all artifacts ever produced in the thread), this inspects the messages after
-    the last human message and collects file paths from ``present_files`` tool
-    calls.  This ensures only newly-produced artifacts are returned.
-    """
-    if isinstance(result, list):
-        messages = result
-    elif isinstance(result, dict):
-        messages = result.get("messages", [])
-    else:
-        return []
 
-    artifacts: list[str] = []
-    for msg in reversed(messages):
-        if not isinstance(msg, dict):
-            continue
-        # Stop at the last human message — anything before it is a previous turn
-        if msg.get("type") == "human":
-            if _is_hidden_human_control_message(msg, thread_id=thread_id):
+def _record_presentation_result(rejections: dict[str, list[bool]], msg: Mapping[str, Any]) -> None:
+    if msg.get("name") and msg["name"] != "present_files":
+        return
+    # A Command can carry a rejection with the default ToolMessage status
+    # "success". Older results carry only the error text.
+    kwargs = msg.get("additional_kwargs")
+    meta = kwargs.get("deerflow_tool_meta") if isinstance(kwargs, Mapping) else None
+    failed = msg.get("status") == "error" or (isinstance(meta, Mapping) and meta.get("status") == "error")
+    rejected = failed or _extract_text_content(msg.get("content")).startswith("Error:")
+    rejections.setdefault(_presentation_id(msg.get("tool_call_id")), []).append(rejected)
+
+
+def _presentation_paths(calls: list[dict], rejections: dict[str, list[bool]], *, require_result: bool) -> Iterator[str]:
+    """Match results within one assistant message, even if a retry reuses an ID."""
+    presentations = [(_presentation_id(tc.get("id")), tc.get("args")) for tc in calls if isinstance(tc, dict) and tc.get("name") == "present_files"]
+    counts = Counter(key for key, _ in presentations)
+    positions: Counter[str] = Counter()
+    for key, args in presentations:
+        index = positions[key]
+        positions[key] += 1
+        outcomes = rejections.get(key, [])
+        # LangGraph ToolNode returns parallel results in call order. With
+        # duplicate IDs, a partial group cannot identify the surviving calls.
+        if outcomes:
+            if len(outcomes) != counts[key] or outcomes[index]:
                 continue
-            break
-        # Look for AI messages with present_files tool calls
+        elif require_result or counts[key] > 1:
+            # Older completed histories can contain a single call without a result.
+            continue
+        paths = args.get("filepaths") if isinstance(args, dict) else None
+        if isinstance(paths, list):
+            yield from (path for path in paths if isinstance(path, str))
+
+
+def _extract_artifacts(
+    result: dict | list,
+    *,
+    thread_id: str | None = None,
+    streamed_results: dict[str, list[bool]] | None = None,
+    require_result: bool = False,
+) -> list[str]:
+    """Collect this turn's presentations in call order, excluding failed batches."""
+    artifacts: list[str] = []
+    calls: list[dict] = []
+    rejections: dict[str, list[bool]] = {}
+    for msg in _current_turn_messages(result, skip_hidden_controls=True, thread_id=thread_id):
         if msg.get("type") == "ai":
-            message_paths: list[str] = []
-            for tc in msg.get("tool_calls", []):
-                if isinstance(tc, dict) and tc.get("name") == "present_files":
-                    args = tc.get("args", {})
-                    paths = args.get("filepaths", [])
-                    if isinstance(paths, list):
-                        message_paths.extend(p for p in paths if isinstance(p, str))
-            # The scan runs newest-first; prepend so earlier calls stay first.
-            artifacts[:0] = message_paths
-    # Match the ``merge_artifacts`` reducer: first-presented order, no repeats,
-    # so a file presented twice in one turn is uploaded once.
+            if calls:
+                artifacts.extend(_presentation_paths(calls, rejections, require_result=require_result))
+            calls = msg.get("tool_calls") or []
+            rejections.clear()
+        elif calls and msg.get("type") == "tool":
+            _record_presentation_result(rejections, msg)
+
+    # A tool frame may arrive just before a disconnect. It can answer a
+    # pending call in the last snapshot, never replace an existing result.
+    if calls:
+        for key, outcomes in (streamed_results or {}).items():
+            rejections.setdefault(key, outcomes)
+        artifacts.extend(_presentation_paths(calls, rejections, require_result=require_result))
     return list(dict.fromkeys(artifacts))
 
 
@@ -3649,6 +3681,7 @@ class ChannelManager:
         logger.info("[Manager] invoking runs.stream(thread_id=%s, text_len=%d)", thread_id, len(msg.text or ""))
 
         last_values: dict[str, Any] | list | None = None
+        streamed_results: dict[str, list[bool]] = {}
         streamed_buffers: dict[str, str] = {}
         current_message_id: str | None = None
         latest_text = ""
@@ -3688,6 +3721,12 @@ class ChannelManager:
                 data = getattr(chunk, "data", None)
 
                 if event in MESSAGE_STREAM_EVENTS:
+                    payload = data[0] if isinstance(data, (list, tuple)) and data else data
+                    if isinstance(payload, Mapping) and _stream_payload_type(payload) in ("tool", "ToolMessage"):
+                        tool = payload.get("kwargs") if payload.get("type") == "constructor" else payload
+                        if isinstance(tool, Mapping):
+                            _record_presentation_result(streamed_results, tool)
+                        continue
                     accumulated_text, current_message_id = _accumulate_stream_text(streamed_buffers, current_message_id, data)
                     if accumulated_text:
                         latest_text = accumulated_text
@@ -3711,6 +3750,7 @@ class ChannelManager:
                     replay_gap = True
                 elif event == "values" and isinstance(data, (dict, list)):
                     last_values = data
+                    streamed_results.clear()
                     text_after_values = False
                     # Clarification text is only in the values snapshot;
                     # publish it so the user sees the question mid-stream.
@@ -3774,7 +3814,12 @@ class ChannelManager:
                 response_text = latest_text
             else:
                 response_text = _extract_response_text(result, thread_id=thread_id)
-            artifacts = _extract_artifacts(result, thread_id=thread_id)
+            artifacts = _extract_artifacts(
+                result,
+                thread_id=thread_id,
+                streamed_results=streamed_results,
+                require_result=not stream_ended or stream_error is not None,
+            )
             # Reuse the storage owner resolved by _handle_chat so artifact delivery
             # matches the upload bucket and we avoid re-running _safe_user_id_for_run
             # (and its possible filesystem touch) on the streaming-error path.
