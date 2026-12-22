@@ -1,6 +1,7 @@
 """Preserve the target HTTP status across both Unbrowse MCP payload forms."""
 
 import json
+from functools import partial
 from types import SimpleNamespace
 
 import httpx
@@ -150,9 +151,8 @@ def _fetch(monkeypatch, structured, metadata, markdown="Body", **fields):
         assert json.loads(request.content)["params"]["name"] == "unbrowse.scrape"
         return httpx.Response(200, json={"jsonrpc": "2.0", "id": 1, "result": result})
 
-    real_client = httpx.Client
-    transport = httpx.MockTransport(respond)
-    monkeypatch.setattr(tools.httpx, "Client", lambda **kwargs: real_client(transport=transport, **kwargs))
+    client = partial(httpx.Client, transport=httpx.MockTransport(respond))
+    monkeypatch.setattr(tools, "httpx", SimpleNamespace(Client=client, HTTPStatusError=httpx.HTTPStatusError))
     monkeypatch.setattr(tools, "get_app_config", lambda: SimpleNamespace(get_tool_config=lambda _: SimpleNamespace(model_extra={"api_key": "synthetic"})))
     output = tools.web_fetch_tool.invoke({"url": "https://example.invalid/page"})
     assert len(requests) == 1
@@ -171,9 +171,8 @@ def _fetch_tool_call(monkeypatch, structured, metadata, markdown="Body", **field
         assert json.loads(request.content)["params"]["name"] == "unbrowse.scrape"
         return httpx.Response(200, json={"jsonrpc": "2.0", "id": 1, "result": result})
 
-    real_client = httpx.Client
-    transport = httpx.MockTransport(respond)
-    monkeypatch.setattr(tools.httpx, "Client", lambda **kwargs: real_client(transport=transport, **kwargs))
+    client = partial(httpx.Client, transport=httpx.MockTransport(respond))
+    monkeypatch.setattr(tools, "httpx", SimpleNamespace(Client=client, HTTPStatusError=httpx.HTTPStatusError))
     monkeypatch.setattr(tools, "get_app_config", lambda: SimpleNamespace(get_tool_config=lambda _: SimpleNamespace(model_extra={"api_key": "synthetic"})))
     msg = tools.web_fetch_tool.invoke({"name": "web_fetch", "args": {"url": "https://example.invalid/page"}, "id": "tc-1", "type": "tool_call"})
     assert len(requests) == 1
