@@ -450,7 +450,9 @@ _EN_SEARCH_QUALIFIERS = frozenset("tips docs overview reference examples tutoria
 
 
 def _search_filter_scope(args: dict) -> str | None:
-    filters = {k: v for k, v in args.items() if k != "query" and v is not None}
+    # A provider can override the requested result count. When a larger
+    # request actually returns more results, the result hash records progress.
+    filters = {k: v for k, v in args.items() if k not in {"query", "max_results"} and v is not None}
     return _hash_tool_calls([{"name": "web_search", "args": filters}]) if filters else None
 
 
