@@ -764,14 +764,20 @@ class _BoundAgentRuns:
 
         The worker stages the status before it stores the delivery receipt. Until
         the durable row follows, the outcome can still change and the thread
-        rejects a new run.
+        rejects a new run. A scheduled goal blocks the thread until its cleanup
+        is done as well.
         """
-        manager = getattr(self._host.app.state, "run_manager", None)
+        state = self._host.app.state
+        manager = getattr(state, "run_manager", None)
         record = await manager.get(run.run_id, user_id=self._user_id) if manager is not None else None
         if record is None:
             return True
-        if record.status != run.status:
+        if record.status != run.status or record.finalizing or record.scheduled_goal_cleanup_pending:
             return False
-        # A worker that has exited cannot commit anymore, so do not wait for it.
-        worker_exited = record.task is None or record.task.done()
-        return worker_exited or (record.terminal_status_persisted and not record.finalizing)
+        if record.terminal_status_persisted:
+            return True
+        if record.task is None or not record.task.done():
+            return False
+        # The worker exited without a confirmed commit, so only the row can tell.
+        row = await state.run_store.get(run.run_id, user_id=self._user_id)
+        return row is not None and row["status"] == run.status

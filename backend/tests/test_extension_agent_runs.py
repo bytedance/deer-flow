@@ -463,6 +463,56 @@ async def test_wait_returns_after_the_outcome_is_committed(runtime, monkeypatch)
 
 
 @pytest.mark.asyncio
+async def test_wait_covers_scheduled_goal_cleanup(runtime):
+    runs, state, *_ = runtime
+    thread = await runs.create_thread(thread_id="wait-goal-cleanup")
+    first = await runs.start(thread_id=thread, input={"messages": [{"role": "user", "content": "first"}]})
+    await runs.wait(thread_id=thread, run_id=first.run_id, timeout=5)
+    record = await state.run_manager.get(first.run_id)
+    await record.task
+    assert record.terminal_status_persisted
+    # The worker clears this flag several awaits after it commits the status.
+    record.scheduled_goal_cleanup_pending = True
+    with pytest.raises(AgentRunError) as busy:
+        await runs.start(thread_id=thread, input={"messages": [{"role": "user", "content": "early"}]})
+    assert busy.value.status_code == 409
+    with pytest.raises(TimeoutError):
+        await runs.wait(thread_id=thread, run_id=first.run_id, timeout=0.05)
+    record.scheduled_goal_cleanup_pending = False
+    assert (await runs.wait(thread_id=thread, run_id=first.run_id, timeout=5)).status == "success"
+
+
+@pytest.mark.asyncio
+async def test_wait_checks_the_row_when_the_worker_exits_without_a_confirmed_commit(runtime, monkeypatch):
+    import asyncio
+
+    runs, state, *_ = runtime
+    stage = state.run_manager.set_status_if_not_cancelled
+
+    async def fail_commit(run_id, status, *, persist=True, **kwargs):
+        if persist:
+            raise RuntimeError("store unavailable")
+        return await stage(run_id, status, persist=persist, **kwargs)
+
+    unavailable = AsyncMock(side_effect=RuntimeError("store unavailable"))
+    monkeypatch.setattr(state.run_manager, "set_status_if_not_cancelled", fail_commit)
+    monkeypatch.setattr(state.run_manager, "persist_current_status", unavailable)
+    monkeypatch.setattr(state.run_manager, "update_run_completion", unavailable)
+    thread = await runs.create_thread(thread_id="wait-uncommitted")
+    first = await runs.start(thread_id=thread, input={"messages": [{"role": "user", "content": "first"}]})
+    record = await state.run_manager.get(first.run_id)
+    await asyncio.wait_for(asyncio.shield(record.task), 5)
+    assert (await runs.get(thread_id=thread, run_id=first.run_id)).status == "success"
+    # The durable row still holds the thread's active slot.
+    assert (await state.run_store.get(first.run_id))["status"] == "running"
+    with pytest.raises(TimeoutError):
+        await runs.wait(thread_id=thread, run_id=first.run_id, timeout=0.05)
+    await state.run_store.update_status(first.run_id, "success")
+    assert not record.terminal_status_persisted
+    assert (await runs.wait(thread_id=thread, run_id=first.run_id, timeout=5)).status == "success"
+
+
+@pytest.mark.asyncio
 async def test_pre_model_interrupt_records_the_prompt_once_on_the_paused_run(runtime):
     from langchain_core.language_models.fake_chat_models import FakeListChatModel
 
