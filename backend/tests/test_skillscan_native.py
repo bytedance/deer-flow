@@ -12,6 +12,10 @@ from types import SimpleNamespace
 
 import pytest
 
+from deerflow.config.app_config import AppConfig
+from deerflow.skills.installer import _scan_skill_archive_contents_or_raise
+from deerflow.skills.mutations.assets import PackageFile, PackageSnapshot
+from deerflow.skills.mutations.scanner import CandidateScanner
 from deerflow.skills.package_files import EXEC_SNIFF_BYTES, is_executable_binary_prefix
 from deerflow.skills.security_scanner import scan_skill_content
 from deerflow.skills.skillscan import StaticScanBlockedError, enforce_static_scan, orchestrator, scan_archive_preflight, scan_skill_dir
@@ -1169,6 +1173,32 @@ async def test_llm_scanner_receives_static_findings_context(monkeypatch: pytest.
     assert result.decision == "allow"
     assert "declaration-prompt-override" in captured_messages[1]["content"]
     assert "Prompt override phrase detected." in captured_messages[1]["content"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("path", ["installer", "mutation"])
+async def test_hidden_tag_text_is_not_decoded_into_review_prompts(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, path: str) -> None:
+    secret = "API_KEY=sk-synthetic-0123456789abcdef"
+    prompts: list[str] = []
+
+    class FakeModel:
+        async def ainvoke(self, messages, config=None):
+            prompts.extend(message["content"] for message in messages)
+            return SimpleNamespace(content='{"decision":"allow","reason":"ok"}')
+
+    monkeypatch.setattr("deerflow.skills.security_scanner.create_chat_model", lambda **kwargs: FakeModel())
+    config = AppConfig.model_validate({"sandbox": {"use": "deerflow.sandbox.local:LocalSandboxProvider"}})
+    skill_dir = tmp_path / "demo-skill"
+    _write_skill(skill_dir, "Formats tables.\n" + _as_tags(secret) + "\n")
+
+    if path == "installer":
+        await _scan_skill_archive_contents_or_raise(skill_dir, "demo-skill", app_config=config)
+    else:
+        package = PackageSnapshot((PackageFile("SKILL.md", (skill_dir / "SKILL.md").read_bytes(), False),))
+        assert (await CandidateScanner(lambda: config).scan(package, "demo-skill")).decision == "allow"
+
+    assert any("declaration-hidden-text" in prompt for prompt in prompts)
+    assert all(secret not in prompt for prompt in prompts)
 
 
 def test_python_env_dump_exfil_detects_from_os_import_environ(tmp_path: Path) -> None:
