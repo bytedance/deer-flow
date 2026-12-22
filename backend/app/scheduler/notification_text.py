@@ -63,7 +63,33 @@ _EGRESS_SECRET_PATTERNS: tuple[re.Pattern[str], ...] = (
 # separator before the credential word is allowed, while `tokenizer` and
 # `secretive` stay quiet. Matching starts at the credential word, leaving any
 # prefix such as `ACCESS_` in place; quoted keys and values keep their quotes.
-_EGRESS_CREDENTIAL_ASSIGNMENT_RE = re.compile(r"(?im)(?<![A-Za-z0-9])((?:token|password|passwd|api[_-]?key|secret|credential|signature)s?[\"']?\s*[:=]\s*)([\"']?)([^\"'\s#]+)\2?")
+_EGRESS_CREDENTIAL_ASSIGNMENT_RE = re.compile(
+    r"""
+    (?<![A-Za-z0-9])
+    (?P<key>(?:token|password|passwd|api[_-]?key|secret|credential|signature)s?)
+    (?P<between>["']?[ \t]*[:=][ \t]*)
+    (?:
+        "(?P<double>(?:\\.|[^"\\\r\n])*)"?
+        |
+        '(?P<single>(?:\\.|[^'\\\r\n])*)'?
+        |
+        (?P<bare>[^\s"',;}\]]+)
+    )
+    """,
+    re.IGNORECASE | re.MULTILINE | re.VERBOSE,
+)
+_TOKEN_USAGE_KEYS = frozenset(
+    {
+        "tokens",
+        "total_tokens",
+        "input_tokens",
+        "output_tokens",
+        "prompt_tokens",
+        "completion_tokens",
+        "cached_tokens",
+        "reasoning_tokens",
+    }
+)
 # The patterns above only reach a value that follows a secret-like key. Two
 # credential carriers have no such key: a URL's user info
 # (``postgres://user:pass@host``) and an ``Authorization``/``Cookie`` header
@@ -104,8 +130,27 @@ def _redact_cookie_header(match: re.Match[str]) -> str:
 
 
 def _redact_credential_assignment(match: re.Match[str]) -> str:
-    quote = match.group(2)
-    return f"{match.group(1)}{quote}{_EGRESS_REDACTION}{quote}"
+    if _is_token_usage_measurement(match):
+        return match.group(0)
+    prefix = match.group("key") + match.group("between")
+    if match.group("double") is not None:
+        return f'{prefix}"{_EGRESS_REDACTION}"'
+    if match.group("single") is not None:
+        return f"{prefix}'{_EGRESS_REDACTION}'"
+    return f"{prefix}{_EGRESS_REDACTION}"
+
+
+def _is_token_usage_measurement(match: re.Match[str]) -> bool:
+    text = match.string
+    start = match.start("key")
+    while start > 0 and (text[start - 1].isalnum() or text[start - 1] in "_.-"):
+        start -= 1
+    name = text[start : match.end("key")].lower()
+    if name not in _TOKEN_USAGE_KEYS:
+        return False
+    if match.group("double") is not None or match.group("single") is not None:
+        return False
+    return re.fullmatch(r"[0-9]+(?:\.[0-9]+)?", match.group("bare") or "") is not None
 
 
 def redact_egress_text(text: str) -> str:

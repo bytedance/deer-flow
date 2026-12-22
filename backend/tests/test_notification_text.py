@@ -232,6 +232,26 @@ def test_redact_egress_text_scrubs_seeded_secret():
         ('{"client_secret": "client-secret"}', '{"client_secret": "[redacted]"}'),
         ("client_secret: 'client-secret'", "client_secret: '[redacted]'"),
         ('token="quoted-secret"', 'token="[redacted]"'),
+        (
+            '{access_token:null,password:"hunter2"}',
+            '{access_token:[redacted],password:"[redacted]"}',
+        ),
+        (
+            'ACCESS_TOKEN=;password="sensitive-value"',
+            'ACCESS_TOKEN=;password="[redacted]"',
+        ),
+        ('{"api_key":"alpha#beta"}', '{"api_key":"[redacted]"}'),
+        ('{"api_key": "two words"}', '{"api_key": "[redacted]"}'),
+        ('{"api_key": "a\\"b"}', '{"api_key": "[redacted]"}'),
+        ("api_key='#secret'", "api_key='[redacted]'"),
+        ("api_key=#secret", "api_key=[redacted]"),
+        (
+            'ACCESS_TOKEN=\npassword="sensitive-value"',
+            'ACCESS_TOKEN=\npassword="[redacted]"',
+        ),
+        ('{"api_key": "unterminated', '{"api_key": "[redacted]"'),
+        ("ACCESS_TOKEN=1234", "ACCESS_TOKEN=[redacted]"),
+        ("access_total_tokens=1234", "access_total_tokens=[redacted]"),
     ],
 )
 def test_redact_egress_text_scrubs_quoted_and_separator_credential_bindings(text: str, expected: str):
@@ -245,6 +265,10 @@ def test_redact_egress_text_scrubs_quoted_and_separator_credential_bindings(text
         "secretive=stays",
         "token_count=3",
         '{"next": 1}',
+        "total_tokens=1234",
+        "input_tokens=500",
+        '{"total_tokens": 1234}',
+        "tokens=1234",
     ],
 )
 def test_redact_egress_text_keeps_non_credential_bindings(text: str):
