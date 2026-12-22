@@ -537,7 +537,7 @@ class ThreadSearchRequest(BaseModel):
     metadata: dict[str, Any] = Field(default_factory=dict, description="Metadata filter (exact match)")
     project_id: str | None = Field(default=None, description="Filter by project; explicit null = unassigned threads; omit key for all")
     limit: int = Field(default=100, ge=1, le=1000, description="Maximum results")
-    offset: int = Field(default=0, ge=0, description="Pagination offset")
+    offset: int = Field(default=0, ge=0, le=2**63 - 1, description="Pagination offset")
     status: str | None = Field(default=None, description="Filter by thread status")
 
     @field_validator("metadata")
@@ -1771,7 +1771,7 @@ async def list_worker_tasks(
     request: Request,
     status: TaskStatus | None = None,
     limit: int = Query(50, ge=1, le=100),
-    offset: int = Query(0, ge=0),
+    offset: int = Query(0, ge=0, le=2**63 - 1),
 ):
     """List the owner's coordination tasks started by this conversation."""
     from app.gateway.coordination_workers import worker_context
