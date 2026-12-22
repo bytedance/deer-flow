@@ -95,9 +95,10 @@ Only verified rows include `closure_seq` and `closed_at_ms`. The sequence orders
 closure commits within the current incarnation of one thread. The timestamp
 is Unix time in milliseconds. Neither field determines task success or
 eligibility for cleanup. A task can return a result before its writer closes,
-so a subsequent inspection may show a new status. Repeated execution or
-parent run ID keys in one checkpoint make the evidence ambiguous, even if
-the values agree. Such histories remain unverified.
+so a subsequent inspection may show a new status. Each checkpoint's metadata
+must decode as a single UTF-8 JSON object. Invalid bytes, trailing data or
+repeated execution or parent run ID keys leave the history unverified,
+even if an older version recorded closure.
 
 ### SQLite writer guards
 

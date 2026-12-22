@@ -226,6 +226,40 @@ async def test_duplicate_identity_keys_prevent_closure_and_invalidate_old_proofs
     assert row["checkpoint_rows"] == 1
 
 
+@pytest.mark.parametrize("damage", ["nul_tail", "invalid_utf8"])
+@pytest.mark.parametrize("stage", ["close", "reopen"])
+async def test_corrupt_metadata_prevents_closure_and_invalidates_old_proofs(history, damage, stage):
+    config, owner = history
+    path = Path(config.database.sqlite_path)
+    valid = json.dumps(_metadata(owner)).encode()
+    corrupt = valid + b"\x00trailing" if damage == "nul_tail" else valid[:-1] + b',"other":"\xff"}'
+    async with make_checkpointer(config) as saver:
+        store = await SubagentClosureStore.install(saver, config)
+        await store.register(owner)
+        head = await saver.aput(_config(owner), empty_checkpoint(), _metadata(owner), {})
+        # Preserve the real checkpoint payload and both matching identity fields.
+        with closing(sqlite3.connect(path)) as db, db:
+            db.execute(
+                """INSERT OR REPLACE INTO checkpoints
+                   (thread_id, checkpoint_ns, checkpoint_id, type, checkpoint, metadata)
+                   SELECT thread_id, checkpoint_ns, checkpoint_id, type, checkpoint, ? FROM checkpoints""",
+                (corrupt,),
+            )
+        with pytest.raises(json.JSONDecodeError if damage == "nul_tail" else UnicodeDecodeError):
+            await saver.aget_tuple(head)
+        if stage == "close":
+            with pytest.raises(ClosureError, match="metadata"):
+                await store.close_writer(owner, expected_revision=2)
+    with closing(sqlite3.connect(path)) as db, db:
+        assert _state(db, owner) == (2, None, None)
+        if stage == "reopen":
+            db.execute("UPDATE subagent_checkpoint_writers SET closure_seq=1, closed_at_ms=123")
+    [row] = inspect_thread(path, owner.thread_id)
+    assert row["checkpoint_rows"] == 1
+    assert row["status"] == "unknown / retained"
+    assert "closure_seq" not in row and "closed_at_ms" not in row
+
+
 async def test_duplicate_execution_claims_also_disqualify_other_namespaces(history):
     config, owner = history
     other_id = str(uuid4())

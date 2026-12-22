@@ -8,6 +8,7 @@ in the same database as LangGraph. It never infers completion from stored rows.
 from __future__ import annotations
 
 import asyncio
+import json
 import time
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
@@ -169,6 +170,7 @@ class SubagentClosureStore:
             return None
         store = cls(source)
         if await await_drained(store._install_guards()):
+            await source.conn.create_function("df_valid_metadata", 1, _valid_metadata, deterministic=True)
             return store
         return None
 
@@ -280,6 +282,17 @@ class SubagentClosureStore:
             return ClosureRecord(seq, closed_at)
 
 
+def _valid_metadata(raw: bytes | None) -> bool:
+    # SQLite's json_valid can stop at a raw NUL and accept invalid UTF-8.
+    # Parse the complete bytes, leaving duplicate identity keys to json_each.
+    if raw is None:
+        return False
+    try:
+        return isinstance(json.loads(raw.decode("utf-8")), dict)
+    except (ValueError, RecursionError):
+        return False
+
+
 async def _check_history(conn: aiosqlite.Connection, params: dict) -> None:
     """Reject missing, malformed and conflicting identities without reading checkpoint payloads."""
     # json_extract picks the first duplicate key, whereas LangGraph's JSON
@@ -287,10 +300,10 @@ async def _check_history(conn: aiosqlite.Connection, params: dict) -> None:
     # either identity. Keep the standalone inventory's checks in sync.
     rows = await conn.execute_fetchall(
         """WITH history AS (
-               SELECT CAST(metadata AS TEXT) AS meta FROM checkpoints
+               SELECT CAST(metadata AS TEXT) AS meta, CAST(metadata AS BLOB) AS raw FROM checkpoints
                 WHERE thread_id = :thread_id AND checkpoint_ns = :checkpoint_ns
            )
-           SELECT count(*), count(CASE WHEN json_valid(meta) THEN
+           SELECT count(*), count(CASE WHEN json_valid(meta) AND df_valid_metadata(raw) THEN
                CASE WHEN (SELECT count(*) = 1 AND max(type = 'text' AND atom = :execution_id)
                           FROM json_each(meta) WHERE key = 'deerflow_subagent_execution_id')
                       AND (SELECT CASE count(*)

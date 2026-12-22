@@ -43,8 +43,10 @@ make test-blocking-io
   and the inventory's versioned digest across restarts.
 - Reject a second address and duplicate identity keys. Order synchronous
   dispatch with sealing and drain queued calls before stopping the loop.
-  Serialize peer writes through commit or rollback. Clones share the writer
-  and scope delta cache entries by allowlist, keeping the thread prefix.
+  Block peer reads and writes through rollback. Fence the connection on
+  rollback failure. Require complete UTF-8 JSON metadata for closure and
+  inventory. Clones share the writer. Scope delta keys by allowlist, even
+  for permissive readers. Keep the thread prefix across upgrades.
 - If pre-run snapshot capture fails, the first values frame sets replay baseline;
   only later message IDs determine LLM-error fallback.
 - Delta resume/rollback rewrites the current head, not a fork. Reject missing

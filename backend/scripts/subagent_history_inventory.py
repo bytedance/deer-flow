@@ -20,7 +20,8 @@ from uuid import UUID
 _INVENTORY = """
     WITH scoped AS (
         SELECT checkpoint_ns,
-               CASE WHEN json_valid(CAST(metadata AS TEXT)) THEN CAST(metadata AS TEXT) END AS meta
+               CASE WHEN json_valid(CAST(metadata AS TEXT)) AND df_valid_metadata(CAST(metadata AS BLOB))
+                    THEN CAST(metadata AS TEXT) END AS meta
         FROM checkpoints
         WHERE thread_id = :thread AND checkpoint_ns GLOB :pattern
     )
@@ -105,6 +106,17 @@ def _verify(history: dict, proof: sqlite3.Row) -> str | None:
     return None
 
 
+def _valid_metadata(raw: bytes | None) -> bool:
+    # SQLite's json_valid can stop at a raw NUL and accept invalid UTF-8.
+    # Parse the complete bytes, leaving duplicate identity keys to json_each.
+    if raw is None:
+        return False
+    try:
+        return isinstance(json.loads(raw.decode("utf-8")), dict)
+    except (ValueError, RecursionError):
+        return False
+
+
 def _decode_id(value: bytes | None) -> str | None:
     # SQLite JSON strings can contain invalid UTF-8, including lone surrogates.
     try:
@@ -117,6 +129,7 @@ def inspect_thread(db_path: Path, thread_id: str) -> list[dict]:
     """Return logical row counts for exact child namespaces, without loading payloads."""
     uri = db_path.resolve().as_uri() + "?mode=ro"
     with closing(sqlite3.connect(uri, uri=True)) as db:
+        db.create_function("df_valid_metadata", 1, _valid_metadata, deterministic=True)
         db.row_factory = sqlite3.Row
         # Preserve malformed TEXT as distinct, unmatchable code points. A
         # corrupt writer ID must not prevent inspection of its siblings.
