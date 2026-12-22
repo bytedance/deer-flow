@@ -2204,6 +2204,7 @@ class TestEnsureAgent:
             get_effective_user_id(),
             None,
             None,
+            False,
         )
 
         client._agent_cache = _CachedAgent(key, mock_agent, None)
@@ -2212,6 +2213,82 @@ class TestEnsureAgent:
 
         # Should still be the same mock — no recreation
         assert client._agent_cache.graph is mock_agent
+
+    def test_invalidates_cached_agent_when_host_bash_capability_changes(self, client, monkeypatch):
+        """Initializing a custom provider with ``supports_isolated_bash = False`` must invalidate cached graphs."""
+        import sys
+        from types import ModuleType
+
+        from deerflow.sandbox import SandboxProvider, catalog
+        from deerflow.sandbox import sandbox_provider as sandbox_provider_module
+        from deerflow.sandbox.security import is_host_bash_allowed
+
+        module_name = "_deerflow_test_client_late_host_provider"
+        use_path = f"{module_name}:LateHostProvider"
+        client._app_config.sandbox = SimpleNamespace(use=use_path)
+        monkeypatch.delitem(sys.modules, module_name, raising=False)
+        monkeypatch.setattr(catalog, "_UNREGISTERED_PROVIDER_WARNED", set())
+        sandbox_provider_module.reset_sandbox_provider()
+
+        built_tool_sets: list[list[str]] = []
+
+        def fake_get_tools(**_kwargs):
+            tools = [SimpleNamespace(name="ls")]
+            if is_host_bash_allowed(client._app_config):
+                tools.append(SimpleNamespace(name="bash"))
+            return tools
+
+        def record_create_agent(*_args, **kwargs):
+            built_tool_sets.append([t.name for t in kwargs.get("tools", [])])
+            return MagicMock()
+
+        try:
+            with (
+                patch("deerflow.client.create_chat_model"),
+                patch("deerflow.client.create_agent", side_effect=record_create_agent),
+                patch("deerflow.client.build_middlewares", return_value=[]),
+                patch("deerflow.client.apply_prompt_template", return_value="prompt"),
+                patch("deerflow.client.get_enabled_skills_for_config", return_value=[]),
+                patch.object(client, "_get_tools", side_effect=fake_get_tools),
+                patch("deerflow.runtime.checkpointer.get_checkpointer", return_value=None),
+            ):
+                # Turn 1 (cold, before provider module loads): transitional allow includes bash.
+                graph_cold, _ = client._ensure_agent(client._get_runnable_config("t1"))
+                assert built_tool_sets == [["ls", "bash"]]
+
+                # Provider initializes with explicit supports_isolated_bash = False.
+                class _LateHostProvider(SandboxProvider):
+                    supports_isolated_bash = False
+
+                    def acquire(self, thread_id=None, *, user_id=None):
+                        return "id"
+
+                    def get(self, sandbox_id):
+                        return None
+
+                    def release(self, sandbox_id):
+                        pass
+
+                _LateHostProvider.__module__ = module_name
+                fake_mod = ModuleType(module_name)
+                fake_mod.LateHostProvider = _LateHostProvider
+                monkeypatch.setitem(sys.modules, module_name, fake_mod)
+                sandbox_provider_module.set_sandbox_provider(_LateHostProvider(), factory_path=use_path)
+
+                # Next turn on the same thread and on a new thread must rebuild without bash.
+                graph_warm_t1, _ = client._ensure_agent(client._get_runnable_config("t1"))
+                graph_warm_t2, _ = client._ensure_agent(client._get_runnable_config("t2"))
+                assert graph_warm_t1 is not graph_cold
+                assert graph_warm_t2 is graph_warm_t1
+                assert built_tool_sets == [["ls", "bash"], ["ls"]]
+
+                # Reverse switch (False -> True, e.g. switching to an isolated provider) also invalidates.
+                client._app_config.sandbox = SimpleNamespace(use="aio")
+                graph_isolated, _ = client._ensure_agent(client._get_runnable_config("t1"))
+                assert graph_isolated is not graph_warm_t1
+                assert built_tool_sets == [["ls", "bash"], ["ls"], ["ls", "bash"]]
+        finally:
+            sandbox_provider_module.reset_sandbox_provider()
 
     def test_recreates_agent_when_subagent_limits_change(self, client):
         """Subagent limit changes alter prompt/middleware and must invalidate the cached agent."""

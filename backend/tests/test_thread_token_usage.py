@@ -2,13 +2,17 @@
 
 from __future__ import annotations
 
+from datetime import UTC, datetime
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from _router_auth_helpers import make_authed_test_app
 from fastapi.testclient import TestClient
+from httpx import ASGITransport, AsyncClient
 from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
+from support.subagent_batches import batch_repository as batch_repository
+from support.subagent_batches import create_batch, finalize_item
 
 from app.gateway import context_usage
 from app.gateway.context_usage import _read_context_usage_breakdown
@@ -386,6 +390,26 @@ def test_thread_token_usage_adds_batch_items_as_subagent_work(monkeypatch: pytes
     assert data["by_model"] == {"unknown": {"tokens": 150 + 10, "runs": 2}, "model-a": {"tokens": 400, "runs": 0}}
     assert data["by_caller"] == {"lead_agent": 120, "subagent": 25 + 410, "middleware": 5}
     batch_repo.list_item_token_usage.assert_awaited_once_with(user_id=None, thread_id="thread-1")
+
+
+@pytest.mark.asyncio
+async def test_thread_omits_batch_item_with_only_missing_usage(batch_repository, monkeypatch: pytest.MonkeyPatch) -> None:
+    from deerflow.runtime.runs.store.memory import MemoryRunStore
+
+    await create_batch(batch_repository, count=1)
+    [item] = await batch_repository.claim_items(now=datetime.now(UTC), lease_owner="worker", lease_seconds=60, limit=1)
+    assert await finalize_item(batch_repository, item["id"], owner="worker", succeeded=True, missing_usage={"actual": 1})
+
+    monkeypatch.setattr(thread_runs, "build_context_usage", AsyncMock(return_value=None))
+    app = _make_app(MemoryRunStore())
+    app.state.subagent_batch_repo = batch_repository
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        response = await client.get("/api/threads/thread-1/token-usage")
+
+    assert response.status_code == 200
+    data = response.json()
+    assert data["total_batch_items"] == data["total_runs"] == data["total_tokens"] == 0
+    assert data["by_model"] == {}
 
 
 @pytest.mark.asyncio

@@ -6,6 +6,7 @@ import json
 import logging
 import socket
 import uuid
+from collections import Counter
 from collections.abc import Awaitable, Callable, Collection, Coroutine
 from concurrent.futures import Future
 from datetime import UTC, datetime
@@ -165,6 +166,16 @@ def _has_provider_unavailable_fallback(result: object) -> bool:
             return False
         return True
     return False
+
+
+def _missing_usage_by_model(records: list[dict[str, Any]] | None, model_name: str | None) -> dict[str, int]:
+    """Keep incomplete prices separate from measured token summaries."""
+    missing: Counter[str] = Counter()
+    for row in records or ():
+        if row.get("usage_missing") == 1 and not row.get("batch_retry"):
+            model = row.get("model_name") or row.get("batch_model") or model_name or "unknown"
+            missing[str(model)] += 1
+    return missing
 
 
 def _usage(records: list[dict[str, Any]] | None, model_name: str | None = None) -> dict[str, Any] | None:
@@ -1150,6 +1161,7 @@ class SubagentBatchService:
                     error=result.error,
                     now=datetime.now(UTC),
                     token_usage=_usage(result.token_usage_records, effective_model),
+                    missing_usage=_missing_usage_by_model(result.token_usage_records, effective_model),
                     model_name=effective_model,
                     # Waiting out a rate limit is about this item; pausing the
                     # batch is a claim the endpoint is down for everyone, and it
@@ -1201,6 +1213,7 @@ class SubagentBatchService:
                 error=result.error,
                 stop_reason=result.stop_reason,
                 token_usage=_usage(result.token_usage_records, effective_model),
+                missing_usage=_missing_usage_by_model(result.token_usage_records, effective_model),
                 model_name=effective_model,
                 completed_at=datetime.now(UTC),
                 acceptance_verdict=acceptance_verdict,
@@ -1221,7 +1234,8 @@ class SubagentBatchService:
             # Keep the tokens this attempt spent, e.g. when the finalize that
             # carried them rolled back. If that finalize committed, the lease
             # is gone and this call writes nothing, so nothing counts twice.
-            usage = _usage(getattr(result, "token_usage_records", None), effective_model)
+            records = getattr(result, "token_usage_records", None)
+            usage = _usage(records, effective_model)
             await self._repository.finalize_item(
                 item_id,
                 lease_owner=lease.owner,
@@ -1232,6 +1246,7 @@ class SubagentBatchService:
                 error=str(exc)[:4_000],
                 stop_reason=None,
                 token_usage=usage,
+                missing_usage=_missing_usage_by_model(records, effective_model),
                 model_name=effective_model if usage else None,
                 completed_at=datetime.now(UTC),
             )

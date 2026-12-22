@@ -1471,6 +1471,42 @@ discarded results. With either filter enabled, the tool returns `[]` when
 You.com finds no results or filtering removes every result. Without filters,
 an empty response keeps the existing `No results found` error.
 
+#### Serply source filters
+
+Set `SERPLY_API_KEY` and configure the `web_search` entry in `config.yaml`.
+The same filters apply to the `search`, `news` and `scholar` verticals.
+
+```yaml
+tools:
+  - name: web_search
+    group: web
+    use: deerflow.community.serply.tools:web_search_tool
+    vertical: news
+    max_results: 2
+    include_domains: [example.com]
+    exclude_domains: [ads.example.com]
+```
+
+Each optional list accepts up to 10 domains before deduplication and follows
+the [DuckDuckGo domain rules](#duckduckgo-source-filters). Omit a list or use
+`[]` to leave it unrestricted. Explicit `null`, other non-list values and
+invalid domains cause a configuration error before any request.
+
+DeerFlow checks the original result URLs locally. Each domain matches the
+exact host and its subdomains, and exclusion takes precedence. DeerFlow keeps
+the original order and applies `max_results` after filtering. The query and
+requested count stay unchanged. Filtering can leave fewer matches than
+requested because DeerFlow makes no extra requests.
+
+For Scholar, the article link determines whether to keep the row. DeerFlow
+checks the PDF link separately and sets `pdf_url` to `""` if the link falls
+outside the filters or fails the usual URL safety checks.
+
+With either list active, the tool returns `results: []` and `total_results: 0`
+if Serply finds no results or every row is filtered out. With both filters
+disabled, an empty search still returns `No results found`. HTTP and response
+format errors remain errors.
+
 #### Serper source filters
 
 ```yaml
@@ -2180,6 +2216,22 @@ The local provider serves workspace file operations. To run shell commands, set
 `sandbox.use` to an isolated provider such as `AioSandboxProvider`. Existing
 configurations can still contain the deprecated `allow_host_bash` setting. The
 local provider ignores it and logs migration guidance when it is set to `true`.
+The Python provider loader resolves both canonical `pkg.mod:Class` paths and the
+8 built-in short IDs (`local`, `aio`, `vefaas`, `opensandbox`, `e2b`, `boxlite`,
+`boxd`, `tenki`), though the standard Docker Compose launcher
+(`make docker-start` / `scripts/sandbox-mode.sh`), helper scripts (such as
+`scripts/doctor.py` and `scripts/setup_wizard.py`), sandbox prewarm, `lark-cli`
+runtime detection, and provisioner startup checks still require full
+`pkg.mod:Class` paths during Phase 1 (the short `aio` ID works in the Python
+catalog, but is not supported by `make docker-start` yet). Blank, unknown, or malformed `sandbox.use` values — and any
+class path inside the `deerflow.sandbox.local` namespace — fail closed for Bash
+gating;
+unregistered external `pkg.mod:Class` providers should set `supports_isolated_bash`
+(`True` or `False`) on their `SandboxProvider` subclass (capability checks never
+import modules on the event loop, so the declaration takes effect once the
+module is loaded or the provider is initialized; before first load or when
+undeclared, external providers log a transitional warning once per `sandbox.use`
+value).
 
 When `LocalSandboxProvider` runs under `make up`, it runs inside the `deer-flow-gateway` container. In that mode, `sandbox.mounts[].host_path` is resolved from the gateway container's filesystem, not from your Docker host. If you need a local-sandbox custom mount in production Docker, bind the host directory into the gateway service first, then use the in-container path in `config.yaml`:
 
