@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 import json
 import logging
 import socket
@@ -69,10 +70,20 @@ _current_batch_record: ContextVar[_BatchRecordState | None] = ContextVar(
 _control_lease_lost: ContextVar[asyncio.Event | None] = ContextVar("mcp_control_lease_lost", default=None)
 
 
-def _task_caller_filter(user_id: str | None) -> dict[str, bool]:
-    # Only the shared bucket requires the new discriminator. Keep the
-    # original repository signature for unambiguous named callers.
-    return {"anonymous": user_id is None} if user_id in (None, DEFAULT_USER_ID) else {}
+def _task_caller_filter(method: Callable | None, user_id: str | None) -> dict[str, bool]:
+    if user_id not in (None, DEFAULT_USER_ID):
+        return {}
+    # A generic **kwargs proxy may forward to a named-only store or ignore
+    # the filter. Require explicit support before sharing its default bucket.
+    try:
+        flag = inspect.signature(method).parameters.get("anonymous") if method is not None else None
+    except (TypeError, ValueError):
+        flag = None
+    if flag is not None and flag.kind in (inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_ONLY):
+        return {"anonymous": user_id is None}
+    if user_id is None:
+        raise ValueError("The MCP task repository does not support anonymous tasks")
+    return {}
 
 
 def _require_control_lease() -> None:
@@ -322,6 +333,12 @@ class McpTaskService:
         driver = self._drivers.get(driver_name)
         if driver is None:
             raise LookupError(f"No MCP task driver registered as {driver_name!r}")
+
+        if driver_name == ORDINARY_MCP_TASK_DRIVER and request.driver_data.get("anonymous") is True:
+            # Never launch a remote job that cannot be listed or cancelled
+            # separately from a named user's tasks.
+            _task_caller_filter(getattr(self._repository, "list_by_thread", None), None)
+            _task_caller_filter(getattr(self._repository, "request_cancel", None), None)
 
         submitted_at = now or datetime.now(UTC)
         local_task_id = request.local_task_id or f"mcp-task-{uuid.uuid4().hex}"
@@ -852,7 +869,7 @@ class McpTaskService:
         return await self._repository.list_by_thread(
             thread_id,
             user_id=DEFAULT_USER_ID if user_id is None else user_id,
-            **_task_caller_filter(user_id),
+            **_task_caller_filter(self._repository.list_by_thread, user_id),
             thread_incarnation=thread_incarnation,
             limit=limit,
             active_only=active_only,
@@ -871,7 +888,7 @@ class McpTaskService:
         return await self._repository.request_cancel(
             task_id,
             user_id=DEFAULT_USER_ID if user_id is None else user_id,
-            **_task_caller_filter(user_id),
+            **_task_caller_filter(self._repository.request_cancel, user_id),
             thread_id=thread_id,
             thread_incarnation=thread_incarnation,
             requested_at=now or datetime.now(UTC),

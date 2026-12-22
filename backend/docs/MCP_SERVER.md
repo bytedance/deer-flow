@@ -611,11 +611,13 @@ separate anonymous and named tasks even on the same thread. The Gateway
 requires an owner to launch a notification run, so it marks anonymous
 notifications as `dead_letter` and leaves the task result intact.
 Upgrade all workers together before accepting anonymous tasks.
-Hosts that inject a repository can keep their existing list and cancel
-signatures for users outside the shared bucket. For the shared bucket,
-`list_by_thread` and `request_cancel` must distinguish `anonymous=True`
-from the named `default` user (`anonymous=False`) before sorting or
-cancelling a task. The built-in SQL repository applies this distinction.
+Existing named-only repositories keep their list and cancel signatures,
+including for the named `default` account. To accept anonymous work, custom
+repositories must declare an `anonymous` keyword on both `list_by_thread`
+and `request_cancel` and filter by it before pagination or cancellation.
+Wrappers can preserve the signature with `functools.wraps`. The service
+rejects unsupported anonymous work before contacting the remote server.
+The built-in SQL repository supports both caller types.
 
 When `user_auth` is enabled on an HTTP/SSE server, submitting a durable
 task requires an identified caller, even with `on_missing: "passthrough"`.

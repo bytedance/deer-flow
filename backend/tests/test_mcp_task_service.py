@@ -555,7 +555,9 @@ async def test_duplicate_remote_handle_is_rejected_without_cancelling_existing_t
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("operation", ["list", "cancel", "match"])
-async def test_named_controls_accept_legacy_repository(operation):
+@pytest.mark.parametrize("user_id", ["user-1", "default"])
+@pytest.mark.parametrize("forward", [False, True], ids=["direct", "forwarded"])
+async def test_named_controls_accept_legacy_repository(operation, user_id, forward):
     calls = []
     record = _claimed_row()
 
@@ -568,13 +570,20 @@ async def test_named_controls_accept_legacy_repository(operation):
             calls.append(("cancel", user_id, thread_id, thread_incarnation, task_id))
             return record
 
-    service = _task_service(LegacyRepository(), McpTaskDriverRegistry())
-    scope = {"user_id": "user-1", "thread_id": "thread-1", "thread_incarnation": "incarnation-1"}
+    class Forwarder:
+        async def list_by_thread(self, *args, **kwargs):
+            return await LegacyRepository().list_by_thread(*args, **kwargs)
+
+        async def request_cancel(self, *args, **kwargs):
+            return await LegacyRepository().request_cancel(*args, **kwargs)
+
+    service = _task_service(Forwarder() if forward else LegacyRepository(), McpTaskDriverRegistry())
+    scope = {"user_id": user_id, "thread_id": "thread-1", "thread_incarnation": "incarnation-1"}
     expected = []
     if operation != "cancel":
-        expected.append(("list", "user-1", "thread-1", "incarnation-1", operation == "match", TaskStatus.WORKING if operation == "list" else None))
+        expected.append(("list", user_id, "thread-1", "incarnation-1", operation == "match", TaskStatus.WORKING if operation == "list" else None))
     if operation != "list":
-        expected.append(("cancel", "user-1", "thread-1", "incarnation-1", record["id"]))
+        expected.append(("cancel", user_id, "thread-1", "incarnation-1", record["id"]))
     if operation == "list":
         assert await service.list_tasks(**scope, status=TaskStatus.WORKING) == [record]
     elif operation == "cancel":
@@ -582,6 +591,31 @@ async def test_named_controls_accept_legacy_repository(operation):
     else:
         assert await service.cancel_matching_task(**scope, task=record["id"]) == record
     assert calls == expected
+
+
+@pytest.mark.asyncio
+async def test_anonymous_task_requires_repository_support_before_dispatch():
+    class NamedRepository(FakeRepository):
+        async def list_by_thread(self, *args, **kwargs):
+            return [{"id": "named"}]
+
+        async def request_cancel(self, *args, **kwargs):
+            return {"id": "named"}
+
+    repository = NamedRepository()
+    driver = FakeDriver()
+    registry = McpTaskDriverRegistry()
+    registry.register(ORDINARY_MCP_TASK_DRIVER, driver)
+    service = _task_service(repository, registry)
+    request = TaskSubmitRequest(user_id="default", thread_id="thread-1", run_id=None, tool_call_id=None, server_name="reports", task_name="report", arguments={}, driver_data={"anonymous": True})
+    with pytest.raises(ValueError, match="anonymous"):
+        await service.submit(driver_name=ORDINARY_MCP_TASK_DRIVER, request=request)
+    assert not driver.submit_calls and not repository.created
+    scope = {"user_id": None, "thread_id": request.thread_id, "thread_incarnation": None}
+    with pytest.raises(ValueError, match="anonymous"):
+        await service.list_tasks(**scope)
+    with pytest.raises(ValueError, match="anonymous"):
+        await service.cancel_task(task_id="named", **scope)
 
 
 @pytest.mark.asyncio

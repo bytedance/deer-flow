@@ -75,6 +75,28 @@ async def test_real_tool_node_binds_identity_and_deployment_policy(installed):
     assert build_plugin_tools(registry.build()) == []
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("host", ["host", None])
+async def test_plugin_owner_without_run_context(installed, host):
+    loaded, _, calls = installed
+    (tool,) = build_plugin_tools(loaded)
+    graph = StateGraph(MessagesState)
+    graph.add_node("tools", ToolNode([tool]))
+    graph.add_edge(START, "tools")
+    graph.add_edge("tools", END)
+    agent = graph.compile()
+    message = AIMessage(content="", tool_calls=[{"id": "c", "name": tool.name, "args": {"query": "hello"}}])
+    with bind_embedded_user(SimpleNamespace(id=host) if host else None, host, None):
+        result = (await agent.ainvoke({"messages": [message]}))["messages"][-1]
+    if host is None:
+        assert result.status == "error"
+        assert not calls
+    else:
+        assert result.status == "success"
+        assert json.loads(result.content)["user"] == host
+        assert [call.principal.user_id for call in calls] == [host]
+
+
 def test_registration_rejects_invalid_schema_without_partial_install(installed):
     _, plugin, _ = installed
     registry = ExtensionRegistry()
