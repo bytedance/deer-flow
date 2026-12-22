@@ -313,12 +313,15 @@ def _error_text(exc: Exception) -> str:
     return str(exc) or type(exc).__name__
 
 
+_IS_WINDOWS = os.name == "nt"
+
+
 def _is_closed_pipe(exc: OSError) -> bool:
     """Whether a stdout write failed because the reader has gone.
 
     Windows can report this as ``EINVAL`` instead of raising BrokenPipeError.
     """
-    return isinstance(exc, BrokenPipeError) or (os.name == "nt" and exc.errno == errno.EINVAL)
+    return isinstance(exc, BrokenPipeError) or (_IS_WINDOWS and exc.errno == errno.EINVAL)
 
 
 def _silence_closed_stdout() -> None:
