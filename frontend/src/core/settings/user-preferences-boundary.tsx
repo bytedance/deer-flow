@@ -15,6 +15,7 @@ import type { NavLayout } from "./nav-layout";
 import {
   holdUnknownAuthNavLayout,
   releaseUnknownAuthNavLayout,
+  releaseUnknownAuthNavLayoutAfterUnmount,
   resetNavLayoutCookie,
   takeUnknownAuthNavLayoutEdit,
 } from "./store";
@@ -67,8 +68,7 @@ export function UserPreferencesBoundary({
     holdUnknownAuthNavLayout(initialNav.current);
     setHoldReady((value) => value + 1);
     return () => {
-      const edited = takeUnknownAuthNavLayoutEdit();
-      releaseUnknownAuthNavLayout(edited);
+      releaseUnknownAuthNavLayoutAfterUnmount();
     };
   }, [initialAuthUnknown]);
   useClientLayoutEffect(() => {
@@ -76,7 +76,7 @@ export function UserPreferencesBoundary({
     const wasUnknown = wasAuthUnknown.current;
     wasAuthUnknown.current = unknown;
     if (wasUnknown && !unknown) {
-      const edited = takeUnknownAuthNavLayoutEdit();
+      const edited = takeUnknownAuthNavLayoutEdit(resolvedOwner === undefined);
       if (resolvedOwner === undefined) {
         // Unknown auth with no known owner resolving to a confirmed logout:
         // keep an edit that cannot reach the account on this device and drop
@@ -97,6 +97,8 @@ export function UserPreferencesBoundary({
       // Logout or account switch while mounted: the previous account's layout
       // must not stay in the cookie the server renders from. A route change
       // unmounts the boundary instead and keeps the mirror for the next paint.
+      // A stale tab switching to the account another tab already owns leaves
+      // the shared marker and cookie to that owner's activation.
       resetNavLayoutCookie();
     }
     if (!resolvedOwner) {
@@ -113,11 +115,23 @@ export function UserPreferencesBoundary({
       !sawOtherOwner.current
         ? initialNav.current
         : undefined;
-    const pendingNavLayout = pendingUnknownEdit.current;
-    pendingUnknownEdit.current = undefined;
     const stop = resolvedOwner
-      ? startUserPreferences(resolvedOwner, seed, pendingNavLayout)
+      ? startUserPreferences(
+          resolvedOwner,
+          seed,
+          pendingUnknownEdit.current ?? takeUnknownAuthNavLayoutEdit(),
+        )
       : undefined;
+    pendingUnknownEdit.current = undefined;
+    if (!resolvedOwner && !authUnknown) {
+      // A pending edit from an outage in this tab that reloaded into a
+      // confirmed logout cannot reach an account, so keep it on the device.
+      const persistedEdit = takeUnknownAuthNavLayoutEdit(true);
+      if (persistedEdit) {
+        releaseUnknownAuthNavLayout(persistedEdit);
+        resetNavLayoutCookie();
+      }
+    }
     setActiveOwner(resolvedOwner);
     return stop;
   }, [resolvedOwner]);

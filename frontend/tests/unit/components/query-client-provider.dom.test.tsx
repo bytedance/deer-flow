@@ -294,6 +294,24 @@ test("refreshing the same account preserves the client and session-fresh model d
   await expectAccount("A");
 });
 
+test("a failed auth refresh keeps the confirmed query client and mounted consumers", async () => {
+  render(<App />);
+  await expectAccount("A");
+  const oldClient = client;
+  const readsBefore = requests.mock.calls.length;
+
+  rs.mocked(globalThis.fetch).mockRejectedValueOnce(
+    new TypeError("Failed to fetch"),
+  );
+  await act(async () => auth.refreshUser());
+
+  expect(screen.getByTestId("user").textContent).toBe("signed out");
+  expect(client).toBe(oldClient);
+  expect(oldClient.getQueryCache().getAll()).toHaveLength(3);
+  expect(requests.mock.calls.length).toBeLessThanOrEqual(readsBefore + 1);
+  await expectAccount("A");
+});
+
 test("StrictMode effect replay preserves active observers and cache invalidation", async () => {
   render(
     <StrictMode>

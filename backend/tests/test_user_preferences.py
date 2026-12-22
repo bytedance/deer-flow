@@ -145,6 +145,18 @@ async def test_preferences_api_rejects_unpaired_surrogates(api):
 
 
 @pytest.mark.anyio
+async def test_preferences_api_rejects_deeply_nested_bodies_without_recursion_error(api):
+    client, _ = api
+    body = '{"nav_layout":' + "[" * 600 + "]" * 600 + "}"
+    response = await client.patch(
+        "/api/v1/auth/preferences",
+        content=body,
+        headers={"Content-Type": "application/json"},
+    )
+    assert response.status_code == 422
+
+
+@pytest.mark.anyio
 @pytest.mark.parametrize("source", ["pat", "internal", "auth_disabled"])
 async def test_preferences_requires_browser_session(api, source):
     client, identity = api

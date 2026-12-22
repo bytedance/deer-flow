@@ -21,6 +21,8 @@ import {
   activatePreferences,
   confirmDeviceNavLayout,
   getBaseSettingsSnapshot,
+  noteDeviceNavLayoutPersisted,
+  releaseAccountCookieOwnership,
 } from "./store";
 
 const PREFIX = "deerflow.preferences.";
@@ -106,9 +108,39 @@ export function startUserPreferences(
   initialNavLayout?: NavLayout,
   initialPendingNavLayout?: NavLayout,
 ) {
-  const key = `${PREFIX}${userId}`;
+  const legacyKey = `${PREFIX}${userId}`;
+  // Version the confirmed cache: an older tab parses away `nav_layout`, so
+  // sharing one serialized representation would make each tab overwrite the
+  // other's cache and wake it again. Keep reading the legacy cache as a
+  // pre-read fallback and wake when an older tab updates it, but only write
+  // the versioned key from this client.
+  const key = `${PREFIX}v2.${userId}`;
   // sessionStorage is tab-local; a sibling tab cannot overwrite our outbox.
-  const outbox = `${key}.pending`;
+  const outbox = `${legacyKey}.pending`;
+  // Layout edits must also survive closing this tab, so the pending layout has
+  // its own per-account durable slot instead of living only in the session
+  // outbox or being copied into the shared device key.
+  const pendingNavKey = `${legacyKey}.pending.nav-layout`;
+  const readDurablePendingNavLayout = (): Preferences => {
+    try {
+      const raw = safeLocalStorage.getItem(pendingNavKey);
+      return raw ? readJSON(() => raw) : {};
+    } catch {
+      return {};
+    }
+  };
+  const writeDurablePendingNavLayout = (
+    layout: Preferences["nav_layout"] | undefined,
+  ) => {
+    if (layout === undefined) {
+      safeLocalStorage.removeItem(pendingNavKey);
+    } else {
+      safeLocalStorage.setItem(
+        pendingNavKey,
+        JSON.stringify({ nav_layout: layout }),
+      );
+    }
+  };
   const abort = new AbortController();
   let stopped = false;
   let timer: ReturnType<typeof setTimeout> | undefined;
@@ -130,8 +162,10 @@ export function startUserPreferences(
     );
     if (response.status === 409 || response.status === 403) {
       // A cookie can switch accounts in another tab before useAuth updates.
-      // Keep this account's outbox, but never retry it under the new identity.
-      stop();
+      // Keep this account's outbox, but never retry it under the new identity;
+      // also release this tab's cookie mirror ownership so a rejected session
+      // cannot restore the old account's layout after other tabs move on.
+      stop(true);
     }
     if (!response.ok) {
       let detail: unknown;
@@ -175,16 +209,34 @@ export function startUserPreferences(
     sync.edit({ locale: uiLocale });
     wake();
   };
-  const cached = readJSON(() => safeLocalStorage.getItem(key));
+  const cached = readJSON(
+    () => safeLocalStorage.getItem(key) ?? safeLocalStorage.getItem(legacyKey),
+  );
   let pending = readJSON(() => window.sessionStorage.getItem(outbox));
+  const durablePending = readDurablePendingNavLayout();
+  if (
+    Object.hasOwn(durablePending, "nav_layout") &&
+    !Object.hasOwn(pending, "nav_layout")
+  ) {
+    // A layout saved before the tab closed rejoins the outbox and is replayed
+    // after the read; it is an explicit edit, not an unedited server seed.
+    pending = { ...pending, nav_layout: durablePending.nav_layout };
+  }
   if (initialPendingNavLayout) {
     // A layout edited during an initial unknown-auth outage joins this
     // account's outbox; the first read decides whether the Gateway can store
     // it before any PATCH runs, and a reload keeps it.
     pending = { ...pending, nav_layout: initialPendingNavLayout };
+  }
+  if (Object.hasOwn(pending, "nav_layout")) {
     try {
       window.sessionStorage.setItem(outbox, JSON.stringify(pending));
     } catch {}
+  }
+  let savedPendingNavLayout: Preferences["nav_layout"] | undefined =
+    Object.hasOwn(pending, "nav_layout") ? pending.nav_layout : undefined;
+  if (savedPendingNavLayout !== undefined) {
+    writeDurablePendingNavLayout(savedPendingNavLayout);
   }
   // The server-rendered cookie holds the signed-in account's layout. It wins
   // over the cached layout for the pre-read paint and must not be replaced by
@@ -213,8 +265,13 @@ export function startUserPreferences(
     const layout =
       sync.getPending().nav_layout ?? getBaseSettingsSnapshot().navLayout;
     const current = getLocalSettings();
-    if (sameNavLayout(current.navLayout, layout)) return;
-    saveLocalSettingsBlob({ ...current, navLayout: layout });
+    if (sameNavLayout(current.navLayout, layout)) {
+      noteDeviceNavLayoutPersisted(true);
+      return;
+    }
+    noteDeviceNavLayoutPersisted(
+      saveLocalSettingsBlob({ ...current, navLayout: layout }),
+    );
   };
   const sync = new PreferencesSync(
     {
@@ -238,12 +295,19 @@ export function startUserPreferences(
         return parsed;
       },
       afterRead: () => {
-        if (!navSupported || !navWritable) {
+        const hasPendingLayout = Object.hasOwn(sync.getPending(), "nav_layout");
+        if (!navSupported) {
           confirmDeviceNavLayout();
-          preserveDeviceNavLayout(
-            Object.hasOwn(sync.getPending(), "nav_layout"),
-          );
+          preserveDeviceNavLayout(hasPendingLayout);
           sync.discardPending("nav_layout");
+          return;
+        }
+        if (!navWritable && hasPendingLayout) {
+          // A pending layout came from an explicit user edit, which replaces a
+          // read-only (unreadable or future-version) account layout instead of
+          // being discarded as a routine write-back would be. The pending
+          // PATCH below makes the account layout writable again.
+          navWritable = true;
         }
       },
       rejectedField: (error, sent) => {
@@ -289,6 +353,43 @@ export function startUserPreferences(
         try {
           window.sessionStorage.setItem(outbox, JSON.stringify(value));
         } catch {}
+        if (Object.hasOwn(value, "nav_layout")) {
+          savedPendingNavLayout = value.nav_layout;
+          writeDurablePendingNavLayout(value.nav_layout);
+          return;
+        }
+        if (savedPendingNavLayout !== undefined) {
+          // Clear the durable slot only when it still holds the layout this
+          // sync session acknowledged or discarded, not a newer one another
+          // tab or client may have written while this request was in flight.
+          // Inspect the raw payload: parsePreferences drops a future or
+          // malformed layout, which must not look like an empty slot to delete.
+          const raw = safeLocalStorage.getItem(pendingNavKey);
+          if (raw !== null) {
+            try {
+              const stored = JSON.parse(raw) as unknown;
+              if (
+                stored &&
+                typeof stored === "object" &&
+                !Array.isArray(stored) &&
+                Object.hasOwn(stored, "nav_layout")
+              ) {
+                const storedLayout = (stored as Record<string, unknown>)
+                  .nav_layout;
+                const parsedStored = parsePreferences({
+                  nav_layout: storedLayout,
+                }).nav_layout;
+                const same =
+                  storedLayout === savedPendingNavLayout ||
+                  (parsedStored != null &&
+                    savedPendingNavLayout != null &&
+                    sameNavLayout(parsedStored, savedPendingNavLayout));
+                if (same) writeDurablePendingNavLayout(undefined);
+              }
+            } catch {}
+          }
+          savedPendingNavLayout = undefined;
+        }
       },
     },
     starting,
@@ -331,10 +432,13 @@ export function startUserPreferences(
             // A layout edit joins the outbox like every other preference, so it
             // survives another edit or a reload while the first read is in
             // flight. That read decides whether this Gateway accepts the field:
-            // an older or read-only one discards the pending value before any
-            // PATCH runs, and edits made after it stay device-local.
-            if (remoteLoaded && (!navSupported || !navWritable)) return false;
-            return changed;
+            // an older one discards the pending value before any PATCH runs,
+            // and edits made after it stay device-local. An explicit edit at an
+            // unreadable account layout is allowed to replace it.
+            if (!changed) return false;
+            if (remoteLoaded && !navSupported) return false;
+            if (remoteLoaded && !navWritable) navWritable = true;
+            return true;
           }
           return previous !== value;
         }),
@@ -344,18 +448,24 @@ export function startUserPreferences(
         wake();
       }
     },
+    userId,
   );
   apply = detach.apply;
   const onStorage = (event: StorageEvent) => {
-    if (event.key === key || event.key === null) wake();
+    if (event.key === key || event.key === legacyKey || event.key === null)
+      wake();
   };
-  function stop() {
-    if (stopped) return;
+  function stop(relinquishOwnership = false) {
+    if (stopped) {
+      if (relinquishOwnership) releaseAccountCookieOwnership();
+      return;
+    }
     stopped = true;
     clearTimeout(timer);
     abort.abort();
     sync.stop();
     detach.stop();
+    if (relinquishOwnership) releaseAccountCookieOwnership();
     window.removeEventListener("focus", wake);
     window.removeEventListener("online", wake);
     window.removeEventListener("storage", onStorage);

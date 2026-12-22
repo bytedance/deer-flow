@@ -15,16 +15,20 @@ router = APIRouter(prefix="/api/v1/auth/preferences", tags=["auth"])
 
 
 def _has_unpaired_surrogate(value: object) -> bool:
-    if isinstance(value, str):
-        try:
-            value.encode("utf-8")
-        except UnicodeEncodeError:
-            return True
-        return False
-    if isinstance(value, dict):
-        return any(_has_unpaired_surrogate(key) or _has_unpaired_surrogate(item) for key, item in value.items())
-    if isinstance(value, list):
-        return any(_has_unpaired_surrogate(item) for item in value)
+    stack = [value]
+    while stack:
+        item = stack.pop()
+        if isinstance(item, str):
+            try:
+                item.encode("utf-8")
+            except UnicodeEncodeError:
+                return True
+        elif isinstance(item, dict):
+            for key, nested in item.items():
+                stack.append(key)
+                stack.append(nested)
+        elif isinstance(item, list):
+            stack.extend(item)
     return False
 
 

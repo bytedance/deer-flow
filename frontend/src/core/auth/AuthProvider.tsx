@@ -73,7 +73,18 @@ export function AuthProvider({
 }: AuthProviderProps) {
   const [user, setUser] = useState<User | null>(initialUser);
   const [authKnown, setAuthKnown] = useState(!initialAuthUnknown);
-  const authQueryScope = authKnown ? (user?.id ?? null) : undefined;
+  // Keep the last confirmed query scope through an unknown-auth refresh so a
+  // transient failure does not remount the workspace and its dialogs. A
+  // confirmed logout or account switch still updates the scope as usual.
+  const confirmedQueryScope = React.useRef<string | null | undefined>(
+    initialAuthUnknown ? undefined : (initialUser?.id ?? null),
+  );
+  const authQueryScope = authKnown
+    ? (user?.id ?? null)
+    : confirmedQueryScope.current;
+  useEffect(() => {
+    if (authKnown) confirmedQueryScope.current = user?.id ?? null;
+  }, [authKnown, user]);
   useArtifactDraftOwner(authQueryScope);
   const [isLoading, setIsLoading] = useState(false);
   // Logout and externally confirmed users supersede pending auth refreshes.

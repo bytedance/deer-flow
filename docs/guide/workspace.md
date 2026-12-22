@@ -149,11 +149,12 @@ disabled, or against an older Gateway without account layout support, the
 layout is saved in this browser instead; cleared storage or an unreadable saved
 layout then falls back to the shipped order. A layout edit that has not reached
 the account, including one made before the account read completes or carried
-over from an earlier session, stays saved in this browser when the Gateway or
-account layout cannot store it. A layout this client cannot read,
-such as one saved by a newer version, stays read-only rather than being
-overwritten; a malformed value stored in the account is reported by the Gateway
-as no layout. Entries added in a newer version are inserted at the position
+over from an earlier session or closed tab, stays saved in this browser when
+the Gateway or account layout cannot store it. A layout this client cannot read,
+such as one saved by a newer version, stays read-only against routine saves; an
+explicit layout edit or a readable layout replaces it. A malformed value stored
+in the account is reported by the Gateway as no layout. Entries added in a newer
+version are inserted at the position
 their default order implies even when an older saved layout does not mention
 them. A saved entry whose visible neighbors are all hidden stays at the end of
 its group.

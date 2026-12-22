@@ -187,11 +187,11 @@ export function getLocalSettings(): LocalSettings {
  * lives in the account cache, and the cookie must keep showing it rather than
  * the legacy layout stored under the shared key.
  */
-export function saveLocalSettingsBlob(settings: LocalSettings) {
+export function saveLocalSettingsBlob(settings: LocalSettings): boolean {
   if (!isBrowser()) {
-    return;
+    return false;
   }
-  safeLocalStorage.setItem(LOCAL_SETTINGS_KEY, JSON.stringify(settings));
+  return safeLocalStorage.setItem(LOCAL_SETTINGS_KEY, JSON.stringify(settings));
 }
 
 export function saveLocalSettings(settings: LocalSettings) {
