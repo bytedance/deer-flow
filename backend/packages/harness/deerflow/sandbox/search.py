@@ -597,6 +597,8 @@ def find_grep_matches(
 
         try:
             if not root_is_file and candidate_path.is_symlink():
+                if coverage is not None:
+                    coverage.skipped_files = True
                 continue
             file_path = candidate_path.resolve()
             if not root_is_file and not file_path.is_relative_to(root):

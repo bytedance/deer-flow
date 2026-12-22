@@ -15,7 +15,7 @@ from deerflow.community.aio_sandbox.aio_sandbox import AioSandbox
 from deerflow.config.paths import Paths
 from deerflow.sandbox.exceptions import RegexSearchTimeoutError
 from deerflow.sandbox.local.local_sandbox import LocalSandbox, PathMapping
-from deerflow.sandbox.search import GrepMatch, find_glob_matches, find_grep_matches
+from deerflow.sandbox.search import DEFAULT_MAX_FILE_SIZE_BYTES, GrepMatch, find_glob_matches, find_grep_matches
 from deerflow.sandbox.tools import glob_tool, grep_tool, ls_tool
 
 
@@ -179,6 +179,45 @@ def test_grep_skipped_files_prevent_zero_confirmation(long_line_search, tmp_path
     (tmp_path / "workspace" / "extra.txt").write_bytes(b"\0missing" if binary else b"missing" + b"x" * 1_000_000)
     result = search("missing", literal=True)
     assert "No matches found" in result and "skipped" in result and "Checked" not in result
+
+
+def test_grep_retry_reports_growing_file(long_line_search, tmp_path):
+    search, _ = long_line_search
+    log = tmp_path / "workspace" / "growing.txt"
+    log.write_bytes(b"FATAL".ljust(DEFAULT_MAX_FILE_SIZE_BYTES - 1, b"x") + b"\n")
+    assert "Incomplete" in search("FATAL", glob=log.name)
+    with log.open("ab") as handle:
+        handle.write(b"INFO\n")
+    result = search("FATAL", glob=log.name, literal=True)
+    assert "No matches found" in result and "skipped" in result and "Checked" not in result
+    assert "growing.txt:1: FATAL" in search("FATAL", path="/mnt/user-data/workspace/growing.txt", literal=True)
+
+
+def test_grep_retry_only_counts_symlinks_matching_glob(long_line_search, tmp_path):
+    search, _ = long_line_search
+    workspace = tmp_path / "workspace"
+    (workspace / "fresh.data").write_bytes(b"FATAL\n")
+    symlink_or_skip(workspace / "current.txt", workspace / "fresh.data")
+    assert "Incomplete" in search("FATAL", glob="*.txt")
+    result = search("FATAL", glob="*.txt", literal=True)
+    assert "No matches found" in result and "skipped" in result and "Checked" not in result
+    assert "Incomplete" in search("FATAL", glob="data*.txt")
+    assert "Checked 1 file" in search("FATAL", glob="data*.txt", literal=True)
+
+
+def test_grep_tool_preserves_local_override_signature(long_line_search, monkeypatch):
+    class LegacySandbox(LocalSandbox):
+        called = False
+
+        def grep(self, path, pattern, *, glob=None, literal=False, case_sensitive=False, max_results=100):
+            self.called = True
+            return super().grep(path, pattern, glob=glob, literal=literal, case_sensitive=case_sensitive, max_results=max_results)
+
+    search, _ = long_line_search
+    sandbox = LegacySandbox(id="local")
+    monkeypatch.setattr("deerflow.sandbox.tools.ensure_sandbox_initialized", lambda _: sandbox)
+    assert "Found 2 matches" in search()
+    assert sandbox.called
 
 
 def test_grep_interleaved_searches_keep_independent_retry_scopes(long_line_search):

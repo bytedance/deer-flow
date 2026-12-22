@@ -3442,9 +3442,12 @@ def grep_tool(
             if thread_data is None:
                 raise SandboxRuntimeError("Thread data not available for local sandbox")
             path = _resolve_local_read_path(path, thread_data)
+        # Overrides may implement only the public Sandbox.grep signature.
+        grep = sandbox.grep
+        uses_local_grep = getattr(grep, "__func__", None) is LocalSandbox.grep
         # Skill trees may include disabled descendants whose counts must stay hidden.
-        coverage = GrepCoverage() if isinstance(sandbox, LocalSandbox) and not _is_skills_path(normalize_sandbox_path(requested_path)) else None
-        matches, truncated = sandbox.grep(
+        coverage = GrepCoverage() if uses_local_grep and not _is_skills_path(normalize_sandbox_path(requested_path)) else None
+        matches, truncated = grep(
             path,
             pattern,
             glob=glob,
@@ -3467,7 +3470,10 @@ def grep_tool(
         allowed = set(_drop_disabled_skill_paths([match.path for match in matches], user_id=user_id, sandbox=sandbox))
         visible = [match for match in matches if match.path in allowed]
         text = _format_grep_results(requested_path, visible, truncated)
-        if not coverage or not coverage.long_lines or len(visible) != len(matches):
+        if coverage is None or len(visible) != len(matches):
+            return text
+        # The only long file may have grown past the directory size limit between calls.
+        if not coverage.long_lines and not (literal and coverage.skipped_files):
             return text
         query = {"path": requested_path, "pattern": pattern, "glob": glob, "case_sensitive": case_sensitive}
         return _grep_long_line_result(runtime, text, coverage, query, literal=literal, has_matches=bool(visible), truncated=truncated)
