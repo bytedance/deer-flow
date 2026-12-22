@@ -28,6 +28,7 @@ from support.shell import require_script_bash
 from app.gateway.deps import _enforce_postgres_for_multi_worker, _validate_memory_retrieval_index
 from deerflow.config.app_config import AppConfig
 from deerflow.config.deployment_config import MULTI_INSTANCE_ENV_VAR, multi_instance_declaration
+from deerflow.sandbox.catalog import get_builtin_sandbox_descriptors
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 HELPER_PATH = REPO_ROOT / "scripts" / "dev_multi_instance.py"
@@ -51,6 +52,8 @@ def _isolated_gate_env(monkeypatch):
 
 
 SANDBOX_PREFIX = "deer-flow-mi-0123456789-sandbox"
+LOCAL_SANDBOX = next(provider for provider in get_builtin_sandbox_descriptors() if provider.id == "local")
+REGISTERED_LOCAL_USES = (LOCAL_SANDBOX.id, LOCAL_SANDBOX.factory, *LOCAL_SANDBOX.class_path_aliases)
 
 
 def _overlay(base: dict, **kwargs):
@@ -619,8 +622,18 @@ def test_cross_gateway_checks_never_start_a_provider_model(tmp_path, mode, check
         check(h)
 
 
+def test_agent_artifact_local_sandbox_uses_match_catalog():
+    assert set(mi.LOCAL_SANDBOX_USES) == set(REGISTERED_LOCAL_USES)
+
+
+@pytest.fixture
+def without_sandbox_catalog(monkeypatch):
+    # The standalone script can run before the backend dependencies are installed.
+    monkeypatch.setitem(sys.modules, "deerflow.sandbox.catalog", None)
+
+
 @pytest.mark.parametrize("base", ["sandbox:\n  use: deerflow.community.e2b_sandbox:E2BSandboxProvider", "sandbox:\n  use: deerflow.sandbox.local:OtherProvider", "sandbox:\n  use: [local]", "sandbox: {}", "{}"])
-def test_agent_artifact_requires_an_explicit_local_sandbox_before_any_request(tmp_path, base):
+def test_agent_artifact_requires_an_explicit_local_sandbox_before_any_request(tmp_path, base, without_sandbox_catalog):
     def unexpected(request):
         pytest.fail(f"unexpected request {request.method} {request.url}")
 
@@ -680,21 +693,31 @@ def _record_smoke_worker(request, barrier_dir, owner_prefix, failure):
 
 @pytest.mark.parametrize(
     ("failure", "sandbox_use"),
-    [(None, "deerflow.sandbox.local:LocalSandboxProvider"), (None, "deerflow.sandbox.local.local_sandbox_provider:LocalSandboxProvider")]
-    + [(failure, "local") for failure in (None, "with-llm", "same-worker", "timeout", "error", "missing", "duplicate", "run_id", "thread_id", "event_type", "stale", "unsatisfied", "extra-path", "mismatch", "missing-file", "extra-byte")],
+    [(None, use) for use in REGISTERED_LOCAL_USES]
+    + [(failure, "local") for failure in ("with-llm", "same-worker", "timeout", "error", "delayed", "missing", "null", "non-list", "http-error", "network-error", "duplicate")]
+    + [(failure, "local") for failure in ("run_id", "thread_id", "event_type", "stale", "unsatisfied", "extra-path", "mismatch", "missing-file", "extra-byte")],
 )
-def test_agent_artifact_from_peer_receipt(tmp_path, monkeypatch, failure, sandbox_use):
+def test_agent_artifact_from_peer_receipt(tmp_path, monkeypatch, failure, sandbox_use, without_sandbox_catalog):
     import httpx
 
-    monkeypatch.setattr(mi, "time", SimpleNamespace(monotonic=iter(range(1000)).__next__, sleep=lambda _: None))
+    now = 0.0
+
+    def sleep(seconds):
+        nonlocal now
+        now += seconds
+
+    monkeypatch.setattr(mi, "time", SimpleNamespace(monotonic=lambda: now, sleep=sleep))
+    monkeypatch.setattr(mi, "SMOKE_TIMEOUT", 6.0)  # Exercise both sides of the harness's 5s request limit.
     markers = tmp_path / "cancel-barriers"
     markers.mkdir()
     run = "/api/threads/t/runs/r"
+    events = f"{run}/events"
+    delivery_deadline = None
     reads = []
     token = cancelled = None
 
     def response(request):
-        nonlocal token, cancelled
+        nonlocal token, cancelled, delivery_deadline
         assert failure != "with-llm"
         host, path = request.url.host, request.url.path
         if path == "/api/threads":
@@ -714,17 +737,32 @@ def test_agent_artifact_from_peer_receipt(tmp_path, monkeypatch, failure, sandbo
         if path == run:
             if failure == "timeout" or len(reads) == 1:
                 return httpx.Response(200, json={"status": "running"})
-            return httpx.Response(200, json={"status": "error" if failure == "error" else "success"})
+            if failure == "error":
+                return httpx.Response(200, json={"status": "error"})
+            delivery_deadline = now + mi.SMOKE_TIMEOUT
+            return httpx.Response(200, json={"status": "success"})
         output, text = mi.smoke_artifact(token)
-        if path == f"{run}/events":
+        if path == events:
             assert request.url.params == httpx.QueryParams(event_types="run.delivery")
+            assert now < delivery_deadline
+            assert request.extensions["timeout"]["read"] == pytest.approx(min(h.timeout, delivery_deadline - now))
+            if failure == "missing" or (failure == "delayed" and reads.count(events) == 1):
+                return httpx.Response(200, json=[])
+            if failure == "null":
+                return httpx.Response(200, content=b"null")
+            if failure == "non-list":
+                return httpx.Response(200, json={})
+            if failure == "http-error":
+                return httpx.Response(503)
+            if failure == "network-error":
+                raise httpx.ReadError("connection lost", request=request)
             paths = [output + ".old" if failure == "stale" else output]
             presented = [output + ".other"] if failure == "mismatch" else paths * (2 if failure == "extra-path" else 1)
             receipt = {"satisfied": 1 if failure == "unsatisfied" else True, "matched_paths": paths, "by_tool": {"present_files": presented}}
             event = {"thread_id": "t", "run_id": "r", "event_type": "run.delivery", "content": receipt}
             if failure in ("thread_id", "run_id", "event_type"):
                 event[failure] = "other"
-            return httpx.Response(200, json=[] if failure == "missing" else [event] * (2 if failure == "duplicate" else 1))
+            return httpx.Response(200, json=[event] * (2 if failure == "duplicate" else 1))
         assert path == f"/api/threads/t/artifacts{output}"
         if failure == "missing-file":
             return httpx.Response(404)
@@ -737,17 +775,23 @@ def test_agent_artifact_from_peer_receipt(tmp_path, monkeypatch, failure, sandbo
         with pytest.raises(mi.CheckSkipped, match="without --with-llm"):
             mi._check_agent_artifact(h)
         return
-    if failure:
-        with pytest.raises(mi.CheckFailed, match="Timed out" if failure == "timeout" else None):
-            mi._check_agent_artifact(h)
-    else:
+    if failure in (None, "delayed"):
         mi._check_agent_artifact(h)
+    else:
+        messages = {"timeout": "Timed out", "missing": r"Timed out.*run\.delivery", "http-error": "HTTP 503"}
+        with pytest.raises(httpx.ReadError if failure == "network-error" else mi.CheckFailed, match=messages.get(failure)):
+            mi._check_agent_artifact(h)
     if failure in ("same-worker", "timeout"):
         assert cancelled == ("a.test", "POST")
         assert set(reads) == ({run} if failure == "timeout" else set())
     else:
-        expected = [run, run] if failure == "error" else [run, run, f"{run}/events"]
-        if failure in (None, "missing-file", "extra-byte"):
+        expected = [run, run]
+        if failure == "missing":
+            assert now == pytest.approx(delivery_deadline) and reads.count(events) > 1
+            expected.extend([events] * reads.count(events))
+        elif failure != "error":
+            expected.extend([events, events] if failure == "delayed" else [events])
+        if failure in (None, "delayed", "missing-file", "extra-byte"):
             expected.append(f"/api/threads/t/artifacts{mi.smoke_artifact(token)[0]}")
         assert reads == expected and cancelled is None
     assert not list(markers.iterdir())
