@@ -11,6 +11,7 @@ that match them so a rule is authored, read, and tested in one place.
 from __future__ import annotations
 
 import ast
+import functools
 import io
 import json
 import logging
@@ -18,6 +19,7 @@ import math
 import posixpath
 import re
 import stat
+import sys
 import unicodedata
 import zipfile
 from collections import deque
@@ -738,12 +740,20 @@ def _scan_python_secret_assignments(rel_path: str, tree: ast.Module, *, data_tex
     return []
 
 
-_VARIATION_SELECTOR_RE = re.compile("[\ufe00-\ufe0f\U000e0100-\U000e01ef]")
 # Four or more tag characters in a row spell out text that renders as nothing.
-# Emoji subdivision flags (U+1F3F4, up to seven tags, then a cancel tag) are
-# the one legitimate use, so a flag-length run after U+1F3F4 is skipped.
-_HIDDEN_TAG_RUN_RE = re.compile("(\U0001f3f4)?([\U000e0020-\U000e007e]{4,})")
+# Emoji subdivision flags are the one legitimate use, so the first alternative
+# consumes a complete one: U+1F3F4, a lowercase subdivision code (a region of two
+# letters or three digits, then one to four letters or digits) and a cancel tag.
+_HIDDEN_TAG_RUN_RE = re.compile("\U0001f3f4(?:[\U000e0061-\U000e007a]{2}|[\U000e0030-\U000e0039]{3})[\U000e0030-\U000e0039\U000e0061-\U000e007a]{1,4}\U000e007f|([\U000e0020-\U000e007e]{4,})")
 _HIDDEN_SELECTOR_RUN_RE = re.compile("[\ufe00-\ufe0f\U000e0100-\U000e01ef]{4,}")
+
+
+@functools.cache
+def _invisible_character_table() -> dict[int, None]:
+    """Map format characters (category Cf) and variation selectors to None for ``str.translate``."""
+    table = dict.fromkeys(cp for cp in range(sys.maxunicode + 1) if unicodedata.category(chr(cp)) == "Cf")
+    table.update(dict.fromkeys([*range(0xFE00, 0xFE10), *range(0xE0100, 0xE01F0)]))
+    return table
 
 
 def _visible_declaration_text(text: str) -> str:
@@ -757,18 +767,23 @@ def _visible_declaration_text(text: str) -> str:
     """
     if text.isascii():
         return text
-    text = "".join(ch for ch in text if unicodedata.category(ch) != "Cf")
-    return unicodedata.normalize("NFKC", _VARIATION_SELECTOR_RE.sub("", text))
+    # translate() rather than join(): SKILL.md can be several MiB, and join() first
+    # builds a sequence with one object per character.
+    return unicodedata.normalize("NFKC", text.translate(_invisible_character_table()))
 
 
 def _hidden_text_findings(rel_path: str, text: str) -> list[SecurityFinding]:
+    """Report runs of invisible characters by count only.
+
+    The decoded text can hold a credential, and evidence reaches the review JSON
+    and prompts without the redaction that ``secret-*`` findings get.
+    """
     if text.isascii():
         return []
     for match in _HIDDEN_TAG_RUN_RE.finditer(text):
-        if match.group(1) and len(match.group(2)) <= 7:
+        if match.group(1) is None:  # a complete subdivision flag
             continue
-        decoded = "".join(chr(ord(ch) - 0xE0000) for ch in match.group(2))
-        return [_finding("declaration-hidden-text", file=rel_path, line=_line_number(text, match.start()), evidence=f"tag characters: {decoded[:120]}")]
+        return [_finding("declaration-hidden-text", file=rel_path, line=_line_number(text, match.start()), evidence=f"{len(match.group(1))} consecutive tag characters")]
     if match := _HIDDEN_SELECTOR_RUN_RE.search(text):
         return [_finding("declaration-hidden-text", file=rel_path, line=_line_number(text, match.start()), evidence=f"{len(match.group(0))} consecutive variation selectors")]
     return []
