@@ -184,9 +184,13 @@ class _CachedAgent:
     key: tuple
     graph: CompiledStateGraph
     model_name: str | None
-    personal_servers: tuple[str, ...] = ()
+    # A host can supply tools without reading the personal catalog. An empty
+    # tuple means discovery ran and must still detect the first addition.
+    personal_servers: tuple[str, ...] | None = None
 
     def matches_personal_catalog(self, owner: str | None) -> bool:
+        if self.personal_servers is None:
+            return True
         if not owner:
             return not self.personal_servers
         try:
@@ -628,7 +632,7 @@ class DeerFlowClient:
 
         graph = create_agent(**kwargs)
         if mcp_discovery_status["complete"]:
-            self._agent_cache = _CachedAgent(key, graph, model_name, mcp_discovery_status.get("personal_servers", ()))
+            self._agent_cache = _CachedAgent(key, graph, model_name, mcp_discovery_status.get("personal_servers"))
         else:
             # A partial per-user catalog must not become sticky. Leave the
             # graph available for this invocation, then retry discovery on the

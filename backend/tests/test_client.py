@@ -2009,7 +2009,8 @@ class TestClientMcpSelection:
         assert restored is not mapped
 
     @pytest.mark.no_auto_user
-    def test_host_tools_survive_cache_reuse_and_owner_changes(self, offline_client, monkeypatch):
+    @pytest.mark.parametrize("personal", ["absent", "present", "added"])
+    def test_host_tools_survive_cache_reuse_and_owner_changes(self, offline_client, monkeypatch, personal):
         from _agent_e2e_helpers import FakeToolCallingModel, build_single_tool_call_model
         from langgraph.checkpoint.memory import InMemorySaver
 
@@ -2020,9 +2021,12 @@ class TestClientMcpSelection:
         class HostClient(DeerFlowClient):
             def _get_tools(self, *, mcp_user_id, **kwargs):
                 builds.append(mcp_user_id)
+                uses = 0
 
                 def search():
-                    calls.append(mcp_user_id)
+                    nonlocal uses
+                    uses += 1
+                    calls.append((mcp_user_id, uses))
                     return "host"
 
                 return [StructuredTool.from_function(search, name="work_search", description="Host search")]
@@ -2037,9 +2041,11 @@ class TestClientMcpSelection:
 
         monkeypatch.setattr("deerflow.client.create_chat_model", model)
         client = HostClient(model_name="offline", checkpointer=InMemorySaver())
-        for options in ({}, {}, {"user_id": "default"}, {"user_id": "default"}, {}):
+        for turn, options in enumerate(({}, {}, {"user_id": "default"}, {"user_id": "default"}, {})):
+            if (personal == "present" and turn == 2) or (personal == "added" and turn == 3):
+                self._install_personal_search("default")
             client.chat("hello", thread_id="shared", **options)
-        assert calls == [None, None, "default", "default", None]
+        assert calls == [(None, 1), (None, 2), ("default", 1), ("default", 2), (None, 1)]
         assert builds == [None, "default", None]
 
     @pytest.fixture
