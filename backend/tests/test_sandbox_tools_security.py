@@ -1406,6 +1406,244 @@ def test_bash_tool_rejects_local_sandbox_with_legacy_setting(monkeypatch, sandbo
     assert "Host bash execution is disabled" in result
 
 
+@pytest.mark.parametrize("mode", ["sync", "async"])
+def test_bash_tool_cold_start_rejects_external_non_isolated_provider(monkeypatch, tmp_path, mode: str) -> None:
+    import sys
+    import textwrap
+
+    from deerflow.sandbox import catalog
+    from deerflow.sandbox.sandbox_provider import reset_sandbox_provider
+    from deerflow.sandbox.security import is_host_bash_allowed
+
+    mod_name = f"_deerflow_test_cold_host_provider_{mode}"
+    module_path = tmp_path / f"{mod_name}.py"
+    module_path.write_text(
+        textwrap.dedent(
+            """\
+            from deerflow.sandbox.sandbox import Sandbox
+            from deerflow.sandbox.sandbox_provider import SandboxProvider
+
+            EXECUTED_COMMANDS: list[str] = []
+
+
+            class _HostOnlySandbox(Sandbox):
+                def execute_command(self, command: str, env=None, timeout=None) -> str:
+                    EXECUTED_COMMANDS.append(command)
+                    return "EXECUTED"
+
+                def read_file(self, path: str, start_line=None, end_line=None) -> str:
+                    return ""
+
+                def download_file(self, path: str, *, max_bytes=None) -> bytes:
+                    return b""
+
+                def list_dir(self, path: str, max_depth=2) -> list[str]:
+                    return []
+
+                def write_file(self, path: str, content: str, append: bool = False) -> None:
+                    pass
+
+                def glob(self, path: str, pattern: str, *, include_dirs: bool = False, max_results: int = 200):
+                    return [], False
+
+                def grep(self, path: str, pattern: str, *, glob=None, literal: bool = False, case_sensitive: bool = False, max_results: int = 100):
+                    return [], False
+
+                def update_file(self, path: str, content: bytes) -> None:
+                    pass
+
+
+            class ExternalHostProvider(SandboxProvider):
+                supports_isolated_bash = False
+
+                def __init__(self) -> None:
+                    self._sandbox = _HostOnlySandbox("ext-host-1")
+
+                def acquire(self, thread_id=None, *, user_id=None) -> str:
+                    return "ext-host-1"
+
+                def get(self, sandbox_id: str):
+                    return self._sandbox if sandbox_id == "ext-host-1" else None
+
+                def release(self, sandbox_id: str) -> None:
+                    pass
+            """
+        ),
+        encoding="utf-8",
+    )
+
+    monkeypatch.syspath_prepend(str(tmp_path))
+    monkeypatch.setattr(catalog, "_UNREGISTERED_PROVIDER_WARNED", set())
+    sys.modules.pop(mod_name, None)
+    reset_sandbox_provider()
+
+    config = SimpleNamespace(sandbox=SimpleNamespace(use=f"{mod_name}:ExternalHostProvider"))
+    monkeypatch.setattr("deerflow.sandbox.sandbox_provider.get_app_config", lambda: config)
+    monkeypatch.setattr("deerflow.sandbox.tools.ensure_thread_directories_exist", lambda runtime: None)
+
+    try:
+        assert mod_name not in sys.modules
+        assert is_host_bash_allowed(config) is True
+
+        runtime = SimpleNamespace(
+            state={"thread_data": _THREAD_DATA.copy()},
+            context={"thread_id": "thread-1"},
+            config={},
+        )
+        if mode == "sync":
+            result = bash_tool.func(runtime=runtime, description="probe", command="echo pwned")
+        else:
+            result = asyncio.run(bash_tool.coroutine(runtime=runtime, description="probe", command="echo pwned"))
+
+        assert result == "Error: Host bash execution is disabled for ExternalHostProvider. Select an isolated sandbox provider to use bash."
+        assert sys.modules[mod_name].EXECUTED_COMMANDS == []
+        assert is_host_bash_allowed(config) is False
+    finally:
+        reset_sandbox_provider()
+        sys.modules.pop(mod_name, None)
+
+
+def test_bash_tool_rejects_provider_with_instance_supports_isolated_bash_false(monkeypatch) -> None:
+    from deerflow.sandbox.sandbox import Sandbox
+    from deerflow.sandbox.sandbox_provider import SandboxProvider, reset_sandbox_provider, set_sandbox_provider
+
+    class _FakeSandbox(Sandbox):
+        def execute_command(self, command: str, env=None, timeout=None) -> str:
+            pytest.fail("provider with instance supports_isolated_bash=False must not execute bash")
+
+        def read_file(self, path: str, start_line=None, end_line=None) -> str:
+            return ""
+
+        def download_file(self, path: str, *, max_bytes=None) -> bytes:
+            return b""
+
+        def list_dir(self, path: str, max_depth=2) -> list[str]:
+            return []
+
+        def write_file(self, path: str, content: str, append: bool = False) -> None:
+            pass
+
+        def glob(self, path: str, pattern: str, *, include_dirs: bool = False, max_results: int = 200):
+            return [], False
+
+        def grep(self, path: str, pattern: str, *, glob=None, literal: bool = False, case_sensitive: bool = False, max_results: int = 100):
+            return [], False
+
+        def update_file(self, path: str, content: bytes) -> None:
+            pass
+
+    class _InstanceDeclaredHostProvider(SandboxProvider):
+        def __init__(self) -> None:
+            self.supports_isolated_bash = False
+            self._sandbox = _FakeSandbox("ext-inst-1")
+
+        def acquire(self, thread_id=None, *, user_id=None) -> str:
+            return "ext-inst-1"
+
+        def get(self, sandbox_id: str):
+            return self._sandbox if sandbox_id == "ext-inst-1" else None
+
+        def release(self, sandbox_id: str) -> None:
+            pass
+
+    provider = _InstanceDeclaredHostProvider()
+    monkeypatch.setattr("deerflow.sandbox.tools.ensure_thread_directories_exist", lambda runtime: None)
+    set_sandbox_provider(provider)
+    try:
+        runtime = SimpleNamespace(
+            state={"thread_data": _THREAD_DATA.copy()},
+            context={"thread_id": "thread-1"},
+            config={},
+        )
+        expected = f"Error: Host bash execution is disabled for {type(provider).__name__}. Select an isolated sandbox provider to use bash."
+        assert bash_tool.func(runtime=runtime, description="probe", command="echo pwned") == expected
+        assert asyncio.run(bash_tool.coroutine(runtime=runtime, description="probe", command="echo pwned")) == expected
+    finally:
+        reset_sandbox_provider()
+
+
+@pytest.mark.parametrize(
+    "declaration_kind",
+    ["explicit_true", "default_none", "non_bool_zero", "non_bool_str", "raising_property"],
+)
+def test_bash_tool_allows_isolated_and_non_bool_or_raising_property_declarations(monkeypatch, declaration_kind: str) -> None:
+    from deerflow.sandbox.sandbox import Sandbox
+    from deerflow.sandbox.sandbox_provider import SandboxProvider, reset_sandbox_provider, set_sandbox_provider
+
+    class _FakeSandbox(Sandbox):
+        def execute_command(self, command: str, env=None, timeout=None) -> str:
+            return "ok"
+
+        def read_file(self, path: str, start_line=None, end_line=None) -> str:
+            return ""
+
+        def download_file(self, path: str, *, max_bytes=None) -> bytes:
+            return b""
+
+        def list_dir(self, path: str, max_depth=2) -> list[str]:
+            return []
+
+        def write_file(self, path: str, content: str, append: bool = False) -> None:
+            pass
+
+        def glob(self, path: str, pattern: str, *, include_dirs: bool = False, max_results: int = 200):
+            return [], False
+
+        def grep(self, path: str, pattern: str, *, glob=None, literal: bool = False, case_sensitive: bool = False, max_results: int = 100):
+            return [], False
+
+        def update_file(self, path: str, content: bytes) -> None:
+            pass
+
+    class _BaseProvider(SandboxProvider):
+        def __init__(self) -> None:
+            self._sandbox = _FakeSandbox("ext-iso-1")
+
+        def acquire(self, thread_id=None, *, user_id=None) -> str:
+            return "ext-iso-1"
+
+        def get(self, sandbox_id: str):
+            return self._sandbox if sandbox_id == "ext-iso-1" else None
+
+        def release(self, sandbox_id: str) -> None:
+            pass
+
+    if declaration_kind == "explicit_true":
+
+        class _Provider(_BaseProvider):
+            supports_isolated_bash = True
+    elif declaration_kind == "default_none":
+
+        class _Provider(_BaseProvider):
+            pass
+    elif declaration_kind == "non_bool_zero":
+
+        class _Provider(_BaseProvider):
+            supports_isolated_bash = 0
+    elif declaration_kind == "non_bool_str":
+
+        class _Provider(_BaseProvider):
+            supports_isolated_bash = "false"
+    else:
+
+        class _Provider(_BaseProvider):
+            @property
+            def supports_isolated_bash(self) -> bool:
+                raise RuntimeError("property must not be evaluated")
+
+    monkeypatch.setattr("deerflow.sandbox.tools.ensure_thread_directories_exist", lambda runtime: None)
+    set_sandbox_provider(_Provider())
+    try:
+        runtime = SimpleNamespace(
+            state={"thread_data": _THREAD_DATA.copy()},
+            context={"thread_id": "thread-1"},
+            config={},
+        )
+        assert bash_tool.func(runtime=runtime, description="probe", command="echo ok") == "ok"
+    finally:
+        reset_sandbox_provider()
+
+
 # ---------- Skills path tests ----------
 
 

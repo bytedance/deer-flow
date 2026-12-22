@@ -6,7 +6,13 @@ from deerflow.config import get_app_config
 from deerflow.config.sandbox_config import is_local_sandbox_use
 from deerflow.sandbox.catalog import resolve_sandbox_capabilities
 
-LOCAL_HOST_BASH_DISABLED_MESSAGE = "Host bash execution is disabled for LocalSandboxProvider. Select an isolated sandbox provider to use bash."
+
+def host_bash_disabled_message(provider_name: str = "LocalSandboxProvider") -> str:
+    """Return the refusal message when host bash is disabled for a provider."""
+    return f"Host bash execution is disabled for {provider_name}. Select an isolated sandbox provider to use bash."
+
+
+LOCAL_HOST_BASH_DISABLED_MESSAGE = host_bash_disabled_message()
 
 LOCAL_BASH_SUBAGENT_DISABLED_MESSAGE = "Bash subagent is disabled for LocalSandboxProvider. Select an isolated sandbox provider to use the bash subagent."
 
