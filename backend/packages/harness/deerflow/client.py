@@ -68,6 +68,7 @@ from deerflow.runtime.checkpoint_mode import (
     inject_checkpoint_mode,
 )
 from deerflow.runtime.goal import DEFAULT_MAX_GOAL_CONTINUATIONS, build_goal_state, goal_thread_lock, read_thread_goal, write_thread_goal
+from deerflow.runtime.serialization import public_channel_values
 from deerflow.runtime.user_context import get_effective_user_id
 from deerflow.sandbox.security import is_host_bash_allowed
 from deerflow.skills.describe import build_skill_search_setup
@@ -912,7 +913,7 @@ class DeerFlowClient:
 
         checkpoints = []
         for snapshot in accessor.history(config):
-            values = dict(snapshot.values or {})
+            values = public_channel_values(snapshot.values or {})
             if "messages" in values:
                 values["messages"] = [self._serialize_message(message) if hasattr(message, "content") else message for message in values["messages"]]
 

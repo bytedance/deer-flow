@@ -11,13 +11,14 @@ Consumers: ``deerflow.runtime.runs.worker`` (SSE publishing) and
 from __future__ import annotations
 
 import math
+from collections.abc import Mapping
 from typing import Any
 
 from deerflow.sandbox.skill_view import SHARED_THREAD_SKILL_VIEW_REVISION_STATE_KEY, SHARED_THREAD_SKILL_VIEW_STATE_KEY
 
 #: Middleware-internal channels that are checkpoint bookkeeping, not public
 #: state. They stay readable inside the graph but never reach an API response.
-_CHECKPOINT_ONLY_CHANNELS = frozenset({"durable_context_snapshot", SHARED_THREAD_SKILL_VIEW_STATE_KEY, SHARED_THREAD_SKILL_VIEW_REVISION_STATE_KEY})
+_CHECKPOINT_ONLY_CHANNELS = frozenset({"durable_context_snapshot", "harness_guard_history", SHARED_THREAD_SKILL_VIEW_STATE_KEY, SHARED_THREAD_SKILL_VIEW_REVISION_STATE_KEY})
 
 
 def serialize_lc_object(obj: Any) -> Any:
@@ -80,22 +81,18 @@ def serialize_lc_object(obj: Any) -> Any:
         return repr(obj)
 
 
-def serialize_channel_values(channel_values: dict[str, Any]) -> dict[str, Any]:
-    """Serialize channel values, stripping internal LangGraph keys.
+def public_channel_values(channel_values: Mapping[str, Any]) -> dict[str, Any]:
+    """Copy public state while preserving its values for caller-specific serialization.
 
-    Only ``__pregel_*`` keys are removed — ``__interrupt__`` is deliberately
-    preserved so the LangGraph SDK can detect interrupt events from values
-    chunks (see issue #3595). The middleware-owned ``durable_context_snapshot``
-    and ``shared_thread_skill_view`` / ``shared_thread_skill_view_revision``
-    channels are also removed because they are model/checkpoint state, not
-    public API data.
+    Keep ``__interrupt__`` so the LangGraph SDK recognizes interrupt events
+    in values chunks (issue #3595).
     """
-    result: dict[str, Any] = {}
-    for key, value in channel_values.items():
-        if key.startswith("__pregel_") or key in _CHECKPOINT_ONLY_CHANNELS:
-            continue
-        result[key] = serialize_lc_object(value)
-    return result
+    return {key: value for key, value in channel_values.items() if not key.startswith("__pregel_") and key not in _CHECKPOINT_ONLY_CHANNELS}
+
+
+def serialize_channel_values(channel_values: dict[str, Any]) -> dict[str, Any]:
+    """Serialize public state without LangGraph internals or private middleware state."""
+    return {key: serialize_lc_object(value) for key, value in public_channel_values(channel_values).items()}
 
 
 def strip_data_url_image_blocks(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -183,8 +180,8 @@ def serialize(obj: Any, *, mode: str = "") -> Any:
     """Serialize LangChain objects with mode-specific handling.
 
     * ``messages`` — obj is ``(message_chunk, metadata_dict)``
-    * ``values`` — obj is the full state dict; ``__pregel_*`` keys stripped and
-      base64 ``data:`` image blocks dropped from hide_from_ui messages
+    * ``values`` — obj is the full state dict; internal state and base64
+      ``data:`` image blocks from hide_from_ui messages are stripped
     * ``updates``: node state writes have internal channels stripped
     * ``checkpoints`` / ``tasks`` / ``debug``: the same channel filter applies
       only to their documented state-bearing fields, not to nested app data
