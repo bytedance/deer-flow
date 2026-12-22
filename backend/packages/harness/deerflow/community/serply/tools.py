@@ -18,6 +18,7 @@ import httpx
 from langchain.tools import tool
 
 from deerflow.community.provider_credentials import resolve_api_key
+from deerflow.community.search_filters import domain_list, matches_domain_scope
 from deerflow.community.search_max_results import coerce_max_results
 from deerflow.community.url_safety import safe_public_result_url
 from deerflow.config import get_app_config
@@ -152,7 +153,7 @@ def _serply_get(path: str, api_key: str, query: str, params: dict[str, object]) 
         return None, json.dumps({"error": str(e)[:500], "query": query}, ensure_ascii=False)
 
 
-def _normalize_row(vertical: str, row: dict) -> dict:
+def _normalize_row(vertical: str, row: dict, *, domain_scope: tuple[list[str], list[str]] | None = None) -> dict:
     """Map one Serply row onto the common ``title``/``url``/``content`` shape.
 
     News and Scholar rows carry a few extra fields worth surfacing to the model.
@@ -172,7 +173,10 @@ def _normalize_row(vertical: str, row: dict) -> dict:
         citations = extras.get("citations") if isinstance(extras.get("citations"), dict) else {}
         result["cited_by"] = citations.get("count", 0)
         doc = row.get("doc") if isinstance(row.get("doc"), dict) else {}
-        result["pdf_url"] = safe_public_result_url(doc.get("link"))
+        pdf_link = doc.get("link")
+        if domain_scope is not None and not matches_domain_scope(pdf_link, *domain_scope):
+            pdf_link = None
+        result["pdf_url"] = safe_public_result_url(pdf_link)
     else:
         result["content"] = row.get("description", "")
     return result
@@ -194,6 +198,13 @@ def web_search_tool(query: str, max_results: int = 5) -> str:
     vertical = _coerce_vertical(extra.get("vertical"))
     query = _clean_query(query)
 
+    try:
+        include = domain_list(extra, "include_domains")
+        exclude = domain_list(extra, "exclude_domains")
+    except ValueError as exc:
+        logger.error("Invalid Serply domain filters: %s", exc)
+        return json.dumps({"error": str(exc), "query": query}, ensure_ascii=False)
+
     api_key = _get_api_key("web_search")
     if not api_key:
         return _missing_key_error(query, "web_search")
@@ -211,11 +222,16 @@ def web_search_tool(query: str, max_results: int = 5) -> str:
     rows, error_json = _response_rows(data, rows_key, query)
     if error_json is not None:
         return error_json
-    if not rows:
+
+    # Match raw links before safe_public_result_url strips surrounding whitespace.
+    domain_scope = (include, exclude) if include or exclude else None
+    if domain_scope is not None:
+        rows = [row for row in rows if matches_domain_scope(row.get("link"), *domain_scope)]
+    elif not rows:
         return json.dumps({"error": "No results found", "query": query}, ensure_ascii=False)
 
     # The news feed ignores ``num`` server-side, so the cap is also applied here.
-    normalized_results = [_normalize_row(vertical, row) for row in rows[:max_results]]
+    normalized_results = [_normalize_row(vertical, row, domain_scope=domain_scope) for row in rows[:max_results]]
 
     output = {
         "query": query,

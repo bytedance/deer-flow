@@ -50,9 +50,11 @@ from urllib.parse import urlsplit
 
 import urllib3
 from fastapi import FastAPI, HTTPException, Query, Request, Response
+from fastapi.responses import JSONResponse
 from kubernetes import client as k8s_client
 from kubernetes import config as k8s_config
 from kubernetes.client.rest import ApiException
+from kubernetes.config.config_exception import ConfigException
 from kubernetes.utils.quantity import parse_quantity
 from pydantic import BaseModel, Field, field_validator
 
@@ -721,6 +723,32 @@ def _load_kubeconfig(path: str, ca_file: str | None) -> None:
     k8s_client.Configuration.set_default(configuration)
 
 
+def _load_k8s_credentials(ca_file: str | None) -> None:
+    # An explicit path may be a late mount for a different cluster, even in a Pod.
+    if "KUBECONFIG_PATH" not in os.environ and not os.path.exists(KUBECONFIG_PATH):
+        try:
+            k8s_config.load_incluster_config()
+        except (ConfigException, OSError):
+            pass  # Keep waiting for a mount and retry in-cluster config on timeout.
+        else:
+            logger.info("Loaded in-cluster Kubernetes config")
+            return
+
+    _wait_for_kubeconfig()
+    if os.path.exists(KUBECONFIG_PATH):
+        try:
+            _load_kubeconfig(KUBECONFIG_PATH, ca_file)
+            logger.info(f"Loaded kubeconfig from {KUBECONFIG_PATH}")
+        except Exception as exc:
+            raise RuntimeError(f"Failed to load kubeconfig from {KUBECONFIG_PATH}: {exc}") from exc
+    else:
+        logger.warning(f"Kubeconfig not found at {KUBECONFIG_PATH}; trying in-cluster config")
+        try:
+            k8s_config.load_incluster_config()
+        except Exception as exc:
+            raise RuntimeError(f"Failed to initialize Kubernetes client. No kubeconfig at {KUBECONFIG_PATH}, and in-cluster config is unavailable: {exc}") from exc
+
+
 def _init_k8s_client() -> k8s_client.CoreV1Api:
     """Load kubeconfig from the mounted host config and return a CoreV1Api.
 
@@ -744,20 +772,7 @@ def _init_k8s_client() -> k8s_client.CoreV1Api:
         else:
             raise RuntimeError(f"K8S_API_SERVER_CA_FILE does not exist inside the container: {ca_file}")
 
-    if os.path.exists(KUBECONFIG_PATH):
-        if os.path.isdir(KUBECONFIG_PATH):
-            raise RuntimeError(f"KUBECONFIG_PATH points to a directory, expected a file: {KUBECONFIG_PATH}")
-        try:
-            _load_kubeconfig(KUBECONFIG_PATH, ca_file if k8s_api_server else None)
-            logger.info(f"Loaded kubeconfig from {KUBECONFIG_PATH}")
-        except Exception as exc:
-            raise RuntimeError(f"Failed to load kubeconfig from {KUBECONFIG_PATH}: {exc}") from exc
-    else:
-        logger.warning(f"Kubeconfig not found at {KUBECONFIG_PATH}; trying in-cluster config")
-        try:
-            k8s_config.load_incluster_config()
-        except Exception as exc:
-            raise RuntimeError(f"Failed to initialize Kubernetes client. No kubeconfig at {KUBECONFIG_PATH}, and in-cluster config is unavailable: {exc}") from exc
+    _load_k8s_credentials(ca_file if k8s_api_server else None)
 
     # When connecting from inside Docker to the host's K8s API, the
     # kubeconfig may reference ``localhost`` or ``127.0.0.1``.  We
@@ -794,7 +809,7 @@ def _wait_for_kubeconfig(timeout: int = 30) -> None:
                 logger.info(f"Found kubeconfig file at {KUBECONFIG_PATH}")
                 return
             if os.path.isdir(KUBECONFIG_PATH):
-                raise RuntimeError(f"Kubeconfig path is a directory. Please mount a kubeconfig file at {KUBECONFIG_PATH}.")
+                raise RuntimeError(f"Kubeconfig path is a directory, expected a file at {KUBECONFIG_PATH}.")
             raise RuntimeError(f"Kubeconfig path exists but is not a regular file: {KUBECONFIG_PATH}")
         logger.info(f"Waiting for kubeconfig at {KUBECONFIG_PATH} …")
         time.sleep(2)
@@ -837,7 +852,6 @@ def _ensure_namespace() -> None:
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
     global core_v1
-    _wait_for_kubeconfig()
     core_v1 = _init_k8s_client()
     _ensure_namespace()
     # Reap leftovers from earlier failed creates even if no create ever runs
@@ -851,6 +865,42 @@ async def lifespan(_app: FastAPI):
 
 
 app = FastAPI(title="DeerFlow Sandbox Provisioner", lifespan=lifespan)
+
+# Known ``error_code`` values for a failed GET /api/sandboxes. The Gateway
+# copies only a code from this set and a validated sandbox id; see
+# ``ListingError`` for why the free-form ``detail`` stays behind.
+LISTING_ERROR_CODES = frozenset(
+    {
+        "service_list_failed",
+        "service_missing_sandbox_id",
+        "service_without_endpoint",
+        "pod_inspect_failed",
+        "pod_metadata_invalid",
+    }
+)
+
+
+class ListingError(HTTPException):
+    """A ``GET /api/sandboxes`` failure with machine-readable fields.
+
+    ``detail`` stays free-form for a human reading the provisioner log. The
+    Gateway reports only the known ``error_code``, the validated ``sandbox_id``
+    and the HTTP status: a proxy between them can rewrite the body to echo the
+    request headers in any encoding, so the Gateway does not copy ``detail``.
+    """
+
+    def __init__(self, *, error_code: str, detail: str, sandbox_id: str | None = None):
+        super().__init__(status_code=500, detail=detail)
+        self.error_code = error_code
+        self.sandbox_id = sandbox_id
+
+
+@app.exception_handler(ListingError)
+async def _listing_error_handler(request: Request, exc: ListingError) -> JSONResponse:
+    payload: dict[str, object] = {"detail": exc.detail, "error_code": exc.error_code}
+    if exc.sandbox_id is not None:
+        payload["sandbox_id"] = exc.sandbox_id
+    return JSONResponse(status_code=exc.status_code, content=payload, headers=exc.headers)
 
 
 @app.middleware("http")
@@ -1596,6 +1646,19 @@ def _url_from_service(svc, sandbox_id: str) -> str | None:
     return None
 
 
+def _api_error_reason(exc) -> str:
+    """Readable reason for an ``ApiException`` whose ``reason`` may be unset.
+
+    ``ApiException(status=503)`` leaves ``reason`` as ``None``; formatting it
+    directly puts "None" in the HTTP detail and the warning log. The status
+    code is always present, so fall back to it. Other exceptions (for example a
+    ``RuntimeError`` from metadata validation) keep their own text.
+    """
+    if not isinstance(exc, ApiException):
+        return str(exc)
+    return exc.reason or f"HTTP {exc.status}"
+
+
 def _sandbox_access_url(sandbox_id: str, *, tolerate_read_errors: bool = False) -> str | None:
     """Read the sandbox Service and return its backend-facing URL when ready."""
     try:
@@ -1608,7 +1671,7 @@ def _sandbox_access_url(sandbox_id: str, *, tolerate_read_errors: bool = False) 
                 "Transient error reading Service %s: status=%s reason=%s",
                 _svc_name(sandbox_id),
                 exc.status,
-                exc.reason,
+                _api_error_reason(exc),
             )
             return None
         raise
@@ -1627,7 +1690,7 @@ def _service_confirmed_absent(sandbox_id: str) -> bool:
         core_v1.read_namespaced_service(_svc_name(sandbox_id), K8S_NAMESPACE)
     except ApiException as exc:
         if exc.status != 404:
-            logger.warning("Service %s absence check failed: %s", _svc_name(sandbox_id), exc.reason)
+            logger.warning("Service %s absence check failed: %s", _svc_name(sandbox_id), _api_error_reason(exc))
         return exc.status == 404
     except urllib3.exceptions.HTTPError as exc:
         # A transport failure leaves the Service state unknown; keep the Pod
@@ -1667,7 +1730,7 @@ def _mark_pod_adopted(sandbox_id: str, *, expected_uid: str) -> k8s_client.V1Pod
     except ApiException as exc:
         if exc.status in {409, 422}:
             raise HTTPException(status_code=409, detail="Existing sandbox was replaced while this request attested it") from exc
-        raise HTTPException(status_code=500, detail=f"Could not adopt Pod {target}: {exc}") from exc
+        raise HTTPException(status_code=500, detail=f"Could not adopt Pod {target}: {_api_error_reason(exc)}") from exc
     except urllib3.exceptions.HTTPError as exc:
         raise HTTPException(status_code=500, detail=f"Could not adopt Pod {target}: {exc}") from exc
 
@@ -1706,7 +1769,7 @@ def _pre_adopt_racing_pod(sandbox_id: str) -> None:
     try:
         pod = core_v1.read_namespaced_pod(target, K8S_NAMESPACE)
     except (ApiException, urllib3.exceptions.HTTPError) as exc:
-        logger.info("Could not pre-adopt Pod %s: %s", target, exc)
+        logger.info("Could not pre-adopt Pod %s: %s", target, _api_error_reason(exc))
         return
     metadata = getattr(pod, "metadata", None)
     uid = getattr(metadata, "uid", None) if metadata is not None else None
@@ -1737,7 +1800,7 @@ def _delete_pod_unless_adopted(sandbox_id: str, *, expected_uid: str | None = No
         pod = core_v1.read_namespaced_pod(target, K8S_NAMESPACE)
     except ApiException as exc:
         if exc.status != 404:
-            logger.warning("Could not read Pod %s before deletion: %s", target, exc.reason)
+            logger.warning("Could not read Pod %s before deletion: %s", target, _api_error_reason(exc))
         return False
     except urllib3.exceptions.HTTPError as exc:
         logger.warning("Could not read Pod %s before deletion: %s", target, exc)
@@ -1763,7 +1826,7 @@ def _delete_pod_unless_adopted(sandbox_id: str, *, expected_uid: str | None = No
             ),
         )
     except (ApiException, urllib3.exceptions.HTTPError) as exc:
-        logger.info("Kept Pod %s: conditional delete did not run (%s)", target, exc)
+        logger.info("Kept Pod %s: conditional delete did not run (%s)", target, _api_error_reason(exc))
         return False
     return True
 
@@ -1788,7 +1851,7 @@ def _sweep_orphaned_pods(*, exclude_sandbox_id: str) -> None:
         services = core_v1.list_namespaced_service(K8S_NAMESPACE, label_selector="app=deer-flow-sandbox").items or []
         pods = core_v1.list_namespaced_pod(K8S_NAMESPACE, label_selector="app=deer-flow-sandbox").items or []
     except (ApiException, urllib3.exceptions.HTTPError) as exc:
-        logger.warning("Could not list sandbox objects for orphan sweep: %s", exc)
+        logger.warning("Could not list sandbox objects for orphan sweep: %s", _api_error_reason(exc))
         return
     serviced = {((service.metadata.labels or {}).get("sandbox-id")) for service in services}
     now = time.time()
@@ -1973,7 +2036,7 @@ def create_sandbox(req: CreateSandboxRequest):
             # A Service can outlive its old Pod during asynchronous replacement.
             # Only a confirmed missing Pod may fall through to creation.
             if not isinstance(exc, ApiException) or exc.status != 404:
-                raise HTTPException(status_code=500, detail=f"Could not verify existing sandbox shell capacity: {exc}") from exc
+                raise HTTPException(status_code=500, detail=f"Could not verify existing sandbox shell capacity: {_api_error_reason(exc)}") from exc
         else:
             # Report Running only after the mark lands: a concurrent creator's
             # rollback checks the mark, or fails its resourceVersion
@@ -2013,7 +2076,7 @@ def create_sandbox(req: CreateSandboxRequest):
         logger.info(f"Created Pod {_pod_name(sandbox_id)}")
     except ApiException as exc:
         if exc.status != 409:  # 409 = AlreadyExists
-            raise HTTPException(status_code=500, detail=f"Pod creation failed: {exc.reason}")
+            raise HTTPException(status_code=500, detail=f"Pod creation failed: {_api_error_reason(exc)}")
 
     # ── Create Service ───────────────────────────────────────────────
     try:
@@ -2028,7 +2091,7 @@ def create_sandbox(req: CreateSandboxRequest):
             # another Gateway is waiting on or already using.
             if pod_created and _service_confirmed_absent(sandbox_id):
                 _delete_pod_unless_adopted(sandbox_id, expected_uid=created_pod_uid)
-            raise HTTPException(status_code=500, detail=f"Service creation failed: {exc.reason}")
+            raise HTTPException(status_code=500, detail=f"Service creation failed: {_api_error_reason(exc)}")
 
     if not pod_created:
         # Pre-adopt before the URL wait so a concurrent creator's rollback
@@ -2058,7 +2121,7 @@ def create_sandbox(req: CreateSandboxRequest):
             required_broker=required_broker,
         )
     except (ApiException, RuntimeError) as exc:
-        raise HTTPException(status_code=500, detail=f"Could not verify created sandbox shell capacity: {exc}") from exc
+        raise HTTPException(status_code=500, detail=f"Could not verify created sandbox shell capacity: {_api_error_reason(exc)}") from exc
 
     if response.status == "Terminating":
         raise HTTPException(status_code=409, detail="Existing sandbox is still terminating")
@@ -2080,7 +2143,7 @@ def destroy_sandbox(sandbox_id: str):
         logger.info(f"Deleted Service {_svc_name(sandbox_id)}")
     except ApiException as exc:
         if exc.status != 404:
-            errors.append(f"service: {exc.reason}")
+            errors.append(f"service: {_api_error_reason(exc)}")
 
     # Delete Pod
     try:
@@ -2088,7 +2151,7 @@ def destroy_sandbox(sandbox_id: str):
         logger.info(f"Deleted Pod {_pod_name(sandbox_id)}")
     except ApiException as exc:
         if exc.status != 404:
-            errors.append(f"pod: {exc.reason}")
+            errors.append(f"pod: {_api_error_reason(exc)}")
 
     if errors:
         raise HTTPException(status_code=500, detail=f"Partial cleanup: {', '.join(errors)}")
@@ -2151,7 +2214,7 @@ def sandbox_presence(sandbox_id: str):
         pod = core_v1.read_namespaced_pod(_pod_name(sandbox_id), K8S_NAMESPACE)
     except ApiException as exc:
         if exc.status != 404:
-            raise HTTPException(status_code=500, detail=f"Failed to check Pod presence: {exc.reason}") from exc
+            raise HTTPException(status_code=500, detail=f"Failed to check Pod presence: {_api_error_reason(exc)}") from exc
         return SandboxPresenceResponse(sandbox_id=sandbox_id, exists=False)
     return SandboxPresenceResponse(
         sandbox_id=sandbox_id,
@@ -2179,24 +2242,49 @@ def list_sandboxes():
             label_selector="app=deer-flow-sandbox",
         )
     except ApiException as exc:
-        raise HTTPException(status_code=500, detail=f"Failed to list services: {exc.reason}")
+        logger.warning("Failed to list services: %s", _api_error_reason(exc))
+        raise ListingError(
+            error_code="service_list_failed",
+            detail=f"Failed to list services: {_api_error_reason(exc)}",
+        ) from exc
 
     sandboxes: list[SandboxResponse] = []
     for svc in services.items:
         sid = (svc.metadata.labels or {}).get("sandbox-id")
         if not sid:
-            continue
+            name = getattr(svc.metadata, "name", "<unknown>")
+            logger.warning("Sandbox Service %s has no sandbox-id label", name)
+            raise ListingError(
+                error_code="service_missing_sandbox_id",
+                detail=f"Sandbox Service {name} has no sandbox-id label",
+            )
         sandbox_url = _url_from_service(svc, sid)
         if not sandbox_url:
-            continue
+            logger.warning("Sandbox Service for %s has no usable endpoint", sid)
+            raise ListingError(
+                error_code="service_without_endpoint",
+                detail=f"Sandbox Service for {sid} has no usable endpoint",
+                sandbox_id=sid,
+            )
         try:
             response = _sandbox_response(sid, sandbox_url)
-        except (ApiException, RuntimeError) as exc:
-            if isinstance(exc, ApiException) and exc.status == 404:
+        except ApiException as exc:
+            if exc.status == 404:
+                # The Service outlived its Pod: that Pod is confirmed absent.
                 continue
-            reason = getattr(exc, "reason", str(exc))
-            logger.warning("Skipping sandbox %s while inspecting shell capacity: %s", sid, reason)
-            continue
+            logger.warning("Failed to inspect sandbox %s: %s", sid, _api_error_reason(exc))
+            raise ListingError(
+                error_code="pod_inspect_failed",
+                detail=f"Failed to inspect sandbox {sid}: {_api_error_reason(exc)}",
+                sandbox_id=sid,
+            ) from exc
+        except RuntimeError as exc:
+            logger.warning("Failed to inspect sandbox %s: %s", sid, exc)
+            raise ListingError(
+                error_code="pod_metadata_invalid",
+                detail=f"Failed to inspect sandbox {sid}: {exc}",
+                sandbox_id=sid,
+            ) from exc
         sandboxes.append(response)
 
     return {"sandboxes": sandboxes, "count": len(sandboxes)}

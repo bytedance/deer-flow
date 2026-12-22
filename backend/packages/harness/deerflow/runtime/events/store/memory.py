@@ -169,6 +169,7 @@ class MemoryRunEventStore(RunEventStore):
         *,
         event_types=None,
         task_id=None,
+        dispatch_message_id=None,
         limit=500,
         after_seq=None,
         user_id: str | None | _AutoSentinel = AUTO,
@@ -180,6 +181,8 @@ class MemoryRunEventStore(RunEventStore):
             run_events = [e for e in run_events if e["event_type"] in event_types]
         if task_id is not None:
             run_events = [e for e in run_events if (e.get("metadata") or {}).get("task_id") == task_id]
+        if dispatch_message_id is not None:
+            run_events = [e for e in run_events if (e.get("metadata") or {}).get("dispatch_message_id") == dispatch_message_id]
         if after_seq is not None:
             run_events = [e for e in run_events if e.get("seq", 0) > after_seq]
         return deepcopy(run_events[:limit])

@@ -109,6 +109,23 @@ _STEP_LIMIT_ERROR = "The run stopped at its step limit (recursion_limit=6) befor
 
 
 @pytest.mark.asyncio
+async def test_polling_uses_safe_fallbacks_for_legacy_or_unrelated_errors(wait_client):
+    record = wait_client.record
+    record.error = "private provider details"
+    url = f"/threads/{record.thread_id}/runs/{record.run_id}"
+    assert "error" not in (await wait_client.http.get(url)).raise_for_status().json()
+    record.status = RunStatus.error
+    error = (await wait_client.http.get(url)).raise_for_status().json()["error"]
+    assert error and record.error not in error
+    record.stop_reason = "recursion_capped"
+    record.kwargs = {"config": {"recursion_limit": 99999}}
+    for detail in (None, "private provider details", _STEP_LIMIT_ERROR + " private provider details"):
+        record.error = detail
+        error = (await wait_client.http.get(url)).raise_for_status().json()["error"]
+        assert "step limit" in error and "99999" not in error and "private" not in error
+
+
+@pytest.mark.asyncio
 async def test_step_limit_wait_error_keeps_the_stream_frame_name(wait_client):
     state = wait_client
     state.record.status = RunStatus.error

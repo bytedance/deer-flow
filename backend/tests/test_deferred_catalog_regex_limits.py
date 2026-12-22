@@ -127,16 +127,16 @@ def test_tool_description_exposes_regex_limits_and_alternatives():
     assert "select:" in description
 
 
-@pytest.mark.parametrize("pattern", [r"^aaa", r"ordinary$", r"aaa|bbb", r"(?<=aaa)_", r"(a)\1", r"(?i:AAA)", r"[A-Z]+", r"(?=a)", "sum(", "(?R)"])
+@pytest.mark.parametrize("pattern", [r"^aaa", r"_tool$", r"ordinary$", r"^ccc$|ordinary$", r"^aaa_tool ordinary$", r"aaa|bbb", r"(?<=aaa)_", r"(a)\1", r"(?i:AAA)", r"[A-Z]+", r"(?=a)", "sum(", "(?R)"])
 def test_regex_compatibility_matches_stdlib(pattern):
     tools = (make_tool(), make_tool("bbb", "sum(a)"), make_tool("ccc", "(?R)"))
     try:
         compiled = re.compile(pattern, re.IGNORECASE)
     except re.error:
         compiled = re.compile(re.escape(pattern), re.IGNORECASE)
-    expected = [(2 if compiled.search(t.name) else 1, t) for t in tools if compiled.search(f"{t.name} {t.description}")]
-    expected.sort(key=lambda item: item[0], reverse=True)
-    assert DeferredToolCatalog(tools).search(pattern) == [t for _, t in expected]
+    name_hits = [t for t in tools if compiled.search(t.name)]
+    other_hits = [t for t in tools if t not in name_hits and compiled.search(f"{t.name} {t.description}")]
+    assert DeferredToolCatalog(tools).search(pattern) == name_hits + other_hits
 
 
 def test_required_ranking_preserves_occurrence_counts_and_stable_ties():
