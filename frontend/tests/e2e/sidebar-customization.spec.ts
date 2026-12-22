@@ -1272,3 +1272,128 @@ test.describe("sidebar customization", () => {
     });
   });
 });
+
+test.describe("sidebar customization against an older Gateway", () => {
+  test("keeps the layout in this browser and never patches the unknown field", async ({
+    page,
+  }) => {
+    mockLangGraphAPI(page, { threads: [] });
+    const owner = "00000000-0000-0000-0000-000000000027";
+    const patches: unknown[] = [];
+    await page.route("**/api/v1/auth/me", (route) =>
+      route.fulfill({
+        json: {
+          id: owner,
+          email: "old-gateway@example.com",
+          system_role: "admin",
+          needs_setup: false,
+        },
+      }),
+    );
+    await page.route("**/api/v1/auth/preferences", async (route) => {
+      if (route.request().method() === "PATCH") {
+        const patch = route.request().postDataJSON() as Record<string, unknown>;
+        patches.push(patch);
+        // The real older Gateway rejects unknown fields with 422, which the
+        // outbox would retry forever; a layout edit must never reach it.
+        if ("nav_layout" in patch) {
+          await route.fulfill({ status: 422 });
+        } else {
+          await route.fulfill({ status: 204 });
+        }
+      } else {
+        // No nav_layout key: this Gateway predates account layout support.
+        await route.fulfill({
+          json: {
+            notification_enabled: null,
+            model_name: null,
+            mode: null,
+            reasoning_effort: null,
+            locale: "en-US",
+          },
+        });
+      }
+    });
+
+    // The auth refresh is throttled; interacting like a user (opening a
+    // dialog) lets the session fixture replace the auth-disabled user.
+    await page.goto("/workspace/chats/new");
+    await expect(navButtons(page).first()).toContainText("Search");
+    const hydrated = page.waitForResponse((response) =>
+      response.url().endsWith("/api/v1/auth/preferences"),
+    );
+    await sidebar(page)
+      .getByRole("button", { name: /Settings and more/ })
+      .click();
+    await page.keyboard.press("Escape");
+    await page.evaluate(() =>
+      document.dispatchEvent(new Event("visibilitychange")),
+    );
+    await hydrated;
+
+    const dialog = await openCustomizeDialog(page);
+    // The locked New chat row is also a listitem; only movable rows carry a
+    // reorder handle.
+    const firstMovableRow = dialog
+      .locator('[data-group="primary"]')
+      .getByRole("listitem")
+      .filter({ has: page.getByRole("button", { name: /^Reorder / }) })
+      .first();
+    // Under load the release can land in the gap below the target row and
+    // insert after it instead. Retry until the move lands at the top; what
+    // this test asserts is that the edit stays local and never reaches the
+    // older Gateway.
+    await expect
+      .poll(
+        async () => {
+          await dragByHandle(
+            page,
+            dialog.getByRole("button", { name: "Reorder Capability Center" }),
+            dialog.getByText("Search", { exact: true }),
+          );
+          return (await firstMovableRow.textContent()) ?? "";
+        },
+        { intervals: [1000], timeout: 20_000 },
+      )
+      .toContain("Capability Center");
+    await page.keyboard.press("Escape");
+    await expect(customizeDialog(page)).toHaveCount(0);
+    await expect(navButtons(page).first()).toContainText("Capability Center");
+    // The edit stayed in this browser's shared key and out of the outbox.
+    await expect
+      .poll(() =>
+        page.evaluate(
+          (key) =>
+            (
+              JSON.parse(localStorage.getItem(key) ?? "{}") as {
+                navLayout?: { primary?: string[] };
+              }
+            ).navLayout?.primary?.[0],
+          LOCAL_SETTINGS_KEY,
+        ),
+      )
+      .toBe("capabilities");
+    expect(patches).toEqual([]);
+    // The reload proves the persisted layout, not just the open page's state.
+    const reloaded = page.waitForResponse(
+      (response) =>
+        response.url().endsWith("/api/v1/auth/preferences") &&
+        response.request().method() === "GET",
+    );
+    await page.reload({ waitUntil: "domcontentloaded" });
+    await expect(navButtons(page).first()).toContainText("Capability Center");
+    // The reloaded page starts auth-disabled again; refresh the AuthProvider
+    // so the read below is the real account path, not the local-only one.
+    await sidebar(page)
+      .getByRole("button", { name: /Settings and more/ })
+      .click();
+    await page.keyboard.press("Escape");
+    await page.evaluate(() =>
+      document.dispatchEvent(new Event("visibilitychange")),
+    );
+    const read = await reloaded;
+    expect(read.request().headers()["x-expected-user-id"]).toBe(owner);
+    await expect(navButtons(page).first()).toContainText("Capability Center");
+    expect(patches).toEqual([]);
+  });
+});

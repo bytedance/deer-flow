@@ -78,14 +78,14 @@ async def test_preferences_api_partial_patch_reset_and_owner_isolation(api):
     path = "/api/v1/auth/preferences"
     assert (await client.patch(path, json={"notification_enabled": False, "mode": "pro"})).status_code == 204
     assert (await client.patch(path, json={"model_name": "model-a"})).status_code == 204
-    assert (await client.get(path)).json() == {"notification_enabled": False, "model_name": "model-a", "mode": "pro", "reasoning_effort": None, "locale": None}
+    assert (await client.get(path)).json() == {"notification_enabled": False, "model_name": "model-a", "mode": "pro", "reasoning_effort": None, "locale": None, "nav_layout": None}
     assert (await client.patch(path, json={"mode": None})).status_code == 204
     identity.id = "bob"
     # A stale tab with Alice's expected identity must not write using Bob's cookie.
     assert (await client.patch(path, json={"mode": "ultra"})).status_code == 409
     assert (await client.get(path)).status_code == 409
     client.headers["X-Expected-User-Id"] = "bob"
-    assert (await client.get(path)).json() == {"notification_enabled": None, "model_name": None, "mode": None, "reasoning_effort": None, "locale": None}
+    assert (await client.get(path)).json() == {"notification_enabled": None, "model_name": None, "mode": None, "reasoning_effort": None, "locale": None, "nav_layout": None}
     identity.id = "alice"
     client.headers["X-Expected-User-Id"] = "alice"
     assert (await client.get(path)).json()["notification_enabled"] is False
@@ -105,11 +105,43 @@ async def test_preferences_api_partial_patch_reset_and_owner_isolation(api):
         {"model_name": "a" * 201},
         {"context": {"github_token": "not-a-real-token"}},
         {"user_id": "bob"},
+        {"nav_layout": "flat"},
+        {"nav_layout": {"version": 1, "primary": ["search"]}},
+        {"nav_layout": {"version": 0, "primary": [], "more": []}},
+        {"nav_layout": {"version": "1", "primary": [], "more": []}},
+        {"nav_layout": {"version": True, "primary": [], "more": []}},
+        {"nav_layout": {"version": 1.0, "primary": [], "more": []}},
+        {"nav_layout": {"version": 1, "primary": "search", "more": []}},
+        {"nav_layout": {"version": 1, "primary": [1], "more": []}},
+        {"nav_layout": {"version": 1, "primary": [""], "more": []}},
+        {"nav_layout": {"version": 1, "primary": ["k" * 65], "more": []}},
+        {"nav_layout": {"version": 1, "primary": ["k"] * 51, "more": []}},
+        {"nav_layout": {"version": 1, "primary": [], "more": ["k"] * 51}},
+        {"nav_layout": {"version": 1, "primary": [], "more": [], "extra": True}},
     ],
 )
 async def test_preferences_api_rejects_invalid_and_unrelated_fields(api, body):
     client, _ = api
     assert (await client.patch("/api/v1/auth/preferences", json=body)).status_code == 422
+
+
+@pytest.mark.anyio
+async def test_preferences_api_rejects_unpaired_surrogates(api):
+    client, _ = api
+    # JSON can carry an escaped unpaired surrogate. Pydantic rejects it, but
+    # echoing the rejected input in the 422 body would fail UTF-8 rendering.
+    for body in (
+        '{"nav_layout":{"version":1,"primary":["\\ud800"],"more":[]}}',
+        '{"nav_layout":{"version":1,"primary":[],"more":["\\udfff"]}}',
+        '{"model_name":"\\ud800"}',
+        '["\\ud800"]',
+    ):
+        response = await client.patch(
+            "/api/v1/auth/preferences",
+            content=body,
+            headers={"Content-Type": "application/json"},
+        )
+        assert response.status_code == 422
 
 
 @pytest.mark.anyio
@@ -145,10 +177,90 @@ async def test_preferences_api_stores_the_ui_locale(api, preference_repo, locale
 
 
 @pytest.mark.anyio
+async def test_preferences_api_round_trips_the_nav_layout_and_preserves_other_fields(api, preference_repo):
+    client, _ = api
+    path = "/api/v1/auth/preferences"
+    layout = {"version": 1, "primary": ["search", "chats", "entry-from-a-newer-version"], "more": ["usage"]}
+    assert (await client.patch(path, json={"mode": "pro"})).status_code == 204
+    assert (await client.patch(path, json={"nav_layout": layout})).status_code == 204
+    body = (await client.get(path)).json()
+    assert body["nav_layout"] == layout
+    # The stored JSON keeps keys the current registry may not know yet.
+    assert (await preference_repo.get("alice"))["nav_layout"] == layout
+    # An old client patching only its own fields must not clear the layout.
+    assert (await client.patch(path, json={"mode": "flash"})).status_code == 204
+    body = (await client.get(path)).json()
+    assert body["nav_layout"] == layout
+    assert body["mode"] == "flash"
+    # An explicit null restores the default menu without touching other fields.
+    assert (await client.patch(path, json={"nav_layout": None})).status_code == 204
+    body = (await client.get(path)).json()
+    assert body["nav_layout"] is None
+    assert body["mode"] == "flash"
+
+
+@pytest.mark.anyio
+async def test_preferences_api_accepts_a_future_version_of_the_same_shape(api):
+    # A newer client may bump the version while keeping the shape; rejecting
+    # it with 422 would hold every other preference edit in its outbox.
+    client, _ = api
+    path = "/api/v1/auth/preferences"
+    layout = {"version": 2, "primary": ["search"], "more": []}
+    assert (await client.patch(path, json={"nav_layout": layout})).status_code == 204
+    assert (await client.get(path)).json()["nav_layout"] == layout
+
+
+@pytest.mark.anyio
+async def test_preferences_api_accepts_layout_boundaries_and_duplicates(api):
+    # Exactly at the documented limits, and duplicates pass through unchanged:
+    # the Gateway validates shape only and leaves item semantics to the web app.
+    client, _ = api
+    path = "/api/v1/auth/preferences"
+    keys = [f"k{index}".ljust(64, "x") for index in range(50)]
+    layout = {"version": 1, "primary": keys, "more": [keys[0], keys[1], keys[0]]}
+    assert (await client.patch(path, json={"nav_layout": layout})).status_code == 204
+    assert (await client.get(path)).json()["nav_layout"] == layout
+
+
+@pytest.mark.anyio
 async def test_preferences_read_discards_only_malformed_fields(api, preference_repo):
     client, _ = api
-    await preference_repo.patch("alice", {"notification_enabled": False, "mode": "invalid", "locale": "fr-FR", "unknown": "ignored"})
-    assert (await client.get("/api/v1/auth/preferences")).json() == {"notification_enabled": False, "model_name": None, "mode": None, "reasoning_effort": None, "locale": None}
+    await preference_repo.patch(
+        "alice",
+        {
+            "notification_enabled": False,
+            "mode": "invalid",
+            "locale": "fr-FR",
+            "unknown": "ignored",
+            "nav_layout": {"version": 1, "primary": "not-a-list"},
+        },
+    )
+    assert (await client.get("/api/v1/auth/preferences")).json() == {"notification_enabled": False, "model_name": None, "mode": None, "reasoning_effort": None, "locale": None, "nav_layout": None}
+
+
+@pytest.mark.anyio
+async def test_preferences_read_discards_a_stored_surrogate_layout(api, preference_repo):
+    # A value written outside the API must not break UTF-8 rendering of GET.
+    client, _ = api
+    await preference_repo.patch(
+        "alice",
+        {
+            "notification_enabled": False,
+            "nav_layout": {"version": 1, "primary": ["\ud800"], "more": []},
+        },
+    )
+    body = (await client.get("/api/v1/auth/preferences")).json()
+    assert body["nav_layout"] is None
+    assert body["notification_enabled"] is False
+
+
+@pytest.mark.anyio
+async def test_preferences_api_round_trips_valid_astral_layout_keys(api):
+    client, _ = api
+    path = "/api/v1/auth/preferences"
+    layout = {"version": 1, "primary": ["😀" * 64], "more": []}
+    assert (await client.patch(path, json={"nav_layout": layout})).status_code == 204
+    assert (await client.get(path)).json()["nav_layout"] == layout
 
 
 def test_preferences_migration_preserves_existing_users_and_downgrades(tmp_path):

@@ -33,6 +33,8 @@ interface AuthContextType {
   user: User | null;
   isAuthenticated: boolean;
   isLoading: boolean;
+  /** False when the last auth refresh failed and the session is unknown. */
+  authKnown?: boolean;
   logout: () => Promise<void>;
   refreshUser: () => Promise<void>;
   applyUser: (user: User | null) => void;
@@ -253,6 +255,7 @@ export function AuthProvider({
     user,
     isAuthenticated,
     isLoading,
+    authKnown,
     logout,
     refreshUser,
     applyUser,

@@ -4,13 +4,24 @@ import { fetch as apiFetch } from "@/core/api/fetcher";
 import { getBackendBaseURL } from "@/core/config";
 import type { Locale } from "@/core/i18n/locale";
 
-import { safeLocalStorage, type LocalSettings } from "./local";
+import {
+  getLocalSettings,
+  hasProtectedNavLayoutCookie,
+  safeLocalStorage,
+  saveLocalSettingsBlob,
+  type LocalSettings,
+} from "./local";
+import { sameNavLayout, type NavLayout } from "./nav-layout";
 import {
   parsePreferences,
   PreferencesSync,
   type Preferences,
 } from "./preferences-sync";
-import { activatePreferences } from "./store";
+import {
+  activatePreferences,
+  confirmDeviceNavLayout,
+  getBaseSettingsSnapshot,
+} from "./store";
 
 const PREFIX = "deerflow.preferences.";
 
@@ -50,17 +61,51 @@ function readJSON(read: () => string | null): Preferences {
   }
 }
 
+class PreferenceRequestError extends Error {
+  constructor(
+    readonly status: number,
+    readonly detail: unknown,
+  ) {
+    super(`Preferences request failed: ${status}`);
+  }
+}
+
+/** True when a 422 names the given field as an invalid or unknown body field. */
+function rejectsField(error: unknown, field: keyof Preferences): boolean {
+  if (!(error instanceof PreferenceRequestError) || error.status !== 422)
+    return false;
+  // FastAPI wraps validation errors as `{"detail": [{loc: [...]}]}`.
+  const entries = (error.detail as { detail?: unknown } | null)?.detail;
+  return (
+    Array.isArray(entries) &&
+    entries.some((entry) => {
+      const loc = (entry as { loc?: unknown } | null)?.loc;
+      return (
+        Array.isArray(loc) &&
+        loc.length >= 2 &&
+        loc[0] === "body" &&
+        loc[1] === field
+      );
+    })
+  );
+}
+
 export function preferencesFromSettings(settings: LocalSettings): Preferences {
   return {
     notification_enabled: settings.notification.enabled,
     model_name: settings.context.model_name ?? null,
     mode: settings.context.mode ?? null,
     reasoning_effort: settings.context.reasoning_effort ?? null,
+    nav_layout: settings.navLayout,
   };
 }
 
 /** Network lifecycle is attached to the authenticated workspace, never render. */
-export function startUserPreferences(userId: string) {
+export function startUserPreferences(
+  userId: string,
+  initialNavLayout?: NavLayout,
+  initialPendingNavLayout?: NavLayout,
+) {
   const key = `${PREFIX}${userId}`;
   // sessionStorage is tab-local; a sibling tab cannot overwrite our outbox.
   const outbox = `${key}.pending`;
@@ -88,8 +133,13 @@ export function startUserPreferences(userId: string) {
       // Keep this account's outbox, but never retry it under the new identity.
       stop();
     }
-    if (!response.ok)
-      throw new Error(`Preferences request failed: ${response.status}`);
+    if (!response.ok) {
+      let detail: unknown;
+      try {
+        detail = await response.json();
+      } catch {}
+      throw new PreferenceRequestError(response.status, detail);
+    }
     return response;
   };
   let apply: (value: Preferences) => void = () => undefined;
@@ -100,6 +150,16 @@ export function startUserPreferences(userId: string) {
   let effective: Preferences = {};
   let remoteLoaded = false;
   let localeSupported = false;
+  // Whether this Gateway knows the `nav_layout` preference. An older one
+  // rejects unknown fields with 422, which the outbox would retry forever,
+  // holding every other preference edit; an unknown or unparsable layout is
+  // kept read-only for the same reason.
+  let navSupported = false;
+  let navWritable = false;
+  // A Gateway that answered GET with the field but rejected it on PATCH (a
+  // rolling deploy across mixed versions): stop sending it and keep the layout
+  // device-local for the rest of this session.
+  let navRejected = false;
   // The UI language this session last reconciled with the account.
   let syncedLocale: Locale | null = null;
   const syncLocale = () => {
@@ -116,17 +176,92 @@ export function startUserPreferences(userId: string) {
     wake();
   };
   const cached = readJSON(() => safeLocalStorage.getItem(key));
-  const pending = readJSON(() => window.sessionStorage.getItem(outbox));
+  let pending = readJSON(() => window.sessionStorage.getItem(outbox));
+  if (initialPendingNavLayout) {
+    // A layout edited during an initial unknown-auth outage joins this
+    // account's outbox; the first read decides whether the Gateway can store
+    // it before any PATCH runs, and a reload keeps it.
+    pending = { ...pending, nav_layout: initialPendingNavLayout };
+    try {
+      window.sessionStorage.setItem(outbox, JSON.stringify(pending));
+    } catch {}
+  }
+  // The server-rendered cookie holds the signed-in account's layout. It wins
+  // over the cached layout for the pre-read paint and must not be replaced by
+  // a stale cache (or by the device layout when the cookie is unreadable)
+  // before the first read resolves. A readable cookie written by this client
+  // is not evidence of the server paint, so it does not suppress the cache.
+  // A pending layout edit still wins last.
+  let starting: Preferences;
+  if (initialNavLayout && !Object.hasOwn(pending, "nav_layout")) {
+    starting = { ...cached, nav_layout: initialNavLayout };
+  } else if (!initialNavLayout && hasProtectedNavLayoutCookie()) {
+    starting = { ...cached };
+    delete starting.nav_layout;
+  } else {
+    starting = cached;
+  }
+  // Keep the layout shown in this tab in device storage when the account
+  // cannot store it. That covers an edit that is still waiting in the outbox
+  // (made this session before the first read, or persisted by an earlier
+  // session). A layout already acknowledged by the account is not pending and
+  // must never leak into the shared device key.
+  const preserveDeviceNavLayout = (hadPendingLayout: boolean) => {
+    if (!hadPendingLayout) return;
+    // Prefer the outbox copy: it is the latest edit even if a device-local
+    // save from another tab raced with the read.
+    const layout =
+      sync.getPending().nav_layout ?? getBaseSettingsSnapshot().navLayout;
+    const current = getLocalSettings();
+    if (sameNavLayout(current.navLayout, layout)) return;
+    saveLocalSettingsBlob({ ...current, navLayout: layout });
+  };
   const sync = new PreferencesSync(
     {
       read: async () => {
         const body: unknown = await (await request("GET")).json();
-        localeSupported =
-          typeof body === "object" &&
-          body !== null &&
-          Object.hasOwn(body, "locale");
+        const record =
+          typeof body === "object" && body !== null
+            ? (body as Record<string, unknown>)
+            : {};
+        localeSupported = Object.hasOwn(record, "locale");
+        // Once a PATCH has been refused, a later read on another replica must
+        // not re-enable sending the field in this session.
+        navSupported = !navRejected && Object.hasOwn(record, "nav_layout");
+        const parsed = parsePreferences(body);
+        // A stored layout this client cannot parse (a future version or a
+        // malformed value) must never be overwritten by a write-back.
+        navWritable =
+          navSupported &&
+          (record.nav_layout === null || Object.hasOwn(parsed, "nav_layout"));
         remoteLoaded = true;
-        return parsePreferences(body);
+        return parsed;
+      },
+      afterRead: () => {
+        if (!navSupported || !navWritable) {
+          confirmDeviceNavLayout();
+          preserveDeviceNavLayout(
+            Object.hasOwn(sync.getPending(), "nav_layout"),
+          );
+          sync.discardPending("nav_layout");
+        }
+      },
+      rejectedField: (error, sent) => {
+        if (
+          !Object.hasOwn(sent, "nav_layout") ||
+          !rejectsField(error, "nav_layout")
+        ) {
+          return undefined;
+        }
+        // The Gateway refuses the field; keep an edit from this session (or a
+        // pending edit from an earlier session) on this device and never send
+        // the field again this session.
+        confirmDeviceNavLayout();
+        preserveDeviceNavLayout(Object.hasOwn(sent, "nav_layout"));
+        navSupported = false;
+        navWritable = false;
+        navRejected = true;
+        return "nav_layout";
       },
       patch: async (value) => {
         await request("PATCH", value);
@@ -138,7 +273,15 @@ export function startUserPreferences(userId: string) {
       },
       apply: (value) => {
         effective = value;
-        apply(value);
+        if (navRejected && Object.hasOwn(value, "nav_layout")) {
+          // A rejected field must not keep owning the layout: show the device
+          // layout the same way an older Gateway without the key does.
+          const shown: Preferences = { ...value };
+          delete shown.nav_layout;
+          apply(shown);
+        } else {
+          apply(value);
+        }
         // After the first read: save the UI language if the account differs.
         syncLocale();
       },
@@ -148,7 +291,7 @@ export function startUserPreferences(userId: string) {
         } catch {}
       },
     },
-    cached,
+    starting,
     pending,
   );
 
@@ -160,25 +303,41 @@ export function startUserPreferences(userId: string) {
       .flush()
       .then(() => {
         retryMs = 1000;
+        flushing = false;
+        // An edit can land after the loop saw an empty outbox but before this
+        // continuation ran; do not leave it waiting for the next focus event.
+        if (!stopped && sync.hasPending()) wake();
       })
       .catch(() => {
+        flushing = false;
         if (stopped) return;
         timer = setTimeout(wake, retryMs);
         retryMs = Math.min(retryMs * 2, 30000);
-      })
-      .finally(() => {
-        flushing = false;
       });
   };
   const detach = activatePreferences(
-    { ...cached, ...pending },
+    { ...starting, ...pending },
     (before, after) => {
       const oldValue = preferencesFromSettings(before);
       const newValue = preferencesFromSettings(after);
       const changes = Object.fromEntries(
-        Object.entries(newValue).filter(
-          ([field, value]) => oldValue[field as keyof Preferences] !== value,
-        ),
+        Object.entries(newValue).filter(([field, value]) => {
+          const previous = oldValue[field as keyof Preferences];
+          if (field === "nav_layout") {
+            const changed = !sameNavLayout(
+              previous as NavLayout,
+              value as NavLayout,
+            );
+            // A layout edit joins the outbox like every other preference, so it
+            // survives another edit or a reload while the first read is in
+            // flight. That read decides whether this Gateway accepts the field:
+            // an older or read-only one discards the pending value before any
+            // PATCH runs, and edits made after it stay device-local.
+            if (remoteLoaded && (!navSupported || !navWritable)) return false;
+            return changed;
+          }
+          return previous !== value;
+        }),
       );
       if (Object.keys(changes).length) {
         sync.edit(parsePreferences(changes));

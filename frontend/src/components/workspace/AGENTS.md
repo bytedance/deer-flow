@@ -70,9 +70,10 @@ false` hides an entry users cannot access; `isDisabled: true` greys a page
 - **`NavGateContext` carries one boolean per real switch.** Reuse the feature's
   own cache hook in `nav-gate.ts`; do not call feature hooks from the sidebar or
   dialog.
-- **`nav-layout.ts` owns the stored shape.** Pinned entries never enter it;
-  disabled entries stay in it. `mergeNavLayout` reattaches each hidden key to its
-  visible neighbor, so another account keeps that position.
+- **`nav-layout.ts` owns the stored shape, synced as the account's `nav_layout`
+  preference.** Pinned entries never enter it; disabled entries stay in it.
+  `mergeNavLayout` reattaches each hidden key to its visible neighbor, so a
+  layout saved by another version keeps that position.
 - **A cross-group drag keeps both `SortableContext` lists fixed.** Moving the
   active row remounts refs and React loops ("Maximum update depth exceeded").
   Show a `dropTarget` line and commit on drop.

@@ -59,6 +59,21 @@ export const DEFAULT_NAV_LAYOUT: NavLayout = {
   more: [],
 };
 
+export const MAX_NAV_LAYOUT_ENTRIES = 50;
+export const MAX_NAV_KEY_LENGTH = 64;
+
+export function isValidNavKey(key: string): boolean {
+  const chars = Array.from(key);
+  if (chars.length < 1 || chars.length > MAX_NAV_KEY_LENGTH) return false;
+  // Keys are stored and rendered as UTF-8 by the Gateway, and the cookie is
+  // URI-encoded. An unpaired surrogate cannot be encoded and the API rejects
+  // it, so treat it as malformed instead of carrying it through.
+  return chars.every((char) => {
+    const point = char.codePointAt(0) ?? 0;
+    return point < 0xd800 || point > 0xdfff;
+  });
+}
+
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
@@ -68,7 +83,7 @@ function readKeys(value: unknown): string[] | undefined {
   const seen = new Set<string>();
   const keys: string[] = [];
   for (const entry of value) {
-    if (typeof entry !== "string" || entry.length === 0 || seen.has(entry)) {
+    if (typeof entry !== "string" || !isValidNavKey(entry) || seen.has(entry)) {
       continue;
     }
     seen.add(entry);
@@ -88,6 +103,17 @@ function cloneLayout(layout: NavLayout): NavLayout {
 /** Fresh copy so callers can never mutate the shipped default. */
 export function createDefaultNavLayout(): NavLayout {
   return cloneLayout(DEFAULT_NAV_LAYOUT);
+}
+
+/** Structural equality; equal layouts keep one reference in the store. */
+export function sameNavLayout(a: NavLayout, b: NavLayout): boolean {
+  return (
+    a.version === b.version &&
+    a.primary.length === b.primary.length &&
+    a.more.length === b.more.length &&
+    a.primary.every((key, index) => key === b.primary[index]) &&
+    a.more.every((key, index) => key === b.more[index])
+  );
 }
 
 /**
@@ -115,6 +141,10 @@ export function parseNavLayout(value: unknown): NavLayout {
  * Cookie mirroring the saved layout. localStorage is invisible to the server,
  * so the workspace layout reads this cookie and renders the stored order in
  * the server HTML instead of flashing the shipped order until hydration.
+ * Browsers cap a cookie at about 4 KB, so a layout near the API's 50-entry
+ * limit may not fit; the browser then keeps an older cookie value, or the
+ * first paint uses the shipped order when there is none, until the account
+ * layout loads.
  */
 export const NAV_LAYOUT_COOKIE = "nav_layout";
 
@@ -122,13 +152,35 @@ export function encodeNavLayoutCookie(layout: NavLayout): string {
   return encodeURIComponent(JSON.stringify(layout));
 }
 
-/** Missing or malformed values fall back to the default menu, like storage. */
+function isCookieGroup(value: unknown): value is string[] {
+  return (
+    Array.isArray(value) &&
+    value.length <= MAX_NAV_LAYOUT_ENTRIES &&
+    value.every((entry) => typeof entry === "string" && isValidNavKey(entry))
+  );
+}
+
+/** Unreadable or unknown-version values are absent, not the shipped menu. */
 export function parseNavLayoutCookie(
   value: string | undefined,
 ): NavLayout | undefined {
   if (!value) return undefined;
   try {
-    return parseNavLayout(JSON.parse(decodeURIComponent(value)));
+    const raw: unknown = JSON.parse(decodeURIComponent(value));
+    if (!isRecord(raw) || raw.version !== 1) return undefined;
+    if (
+      !Object.keys(raw).every(
+        (key) => key === "version" || key === "primary" || key === "more",
+      )
+    ) {
+      return undefined;
+    }
+    if (!isCookieGroup(raw.primary) || !isCookieGroup(raw.more)) {
+      return undefined;
+    }
+    const keys = [...raw.primary, ...raw.more];
+    if (new Set(keys).size !== keys.length) return undefined;
+    return { version: 1, primary: [...raw.primary], more: [...raw.more] };
   } catch {
     return undefined;
   }
@@ -216,11 +268,35 @@ function mergeGroup(
 }
 
 /**
+ * Keeps a merged group inside the Gateway's entry limit. Visible keys are
+ * preferred over hidden keys; if a registry ever has more visible entries than
+ * the limit, the final slice still enforces the hard cap.
+ */
+function capMergedGroup(keys: string[], visible: Set<string>): string[] {
+  if (keys.length <= MAX_NAV_LAYOUT_ENTRIES) return keys;
+  let hiddenBudget = Math.max(
+    0,
+    MAX_NAV_LAYOUT_ENTRIES - keys.filter((key) => visible.has(key)).length,
+  );
+  const kept: string[] = [];
+  for (const key of keys) {
+    if (visible.has(key)) {
+      kept.push(key);
+    } else if (hiddenBudget > 0) {
+      kept.push(key);
+      hiddenBudget -= 1;
+    }
+  }
+  return kept.slice(0, MAX_NAV_LAYOUT_ENTRIES);
+}
+
+/**
  * Saves the dialog's visible ordering without dropping entries the current
  * view cannot show (a gated entry such as Usage without `runs:read`) or does
  * not know (a key from another version). A hidden key keeps its position next
  * to the visible keys it followed or preceded in the saved layout, because a
- * saved layout outlives the entries that produced it.
+ * saved layout outlives the entries that produced it. Invalid saved keys are
+ * dropped so an edit still passes the Gateway's key limits.
  */
 export function mergeNavLayout(
   saved: NavLayout,
@@ -228,9 +304,18 @@ export function mergeNavLayout(
   more: string[],
 ): NavLayout {
   const visible = new Set([...primary, ...more]);
-  const mergedPrimary = mergeGroup(saved.primary, primary, visible);
-  const mergedMore = mergeGroup(saved.more, more, visible).filter(
-    (key) => !mergedPrimary.includes(key),
+  const savedPrimary = saved.primary.filter(isValidNavKey);
+  const savedMore = saved.more.filter(isValidNavKey);
+  const mergedPrimary = capMergedGroup(
+    mergeGroup(savedPrimary, primary, visible),
+    visible,
+  );
+  const mergedPrimaryKeys = new Set(mergedPrimary);
+  const mergedMore = capMergedGroup(
+    mergeGroup(savedMore, more, visible).filter(
+      (key) => !mergedPrimaryKeys.has(key),
+    ),
+    visible,
   );
   return { version: 1, primary: mergedPrimary, more: mergedMore };
 }
