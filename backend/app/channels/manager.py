@@ -1048,29 +1048,20 @@ def _thread_channel_metadata(msg: InboundMessage) -> dict[str, Any]:
 
 
 def _extract_text_content(content: Any) -> str:
-    """Extract text from a streaming payload content field."""
+    """Read visible assistant text. Reasoning blocks can also carry a text field."""
     if isinstance(content, str):
         return content
-    if isinstance(content, list):
-        parts: list[str] = []
-        for block in content:
-            if isinstance(block, str):
-                parts.append(block)
-            elif isinstance(block, Mapping):
-                text = block.get("text")
-                if isinstance(text, str):
-                    parts.append(text)
-                else:
-                    nested = block.get("content")
-                    if isinstance(nested, str):
-                        parts.append(nested)
-        return "".join(parts)
-    if isinstance(content, Mapping):
-        for key in ("text", "content"):
-            value = content.get(key)
-            if isinstance(value, str):
-                return value
-    return ""
+    parts: list[str] = []
+    for block in content if isinstance(content, list) else (content,):
+        if isinstance(block, str):
+            parts.append(block)
+        elif isinstance(block, Mapping) and block.get("type") in (None, "text", "output_text"):
+            for key in ("text", "content"):
+                value = block.get(key)
+                if isinstance(value, str):
+                    parts.append(value)
+                    break
+    return "".join(parts)
 
 
 def _merge_stream_text(existing: str, chunk: str) -> str:
@@ -1214,6 +1205,10 @@ def _accumulate_stream_text(
     existing = buffers.get(message_id, "")
     # AIMessageChunk is a delta even when it starts with the entire buffer ("1" + "12" = "112").
     buffers[message_id] = existing + text if payload_type == "AIMessageChunk" else _merge_stream_text(existing, text)
+    # Keep formatting for the next token. Whitespace alone must not revive
+    # an earlier buffer after a values frame corrected that same message.
+    if text.isspace():
+        return None, message_id
     return buffers[message_id], message_id
 
 
@@ -3658,6 +3653,7 @@ class ChannelManager:
         current_message_id: str | None = None
         latest_text = ""
         text_after_values = False
+        stream_ended = False
         last_published_text = ""
         last_published_len = 0
         last_publish_at = 0.0
@@ -3696,6 +3692,8 @@ class ChannelManager:
                     if accumulated_text:
                         latest_text = accumulated_text
                         text_after_values = True
+                elif event == "end":
+                    stream_ended = True
                 elif event == "error":
                     error_data = data if isinstance(data, dict) else {}
                     logger.warning(
@@ -3770,9 +3768,9 @@ class ChannelManager:
                 last_values = await self._admitted_turn(client, msg, thread_id)
             result = last_values if last_values is not None else {}
             pending_clarification = _has_current_turn_clarification(result)
-            # A tool-step snapshot can precede the entire answer. Keep it for
-            # attachments even when the stream ends with newer assistant text.
-            if last_values is None or (text_after_values and not pending_clarification and stream_error is None and not replay_gap):
+            # Only the Gateway's end frame confirms completion. Cancellation
+            # and early EOF can both reach this point without a stream error.
+            if last_values is None or (stream_ended and text_after_values and not pending_clarification and stream_error is None and not replay_gap):
                 response_text = latest_text
             else:
                 response_text = _extract_response_text(result, thread_id=thread_id)
