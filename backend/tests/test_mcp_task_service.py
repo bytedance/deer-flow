@@ -594,15 +594,23 @@ async def test_named_controls_accept_legacy_repository(operation, user_id, forwa
 
 
 @pytest.mark.asyncio
-async def test_anonymous_task_requires_repository_support_before_dispatch():
+@pytest.mark.parametrize("supported", [None, "list", "cancel"])
+async def test_anonymous_task_requires_repository_support_before_dispatch(supported):
     class NamedRepository(FakeRepository):
         async def list_by_thread(self, *args, **kwargs):
-            return [{"id": "named"}]
+            pytest.fail("Cannot list anonymous tasks in a named-only store")
 
         async def request_cancel(self, *args, **kwargs):
-            return {"id": "named"}
+            pytest.fail("Cannot cancel anonymous tasks in a named-only store")
+
+    async def supported_method(*args, anonymous, **kwargs):
+        pytest.fail("Submission must check support without performing a lookup or cancellation")
 
     repository = NamedRepository()
+    if supported == "list":
+        repository.list_by_thread = supported_method
+    if supported == "cancel":
+        repository.request_cancel = supported_method
     driver = FakeDriver()
     registry = McpTaskDriverRegistry()
     registry.register(ORDINARY_MCP_TASK_DRIVER, driver)
@@ -612,15 +620,18 @@ async def test_anonymous_task_requires_repository_support_before_dispatch():
         await service.submit(driver_name=ORDINARY_MCP_TASK_DRIVER, request=request)
     assert not driver.submit_calls and not repository.created
     scope = {"user_id": None, "thread_id": request.thread_id, "thread_incarnation": None}
-    with pytest.raises(ValueError, match="anonymous"):
-        await service.list_tasks(**scope)
-    with pytest.raises(ValueError, match="anonymous"):
-        await service.cancel_task(task_id="named", **scope)
+    if supported != "list":
+        with pytest.raises(ValueError, match="anonymous"):
+            await service.list_tasks(**scope)
+    if supported != "cancel":
+        with pytest.raises(ValueError, match="anonymous"):
+            await service.cancel_task(task_id="named", **scope)
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("user_id", [None, "default"])
-async def test_shared_bucket_requires_explicit_task_identity(user_id):
+@pytest.mark.parametrize("user_id", [None, "default", "user-1"])
+@pytest.mark.parametrize("operation", ["match", "cancel"])
+async def test_shared_bucket_requires_explicit_task_identity(user_id, operation):
     calls = []
     record = _claimed_row()
 
@@ -634,8 +645,13 @@ async def test_shared_bucket_requires_explicit_task_identity(user_id):
             return record
 
     service = _task_service(SharedRepository(), McpTaskDriverRegistry())
-    assert await service.cancel_matching_task(thread_id="thread-1", user_id=user_id, thread_incarnation="incarnation-1") == record
-    assert calls == [("list", "default", user_id is None), ("cancel", "default", user_id is None)]
+    scope = {"thread_id": "thread-1", "user_id": user_id, "thread_incarnation": "incarnation-1"}
+    if operation == "match":
+        assert await service.cancel_matching_task(**scope) == record
+    else:
+        assert await service.cancel_task(task_id=record["id"], **scope) == record
+    expected = ["list", "cancel"] if operation == "match" else ["cancel"]
+    assert calls == [(method, user_id or "default", user_id is None) for method in expected]
 
 
 @pytest.mark.asyncio

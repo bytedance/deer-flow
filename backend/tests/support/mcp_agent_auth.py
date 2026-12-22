@@ -37,6 +37,28 @@ def real_subagents(monkeypatch):
     module._shutdown_isolated_subagent_loop()
 
 
+@pytest.fixture
+def child_scope_tool(monkeypatch):
+    """Observe the final tool invocation independently of model binding."""
+    from langchain_core.tools import tool
+    from langgraph.runtime import get_runtime
+
+    from deerflow.config.tool_config import ToolConfig
+    from deerflow.runtime.user_context import get_authenticated_user_id, get_current_user, get_effective_user_id, resolve_runtime_owner
+
+    calls = []
+
+    @tool
+    async def observe_scope() -> str:
+        """Record this child tool's execution context."""
+        calls.append((resolve_runtime_owner(get_runtime()), get_effective_user_id(), get_authenticated_user_id(), get_current_user()))
+        return "recorded"
+
+    monkeypatch.setattr(sys.modules[__name__], "observe_scope", observe_scope, raising=False)
+    config = ToolConfig(name="observe_scope", group="fixture", use=f"{__name__}:observe_scope")
+    return config, calls
+
+
 class AgentAuthModel(BaseChatModel):
     """A configured model boundary for the real Gateway subprocess test."""
 

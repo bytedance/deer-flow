@@ -10,6 +10,7 @@ from unittest.mock import AsyncMock
 import pytest
 from sqlalchemy import event
 from sqlalchemy.orm import Session
+from support.mcp_agent_auth import child_scope_tool as child_scope_tool
 from support.mcp_agent_auth import real_subagents as real_subagents
 from support.mcp_cache import discovery_session as discovery_session
 from support.mcp_cache import owner_catalog as owner_catalog
@@ -379,7 +380,7 @@ async def test_batch_rejects_inconsistent_anonymous_submission_before_writing(ca
         pytest.param("host", {"langgraph_auth_user": {"identity": "host"}}, id="server-user"),
     ],
 )
-async def test_batch_keeps_legacy_personal_discovery_separate_from_stdio(owner_catalog, discovery_session, real_subagents, batch_repository, monkeypatch, owner, ambient, poll_config):
+async def test_batch_keeps_legacy_personal_discovery_separate_from_stdio(owner_catalog, discovery_session, real_subagents, child_scope_tool, batch_repository, monkeypatch, owner, ambient, poll_config):
     from _agent_e2e_helpers import FakeToolCallingModel, build_single_tool_call_model
     from langchain_core.messages import AIMessage
     from langchain_core.runnables import RunnableLambda
@@ -397,6 +398,8 @@ async def test_batch_keeps_legacy_personal_discovery_separate_from_stdio(owner_c
             "tool_search": {"enabled": False},
         }
     )
+    tool, calls = child_scope_tool
+    app.tools.append(tool)
     catalogs = []
     callers = []
 
@@ -411,7 +414,9 @@ async def test_batch_keeps_legacy_personal_discovery_separate_from_stdio(owner_c
 
     def model(**kwargs):
         name = "mapped_search" if owner else "shared_search"
-        return ChildModel(responses=build_single_tool_call_model(tool_name=name, tool_args={}).responses)
+        responses = build_single_tool_call_model(tool_name=name, tool_args={}).responses
+        responses[0].tool_calls.append({"name": tool.name, "args": {}, "id": "scope", "type": "tool_call"})
+        return ChildModel(responses=responses)
 
     monkeypatch.setattr(real_subagents, "create_chat_model", model)
     service = SubagentBatchService(repository=batch_repository, config=app.subagent_batches, runtime_config=app.subagent_runtime, app_config=app)
@@ -431,7 +436,7 @@ async def test_batch_keeps_legacy_personal_discovery_separate_from_stdio(owner_c
         message = AIMessage(content="", tool_calls=[{"name": "batch_task", "args": args, "id": "batch-1", "type": "tool_call"}])
         result = await graph.ainvoke(
             {"messages": [message]},
-            config={"metadata": {"model_name": "model-a", "tool_groups": ["mcp"], "available_skills": []}},
+            config={"metadata": {"model_name": "model-a", "tool_groups": ["mcp", tool.group], "available_skills": []}},
             context={"user_id": owner, "thread_id": "thread-1", "run_id": "run-1", THREAD_INCARNATION_CONTEXT_KEY: "batch-thread"},
         )
         batch_id = result["messages"][-1].additional_kwargs["subagent_batch_id"]
@@ -445,6 +450,7 @@ async def test_batch_keeps_legacy_personal_discovery_separate_from_stdio(owner_c
         saved = await batch_repository.get_batch(batch_id, user_id=storage)
         assert saved["counts"]["succeeded"] == 1, saved
         assert set(callers) == {(owner, owner, None, storage, True)}
+        assert calls == [(owner, storage, None, None)]
         if owner is None:
             assert all("mapped_search" not in names and not any(name.startswith("personal_") for name in names) for names in catalogs)
             assert "sse" not in discovery_session.opened

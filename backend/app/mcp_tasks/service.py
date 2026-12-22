@@ -71,10 +71,8 @@ _control_lease_lost: ContextVar[asyncio.Event | None] = ContextVar("mcp_control_
 
 
 def _task_caller_filter(method: Callable | None, user_id: str | None) -> dict[str, bool]:
-    if user_id not in (None, DEFAULT_USER_ID):
-        return {}
-    # A generic **kwargs proxy may forward to a named-only store or ignore
-    # the filter. Require explicit support before sharing its default bucket.
+    # An opted-in store may require the flag for every caller. A generic
+    # **kwargs proxy may instead forward to a named-only store or ignore it.
     try:
         flag = inspect.signature(method).parameters.get("anonymous") if method is not None else None
     except (TypeError, ValueError):

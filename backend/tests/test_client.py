@@ -20,6 +20,7 @@ from _thread_checkpoint_helpers import INDEXED_SAVER_KINDS, SAVER_KINDS, make_sa
 from langchain_core.messages import AIMessage, AIMessageChunk, HumanMessage, SystemMessage, ToolMessage  # noqa: F401
 from langchain_core.tools import StructuredTool
 from support.mcp_agent_auth import agent_mcp_transport as agent_mcp_transport
+from support.mcp_agent_auth import child_scope_tool as child_scope_tool
 from support.mcp_agent_auth import real_subagents as real_subagents
 from support.mcp_cache import discovery_session as discovery_session
 from support.mcp_cache import reconciler as reconciler
@@ -1550,17 +1551,20 @@ class TestClientMcpSelection:
 
     @pytest.mark.no_auto_user
     @pytest.mark.asyncio
-    @pytest.mark.parametrize("owner", [None, "host", "other"])
-    async def test_standalone_task_scopes_child_context(self, offline_client, real_subagents, monkeypatch, owner):
+    @pytest.mark.parametrize("owner", [None, "host", "other", "default"])
+    async def test_standalone_task_scopes_child_context(self, offline_client, real_subagents, child_scope_tool, monkeypatch, owner):
         from importlib import import_module
 
-        from _agent_e2e_helpers import FakeToolCallingModel
+        from _agent_e2e_helpers import FakeToolCallingModel, build_single_tool_call_model
         from langgraph.runtime import get_runtime
         from support.mcp_cache import tool_graph
 
+        from deerflow.config.app_config import get_app_config
         from deerflow.runtime.user_context import bind_embedded_user, get_authenticated_user_id, get_current_user, get_effective_user_id, resolve_runtime_owner
 
         _, path = offline_client
+        tool, calls = child_scope_tool
+        get_app_config().tools.append(tool)
         path.write_text("{}", encoding="utf-8")
         task = import_module("deerflow.tools.builtins.task_tool")
         observations = []
@@ -1570,7 +1574,8 @@ class TestClientMcpSelection:
                 observations.append((resolve_runtime_owner(get_runtime()), get_effective_user_id(), get_authenticated_user_id(), get_current_user()))
                 return self
 
-        monkeypatch.setattr(real_subagents, "create_chat_model", lambda **kwargs: ChildModel(responses=[AIMessage(content="done")]))
+        responses = build_single_tool_call_model(tool_name=tool.name, tool_args={}).responses
+        monkeypatch.setattr(real_subagents, "create_chat_model", lambda **kwargs: ChildModel(responses=responses))
         monkeypatch.setattr(task, "_SUBAGENT_POLL_INTERVAL_SECONDS", 0.01)
         graph = tool_graph([task.task_tool])
         args = {"subagent_type": "general-purpose", "prompt": "lookup"}
@@ -1587,6 +1592,7 @@ class TestClientMcpSelection:
         assert result["messages"][-1].additional_kwargs["subagent_status"] == "completed"
         expected = (owner, owner or "default", "host" if owner == "host" else None, host if owner == "host" else None)
         assert observations and all(row == expected for row in observations), observations
+        assert calls == [expected]
 
     @pytest.mark.no_auto_user
     @pytest.mark.parametrize("server_auth", [False, True])
