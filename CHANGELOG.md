@@ -78,10 +78,11 @@ This section accumulates work toward the **2.3.0** milestone
   convert)` with a synchronous callable that turns one file into Markdown text; the registry
   rejects a malformed name or suffix, a suffix DeerFlow converts itself, the `.md` companion
   suffix and a duplicate converter name or suffix, and a registration that fails stops the
-  extension load with the cause. Converted suffixes get the same Markdown-companion flow as
-  the built-in formats across Gateway uploads, the embedded client's `upload_files` and
-  project-document reading, while `CONVERTIBLE_EXTENSIONS` formats are still always converted
-  by DeerFlow itself. Third-party parsers require `uploads.auto_convert_documents: true`.
+  extension load with the cause. DeerFlow handles formats in `CONVERTIBLE_EXTENSIONS` whenever
+  conversion runs. Gateway uploads and project document reads require
+  `uploads.auto_convert_documents: true` to generate Markdown for both built-in and
+  extension formats. The embedded client's `upload_files` applies this setting only to
+  extension converters and attempts built-in conversion even when the setting is off.
   If a converter is installed or removed between staging and publication, queued uploads
   still publish the original files. No Markdown companion is generated for those files.
   `TestRegistry(document_converters=True)` records registrations for extension tests.
@@ -1689,9 +1690,9 @@ This section accumulates work toward the **2.3.0** milestone
   endpoints answer that declaration with HTTP 400 (`invalid_function_parameters`), so binding
   the sandbox tools made even a plain "Hello" fail. `GuardedChatOpenAI` now drops only that
   root `oneOf` from the `str_replace` declaration when the request is built, handling both
-  nested Chat Completions functions and inline Responses tools; the declaration is copied, so
-  approval prompts, runtime validation and other providers keep the full schema, other tools
-  and nested constraints are untouched, and the sandbox still rejects mixed or incomplete
+  nested Chat Completions functions and inline Responses tools. The guard edits a copy.
+  Approval prompts, runtime validation and Gemini retain the full schema. Other tools
+  and nested constraints are unchanged, and the sandbox still rejects mixed or incomplete
   edits at execution. The factory also selects the guard by resolved class identity instead
   of matching the `langchain_openai:ChatOpenAI` use string exactly, covering the
   `langchain_openai.chat_models` and `chat_models.base` import paths while leaving custom

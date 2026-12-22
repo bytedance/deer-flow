@@ -61,9 +61,10 @@
 - **扩展：** 扩展现在可以为 DeerFlow 自身不读取的上传格式注册转换器。`deerflow-extension-api` 新增的
   `DocumentConverterRegistry` 能力（0.2.15 升至 0.2.16，增量式）允许 `install()` 调用
   `document_converter(name, suffixes, convert)`，传入一个把单个文件转换为 Markdown 文本的同步可调用对象；注册表会拒绝畸形名称或后缀、
-  DeerFlow 自行转换的后缀、`.md` 伴随后缀以及重复的转换器名称或后缀，注册失败会带原因中止扩展加载。转换后的后缀在 Gateway 上传、内嵌客户端的
-  `upload_files` 与项目文档读取中，走与内置格式相同的 Markdown 伴随流程，而 `CONVERTIBLE_EXTENSIONS` 中的格式仍始终由 DeerFlow
-  自行转换。第三方解析器仅在启用 `uploads.auto_convert_documents: true` 时运行。如果在文件暂存后、
+  DeerFlow 自行转换的后缀、`.md` 伴随后缀以及重复的转换器名称或后缀，注册失败会带原因中止扩展加载。
+  执行转换时，`CONVERTIBLE_EXTENSIONS` 中的格式由 DeerFlow 自行处理。Gateway 上传文件和读取项目文档时，
+  无论是内置格式还是扩展支持的格式，都需要启用 `uploads.auto_convert_documents: true` 才会生成 Markdown。
+  内嵌客户端的 `upload_files` 仅对扩展转换器应用此设置，即使关闭该选项也会尝试转换内置格式。如果在文件暂存后、
   发布前安装或移除了对应的转换器，队列中的原文件仍会发布，但不会为受影响的格式生成 Markdown 伴随文件。
   `TestRegistry(document_converters=True)` 会为扩展测试记录注册。文档见 `backend/docs/FILE_UPLOAD.md`、
   `backend/docs/API.md` 与前端扩展参考。([#9465])
@@ -1222,7 +1223,7 @@
 - **模型：** 拒绝函数参数中根级 `oneOf` 的 OpenAI 兼容端点，不再在首个模型轮次之前就拒用 `str_replace` 工具。该工具的 schema 把单次编辑与批量编
   辑的互斥表达为顶层 `oneOf`，而某些端点会以 HTTP 400（`invalid_function_parameters`）回应这一声明，因此绑定沙箱工具后连一句普通的
   “Hello” 都会失败。`GuardedChatOpenAI` 现在在构建请求时只从 `str_replace` 声明中丢弃该根级 `oneOf`，同时覆盖嵌套的 Chat
-  Completions functions 与内联的 Responses 工具；声明是复制的，因此审批提示、运行时校验与其他 provider 保留完整 schema，其他工具与嵌套约束
+  Completions functions 与内联的 Responses 工具。护栏只修改声明的副本。审批提示、运行时校验和 Gemini 保留完整的 schema，其他工具与嵌套约束
   不受影响，沙箱在执行时仍会拒绝混合或不完整的编辑。工厂还改为按解析后的类身份选择护栏，而不是精确匹配 `langchain_openai:ChatOpenAI` 这一 use 字符串，从
   而覆盖 `langchain_openai.chat_models` 与 `chat_models.base` 导入路径，同时不干扰自定义子类。([#9453])
 
