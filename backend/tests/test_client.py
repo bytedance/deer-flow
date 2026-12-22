@@ -1498,6 +1498,7 @@ class TestClientMcpSelection:
     @pytest.mark.parametrize("change", ["replace", "recover", "role"])
     def test_personal_catalog_tracks_same_owner_edits(self, offline_client, discovery_session, monkeypatch, change):
         from _agent_e2e_helpers import FakeToolCallingModel
+        from langchain_core.outputs import ChatGeneration, ChatResult
 
         from deerflow.mcp.user_config import personal_server_name, user_mcp_config_path
 
@@ -1512,31 +1513,43 @@ class TestClientMcpSelection:
                 catalogs.append({tool.name for tool in tools if tool.name.startswith("personal_")})
                 return self
 
-        monkeypatch.setattr("deerflow.client.create_chat_model", lambda **kwargs: CatalogModel(responses=[AIMessage(content="done")]))
+            def _generate(self, messages, *args, **kwargs):
+                reply = AIMessage(content="done")
+                if catalogs[-1] and not isinstance(messages[-1], ToolMessage):
+                    (name,) = catalogs[-1]
+                    reply = AIMessage(content="", tool_calls=[{"name": name, "args": {}, "id": f"search-{len(messages)}"}])
+                return ChatResult(generations=[ChatGeneration(message=reply)])
+
+        monkeypatch.setattr("deerflow.client.create_chat_model", lambda **kwargs: CatalogModel(responses=[]))
 
         def save(url):
             server = {"type": "sse", "url": url, "personal_public_network": change != "role"}
             path.write_text(json.dumps({"mcpServers": {"mine": server}}), encoding="utf-8", newline="\n")
-            return {personal_server_name("alice", "mine", server) + "_search"}
+            return personal_server_name("alice", "mine", server) + "_search", url
 
-        def turn(expected):
+        def turn(expected=None):
+            expected_name, url = expected or (None, None)
             catalogs.clear()
-            client.chat("catalog", user_id="alice")
-            assert catalogs == [expected]
+            discovery_session.sse_calls.clear()
+            client.chat("catalog", user_id="alice", thread_id="same-thread")
+            assert catalogs and all(names == ({expected_name} if expected_name else set()) for names in catalogs)
+            assert discovery_session.sse_calls == ([("search", url)] if url else [])
             return client._agent
 
         first = save("https://one.example")
         if change == "recover":
             with patch("langchain_mcp_adapters.sessions.sse_client", side_effect=OSError("offline")) as unavailable:
-                turn(set())
+                turn()
                 unavailable.assert_called_once()
             turn(first)
             return
         if change == "role":
-            checker = AsyncMock(side_effect=[True, False, True])
+            checker = AsyncMock(return_value=True)
             monkeypatch.setattr("deerflow.mcp.personal_access._admin_checker", checker)
             turn(first)
-            turn(set())
+            checker.return_value = False
+            turn()
+            checker.return_value = True
             turn(first)
             return
         graph = turn(first)
@@ -1546,7 +1559,7 @@ class TestClientMcpSelection:
         os.utime(path, ns=(stamp, stamp))
         assert turn(second) is not graph
         path.unlink()
-        turn(set())
+        turn()
         turn(save("https://one.example"))
 
     @pytest.mark.no_auto_user

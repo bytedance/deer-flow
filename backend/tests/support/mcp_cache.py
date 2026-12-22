@@ -71,10 +71,10 @@ def discovery_session(monkeypatch):
     from mcp.server import Server
     from mcp.types import TextContent, Tool
 
-    session = SimpleNamespace(opened=[], calls=[], stdio_tokens=[], callers=[])
+    session = SimpleNamespace(opened=[], calls=[], stdio_tokens=[], callers=[], sse_calls=[])
 
     # Capture the connection at startup, but record it only on tools/call.
-    def transport(marker):
+    def transport(marker, *, url=None):
         server = Server("offline")
 
         @server.list_tools()
@@ -85,6 +85,8 @@ def discovery_session(monkeypatch):
         async def call(name, arguments):
             session.callers.append(server)
             session.calls.append((name, marker))
+            if url is not None:
+                session.sse_calls.append((name, str(url)))
             return [TextContent(type="text", text="ok")]
 
         return memory_transport(server)
@@ -97,7 +99,7 @@ def discovery_session(monkeypatch):
 
     def sse(url, headers=None, *args, **kwargs):
         session.opened.append("sse")
-        return transport((headers or {}).get("Authorization"))
+        return transport((headers or {}).get("Authorization"), url=url)
 
     monkeypatch.setattr("langchain_mcp_adapters.sessions.stdio_client", stdio)
     monkeypatch.setattr("langchain_mcp_adapters.sessions.sse_client", sse)
