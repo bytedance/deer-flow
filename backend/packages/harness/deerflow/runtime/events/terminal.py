@@ -8,13 +8,16 @@ from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from enum import StrEnum
 
-from deerflow.runtime.events.catalog import RUN_TERMINAL_EVENT
+from deerflow.runtime.events.catalog import RUN_END_EVENT, RUN_TERMINAL_EVENT
 from deerflow.runtime.events.producer import producer_scope, publisher_scope, takeover_authority
 from deerflow.runtime.events.store.base import RunEventLifecycleRejected, RunEventStore, SessionAwareRunEventLifecycleGuard
 from deerflow.runtime.runs.store.base import RunStore
 
 TERMINAL_PROTOCOL_VERSION = 1
 TERMINAL_STATUSES = frozenset({"success", "error", "interrupted", "timeout", "waiting_for_input"})
+# ``run.end`` mirrors a settled business outcome. A paused run (waiting for
+# input) has not settled, so its resume publishes the eventual run.end instead.
+RUN_END_STATUSES = frozenset({"success", "error", "interrupted", "timeout"})
 
 logger = logging.getLogger(__name__)
 
@@ -270,6 +273,38 @@ def _matches(event: object, *, thread_id: str, run_id: str, status: str, user_id
         and (not owner_required or "user_id" in event)
         and ("user_id" not in event or event["user_id"] == user_id)
     )
+
+
+async def publish_run_end(
+    store: RunEventStore,
+    *,
+    thread_id: str,
+    run_id: str,
+    user_id: str | None,
+    status: str,
+    content: object = None,
+) -> dict | None:
+    """Publish the owning worker's single authoritative ``run.end``.
+
+    Runs after the durable RunRow reaches a terminal status and after the
+    Journal drained its buffered events, so the event stream observes
+    ``run.end`` last. ``put_if_absent`` makes it a run-scoped singleton: a retry
+    or a legacy Journal event keeps the first row. ``status`` mirrors the final
+    commit ACK; a paused run has no ``run.end`` until it resumes and settles.
+    """
+    if status not in RUN_END_STATUSES:
+        return None
+    with publisher_scope(RUN_END_EVENT.event_type):
+        event, _created = await store.put_if_absent(
+            thread_id=thread_id,
+            run_id=run_id,
+            event_type=RUN_END_EVENT.event_type,
+            category=RUN_END_EVENT.category,
+            content=content if content is not None else {},
+            metadata={"status": status},
+            user_id=user_id,
+        )
+    return event
 
 
 async def confirm_terminal_event(

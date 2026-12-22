@@ -254,7 +254,7 @@ async def test_gateway_emits_recovery_gap_after_stream_cleanup(cleanup_bridge):
 @pytest.mark.anyio
 @pytest.mark.parametrize("cleanup_bridge", ["fake"], indirect=True)
 @pytest.mark.parametrize("endpoint", ["join", "stream"])
-async def test_redis_run_reconnect_after_cleanup_reports_gap(cleanup_bridge, endpoint):
+async def test_redis_run_reconnect_after_cleanup_reports_gap(cleanup_bridge, endpoint, monkeypatch):
     bridge = cleanup_bridge
     manager = RunManager()
     record = await manager.create("cleanup-gap-thread")
@@ -271,13 +271,22 @@ async def test_redis_run_reconnect_after_cleanup_reports_gap(cleanup_bridge, end
         await manager.set_status(run_id, RunStatus.success)
         await bridge.publish_end(run_id)
 
+        # A completed run can replay retained events or report missing history.
+        # Waiting for a new event would hang the reconnect.
+        xread = bridge._redis.xread
+
+        async def read_retained(streams, count=None, block=None):
+            assert block is None, f"/{endpoint} attempted a blocking XREAD on a completed run"
+            return await xread(streams, count=count, block=block)
+
+        monkeypatch.setattr(bridge._redis, "xread", read_retained)
         app = make_authed_test_app()
         app.include_router(thread_runs.router)
         app.state.run_manager = manager
         app.state.stream_bridge = bridge
         async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
             headers = {"Last-Event-ID": cursor}
-            with anyio.fail_after(2):
+            with anyio.fail_after(10):
                 retained = await client.get(path, headers=headers)
                 assert retained.status_code == 200
                 assert [line for line in retained.text.splitlines() if line.startswith("event: ")] == ["event: messages", "event: end"]
@@ -420,6 +429,87 @@ async def test_wait_rechecks_store_only_run_after_cleanup_before_first_read(clea
         assert record.status == RunStatus.success
         assert not await cleanup_bridge.stream_exists(record.run_id)
     finally:
+        await cleanup_bridge.cleanup(record.run_id)
+        await peer.shutdown()
+        await owner.shutdown()
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("cleanup_bridge", BACKENDS, indirect=True)
+@pytest.mark.parametrize(
+    ("emit_gap_on_missing_stream", "with_cursor"),
+    [(False, False), (True, False), (False, True)],
+)
+async def test_sse_rechecks_store_only_run_after_cleanup_before_first_read(
+    cleanup_bridge,
+    monkeypatch,
+    emit_gap_on_missing_stream,
+    with_cursor,
+):
+    from app.gateway.services import sse_consumer
+    from deerflow.runtime.runs.store.memory import MemoryRunStore
+
+    store = MemoryRunStore()
+    owner = RunManager(store=store, worker_id="owner")
+    peer = RunManager(store=store, worker_id="peer")
+    record = await owner.create_or_reject("cleanup-thread", idempotency_key="retry")
+    subscribe = cleanup_bridge.subscribe
+    stream = None
+
+    async def finish_before_first_read(run_id, **kwargs):
+        await owner.set_status(run_id, RunStatus.success)
+        await cleanup_bridge.publish_end(run_id)
+        await cleanup_bridge.cleanup(run_id)
+        async for entry in subscribe(run_id, **kwargs):
+            yield entry
+
+    try:
+        await owner.set_status(record.run_id, RunStatus.running)
+        await cleanup_bridge.publish(record.run_id, "messages", "last update")
+        cursor = None
+        if with_cursor:
+            helper = cleanup_bridge.subscribe(record.run_id)
+            try:
+                cursor = (await anext(helper)).id
+            finally:
+                await helper.aclose()
+        retry = await peer.create_or_reject("cleanup-thread", idempotency_key="retry")
+        assert retry.run_id == record.run_id and retry.store_only and retry.status == RunStatus.running
+        monkeypatch.setattr(cleanup_bridge, "subscribe", finish_before_first_read)
+
+        class _CursorRequest(_ConnectedRequest):
+            headers = {"Last-Event-ID": cursor} if with_cursor else {}
+
+        stream = sse_consumer(
+            cleanup_bridge,
+            retry,
+            _CursorRequest(),
+            peer,
+            apply_on_disconnect=False,
+            emit_gap_on_missing_stream=emit_gap_on_missing_stream,
+        )
+        with anyio.fail_after(2):
+            frames = [frame async for frame in stream]
+        if emit_gap_on_missing_stream or with_cursor:
+            assert frames[-1].startswith("event: gap\n")
+            data = json.loads(frames[-1].split("data: ", 1)[1])
+            assert data == {
+                "code": "stream_replay_gap",
+                "run_id": record.run_id,
+                "requested_event_id": cursor,
+                "earliest_available_event_id": None,
+                "latest_available_event_id": None,
+                "recovery": "reload_durable_state",
+            }
+            assert not any(frame.startswith("event: end\n") for frame in frames)
+        else:
+            assert frames[-1] == "event: end\ndata: null\n\n"
+            assert not any(frame.startswith("event: gap\n") for frame in frames)
+        assert record.status == RunStatus.success
+        assert not await cleanup_bridge.stream_exists(record.run_id)
+    finally:
+        if stream is not None:
+            await stream.aclose()
         await cleanup_bridge.cleanup(record.run_id)
         await peer.shutdown()
         await owner.shutdown()

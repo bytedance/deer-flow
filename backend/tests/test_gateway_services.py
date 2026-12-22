@@ -73,8 +73,12 @@ def test_format_sse_basic():
 def test_format_sse_with_event_id():
     from app.gateway.services import format_sse
 
-    frame = format_sse("metadata", {"run_id": "abc"}, event_id="123-0")
-    assert "id: 123-0" in frame
+    payload = {"dispatch_message_id": 'dispatch-"quoted"\r\ncontinued'}
+    frame = format_sse("custom", payload, event_id="123-0")
+    event_line, data_line, id_line, terminator = frame.splitlines()
+    assert (event_line, id_line, terminator) == ("event: custom", "id: 123-0", "")
+    assert data_line.startswith("data: ")
+    assert json.loads(data_line.removeprefix("data: ")) == payload
 
 
 def test_format_sse_end_event_null():

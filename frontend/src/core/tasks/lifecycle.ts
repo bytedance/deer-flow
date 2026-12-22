@@ -1,25 +1,23 @@
+import type { AIMessage } from "@langchain/langgraph-sdk";
+
 import { normalizeTokenUsage } from "../messages/usage";
 
+import { messageToStep } from "./steps";
 import type { Subtask } from "./types";
 
-type TaskStartedEvent = {
-  type: "task_started";
-  task_id: string;
-  model_name?: unknown;
-};
-
-type TaskRunningEvent = {
-  type: "task_running";
-  task_id: string;
-  model_name?: unknown;
-  usage?: unknown;
-};
+// Live progress is separate from the message-derived card and its REST cache.
+export function liveSubtaskKey(taskId: string, dispatchMessageId?: string) {
+  return JSON.stringify(["live", dispatchMessageId, taskId]);
+}
 
 /** Convert an additive task lifecycle event into a task-state update. */
 export function taskEventToSubtaskUpdate(
   event: unknown,
 ): (Partial<Subtask> & { id: string }) | null {
-  if (!isRecord(event)) {
+  if (
+    !isRecord(event) ||
+    (event.type !== "task_started" && event.type !== "task_running")
+  ) {
     return null;
   }
 
@@ -28,32 +26,28 @@ export function taskEventToSubtaskUpdate(
     return null;
   }
 
-  if (event.type === "task_started") {
-    const started = event as TaskStartedEvent;
-    const modelName =
-      typeof started.model_name === "string" && started.model_name.trim()
-        ? started.model_name.trim()
-        : undefined;
-    return {
-      id: taskId,
-      ...(modelName ? { modelName } : {}),
-    };
-  }
-
+  const dispatch = event.dispatch_message_id;
+  if (dispatch !== undefined && (typeof dispatch !== "string" || !dispatch))
+    return null;
+  const id = liveSubtaskKey(taskId, dispatch);
+  const modelName = normalizeModelName(event.model_name);
+  const update: Partial<Subtask> & { id: string } = { id };
+  if (modelName) update.modelName = modelName;
   if (event.type === "task_running") {
-    const running = event as TaskRunningEvent;
-    const usage = normalizeTokenUsage(running.usage);
-    const modelName = normalizeModelName(running.model_name);
-    return usage || modelName
-      ? {
-          id: taskId,
-          ...(modelName ? { modelName } : {}),
-          ...(usage ? { usage } : {}),
-        }
-      : null;
+    const usage = normalizeTokenUsage(event.usage);
+    if (usage) update.usage = usage;
+    if (isRecord(event.message)) {
+      update.latestMessage = event.message as AIMessage;
+      update.steps = [
+        messageToStep(
+          event.message,
+          typeof event.message_index === "number" ? event.message_index : 0,
+        ),
+      ];
+    }
+    if (!usage && !modelName && !update.steps) return null;
   }
-
-  return null;
+  return update;
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {

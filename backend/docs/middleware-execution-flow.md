@@ -9,7 +9,7 @@
 | 0 | ThreadDataMiddleware | ✓ | | | | | | ✓ | ✓ | `sandbox` |
 | 1 | UploadsMiddleware | ✓ | | | | | | ✓ | ✗ | `sandbox` |
 | 2 | SandboxMiddleware | ✓ | | | ✓ | | | ✓ | ✓ | `sandbox` |
-| 3 | DanglingToolCallMiddleware | | | | | ✓ | | ✓ | ✗ | 始终开启 |
+| 3 | DanglingToolCallMiddleware | | | ✓ | | ✓ | | ✓ | ✓ | 始终开启 |
 | 4 | GuardrailMiddleware | | | | | | ✓ | ✓ | ✓ | *Phase 2 纳入* |
 | 5 | ToolErrorHandlingMiddleware | | | | | | ✓ | ✓ | ✓ | 始终开启 |
 | 6 | SummarizationMiddleware | | ✓ | | | | | ✓ | ✗ | `summarization` |
@@ -21,7 +21,14 @@
 | 12 | SubagentLimitMiddleware | | | ✓ | | | | ✓ | ✗ | `subagent` |
 | 13 | ClarificationMiddleware | | | | | | ✓ | ✓ | ✗ | 始终最后 |
 
-主 agent **14 个** middleware（`make_lead_agent`），subagent **4 个**（ThreadData、Sandbox、Guardrail、ToolErrorHandling）。`create_deerflow_agent` Phase 1 实现 **13 个**（Guardrail 仅支持自定义实例，无内置默认）。
+主代理和子代理的共用中间件由 `build_lead_runtime_middlewares` 和 `build_subagent_runtime_middlewares` 组装，两者都启用 `DanglingToolCallMiddleware`。
+
+主代理和子代理收到只有解析失败的工具调用、没有可见文字的回复时，
+`DanglingToolCallMiddleware` 会在本轮结束前给出错误提示，保留原调用供下次请求补齐
+`ToolMessage`。启用澄清且模型调用了 `ask_clarification` 时，
+`ClarificationMiddleware` 会先移除同批的其他可执行工具。
+如果 `ask_clarification` 参数解析失败，且没有可执行的澄清调用和可见文字，
+本轮也会返回上述错误提示。
 
 ## 执行流程
 

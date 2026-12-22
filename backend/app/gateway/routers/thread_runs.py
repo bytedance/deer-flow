@@ -13,11 +13,12 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import inspect
 import logging
 import re
 import uuid
 from collections import Counter
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from copy import deepcopy
 from datetime import UTC, datetime
 from typing import Annotated, Any, Literal
@@ -80,7 +81,7 @@ from app.gateway.services import (
 from app.gateway.sse_headers import sse_response_headers
 from app.gateway.tool_approvals import ApprovalResponseBody, answer_approval, list_approvals, revoke_approval_grants
 from app.gateway.utils import sanitize_log_param
-from app.gateway.worker_reference_edits import AmbiguousWorkerMentions, EditWorkerReference, resolve_edit_worker_references
+from app.gateway.worker_reference_edits import AmbiguousWorkerMentions, EditWorkerReference, resolve_edit_worker_references, worker_mention_spans
 from deerflow.agents.human_input import extract_unanswered_human_input_request, read_human_input_response
 from deerflow.agents.middlewares.dynamic_context_middleware import strip_injected_user_message_id_suffix
 from deerflow.authz.sandbox_authz import safe_app_config_async
@@ -382,6 +383,7 @@ class RunResponse(BaseModel):
     middleware_tokens: int = 0
     message_count: int = 0
     stop_reason: str | None = None
+    error: str | None = Field(default=None, exclude_if=lambda value: value is None, description="Public failure summary for runs in error status.")
 
 
 class ThreadRunsPageResponse(BaseModel):
@@ -535,6 +537,21 @@ async def _raise_lease_valid_elsewhere(
     )
 
 
+def _public_run_error(record: RunRecord) -> str | None:
+    """Give polling clients a recovery hint without publishing raw exception text."""
+    if record.status != RunStatus.error:
+        return None
+    if record.stop_reason != "recursion_capped":
+        return "Run failed."
+
+    # The requested limit in kwargs may have been clamped. Only carry over
+    # the effective number from the worker's summary, never paths or details.
+    message = record.error if isinstance(record.error, str) else ""
+    match = re.match(r"The run stopped at its step limit \(recursion_limit=([0-9]{1,10})\) before finishing\.", message)
+    limit = f" (recursion_limit={match[1]})" if match else ""
+    return f"The run stopped at its step limit{limit} before finishing. Send a message to continue."
+
+
 def _record_to_response(record: RunRecord) -> RunResponse:
     kwargs = dict(record.kwargs or {})
     legacy_idempotency_request = kwargs.pop(_LEGACY_IDEMPOTENCY_REQUEST_KEY, None)
@@ -565,6 +582,7 @@ def _record_to_response(record: RunRecord) -> RunResponse:
         middleware_tokens=record.middleware_tokens,
         message_count=record.message_count,
         stop_reason=record.stop_reason,
+        error=_public_run_error(record),
     )
 
 
@@ -722,11 +740,21 @@ def _clean_human_message_for_regenerate(message: Any) -> dict[str, Any]:
     return clean_message
 
 
-def _mentioned_labels(text: str, labels: list[str]) -> Counter[str]:
+def _mention_selections(source_kwargs: dict[str, Any]) -> list[tuple[str, str, Any]]:
+    skills = source_kwargs.get("skill_references")
+    mentions = source_kwargs.get("extension_mentions")
+    selections = [("skill_references", name, name) for name in (skills if isinstance(skills, list) else []) if isinstance(name, str) and name]
+    selections += [("extension_mentions", item["label"], item) for item in (mentions if isinstance(mentions, list) else []) if isinstance(item, Mapping) and isinstance(item.get("label"), str) and item["label"]]
+    return selections
+
+
+def _mentioned_labels(text: str, labels: list[str], *, excluded_spans: Sequence[tuple[int, int]] = ()) -> Counter[str]:
     """Count the "@label" spans in text, matching the longest label first.
 
     Like restoreReferenceLabels in the composer, each span counts once, so
-    "@Alice Chen" is not also a mention of "Alice".
+    "@Alice Chen" is not also a mention of "Alice". Spans already claimed by
+    background worker references are excluded so a surviving worker mention
+    cannot keep a removed skill or extension with the same or shorter label.
     """
     found: Counter[str] = Counter()
     position = 0
@@ -736,13 +764,22 @@ def _mentioned_labels(text: str, labels: list[str]) -> Counter[str]:
         for label in labels:
             end = at + 1 + len(label)
             if text.startswith(label, at + 1) and ends_mention_label(text, end, opening):
+                if any(at < span_end and end > span_start for span_start, span_end in excluded_spans):
+                    break
                 found[label] += 1
                 position = end
                 break
     return found
 
 
-def _edited_mention_metadata(source_kwargs: dict[str, Any], source_text: str, replacement_text: str) -> dict[str, Any]:
+def _edited_mention_metadata(
+    selections: list[tuple[str, str, Any]],
+    source_text: str,
+    replacement_text: str,
+    *,
+    source_worker_references: Any,
+    kept_worker_references: list[dict],
+) -> dict[str, Any]:
     """Keep the @ selections whose "@label" text survived the edit.
 
     The composer sends each @ selection as metadata and replaces its token
@@ -754,16 +791,14 @@ def _edited_mention_metadata(source_kwargs: dict[str, Any], source_text: str, re
     while the edited text still has every "@label" the source text had;
     otherwise all of them are dropped rather than guessing which one stays.
     """
-    skills = source_kwargs.get("skill_references")
-    mentions = source_kwargs.get("extension_mentions")
-    selections = [("skill_references", name, name) for name in (skills if isinstance(skills, list) else []) if isinstance(name, str) and name]
-    selections += [("extension_mentions", item["label"], item) for item in (mentions if isinstance(mentions, list) else []) if isinstance(item, Mapping) and isinstance(item.get("label"), str) and item["label"]]
     if not selections:
         return {}
     shared = Counter(label for _, label, _ in selections)
     labels = sorted(shared, key=len, reverse=True)
-    before = _mentioned_labels(source_text, labels)
-    after = _mentioned_labels(replacement_text, labels)
+    source_worker_spans, source_counts = worker_mention_spans(source_text, source_worker_references, shared)
+    kept_worker_spans, _ = worker_mention_spans(replacement_text, kept_worker_references, shared, source_counts=source_counts)
+    before = _mentioned_labels(source_text, labels, excluded_spans=source_worker_spans)
+    after = _mentioned_labels(replacement_text, labels, excluded_spans=kept_worker_spans)
     kept: dict[str, Any] = {}
     for key, label, value in selections:
         if after[label] and (shared[label] == 1 or after[label] >= max(before[label], shared[label])):
@@ -786,14 +821,16 @@ def _clean_human_message_for_edit(
     if preserve_unchanged_context:
         context_keys += ("skill_references", "extension_mentions", KNOWLEDGE_SCOPE_KEY)
     additional_kwargs = {key: deepcopy(source_kwargs[key]) for key in context_keys if key in source_kwargs}
-    if not preserve_unchanged_context:
-        additional_kwargs.update(_edited_mention_metadata(source_kwargs, _message_text(message), edited_text))
 
     _, original_text = _replay_source(message)
+    selections = _mention_selections(source_kwargs)
+    original_workers = source_kwargs.get("worker_references")
     try:
-        kept = resolve_edit_worker_references(source_kwargs.get("worker_references"), original_text, replacement_text, worker_references, replay_text=edited_text)
+        kept = resolve_edit_worker_references(original_workers, original_text, replacement_text, worker_references, replay_text=edited_text, other_labels={label for _, label, _ in selections})
     except AmbiguousWorkerMentions as exc:
         raise HTTPException(status_code=409, detail="Edited worker mentions are ambiguous; reselect the referenced workers before rerunning.") from exc
+    if not preserve_unchanged_context:
+        additional_kwargs.update(_edited_mention_metadata(selections, original_text, edited_text, source_worker_references=original_workers, kept_worker_references=kept))
     if kept:
         additional_kwargs["worker_references"] = kept
 
@@ -2205,11 +2242,12 @@ async def list_run_events(
     task_id: str | None = Query(default=None),
     limit: int = Query(default=500, ge=1, le=2000),
     after_seq: int | None = Query(default=None, ge=1),
+    dispatch_message_id: Annotated[str | None, Query(min_length=1, description="Assistant message that issued the subagent call.")] = None,
 ) -> list[dict]:
     """Return the full event stream for a run (debug/audit).
 
-    ``task_id`` + ``after_seq`` let the subtask card page through one subagent
-    task's persisted steps without the run-wide ``limit`` truncating the tail (#3779).
+    ``task_id`` and ``dispatch_message_id`` identify one subagent call's
+    persisted steps. Use ``after_seq`` to page through the matches.
     """
     await _require_run_visible_to_scope(run_id, thread_id, request)
     user_id = await _run_scope_user_id(request, thread_id)
@@ -2229,6 +2267,17 @@ async def list_run_events(
         types = types or None
     else:
         types = None
+    dispatch_filter = {}
+    if dispatch_message_id is not None:
+        # An explicit keyword declares that the store filters before paging.
+        try:
+            parameters = inspect.signature(event_store.list_events).parameters
+        except (TypeError, ValueError):
+            parameters = {}
+        parameter = parameters.get("dispatch_message_id")
+        if parameter is None or parameter.kind not in (inspect.Parameter.KEYWORD_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD):
+            raise HTTPException(status_code=501, detail="Dispatch filtering requires a compatible run event store.")
+        dispatch_filter["dispatch_message_id"] = dispatch_message_id
     events = await event_store.list_events(
         thread_id,
         run_id,
@@ -2237,6 +2286,7 @@ async def list_run_events(
         limit=limit,
         after_seq=after_seq,
         user_id=user_id,
+        **dispatch_filter,
     )
     return [
         {

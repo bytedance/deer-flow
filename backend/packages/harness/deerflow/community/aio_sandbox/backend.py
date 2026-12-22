@@ -315,8 +315,11 @@ class SandboxBackend(ABC):
         adopted into the warm pool or destroyed if idle too long.
 
         The default implementation returns an empty list, which is correct
-        for backends that don't manage local containers (e.g., RemoteSandboxBackend
-        delegates lifecycle to the provisioner which handles its own cleanup).
+        for backends that manage no enumerable local resources. A backend that
+        does enumerate returns an empty list only after a successful enumeration
+        that found nothing; a failure to enumerate raises ``RuntimeError``
+        instead of implying absence. ``RemoteSandboxBackend`` overrides this and
+        enumerates the provisioner's sandboxes.
         Enumeration must be read-only. Backends report resources that need
         replacement through ``SandboxInfo.requires_replacement`` so the
         provider can apply ownership and local teardown fencing first.

@@ -771,7 +771,7 @@ def check_web_tool(config_path: Path, *, tool_name: str, label: str) -> CheckRes
             # value, so doctor must not report it as a configured key. Without
             # the harness, the config checks already fail with the fix.
             try:
-                from deerflow.community.provider_credentials import is_template_placeholder
+                from deerflow.utils.provider_credentials import is_template_placeholder
             except ImportError:
                 return False
             return isinstance(value, str) and is_template_placeholder(value)
