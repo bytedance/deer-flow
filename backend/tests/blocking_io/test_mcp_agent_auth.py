@@ -11,8 +11,10 @@ from support.mcp_agent_auth import agent_auth_env as agent_auth_env
 from support.mcp_agent_auth import agent_mcp_transport as agent_mcp_transport
 
 from deerflow.config.app_config import get_app_config, reset_app_config
-from deerflow.config.extensions_config import reset_extensions_config
+from deerflow.config.extensions_config import ExtensionsConfig, McpServerConfig, McpUserScopedAuthConfig, reset_extensions_config
 from deerflow.mcp.agent_auth import AGENT_AUTH_CONTEXT_KEY, build_agent_auth_interceptor, capture_agent_authority, validate_task_agent_reference
+from deerflow.mcp.client import build_server_params, without_env_var
+from deerflow.mcp.user_scoped_auth import resolve_stdio_user_connection
 from deerflow.utils.assembly_io import run_assembly
 
 
@@ -81,3 +83,34 @@ async def test_existing_standalone_tool_observes_enabled_protection_off_loop(age
     finally:
         reset_extensions_config()
         reset_app_config()
+
+
+@pytest.mark.asyncio
+async def test_stdio_user_credential_rotation_reloads_configuration_off_loop(tmp_path, monkeypatch):
+    config = ExtensionsConfig(
+        mcp_servers={
+            "service": McpServerConfig(
+                type="stdio",
+                command="python",
+                user_auth=McpUserScopedAuthConfig(
+                    env_var="SERVICE_TOKEN",
+                    users={"alice": "$ALICE_STDIO_TOKEN"},
+                ),
+            ),
+        }
+    )
+    path = tmp_path / "extensions_config.json"
+    await asyncio.to_thread(path.write_text, config.model_dump_json(by_alias=True), encoding="utf-8")
+    monkeypatch.setenv("DEER_FLOW_EXTENSIONS_CONFIG_PATH", str(path))
+    monkeypatch.setenv("ALICE_STDIO_TOKEN", "first-secret")
+    base = without_env_var(build_server_params("service", config.mcp_servers["service"]), "SERVICE_TOKEN")
+
+    first, first_generation = await resolve_stdio_user_connection("service", "alice", base, "SERVICE_TOKEN")
+    assert first["env"]["SERVICE_TOKEN"] == "first-secret"
+    monkeypatch.setenv("ALICE_STDIO_TOKEN", "rotated-secret")
+    rotated, rotated_generation = await resolve_stdio_user_connection("service", "alice", base, "SERVICE_TOKEN")
+    assert rotated["env"]["SERVICE_TOKEN"] == "rotated-secret"
+    assert first_generation != rotated_generation
+    monkeypatch.setenv("ALICE_STDIO_TOKEN", "")
+    with pytest.raises(ToolException, match="No credential"):
+        await resolve_stdio_user_connection("service", "alice", base, "SERVICE_TOKEN")

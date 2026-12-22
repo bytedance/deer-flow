@@ -5,8 +5,10 @@ from __future__ import annotations
 import json
 import os
 import shutil
+import socket
 import subprocess
 from pathlib import Path
+from uuid import uuid4
 
 import pytest
 import test_deploy_dotenv_secrets as deploy_secret_tests
@@ -225,18 +227,20 @@ exit 0
 # ── Runtime paths from the selected env file ────────────────────────────────
 
 PATH_KEYS = ("DEER_FLOW_HOME", "DEER_FLOW_CONFIG_PATH", "DEER_FLOW_EXTENSIONS_CONFIG_PATH")
+# Values the fixtures set in .env; an exported copy in the test runner would win over them.
+DOTENV_OVERRIDE_KEYS = ("PORT", "BIND_HOST", "DEER_FLOW_DOCKER_SOCKET")
 
 # Only `docker compose ... config` reaches the real client: the script's own
-# probes, and the project its `up` or `down` call would manage. Every other
+# probes, and the project its `up`, `down` or `logs` call would manage. Every other
 # call is recorded and succeeds, so no container is touched.
 _RENDERING_DOCKER = """#!/usr/bin/env bash
 printf '%s\\n' "$*" >> "$CAPTURE_DOCKER_CALLS"
 case " $* " in
-  *" config "*) exec "$REAL_DOCKER" "$@" ;;
-  *" up "*|*" down "*)
+  *" config "*|*" version "*) exec "$REAL_DOCKER" "$@" ;;
+  *" up "*|*" down "*|*" logs "*)
     args=()
     for arg in "$@"; do
-      case "$arg" in up|down) break ;; esac
+      case "$arg" in up|down|logs) break ;; esac
       args+=("$arg")
     done
     printf '%s\\n' "$@" > "$CAPTURE_ACTION_ARGS"
@@ -264,19 +268,19 @@ def _operator_locations(root: Path) -> dict[str, Path]:
     return {"DEER_FLOW_HOME": root / "home", "DEER_FLOW_CONFIG_PATH": root / "config.yaml", "DEER_FLOW_EXTENSIONS_CONFIG_PATH": root / "extensions_config.json"}
 
 
-def _render_deploy(tmp_path: Path, worktree: Path, *, command: str = "start", shell_env: dict[str, str] | None = None, cwd: Path | None = None):
-    """Run deploy.sh and return its rendered project, action arguments and Docker calls."""
+def _run_rendering_deploy(tmp_path: Path, worktree: Path, *, command: str = "start", shell_env: dict[str, str] | None = None, cwd: Path | None = None, docker_stub: str = _RENDERING_DOCKER):
+    """Run a production entry point against the rendering stub; return the process and its capture files."""
     docker = _real_docker()
     bin_dir = tmp_path / "rendering-bin"
     bin_dir.mkdir(exist_ok=True)
-    (bin_dir / "docker").write_text(_RENDERING_DOCKER, encoding="utf-8")
+    (bin_dir / "docker").write_text(docker_stub, encoding="utf-8")
     (bin_dir / "docker").chmod(0o755)
     rendered = tmp_path / "rendered-project.json"
     action_args = tmp_path / "action-args.txt"
     calls = tmp_path / "docker-calls.txt"
 
     env = os.environ.copy()
-    for key in (*PATH_KEYS, *deploy_secret_tests.SECRETS, "DEER_FLOW_COMPOSE_ENV_FILE", "UV_EXTRAS"):
+    for key in (*PATH_KEYS, *deploy_secret_tests.SECRETS, "DEER_FLOW_COMPOSE_ENV_FILE", "DEER_FLOW_COMPOSE_POSTGRES", "DEER_FLOW_POSTGRES_PASSWORD", "DEER_FLOW_POSTGRES_BOOTSTRAP_PASSWORD_FILE", "UV_EXTRAS", *DOTENV_OVERRIDE_KEYS):
         env.pop(key, None)
     env.update(
         PATH=f"{bin_dir}{os.pathsep}{env['PATH']}",
@@ -286,7 +290,14 @@ def _render_deploy(tmp_path: Path, worktree: Path, *, command: str = "start", sh
         CAPTURE_DOCKER_CALLS=str(calls),
     )
     env.update(shell_env or {})
-    result = subprocess.run([BASH, str(worktree / "scripts" / "deploy.sh"), command], cwd=cwd or worktree, env=env, text=True, capture_output=True, check=False, timeout=180)
+    entry = [str(worktree / "scripts" / "docker.sh"), "logs", "--prod"] if command == "logs" else [str(worktree / "scripts" / "deploy.sh"), command]
+    result = subprocess.run([BASH, *entry], cwd=cwd or worktree, env=env, text=True, capture_output=True, check=False, timeout=180)
+    return result, rendered, action_args, calls
+
+
+def _render_deploy(tmp_path: Path, worktree: Path, *, command: str = "start", shell_env: dict[str, str] | None = None, cwd: Path | None = None):
+    """Run a production entry point and return its rendered project, arguments and Docker calls."""
+    result, rendered, action_args, calls = _run_rendering_deploy(tmp_path, worktree, command=command, shell_env=shell_env, cwd=cwd)
     assert result.returncode == 0, result.stdout + result.stderr
     return json.loads(rendered.read_text(encoding="utf-8")), action_args.read_text(encoding="utf-8").splitlines(), calls.read_text(encoding="utf-8").splitlines()
 
@@ -425,6 +436,58 @@ def test_deploy_falls_back_to_the_checkout_defaults(tmp_path, dotenv):
     assert len(probes) == len(deploy_secret_tests.SECRETS) + (1 if "DEER_FLOW_HOME" in dotenv else 0), calls
 
 
+def test_deploy_summary_reads_port_and_bind_host_like_compose(tmp_path):
+    """The summary reports what Compose resolved, not the raw dotenv text."""
+    worktree = _worktree(tmp_path)
+    (worktree / ".env").write_text('PORT="3026" # public port\nBIND_HOST=${DEPLOY_TEST_BIND_HOST}\n', encoding="utf-8")
+
+    result, rendered, _, _ = _run_rendering_deploy(tmp_path, worktree, shell_env={"DEPLOY_TEST_BIND_HOST": "0.0.0.0"})
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    published = json.loads(rendered.read_text(encoding="utf-8"))["services"]["nginx"]["ports"]
+    assert [(port["host_ip"], port["published"]) for port in published] == [("0.0.0.0", "3026")]
+    assert "Application: http://localhost:3026\n" in result.stdout
+    assert "Bound to 0.0.0.0 — reachable from the network." in result.stdout
+
+
+def test_deploy_resolves_summary_values_before_starting(tmp_path):
+    """A dotenv probe that fails once the stack is up must not turn a healthy start into a failure."""
+    worktree = _worktree(tmp_path)
+    (worktree / ".env").write_text("PORT=3026\nBIND_HOST=0.0.0.0\n", encoding="utf-8")
+    stub = _RENDERING_DOCKER.replace(
+        'case " $* " in',
+        'case " $* " in\n  *" up "*) touch "$CAPTURE_UP_DONE" ;;\n  *" config "*) [ -e "$CAPTURE_UP_DONE" ] && exit 1 ;;\nesac\ncase " $* " in',
+        1,
+    )
+
+    result, _, _, _ = _run_rendering_deploy(tmp_path, worktree, shell_env={"CAPTURE_UP_DONE": str(tmp_path / "up-done")}, docker_stub=stub)
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "Application: http://localhost:3026\n" in result.stdout
+
+
+@pytest.mark.skipif(os.name == "nt", reason="Docker socket preflight checks a Unix socket file")
+def test_deploy_aio_socket_preflight_reads_the_env_file_like_compose(tmp_path, monkeypatch):
+    """A rootless or Colima socket written with ${VAR} and a comment passes the preflight Compose would mount."""
+    worktree = _worktree(tmp_path)
+    (worktree / "config.yaml").write_text("sandbox:\n  use: deerflow.community.aio_sandbox:AioSandboxProvider\n", encoding="utf-8")
+    socket_dir = tmp_path / "run"
+    socket_dir.mkdir()
+    listener = socket.socket(socket.AF_UNIX)
+    # A relative name keeps long temp roots (macOS /var/folders) under the AF_UNIX path limit.
+    monkeypatch.chdir(socket_dir)
+    listener.bind("docker.sock")
+    (worktree / ".env").write_text("DEER_FLOW_DOCKER_SOCKET=${DEPLOY_TEST_SOCKET_DIR}/docker.sock # rootless Docker\n", encoding="utf-8")
+
+    try:
+        project, _, _ = _render_deploy(tmp_path, worktree, shell_env={"DEPLOY_TEST_SOCKET_DIR": str(socket_dir)})
+    finally:
+        listener.close()
+
+    mounts = project["services"]["gateway"]["volumes"]
+    assert any(mount["source"] == str(socket_dir / "docker.sock") and mount["target"] == "/var/run/docker.sock" for mount in mounts), mounts
+
+
 def test_deploy_down_uses_selected_paths_without_preparing_missing_mounts(tmp_path):
     worktree = _worktree(tmp_path)
     profile = worktree / "profiles" / "stage.env"
@@ -450,3 +513,90 @@ def test_deploy_down_uses_selected_paths_without_preparing_missing_mounts(tmp_pa
         assert _same_path(mounted, worktree / relative_paths[key])
     assert not (worktree / "runtime-state").exists()
     assert not (worktree / "unmounted").exists()
+
+
+@pytest.mark.parametrize("shell_opt_in", [None, ""], ids=["opt-in-from-profile", "disabled-in-shell"])
+def test_deploy_postgres_overlay_respects_selected_env_file(tmp_path, shell_opt_in):
+    worktree = _worktree(tmp_path)
+    (worktree / ".env").write_text("DEER_FLOW_COMPOSE_POSTGRES=0\n", encoding="utf-8")
+    password = "local-test-password"
+    bootstrap = tmp_path / "postgres bootstrap.local"
+    bootstrap.write_text("db-only-test-secret\n", encoding="utf-8")
+    dsn = f"postgresql://deerflow:{password}@postgres:5432/deerflow"
+    (worktree / "pg.env").write_text(
+        f"DEER_FLOW_COMPOSE_POSTGRES: '1'\nDEER_FLOW_POSTGRES_PASSWORD={password}\nDEER_FLOW_POSTGRES_BOOTSTRAP_PASSWORD_FILE={bootstrap.as_posix()}\nDATABASE_URL={dsn}\nUV_EXTRAS=discord\n",
+        encoding="utf-8",
+    )
+    shell = {"DEER_FLOW_COMPOSE_ENV_FILE": "pg.env"}
+    if shell_opt_in is not None:
+        shell["DEER_FLOW_COMPOSE_POSTGRES"] = shell_opt_in
+    project, _, _ = _render_deploy(tmp_path, worktree, shell_env=shell, command="")
+
+    services = project["services"]
+    gateway = services["gateway"]
+    assert gateway["environment"]["DATABASE_URL"] == dsn
+    assert gateway["depends_on"]["redis"]["condition"] == "service_healthy"
+    if shell_opt_in is None:
+        postgres = services["postgres"]
+        assert gateway["depends_on"]["postgres"]["condition"] == "service_healthy"
+        assert set(gateway["build"]["args"]["UV_EXTRAS"].split()) == {"discord", "postgres"}
+        assert postgres["environment"]["POSTGRES_USER"] == "postgres"
+        assert postgres["environment"]["DEER_FLOW_POSTGRES_PASSWORD"] == password
+        assert postgres["environment"]["POSTGRES_PASSWORD_FILE"] == "/run/secrets/postgres_bootstrap_password"
+        assert _same_path(project["secrets"]["postgres_bootstrap_password"]["file"], bootstrap)
+        granted = {name for name, service in services.items() if any(s["source"] == "postgres_bootstrap_password" for s in service.get("secrets", []))}
+        assert granted == {"postgres"}
+        assert "db-only-test-secret" not in json.dumps(services)
+        assert not postgres.get("ports")
+        assert "deer-flow" in postgres["networks"]
+        assert any(mount["source"] == "postgres-data" and mount["target"] == "/var/lib/postgresql/data" for mount in postgres["volumes"])
+    else:
+        assert "postgres" not in services
+        assert "postgres" not in gateway["depends_on"]
+        assert gateway["build"]["args"]["UV_EXTRAS"] == "discord"
+
+    logged, args, _ = _render_deploy(tmp_path, worktree, shell_env=shell, command="logs")
+    assert args[-2:] == ["logs", "-f"]
+    assert set(logged["services"]) == set(services)
+
+
+def test_deploy_can_stop_postgres_after_env_file_is_removed(tmp_path):
+    worktree = _worktree(tmp_path)
+    profile = worktree / "pg.env"
+    profile.write_text("DEER_FLOW_COMPOSE_POSTGRES=1\nDEER_FLOW_POSTGRES_PASSWORD=test-only\n", encoding="utf-8")
+    shell = {"DEER_FLOW_COMPOSE_ENV_FILE": str(profile)}
+    started, _, _ = _render_deploy(tmp_path, worktree, command="start", shell_env=shell)
+    assert "postgres" in started["services"]
+
+    profile.unlink()
+    project, args, _ = _render_deploy(tmp_path, worktree, shell_env=shell, command="down")
+
+    assert "postgres" in project["services"]
+    assert args[-1] == "down"  # A normal stop preserves the named database volume.
+
+
+def test_bundled_postgres_initializes_a_database_scoped_login(tmp_path):
+    docker = _real_docker()
+    worktree = _worktree(tmp_path)
+    directory = worktree / "docker"
+    bootstrap = tmp_path / "postgres-bootstrap-password"
+    bootstrap.write_text("separate-bootstrap-secret\n", encoding="utf-8")
+    # Only the database is started. A unique project owns its network and volume.
+    base = directory / "test-base.yaml"
+    base.write_text("services:\n  gateway:\n    image: scratch\nnetworks:\n  deer-flow: {}\n", encoding="utf-8")
+    password = "app's $pecial password"
+    env = {**os.environ, "DEER_FLOW_POSTGRES_PASSWORD": password, "DEER_FLOW_POSTGRES_BOOTSTRAP_PASSWORD_FILE": bootstrap.as_posix(), "PGPASSWORD": password}
+    command = [docker, "compose", "-p", f"deerflow-test-{uuid4().hex}", "-f", str(base), "-f", str(directory / "docker-compose.postgres.yaml")]
+
+    def compose(*args):
+        return subprocess.run([*command, *args], env=env, cwd=directory, capture_output=True, text=True, check=True, timeout=90).stdout.strip()
+
+    image = compose("config", "--images", "postgres")
+    if subprocess.run([docker, "image", "inspect", image], capture_output=True, timeout=15).returncode:
+        pytest.skip(f"offline Docker test requires a running daemon with {image} already available")
+    try:
+        compose("up", "--pull", "never", "--no-build", "-d", "--wait", "--wait-timeout", "60", "postgres")
+        query = "SELECT current_user = pg_get_userbyid(datdba), rolsuper, rolcreatedb, rolcreaterole FROM pg_database, pg_roles WHERE datname = current_database() AND rolname = current_user"
+        assert compose("exec", "-T", "-e", "PGPASSWORD", "postgres", "psql", "-XAt", "-h", "127.0.0.1", "-U", "deerflow", "-d", "deerflow", "-c", query) == "t|f|f|f"
+    finally:
+        compose("down", "--volumes")

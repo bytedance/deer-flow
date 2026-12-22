@@ -3,6 +3,8 @@ import { expect, rs, test } from "@rstest/core";
 import { InfiniteQueryObserver, QueryClient } from "@tanstack/react-query";
 
 import { getMessageRunId } from "@/core/messages/run-duration";
+import { getMessageGroups } from "@/core/messages/utils";
+import { collectRenderedSubtasks } from "@/core/tasks/subtask-render";
 import {
   buildThreadMessagesPageUrl,
   buildVisibleHistoryMessages,
@@ -620,6 +622,100 @@ test("parseThreadMessagesPageResponse rejects an invalid pagination cursor", () 
       next_before_seq: null,
     }),
   ).toThrow("invalid next_before_seq");
+});
+
+test("parallel results arriving after Steer stay with their calls across history pages and checkpoint replay", () => {
+  const ids = ["spring", "summer", "autumn"];
+  const invocation: Message = {
+    type: "ai",
+    id: "invoke",
+    content: "",
+    tool_calls: ids.map((id) => ({
+      name: "task",
+      id,
+      args: { description: id },
+    })),
+  };
+  const pending = ids.map(
+    (id): Message => ({
+      type: "tool",
+      name: "task",
+      id: `result-${id}`,
+      tool_call_id: id,
+      content: "",
+      additional_kwargs: { run_id: "run-1", subagent_pending: true },
+    }),
+  );
+  const steer: Message = {
+    type: "human",
+    id: "steer",
+    content: "Ask me first",
+  };
+  const older = [
+    { ...runMessage(12), content: invocation },
+    ...pending.map((content, i) => ({ ...runMessage(14 + i), content })),
+    { ...runMessage(17), content: steer },
+  ];
+  const newer = pending.map((message, i) => ({
+    ...runMessage(19 + i),
+    content: {
+      ...message,
+      additional_kwargs: {
+        subagent_status: "completed",
+        subagent_token_usage: {
+          input_tokens: 10,
+          output_tokens: i + 1,
+          total_tokens: 11 + i,
+        },
+      },
+    },
+  }));
+  // Only one result has arrived while the other tasks are still running.
+  const partial = reconcileThreadHistoryRows(older, newer.slice(0, 1), false);
+  const active = mergeMessages(
+    buildVisibleHistoryMessages(partial, new Set()),
+    pending,
+    [],
+  );
+  function rendered(messages: Message[], loading: boolean) {
+    return collectRenderedSubtasks(
+      getMessageGroups(messages, { isCurrentTurnLoading: loading }),
+      { isLoading: loading, activeRunId: "run-1" },
+      "Failed",
+      "Task",
+    ).updates;
+  }
+  expect(rendered(active, true).map((task) => task.status)).toEqual([
+    "completed",
+    "in_progress",
+    "in_progress",
+  ]);
+
+  const rows = flattenThreadHistoryPages([
+    { data: newer, has_more: true, next_before_seq: 19 },
+    { data: older, has_more: false, next_before_seq: null },
+  ]);
+  const history = buildVisibleHistoryMessages(
+    reconcileThreadHistoryRows([], rows, true),
+    new Set(),
+  );
+  // Export builds visible history directly from the flattened pages.
+  const exported = buildVisibleHistoryMessages(rows, new Set());
+  expect(mergeMessages(exported, [], [])).toEqual(history);
+  for (const live of [[], pending]) {
+    const merged = mergeMessages(history, live, []);
+    expect(merged.map((m) => m.additional_kwargs?.deerflow_seq)).toEqual([
+      12, 14, 15, 16, 17,
+    ]);
+    const tasks = rendered(merged, false);
+    ids.forEach((id, i) => {
+      expect(tasks[i]).toMatchObject({
+        id: JSON.stringify(["invoke", id]),
+        status: "completed",
+        usage: { totalTokens: 11 + i },
+      });
+    });
+  }
 });
 
 test("flattenThreadHistoryPages prepends backward pages in global seq order", () => {
@@ -2143,6 +2239,15 @@ test("reconnected turn order moves same-run steps back behind the user message",
   expect(
     restoreReconnectedTurnMessageOrder([stepA1, stepA2, human, stepB1]),
   ).toEqual([human, stepA1, stepA2, stepB1]);
+
+  // An unreadable call list must not split narration from its tool result.
+  const truncated = {
+    ...stepA1,
+    tool_calls: '[{"id":"tc-a2"',
+  } as unknown as Message;
+  expect(
+    restoreReconnectedTurnMessageOrder([truncated, stepA2, human, stepB1]),
+  ).toEqual([human, truncated, stepA2, stepB1]);
 });
 
 test("reconnected turn order leaves a resent turn after an interrupted run untouched", () => {

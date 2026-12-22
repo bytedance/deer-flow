@@ -43,6 +43,27 @@ class TestMigrateThreadDirs:
         assert expected.read_text() == "hello"
         assert not (base_dir / "threads" / "t1").exists()
 
+    def test_case_variants_across_owners_with_one_legacy_directory(self, base_dir: Path, paths: Paths):
+        from scripts.migrate_user_isolation import migrate_thread_dirs
+
+        legacy = base_dir / "threads" / "SprintNotes"
+        legacy.mkdir(parents=True)
+        attachment = Path("user-data/outputs/notes.txt")
+        (legacy / attachment).parent.mkdir(parents=True)
+        (legacy / attachment).write_text("Alice's notes", encoding="utf-8")
+        aliases_legacy = (legacy.parent / "sprintnotes").exists()
+
+        migrate_thread_dirs(paths, thread_owner_map={"SprintNotes": "alice", "sprintnotes": "bob"})
+
+        alice_dir = paths.thread_dir("SprintNotes", user_id="alice")
+        assert not paths.thread_dir("sprintnotes", user_id="bob").exists()
+        if aliases_legacy:
+            assert (legacy / attachment).read_text(encoding="utf-8") == "Alice's notes"
+            assert not alice_dir.exists()
+        else:
+            assert (alice_dir / attachment).read_text(encoding="utf-8") == "Alice's notes"
+            assert not legacy.exists()
+
     def test_unowned_thread_goes_to_default(self, base_dir: Path, paths: Paths):
         legacy = base_dir / "threads" / "t2" / "user-data" / "workspace"
         legacy.mkdir(parents=True)

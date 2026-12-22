@@ -558,12 +558,17 @@ logs() {
 
     compose_preflight
 
-    # The provisioner is profile-gated in docker-compose-dev.yaml. Enable the
-    # profile for dev logs that need to include it; --prod uses a different file.
-    if [ "$is_prod" = 0 ]; then
-        if [ "$service" = "provisioner" ] || { [ -z "$service" ] && [ "$(detect_sandbox_mode)" = "provisioner" ]; }; then
-            COMPOSE_CMD="$COMPOSE_CMD --profile provisioner"
+    if [ "$is_prod" = 1 ]; then
+        source "$SCRIPT_DIR/compose-dotenv.sh"
+        local postgres_mode
+        postgres_mode="$(compose_postgres_mode "$compose_env_file" "${COMPOSE_BIN[@]}")" || return 1
+        if [ "$postgres_mode" = 1 ]; then
+            COMPOSE_CMD="$COMPOSE_CMD -f docker-compose.postgres.yaml"
+            # Logs only parse the service definitions.
+            export DEER_FLOW_POSTGRES_PASSWORD=placeholder
         fi
+    elif [ "$service" = "provisioner" ] || { [ -z "$service" ] && [ "$(detect_sandbox_mode)" = "provisioner" ]; }; then
+        COMPOSE_CMD="$COMPOSE_CMD --profile provisioner"
     fi
 
     if [ -n "$service" ]; then

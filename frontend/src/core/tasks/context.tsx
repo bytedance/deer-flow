@@ -2,7 +2,6 @@ import {
   createContext,
   useCallback,
   useContext,
-  useEffect,
   useRef,
   useState,
 } from "react";
@@ -61,15 +60,7 @@ export function useSubtask(id: string) {
 
 export function useUpdateSubtask() {
   const { tasksRef, setTasks } = useSubtaskContext();
-  const shouldNotifyAfterRenderRef = useRef(false);
-  // No deps: must run after every render to check the ref set during render.
-  useEffect(() => {
-    if (!shouldNotifyAfterRenderRef.current) {
-      return;
-    }
-    shouldNotifyAfterRenderRef.current = false;
-    setTasks({ ...tasksRef.current });
-  });
+  const notificationQueued = useRef(false);
 
   const updateSubtask = useCallback(
     (
@@ -93,13 +84,20 @@ export function useUpdateSubtask() {
       // ToolMessage is re-parsed on every MessageList render and always carries
       // modelName/usage, so a presence check would setTasks({...}) with a fresh
       // reference each render — an infinite loop. `subtaskNotification` routes a
-      // terminal transition through the deferred (after-render) path and skips
+      // terminal transition through the deferred path and skips
       // no-op re-parses entirely.
       const notify = subtaskNotification(task, { becameTerminal, changed });
       if (notify === "eager") {
         setTasks({ ...current });
-      } else if (notify === "deferred") {
-        shouldNotifyAfterRenderRef.current = true;
+      } else if (notify === "deferred" && !notificationQueued.current) {
+        // MessageList applies the batch in an effect. Waiting for the next
+        // render can publish a partial snapshot as another page arrives,
+        // replaying the same terminal transition in a loop.
+        notificationQueued.current = true;
+        queueMicrotask(() => {
+          notificationQueued.current = false;
+          setTasks({ ...tasksRef.current });
+        });
       }
     },
     [tasksRef, setTasks],

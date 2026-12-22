@@ -40,17 +40,17 @@ make test-blocking-io                                  # channels share the Gate
 - **Goal handoff pins the saved thread.** Recheck the conversation binding after
   confirmation delivery and run preparation. Use run-admission evidence when
   reporting a rejected start or a response lost after submission.
-- **Slack does not retry HTTP 429 inside the SDK.** `WebClient` is created with
-  the default handlers, which cover connection failures only. `SlackChannel.send`
-  waits for `Retry-After` in the shared channel retry up to 15 seconds; a longer
-  hint abandons the reply with a log line so it cannot hold a shared inbound
-  worker. A missing or shorter hint keeps
-  the 1s/2s backoff. File uploads, connection replies, and the Working-on-it acknowledgment
-  (`_send_running_reply`) still try once.
-- **Telegram photo fallback is narrow.** Only a photo `BadRequest` with
-  `PHOTO_INVALID_DIMENSIONS` or `IMAGE_PROCESS_FAILED` is retried, once, as a
-  document with the same bytes, file name and reply target. Other errors and
-  cancellation keep their behavior. Count only the delivery that succeeds.
+- **Slack upload retries require an explicit HTTP 429.** The SDK's default retry
+  handlers cover connection failures only. At the channel layer, retry an upload
+  only when Slack reports a 429 because an ambiguous failure can follow a
+  successful share. Text replies and attachments bound each rate-limit wait so
+  a long `Retry-After` cannot tie up a shared inbound worker.
+- **Telegram attachment fallback and retry stay narrow.** A photo `BadRequest`
+  with `PHOTO_INVALID_DIMENSIONS` or `IMAGE_PROCESS_FAILED` retries once as a
+  document with the same bytes, file name and reply target. Uploads retry once
+  only on a `RetryAfter` within the 60 s inline wait budget: a flood-wait
+  means it was not delivered. Transport errors, long hints and cancellation
+  keep one attempt. Count only the delivery that succeeds.
 - **Docker networking.** Channels run inside the `gateway` container, so
   `localhost` in `channels.langgraph_url` / `channels.gateway_url` points at that
   container. Compose deployments use `http://gateway:8001`.

@@ -1,24 +1,16 @@
 import type { NextRequest } from "next/server";
 
-import { DEMO_THREAD_IDS } from "@/core/threads/static-demo";
+import { readStaticDemoThread } from "../../static-demo-fs";
 
 export async function POST(
-  request: NextRequest,
+  _request: NextRequest,
   { params }: { params: Promise<{ thread_id: string }> },
 ) {
   const threadId = (await params).thread_id;
-  if (!DEMO_THREAD_IDS.some((candidate) => candidate === threadId)) {
+  const json = await readStaticDemoThread(threadId);
+  if (!json) {
     return new Response("Thread not found", { status: 404 });
   }
-  const response = await fetch(
-    new URL(
-      `/demo/threads/${encodeURIComponent(threadId)}/thread.json`,
-      request.nextUrl.origin,
-    ),
-    { signal: request.signal },
-  );
-  if (!response.ok) return new Response("Thread not found", { status: 404 });
-  const json = (await response.json()) as { history?: unknown[] };
   if (Array.isArray(json.history)) {
     return Response.json(json);
   }
