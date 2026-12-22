@@ -2359,6 +2359,7 @@ export const enUS: Translations = {
 
   subtasks: {
     subtask: "Subtask",
+    stepsUnavailable: "Step history unavailable",
     executing: (count: number) =>
       `Executing ${count === 1 ? "" : count + " "}subtask${count === 1 ? "" : "s in parallel"}`,
     in_progress: "Running subtask",

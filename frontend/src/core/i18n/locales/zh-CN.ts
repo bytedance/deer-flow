@@ -2217,6 +2217,7 @@ export const zhCN: Translations = {
 
   subtasks: {
     subtask: "子任务",
+    stepsUnavailable: "步骤记录暂不可用",
     executing: (count: number) =>
       `${count > 1 ? "并行" : ""}执行 ${count} 个子任务`,
     in_progress: "子任务运行中",

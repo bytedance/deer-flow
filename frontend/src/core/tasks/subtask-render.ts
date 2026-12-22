@@ -1,6 +1,5 @@
 import type { Message } from "@langchain/langgraph-sdk";
 
-import { getMessageRunId } from "@/core/messages/run-duration";
 import { getToolCalls } from "@/core/messages/tool-calls";
 
 import { extractTextFromMessage, type MessageGroup } from "../messages/utils";
@@ -32,14 +31,15 @@ export function getSubtaskKey(
 
 interface SubtaskCardData {
   task: Subtask;
+  dispatchMessageId?: string;
   executionRunId?: string;
   resultMessage?: Message;
   awaitingHistory?: boolean;
 }
 
 export interface RenderedSubtasks {
-  canUseLive: (taskId: string) => boolean;
-  backfillRunId: (groupIndex: number, taskId: string) => string | undefined;
+  canUseLegacyLive: (taskId: string) => boolean;
+  canUseLegacyHistory: (runId: string | undefined, taskId: string) => boolean;
   byGroup: Map<number, Map<string, SubtaskCardData>>;
   updates: Subtask[];
 }
@@ -91,7 +91,7 @@ export function collectRenderedSubtasks(
   subtaskLabel: string,
 ): RenderedSubtasks {
   const byGroup: RenderedSubtasks["byGroup"] = new Map();
-  // SSE only identifies the call. Persisted steps also identify the run.
+  // Older SSE events have only a call ID. Stored steps also have a run.
   const liveCounts = new Map<string, number>();
   const historyCounts = new Map<string, number>();
   const updates: Subtask[] = [];
@@ -146,7 +146,7 @@ export function collectRenderedSubtasks(
           const key = getSubtaskKey(message.id, group.id, groupIndex, taskId);
           liveCounts.set(taskId, (liveCounts.get(taskId) ?? 0) + 1);
           const executionRunId =
-            executionRuns.get(taskId) ?? getMessageRunId(message);
+            executionRuns.get(taskId) ?? taskRunId(message);
           const historyKey = JSON.stringify([executionRunId, taskId]);
           historyCounts.set(
             historyKey,
@@ -173,7 +173,11 @@ export function collectRenderedSubtasks(
             status,
             ...(status === "failed" ? { error: failedLabel } : {}),
           };
-          calls.set(taskId, { task, executionRunId });
+          calls.set(taskId, {
+            task,
+            dispatchMessageId: message.id,
+            executionRunId,
+          });
         }
         continue;
       }
@@ -218,14 +222,12 @@ export function collectRenderedSubtasks(
   return {
     byGroup,
     updates,
-    canUseLive: (taskId) => liveCounts.get(taskId) === 1,
-    backfillRunId: (groupIndex, taskId) => {
-      const runId = byGroup.get(groupIndex)?.get(taskId)?.executionRunId;
-      return runId &&
-        !historyCounts.has(JSON.stringify([null, taskId])) &&
-        historyCounts.get(JSON.stringify([runId, taskId])) === 1
-        ? runId
-        : undefined;
-    },
+    canUseLegacyLive: (taskId) =>
+      hasMoreHistory === false && liveCounts.get(taskId) === 1,
+    canUseLegacyHistory: (runId, taskId) =>
+      hasMoreHistory === false &&
+      !!runId &&
+      !historyCounts.has(JSON.stringify([null, taskId])) &&
+      historyCounts.get(JSON.stringify([runId, taskId])) === 1,
   };
 }

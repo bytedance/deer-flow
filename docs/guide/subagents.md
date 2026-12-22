@@ -111,7 +111,9 @@ If you use Steer while sub-agents are running, the original task cards keep show
 
 When a task starts after approval, its card stays at the original request. The status and expanded steps follow the run that executes the task. If the same message also calls another tool, loading older history keeps that tool’s output with its call.
 
-Each dispatch keeps its own card even when the model reuses a tool call ID. When multiple dispatches in the loaded chat share that ID, the cards omit live updates that cannot be attributed to one dispatch. Expanding a card can still recover steps from a distinct run. If you expand the card while the task is running, it refreshes those steps when the task ends or when you next expand it. If the ID repeats within the same run, the cards omit the shared step history.
+Each task card uses the dispatching message ID and tool call ID to match live progress and load saved steps from the execution run. You can expand a later task while older messages are still loading, even if both tasks used the same call ID.
+
+For older steps without a dispatch ID, the card waits for the complete history and checks that only one task in the execution run used the call ID. If the steps remain ambiguous, the card shows **Step history unavailable** and keeps the confirmed status, result and token usage.
 
 When a sub-agent ends with `return_direct=True` tools, including tools contributed by extension middleware, their outputs are returned in tool-call order. A failed tool marks the task as failed while preserving the batch outputs.
 

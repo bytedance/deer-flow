@@ -137,7 +137,7 @@ def _to_trash_response(row: dict) -> TrashDocumentResponse:
 async def list_trash_documents(
     request: Request,
     limit: int = Query(default=100, ge=1, le=1000),
-    offset: int = Query(default=0, ge=0),
+    offset: int = Query(default=0, ge=0, le=2**63 - 1),
 ) -> TrashListResponse:
     """List the caller's trashed documents (most recently trashed first).
 
