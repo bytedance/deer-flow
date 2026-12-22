@@ -63,6 +63,8 @@ _EGRESS_SECRET_PATTERNS: tuple[re.Pattern[str], ...] = (
 # separator before the credential word is allowed, while `tokenizer` and
 # `secretive` stay quiet. Matching starts at the credential word, leaving any
 # prefix such as `ACCESS_` in place; quoted keys and values keep their quotes.
+# A value on the next indented line is matched only when that line contains
+# just the value, so an empty binding cannot swallow a following assignment.
 _EGRESS_CREDENTIAL_ASSIGNMENT_RE = re.compile(
     r"""
     (?<![A-Za-z0-9])
@@ -72,6 +74,14 @@ _EGRESS_CREDENTIAL_ASSIGNMENT_RE = re.compile(
         "(?P<double>(?:\\.|[^"\\\r\n])*)"?
         |
         '(?P<single>(?:\\.|[^'\\\r\n])*)'?
+        |
+        (?P<block_newline>\r?\n[ \t]+)(?:
+            "(?P<block_double>(?:\\.|[^"\\\r\n])*)"
+            |
+            '(?P<block_single>(?:\\.|[^'\\\r\n])*)'
+            |
+            (?P<block_bare>[^\s"',;}\]]+)
+        )(?P<block_tail>[ \t]*(?:[#][^\r\n]*)?)(?=\r?$)
         |
         (?P<bare>[^\s"',;}\]]+)
     )
@@ -133,6 +143,14 @@ def _redact_credential_assignment(match: re.Match[str]) -> str:
     if _is_token_usage_measurement(match):
         return match.group(0)
     prefix = match.group("key") + match.group("between")
+    if match.group("block_newline") is not None:
+        if match.group("block_double") is not None:
+            value = f'"{_EGRESS_REDACTION}"'
+        elif match.group("block_single") is not None:
+            value = f"'{_EGRESS_REDACTION}'"
+        else:
+            value = _EGRESS_REDACTION
+        return f"{prefix}{match.group('block_newline')}{value}{match.group('block_tail')}"
     if match.group("double") is not None:
         return f'{prefix}"{_EGRESS_REDACTION}"'
     if match.group("single") is not None:
