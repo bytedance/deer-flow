@@ -6,7 +6,7 @@ import {
   LoaderIcon,
   Table2Icon,
 } from "lucide-react";
-import { useState } from "react";
+import { useRef, useState } from "react";
 
 import { Button } from "@/components/ui/button";
 import {
@@ -52,6 +52,7 @@ function TablePreview({
     identity,
     active,
   });
+  const tableViewport = useRef<HTMLDivElement>(null);
   const [hasHeader, setHasHeader] = useState(true);
   const [pagination, setPagination] = useState({ content, page: 0 });
   const [cell, setCell] = useState<{
@@ -74,6 +75,13 @@ function TablePreview({
   const start = Math.min(page * PAGE_SIZE, Math.max(0, rows.length - 1));
   const end = Math.min(start + PAGE_SIZE, rows.length);
   const columns = Array.from({ length: columnCount }, (_, index) => index);
+
+  function changePage(nextPage: number) {
+    if (tableViewport.current) {
+      tableViewport.current.scrollTop = 0;
+    }
+    setPagination({ content, page: nextPage });
+  }
 
   return (
     <div
@@ -133,6 +141,7 @@ function TablePreview({
             </p>
           )}
           <div
+            ref={tableViewport}
             className="min-h-0 flex-1 overflow-auto"
             tabIndex={0}
             role="region"
@@ -249,7 +258,7 @@ function TablePreview({
                 variant="ghost"
                 aria-label={labels.previous}
                 disabled={page === 0}
-                onClick={() => setPagination({ content, page: page - 1 })}
+                onClick={() => changePage(page - 1)}
               >
                 <ChevronLeftIcon className="size-4" />
               </Button>
@@ -258,7 +267,7 @@ function TablePreview({
                 variant="ghost"
                 aria-label={labels.next}
                 disabled={end >= rows.length}
-                onClick={() => setPagination({ content, page: page + 1 })}
+                onClick={() => changePage(page + 1)}
               >
                 <ChevronRightIcon className="size-4" />
               </Button>

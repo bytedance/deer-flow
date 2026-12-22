@@ -89,6 +89,41 @@ async function setup(page: Page, body = csv, truncated = false) {
   return page.locator("#artifacts");
 }
 
+test("starts each CSV page at the top without moving sideways", async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 1440, height: 760 });
+  const extraRows = csv.split("\r\n").slice(1, 36).join("\r\n");
+  const panel = await setup(page, csv + "\r\n" + extraRows);
+  const viewport = panel.getByRole("region").filter({
+    has: page.getByRole("table"),
+  });
+  await expect(viewport).toBeVisible({ timeout: 20_000 });
+
+  for (const direction of ["Next", "Previous"] as const) {
+    await viewport.evaluate((element) => {
+      element.scrollLeft = 80;
+      element.scrollTop = element.scrollHeight;
+    });
+    const left = await viewport.evaluate((element) => element.scrollLeft);
+    expect(left).toBeGreaterThan(0);
+    expect(
+      await viewport.evaluate((element) => element.scrollTop),
+    ).toBeGreaterThan(0);
+
+    await panel.getByRole("button", { name: direction + " page" }).click();
+    await expect(
+      panel.getByText(direction === "Next" ? "51–100" : "1–50", {
+        exact: true,
+      }),
+    ).toBeVisible();
+    await expect
+      .poll(() => viewport.evaluate((element) => element.scrollTop))
+      .toBe(0);
+    expect(await viewport.evaluate((element) => element.scrollLeft)).toBe(left);
+  }
+});
+
 test("previews real Worker results, paginates, toggles source, and opens a wide viewer", async ({
   page,
 }) => {
