@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import inspect
 import logging
 import re
 import uuid
@@ -382,6 +383,7 @@ class RunResponse(BaseModel):
     middleware_tokens: int = 0
     message_count: int = 0
     stop_reason: str | None = None
+    error: str | None = Field(default=None, exclude_if=lambda value: value is None, description="Public failure summary for runs in error status.")
 
 
 class ThreadRunsPageResponse(BaseModel):
@@ -535,6 +537,21 @@ async def _raise_lease_valid_elsewhere(
     )
 
 
+def _public_run_error(record: RunRecord) -> str | None:
+    """Give polling clients a recovery hint without publishing raw exception text."""
+    if record.status != RunStatus.error:
+        return None
+    if record.stop_reason != "recursion_capped":
+        return "Run failed."
+
+    # The requested limit in kwargs may have been clamped. Only carry over
+    # the effective number from the worker's summary, never paths or details.
+    message = record.error if isinstance(record.error, str) else ""
+    match = re.match(r"The run stopped at its step limit \(recursion_limit=([0-9]{1,10})\) before finishing\.", message)
+    limit = f" (recursion_limit={match[1]})" if match else ""
+    return f"The run stopped at its step limit{limit} before finishing. Send a message to continue."
+
+
 def _record_to_response(record: RunRecord) -> RunResponse:
     kwargs = dict(record.kwargs or {})
     legacy_idempotency_request = kwargs.pop(_LEGACY_IDEMPOTENCY_REQUEST_KEY, None)
@@ -565,6 +582,7 @@ def _record_to_response(record: RunRecord) -> RunResponse:
         middleware_tokens=record.middleware_tokens,
         message_count=record.message_count,
         stop_reason=record.stop_reason,
+        error=_public_run_error(record),
     )
 
 
@@ -2224,11 +2242,12 @@ async def list_run_events(
     task_id: str | None = Query(default=None),
     limit: int = Query(default=500, ge=1, le=2000),
     after_seq: int | None = Query(default=None, ge=1),
+    dispatch_message_id: Annotated[str | None, Query(min_length=1, description="Assistant message that issued the subagent call.")] = None,
 ) -> list[dict]:
     """Return the full event stream for a run (debug/audit).
 
-    ``task_id`` + ``after_seq`` let the subtask card page through one subagent
-    task's persisted steps without the run-wide ``limit`` truncating the tail (#3779).
+    ``task_id`` and ``dispatch_message_id`` identify one subagent call's
+    persisted steps. Use ``after_seq`` to page through the matches.
     """
     await _require_run_visible_to_scope(run_id, thread_id, request)
     user_id = await _run_scope_user_id(request, thread_id)
@@ -2248,6 +2267,17 @@ async def list_run_events(
         types = types or None
     else:
         types = None
+    dispatch_filter = {}
+    if dispatch_message_id is not None:
+        # An explicit keyword declares that the store filters before paging.
+        try:
+            parameters = inspect.signature(event_store.list_events).parameters
+        except (TypeError, ValueError):
+            parameters = {}
+        parameter = parameters.get("dispatch_message_id")
+        if parameter is None or parameter.kind not in (inspect.Parameter.KEYWORD_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD):
+            raise HTTPException(status_code=501, detail="Dispatch filtering requires a compatible run event store.")
+        dispatch_filter["dispatch_message_id"] = dispatch_message_id
     events = await event_store.list_events(
         thread_id,
         run_id,
@@ -2256,6 +2286,7 @@ async def list_run_events(
         limit=limit,
         after_seq=after_seq,
         user_id=user_id,
+        **dispatch_filter,
     )
     return [
         {
