@@ -1070,8 +1070,10 @@ receive it. When the call originates outside a tool node, fall back to
 `langgraph.runtime.get_runtime()` (see
 `deerflow/mcp/context_headers.py::_current_runtime`). Durable status and cancel
 calls run outside the polling graph. Both runtime sources are absent there,
-so handle the missing runtime explicitly. Inline submission still has access
-to the submitting run.
+so handle the missing runtime explicitly. The ordinary task driver supplies
+the stored owner for implicit user and storage lookups, including for static
+connections. Anonymous tasks use the default storage bucket without a named
+user. Inline submission still has access to the submitting run.
 
 Supply the credential on each run request through `config.context.secrets`:
 

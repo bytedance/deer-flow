@@ -3,8 +3,12 @@
 from __future__ import annotations
 
 import inspect
+from collections.abc import Iterator
+from contextlib import contextmanager
+from dataclasses import dataclass
 from typing import Any, Literal, Protocol
 
+from langchain_core.runnables.config import var_child_runnable_config
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from deerflow.constants import MCP_TASK_REMOTE_ID_MAX_LENGTH
@@ -15,6 +19,7 @@ from deerflow.mcp.tasks.models import (
     TaskSubmission,
     TaskSubmitRequest,
 )
+from deerflow.runtime.user_context import bind_embedded_user
 
 ORDINARY_MCP_TASK_DRIVER = "ordinary-tools"
 _MAX_TOOL_ERROR_DETAIL_CHARS = 500
@@ -178,6 +183,24 @@ def _snapshot_from_status(payload: _StatusPayload | _CancelPayload) -> TaskSnaps
     )
 
 
+@dataclass(frozen=True)
+class TaskOwner:
+    """ID-only current user for a stored task, without profile or role data."""
+
+    id: str
+
+
+@contextmanager
+def task_control_context(owner: str | None) -> Iterator[None]:
+    """Keep the polling graph and its user out of status and cancellation."""
+    token = var_child_runnable_config.set({})
+    try:
+        with bind_embedded_user(TaskOwner(owner) if owner is not None else None, owner, None):
+            yield
+    finally:
+        var_child_runnable_config.reset(token)
+
+
 class OrdinaryMcpTaskDriver:
     """Bind a configured ordinary three-tool contract to normalized task state."""
 
@@ -221,18 +244,25 @@ class OrdinaryMcpTaskDriver:
             driver_data=dict(request.driver_data),
         )
 
+    async def _call_control_tool(self, task: TaskReference, tool_name: str) -> Any:
+        # Custom callers and static transports can also consult implicit
+        # repository and filesystem scopes before any auth interceptor runs.
+        owner = _execution_owner(task)
+        with task_control_context(owner):
+            return await self._caller.call_tool(
+                server_name=task.server_name,
+                tool_name=tool_name,
+                arguments={"task_id": task.remote_task_id},
+                user_id=owner,
+                thread_id=task.thread_id,
+                thread_incarnation=task.thread_incarnation,
+                connection_scope=_connection_scope(task.driver_data),
+                **({"agent_auth": task.driver_data["agent_auth"]} if "agent_auth" in task.driver_data else {}),
+            )
+
     async def get_status(self, task: TaskReference) -> TaskSnapshot:
         tool_name = _tool_name(task.driver_data, "status_tool")
-        result = await self._caller.call_tool(
-            server_name=task.server_name,
-            tool_name=tool_name,
-            arguments={"task_id": task.remote_task_id},
-            user_id=_execution_owner(task),
-            thread_id=task.thread_id,
-            thread_incarnation=task.thread_incarnation,
-            connection_scope=_connection_scope(task.driver_data),
-            **({"agent_auth": task.driver_data["agent_auth"]} if "agent_auth" in task.driver_data else {}),
-        )
+        result = await self._call_control_tool(task, tool_name)
         payload = _parse(
             _StatusPayload,
             _structured_content(result, tool_name=tool_name),
@@ -244,16 +274,7 @@ class OrdinaryMcpTaskDriver:
 
     async def cancel(self, task: TaskReference) -> TaskSnapshot:
         tool_name = _tool_name(task.driver_data, "cancel_tool")
-        result = await self._caller.call_tool(
-            server_name=task.server_name,
-            tool_name=tool_name,
-            arguments={"task_id": task.remote_task_id},
-            user_id=_execution_owner(task),
-            thread_id=task.thread_id,
-            thread_incarnation=task.thread_incarnation,
-            connection_scope=_connection_scope(task.driver_data),
-            **({"agent_auth": task.driver_data["agent_auth"]} if "agent_auth" in task.driver_data else {}),
-        )
+        result = await self._call_control_tool(task, tool_name)
         payload = _parse(
             _CancelPayload,
             _structured_content(result, tool_name=tool_name),

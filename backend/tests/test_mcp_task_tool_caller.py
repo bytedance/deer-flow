@@ -552,11 +552,14 @@ async def test_http_task_call_authenticates_session_initialization() -> None:
 @pytest.mark.no_auto_user
 @pytest.mark.parametrize("transport", ["http", "sse"])
 @pytest.mark.parametrize("operation", ["get_status", "cancel"])
-async def test_remote_task_uses_persisted_user_for_user_scoped_auth(transport: str, operation: str) -> None:
+@pytest.mark.parametrize("mode", ["mapped", "static", "anonymous"])
+async def test_remote_task_uses_persisted_user_for_user_scoped_auth(transport: str, operation: str, mode: str) -> None:
     from deerflow.mcp.tasks import OrdinaryMcpTaskDriver, TaskReference, TaskStatus
 
     config = _remote_config(transport)
-    config.mcp_servers["reports"].user_auth = McpUserScopedAuthConfig(users={"user-1": "Bearer user-token"})
+    if mode == "mapped":
+        config.mcp_servers["reports"].user_auth = McpUserScopedAuthConfig(users={"user-1": "Bearer user-token"})
+    owner = None if mode == "anonymous" else "user-1"
     remote_status = "running" if operation == "get_status" else "cancelled"
     result = SimpleNamespace(structuredContent={"task_id": "remote-1", "status": remote_status}, isError=False)
     session = SimpleNamespace(initialize=AsyncMock(), call_tool=AsyncMock(return_value=result))
@@ -565,23 +568,23 @@ async def test_remote_task_uses_persisted_user_for_user_scoped_auth(transport: s
     driver = OrdinaryMcpTaskDriver(caller)
     reference = TaskReference(
         local_task_id="local-1",
-        user_id="user-1",
+        user_id=owner or "default",
         thread_id="thread-1",
         server_name="reports",
         remote_task_id="remote-1",
-        driver_data={"status_tool": "status_report", "cancel_tool": "cancel_report"},
+        driver_data={"status_tool": "status_report", "cancel_tool": "cancel_report", "anonymous": owner is None},
     )
     from langgraph.graph import END, START, StateGraph
     from langgraph.runtime import get_runtime
 
     from deerflow.mcp.context_headers import _current_runtime
-    from deerflow.runtime.user_context import bind_authenticated_user, get_authenticated_user_id, resolve_runtime_owner
+    from deerflow.runtime.user_context import bind_embedded_user, get_authenticated_user_id, get_effective_user_id, resolve_runtime_owner
 
     observed = []
 
     async def inspect_call(request, handler):
         runtime = request.runtime or _current_runtime()
-        observed.append((runtime, resolve_runtime_owner(runtime), get_authenticated_user_id()))
+        observed.append((runtime, resolve_runtime_owner(runtime), get_authenticated_user_id(), get_effective_user_id()))
         return await handler(request)
 
     caller._interceptors.append(inspect_call)
@@ -592,6 +595,7 @@ async def test_remote_task_uses_persisted_user_for_user_scoped_auth(transport: s
         snapshot = await getattr(driver, operation)(reference)
         assert get_runtime() is runtime
         assert get_authenticated_user_id() == "poller"
+        assert get_effective_user_id() == "poller"
         return {"snapshot": snapshot}
 
     graph = StateGraph(dict)
@@ -599,10 +603,10 @@ async def test_remote_task_uses_persisted_user_for_user_scoped_auth(transport: s
     graph.add_edge(START, "poll")
     graph.add_edge("poll", END)
     previous_user = get_current_user()
-    with patch("langchain_mcp_adapters.sessions.create_session", create_session), bind_authenticated_user("poller"):
+    with patch("langchain_mcp_adapters.sessions.create_session", create_session), bind_embedded_user(SimpleNamespace(id="poller"), "poller", "poller"):
         output = await graph.compile().ainvoke({}, context={"user_id": "poller"}, config={"configurable": {"langgraph_auth_user_id": "poller"}})
     snapshot = output["snapshot"]
-    assert observed == [(None, "user-1", None)]
+    assert observed == [(None, owner, None, owner or "default")]
 
     assert get_current_user() is previous_user
     assert snapshot.status == (TaskStatus.WORKING if operation == "get_status" else TaskStatus.CANCELLED)
@@ -612,12 +616,19 @@ async def test_remote_task_uses_persisted_user_for_user_scoped_auth(transport: s
             "url": "https://reports.example.com/mcp",
             "headers": {
                 "X-Static": "configured",
-                "Authorization": "Bearer user-token",
+                **({"Authorization": "Bearer user-token"} if mode == "mapped" else {}),
             },
         }
     )
     session.initialize.assert_awaited_once_with()
     session.call_tool.assert_awaited_once_with("status_report" if operation == "get_status" else "cancel_report", {"task_id": "remote-1"})
+
+    # A standalone worker may inherit a user even without a runnable.
+    observed.clear()
+    with patch("langchain_mcp_adapters.sessions.create_session", create_session), bind_embedded_user(None, "other", None):
+        await getattr(driver, operation)(reference)
+        assert get_effective_user_id() == "other"
+    assert observed == [(None, owner, None, owner or "default")]
 
 
 @pytest.mark.asyncio
