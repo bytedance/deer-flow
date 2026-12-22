@@ -18,6 +18,7 @@ from pydantic import BaseModel, BeforeValidator, ConfigDict, Field, StringConstr
 from deerflow.config.paths import get_paths
 from deerflow.knowledge_scope import KnowledgeScope
 from deerflow.runtime.user_context import get_effective_user_id
+from deerflow.utils.host_paths import windows_incompatible_segment
 
 logger = logging.getLogger(__name__)
 
@@ -205,14 +206,26 @@ class GitHubAgentConfig(BaseModel):
         return self
 
 
-def validate_agent_name(name: str | None) -> str | None:
-    """Validate a custom agent name before using it in filesystem paths."""
+def validate_agent_name(name: str | None, *, for_creation: bool = False) -> str | None:
+    """Validate a custom agent name before using it in filesystem paths.
+
+    ``for_creation`` also refuses names that cannot be created as a host path
+    component. The character class admits Windows reserved device names
+    (``NUL``, ``CON``, ``COM1``, ...), and a custom agent name is a directory
+    under ``{base_dir}/users/{user_id}/agents/{name}/``. Reads, updates and
+    deletes of a name an older POSIX release already stored stay permissive so
+    that legacy agent remains reachable.
+    """
     if name is None:
         return None
     if not isinstance(name, str):
         raise ValueError("Invalid agent name. Expected a string or None.")
     if not AGENT_NAME_PATTERN.fullmatch(name):
         raise ValueError(f"Invalid agent name '{name}'. Must match pattern: {AGENT_NAME_PATTERN.pattern}")
+    if for_creation:
+        reason = windows_incompatible_segment(name)
+        if reason is not None:
+            raise ValueError(f"Invalid agent name '{name}'. Contains a {reason}.")
     return name
 
 

@@ -19,6 +19,7 @@ from deerflow.persistence.user.im_notifications import ImNotificationPreferences
 from deerflow.utils.time import coerce_iso
 
 _OPEN = {TaskStatus.QUEUED, TaskStatus.RUNNING}
+PARENT_DELETING = "Parent conversation is being deleted"
 
 
 class TaskNotFound(LookupError):
@@ -54,6 +55,29 @@ def _snapshot(row: CoordinationTaskRow | CoordinationInputRow) -> dict:
     if isinstance(row, CoordinationTaskRow):
         result["updated_at"] = coerce_iso(result["updated_at"])
     return result
+
+
+async def _ensure_parent_thread_not_deleting(session: AsyncSession, parent_thread_id: str | None) -> None:
+    if parent_thread_id is None:
+        return
+    from deerflow.persistence.run.model import RunRow
+    from deerflow.persistence.thread_meta.model import ThreadMetaRow
+    from deerflow.runtime.runs.schemas import ThreadOperationKind
+
+    # Match wakeup admission lock order (CoordinationTaskRow -> ThreadMetaRow)
+    # and serialize with has_active_parent_workers under Postgres READ COMMITTED.
+    await session.execute(select(ThreadMetaRow.thread_id).filter_by(thread_id=parent_thread_id).with_for_update())
+    deleting = (
+        select(RunRow.run_id)
+        .where(
+            RunRow.thread_id == parent_thread_id,
+            RunRow.operation_kind == ThreadOperationKind.delete.value,
+            RunRow.status.in_(("pending", "running")),
+        )
+        .limit(1)
+    )
+    if await session.scalar(deleting) is not None:
+        raise TaskConflict(PARENT_DELETING)
 
 
 class CoordinationTaskRepository:
@@ -178,6 +202,8 @@ class CoordinationTaskRepository:
         if existing is None:
             if parent is not None and parent.status not in _OPEN:
                 raise TaskConflict("Parent task is closed")
+            if parent_thread_id is not None:
+                await _ensure_parent_thread_not_deleting(session, parent_thread_id)
             if dependencies:
                 query = select(CoordinationTaskRow.id).filter_by(owner_id=owner_id, project_id=project_id, parent_id=parent_id)
                 found = set((await session.scalars(query.where(CoordinationTaskRow.id.in_(dependencies)))).all())
@@ -239,6 +265,7 @@ class CoordinationTaskRepository:
 
     @staticmethod
     async def _append_input_locked(session: AsyncSession, task: CoordinationTaskRow, request_id: str, content: str, *, allow_reopen: bool = False, reopen_grant: dict | None = None) -> dict:
+        await _ensure_parent_thread_not_deleting(session, task.parent_thread_id)
         if allow_reopen and not task.coordinator and task.status in (TaskStatus.SUCCEEDED, TaskStatus.FAILED):
             if task.parent_id is not None:
                 root = await session.get(CoordinationTaskRow, task.root_id)
@@ -287,6 +314,7 @@ class CoordinationTaskRepository:
     async def _start_locked(self, session: AsyncSession, task: CoordinationTaskRow) -> None:
         if task.status != TaskStatus.QUEUED:
             raise TaskConflict("Only a queued task can start")
+        await _ensure_parent_thread_not_deleting(session, task.parent_thread_id)
         if task.parent_id is not None:
             parent = await self._lookup(session, task.owner_id, task.parent_id)
             if parent.status != TaskStatus.RUNNING:
@@ -387,27 +415,46 @@ class CoordinationTaskRepository:
                 row.execution_epoch += 1
                 _touch(row)
 
-    async def suppress_parent_thread(self, owner_id: str, thread_id: str, *, allow_cancel: bool = True) -> list[tuple[str, int]]:
-        """Fence admission and wakeups before deleting a parent conversation."""
+    @staticmethod
+    async def _lock_parent_workers(session: AsyncSession, owner_id: str, thread_id: str):
+        """Wait for admissions that began before the parent acquired its delete reservation."""
+        from deerflow.persistence.thread_meta.model import ThreadMetaRow
+
+        query = select(CoordinationTaskRow).filter_by(owner_id=owner_id, parent_thread_id=thread_id)
+        roots = query.with_only_columns(CoordinationTaskRow.root_id).distinct().order_by(CoordinationTaskRow.root_id)
+        for root_id in (await session.scalars(roots)).all():
+            await session.execute(select(CoordinationTaskRow.id).filter_by(id=root_id, owner_id=owner_id).with_for_update())
+        await session.execute(select(ThreadMetaRow.thread_id).filter_by(thread_id=thread_id).with_for_update())
+        return query
+
+    async def has_active_parent_workers(self, owner_id: str, thread_id: str) -> bool:
+        """Check under locks for child workers that require runs:cancel before deleting a parent."""
         async with self._write() as session:
-            query = select(CoordinationTaskRow).filter_by(owner_id=owner_id, parent_thread_id=thread_id)
-            roots = query.with_only_columns(CoordinationTaskRow.root_id).distinct().order_by(CoordinationTaskRow.root_id)
-            for root_id in (await session.scalars(roots)).all():
-                await session.execute(select(CoordinationTaskRow.id).filter_by(id=root_id, owner_id=owner_id).with_for_update())
-            tasks = (await session.scalars(query.execution_options(populate_existing=True))).all()
-            if not allow_cancel and any(task.status in _OPEN or task.status == TaskStatus.CANCELLING for task in tasks):
+            query = await self._lock_parent_workers(session, owner_id, thread_id)
+            active = query.with_only_columns(CoordinationTaskRow.id).where(CoordinationTaskRow.status.in_((*_OPEN, TaskStatus.CANCELLING))).limit(1)
+            return await session.scalar(active) is not None
+
+    async def begin_parent_cancellation(self, owner_id: str, thread_id: str, *, allow_cancel: bool = True) -> list[tuple[str, int]]:
+        """Fence active workers, keeping parent links and pending wakeups until the purge succeeds."""
+        async with self._write() as session:
+            query = await self._lock_parent_workers(session, owner_id, thread_id)
+            tasks = (await session.scalars(query.where(CoordinationTaskRow.status.in_((*_OPEN, TaskStatus.CANCELLING))))).all()
+            if not allow_cancel and tasks:
                 raise TaskCancelPermissionRequired("Deleting a thread with active child workers requires runs:cancel")
             cancelling = []
             for task in tasks:
-                task.wakeup_state = None
                 if task.status in _OPEN:
                     self._begin_cancellation(await self._subtree(session, task))
-                if task.status == TaskStatus.CANCELLING:
-                    cancelling.append((task.id, task.execution_epoch))
-                else:
-                    task.parent_thread_id = None
-                    task.parent_run_id = None
+                cancelling.append((task.id, task.execution_epoch))
             return cancelling
+
+    async def detach_parent_thread(self, owner_id: str, thread_id: str) -> None:
+        async with self._write() as session:
+            query = await self._lock_parent_workers(session, owner_id, thread_id)
+            for task in await session.scalars(query):
+                task.wakeup_state = None
+                task.parent_thread_id = None
+                task.parent_run_id = None
 
     async def request_cancel(self, owner_id: str, task_id: str, *, expected_revision: int) -> dict:
         """Stop accepting work in the ownership subtree before stopping its runs."""

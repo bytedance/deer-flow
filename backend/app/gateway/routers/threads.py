@@ -13,11 +13,16 @@ matching the LangGraph Platform wire format expected by the
 from __future__ import annotations
 
 import asyncio
+import contextvars
 import inspect
 import logging
 import shutil
 import uuid
 from collections.abc import Awaitable, Callable
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack
+from functools import partial
+from itertools import batched
 from pathlib import Path
 from typing import Any
 
@@ -706,23 +711,36 @@ class ThreadBranchResponse(BaseModel):
 # ---------------------------------------------------------------------------
 
 
-def _delete_sandbox_thread_storage(thread_id: str, *, user_id: str | None, workspace_config: AppConfig | None) -> None:
-    """Remove thread files the sandbox provider keeps outside the Gateway."""
+def _prepare_sandbox_thread_storage_deletion(stack: ExitStack, thread_id: str, *, user_id: str | None, workspace_config: AppConfig | None) -> Callable[[], None] | None:
     from deerflow.config.app_config import pop_current_app_config, push_current_app_config
-    from deerflow.sandbox.exceptions import SandboxCapacityExceededError
     from deerflow.sandbox.sandbox_provider import get_initialized_sandbox_provider, get_sandbox_provider
 
+    provider = get_initialized_sandbox_provider()
+    if provider is None:
+        if workspace_config is None:
+            return None
+        push_current_app_config(workspace_config)
+        try:
+            provider = get_sandbox_provider()
+        finally:
+            pop_current_app_config()
+    if inspect.getattr_static(provider, "prepare_thread_storage_deletion", None) is None:
+        # Legacy providers expose only the destructive operation.
+        return partial(provider.delete_thread_storage, thread_id, user_id=user_id)
+    return stack.enter_context(provider.prepare_thread_storage_deletion(thread_id, user_id=user_id))
+
+
+async def _run_on_executor[**P, T](executor: ThreadPoolExecutor, func: Callable[P, T], /, *args: P.args, **kwargs: P.kwargs) -> T:
+    loop = asyncio.get_running_loop()
+    ctx = contextvars.copy_context()
+    return await loop.run_in_executor(executor, ctx.run, partial(func, *args, **kwargs))
+
+
+async def _sandbox_deletion_step[**P, T](executor: ThreadPoolExecutor, thread_id: str, step: Callable[P, T], /, *args: P.args, **kwargs: P.kwargs) -> T:
+    from deerflow.sandbox.exceptions import SandboxCapacityExceededError
+
     try:
-        provider = get_initialized_sandbox_provider()
-        if provider is None:
-            if workspace_config is None:
-                return
-            push_current_app_config(workspace_config)
-            try:
-                provider = get_sandbox_provider()
-            finally:
-                pop_current_app_config()
-        provider.delete_thread_storage(thread_id, user_id=user_id)
+        return await await_drained(_run_on_executor(executor, step, *args, **kwargs))
     except SandboxCapacityExceededError as exc:
         raise HTTPException(status_code=503, detail="Sandboxes are busy; delete the thread again shortly.") from exc
     except Exception as exc:
@@ -879,19 +897,44 @@ async def _delete_thread_data_with_reservation(thread_id: str, request: Request)
     user_id = get_effective_user_id()
     run_manager = get_run_manager(request)
     workers = getattr(request.app.state, "coordination_workers", None)
+    allow_cancel = True
     if workers is not None:
-        from deerflow.persistence.coordination.sql import TaskCancelPermissionRequired
-
         auth = getattr(request.state, "auth", None)
         allow_cancel = auth is None or auth.has_permission("runs", "cancel")
-        try:
-            await await_drained(workers.delete_parent_thread(user_id, thread_id, allow_cancel=allow_cancel))
-        except TaskCancelPermissionRequired:
+        if not allow_cancel and await workers.repo.has_active_parent_workers(user_id, thread_id):
             require_cancel_permission_if(request, True)
     batch_repo = getattr(request.app.state, "subagent_batch_repo", None)
     approval_store = getattr(request.app.state, "approval_store", None)
-    # First, so a failure leaves the thread intact and the deletion retryable.
-    await await_drained(run_file_io(_delete_sandbox_thread_storage, thread_id, user_id=user_id, workspace_config=getattr(request.app.state, "thread_workspace_config", None)))
+    # Hold cleanup capacity across worker shutdown on a private single-thread
+    # executor so purge and release never wait behind shared file-I/O workers.
+    stack = ExitStack()
+    deletion_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="sandbox-delete")
+    try:
+        purge = await _sandbox_deletion_step(
+            deletion_executor,
+            thread_id,
+            _prepare_sandbox_thread_storage_deletion,
+            stack,
+            thread_id,
+            user_id=user_id,
+            workspace_config=getattr(request.app.state, "thread_workspace_config", None),
+        )
+        if workers is not None:
+            from deerflow.persistence.coordination.sql import TaskCancelPermissionRequired
+
+            try:
+                await await_drained(workers.stop_parent_workers(user_id, thread_id, allow_cancel=allow_cancel))
+            except TaskCancelPermissionRequired:
+                require_cancel_permission_if(request, True)
+        if purge is not None:
+            await _sandbox_deletion_step(deletion_executor, thread_id, purge)
+    finally:
+        try:
+            await await_drained(_run_on_executor(deletion_executor, stack.close))
+        except Exception:
+            logger.exception("Failed to release sandbox deletion resources for thread %s", sanitize_log_param(thread_id))
+        finally:
+            deletion_executor.shutdown(wait=False)
     if approval_store is not None:
         await await_drained(approval_store.delete_thread(thread_id, user_id=user_id))
     if batch_repo is not None:
@@ -966,6 +1009,11 @@ async def _delete_thread_data_with_reservation(thread_id: str, request: Request)
             await feedback_repo.delete_by_thread(thread_id, user_id=user_id)
     except Exception:
         logger.debug("Could not delete feedback for thread %s (not critical)", sanitize_log_param(thread_id))
+
+    # Keep the parent link fencing reopens through storage cleanup. Detach while
+    # the parent still exists so a failed detach can be retried.
+    if workers is not None:
+        await await_drained(workers.repo.detach_parent_thread(user_id, thread_id))
 
     # Remove thread_meta row (best-effort) — required for sqlite backend
     # so the deleted thread no longer appears in /threads/search.
@@ -2243,11 +2291,10 @@ async def _load_run_durations(
         limit=max(100, len(run_ids)),
     )
     known_run_ids = {run.run_id for run in runs}
-    for run_id in sorted(run_ids - known_run_ids):
-        run = await run_manager.get(run_id, user_id=user_id)
-        if run is not None:
-            runs.append(run)
-            known_run_ids.add(run_id)
+    # Bound IN parameters for long histories, including on older SQLite builds.
+    for chunk in batched(sorted(run_ids - known_run_ids), 500):
+        older_runs = await run_manager.get_many_by_thread(thread_id, set(chunk), user_id=user_id)
+        runs.extend(older_runs.values())
 
     computed_durations = compute_run_durations(runs)
     return {run_id: duration for run_id, duration in computed_durations.items() if run_id in run_ids}

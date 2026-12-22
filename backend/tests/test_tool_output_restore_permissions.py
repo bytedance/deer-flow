@@ -12,9 +12,9 @@ from deerflow.agents.middlewares import tool_output_budget_middleware as mw
 
 
 @pytest.mark.skipif(os.name == "nt", reason="POSIX permission bits are not available on Windows")
-@pytest.mark.parametrize("mask", [0o022, 0o002, 0o077], ids=["other-readable", "group-writable", "private"])
+@pytest.mark.parametrize("mask", [0o000, 0o022, 0o002, 0o077], ids=["unmasked", "default", "group-shared", "private"])
 @pytest.mark.parametrize("hook", ["sync", "async"])
-def test_blob_restore_respects_gateway_umask(tmp_path, mask, hook):
+def test_blob_restore_keeps_outputs_owner_only(tmp_path, mask, hook):
     # umask is process-global: isolate changes from middleware worker threads.
     script = """
 import asyncio
@@ -70,7 +70,7 @@ for scenario in ("missing", "mismatched"):
 print(json.dumps({"modes": modes}))
 """
     completed = subprocess.run([sys.executable, "-c", script, str(tmp_path), str(mask), hook], capture_output=True, text=True, timeout=30, check=True)
-    assert json.loads(completed.stdout)["modes"] == [0o666 & ~mask] * 3
+    assert json.loads(completed.stdout)["modes"] == [0o600] * 3
 
 
 def test_restore_creation_collision_preserves_other_writers_temp(tmp_path, monkeypatch):

@@ -2,11 +2,12 @@
 
 import json
 from collections import defaultdict
+from contextlib import asynccontextmanager
 from datetime import UTC, datetime
 from hashlib import sha256
 from uuid import uuid4
 
-from sqlalchemy import case, func, or_, select
+from sqlalchemy import case, func, or_, select, text
 from sqlalchemy.orm import aliased, load_only
 
 from deerflow.persistence.clock import db_now
@@ -15,7 +16,7 @@ from deerflow.persistence.coordination.model import CoordinationArtifactRow as A
 from deerflow.persistence.coordination.model import CoordinationAssignmentRow as Assignment
 from deerflow.persistence.coordination.model import CoordinationExecutionRow as Execution
 from deerflow.persistence.coordination.model import CoordinationGrantRow as Grant
-from deerflow.persistence.coordination.sql import CoordinationTaskRepository, TaskConflict, TaskNotFound, _snapshot, _touch
+from deerflow.persistence.coordination.sql import CoordinationTaskRepository, TaskConflict, TaskNotFound, _ensure_parent_thread_not_deleting, _snapshot, _touch
 from deerflow.persistence.run.model import RunRow
 from deerflow.persistence.thread_meta.base import PROJECT_FILTER_UNSET
 from deerflow.utils.time import coerce_iso
@@ -30,6 +31,17 @@ WAITING_EXECUTIONS = ("waiting_for_input", WAITING_FOR_CLARIFICATION)
 TERMINAL_EXECUTIONS = frozenset({"success", "error", "stopped", "delivery_failed", "admission_failed", "superseded", "timeout", "interrupted"})
 WORKER_SHUTDOWN = "coordination_gateway_shutdown"
 INPUT_SOURCES = {"input": "task_api", "resume": "task_api", "chat": "worker_chat", "run-input": "run_input"}
+
+
+def is_interrupt_resume(execution) -> bool:
+    """Return True for interrupt-resume executions (as opposed to chat replies)."""
+    if isinstance(execution, dict):
+        resume_key = execution.get("resume_key")
+        frozen_input = execution.get("frozen_input")
+    else:
+        resume_key = execution.resume_key
+        frozen_input = execution.frozen_input
+    return resume_key is not None and isinstance(frozen_input, dict) and "command" in frozen_input
 
 
 async def bind_admitted_worker(session, thread_id, owner_id, key, run_id, *, grant_id=None):
@@ -54,6 +66,10 @@ async def bind_admitted_worker(session, thread_id, owner_id, key, run_id, *, gra
         or execution.status != "admitting"
     ):
         raise ConflictError("Managed worker admission no longer matches the task")
+    try:
+        await _ensure_parent_thread_not_deleting(session, task.parent_thread_id)
+    except TaskConflict as exc:
+        raise ConflictError(str(exc)) from exc
     grant = await session.get(Grant, await _grant_task_id(session, task))
     # Old tasks and older Gateways have no grant. Once a grant is installed,
     # only its current generation may admit the next Run under the tree lock.
@@ -407,6 +423,7 @@ class CoordinationWorkerRepository(CoordinationTaskRepository):
                 "worker_thread_id": assignment.thread_id,
                 "title": task.title,
                 "event": kind,
+                **({"execution_id": execution_id} if kind == "waiting_for_input" else {}),
                 "result_summary": (execution.result_text or "")[:2400] if kind == "completed" else "",
                 **({"error": (execution.result_text or "")[:1200]} if kind == "failed" else {}),
                 "artifacts": [self._artifact_ref(row) for row in await session.execute(artifacts)],
@@ -556,6 +573,19 @@ class CoordinationWorkerRepository(CoordinationTaskRepository):
             items.append(item)
         return items
 
+    @asynccontextmanager
+    async def _view_snapshot(self):
+        """Read task revisions and their related rows from the same committed state."""
+        async with self._sessions() as session:
+            dialect = session.get_bind().dialect.name
+            if dialect == "sqlite":
+                # SQLite's legacy transaction mode does not start a transaction on SELECT.
+                await session.execute(text("BEGIN"))
+            elif dialect == "postgresql":
+                # READ COMMITTED would take a fresh snapshot for each hydration query.
+                await session.execute(text("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY"))
+            yield session
+
     async def list_tasks(self, owner: str, *, project_id=PROJECT_FILTER_UNSET, status: TaskStatus | None = None, parent_thread_id: str | None = None, root_only: bool = True, limit: int = 50, offset: int = 0):
         conditions = [CoordinationTaskRow.owner_id == owner]
         if project_id is not PROJECT_FILTER_UNSET:
@@ -566,14 +596,14 @@ class CoordinationWorkerRepository(CoordinationTaskRepository):
             conditions.append(CoordinationTaskRow.parent_thread_id == parent_thread_id)
         if root_only:
             conditions.append(CoordinationTaskRow.parent_id.is_(None))
-        async with self._sessions() as session:
+        async with self._view_snapshot() as session:
             total = await session.scalar(select(func.count()).select_from(CoordinationTaskRow).where(*conditions))
             query = select(CoordinationTaskRow).where(*conditions).order_by(CoordinationTaskRow.updated_at.desc(), CoordinationTaskRow.id.desc()).limit(limit).offset(offset)
             tasks = (await session.scalars(query)).all()
             return await self._hydrate(session, owner, tasks), total
 
     async def view(self, owner, task_id):
-        async with self._sessions() as session:
+        async with self._view_snapshot() as session:
             task = await self._lookup(session, owner, task_id)
             return (await self._hydrate(session, owner, [task], detail=True))[0]
 
@@ -769,10 +799,12 @@ class CoordinationWorkerRepository(CoordinationTaskRepository):
             if await session.scalar(select(Execution.id).filter_by(task_id=task_id, resume_key=request_id)) is not None:
                 raise TaskConflict("Request ID was already used for a different pause")
             execution = await session.scalar(self._latest(task_id))
-            if execution is None or not _inbox_clarification(execution) or execution.covered_seq < task.latest_input_seq:
+            if execution is None or not _inbox_clarification(execution):
                 raise TaskConflict("Worker has no pending clarification")
             if execution.id != execution_id:
                 raise TaskConflict("Worker pause changed")
+            if execution.covered_seq < task.latest_input_seq:
+                raise TaskConflict("This legacy clarification already has queued input. Refresh the worker before replying.")
             if interrupt_id is not None:
                 execution.decision = {**execution.decision, "resumed_interrupt_id": interrupt_id}
             return await self._append_input_locked(session, task, request_id, content)
@@ -814,6 +846,7 @@ class CoordinationWorkerRepository(CoordinationTaskRepository):
                 raise TaskConflict("Task is closed")
             if expected_execution_id is not None and previous.id != expected_execution_id:
                 raise TaskConflict("Worker pause changed")
+            await _ensure_parent_thread_not_deleting(session, task.parent_thread_id)
             frozen_input = {**payload, "resumed_execution_id": previous.id}
             if expected_interrupt_id is not None:
                 frozen_input["resumed_interrupt_id"] = expected_interrupt_id
@@ -854,6 +887,21 @@ class CoordinationWorkerRepository(CoordinationTaskRepository):
                     raise TaskConflict("Task is closed")
                 raise TaskConflict("Worker has no pending clarification" if clarification else "Worker has no pending interrupt")
             return turn
+
+    async def abort_unadmitted_resume(self, owner, task_id, execution_id):
+        """Remove an interrupt-resume execution rejected before native run admission."""
+        async with self._write() as session:
+            task = await self._lock_tree(session, owner, task_id)
+            if task.status != TaskStatus.RUNNING:
+                return False
+            execution = await session.get(Execution, execution_id)
+            if execution is None or execution.task_id != task_id or execution.epoch != task.execution_epoch or execution.status != "admitting" or execution.run_id is not None or not is_interrupt_resume(execution):
+                return False
+            latest = await session.scalar(self._latest(task_id))
+            if latest is None or latest.id != execution.id:
+                return False
+            await session.delete(execution)
+            return True
 
     async def accept_chat(self, owner, task_id, *, key, content, question_execution, allow_reopen=False, reopen_grant=None):
         """Accept a chat once, either as an explicit reply or as an ordered inbox entry."""

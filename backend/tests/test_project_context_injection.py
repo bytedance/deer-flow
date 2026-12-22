@@ -215,6 +215,19 @@ def test_index_is_stable_across_the_tool_loop():
     assert index == 1
 
 
+@pytest.mark.parametrize("hint_name", ["progress_hint", "loop_warning", "budget_warning"])
+def test_index_skips_transient_synthetic_hint_messages(hint_name):
+    messages = [
+        SystemMessage(content="system", id="sys"),
+        HumanMessage(content="current turn", id="u-2"),
+        AIMessage(content="calling a tool", id="a-2", tool_calls=[{"name": "bash", "args": {}, "id": "call-1"}]),
+        ToolMessage(content="tool result", tool_call_id="call-1", id="t-1"),
+        HumanMessage(content="framework hint", name=hint_name),
+    ]
+    runtime = _runtime(pre_existing_message_ids={"sys"})
+    assert project_context_insertion_index(messages, runtime) == 1
+
+
 def test_index_falls_back_after_leading_system_messages_for_resumed_runs():
     messages = [
         SystemMessage(content="system", id="sys"),
@@ -276,6 +289,26 @@ def test_wrap_inserts_exactly_one_project_message_before_the_user_turn():
     assert _DYNAMIC_CONTEXT_REMINDER_KEY not in block.additional_kwargs
     # User content untouched.
     assert [m.content for m in assembled if isinstance(m, HumanMessage) and m is not block] == ["old turn", "current turn"]
+
+
+def test_wrap_keeps_project_block_before_user_turn_with_transient_hint():
+    mw = DynamicContextMiddleware()
+    hint = HumanMessage(content="framework hint", name="progress_hint")
+    messages = [
+        SystemMessage(content="system", id="sys"),
+        HumanMessage(content="current turn", id="u-2"),
+        AIMessage(content="calling a tool", id="a-2", tool_calls=[{"name": "bash", "args": {}, "id": "call-1"}]),
+        ToolMessage(content="tool result", tool_call_id="call-1", id="t-1"),
+        hint,
+    ]
+    runtime = _runtime(pre_existing_message_ids={"sys"})
+
+    _, assembled = _wrap(mw, messages, runtime)
+
+    project_messages = _project_messages(assembled)
+    assert len(project_messages) == 1
+    assert assembled.index(project_messages[0]) == 1
+    assert assembled[-1] is hint
 
 
 def test_wrap_is_idempotent_on_an_already_decorated_request():

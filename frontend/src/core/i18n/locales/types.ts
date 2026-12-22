@@ -73,6 +73,7 @@ export interface Translations {
     allStatuses: string;
     pending: string;
     running: string;
+    waitingForInput: string;
     success: string;
     error: string;
     timeout: string;
@@ -354,6 +355,86 @@ export interface Translations {
     disconnected: string;
     handshakeTimeout: string;
     connectionFailed: string;
+  };
+
+  computerUse: {
+    panel: {
+      title: string;
+      controller: {
+        idle: string;
+        agent: string;
+        you: string;
+        human: string;
+        unknown: string;
+      };
+      leaseRemaining: (time: string) => string;
+      takeOver: string;
+      takingOver: string;
+      release: string;
+      endSession: string;
+      ending: string;
+      sessionEndedToast: string;
+      endFailed: string;
+      expand: string;
+      collapse: string;
+      connecting: string;
+      waitingForFrame: string;
+      reconnect: string;
+      retrying: string;
+      handshakeTimeout: string;
+      connectionFailed: string;
+      sessionEnded: string;
+      unavailableTitle: string;
+      unavailableLocal: string;
+      unavailableStream: string;
+      viewOnly: string;
+      takeOverHint: string;
+      controlHint: string;
+      stageLabel: string;
+      frameAlt: string;
+      pasteTooLong: (max: number) => string;
+      dismiss: string;
+      rejected: {
+        CONTROLLER_BUSY: string;
+        NOT_CONTROLLER: string;
+        NO_FRAME: string;
+        INVALID: string;
+        BACKEND_ERROR: string;
+        UNSUPPORTED: string;
+      };
+    };
+    takeover: {
+      title: string;
+      instructions: string;
+      instructionsUnavailable: string;
+      instructionsStreamDisabled: string;
+      sessionInactive: string;
+      youHaveControl: string;
+      releaseFailed: string;
+      takeOver: string;
+      release: string;
+      done: string;
+      cancel: string;
+      answeredDone: string;
+      answeredCancel: string;
+    };
+    tools: {
+      setupStatus: string;
+      sessionStart: string;
+      install: string;
+      observe: string;
+      click: string;
+      type: string;
+      typeSecret: string;
+      key: (key: string) => string;
+      keyGeneric: string;
+      scroll: string;
+      drag: string;
+      requestTakeover: string;
+      sessionClose: string;
+      generic: string;
+      showLiveDesktop: string;
+    };
   };
 
   skillUsage: {
@@ -724,8 +805,25 @@ export interface Translations {
     demoChats: string;
     agents: string;
     scheduledTasks: string;
-    agentsDisabledTooltip: string;
+    featureDisabledTooltip: string;
     channels: string;
+    more: string;
+    customize: string;
+    customizeDescription: string;
+    menuGroup: string;
+    moreGroup: string;
+    dragToReorder: (name: string) => string;
+    moveToMore: (name: string) => string;
+    moveToMenu: (name: string) => string;
+    pinnedHint: string;
+    emptyMoreGroup: string;
+    dragInstructions: string;
+    dragRoleDescription: string;
+    dragAnnounceStart: (name: string) => string;
+    dragAnnounceOver: (name: string, target: string | null) => string;
+    dragAnnounceEnd: (name: string, group: string | null) => string;
+    dragAnnounceEndInPlace: (name: string) => string;
+    dragAnnounceCancel: (name: string) => string;
   };
   coordinationTasks: {
     referenceInChat: string;
@@ -1943,6 +2041,32 @@ export interface Translations {
     label: string;
     title: string;
     badgeAriaLabel: (percentage: string) => string;
+    breakdownTitle: string;
+    ringAriaLabel: (percentage: string) => string;
+    ringAriaLabelNoWindow: (tokens: string) => string;
+    ringAriaLabelEmpty: string;
+    usedOfWindow: (used: string, total: string) => string;
+    usedOnly: (used: string) => string;
+    remaining: (remaining: string) => string;
+    shareOfWindow: string;
+    shareOfUsed: string;
+    empty: string;
+    categories: {
+      systemPrompt: string;
+      tools: string;
+      skills: string;
+      memoryContext: string;
+      conversation: string;
+    };
+    subcategories: {
+      builtinTools: string;
+      mcpTools: string;
+      memory: string;
+      taskState: string;
+      otherInjection: string;
+      conversationMessages: string;
+      toolResults: string;
+    };
   };
 
   // Shortcuts

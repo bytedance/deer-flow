@@ -97,6 +97,17 @@ interrupt ID, clarification request ID, or tool approval request ID. A stale
 pause returns HTTP 409. Retrying an accepted reply with the same request ID,
 pause and value returns the current task view, even after the worker advances.
 
+In the parent conversation, a worker update and `get_background_task` include
+`pending_input.reply_to_execution_id` for a text clarification. Pass that ID
+to `send_task_followup` with the user's answer. A `waiting_for_clarification`
+checkpoint takes that answer before queued revisions. Omitting the ID queues
+a revision. Forms, approvals and other interrupts remain in the worker.
+
+Older `waiting_for_input` executions with `pause_kind: clarification` consume
+the next inbox entry as the answer. Once input is queued, another reply
+cannot jump ahead of it. Refresh the worker to see the current question.
+Retrying an accepted reply with the same ID and content does not queue it twice.
+
 The task owner can poll `GET /api/coordination/tasks/{task_id}/inputs`
 to read the inbox in sequence order. Pass the last seen `sequence` as
 `after` and set `limit` up to 100. Rows include the content, creation
@@ -124,6 +135,14 @@ fence is committed, the response is HTTP 202 with status `cancelling`.
 The Gateway continues confirming in the background and publishes
 `cancelled` once the runs have stopped and batch cancellation is requested.
 Poll `GET /api/coordination/tasks/{task_id}` for the status.
+
+To refresh `expected_revision`, read `task.revision` from
+`GET /api/coordination/tasks/{task_id}` or from the matching entry in
+`GET /api/threads/{thread_id}/coordination-tasks`. Each request reads the
+task revision and execution state from one database snapshot.
+`GET /api/coordination/tasks` returns summaries without either field.
+The task can still change after the read. If cancellation returns HTTP 409,
+fetch the task again before deciding whether to retry.
 
 A completed task links to the producing run's messages. For presented output
 files, the Gateway stores the captured bytes with their SHA-256 hashes and

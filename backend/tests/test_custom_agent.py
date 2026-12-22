@@ -46,6 +46,31 @@ def test_agent_name_validation_rejects_trailing_newline(name: str) -> None:
         agent_facts_directory(Path("memory.json"), name)
 
 
+_RESERVED_AGENT_NAMES = ["NUL", "nul", "CON", "PRN", "AUX", "COM1", "LPT9"]
+
+
+@pytest.mark.parametrize("name", ["reviewer", "a1-b2", "COM10", "NULL"])
+def test_validate_agent_name_still_accepts_ordinary_names(name: str) -> None:
+    from deerflow.config.agents_config import validate_agent_name as validate_host_agent_name
+
+    assert validate_host_agent_name(name) == name
+    assert validate_host_agent_name(name, for_creation=True) == name
+
+
+@pytest.mark.parametrize("name", _RESERVED_AGENT_NAMES)
+def test_validate_agent_name_rejects_reserved_names_only_when_creating(name: str) -> None:
+    """``^[A-Za-z0-9-]+$`` admits Windows device names. Creation must refuse them.
+
+    A name an older POSIX release already stored stays readable, so the reserved
+    check is limited to ``for_creation``.
+    """
+    from deerflow.config.agents_config import validate_agent_name as validate_host_agent_name
+
+    assert validate_host_agent_name(name) == name
+    with pytest.raises(ValueError, match="reserved Windows device name"):
+        validate_host_agent_name(name, for_creation=True)
+
+
 def _make_paths(base_dir: Path):
     """Return a Paths instance pointing to base_dir."""
     from deerflow.config.paths import Paths
@@ -817,6 +842,82 @@ class TestAgentsAPI:
         """
         assert agent_client.post("/api/agents", json={"name": name}).status_code == 422
         assert agent_client.get("/api/agents").json()["agents"] == []
+
+    @pytest.mark.parametrize("name", ["NUL", "nul", "CON", "COM1", "LPT9"])
+    def test_reserved_agent_name_is_rejected_before_create(self, agent_client, tmp_path, name):
+        """Creating a Windows device name used to fail with a 500 on Windows hosts,
+        and to silently create a directory POSIX hosts can create but Windows cannot open.
+        """
+        created = agent_client.post("/api/agents", json={"name": name, "soul": "x"})
+        assert created.status_code == 422
+        assert "reserved Windows device name" in created.json()["detail"]
+
+        checked = agent_client.get("/api/agents/check", params={"name": name})
+        assert checked.status_code == 422
+
+        imported = agent_client.post(
+            "/api/agents/import",
+            json={"format": "deerflow.custom-agent", "version": 1, "agent": {"name": name, "soul": "x"}},
+        )
+        assert imported.status_code == 422
+
+        # PUT does not mint. A reserved name nobody owns is a missing agent,
+        # and the refused create must not have left a directory behind.
+        updated = agent_client.put(f"/api/agents/{name}", json={"description": "nope"})
+        assert updated.status_code == 404
+        assert agent_client.get("/api/agents").json()["agents"] == []
+        agent_dir = tmp_path / "users" / "test-user-autouse" / "agents" / name.lower()
+        assert not agent_dir.exists()
+
+    def test_ordinary_agent_names_are_still_accepted(self, agent_client):
+        for name in ("reviewer", "a1-b2"):
+            assert agent_client.get("/api/agents/check", params={"name": name}).json()["available"] is True
+            assert agent_client.post("/api/agents", json={"name": name, "soul": "x"}).status_code == 201
+
+    @pytest.mark.skipif(os.name == "nt", reason="A reserved device name can only have been stored as a directory on POSIX.")
+    def test_legacy_reserved_agent_stays_editable_and_deletable(self, agent_client, tmp_path):
+        agent_dir = tmp_path / "users" / "test-user-autouse" / "agents" / "nul"
+        agent_dir.mkdir(parents=True)
+        (agent_dir / "config.yaml").write_text("name: nul\ndescription: legacy\n", encoding="utf-8")
+        (agent_dir / "SOUL.md").write_text("old soul", encoding="utf-8")
+
+        loaded = agent_client.get("/api/agents/nul")
+        assert loaded.status_code == 200
+        assert loaded.json()["soul"] == "old soul"
+
+        updated = agent_client.put("/api/agents/nul", json={"soul": "new soul"})
+        assert updated.status_code == 200
+        assert agent_client.get("/api/agents/nul").json()["soul"] == "new soul"
+
+        assert agent_client.delete("/api/agents/nul").status_code == 204
+        assert not agent_dir.exists()
+
+    @pytest.mark.skipif(os.name == "nt", reason="A reserved device name can only have been stored as a directory on POSIX.")
+    def test_memory_only_reserved_bucket_is_not_minted(self, agent_client, tmp_path):
+        from deerflow.persistence.agents.file import FileAgentStore
+
+        bucket = tmp_path / "users" / "test-user-autouse" / "agents" / "nul"
+        bucket.mkdir(parents=True)
+        memory = bucket / "memory.json"
+        memory.write_text("{}", encoding="utf-8")
+
+        with pytest.raises(ValueError, match="reserved Windows device name"):
+            FileAgentStore().update("nul", {"name": "nul", "description": "minted"}, "soul", user_id="test-user-autouse")
+
+        assert memory.read_text(encoding="utf-8") == "{}"
+        assert not (bucket / "config.yaml").exists()
+
+    def test_memory_only_ordinary_bucket_still_accepts_a_definition(self, agent_client, tmp_path):
+        from deerflow.persistence.agents.file import FileAgentStore
+
+        bucket = tmp_path / "users" / "test-user-autouse" / "agents" / "reviewer"
+        bucket.mkdir(parents=True)
+        (bucket / "memory.json").write_text("{}", encoding="utf-8")
+
+        FileAgentStore().update("reviewer", {"name": "reviewer", "description": "from memory"}, "soul", user_id="test-user-autouse")
+
+        assert (bucket / "config.yaml").is_file()
+        assert (bucket / "memory.json").read_text(encoding="utf-8") == "{}"
 
     def test_display_name_round_trip_keeps_stable_identity(self, agent_client):
         response = agent_client.post("/api/agents", json={"name": "code-reviewer", "display_name": "  代码审查助手  "})

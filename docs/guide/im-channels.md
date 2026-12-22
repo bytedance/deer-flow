@@ -73,6 +73,13 @@ configured value yielding no valid ID denies every guild and logs an error.
 of IDs exempt from `mention_only`, within allowed guilds. An empty value gives
 no exemptions, so `mention_only` applies everywhere when enabled.
 
+With `mention_only`, each mention in a channel starts a new Discord thread when
+the channel allows threads, and messages inside a thread the bot started need no
+mention. That includes the
+bot's earlier threads in the channel, which keep their own conversation after a
+newer mention opens another thread and after a Gateway restart. A thread a
+person started still needs a mention.
+
 Discord inbound attachments have a 25 MiB download limit. Oversized-file notices
 show the enforced limit so senders can resize or compress the attachment.
 
@@ -185,6 +192,7 @@ Notes:
 - In Telegram private chats, text, attachment and streaming replies (including "Working on it...") can still be delivered if their referenced user or bot message was deleted, such as after clearing chat history during a run. Group reply-target requirements remain unchanged to preserve forum routing.
 - In Telegram groups, replying to a delivered bot response or attachment continues its DeerFlow conversation. Reply mappings survive restarts and stay scoped to the user's connection when one is bound. New, unrelated group messages still start separate conversations; private-chat routing is unchanged.
 - New Telegram final-reply sends use the bot API's rate-limit wait up to 60 seconds per retry. Missing, invalid, or shorter hints use the usual backoff. The "Working on it..." acknowledgment is best effort.
+- Telegram attachment uploads retry once when the Bot API answers a confirmed `RetryAfter` of up to 60 seconds; a longer hint gives up. Missing hints, transport errors, and cancellation do not retry, since a failed response may follow an upload Telegram already accepted.
 - When the Slack SDK reports HTTP 429 for a final text reply or an attachment, DeerFlow makes up to three attempts, honoring `Retry-After` up to 15 seconds per retry. A longer hint stops delivery of that text or file. Missing, invalid, or shorter hints use the usual backoff of one second, then two seconds. DeerFlow retries an attachment only on a confirmed 429 because Slack may already have shared the file when a connection fails. Connection replies and the “Working on it” acknowledgment still try once.
 - Feishu/Lark now queues rapid follow-up messages per mapped DeerFlow `thread_id` instead of immediately surfacing the generic busy reply, and topic replies keep a per-message card with a compact source-message preview across queued/running/final patches.
 - Streaming IM channels treat backend `error` events like transport failures and follow the same reply and retry path. The channel logs the error type and message for diagnosis.
