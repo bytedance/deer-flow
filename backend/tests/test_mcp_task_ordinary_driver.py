@@ -87,7 +87,8 @@ async def test_submit_uses_structured_content_and_keeps_remote_id_out_of_driver_
 
 
 @pytest.mark.asyncio
-async def test_submit_with_live_runtime_keeps_legacy_caller_signature() -> None:
+@pytest.mark.parametrize("forward", [False, True], ids=["direct", "forwarded"])
+async def test_submit_with_live_runtime_keeps_legacy_caller_signature(forward) -> None:
     calls = []
 
     class LegacyCaller:
@@ -95,7 +96,11 @@ async def test_submit_with_live_runtime_keeps_legacy_caller_signature() -> None:
             calls.append((user_id, thread_id, tool_name, arguments, request_scoped_headers))
             return _result({"task_id": "remote-1", "status": "running"})
 
-    driver = OrdinaryMcpTaskDriver(LegacyCaller())
+    class Forwarder:
+        async def call_tool(self, **kwargs):
+            return await LegacyCaller().call_tool(**kwargs)
+
+    driver = OrdinaryMcpTaskDriver(Forwarder() if forward else LegacyCaller())
     submission = await driver.submit(replace(_request(), submit_runtime=object()))
 
     assert submission.remote_task_id == "remote-1"
@@ -103,12 +108,27 @@ async def test_submit_with_live_runtime_keeps_legacy_caller_signature() -> None:
 
 
 @pytest.mark.asyncio
-async def test_submit_forwards_runtime_to_keyword_caller_without_persisting_it() -> None:
-    caller = FakeCaller(_result({"task_id": "remote-1", "status": "running"}))
+@pytest.mark.parametrize("wrapped", [False, True], ids=["direct", "decorated"])
+async def test_submit_forwards_runtime_to_keyword_caller_without_persisting_it(wrapped) -> None:
+    from functools import wraps
+
+    class RuntimeCaller(FakeCaller):
+        async def call_tool(self, *, submit_runtime=None, **kwargs):
+            return await super().call_tool(submit_runtime=submit_runtime, **kwargs)
+
+    caller = RuntimeCaller(_result({"task_id": "remote-1", "status": "running"}))
+    if wrapped:
+        original = caller.call_tool
+
+        @wraps(original)
+        async def forward(**kwargs):
+            return await original(**kwargs)
+
+        caller.call_tool = forward
     request = replace(_request(), submit_runtime=object())
     submission = await OrdinaryMcpTaskDriver(caller).submit(request)
 
-    assert caller.calls[0]["submit_runtime"] is request.submit_runtime
+    assert len(caller.calls) == 1 and caller.calls[0]["submit_runtime"] is request.submit_runtime
     assert submission.driver_data == _request().driver_data
 
 

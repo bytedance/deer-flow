@@ -86,9 +86,11 @@ anonymous for file checks. They skip personal tools and user-mapped stdio
 servers. A graph that calls `run_once` keeps its own identity. Its Agent Server
 identity and request authentication stay outside the claimed items and
 follow-ups, even when the polling graph and the batch have the same owner.
-Follow-up callbacks also start without the poller's current user or embedded
-storage binding. Use the batch's explicit owner for repository access. This
-does not change how batch items select their personal tool catalog.
+Child tools use the batch's storage bucket even when the polling host
+has a different user or embedded workspace. Named items retain the
+worker's existing personal tool catalog selection. Follow-up callbacks
+start without the poller's current user or embedded storage binding.
+Use the batch's explicit owner for repository access.
 
 Automatic follow-up and workers configured with `resolve_principal` require
 a named caller. Such workers cannot run an anonymous item as `default`.

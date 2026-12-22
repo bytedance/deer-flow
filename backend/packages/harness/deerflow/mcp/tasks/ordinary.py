@@ -206,14 +206,13 @@ class OrdinaryMcpTaskDriver:
 
     def __init__(self, caller: McpTaskToolCaller) -> None:
         self._caller = caller
-        # Older callers implement the original keyword-only protocol. Decide
-        # before dispatch because retrying a TypeError can submit a job twice.
+        # Only a declared keyword opts in. A **kwargs wrapper can forward
+        # directly to a legacy caller. Never retry a possibly submitted job.
         try:
-            inspect.signature(caller.call_tool).bind_partial(submit_runtime=None)
+            runtime = inspect.signature(caller.call_tool).parameters.get("submit_runtime")
         except (TypeError, ValueError):
-            self._accepts_runtime = False
-        else:
-            self._accepts_runtime = True
+            runtime = None
+        self._accepts_runtime = runtime is not None and runtime.kind in (inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_ONLY)
 
     async def submit(self, request: TaskSubmitRequest) -> TaskSubmission:
         tool_name = _tool_name(request.driver_data, "submit_tool")

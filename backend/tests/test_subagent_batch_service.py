@@ -385,7 +385,7 @@ async def test_batch_keeps_legacy_personal_discovery_separate_from_stdio(owner_c
     from langchain_core.runnables import RunnableLambda
 
     from deerflow.config.app_config import AppConfig, reset_app_config, set_app_config
-    from deerflow.runtime.user_context import bind_authenticated_user, get_authenticated_user_id, reset_current_user, resolve_runtime_owner, set_current_user
+    from deerflow.runtime.user_context import bind_authenticated_user, bind_embedded_user, get_authenticated_user_id, get_current_user, get_effective_user_id, reset_current_user, resolve_runtime_owner, set_current_user
     from deerflow.tools.builtins.batch_task_tool import bind_batch_tools
 
     storage = owner or "default"
@@ -405,7 +405,7 @@ async def test_batch_keeps_legacy_personal_discovery_separate_from_stdio(owner_c
             from langgraph.runtime import get_runtime
 
             runtime = get_runtime()
-            callers.append((runtime.context["user_id"], resolve_runtime_owner(runtime), get_authenticated_user_id()))
+            callers.append((runtime.context["user_id"], resolve_runtime_owner(runtime), get_authenticated_user_id(), get_effective_user_id(), get_current_user() is None))
             catalogs.append({tool.name for tool in tools})
             return self
 
@@ -435,15 +435,16 @@ async def test_batch_keeps_legacy_personal_discovery_separate_from_stdio(owner_c
             context={"user_id": owner, "thread_id": "thread-1", "run_id": "run-1", THREAD_INCARNATION_CONTEXT_KEY: "batch-thread"},
         )
         batch_id = result["messages"][-1].additional_kwargs["subagent_batch_id"]
-        with bind_authenticated_user(ambient or storage):
+        with bind_embedded_user(get_current_user(), ambient or "worker", None), bind_authenticated_user(ambient or storage):
             if poll_config:
                 await RunnableLambda(poll).ainvoke(None, config={"configurable": poll_config})
             else:
                 await poll(None)
             assert get_authenticated_user_id() == (ambient or storage)
+            assert get_effective_user_id() == (ambient or "worker")
         saved = await batch_repository.get_batch(batch_id, user_id=storage)
         assert saved["counts"]["succeeded"] == 1, saved
-        assert set(callers) == {(owner, owner, None)}
+        assert set(callers) == {(owner, owner, None, storage, True)}
         if owner is None:
             assert all("mapped_search" not in names and not any(name.startswith("personal_") for name in names) for names in catalogs)
             assert "sse" not in discovery_session.opened

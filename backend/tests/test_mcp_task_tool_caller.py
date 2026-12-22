@@ -551,7 +551,7 @@ async def test_http_task_call_authenticates_session_initialization() -> None:
 @pytest.mark.asyncio
 @pytest.mark.no_auto_user
 @pytest.mark.parametrize("transport", ["http", "sse"])
-@pytest.mark.parametrize("operation", ["get_status", "cancel"])
+@pytest.mark.parametrize("operation", ["get_status", "cancel", "direct_status"])
 @pytest.mark.parametrize("mode", ["mapped", "static", "anonymous"])
 async def test_remote_task_uses_persisted_user_for_user_scoped_auth(transport: str, operation: str, mode: str) -> None:
     from deerflow.mcp.tasks import OrdinaryMcpTaskDriver, TaskReference, TaskStatus
@@ -560,7 +560,7 @@ async def test_remote_task_uses_persisted_user_for_user_scoped_auth(transport: s
     if mode == "mapped":
         config.mcp_servers["reports"].user_auth = McpUserScopedAuthConfig(users={"user-1": "Bearer user-token"})
     owner = None if mode == "anonymous" else "user-1"
-    remote_status = "running" if operation == "get_status" else "cancelled"
+    remote_status = "cancelled" if operation == "cancel" else "running"
     result = SimpleNamespace(structuredContent={"task_id": "remote-1", "status": remote_status}, isError=False)
     session = SimpleNamespace(initialize=AsyncMock(), call_tool=AsyncMock(return_value=result))
     create_session = MagicMock(return_value=_SessionContext(session))
@@ -592,7 +592,10 @@ async def test_remote_task_uses_persisted_user_for_user_scoped_auth(transport: s
     async def poll(state):
         runtime = get_runtime()
         assert runtime.context["user_id"] == "poller"
-        snapshot = await getattr(driver, operation)(reference)
+        if operation == "direct_status":
+            snapshot = await caller.call_tool(server_name="reports", tool_name="status_report", arguments={"task_id": "remote-1"}, user_id=owner, thread_id="thread-1")
+        else:
+            snapshot = await getattr(driver, operation)(reference)
         assert get_runtime() is runtime
         assert get_authenticated_user_id() == "poller"
         assert get_effective_user_id() == "poller"
@@ -609,7 +612,10 @@ async def test_remote_task_uses_persisted_user_for_user_scoped_auth(transport: s
     assert observed == [(None, owner, None, owner or "default")]
 
     assert get_current_user() is previous_user
-    assert snapshot.status == (TaskStatus.WORKING if operation == "get_status" else TaskStatus.CANCELLED)
+    if operation == "direct_status":
+        assert snapshot is result
+    else:
+        assert snapshot.status == (TaskStatus.WORKING if operation == "get_status" else TaskStatus.CANCELLED)
     create_session.assert_called_once_with(
         {
             "transport": transport,
@@ -621,7 +627,9 @@ async def test_remote_task_uses_persisted_user_for_user_scoped_auth(transport: s
         }
     )
     session.initialize.assert_awaited_once_with()
-    session.call_tool.assert_awaited_once_with("status_report" if operation == "get_status" else "cancel_report", {"task_id": "remote-1"})
+    session.call_tool.assert_awaited_once_with("cancel_report" if operation == "cancel" else "status_report", {"task_id": "remote-1"})
+    if operation == "direct_status":
+        return
 
     # A standalone worker may inherit a user even without a runnable.
     observed.clear()

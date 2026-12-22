@@ -991,6 +991,13 @@ class SubagentBatchService:
         return resolve_on_owner_loop
 
     async def _execute_leased_item(self, item: dict[str, Any], lease: BatchItemLease) -> None:
+        # Capture the legacy catalog selector before detaching the poller.
+        # The stored bucket is only for filesystem helpers, never proof.
+        personal_owner = resolve_runtime_user_id(None)
+        with bind_embedded_user(None, item["batch"]["user_id"], None):
+            await self._run_leased_item(item, lease, personal_owner)
+
+    async def _run_leased_item(self, item: dict[str, Any], lease: BatchItemLease, personal_owner: str) -> None:
         item_id = item["id"]
         execution_id: str | None = None
         view_pin: ThreadSkillViewPin | None = None
@@ -1034,7 +1041,7 @@ class SubagentBatchService:
                 extensions=self._extensions,
                 mcp_user_id=owner,
                 # Only named batches retain the worker's legacy personal catalog.
-                personal_mcp_user_id=resolve_runtime_user_id(None) if owner is not None else None,
+                personal_mcp_user_id=personal_owner if owner is not None else None,
             )
             # The last awaited assembly step, so the lease check below covers
             # it: pin the lead's sandbox skill view for this item, if the

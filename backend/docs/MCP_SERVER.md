@@ -1075,6 +1075,12 @@ the stored owner for implicit user and storage lookups, including for static
 connections. Anonymous tasks use the default storage bucket without a named
 user. Inline submission still has access to the submitting run.
 
+Custom callers for the ordinary task driver can declare an optional
+`submit_runtime` keyword parameter to receive the live runtime on submission.
+A wrapper that accepts only `**kwargs` may forward to an older caller, so
+the driver requires the explicit parameter or a signature preserved with
+`functools.wraps`. The driver never retries a submission on a signature error.
+
 Supply the credential on each run request through `config.context.secrets`:
 
 ```json

@@ -1549,6 +1549,46 @@ class TestClientMcpSelection:
         turn(save("https://one.example"))
 
     @pytest.mark.no_auto_user
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("owner", [None, "host", "other"])
+    async def test_standalone_task_scopes_child_context(self, offline_client, real_subagents, monkeypatch, owner):
+        from importlib import import_module
+
+        from _agent_e2e_helpers import FakeToolCallingModel
+        from langgraph.runtime import get_runtime
+        from support.mcp_cache import tool_graph
+
+        from deerflow.runtime.user_context import bind_embedded_user, get_authenticated_user_id, get_current_user, get_effective_user_id, resolve_runtime_owner
+
+        _, path = offline_client
+        path.write_text("{}", encoding="utf-8")
+        task = import_module("deerflow.tools.builtins.task_tool")
+        observations = []
+
+        class ChildModel(FakeToolCallingModel):
+            def bind_tools(self, tools, **kwargs):
+                observations.append((resolve_runtime_owner(get_runtime()), get_effective_user_id(), get_authenticated_user_id(), get_current_user()))
+                return self
+
+        monkeypatch.setattr(real_subagents, "create_chat_model", lambda **kwargs: ChildModel(responses=[AIMessage(content="done")]))
+        monkeypatch.setattr(task, "_SUBAGENT_POLL_INTERVAL_SECONDS", 0.01)
+        graph = tool_graph([task.task_tool])
+        args = {"subagent_type": "general-purpose", "prompt": "lookup"}
+        message = AIMessage(content="", tool_calls=[{"name": "task", "args": args, "id": "task-1", "type": "tool_call"}])
+        host = SimpleNamespace(id="host")
+        with bind_embedded_user(host, "host", "host"):
+            result = await graph.ainvoke(
+                {"messages": [message]},
+                config={"metadata": {"model_name": "offline", "available_skills": []}},
+                context={"user_id": owner, "thread_id": "thread-1", "run_id": "run-1"},
+            )
+            assert get_current_user() is host
+            assert get_effective_user_id() == get_authenticated_user_id() == "host"
+        assert result["messages"][-1].additional_kwargs["subagent_status"] == "completed"
+        expected = (owner, owner or "default", "host" if owner == "host" else None, host if owner == "host" else None)
+        assert observations and all(row == expected for row in observations), observations
+
+    @pytest.mark.no_auto_user
     @pytest.mark.parametrize("server_auth", [False, True])
     @pytest.mark.parametrize("owners", [(None, "default", None), ("default", None, "default"), ("alice", "bob", "alice")])
     def test_direct_task_keeps_execution_owner_across_turns(self, offline_client, real_subagents, agent_mcp_transport, discovery_session, monkeypatch, owners, server_auth):
