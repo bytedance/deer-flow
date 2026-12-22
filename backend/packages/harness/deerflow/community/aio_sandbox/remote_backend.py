@@ -236,7 +236,10 @@ def validate_aio_sandbox_config(sandbox_config: Any, effective_options: Mapping[
 
     _ = effective_options
     provisioner_url = sandbox_config.get("provisioner_url") if isinstance(sandbox_config, Mapping) else getattr(sandbox_config, "provisioner_url", None)
-    if not isinstance(provisioner_url, str) or not provisioner_url.strip():
+    # Match AioSandboxProvider._load_config() / _create_backend() and the
+    # documented SandboxConfig.provisioner_url contract: any non-empty string
+    # selects remote provisioner mode; only None or "" selects local mode.
+    if not isinstance(provisioner_url, str) or not provisioner_url:
         return
     raw_environment = sandbox_config.get("environment") if isinstance(sandbox_config, Mapping) else getattr(sandbox_config, "environment", None)
     if raw_environment is None:

@@ -282,8 +282,12 @@ def test_resolve_sandbox_factory_path_rejects_unknown_and_malformed_inputs(inval
             SandboxCapabilities(supports_isolated_bash=True, supports_prewarm=True, lark_cli_runtime_mode="local_mount"),
         ),
         (
-            SimpleNamespace(use="aio", provisioner_url="   "),
+            SimpleNamespace(use="aio", provisioner_url=""),
             SandboxCapabilities(supports_isolated_bash=True, supports_prewarm=True, lark_cli_runtime_mode="local_mount"),
+        ),
+        (
+            SimpleNamespace(use="aio", provisioner_url="   "),
+            SandboxCapabilities(supports_isolated_bash=True, supports_prewarm=True, lark_cli_runtime_mode="remote_probe"),
         ),
         (
             SimpleNamespace(use="aio", provisioner_url="http://provisioner:8002"),
@@ -1023,5 +1027,43 @@ def test_forged_local_factory_path_cannot_override_local_fail_closed(monkeypatch
             supports_prewarm=False,
             lark_cli_runtime_mode="none",
         )
+    finally:
+        sandbox_provider_module.reset_sandbox_provider()
+
+
+@pytest.mark.parametrize(
+    "registered_path",
+    [
+        "_deerflow_test_init_alias_pkg.__init__:CustomProvider",
+        "_deerflow_test_init_alias_pkg:CustomProvider",
+    ],
+)
+def test_registered_custom_provider_preserves_isolation_declaration_across_init_alias(monkeypatch, registered_path):
+    """Explicitly registered custom providers preserve supports_isolated_bash across .__init__ and canonical spellings."""
+    from deerflow.sandbox.security import is_host_bash_allowed
+
+    custom_cls = _make_stub_provider_cls("CustomProvider", "_deerflow_test_init_alias_impl", False)
+    canonical_use = "_deerflow_test_init_alias_pkg:CustomProvider"
+    init_alias_use = "_deerflow_test_init_alias_pkg.__init__:CustomProvider"
+    unrelated_use = "_deerflow_test_init_alias_pkg.other:CustomProvider"
+
+    sandbox_provider_module.reset_sandbox_provider()
+    monkeypatch.setattr(catalog, "_UNREGISTERED_PROVIDER_WARNED", set())
+    sandbox_provider_module.set_sandbox_provider(custom_cls(), factory_path=registered_path)
+    try:
+        assert sandbox_provider_module.get_initialized_sandbox_provider_with_factory()[1] == canonical_use
+        for spelling in (canonical_use, init_alias_use):
+            caps = resolve_sandbox_capabilities(SimpleNamespace(use=spelling))
+            assert caps == SandboxCapabilities(
+                supports_isolated_bash=False,
+                supports_prewarm=False,
+                lark_cli_runtime_mode="none",
+            )
+            assert is_host_bash_allowed(SimpleNamespace(sandbox=SimpleNamespace(use=spelling))) is False
+
+        # An unrelated alias must remain distinct and not borrow the registered provider's declaration.
+        unrelated_caps = resolve_sandbox_capabilities(SimpleNamespace(use=unrelated_use))
+        assert unrelated_caps.supports_isolated_bash is True
+        assert is_host_bash_allowed(SimpleNamespace(sandbox=SimpleNamespace(use=unrelated_use))) is True
     finally:
         sandbox_provider_module.reset_sandbox_provider()

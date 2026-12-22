@@ -14,7 +14,7 @@ from types import MappingProxyType, SimpleNamespace
 from uuid import UUID
 
 import pytest
-from pydantic import BaseModel, ConfigDict, Field, RootModel, SecretBytes, SecretStr, ValidationError, model_serializer
+from pydantic import BaseModel, ConfigDict, Field, RootModel, SecretBytes, SecretStr, ValidationError, field_serializer, model_serializer
 
 from deerflow.config.sandbox_config import SandboxConfig, SandboxNetworkConfig, SandboxOwnershipConfig
 from deerflow.sandbox import (
@@ -314,6 +314,17 @@ def test_conflict_matrix_multi_legacy_keys_and_no_premature_warnings(caplog, map
             resolve_and_validate_sandbox_config(SandboxConfig(use="acme", old_token="sk-1", options={"typo": "v"}), descriptor=descriptor)
     assert not caplog.records
 
+    # Destination normalization must be independent of legacy_option_mappings insertion order.
+    desc_extra_first = _make_mapped_descriptor(legacy_option_mappings={"old_port": "port", "port": "port"})
+    desc_declared_first = _make_mapped_descriptor(legacy_option_mappings={"port": "port", "old_port": "port"})
+    spec_opt_a = resolve_and_validate_sandbox_config(SandboxConfig(use="acme", options={"port": "8080"}), descriptor=desc_extra_first)
+    spec_opt_b = resolve_and_validate_sandbox_config(SandboxConfig(use="acme", options={"port": "8080"}), descriptor=desc_declared_first)
+    spec_old_port = resolve_and_validate_sandbox_config(SandboxConfig(use="acme", old_port="8080"), descriptor=desc_extra_first)
+    spec_decl_port = resolve_and_validate_sandbox_config(SandboxConfig(use="acme", port=8080), descriptor=desc_extra_first)
+    assert spec_opt_a.effective_options["port"] == 8080 and type(spec_opt_a.effective_options["port"]) is int
+    assert spec_opt_b.effective_options["port"] == 8080 and type(spec_opt_b.effective_options["port"]) is int
+    assert spec_opt_a.config_fingerprint == spec_opt_b.config_fingerprint == spec_old_port.config_fingerprint == spec_decl_port.config_fingerprint
+
 
 # ---------------------------------------------------------------------------
 # 3. Unknown-key policy & legacy extra key coverage / drift guards
@@ -464,7 +475,7 @@ def test_aio_validate_config_rejects_invalid_provisioner_environment(aio_use):
         assert exc_info.value.__context__ is None
 
 
-def test_aio_validate_config_edge_cases_and_valid_modes():
+def test_aio_validate_config_edge_cases_and_valid_modes(monkeypatch):
     long_secret = "S" * 1025
     with pytest.raises(SandboxConfigValidationError) as exc_long:
         resolve_and_validate_sandbox_config(SandboxConfig(use="aio", provisioner_url="http://provisioner:8002", environment={"BIG": long_secret}))
@@ -480,6 +491,9 @@ def test_aio_validate_config_edge_cases_and_valid_modes():
             resolve_and_validate_sandbox_config(SimpleNamespace(use="aio", provisioner_url="http://provisioner:8002", environment=bad_env))
     with pytest.raises(SandboxConfigValidationError, match="must use string keys"):
         resolve_and_validate_sandbox_config(SimpleNamespace(use="aio", provisioner_url="http://provisioner:8002", environment={1: "v"}))
+    from deerflow.community.aio_sandbox import aio_sandbox_provider as aio_mod
+    from deerflow.community.aio_sandbox import local_backend as local_mod
+    from deerflow.community.aio_sandbox import remote_backend as remote_mod
     from deerflow.community.aio_sandbox.remote_backend import validate_aio_sandbox_config
 
     with pytest.raises(SandboxConfigValidationError, match="sandbox.environment keys must be strings"):
@@ -487,12 +501,27 @@ def test_aio_validate_config_edge_cases_and_valid_modes():
     with pytest.raises(SandboxConfigValidationError, match="must be a string"):
         resolve_and_validate_sandbox_config(SimpleNamespace(use="aio", provisioner_url="http://provisioner:8002", environment={"PORT": 8080}))
 
-    # Valid local (no / blank provisioner_url) and remote (empty / 32 + owned keys) modes.
+    # Valid local (absent or empty provisioner_url) and remote (non-empty, including whitespace, matching AioSandboxProvider._create_backend).
     assert resolve_and_validate_sandbox_config(SandboxConfig(use="aio", environment={f"V_{i}": "v" for i in range(35)})).capabilities.lark_cli_runtime_mode == "local_mount"
-    assert resolve_and_validate_sandbox_config(SandboxConfig(use="aio", provisioner_url="   ", environment={"BAD-KEY": "v"})).capabilities.lark_cli_runtime_mode == "local_mount"
+    assert resolve_and_validate_sandbox_config(SandboxConfig(use="aio", provisioner_url="", environment={"BAD-KEY": "v"})).capabilities.lark_cli_runtime_mode == "local_mount"
+    with pytest.raises(SandboxConfigValidationError, match="sandbox.environment key"):
+        resolve_and_validate_sandbox_config(SandboxConfig(use="aio", provisioner_url="   ", environment={"BAD-KEY": "v"}))
+    assert resolve_and_validate_sandbox_config(SandboxConfig(use="aio", provisioner_url="   ", environment={})).capabilities.lark_cli_runtime_mode == "remote_probe"
     assert resolve_and_validate_sandbox_config(SandboxConfig(use="aio", provisioner_url="http://provisioner:8002", environment={})).capabilities.lark_cli_runtime_mode == "remote_probe"
     env_owned = {f"V_{i}": "v" for i in range(32)} | {"AIO_BASH_MAX_SESSIONS": "4", "DEERFLOW_LARK_BROKER_URL": "http://broker"}
     assert resolve_and_validate_sandbox_config(SandboxConfig(use="aio", provisioner_url="http://provisioner:8002", environment=env_owned)).capabilities.lark_cli_runtime_mode == "remote_probe"
+
+    # Verify AioSandboxProvider._create_backend() agrees on mode selection for "" (local) vs "   " (remote).
+    for url, expected_backend_cls in (("", local_mod.LocalContainerBackend), ("   ", remote_mod.RemoteSandboxBackend)):
+        app_cfg = SimpleNamespace(
+            sandbox=SandboxConfig(use="aio", provisioner_url=url),
+            stream_bridge=None,
+            subagent_runtime=SimpleNamespace(max_running=3),
+        )
+        monkeypatch.setattr(aio_mod, "get_app_config", lambda _c=app_cfg: _c)
+        provider = aio_mod.AioSandboxProvider.__new__(aio_mod.AioSandboxProvider)
+        provider._config = provider._load_config()
+        assert isinstance(provider._create_backend(), expected_backend_cls)
 
 
 @pytest.mark.parametrize(
@@ -593,6 +622,33 @@ def test_validate_config_hook_redacts_arbitrary_value_error_and_pydantic_validat
     assert "acme" in str(exc_pyd.value) and secret not in str(exc_pyd.value) and "input_value" not in str(exc_pyd.value)
     assert exc_pyd.value.__context__ is None
 
+    # 5. Async hooks and synchronous wrappers returning awaitables must be rejected without leaking unawaited-coroutine warnings.
+    import gc
+    import warnings
+
+    async def _async_hook(_cfg, opts):
+        raise ValueError(f"async boom {opts['token']}")
+
+    class _CustomAwaitable:
+        def __await__(self):
+            yield
+
+    for awaitable_hook in (
+        _async_hook,
+        lambda cfg, opts: _async_hook(cfg, opts),
+        lambda _cfg, _opts: _CustomAwaitable(),
+    ):
+        monkeypatch.setattr(resolvers, "resolve_variable", lambda _path, _h=awaitable_hook: _h)
+        desc_async = _make_mapped_descriptor(accepted_option_keys=frozenset({"token"}), validate_config="acme.mod:async_hook")
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always", RuntimeWarning)
+            with pytest.raises(SandboxConfigValidationError, match="returned an awaitable") as exc_async:
+                resolve_and_validate_sandbox_config(SandboxConfig(use="acme", options={"token": secret}), descriptor=desc_async)
+            gc.collect()
+        assert secret not in str(exc_async.value)
+        assert exc_async.value.__context__ is None
+        assert not [w for w in caught if "was never awaited" in str(w.message)]
+
 
 def test_validate_config_hook_and_capability_resolver_cannot_tear_spec_or_leak_errors(monkeypatch):
     from deerflow.reflection import resolvers
@@ -622,8 +678,62 @@ def test_validate_config_hook_and_capability_resolver_cannot_tear_spec_or_leak_e
     )
 
     baseline = resolve_and_validate_sandbox_config(SandboxConfig(use="acme", port=8080, extra_nested={"flag": "orig"}), descriptor=desc_base)
-    mutated = resolve_and_validate_sandbox_config(SandboxConfig(use="acme", port=8080, extra_nested={"flag": "orig"}), descriptor=desc_mut)
+    caller_extra = {"flag": "orig"}
+    caller_cfg = SandboxConfig(use="acme", port=8080, extra_nested=caller_extra)
+    mutated = resolve_and_validate_sandbox_config(caller_cfg, descriptor=desc_mut)
     assert mutated == baseline
+    # Caller's original config and nested containers must never be mutated by resolver or hook.
+    assert caller_cfg.port == 8080
+    assert caller_extra == {"flag": "orig"}
+
+    # Resolver mutation must NOT leak into the validator's view: a validator rejecting port 9000 still sees 9000.
+    validator_seen: dict[str, object] = {}
+
+    def _resolver_replaces_port(cfg):
+        cfg.port = 8080
+        cfg.extra_nested["flag"] = "mutated-by-resolver"
+        cfg.options["mode"] = "mutated"
+        return SandboxCapabilities(True, False, "none")
+
+    def _validator_rejects_9000(cfg, _opts):
+        validator_seen["port"] = cfg.port
+        validator_seen["flag"] = cfg.extra_nested["flag"]
+        validator_seen["mode"] = cfg.options["mode"]
+        if cfg.port == 9000:
+            raise ValueError("port 9000 rejected")
+
+    monkeypatch.setattr(resolvers, "resolve_variable", lambda _path: _validator_rejects_9000)
+    desc_isolated = SandboxProviderDescriptor(
+        id="acme",
+        display_name="Acme",
+        factory="acme.sandbox:AcmeSandboxProvider",
+        resolve_capabilities=_resolver_replaces_port,
+        validate_config="acme.mod:reject_9000",
+        accepted_legacy_extra_keys=frozenset({"extra_nested"}),
+        accepted_option_keys=frozenset({"mode"}),
+    )
+    orig_nested = {"flag": "orig"}
+    orig_opts = {"mode": "strict"}
+    orig_cfg = SandboxConfig(use="acme", port=9000, extra_nested=orig_nested, options=orig_opts)
+    with pytest.raises(SandboxConfigValidationError, match="acme"):
+        resolve_and_validate_sandbox_config(orig_cfg, descriptor=desc_isolated)
+    assert validator_seen == {"port": 9000, "flag": "orig", "mode": "strict"}
+    assert orig_cfg.port == 9000 and orig_nested == {"flag": "orig"} and orig_opts == {"mode": "strict"}
+
+    # Resolver observes post-translation normalized options so legacy-vs-options spellings resolve identical capabilities.
+    desc_prewarm = SandboxProviderDescriptor(
+        id="acme",
+        display_name="Acme",
+        factory="acme.sandbox:AcmeSandboxProvider",
+        resolve_capabilities=lambda cfg: SandboxCapabilities(True, bool(cfg.options.get("prewarm")), "none"),
+        legacy_option_mappings={"legacy_prewarm": "prewarm"},
+        accepted_option_keys=frozenset({"prewarm"}),
+    )
+    spec_legacy_prewarm = resolve_and_validate_sandbox_config(SandboxConfig(use="acme", legacy_prewarm=True), descriptor=desc_prewarm)
+    spec_options_prewarm = resolve_and_validate_sandbox_config(SandboxConfig(use="acme", options={"prewarm": True}), descriptor=desc_prewarm)
+    assert spec_legacy_prewarm.capabilities.supports_prewarm is True
+    assert spec_options_prewarm.capabilities.supports_prewarm is True
+    assert spec_legacy_prewarm == spec_options_prewarm
 
     # Capability resolver raising Exception / SystemExit never leaks secrets; KeyboardInterrupt propagates.
     for exc_factory in (
@@ -802,6 +912,69 @@ def test_secret_str_never_collides_preserves_secret_and_never_leaks_in_repr():
         resolve_and_validate_sandbox_config(SandboxConfig(use="acme.mod:P", options={"m": _OuterWithExcludedNested(items=[_ExcludedFieldModel(hidden="secret-2")])}))
     with pytest.raises(SandboxConfigValidationError, match="sandbox.options.m.items\\[0\\]"):
         resolve_and_validate_sandbox_config(SandboxConfig(use="acme.mod:P", options={"m": _OuterWithExcludeIfNested(items=[_ExcludeIfFieldModel(hidden="secret-3")])}))
+
+    # Polymorphic nested BaseModel subclass fields (including SecretStr) must be preserved, not dropped by base-type serialization.
+    class _BaseService(BaseModel):
+        host: str
+
+    class _SubService(_BaseService):
+        project: str
+        api_key: SecretStr
+
+    class _PolymorphicOpts(BaseModel):
+        service: _BaseService
+
+    spec_poly_a = resolve_and_validate_sandbox_config(SandboxConfig(use="acme.mod:P", options={"cfg": _PolymorphicOpts(service=_SubService(host="svc.internal", project="proj-a", api_key=SecretStr("sk-poly-a")))}))
+    spec_poly_b = resolve_and_validate_sandbox_config(SandboxConfig(use="acme.mod:P", options={"cfg": _PolymorphicOpts(service=_SubService(host="svc.internal", project="proj-b", api_key=SecretStr("sk-poly-a")))}))
+    spec_poly_c = resolve_and_validate_sandbox_config(SandboxConfig(use="acme.mod:P", options={"cfg": _PolymorphicOpts(service=_SubService(host="svc.internal", project="proj-a", api_key=SecretStr("sk-poly-c")))}))
+    assert spec_poly_a.effective_options["cfg"]["service"]["project"] == "proj-a"
+    assert spec_poly_a.effective_options["cfg"]["service"]["api_key"].get_secret_value() == "sk-poly-a"
+    assert "sk-poly-a" not in repr(spec_poly_a) and "sk-poly-a" not in str(spec_poly_a)
+    assert len({spec_poly_a.config_fingerprint, spec_poly_b.config_fingerprint, spec_poly_c.config_fingerprint}) == 3
+
+    # A nested model whose custom @model_serializer omits a declared field in both modes must still fail closed.
+    class _LossyInner(BaseModel):
+        keep: str = "ok"
+        dropped: str = "secret"
+
+        @model_serializer(mode="plain")
+        def _ser(self):
+            return {"keep": self.keep}
+
+    class _LossyOuter(BaseModel):
+        inner: _LossyInner
+
+    with pytest.raises(SandboxConfigValidationError, match="sandbox.options.m.inner"):
+        resolve_and_validate_sandbox_config(SandboxConfig(use="acme.mod:P", options={"m": _LossyOuter(inner=_LossyInner(dropped="v1"))}))
+
+    # A @field_serializer that drops keys from a mapping, elements from a list, or items from a set must fail closed.
+    class _FilteringCredsModel(BaseModel):
+        creds: dict[str, str]
+
+        @field_serializer("creds")
+        def _drop_api_key(self, value: dict[str, str]) -> dict[str, str]:
+            return {k: v for k, v in value.items() if k != "api_key"}
+
+    class _TruncatingSeqModel(BaseModel):
+        items: list[str]
+
+        @field_serializer("items")
+        def _drop_tail(self, value: list[str]) -> list[str]:
+            return value[:1]
+
+    class _TruncatingSetModel(BaseModel):
+        tags: set[str]
+
+        @field_serializer("tags")
+        def _drop_secret_tag(self, value: set[str]) -> set[str]:
+            return {t for t in value if t != "drop-me"}
+
+    with pytest.raises(SandboxConfigValidationError, match="sandbox.options.m.creds"):
+        resolve_and_validate_sandbox_config(SandboxConfig(use="acme.mod:P", options={"m": _FilteringCredsModel(creds={"user": "alice", "api_key": "sk-secret"})}))
+    with pytest.raises(SandboxConfigValidationError, match="sandbox.options.m.items"):
+        resolve_and_validate_sandbox_config(SandboxConfig(use="acme.mod:P", options={"m": _TruncatingSeqModel(items=["a", "b"])}))
+    with pytest.raises(SandboxConfigValidationError, match="sandbox.options.m.tags"):
+        resolve_and_validate_sandbox_config(SandboxConfig(use="acme.mod:P", options={"m": _TruncatingSetModel(tags={"keep", "drop-me"})}))
 
     # RootModel dumps directly to its root value (including dict[str, SecretStr]) without false omission errors.
     class _IntMapRoot(RootModel[dict[str, int]]):

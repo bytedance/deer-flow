@@ -133,7 +133,10 @@ def _resolve_local_capabilities(_sandbox_config: Any) -> SandboxCapabilities:
 
 def _resolve_aio_capabilities(sandbox_config: Any) -> SandboxCapabilities:
     provisioner_url = _read_config_field(sandbox_config, "provisioner_url")
-    if isinstance(provisioner_url, str) and provisioner_url.strip():
+    # Match AioSandboxProvider._load_config() / _create_backend() and the
+    # documented SandboxConfig.provisioner_url contract: any non-empty string
+    # selects remote provisioner mode; empty string or None selects local mode.
+    if isinstance(provisioner_url, str) and provisioner_url:
         return _AIO_REMOTE_PROBE_CAPABILITIES
     return _AIO_LOCAL_MOUNT_CAPABILITIES
 
@@ -412,7 +415,10 @@ def _read_loaded_isolation_declaration(module_path: str, attr_name: str) -> bool
 
     provider, initialized_factory_path = get_initialized_sandbox_provider_with_factory()
     target_factory_path = f"{module_path}:{attr_name}"
-    if provider is not None and initialized_factory_path == target_factory_path:
+    canonical_initialized_path = initialized_factory_path
+    if isinstance(initialized_factory_path, str) and initialized_factory_path.strip():
+        canonical_initialized_path = _strip_init_module_suffix(initialized_factory_path.strip())
+    if provider is not None and canonical_initialized_path == target_factory_path:
         declared = inspect.getattr_static(provider, "supports_isolated_bash", None)
         if isinstance(declared, bool):
             return declared

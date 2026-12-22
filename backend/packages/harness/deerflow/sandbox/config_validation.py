@@ -10,6 +10,7 @@ invoked.
 from __future__ import annotations
 
 import hashlib
+import inspect
 import json
 import logging
 import math
@@ -112,7 +113,7 @@ def _contains_secret_wrapper(value: Any, *, field_path: str, _seen: set[int] | N
         dumped: Any = None
         ok = False
         try:
-            dumped = value.model_dump(mode="python")
+            dumped = value.model_dump(mode="python", serialize_as_any=True)
             ok = True
         except Exception:
             ok = False
@@ -206,13 +207,64 @@ def _audit_basemodel_tree(value: Any, *, field_path: str, _seen: set[int] | None
                 _audit_basemodel_tree(item, field_path=f"{field_path}[{idx}]", _seen=seen, _depth=_depth + 1)
 
 
+def _verify_model_fields_preserved(
+    orig: Any,
+    dumped: Any,
+    *,
+    field_path: str,
+    _seen: set[int] | None = None,
+    _depth: int = 0,
+) -> None:
+    """Reject any root or nested BaseModel whose dump silently omits runtime fields."""
+    if _depth > _MAX_NESTING_DEPTH:
+        raise SandboxConfigValidationError(f"Sandbox configuration value at '{field_path}' exceeds maximum nesting depth ({_MAX_NESTING_DEPTH}).")
+    seen = set() if _seen is None else _seen
+    if isinstance(orig, RootModel):
+        with _track_cycle(orig, field_path=field_path, seen=seen, depth=_depth):
+            _verify_model_fields_preserved(orig.root, dumped, field_path=field_path, _seen=seen, _depth=_depth + 1)
+        return
+    if isinstance(orig, BaseModel):
+        with _track_cycle(orig, field_path=field_path, seen=seen, depth=_depth):
+            if not isinstance(dumped, Mapping):
+                raise SandboxConfigValidationError(f"Sandbox configuration model at '{field_path}' omits declared fields from serialization.")
+            expected_fields = set(type(orig).model_fields) | set((orig.model_extra or {}).keys())
+            if not expected_fields.issubset(dumped.keys()):
+                raise SandboxConfigValidationError(f"Sandbox configuration model at '{field_path}' omits declared fields from serialization.")
+            for name in type(orig).model_fields:
+                _verify_model_fields_preserved(getattr(orig, name), dumped[name], field_path=f"{field_path}.{name}", _seen=seen, _depth=_depth + 1)
+            for key, extra_val in (orig.model_extra or {}).items():
+                extra_path = f"{field_path}.{key}" if isinstance(key, str) and _is_valid_utf8(key) else field_path
+                _verify_model_fields_preserved(extra_val, dumped[key], field_path=extra_path, _seen=seen, _depth=_depth + 1)
+        return
+    if isinstance(orig, Mapping):
+        if not isinstance(dumped, Mapping) or not set(orig.keys()).issubset(dumped.keys()):
+            raise SandboxConfigValidationError(f"Sandbox configuration mapping at '{field_path}' omits entries from serialization.")
+        with _track_cycle(orig, field_path=field_path, seen=seen, depth=_depth):
+            for key, item in orig.items():
+                item_path = f"{field_path}.{key}" if isinstance(key, str) and _is_valid_utf8(key) else field_path
+                _verify_model_fields_preserved(item, dumped[key], field_path=item_path, _seen=seen, _depth=_depth + 1)
+        return
+    if isinstance(orig, (list, tuple)):
+        if not isinstance(dumped, (list, tuple)) or len(orig) != len(dumped):
+            raise SandboxConfigValidationError(f"Sandbox configuration sequence at '{field_path}' omits entries from serialization.")
+        with _track_cycle(orig, field_path=field_path, seen=seen, depth=_depth):
+            for idx, (orig_item, dumped_item) in enumerate(zip(orig, dumped, strict=True)):
+                _verify_model_fields_preserved(orig_item, dumped_item, field_path=f"{field_path}[{idx}]", _seen=seen, _depth=_depth + 1)
+        return
+    if isinstance(orig, (set, frozenset)):
+        if not isinstance(dumped, (set, frozenset, list, tuple)) or len(orig) != len(dumped):
+            raise SandboxConfigValidationError(f"Sandbox configuration set at '{field_path}' omits entries from serialization.")
+
+
 def _dump_basemodel_preserving_secrets(model: BaseModel, *, field_path: str, depth: int = 0) -> Any:
     """Dump *model* to JSON-safe primitives while preserving unmasked ``SecretStr`` and deterministic sets.
 
-    Fails closed when any declared field is omitted from serialization (for
-    example ``Field(exclude=True)`` on *model* or any nested model), preventing
-    hidden fields from silently colliding on ``config_fingerprint``. ``RootModel``
-    dumps directly to its root value and audits nested models recursively.
+    Uses ``serialize_as_any=True`` so polymorphic nested model subclasses retain
+    their runtime fields, and fails closed when any declared or extra runtime
+    field is omitted from serialization (for example ``Field(exclude=True)`` or
+    a lossy serializer on *model* or any nested model), preventing hidden fields
+    from silently colliding on ``config_fingerprint``. ``RootModel`` dumps
+    directly to its root value and audits nested models recursively.
     Custom constant-output serializers are outside the config-model contract.
     """
     _audit_basemodel_tree(model, field_path=field_path, _depth=depth)
@@ -220,17 +272,14 @@ def _dump_basemodel_preserving_secrets(model: BaseModel, *, field_path: str, dep
     json_dumped: Any = None
     ok = False
     try:
-        py_dumped = model.model_dump(mode="python")
-        json_dumped = model.model_dump(mode="json")
+        py_dumped = model.model_dump(mode="python", serialize_as_any=True)
+        json_dumped = model.model_dump(mode="json", serialize_as_any=True)
         ok = True
     except (PydanticSerializationError, TypeError, ValueError, RecursionError):
         ok = False
     if not ok:
         raise SandboxConfigValidationError(f"Sandbox configuration value at '{field_path}' is not JSON-serializable.")
-    if not isinstance(model, RootModel):
-        declared_fields = set(type(model).model_fields)
-        if isinstance(py_dumped, Mapping) and not declared_fields.issubset(py_dumped.keys()):
-            raise SandboxConfigValidationError(f"Sandbox configuration model at '{field_path}' omits declared fields from serialization.")
+    _verify_model_fields_preserved(model, py_dumped, field_path=field_path, _depth=depth)
     return _merge_secrets_into_json_dump(py_dumped, json_dumped, field_path=field_path, depth=depth)
 
 
@@ -456,15 +505,15 @@ def _extract_config_inputs(
     normalized_use: str,
     all_declared_fields: set[str],
     comparable_declared_fields: set[str],
-) -> tuple[set[str], dict[str, Any], dict[str, Any], dict[str, Any], dict[str, Any], Any]:
-    """Extract explicit declared fields, effective declared fields, extras, options, and hook view."""
+) -> tuple[set[str], dict[str, Any], dict[str, Any], dict[str, Any], dict[str, Any]]:
+    """Extract explicit declared fields, effective declared fields, extras, and options."""
     if type(sandbox_config) is sandbox_config_cls:
         explicit_declared = set(sandbox_config.model_fields_set) & comparable_declared_fields
         explicit_declared_values = {name: getattr(sandbox_config, name) for name in explicit_declared}
         raw_extras = dict(sandbox_config.model_extra or {})
         _require_valid_top_level_keys(raw_extras)
         raw_options = _validate_raw_options(getattr(sandbox_config, "options", None))
-        return explicit_declared, explicit_declared_values, explicit_declared_values, raw_extras, raw_options, sandbox_config
+        return explicit_declared, explicit_declared_values, explicit_declared_values, raw_extras, raw_options
 
     if isinstance(sandbox_config, BaseModel):
         baseline_defaults = sandbox_config_cls(use=normalized_use)
@@ -505,7 +554,7 @@ def _extract_config_inputs(
                 raw_extras[key] = val
 
         _require_valid_top_level_keys(raw_extras)
-        return explicit_declared, explicit_declared_values, effective_declared_values, raw_extras, raw_options, sandbox_config
+        return explicit_declared, explicit_declared_values, effective_declared_values, raw_extras, raw_options
 
     is_mapping = isinstance(sandbox_config, Mapping)
     raw_data = dict(sandbox_config) if is_mapping else dict(vars(sandbox_config))
@@ -514,8 +563,7 @@ def _extract_config_inputs(
     explicit_declared = set(raw_data.keys()) & comparable_declared_fields
     explicit_declared_values = {name: raw_data[name] for name in explicit_declared}
     raw_extras = {k: v for k, v in raw_data.items() if k not in all_declared_fields}
-    hook_view = sandbox_config if (is_mapping or isinstance(sandbox_config, SimpleNamespace)) else SimpleNamespace(**raw_data)
-    return explicit_declared, explicit_declared_values, explicit_declared_values, raw_extras, raw_options, hook_view
+    return explicit_declared, explicit_declared_values, explicit_declared_values, raw_extras, raw_options
 
 
 def _normalize_declared_field_value(
@@ -602,6 +650,33 @@ def _dump_common_fields(
     return result
 
 
+def _thaw_frozen_value(value: Any) -> Any:
+    """Create a fresh independent mutable copy of a deep-frozen snapshot value."""
+    if isinstance(value, Mapping):
+        return {k: _thaw_frozen_value(v) for k, v in value.items()}
+    if isinstance(value, (tuple, frozenset)):
+        return [_thaw_frozen_value(item) for item in value]
+    return value
+
+
+def _make_callback_config_view(
+    *,
+    as_mapping: bool,
+    factory_path: str,
+    frozen_common: Mapping[str, Any],
+    frozen_unconsumed_extras: Mapping[str, Any],
+    frozen_effective_options: Mapping[str, Any],
+) -> Any:
+    """Derive an isolated mutable view of the normalized configuration for one callback."""
+    data: dict[str, Any] = {
+        "use": factory_path,
+        **_thaw_frozen_value(frozen_common),
+        **_thaw_frozen_value(frozen_unconsumed_extras),
+        "options": _thaw_frozen_value(frozen_effective_options),
+    }
+    return data if as_mapping else SimpleNamespace(**data)
+
+
 def _invoke_validate_hook(
     descriptor: SandboxProviderDescriptor,
     hook_config_view: Any,
@@ -631,7 +706,14 @@ def _invoke_validate_hook(
     is_builtin_descriptor = any(builtin is descriptor for builtin in get_builtin_sandbox_descriptors())
     validation_error_msg: str | None = None
     try:
-        validator(hook_config_view, frozen_effective_options)
+        result = validator(hook_config_view, frozen_effective_options)
+        if inspect.isawaitable(result):
+            if inspect.iscoroutine(result):
+                try:
+                    result.close()
+                except Exception:
+                    pass
+            validation_error_msg = f"Sandbox provider config validator for '{descriptor.id}' returned an awaitable; validate_config hooks must be synchronous."
     except SandboxConfigValidationError as exc:
         # Built-in descriptors (e.g. AIO) are audited to emit path-only messages;
         # external hooks are downgraded to a generic secret-safe message because
@@ -662,8 +744,17 @@ def resolve_and_validate_sandbox_config(
 ) -> EffectiveSandboxBindingSpec:
     """Validate and normalize startup sandbox config into an immutable binding spec.
 
+    Callback view contract: ``descriptor.resolve_capabilities`` and
+    ``descriptor.validate_config`` each receive an independent, isolated view
+    derived from the normalized configuration snapshot — a ``dict`` when
+    *sandbox_config* is a ``Mapping``, or a ``SimpleNamespace`` otherwise — with
+    ``use`` canonicalized, nested config submodels (such as ``network`` and
+    ``mounts``) serialized as JSON-safe dicts/lists, consumed legacy keys moved
+    into ``options``, and ``options`` reflecting post-translation
+    ``effective_options``.
+
     Because this function may lazily import and invoke ``descriptor.validate_config``,
-    callers (including startup binding in PR 1.3) must invoke it during synchronous
+    callers (including host startup binding) must invoke it during synchronous
     startup or in a worker thread, never on the asyncio event loop.
     """
     if sandbox_config is None:
@@ -696,7 +787,6 @@ def resolve_and_validate_sandbox_config(
         effective_declared_values,
         raw_extras,
         raw_options,
-        hook_config_view,
     ) = _extract_config_inputs(
         sandbox_config,
         sandbox_config_cls=SandboxConfig,
@@ -714,62 +804,64 @@ def resolve_and_validate_sandbox_config(
     effective_options: dict[str, Any] = {}
     consumed_legacy_keys: set[str] = set()
     mapped_option_keys: set[str] = set()
-    option_sources: dict[str, tuple[str, str]] = {}
     pending_warnings: list[tuple[str, tuple[Any, ...]]] = []
 
     if descriptor is not None and descriptor.legacy_option_mappings:
+        mappings_by_option: dict[str, list[str]] = {}
         for legacy_key, option_key in descriptor.legacy_option_mappings.items():
-            legacy_in_declared = legacy_key in explicit_declared
-            legacy_in_extras = legacy_key in raw_extras
-            legacy_set = legacy_in_declared or legacy_in_extras
+            mappings_by_option.setdefault(option_key, []).append(legacy_key)
+
+        for option_key in sorted(mappings_by_option):
+            legacy_keys = sorted(mappings_by_option[option_key])
             option_set = option_key in raw_options
-            is_declared_mapping = legacy_key in comparable_declared_fields
+            set_legacy_keys = [key for key in legacy_keys if key in explicit_declared or key in raw_extras]
+            if not option_set and not set_legacy_keys:
+                continue
 
-            if legacy_set and option_set:
-                legacy_value = explicit_declared_values[legacy_key] if legacy_in_declared else raw_extras[legacy_key]
-                option_value = raw_options[option_key]
-                if is_declared_mapping:
-                    legacy_value = _normalize_declared_field_value(SandboxConfig, normalized_use, legacy_key, legacy_value)
-                    option_value = _normalize_declared_field_value(SandboxConfig, normalized_use, legacy_key, option_value)
-                legacy_json = _canonical_json(legacy_value, field_path=f"sandbox.{legacy_key}")
+            # Select one deterministic normalization rule per destination option
+            # so coercion and fingerprinting never depend on mapping insertion order.
+            declared_sources = [key for key in legacy_keys if key in comparable_declared_fields]
+            norm_field = declared_sources[0] if declared_sources else None
+
+            def _normalize_for_dest(val: Any, _field: str | None = norm_field) -> Any:
+                if _field is not None:
+                    return _normalize_declared_field_value(SandboxConfig, normalized_use, _field, val)
+                return val
+
+            consumed_legacy_keys.update(legacy_keys)
+            mapped_option_keys.add(option_key)
+
+            if option_set and set_legacy_keys:
+                option_value = _normalize_for_dest(raw_options[option_key])
                 option_json = _canonical_json(option_value, field_path=f"sandbox.options.{option_key}")
-                if legacy_json != option_json:
-                    raise SandboxConfigValidationError(f"Conflicting sandbox configuration: 'sandbox.{legacy_key}' and 'sandbox.options.{option_key}' are both set with different values.")
+                for legacy_key in set_legacy_keys:
+                    raw_legacy = explicit_declared_values[legacy_key] if legacy_key in explicit_declared else raw_extras[legacy_key]
+                    legacy_value = _normalize_for_dest(raw_legacy)
+                    legacy_json = _canonical_json(legacy_value, field_path=f"sandbox.{legacy_key}")
+                    if legacy_json != option_json:
+                        raise SandboxConfigValidationError(f"Conflicting sandbox configuration: 'sandbox.{legacy_key}' and 'sandbox.options.{option_key}' are both set with different values.")
+                    pending_warnings.append(("Both 'sandbox.%s' and 'sandbox.options.%s' are set to the same value; remove deprecated 'sandbox.%s'.", (legacy_key, option_key, legacy_key)))
                 effective_options[option_key] = option_value
-                option_sources[option_key] = (f"sandbox.options.{option_key}", option_json)
-                consumed_legacy_keys.add(legacy_key)
-                mapped_option_keys.add(option_key)
-                pending_warnings.append(("Both 'sandbox.%s' and 'sandbox.options.%s' are set to the same value; remove deprecated 'sandbox.%s'.", (legacy_key, option_key, legacy_key)))
-            elif legacy_set:
-                legacy_value = explicit_declared_values[legacy_key] if legacy_in_declared else raw_extras[legacy_key]
-                if is_declared_mapping:
-                    legacy_value = _normalize_declared_field_value(SandboxConfig, normalized_use, legacy_key, legacy_value)
-                legacy_json = _canonical_json(legacy_value, field_path=f"sandbox.{legacy_key}")
-                existing = option_sources.get(option_key)
-                if existing is not None:
-                    existing_path, existing_json = existing
-                    if existing_json != legacy_json:
-                        raise SandboxConfigValidationError(f"Conflicting sandbox configuration: '{existing_path}' and 'sandbox.{legacy_key}' map to 'sandbox.options.{option_key}' with different values.")
-                else:
-                    effective_options[option_key] = legacy_value
-                    option_sources[option_key] = (f"sandbox.{legacy_key}", legacy_json)
-                consumed_legacy_keys.add(legacy_key)
-                mapped_option_keys.add(option_key)
-                pending_warnings.append(("Deprecated sandbox configuration key 'sandbox.%s' is mapped to 'sandbox.options.%s'; migrate to 'sandbox.options.%s'.", (legacy_key, option_key, option_key)))
-            elif option_set:
-                option_value = raw_options[option_key]
-                if is_declared_mapping:
-                    option_value = _normalize_declared_field_value(SandboxConfig, normalized_use, legacy_key, option_value)
-                if option_key not in option_sources:
-                    option_json = _canonical_json(option_value, field_path=f"sandbox.options.{option_key}")
-                    effective_options[option_key] = option_value
-                    option_sources[option_key] = (f"sandbox.options.{option_key}", option_json)
-                consumed_legacy_keys.add(legacy_key)
-                mapped_option_keys.add(option_key)
-
-        for legacy_key, option_key in descriptor.legacy_option_mappings.items():
-            if option_key in mapped_option_keys:
-                consumed_legacy_keys.add(legacy_key)
+            elif set_legacy_keys:
+                first_path: str | None = None
+                first_json: str | None = None
+                first_value: Any = None
+                for legacy_key in set_legacy_keys:
+                    raw_legacy = explicit_declared_values[legacy_key] if legacy_key in explicit_declared else raw_extras[legacy_key]
+                    legacy_value = _normalize_for_dest(raw_legacy)
+                    legacy_json = _canonical_json(legacy_value, field_path=f"sandbox.{legacy_key}")
+                    if first_json is None:
+                        first_path = f"sandbox.{legacy_key}"
+                        first_json = legacy_json
+                        first_value = legacy_value
+                    elif legacy_json != first_json:
+                        raise SandboxConfigValidationError(f"Conflicting sandbox configuration: '{first_path}' and 'sandbox.{legacy_key}' map to 'sandbox.options.{option_key}' with different values.")
+                    pending_warnings.append(("Deprecated sandbox configuration key 'sandbox.%s' is mapped to 'sandbox.options.%s'; migrate to 'sandbox.options.%s'.", (legacy_key, option_key, option_key)))
+                effective_options[option_key] = first_value
+            else:
+                option_value = _normalize_for_dest(raw_options[option_key])
+                _canonical_json(option_value, field_path=f"sandbox.options.{option_key}")
+                effective_options[option_key] = option_value
 
     if descriptor is not None:
         for key, value in raw_options.items():
@@ -799,11 +891,32 @@ def resolve_and_validate_sandbox_config(
     normalized_common = {key: _normalize_for_canonical_json(common_dump[key], field_path=f"sandbox.{key}") for key in sorted(common_dump)}
     unconsumed_extras = {k: v for k, v in raw_extras.items() if k not in consumed_legacy_keys}
     normalized_extras = {key: _normalize_for_canonical_json(unconsumed_extras[key], field_path=f"sandbox.{key}") for key in sorted(unconsumed_extras)}
+    frozen_common = _freeze_option_value(normalized_common, field_path="sandbox")
+    frozen_unconsumed_extras = _freeze_option_value(unconsumed_extras, field_path="sandbox")
+
+    # Derive two independent mutable views from the same normalized snapshot so
+    # resolver and validator observe identical post-translation options and
+    # neither callback can mutate the caller's input or each other's view.
+    as_mapping = isinstance(sandbox_config, Mapping)
+    resolver_config_view = _make_callback_config_view(
+        as_mapping=as_mapping,
+        factory_path=factory_path,
+        frozen_common=frozen_common,
+        frozen_unconsumed_extras=frozen_unconsumed_extras,
+        frozen_effective_options=frozen_effective_options,
+    )
+    validator_config_view = _make_callback_config_view(
+        as_mapping=as_mapping,
+        factory_path=factory_path,
+        frozen_common=frozen_common,
+        frozen_unconsumed_extras=frozen_unconsumed_extras,
+        frozen_effective_options=frozen_effective_options,
+    )
 
     capabilities: Any = None
     capability_error: str | None = None
     try:
-        capabilities = descriptor.resolve_capabilities(hook_config_view) if descriptor is not None else resolve_sandbox_capabilities(hook_config_view)
+        capabilities = descriptor.resolve_capabilities(resolver_config_view) if descriptor is not None else resolve_sandbox_capabilities(resolver_config_view)
     except (Exception, SystemExit):
         # Never let arbitrary capability resolver exceptions or SystemExit
         # escape with raw config values/secrets; KeyboardInterrupt, GeneratorExit,
@@ -818,7 +931,7 @@ def resolve_and_validate_sandbox_config(
         raise SandboxConfigValidationError("Built-in local sandbox provider must declare supports_isolated_bash=False.")
 
     if descriptor is not None:
-        _invoke_validate_hook(descriptor, hook_config_view, frozen_effective_options)
+        _invoke_validate_hook(descriptor, validator_config_view, frozen_effective_options)
 
     payload = {
         "factory_path": factory_path,

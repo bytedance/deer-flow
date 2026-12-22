@@ -52,8 +52,9 @@ STARTUP_ONLY_FIELDS: dict[str, str] = {
     "sandbox": ("get_sandbox_provider() caches the provider singleton (``_default_sandbox_provider``); a different ``sandbox.use`` class path only takes effect on next process start."),
     "sandbox.auto_restart": "AioSandboxProvider captures its cached-container liveness setting when the provider starts.",
     "sandbox.options": (
-        "resolve_and_validate_sandbox_config() validates and captures provider-specific sandbox.options once when the sandbox provider is bound at host startup; "
-        "editing sandbox.options in config.yaml requires a process restart to take effect."
+        "resolve_and_validate_sandbox_config() validates provider-specific sandbox.options for startup sandbox binding; "
+        "changing sandbox.options in config.yaml will require a process restart once host startup binding is wired in "
+        "(AppConfig.from_file() and get_sandbox_provider() do not yet invoke the validator automatically)."
     ),
     "skills.container_path": (
         "AioSandboxProvider and E2BSandboxProvider normalize and capture the skills mount root when their provider singleton starts; "
