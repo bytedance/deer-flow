@@ -59,6 +59,7 @@ from deerflow.trace_context import DEERFLOW_TRACE_METADATA_KEY, resolve_trace_id
 from deerflow.utils.assembly_io import run_assembly
 from deerflow.utils.custom_events import aemit_custom_event
 from deerflow.utils.file_io import await_drained, run_file_io
+from deerflow.utils.messages import find_tool_dispatch_message_id
 
 if TYPE_CHECKING:
     from deerflow.config.app_config import AppConfig
@@ -1046,6 +1047,11 @@ async def task_tool(
     """
     from deerflow.runtime.runs.input_control import run_input_control
 
+    event_identity = {"task_id": tool_call_id}
+    dispatch_message_id = find_tool_dispatch_message_id(getattr(runtime, "state", None), tool_call_id)
+    if dispatch_message_id is not None:
+        event_identity["dispatch_message_id"] = dispatch_message_id
+
     parent_context = getattr(runtime, "context", None)
     parent_context = parent_context if isinstance(parent_context, dict) else {}
     input_control = run_input_control(parent_context)
@@ -1364,7 +1370,7 @@ async def task_tool(
         await aemit_custom_event(
             {
                 "type": "task_started",
-                "task_id": tool_call_id,
+                **event_identity,
                 "description": description or prompt,
                 "model_name": effective_model,
             },
@@ -1377,7 +1383,7 @@ async def task_tool(
             if result is None:
                 logger.error(f"[trace={trace_id}] Task {tool_call_id} execution {execution_id} not found in background tasks")
                 await aemit_custom_event(
-                    {"type": "task_failed", "task_id": tool_call_id, "error": "Task disappeared from background tasks"},
+                    {"type": "task_failed", **event_identity, "error": "Task disappeared from background tasks"},
                     writer=writer,
                 )
                 cleanup_background_task(execution_id)
@@ -1408,7 +1414,7 @@ async def task_tool(
                     await aemit_custom_event(
                         {
                             "type": "task_running",
-                            "task_id": tool_call_id,
+                            **event_identity,
                             "message": message,
                             "message_index": i + 1,  # 1-based index for display
                             "total_messages": current_message_count,
@@ -1426,7 +1432,7 @@ async def task_tool(
                 await aemit_custom_event(
                     {
                         "type": "task_completed",
-                        "task_id": tool_call_id,
+                        **event_identity,
                         "result": result.result,
                         "usage": usage,
                         "model_name": effective_model,
@@ -1484,7 +1490,7 @@ async def task_tool(
                 await aemit_custom_event(
                     {
                         "type": "task_failed",
-                        "task_id": tool_call_id,
+                        **event_identity,
                         "error": result.error,
                         "usage": usage,
                         "model_name": effective_model,
@@ -1511,7 +1517,7 @@ async def task_tool(
                 await aemit_custom_event(
                     {
                         "type": "task_cancelled",
-                        "task_id": tool_call_id,
+                        **event_identity,
                         "error": result.error,
                         "usage": usage,
                         "model_name": effective_model,
@@ -1534,7 +1540,7 @@ async def task_tool(
                 await aemit_custom_event(
                     {
                         "type": "task_timed_out",
-                        "task_id": tool_call_id,
+                        **event_identity,
                         "error": result.error,
                         "usage": usage,
                         "model_name": effective_model,
@@ -1586,7 +1592,7 @@ async def task_tool(
                 await aemit_custom_event(
                     {
                         "type": "task_timed_out",
-                        "task_id": tool_call_id,
+                        **event_identity,
                         "usage": usage,
                         "model_name": effective_model,
                     },

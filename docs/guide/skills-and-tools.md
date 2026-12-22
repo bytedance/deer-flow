@@ -340,10 +340,10 @@ every digit as text.
 JSON exports write DATE, TIME and TIMESTAMP values as ISO 8601 text and BLOB
 values as hex text, also inside lists, structs and maps. A MAP key that is a
 date, timestamp, decimal, or blob is written as its text form, because JSON
-object keys are text. A result column whose MAP keys have a UNION or TIMESTAMP_NS
-type, at any depth, stops the export before the output file is opened, because the
-DuckDB Python client can merge keys that DuckDB keeps apart, such as a DECIMAL key
-`1.50` and a DOUBLE key `1.5`, and the merged entry would be lost without an error.
+object keys are text. JSON export stops before opening the output file if a MAP
+at any depth has UNION, TIMESTAMP_NS or TIMETZ (TIME WITH TIME ZONE) keys.
+The DuckDB Python client can silently merge distinct keys, such as a DECIMAL
+`1.50` and a DOUBLE `1.5` in a UNION, or the times `12:00+01` and `11:00+00`.
 Use `map_entries(<column>)` to export the key-value pairs as a list, or CAST the
 keys to one plain type, such as `VARCHAR`. Two keys that would be written as the
 same JSON text also stop the export.
@@ -633,6 +633,14 @@ For You.com `web_search`, set `include_domains` and `exclude_domains` in
 with or without an API key. See
 [You.com source filters](../../backend/docs/CONFIGURATION.md#youcom-source-filters)
 for limits and empty results.
+
+For Serply `web_search`, set `include_domains` and `exclude_domains` in
+`config.yaml` to filter `search`, `news` and `scholar` results before applying
+`max_results`. Each list accepts up to 10 domains. Omit it or use `[]` for
+no restriction. Exclusions take priority and cover subdomains. Scholar keeps
+matching articles even when it must clear an out-of-scope PDF link. See
+[Serply source filters](../../backend/docs/CONFIGURATION.md#serply-source-filters)
+for an example and details on empty results.
 
 Serper web and image search can use another Serper-compatible provider through
 `SERPER_BASE_URL` and that provider's `SERPER_API_KEY`. Each tool can instead set

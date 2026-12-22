@@ -182,6 +182,7 @@ _TERMINAL_RUN_STATUSES = {
     RunStatus.timeout,
     RunStatus.interrupted,
 }
+_TERMINAL_STREAM_MISSING = "missing"
 _TERMINAL_STREAM_RECOVERED = "recovered"
 _TERMINAL_STREAM_PRODUCER_EXPIRED = "producer_expired"
 
@@ -473,7 +474,7 @@ async def _orphan_recovery_observed_after_heartbeat(
         # finished and cleaned up. Reuse this heartbeat's owner-scoped read.
         current = refreshed if record.store_only and refreshed is not None else record
         if await _terminal_record_stream_missing(bridge, current):
-            return _TERMINAL_STREAM_RECOVERED
+            return _TERMINAL_STREAM_MISSING
     if refreshed is None or not _run_is_terminal(refreshed):
         return None
     if refreshed.stop_reason in (
@@ -3851,16 +3852,6 @@ async def sse_consumer(
                 disconnect_observed = True
                 break
 
-            # Cleanup can delete the stream after the check above but before
-            # the first read. The bridge then idles as if the producer had not
-            # published yet, so recheck once the subscription goes quiet.
-            # Keep this first-entry guard in sync with _consume_until_terminal.
-            if entry is HEARTBEAT_SENTINEL and not stream_entry_seen and await _terminal_record_stream_missing(bridge, record):
-                terminal_emitted = True
-                yield missing_stream_frame()
-                return
-            stream_entry_seen = stream_entry_seen or entry is not HEARTBEAT_SENTINEL
-
             if isinstance(entry, StreamGap):
                 gap_emitted = True
                 yield format_sse(
@@ -3877,11 +3868,20 @@ async def sse_consumer(
                 return
 
             if entry is HEARTBEAT_SENTINEL:
+                # Cleanup can delete the stream after the check above but before
+                # the first read. The bridge then idles as if the producer had not
+                # published yet, so recheck once the subscription goes quiet.
+                # Keep this first-entry guard in sync with _consume_until_terminal.
                 completion_reason = await _orphan_recovery_observed_after_heartbeat(
                     record,
                     run_mgr,
                     bridge,
+                    check_missing_stream=not stream_entry_seen,
                 )
+                if completion_reason == _TERMINAL_STREAM_MISSING:
+                    terminal_emitted = True
+                    yield missing_stream_frame()
+                    return
                 if completion_reason == _TERMINAL_STREAM_RECOVERED or (completion_reason == _TERMINAL_STREAM_PRODUCER_EXPIRED and expired_heartbeat_seen):
                     if completion_reason == _TERMINAL_STREAM_PRODUCER_EXPIRED and not await _cleanup_expired_stream_producer(
                         bridge,
@@ -3897,6 +3897,7 @@ async def sse_consumer(
                 yield ": heartbeat\n\n"
                 continue
 
+            stream_entry_seen = True
             expired_heartbeat_seen = False
             if entry is END_SENTINEL:
                 terminal_emitted = True
@@ -4035,7 +4036,7 @@ async def _consume_until_terminal(bridge: StreamBridge, record: RunRecord, run_m
                         bridge,
                         check_missing_stream=not stream_entry_seen,
                     )
-                    if completion_reason == _TERMINAL_STREAM_RECOVERED or (completion_reason == _TERMINAL_STREAM_PRODUCER_EXPIRED and expired_heartbeat_seen):
+                    if completion_reason in (_TERMINAL_STREAM_MISSING, _TERMINAL_STREAM_RECOVERED) or (completion_reason == _TERMINAL_STREAM_PRODUCER_EXPIRED and expired_heartbeat_seen):
                         if completion_reason == _TERMINAL_STREAM_PRODUCER_EXPIRED and not await _cleanup_expired_stream_producer(
                             bridge,
                             record.run_id,

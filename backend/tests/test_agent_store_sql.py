@@ -8,7 +8,8 @@ signature the GitHub registry keys its cache off.
 
 from __future__ import annotations
 
-from datetime import datetime
+import uuid
+from datetime import UTC, datetime
 from unittest import mock
 
 import pytest
@@ -292,3 +293,39 @@ def test_knowledge_defaults_round_trip_and_stay_owner_scoped(store):
     store.create("researcher", {"knowledge_scope": {"version": 1, "mode": "disabled"}}, "Soul", user_id="u2")
     assert canonicalize_knowledge_scope(store.get("researcher", user_id="u1").knowledge_scope) == scope
     assert store.get("researcher", user_id="u2").knowledge_scope.mode == "disabled"
+
+
+@pytest.mark.parametrize("name", ["NUL", "nul", "CON", "COM1"])
+def test_sql_store_rejects_reserved_names_on_create_and_upsert(store, name):
+    with pytest.raises(ValueError, match="reserved Windows device name"):
+        store.create(name, {"name": name}, "soul", user_id="u1")
+    with pytest.raises(ValueError, match="reserved Windows device name"):
+        store.update(name, {"name": name}, "soul", user_id="u1")
+    assert store.list(user_id="u1") == []
+
+
+def test_sql_store_keeps_an_existing_reserved_name_editable(store):
+    """A row stored before the reserved-name rule must stay readable and editable.
+
+    The name lives in a column, so this case runs on every platform.
+    """
+    now = datetime.now(UTC)
+    with store._Session() as session:
+        session.add(
+            AgentRow(
+                id=uuid.uuid4().hex,
+                user_id="u1",
+                name="nul",
+                config={"description": "legacy"},
+                soul="old soul",
+                created_at=now,
+                updated_at=now,
+            )
+        )
+        session.commit()
+
+    assert store.get("nul", user_id="u1").description == "legacy"
+    store.update("NUL", {"description": "edited"}, "new soul", user_id="u1")
+    assert store.get("nul", user_id="u1").description == "edited"
+    assert store.get_soul("nul", user_id="u1") == "new soul"
+    assert store.delete("nul", user_id="u1") == "deleted"

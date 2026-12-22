@@ -2,6 +2,8 @@
 
 import json
 import logging
+from functools import partial
+from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import httpx
@@ -60,6 +62,24 @@ def _run(query: str = "test query", max_results: int = 5) -> dict:
     from deerflow.community.serply.tools import web_search_tool
 
     return json.loads(web_search_tool.invoke({"query": query, "max_results": max_results}))
+
+
+def _search_offline(monkeypatch: pytest.MonkeyPatch, payload: dict, *, status: int = 200, api_key: str | None = "test-serply-key", **settings: object) -> tuple[dict, list[httpx.Request]]:
+    from deerflow.community.serply import tools
+    from deerflow.config.tool_config import ToolConfig
+
+    config = ToolConfig(name="web_search", group="web", use="deerflow.community.serply.tools:web_search_tool", api_key=api_key, **settings)
+    monkeypatch.delenv("SERPLY_API_KEY", raising=False)
+    monkeypatch.setattr(tools, "get_app_config", lambda: SimpleNamespace(get_tool_config=lambda _: config))
+    requests: list[httpx.Request] = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        return httpx.Response(status, json=payload)
+
+    client = partial(httpx.Client, transport=httpx.MockTransport(respond))
+    monkeypatch.setattr(tools, "httpx", SimpleNamespace(Client=client, HTTPStatusError=httpx.HTTPStatusError))
+    return _run("  test query  "), requests
 
 
 class TestGetApiKey:
@@ -143,6 +163,78 @@ class TestCoerceVertical:
 
 
 class TestWebSearchTool:
+    @pytest.mark.parametrize(("vertical", "rows_key"), [("search", "results"), ("news", "entries"), ("scholar", "articles")])
+    def test_filters_before_trimming_without_changing_request(self, monkeypatch: pytest.MonkeyPatch, vertical: str, rows_key: str) -> None:
+        rows = [{"link": f"https://{host}/"} for host in ("ads.example.com", "docs.example.com", "news.example.com", "example.com")]
+        result, requests = _search_offline(
+            monkeypatch,
+            {rows_key: rows},
+            vertical=vertical,
+            max_results=2,
+            gl="fr",
+            hl="en",
+            include_domains=["example.com"],
+            exclude_domains=["ads.example.com"],
+        )
+
+        (request,) = requests
+        assert request.method == "GET"
+        assert str(request.url.copy_with(query=None)) == f"https://api.serply.io/v1/{vertical}/"
+        assert dict(request.url.params) == {"q": "test query", "num": "2", "gl": "fr", "hl": "en"}
+        assert request.headers["X-Api-Key"] == "test-serply-key"
+        assert result["total_results"] == 2
+        assert [row["url"] for row in result["results"]] == ["https://docs.example.com/", "https://news.example.com/"]
+
+    def test_scholar_filters_article_and_pdf_links_independently(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        paper, pdf = "https://example.com/paper", "https://docs.example.com/paper.pdf"
+        blocked, unsafe = "https://ads.example.com/", "https://paper.localhost/"
+        links = [(blocked, pdf), (paper, blocked), (paper, "https://other.org/"), (paper, " " + pdf), (paper, unsafe), (unsafe, pdf)]
+        articles = [{"link": link, "doc": {"link": doc}} for link, doc in links]
+        result, _ = _search_offline(monkeypatch, {"articles": articles}, vertical="scholar", include_domains=["example.com", "paper.localhost"], exclude_domains=["ads.example.com"])
+
+        assert [(row["url"], row["pdf_url"]) for row in result["results"]] == [(paper, "")] * 4 + [("", pdf)]
+
+    @pytest.mark.parametrize("settings", [{}, {"include_domains": [], "exclude_domains": []}], ids=["omitted", "empty"])
+    def test_disabled_filters_keep_url_normalization(self, monkeypatch: pytest.MonkeyPatch, settings: dict) -> None:
+        article = {"link": " https://example.com/", "doc": {"link": " https://other.org/paper.pdf"}}
+        result, _ = _search_offline(monkeypatch, {"articles": [article]}, vertical="scholar", **settings)
+        (row,) = result["results"]
+        assert (row["url"], row["pdf_url"]) == ("https://example.com/", "https://other.org/paper.pdf")
+
+    @pytest.mark.parametrize(
+        ("settings", "rows"),
+        [
+            ({"include_domains": ["example.com"]}, [{"link": "https://example.com.evil.test/"}, {"link": " https://example.com/"}]),
+            ({"exclude_domains": ["example.com"]}, [{"link": "https://docs.example.com/"}]),
+            ({"exclude_domains": ["example.com"]}, []),
+        ],
+        ids=["outside-include", "excluded-subdomain", "empty-upstream"],
+    )
+    def test_active_filters_allow_empty_results(self, monkeypatch: pytest.MonkeyPatch, settings: dict, rows: list[dict]) -> None:
+        result, requests = _search_offline(monkeypatch, {"results": rows}, **settings)
+        assert len(requests) == 1
+        assert result == {"query": "test query", "results": [], "total_results": 0}
+
+    @pytest.mark.parametrize("field", ["include_domains", "exclude_domains"])
+    def test_invalid_domains_stop_before_http(self, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, field: str) -> None:
+        invalid = "https://private.example/path"
+        result, requests = _search_offline(monkeypatch, {}, **{field: [invalid]})
+        assert not requests
+        assert result["query"] == "test query"
+        assert field in result["error"] and field in caplog.text
+        for value in (invalid, "test query"):
+            assert value not in result["error"] and value not in caplog.text
+
+    def test_invalid_filter_precedes_missing_key(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        result, requests = _search_offline(monkeypatch, {}, api_key=None, include_domains=None)
+        assert not requests
+        assert "include_domains" in result["error"]
+
+    def test_filters_preserve_malformed_response_error(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        result, requests = _search_offline(monkeypatch, {"results": ["junk"]}, include_domains=["example.com"])
+        assert len(requests) == 1
+        assert "unexpected response format" in result["error"]
+
     def test_basic_search_returns_normalized_results(self, mock_config_with_key):
         with patch("deerflow.community.serply.tools.httpx.Client") as mock_client:
             mock_client.return_value.__enter__.return_value.get.return_value = _make_response({"results": _search_rows(2)})
@@ -249,10 +341,10 @@ class TestWebSearchTool:
         assert result["results"][0]["pdf_url"] == "https://arxiv.org/pdf/1706.03762"
         assert result["results"][1] == {"title": "No metadata", "url": "https://example.org/paper", "content": "", "authors": [], "cited_by": 0, "pdf_url": ""}
 
-    def test_empty_results_returns_error_json(self, mock_config_with_key):
-        with patch("deerflow.community.serply.tools.httpx.Client") as mock_client:
-            mock_client.return_value.__enter__.return_value.get.return_value = _make_response({"results": []})
-            assert _run("nothing") == {"error": "No results found", "query": "nothing"}
+    @pytest.mark.parametrize("settings", [{}, {"include_domains": [], "exclude_domains": []}], ids=["omitted", "empty"])
+    def test_empty_results_returns_error_json(self, monkeypatch: pytest.MonkeyPatch, settings: dict) -> None:
+        result, _ = _search_offline(monkeypatch, {"results": []}, **settings)
+        assert result == {"error": "No results found", "query": "test query"}
 
     def test_missing_results_key_is_treated_as_no_results(self, mock_config_with_key):
         with patch("deerflow.community.serply.tools.httpx.Client") as mock_client:
@@ -339,16 +431,11 @@ class TestWebSearchTool:
         assert len(warnings) == 1
         assert "SERPLY_API_KEY" in warnings[0].getMessage()
 
-    def test_http_error_returns_structured_error(self, mock_config_with_key):
-        mock_resp = MagicMock()
-        mock_resp.status_code = 403
-        mock_resp.text = "Forbidden"
-        mock_resp.raise_for_status.side_effect = httpx.HTTPStatusError("403", request=MagicMock(), response=mock_resp)
-        with patch("deerflow.community.serply.tools.httpx.Client") as mock_client:
-            mock_client.return_value.__enter__.return_value.get.return_value = mock_resp
-            result = _run("q")
-
-        assert result == {"error": "Serply API error: HTTP 403", "query": "q"}
+    @pytest.mark.parametrize("settings", [{}, {"exclude_domains": ["example.com"]}], ids=["omitted", "filtered"])
+    def test_http_error_returns_structured_error(self, monkeypatch: pytest.MonkeyPatch, settings: dict) -> None:
+        result, requests = _search_offline(monkeypatch, {}, status=403, **settings)
+        assert len(requests) == 1
+        assert result == {"error": "Serply API error: HTTP 403", "query": "test query"}
 
     def test_network_exception_returns_error_json(self, mock_config_with_key):
         with patch("deerflow.community.serply.tools.httpx.Client") as mock_client:
