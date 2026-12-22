@@ -2,6 +2,7 @@
 
 import asyncio
 import copy
+import json
 from collections import OrderedDict
 from pathlib import Path
 from types import SimpleNamespace
@@ -2802,7 +2803,8 @@ class TestStagnationCycleAndJitterDetection:
         assert [i for i, msgs in enumerate(model.seen_messages) if any(isinstance(m, HumanMessage) and m.name == "loop_warning" for m in msgs)] == [3, 7]
         assert mw.consume_stop_reason("cities-r") is None
 
-    def test_cjk_search_time_ranges_are_distinct_targets(self):
+    @pytest.mark.parametrize("query", ["北京天气预报", "Beijing weather forecast"])
+    def test_search_time_ranges_are_distinct_targets(self, query):
         ran = []
 
         @as_tool
@@ -2812,7 +2814,7 @@ class TestStagnationCycleAndJitterDetection:
             return "No results found."
 
         ranges = [None, "day", "week", "month", "year"]
-        calls = [{"id": f"range-{i}", "name": "web_search", "args": {"query": "北京天气预报", "time_range": period}} for i, period in enumerate(ranges)]
+        calls = [{"id": f"range-{i}", "name": "web_search", "args": {"query": query, "time_range": period}} for i, period in enumerate(ranges)]
         model = _CapturingFakeMessagesListChatModel(responses=[AIMessage(content="", tool_calls=[call]) for call in calls] + [AIMessage(content="Done.")])
         mw = LoopDetectionMiddleware()
         graph = create_agent(model=model, tools=[web_search], middleware=[mw])
@@ -2822,6 +2824,36 @@ class TestStagnationCycleAndJitterDetection:
         assert len({loop_detection_module._extract_target_signature([call]) for call in calls}) == len(ranges)
         assert mw.consume_stop_reason("range-r") is None
         assert not any(isinstance(m, HumanMessage) and m.name == "loop_warning" for msgs in model.seen_messages for m in msgs)
+
+    @pytest.mark.parametrize("configured_limit", [5, None])
+    def test_search_limit_retries_only_stop_when_results_stagnate(self, monkeypatch, configured_limit):
+        from ddgs.ddgs import DDGS
+        from ddgs.results import TextResult
+
+        from deerflow.community.ddg_search.tools import web_search_tool
+        from deerflow.config.app_config import AppConfig, pop_current_app_config, push_current_app_config
+        from deerflow.config.tool_config import ToolConfig
+
+        options = {"max_results": configured_limit} if configured_limit is not None else {}
+        tool = ToolConfig(name="web_search", group="web", use="deerflow.community.ddg_search.tools:web_search_tool", **options)
+        rows = [TextResult(title=f"Result {i}", href=f"https://example.com/{i}", body="Weather") for i in range(6)]
+        engine = SimpleNamespace(provider="offline", name="offline", search=MagicMock(return_value=rows))
+        monkeypatch.setattr(DDGS, "_get_network_client", lambda self: None)
+        monkeypatch.setattr(DDGS, "_get_engines", lambda self, category, backend: [engine])
+
+        calls = [{"id": f"limit-{i}", "name": "web_search", "args": {"query": "Beijing weather forecast", "time_range": "week", "max_results": i}} for i in range(1, 7)]
+        model = _CapturingFakeMessagesListChatModel(responses=[AIMessage(content="", tool_calls=[call]) for call in calls] + [AIMessage(content="Done.")])
+        mw = LoopDetectionMiddleware()
+        graph = create_agent(model=model, tools=[web_search_tool], middleware=[mw])
+        push_current_app_config(AppConfig(sandbox={"use": "test"}, tools=[tool]))
+        try:
+            result = graph.invoke({"messages": [("user", "Check the weather")]}, context={"thread_id": "limit-t", "run_id": "limit-r"})
+        finally:
+            pop_current_app_config()
+
+        counts = [json.loads(m.content)["total_results"] for m in result["messages"] if isinstance(m, ToolMessage)]
+        assert counts == ([5] * 4 if configured_limit else [1, 2, 3, 4, 5, 6])
+        assert mw.consume_stop_reason("limit-r") == ("loop_capped" if configured_limit else None)
 
     @pytest.mark.parametrize("base", ["比亚迪 2026 财报", "AAPL 2026 财报", "AAPL 财报 2026"])
     def test_mixed_cjk_additive_jitter_still_warns_and_hard_stops(self, base):
