@@ -15,6 +15,30 @@ from deerflow.utils.thread_id import validate_thread_id
 # Virtual path prefix seen by agents inside the sandbox
 VIRTUAL_PATH_PREFIX = "/mnt/user-data"
 
+
+def collapse_sandbox_path_segments(path: str, *, treat_backslash_as_sep: bool | None = None) -> str:
+    """Collapse redundant separators and ``.`` segments without resolving ``..``.
+
+    Keeps ``..`` segments intact so mount-resolution and validation gates still
+    see and reject traversal attempts instead of lexically collapsing them into
+    another mount.
+
+    By default, ``\\`` is treated as a separator only on Windows
+    (``os.name == "nt"``). On POSIX, backslashes are valid literal filename
+    characters and are preserved in path segments.
+    """
+    if treat_backslash_as_sep is None:
+        treat_backslash_as_sep = os.name == "nt"
+    replaced = path.replace("\\", "/") if treat_backslash_as_sep else path
+    if not replaced:
+        return replaced
+    is_absolute = replaced.startswith("/")
+    parts = [part for part in replaced.split("/") if part and part != "."]
+    if is_absolute:
+        return "/" + "/".join(parts)
+    return "/".join(parts) if parts else "."
+
+
 _SAFE_USER_ID_RE = re.compile(r"^[A-Za-z0-9_\-]+$")
 _SAFE_INTEGRATION_ID_RE = re.compile(r"^[A-Za-z0-9_.\-]+$")
 _UNSAFE_USER_ID_CHAR_RE = re.compile(r"[^A-Za-z0-9_\-]")
