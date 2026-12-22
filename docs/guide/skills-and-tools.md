@@ -88,6 +88,10 @@ and `\n` in table and column names, sample rows (`inspect`), query results
 (`query`), and top values (`summary`). Literal `\r` and `\n` text looks the same.
 Export to CSV or JSON to preserve the original line breaks.
 
+When stdout uses a limited encoding, such as a Windows code page in a pipe,
+the CLI escapes only characters it cannot print (for example, `茶` as `\u8336`).
+Exported files keep the original Unicode text.
+
 Administrators can see **Could not load** warnings in Capability Center > Skills
 when their own custom skill's `SKILL.md` contains invalid YAML. Warnings show the
 package-relative file and, when available, its line and column, with a quoting

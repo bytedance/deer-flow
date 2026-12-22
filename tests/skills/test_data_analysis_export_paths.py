@@ -37,7 +37,7 @@ def assert_export(path, extension, empty=False):
         )
 
 
-def run_cached_export(tmp_path, sources, sql, output):
+def run_cached_export(tmp_path, sources, sql, output, *, encoding="utf-8"):
     # Build the real CSV cache without requiring the optional spatial extension.
     # The subprocess then exercises main's normal cache-hit and export branches.
     temp_dir = tmp_path / "runtime"
@@ -76,10 +76,11 @@ def run_cached_export(tmp_path, sources, sql, output):
             "TMPDIR": str(temp_dir),
             "TEMP": str(temp_dir),
             "TMP": str(temp_dir),
+            "PYTHONIOENCODING": f"{encoding}:strict",
         },
         capture_output=True,
         text=True,
-        encoding="utf-8",
+        encoding=encoding,
         check=False,
         timeout=30,
     )
@@ -114,6 +115,53 @@ def test_cli_exports_basename_from_real_read_only_cache(tmp_path, extension):
     assert "Cache hit!" in completed.stderr
     assert f"Results exported to {output} (1 rows)" in completed.stdout
     assert_export(tmp_path / output, extension)
+
+
+@pytest.mark.parametrize(
+    "args",
+    [
+        ["inspect"],
+        ["query", "--sql", "SELECT * FROM source"],
+        ["summary", "--table", "source"],
+    ],
+    ids=["inspect", "query", "summary"],
+)
+@pytest.mark.parametrize(
+    "encoding, expected",
+    [("cp1252", r"café \u8336 \U0001f375"), ("utf-8", "café 茶 🍵")],
+    ids=["cp1252", "utf-8"],
+)
+def test_cli_unicode_output(tmp_path, args, encoding, expected):
+    source = tmp_path / "source.csv"
+    source.write_text("label\ncafé 茶 🍵\n", encoding="utf-8")
+    env = {**os.environ, **dict.fromkeys(("TMPDIR", "TEMP", "TMP"), str(tmp_path))}
+    env["PYTHONIOENCODING"] = f"{encoding}:strict"
+
+    result = subprocess.run(
+        [sys.executable, str(SCRIPT), "--files", str(source), "--action", *args],
+        env=env,
+        capture_output=True,
+        encoding=encoding,
+        check=False,
+        timeout=30,
+    )
+
+    assert result.returncode == 0, result.stderr
+    assert expected in result.stdout
+
+
+def test_cli_unicode_export_path(tmp_path):
+    source = tmp_path / "source.csv"
+    source.write_text("answer,label\n42,分析\n", encoding="utf-8")
+    output = "café-报告.json"
+
+    result = run_cached_export(
+        tmp_path, [source], "SELECT * FROM source", output, encoding="cp1252"
+    )
+
+    assert_export(tmp_path / output, "json")
+    assert result.returncode == 0, result.stderr
+    assert r"Results exported to café-\u62a5\u544a.json (1 rows)" in result.stdout
 
 
 @pytest.mark.parametrize("parent_is_file", [False, True], ids=["missing", "file"])
