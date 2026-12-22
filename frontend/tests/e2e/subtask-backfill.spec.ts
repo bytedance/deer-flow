@@ -9,6 +9,7 @@ import {
   MOCK_THREAD_ID,
 } from "./utils/mock-api";
 
+const PREVIOUS_RUN_ID = "00000000-0000-0000-0000-000000000077";
 const TASK_ID = "call-backfill-subtask";
 const TASK_PROMPT = "Research the recovered subtask timeline";
 const LIVE_SUFFIX = "Complete live reasoning survives the history response.";
@@ -166,12 +167,11 @@ test("late subtask history preserves the full live step at the same index", asyn
 test("refreshes steps after rejoining a run that reuses a task ID", async ({
   page,
 }) => {
-  const previousRun = "00000000-0000-0000-0000-000000000077";
   const history = [
     {
       ...messages[1],
       id: "previous-call",
-      run_id: previousRun,
+      run_id: PREVIOUS_RUN_ID,
       tool_calls: [
         { id: TASK_ID, name: "task", args: { prompt: "Earlier task" } },
       ],
@@ -180,7 +180,7 @@ test("refreshes steps after rejoining a run that reuses a task ID", async ({
       type: "tool",
       name: "task",
       id: "previous-result",
-      run_id: previousRun,
+      run_id: PREVIOUS_RUN_ID,
       tool_call_id: TASK_ID,
       content: "",
       additional_kwargs: { subagent_status: "completed" },
@@ -335,6 +335,134 @@ for (const [prefix, hasPending] of [
       await stream.close();
     }
   });
+}
+
+test("keeps an approved task running when the dispatch belongs to the paused run", async ({
+  page,
+}) => {
+  const { dispatch, pending } = parallelTasks(["Approved task"]);
+  const history = historyPage([messages[0], dispatch, ...pending, steer], 1);
+  // Approval pauses the dispatching run. Its successor owns the pending result.
+  for (const row of history.data.slice(0, 2)) {
+    row.run_id = PREVIOUS_RUN_ID;
+  }
+  const stream = await startSubtaskStream(
+    page,
+    [dispatch, ...pending, steer, nextCall],
+    [],
+  );
+  await page.route("**/messages/page*", (route) =>
+    route.fulfill({ json: history }),
+  );
+  const step = {
+    task_id: "Approved task",
+    message_index: 1,
+    kind: "tool",
+    tool_name: "lookup_report",
+    text: "ok",
+  };
+  const reads: string[] = [];
+  await page.route(
+    `**/api/threads/${MOCK_THREAD_ID}/runs/*/events*`,
+    (route) => {
+      const url = new URL(route.request().url());
+      if (url.searchParams.get("event_types") !== "subagent.step")
+        return route.fallback();
+      reads.push(url.pathname);
+      const events = [{ seq: 1, event_type: "subagent.step", content: step }];
+      return route.fulfill({
+        json: url.searchParams.get("task_id") === step.task_id ? events : [],
+      });
+    },
+  );
+  try {
+    await page.goto(`/workspace/chats/${MOCK_THREAD_ID}`);
+    // The prompt is REST-only and report.md is stream-only.
+    await expect(page.getByRole("log")).toContainText(
+      /Continue the research.*Approved task.*Running subtask.*Change the report format.*report\.md/s,
+    );
+    await page.getByRole("button", { name: /Approved task/ }).click();
+    await expect(
+      page.getByText("lookup_report", { exact: true }),
+    ).toBeVisible();
+    expect(reads).toEqual([
+      `/api/threads/${MOCK_THREAD_ID}/runs/${MOCK_RUN_ID}/events`,
+    ]);
+  } finally {
+    await stream.close();
+  }
+});
+
+test("keeps sibling tool output with its task while loading history across Steer", async ({
+  page,
+}) => {
+  await checkMixedDispatch(page, false);
+});
+
+test("keeps sibling tool output and a delayed result above Steer", async ({
+  page,
+}) => {
+  await checkMixedDispatch(page, true);
+});
+
+async function checkMixedDispatch(page: Page, delayed: boolean) {
+  const { dispatch, pending } = parallelTasks(["Write draft"]);
+  const read = {
+    type: "tool",
+    name: "read_file",
+    id: "file",
+    tool_call_id: "read",
+    content: "Raw sibling output",
+  };
+  const mixed = {
+    ...dispatch,
+    tool_calls: [...dispatch.tool_calls, ...nextCall.tool_calls],
+  };
+  mockLangGraphAPI(page, {
+    threads: [
+      {
+        thread_id: MOCK_THREAD_ID,
+        title: "Mixed tools",
+        messages: [messages[0], mixed, ...pending, read, steer],
+      },
+    ],
+  });
+  const earlier = { type: "ai", id: "prior", content: "Earlier answer" };
+  const completed = {
+    ...pending[0],
+    content: "Draft ready",
+    additional_kwargs: { subagent_status: "completed" },
+  };
+  let previous: Route | undefined;
+  await page.route("**/messages/page*", (route) => {
+    if (route.request().url().includes("before_seq=")) {
+      previous = route;
+      return;
+    }
+    return route.fulfill({
+      json: delayed
+        ? historyPage([earlier, messages[0], read, steer, completed], 15)
+        : historyPage([earlier], 2),
+    });
+  });
+  try {
+    await page.goto(`/workspace/chats/${MOCK_THREAD_ID}`);
+    await expect.poll(() => !!previous).toBe(true);
+    const chat = page.getByRole("log");
+    await expect(chat).toContainText(
+      delayed
+        ? /Earlier answer.*Continue the research.*Write draft.*Subtask completed.*Change the report format/s
+        : /Earlier answer.*Write draft.*Change the report format/s,
+    );
+    await expect(chat).not.toContainText(read.content);
+  } finally {
+    await previous?.fulfill({
+      json: historyPage(
+        [{ type: "human", id: "first", content: "Earlier question" }],
+        1,
+      ),
+    });
+  }
 }
 
 for (const layout of [

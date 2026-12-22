@@ -570,9 +570,19 @@ def test_string_content_with_path_captured():
     assert entries[0]["artifact_type"] == "file"
 
 
+def test_mixed_content_captures_string_paths_in_order_without_duplicates():
+    first = "/mnt/user-data/uploads/report.csv"
+    second = "/mnt/user-data/outputs/summary.md"
+    result = ToolMessage(content=[f"Read {first}", {"type": "text", "text": f"Wrote {second}"}, second], tool_call_id="call_mixed")
+
+    entries = extract_artifacts_from_result(result, thread_id="thread-1")
+
+    assert [entry["real_ref"] for entry in entries] == [first, second]
+
+
 def test_detect_refs_in_text_flag_disables_text_scans():
     result = ToolMessage(
-        content=[{"type": "text", "text": "Report saved to /mnt/user-data/outputs/report.html"}],
+        content=["/mnt/user-data/uploads/input.csv", {"type": "text", "text": "Report saved to /mnt/user-data/outputs/report.html"}],
         tool_call_id="call-3c",
         name="mcp_server_analyze",
     )

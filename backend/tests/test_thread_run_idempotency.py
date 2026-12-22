@@ -783,26 +783,39 @@ async def test_start_run_reports_only_the_admitting_request_as_creator(_stub_app
 
 
 @pytest.mark.anyio
-async def test_start_run_rejects_reused_key_with_different_input(_stub_app_config):
+@pytest.mark.parametrize(
+    ("original_assistant", "retry_assistant", "retry_text"),
+    [
+        pytest.param(None, None, "translate", id="changed-input"),
+        pytest.param("finance", None, "summarize", id="changed-assistant"),
+        pytest.param("finance", "ops", "summarize", id="changed-to-valid-assistant"),
+    ],
+)
+async def test_start_run_rejects_reused_key_with_different_request(_stub_app_config, original_assistant, retry_assistant, retry_text):
     from app.gateway.services import start_run
+    from deerflow.config.agents_config import AgentConfig
 
+    agents = {name: AgentConfig(name=name) for name in ("finance", "ops")}
     store = MemoryRunStore()
     owner = RunManager(store=store, worker_id="worker-a")
     peer = RunManager(store=store, worker_id="worker-b")
     await owner.create_or_reject(
         "thread-1",
+        assistant_id=original_assistant,
         user_id=None,
         idempotency_key="http-run:same",
         kwargs={"input": {"messages": [{"role": "user", "content": "summarize"}]}, "config": None},
     )
 
     with (
+        # Without a valid 'ops' config, the retry returns 422 before the 409 check at admission.
+        patch("app.gateway.services.load_agent_config", side_effect=lambda name, **_: agents[name]),
         patch("app.gateway.services.resolve_agent_factory", return_value=object()),
         patch("app.gateway.services.run_agent", side_effect=AssertionError("worker must not attach")),
         pytest.raises(HTTPException) as excinfo,
     ):
         await start_run(
-            RunCreateRequest(input={"messages": [{"role": "user", "content": "translate"}]}),
+            RunCreateRequest(assistant_id=retry_assistant, input={"messages": [{"role": "user", "content": retry_text}]}),
             "thread-1",
             _make_start_run_request(peer),
             idempotency_key="http-run:same",

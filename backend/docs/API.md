@@ -501,6 +501,14 @@ error envelope use the name
 `GraphRecursionError`, and the message lists up to five outputs the run created
 but did not present.
 
+Clients polling `GET /api/threads/{thread_id}/runs/{run_id}`, the run list or
+its paginated form receive an `error` string when `status` is `error`. For
+`recursion_capped`, it explains the step limit, includes the effective limit
+when available and suggests continuing the conversation. Use `stop_reason`
+for programmatic handling. Other failures return a generic summary to keep
+exception details private. Non-error runs omit the field. The run messages
+endpoint returns conversation messages and does not carry stream error frames.
+
 **Configurable Options:**
 - `model_name` (string): Override the default model
 - `thinking_enabled` (boolean): Enable extended thinking for supported models

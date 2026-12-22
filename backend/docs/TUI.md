@@ -57,6 +57,11 @@ those words to the model.
 If the program reading a `--print` pipe closes it before the answer is written,
 DeerFlow exits quietly with status `1`.
 
+When stdout is not UTF-8, as on Windows when it is redirected or piped and uses
+the ANSI code page, `--json` records escape non-ASCII characters (`✅`), and
+`--print` replaces the characters the code page cannot encode with `?` instead
+of failing. Set `PYTHONUTF8=1` to write UTF-8 instead.
+
 If no TTY is available and no headless flag is given, `deerflow` prints guidance
 instead of hanging.
 

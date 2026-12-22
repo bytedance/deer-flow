@@ -1055,6 +1055,28 @@ def test_thread_deletion_keeps_the_slot_counted_until_the_remote_is_gone(opensan
     assert len(provider._retiring) == (1 if destroy_fails else 0)
 
 
+@pytest.mark.parametrize("existing", ["cold", "warm", "active"])
+def test_abandoned_thread_deletion_preserves_workspace_and_releases_capacity(opensandbox_server, existing) -> None:
+    provider = opensandbox_server.make({"thread_workspace": {"size": "2Gi"}, "replicas": 2, "overflow_policy": "reject"})
+    claim = opensandbox_server.server.claim_dir(_claim("user-1", "thread-1"))
+    claim.mkdir(parents=True)
+    marker = claim / "report.txt"
+    marker.write_text("report", encoding="utf-8")
+    if existing != "cold":
+        sandbox_id = provider.acquire("thread-1", user_id="user-1")
+        if existing == "warm":
+            provider.release(sandbox_id)
+
+    with provider.prepare_thread_storage_deletion("thread-1", user_id="user-1"):
+        provider.acquire("thread-2", user_id="user-1")
+        with pytest.raises(SandboxCapacityExceededError):
+            provider.acquire("thread-3", user_id="user-1")
+
+    assert marker.read_text(encoding="utf-8") == "report"
+    provider.acquire("thread-3", user_id="user-1")
+    assert len(opensandbox_server.server.sandboxes) == 2
+
+
 def test_reused_workspace_keeps_uploads_without_a_gateway_uploads_dir(opensandbox_server) -> None:
     claim = opensandbox_server.server.claim_dir(_claim("user-1", "thread-1"))
     (claim / "uploads").mkdir(parents=True)
