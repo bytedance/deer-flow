@@ -753,6 +753,25 @@ class _BoundAgentRuns:
             while True:
                 run = await self.get(thread_id=thread_id, run_id=run_id)
                 if run.status not in ("pending", "running"):
-                    return run
+                    if await self._outcome_committed(run):
+                        return run
+                    delay = 0.25
                 await asyncio.sleep(delay)
                 delay = min(delay * 2, 4)
+
+    async def _outcome_committed(self, run: AgentRun) -> bool:
+        """Whether a terminal status is final and its thread accepts another run.
+
+        The worker stages the status before it stores the delivery receipt. Until
+        the durable row follows, the outcome can still change and the thread
+        rejects a new run.
+        """
+        manager = getattr(self._host.app.state, "run_manager", None)
+        record = await manager.get(run.run_id, user_id=self._user_id) if manager is not None else None
+        if record is None:
+            return True
+        if record.status != run.status:
+            return False
+        # A worker that has exited cannot commit anymore, so do not wait for it.
+        worker_exited = record.task is None or record.task.done()
+        return worker_exited or (record.terminal_status_persisted and not record.finalizing)

@@ -430,6 +430,39 @@ async def test_wait_uses_capped_backoff_and_returns_terminal_status(host, monkey
 
 
 @pytest.mark.asyncio
+async def test_wait_returns_after_the_outcome_is_committed(runtime, monkeypatch):
+    import asyncio
+
+    runs, state, *_ = runtime
+    parked, release = asyncio.Event(), asyncio.Event()
+    commit = state.run_manager.set_status_if_not_cancelled
+
+    async def hold_commit(run_id, status, *, persist=True, **kwargs):
+        # The worker stages the status first and commits it once the delivery receipt is stored.
+        if persist and not parked.is_set():
+            parked.set()
+            await release.wait()
+        return await commit(run_id, status, persist=persist, **kwargs)
+
+    monkeypatch.setattr(state.run_manager, "set_status_if_not_cancelled", hold_commit)
+    thread = await runs.create_thread(thread_id="wait-commit")
+    first = await runs.start(thread_id=thread, input={"messages": [{"role": "user", "content": "first"}]})
+    try:
+        await asyncio.wait_for(parked.wait(), 5)
+        assert (await runs.get(thread_id=thread, run_id=first.run_id)).status == "success"
+        with pytest.raises(AgentRunError) as busy:
+            await runs.start(thread_id=thread, input={"messages": [{"role": "user", "content": "early"}]})
+        assert busy.value.status_code == 409
+        with pytest.raises(TimeoutError):
+            await runs.wait(thread_id=thread, run_id=first.run_id, timeout=0.05)
+    finally:
+        release.set()
+    assert (await runs.wait(thread_id=thread, run_id=first.run_id, timeout=5)).status == "success"
+    second = await runs.start(thread_id=thread, input={"messages": [{"role": "user", "content": "next"}]})
+    assert (await runs.wait(thread_id=thread, run_id=second.run_id, timeout=5)).status == "success"
+
+
+@pytest.mark.asyncio
 async def test_pre_model_interrupt_records_the_prompt_once_on_the_paused_run(runtime):
     from langchain_core.language_models.fake_chat_models import FakeListChatModel
 
