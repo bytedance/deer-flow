@@ -19,6 +19,7 @@ import stat
 import subprocess
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 import yaml
@@ -599,8 +600,9 @@ def test_sse_resume_never_starts_a_run_when_model_discovery_failed(tmp_path):
         mi._check_sse_resume(h)
 
 
+@pytest.mark.parametrize("check", [mi._check_cross_gateway_cancel, mi._check_agent_artifact])
 @pytest.mark.parametrize("mode", ["provider", "provider-using-smoke-name", "managed-catalog"])
-def test_cross_gateway_cancel_never_starts_a_provider_model(tmp_path, mode):
+def test_cross_gateway_checks_never_start_a_provider_model(tmp_path, mode, check):
     def unexpected(request):
         raise AssertionError(f"unexpected request {request.method} {request.url}")
 
@@ -614,7 +616,124 @@ def test_cross_gateway_cancel_never_starts_a_provider_model(tmp_path, mode):
         catalog.touch()
     h.with_llm = True
     with pytest.raises(mi.CheckSkipped, match="--smoke-model"):
-        mi._check_cross_gateway_cancel(h)
+        check(h)
+
+
+@pytest.mark.asyncio
+async def test_smoke_model_writes_once_then_presents_only_its_successful_write(tmp_path, monkeypatch):
+    monkeypatch.syspath_prepend(str(REPO_ROOT))
+    from langchain_core.messages import HumanMessage, ToolMessage
+    from scripts.dev_multi_instance_model import SmokeChatModel
+
+    from deerflow.agents.middlewares.tool_result_meta import normalize_tool_message, tool_result_for_model
+
+    model = SmokeChatModel(model=mi.SMOKE_MODEL_NAME, barrier_dir=tmp_path)
+    token = "a" * 32
+    path, content = mi.smoke_artifact(token)
+    assert path.startswith("/mnt/user-data/outputs/") and token in path and token in content
+    turn = [HumanMessage(content=mi.ARTIFACT_PROMPT_PREFIX + token)]
+    write = await model.ainvoke(turn)
+    assert (tmp_path / token).read_text(encoding="ascii")
+    (call,) = write.tool_calls
+    assert call["name"] == "write_file" and call["args"] == {"path": path, "content": content}
+    turn.append(write)
+
+    def feedback(content="OK", status="success", call_id=call["id"]):
+        return tool_result_for_model(normalize_tool_message(ToolMessage(content, name="write_file", status=status, tool_call_id=call_id)))
+
+    for failed in (feedback(call_id="unrelated"), feedback(status="error"), feedback("Error: denied"), feedback("not OK")):
+        assert not (await model.ainvoke([*turn, failed])).tool_calls
+    turn.append(feedback())
+    present = await model.ainvoke(turn)
+    (delivery,) = present.tool_calls
+    assert delivery["id"] != call["id"] and delivery["name"] == "present_files" and delivery["args"] == {"filepaths": [path]}
+    for result in ("Successfully presented files", "Error: denied"):
+        assert not (await model.ainvoke([*turn, present, ToolMessage(content=result, tool_call_id=delivery["id"])])).tool_calls
+    assert (await model.ainvoke([*turn, HumanMessage(content="ping")])).content == "pong"
+
+
+def _record_smoke_worker(request, barrier_dir, owner_prefix, failure):
+    owner = request.url.host == "a.test"
+    assert request.method == "POST" and request.url.path == ("/api/threads/t/runs" if owner else "/api/threads/peer/runs")
+    payload = json.loads(request.content)
+    assert payload["context"] == {"model_name": mi.SMOKE_MODEL_NAME, "model_selection_requested": mi.SMOKE_MODEL_NAME}
+    prefix = owner_prefix if owner else mi.IDENTITY_PROMPT_PREFIX
+    prompt = payload["input"]["messages"][0]["content"]
+    assert prompt.startswith(prefix)
+    token = prompt.removeprefix(prefix)
+    (barrier_dir / token).write_text("same" if failure == "same-worker" else request.url.host, encoding="ascii")
+    return token
+
+
+@pytest.mark.parametrize("failure", [None, "with-llm", "same-worker", "timeout", "error", "missing", "duplicate", "run_id", "thread_id", "event_type", "stale", "unsatisfied", "extra-path", "mismatch", "missing-file", "extra-byte"])
+def test_agent_artifact_from_peer_receipt(tmp_path, monkeypatch, failure):
+    import httpx
+
+    monkeypatch.setattr(mi, "time", SimpleNamespace(monotonic=iter(range(1000)).__next__, sleep=lambda _: None))
+    markers = tmp_path / "cancel-barriers"
+    markers.mkdir()
+    run = "/api/threads/t/runs/r"
+    reads = []
+    token = cancelled = None
+
+    def response(request):
+        nonlocal token, cancelled
+        assert failure != "with-llm"
+        host, path = request.url.host, request.url.path
+        if path == "/api/threads":
+            assert request.method == "POST"
+            return httpx.Response(200, json={"thread_id": "t" if host == "a.test" else "peer"})
+        if path.endswith("/runs"):
+            marker = _record_smoke_worker(request, markers, mi.ARTIFACT_PROMPT_PREFIX, failure)
+            if host == "a.test":
+                token = marker
+            return httpx.Response(200, json={"run_id": "r"})
+        if path == f"{run}/cancel":
+            assert request.url.params["action"] == "interrupt" and request.extensions["timeout"]["read"] <= 5
+            cancelled = (host, request.method)
+            return httpx.Response(202)
+        assert host == "b.test" and request.method == "GET" and token
+        reads.append(path)
+        if path == run:
+            if failure == "timeout" or len(reads) == 1:
+                return httpx.Response(200, json={"status": "running"})
+            return httpx.Response(200, json={"status": "error" if failure == "error" else "success"})
+        output, text = mi.smoke_artifact(token)
+        if path == f"{run}/events":
+            assert request.url.params == httpx.QueryParams(event_types="run.delivery")
+            paths = [output + ".old" if failure == "stale" else output]
+            presented = [output + ".other"] if failure == "mismatch" else paths * (2 if failure == "extra-path" else 1)
+            receipt = {"satisfied": 1 if failure == "unsatisfied" else True, "matched_paths": paths, "by_tool": {"present_files": presented}}
+            event = {"thread_id": "t", "run_id": "r", "event_type": "run.delivery", "content": receipt}
+            if failure in ("thread_id", "run_id", "event_type"):
+                event[failure] = "other"
+            return httpx.Response(200, json=[] if failure == "missing" else [event] * (2 if failure == "duplicate" else 1))
+        assert path == f"/api/threads/t/artifacts{output}"
+        if failure == "missing-file":
+            return httpx.Response(404)
+        return httpx.Response(200, content=text.encode() + (b"!" if failure == "extra-byte" else b""))
+
+    h = _offline_harness(tmp_path, response, models=[{"name": mi.SMOKE_MODEL_NAME}])
+    (tmp_path / "config.yaml").write_text(f"models:\n- use: {mi.SMOKE_MODEL_USE}\n", encoding="utf-8")
+    if failure == "with-llm":
+        h.with_llm = True
+        with pytest.raises(mi.CheckSkipped, match="without --with-llm"):
+            mi._check_agent_artifact(h)
+        return
+    if failure:
+        with pytest.raises(mi.CheckFailed, match="Timed out" if failure == "timeout" else None):
+            mi._check_agent_artifact(h)
+    else:
+        mi._check_agent_artifact(h)
+    if failure in ("same-worker", "timeout"):
+        assert cancelled == ("a.test", "POST")
+        assert set(reads) == ({run} if failure == "timeout" else set())
+    else:
+        expected = [run, run] if failure == "error" else [run, run, f"{run}/events"]
+        if failure in (None, "missing-file", "extra-byte"):
+            expected.append(f"/api/threads/t/artifacts{mi.smoke_artifact(token)[0]}")
+        assert reads == expected and cancelled is None
+    assert not list(markers.iterdir())
 
 
 @pytest.mark.parametrize("failure", [None, "replay-id", "replay-content", "missing-terminal-marker", "same-worker", "keyboard-interrupt"])
@@ -636,7 +755,7 @@ def test_cross_gateway_cancel_checks_owner_status_and_peer_replay(tmp_path, monk
 
     monkeypatch.setattr(mi, "_stream_ended_in_redis", stream_ended)
     if failure == "missing-terminal-marker":
-        monkeypatch.setattr(mi, "CANCEL_TIMEOUT", 0.1)
+        monkeypatch.setattr(mi, "SMOKE_TIMEOUT", 0.1)
 
     def response(request):
         nonlocal interrupted
@@ -646,13 +765,7 @@ def test_cross_gateway_cancel_checks_owner_status_and_peer_replay(tmp_path, monk
         if path == "/api/threads":
             return httpx.Response(200, json={"thread_id": "t" if host == "a.test" else "peer"})
         if path in {"/api/threads/t/runs", "/api/threads/peer/runs"}:
-            payload = json.loads(request.content)
-            assert payload["context"] == {"model_name": mi.SMOKE_MODEL_NAME, "model_selection_requested": mi.SMOKE_MODEL_NAME}
-            prefix = mi.CANCEL_PROMPT_PREFIX if host == "a.test" else mi.IDENTITY_PROMPT_PREFIX
-            prompt = payload["input"]["messages"][0]["content"]
-            assert prompt.startswith(prefix)
-            worker = "a" if failure == "same-worker" else host
-            (barrier_dir / prompt.removeprefix(prefix)).write_text(worker, encoding="ascii")
+            _record_smoke_worker(request, barrier_dir, mi.CANCEL_PROMPT_PREFIX, failure)
             return httpx.Response(200, json={"run_id": "r"})
         if path == base_path:
             return httpx.Response(200, json={"status": "interrupted" if interrupted else "running"})
