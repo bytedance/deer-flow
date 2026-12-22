@@ -6,9 +6,10 @@ from typing import Any, override
 
 from langchain.agents import AgentState
 from langchain.agents.middleware import AgentMiddleware
-from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
+from langchain_core.messages import AIMessage, ToolMessage
 from langgraph.runtime import Runtime
 
+from deerflow.agents.middlewares.message_utils import is_genuine_user_message
 from deerflow.agents.middlewares.model_response import append_visible_text, has_tool_call_intent, has_visible_content
 
 _FALLBACK_CONTENT = "The model completed the tool run but returned no final response. Please try again or use a different model."
@@ -18,9 +19,7 @@ def _tool_result_in_current_turn(messages: list[Any]) -> bool:
     """Return whether a tool result follows the latest real user message."""
     latest_user_index = -1
     for index, message in enumerate(messages):
-        if not isinstance(message, HumanMessage):
-            continue
-        if (message.additional_kwargs or {}).get("hide_from_ui"):
+        if not is_genuine_user_message(message):
             continue
         latest_user_index = index
     if latest_user_index == -1:

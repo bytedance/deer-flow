@@ -2,16 +2,119 @@
 
 from __future__ import annotations
 
+import json
 import time
+from unittest.mock import Mock
 
 import pytest
 
+from deerflow.utils import llm_text
 from deerflow.utils.llm_text import (
+    decode_json_payload,
     extract_response_text,
     strip_leading_think_blocks,
     strip_markdown_code_fence,
     strip_think_blocks,
 )
+
+
+@pytest.mark.parametrize("language", ["json", "JSON", ""])
+@pytest.mark.parametrize("line_ending", ["\n", "\r\n"])
+def test_decode_json_payload_accepts_a_complete_fence_after_citations(language: str, line_ending: str) -> None:
+    text = line_ending.join(("Source [1].", f"  ```{language}\t", "", '{"satisfied": true}', "  ```\t", "See [2]."))
+
+    assert decode_json_payload(text) == {"satisfied": True}
+
+
+def test_decode_json_payload_handles_many_unterminated_fences(monkeypatch: pytest.MonkeyPatch) -> None:
+    fence_body_pattern = Mock(wraps=llm_text._JSON_FENCE_BODY_RE)
+    monkeypatch.setattr(llm_text, "_JSON_FENCE_BODY_RE", fence_body_pattern)
+    text = '["Q1"]\n' + "```json\n{\n" * 12_000
+
+    assert decode_json_payload(text) == ["Q1"]
+    assert fence_body_pattern.match.call_count == 1
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        'The [test output](report.txt) confirms it.\n{"satisfied": true}',
+        '{"satisfied": true}\nSee ["Test output"](report.txt).',
+        'See ["Test output"](report(1).txt).\n{"satisfied": true}',
+        'See [test output](<report final.txt>).\n{"satisfied": true}',
+        '{"satisfied": true}\nSee ["Test output"](report.txt "Final report").',
+    ],
+)
+def test_decode_json_payload_ignores_markdown_links(text: str) -> None:
+    assert decode_json_payload(text) == {"satisfied": True}
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        '- [x] Tests passed\n{"satisfied": true}',
+        '{"satisfied": true}\n- [ ] File the test report',
+        '```json\n{"satisfied": true}\n```\n1. [ ] File the test report',
+    ],
+)
+def test_decode_json_payload_ignores_markdown_task_markers(text: str) -> None:
+    assert decode_json_payload(text) == {"satisfied": True}
+
+
+def test_decode_json_payload_preserves_standalone_empty_array() -> None:
+    assert decode_json_payload("[ ]") == []
+
+
+@pytest.mark.parametrize("language", ["text", ""])
+def test_decode_json_payload_skips_closed_non_json_fence(language: str) -> None:
+    text = f'```{language}\nTests passed\n```\n[Full report](report.txt)\n```json\n{{"satisfied": true}}\n```'
+
+    assert decode_json_payload(text) == {"satisfied": True}
+
+
+def test_decode_json_payload_keeps_shorter_fences_inside_code() -> None:
+    log = "````text\n```\n[Full report](report.txt)\n````"
+    text = log + '\n```json\n{"satisfied": true}\n```'
+
+    assert decode_json_payload(text) == {"satisfied": True}
+
+
+def test_decode_json_payload_preserves_array_before_parenthetical_prose() -> None:
+    assert decode_json_payload('["Q1"](the answer is above)') == ["Q1"]
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        '{"satisfied": true}\nSee ["Test output"](report.txt).\n{"satisfied": false}',
+        '{"satisfied": true}\n["A second answer"](explanation follows here)',
+        '{"satisfied": true} - [ ] File the test report',
+    ],
+)
+def test_decode_json_payload_rejects_an_extra_payload(text: str) -> None:
+
+    with pytest.raises(ValueError, match="More than one JSON payload"):
+        decode_json_payload(text)
+
+
+def test_decode_json_payload_skips_text_that_cannot_start_a_container(monkeypatch: pytest.MonkeyPatch) -> None:
+    decoder = Mock(wraps=json.JSONDecoder())
+    monkeypatch.setattr(llm_text.json, "JSONDecoder", Mock(return_value=decoder))
+    text = '["Q1"]\n' + "{not-json\n" * 256
+
+    assert decode_json_payload(text) == ["Q1"]
+    assert decoder.raw_decode.call_count == 1
+
+
+def test_decode_json_payload_limits_ambiguous_prose_scans(monkeypatch: pytest.MonkeyPatch) -> None:
+    decoder = Mock(wraps=json.JSONDecoder())
+    monkeypatch.setattr(llm_text.json, "JSONDecoder", Mock(return_value=decoder))
+    text = '["Q1"]\n' + '{"key": invalid}\n' * 256
+
+    with pytest.raises(ValueError, match="Too many ambiguous JSON payload candidates"):
+        decode_json_payload(text)
+
+    assert decoder.raw_decode.call_count == 1 + llm_text._MAX_EXTRA_JSON_CANDIDATE_CHECKS
 
 
 @pytest.mark.parametrize("cleaner", [strip_think_blocks, strip_leading_think_blocks])

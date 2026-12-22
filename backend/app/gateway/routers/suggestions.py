@@ -1,5 +1,4 @@
 import asyncio
-import json
 import logging
 
 from fastapi import APIRouter, Depends, Request
@@ -43,15 +42,8 @@ _strip_think_blocks_outside_json_strings = llm_text.strip_think_blocks_outside_j
 
 
 def _parse_json_string_list(text: str) -> list[str] | None:
-    candidate = _strip_think_blocks_outside_json_strings(text)
-    candidate = _strip_markdown_code_fence(candidate)
-    start = candidate.find("[")
-    end = candidate.rfind("]")
-    if start == -1 or end == -1 or end <= start:
-        return None
-    candidate = candidate[start : end + 1]
     try:
-        data = json.loads(candidate)
+        data = llm_text.decode_json_payload(text)
     except Exception:
         return None
     if not isinstance(data, list):
@@ -67,16 +59,33 @@ def _parse_json_string_list(text: str) -> list[str] | None:
     return out
 
 
+# Follow-up questions need the gist of each message, not a whole research
+# report resent on every turn (title generation clips the same way).
+_MAX_MESSAGE_CHARS = 1000
+# Bound the total prompt too: only the most recent messages are used (the web
+# UI sends six). Older ones are dropped rather than rejected, so API clients
+# that send a longer history keep working.
+_MAX_MESSAGES = 20
+
+
+def _clip_message(content: str) -> str:
+    text = content.strip()
+    if len(text) > _MAX_MESSAGE_CHARS:
+        return text[:_MAX_MESSAGE_CHARS] + " …"
+    return text
+
+
 def _format_conversation(messages: list[SuggestionMessage]) -> str:
     parts: list[str] = []
-    for m in messages:
+    for m in messages[-_MAX_MESSAGES:]:
         role = m.role.strip().lower()
+        text = _clip_message(m.content)
         if role in ("user", "human"):
-            parts.append(f"User: {m.content.strip()}")
+            parts.append(f"User: {text}")
         elif role in ("assistant", "ai"):
-            parts.append(f"Assistant: {m.content.strip()}")
+            parts.append(f"Assistant: {text}")
         else:
-            parts.append(f"{m.role}: {m.content.strip()}")
+            parts.append(f"{m.role}: {text}")
     return "\n".join(parts).strip()
 
 

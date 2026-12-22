@@ -225,127 +225,210 @@ test.describe("Artifact preview stability", () => {
     });
   }
 
-  test("loads protected HTML sibling resources while retaining an opaque sandbox", async ({
-    page,
-    context,
-    baseURL,
-  }, testInfo) => {
-    const threadId = "00000000-0000-0000-0000-000000003140";
-    const filepath = "/mnt/user-data/outputs/authenticated-report.html";
-    const stylesheet =
-      '@import "nested.css"; h1{background-image:url(chart.png)}';
-    const integrity = `sha256-${createHash("sha256").update(stylesheet).digest("base64")}`;
-    const content = `<link rel="stylesheet" href="style.css" integrity="${integrity}"><script src="app.js"></script><h1>Authenticated report</h1><img id="chart" src="chart.png">`;
-    mockLangGraphAPI(page, {
-      threads: [
+  for (const fixture of [
+    { name: "default", base: "", directory: "" },
+    { name: "relative", base: '<base href="assets/">', directory: "assets/" },
+    { name: "empty", base: '<base href="">', directory: "" },
+    {
+      name: "empty without scripts",
+      base: '<meta http-equiv="Content-Security-Policy" content="script-src \'none\'"><base href="">',
+      directory: "",
+    },
+    { name: "invalid", base: '<base href="http://[">', directory: "" },
+    { name: "target-only", base: '<base target="_blank">', directory: "" },
+  ]) {
+    test(`loads protected HTML resources with a ${fixture.name} base in an opaque sandbox`, async ({
+      page,
+      context,
+      baseURL,
+    }, testInfo) => {
+      const threadId = "00000000-0000-0000-0000-000000003140";
+      const filepath = "/mnt/user-data/outputs/authenticated-report.html";
+      const stylesheet =
+        '@import "nested.css"; h1{background-image:url(chart.png)}';
+      const integrity = `sha256-${createHash("sha256").update(stylesheet).digest("base64")}`;
+      const wrongIntegrity = `sha256-${Buffer.alloc(32).toString("base64")}`;
+      const browserResources =
+        fixture.name === "empty"
+          ? `<script src="/public/review-integrity.js" crossorigin="anonymous" integrity="${wrongIntegrity}"></script><link rel="stylesheet" href="/public/review-integrity.css" crossorigin="anonymous" integrity="${wrongIntegrity}">`
+          : "";
+      const content = `${fixture.base}<link rel="stylesheet" href="style.css" integrity="${integrity}"><script src="app.js"></script>${browserResources}<h1>Authenticated report</h1><img id="chart" src="chart.png"><a href="details.html">Details</a><a href=" &#x09;#details&#x0A; ">Jump to section</a><div style="height:1500px"></div><h2 id="details">Report section</h2>`;
+      const publicRequests: string[] = [];
+      await page.route("**/public/review-integrity.*", async (route) => {
+        const script = route.request().url().endsWith(".js");
+        publicRequests.push(script ? "script" : "style");
+        await route.fulfill({
+          contentType: script ? "application/javascript" : "text/css",
+          headers: { "Access-Control-Allow-Origin": "*" },
+          body: script
+            ? "window.addEventListener('DOMContentLoaded',()=>{document.body.dataset.unverifiedScript='ran'})"
+            : "h1{color:rgb(99,99,99)!important}",
+        });
+      });
+      mockLangGraphAPI(page, {
+        threads: [
+          {
+            thread_id: threadId,
+            messages: presentFilesMessages(filepath),
+            artifacts: [filepath],
+          },
+        ],
+      });
+      await context.addCookies([
         {
-          thread_id: threadId,
-          messages: presentFilesMessages(filepath),
-          artifacts: [filepath],
+          name: "access_token",
+          value: "preview-session",
+          url: baseURL!,
+          httpOnly: true,
+          sameSite: "Lax",
         },
-      ],
+      ]);
+      const resources: Array<{ filename: string; authenticated: boolean }> = [];
+      await page.route(
+        `**/api/threads/${threadId}/artifacts/mnt/user-data/outputs/**`,
+        async (route) => {
+          const filename = new URL(route.request().url()).pathname
+            .split("/")
+            .pop()!;
+          const headers = await route.request().allHeaders();
+          const authenticated =
+            headers.cookie?.includes("access_token=preview-session") ?? false;
+          if (filename !== "authenticated-report.html")
+            resources.push({ filename, authenticated });
+          if (!authenticated)
+            return route.fulfill({ status: 401, body: "unauthorized" });
+          const bodies: Record<
+            string,
+            { contentType: string; body: string | Buffer }
+          > = {
+            "authenticated-report.html": {
+              contentType: "text/html",
+              body: content,
+            },
+            "style.css": {
+              contentType: "text/css",
+              body: stylesheet,
+            },
+            "nested.css": {
+              contentType: "text/css",
+              body: "h1{color:rgb(1,2,3)}",
+            },
+            "app.js": {
+              contentType: "application/javascript",
+              body: "window.addEventListener('DOMContentLoaded',()=>{document.body.dataset.scriptLoaded='true'})",
+            },
+            "chart.png": {
+              contentType: "image/png",
+              body: Buffer.from(
+                "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+yA1kAAAAASUVORK5CYII=",
+                "base64",
+              ),
+            },
+          };
+          const response = bodies[filename];
+          if (!response) return route.fulfill({ status: 404 });
+          await route.fulfill(response);
+        },
+      );
+      await page.goto(`/workspace/chats/${threadId}`);
+      await page
+        .getByText("authenticated-report.html", { exact: true })
+        .first()
+        .click();
+      const iframe = page.locator(
+        '#artifacts iframe[title="Artifact preview"]',
+      );
+      await expect(iframe).toHaveAttribute(
+        "sandbox",
+        "allow-scripts allow-forms",
+      );
+      const frame = iframe.contentFrame();
+      await expect(
+        frame.getByRole("link", { name: "Details" }),
+      ).toHaveJSProperty(
+        "href",
+        `${baseURL}/api/threads/${threadId}/artifacts/mnt/user-data/outputs/${fixture.directory}details.html`,
+      );
+      if (fixture.name === "empty without scripts") {
+        await expect(frame.locator("body")).not.toHaveAttribute(
+          "data-script-loaded",
+        );
+      } else {
+        await expect(frame.locator("body")).toHaveAttribute(
+          "data-script-loaded",
+          "true",
+        );
+      }
+      await expect(frame.locator("h1")).toHaveCSS("color", "rgb(1, 2, 3)");
+      if (fixture.name === "empty") {
+        await expect
+          .poll(() => [...new Set(publicRequests)].sort())
+          .toEqual(["script", "style"]);
+        await expect(
+          frame.locator('script[src$="review-integrity.js"]'),
+        ).toHaveAttribute("integrity", wrongIntegrity);
+        await expect(
+          frame.locator('link[href$="review-integrity.css"]'),
+        ).toHaveAttribute("integrity", wrongIntegrity);
+        await expect(frame.locator("body")).not.toHaveAttribute(
+          "data-unverified-script",
+        );
+      }
+      await expect
+        .poll(() =>
+          frame
+            .locator("#chart")
+            .evaluate((image) => (image as HTMLImageElement).naturalWidth),
+        )
+        .toBe(1);
+      expect(resources).toHaveLength(4);
+      expect(resources.every((resource) => resource.authenticated)).toBe(true);
+      if (fixture.name.startsWith("empty")) {
+        await frame.getByRole("link", { name: "Jump to section" }).click();
+        await expect
+          .poll(() =>
+            frame.locator("body").evaluate(() => ({
+              protocol: location.protocol,
+              hash: location.hash,
+              reached:
+                Math.abs(
+                  document.getElementById("details")!.getBoundingClientRect()
+                    .top,
+                ) < innerHeight,
+              scrolled: scrollY > 0,
+            })),
+          )
+          .toEqual({
+            protocol: "data:",
+            hash: "#details",
+            reached: true,
+            scrolled: true,
+          });
+        expect(resources).toHaveLength(4);
+      }
+      expect(
+        await frame.locator("body").evaluate(() => {
+          try {
+            return !!window.parent.document;
+          } catch {
+            return false;
+          }
+        }),
+      ).toBe(false);
+      expect(
+        await frame.locator("body").evaluate(() => {
+          try {
+            return document.cookie;
+          } catch {
+            return "blocked";
+          }
+        }),
+      ).toBe("blocked");
+      await iframe.screenshot({
+        path: testInfo.outputPath("html-preview.png"),
+      });
     });
-    await context.addCookies([
-      {
-        name: "access_token",
-        value: "preview-session",
-        url: baseURL!,
-        httpOnly: true,
-        sameSite: "Lax",
-      },
-    ]);
-    const resources: Array<{ filename: string; authenticated: boolean }> = [];
-    await page.route(
-      `**/api/threads/${threadId}/artifacts/mnt/user-data/outputs/*`,
-      async (route) => {
-        const filename = new URL(route.request().url()).pathname
-          .split("/")
-          .pop()!;
-        const headers = await route.request().allHeaders();
-        const authenticated =
-          headers.cookie?.includes("access_token=preview-session") ?? false;
-        if (filename !== "authenticated-report.html")
-          resources.push({ filename, authenticated });
-        if (!authenticated)
-          return route.fulfill({ status: 401, body: "unauthorized" });
-        const bodies: Record<
-          string,
-          { contentType: string; body: string | Buffer }
-        > = {
-          "authenticated-report.html": {
-            contentType: "text/html",
-            body: content,
-          },
-          "style.css": {
-            contentType: "text/css",
-            body: stylesheet,
-          },
-          "nested.css": {
-            contentType: "text/css",
-            body: "h1{color:rgb(1,2,3)}",
-          },
-          "app.js": {
-            contentType: "application/javascript",
-            body: "window.addEventListener('DOMContentLoaded',()=>{document.body.dataset.scriptLoaded='true'})",
-          },
-          "chart.png": {
-            contentType: "image/png",
-            body: Buffer.from(
-              "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+yA1kAAAAASUVORK5CYII=",
-              "base64",
-            ),
-          },
-        };
-        const response = bodies[filename];
-        if (!response) return route.fulfill({ status: 404 });
-        await route.fulfill(response);
-      },
-    );
-    await page.goto(`/workspace/chats/${threadId}`);
-    await page
-      .getByText("authenticated-report.html", { exact: true })
-      .first()
-      .click();
-    const iframe = page.locator('#artifacts iframe[title="Artifact preview"]');
-    await expect(iframe).toHaveAttribute(
-      "sandbox",
-      "allow-scripts allow-forms",
-    );
-    const frame = iframe.contentFrame();
-    await expect(frame.locator("body")).toHaveAttribute(
-      "data-script-loaded",
-      "true",
-    );
-    await expect(frame.locator("h1")).toHaveCSS("color", "rgb(1, 2, 3)");
-    await expect
-      .poll(() =>
-        frame
-          .locator("#chart")
-          .evaluate((image) => (image as HTMLImageElement).naturalWidth),
-      )
-      .toBe(1);
-    expect(resources).toHaveLength(4);
-    expect(resources.every((resource) => resource.authenticated)).toBe(true);
-    expect(
-      await frame.locator("body").evaluate(() => {
-        try {
-          return !!window.parent.document;
-        } catch {
-          return false;
-        }
-      }),
-    ).toBe(false);
-    expect(
-      await frame.locator("body").evaluate(() => {
-        try {
-          return document.cookie;
-        } catch {
-          return "blocked";
-        }
-      }),
-    ).toBe("blocked");
-    await iframe.screenshot({ path: testInfo.outputPath("html-preview.png") });
-  });
+  }
 
   for (const [index, filename] of ["constructor", "data.__proto__"].entries()) {
     test(`keeps ${filename} artifacts on the download fallback`, async ({

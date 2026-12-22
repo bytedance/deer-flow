@@ -22,11 +22,14 @@ monkeypatching `Path.iterdir` or `Path.unlink`, so they stay deterministic.
 
 from __future__ import annotations
 
+import json
+import os
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
 
-from deerflow.community.aio_sandbox.quarantine import SandboxQuarantine
+from deerflow.community.aio_sandbox.quarantine import DockerTeardownTarget, SandboxQuarantine
 from deerflow.community.aio_sandbox.sandbox_info import SandboxInfo
 
 
@@ -154,3 +157,81 @@ def test_retire_replaced_generations_keeps_the_live_fence_when_a_peer_drops_a_st
     assert not raced_record.exists()
     assert (directory / store._key("gen-2")).exists()
     assert directory.exists()
+
+
+def test_docker_teardown_snapshots_survive_restart_and_retire_only_their_generation(tmp_path):
+    store = SandboxQuarantine(tmp_path, "local:boxes")
+    a = DockerTeardownTarget("same-id", "a" * 64)
+    b = DockerTeardownTarget("same-id", "b" * 64)
+    unknown = SandboxInfo("same-id", "")
+    for target in (a, b):
+        store.mark(SandboxInfo(target.sandbox_id, "", container_id=target.container_id))
+        assert store.save_teardown(target) == target
+    captured = replace(a, proxy_id="1" * 64, network_ids=("2" * 64,), resources_captured=True)
+    assert store.save_teardown(captured) == captured
+
+    restarted = SandboxQuarantine(tmp_path, "local:boxes")
+    assert restarted.save_teardown(a) == captured
+    assert restarted.save_teardown(replace(captured, proxy_id="9" * 64)) == captured
+    assert set(restarted.pending_teardowns("same-id")) == {captured, b}
+    assert set(restarted.pending_teardowns()) == {captured, b}
+    assert not restarted.pending_teardowns("other-id")
+    assert not SandboxQuarantine(tmp_path, "local:another-provider").pending_teardowns()
+
+    restarted.retire_teardown(captured)
+    assert restarted.pending_teardowns("same-id") == [b]
+    assert not restarted.contains(SandboxInfo("same-id", "", container_id=a.container_id))
+    assert restarted.contains(SandboxInfo("same-id", "", container_id=b.container_id))
+    restarted.mark(unknown)
+    restarted.retire_teardown(captured)
+    restarted.retire_teardown(b)
+    assert not restarted.pending_teardowns()
+    assert restarted.contains(unknown)
+    assert restarted.contains(SandboxInfo("same-id", "", container_id="future"))
+
+
+def test_docker_intent_is_not_a_wildcard_quarantine_and_survives_legacy_retire(tmp_path):
+    store = SandboxQuarantine(tmp_path, "local")
+    a = DockerTeardownTarget("same-id", "a" * 64)
+    store.save_teardown(a)
+    store.retire(SandboxInfo("same-id", ""))
+    store.retire_replaced_generations(SandboxInfo("same-id", "", container_id="b" * 64))
+    assert store.pending_teardowns() == [a]
+    b = SandboxInfo("same-id", "", container_id="b" * 64)
+    assert not store.contains(b)
+
+    # An empty legacy directory can be the surviving part of a crashed mark();
+    # an explicit intent that never wrote that marker cannot retire it.
+    store._directory(b).mkdir(mode=0o700)
+    store.retire_teardown(a)
+    assert store.contains(b)
+
+
+def test_failed_auxiliary_snapshot_publication_leaves_original_teardown_intent(tmp_path, monkeypatch):
+    store = SandboxQuarantine(tmp_path, "local")
+    target = DockerTeardownTarget("box", "c" * 64)
+    captured = replace(target, proxy_id="d" * 64, resources_captured=True)
+    store.save_teardown(target)
+
+    def fail_publish(*args):
+        raise OSError("simulated publication failure")
+
+    with monkeypatch.context() as m:
+        m.setattr(os, "replace", fail_publish)
+        with pytest.raises(OSError, match="publication failure"):
+            store.save_teardown(captured)
+    replay = SandboxQuarantine(tmp_path, "local")
+    assert replay.pending_teardowns("box") == [target]
+    assert replay.save_teardown(captured) == captured
+
+
+def test_restored_docker_intent_refuses_auxiliary_resource_names(tmp_path):
+    store = SandboxQuarantine(tmp_path, "local")
+    target = DockerTeardownTarget("box", "a" * 64, proxy_id="b" * 64, resources_captured=True)
+    store.save_teardown(target)
+    record = store._teardown_path(target)
+    data = json.loads(record.read_text(encoding="utf-8"))
+    data["proxy_id"] = "deer-flow-netproxy-box"
+    record.write_text(json.dumps(data), encoding="utf-8")
+    with pytest.raises(ValueError, match="full physical resource IDs"):
+        store.pending_teardowns("box")

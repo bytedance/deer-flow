@@ -14,8 +14,11 @@ which persists no run history to report on.
 import asyncio
 import logging
 import math
+import re
 from datetime import UTC, datetime, time, timedelta
-from typing import NamedTuple
+from datetime import timezone as fixed_timezone
+from typing import Annotated, NamedTuple
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from fastapi import APIRouter, HTTPException, Query, Request
 from pydantic import BaseModel, Field
@@ -223,10 +226,25 @@ def _pricing_currency(pricing: dict[str, _ModelPricing]) -> str | None:
     return next(iter(pricing.values())).currency if pricing else None
 
 
+# Dated snapshot suffix providers append when they resolve an alias, e.g.
+# ``gpt-4o`` -> ``gpt-4o-2024-08-06``, ``claude-sonnet-4-5`` -> ``claude-sonnet-4-5-20250929``.
+_SNAPSHOT_SUFFIX = re.compile(r"-(?:\d{4}-\d{2}-\d{2}|\d{8})$")
+
+
 def _lookup_pricing(pricing: dict[str, _ModelPricing], model: str | None) -> _ModelPricing | None:
+    """Price for a provider-reported model id.
+
+    Usage buckets carry the id the provider reported, which for an alias is
+    often a dated snapshot. An exact match wins, so a snapshot priced on its
+    own keeps that price; otherwise the snapshot falls back to its alias.
+    """
     if not model:
         return None
-    return pricing.get(model) or pricing.get(model.lower())
+    price = pricing.get(model) or pricing.get(model.lower())
+    if price is None:
+        base = _SNAPSHOT_SUFFIX.sub("", model)
+        price = pricing.get(base) or pricing.get(base.lower())
+    return price
 
 
 def _token_cost(input_tokens: int, output_tokens: int, price: _ModelPricing, cache_read_tokens: int = 0) -> float:
@@ -384,7 +402,10 @@ async def console_stats(request: Request) -> ConsoleStatsResponse:
     # Subagent batch items are not runs; their tokens and spend still count.
     # Each entry is one model's tokens of one item attempt, priced at that
     # model's rate with its cache hits.
-    for item in await SubagentBatchRepository(sf).list_item_token_usage(user_id=user_id or None):
+    for item in await SubagentBatchRepository(sf).list_item_token_usage(user_id=user_id or None, include_missing=True):
+        if _usage_is_missing(item):
+            total_cost = None
+            continue
         total_tokens += item["total_tokens"]
         price = _lookup_pricing(pricing, item["model_name"])
         if total_cost is not None and price is not None:
@@ -421,7 +442,7 @@ async def console_stats(request: Request) -> ConsoleStatsResponse:
 async def console_runs(
     request: Request,
     limit: int = Query(default=20, ge=1, le=100),
-    offset: int = Query(default=0, ge=0),
+    offset: int = Query(default=0, ge=0, le=2**63 - 1),
     status: str | None = Query(default=None, description="Filter by run status (e.g. running, success, error)"),
 ) -> ConsoleRunsResponse:
     """Return a page of the user's runs across all threads."""
@@ -492,16 +513,24 @@ async def console_runs(
 async def console_usage(
     request: Request,
     days: int = Query(default=14, ge=1, le=90),
-    tz_offset_minutes: int = Query(default=0, ge=-840, le=840, description="Local-time offset from UTC for day bucketing"),
+    tz_offset_minutes: int = Query(default=0, ge=-840, le=840, description="UTC offset in minutes for day bucketing when timezone is omitted"),
+    timezone: Annotated[str | None, Query(max_length=128, description="IANA time zone that overrides tz_offset_minutes for day bucketing")] = None,
 ) -> ConsoleUsageResponse:
     """Aggregate token usage by local day and by model."""
     sf = _session_factory_or_503()
     user_id = await get_current_user(request)
 
-    tz_delta = timedelta(minutes=tz_offset_minutes)
-    today_local = (datetime.now(UTC) + tz_delta).date()
+    if timezone is None:
+        tz = fixed_timezone(timedelta(minutes=tz_offset_minutes))
+    else:
+        try:
+            tz = await asyncio.to_thread(ZoneInfo, timezone)
+        except (ZoneInfoNotFoundError, ValueError, OSError) as exc:
+            raise HTTPException(status_code=422, detail="Invalid time zone") from exc
+
+    today_local = datetime.now(tz).date()
     start_local = today_local - timedelta(days=days - 1)
-    window_start_utc = datetime.combine(start_local, time.min, tzinfo=UTC) - tz_delta
+    window_start_utc = datetime.combine(start_local, time.min, tzinfo=tz).astimezone(UTC)
 
     stmt = select(RunRow).where(RunRow.operation_kind == "run", RunRow.created_at >= window_start_utc)
     if user_id:
@@ -522,11 +551,19 @@ async def console_usage(
     total_cost = 0.0 if pricing else None
     missing_models: set[str] = set()
     missing_model_prices: set[int] = set()
+
+    def mark_missing_model(model: str, price: _ModelPricing | None) -> None:
+        missing_models.add(model.lower())
+        if price is not None:
+            # Configured name/provider-ID aliases share this entry. Equal
+            # rates on an unrelated model are not aliases.
+            missing_model_prices.add(id(price))
+
     for row in rows:
         created = _as_utc(row.created_at)
         if created is None:
             continue
-        local_date = ((created + tz_delta).date()).isoformat()
+        local_date = created.astimezone(tz).date().isoformat()
         bucket = day_buckets.get(local_date)
         if bucket is None:
             # Row sits just outside the local window (UTC-window over-fetch); skip.
@@ -567,11 +604,7 @@ async def console_usage(
                 entry.cache_read_tokens += _token_count(usage.get("cache_read_tokens"))
                 price = _lookup_pricing(pricing, model)
                 if _usage_is_missing(usage):
-                    missing_models.add(model.lower())
-                    if price is not None:
-                        # Configured name/provider-ID aliases share this entry;
-                        # equal rates on an unrelated model are not aliases.
-                        missing_model_prices.add(id(price))
+                    mark_missing_model(model, price)
                 if price is not None:
                     model_cost = _token_cost(_token_count(usage.get("input_tokens")), _token_count(usage.get("output_tokens")), price, _token_count(usage.get("cache_read_tokens")))
                     entry.cost = round((entry.cost or 0.0) + model_cost, 6)
@@ -587,14 +620,21 @@ async def console_usage(
     # Subagent batch items run outside any run. Each entry is one model's
     # tokens of one item attempt, dated by when that attempt's usage was
     # written and priced at that model's rate with its cache hits.
-    batch_items = await SubagentBatchRepository(sf).list_item_token_usage(user_id=user_id or None, updated_since=window_start_utc)
+    batch_items = await SubagentBatchRepository(sf).list_item_token_usage(user_id=user_id or None, updated_since=window_start_utc, include_missing=True)
     window_items: set[str] = set()
     day_items: dict[str, set[str]] = {}
     for item in batch_items:
         at = _as_utc(item["at"])
-        day = ((at + tz_delta).date()).isoformat() if at is not None else None
+        day = at.astimezone(tz).date().isoformat() if at is not None else None
         bucket = day_buckets.get(day) if day is not None else None
         if bucket is None:
+            continue
+        model = item["model_name"] or "unknown"
+        price = _lookup_pricing(pricing, item["model_name"])
+        if _usage_is_missing(item):
+            mark_missing_model(model, price)
+            bucket.cost = None
+            total_cost = None
             continue
         bucket.total_tokens += item["total_tokens"]
         bucket.input_tokens += item["input_tokens"]
@@ -603,12 +643,10 @@ async def console_usage(
         bucket.batch_items = len(day_items[day])
         total_tokens += item["total_tokens"]
         window_items.add(item["item_id"])
-        model = item["model_name"] or "unknown"
         entry = by_model.setdefault(model, ConsoleUsageModelBreakdown())
         entry.tokens += item["total_tokens"]
         entry.input_tokens += item["input_tokens"]
         entry.cache_read_tokens += item["cache_read_tokens"]
-        price = _lookup_pricing(pricing, item["model_name"])
         if price is not None:
             item_cost = _token_cost(item["input_tokens"], item["output_tokens"], price, item["cache_read_tokens"])
             entry.cost = round((entry.cost or 0.0) + item_cost, 6)

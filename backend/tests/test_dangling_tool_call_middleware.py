@@ -41,6 +41,18 @@ def _invalid_tc(name="write_file", tc_id="write_file:36", error="Failed to parse
     }
 
 
+@pytest.mark.parametrize(
+    "message",
+    [
+        AIMessage(content="Which directory?", invalid_tool_calls=[_invalid_tc("ask_clarification")]),
+        AIMessage(content="partial answer", invalid_tool_calls=[_invalid_tc()]),
+        AIMessage(content="", tool_calls=[_tc()], invalid_tool_calls=[_invalid_tc()]),
+    ],
+)
+def test_invalid_only_guard_preserves_clarification_text_and_executable_calls(message):
+    assert DanglingToolCallMiddleware().after_model({"messages": [message]}, None) is None
+
+
 class TestBuildPatchedMessagesNoPatch:
     def test_empty_messages(self):
         mw = DanglingToolCallMiddleware()
@@ -526,12 +538,13 @@ class TestBuildPatchedMessagesPatching:
     def test_valid_adjacent_tool_results_are_unchanged(self):
         mw = DanglingToolCallMiddleware()
         msgs = [
-            _ai_with_tool_calls([_tc("bash", "call_1")]),
+            AIMessage(content="", tool_calls=[_tc("bash", "call_1")], response_metadata={"id": "resp_valid"}),
             _tool_msg("call_1", "bash"),
             HumanMessage(content="next"),
         ]
 
         assert mw._build_patched_messages(msgs) is None
+        assert msgs[0].response_metadata["id"] == "resp_valid"
 
     def test_reused_tool_call_ids_across_ai_turns_keep_their_own_tool_results(self):
         mw = DanglingToolCallMiddleware()
@@ -579,7 +592,7 @@ class TestBuildPatchedMessagesPatching:
         assert patched[3].tool_call_id == "web_search:11"
         assert patched[3].status == "error"
 
-    def test_reused_tool_call_id_consumes_later_result_for_first_dangling_occurrence(self):
+    def test_reused_tool_call_id_result_answers_the_later_call_not_the_dangling_one(self):
         mw = DanglingToolCallMiddleware()
         result = _tool_msg("web_search:11", "web_search")
         msgs = [
@@ -591,11 +604,303 @@ class TestBuildPatchedMessagesPatching:
         patched = mw._build_patched_messages(msgs)
 
         assert patched is not None
-        assert patched[1] is result
-        assert patched[1].status == "success"
-        assert isinstance(patched[3], ToolMessage)
-        assert patched[3].tool_call_id == "web_search:11"
-        assert patched[3].status == "error"
+        assert isinstance(patched[1], ToolMessage)
+        assert patched[1].tool_call_id == "web_search:11"
+        assert patched[1].status == "error"
+        assert patched[3] is result
+
+    @pytest.mark.parametrize(("later_tool", "result_name"), [("ls", "ls"), ("bash", "bash"), ("ls", None)])
+    def test_interrupted_call_does_not_take_a_later_turns_result_for_a_reused_id(self, later_tool, result_name):
+        # Some providers number every response's calls from call_0. The first
+        # turn was stopped while its call ran, so it has no stored result.
+        mw = DanglingToolCallMiddleware()
+        later_result = ToolMessage(content="report.pdf", tool_call_id="call_0", name=result_name)
+        msgs = [
+            HumanMessage(content="run the long job"),
+            _ai_with_tool_calls([_tc("bash", "call_0")]),
+            HumanMessage(content="never mind, list the files"),
+            _ai_with_tool_calls([_tc(later_tool, "call_0")]),
+            later_result,
+        ]
+
+        patched = mw._build_patched_messages(msgs)
+
+        assert patched is not None
+        assert [type(message).__name__ for message in patched] == ["HumanMessage", "AIMessage", "ToolMessage", "HumanMessage", "AIMessage", "ToolMessage"]
+        assert patched[2].status == "error"
+        assert patched[2].name == "bash"
+        assert "interrupted" in patched[2].content
+        assert patched[5] is later_result
+
+    def test_every_later_turn_keeps_its_own_result_after_an_interrupted_reused_id(self):
+        mw = DanglingToolCallMiddleware()
+        results = [ToolMessage(content=f"listing {turn}", tool_call_id="call_0", name="ls") for turn in range(3)]
+        msgs = [_ai_with_tool_calls([_tc("bash", "call_0")]), HumanMessage(content="list the files instead")]
+        for result in results:
+            msgs += [_ai_with_tool_calls([_tc("ls", "call_0")]), result]
+
+        patched = mw._build_patched_messages(msgs)
+
+        assert patched is not None
+        assert patched[1].status == "error"
+        assert patched[2:] == msgs[1:]
+
+    @pytest.mark.parametrize("earlier_tool", ["bash", "ls"])
+    def test_second_result_for_the_latest_call_is_not_given_to_an_earlier_interrupted_call(self, earlier_tool):
+        # With the same tool name, a duplicate and a delayed result for the
+        # interrupted call look alike, so the latest turn keeps ownership.
+        mw = DanglingToolCallMiddleware()
+        result = _tool_msg("call_0", "ls")
+        duplicate = _tool_msg("call_0", "ls")
+        msgs = [
+            _ai_with_tool_calls([_tc(earlier_tool, "call_0")]),
+            HumanMessage(content="next"),
+            _ai_with_tool_calls([_tc("ls", "call_0")]),
+            result,
+            duplicate,
+        ]
+
+        patched = mw._build_patched_messages(msgs)
+
+        assert patched is not None
+        assert patched[1].status == "error"
+        assert patched[2:] == [msgs[1], msgs[2], result]
+        assert not any(message is duplicate for message in patched)
+
+    def test_delayed_result_named_for_an_earlier_tool_reaches_that_call(self):
+        # Different tools reused call_0 and their results arrived out of order.
+        mw = DanglingToolCallMiddleware()
+        bash_result = ToolMessage(content="bash output", tool_call_id="call_0", name="bash")
+        ls_result = ToolMessage(content="listing", tool_call_id="call_0", name="ls")
+        msgs = [
+            _ai_with_tool_calls([_tc("bash", "call_0")]),
+            HumanMessage(content="next"),
+            _ai_with_tool_calls([_tc("ls", "call_0")]),
+            bash_result,
+            ls_result,
+        ]
+
+        patched = mw._build_patched_messages(msgs)
+
+        assert patched == [msgs[0], bash_result, msgs[1], msgs[2], ls_result]
+
+    def test_named_result_prefers_an_earlier_exact_call_over_a_later_unnamed_one(self):
+        # A call that named no tool cannot rule a result out, but an exact name
+        # match in an earlier turn is the stronger claim.
+        mw = DanglingToolCallMiddleware()
+        bash_result = ToolMessage(content="bash output", tool_call_id="call_0", name="bash")
+        msgs = [
+            _ai_with_tool_calls([_tc("bash", "call_0")]),
+            HumanMessage(content="next"),
+            _ai_with_tool_calls([_tc("", "call_0")]),
+            bash_result,
+        ]
+
+        patched = mw._build_patched_messages(msgs)
+
+        assert patched is not None
+        assert patched[1] is bash_result
+        assert patched[4].status == "error"
+
+    def test_delayed_named_result_answers_the_most_recent_earlier_call_with_its_name(self):
+        mw = DanglingToolCallMiddleware()
+        bash_result = ToolMessage(content="bash output", tool_call_id="call_0", name="bash")
+        msgs = [
+            _ai_with_tool_calls([_tc("bash", "call_0")]),
+            HumanMessage(content="retry"),
+            _ai_with_tool_calls([_tc("bash", "call_0")]),
+            HumanMessage(content="list instead"),
+            _ai_with_tool_calls([_tc("ls", "call_0")]),
+            bash_result,
+        ]
+
+        patched = mw._build_patched_messages(msgs)
+
+        assert patched is not None
+        assert patched[1].status == "error"
+        assert patched[4] is bash_result
+        assert patched[7].status == "error"
+
+    def test_waiting_result_answers_a_later_call_that_named_no_tool(self):
+        # A missing name on either side cannot contradict a pairing.
+        mw = DanglingToolCallMiddleware()
+        ls_result = ToolMessage(content="listing", tool_call_id="call_0", name="ls")
+        msgs = [
+            _ai_with_tool_calls([_tc("bash", "call_0")]),
+            ToolMessage(content="bash output", tool_call_id="call_0", name="bash"),
+            ls_result,
+            _ai_with_tool_calls([_tc("", "call_0")]),
+        ]
+
+        patched = mw._build_patched_messages(msgs)
+
+        assert patched is not None
+        assert patched[-1].content == "listing"
+        assert patched[-1].tool_call_id == "call_0"
+
+    def test_unnamed_result_cannot_take_the_slot_of_a_named_result(self):
+        mw = DanglingToolCallMiddleware()
+        bash_result = ToolMessage(content="bash output", tool_call_id="call_0")
+        ls_result = ToolMessage(content="listing", tool_call_id="call_0", name="ls")
+        msgs = [
+            _ai_with_tool_calls([_tc("bash", "call_0")]),
+            HumanMessage(content="next"),
+            _ai_with_tool_calls([_tc("ls", "call_0")]),
+            bash_result,
+            ls_result,
+        ]
+
+        patched = mw._build_patched_messages(msgs)
+
+        assert patched == [msgs[0], bash_result, msgs[1], msgs[2], ls_result]
+
+    def test_delayed_sibling_results_keep_their_order_in_an_earlier_turn(self):
+        mw = DanglingToolCallMiddleware()
+        first = ToolMessage(content="first", tool_call_id="call_0", name="bash")
+        second = ToolMessage(content="second", tool_call_id="call_0", name="bash")
+        listing = ToolMessage(content="listing", tool_call_id="call_0", name="ls")
+        msgs = [
+            _ai_with_tool_calls([{"name": "bash", "id": "call_0", "args": {"command": "a"}}, {"name": "bash", "id": "call_0", "args": {"command": "b"}}]),
+            HumanMessage(content="next"),
+            _ai_with_tool_calls([_tc("ls", "call_0")]),
+            first,
+            second,
+            listing,
+        ]
+
+        patched = mw._build_patched_messages(msgs)
+
+        assert patched == [msgs[0], first, second, msgs[1], msgs[2], listing]
+
+    def test_call_without_a_tool_name_takes_the_name_of_its_result(self):
+        # The answered call's result says it ran bash, so a later ls result is
+        # not its duplicate and waits for the ls call.
+        mw = DanglingToolCallMiddleware()
+        bash_result = ToolMessage(content="bash output", tool_call_id="call_0", name="bash")
+        ls_result = ToolMessage(content="listing", tool_call_id="call_0", name="ls")
+        msgs = [
+            _ai_with_tool_calls([_tc("", "call_0")]),
+            bash_result,
+            HumanMessage(content="next"),
+            ls_result,
+            _ai_with_tool_calls([_tc("ls", "call_0")]),
+        ]
+
+        patched = mw._build_patched_messages(msgs)
+
+        assert patched is not None
+        assert patched[1].content == "bash output"
+        assert patched[3:] == [msgs[4], ls_result]
+
+    def test_duplicate_of_a_result_for_a_call_without_a_tool_name_is_dropped(self):
+        mw = DanglingToolCallMiddleware()
+        duplicate = ToolMessage(content="bash output again", tool_call_id="call_0", name="bash")
+        msgs = [
+            _ai_with_tool_calls([_tc("", "call_0")]),
+            ToolMessage(content="bash output", tool_call_id="call_0", name="bash"),
+            duplicate,
+            HumanMessage(content="next"),
+            _ai_with_tool_calls([_tc("bash", "call_0")]),
+        ]
+
+        patched = mw._build_patched_messages(msgs)
+
+        assert patched is not None
+        assert patched[-1].status == "error"
+        assert not any(message is duplicate for message in patched)
+
+    def test_early_result_named_for_a_later_tool_survives_an_answered_reused_id(self):
+        mw = DanglingToolCallMiddleware()
+        bash_result = ToolMessage(content="bash output", tool_call_id="call_0", name="bash")
+        ls_result = ToolMessage(content="listing", tool_call_id="call_0", name="ls")
+        msgs = [
+            _ai_with_tool_calls([_tc("bash", "call_0")]),
+            bash_result,
+            HumanMessage(content="next"),
+            ls_result,
+            _ai_with_tool_calls([_tc("ls", "call_0")]),
+        ]
+
+        patched = mw._build_patched_messages(msgs)
+
+        assert patched == [msgs[0], bash_result, msgs[2], msgs[4], ls_result]
+
+    def test_waiting_result_skips_a_later_call_whose_name_it_contradicts(self):
+        mw = DanglingToolCallMiddleware()
+        ls_result = ToolMessage(content="listing", tool_call_id="call_0", name="ls")
+        msgs = [
+            _ai_with_tool_calls([_tc("bash", "call_0")]),
+            ToolMessage(content="bash output", tool_call_id="call_0", name="bash"),
+            ls_result,
+            _ai_with_tool_calls([_tc("bash", "call_0")]),
+            _ai_with_tool_calls([_tc("ls", "call_0")]),
+        ]
+
+        patched = mw._build_patched_messages(msgs)
+
+        assert patched is not None
+        assert patched[:3] == [msgs[0], msgs[1], msgs[3]]
+        assert patched[3].name == "bash" and patched[3].status == "error"
+        assert patched[4:] == [msgs[4], ls_result]
+
+    def test_duplicate_result_for_an_answered_call_does_not_answer_a_later_call(self):
+        mw = DanglingToolCallMiddleware()
+        duplicate = ToolMessage(content="bash output again", tool_call_id="call_0", name="bash")
+        msgs = [
+            _ai_with_tool_calls([_tc("bash", "call_0")]),
+            ToolMessage(content="bash output", tool_call_id="call_0", name="bash"),
+            duplicate,
+            HumanMessage(content="next"),
+            _ai_with_tool_calls([_tc("bash", "call_0")]),
+        ]
+
+        patched = mw._build_patched_messages(msgs)
+
+        assert patched is not None
+        assert patched[4].status == "error"
+        assert not any(message is duplicate for message in patched)
+
+    def test_delayed_result_still_finds_its_call_when_a_later_turn_reuses_another_id(self):
+        mw = DanglingToolCallMiddleware()
+        later_result = _tool_msg("call_0", "ls")
+        delayed_result = _tool_msg("call_1", "read_file")
+        msgs = [
+            _ai_with_tool_calls([_tc("bash", "call_0"), _tc("read_file", "call_1")]),
+            HumanMessage(content="interruption"),
+            _ai_with_tool_calls([_tc("ls", "call_0")]),
+            later_result,
+            delayed_result,
+        ]
+
+        patched = mw._build_patched_messages(msgs)
+
+        assert patched is not None
+        assert patched[1].tool_call_id == "call_0"
+        assert patched[1].status == "error"
+        assert patched[2] is delayed_result
+        assert patched[3:] == [msgs[1], msgs[2], later_result]
+
+    def test_results_for_an_id_repeated_in_one_message_pair_in_storage_order(self):
+        mw = DanglingToolCallMiddleware()
+        first = ToolMessage(content="first", tool_call_id="dup", name="bash")
+        second = ToolMessage(content="second", tool_call_id="dup", name="bash")
+        msgs = [_ai_with_tool_calls([_tc("bash", "dup"), _tc("bash", "dup")]), first, second]
+
+        assert mw._build_patched_messages(msgs) is None
+
+    @pytest.mark.parametrize("result_name", ["bash", None])
+    def test_result_stored_before_its_call_still_pairs_with_that_call(self, result_name):
+        mw = DanglingToolCallMiddleware()
+        early_result = ToolMessage(content="result", tool_call_id="call_1", name=result_name)
+        msgs = [
+            HumanMessage(content="start"),
+            early_result,
+            _ai_with_tool_calls([_tc("bash", "call_1")]),
+        ]
+
+        patched = mw._build_patched_messages(msgs)
+
+        assert patched == [msgs[0], msgs[2], early_result]
 
     def test_tool_results_are_grouped_with_their_own_ai_turn_across_multiple_ai_messages(self):
         mw = DanglingToolCallMiddleware()
@@ -814,6 +1119,99 @@ class TestMalformedToolCallIdRecovery:
         assert first_id != second_id
         assert [m.content for m in patched[1:]] == ["first", "second"]
         assert [m.tool_call_id for m in patched[1:]] == [first_id, second_id]
+
+    @pytest.mark.parametrize(
+        ("calls", "result_names", "expected"),
+        [
+            (["bash", "ls"], [None, "bash"], ["second", "first"]),
+            (["", "ls"], [None, "bash"], ["second", "first"]),
+            (["bash", "ls", "grep"], [None, "ls", "bash"], ["third", "second", "first"]),
+            (["bash", "bash", "ls"], [None, None, "bash"], ["first", "third", "second"]),
+            (["bash", "bash", "ls"], [None, "ls", "bash"], ["first", "third", "second"]),
+        ],
+    )
+    def test_idless_results_reserve_named_calls_before_using_position(self, calls, result_names, expected):
+        messages = [
+            _ai_with_tool_calls([_tc(name, "") for name in calls]),
+            *(ToolMessage(content=text, tool_call_id="", name=name) for text, name in zip(("first", "second", "third"), result_names, strict=False)),
+        ]
+        patched = DanglingToolCallMiddleware()._build_patched_messages(messages)
+
+        assert patched is not None
+        assistant, *results = [_convert_message_to_dict(message) for message in patched]
+        assert [result["content"] for result in results] == expected
+        assert [result["tool_call_id"] for result in results] == [call["id"] for call in assistant["tool_calls"]]
+        assert all(call["id"] == "" for call in messages[0].tool_calls)
+        assert all(result.tool_call_id == "" for result in messages[1:])
+
+    @pytest.mark.parametrize("calls", [["bash", "ls"], ["bash", "ls", "grep"]])
+    def test_conflicting_results_do_not_justify_positional_pairing(self, calls):
+        messages = [
+            _ai_with_tool_calls([_tc(name, "") for name in calls]),
+            ToolMessage(content="ambiguous", tool_call_id=""),
+            ToolMessage(content="shell output", tool_call_id="", name="bash"),
+            ToolMessage(content="duplicate", tool_call_id="", name="bash"),
+        ]
+        _, shell, *remaining = DanglingToolCallMiddleware()._build_patched_messages(messages)
+        assert shell.content == "shell output"
+        assert all(result.status == "error" for result in remaining)
+
+    @pytest.mark.parametrize("prefix_id", ["resp_earlier", "msg_earlier"])
+    def test_responses_replays_repaired_pairs_without_resuming_the_original_turn(self, prefix_id):
+        from langchain_openai import ChatOpenAI
+
+        model = ChatOpenAI(model="gpt-4.1", api_key="test-key", use_responses_api=True, use_previous_response_id=True)
+        messages = [
+            AIMessage(content="earlier", response_metadata={"id": prefix_id}),
+            AIMessage(content="legacy").model_copy(update={"response_metadata": ["legacy"]}),
+            AIMessage(content="", tool_calls=[_tc("bash", ""), _tc("ls", "")], response_metadata={"id": "resp_latest"}),
+            ToolMessage(content="listing", tool_call_id=""),
+            ToolMessage(content="shell output", tool_call_id="", name="bash"),
+            AIMessage(content="later reply", response_metadata={"id": "resp_later", "model_name": "gpt-4.1"}),
+            HumanMessage(content="continue"),
+        ]
+        patched = DanglingToolCallMiddleware()._build_patched_messages(messages)
+        payload = model._get_request_payload(patched)
+        if prefix_id == "resp_earlier":
+            assert payload["previous_response_id"] == prefix_id
+        else:
+            assert "previous_response_id" not in payload
+        assert patched[0] is messages[0]
+        assert patched[1].response_metadata == {}
+        assert messages[1].response_metadata == ["legacy"]
+        assert patched[-2].response_metadata == {"model_name": "gpt-4.1"}
+        calls = [item["call_id"] for item in payload["input"] if item.get("type") == "function_call"]
+        outputs = [(item["call_id"], item["output"]) for item in payload["input"] if item.get("type") == "function_call_output"]
+        assert outputs == [(calls[0], "shell output"), (calls[1], "listing")]
+        assert model._get_request_payload(messages)["previous_response_id"] == "resp_later"
+        assert messages[2].response_metadata["id"] == "resp_latest"
+
+    @pytest.mark.parametrize("metadata", [["legacy"], None, {"id": 42, "model_name": "legacy"}])
+    def test_repaired_history_handles_malformed_response_metadata(self, metadata):
+        from langchain_openai import ChatOpenAI
+
+        call = _ai_with_tool_calls([_tc("ls", "")]).model_copy(update={"response_metadata": metadata})
+        patched = DanglingToolCallMiddleware()._build_patched_messages([call])
+
+        model = ChatOpenAI(model="gpt-4.1", api_key="test-key", use_responses_api=True, use_previous_response_id=True)
+        payload = model._get_request_payload(patched)
+        assert "previous_response_id" not in payload
+        request_call, output = payload["input"]
+        assert request_call["call_id"] == output["call_id"]
+        assert call.response_metadata == metadata
+
+    @pytest.mark.parametrize("change", ["placeholder", "orphan", "regroup"])
+    def test_replay_starts_at_first_changed_message(self, change):
+        prefix = AIMessage(content="before", response_metadata={"id": "resp_prefix"})
+        later = AIMessage(content="after", response_metadata={"id": "resp_later"})
+        call = _ai_with_tool_calls([_tc("ls", "call_1")])
+        result = _tool_msg("call_1", "ls")
+        edit = {"placeholder": [call], "orphan": [result], "regroup": [call, HumanMessage(content="note"), result]}[change]
+
+        patched = DanglingToolCallMiddleware()._build_patched_messages([prefix, *edit, later])
+        assert patched[0] is prefix
+        assert "id" not in patched[-1].response_metadata
+        assert later.response_metadata["id"] == "resp_later"
 
     def test_empty_id_invalid_tool_call_is_normalized(self):
         mw = DanglingToolCallMiddleware()
@@ -1269,6 +1667,38 @@ class TestWrapModelCall:
 
         handler.assert_called_once_with(patched_request)
         assert result == "response"
+
+    def test_agent_model_sees_each_reused_id_result_under_its_own_call(self):
+        # Through a real agent, so the paired history is what the model receives.
+        from langchain.agents import create_agent
+        from langchain_core.language_models.fake_chat_models import FakeMessagesListChatModel
+
+        class RecordingModel(FakeMessagesListChatModel):
+            seen: list = []
+
+            def bind_tools(self, tools, **kwargs):
+                return self
+
+            def _generate(self, messages, stop=None, run_manager=None, **kwargs):
+                self.seen.append(list(messages))
+                return super()._generate(messages, stop=stop, run_manager=run_manager, **kwargs)
+
+        model = RecordingModel(responses=[AIMessage(content="done")])
+        agent = create_agent(model=model, tools=[], middleware=[DanglingToolCallMiddleware()])
+        history = [
+            HumanMessage(content="run the long job"),
+            _ai_with_tool_calls([_tc("bash", "call_0")]),
+            HumanMessage(content="never mind, list the files"),
+            _ai_with_tool_calls([_tc("ls", "call_0")]),
+            ToolMessage(content="report.pdf", tool_call_id="call_0", name="ls"),
+        ]
+
+        agent.invoke({"messages": history})
+
+        [sent] = model.seen
+        assert [type(message).__name__ for message in sent] == ["HumanMessage", "AIMessage", "ToolMessage", "HumanMessage", "AIMessage", "ToolMessage"]
+        assert (sent[2].name, sent[2].status, sent[2].content) == ("bash", "error", "[Tool call was interrupted and did not return a result.]")
+        assert (sent[5].name, sent[5].status, sent[5].content) == ("ls", "success", "report.pdf")
 
 
 class TestAwrapModelCall:

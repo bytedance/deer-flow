@@ -122,3 +122,9 @@ class ManagedSubagentStore(abc.ABC):
     @abc.abstractmethod
     def signature(self) -> Hashable:
         """Return an opaque token suitable for cache invalidation."""
+
+    def snapshot(
+        self,
+    ) -> tuple[Hashable, list[ManagedSubagentDefinition]]:
+        """Return a cache token and catalog from one logical read."""
+        return self.signature(), self.list()

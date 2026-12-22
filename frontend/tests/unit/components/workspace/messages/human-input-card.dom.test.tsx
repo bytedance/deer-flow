@@ -359,4 +359,53 @@ describe("ToolApprovalCard", () => {
     expect(diff.textContent).toContain("+ new line");
     expect(diff.textContent).toContain("+ second new line");
   });
+
+  function openBatchDetails(edits: unknown[]) {
+    const onSubmit = rs.fn().mockResolvedValue(true);
+    const action = {
+      ...approvalRequest.actions[0]!,
+      tool_name: "str_replace",
+      args: { path: "/tmp/a.txt", edits },
+    };
+    renderApprovalCard({
+      onSubmit,
+      request: {
+        ...approvalRequest,
+        actions: [action],
+        pending_tool_call_ids: [action.tool_call_id],
+      },
+    });
+    fireEvent.click(screen.getByRole("button", { name: /Tool details/ }));
+    return onSubmit;
+  }
+
+  it("shows batch replacements in submitted order and approves one action", async () => {
+    const onSubmit = openBatchDetails([
+      { old_str: "second line", new_str: "changed second" },
+      { old_str: "first line", new_str: "" },
+    ]);
+    const diffs = screen.getAllByTestId("approval-diff");
+    expect(diffs).toHaveLength(2);
+    expect(diffs[0]?.textContent).toContain("- second line");
+    expect(diffs[0]?.textContent).toContain("+ changed second");
+    expect(diffs[1]?.textContent).toContain("- first line");
+    expect(screen.getAllByTestId(/^approval-action-/)).toHaveLength(1);
+    expect(screen.getAllByRole("button", { name: "Approve" })).toHaveLength(1);
+    fireEvent.click(screen.getByRole("button", { name: "Approve all" }));
+    await waitFor(() => expect(onSubmit).toHaveBeenCalledTimes(1));
+    expect(onSubmit.mock.calls[0]?.[1]).toEqual([
+      expect.objectContaining({ tool_call_id: "call-1", option_id: "approve" }),
+    ]);
+  });
+
+  it("shows generic arguments when any batch edit is malformed", () => {
+    openBatchDetails([
+      { old_str: "first line", new_str: "valid" },
+      { old_str: "second line", new_str: 42 },
+    ]);
+    expect(screen.queryAllByTestId("approval-diff")).toHaveLength(0);
+    const input = screen.getByLabelText(enUS.toolCalls.input);
+    expect(input.textContent).toContain("/tmp/a.txt");
+    expect(input.textContent).toContain('"new_str": 42');
+  });
 });
