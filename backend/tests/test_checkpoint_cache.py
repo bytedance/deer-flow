@@ -681,6 +681,46 @@ async def test_delta_clones_reuse_history_only_under_the_same_allowlist(monkeypa
 
 
 @pytest.mark.anyio
+async def test_permissive_reader_ignores_unscoped_redis_history_from_strict_saver(tmp_path, monkeypatch):
+    from langgraph.checkpoint.sqlite.aio import AsyncSqliteSaver
+
+    path = str(tmp_path / "history.db")
+    prefix = "ckpt-hist:v2:upgrade"
+    fake = _FakeRedis()
+    thread = {"configurable": {"thread_id": "upgrade", "checkpoint_ns": ""}}
+    seed = CheckpointCacheStats(hits=42)
+    async with AsyncSqliteSaver.from_conn_string(path) as source:
+        source.serde = JsonPlusSerializer(allowed_msgpack_modules=None)
+        checkpoint = empty_checkpoint()
+        checkpoint["channel_values"]["item"] = seed
+        checkpoint["channel_versions"]["item"] = "1"
+        head = await source.aput(thread, checkpoint, {}, {"item": "1"})
+        target = await source.aput(head, empty_checkpoint(), {}, {})
+        strict = await source.aget_delta_channel_history(config=target, channels=["item"])
+        assert isinstance(strict["item"]["seed"], dict)
+        # Before policy scoping, even strict readers populated this key without a TTL.
+        legacy = make_history_key(prefix, "upgrade", "", target["configurable"]["checkpoint_id"], "item")
+        cache = _make_cache(monkeypatch, fake, ttl_seconds=0, serde=source.serde)
+        await cache.aset_many({legacy: strict["item"]})
+        assert fake.ttls[legacy] is None
+
+    async with AsyncSqliteSaver.from_conn_string(path) as source:
+        source.serde = JsonPlusSerializer(allowed_msgpack_modules=True)
+        cache = _make_cache(monkeypatch, fake, ttl_seconds=0, serde=source.serde)
+        saver = CachedHistorySaver(source, cache, key_prefix=prefix)
+        expected = await source.aget_delta_channel_history(config=target, channels=["item"])
+        assert expected["item"]["seed"] == seed
+        for _ in range(2):
+            actual = await saver.aget_delta_channel_history(config=target, channels=["item"])
+            assert isinstance(actual["item"]["seed"], CheckpointCacheStats)
+            assert actual == expected
+        assert cache.stats().hits == 1
+        assert legacy in fake.store and len(fake.store) == 2
+        await saver.ainvalidate_history_cache("upgrade")
+        assert not fake.store
+
+
+@pytest.mark.anyio
 async def test_redis_roundtrip_preserves_types(monkeypatch: pytest.MonkeyPatch):
     fake = _FakeRedis()
     cache = _make_cache(monkeypatch, fake)

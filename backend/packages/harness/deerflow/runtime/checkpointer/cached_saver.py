@@ -71,7 +71,8 @@ def _allowlist_scope(serde: Any) -> str | None:
     # EncryptedSerializer wraps). Never guess a derived policy if that changes.
     grants = getattr(getattr(serde, "serde", serde), "_allowed_msgpack_modules", ...)
     if grants is True:
-        return ""
+        # Earlier v2 keys had no suffix, even when a strict reader populated them.
+        return ":permissive"
     if grants is None or grants is False:
         return ":strict"
     if not isinstance(grants, (set, frozenset)):
