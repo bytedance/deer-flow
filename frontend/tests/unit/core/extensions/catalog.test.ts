@@ -1,9 +1,11 @@
 import { readdirSync, readFileSync } from "node:fs";
 import { resolve } from "node:path";
 
-import { expect, test } from "@rstest/core";
+import { expect, rs, test } from "@rstest/core";
 
 import {
+  fetchExtensionCatalog,
+  parseRegistry,
   extensionCatalog,
   extensionDirectory,
 } from "@/core/extensions/catalog";
@@ -14,7 +16,6 @@ import {
   type LoadedContribution,
 } from "@/core/extensions/registry";
 import { enUS } from "@/core/i18n/locales/en-US";
-import { zhCN } from "@/core/i18n/locales/zh-CN";
 
 const contribution: LoadedContribution = {
   namespace: "community.bookmarks",
@@ -55,37 +56,6 @@ test("catalog merge namespaces match the corresponding bundled plugin declaratio
   }
 });
 
-test("team catalog metadata stays localized and merges only its runtime registration", () => {
-  const team: LoadedContribution = {
-    ...contribution,
-    namespace: "community.agent-teams",
-    title: "Deployment team title",
-    settings: { enabled: true },
-  };
-  for (const [copy, title] of [
-    [enUS.extensions.catalog, "Agent teams"],
-    [zhCN.extensions.catalog, "Agent 团队"],
-  ] as const) {
-    const catalogOnly = extensionDirectory([], copy).find(
-      (entry) => entry.package === "deerflow-extension-agent-teams",
-    );
-    expect(catalogOnly).toMatchObject({
-      id: team.namespace,
-      title,
-      guide:
-        "https://github.com/bytedance/deer-flow/tree/main/examples/deerflow-extension-agent-teams#readme",
-    });
-    expect(catalogOnly?.description).toBeTruthy();
-    expect(catalogOnly?.loaded).toBeUndefined();
-    const matches = extensionDirectory([team], copy).filter(
-      (entry) => entry.id === team.namespace,
-    );
-    expect(matches).toHaveLength(1);
-    expect(matches[0]?.title).toBe(title);
-    expect(matches[0]?.loaded).toBe(team);
-  }
-});
-
 test("merges by namespace without duplicating catalog entries or guessing backend-only status", () => {
   const entries = extensionDirectory([contribution], enUS.extensions.catalog);
   expect(entries).toHaveLength(extensionCatalog.length);
@@ -94,9 +64,8 @@ test("merges by namespace without duplicating catalog entries or guessing backen
       ?.settings.enabled,
   ).toBe(false);
   expect(
-    entries.find(
-      (entry) => entry.package === "deerflow-extension-jev-screening",
-    )?.loaded,
+    entries.find((entry) => entry.package === "deerflow-extension-example")
+      ?.loaded,
   ).toBeUndefined();
 });
 
@@ -114,109 +83,6 @@ test("preserves custom deployment extensions and module failures", () => {
   expect(entries.find((entry) => entry.id === failed.namespace)?.title).toBe(
     failed.title,
   );
-});
-
-test("workflow metadata is localized and merges its registration", () => {
-  const workflow: LoadedContribution = {
-    ...contribution,
-    namespace: "community.workflows",
-    title: "Deployment workflow title",
-    settings: { enabled: true },
-  };
-  for (const [copy, title, limitations] of [
-    [
-      enUS.extensions.catalog,
-      "Script workflows",
-      "review retained output versions",
-    ],
-    [zhCN.extensions.catalog, "脚本工作流", "按保留版本确认成果"],
-  ] as const) {
-    const catalogOnly = extensionDirectory([], copy).find(
-      (entry) => entry.package === "deerflow-extension-workflows",
-    );
-    expect(catalogOnly).toMatchObject({
-      id: workflow.namespace,
-      title,
-      guide:
-        "https://github.com/bytedance/deer-flow/tree/main/examples/deerflow-extension-workflows#readme",
-    });
-    expect(catalogOnly?.description).toContain(limitations);
-    expect(catalogOnly?.loaded).toBeUndefined();
-    const matches = extensionDirectory([workflow], copy).filter(
-      (entry) => entry.id === workflow.namespace,
-    );
-    expect(matches).toHaveLength(1);
-    expect(matches[0]?.title).toBe(title);
-    expect(matches[0]?.loaded).toBe(workflow);
-  }
-});
-
-test("WeKnora discovery is localized without implying runtime activation", () => {
-  for (const [copy, title] of [
-    [enUS.extensions.catalog, "WeKnora knowledge retrieval"],
-    [zhCN.extensions.catalog, "WeKnora 知识检索"],
-  ] as const) {
-    const entry = extensionDirectory([], copy).find(
-      (item) => item.package === "deerflow-extension-weknora",
-    );
-    expect(entry).toMatchObject({
-      id: "catalog/weknora",
-      title,
-      guide:
-        "https://github.com/bytedance/deer-flow/tree/main/examples/deerflow-extension-weknora#readme",
-    });
-    expect(entry?.description).toBeTruthy();
-    expect(entry?.loaded).toBeUndefined();
-  }
-});
-
-test("LightRAG discovery is localized without claiming a runtime registration", () => {
-  for (const copy of [enUS.extensions.catalog, zhCN.extensions.catalog]) {
-    const entry = extensionDirectory([], copy).find(
-      (item) => item.package === "deerflow-extension-lightrag",
-    );
-    expect(entry?.title).toBe("LightRAG");
-    expect(entry?.description).toBe(copy.lightrag.description);
-    expect(entry?.loaded).toBeUndefined();
-  }
-});
-
-test("knowledge management discovery merges its namespace without implying activation", () => {
-  const management = { ...contribution, namespace: "knowledge-management" };
-  for (const [copy, title] of [
-    [enUS.extensions.catalog, "Knowledge ingestion and processing"],
-    [zhCN.extensions.catalog, "知识入库与处理"],
-  ] as const) {
-    const entry = extensionDirectory([], copy).find(
-      (item) => item.package === "deerflow-extension-knowledge-management",
-    );
-    expect(entry?.id).toBe(management.namespace);
-    expect(entry?.title).toBe(title);
-    expect(entry?.loaded).toBeUndefined();
-    const matches = extensionDirectory([management], copy).filter(
-      (item) => item.id === management.namespace,
-    );
-    expect(matches).toHaveLength(1);
-    expect(matches[0]?.loaded).toBe(management);
-  }
-});
-
-test("knowledge platform discovery is localized and does not imply a management page", () => {
-  for (const [copy, title] of [
-    [enUS.extensions.catalog, "Knowledge spaces and connections"],
-    [zhCN.extensions.catalog, "知识空间与连接"],
-  ] as const) {
-    const entry = extensionDirectory([], copy).find(
-      (item) => item.package === "deerflow-extension-knowledge-platform",
-    );
-    expect(entry?.id).toBe("knowledge-platform");
-    expect(entry?.title).toBe(title);
-    expect(entry?.description).toBe(copy.knowledgePlatform.description);
-    expect(entry?.guide).toBe(
-      "https://github.com/bytedance/deer-flow/tree/main/examples/deerflow-extension-knowledge-platform#readme",
-    );
-    expect(entry?.loaded).toBeUndefined();
-  }
 });
 
 test("installed documentation clears bundled requirements while retaining the README fallback", () => {
@@ -285,27 +151,6 @@ test("documentation matches language tags by case-insensitive exact match then l
 });
 
 test("carries documentation category and icon metadata with safe fallbacks", () => {
-  const catalogEntries = extensionDirectory([], enUS.extensions.catalog);
-  expect(
-    catalogEntries.find((item) => item.id === "community.agent-teams"),
-  ).toMatchObject({ category: "orchestration", icon: "users" });
-  expect(
-    catalogEntries.find((item) => item.id === "catalog/workspaceSearch"),
-  ).toMatchObject({ category: "workspace", icon: "search" });
-  expect(
-    catalogEntries.find((item) => item.id === "catalog/example"),
-  ).toMatchObject({ category: "examples", icon: "code-2" });
-  expect(
-    catalogEntries.find((item) => item.id === "community.run-postmortem"),
-  ).toMatchObject({ category: "governance", icon: "activity" });
-  expect(
-    catalogEntries.find((item) => item.id === "catalog/knowledge"),
-  ).toMatchObject({ category: "examples", icon: "sparkles" });
-  // User-facing governance page appears first within its category.
-  expect(
-    catalogEntries.find((item) => item.category === "governance")?.id,
-  ).toBe("community.run-postmortem");
-
   // Installed bundled package without category/icon retains catalog metadata.
   const legacyBookmarks: LoadedContribution = {
     ...contribution,
@@ -412,4 +257,154 @@ test("pluginPages falls back to documentation icon when frontend module omits on
     },
   };
   expect(pluginPages([loaded])[0]?.icon).toBe("users");
+});
+
+test("registry discovery validates links, localizes metadata and merges by published namespace", () => {
+  const pkg = "acme-team-tools";
+  const copy = {
+    title: "Teams",
+    description: "Demo",
+    usage: [{ title: "Start", description: "Go" }],
+  };
+  const item = {
+    kind: "extension",
+    id: "acme/" + pkg,
+    namespace: "acme.collaboration",
+    icon: "users",
+    repository_url: "https://github.com/acme/" + pkg,
+    distribution: { type: "pypi", package: pkg },
+    locales: { en: copy, zh: { ...copy, title: "团队" } },
+  };
+  const data = parseRegistry({
+    schema_version: 1,
+    entries: [
+      item,
+      item,
+      { ...item, namespace: "bad id" },
+      { ...item, kind: "mcp" },
+      { ...item, docs_url: "javascript:alert(1)" },
+      null,
+    ],
+  });
+  expect(data).toHaveLength(2);
+  const runtime = { ...contribution, namespace: "acme.collaboration" };
+  const entries = extensionDirectory(
+    [runtime],
+    enUS.extensions.catalog,
+    "zh-CN",
+    data,
+  );
+  expect(entries).toHaveLength(extensionCatalog.length + 1);
+  expect(entries.at(-1)).toMatchObject({
+    title: runtime.title,
+    description: runtime.description,
+    id: item.namespace,
+    loaded: runtime,
+    registryMatch: { title: "团队", package: pkg, guide: item.repository_url },
+  });
+  expect(entries.at(-1)?.guide).toBeUndefined();
+  expect(entries.at(-1)?.package).toBeUndefined();
+  expect(entries.at(-1)?.icon).toBeUndefined();
+  for (const namespace of [undefined, "catalog/demoCase"]) {
+    const catalog = parseRegistry({
+      schema_version: 1,
+      entries: [{ ...item, namespace, icon: undefined }],
+    });
+    const result = extensionDirectory(
+      [],
+      enUS.extensions.catalog,
+      "en",
+      catalog,
+    );
+    expect(result.at(-1)?.id).toBe(namespace ?? `registry/${item.id}`);
+    expect(result.at(-1)?.icon).toBeUndefined();
+  }
+  expect(() => parseRegistry({ schema_version: 2, entries: [] })).toThrow();
+});
+
+test("plain registry listings require name, summary and a safe guide", () => {
+  const entry = {
+    id: "org/demo",
+    kind: "extension",
+    repository_url: "https://github.com/org/demo",
+    distribution: { type: "pypi", package: "demo" },
+    name: "Demo",
+    summary: "Demo tools",
+    docs_url: "https://example.org/docs",
+  };
+  const data = parseRegistry({
+    schema_version: 1,
+    entries: [
+      entry,
+      { ...entry, summary: " " },
+      { ...entry, docs_url: "javascript:alert(1)" },
+      { ...entry, repository_url: "http://example.org" },
+      { ...entry, locales: {}, summary: "" },
+      { ...entry, docs_url: undefined },
+    ],
+  });
+  expect(data).toHaveLength(1);
+  expect(
+    extensionDirectory([], enUS.extensions.catalog, "zh-CN", data).at(-1),
+  ).toMatchObject({
+    title: entry.name,
+    description: entry.summary,
+    guide: entry.docs_url,
+  });
+});
+
+test("invalid translations fall back only to complete, safe plain listings", () => {
+  const item = {
+    id: "org/demo",
+    kind: "extension",
+    repository_url: "https://github.com/org/demo",
+    distribution: { type: "pypi", package: "demo" },
+    name: "Plain title",
+    summary: "Plain description",
+    docs_url: "https://example.org/guide",
+    locales: {
+      en: { title: "Localized", description: "Description", usage: [] },
+    },
+  };
+  const data = parseRegistry({
+    schema_version: 1,
+    entries: [
+      item,
+      { ...item, docs_url: "javascript:alert(1)" },
+      { ...item, summary: undefined },
+      { ...item, repository_url: "http://example.org" },
+    ],
+  });
+  expect(data).toHaveLength(1);
+  expect(
+    extensionDirectory([], enUS.extensions.catalog, "en", data).at(-1),
+  ).toMatchObject({
+    title: item.name,
+    description: item.summary,
+    guide: item.docs_url,
+  });
+});
+
+test("disabled registry skips fetch and mirrors receive no credentials or referrer", async () => {
+  const request = rs
+    .spyOn(globalThis, "fetch")
+    .mockResolvedValue(Response.json({ schema_version: 1, entries: [] }));
+  try {
+    const { signal } = new AbortController();
+    for (const disabled of [undefined, ""]) {
+      expect(await fetchExtensionCatalog(disabled, signal)).toEqual([]);
+    }
+    expect(request).not.toHaveBeenCalled();
+    const mirror = "/mirror/catalog.json";
+    await fetchExtensionCatalog(mirror, signal);
+    expect(request).toHaveBeenCalledWith(
+      mirror,
+      expect.objectContaining({
+        credentials: "omit",
+        referrerPolicy: "no-referrer",
+      }),
+    );
+  } finally {
+    request.mockRestore();
+  }
 });
