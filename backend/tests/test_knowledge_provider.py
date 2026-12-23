@@ -327,6 +327,29 @@ async def test_malformed_scope_is_rejected_before_loading_provider(monkeypatch, 
 
 
 @pytest.mark.asyncio
+async def test_generic_tool_fallback_config_read_runs_off_loop(monkeypatch):
+    import threading
+
+    from deerflow.knowledge import tools
+
+    loop_thread = threading.get_ident()
+    config_threads = []
+    install_provider({"search"})
+
+    def load_config():
+        config_threads.append(threading.get_ident())
+        return provider_config()
+
+    monkeypatch.setattr(tools, "get_app_config", load_config)
+    runtime = SimpleNamespace(context={"user_id": "alice"})
+    content, artifact = await tools._knowledge_search_entrypoint("q", runtime)
+    assert not content.startswith("Error:")
+    assert artifact is not None
+    assert config_threads
+    assert config_threads[0] != loop_thread
+
+
+@pytest.mark.asyncio
 async def test_generic_tool_node_injects_scope_and_emits_shared_evidence(monkeypatch):
     from langchain_core.messages import AIMessage, ToolMessage
     from langgraph.graph import END, START, MessagesState, StateGraph
