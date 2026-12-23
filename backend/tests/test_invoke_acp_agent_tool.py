@@ -2,12 +2,14 @@
 
 import asyncio
 import contextlib
+import json
 import logging
 import os
 import sys
 import time
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 
@@ -438,24 +440,34 @@ def acp_workspace_tool(monkeypatch, tmp_path):
     monkeypatch.setenv("DEER_FLOW_EXTENSIONS_CONFIG_PATH", str(extensions))
     directories = []
 
-    class Connection:
-        async def initialize(self, **kwargs):
-            pass
-
-        async def new_session(self, **kwargs):
-            directories.append(kwargs["cwd"])
-            return SimpleNamespace(session_id="session")
-
-        async def prompt(self, **kwargs):
-            pass
-
-    @contextlib.asynccontextmanager
-    async def spawn(client, cmd, *args, cwd, **kwargs):
+    async def spawn(*args, cwd, **kwargs):
+        # Keep the ACP SDK in the loop and answer its JSON-RPC requests over fake stdio.
         directories.append(cwd)
-        yield Connection(), _LiveAgentProcess()
+        stdout = asyncio.StreamReader()
+        closed = asyncio.Event()
 
-    monkeypatch.setattr("acp.spawn_agent_process", spawn)
-    tool = build_invoke_acp_agent_tool({"local": ACPAgentConfig(command=sys.executable, description="Local")})
+        def respond(data):
+            request = json.loads(data)
+            if request["method"] == "session/new":
+                directories.append(request["params"]["cwd"])
+            if request["method"] == "session/prompt":
+                update = {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "ack"}}
+                params = {"sessionId": request["params"]["sessionId"], "update": update}
+                stdout.feed_data(json.dumps({"jsonrpc": "2.0", "method": "session/update", "params": params}).encode() + b"\n")
+            result = {
+                "initialize": {"protocolVersion": 1},
+                "session/new": {"sessionId": "session"},
+                "session/prompt": {"stopReason": "end_turn"},
+            }[request["method"]]
+            stdout.feed_data(json.dumps({"jsonrpc": "2.0", "id": request["id"], "result": result}).encode() + b"\n")
+
+        stdin = Mock(spec=asyncio.StreamWriter)
+        stdin.write.side_effect = respond
+        stdin.close.side_effect = closed.set
+        return SimpleNamespace(stdin=stdin, stdout=stdout, stderr=None, returncode=None, wait=closed.wait)
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", spawn)
+    tool = build_invoke_acp_agent_tool({"local": ACPAgentConfig(command=sys.executable, description="Local", timeout_seconds=5)})
     return tool, directories
 
 
@@ -477,17 +489,18 @@ async def test_acp_process_and_session_without_graph(acp_workspace_tool, tmp_pat
         if entry == "partial":
             # A host can install a partial parent config independently of the tool's arguments.
             with set_config_context({"tags": ["parent"]}) as ctx:
-                await ctx.run(asyncio.create_task, tool.coroutine(**args, config=config))
+                result = await ctx.run(asyncio.create_task, tool.coroutine(**args, config=config))
         elif entry == "ainvoke":
-            await tool.ainvoke(args, config=config)
+            result = await tool.ainvoke(args, config=config)
         else:
-            await RunnableLambda(tool.ainvoke).ainvoke(args, config=config)
+            result = await RunnableLambda(tool.ainvoke).ainvoke(args, config=config)
     finally:
         reset_current_user(token)
 
     expected = get_paths().acp_workspace_dir("same", user_id="host") if thread == "same" else tmp_path / "acp-workspace"
     assert directories == [str(expected)] * 2
     assert expected.is_dir()
+    assert result == "ack"
 
 
 @pytest.mark.asyncio
@@ -517,6 +530,7 @@ async def test_acp_process_and_session_use_graph_workspace(acp_workspace_tool, s
             assert "Invalid ACP workspace" in result["messages"][-1].content
         else:
             assert directories == [str(get_paths().acp_workspace_dir("same", user_id=owner))] * 2
+            assert result["messages"][-1].content == "ack"
     finally:
         reset_current_user(token)
 
