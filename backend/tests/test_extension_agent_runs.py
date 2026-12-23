@@ -8,7 +8,6 @@ import pytest
 import pytest_asyncio
 from deerflow_extension_api.agent_runs import AgentRunError, require_agent_runs, resolve_agent_runs
 from fastapi import FastAPI, Request
-from test_remote_artifact_snapshots import remote as remote
 
 from app.gateway.auth.models import User
 from app.gateway.authz import AuthContext
@@ -402,6 +401,41 @@ async def test_remote_snapshot_lease_survives_into_agent_execution(runtime, remo
         record = await state.run_manager.get(admitted.run_id, user_id=str(request.state.user.id))
         await record.task
     assert remote_lease.release.await_count == 1
+
+
+@pytest.mark.skipif(os.name != "posix", reason="Artifact snapshots require POSIX")
+@pytest.mark.asyncio
+async def test_stale_producing_checkpoint_fails_capture_with_412(runtime):
+    from deerflow.config.paths import get_paths
+
+    runs, _, request, _, _ = runtime
+    runs = runs.for_plugin("artifact-fixture")
+    thread = await runs.create_thread(thread_id="artifact-producer")
+    output = get_paths().sandbox_outputs_dir(thread, user_id=str(request.state.user.id)) / "report.txt"
+    output.parent.mkdir(parents=True, exist_ok=True)
+    output.write_bytes(b"producer output")
+
+    first = await runs.start(thread_id=thread, input={"messages": [{"role": "user", "content": "first"}]}, idempotency_key="capture:first")
+    assert (await runs.wait(thread_id=thread, run_id=first.run_id, timeout=5)).status == "success"
+    checkpoint_id = (await runs.get_state(thread_id=thread))["checkpoint_id"]
+    assert checkpoint_id, "a completed producing turn must leave a checkpoint"
+
+    read = await runs.read_artifact(thread_id=thread, path="/mnt/user-data/outputs/report.txt", expected_checkpoint_id=checkpoint_id)
+    assert read == b"producer output"
+
+    # A newer turn moves the conversation; reading through the stale producing
+    # checkpoint must fail closed instead of capturing against a moved thread.
+    second = await runs.start(thread_id=thread, input={"messages": [{"role": "user", "content": "next"}]}, idempotency_key="capture:next")
+    assert (await runs.wait(thread_id=thread, run_id=second.run_id, timeout=5)).status == "success"
+    assert (await runs.get_state(thread_id=thread))["checkpoint_id"] != checkpoint_id
+    with pytest.raises(AgentRunError) as stale:
+        await runs.read_artifact(thread_id=thread, path="/mnt/user-data/outputs/report.txt", expected_checkpoint_id=checkpoint_id)
+    assert stale.value.status_code == 412
+    # The guard also rejects a malformed producing checkpoint rather than
+    # treating it as an unspecified one.
+    with pytest.raises(AgentRunError) as invalid:
+        await runs.read_artifact(thread_id=thread, path="/mnt/user-data/outputs/report.txt", expected_checkpoint_id="")
+    assert invalid.value.status_code == 422
 
 
 @pytest.mark.skipif(os.name != "posix", reason="Artifact snapshots require POSIX")
