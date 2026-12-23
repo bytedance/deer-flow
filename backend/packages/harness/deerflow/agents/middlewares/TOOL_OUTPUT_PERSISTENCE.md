@@ -63,6 +63,10 @@ window there.
 
 ## Structured tool results
 
+Only standard `type=text` blocks (and legacy untyped `{"text": ...}` dicts)
+render as budgetable text; media, reasoning and unknown blocks retain their
+payload and any `text` field.
+
 `type=json` payloads count toward the configured text budget, including results
 that also carry media or other non-text blocks. Externalization saves the full
 text/JSON rendering and replaces that portion with a synopsis; other blocks stay
