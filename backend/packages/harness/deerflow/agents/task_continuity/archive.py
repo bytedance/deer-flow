@@ -211,6 +211,7 @@ def lookup(state: dict, runtime, *, query: str | None = None, source_id: str | N
     keywords = terms(query or "")
     if query is not None and not keywords:
         return {"results": [], "status": "empty_query"}
+    single_han = len(keywords) == 1 and len(keywords[0]) == 1 and "\u3400" <= keywords[0] <= "\u9fff"
     found = {}
     history = normalize_task_history(state.get("task_history"))
     status = "unavailable" if history.get("status") == "unavailable" else "available"
@@ -231,10 +232,13 @@ def lookup(state: dict, runtime, *, query: str | None = None, source_id: str | N
                 if source_id:
                     rows = db.execute(f"SELECT payload FROM sources WHERE batch IN ({placeholders}) AND id=? ORDER BY rowid LIMIT 1", [*batches, source_id])
                 elif archive_limit:
-                    match = " OR ".join('"' + term.replace('"', '""') + '"' for term in keywords)
+                    match = keywords[0] if single_han else " OR ".join('"' + term.replace('"', '""') + '"' for term in keywords)
+                    # Single Han characters can occur only inside an indexed bigram; keep existing archives searchable.
+                    predicate = "instr(words, ?) > 0" if single_han else "sources MATCH ?"
                     role_filter = " AND json_extract(payload, '$.role') = ?" if role is not None else ""
                     parameters = [match, *batches, *([role] if role is not None else [])]
-                    order_by = "rank"
+                    # Approximate single-term relevance by indexed document length (terms are deduplicated).
+                    order_by = "length(words) - length(replace(words, ' ', '')), rowid" if single_han else "rank"
                     if latest_first:
                         # Recapture moves the checkpoint reference while keeping its stored row IDs.
                         batch_positions = " ".join(f"WHEN ? THEN {position}" for position in range(len(batches)))
@@ -242,7 +246,7 @@ def lookup(state: dict, runtime, *, query: str | None = None, source_id: str | N
                         parameters.extend(batches)
                     # Sort the bounded archive before taking distinct sources.
                     # A SQL row limit can hide distinct sources behind duplicates.
-                    rows = db.execute(f"SELECT payload FROM sources WHERE sources MATCH ? AND batch IN ({placeholders}){role_filter} ORDER BY {order_by}", parameters)
+                    rows = db.execute(f"SELECT payload FROM sources WHERE {predicate} AND batch IN ({placeholders}){role_filter} ORDER BY {order_by}", parameters)
                 for (payload,) in rows:
                     row = json.loads(payload)
                     if row["id"] in latest_active:
@@ -282,7 +286,7 @@ def lookup(state: dict, runtime, *, query: str | None = None, source_id: str | N
         for row in results:
             # Active text takes precedence when reading by ID, even if only archived FTS matched the source.
             row = dict(active_by_id.get(row["id"], row))
-            row.update(_search_excerpt(row.pop("text"), keywords, substring=row["id"] in active_by_id))
+            row.update(_search_excerpt(row.pop("text"), keywords, substring=single_han or row["id"] in active_by_id))
             excerpts_result.append(row)
         results = excerpts_result
     return {"results": results, "status": status}

@@ -1283,3 +1283,64 @@ def test_repeated_archive_sources_keep_canonical_read_version(role_runtime):
     assert row["truncated"] is source["truncated"] is True
     assert source["text"] == text[:1000]
     assert row["excerpt"] == source["text"][row["excerpt_start"] : row["excerpt_end"]]
+
+
+@pytest.mark.parametrize("query", ["预", "十", "元"])
+@pytest.mark.parametrize("archived", [False, True])
+def test_single_cjk_keyword_matches_after_compaction(scoped, query, archived):
+    message = HumanMessage(content="预算为十万元", id="cjk-single")
+    state = {"messages": [message]}
+    if archived:
+        state = {"task_history": archive.capture({}, scoped, [message], TaskContinuityConfig(enabled=True))}
+    result = archive.lookup(state, scoped, query=query, excerpts=True)
+    assert len(result["results"]) == 1
+    row = result["results"][0]
+    assert row["message_id"] == "cjk-single"
+    assert row["excerpt_match"] is True
+    assert query in row["excerpt"]
+
+
+def test_single_cjk_archived_lookup_respects_batches_role_and_order(scoped):
+    config = TaskContinuityConfig(enabled=True, max_batches=10)
+    orphan = HumanMessage(content="预算未引用", id="orphan")
+    archive.capture({}, scoped, [orphan], config)
+    old = HumanMessage(content="预算", id="old")
+    assistant = AIMessage(content="预算回复", id="assistant")
+    other = HumanMessage(content="计划", id="other")
+    history = archive.capture({}, scoped, [old, assistant, other], config)
+    new = HumanMessage(content="预算大幅提高", id="new")
+    history = archive.capture({"task_history": history}, scoped, [new], config)
+    state = {"task_history": history}
+    latest = archive.lookup(state, scoped, query="预", role="human", excerpts=True, latest_first=True)
+    assert latest["status"] == "available"
+    assert [row["message_id"] for row in latest["results"]] == ["new", "old"]
+    assert all(row["excerpt_match"] and "预" in row["excerpt"] for row in latest["results"])
+    relevance = archive.lookup(state, scoped, query="预", role="human")
+    assert [row["message_id"] for row in relevance["results"]] == ["old", "new"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("async_mode", [False, True])
+async def test_history_search_single_cjk_after_compaction(role_runtime, async_mode):
+    import json
+
+    message = HumanMessage(content="预算为十万元", id="cjk-tool")
+    history = archive.capture({}, role_runtime, [message], TaskContinuityConfig(enabled=True))
+    role_runtime.state = {"task_history": history}
+    args = {"runtime": role_runtime, "query": "十", "role": "user", "order": "latest"}
+    output = await history_search.ainvoke(args) if async_mode else history_search.invoke(args)
+    result = json.loads(output)
+    assert result["status"] == "available"
+    assert [row["message_id"] for row in result["results"]] == ["cjk-tool"]
+    row = result["results"][0]
+    assert row["excerpt_match"] is True
+    assert "十" in row["excerpt"]
+
+
+def test_single_latin_query_keeps_exact_archived_token_matching(scoped):
+    message = HumanMessage(content="budget 预算", id="latin")
+    history = archive.capture({}, scoped, [message], TaskContinuityConfig(enabled=True))
+    state = {"task_history": history}
+    assert archive.lookup(state, scoped, query="u")["results"] == []
+    assert [row["message_id"] for row in archive.lookup(state, scoped, query="budget")["results"]] == ["latin"]
+    assert [row["message_id"] for row in archive.lookup(state, scoped, query="预算")["results"]] == ["latin"]
