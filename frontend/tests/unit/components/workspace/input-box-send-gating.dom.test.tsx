@@ -5,6 +5,7 @@ import {
   cleanup,
   fireEvent,
   render,
+  type RenderOptions,
   screen,
   waitFor,
 } from "@testing-library/react";
@@ -14,6 +15,7 @@ import { toast } from "sonner";
 import { PromptInputProvider } from "@/components/ai-elements/prompt-input";
 import { InputBox } from "@/components/workspace/input-box";
 import { ThreadContext } from "@/components/workspace/messages/context";
+import { SidecarProvider, useSidecar } from "@/components/workspace/sidecar";
 import { AuthProvider } from "@/core/auth/AuthProvider";
 import { DEFAULT_LOCALE, type Locale } from "@/core/i18n";
 import { I18nProvider } from "@/core/i18n/context";
@@ -67,6 +69,7 @@ function renderComposer({
   isWelcomeMode = false,
   locale = DEFAULT_LOCALE,
   latestReply,
+  wrapper,
 }: {
   canCreateRuns?: boolean;
   onSubmit: ComposerSubmit;
@@ -75,6 +78,7 @@ function renderComposer({
   isWelcomeMode?: boolean;
   locale?: Locale;
   latestReply?: string;
+  wrapper?: RenderOptions["wrapper"];
 }) {
   const queryClient = new QueryClient({
     defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
@@ -117,7 +121,9 @@ function renderComposer({
       </QueryClientProvider>
     </I18nProvider>
   );
-  const rendered = render(tree(latestReply ? "streaming" : "ready"));
+  const rendered = render(tree(latestReply ? "streaming" : "ready"), {
+    wrapper,
+  });
   return {
     ...rendered,
     waitForConfig: () =>
@@ -377,6 +383,82 @@ describe("InputBox follow-up suggestions", () => {
       expect(input.placeholder).not.toBe("Too late");
     },
   );
+
+  it.each(["visible", "pending"])(
+    "discards a %s suggestion when adding a conversation quote",
+    async (state) => {
+      function AddQuote() {
+        const { addContextToConversation } = useSidecar();
+        return (
+          <button
+            onClick={() =>
+              addContextToConversation({
+                type: "referenced_message",
+                label: "Reply",
+                role: "assistant",
+                content: "Answer",
+              })
+            }
+          >
+            Add quote
+          </button>
+        );
+      }
+      const pending = deferred<string>();
+      const requests: string[] = [];
+      mockCommandRequests(requests, pending.promise);
+      const { showThread } = renderComposer({
+        onSubmit: rs.fn(),
+        latestReply: "Answer",
+        wrapper: ({ children }) => (
+          <SidecarProvider
+            parentThreadId="thread-1"
+            context={{ thread_id: "thread-1", mode: "flash" }}
+          >
+            <AddQuote />
+            {children}
+          </SidecarProvider>
+        ),
+      });
+      showThread("ready");
+      await waitFor(() => expect(requests).toHaveLength(1));
+      if (state === "visible") {
+        pending.resolve("What next?");
+        await screen.findByPlaceholderText("What next?");
+      }
+
+      const input = screen.getByRole<HTMLTextAreaElement>("textbox");
+      fireEvent.click(screen.getByRole("button", { name: "Add quote" }));
+      expect(screen.queryByRole("button", { name: "Accept" })).toBeNull();
+      fireEvent.keyDown(input, { key: "Tab" });
+      expect(input.value).toBe("");
+      fireEvent.click(screen.getByLabelText("Clear selected references"));
+      if (state === "pending")
+        await act(async () => pending.resolve("What next?"));
+      expect(input.placeholder).not.toBe("What next?");
+      expect(requests).toHaveLength(1);
+    },
+  );
+
+  it("keeps the suggestion when searching the model picker", async () => {
+    mockCommandRequests([], "What next?");
+    const { container, showThread } = renderComposer({
+      onSubmit: rs.fn(),
+      latestReply: "Answer",
+    });
+    showThread("ready");
+    const input =
+      await screen.findByPlaceholderText<HTMLTextAreaElement>("What next?");
+    fireEvent.click(container.querySelector('button[aria-haspopup="dialog"]')!);
+    const search = await screen.findByRole("textbox", {
+      name: "Search models…",
+    });
+    fireEvent.input(search, { target: { value: "beta" } });
+    fireEvent.keyDown(search, { key: "Escape" });
+    expect(input.placeholder).toBe("What next?");
+    fireEvent.keyDown(input, { key: "Tab" });
+    expect(input.value).toBe("What next?");
+  });
 
   it("resets suggestion deduplication when leaving a thread", async () => {
     const requests: string[] = [];

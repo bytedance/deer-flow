@@ -2900,6 +2900,7 @@ export function InputBox({
     !voiceListening &&
     !showMentions &&
     textInput.value === "" &&
+    !sidecar?.conversationQuotes.length &&
     attachmentParts.length === 0 &&
     stagedCount === 0;
   const draftReady = hydratedDraftKey === draftKey;
@@ -3304,12 +3305,6 @@ export function InputBox({
   ]);
 
   const handleSuggestionEdit = (event: FormEvent<HTMLDivElement>) => {
-    const tracked = suggestionPlaceholderRef.current;
-    let entry = suggestionEditHistoryRef.current;
-    const selectionBefore = beforeSuggestionEditRef.current;
-    beforeSuggestionEditRef.current = undefined;
-    if (!tracked && !entry) return;
-
     const textarea = textareaRef.current;
     const inlineEditor = inlineSkillTextRef.current;
     const editor = event.target;
@@ -3318,6 +3313,14 @@ export function InputBox({
       (editor !== textarea && editor !== inlineEditor)
     )
       return;
+
+    dismissInlineSuggestion();
+    const tracked = suggestionPlaceholderRef.current;
+    let entry = suggestionEditHistoryRef.current;
+    const selectionBefore = beforeSuggestionEditRef.current;
+    beforeSuggestionEditRef.current = undefined;
+    if (!tracked && !entry) return;
+
     const text =
       editor === textarea ? textarea.value : readReferenceEditor(editor);
     if (entry?.editor !== editor) {
@@ -3425,10 +3428,7 @@ export function InputBox({
       onDragEndCapture={() =>
         suggestionEditHistoryRef.current?.history.endDrag()
       }
-      onInputCapture={(event) => {
-        dismissInlineSuggestion();
-        handleSuggestionEdit(event);
-      }}
+      onInputCapture={handleSuggestionEdit}
       onKeyDownCapture={handleVoiceKeyDown}
       onSubmitCapture={(event) => {
         // PromptInput captures the text before resolving attachments. Capture

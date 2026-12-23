@@ -72,8 +72,9 @@ suggested next message in gray in the empty composer. Press **Tab** or click
 
 [Suggestions](../../backend/docs/CONFIGURATION.md#follow-up-suggestions)
 can appear even if the settings finish loading after the reply. Stopped or
-failed replies do not trigger suggestions. Switching chats or adding an
-attachment discards a pending suggestion.
+failed replies do not trigger suggestions. Switching chats, attaching a file,
+or adding a quote to the conversation dismisses the suggestion, even if it is
+still loading. Searching the model picker keeps the suggestion available.
 
 Fill in selected template fields before sending or using **Send update**.
 You can send bracketed text you type yourself, including
