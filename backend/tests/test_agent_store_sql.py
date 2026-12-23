@@ -14,7 +14,7 @@ from datetime import UTC, datetime
 from unittest import mock
 
 import pytest
-from sqlalchemy import create_engine, func, select, text
+from sqlalchemy import create_engine, func, make_url, select, text
 
 import deerflow.persistence.agents.model as agent_model
 from deerflow.config.agents_config import AgentConfig, list_custom_agents, load_agent_config, load_agent_soul, shared_agent_owner
@@ -22,6 +22,7 @@ from deerflow.persistence.agents.base import AgentExistsError, AgentShare, Agent
 from deerflow.persistence.agents.model import AgentRow, AgentShareRow
 from deerflow.persistence.agents.sql import SqlAgentStore
 from deerflow.persistence.base import Base
+from deerflow.persistence.postgres_schema import dsn_with_search_path
 from deerflow.persistence.user.model import UserGroupRow, UserRow
 
 
@@ -349,10 +350,9 @@ def sharing(tmp_path, request, monkeypatch):
         if not base:
             pytest.skip("requires TEST_POSTGRES_URI")
         schema = "agent_shares_" + uuid.uuid4().hex
-        url = f"postgresql+psycopg://{base.split('://', 1)[1]}"
-        with create_engine(url).begin() as conn:
+        with create_engine(make_url(base).set(drivername="postgresql+psycopg")).begin() as conn:
             conn.execute(text(f'CREATE SCHEMA "{schema}"'))
-        url += f"?options=-csearch_path%3D{schema}"
+        url = make_url(dsn_with_search_path(base, schema)).set(drivername="postgresql+psycopg").render_as_string(hide_password=False)
     engine = create_engine(url)
     Base.metadata.create_all(engine, tables=[UserRow.__table__, UserGroupRow.__table__, AgentRow.__table__, AgentShareRow.__table__])
     engine.dispose()
