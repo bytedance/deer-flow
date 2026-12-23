@@ -1044,18 +1044,27 @@ class LLMErrorHandlingMiddleware(AgentMiddleware[AgentState]):
             rebound = budget.bound_request(rebound)
         return rebound
 
-    def _activate_next_fallback(self, request: ModelRequest, state: _ModelFallbackState, *, reason: str) -> tuple[ModelRequest, str] | None:
-        """Move the request to the next untried fallback model, or return None."""
+    def _activate_next_fallback(self, request: ModelRequest, state: _ModelFallbackState, *, reason: str) -> tuple[ModelRequest, str, _CircuitAdmission] | None:
+        """Move the request to the next admissible fallback model, or return None."""
         for fallback in self.fallback_models:
             name = getattr(fallback, "name", None)
-            if not isinstance(name, str) or name in state.tried:
+            if not isinstance(name, str) or not name or name in state.tried:
+                continue
+            admission = _CircuitAdmission()
+            if self._check_circuit(name, probe_token=admission):
+                # This fallback's own breaker is open (or already probing); keep scanning
+                # without mutating state.active or marking it permanently tried.
                 continue
             try:
                 rebound = self._prepare_fallback_request(request, fallback)
             except Exception:
+                self._release_half_open_probe(name, admission=admission)
                 logger.warning("Could not bind fallback model '%s' to the request; skipping it.", name, exc_info=True)
                 state.tried.add(name)
                 continue
+            except BaseException:
+                self._release_half_open_probe(name, admission=admission)
+                raise
             state.tried.add(name)
             state.active = fallback
             logger.warning(
@@ -1063,7 +1072,7 @@ class LLMErrorHandlingMiddleware(AgentMiddleware[AgentState]):
                 reason,
                 name,
             )
-            return rebound, name
+            return rebound, name, admission
         return None
 
     def _build_fallback_event(self, request: ModelRequest, to_model: str, reason: str, *, from_model: str | None = None) -> dict[str, Any]:
@@ -1157,28 +1166,21 @@ class LLMErrorHandlingMiddleware(AgentMiddleware[AgentState]):
         # is unavailable: advance the chain instead of fast-failing the run.
         if self._check_circuit(circuit_key, probe_token=admission):
             failed_model = getattr(state.active, "name", None) or self.primary_model_name
-            base_request = request
-            while True:
-                switched = self._activate_next_fallback(base_request, state, reason="circuit_open")
-                if switched is None:
-                    return self._build_error_fallback_message(
-                        self._build_circuit_breaker_message(),
-                        error_type="CircuitBreakerOpen",
-                        reason="circuit_open",
-                        detail="LLM circuit breaker is open",
-                    )
-                request, fallback_name = switched
-                circuit_key = self._circuit_key(state)
-                admission = _CircuitAdmission()
-                if self._check_circuit(circuit_key, probe_token=admission):
-                    # This fallback's own breaker is open too; keep advancing.
-                    continue
-                try:
-                    self._emit_fallback_event(request, fallback_name, "circuit_open", from_model=failed_model)
-                except GraphBubbleUp:
-                    self._release_half_open_probe(circuit_key, admission=admission)
-                    raise
-                break
+            switched = self._activate_next_fallback(request, state, reason="circuit_open")
+            if switched is None:
+                return self._build_error_fallback_message(
+                    self._build_circuit_breaker_message(),
+                    error_type="CircuitBreakerOpen",
+                    reason="circuit_open",
+                    detail="LLM circuit breaker is open",
+                )
+            request, fallback_name, admission = switched
+            circuit_key = fallback_name
+            try:
+                self._emit_fallback_event(request, fallback_name, "circuit_open", from_model=failed_model)
+            except BaseException:
+                self._release_half_open_probe(circuit_key, admission=admission)
+                raise
 
         attempt = 1
         prev_delay_ms: int | None = None
@@ -1245,26 +1247,15 @@ class LLMErrorHandlingMiddleware(AgentMiddleware[AgentState]):
                     self._release_half_open_probe(circuit_key, admission=admission)
                 if self._can_fallback(reason):
                     failed_model = getattr(state.active, "name", None) or self.primary_model_name
-                    base_request = request
-                    activated = False
-                    while True:
-                        switched = self._activate_next_fallback(base_request, state, reason=reason)
-                        if switched is None:
-                            break
-                        request, fallback_name = switched
-                        circuit_key = self._circuit_key(state)
-                        admission = _CircuitAdmission()
-                        if self._check_circuit(circuit_key, probe_token=admission):
-                            # This fallback's own breaker is open too; keep advancing.
-                            continue
+                    switched = self._activate_next_fallback(request, state, reason=reason)
+                    if switched is not None:
+                        request, fallback_name, admission = switched
+                        circuit_key = fallback_name
                         try:
                             self._emit_fallback_event(request, fallback_name, reason, from_model=failed_model)
-                        except GraphBubbleUp:
+                        except BaseException:
                             self._release_half_open_probe(circuit_key, admission=admission)
                             raise
-                        activated = True
-                        break
-                    if activated:
                         attempt = 1
                         prev_delay_ms = None
                         overflow_trimmed = False
@@ -1281,13 +1272,12 @@ class LLMErrorHandlingMiddleware(AgentMiddleware[AgentState]):
         request = self._bind_active_fallback(request, state)
         circuit_key = self._circuit_key(state)
         admission = _CircuitAdmission()
-        # See the sync path: each model has its own breaker, so an open circuit
-        # advances the chain rather than fast-failing the run.
-        if self._check_circuit(circuit_key, probe_token=admission):
-            failed_model = getattr(state.active, "name", None) or self.primary_model_name
-            base_request = request
-            while True:
-                switched = self._activate_next_fallback(base_request, state, reason="circuit_open")
+        try:
+            # See the sync path: each model has its own breaker, so an open circuit
+            # advances the chain rather than fast-failing the run.
+            if self._check_circuit(circuit_key, probe_token=admission):
+                failed_model = getattr(state.active, "name", None) or self.primary_model_name
+                switched = self._activate_next_fallback(request, state, reason="circuit_open")
                 if switched is None:
                     return self._build_error_fallback_message(
                         self._build_circuit_breaker_message(),
@@ -1295,23 +1285,17 @@ class LLMErrorHandlingMiddleware(AgentMiddleware[AgentState]):
                         reason="circuit_open",
                         detail="LLM circuit breaker is open",
                     )
-                request, fallback_name = switched
-                circuit_key = self._circuit_key(state)
-                admission = _CircuitAdmission()
-                if self._check_circuit(circuit_key, probe_token=admission):
-                    # This fallback's own breaker is open too; keep advancing.
-                    continue
+                request, fallback_name, admission = switched
+                circuit_key = fallback_name
                 try:
                     await self._aemit_fallback_event(request, fallback_name, "circuit_open", from_model=failed_model)
-                except GraphBubbleUp:
+                except BaseException:
                     self._release_half_open_probe(circuit_key, admission=admission)
                     raise
-                break
 
-        attempt = 1
-        prev_delay_ms: int | None = None
-        overflow_trimmed = False
-        try:
+            attempt = 1
+            prev_delay_ms: int | None = None
+            overflow_trimmed = False
             while True:
                 try:
                     response = await self._bounded_model_call(request, handler)
@@ -1372,34 +1356,24 @@ class LLMErrorHandlingMiddleware(AgentMiddleware[AgentState]):
                         self._release_half_open_probe(circuit_key, admission=admission)
                     if self._can_fallback(reason):
                         failed_model = getattr(state.active, "name", None) or self.primary_model_name
-                        base_request = request
-                        activated = False
-                        while True:
-                            switched = self._activate_next_fallback(base_request, state, reason=reason)
-                            if switched is None:
-                                break
-                            request, fallback_name = switched
-                            circuit_key = self._circuit_key(state)
-                            admission = _CircuitAdmission()
-                            if self._check_circuit(circuit_key, probe_token=admission):
-                                # This fallback's own breaker is open too; keep advancing.
-                                continue
+                        switched = self._activate_next_fallback(request, state, reason=reason)
+                        if switched is not None:
+                            request, fallback_name, admission = switched
+                            circuit_key = fallback_name
                             try:
                                 await self._aemit_fallback_event(request, fallback_name, reason, from_model=failed_model)
-                            except GraphBubbleUp:
+                            except BaseException:
                                 self._release_half_open_probe(circuit_key, admission=admission)
                                 raise
-                            activated = True
-                            break
-                        if activated:
                             attempt = 1
                             prev_delay_ms = None
                             overflow_trimmed = False
                             continue
                     return self._build_user_fallback_message(exc, reason)
         except asyncio.CancelledError:
-            # Cancellation can arrive during admission, the provider call, retry
-            # event delivery, or backoff. It is not a provider failure.
+            # Cancellation can arrive during admission, fallback event delivery,
+            # the provider call, retry event delivery, or backoff. It is not a
+            # provider failure.
             self._release_half_open_probe(circuit_key, admission=admission)
             raise
 
