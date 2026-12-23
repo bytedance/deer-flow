@@ -101,6 +101,7 @@ class _FakeThreadStore:
     def __init__(self) -> None:
         self.status_updates: list[tuple[str, str, str | None]] = []
         self.records: dict[str, dict] = {}
+        self.status_updated = asyncio.Event()
 
     async def get(self, thread_id: str, *, user_id=None) -> dict | None:
         record = self.records.get(thread_id)
@@ -113,6 +114,7 @@ class _FakeThreadStore:
         record = self.records.get(thread_id)
         if record is not None and (user_id is None or record.get("user_id") == user_id):
             record["status"] = status
+        self.status_updated.set()
 
 
 class _FakeStreamBridge:
@@ -281,7 +283,7 @@ async def test_periodic_recovery_terminalizes_stream_and_projects_thread_error()
     )
     await stream_bridge.publish("periodic-orphan", "values", {"step": 1})
 
-    manager: RunManager | None = None
+    projector: gateway_deps._PeriodicRecoveredThreadProjector | None = None
 
     async def terminalize(recovered_runs):
         await gateway_deps._terminalize_recovered_runs(
@@ -289,12 +291,8 @@ async def test_periodic_recovery_terminalizes_stream_and_projects_thread_error()
             recovered_runs,
             cleanup_delay=60.0,
         )
-        assert manager is not None
-        await gateway_deps._mark_latest_periodic_recovered_threads_error(
-            manager,
-            thread_store,
-            recovered_runs,
-        )
+        assert projector is not None
+        await projector.project(recovered_runs)
 
     manager = RunManager(
         store=store,
@@ -306,8 +304,12 @@ async def test_periodic_recovery_terminalizes_stream_and_projects_thread_error()
         ),
         on_orphans_recovered=terminalize,
     )
+    projector = gateway_deps._PeriodicRecoveredThreadProjector(manager, thread_store)
 
-    await manager._reconcile_orphans_periodic()
+    try:
+        await manager._reconcile_orphans_periodic()
+    finally:
+        await projector.close()
     await anyio.sleep(0)
     received = [
         entry
@@ -327,15 +329,11 @@ async def _run_periodic_thread_projection(
     store: MemoryRunStore,
     thread_store: _FakeThreadStore,
 ) -> None:
-    manager: RunManager | None = None
+    projector: gateway_deps._PeriodicRecoveredThreadProjector | None = None
 
     async def project(recovered_runs):
-        assert manager is not None
-        await gateway_deps._mark_latest_periodic_recovered_threads_error(
-            manager,
-            thread_store,
-            recovered_runs,
-        )
+        assert projector is not None
+        await projector.project(recovered_runs)
 
     manager = RunManager(
         store=store,
@@ -347,7 +345,11 @@ async def _run_periodic_thread_projection(
         ),
         on_orphans_recovered=project,
     )
-    await manager._reconcile_orphans_periodic()
+    projector = gateway_deps._PeriodicRecoveredThreadProjector(manager, thread_store)
+    try:
+        await manager._reconcile_orphans_periodic()
+    finally:
+        await projector.close()
 
 
 @pytest.mark.anyio
@@ -432,6 +434,69 @@ async def test_periodic_recovery_does_not_overwrite_newer_active_run():
     await _run_periodic_thread_projection(store, thread_store)
 
     assert thread_store.status_updates == []
+
+
+@pytest.mark.anyio
+async def test_periodic_recovery_retries_after_temporary_reservation_conflict():
+    store = MemoryRunStore()
+    thread_store = _FakeThreadStore()
+    thread_store.records["thread-1"] = {"status": "running", "user_id": "alice"}
+    expired = (datetime.now(UTC) - timedelta(seconds=60)).isoformat()
+    await store.put(
+        "periodic-orphan",
+        thread_id="thread-1",
+        user_id="alice",
+        status="running",
+        owner_worker_id="dead-worker",
+        lease_expires_at=expired,
+        created_at=expired,
+    )
+
+    manager = RunManager(
+        store=store,
+        worker_id="live-worker",
+        run_ownership_config=RunOwnershipConfig(
+            heartbeat_enabled=True,
+            lease_seconds=30,
+            grace_seconds=10,
+        ),
+    )
+    recovered_runs = await manager.reconcile_orphaned_inflight_runs(
+        error=runtime_module.STARTUP_ORPHAN_RECOVERY_ERROR,
+        stop_reason=runtime_module.ORPHAN_RECOVERY_STOP_REASON,
+    )
+    projector = gateway_deps._PeriodicRecoveredThreadProjector(
+        manager,
+        thread_store,
+        retry_delay=0,
+    )
+    entered = asyncio.Event()
+    release = asyncio.Event()
+
+    async def hold_reservation():
+        async with manager.reserve_thread_operation(
+            "thread-1",
+            kind=ThreadOperationKind.artifact_write,
+            user_id="alice",
+        ):
+            entered.set()
+            await release.wait()
+
+    holder = asyncio.create_task(hold_reservation())
+    await entered.wait()
+    try:
+        await projector.project(recovered_runs)
+        assert thread_store.status_updates == []
+
+        release.set()
+        await holder
+        await asyncio.wait_for(thread_store.status_updated.wait(), timeout=5)
+
+        assert thread_store.status_updates == [("thread-1", "error", "alice")]
+    finally:
+        release.set()
+        await asyncio.gather(holder, return_exceptions=True)
+        await projector.close()
 
 
 @pytest.mark.anyio

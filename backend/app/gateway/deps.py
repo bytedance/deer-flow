@@ -66,6 +66,7 @@ _RUN_DRAIN_TIMEOUT_SECONDS = 5.0
 # its first seconds; the bound only fails a stuck startup instead of leaving
 # unattended recovery hanging, and per-record failures keep manual recovery.
 _EXTENSION_RESTORE_READY_TIMEOUT_SECONDS = 60.0
+_PERIODIC_RECOVERED_THREAD_RETRY_SECONDS = 0.1
 
 
 async def _agent_runs_host_after_install(app, installed: asyncio.Event):
@@ -817,28 +818,24 @@ async def _mark_latest_startup_recovered_threads_error(
             logger.warning("Failed to mark thread %s as error during run reconciliation", thread_id, exc_info=True)
 
 
-async def _mark_latest_periodic_recovered_threads_error(
-    run_manager: RunManager,
-    thread_store: ThreadMetaStore,
+def _merge_periodic_recovered_thread_runs(
+    pending: dict[tuple[str, str | None], set[str]],
     recovered_runs: list[RunRecord],
 ) -> None:
-    """Project periodic recovery under the durable thread-admission gate.
-
-    A reservation serializes this check with new-run admission across Gateway
-    workers. If a newer run already owns the thread, recovery leaves the thread
-    state untouched instead of overwriting it with an older run's failure.
-    """
-    recovered_by_thread: dict[str, tuple[str | None, set[str]]] = {}
     for record in recovered_runs:
         if record.operation_kind != ThreadOperationKind.run:
             continue
-        existing = recovered_by_thread.get(record.thread_id)
-        if existing is None:
-            recovered_by_thread[record.thread_id] = (record.user_id, {record.run_id})
-        else:
-            existing[1].add(record.run_id)
+        pending.setdefault((record.thread_id, record.user_id), set()).add(record.run_id)
 
-    for thread_id, (user_id, recovered_run_ids) in recovered_by_thread.items():
+
+async def _project_periodic_recovered_thread_statuses(
+    run_manager: RunManager,
+    thread_store: ThreadMetaStore,
+    pending: dict[tuple[str, str | None], set[str]],
+) -> None:
+    """Project pending periodic recoveries under the durable thread gate."""
+    for (thread_id, user_id), recovered_run_ids in list(pending.items()):
+        resolved = False
         try:
             async with run_manager.reserve_thread_operation(
                 thread_id,
@@ -847,15 +844,103 @@ async def _mark_latest_periodic_recovered_threads_error(
             ):
                 latest_runs = await run_manager.list_by_thread(thread_id, user_id=user_id, limit=1)
                 if not latest_runs or latest_runs[0].run_id not in recovered_run_ids:
-                    continue
-                thread = await thread_store.get(thread_id, user_id=user_id)
-                if thread is None or thread.get("status") != "running":
-                    continue
-                await thread_store.update_status(thread_id, "error", user_id=user_id)
+                    resolved = True
+                else:
+                    thread = await thread_store.get(thread_id, user_id=user_id)
+                    if thread is None or thread.get("status") != "running":
+                        resolved = True
+                    else:
+                        await thread_store.update_status(thread_id, "error", user_id=user_id)
+                        resolved = True
         except ConflictError:
-            logger.debug("Skipped periodic thread status projection for %s because another thread operation owns it", thread_id)
+            try:
+                latest_runs = await run_manager.list_by_thread(thread_id, user_id=user_id, limit=1)
+            except Exception:
+                logger.warning(
+                    "Failed to recheck latest run after periodic thread projection conflict for %s",
+                    thread_id,
+                    exc_info=True,
+                )
+            else:
+                if not latest_runs or latest_runs[0].run_id not in recovered_run_ids:
+                    resolved = True
+                else:
+                    logger.debug(
+                        "Deferred periodic thread status projection for %s because another thread operation owns it",
+                        thread_id,
+                    )
         except Exception:
-            logger.warning("Failed to mark thread %s as error during periodic run reconciliation", thread_id, exc_info=True)
+            logger.warning(
+                "Failed to mark thread %s as error during periodic run reconciliation",
+                thread_id,
+                exc_info=True,
+            )
+            resolved = True
+
+        if resolved:
+            pending.pop((thread_id, user_id), None)
+
+
+class _PeriodicRecoveredThreadProjector:
+    """Retain periodic recovery projections until the durable gate is available."""
+
+    def __init__(
+        self,
+        run_manager: RunManager,
+        thread_store: ThreadMetaStore,
+        *,
+        retry_delay: float = _PERIODIC_RECOVERED_THREAD_RETRY_SECONDS,
+    ) -> None:
+        self._run_manager = run_manager
+        self._thread_store = thread_store
+        self._retry_delay = max(0.0, retry_delay)
+        self._pending: dict[tuple[str, str | None], set[str]] = {}
+        self._lock = asyncio.Lock()
+        self._retry_task: asyncio.Task[None] | None = None
+        self._closed = False
+
+    async def project(self, recovered_runs: list[RunRecord]) -> None:
+        if self._closed:
+            return
+        _merge_periodic_recovered_thread_runs(self._pending, recovered_runs)
+        async with self._lock:
+            await _project_periodic_recovered_thread_statuses(
+                self._run_manager,
+                self._thread_store,
+                self._pending,
+            )
+        self._ensure_retry_task()
+
+    async def _retry_pending(self) -> None:
+        try:
+            while not self._closed and self._pending:
+                await asyncio.sleep(self._retry_delay)
+                async with self._lock:
+                    await _project_periodic_recovered_thread_statuses(
+                        self._run_manager,
+                        self._thread_store,
+                        self._pending,
+                    )
+        finally:
+            self._retry_task = None
+
+    def _ensure_retry_task(self) -> None:
+        if self._closed or not self._pending:
+            return
+        task = self._retry_task
+        if task is None or task.done():
+            self._retry_task = asyncio.create_task(
+                self._retry_pending(),
+                name="gateway-periodic-thread-projection",
+            )
+
+    async def close(self) -> None:
+        self._closed = True
+        task = self._retry_task
+        if task is not None and not task.done():
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+        self._retry_task = None
 
 
 async def _terminalize_recovered_runs(
@@ -1245,13 +1330,6 @@ async def langgraph_runtime(app: FastAPI, startup_config: AppConfig) -> AsyncGen
             on_orphans_recovered=terminalize_recovered_runs,
         )
 
-        async def project_periodic_recovered_threads(recovered_runs: list[RunRecord]) -> None:
-            await _mark_latest_periodic_recovered_threads_error(
-                app.state.run_manager,
-                app.state.thread_store,
-                recovered_runs,
-            )
-
         # Startup recovery: mark inflight runs whose lease has expired as error.
         # In single-worker mode (SQLite / backend=memory), no run has a lease, so
         # all inflight rows are reclaimed (unchanged behaviour). In multi-worker
@@ -1270,7 +1348,12 @@ async def langgraph_runtime(app: FastAPI, startup_config: AppConfig) -> AsyncGen
             app.state.thread_store,
             recovered_runs,
         )
-        recovered_thread_projection = project_periodic_recovered_threads
+        recovered_thread_projector = _PeriodicRecoveredThreadProjector(
+            app.state.run_manager,
+            app.state.thread_store,
+        )
+        stack.push_async_callback(recovered_thread_projector.close)
+        recovered_thread_projection = recovered_thread_projector.project
 
         from app.gateway.auth.repositories.sqlite import SQLiteUserRepository
         from app.gateway.extension_agent_runs import GatewayAgentRunsHost
@@ -1299,6 +1382,7 @@ async def langgraph_runtime(app: FastAPI, startup_config: AppConfig) -> AsyncGen
                 return
             # Claim the single drain budget before awaiting, even on cancellation.
             drained = True
+            await recovered_thread_projector.close()
             app.state.agent_runs_host.close()
             # Drain in-flight run tasks BEFORE the AsyncExitStack tears down the
             # checkpointer (and its connection pool). A run still mid-graph would
