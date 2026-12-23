@@ -100,3 +100,8 @@ WORKSPACE_CHANGES_EVENT_CATEGORY = "workspace"
 # drift.
 BUILTIN_RUN_EVENT_BACKENDS = ("memory", "db", "jsonl")
 RUN_EVENTS_BACKEND_PATTERN = r"^[a-z][a-z0-9_-]{0,63}$"
+
+# Memory backend short names. Built-ins live under deerflow/agents/memory/backends/;
+# any other name matching MEMORY_BACKEND_NAME_PATTERN may be registered by a loaded extension.
+BUILTIN_MEMORY_BACKENDS = ("deermem", "honcho", "mem0", "noop", "openviking")
+MEMORY_BACKEND_NAME_PATTERN = r"^[a-z][a-z0-9_-]{0,63}$"

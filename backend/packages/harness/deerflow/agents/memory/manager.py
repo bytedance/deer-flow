@@ -16,6 +16,7 @@ do not impede pluggability.
 
 from __future__ import annotations
 
+import asyncio
 import importlib
 import inspect
 import json
@@ -23,15 +24,22 @@ import logging
 import os
 import sys
 import threading
+import weakref
 from abc import abstractmethod
 from collections.abc import Callable, Mapping
 from pathlib import Path
 from types import ModuleType
-from typing import Any, ClassVar, Literal
+from typing import TYPE_CHECKING, Any, ClassVar, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from deerflow.config.memory_config import get_memory_config
+from deerflow.constants import BUILTIN_MEMORY_BACKENDS
+
+if TYPE_CHECKING:
+    from deerflow_extension_api import MemoryBackendFactory
+
+    from deerflow.extensions.registry import LoadedExtensions
 
 logger = logging.getLogger(__name__)
 
@@ -43,6 +51,9 @@ _MANAGER_CLASS_ATTR = "MANAGER_CLASS"
 # Singleton instance + backend-registry cache (reset together by reset_memory_manager).
 # _manager_lock guards get_memory_manager()'s double-checked init (multi-threaded).
 _memory_manager: MemoryManager | None = None
+# Extension snapshot that resolved the cached singleton (None for built-in / dotted backends).
+_memory_manager_extensions: LoadedExtensions | None = None
+_snapshot_memory_managers: dict[int, tuple[weakref.ref[LoadedExtensions], MemoryManager]] = {}
 _backends_cache: dict[str, type[MemoryManager]] | None = None
 _manager_lock = threading.Lock()
 # Signature of the host judging config the cached manager's judge was built
@@ -107,6 +118,14 @@ class MemoryCallbacks:
         failure, and backend callers isolate exceptions raised by an
         implementation.
         """
+
+
+class MemoryBackendResolutionError(ValueError):
+    """Configured ``memory.manager_class`` could not be resolved to a backend."""
+
+
+class MemoryBackendFactoryError(RuntimeError):
+    """An extension-provided memory backend factory failed to construct its manager."""
 
 
 class MemoryManagerError(RuntimeError):
@@ -690,26 +709,62 @@ def _scan_backends() -> dict[str, type[MemoryManager]]:
     return registry
 
 
-def _resolve_manager_class(manager_class: str, *, allow_discovery: bool = True) -> type[MemoryManager]:
-    """Resolve a ``manager_class`` config value to a concrete class.
+def _resolve_backend_spec(
+    manager_class: str,
+    *,
+    allow_discovery: bool = True,
+    extensions: LoadedExtensions | None = None,
+) -> tuple[type[MemoryManager], str | None, MemoryBackendFactory | None]:
+    """Resolve ``manager_class`` to ``(cls, extension_source, factory)``.
 
     Resolution order:
-      1. Registered short name (from :func:`_scan_backends`).
-      2. Dotted import path (``pkg.mod:Cls`` or ``pkg.mod.Cls``).
+      1. Built-in short name (from :func:`_scan_backends`). Reserved built-in
+         names never fall through to extension registrations or dotted imports.
+      2. Extension-provided short name (from the active ``LoadedExtensions``
+         snapshot — purely in-memory, safe even when ``allow_discovery=False``).
+      3. Dotted import path (``pkg.mod:Cls`` or ``pkg.mod.Cls``).
 
-    A value that resolves to neither is a config error: raise rather than
+    A value that resolves to none of these is a config error: raise rather than
     silently fall back to a different storage backend. Memory is persistent
     state, so silently substituting DeerMem when an explicit ``manager_class``
-    fails to resolve (typo / import error / missing attr) would route writes to
-    the wrong store -- a silent data-integrity footgun. Fail loud (the manager
-    is resolved eagerly at startup so it can be warmed) so the operator fixes
-    ``memory.manager_class`` instead of discovering the mismatch later.
+    fails to resolve (typo / import error / failed optional plugin) would route
+    writes to the wrong store -- a silent data-integrity footgun.
     """
     # Timeout preparation may only inspect already-loaded backends. Do not
     # turn a cold registry or dotted import into event-loop file/import I/O.
     registry = _scan_backends() if allow_discovery else (_backends_cache or {})
     if manager_class in registry:
-        return registry[manager_class]
+        return registry[manager_class], None, None
+
+    # Built-in names stay strictly reserved: an extension must never shadow or
+    # hijack a built-in store even when the built-in package failed to import
+    # or discovery was skipped under allow_discovery=False.
+    if manager_class in BUILTIN_MEMORY_BACKENDS:
+        if not allow_discovery and _backends_cache is None:
+            raise MemoryBackendResolutionError(f"Built-in memory backend {manager_class!r} has not been discovered yet")
+        raise MemoryBackendResolutionError(
+            f"memory.manager_class={manager_class!r} is not a registered backend name "
+            f"(built-in package failed to import; known: {sorted(registry)}). Fix memory.manager_class "
+            "or its dependencies; refusing to silently fall back to a different storage backend."
+        )
+
+    active_extensions: LoadedExtensions | None
+    if not allow_discovery and extensions is None and "deerflow.extensions" not in sys.modules:
+        # Never import deerflow.extensions on the event loop when it has not been
+        # loaded yet; no extension memory backends can exist in that process.
+        active_extensions = None
+    else:
+        from deerflow.extensions import get_agent_build_extensions
+
+        active_extensions = extensions if extensions is not None else get_agent_build_extensions()
+
+    for source, (name, cls, factory) in active_extensions.memory_backends if active_extensions is not None else ():
+        if name in BUILTIN_MEMORY_BACKENDS:
+            continue
+        if name == manager_class:
+            if not (isinstance(cls, type) and issubclass(cls, MemoryManager)) or inspect.isabstract(cls):
+                raise TypeError(f"memory.manager_class {manager_class!r} registered by extension {source} is not a concrete MemoryManager subclass: {cls!r}")
+            return cls, source, factory
 
     # Treat as a dotted path: support both "pkg.mod:Cls" and "pkg.mod.Cls".
     dotted_error: str | None = None
@@ -732,23 +787,50 @@ def _resolve_manager_class(manager_class: str, *, allow_discovery: bool = True) 
             elif not (isinstance(cls, type) and issubclass(cls, MemoryManager)):
                 dotted_error = f"{manager_class!r} resolved to non-MemoryManager {cls!r}"
             else:
-                return cls
+                return cls, None, None
 
-    raise ValueError(
+    provided = ", ".join(f"{name} (from {source})" for source, (name, _, _) in (active_extensions.memory_backends if active_extensions is not None else ()) if name not in BUILTIN_MEMORY_BACKENDS) or "none"
+    failed: list[str] = []
+    if active_extensions is not None:
+        from deerflow.extensions import get_agent_build_extensions, get_runtime_diagnostics
+
+        include_runtime_diagnostics = extensions is None or extensions is get_agent_build_extensions()
+        if include_runtime_diagnostics:
+            failed = sorted({d.source for d in get_runtime_diagnostics() if d.level == "error"})
+    failed_detail = f"; extensions that failed to load: {', '.join(failed)}" if failed else ""
+    raise MemoryBackendResolutionError(
         f"memory.manager_class={manager_class!r} is not a registered backend name "
-        f"(known: {sorted(registry)}) nor a resolvable 'pkg.mod:Cls' path" + (f": {dotted_error}" if dotted_error else "") + ". Fix memory.manager_class in config; refusing to silently fall back to a "
+        f"(known: {sorted(registry)}; extension-provided backends: {provided}) nor a resolvable 'pkg.mod:Cls' path"
+        + (f": {dotted_error}" if dotted_error else "")
+        + failed_detail
+        + ". Fix memory.manager_class in config; refusing to silently fall back to a "
         "different storage backend (memory is persistent state -- a wrong store is a "
         "silent data-integrity footgun)."
     )
 
 
-def backend_requires_passive_writes_in_tool_mode(manager_class: str) -> bool:
+def _resolve_manager_class(
+    manager_class: str,
+    *,
+    allow_discovery: bool = True,
+    extensions: LoadedExtensions | None = None,
+) -> type[MemoryManager]:
+    """Resolve a ``manager_class`` config value to a concrete class."""
+    cls, _, _ = _resolve_backend_spec(manager_class, allow_discovery=allow_discovery, extensions=extensions)
+    return cls
+
+
+def backend_requires_passive_writes_in_tool_mode(
+    manager_class: str,
+    *,
+    extensions: LoadedExtensions | None = None,
+) -> bool:
     """Return whether a backend needs middleware writes in tool mode.
 
     Resolve the class without constructing it so agent assembly does not run
     backend startup checks or perform network I/O.
     """
-    return _resolve_manager_class(manager_class).requires_passive_writes_in_tool_mode
+    return _resolve_manager_class(manager_class, extensions=extensions).requires_passive_writes_in_tool_mode
 
 
 # ── Host-default hook providers (passed to from_config by the factory) ────
@@ -983,7 +1065,7 @@ def _host_default_extraction_callback(payload: Any) -> None:
         logger.info("Memory pre-screen skip vetoed by a model signal (thread=%s)", thread_id)
 
 
-def _collect_host_hooks() -> dict[str, Any]:
+def _collect_host_hooks(*, extensions: LoadedExtensions | None = None) -> dict[str, Any]:
     """Provide host hook callables for backends to consume in ``from_config``.
 
     The factory is a hook *provider*; each backend's ``from_config`` is the
@@ -1008,7 +1090,7 @@ def _collect_host_hooks() -> dict[str, Any]:
     return {
         "project_memory": prepare_project_extraction,
         "merge_queue_messages": merge_project_captures,
-        "callbacks": LangfuseMemoryCallbacks(),
+        "callbacks": LangfuseMemoryCallbacks(extensions=extensions),
         "should_keep_hidden_message": _host_default_should_keep_hidden_message,
         "trace_context_manager": ensure_trace_context,
         "host_llm_factory": _host_default_llm,
@@ -1137,55 +1219,92 @@ def resolve_deermem_storage_path(backend_config: Mapping[str, Any]) -> str:
 
 
 # ── Singleton factory ─────────────────────────────────────────────────────
-def get_memory_manager() -> MemoryManager:
+def get_memory_manager(*, extensions: LoadedExtensions | None = None) -> MemoryManager:
     """Return the singleton :class:`MemoryManager` for the active config.
 
     Reads ``MemoryConfig.manager_class`` and resolves it via
-    :func:`_resolve_manager_class`. The instance is cached; call
+    :func:`_resolve_backend_spec`. The instance is cached; call
     :func:`reset_memory_manager` to force re-resolution (tests / runtime
-    backend switching).
+    backend switching). When the cached singleton was resolved from an
+    extension snapshot, switching to a different ``LoadedExtensions`` snapshot
+    re-resolves against the new snapshot so independent apps/tests never leak
+    extension backends across snapshots.
     """
-    global _memory_manager, _memory_judge_signature
-    if _memory_manager is not None:
-        # The manager is built once; refresh only the judge so a hot-reloaded
-        # memory.prescreen / memory.signal_classification takes effect (a mode
-        # switch must not keep a stale judge deciding or a stale skip persisting).
-        _refresh_judge_for_reloaded_config(_memory_manager)
-        return _memory_manager
+    global _memory_manager, _memory_manager_extensions, _memory_judge_signature
+    from deerflow.extensions import get_agent_build_extensions
 
     # deer-flow is multi-threaded: memory injection runs via asyncio.to_thread,
     # the update queue fires on a Timer thread, and gateway/agent threads all
-    # reach here. Double-checked locking ensures only one instance is built even
-    # on first-call contention -- essential since backends now own stateful
-    # dependencies (DeerMem owns its storage/queue/updater; others may open
-    # connections) constructed here in __init__.
+    # reach here. Reading and publishing the cached manager + snapshot pair
+    # under _manager_lock prevents torn reads across snapshot swaps and avoids
+    # returning None if reset_memory_manager() races concurrently. Judge refresh
+    # always runs AFTER releasing _manager_lock (which is non-reentrant).
+    cached: MemoryManager | None = None
     with _manager_lock:
-        if _memory_manager is not None:
-            # Another thread built the singleton while we waited for the lock; it
-            # installed the matching judge signature, and the lock-free fast path
-            # above is what handles later config edits. (Refreshing here would
-            # re-enter _manager_lock.)
-            return _memory_manager
+        process_extensions = get_agent_build_extensions()
+        target_extensions = extensions if extensions is not None else process_extensions
+        is_isolated_snapshot = extensions is not None and extensions is not process_extensions
 
-        cfg = get_memory_config()
-        manager_class = cfg.manager_class
-        cls = _resolve_manager_class(manager_class)
-        backend_config = dict(cfg.backend_config or {})
-        backend_config["storage_path"] = resolve_deermem_storage_path(backend_config)
-        # storage_path-is-a-file guard lives on DeerMemConfig.model_validator
-        # now (DeerMem-private semantics; fires even when the factory bypassed).
-        # Host hook providers: the factory supplies these as kwargs; each
-        # backend's from_config decides which to consume (the factory stays
-        # backend-agnostic -- it no longer knows which hooks a backend needs).
-        # An explicit value in backend_config still wins (from_config's merge
-        # skips keys already present).
-        host_hooks = _collect_host_hooks()
-        # ``mode`` mirrors host MemoryConfig.mode so the invariant validator
-        # (mode=="tool" requires search) can fire on the factory path too.
-        _memory_manager = cls.from_config(backend_config, mode=cfg.mode, **host_hooks)
-        _memory_judge_signature = _judging_config_signature(cfg)
-        logger.info("Memory manager resolved: %s (manager_class=%r)", cls.__name__, manager_class)
-        return _memory_manager
+        if is_isolated_snapshot:
+            snap_entry = _snapshot_memory_managers.get(id(target_extensions))
+            if snap_entry is not None and snap_entry[0]() is target_extensions:
+                cached = snap_entry[1]
+        elif _memory_manager is not None and (_memory_manager_extensions is None or _memory_manager_extensions is target_extensions):
+            cached = _memory_manager
+
+        if cached is None:
+            cfg = get_memory_config()
+            manager_class = cfg.manager_class
+            cls, ext_source, ext_factory = _resolve_backend_spec(manager_class, extensions=target_extensions)
+            backend_config = dict(cfg.backend_config or {})
+            backend_config["storage_path"] = resolve_deermem_storage_path(backend_config)
+            # storage_path-is-a-file guard lives on DeerMemConfig.model_validator
+            # now (DeerMem-private semantics; fires even when the factory bypassed).
+            # Host hook providers: the factory supplies these as kwargs; each
+            # backend's from_config decides which to consume (the factory stays
+            # backend-agnostic -- it no longer knows which hooks a backend needs).
+            # An explicit value in backend_config still wins (from_config's merge
+            # skips keys already present).
+            host_hooks = _collect_host_hooks(extensions=target_extensions)
+            # ``mode`` mirrors host MemoryConfig.mode so the invariant validator
+            # (mode=="tool" requires search) can fire on the factory path too.
+            if ext_source is not None:
+                entry_label = "factory" if ext_factory is not None else "from_config"
+                try:
+                    if ext_factory is not None:
+                        from deerflow_extension_api import ReadOnlyDict
+
+                        instance = ext_factory(ReadOnlyDict(backend_config), mode=cfg.mode, **host_hooks)
+                    else:
+                        instance = cls.from_config(backend_config, mode=cfg.mode, **host_hooks)
+                except asyncio.CancelledError as exc:
+                    raise MemoryBackendFactoryError(f"memory.manager_class {manager_class!r} {entry_label} from extension {ext_source} was cancelled by its own operation") from exc
+                except Exception as exc:
+                    raise MemoryBackendFactoryError(f"memory.manager_class {manager_class!r} {entry_label} from extension {ext_source} failed: {exc}") from exc
+                if inspect.iscoroutine(instance):
+                    instance.close()
+                if not isinstance(instance, cls):
+                    raise TypeError(f"memory.manager_class {manager_class!r} {entry_label} from extension {ext_source} returned {type(instance).__name__}, not {cls.__name__}")
+                if instance.mode != cfg.mode:
+                    raise ValueError(f"memory.manager_class {manager_class!r} {entry_label} from extension {ext_source} returned instance with mode={instance.mode!r}, expected {cfg.mode!r}")
+            else:
+                instance = cls.from_config(backend_config, mode=cfg.mode, **host_hooks)
+
+            if is_isolated_snapshot:
+                for dead_key in [k for k, (ref, _) in _snapshot_memory_managers.items() if ref() is None]:
+                    _snapshot_memory_managers.pop(dead_key, None)
+                _snapshot_memory_managers[id(target_extensions)] = (weakref.ref(target_extensions), instance)
+                if _memory_judge_signature is None:
+                    _memory_judge_signature = _judging_config_signature(cfg)
+            else:
+                _memory_manager = instance
+                _memory_manager_extensions = target_extensions if ext_source is not None else None
+                _memory_judge_signature = _judging_config_signature(cfg)
+            logger.info("Memory manager resolved: %s (manager_class=%r)", cls.__name__, manager_class)
+            return instance
+
+    _refresh_judge_for_reloaded_config(cached)
+    return cached
 
 
 def memory_read_failures_are_fatal(
@@ -1193,16 +1312,18 @@ def memory_read_failures_are_fatal(
     backend_config: dict[str, Any] | None,
     *,
     resolved_only: bool = False,
+    extensions: LoadedExtensions | None = None,
 ) -> bool | None:
     """Resolve strict-read capability without constructing a new manager.
 
     With ``resolved_only``, never scan/import backends; return ``None`` when
-    the class is not already loaded. The caller can finish discovery inside
-    its bounded worker. Invalid config and full-resolution failures fail closed.
+    the class is not already loaded. Extension-registered backends are already
+    in memory on ``LoadedExtensions`` so they resolve without file/import I/O.
+    Invalid config and full-resolution failures fail closed.
     """
 
     try:
-        cls = _resolve_manager_class(manager_class, allow_discovery=not resolved_only)
+        cls = _resolve_manager_class(manager_class, allow_discovery=not resolved_only, extensions=extensions)
     except Exception:
         if resolved_only:
             return None
@@ -1221,8 +1342,10 @@ def reset_memory_manager() -> None:
     The next :func:`get_memory_manager` call re-reads the config and re-scans
     backends. Use this in tests or when switching backends at runtime.
     """
-    global _memory_manager, _backends_cache, _memory_judge_signature
+    global _memory_manager, _memory_manager_extensions, _backends_cache, _memory_judge_signature
     with _manager_lock:
         _memory_manager = None
+        _memory_manager_extensions = None
+        _snapshot_memory_managers.clear()
         _backends_cache = None
         _memory_judge_signature = None

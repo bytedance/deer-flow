@@ -247,3 +247,220 @@ def test_create_app_fails_closed_for_required_extension_with_malformed_api_marke
 
     with pytest.raises(ExtensionLoadError, match="declares invalid api marker"):
         app_module.create_app()
+
+
+@pytest.mark.asyncio
+async def test_gateway_lifespan_stops_startup_when_configured_memory_extension_failed_to_load(monkeypatch):
+    from contextlib import asynccontextmanager
+    from unittest.mock import AsyncMock, MagicMock
+
+    import app.gateway.app as app_module
+    from deerflow.agents.memory import reset_memory_manager
+    from deerflow.config.app_config import AppConfig
+    from deerflow.config.memory_config import MemoryConfig, get_memory_config, set_memory_config
+    from deerflow.config.sandbox_config import SandboxConfig
+    from deerflow.extensions import load_extensions
+
+    @asynccontextmanager
+    async def _noop_runtime(_app, _cfg):
+        yield
+
+    orig_mem = get_memory_config()
+    loaded, diagnostics = load_extensions([ExtensionSpec(use="missing_memory_provider_pkg:install")])
+    startup_config = AppConfig(
+        sandbox=SandboxConfig(use="deerflow.sandbox.local:LocalSandboxProvider"),
+        memory=MemoryConfig(enabled=True, manager_class="missing_ext_memory"),
+    )
+    app = app_module.FastAPI()
+    app.state.extensions = loaded
+    app.state.extension_diagnostics = diagnostics
+    monkeypatch.setattr("deerflow.config.app_config._app_config", None)
+    monkeypatch.setattr(app_module, "get_app_config", lambda: startup_config)
+    monkeypatch.setattr(app_module, "get_gateway_config", lambda: MagicMock(host="127.0.0.1", port=0))
+    monkeypatch.setattr(app_module, "langgraph_runtime", _noop_runtime)
+    monkeypatch.setattr("deerflow.skills.projection.ensure_public_skill_projection", lambda **_kw: False)
+    monkeypatch.setattr(app_module.auth, "close_oidc_service", AsyncMock())
+
+    try:
+        reset_memory_manager()
+        set_memory_config(startup_config.memory)
+        with pytest.raises(RuntimeError) as exc_info:
+            async with app_module.lifespan(app):
+                pytest.fail("Gateway startup must stop when configured memory backend is unresolved")
+        message = str(exc_info.value)
+        assert "Gateway startup stopped:" in message
+        assert "missing_ext_memory" in message
+        assert "missing_memory_provider_pkg:install" in message
+    finally:
+        set_memory_config(orig_mem)
+        reset_memory_manager()
+
+
+@pytest.mark.asyncio
+async def test_gateway_lifespan_starts_and_drains_extension_memory_backend(monkeypatch):
+    from contextlib import asynccontextmanager
+    from unittest.mock import AsyncMock, MagicMock
+
+    from deerflow_extension_api import MemoryBackendRegistry, require_capability
+
+    import app.gateway.app as app_module
+    from deerflow.agents.memory import MemoryManager, reset_memory_manager
+    from deerflow.config.app_config import AppConfig
+    from deerflow.config.memory_config import MemoryConfig, get_memory_config, set_memory_config
+    from deerflow.config.sandbox_config import SandboxConfig
+    from deerflow.extensions import set_loaded_extensions
+
+    events: list[str] = []
+
+    class _LifecycleMemoryBackend(MemoryManager):
+        @classmethod
+        def from_config(cls, backend_config, *, mode="middleware", **host_hooks):
+            return cls(backend_config=backend_config, mode=mode)
+
+        def add(self, thread_id, messages, *, agent_name=None, user_id=None, **kwargs):
+            return None
+
+        def get_context(self, user_id=None, *, agent_name=None, thread_id=None, **kwargs):
+            return ""
+
+        def warm(self):
+            events.append("warm")
+            return True
+
+        def shutdown_flush(self, timeout: float = 30.0) -> bool:
+            events.append("flush")
+            return True
+
+        def close(self) -> None:
+            events.append("close")
+
+    @asynccontextmanager
+    async def _noop_runtime(_app, _cfg):
+        yield
+
+    orig_mem = get_memory_config()
+    registry = ExtensionRegistry()
+    with registry.attributed_to("ext_lifecycle:install"):
+        require_capability(registry, MemoryBackendRegistry).memory_backend("ext_lifecycle", _LifecycleMemoryBackend)
+    loaded = registry.build()
+    set_loaded_extensions(loaded)
+
+    startup_config = AppConfig(
+        sandbox=SandboxConfig(use="deerflow.sandbox.local:LocalSandboxProvider"),
+        memory=MemoryConfig(enabled=True, manager_class="ext_lifecycle"),
+    )
+    app = app_module.FastAPI()
+    app.state.extensions = loaded
+    app.state.extension_diagnostics = []
+    fake_channel_service = MagicMock()
+    fake_channel_service.get_status.return_value = {}
+
+    monkeypatch.setattr("deerflow.config.app_config._app_config", None)
+    monkeypatch.setattr(app_module, "get_app_config", lambda: startup_config)
+    monkeypatch.setattr(app_module, "get_gateway_config", lambda: MagicMock(host="127.0.0.1", port=0))
+    monkeypatch.setattr(app_module, "langgraph_runtime", _noop_runtime)
+    monkeypatch.setattr("deerflow.skills.projection.ensure_public_skill_projection", lambda **_kw: False)
+    monkeypatch.setattr(app_module.auth, "close_oidc_service", AsyncMock())
+    monkeypatch.setattr("app.channels.service.start_channel_service", AsyncMock(return_value=fake_channel_service))
+    monkeypatch.setattr("app.channels.service.stop_channel_service", AsyncMock())
+
+    try:
+        reset_memory_manager()
+        set_memory_config(startup_config.memory)
+        async with app_module.lifespan(app):
+            assert "warm" in events
+        assert events == ["warm", "flush", "close"]
+    finally:
+        set_memory_config(orig_mem)
+        reset_memory_manager()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure_case", ["factory_error", "from_config_error", "wrong_type", "wrong_mode"])
+async def test_gateway_lifespan_stops_on_extension_memory_backend_construction_failures(
+    monkeypatch: pytest.MonkeyPatch,
+    failure_case: str,
+) -> None:
+    """Gateway startup must stop when an enabled extension memory backend fails
+    in factory/from_config or returns the wrong type or mode."""
+    from typing import ClassVar
+    from unittest.mock import MagicMock
+
+    from deerflow_extension_api import MemoryBackendRegistry, require_capability
+
+    import app.gateway.app as app_module
+    from deerflow.agents.memory import MemoryManager, reset_memory_manager
+    from deerflow.config.app_config import AppConfig
+    from deerflow.config.memory_config import MemoryConfig, get_memory_config, set_memory_config
+    from deerflow.config.sandbox_config import SandboxConfig
+    from deerflow.extensions import ExtensionRegistry, reset_loaded_extensions, set_loaded_extensions
+
+    class _BaseExtMem(MemoryManager):
+        supports_search: ClassVar[bool] = True
+
+        @classmethod
+        def from_config(cls, backend_config, *, mode="middleware", **host_hooks):
+            return cls(backend_config=backend_config, mode=mode)
+
+        def add(self, thread_id, messages, *, agent_name=None, user_id=None, **kwargs):
+            return None
+
+        def get_context(self, user_id=None, *, agent_name=None, thread_id=None, **kwargs):
+            return ""
+
+        def search(self, query, top_k=5, *, user_id=None, agent_name=None, category=None):
+            return []
+
+    class _BrokenFromConfigExtMem(_BaseExtMem):
+        @classmethod
+        def from_config(cls, backend_config, *, mode="middleware", **host_hooks):
+            raise RuntimeError("from_config boom")
+
+    factory = None
+    backend_cls: type[MemoryManager] = _BaseExtMem
+    if failure_case == "factory_error":
+
+        def factory(*_args, **_kwargs):
+            raise RuntimeError("factory boom")
+    elif failure_case == "from_config_error":
+        backend_cls = _BrokenFromConfigExtMem
+    elif failure_case == "wrong_type":
+
+        def factory(*_args, **_kwargs):
+            return object()
+    elif failure_case == "wrong_mode":
+
+        def factory(backend_config, *, mode="middleware", **host_hooks):
+            return _BaseExtMem(backend_config=dict(backend_config), mode="middleware")
+
+    orig_mem = get_memory_config()
+    registry = ExtensionRegistry()
+    with registry.attributed_to("ext_bad:install"):
+        require_capability(registry, MemoryBackendRegistry).memory_backend("ext_bad", backend_cls, factory=factory)
+    loaded = registry.build()
+    set_loaded_extensions(loaded)
+
+    startup_config = AppConfig(
+        sandbox=SandboxConfig(use="deerflow.sandbox.local:LocalSandboxProvider"),
+        memory=MemoryConfig(enabled=True, mode="tool", manager_class="ext_bad"),
+    )
+    app = app_module.FastAPI()
+    app.state.extensions = loaded
+    app.state.extension_diagnostics = []
+
+    monkeypatch.setattr("deerflow.config.app_config._app_config", None)
+    monkeypatch.setattr(app_module, "get_app_config", lambda: startup_config)
+    monkeypatch.setattr(app_module, "get_gateway_config", lambda: MagicMock(host="127.0.0.1", port=0))
+    monkeypatch.setattr("deerflow.skills.projection.ensure_public_skill_projection", lambda **_kw: False)
+
+    try:
+        reset_memory_manager()
+        set_memory_config(startup_config.memory)
+        with pytest.raises(RuntimeError, match=r"Gateway startup stopped:") as exc_info:
+            async with app_module.lifespan(app):
+                pass
+        assert "ext_bad:install" in str(exc_info.value)
+    finally:
+        set_memory_config(orig_mem)
+        reset_memory_manager()
+        reset_loaded_extensions()

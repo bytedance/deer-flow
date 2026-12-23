@@ -32,6 +32,7 @@ from deerflow_extension_api import (
     HostCapabilityError,
     HostPolicySnapshot,
     InvalidRunEvidenceCursor,
+    MemoryBackendRegistry,
     MiddlewareContributor,
     MiddlewarePlacement,
     Placement,
@@ -216,6 +217,7 @@ def _assert_protocol_has_defaults(protocol: type, *, expects_not_implemented: bo
         CapabilityLookup,
         DocumentConverterRegistry,
         ExtensionRegistry,
+        MemoryBackendRegistry,
         ExtensionService,
         MiddlewareContributor,
         RunEventStoreRegistry,
@@ -330,6 +332,8 @@ def test_gateway_contribution_points_are_part_of_the_public_surface():
         "CapabilityUnavailableError",
         "DocumentConverter",
         "DocumentConverterRegistry",
+        "MemoryBackendFactory",
+        "MemoryBackendRegistry",
         "RunEventStoreRegistry",
         "TestRegistry",
         "lookup_capability",
@@ -459,7 +463,7 @@ def test_runtime_api_version_matches_the_installed_contract_package():
     """Every additive contract slice bumps both gates together."""
     from importlib.metadata import version
 
-    assert API_VERSION == "0.2.16"
+    assert API_VERSION == "0.2.17"
     assert API_VERSION == version("deerflow-extension-api")
 
 
@@ -585,6 +589,44 @@ def test_registry_double_records_document_converters_only_when_asked():
     assert list(registry.document_converters) == ["demo"]
 
 
+def test_registry_double_records_memory_backends_only_when_asked():
+    assert lookup_capability(TestRegistry(), MemoryBackendRegistry) is None
+    assert lookup_capability(TestRegistry(run_event_stores=True), MemoryBackendRegistry) is None
+
+    class _DummyManager:
+        pass
+
+    async def _async_factory(*_args, **_kwargs):
+        return _DummyManager()
+
+    class _AsyncCallableFactory:
+        async def __call__(self, *_args, **_kwargs):
+            return _DummyManager()
+
+    def _sync_factory(*_args, **_kwargs):
+        return _DummyManager()
+
+    registry = TestRegistry(memory_backends=True)
+    backends = require_capability(registry, MemoryBackendRegistry)
+    assert backends.memory_backend("demo", _DummyManager) is None
+    assert backends.memory_backend("custom", _DummyManager, factory=_sync_factory) is None
+    assert registry.memory_backends == {
+        "demo": (_DummyManager, None),
+        "custom": (_DummyManager, _sync_factory),
+    }
+    with pytest.raises(ValueError, match="Duplicate.*demo"):
+        backends.memory_backend("demo", _DummyManager)
+    with pytest.raises(ValueError, match="needs a class"):
+        backends.memory_backend("not_a_class", _DummyManager())  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="synchronous callable"):
+        backends.memory_backend("bad_factory", _DummyManager, factory="nope")  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="synchronous callable"):
+        backends.memory_backend("async_factory", _DummyManager, factory=_async_factory)
+    with pytest.raises(ValueError, match="synchronous callable"):
+        backends.memory_backend("async_callable", _DummyManager, factory=_AsyncCallableFactory())
+    assert list(registry.memory_backends) == ["demo", "custom"]
+
+
 def test_registry_double_works_with_only_the_contract_package_and_stdlib():
     import subprocess
     import sys
@@ -594,10 +636,13 @@ def test_registry_double_works_with_only_the_contract_package_and_stdlib():
     script = """
 import sys
 sys.path.insert(0, sys.argv[1])
-from deerflow_extension_api import DocumentConverterRegistry, RunEventStoreRegistry, TestRegistry, require_capability
-registry = TestRegistry(run_event_stores=True, document_converters=True)
+from deerflow_extension_api import DocumentConverterRegistry, MemoryBackendRegistry, RunEventStoreRegistry, TestRegistry, require_capability
+class _DummyMemory:
+    pass
+registry = TestRegistry(run_event_stores=True, document_converters=True, memory_backends=True)
 require_capability(registry, RunEventStoreRegistry).run_event_store("demo", str)
 require_capability(registry, DocumentConverterRegistry).document_converter("demo", [".hwp"], str)
+require_capability(registry, MemoryBackendRegistry).memory_backend("demo", _DummyMemory)
 """
     subprocess.run([sys.executable, "-I", "-S", "-c", script, str(package)], check=True)
 

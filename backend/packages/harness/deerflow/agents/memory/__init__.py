@@ -13,6 +13,8 @@ them directly from ``deerflow.agents.memory.backends.deermem.deermem.core.*``.
 """
 
 from deerflow.agents.memory.manager import (
+    MemoryBackendFactoryError,
+    MemoryBackendResolutionError,
     MemoryConflictError,
     MemoryCorruptionError,
     MemoryDuplicateFactIdError,
@@ -25,6 +27,8 @@ from deerflow.agents.memory.manager import (
 )
 
 __all__ = [
+    "MemoryBackendFactoryError",
+    "MemoryBackendResolutionError",
     "MemoryManager",
     "MemoryManagerError",
     "MemoryReadError",

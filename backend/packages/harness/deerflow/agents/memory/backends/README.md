@@ -17,12 +17,18 @@ This guide tells you **which files to touch** when you change, swap, or add a me
 
 ## Table of Contents
 
+- [External Extension Backends](#external-extension-backends)
+
 - [Add a New Backend](#add-a-new-backend)
 - [Switch the Active Backend](#switch-the-active-backend)
 - [Backend Contract](#backend-contract)
 - [Do Not Modify](#do-not-modify)
 - [Common Pitfalls](#common-pitfalls)
 - [Reference](#reference)
+
+## External Extension Backends
+
+Third-party memory backends should ship as standalone Python extension packages rather than adding new folders under `backends/`. During `install(registry, config)`, look up `MemoryBackendRegistry` from `deerflow-extension-api>=0.2.17,<0.3` and call `memory_backend("<name>", YourMemoryManager, factory=...)`; operators then select it with `memory.manager_class: <name>` in `config.yaml` without core code changes.
 
 ## Add a New Backend
 

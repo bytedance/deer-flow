@@ -296,6 +296,30 @@ def load_document_converter():
 
 
 @pytest.fixture
+def load_memory_backend():
+    """Install one extension memory backend as the process's loaded extensions."""
+    from deerflow_extension_api import MemoryBackendRegistry, require_capability
+
+    from deerflow.agents.memory import reset_memory_manager
+    from deerflow.extensions import ExtensionRegistry, reset_loaded_extensions, set_loaded_extensions
+
+    reset_memory_manager()
+
+    def load(manager_class, *, name="custom_mem", factory=None, source="ext-mem:install"):
+        registry = ExtensionRegistry()
+        with registry.attributed_to(source):
+            require_capability(registry, MemoryBackendRegistry).memory_backend(name, manager_class, factory=factory)
+        built = registry.build()
+        set_loaded_extensions(built)
+        reset_memory_manager()
+        return built
+
+    yield load
+    reset_memory_manager()
+    reset_loaded_extensions()
+
+
+@pytest.fixture
 def remote(tmp_path):
     """A POSIX file transport standing in for a remote snapshot sandbox.
 

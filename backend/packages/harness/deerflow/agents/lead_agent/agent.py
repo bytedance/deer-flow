@@ -675,7 +675,7 @@ def build_middlewares(
         if should_use_memory_tools(resolved_app_config.memory):
             from deerflow.agents.memory.manager import backend_requires_passive_writes_in_tool_mode
 
-            if backend_requires_passive_writes_in_tool_mode(resolved_app_config.memory.manager_class):
+            if backend_requires_passive_writes_in_tool_mode(resolved_app_config.memory.manager_class, extensions=resolved_extensions):
                 middlewares.append(
                     MemoryMiddleware(
                         agent_name=agent_name,
