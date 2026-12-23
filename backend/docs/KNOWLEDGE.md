@@ -395,8 +395,8 @@ not infer user authority from labels or treat synthetic tests as a live trace.
 Tests: `test_knowledge_retrieval_tools.py` covers all eight configurations,
 real ToolNode calls, shared sources, replay, delegation and budget pruning;
 provider tests exercise API-shaped synthetic responses, access denial,
-unsupported filters and evidence joins. The opt-in `test_knowledge_phase1_live.py` also passed against real OrbStack
-WeKnora/LightRAG services with bge-m3 and a GLM-5.3 three-tool agent loop.
+unsupported filters and evidence joins. The [WeKnora](https://github.com/deer-flow/deerflow-extension-weknora) and
+[LightRAG](https://github.com/deer-flow/deerflow-extension-lightrag) repositories own their provider integration tests.
 See the [live validation record](https://github.com/deer-flow/deerflow-extension-lightrag/blob/main/VALIDATION.md)
 for exact coverage, reproduction and limits; this is not browser-chat acceptance.
 

@@ -509,6 +509,11 @@ for programmatic handling. Other failures return a generic summary to keep
 exception details private. Non-error runs omit the field. The run messages
 endpoint returns conversation messages and does not carry stream error frames.
 
+`POST .../runs/wait` and `POST /api/runs/wait` also always return a non-empty
+`error` string when `status` is `error`: the recorded message when present, the
+step-limit explanation for `recursion_capped` records without one, or
+`"Run failed."` otherwise. `__error__.message` matches that `error` string.
+
 **Configurable Options:**
 - `model_name` (string): Override the default model
 - `thinking_enabled` (boolean): Enable extended thinking for supported models

@@ -58,6 +58,10 @@ def test_generate_handle_format():
         "https://files.example/report.pdf?source=/mnt/user-data/outputs/report.csv",
         "https://files.example/report.pdf#/mnt/user-data/outputs/report.csv",
         "https://files.example/report.pdf?source=(/mnt/user-data/outputs/report.csv)",
+        "https://files.example/lesson.pptx?token=abc",
+        "https://files.example/lesson.ppt?token=abc",
+        "https://files.example/Lesson.PPTX?token=abc#slide=2",
+        "https://files.example/Lesson.PPT?token=abc#slide=2",
     ],
 )
 @pytest.mark.parametrize("content_block", [False, True])
