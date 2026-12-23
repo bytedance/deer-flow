@@ -2600,6 +2600,52 @@ async def test_cancel_route_rechecks_the_live_policy_before_it_fences(worker_gat
 
 
 @pytest.mark.asyncio
+async def test_cancellation_requires_one_policy_snapshot_for_all_permissions(worker_gateway, host, monkeypatch):
+    client, runs, state, _, owner = worker_gateway
+    _, request, _ = host
+    service = state.coordination_workers
+    state.clarify_on = "Draft the report"
+    url = "/api/coordination/tasks"
+    created = (await client.post(url, json={"request_id": "split-policy-cancel", "objective": state.clarify_on})).raise_for_status().json()
+    task_id = created["task"]["id"]
+    await _wait_for_worker(client, task_id, "execution", "status", "waiting_for_clarification")
+    before = await service.repo.get(owner, task_id)
+
+    # Each snapshot grants only one of the two required permissions. Checking
+    # them separately would let both checks pass without any snapshot granting
+    # the pair, so the cancellation must rely on a single live policy read.
+    issued = list(request.state.auth.permissions)
+    snapshots = iter(
+        [
+            [permission for permission in issued if permission != "runs:read"],
+            [permission for permission in issued if permission != "runs:cancel"],
+        ]
+    )
+
+    async def split_policy(_user, *, is_internal):
+        return next(snapshots)
+
+    monkeypatch.setattr("app.gateway.extension_agent_runs.resolve_route_permissions", split_policy)
+    with pytest.raises(AgentRunError) as denied:
+        await service.cancel(runs, owner, task_id, before["revision"])
+    assert denied.value.status_code == 403
+    assert str(denied.value) == "Permission denied: runs:read"
+    assert await service.repo.get(owner, task_id) == before
+    assert (await service.repo.view(owner, task_id))["execution"]["status"] == "waiting_for_clarification"
+
+    checked = []
+
+    async def full_policy(_user, *, is_internal):
+        checked.append(_user)
+        return issued
+
+    monkeypatch.setattr("app.gateway.extension_agent_runs.resolve_route_permissions", full_policy)
+    cancelled = await service.cancel(runs, owner, task_id, before["revision"])
+    assert cancelled["status"] == "cancelled"
+    assert len(checked) == 1
+
+
+@pytest.mark.asyncio
 async def test_cancellation_fenced_after_a_late_revocation_waits_for_authority(worker_gateway, host, monkeypatch):
     import asyncio
 
