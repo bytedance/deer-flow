@@ -1,11 +1,13 @@
 from __future__ import annotations
 
 import contextvars
+import json
 import threading
 from types import SimpleNamespace
 from unittest import mock
 from unittest.mock import AsyncMock, MagicMock
 
+import httpx
 import pytest
 from langchain.agents import create_agent
 from langchain_core.language_models import BaseChatModel
@@ -27,6 +29,11 @@ from deerflow.config.memory_config import MemoryConfig
 from deerflow.config.model_config import ModelConfig, ReasoningCapabilities
 from deerflow.config.sandbox_config import SandboxConfig
 from deerflow.config.summarization_config import ContextSize, SummarizationConfig
+from deerflow.models.openai_response import GuardedChatOpenAI
+from deerflow.models.patched_deepseek import PatchedChatDeepSeek
+from deerflow.models.patched_mimo import PatchedChatMiMo
+from deerflow.models.patched_minimax import PatchedChatMiniMax
+from deerflow.models.patched_stepfun import PatchedChatStepFun
 from deerflow.models.vllm_provider import VllmChatModel
 
 
@@ -1507,7 +1514,59 @@ async def test_vllm_compaction_uses_replayed_reasoning_for_trigger_and_retention
         assert update["summary_text"] == "compressed summary"
 
 
-def test_non_vllm_compaction_keeps_existing_token_estimate():
+@pytest.mark.parametrize("model_cls", [PatchedChatDeepSeek, PatchedChatMiMo, PatchedChatStepFun, PatchedChatMiniMax])
+@pytest.mark.parametrize("manual", [False, True], ids=["auto", "manual"])
+def test_compaction_counts_only_the_reasoning_content_sent_to_chat_completions(model_cls, manual):
+    requests = []
+
+    def respond(request):
+        requests.append(json.loads(request.content))
+        return httpx.Response(200, json={"choices": [{"index": 0, "message": {"role": "assistant", "content": "compressed summary"}, "finish_reason": "stop"}]})
+
+    with httpx.Client(transport=httpx.MockTransport(respond), trust_env=False) as client:
+        model = model_cls(model="test-model", api_key="dummy", http_client=client)
+        middleware = DeerFlowSummarizationMiddleware(model=model, trigger=("tokens", 150), keep=("tokens", 100))
+        messages = _messages()
+        messages[1].additional_kwargs = {"reasoning": "display only", "reasoning_content": _REPLAYED_REASONING}
+        model.invoke(messages)
+        sent = requests[0]["messages"][1]
+        assert sent["reasoning_content"] == _REPLAYED_REASONING
+        assert "reasoning" not in sent
+
+        counted = messages[1].model_copy(update={"content": messages[1].content + sent["reasoning_content"]})
+        assert middleware.token_counter(messages) == count_tokens_approximately([messages[0], counted, *messages[2:]])
+        result = middleware.compact_state({"messages": messages}, _runtime(), force=manual)
+        assert result is not None
+        assert list(result.preserved_messages) == messages[2:]
+        assert _REPLAYED_REASONING not in json.dumps(requests[1]["messages"])
+        assert messages[1].content == "assistant-1"
+
+
+@pytest.mark.parametrize("model_cls, responses", [(GuardedChatOpenAI, False), (PatchedChatMiMo, True)])
+def test_compaction_ignores_unsent_reasoning_content(model_cls, responses):
+    model = model_cls(model="test-model", api_key="dummy", use_responses_api=responses)
+    message = AIMessage(content="Checked.", additional_kwargs={"reasoning_content": _REPLAYED_REASONING})
+    assert _REPLAYED_REASONING not in repr(model._get_request_payload([message]))
+    middleware = DeerFlowSummarizationMiddleware(model=model)
+    assert middleware.token_counter([message]) == count_tokens_approximately([message])
+
+
+def test_compaction_skips_reasoning_on_discarded_deepseek_fallback():
+    model = PatchedChatDeepSeek(model="test-model", api_key="dummy")
+    messages = [AIMessage(content="Unavailable", additional_kwargs={"deerflow_error_fallback": True, "reasoning_content": _REPLAYED_REASONING}), HumanMessage("Retry")]
+    assert model._get_request_payload(messages)["messages"] == [{"role": "user", "content": "Retry"}]
+    middleware = DeerFlowSummarizationMiddleware(model=model)
+    assert middleware.token_counter(messages) == count_tokens_approximately(messages)
+
+
+def test_compaction_leaves_custom_token_counter_in_charge_of_reasoning():
+    model = PatchedChatMiMo(model="test-model", api_key="dummy")
+    middleware = DeerFlowSummarizationMiddleware(model=model, token_counter=count_tokens_approximately)
+    message = AIMessage(content="Checked.", additional_kwargs={"reasoning_content": _REPLAYED_REASONING})
+    assert middleware.token_counter([message]) == count_tokens_approximately([message])
+
+
+def test_non_replaying_model_keeps_existing_token_estimate():
     middleware = DeerFlowSummarizationMiddleware(model=_StaticChatModel())
     message = AIMessage(content="Checked.", additional_kwargs={"reasoning": _REPLAYED_REASONING})
     assert middleware.token_counter([message]) == count_tokens_approximately([message])

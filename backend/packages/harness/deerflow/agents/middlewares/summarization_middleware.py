@@ -8,7 +8,7 @@ import html
 import logging
 import threading
 from collections import OrderedDict
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from functools import partial
 from time import monotonic
@@ -36,6 +36,10 @@ from deerflow.config.summarization_config import DEFAULT_KEEP
 from deerflow.config.task_continuity_config import TaskContinuityConfig
 from deerflow.extensions.notify import notify_context_compacted
 from deerflow.models import create_chat_model
+from deerflow.models.patched_deepseek import PatchedChatDeepSeek
+from deerflow.models.patched_mimo import PatchedChatMiMo
+from deerflow.models.patched_minimax import PatchedChatMiniMax
+from deerflow.models.patched_stepfun import PatchedChatStepFun
 from deerflow.models.reasoning import resolve_reasoning_contract
 from deerflow.models.vllm_provider import VllmChatModel, count_tokens_with_replayed_reasoning
 from deerflow.runtime.events.catalog import MIDDLEWARE_SUMMARIZE_TAG
@@ -185,6 +189,26 @@ def _resolve_agent_name(runtime: Runtime) -> str | None:
     return agent_name
 
 
+def _reasoning_counter(model: Any) -> Callable[..., int] | None:
+    """Match the run model's Chat Completions replay policy, independently of the summary model."""
+    if isinstance(model, VllmChatModel) and model.replays_reasoning():
+        return count_tokens_with_replayed_reasoning
+    if not isinstance(model, (PatchedChatDeepSeek, PatchedChatMiMo, PatchedChatMiniMax, PatchedChatStepFun)):
+        return None
+    if model._use_responses_api(model._default_params):
+        return None
+
+    # These adapters send only reasoning_content, even if a vLLM reasoning alias is present.
+    skip_fallback = isinstance(model, PatchedChatDeepSeek)
+
+    def pick_reasoning(fields: Mapping[str, Any]) -> Any:
+        if skip_fallback and fields.get("deerflow_error_fallback"):
+            return None
+        return fields.get("reasoning_content")
+
+    return partial(count_tokens_with_replayed_reasoning, pick_reasoning=pick_reasoning)
+
+
 class DeerFlowSummarizationMiddleware(SummarizationMiddleware):
     """Summarization middleware with pre-compression hook dispatch."""
 
@@ -207,10 +231,10 @@ class DeerFlowSummarizationMiddleware(SummarizationMiddleware):
         while isinstance(run_model, RunnableBinding) and id(run_model) not in seen_bindings:
             seen_bindings.add(id(run_model))
             run_model = run_model.bound
-        if "token_counter" not in kwargs and isinstance(run_model, VllmChatModel) and run_model.replays_reasoning():
-            self.token_counter = partial(count_tokens_with_replayed_reasoning, token_counter=self.token_counter)
-            self._partial_token_counter = partial(count_tokens_with_replayed_reasoning, token_counter=self._partial_token_counter)
+        if "token_counter" not in kwargs and (count_replay := _reasoning_counter(run_model)) is not None:
+            self.token_counter = partial(count_replay, token_counter=self.token_counter)
             # Preserve LangChain's unscaled suffix estimate.
+            self._partial_token_counter = partial(count_replay, token_counter=self._partial_token_counter)
         self._task_continuity_config = task_continuity_config if task_continuity_config is not None and task_continuity_config.enabled is True else None
         self._before_summarization_hooks = before_summarization or []
         # Model-ownership state. The model that actually executes the run is selected

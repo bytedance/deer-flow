@@ -119,11 +119,12 @@ def count_tokens_with_replayed_reasoning(
     messages: Iterable[MessageLikeRepresentation],
     *,
     token_counter: Callable[[Iterable[MessageLikeRepresentation]], int],
+    pick_reasoning: Callable[[Mapping[str, Any]], Any] = _pick_reasoning,
 ) -> int:
     counted: list[BaseMessage] = []
     for message in convert_to_messages(messages):
         if isinstance(message, AIMessage):
-            reasoning = _pick_reasoning(message.additional_kwargs)
+            reasoning = pick_reasoning(message.additional_kwargs)
             text = _reasoning_to_text(reasoning) if reasoning is not None else ""
             if text:
                 content = message.content + text if isinstance(message.content, str) else [*message.content, text]
