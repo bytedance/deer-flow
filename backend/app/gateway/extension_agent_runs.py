@@ -91,6 +91,21 @@ class GatewayAgentRunsHost:
             raise AgentRunError(403, "Background tasks require a user session")
         return authority
 
+    async def authorize_cancellation(self, runs, *, user_id: str, required_permissions: frozenset[str]) -> None:
+        """Check a caller's live authority before an irreversible cancellation fence is committed.
+
+        A fence outlives the request that asked for it, so the caller's own
+        handle must still pass the checks every run operation makes, and must
+        hold every permission the cancellation needs afterwards. The handle
+        must be one this host issued for the owner. Its issued ceiling is
+        intersected with the current policy in one snapshot, and every required
+        permission must be present; a delegated handle stays bound by its grant
+        validator.
+        """
+        if not isinstance(runs, _BoundAgentRuns) or runs._host is not self or runs._user_id != user_id:
+            raise AgentRunError(403, "Cancellation requires the caller's Agent run authority")
+        await runs._require_permissions(required_permissions)
+
     async def restore_batch_authority(self, *, user_id: str, grant: dict):
         """Restore a persisted native batch grant with its original permission ceiling."""
         source, version, permissions = grant.get("source"), grant.get("token_version"), grant.get("permissions")
@@ -196,8 +211,7 @@ class _BoundAgentRuns:
             return self
         return _BoundAgentRuns(self._host, self._user_id, self._token_version, self._source, self._permissions, namespace, self._origin, self._delegation_validator)
 
-    @asynccontextmanager
-    async def _request(self, permission: str, thread_id: str | None = None):
+    async def _resolve_live_permissions(self):
         if not self._host.active:
             raise AgentRunError(503, "Agent run host unavailable")
         if self._source == AUTH_SOURCE_AUTH_DISABLED:
@@ -214,6 +228,19 @@ class _BoundAgentRuns:
             except Exception as exc:
                 raise AgentRunError(403, "Delegated authorization revoked") from exc
         permissions = self._permissions.intersection(await resolve_route_permissions(user, is_internal=False))
+        return user, permissions
+
+    async def _require_permissions(self, required_permissions: frozenset[str]):
+        _user, permissions = await self._resolve_live_permissions()
+        missing = sorted(required_permissions - permissions)
+        if missing:
+            raise AgentRunError(403, f"Permission denied: {missing[0]}")
+        if not self._host.active:
+            raise AgentRunError(503, "Agent run host unavailable")
+
+    @asynccontextmanager
+    async def _request(self, permission: str, thread_id: str | None = None):
+        user, permissions = await self._resolve_live_permissions()
         if permission not in permissions:
             raise AgentRunError(403, f"Permission denied: {permission}")
         if not self._host.active:
