@@ -37,4 +37,6 @@ def control_plane_trust_env(url: str) -> bool:
         address = ipaddress.ip_address(hostname)
     except ValueError:
         return "." in hostname
+    if isinstance(address, ipaddress.IPv6Address) and address.ipv4_mapped is not None:
+        address = address.ipv4_mapped
     return address.is_global and not (address.is_loopback or address.is_private or address.is_link_local)

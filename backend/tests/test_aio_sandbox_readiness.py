@@ -63,6 +63,7 @@ class _FakeLoop:
         ("http://10.0.0.8:8080", False),
         ("http://100.64.1.10:8080", False),
         ("http://[::ffff:100.64.1.10]:8080", False),
+        ("http://[::ffff:8.8.8.8]:8080", True),
         ("http://8.8.8.8:8080", True),
         ("http://[2606:4700:4700::1111]:8080", True),
         ("https://sandbox.example.com", True),
