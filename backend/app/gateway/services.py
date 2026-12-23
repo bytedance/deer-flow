@@ -3964,6 +3964,36 @@ async def read_wait_run_result(request: Request, record: RunRecord) -> dict[str,
     return serialize_wait_run_status(record)
 
 
+async def _refresh_store_backed_run(run_mgr: Any, record: Any) -> Any:
+    """Overlay durable status/error/stop reason onto a hydrated store-only record."""
+    if not getattr(record, "store_only", False):
+        return record
+    store = getattr(run_mgr, "_store", None)
+    get = getattr(store, "get", None)
+    if get is None:
+        return record
+    try:
+        row = get(record.run_id)
+        if hasattr(row, "__await__"):
+            row = await row
+    except Exception:
+        logger.exception("Failed to refresh store-backed run %s", getattr(record, "run_id", None))
+        return record
+    if not isinstance(row, dict):
+        return record
+    raw_status = row.get("status")
+    if raw_status:
+        try:
+            record.status = RunStatus(raw_status)
+        except ValueError:
+            pass
+    if "error" in row:
+        record.error = row.get("error")
+    if "stop_reason" in row:
+        record.stop_reason = row.get("stop_reason")
+    return record
+
+
 RUN_FAILED_FALLBACK_MESSAGE = "Run failed."
 STEP_LIMIT_FALLBACK_MESSAGE = "The run stopped at its step limit before finishing. Send a message to continue."
 
