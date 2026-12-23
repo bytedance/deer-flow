@@ -808,3 +808,31 @@ def test_load_claude_code_credential_rejects_boolean_and_non_finite_expires_at(t
     monkeypatch.setenv("CLAUDE_CODE_CREDENTIALS_PATH", str(cred_path))
 
     assert load_claude_code_credential() is None
+
+
+def test_load_claude_code_credential_handles_oversized_integer_expires_at(tmp_path, monkeypatch):
+    _clear_claude_code_env(monkeypatch)
+    monkeypatch.setenv("HOME", str(tmp_path))
+
+    oversized_expires_at = 10**309
+    cred_path = tmp_path / "claude-credentials.json"
+    cred_path.write_text(
+        json.dumps(
+            {
+                "claudeAiOauth": {
+                    "accessToken": "sk-ant-oat01-huge-int",
+                    "refreshToken": "sk-ant-ort01-huge-int",
+                    "expiresAt": oversized_expires_at,
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("CLAUDE_CODE_CREDENTIALS_PATH", str(cred_path))
+
+    cred = load_claude_code_credential()
+
+    assert cred is not None
+    assert cred.access_token == "sk-ant-oat01-huge-int"
+    assert cred.expires_at == oversized_expires_at
+    assert cred.is_expired is False

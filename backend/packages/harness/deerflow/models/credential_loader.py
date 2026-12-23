@@ -168,7 +168,7 @@ def _extract_claude_code_credential(data: dict[str, Any], source: str) -> Claude
         return None
 
     expires_at = oauth.get("expiresAt", 0)
-    if isinstance(expires_at, bool) or not isinstance(expires_at, (int, float)) or not math.isfinite(expires_at):
+    if isinstance(expires_at, bool) or not isinstance(expires_at, (int, float)) or (isinstance(expires_at, float) and not math.isfinite(expires_at)):
         logger.debug("Claude Code credentials source %s has a non-numeric expiresAt; skipping", source)
         return None
 
