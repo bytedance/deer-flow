@@ -143,10 +143,12 @@ def test_failed_loader_leaves_no_database_for_retry(tmp_path, input_file):
             "not valid UTF-8. Convert it to UTF-8",
         ),
         # Valid UTF-8 rejected beyond the sniffer sample keeps DuckDB's reason.
-        (
+        pytest.param(
             "second.csv",
             b"value\n" + b"1\n" * 20481 + b"2,3\n",
             "csv': Invalid Input Error: CSV Error on Line: ",
+            # The auto-generated ID exceeds the Windows limit for PYTEST_CURRENT_TEST.
+            id="malformed-row-after-sniffer-sample",
         ),
         ("second.csv", None, "File not found"),
         ("second.txt", b"value\n13\n", "Unsupported file format"),
