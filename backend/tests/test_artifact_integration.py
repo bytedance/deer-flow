@@ -299,7 +299,13 @@ def test_remote_url_survives_capture_checkpoint_and_resolved_download(url, closi
 
 @pytest.mark.parametrize(
     "link",
-    ["[https://files.example/report.pdf]({path})", "[Download [report] https://files.example/report.pdf]({path})", "[明细]({path})已生成。"],
+    [
+        "[https://files.example/report.pdf]({path})",
+        "[Download [report] https://files.example/report.pdf]({path})",
+        "[明细]({path})已生成。",
+        "[report](<{path}>)[data](/mnt/user-data/outputs/data.csv)",
+        "[{path}]({path})[data](/mnt/user-data/outputs/data.csv)",
+    ],
 )
 def test_markdown_link_keeps_local_file_after_checkpoint_reload(tmp_path, link):
     path = "/mnt/user-data/outputs/local.csv"

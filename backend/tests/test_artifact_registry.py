@@ -106,6 +106,10 @@ def test_remote_urls_keep_separately_reported_sandbox_paths(text):
     [
         "[report]({report})和[details]({data})。",
         "[report]({report})[details]({data})",
+        "[report](<{report}>)[details]({data})",
+        "[{report}]({report})[details]({data})",
+        "![{report}](<{report}>)[details]({data})",
+        "[Download [file] /mnt/user-data/outputs/label.md]({report})[details]({data})",
         "[report]( {report})[details]({data})",
         "![preview](\r\n\t{report})[details]({data})[again]({report})",
         r"[report](/mnt/user-data/outputs/report\(2026\).md)[details]({data})",
@@ -119,6 +123,20 @@ def test_adjacent_sandbox_links_keep_distinct_destinations_in_order(text):
     entries = extract_artifacts_from_result(result, thread_id="thread-reports")
 
     assert [entry["real_ref"] for entry in entries] == [report, data]
+
+
+@pytest.mark.parametrize("link", ["[report](<{path}>)", "[{path}]( \t<{path}>)", '[report](<{path}> "June")'])
+def test_angle_destination_preserves_spaces(link):
+    report = "/mnt/user-data/outputs/june report.md"
+    data = "/mnt/user-data/outputs/data.csv"
+    text = link.format(path=report) + f"[data]({data})"
+
+    assert [ref["ref"] for ref in _detect_refs_in_text(text)] == [report, data]
+
+
+def test_bracketed_filename_with_literal_link_punctuation_is_not_a_label():
+    path = "/mnt/user-data/outputs/part](draft.md"
+    assert [ref["ref"] for ref in _detect_refs_in_text(f"[{path}]")] == [path]
 
 
 def test_only_the_markdown_link_ends_at_the_closing_parenthesis():
@@ -964,6 +982,14 @@ def test_delimited_sandbox_paths_reject_line_breaks_and_tabs(separator, opener, 
     path = f"/mnt/user-data/outputs/quarterly{separator}report.pdf"
 
     assert _detect_refs_in_text(f"Created {opener}{path}{closer}.") == []
+
+
+@pytest.mark.parametrize("separator", _LINE_BREAKS)
+def test_escaped_line_break_in_markdown_destination_keeps_next_path(separator):
+    data = "/mnt/user-data/outputs/data.csv"
+    text = f"[report](/mnt/user-data/outputs/report.md\\{separator}{data})"
+
+    assert data in [ref["ref"] for ref in _detect_refs_in_text(text)]
 
 
 @pytest.mark.parametrize("separator", _LINE_BREAKS)
