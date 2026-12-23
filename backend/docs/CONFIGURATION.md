@@ -979,7 +979,11 @@ scripts/dev_multi_instance.sh down
 - a public skill toggled with `PUT /api/skills/{name}` on A shows the new state on B within 30 s (the toggle is reverted afterwards);
 - nginx reaches both Gateways;
 - a run created on A can be joined on B and resumed on A from a `Last-Event-ID`. With no model configured the run fails before any LLM call. A provider model requires `check --with-llm`. Each stream read has a time budget that heartbeats do not extend.
-- with `up --smoke-model`, the local fixture model confirms the two URLs reach different Gateway processes and blocks a run on A. The check sends an interrupt to B, verifies `interrupted` on both Gateways and a terminal marker in Redis, then compares the SSE replay from B with the stream from A. Smoke mode sets the test run lease to 30 seconds so the owner checks for cancellation every 10 seconds. The checks explicitly select the fixture model without provider fallback. If the harness has a managed model catalog, the deterministic check skips. Run `scripts/dev_multi_instance.sh check` after startup.
+
+Run `scripts/dev_multi_instance.sh up --smoke-model` followed by `scripts/dev_multi_instance.sh check` for two additional checks. Each verifies that A and B reach distinct Gateway processes and explicitly selects the local fixture model. Both skip if the harness has a managed model catalog or cannot confirm the fixture is the only model.
+
+- **Cancellation.** The model blocks a run on A. The check sends an interrupt to B, verifies `interrupted` on both Gateways and a terminal marker in Redis, then compares the SSE replay from B with the stream from A. Smoke mode sets the test run lease to 30 seconds so the owner checks for cancellation every 10 seconds.
+- **Agent artifact.** Smoke mode keeps the sandbox provider from the base config. To avoid remote writes, this check runs only when `sandbox.use` explicitly selects the built-in `LocalSandboxProvider` (`local` or a registered class path). In a fresh thread on A, the model calls `write_file` and then `present_files` for a unique text file under `/mnt/user-data/outputs`. After the run succeeds, B reads the run's `run.delivery` receipt and downloads the verified path through the artifacts API. The bytes must match exactly. This check is independent of the upload check and skips with `check --with-llm`.
 
 These still need a manual pass:
 
@@ -2220,10 +2224,14 @@ The Python provider loader resolves both canonical `pkg.mod:Class` paths and the
 8 built-in short IDs (`local`, `aio`, `vefaas`, `opensandbox`, `e2b`, `boxlite`,
 `boxd`, `tenki`), though the standard Docker Compose launcher
 (`make docker-start` / `scripts/sandbox-mode.sh`), helper scripts (such as
-`scripts/doctor.py` and `scripts/setup_wizard.py`), sandbox prewarm, `lark-cli`
+`scripts/doctor.py` and `scripts/setup_wizard.py`), `lark-cli`
 runtime detection, and provisioner startup checks still require full
 `pkg.mod:Class` paths during Phase 1 (the short `aio` ID works in the Python
-catalog, but is not supported by `make docker-start` yet). Blank, unknown, or malformed `sandbox.use` values — and any
+catalog, but is not supported by `make docker-start` yet). Sandbox prewarm
+resolves the same catalog descriptors, so the `aio` and `vefaas` short IDs opt
+into speculation exactly like their full class paths; unregistered custom
+providers keep the legacy `:AioSandboxProvider` / `:VeFaaSSandboxProvider`
+class-name opt-in. Blank, unknown, or malformed `sandbox.use` values — and any
 class path inside the `deerflow.sandbox.local` namespace — fail closed for Bash
 gating;
 unregistered external `pkg.mod:Class` providers should set `supports_isolated_bash`

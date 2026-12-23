@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import argparse
 import codecs
+import errno
 import json
 import os
 import sys
@@ -312,6 +313,17 @@ def _error_text(exc: Exception) -> str:
     return str(exc) or type(exc).__name__
 
 
+_IS_WINDOWS = os.name == "nt"
+
+
+def _is_closed_pipe(exc: OSError) -> bool:
+    """Whether a stdout write failed because the reader has gone.
+
+    Windows can report this as ``EINVAL`` instead of raising BrokenPipeError.
+    """
+    return isinstance(exc, BrokenPipeError) or (_IS_WINDOWS and exc.errno == errno.EINVAL)
+
+
 def _silence_closed_stdout() -> None:
     """Prevent the interpreter's shutdown flush from raising on a closed pipe.
 
@@ -370,7 +382,9 @@ def _report_json_error(error_text: str) -> int:
     try:
         sys.stdout.write(_json_dumps({"type": "error", "data": {"message": error_text}}) + "\n")
         sys.stdout.flush()
-    except BrokenPipeError:
+    except OSError as exc:
+        if not _is_closed_pipe(exc):
+            raise
         _silence_closed_stdout()
     return 1
 
@@ -392,7 +406,9 @@ def _run_print(plan: LaunchPlan) -> int:
         return 1
     try:
         print(outcome.answer(), flush=True)
-    except BrokenPipeError:
+    except OSError as exc:
+        if not _is_closed_pipe(exc):
+            raise
         _silence_closed_stdout()
         return 1
     if (error_text := outcome.error_text()) is not None:
@@ -463,13 +479,17 @@ def _threads_main(argv: Sequence[str]) -> int:
         payload = json.dumps({"thread_list": threads}, ensure_ascii=False, default=str)
         try:
             print(payload, flush=True)
-        except BrokenPipeError:
+        except OSError as exc:
+            if not _is_closed_pipe(exc):
+                raise
             _silence_closed_stdout()
             return 1
         return 0
     try:
         print(_format_thread_list(threads), flush=True)
-    except BrokenPipeError:
+    except OSError as exc:
+        if not _is_closed_pipe(exc):
+            raise
         _silence_closed_stdout()
         return 1
     return 0

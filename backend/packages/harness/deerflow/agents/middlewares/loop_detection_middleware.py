@@ -420,7 +420,7 @@ def _extract_target_signature(tool_calls: Sequence[dict]) -> str | None:
             # equivalent for cycle detection, as in ASCII searches.
             return _search_signature(args, " ".join(query.lower().split()))
         feat = _extract_jitter_feature(tool_calls)
-        return f"web_search:{' '.join(sorted(feat[1]))}" if feat else None
+        return _search_signature(args, " ".join(sorted(feat[1]))) if feat else None
     if name in {"grep", "glob"}:
         path = _tool_file_path(tc) or ""
         pattern = str(args.get("pattern") or "")
@@ -449,10 +449,15 @@ _CJK_SEARCH_QUALIFIERS = frozenset("查询 搜索 最新 实时 详情 详细 �
 _EN_SEARCH_QUALIFIERS = frozenset("tips docs overview reference examples tutorial documentation summary details latest pdf".split())
 
 
+def _search_filter_scope(args: dict) -> str | None:
+    # A provider can override the requested result count. When a larger
+    # request actually returns more results, the result hash records progress.
+    filters = {k: v for k, v in args.items() if k not in {"query", "max_results"} and v is not None}
+    return _hash_tool_calls([{"name": "web_search", "args": filters}]) if filters else None
+
+
 def _search_signature(args: dict, query: str) -> str:
-    filters = {k: v for k, v in args.items() if k != "query" and v is not None}
-    scope = _hash_tool_calls([{"name": "web_search", "args": filters}]) if filters else ""
-    return f"web_search:{scope}:{query}"
+    return f"web_search:{_search_filter_scope(args) or ''}:{query}"
 
 
 def _has_quoted_phrase(query: str) -> bool:
@@ -473,11 +478,12 @@ def _trim_cjk_qualifier(word: str) -> str:
 
 
 def _search_jitter_key(call: dict, tokens: frozenset[str], history: Sequence[_CallObservation]) -> str | None:
-    """Group CJK retries once at admission, without weakening cycle detection."""
+    """Compare retries within the same search filters, preserving CJK query grouping."""
     args, _ = _normalize_tool_call_args(call.get("args", {}))
     query = str(args.get("query") or "")
     if not _CJK_SEARCH_RE.search(query):
-        return None
+        # Token similarity already compares these queries. A new time range is a new search.
+        return _search_filter_scope(args)
     if _has_quoted_phrase(query):
         return _search_signature(args, " ".join(query.split()))
 

@@ -2226,6 +2226,8 @@ async def run_agent(
             logger.warning("Failed to stop commands after run failure", exc_info=True)
         checkpoint_resume_rejected = isinstance(exc, CheckpointResumeRejected)
         error_msg = f"{exc}"
+        if not error_msg.strip():
+            error_msg = f"{type(exc).__name__} failed without an error message"
         stop_status_kwargs: dict[str, Any] = {}
         if isinstance(exc, GraphRecursionError) and evidence_execution_started:
             # The run used up its step budget: an expected stop, not a crash.
