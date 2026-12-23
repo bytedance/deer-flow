@@ -4048,7 +4048,7 @@ authorization:
 #     use: deerflow_workspace_search:install
 #     table_prefix: extension_workspace_search_
 #     enabled: true
-#     # Install examples/deerflow-extension-workspace-search first; restart Gateway.
+#     # Install from https://github.com/deer-flow/deerflow-extension-workspace-search#readme and restart Gateway.
 #     # SQLite/Postgres reuse the application database. Memory deployments use:
 #     config:
 #       path: .deer-flow/workspace-search.db

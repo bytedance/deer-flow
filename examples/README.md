@@ -11,6 +11,11 @@ community support.
 
 ## Published extensions
 
+Browse the [Marketplace](https://deer-flow.github.io/deer-flow-registry/) for the
+current [Registry](https://github.com/deer-flow/deer-flow-registry) listings.
+Only Bookmarks and the reference example remain in this checkout. Run package
+tests, including integration and browser tests, in the linked repositories.
+
 Each independent repository documents compatibility, configuration and validation.
 Use the version supported by your DeerFlow deployment.
 
@@ -24,6 +29,7 @@ Use the version supported by your DeerFlow deployment.
 | [knowledge-center](https://github.com/deer-flow/deerflow-extension-knowledge-center#readme) | [`deerflow-extension-knowledge-center`](https://pypi.org/project/deerflow-extension-knowledge-center/) | Browse authorized knowledge spaces and submit documents. |
 | [knowledge-management](https://github.com/deer-flow/deerflow-extension-knowledge-management#readme) | [`deerflow-extension-knowledge-management`](https://pypi.org/project/deerflow-extension-knowledge-management/) | Ingest and manage knowledge documents. |
 | [knowledge-platform](https://github.com/deer-flow/deerflow-extension-knowledge-platform#readme) | [`deerflow-extension-knowledge-platform`](https://pypi.org/project/deerflow-extension-knowledge-platform/) | Manage knowledge connections, spaces, policies and sharing. |
+| [knowledge-suite](https://github.com/deer-flow/deerflow-extension-knowledge-suite#readme) | [`deerflow-extension-knowledge-suite`](https://pypi.org/project/deerflow-extension-knowledge-suite/) | Combine knowledge extensions in one package. |
 | [lightrag](https://github.com/deer-flow/deerflow-extension-lightrag#readme) | [`deerflow-extension-lightrag`](https://pypi.org/project/deerflow-extension-lightrag/) | Retrieve LightRAG documents and entity relations. |
 | [office-preview](https://github.com/deer-flow/deerflow-extension-office-preview#readme) | [`deerflow-extension-office-preview`](https://pypi.org/project/deerflow-extension-office-preview/) | Preview Word, Excel and PowerPoint artifacts. |
 | [report-sections](https://github.com/deer-flow/deerflow-extension-report-sections#readme) | [`deerflow-extension-report-sections`](https://pypi.org/project/deerflow-extension-report-sections/) | Write and assemble long reports by section. |

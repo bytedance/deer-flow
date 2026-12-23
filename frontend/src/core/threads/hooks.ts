@@ -1,9 +1,4 @@
-import type {
-  AIMessage,
-  Message,
-  Run,
-  ThreadState,
-} from "@langchain/langgraph-sdk";
+import type { Message, Run, ThreadState } from "@langchain/langgraph-sdk";
 import type { ThreadsClient } from "@langchain/langgraph-sdk/client";
 import { useStream } from "@langchain/langgraph-sdk/react";
 import {
@@ -65,7 +60,6 @@ import { getThreadEffortOverride } from "../settings/store";
 import { isSidecarThread, SIDECAR_METADATA_KEY } from "../sidecar/thread";
 import { useSubtaskContext, useUpdateSubtask } from "../tasks/context";
 import { taskEventToSubtaskUpdate } from "../tasks/lifecycle";
-import { messageToStep } from "../tasks/steps";
 import { promptInputFilePartToFile, uploadFiles } from "../uploads";
 import {
   AttachmentUploadError,
@@ -2775,9 +2769,6 @@ export function useThreadStream({
       }
     },
     onCustomEvent(event: unknown) {
-      // Narrow `event.type` once; taskEventToSubtaskUpdate already validated the
-      // task_* events, so the per-branch re-narrowing below reads this single
-      // source of truth instead of re-checking the object shape each time.
       const eventType =
         typeof event === "object" && event !== null && "type" in event
           ? (event as { type: unknown }).type
@@ -2806,23 +2797,6 @@ export function useThreadStream({
       const taskUpdate = taskEventToSubtaskUpdate(event);
       if (taskUpdate) {
         updateSubtask(taskUpdate);
-      }
-
-      if (eventType === "task_running") {
-        const e = event as {
-          type: "task_running";
-          task_id: string;
-          message: AIMessage;
-          message_index?: number;
-        };
-        // Accumulate the full step history instead of overwriting (#3779): keep
-        // latestMessage for the collapsed-header tool-call hint, and append the
-        // normalized step (assistant turn or tool output) to the timeline.
-        updateSubtask({
-          id: e.task_id,
-          latestMessage: e.message,
-          steps: [messageToStep(e.message, e.message_index ?? 0)],
-        });
         return;
       }
 
@@ -4518,7 +4492,12 @@ export function useThreadHistory(
   return {
     messages,
     loading: historyQuery.isLoading || historyQuery.isFetchingNextPage,
-    hasMore: Boolean(historyQuery.hasNextPage),
+    // A cached cursor still permits a retry after a failed page fetch.
+    // A failed read without one cannot establish that a legacy call ID is unique.
+    hasMore:
+      historyQuery.hasNextPage || historyQuery.isSuccess || !threadId
+        ? historyQuery.hasNextPage
+        : undefined,
     loadMore: historyQuery.fetchNextPage,
   };
 }

@@ -1,11 +1,13 @@
 """Preserve the target HTTP status across both Unbrowse MCP payload forms."""
 
 import json
+from functools import partial
 from types import SimpleNamespace
 
 import httpx
 import pytest
 
+from deerflow.agents.middlewares.tool_result_meta import TOOL_META_KEY, normalize_tool_result
 from deerflow.community.unbrowse import tools
 
 
@@ -149,10 +151,58 @@ def _fetch(monkeypatch, structured, metadata, markdown="Body", **fields):
         assert json.loads(request.content)["params"]["name"] == "unbrowse.scrape"
         return httpx.Response(200, json={"jsonrpc": "2.0", "id": 1, "result": result})
 
-    real_client = httpx.Client
-    transport = httpx.MockTransport(respond)
-    monkeypatch.setattr(tools.httpx, "Client", lambda **kwargs: real_client(transport=transport, **kwargs))
+    client = partial(httpx.Client, transport=httpx.MockTransport(respond))
+    monkeypatch.setattr(tools, "httpx", SimpleNamespace(Client=client, HTTPStatusError=httpx.HTTPStatusError))
     monkeypatch.setattr(tools, "get_app_config", lambda: SimpleNamespace(get_tool_config=lambda _: SimpleNamespace(model_extra={"api_key": "synthetic"})))
     output = tools.web_fetch_tool.invoke({"url": "https://example.invalid/page"})
     assert len(requests) == 1
     return output
+
+
+def _fetch_tool_call(monkeypatch, structured, metadata, markdown="Body", **fields):
+    payload = {"markdown": markdown, "metadata": metadata, **fields}
+    result = {"content": [{"type": "text", "text": json.dumps(payload)}], "isError": False}
+    if structured:
+        result["structuredContent"] = payload
+    requests = []
+
+    def respond(request):
+        requests.append(request)
+        assert json.loads(request.content)["params"]["name"] == "unbrowse.scrape"
+        return httpx.Response(200, json={"jsonrpc": "2.0", "id": 1, "result": result})
+
+    client = partial(httpx.Client, transport=httpx.MockTransport(respond))
+    monkeypatch.setattr(tools, "httpx", SimpleNamespace(Client=client, HTTPStatusError=httpx.HTTPStatusError))
+    monkeypatch.setattr(tools, "get_app_config", lambda: SimpleNamespace(get_tool_config=lambda _: SimpleNamespace(model_extra={"api_key": "synthetic"})))
+    msg = tools.web_fetch_tool.invoke({"name": "web_fetch", "args": {"url": "https://example.invalid/page"}, "id": "tc-1", "type": "tool_call"})
+    assert len(requests) == 1
+    return msg
+
+
+@pytest.mark.parametrize("structured", [False, True], ids=["text", "structured"])
+@pytest.mark.parametrize(
+    ("status", "expected_status", "expected_error_type"),
+    [
+        (200, "success", None),
+        (403, "error", "auth"),
+        (404, "error", "not_found"),
+        (429, "error", "rate_limited"),
+        (503, "error", "transient"),
+    ],
+)
+@pytest.mark.parametrize("markdown", ["Body", ""])
+def test_tool_call_preserves_target_http_status_artifact(monkeypatch, structured, status, expected_status, expected_error_type, markdown):
+    msg = _fetch_tool_call(monkeypatch, structured, {"title": "Page", "statusCode": status}, markdown=markdown)
+    normalize_tool_result(msg, tool_call_id="tc-1")
+    meta = msg.additional_kwargs[TOOL_META_KEY]
+    assert msg.artifact == {"deerflow_http_response": {"status_code": status}}
+    if status == 200 and not markdown:
+        assert (meta["status"], meta["error_type"]) == ("error", "unknown")
+    else:
+        assert (meta["status"], meta["error_type"]) == (expected_status, expected_error_type)
+
+
+@pytest.mark.parametrize("metadata", [None, {}, {"statusCode": "404"}, {"statusCode": True}, {"statusCode": 99}, {"statusCode": 600}])
+def test_tool_call_omits_artifact_for_invalid_or_missing_target_status(monkeypatch, metadata):
+    msg = _fetch_tool_call(monkeypatch, False, metadata)
+    assert msg.artifact is None

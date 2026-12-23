@@ -209,6 +209,26 @@ describe("collectRenderedSubtasks", () => {
     expect(status([{ ...prompt, ...old }, dispatch, input])).toBe("failed");
   });
 
+  it("waits for complete history before attributing untagged steps", () => {
+    for (const hasMoreHistory of [undefined, true, false]) {
+      const rendered = collectRenderedSubtasks(
+        [subagentGroup([{ ...dispatch, run_id: "run" } as Message])],
+        { isLoading: false, hasMoreHistory },
+        "failed",
+        "Subtask",
+      );
+      expect(
+        rendered.byGroup.get(0)?.get("task-1")?.dispatchMessageId,
+      ).toBeUndefined();
+      expect(rendered.canUseLegacyHistory("run", "task-1")).toBe(
+        hasMoreHistory === false,
+      );
+      expect(rendered.canUseLegacyLive("task-1")).toBe(
+        hasMoreHistory === false,
+      );
+    }
+  });
+
   it("scopes approved step history to each execution, including reused IDs", () => {
     const paused = { ...dispatch, id: "first", run_id: "paused" };
     const result: Message = {
@@ -226,12 +246,25 @@ describe("collectRenderedSubtasks", () => {
             { ...dispatch, id: "second", run_id: otherRun } as Message,
           ]),
         ],
-        { isLoading: false },
+        { isLoading: false, hasMoreHistory: false },
         "failed",
         "Subtask",
       );
-      expect(rendered.canUseLive("task-1")).toBe(false);
-      return [0, 1].map((index) => rendered.backfillRunId(index, "task-1"));
+      expect(rendered.canUseLegacyLive("task-1")).toBe(false);
+      const cards = [0, 1].map(
+        (index) => rendered.byGroup.get(index)!.get("task-1")!,
+      );
+      expect(cards.map((card) => card.dispatchMessageId)).toEqual([
+        "first",
+        "second",
+      ]);
+      const ids = cards.map((card) => card.executionRunId);
+      for (const id of ids) {
+        expect(rendered.canUseLegacyHistory(id, "task-1")).toBe(
+          ids[0] !== ids[1],
+        );
+      }
+      return ids;
     };
     const completed = { ...result, run_id: "executing" };
     const pending = {
@@ -239,8 +272,8 @@ describe("collectRenderedSubtasks", () => {
       additional_kwargs: { subagent_pending: true, run_id: "executing" },
     };
     expect(runs("paused", completed)).toEqual(["executing", "paused"]);
-    expect(runs("executing", completed)).toEqual([undefined, undefined]);
-    expect(runs("executing", pending)).toEqual([undefined, undefined]);
+    expect(runs("executing", completed)).toEqual(["executing", "executing"]);
+    expect(runs("executing", pending)).toEqual(["executing", "executing"]);
     const unrelated = { ...completed, tool_call_id: "other" };
     expect(runs("executing", unrelated)).toEqual(["paused", "executing"]);
     const stale = { ...pending, run_id: "paused" };
@@ -325,8 +358,10 @@ describe("collectRenderedSubtasks", () => {
     });
     expect(task.error).toBeUndefined();
     expect(task.usage).toBeUndefined();
-    expect(rendered.canUseLive("task-1")).toBe(false);
-    expect(rendered.backfillRunId(1, "task-1")).toBe("run-2");
+    expect(rendered.canUseLegacyLive("task-1")).toBe(false);
+    expect(rendered.byGroup.get(1)?.get("task-1")?.executionRunId).toBe(
+      "run-2",
+    );
   });
 });
 
