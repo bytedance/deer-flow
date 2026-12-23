@@ -2537,7 +2537,15 @@ class TestStagnationCycleAndJitterDetection:
             assert mw.consume_stop_reason("par-r") == "loop_capped"
             assert warnings
 
-    def test_repeated_success_does_not_hide_a_failing_parallel_sibling(self):
+    @pytest.mark.parametrize(
+        ("window_size", "reads_between"),
+        [
+            pytest.param(20, 0, id="every-batch-in-window"),
+            pytest.param(5, 0, id="first-success-evicted"),
+            pytest.param(20, 3, id="first-success-evicted-by-other-calls"),
+        ],
+    )
+    def test_repeated_success_does_not_hide_a_failing_parallel_sibling(self, window_size, reads_between):
         from deerflow.agents.middlewares.tool_error_handling_middleware import ToolErrorHandlingMiddleware
 
         @as_tool
@@ -2545,19 +2553,22 @@ class TestStagnationCycleAndJitterDetection:
             """Run command."""
             return "/workspace" if command == "pwd" else "Error: ModuleNotFoundError: No module named 'x'"
 
+        @as_tool
+        def read_file(path: str) -> str:
+            """Read file."""
+            return f"text of {path}"
+
         scripts = ["alpha", "bravo", "charlie", "delta", "echo", "foxtrot", "golf", "hotel"]
-        responses = [
-            AIMessage(
-                content="",
-                tool_calls=[
-                    {"id": f"bad{i}", "name": "bash", "args": {"command": f"python {name}.py"}},
-                    {"id": f"pwd{i}", "name": "bash", "args": {"command": "pwd"}},
-                ],
-            )
-            for i, name in enumerate(scripts)
-        ] + [AIMessage(content="done")]
-        mw = LoopDetectionMiddleware()
-        graph = create_agent(model=_CapturingFakeMessagesListChatModel(responses=responses), tools=[bash], middleware=[ToolErrorHandlingMiddleware(), mw])
+        responses = []
+        for i, name in enumerate(scripts):
+            bad = {"id": f"bad{i}", "name": "bash", "args": {"command": f"python {name}.py"}}
+            pwd = {"id": f"pwd{i}", "name": "bash", "args": {"command": "pwd"}}
+            responses.append(AIMessage(content="", tool_calls=[bad, pwd]))
+            for n in range(reads_between):
+                responses.append(AIMessage(content="", tool_calls=[{"id": f"read{i}-{n}", "name": "read_file", "args": {"path": f"/{name}{n}.txt"}}]))
+        responses.append(AIMessage(content="done"))
+        mw = LoopDetectionMiddleware(window_size=window_size)
+        graph = create_agent(model=_CapturingFakeMessagesListChatModel(responses=responses), tools=[bash, read_file], middleware=[ToolErrorHandlingMiddleware(), mw])
         graph.invoke({"messages": [("user", "run them")]}, context={"thread_id": "rep-t", "run_id": "rep-r"})
 
         assert mw.consume_stop_reason("rep-r") == "loop_capped"

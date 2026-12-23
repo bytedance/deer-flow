@@ -542,6 +542,9 @@ class _CallObservation:
     failed_tools: frozenset[str] = frozenset()
     # (tool, call hash, result hash) of each successful call in the batch.
     successes: frozenset[tuple[str, str, str]] = frozenset()
+    # Tools with a success that was new when the batch settled. Decided once, so
+    # it cannot change when the earlier call leaves the window.
+    new_success_tools: frozenset[str] = frozenset()
     tool_error_signatures: tuple[tuple[str, str], ...] = ()
     settled: bool = False
     search_key: str | None = None
@@ -1269,8 +1272,7 @@ class LoopDetectionMiddleware(AgentMiddleware[AgentState]):
             target_errors_unconverged: list[tuple[_CallObservation, list[str]]] = []
             saw_write = False
 
-            for index in range(len(history) - 2, -1, -1):
-                entry = history[index]
+            for entry in reversed(history[:-1]):
                 if not entry.settled:
                     continue
                 if entry.written_paths:
@@ -1281,10 +1283,7 @@ class LoopDetectionMiddleware(AgentMiddleware[AgentState]):
                 # Attribute errors strictly to the paired tool that failed. A
                 # parallel success of *tool_name* resets its streak too, unless it
                 # only repeats an earlier call with the same result.
-                if tool_name not in entry.failed_tools:
-                    break
-                earlier = {item for older in history[:index] for item in older.successes}
-                if any(item[0] == tool_name and item not in earlier for item in entry.successes):
+                if tool_name not in entry.failed_tools or tool_name in entry.new_success_tools:
                     break
                 sigs_for_tool = [sig for t_name, sig in entry.tool_error_signatures if t_name == tool_name]
                 if not sigs_for_tool:
@@ -1412,7 +1411,12 @@ class LoopDetectionMiddleware(AgentMiddleware[AgentState]):
             history = self._history.get(scope_key)
             if history and previous is not None and history[-1].message_id == previous.message_id and history[-1].call_hash == previous.call_hash:
                 # Keep the grouping chosen before this call ran.
-                history[-1] = replace(previous, search_key=history[-1].search_key)
+                seen = {item for entry in history[:-1] for item in entry.successes}
+                history[-1] = replace(
+                    previous,
+                    search_key=history[-1].search_key,
+                    new_success_tools=frozenset(item[0] for item in previous.successes - seen),
+                )
             if not tool_calls:
                 return None
 
