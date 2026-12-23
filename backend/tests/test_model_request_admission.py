@@ -14,7 +14,7 @@ import httpx
 import pytest
 import pytest_asyncio
 import yaml
-from langchain_core.messages import HumanMessage, SystemMessage
+from langchain_core.messages import AIMessage, FunctionMessage, HumanMessage, SystemMessage, ToolMessage
 from langchain_core.messages.utils import count_tokens_approximately
 from langchain_core.tools import tool
 from pydantic import BaseModel, ValidationError
@@ -720,6 +720,73 @@ async def test_tpm_legacy_functions_are_counted_and_preserved(admission_models, 
     await model.ainvoke("hello", functions=iter(functions))
     assert requests[0][1]["functions"] == functions
     assert model.rate_limiter._reserved == cost
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", ["valid", "invalid", "legacy"])
+async def test_tpm_assistant_arguments_before_http(admission_models, advancing_clock, kind):
+    args = {"payload": "x" * 4000}
+    arguments = json.dumps(args)
+    call = {"name": "echo", "id": "tc1", "args": args}
+    if kind == "valid":
+        prompt = [HumanMessage("hello"), AIMessage("", tool_calls=[call]), ToolMessage("ok", tool_call_id="tc1"), HumanMessage("continue!")]
+    elif kind == "invalid":
+        arguments = arguments[:-1]
+        prompt = [HumanMessage("hi"), AIMessage("", invalid_tool_calls=[{**call, "args": arguments, "error": "bad JSON" * 500}]), ToolMessage("ok", tool_call_id="tc1")]
+    else:
+        prompt = [HumanMessage("hello"), AIMessage("", additional_kwargs={"function_call": {"name": "echo", "arguments": arguments}}), FunctionMessage("", name="echo")]
+
+    rpm, _, baseline = admission_models("test", group="rpm")
+    rpm.invoke(prompt)
+    body = baseline[0][1]
+    assistant = body["messages"][1]
+    function = assistant["function_call"] if kind == "legacy" else assistant["tool_calls"][0]["function"]
+    assert function == {"name": "echo", "arguments": arguments}
+    assert rpm.rate_limiter._reserved == 0
+
+    blocks = prompt.copy()
+    blocks[1] = prompt[1].model_copy(update={"content": []})
+    high, _, sent = admission_models("test", group="high", tokens_per_minute=10000)
+    high.invoke(prompt)
+    cost = high.rate_limiter._reserved
+    await high.ainvoke(blocks)
+    assert [payload for _, payload in sent] == [body, body]
+    assert 1000 <= cost <= 1100
+    if kind == "valid":
+        assert cost == count_tokens_approximately(prompt)
+    assert high.rate_limiter._reserved == 2 * cost
+
+    low, _, blocked = admission_models("test", group="low", tokens_per_minute=100)
+    for history in (prompt, blocks):
+        with pytest.raises(admission.AdmissionError, match="tokens_per_minute"):
+            low.invoke(history)
+    assert not blocked and low.rate_limiter._reserved == 0
+    assert prompt[1].content == "" and blocks[1].content == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "represented, requested, missing",
+    [
+        ("x", ["x"], 0),  # already covered
+        ("x", ["y", "x"], 1),  # only the second call is present
+        ("x", ["x", "x"], 1),  # one block covers one occurrence
+        ("y", ["x"], 1),  # same ID and name, different arguments
+        (None, ["x"], 1),  # empty input
+    ],
+)
+async def test_tpm_assistant_blocks_cover_one_matching_call(admission_models, represented, requested, missing):
+    calls = [{"name": "echo", "id": arg, "args": {"payload": arg * 4000}} for arg in requested]
+    block = {"type": "tool_use", "id": "x", "name": "echo", "input": {"payload": represented * 4000} if represented else {}}
+    message = AIMessage([{"type": "text", "text": "run"}, block], tool_calls=calls)
+    original = message.model_copy(deep=True)
+    base = count_tokens_approximately([message])
+    model, _, sent = admission_models("test", tokens_per_minute=base + 1100 * missing)
+    await model.ainvoke([message])
+    assistant = sent[0][1]["messages"][0]
+    assert [json.loads(tc["function"]["arguments"]) for tc in assistant["tool_calls"]] == [tc["args"] for tc in calls]
+    assert message == original
+    assert 1000 * missing <= model.rate_limiter._reserved - base <= 1100 * missing
 
 
 @pytest.mark.asyncio

@@ -6,10 +6,11 @@ Requests are evenly spaced; idle time never accumulates a burst allowance.
 """
 
 import asyncio
+import json
 import math
 import threading
 import time
-from collections import deque
+from collections import Counter, deque
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from functools import cache, partial, wraps
@@ -18,7 +19,7 @@ from time import monotonic
 from typing import Any
 
 from langchain_core.language_models import BaseChatModel, LanguageModelInput
-from langchain_core.messages import BaseMessage
+from langchain_core.messages import AIMessage, BaseMessage
 from langchain_core.messages.utils import count_tokens_approximately
 from langchain_core.outputs import ChatResult
 from langchain_core.rate_limiters import BaseRateLimiter
@@ -229,6 +230,67 @@ def _snapshot_message(message: BaseMessage) -> BaseMessage:
     return message.model_copy(update={key: _copy_payload(getattr(message, key)) for key in fields if hasattr(message, key)})
 
 
+def _represented_calls(message: AIMessage) -> Counter:
+    """Index the tool arguments already counted as content, once per occurrence."""
+    covered = Counter()
+    if not isinstance(message.content, list):
+        return covered
+    for block in message.content:
+        match block:
+            case {"type": "tool_use", "input": args} | {"type": "tool_call" | "invalid_tool_call", "args": args}:
+                call_id = block.get("id")
+            case {"type": "function_call", "arguments": args}:
+                call_id = block.get("call_id") if message.tool_calls or message.invalid_tool_calls else None
+                if message.tool_calls and isinstance(args, str):
+                    try:
+                        args = json.loads(args)
+                    except (ValueError, RecursionError):
+                        pass
+            case _:
+                continue
+        covered[call_id, block.get("name"), json.dumps(args, sort_keys=True)] += 1
+    return covered
+
+
+def _message_for_estimate(message: BaseMessage) -> BaseMessage:
+    """Count assistant calls missing from content without changing the provider input."""
+    if not isinstance(message, AIMessage):
+        return message
+    if isinstance(message.content, str) and message.tool_calls and not message.invalid_tool_calls:
+        return message  # LangChain already counts these calls.
+
+    calls = [*message.tool_calls]
+    # Parser errors are local. Only the original arguments go on the wire.
+    calls.extend({key: call.get(key) for key in ("id", "name", "args")} for call in message.invalid_tool_calls)
+    if not calls:
+        function = message.additional_kwargs.get("function_call")
+        if not isinstance(function, dict):
+            return message
+        calls.append({"name": function.get("name"), "args": function.get("arguments")})
+
+    # LangChain skips structured calls for list content. A partial or stale
+    # block must not hide a call with the same ID but different arguments.
+    covered = _represented_calls(message)
+    missing = []
+    for call in calls:
+        if not covered:
+            missing.append(call)
+            continue
+        signature = (call.get("name"), json.dumps(call.get("args"), sort_keys=True))
+        key = (call.get("id"), *signature)
+        if not covered[key]:
+            key = (None, *signature)  # Some blocks omit the call ID.
+        if covered[key]:
+            covered[key] -= 1
+        else:
+            missing.append(call)
+    if not missing:
+        return message
+    # Use LangChain's string-content repr and preserve per-message rounding.
+    blocks = message.content if isinstance(message.content, list) else [message.content]
+    return message.model_copy(update={"content": [*blocks, repr(missing)]})
+
+
 def _snapshot_tool(tool: Any) -> Any:
     if isinstance(tool, BaseTool):
         return tool.model_copy(update={"args_schema": _copy_payload(tool.args_schema, _snapshot_tool)})
@@ -290,7 +352,7 @@ def _for_request(model: BaseChatModel, messages: list[BaseMessage], kwargs: dict
     schemas = tools
     try:
         schemas = _tool_schemas(tools)
-        estimate = count_tokens_approximately(messages, tools=schemas)
+        estimate = count_tokens_approximately((_message_for_estimate(message) for message in messages), tools=schemas)
     except (TypeError, ValueError, NotImplementedError):
         # Unknown message blocks or non-JSON provider schemas. Keep the same
         # four-character heuristic without logging or changing the request.
