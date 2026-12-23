@@ -2856,6 +2856,11 @@ construction for both the `invoke_acp_agent` tool and its system prompt.
 After changing these settings, create a new client to pick up the new agent
 list. Calling `reset_agent()` rebuilds the graph with the same client settings.
 
+When calling `invoke_acp_agent` outside a LangGraph graph, pass a valid
+`configurable.thread_id` to use the current user's thread workspace. Without
+a thread ID, the process and its ACP session use the shared
+`{base_dir}/acp-workspace/` directory.
+
 MiniMax Code is a native ACP agent, so it does not need an adapter. For local
 Gateway runs, install it with `npm install --global @minimax-ai/code`, run
 `mcode login`, and configure `acp_agents.mcode` with `command: mcode` and

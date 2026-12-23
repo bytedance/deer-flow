@@ -429,17 +429,8 @@ async def test_invoke_acp_agent_uses_fixed_acp_workspace(monkeypatch, tmp_path):
     }
 
 
-@pytest.mark.asyncio
-@pytest.mark.parametrize(("server", "caller", "owner"), [(None, None, "default"), (None, "bob", "bob"), ("alice", "bob", "alice")])
-@pytest.mark.parametrize(("configured", "thread"), [("same", None), (None, "same"), ("other", "same"), ("same", "invalid/thread")])
-async def test_acp_process_and_session_use_graph_workspace(monkeypatch, tmp_path, server, caller, owner, configured, thread):
-    from langchain_core.messages import AIMessage
-    from langgraph.graph import START, MessagesState, StateGraph
-    from langgraph.prebuilt import ToolNode
-
-    from deerflow.config.paths import get_paths
-    from deerflow.runtime.user_context import reset_current_user, set_current_user
-
+@pytest.fixture
+def acp_workspace_tool(monkeypatch, tmp_path):
     monkeypatch.setenv("DEER_FLOW_HOME", str(tmp_path))
     monkeypatch.setattr("deerflow.config.paths._paths", None)
     extensions = tmp_path / "extensions_config.json"
@@ -465,6 +456,52 @@ async def test_acp_process_and_session_use_graph_workspace(monkeypatch, tmp_path
 
     monkeypatch.setattr("acp.spawn_agent_process", spawn)
     tool = build_invoke_acp_agent_tool({"local": ACPAgentConfig(command=sys.executable, description="Local")})
+    return tool, directories
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("thread", [None, "same", "invalid/thread"])
+@pytest.mark.parametrize("entry", ["partial", "ainvoke", "lambda"])
+async def test_acp_process_and_session_without_graph(acp_workspace_tool, tmp_path, entry, thread):
+    from langchain_core.runnables import RunnableLambda
+    from langchain_core.runnables.config import set_config_context
+
+    from deerflow.config.paths import get_paths
+    from deerflow.runtime.user_context import reset_current_user, set_current_user
+
+    tool, directories = acp_workspace_tool
+    args = {"agent": "local", "prompt": "test"}
+    config = {"configurable": {"thread_id": thread}} if thread is not None else {}
+    token = set_current_user(SimpleNamespace(id="host"))
+    try:
+        if entry == "partial":
+            # A host can install a partial parent config independently of the tool's arguments.
+            with set_config_context({"tags": ["parent"]}) as ctx:
+                await ctx.run(asyncio.create_task, tool.coroutine(**args, config=config))
+        elif entry == "ainvoke":
+            await tool.ainvoke(args, config=config)
+        else:
+            await RunnableLambda(tool.ainvoke).ainvoke(args, config=config)
+    finally:
+        reset_current_user(token)
+
+    expected = get_paths().acp_workspace_dir("same", user_id="host") if thread == "same" else tmp_path / "acp-workspace"
+    assert directories == [str(expected)] * 2
+    assert expected.is_dir()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("server", "caller", "owner"), [(None, None, "default"), (None, "bob", "bob"), ("alice", "bob", "alice")])
+@pytest.mark.parametrize(("configured", "thread"), [("same", None), (None, "same"), ("other", "same"), ("same", "invalid/thread")])
+async def test_acp_process_and_session_use_graph_workspace(acp_workspace_tool, server, caller, owner, configured, thread):
+    from langchain_core.messages import AIMessage
+    from langgraph.graph import START, MessagesState, StateGraph
+    from langgraph.prebuilt import ToolNode
+
+    from deerflow.config.paths import get_paths
+    from deerflow.runtime.user_context import reset_current_user, set_current_user
+
+    tool, directories = acp_workspace_tool
     builder = StateGraph(MessagesState, context_schema=dict)
     builder.add_node("tools", ToolNode([tool]))
     builder.add_edge(START, "tools")

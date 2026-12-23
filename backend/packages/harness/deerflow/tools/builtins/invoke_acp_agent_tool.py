@@ -70,7 +70,8 @@ def _get_work_dir(thread_id: str | None) -> str:
     paths = get_paths()
     try:
         runtime = get_runtime()
-    except RuntimeError:  # Direct invocation outside LangGraph.
+    except (RuntimeError, KeyError):
+        # A graphless host may have no runnable config or a partial one without "configurable".
         runtime = None
     context = getattr(runtime, "context", None)
     if isinstance(context, Mapping) and context.get("thread_id") is not None:
