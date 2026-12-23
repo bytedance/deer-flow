@@ -33,7 +33,6 @@ from langchain_core.outputs import ChatGeneration, ChatGenerationChunk, ChatResu
 
 from deerflow.models.assistant_payload_replay import restore_assistant_payloads
 from deerflow.models.openai_response import GuardedChatOpenAI
-from deerflow.models.reasoning_capture import typed_choice_message
 
 _TOOL_SIGNATURES_KEY = "__deerflow_openai_tool_signatures__"
 
@@ -435,7 +434,7 @@ class PatchedChatOpenAI(GuardedChatOpenAI):
     ) -> ChatResult:
         result = super()._create_chat_result(response, generation_info=generation_info)
         raw_choices = response.get("choices") if isinstance(response, Mapping) else getattr(response, "choices", None)
-        if not isinstance(raw_choices, Sequence):
+        if not isinstance(raw_choices, Sequence) or isinstance(raw_choices, (str, bytes)):
             return result
 
         patched_generations: list[ChatGeneration] | None = None
@@ -444,16 +443,11 @@ class PatchedChatOpenAI(GuardedChatOpenAI):
             if not isinstance(message, AIMessage) or index >= len(raw_choices):
                 continue
 
-            raw_tool_calls: Any = None
-            if isinstance(response, Mapping):
-                choice = raw_choices[index]
-                choice_msg = choice.get("message") if isinstance(choice, Mapping) else None
-                raw_tool_calls = choice_msg.get("tool_calls") if isinstance(choice_msg, Mapping) else None
-            else:
-                typed_msg = typed_choice_message(response, index)
-                raw_tool_calls = getattr(typed_msg, "tool_calls", None)
-                if raw_tool_calls is None and isinstance(typed_msg, Mapping):
-                    raw_tool_calls = typed_msg.get("tool_calls")
+            choice = raw_choices[index]
+            choice_msg = choice.get("message") if isinstance(choice, Mapping) else getattr(choice, "message", None)
+            raw_tool_calls = getattr(choice_msg, "tool_calls", None)
+            if raw_tool_calls is None and isinstance(choice_msg, Mapping):
+                raw_tool_calls = choice_msg.get("tool_calls")
 
             if not isinstance(raw_tool_calls, Sequence) or isinstance(raw_tool_calls, (str, bytes)):
                 continue
