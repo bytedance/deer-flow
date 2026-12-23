@@ -205,12 +205,35 @@ def test_conflict_matrix_case3_equal_canonical_json_and_integral_float_coercion(
     assert secret not in messages
     assert spec_both.config_fingerprint == spec_opt_only.config_fingerprint
 
-    # -0.0 and 0 normalize identically while staying distinct from False.
-    spec_zero = resolve_and_validate_sandbox_config(SandboxConfig(use="acme", options={"command_timeout": 0}), descriptor=descriptor)
+    # -0.0 and 0.0 normalize identically as floats while staying distinct from False and int 0.
+    spec_zero_f = resolve_and_validate_sandbox_config(SandboxConfig(use="acme", options={"command_timeout": 0.0}), descriptor=descriptor)
     spec_neg_zero = resolve_and_validate_sandbox_config(SandboxConfig(use="acme", options={"command_timeout": -0.0}), descriptor=descriptor)
+    spec_zero_i = resolve_and_validate_sandbox_config(SandboxConfig(use="acme", options={"command_timeout": 0}), descriptor=descriptor)
     spec_false = resolve_and_validate_sandbox_config(SandboxConfig(use="acme", options={"command_timeout": False}), descriptor=descriptor)
-    assert spec_zero.config_fingerprint == spec_neg_zero.config_fingerprint
-    assert spec_zero.config_fingerprint != spec_false.config_fingerprint
+    assert spec_zero_f.config_fingerprint == spec_neg_zero.config_fingerprint
+    assert spec_zero_f.config_fingerprint != spec_false.config_fingerprint
+    assert spec_zero_f.config_fingerprint != spec_zero_i.config_fingerprint
+
+    # Untyped extras and options preserve int vs float distinction when providers distinguish them.
+    spec_boxd_int = resolve_and_validate_sandbox_config(SandboxConfig(use="boxd", vcpu=2))
+    spec_boxd_float = resolve_and_validate_sandbox_config(SandboxConfig(use="boxd", vcpu=2.0))
+    assert spec_boxd_int != spec_boxd_float
+    assert spec_boxd_int.config_fingerprint != spec_boxd_float.config_fingerprint
+
+    spec_vefaas_int = resolve_and_validate_sandbox_config(SandboxConfig(use="vefaas", function_id=2))
+    spec_vefaas_float = resolve_and_validate_sandbox_config(SandboxConfig(use="vefaas", function_id=2.0))
+    assert spec_vefaas_int != spec_vefaas_float
+    assert spec_vefaas_int.config_fingerprint != spec_vefaas_float.config_fingerprint
+
+    spec_opt_int = resolve_and_validate_sandbox_config(SandboxConfig(use="acme.mod:P", options={"count": 2}))
+    spec_opt_float = resolve_and_validate_sandbox_config(SandboxConfig(use="acme.mod:P", options={"count": 2.0}))
+    assert spec_opt_int != spec_opt_float
+    assert spec_opt_int.config_fingerprint != spec_opt_float.config_fingerprint
+
+    # Declared float fields (e.g. bash_command_timeout) still coerce int and float identically.
+    spec_timeout_int = resolve_and_validate_sandbox_config({"use": "aio", "bash_command_timeout": 120})
+    spec_timeout_float = resolve_and_validate_sandbox_config({"use": "aio", "bash_command_timeout": 120.0})
+    assert spec_timeout_int == spec_timeout_float
 
 
 def test_conflict_matrix_declared_field_normalizers_preserve_case3_and_fingerprint_parity(caplog):
@@ -486,20 +509,27 @@ def test_aio_validate_config_edge_cases_and_valid_modes(monkeypatch):
     with pytest.raises(SandboxConfigValidationError, match="at most 32"):
         resolve_and_validate_sandbox_config(SandboxConfig(use="aio", provisioner_url="http://provisioner:8002", environment={f"V_{i}": "v" for i in range(33)}))
 
-    for bad_env in ([], "", 0, False, "secret-env-str"):
-        with pytest.raises(SandboxConfigValidationError, match="sandbox.environment must be a mapping"):
-            resolve_and_validate_sandbox_config(SimpleNamespace(use="aio", provisioner_url="http://provisioner:8002", environment=bad_env))
-    with pytest.raises(SandboxConfigValidationError, match="must use string keys"):
-        resolve_and_validate_sandbox_config(SimpleNamespace(use="aio", provisioner_url="http://provisioner:8002", environment={1: "v"}))
     from deerflow.community.aio_sandbox import aio_sandbox_provider as aio_mod
     from deerflow.community.aio_sandbox import local_backend as local_mod
     from deerflow.community.aio_sandbox import remote_backend as remote_mod
     from deerflow.community.aio_sandbox.remote_backend import validate_aio_sandbox_config
 
+    for bad_env in ([], "", 0, False, "secret-env-str"):
+        with pytest.raises(SandboxConfigValidationError, match="sandbox.environment") as exc_bad_env:
+            resolve_and_validate_sandbox_config(SimpleNamespace(use="aio", provisioner_url="http://provisioner:8002", environment=bad_env))
+        assert "secret-env-str" not in str(exc_bad_env.value)
+        assert exc_bad_env.value.__context__ is None
+        with pytest.raises(SandboxConfigValidationError, match="sandbox.environment must be a mapping"):
+            validate_aio_sandbox_config({"provisioner_url": "http://provisioner:8002", "environment": bad_env}, {})
+
+    with pytest.raises(SandboxConfigValidationError, match="sandbox.environment"):
+        resolve_and_validate_sandbox_config(SimpleNamespace(use="aio", provisioner_url="http://provisioner:8002", environment={1: "v"}))
     with pytest.raises(SandboxConfigValidationError, match="sandbox.environment keys must be strings"):
         validate_aio_sandbox_config({"provisioner_url": "http://provisioner:8002", "environment": {1: "v"}}, {})
-    with pytest.raises(SandboxConfigValidationError, match="must be a string"):
+    with pytest.raises(SandboxConfigValidationError, match="sandbox.environment"):
         resolve_and_validate_sandbox_config(SimpleNamespace(use="aio", provisioner_url="http://provisioner:8002", environment={"PORT": 8080}))
+    with pytest.raises(SandboxConfigValidationError, match="must be a string"):
+        validate_aio_sandbox_config({"provisioner_url": "http://provisioner:8002", "environment": {"PORT": 8080}}, {})
 
     # Valid local (absent or empty provisioner_url) and remote (non-empty, including whitespace, matching AioSandboxProvider._create_backend).
     assert resolve_and_validate_sandbox_config(SandboxConfig(use="aio", environment={f"V_{i}": "v" for i in range(35)})).capabilities.lark_cli_runtime_mode == "local_mount"
@@ -775,6 +805,38 @@ def test_validate_config_hook_and_capability_resolver_cannot_tear_spec_or_leak_e
     )
     with pytest.raises(SandboxConfigValidationError, match="invalid capabilities object"):
         resolve_and_validate_sandbox_config(SandboxConfig(use="acme"), descriptor=sub_caps_desc)
+
+    # Capability resolver returning non-boolean flags or invalid/subclassed lark_cli_runtime_mode is rejected without echoing values.
+    class _SecretModeStr(str):
+        def __repr__(self) -> str:
+            return f"LEAKED:{secret}"
+
+    for bad_caps, expected_pattern in (
+        (SandboxCapabilities("false", False, "none"), "non-boolean capability flags"),  # type: ignore[arg-type]
+        (SandboxCapabilities(True, 1, "none"), "non-boolean capability flags"),  # type: ignore[arg-type]
+        (SandboxCapabilities(True, False, secret), "invalid lark_cli_runtime_mode"),  # type: ignore[arg-type]
+        (SandboxCapabilities(True, False, _SecretModeStr("none")), "invalid lark_cli_runtime_mode"),  # type: ignore[arg-type]
+    ):
+        bad_caps_desc = SandboxProviderDescriptor(
+            id="acme",
+            display_name="Acme",
+            factory="acme.sandbox:AcmeSandboxProvider",
+            resolve_capabilities=lambda _cfg, _c=bad_caps: _c,
+            accepted_option_keys=frozenset(),
+        )
+        with pytest.raises(SandboxConfigValidationError, match=expected_pattern) as exc_bad_caps:
+            resolve_and_validate_sandbox_config(SandboxConfig(use="acme"), descriptor=bad_caps_desc)
+        assert secret not in str(exc_bad_caps.value) and "false" not in str(exc_bad_caps.value)
+        assert exc_bad_caps.value.__context__ is None
+
+    with pytest.raises(SandboxConfigValidationError, match="non-boolean capability flags"):
+        EffectiveSandboxBindingSpec(
+            provider_id="acme",
+            factory_path="acme.sandbox:AcmeSandboxProvider",
+            capabilities=SandboxCapabilities("false", False, "none"),  # type: ignore[arg-type]
+            effective_options={},
+            config_fingerprint="0" * 64,
+        )
 
 
 def test_importing_catalog_and_config_validation_is_strictly_sdk_free():
@@ -1357,10 +1419,25 @@ def test_external_basemodel_mapping_and_namespace_doubles_match_sandbox_config(c
     assert resolve_and_validate_sandbox_config({**cfg_dict, "options": None}) == spec_model
     assert resolve_and_validate_sandbox_config(SimpleNamespace(**cfg_dict, options=None)) == spec_model
 
-    # Per-field fallback still normalizes mounts when environment=None on a double.
-    ns_mount = SimpleNamespace(use="aio", environment=None, mounts=[{"host_path": "/h", "container_path": "/mnt/r/"}])
-    ns_norm = SimpleNamespace(use="aio", environment=None, mounts=[{"host_path": "/h", "container_path": "/mnt/r", "read_only": False}])
+    # Valid SimpleNamespace doubles normalize mounts identically to SandboxConfig.
+    ns_mount = SimpleNamespace(use="aio", mounts=[{"host_path": "/h", "container_path": "/mnt/r/"}])
+    ns_norm = SimpleNamespace(use="aio", mounts=[{"host_path": "/h", "container_path": "/mnt/r", "read_only": False}])
     assert resolve_and_validate_sandbox_config(ns_mount).config_fingerprint == resolve_and_validate_sandbox_config(ns_norm).config_fingerprint
+
+    # Invalid common fields in mappings and SimpleNamespace objects are rejected with path-only errors (matching SandboxConfig).
+    for invalid_cfg, expected_path, secret_marker in (
+        ({"use": "aio", "port": 0}, "sandbox.port", None),
+        (SimpleNamespace(use="aio", port=0), "sandbox.port", None),
+        ({"use": "aio", "network": {"mode": "allowlist", "allow_domains": ["*"]}}, "sandbox.network.allow_domains", "*"),
+        (SimpleNamespace(use="aio", network={"mode": "allowlist", "allow_domains": ["*"]}), "sandbox.network.allow_domains", "*"),
+        (SimpleNamespace(use="aio", environment=None), "sandbox.environment", None),
+        ({"use": "aio", "environment": {"sk-secret-key": 123}}, "sandbox.environment", "sk-secret-key"),
+    ):
+        with pytest.raises(SandboxConfigValidationError, match=expected_path) as exc_invalid_common:
+            resolve_and_validate_sandbox_config(invalid_cfg)
+        assert exc_invalid_common.value.__context__ is None
+        if secret_marker is not None:
+            assert secret_marker not in str(exc_invalid_common.value)
 
     # Explicit None on SimpleNamespace counts as explicitly set in conflict matrix.
     desc = _make_mapped_descriptor(legacy_option_mappings={"image": "container_image"})

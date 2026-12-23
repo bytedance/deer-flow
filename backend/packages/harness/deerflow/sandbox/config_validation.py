@@ -18,12 +18,13 @@ from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from types import MappingProxyType, SimpleNamespace
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, get_args
 
 from pydantic import BaseModel, RootModel, SecretBytes, SecretStr, ValidationError
 from pydantic_core import PydanticSerializationError
 
 from .catalog import (
+    LarkCliRuntimeMode,
     SandboxCapabilities,
     SandboxProviderDescriptor,
     _split_valid_class_path,
@@ -40,6 +41,18 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 _MAX_NESTING_DEPTH = 64
+_VALID_LARK_CLI_RUNTIME_MODES: frozenset[str] = frozenset(get_args(LarkCliRuntimeMode))
+
+
+def _validate_capabilities(capabilities: Any) -> SandboxCapabilities:
+    """Validate that a capability resolver returned a well-typed ``SandboxCapabilities``."""
+    if type(capabilities) is not SandboxCapabilities:
+        raise SandboxConfigValidationError("Sandbox provider capability resolver returned an invalid capabilities object.")
+    if type(capabilities.supports_isolated_bash) is not bool or type(capabilities.supports_prewarm) is not bool:
+        raise SandboxConfigValidationError("Sandbox provider capability resolver returned non-boolean capability flags.")
+    if type(capabilities.lark_cli_runtime_mode) is not str or capabilities.lark_cli_runtime_mode not in _VALID_LARK_CLI_RUNTIME_MODES:
+        raise SandboxConfigValidationError("Sandbox provider capability resolver returned an invalid lark_cli_runtime_mode.")
+    return capabilities
 
 
 class SandboxConfigValidationError(ValueError):
@@ -331,11 +344,11 @@ class EffectiveSandboxBindingSpec:
     Equality and hashing are defined over ``(provider_id, factory_path,
     capabilities, config_fingerprint)``. Excluding ``effective_options`` from
     comparison ensures that specs for the same descriptor differing only in
-    legacy-vs-``sandbox.options`` spelling (or JSON-equivalent numeric types
-    such as ``120`` vs ``120.0``) compare equal. Because ``provider_id`` and
-    ``capabilities`` sit outside the fingerprint payload, ``config_fingerprint``
-    alone is only a sufficient cache key per descriptor; callers caching across
-    descriptors should key on the spec itself.
+    legacy-vs-``sandbox.options`` spelling (or schema-coerced values such as
+    ``120`` vs ``120.0`` on a declared float field) compare equal. Because
+    ``provider_id`` and ``capabilities`` sit outside the fingerprint payload,
+    ``config_fingerprint`` alone is only a sufficient cache key per descriptor;
+    callers caching across descriptors should key on the spec itself.
     """
 
     provider_id: str | None
@@ -345,6 +358,7 @@ class EffectiveSandboxBindingSpec:
     config_fingerprint: str
 
     def __post_init__(self) -> None:
+        _validate_capabilities(self.capabilities)
         if not isinstance(self.effective_options, Mapping):
             raise TypeError("effective_options must be a mapping")
         object.__setattr__(
@@ -404,10 +418,11 @@ def _normalize_for_canonical_json(value: Any, *, field_path: str, _seen: set[int
     if isinstance(value, float):
         if not math.isfinite(value):
             raise SandboxConfigValidationError(f"Sandbox configuration value at '{field_path}' is not JSON-serializable.")
-        # Normalize integral finite floats (e.g. Pydantic float coercion of YAML
-        # ``120`` -> ``120.0``) to ``int`` so JSON-equivalent numbers match across
-        # declared float fields and untyped ``sandbox.options`` entries.
-        return int(value) if value.is_integer() else value
+        # Preserve int vs float distinction for untyped extras/options (some
+        # providers treat 2 vs 2.0 differently); only collapse IEEE-754 -0.0
+        # into 0.0. Declared float fields (e.g. bash_command_timeout) coerce
+        # int -> float uniformly through SandboxConfig's schema.
+        return 0.0 if value == 0.0 else value
 
     if isinstance(value, BaseModel):
         if _depth > _MAX_NESTING_DEPTH:
@@ -598,6 +613,26 @@ def _normalize_declared_field_value(
     return normalized if ok else value
 
 
+def _format_common_validation_paths(exc: ValidationError, common_fields: set[str]) -> str:
+    """Format secret-safe field paths from a ``SandboxConfig`` ``ValidationError``."""
+    paths: set[str] = set()
+    for err in exc.errors(include_input=False, include_url=False):
+        loc = err.get("loc", ())
+        if not loc:
+            paths.add("sandbox")
+            continue
+        head = str(loc[0])
+        if head == "environment":
+            # Never echo arbitrary user-supplied mapping keys under environment.
+            paths.add("sandbox.environment")
+        elif head in common_fields:
+            parts = [str(part) for part in loc if isinstance(part, (str, int))]
+            paths.add("sandbox." + ".".join(parts))
+        else:
+            paths.add("sandbox")
+    return ", ".join(sorted(paths)) if paths else "sandbox"
+
+
 def _dump_common_fields(
     sandbox_config: Any,
     *,
@@ -622,32 +657,20 @@ def _dump_common_fields(
 
     effective_common = {k: effective_declared_values[k] for k in effective_declared_values if k in common_fields}
     batch_dumped = None
+    validation_error_msg: str | None = None
     try:
         normalized_model = sandbox_config_cls.model_validate({"use": normalized_use, **effective_common})
         dumped = normalized_model.model_dump(mode="json", include=common_fields)
         batch_dumped = {k: v for k, v in dumped.items() if k in common_fields}
-    except (ValidationError, PydanticSerializationError, TypeError, ValueError, RecursionError):
-        batch_dumped = None
-    if batch_dumped is not None:
-        return batch_dumped
-
-    # Fall back per-field so one non-conformant test-double field (e.g.
-    # ``environment=None``) does not discard Pydantic normalization on sibling
-    # declared fields such as ``mounts`` or ``network``.
-    baseline_common = sandbox_config_cls(use=normalized_use).model_dump(mode="json", include=common_fields)
-    result = {k: v for k, v in baseline_common.items() if k in common_fields}
-    for key in sorted(effective_common):
-        raw_val = effective_common[key]
-        single_dumped: Any = None
-        single_ok = False
-        try:
-            single_model = sandbox_config_cls.model_validate({"use": normalized_use, key: raw_val})
-            single_dumped = single_model.model_dump(mode="json", include={key})[key]
-            single_ok = True
-        except (ValidationError, PydanticSerializationError, TypeError, ValueError, RecursionError):
-            single_ok = False
-        result[key] = single_dumped if single_ok else raw_val
-    return result
+    except ValidationError as exc:
+        paths = _format_common_validation_paths(exc, common_fields)
+        validation_error_msg = f"Invalid sandbox configuration at: {paths}."
+    except (PydanticSerializationError, TypeError, ValueError, RecursionError):
+        validation_error_msg = "Invalid sandbox configuration: declared common fields could not be validated."
+    if validation_error_msg is not None:
+        raise SandboxConfigValidationError(validation_error_msg)
+    assert batch_dumped is not None
+    return batch_dumped
 
 
 def _thaw_frozen_value(value: Any) -> Any:
@@ -925,8 +948,7 @@ def resolve_and_validate_sandbox_config(
         capability_error = f"Sandbox provider capability resolution failed for '{provider_label}'."
     if capability_error is not None:
         raise SandboxConfigValidationError(capability_error)
-    if type(capabilities) is not SandboxCapabilities:
-        raise SandboxConfigValidationError("Sandbox provider capability resolver returned an invalid capabilities object.")
+    capabilities = _validate_capabilities(capabilities)
     if is_local_namespace_module(factory_path.partition(":")[0]) and capabilities.supports_isolated_bash is not False:
         raise SandboxConfigValidationError("Built-in local sandbox provider must declare supports_isolated_bash=False.")
 
