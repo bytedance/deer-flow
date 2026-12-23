@@ -77,7 +77,7 @@ export const builtinSkillPresentation: Readonly<
     icon: FileSearchIcon,
   },
   bootstrap: {
-    title: "伙伴初始化",
+    title: "智能体初始化",
     description:
       "通过对话了解你的偏好，生成专属的 SOUL.md，定义 AI 伙伴的身份与个性。",
     icon: BotIcon,
