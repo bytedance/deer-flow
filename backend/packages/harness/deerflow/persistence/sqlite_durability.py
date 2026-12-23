@@ -19,7 +19,9 @@ _SYNCHRONOUS_VALUES: dict[SqliteSynchronous, int] = {"normal": 1, "full": 2}
 def _require_durability(requested: SqliteSynchronous, path: str, journal_mode: str, synchronous: int) -> None:
     # SQLite keeps the old journal mode, without an error, when it cannot switch
     # to WAL. An in-memory database always reports "memory" and has no file to sync.
-    if journal_mode in ("wal", "memory") and synchronous == _SYNCHRONOUS_VALUES[requested]:
+    # A file can report "memory" too, when only its rollback journal is in memory.
+    durable = journal_mode == "wal" or (journal_mode == "memory" and not path)
+    if durable and synchronous == _SYNCHRONOUS_VALUES[requested]:
         return
     raise RuntimeError(
         f"sqlite_synchronous is {requested!r}, but the connection to {path} reports journal_mode={journal_mode}, synchronous={synchronous}. The setting needs WAL. Move this database to a local disk, or remove sqlite_synchronous."

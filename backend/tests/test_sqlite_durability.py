@@ -268,14 +268,26 @@ def test_sync_engine_refuses_a_level_without_wal(tmp_path):
 
 @needs_posix_vfs
 @pytest.mark.asyncio
-async def test_gateway_engine_refuses_a_level_without_wal(tmp_path):
+@pytest.mark.parametrize("journal_mode", ["delete", "memory"])
+async def test_gateway_engine_refuses_a_level_without_wal(tmp_path, journal_mode):
+    # An embedded host can preset the journal mode. A file that keeps its rollback
+    # journal in memory reports the same mode as an in-memory database.
+    def preset(connection, _record):
+        cursor = connection.cursor()
+        cursor.execute(f"PRAGMA journal_mode={journal_mode}")
+        cursor.close()
+
     url = f"sqlite+aiosqlite:///file:{tmp_path / 'app.db'}?{_NO_WAL}&uri=true"
-    with _no_leaked_connection():
-        try:
-            with pytest.raises(RuntimeError, match=r"app\.db reports journal_mode=delete"):
-                await engine_mod.init_engine("sqlite", url=url, sqlite_dir=str(tmp_path), sqlite_synchronous="full")
-        finally:
-            await engine_mod.close_engine()
+    event.listen(Engine, "connect", preset)
+    try:
+        with _no_leaked_connection():
+            try:
+                with pytest.raises(RuntimeError, match=rf"app\.db reports journal_mode={journal_mode}"):
+                    await engine_mod.init_engine("sqlite", url=url, sqlite_dir=str(tmp_path), sqlite_synchronous="full")
+            finally:
+                await engine_mod.close_engine()
+    finally:
+        event.remove(Engine, "connect", preset)
 
 
 @needs_posix_vfs
