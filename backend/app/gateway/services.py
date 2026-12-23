@@ -51,6 +51,7 @@ from deerflow.agents.language import ui_locale
 from deerflow.agents.middlewares.context_usage_middleware import CONTEXT_USAGE_KEY
 from deerflow.agents.middlewares.dynamic_context_middleware import _DYNAMIC_CONTEXT_REMINDER_KEY, _REMINDER_DATE_KEY
 from deerflow.agents.middlewares.input_sanitization_middleware import frame_untrusted_text
+from deerflow.agents.middlewares.llm_error_handling_middleware import RESPONSE_SOURCE_KEY
 from deerflow.agents.middlewares.loop_detection_middleware import LOOP_CAP_STATE_KEY
 from deerflow.agents.middlewares.message_utils import _SUMMARY_MESSAGE_NAME, is_genuine_user_message, latest_genuine_user_message
 from deerflow.agents.middlewares.skill_context import SKILL_CONTEXT_DENIED_KEY, SKILL_CONTEXT_ENTRY_KEY
@@ -226,6 +227,9 @@ _SERVER_OWNED_MESSAGE_METADATA_KEYS = (
             # Written by ContextUsageMiddleware on the response that produced
             # the snapshot; a caller-supplied copy would display forged counts.
             CONTEXT_USAGE_KEY,
+            # Written by LLMErrorHandlingMiddleware on each model response to
+            # verify OpenAI Responses chain ownership across turns.
+            RESPONSE_SOURCE_KEY,
             # Attached when a values frame is serialized, for display ordering only.
             # A replayed message carrying it back would write a thread-scoped seq
             # into the checkpoint, which a fork then re-seeds and reassigns (#4380).

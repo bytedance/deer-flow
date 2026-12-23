@@ -3626,10 +3626,15 @@ def test_classify_error_unrelated_400_stays_generic() -> None:
 
 def test_async_context_overflow_trims_the_request_once_and_retries() -> None:
     middleware = _build_middleware(retry_max_attempts=3, retry_base_delay_ms=10, retry_cap_delay_ms=10)
+    middleware.primary_model_name = "primary"
     messages = [
         SystemMessage(content="sys"),
         *[HumanMessage(content="old-" + "x" * 400) for _ in range(6)],
-        AIMessage(content="retained reply", response_metadata={"id": "resp_previous"}),
+        AIMessage(
+            content="retained reply",
+            response_metadata={"id": "resp_previous"},
+            additional_kwargs={"deerflow_response_model": "primary"},
+        ),
         HumanMessage(content="latest question"),
     ]
     seen: list[list[Any]] = []
@@ -4599,3 +4604,293 @@ def test_graph_async_run_continues_on_the_fallback_model() -> None:
     result = asyncio.run(agent.ainvoke({"messages": [HumanMessage(content="hello")]}))
 
     assert result["messages"][-1].content == "fallback answered"
+
+
+def test_graph_sync_fallback_switch_back_to_primary_clears_and_resumes_chaining() -> None:
+    from langgraph.checkpoint.memory import InMemorySaver
+
+    from deerflow.agents.middlewares.llm_error_handling_middleware import RESPONSE_SOURCE_KEY
+    from deerflow.models.fallbacks import ModelFallback
+
+    calls: list[tuple[str, dict[str, Any]]] = []
+    primary_count = 0
+
+    def primary_transport(req: httpx.Request) -> httpx.Response:
+        nonlocal primary_count
+        primary_count += 1
+        calls.append(("primary", json.loads(req.content.decode("utf-8"))))
+        if primary_count == 2:
+            return httpx.Response(503, json={"error": {"message": "primary down", "type": "server_error"}})
+        return httpx.Response(200, json=_responses_json_body(f"resp_primary_{primary_count}", f"primary {primary_count}"))
+
+    def backup_transport(req: httpx.Request) -> httpx.Response:
+        calls.append(("backup-a", json.loads(req.content.decode("utf-8"))))
+        return httpx.Response(200, json=_responses_json_body("resp_backup_a_1", "backup-a answer"))
+
+    primary = _make_sync_responses_model("primary", primary_transport, use_previous_response_id=True)
+    backup_a = _make_sync_responses_model("backup-a", backup_transport, use_previous_response_id=True)
+
+    middleware = _build_middleware(retry_max_attempts=1)
+    middleware.primary_model_name = "primary"
+    middleware.fallback_models = (ModelFallback("backup-a", backup_a),)
+    checkpointer = InMemorySaver()
+    agent = create_agent(model=primary, tools=[], middleware=[middleware], checkpointer=checkpointer, context_schema=dict)
+    config = {"configurable": {"thread_id": "sync-switch-back"}}
+
+    # Turn 1: primary succeeds and stamps its response source.
+    r1 = agent.invoke({"messages": [HumanMessage(content="turn 1")]}, config=config, context={"run_id": "r1"})
+    assert r1["messages"][-1].response_metadata["id"] == "resp_primary_1"
+    assert r1["messages"][-1].additional_kwargs[RESPONSE_SOURCE_KEY] == "primary"
+
+    # Turn 2: new run; primary 503 -> fallback backup-a clears resp_primary_1 and stamps backup-a.
+    r2 = agent.invoke({"messages": [HumanMessage(content="turn 2")]}, config=config, context={"run_id": "r2"})
+    assert r2["messages"][-1].response_metadata["id"] == "resp_backup_a_1"
+    assert r2["messages"][-1].additional_kwargs[RESPONSE_SOURCE_KEY] == "backup-a"
+
+    # Turn 3: new run back on primary -> clears backup-a's resp_ id and replays full history.
+    r3 = agent.invoke({"messages": [HumanMessage(content="turn 3")]}, config=config, context={"run_id": "r3"})
+    assert r3["messages"][-1].response_metadata["id"] == "resp_primary_3"
+    assert r3["messages"][-1].additional_kwargs[RESPONSE_SOURCE_KEY] == "primary"
+
+    # Turn 4: primary resumes chaining to its own resp_primary_3.
+    r4 = agent.invoke({"messages": [HumanMessage(content="turn 4")]}, config=config, context={"run_id": "r4"})
+    assert r4["messages"][-1].response_metadata["id"] == "resp_primary_4"
+
+    primary_payloads = [payload for name, payload in calls if name == "primary"]
+    backup_payload = next(payload for name, payload in calls if name == "backup-a")
+    assert "previous_response_id" not in primary_payloads[0]
+    assert "previous_response_id" not in backup_payload
+    assert _extract_input_texts(backup_payload) == [
+        ("user", "turn 1"),
+        ("assistant", "primary 1"),
+        ("user", "turn 2"),
+    ]
+    assert "previous_response_id" not in primary_payloads[2]
+    assert _extract_input_texts(primary_payloads[2]) == [
+        ("user", "turn 1"),
+        ("assistant", "primary 1"),
+        ("user", "turn 2"),
+        ("assistant", "backup-a answer"),
+        ("user", "turn 3"),
+    ]
+    assert primary_payloads[3]["previous_response_id"] == "resp_primary_3"
+    assert _extract_input_texts(primary_payloads[3]) == [("user", "turn 4")]
+
+    # Checkpoint messages keep their original response IDs.
+    stored_ai = [m for m in agent.get_state(config).values["messages"] if isinstance(m, AIMessage)]
+    assert [m.response_metadata["id"] for m in stored_ai] == [
+        "resp_primary_1",
+        "resp_backup_a_1",
+        "resp_primary_3",
+        "resp_primary_4",
+    ]
+
+
+def test_graph_async_fallback_switch_back_to_primary_clears_and_resumes_chaining() -> None:
+    from langgraph.checkpoint.memory import InMemorySaver
+
+    from deerflow.agents.middlewares.llm_error_handling_middleware import RESPONSE_SOURCE_KEY
+    from deerflow.models.fallbacks import ModelFallback
+
+    calls: list[tuple[str, dict[str, Any]]] = []
+    primary_count = 0
+
+    async def primary_transport(req: httpx.Request) -> httpx.Response:
+        nonlocal primary_count
+        primary_count += 1
+        calls.append(("primary", json.loads(req.content.decode("utf-8"))))
+        if primary_count == 2:
+            return httpx.Response(503, json={"error": {"message": "primary down", "type": "server_error"}})
+        return httpx.Response(200, json=_responses_json_body(f"resp_primary_async_{primary_count}", f"primary async {primary_count}"))
+
+    async def backup_transport(req: httpx.Request) -> httpx.Response:
+        calls.append(("backup-a", json.loads(req.content.decode("utf-8"))))
+        return httpx.Response(200, json=_responses_json_body("resp_backup_async_1", "backup async answer"))
+
+    primary = _make_async_responses_model("primary", primary_transport, use_previous_response_id=True)
+    backup_a = _make_async_responses_model("backup-a", backup_transport, use_previous_response_id=True)
+
+    middleware = _build_middleware(retry_max_attempts=1)
+    middleware.primary_model_name = "primary"
+    middleware.fallback_models = (ModelFallback("backup-a", backup_a),)
+    checkpointer = InMemorySaver()
+    agent = create_agent(model=primary, tools=[], middleware=[middleware], checkpointer=checkpointer, context_schema=dict)
+    config = {"configurable": {"thread_id": "async-switch-back"}}
+
+    async def run() -> tuple[dict[str, Any], dict[str, Any], dict[str, Any], dict[str, Any]]:
+        r1 = await agent.ainvoke({"messages": [HumanMessage(content="turn 1")]}, config=config, context={"run_id": "r1"})
+        r2 = await agent.ainvoke({"messages": [HumanMessage(content="turn 2")]}, config=config, context={"run_id": "r2"})
+        r3 = await agent.ainvoke({"messages": [HumanMessage(content="turn 3")]}, config=config, context={"run_id": "r3"})
+        r4 = await agent.ainvoke({"messages": [HumanMessage(content="turn 4")]}, config=config, context={"run_id": "r4"})
+        return r1, r2, r3, r4
+
+    r1, r2, r3, r4 = asyncio.run(run())
+    assert r1["messages"][-1].additional_kwargs[RESPONSE_SOURCE_KEY] == "primary"
+    assert r2["messages"][-1].additional_kwargs[RESPONSE_SOURCE_KEY] == "backup-a"
+    assert r3["messages"][-1].additional_kwargs[RESPONSE_SOURCE_KEY] == "primary"
+    assert r4["messages"][-1].response_metadata["id"] == "resp_primary_async_4"
+
+    primary_payloads = [payload for name, payload in calls if name == "primary"]
+    backup_payload = next(payload for name, payload in calls if name == "backup-a")
+    assert "previous_response_id" not in backup_payload
+    assert "previous_response_id" not in primary_payloads[2]
+    assert _extract_input_texts(primary_payloads[2]) == [
+        ("user", "turn 1"),
+        ("assistant", "primary async 1"),
+        ("user", "turn 2"),
+        ("assistant", "backup async answer"),
+        ("user", "turn 3"),
+    ]
+    assert primary_payloads[3]["previous_response_id"] == "resp_primary_async_3"
+    assert _extract_input_texts(primary_payloads[3]) == [("user", "turn 4")]
+
+
+def test_graph_sync_explicit_selection_switch_back_without_flag_clears_chain() -> None:
+    from langgraph.checkpoint.memory import InMemorySaver
+
+    from deerflow.agents.middlewares.llm_error_handling_middleware import RESPONSE_SOURCE_KEY
+
+    calls: list[tuple[str, dict[str, Any]]] = []
+    a_count = 0
+
+    def model_a_transport(req: httpx.Request) -> httpx.Response:
+        nonlocal a_count
+        a_count += 1
+        calls.append(("model-a", json.loads(req.content.decode("utf-8"))))
+        return httpx.Response(200, json=_responses_json_body(f"resp_a_{a_count}", f"model-a {a_count}"))
+
+    def model_b_transport(req: httpx.Request) -> httpx.Response:
+        calls.append(("model-b", json.loads(req.content.decode("utf-8"))))
+        return httpx.Response(200, json=_responses_json_body("resp_b_1", "model-b answer"))
+
+    model_a = _make_sync_responses_model("model-a", model_a_transport, use_previous_response_id=True)
+    model_b = _make_sync_responses_model("model-b", model_b_transport, use_previous_response_id=True)
+
+    checkpointer = InMemorySaver()
+    mw_a = _build_middleware(retry_max_attempts=1)
+    mw_a.primary_model_name = "model-a"
+    mw_b = _build_middleware(retry_max_attempts=1)
+    mw_b.primary_model_name = "model-b"
+
+    agent_a = create_agent(model=model_a, tools=[], middleware=[mw_a], checkpointer=checkpointer, context_schema=dict)
+    agent_b = create_agent(model=model_b, tools=[], middleware=[mw_b], checkpointer=checkpointer, context_schema=dict)
+    config = {"configurable": {"thread_id": "selection-switch-back"}}
+
+    # Turn 1: default model-a.
+    r1 = agent_a.invoke({"messages": [HumanMessage(content="turn 1")]}, config=config, context={"run_id": "r1"})
+    assert r1["messages"][-1].additional_kwargs[RESPONSE_SOURCE_KEY] == "model-a"
+
+    # Turn 2: explicit selection switches to model-b.
+    r2 = agent_b.invoke(
+        {"messages": [HumanMessage(content="turn 2")]},
+        config=config,
+        context={"run_id": "r2", "model_name": "model-b", "model_selection_requested": "model-b"},
+    )
+    assert r2["messages"][-1].additional_kwargs[RESPONSE_SOURCE_KEY] == "model-b"
+
+    # Turn 3: back to default model-a WITHOUT model_selection_requested.
+    r3 = agent_a.invoke({"messages": [HumanMessage(content="turn 3")]}, config=config, context={"run_id": "r3"})
+    assert r3["messages"][-1].additional_kwargs[RESPONSE_SOURCE_KEY] == "model-a"
+
+    # Turn 4: model-a resumes chaining to resp_a_2.
+    agent_a.invoke({"messages": [HumanMessage(content="turn 4")]}, config=config, context={"run_id": "r4"})
+
+    a_payloads = [payload for name, payload in calls if name == "model-a"]
+    b_payload = next(payload for name, payload in calls if name == "model-b")
+    assert "previous_response_id" not in b_payload
+    assert _extract_input_texts(b_payload) == [
+        ("user", "turn 1"),
+        ("assistant", "model-a 1"),
+        ("user", "turn 2"),
+    ]
+    assert "previous_response_id" not in a_payloads[1]
+    assert _extract_input_texts(a_payloads[1]) == [
+        ("user", "turn 1"),
+        ("assistant", "model-a 1"),
+        ("user", "turn 2"),
+        ("assistant", "model-b answer"),
+        ("user", "turn 3"),
+    ]
+    assert a_payloads[2]["previous_response_id"] == "resp_a_2"
+    assert _extract_input_texts(a_payloads[2]) == [("user", "turn 4")]
+
+
+@pytest.mark.parametrize("legacy_kwargs", [{}, {"deerflow_response_model": 123}, {"deerflow_response_model": ""}])
+def test_graph_sync_unstamped_or_malformed_source_replays_once_and_resumes_chaining(legacy_kwargs: dict[str, Any]) -> None:
+    from langgraph.checkpoint.memory import InMemorySaver
+
+    from deerflow.agents.middlewares.llm_error_handling_middleware import RESPONSE_SOURCE_KEY
+
+    payloads: list[dict[str, Any]] = []
+
+    def primary_transport(req: httpx.Request) -> httpx.Response:
+        payloads.append(json.loads(req.content.decode("utf-8")))
+        idx = len(payloads)
+        return httpx.Response(200, json=_responses_json_body(f"resp_new_{idx}", f"new answer {idx}"))
+
+    primary = _make_sync_responses_model("primary", primary_transport, use_previous_response_id=True)
+    middleware = _build_middleware(retry_max_attempts=1)
+    middleware.primary_model_name = "primary"
+    agent = create_agent(model=primary, tools=[], middleware=[middleware], checkpointer=InMemorySaver(), context_schema=dict)
+    config = {"configurable": {"thread_id": f"legacy-{json.dumps(legacy_kwargs)}"}}
+
+    # Turn 1 sees a legacy/malformed resp_ message -> replays once and stamps primary.
+    legacy_ai = AIMessage(content="legacy answer", response_metadata={"id": "resp_legacy"}, additional_kwargs=legacy_kwargs)
+    r1 = agent.invoke(
+        {"messages": [HumanMessage(content="turn 0"), legacy_ai, HumanMessage(content="turn 1")]},
+        config=config,
+        context={"run_id": "r1"},
+    )
+    assert r1["messages"][-1].additional_kwargs[RESPONSE_SOURCE_KEY] == "primary"
+    assert "previous_response_id" not in payloads[0]
+    assert _extract_input_texts(payloads[0]) == [
+        ("user", "turn 0"),
+        ("assistant", "legacy answer"),
+        ("user", "turn 1"),
+    ]
+    assert legacy_ai.response_metadata["id"] == "resp_legacy"
+
+    # Turn 2 resumes chaining to resp_new_1.
+    agent.invoke({"messages": [HumanMessage(content="turn 2")]}, config=config, context={"run_id": "r2"})
+    assert payloads[1]["previous_response_id"] == "resp_new_1"
+    assert _extract_input_texts(payloads[1]) == [("user", "turn 2")]
+
+
+def test_graph_sync_non_responses_fallback_switch_back_clears_older_resp_id() -> None:
+    from langchain_core.language_models.fake_chat_models import FakeMessagesListChatModel
+    from langgraph.checkpoint.memory import InMemorySaver
+
+    from deerflow.agents.middlewares.llm_error_handling_middleware import RESPONSE_SOURCE_KEY
+    from deerflow.models.fallbacks import ModelFallback
+
+    primary_payloads: list[dict[str, Any]] = []
+
+    def primary_transport(req: httpx.Request) -> httpx.Response:
+        primary_payloads.append(json.loads(req.content.decode("utf-8")))
+        idx = len(primary_payloads)
+        if idx == 2:
+            return httpx.Response(503, json={"error": {"message": "primary down", "type": "server_error"}})
+        return httpx.Response(200, json=_responses_json_body(f"resp_primary_{idx}", f"primary {idx}"))
+
+    primary = _make_sync_responses_model("primary", primary_transport, use_previous_response_id=True)
+    non_responses_backup = FakeMessagesListChatModel(responses=[AIMessage(content="claude answer", response_metadata={"id": "msg_claude_1"})])
+
+    middleware = _build_middleware(retry_max_attempts=1)
+    middleware.primary_model_name = "primary"
+    middleware.fallback_models = (ModelFallback("backup-claude", non_responses_backup),)
+    agent = create_agent(model=primary, tools=[], middleware=[middleware], checkpointer=InMemorySaver(), context_schema=dict)
+    config = {"configurable": {"thread_id": "non-resp-switch-back"}}
+
+    agent.invoke({"messages": [HumanMessage(content="turn 1")]}, config=config, context={"run_id": "r1"})
+    r2 = agent.invoke({"messages": [HumanMessage(content="turn 2")]}, config=config, context={"run_id": "r2"})
+    assert r2["messages"][-1].additional_kwargs[RESPONSE_SOURCE_KEY] == "backup-claude"
+
+    agent.invoke({"messages": [HumanMessage(content="turn 3")]}, config=config, context={"run_id": "r3"})
+    assert "previous_response_id" not in primary_payloads[2]
+    assert _extract_input_texts(primary_payloads[2]) == [
+        ("user", "turn 1"),
+        ("assistant", "primary 1"),
+        ("user", "turn 2"),
+        ("assistant", "claude answer"),
+        ("user", "turn 3"),
+    ]

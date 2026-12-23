@@ -561,12 +561,12 @@ def build_middlewares(
         runtime_middleware_kwargs["owns_agent_skill_projection"] = False
     if authorization_provider is not None:
         runtime_middleware_kwargs["authorization_provider"] = authorization_provider
+    if model_name is not None:
+        # Identifies the model for llm_model_fallback events and response-chain
+        # ownership checks across turns, even when no fallbacks are configured.
+        runtime_middleware_kwargs["primary_model_name"] = model_name
     if model_fallbacks:
         runtime_middleware_kwargs["model_fallbacks"] = model_fallbacks
-        if model_name is not None:
-            # Names the primary in the llm_model_fallback stream event so the
-            # recorded switch does not have to infer it from provider internals.
-            runtime_middleware_kwargs["primary_model_name"] = model_name
     if skill_authorization is not None:
         # Shared with the runtime chain (ToolErrorHandlingMiddleware gates the
         # skill-file-load stamp on the same skill:activate decision the
