@@ -15,7 +15,7 @@ import pytest
 from mcp.shared.exceptions import McpError
 from mcp.types import CONNECTION_CLOSED, CallToolResult, ErrorData, TextContent
 
-from deerflow.mcp.session_pool import MCPSessionPool, call_pooled_session_tool, current_session_pool, get_session_pool, reset_session_pool
+from deerflow.mcp.session_pool import MCPSessionPool, StaleMCPBindingError, call_pooled_session_tool, current_session_pool, get_session_pool, reset_session_pool
 from deerflow.mcp_scope import (
     THREAD_INCARNATION_METADATA_GUARD_KEY,
     mcp_scope_belongs_to_thread,
@@ -3046,6 +3046,25 @@ class _CloseTrackingCm:
     async def __aexit__(self, *args):
         self.closed = True
         return False
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reset", [False, True], ids=["close", "cache-reset"])
+async def test_same_loop_close_before_owner_starts_wakes_both_callers(reset):
+    from deerflow.mcp.cache import reset_mcp_tools_cache
+
+    pool = get_session_pool()
+    conn = {"transport": "stdio", "command": "unused", "args": []}
+    with patch("langchain_mcp_adapters.sessions.create_session") as create:
+        # FIFO puts the close after both callers but before the owner the first
+        # caller schedules. No session coroutine gets a turn to signal readiness.
+        callers = [asyncio.create_task(pool.get_session("s", "scope", conn)) for _ in range(2)]
+        asyncio.get_running_loop().call_soon(reset_mcp_tools_cache if reset else pool.close_all_sync)
+        outcomes = await asyncio.wait_for(asyncio.gather(*callers, return_exceptions=True), timeout=5)
+
+    create.assert_not_called()
+    expected = StaleMCPBindingError if reset else asyncio.CancelledError
+    assert all(isinstance(outcome, expected) for outcome in outcomes)
 
 
 def test_reset_mcp_tools_cache_from_running_loop_is_bounded():

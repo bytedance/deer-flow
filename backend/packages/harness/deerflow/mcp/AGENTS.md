@@ -22,9 +22,8 @@ make test-blocking-io
   (`deployment` or `personal`). A session is never shared across loops, and two
   servers with the same name in different domains never share one. Sync wrappers
   use a fresh loop per call, so parallel sync calls have separate subprocesses.
-- **Drain before `loop.close()`.** A loop that closes while a session owner is
-  pending never runs the teardown. `asyncio.run()` drains for you; a manual loop
-  owner has to.
+- **Drain before `loop.close()`** so owners can finish teardown. `asyncio.run()` drains automatically.
+- **Wake each owner's waiters in its done callback.** A reset can cancel the owner before its first turn.
 - **Thread deletion closes every incarnation** of the user/thread pair
   (`close_thread_scope`). Use `close_scope` only when the caller holds one exact
   scope key.
