@@ -21,51 +21,64 @@ detect_framework() {
         return
     fi
 
-    local deps
-    deps="$(
-        awk '
-        {
-            n = length($0)
-            for (i = 1; i <= n; i++) {
-                c = substr($0, i, 1)
-                if (in_str) {
-                    if (esc) { tok = tok c; esc = 0 }
-                    else if (c == "\\") esc = 1
-                    else if (c == "\"") { in_str = 0; have_str = 1 }
-                    else tok = tok c
-                    continue
-                }
-                if (c == " " || c == "\t" || c == "\r") continue
-                if (c == "\"") { in_str = 1; tok = ""; have_str = 0 }
-                else if (c == ":") {
-                    if (have_str && arr == 0) {
-                        if (depth == 1) section = tok
-                        else if (depth == 2 && (section == "dependencies" || section == "devDependencies")) print tok
-                    }
-                    have_str = 0
-                } else {
-                    if (c == "{") depth++
-                    else if (c == "}") {
-                        if (depth == 2 && arr == 0) section = ""
-                        if (depth > 0) depth--
-                    } else if (c == "[") arr++
-                    else if (c == "]" && arr > 0) arr--
-                    have_str = 0
-                }
-            }
-        }
-        ' "$pkg_json"
-    )"
+    local raw="" build_script="" parsed py_bin="" nl=$'\n'
+    if command -v python3 >/dev/null 2>&1; then
+        py_bin="python3"
+    elif command -v python >/dev/null 2>&1; then
+        py_bin="python"
+    fi
+    if [ -n "$py_bin" ]; then
+        raw="$("$py_bin" -c '
+import json, sys
+try:
+    with open(sys.argv[1], encoding="utf-8-sig") as f:
+        d = json.load(f)
+except Exception:
+    sys.exit(0)
+if isinstance(d, dict):
+    s = d.get("scripts")
+    b = s.get("build") if isinstance(s, dict) else ""
+    print("B:" + (b.replace("\r", " ").replace("\n", " ").lower() if isinstance(b, str) else ""))
+    for k in ("dependencies", "devDependencies"):
+        sec = d.get(k)
+        if isinstance(sec, dict):
+            for p in sec:
+                if isinstance(p, str) and "\n" not in p and "\r" not in p:
+                    print("D:" + p)
+' "$pkg_json" 2>/dev/null || true)"
+    fi
+    if [ -z "$raw" ] && command -v node >/dev/null 2>&1; then
+        raw="$(node -e '
+const fs = require("fs");
+try {
+  const d = JSON.parse(fs.readFileSync(process.argv[1], "utf8").replace(/^\uFEFF/, ""));
+  if (d && typeof d === "object" && !Array.isArray(d)) {
+    const s = d.scripts;
+    const b = s && typeof s === "object" && !Array.isArray(s) && typeof s.build === "string" ? s.build.replace(/[\r\n]/g, " ").toLowerCase() : "";
+    console.log("B:" + b);
+    for (const k of ["dependencies", "devDependencies"]) {
+      if (d[k] && typeof d[k] === "object" && !Array.isArray(d[k])) {
+        for (const p of Object.keys(d[k])) if (!/[\r\n]/.test(p)) console.log("D:" + p);
+      }
+    }
+  }
+} catch (_) {}
+' -- "$pkg_json" 2>/dev/null || true)"
+    fi
+    if [[ "$raw" == B:* ]]; then
+        build_script="${raw%%"$nl"*}"
+        build_script="${build_script#B:}"
+    fi
+    parsed="${nl}${raw}${nl}"
 
-    # Helper to check if a package (or scoped prefix ending in "/") exists in
-    # dependencies or devDependencies.
+    # Helper to check if any listed package exists in dependencies or devDependencies.
     has_dep() {
-        local target="$1" dep
-        while IFS= read -r dep; do
-            if [[ "$target" == */ && "$dep" == "$target"?* ]] || [[ "$target" != */ && "$dep" == "$target" ]]; then
-                return 0
-            fi
-        done <<< "$deps"
+        local target
+        for target in "$@"; do
+            case "$parsed" in
+                *"${nl}D:${target}${nl}"*) return 0 ;;
+            esac
+        done
         return 1
     }
 
@@ -80,20 +93,31 @@ detect_framework() {
     # Gatsby
     if has_dep "gatsby"; then echo "gatsby"; return; fi
 
+    # Hydrogen (Shopify) - check before Remix / React Router, which Hydrogen builds on
+    if has_dep "@shopify/hydrogen"; then echo "hydrogen"; return; fi
+
     # Remix
-    if has_dep "@remix-run/"; then echo "remix"; return; fi
+    if has_dep "remix" "@remix-run/dev" "@remix-run/react" "@remix-run/node" "@remix-run/serve" \
+        "@remix-run/vercel" "@remix-run/cloudflare" "@remix-run/cloudflare-pages" \
+        "@remix-run/cloudflare-workers" "@remix-run/deno" "@remix-run/express" \
+        "@remix-run/netlify" "@remix-run/architect"; then
+        echo "remix"
+        return
+    fi
 
     # React Router (v7 framework mode)
-    if has_dep "@react-router/"; then echo "react-router"; return; fi
+    if has_dep "@react-router/dev" "@react-router/serve" "@react-router/node" \
+        "@react-router/cloudflare" "@react-router/architect" "@react-router/express" \
+        || [[ "$build_script" == *"react-router build"* ]]; then
+        echo "react-router"
+        return
+    fi
 
     # TanStack Start
     if has_dep "@tanstack/start"; then echo "tanstack-start"; return; fi
 
     # Astro
     if has_dep "astro"; then echo "astro"; return; fi
-
-    # Hydrogen (Shopify)
-    if has_dep "@shopify/hydrogen"; then echo "hydrogen"; return; fi
 
     # SvelteKit
     if has_dep "@sveltejs/kit"; then echo "sveltekit-1"; return; fi
@@ -120,7 +144,10 @@ detect_framework() {
     if has_dep "@docusaurus/core"; then echo "docusaurus-2"; return; fi
 
     # RedwoodJS
-    if has_dep "@redwoodjs/"; then echo "redwoodjs"; return; fi
+    if has_dep "@redwoodjs/core" "@redwoodjs/web" "@redwoodjs/api" "@redwoodjs/cli" "@redwoodjs/vite"; then
+        echo "redwoodjs"
+        return
+    fi
 
     # Hexo
     if has_dep "hexo"; then echo "hexo"; return; fi
@@ -139,13 +166,13 @@ detect_framework() {
     if has_dep "react-scripts"; then echo "create-react-app"; return; fi
 
     # Ember
-    if has_dep "ember-cli" || has_dep "ember-source"; then echo "ember"; return; fi
+    if has_dep "ember-cli" "ember-source"; then echo "ember"; return; fi
 
     # Dojo
     if has_dep "@dojo/framework"; then echo "dojo"; return; fi
 
     # Polymer
-    if has_dep "@polymer/"; then echo "polymer"; return; fi
+    if has_dep "@polymer/polymer" "@polymer/cli" "polymer-cli"; then echo "polymer"; return; fi
 
     # Preact
     if has_dep "preact"; then echo "preact"; return; fi
@@ -164,10 +191,24 @@ detect_framework() {
 
     # Sanity
     if has_dep "sanity"; then echo "sanity-v3"; return; fi
-    if has_dep "@sanity/"; then echo "sanity"; return; fi
+    if has_dep "@sanity/core" "@sanity/cli" || [[ "$build_script" == *"sanity build"* ]]; then
+        echo "sanity"
+        return
+    fi
 
     # Storybook
-    if has_dep "@storybook/"; then echo "storybook"; return; fi
+    if [[ -z "$build_script" || "$build_script" == *storybook* ]] && has_dep \
+        "storybook" "@storybook/cli" "@storybook/react" "@storybook/react-vite" \
+        "@storybook/react-webpack5" "@storybook/vue3" "@storybook/vue3-vite" \
+        "@storybook/angular" "@storybook/svelte" "@storybook/svelte-vite" \
+        "@storybook/sveltekit" "@storybook/nextjs" "@storybook/nextjs-vite" \
+        "@storybook/html" "@storybook/html-vite" "@storybook/web-components" \
+        "@storybook/web-components-vite" "@storybook/preact" "@storybook/preact-vite" \
+        "@storybook/ember" "@storybook/server-webpack5" "@storybook/builder-vite" \
+        "@storybook/builder-webpack5"; then
+        echo "storybook"
+        return
+    fi
 
     # NestJS
     if has_dep "@nestjs/core"; then echo "nestjs"; return; fi

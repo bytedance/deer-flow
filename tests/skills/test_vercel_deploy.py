@@ -202,11 +202,29 @@ def test_unreadable_project_file_stops_the_deploy(tmp_path: Path) -> None:
     [
         ('{"dependencies":{"@remix-run/react":"^2.15.0"},"devDependencies":{"vite":"^5.4.0"}}', "remix"),
         ('{"dependencies":{"@react-router/node":"^7.1.0"},"devDependencies":{"@react-router/dev":"^7.1.0","vite":"^6.0.0"}}', "react-router"),
+        (
+            '{"scripts":{"build":"shopify hydrogen build"},"dependencies":{"@shopify/hydrogen":"^2024.7.0","@remix-run/react":"^2.12.0"}}',
+            "hydrogen",
+        ),
+        (
+            '{"scripts":{"build":"shopify hydrogen build"},"dependencies":{"@shopify/hydrogen":"^2025.1.0","@react-router/node":"^7.1.0","@react-router/dev":"^7.1.0"}}',
+            "hydrogen",
+        ),
         ('{"devDependencies":{"@redwoodjs/core":"^8.4.0"}}', "redwoodjs"),
         ('{"dependencies":{"@polymer/polymer":"^3.5.0"}}', "polymer"),
-        ('{"dependencies":{"@sanity/vision":"^3.60.0"}}', "sanity"),
+        ('{"dependencies":{"@sanity/cli":"^2.35.0"}}', "sanity"),
         ('{"dependencies":{"sanity":"^3.60.0","@sanity/vision":"^3.60.0"}}', "sanity-v3"),
         ('{"devDependencies":{"@storybook/react-vite":"^8.4.0","vite":"^5.4.0"}}', "storybook"),
+        (
+            '{"scripts":{"build":"vite build","storybook":"storybook dev"},"devDependencies":{"@storybook/react-vite":"^8.4.0","vite":"^5.4.0"}}',
+            "vite",
+        ),
+        ('{"dependencies":{"react":"^19.0.0","@sanity/client":"^6.22.0"},"devDependencies":{"vite":"^6.0.0"}}', "vite"),
+        ('{"dependencies":{"react":"^19.0.0","@remix-run/router":"^1.21.0"},"devDependencies":{"vite":"^6.0.0"}}', "vite"),
+        ('{"dependencies":{"react":"^19.0.0","@react-router/dom":"^7.1.0"},"devDependencies":{"vite":"^6.0.0"}}', "vite"),
+        ('{"dependencies":{"react":"^19.0.0","@storybook/icons":"^1.2.0"},"devDependencies":{"vite":"^6.0.0"}}', "vite"),
+        ('{"dependenc\\u0069es":{"next":"^14.1.0"}}', "nextjs"),
+        ('{"devDependencies":{"@remix-run/\\u0072eact":"^2.15.0","vite":"^5.4.0"}}', "remix"),
         (
             '{\n  "name": "next",\n  "description": "say \\"next\\" {gatsby}",\n  "scripts": {"next": "vite build"},\n  "peerDependencies": {"gatsby": "^5.0.0"},\n  "devDependencies": {"vite": "^6.0.0"}\n}\n',
             "vite",
@@ -214,7 +232,7 @@ def test_unreadable_project_file_stops_the_deploy(tmp_path: Path) -> None:
         ('{"name":"astro","scripts":{"express":"node server.js"}}', "null"),
     ],
 )
-def test_framework_detection_reads_dependency_keys_and_scoped_prefixes(
+def test_framework_detection_reads_dependency_keys_and_framework_packages(
     tmp_path: Path, package_json: str, expected_framework: str
 ) -> None:
     project = tmp_path / "project"
