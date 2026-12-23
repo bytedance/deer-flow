@@ -22,6 +22,7 @@ echo called >> "$CURL_LOG"
 for arg in "$@"; do
     case "$arg" in
         file=@*) cp "${arg#file=@}" "$UPLOAD_COPY" ;;
+        framework=*) printf '%s' "${arg#framework=}" > "$FRAMEWORK_COPY" ;;
     esac
 done
 echo '{"previewUrl":"https://preview.invalid","claimUrl":"https://claim.invalid"}'
@@ -40,6 +41,7 @@ def _run(tmp_path: Path, target: Path, **extra_env: str) -> tuple[subprocess.Com
         **os.environ,
         "PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}",
         "UPLOAD_COPY": str(upload),
+        "FRAMEWORK_COPY": str(tmp_path / "framework.txt"),
         "CURL_LOG": str(log),
         # macOS bsdtar otherwise adds AppleDouble "._*" entries for extended
         # attributes, with or without this change.
@@ -193,3 +195,32 @@ def test_unreadable_project_file_stops_the_deploy(tmp_path: Path) -> None:
 
     assert result.returncode != 0
     assert not log.exists()
+
+
+@pytest.mark.parametrize(
+    ("package_json", "expected_framework"),
+    [
+        ('{"dependencies":{"@remix-run/react":"^2.15.0"},"devDependencies":{"vite":"^5.4.0"}}', "remix"),
+        ('{"dependencies":{"@react-router/node":"^7.1.0"},"devDependencies":{"@react-router/dev":"^7.1.0","vite":"^6.0.0"}}', "react-router"),
+        ('{"devDependencies":{"@redwoodjs/core":"^8.4.0"}}', "redwoodjs"),
+        ('{"dependencies":{"@polymer/polymer":"^3.5.0"}}', "polymer"),
+        ('{"dependencies":{"@sanity/vision":"^3.60.0"}}', "sanity"),
+        ('{"dependencies":{"sanity":"^3.60.0","@sanity/vision":"^3.60.0"}}', "sanity-v3"),
+        ('{"devDependencies":{"@storybook/react-vite":"^8.4.0","vite":"^5.4.0"}}', "storybook"),
+        (
+            '{\n  "name": "next",\n  "description": "say \\"next\\" {gatsby}",\n  "scripts": {"next": "vite build"},\n  "peerDependencies": {"gatsby": "^5.0.0"},\n  "devDependencies": {"vite": "^6.0.0"}\n}\n',
+            "vite",
+        ),
+        ('{"name":"astro","scripts":{"express":"node server.js"}}', "null"),
+    ],
+)
+def test_framework_detection_reads_dependency_keys_and_scoped_prefixes(
+    tmp_path: Path, package_json: str, expected_framework: str
+) -> None:
+    project = tmp_path / "project"
+    _write(project, {"package.json": package_json, "index.js": "export default {};\n"})
+
+    result, _upload, _log = _run(tmp_path, project)
+
+    assert result.returncode == 0, result.stderr
+    assert (tmp_path / "framework.txt").read_text(encoding="utf-8") == expected_framework

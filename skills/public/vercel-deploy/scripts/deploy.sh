@@ -21,11 +21,52 @@ detect_framework() {
         return
     fi
 
-    local content=$(cat "$pkg_json")
+    local deps
+    deps="$(
+        awk '
+        {
+            n = length($0)
+            for (i = 1; i <= n; i++) {
+                c = substr($0, i, 1)
+                if (in_str) {
+                    if (esc) { tok = tok c; esc = 0 }
+                    else if (c == "\\") esc = 1
+                    else if (c == "\"") { in_str = 0; have_str = 1 }
+                    else tok = tok c
+                    continue
+                }
+                if (c == " " || c == "\t" || c == "\r") continue
+                if (c == "\"") { in_str = 1; tok = ""; have_str = 0 }
+                else if (c == ":") {
+                    if (have_str && arr == 0) {
+                        if (depth == 1) section = tok
+                        else if (depth == 2 && (section == "dependencies" || section == "devDependencies")) print tok
+                    }
+                    have_str = 0
+                } else {
+                    if (c == "{") depth++
+                    else if (c == "}") {
+                        if (depth == 2 && arr == 0) section = ""
+                        if (depth > 0) depth--
+                    } else if (c == "[") arr++
+                    else if (c == "]" && arr > 0) arr--
+                    have_str = 0
+                }
+            }
+        }
+        ' "$pkg_json"
+    )"
 
-    # Helper to check if a package exists in dependencies or devDependencies
+    # Helper to check if a package (or scoped prefix ending in "/") exists in
+    # dependencies or devDependencies.
     has_dep() {
-        echo "$content" | grep -q "\"$1\""
+        local target="$1" dep
+        while IFS= read -r dep; do
+            if [[ "$target" == */ && "$dep" == "$target"?* ]] || [[ "$target" != */ && "$dep" == "$target" ]]; then
+                return 0
+            fi
+        done <<< "$deps"
+        return 1
     }
 
     # Order matters - check more specific frameworks first
