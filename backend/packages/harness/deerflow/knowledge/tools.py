@@ -1,5 +1,6 @@
 """Stable Agent entry point for registered read-only knowledge providers."""
 
+import asyncio
 import logging
 from collections.abc import Mapping
 
@@ -50,7 +51,7 @@ async def execute_knowledge_search(query: str, runtime: Runtime, *, tool_name: s
             return "Error: Knowledge search is disabled for this turn.", None
         app_config = context.get("app_config")
         if not isinstance(app_config, AppConfig):
-            app_config = get_app_config()
+            app_config = await asyncio.to_thread(get_app_config)
         extensions = resolve_run_extensions(context)
         if scope is not None:
             validate_scope_capabilities(scope, get_knowledge_capabilities(app_config, extensions=extensions))
