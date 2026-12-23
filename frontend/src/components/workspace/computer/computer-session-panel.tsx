@@ -27,6 +27,7 @@ import {
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import {
+  COMPUTER_SCROLL_PIXELS_PER_LINE,
   decideComputerKeyInput,
   normalizeContainedPoint,
   wheelDeltaToPixels,
@@ -51,6 +52,15 @@ import { useComputerFrameUrl } from "./use-computer-stream";
 export const COMPUTER_CLICK_SETTLE_MS = 250;
 /** Minimum spacing of scroll steps sent to the desktop. */
 export const COMPUTER_SCROLL_THROTTLE_MS = 120;
+
+// Slow wheel ticks can be smaller than one desktop line. Only carry that
+// fraction into a later gesture if it continues in the same direction.
+function wheelRemainderAfterPause(pending: number, delta: number) {
+  return Math.abs(pending) < COMPUTER_SCROLL_PIXELS_PER_LINE &&
+    Math.sign(pending) === Math.sign(delta)
+    ? pending
+    : 0;
+}
 
 /** `m:ss`, or `h:mm:ss` from one hour. */
 export function formatComputerLease(milliseconds: number) {
@@ -414,6 +424,7 @@ function ComputerLiveStage({
     }
     let timer: number | null = null;
     let lastSentAt = Number.NEGATIVE_INFINITY;
+    let lastWheelAt = Number.NEGATIVE_INFINITY;
     let pendingX = 0;
     let pendingY = 0;
     let pendingPoint: { nx: number; ny: number } | null = null;
@@ -438,15 +449,21 @@ function ComputerLiveStage({
       event.preventDefault();
       event.stopPropagation();
       flushPendingClick();
-      pendingX += wheelDeltaToPixels(event.deltaX, event.deltaMode);
-      pendingY += wheelDeltaToPixels(event.deltaY, event.deltaMode);
+      const now = performance.now();
+      const dx = wheelDeltaToPixels(event.deltaX, event.deltaMode);
+      const dy = wheelDeltaToPixels(event.deltaY, event.deltaMode);
+      // Measure inactivity between inputs, even when no line was sent.
+      if (now - lastWheelAt >= COMPUTER_SCROLL_THROTTLE_MS) {
+        pendingX = wheelRemainderAfterPause(pendingX, dx);
+        pendingY = wheelRemainderAfterPause(pendingY, dy);
+      }
+      lastWheelAt = now;
+      pendingX += dx;
+      pendingY += dy;
       pendingPoint = pointOf(event.clientX, event.clientY) ?? pendingPoint;
       timer ??= window.setTimeout(
         flush,
-        Math.max(
-          0,
-          lastSentAt + COMPUTER_SCROLL_THROTTLE_MS - performance.now(),
-        ),
+        Math.max(0, lastSentAt + COMPUTER_SCROLL_THROTTLE_MS - now),
       );
     };
     element.addEventListener("wheel", onWheel, { passive: false });

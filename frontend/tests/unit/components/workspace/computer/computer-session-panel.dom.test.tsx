@@ -335,6 +335,94 @@ describe("ComputerSessionPanel", () => {
     expect(sent[2]).toMatchObject({ direction: "down", amount: 3 });
   });
 
+  function advance(ms: number) {
+    act(() => {
+      void rs.advanceTimersByTime(ms);
+    });
+  }
+
+  it.each([
+    ["deltaY", "down", -120, "up"],
+    ["deltaX", "right", -120, "left"],
+    ["deltaY", "down", 120, "down"],
+  ] as const)(
+    "discards capped %s backlog after a pause (%s then %i px)",
+    (axis, forward, nextDelta, direction) => {
+      rs.useFakeTimers();
+      const { stage, sent } = renderWithFrame({ stream: controlling });
+      const wheel = (delta: number) =>
+        fireEvent.wheel(stage, { [axis]: delta });
+
+      wheel(120);
+      advance(0);
+      // The next 30 lines hit the 20-line cap, leaving 10 lines pending.
+      wheel(1200);
+      advance(1500);
+      wheel(nextDelta);
+      advance(0);
+      expect(sent).toMatchObject([
+        { direction: forward, amount: 3 },
+        { direction: forward, amount: 20 },
+        { direction, amount: 3 },
+      ]);
+    },
+  );
+
+  it("accumulates small trackpad deltas across multiple throttle windows", () => {
+    rs.useFakeTimers();
+    const { stage, sent } = renderWithFrame({ stream: controlling });
+
+    // The first step leaves 8px. Four more 8px events complete another line.
+    fireEvent.wheel(stage, { deltaY: 48 });
+    for (let i = 0; i < 4; i++) {
+      advance(COMPUTER_SCROLL_THROTTLE_MS / 2);
+      fireEvent.wheel(stage, { deltaY: 8 });
+    }
+    advance(COMPUTER_SCROLL_THROTTLE_MS);
+    expect(sent).toMatchObject([
+      { direction: "down", amount: 1 },
+      { direction: "down", amount: 1 },
+    ]);
+  });
+
+  it.each([
+    ["down", { deltaMode: 1, deltaY: 1 }, 5],
+    ["left", { deltaX: -20 }, 4],
+  ] as const)(
+    "accumulates slow wheel ticks scrolling %s across pauses",
+    (direction, tick, count) => {
+      rs.useFakeTimers();
+      const { stage, sent } = renderWithFrame({ stream: controlling });
+
+      // Five 16px line-mode ticks or four 20px movements make two lines.
+      for (let i = 0; i < count; i++) {
+        fireEvent.wheel(stage, tick);
+        advance(200);
+      }
+      expect(sent).toMatchObject([
+        { direction, amount: 1 },
+        { direction, amount: 1 },
+      ]);
+    },
+  );
+
+  it("drops sub-line motion on reversal or a change of axis after a pause", () => {
+    rs.useFakeTimers();
+    const { stage, sent } = renderWithFrame({ stream: controlling });
+
+    fireEvent.wheel(stage, { deltaY: 30 });
+    advance(200);
+    fireEvent.wheel(stage, { deltaY: -40 });
+    advance(200);
+    fireEvent.wheel(stage, { deltaX: 20 });
+    advance(200);
+    fireEvent.wheel(stage, { deltaY: 20 });
+    advance(200);
+    fireEvent.wheel(stage, { deltaX: 20 });
+    advance(200);
+    expect(sent).toMatchObject([{ direction: "up", amount: 1 }]);
+  });
+
   it("types a local paste and refuses one that is too long", () => {
     const { stage, sent } = renderWithFrame({ stream: controlling });
     fireEvent.paste(stage, {
