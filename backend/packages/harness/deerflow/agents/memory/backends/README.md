@@ -30,6 +30,8 @@ This guide tells you **which files to touch** when you change, swap, or add a me
 
 Third-party memory backends should ship as standalone Python extension packages rather than adding new folders under `backends/`. During `install(registry, config)`, look up `MemoryBackendRegistry` from `deerflow-extension-api>=0.2.17,<0.3` and call `memory_backend("<name>", YourMemoryManager, factory=...)`; operators then select it with `memory.manager_class: <name>` in `config.yaml` without core code changes.
 
+The host owns the active singleton (flushing and closing it on Gateway shutdown, or calling `close()` on the next `get_memory_manager()` once a replacement active extension snapshot builds cleanly). Callers that pass an explicit non-default snapshot to `get_memory_manager(extensions=snapshot)` can dispose of it deterministically with `close_memory_manager(extensions=snapshot)`, and releasing the snapshot also allows its cached manager to be collected and best-effort closed. `MemoryManager` is currently imported from `deerflow.agents.memory`; extracting a standalone provider contract and conformance package is left to follow-up work.
+
 ## Add a New Backend
 
 Copy `noop/` to `backends/<yourname>/` and edit three files in this folder plus two outside it.

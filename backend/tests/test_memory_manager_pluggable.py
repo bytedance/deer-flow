@@ -517,3 +517,226 @@ def test_build_middlewares_uses_extension_memory_backend_passive_writes_in_tool_
 
     mws_active = build_middlewares({"configurable": {}}, model_name="test-model", app_config=cfg, extensions=snap_active_only)
     assert not any(isinstance(m, MemoryMiddleware) for m in mws_active)
+
+
+class _AlwaysSkipPrescreenProvider:
+    """Deterministic pre-screen that skips every batch and records invocations."""
+
+    name = "always_skip_test"
+    calls: ClassVar[int] = 0
+
+    def __init__(self, *, mode: str = "enforce", **_kwargs: Any) -> None:
+        self.mode = mode
+
+    def decide(self, request: Any) -> Any:
+        from deerflow.agents.memory.prescreen.contract import MemoryPrescreenDecision
+
+        type(self).calls += 1
+        return MemoryPrescreenDecision(verdict="skip", probability=0.01, model="test-1")
+
+    def release_policy_parameters(self) -> dict[str, object]:
+        return {"provider": self.name, "mode": self.mode}
+
+
+def test_isolated_snapshot_release_and_explicit_close_dispose_backend_and_break_callback_cycle() -> None:
+    import gc
+    import weakref
+
+    from deerflow_extension_api import MemoryBackendRegistry, require_capability
+
+    from deerflow.agents.memory import close_memory_manager
+    from deerflow.extensions import EMPTY_EXTENSIONS, ExtensionRegistry, reset_loaded_extensions, set_loaded_extensions
+
+    closed_tags: list[str] = []
+
+    class _DisposableCallbackMemory(_ExtensionMemoryManager):
+        _tag: str = PrivateAttr(default="")
+
+        @classmethod
+        def from_config(cls, backend_config, *, mode="middleware", **host_hooks):
+            inst = cls(backend_config=backend_config, mode=mode, callbacks=host_hooks.get("callbacks"))
+            inst._tag = str(backend_config.get("tag", ""))
+            return inst
+
+        def close(self) -> None:
+            closed_tags.append(self._tag)
+
+    def _build_snapshot(source: str, tag: str):
+        def _factory(backend_config, *, mode="middleware", **host_hooks):
+            cfg = dict(backend_config)
+            cfg["tag"] = tag
+            return _DisposableCallbackMemory.from_config(cfg, mode=mode, **host_hooks)
+
+        reg = ExtensionRegistry()
+        with reg.attributed_to(source):
+            require_capability(reg, MemoryBackendRegistry).memory_backend("disposable_mem", _DisposableCallbackMemory, factory=_factory)
+        return reg.build()
+
+    try:
+        set_memory_config(MemoryConfig(manager_class="disposable_mem"))
+
+        # 1. Releasing an isolated snapshot breaks the callback -> snapshot cycle,
+        # allows both snapshot and cached manager to be collected, and invokes close().
+        snap_gc = _build_snapshot("ext-gc:install", "gc")
+        mgr_gc = get_memory_manager(extensions=snap_gc)
+        callbacks_gc = mgr_gc.callbacks
+        assert callbacks_gc is not None
+        assert callbacks_gc._extensions is snap_gc
+        snap_ref = weakref.ref(snap_gc)
+        mgr_ref = weakref.ref(mgr_gc)
+        del mgr_gc, snap_gc
+        gc.collect()
+        assert snap_ref() is None
+        assert mgr_ref() is None
+        assert callbacks_gc._extensions is EMPTY_EXTENSIONS
+        assert closed_tags == ["gc"]
+
+        # 2. Explicit disposal closes the isolated manager once and detaches the finalizer.
+        snap_explicit = _build_snapshot("ext-explicit:install", "explicit")
+        mgr_explicit = get_memory_manager(extensions=snap_explicit)
+        assert close_memory_manager(extensions=snap_explicit) is True
+        assert close_memory_manager(extensions=snap_explicit) is False
+        assert closed_tags == ["gc", "explicit"]
+        del mgr_explicit, snap_explicit
+        gc.collect()
+        assert closed_tags == ["gc", "explicit"]
+
+        # 3. Replacing the active process snapshot closes the superseded manager.
+        snap_active_1 = _build_snapshot("ext-active-1:install", "active-1")
+        snap_active_2 = _build_snapshot("ext-active-2:install", "active-2")
+        set_loaded_extensions(snap_active_1)
+        mgr_active_1 = get_memory_manager()
+        set_loaded_extensions(snap_active_2)
+        mgr_active_2 = get_memory_manager()
+        assert mgr_active_2 is not mgr_active_1
+        assert closed_tags == ["gc", "explicit", "active-1"]
+
+        # 4. Active singleton keeps a strong observer snapshot across reset_loaded_extensions() + GC.
+        reset_memory_manager()
+        set_memory_config(MemoryConfig(manager_class="disposable_mem"))
+        snap_obs = _build_snapshot("ext-obs:install", "obs")
+        set_loaded_extensions(snap_obs)
+        mgr_active_strong = get_memory_manager()
+        assert mgr_active_strong.callbacks is not None
+        assert mgr_active_strong.callbacks._extensions is snap_obs
+        obs_ref = weakref.ref(snap_obs)
+        del snap_obs
+        reset_loaded_extensions()
+        gc.collect()
+        assert obs_ref() is not None
+        assert mgr_active_strong.callbacks._extensions is obs_ref()
+    finally:
+        reset_memory_manager()
+        reset_loaded_extensions()
+
+
+def test_judge_hot_reload_refreshes_across_multiple_snapshots_and_updates_both_instances_behavior(tmp_path: Path) -> None:
+    import json
+
+    from deerflow_extension_api import MemoryBackendRegistry, require_capability
+    from langchain_core.messages import AIMessage, HumanMessage
+
+    from deerflow.extensions import ExtensionRegistry, reset_loaded_extensions, set_loaded_extensions
+
+    class _FakeExtractionLLM:
+        def __init__(self, fact_text: str) -> None:
+            self.calls = 0
+            self._payload = json.dumps(
+                {
+                    "user": {},
+                    "history": {},
+                    "newFacts": [
+                        {
+                            "content": fact_text,
+                            "category": "context",
+                            "confidence": 0.9,
+                            "scope": "user",
+                            "durability": "durable",
+                            "authority": "descriptive",
+                        }
+                    ],
+                    "factsToReinforce": [],
+                    "factsToRemove": [],
+                }
+            )
+
+        def invoke(self, _prompt, config=None):
+            self.calls += 1
+            return type("Resp", (), {"content": self._payload})()
+
+    class _ExtDeerMem(DeerMem):
+        pass
+
+    def _build_deermem_snapshot(source: str, storage_dir: Path, llm: _FakeExtractionLLM):
+        def _factory(backend_config, *, mode="middleware", **host_hooks):
+            cfg = dict(backend_config)
+            cfg["storage_path"] = str(storage_dir)
+            cfg["host_llm"] = llm
+            cfg["debounce_seconds"] = 60.0
+            cfg["token_counting"] = "char"
+            cfg["retrieval_relevance_enabled"] = False
+            cfg["staleness_review_enabled"] = False
+            cfg["consolidation_enabled"] = False
+            return _ExtDeerMem.from_config(cfg, mode=mode, **host_hooks)
+
+        reg = ExtensionRegistry()
+        with reg.attributed_to(source):
+            require_capability(reg, MemoryBackendRegistry).memory_backend("ext_deermem", _ExtDeerMem, factory=_factory)
+        return reg.build()
+
+    prescreen_use = f"{__name__}:_AlwaysSkipPrescreenProvider"
+    llm_a = _FakeExtractionLLM("Store A durable release note")
+    llm_b = _FakeExtractionLLM("Store B durable release note")
+    snap_a = _build_deermem_snapshot("ext-a:install", tmp_path / "store_a", llm_a)
+    snap_b = _build_deermem_snapshot("ext-b:install", tmp_path / "store_b", llm_b)
+    _AlwaysSkipPrescreenProvider.calls = 0
+
+    signal_free_messages = [
+        HumanMessage(content="We reviewed the release candidate on Tuesday afternoon and saved notes in /tmp/notes.md"),
+        AIMessage(content="Got it, noted for the release review."),
+    ]
+
+    try:
+        # Phase 1: prescreen enforce skips extraction for BOTH cached managers.
+        set_memory_config(MemoryConfig(manager_class="ext_deermem", prescreen={"mode": "enforce", "use": prescreen_use}))
+        set_loaded_extensions(snap_a)
+        mgr_a = get_memory_manager()
+        mgr_b = get_memory_manager(extensions=snap_b)
+        assert type(mgr_a) is _ExtDeerMem
+        assert type(mgr_b) is _ExtDeerMem
+        assert mgr_a is not mgr_b
+
+        # Normal (non-shutdown) queue flush invokes the injected judge on both managers.
+        mgr_a.add("thread-a-1", signal_free_messages, user_id="user-1")
+        mgr_a._queue.flush()
+        mgr_b.add("thread-b-1", signal_free_messages, user_id="user-1")
+        mgr_b._queue.flush()
+
+        assert _AlwaysSkipPrescreenProvider.calls == 2
+        assert llm_a.calls == 0
+        assert llm_b.calls == 0
+        assert mgr_a.get_memory(user_id="user-1")["facts"] == []
+        assert mgr_b.get_memory(user_id="user-1")["facts"] == []
+
+        # Phase 2: reload to off; refreshing mgr_a first must NOT hide reload from mgr_b.
+        set_memory_config(MemoryConfig(manager_class="ext_deermem"))
+        reloaded_a = get_memory_manager()
+        reloaded_b = get_memory_manager(extensions=snap_b)
+        assert reloaded_a is mgr_a
+        assert reloaded_b is mgr_b
+        assert mgr_a._config.judge is None
+        assert mgr_b._config.judge is None
+
+        mgr_a.add("thread-a-2", signal_free_messages, user_id="user-1")
+        mgr_a._queue.flush()
+        mgr_b.add("thread-b-2", signal_free_messages, user_id="user-1")
+        mgr_b._queue.flush()
+
+        assert _AlwaysSkipPrescreenProvider.calls == 2
+        assert llm_a.calls == 1
+        assert llm_b.calls == 1
+        assert [f["content"] for f in mgr_a.get_memory(user_id="user-1")["facts"]] == ["Store A durable release note"]
+        assert [f["content"] for f in mgr_b.get_memory(user_id="user-1")["facts"]] == ["Store B durable release note"]
+    finally:
+        reset_memory_manager()
+        reset_loaded_extensions()
