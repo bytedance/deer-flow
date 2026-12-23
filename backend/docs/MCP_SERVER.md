@@ -299,8 +299,8 @@ restart DeerFlow:
 }
 ```
 
-- **Runtime prerequisites:** Node.js `20.19+` or `22.12+` and `bun` on `PATH` (required by the Claude-Mem worker).
-- **Zero-key local boundary:** Local SQLite/FTS5 MCP reads and writes (`search`, `timeline`, `get_observations`, `save_memory`, `work_state_read`, `work_state_write` against `~/.claude-mem`) require no API keys or accounts.
+- **Runtime prerequisites:** Node.js (`^20.19.0 || >=22.12.0`) and `bun >=1.2.16` on `PATH` (required by `claude-mem@17.18.1` and its worker).
+- **Zero-key local boundary & shared `HOME` assumption:** Local SQLite/FTS5 MCP reads and writes (`search`, `timeline`, `get_observations`, `save_memory`, `work_state_read`, `work_state_write` against `~/.claude-mem`) require no API keys or accounts. Because this root-level example runs under the Gateway OS account and inherits its `HOME`, separate DeerFlow sessions share the same `~/.claude-mem` store—assume a single user or an intentionally shared store rather than per-user database isolation.
 - **Built-in memory unchanged:** Enabling `claude-mem` adds explicit MCP tools without changing DeerFlow's `config.yaml -> memory` backend.
 
 ## Routing Hints

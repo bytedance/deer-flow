@@ -47,7 +47,7 @@
         "claude-mem@17.18.1",
         "mcp"
       ],
-      "description": "Optional Claude-Mem local stdio MCP server for cross-session persistent memory (requires Node.js 20.19+/22.12+ and bun; zero API key for local SQLite/FTS5 reads)"
+      "description": "Optional Claude-Mem local stdio MCP server for cross-session persistent memory (requires Node.js ^20.19.0 || >=22.12.0 and bun >=1.2.16; zero API key for local SQLite/FTS5 reads)"
     },
     "postgres": {
       "enabled": false,
