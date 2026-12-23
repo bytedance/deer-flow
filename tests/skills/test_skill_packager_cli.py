@@ -1,5 +1,6 @@
 """Exercise the public skill creation and packaging commands."""
 
+import io
 import os
 import re
 import runpy
@@ -14,19 +15,19 @@ import yaml
 SKILL_CREATOR = Path(__file__).resolve().parents[2] / "skills/public/skill-creator"
 
 
-def run_cli(script, *args, cwd, entrypoint="script"):
+def run_cli(script, *args, cwd, entrypoint="script", encoding="utf-8"):
     command = [str(SKILL_CREATOR / "scripts" / f"{script}.py")]
     if entrypoint == "module":
         command = ["-m", f"scripts.{script}"]
         cwd = SKILL_CREATOR
-    env = {**os.environ, "PYTHONIOENCODING": "utf-8"}
+    env = {**os.environ, "PYTHONIOENCODING": encoding}
     env.pop("PYTHONPATH", None)
     return subprocess.run(
         [sys.executable, "-B", *command, *args],
         cwd=cwd,
         env=env,
         capture_output=True,
-        encoding="utf-8",
+        encoding=encoding,
         timeout=15,
     )
 
@@ -41,16 +42,31 @@ def test_missing_arguments_report_error_and_show_usage(tmp_path, script):
 
 @pytest.mark.parametrize("entrypoint", ["script", "module"])
 @pytest.mark.parametrize("valid", [True, False], ids=["valid", "invalid"])
-def test_packager_cli(tmp_path, entrypoint, valid):
+@pytest.mark.parametrize(
+    ("encoding", "display_name"),
+    [
+        ("utf-8", "café-茶.txt"),
+        ("cp1252", r"café-\u8336.txt"),
+        ("ascii", r"caf\xe9-\u8336.txt"),
+    ],
+)
+def test_packager_cli(tmp_path, entrypoint, valid, encoding, display_name):
     skill = tmp_path / "example-skill"
     skill.mkdir()
     content = "---\nname: example-skill\ndescription: Example skill.\n---\n"
     if not valid:
         content = "# Missing frontmatter\n"
     (skill / "SKILL.md").write_text(content, encoding="utf-8", newline="\n")
+    asset = skill / "café-茶.txt"
+    asset.write_bytes(b"example")
     output = tmp_path / "dist"
     result = run_cli(
-        "package_skill", skill, output, cwd=tmp_path, entrypoint=entrypoint
+        "package_skill",
+        skill,
+        output,
+        cwd=tmp_path,
+        entrypoint=entrypoint,
+        encoding=encoding,
     )
 
     assert result.returncode == (0 if valid else 1), result.stdout + result.stderr
@@ -59,14 +75,42 @@ def test_packager_cli(tmp_path, entrypoint, valid):
     if valid:
         assert result.stderr == ""
         assert "Successfully packaged skill" in result.stdout
+        assert display_name in result.stdout
         with zipfile.ZipFile(archive) as package:
             assert package.read("example-skill/SKILL.md").decode("utf-8") == content
+            assert package.read(f"example-skill/{asset.name}") == b"example"
     else:
+        assert "Successfully packaged skill" not in result.stdout
         assert "Validation failed: No YAML frontmatter found" in result.stderr
         assert "Please fix the validation errors" in result.stderr
         assert "Validation failed" not in result.stdout
         assert "Please fix the validation errors" not in result.stdout
         assert not archive.exists()
+
+
+@pytest.mark.parametrize(
+    "error", [io.UnsupportedOperation, NotImplementedError, TypeError]
+)
+def test_packager_accepts_stdout_with_fixed_settings(tmp_path, monkeypatch, error):
+    class FixedOutput(io.StringIO):
+        def reconfigure(self, **kwargs):
+            raise error("cannot change output settings")
+
+    skill = tmp_path / "example-skill"
+    skill.mkdir()
+    (skill / "SKILL.md").write_text(
+        "---\nname: example-skill\ndescription: Example skill.\n---\n", encoding="utf-8"
+    )
+    script = SKILL_CREATOR / "scripts" / "package_skill.py"
+    monkeypatch.syspath_prepend(str(script.parent))
+    monkeypatch.setattr(sys, "argv", [str(script), str(skill), str(tmp_path)])
+    output = FixedOutput()
+    monkeypatch.setattr(sys, "stdout", output)
+    with pytest.raises(SystemExit) as exc:
+        runpy.run_path(str(script), run_name="__main__")
+    assert exc.value.code == 0
+    assert "Successfully packaged skill" in output.getvalue()
+    assert zipfile.is_zipfile(tmp_path / "example-skill.skill")
 
 
 @pytest.mark.parametrize(("source", "diagnostic"), [
