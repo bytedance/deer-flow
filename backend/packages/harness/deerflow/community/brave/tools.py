@@ -90,6 +90,13 @@ def _is_url_present(value: object) -> bool:
     return isinstance(value, str) and bool(value.strip())
 
 
+def _http_status_artifact(status_code: int | None) -> dict | None:
+    """Report only the provider HTTP status code, never the response body."""
+    if status_code is None:
+        return None
+    return {"deerflow_http_response": {"status_code": status_code}}
+
+
 def _brave_get(
     endpoint: str,
     api_key: str,
@@ -97,7 +104,15 @@ def _brave_get(
     params: dict[str, object],
     *,
     service_name: str,
-) -> tuple[dict | None, str | None]:
+) -> tuple[dict | None, str | None, int | None]:
+    """Send one GET request to a Brave Search endpoint.
+
+    Returns a ``(data, error_json, status_code)`` tuple: on success ``data`` is
+    the parsed JSON object and the other two are ``None``; on failure ``data``
+    is ``None``, ``error_json`` is the text the caller hands back to the model,
+    and ``status_code`` is the provider HTTP status for non-2xx responses
+    (``None`` for transport and format failures).
+    """
     headers = {
         "X-Subscription-Token": api_key,
         "Accept": "application/json",
@@ -109,27 +124,36 @@ def _brave_get(
         data = response.json()
         if not isinstance(data, dict):
             logger.error("%s returned an unexpected payload type: %s", service_name, type(data).__name__)
-            return None, _unexpected_format_error(query, service_name=service_name)
-        return data, None
+            return None, _unexpected_format_error(query, service_name=service_name), None
+        return data, None, None
     except httpx.HTTPStatusError as e:
-        logger.error("%s API returned HTTP %s: %s", service_name, e.response.status_code, e.response.text)
-        return None, json.dumps(
-            {"error": f"{service_name} API error: HTTP {e.response.status_code}", "query": query},
-            ensure_ascii=False,
+        status_code = e.response.status_code
+        logger.error("%s API returned HTTP %s: %s", service_name, status_code, e.response.text)
+        return (
+            None,
+            json.dumps(
+                {"error": f"{service_name} API error: HTTP {status_code}", "query": query},
+                ensure_ascii=False,
+            ),
+            status_code,
         )
     except Exception as e:
         logger.error("%s request failed: %s: %s", service_name, type(e).__name__, e)
-        return None, json.dumps({"error": str(e), "query": query}, ensure_ascii=False)
+        return None, json.dumps({"error": str(e), "query": query}, ensure_ascii=False), None
 
 
-@tool("web_search", parse_docstring=True)
-def web_search_tool(query: str, max_results: int = 5, time_range: SearchTimeRange | None = None) -> str:
+@tool("web_search", parse_docstring=True, response_format="content_and_artifact")
+def web_search_tool(query: str, max_results: int = 5, time_range: SearchTimeRange | None = None) -> tuple[str, dict | None]:
     """Search the web for information using Brave Search.
 
     Args:
         query: Search keywords describing what you want to find. Be specific for better results.
         max_results: Maximum number of search results to return. Default is 5.
         time_range: Optional relative publication/update window. Use only when the request requires recent results.
+
+    Returns:
+        JSON containing query, total_results and results, or an error.
+        The artifact contains the provider HTTP status code for non-2xx responses and is otherwise None.
     """
     config = get_app_config().get_tool_config("web_search")
     if config is not None and "max_results" in (config.model_extra or {}):
@@ -140,30 +164,30 @@ def web_search_tool(query: str, max_results: int = 5, time_range: SearchTimeRang
 
     api_key = _get_api_key("web_search")
     if not api_key:
-        return _missing_key_error(query, "web_search")
+        return _missing_key_error(query, "web_search"), None
 
     params = {"q": query, "count": count, "text_decorations": False}
     if time_range is not None:
         params["freshness"] = BRAVE_FRESHNESS_BY_TIME_RANGE[time_range]
 
-    data, error_json = _brave_get(_BRAVE_WEB_ENDPOINT, api_key, query, params, service_name="Brave Search")
+    data, error_json, status_code = _brave_get(_BRAVE_WEB_ENDPOINT, api_key, query, params, service_name="Brave Search")
     if error_json is not None:
-        return error_json
+        return error_json, _http_status_artifact(status_code)
 
     web = data.get("web")
     if web is None:
         web = {}
     if not isinstance(web, dict):
         logger.error("Brave Search returned unexpected 'web' payload type: %s", type(web).__name__)
-        return _unexpected_format_error(query)
+        return _unexpected_format_error(query), None
     web_results = web.get("results")
     if web_results is None:
         web_results = []
     if not isinstance(web_results, list):
         logger.error("Brave Search returned unexpected 'web.results' payload type: %s", type(web_results).__name__)
-        return _unexpected_format_error(query)
+        return _unexpected_format_error(query), None
     if not web_results:
-        return json.dumps({"error": "No results found", "query": query}, ensure_ascii=False)
+        return json.dumps({"error": "No results found", "query": query}, ensure_ascii=False), None
 
     normalized_results = [
         {
@@ -176,18 +200,18 @@ def web_search_tool(query: str, max_results: int = 5, time_range: SearchTimeRang
     ]
     if not normalized_results:
         logger.error("Brave Search returned 'web.results' with no usable result objects")
-        return _unexpected_format_error(query)
+        return _unexpected_format_error(query), None
 
     output = {
         "query": query,
         "total_results": len(normalized_results),
         "results": normalized_results,
     }
-    return json.dumps(output, indent=2, ensure_ascii=False)
+    return json.dumps(output, indent=2, ensure_ascii=False), None
 
 
-@tool("image_search", parse_docstring=True)
-def image_search_tool(query: str, max_results: int = 5) -> str:
+@tool("image_search", parse_docstring=True, response_format="content_and_artifact")
+def image_search_tool(query: str, max_results: int = 5) -> tuple[str, dict | None]:
     """Search for images online using Brave Image Search. Use this tool BEFORE image generation to find reference images for characters, portraits, objects, scenes, or any content requiring visual accuracy.
 
     The returned image URLs can be used as reference images in image generation to significantly improve quality.
@@ -195,6 +219,10 @@ def image_search_tool(query: str, max_results: int = 5) -> str:
     Args:
         query: Search keywords describing the images you want to find. Be specific for better results.
         max_results: Maximum number of images to return. Default is 5, capped at 200.
+
+    Returns:
+        JSON containing query, total_results, results and a usage hint, or an error.
+        The artifact contains the provider HTTP status code for non-2xx responses and is otherwise None.
     """
     config = get_app_config().get_tool_config("image_search")
     extra = (config.model_extra or {}) if config is not None else {}
@@ -205,14 +233,14 @@ def image_search_tool(query: str, max_results: int = 5) -> str:
 
     api_key = _get_api_key("image_search")
     if not api_key:
-        return _missing_key_error(query, "image_search")
+        return _missing_key_error(query, "image_search"), None
 
     params: dict[str, object] = {"q": query, "count": count}
     for key in ("country", "search_lang", "safesearch", "spellcheck"):
         if key in extra:
             params[key] = extra[key]
 
-    data, error_json = _brave_get(
+    data, error_json, status_code = _brave_get(
         _BRAVE_IMAGES_ENDPOINT,
         api_key,
         query,
@@ -220,16 +248,16 @@ def image_search_tool(query: str, max_results: int = 5) -> str:
         service_name="Brave Image Search",
     )
     if error_json is not None:
-        return error_json
+        return error_json, _http_status_artifact(status_code)
 
     images = data.get("results")
     if images is None:
         images = []
     if not isinstance(images, list):
         logger.error("Brave Image Search returned unexpected 'results' payload type: %s", type(images).__name__)
-        return _unexpected_format_error(query, service_name="Brave Image Search")
+        return _unexpected_format_error(query, service_name="Brave Image Search"), None
     if not images:
-        return json.dumps({"error": "No images found", "query": query}, ensure_ascii=False)
+        return json.dumps({"error": "No images found", "query": query}, ensure_ascii=False), None
 
     normalized_results = []
     for item in images:
@@ -282,7 +310,7 @@ def image_search_tool(query: str, max_results: int = 5) -> str:
             break
 
     if not normalized_results:
-        return json.dumps({"error": "No safe image URLs found", "query": query}, ensure_ascii=False)
+        return json.dumps({"error": "No safe image URLs found", "query": query}, ensure_ascii=False), None
 
     output = {
         "query": query,
@@ -290,4 +318,4 @@ def image_search_tool(query: str, max_results: int = 5) -> str:
         "results": normalized_results,
         "usage_hint": "Use the 'image_url' values as reference images in image generation. Download them first if needed.",
     }
-    return json.dumps(output, indent=2, ensure_ascii=False)
+    return json.dumps(output, indent=2, ensure_ascii=False), None

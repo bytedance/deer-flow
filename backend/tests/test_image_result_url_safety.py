@@ -148,7 +148,7 @@ def _stub_searxng(module, url):
 
 def _stub_brave(module, url):
     data = {"web": {"results": [{"title": "t", "url": url, "description": "c"}]}}
-    return [patch.object(module, "_get_api_key", return_value="k"), patch.object(module, "_brave_get", return_value=(data, None))], _sync(module.web_search_tool)
+    return [patch.object(module, "_get_api_key", return_value="k"), patch.object(module, "_brave_get", return_value=(data, None, None))], _sync(module.web_search_tool)
 
 
 def _stub_serper(module, url):
