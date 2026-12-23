@@ -59,7 +59,7 @@ from langchain_core.messages import HumanMessage, RemoveMessage, SystemMessage
 from langgraph.runtime import Runtime
 
 from deerflow.agents.language import UI_LANGUAGES, ui_locale
-from deerflow.agents.middlewares.message_utils import insert_after_leading_system_messages
+from deerflow.agents.middlewares.message_utils import insert_after_leading_system_messages, is_genuine_user_message
 from deerflow.agents.middlewares.pii_redaction_middleware import redact_text
 from deerflow.coordination_references import MAX_WORKER_REFERENCES, WorkerReferenceCache, assemble_worker_references_request
 from deerflow.projects.context import build_project_context_message, is_project_context_message, pinned_project_snapshot, project_context_insertion_index, render_documents_block, render_project_block
@@ -263,6 +263,8 @@ def _is_user_injection_target(message: object) -> bool:
     if is_dynamic_context_reminder(message):
         return False
     if message.name == _SUMMARY_MESSAGE_NAME:
+        return False
+    if not is_genuine_user_message(message):
         return False
     # Prevent recursive ID-swap: a message whose ID ends with "__user" was
     # produced by a prior _make_reminder_and_user_messages call and must not
