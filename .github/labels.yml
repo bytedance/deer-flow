@@ -121,6 +121,9 @@ labels:
   - name: active-pr
     color: 0e8a16
     description: Linked open PR updated within 30 days; exempt from stale cleanup
+  - name: extension-compat-regression
+    color: b60205
+    description: Released extension fails a host line it declares support for (auto-managed by the compat watch workflow)
 
   # ── Contributor ───────────────────────────────────────────────────────────
   - name: first-time-contributor
