@@ -20,6 +20,7 @@ from typing import Any
 from urllib.parse import urlsplit
 
 from langchain_core.messages import ToolMessage
+from markdown_it.helpers import parseLinkDestination
 
 from deerflow.agents.thread_state import ArtifactEntry
 
@@ -30,6 +31,8 @@ _HANDLE_LENGTH = 8
 # inside the mounted user-data tree).
 _SANDBOX_PATH_PREFIX = "/mnt/user-data/"
 _SANDBOX_PATH_PATTERN = re.compile(r"/mnt/user-data/\S+")
+_LINK_LABEL_TOKEN = re.compile(r"\\.|[\[\]]|" + re.escape(_SANDBOX_PATH_PREFIX))
+_LINK_TARGET_START = re.compile(r"\([ \t\r\n]*<?(?:/|https?://)", re.IGNORECASE)
 
 # Delimiters a tool result may wrap a path in. A delimited span is one value, so a
 # filename inside it keeps its spaces; the bare token scan below keeps its
@@ -211,6 +214,45 @@ def _is_referenceable_sandbox_path(raw: str) -> bool:
         return False
 
 
+def _is_markdown_destination(text: str, start: int) -> bool:
+    while start and text[start - 1] in " \t\r\n":
+        start -= 1
+    return text.endswith("](", 0, start)
+
+
+def _sandbox_link_destination(text: str, start: int, line_end: int) -> tuple[str, int] | None:
+    # markdown-it needs the opening '<' to recognize a destination with spaces.
+    if start and text[start - 1] == "<":
+        start -= 1
+    if not _is_markdown_destination(text, start):
+        return None
+    # A trailing backslash can otherwise escape the newline and consume the next path.
+    destination = parseLinkDestination(text, start, line_end)
+    # The closing '>' also delimits the path when a Markdown title follows.
+    if not destination.ok or (text[start] != "<" and not text.startswith(")", destination.pos)):
+        return None
+    return destination.str, destination.pos
+
+
+def _sandbox_link_labels(text: str) -> dict[int, int]:
+    """Map a path in a Markdown label to the start of its link target."""
+    labels: dict[int, int] = {}
+    if "](" not in text or _SANDBOX_PATH_PREFIX not in text:
+        return labels
+    # Track the last path at each bracket depth in one pass. Escaped brackets are literal.
+    paths: list[int | None] = []
+    for token in _LINK_LABEL_TOKEN.finditer(text):
+        if token[0] == "[":
+            paths.append(None)
+        elif token[0] == "]" and paths:
+            path = paths.pop()
+            if path is not None and _LINK_TARGET_START.match(text, token.end()):
+                labels[path] = token.end() + 1
+        elif token[0] == _SANDBOX_PATH_PREFIX and paths:
+            paths[-1] = token.start()
+    return labels
+
+
 def _remote_url_spans(text: str) -> list[tuple[int, int]]:
     """Find complete URL tokens without swallowing an adjacent quoted or Markdown reference."""
     spans: list[tuple[int, int]] = []
@@ -237,10 +279,7 @@ def _remote_url_spans(text: str) -> list[tuple[int, int]]:
             assert span_end is not None
             end = min(end, span_end)
         else:
-            destination_start = start
-            while destination_start and text[destination_start - 1] in " \t\r\n":
-                destination_start -= 1
-            if text.endswith("](", 0, destination_start):
+            if _is_markdown_destination(text, start):
                 opener, closer = "(", ")"
             elif label_depth:
                 opener, closer = "[", "]"
@@ -270,7 +309,9 @@ def _detect_refs_in_text(text: str) -> list[dict[str, str]]:
     url_spans = _remote_url_spans(text)
     remaining_urls = iter(url_spans)
     url_start, url_end = next(remaining_urls, (len(text), len(text)))
+    labels = _sandbox_link_labels(text)
     cursor = 0
+    line_end = 0
     while (start := text.find(_SANDBOX_PATH_PREFIX, cursor)) != -1:
         while url_end <= start:
             url_start, url_end = next(remaining_urls, (len(text), len(text)))
@@ -279,6 +320,10 @@ def _detect_refs_in_text(text: str) -> list[dict[str, str]]:
             # including URLs that do not qualify as file artifacts themselves.
             cursor = url_end
             continue
+        # Reuse the bound for every path on this line, including adjacent links.
+        if start >= line_end:
+            boundary = _REF_LINE_BOUNDARY_PATTERN.search(text, start)
+            line_end = boundary.start() if boundary else len(text)
         cursor = start + 1
         kind, span_end = _classify_span(text, start)
         if kind == _SPAN_UNTERMINATED:
@@ -289,6 +334,11 @@ def _detect_refs_in_text(text: str) -> list[dict[str, str]]:
             assert span_end is not None
             raw = text[start:span_end]
             cursor = span_end
+        elif (destination := _sandbox_link_destination(text, start, line_end)) is not None:
+            raw, cursor = destination
+        elif (label_end := labels.get(start)) is not None and label_end <= line_end:
+            cursor = label_end
+            continue
         else:
             match = _SANDBOX_PATH_PATTERN.match(text, start)
             if match is None:
