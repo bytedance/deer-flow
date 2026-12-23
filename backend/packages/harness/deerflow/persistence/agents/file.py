@@ -126,7 +126,7 @@ class FileAgentStore(AgentStore):
         return result
 
     def create(self, name: str, config: dict, soul: str, *, user_id: str | None = None) -> None:
-        name = validate_agent_name(name)
+        name = validate_agent_name(name, for_creation=True)
         paths = _ac.get_paths()
         effective_user = user_id or _ac.get_effective_user_id()
         agent_dir = paths.user_agent_dir(effective_user, name)
@@ -152,8 +152,18 @@ class FileAgentStore(AgentStore):
 
     def update(self, name: str, config: dict | None, soul: str | None, *, user_id: str | None = None) -> None:
         name = validate_agent_name(name)
+        paths = _ac.get_paths()
         effective_user = user_id or _ac.get_effective_user_id()
-        agent_dir = _ac.get_paths().user_agent_dir(effective_user, name)
+        agent_dir = paths.user_agent_dir(effective_user, name)
+        # ``update`` is an upsert: setup_agent and a first write mint a record.
+        # Apply the reserved-name rule only when neither layout already holds a
+        # definition. A memory-only directory is not an agent, and a directory
+        # that merely exists must not skip the check. Reads and edits of a
+        # legacy reserved name stay allowed because that definition is already
+        # on disk.
+        definition_dirs = (agent_dir, paths.agent_dir(name))
+        if not any((directory / "config.yaml").is_file() for directory in definition_dirs):
+            name = validate_agent_name(name, for_creation=True)
         pre_existing = agent_dir.exists()
         agent_dir.mkdir(parents=True, exist_ok=True)
         try:

@@ -979,6 +979,7 @@ async def test_lifespan_warms_cluster_sandbox_provider_off_loop(monkeypatch, red
     config = MagicMock()
     config.log_level = "INFO"
     config.memory.enabled = False
+    config.sandbox.use = "aio"
     config.sandbox.ownership = SandboxOwnershipConfig(type="redis", redis_mode=redis_mode)
     loop_thread = threading.get_ident()
     construction_threads = []
@@ -1023,6 +1024,7 @@ async def test_cluster_warmup_preserves_sighup_cleanup(monkeypatch, backend):
     config = MagicMock()
     config.log_level = "INFO"
     config.memory.enabled = False
+    config.sandbox.use = backend
     config.sandbox.ownership = SandboxOwnershipConfig(type="redis", redis_mode="cluster", redis_url="redis://seed:7000/0")
     discovery_threads = []
 

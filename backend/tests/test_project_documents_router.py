@@ -253,6 +253,10 @@ class TestUploadValidation:
             assert client.get(f"/api/projects/{pid}/documents", params={"limit": 1001}).status_code == 422
             assert client.get(f"/api/projects/{pid}/documents", params={"offset": -1}).status_code == 422
             assert client.get(f"/api/projects/{pid}/documents", params={"limit": 1, "offset": 0}).status_code == 200
+            # The largest offset SQL can bind is accepted; anything past it is a
+            # client error, not an OverflowError from the database driver.
+            assert client.get(f"/api/projects/{pid}/documents", params={"offset": 2**63 - 1}).status_code == 200
+            assert client.get(f"/api/projects/{pid}/documents", params={"offset": 2**63}).status_code == 422
 
     def test_content_missing_is_an_explicit_error(self, tmp_path):
         from deerflow.projects.documents import original_file_path

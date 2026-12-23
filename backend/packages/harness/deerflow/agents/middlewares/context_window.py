@@ -11,7 +11,7 @@ Nothing here mutates the messages it receives; callers pass request copies.
 from __future__ import annotations
 
 import re
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from functools import partial
 from typing import Any
 
@@ -104,6 +104,25 @@ def overflow_target_tokens(exc: BaseException, detail: str, current_tokens: int,
     return max(1, allowed)
 
 
+def _has_dict_entries(value: Any) -> bool:
+    return isinstance(value, (list, tuple)) and any(isinstance(item, dict) for item in value)
+
+
+def _has_tool_calls(message: Any) -> bool:
+    """Return True when an AIMessage carries any tool-call payload.
+
+    Checks structured ``tool_calls``, ``invalid_tool_calls``, and the raw
+    provider payload in ``additional_kwargs["tool_calls"]`` on the message
+    itself so ``message_units`` keeps it grouped with following tool results.
+    """
+    if not isinstance(message, AIMessage):
+        return False
+    if _has_dict_entries(getattr(message, "tool_calls", None)) or _has_dict_entries(getattr(message, "invalid_tool_calls", None)):
+        return True
+    additional_kwargs = getattr(message, "additional_kwargs", None)
+    return isinstance(additional_kwargs, Mapping) and _has_dict_entries(additional_kwargs.get("tool_calls"))
+
+
 def message_units(messages: list[Any]) -> list[list[Any]]:
     """Group an assistant tool-call message with the tool results answering it.
 
@@ -116,7 +135,7 @@ def message_units(messages: list[Any]) -> list[list[Any]]:
         message = messages[index]
         unit = [message]
         index += 1
-        if isinstance(message, AIMessage) and getattr(message, "tool_calls", None):
+        if _has_tool_calls(message):
             while index < len(messages) and isinstance(messages[index], ToolMessage):
                 unit.append(messages[index])
                 index += 1

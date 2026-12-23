@@ -135,6 +135,8 @@ export interface Translations {
       failedHint: string;
       noPageHint: string;
       guideHint: string;
+      registryMatch: string;
+      registryMatchHint: string;
       technicalDetails: string;
       category: string;
       package: string;
@@ -170,26 +172,9 @@ export interface Translations {
         other: string;
       };
     };
+    registryUnavailable: string;
     catalog: Record<
-      | "officePreview"
-      | "workspaceSearch"
-      | "workflows"
-      | "reportSections"
-      | "agentTeams"
-      | "bookmarks"
-      | "context"
-      | "classify"
-      | "screening"
-      | "retrieval"
-      | "knowledge"
-      | "knowledgeManagement"
-      | "knowledgePlatform"
-      | "knowledgeCenter"
-      | "skillEvolution"
-      | "runPostmortem"
-      | "weknora"
-      | "lightrag"
-      | "example",
+      "bookmarks" | "example",
       {
         title: string;
         description: string;
@@ -355,6 +340,86 @@ export interface Translations {
     disconnected: string;
     handshakeTimeout: string;
     connectionFailed: string;
+  };
+
+  computerUse: {
+    panel: {
+      title: string;
+      controller: {
+        idle: string;
+        agent: string;
+        you: string;
+        human: string;
+        unknown: string;
+      };
+      leaseRemaining: (time: string) => string;
+      takeOver: string;
+      takingOver: string;
+      release: string;
+      endSession: string;
+      ending: string;
+      sessionEndedToast: string;
+      endFailed: string;
+      expand: string;
+      collapse: string;
+      connecting: string;
+      waitingForFrame: string;
+      reconnect: string;
+      retrying: string;
+      handshakeTimeout: string;
+      connectionFailed: string;
+      sessionEnded: string;
+      unavailableTitle: string;
+      unavailableLocal: string;
+      unavailableStream: string;
+      viewOnly: string;
+      takeOverHint: string;
+      controlHint: string;
+      stageLabel: string;
+      frameAlt: string;
+      pasteTooLong: (max: number) => string;
+      dismiss: string;
+      rejected: {
+        CONTROLLER_BUSY: string;
+        NOT_CONTROLLER: string;
+        NO_FRAME: string;
+        INVALID: string;
+        BACKEND_ERROR: string;
+        UNSUPPORTED: string;
+      };
+    };
+    takeover: {
+      title: string;
+      instructions: string;
+      instructionsUnavailable: string;
+      instructionsStreamDisabled: string;
+      sessionInactive: string;
+      youHaveControl: string;
+      releaseFailed: string;
+      takeOver: string;
+      release: string;
+      done: string;
+      cancel: string;
+      answeredDone: string;
+      answeredCancel: string;
+    };
+    tools: {
+      setupStatus: string;
+      sessionStart: string;
+      install: string;
+      observe: string;
+      click: string;
+      type: string;
+      typeSecret: string;
+      key: (key: string) => string;
+      keyGeneric: string;
+      scroll: string;
+      drag: string;
+      requestTakeover: string;
+      sessionClose: string;
+      generic: string;
+      showLiveDesktop: string;
+    };
   };
 
   skillUsage: {
@@ -1917,6 +1982,7 @@ export interface Translations {
   // Subtasks
   subtasks: {
     subtask: string;
+    stepsUnavailable: string;
     executing: (count: number) => string;
     in_progress: string;
     completed: string;

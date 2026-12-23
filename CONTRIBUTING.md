@@ -382,7 +382,7 @@ make test TEST_JOBS=1
 # Strict blocking-I/O tests
 make test-blocking-io
 
-# Behavior suites of the bundled extension examples
+# Behavior suite of the Bookmarks example
 make test-bundled-extensions
 
 # Offline tests for benchmark scripts
@@ -542,7 +542,8 @@ This command requires a valid root `config.yaml` and API credentials.
 It can incur API costs and create local sandboxes, artifacts, or files.
 Direct pytest runs additionally require `DEER_FLOW_RUN_LIVE_TESTS=1`.
 
-Bundled extension examples keep their behavior suites in `backend/tests/` under
+The reference example runs its package tests in [Extension Package Check](.github/workflows/extension-package-check.yml).
+Bookmarks keeps its behavior tests in `backend/tests/` under
 the `bundled_extension` pytest marker. The core shards exclude them so an
 optional example cannot fail an unrelated core PR, and a separate CI workflow
 runs them when an example, the public extension contract or the bundled tests

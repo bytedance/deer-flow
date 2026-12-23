@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -88,6 +89,7 @@ def _make_config(
     max_ttl_minutes: int = 60,
     allow_agent_install: bool = False,
     apps: list[ComputerLocalAppGrant] | None = None,
+    secrets: dict[str, str] | None = None,
 ):
     return AppConfig(
         models=[
@@ -115,6 +117,7 @@ def _make_config(
                 allow_agent_install=allow_agent_install,
                 apps=apps or [],
             ),
+            secrets=secrets or {},
         ),
         deployment=DeploymentConfig(multi_instance=False),
     )
@@ -946,3 +949,146 @@ async def test_action_unexpected_exception_also_invalidates_snapshot(monkeypatch
     retry_res = json.loads(await tools["computer_click"].coroutine(runtime=rt, snapshot_id=obs["snapshot_id"], element_index=0))
     assert retry_res["code"] == "STALE_SNAPSHOT"
     await get_computer_session_manager().close_all()
+
+
+SECRET_VALUE = "sentinel-desktop-value-7f3a91"
+SECRET_ENV = "CRM_DESKTOP_PASSWORD_TEST"
+_SECRET_ALWAYS_ASK = ["computer_session_start", "computer_type_secret"]
+
+
+def _secret_config(**kwargs: Any):
+    return _make_config(
+        secrets={"crm_password": SECRET_ENV, "unset_ref": "CRM_UNSET_PASSWORD_TEST"},
+        always_ask_tools=_SECRET_ALWAYS_ASK,
+        **kwargs,
+    )
+
+
+def test_type_secret_registration_requires_always_ask_and_lists_reference_names():
+    # No secrets configured -> tool is not registered.
+    assert "computer_type_secret" not in _by_name(build_computer_tools(_make_config(), accepts_images=True, groups=None))
+
+    # Secrets configured without the consent gate -> only the read-only status tool.
+    ungated = _make_config(secrets={"crm_password": SECRET_ENV})
+    assert [t.name for t in build_computer_tools(ungated, accepts_images=True, groups=None)] == ["computer_setup_status"]
+
+    tools = _by_name(build_computer_tools(_secret_config(), accepts_images=True, groups=None))
+    type_secret = tools["computer_type_secret"]
+    assert "Configured secret references: crm_password, unset_ref." in type_secret.description
+    assert SECRET_ENV not in type_secret.description
+    assert set(type_secret.tool_call_schema.model_json_schema()["properties"]) == {"snapshot_id", "secret_ref", "element_index"}
+
+
+@pytest.mark.asyncio
+async def test_type_secret_types_through_backend_and_errors_name_only_the_reference(monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture):
+    caplog.set_level(logging.DEBUG)
+    monkeypatch.setenv(SECRET_ENV, SECRET_VALUE)
+    monkeypatch.delenv("CRM_UNSET_PASSWORD_TEST", raising=False)
+
+    class _FailingActBackend(FakeComputerBackend):
+        raise_on_act: Exception | None = None
+
+        async def act(self, request):
+            if self.raise_on_act is not None:
+                self.calls.append(("act", request))
+                raise self.raise_on_act
+            return await super().act(request)
+
+    fake_backend = _FailingActBackend(
+        name="remote_cua",
+        target_id="https://desktop.internal:3211",
+        observations=[
+            Observation(kind="window", text="[0] Pwd", element_count=1, truncated=False, frame=None, window_id=5, backend_ref=None),
+        ],
+    )
+    monkeypatch.setattr(cua_tools_module, "_create_backend", lambda _c, _cfg, _l: fake_backend)
+    rt = _make_runtime()
+    tools = _by_name(build_computer_tools(_secret_config(), accepts_images=True, groups=None))
+    type_secret = tools["computer_type_secret"]
+
+    def _acts() -> list[Any]:
+        return [req for name, req in fake_backend.calls if name == "act"]
+
+    # Restricted runs are refused before any reference lookup.
+    assert json.loads(await type_secret.coroutine(runtime=_make_runtime(is_subagent=True), snapshot_id="x", secret_ref="nope"))["code"] == "SUBAGENT_FORBIDDEN"
+    assert json.loads(await type_secret.coroutine(runtime=_make_runtime(non_interactive=True), snapshot_id="x", secret_ref="crm_password"))["code"] == "NON_INTERACTIVE"
+
+    # Unknown references fail without a session and name only the reference.
+    unknown = json.loads(await type_secret.coroutine(runtime=rt, snapshot_id="x", secret_ref="nope"))
+    assert unknown == {"error": "Secret reference 'nope' is not configured.", "code": "SECRET_REF_UNKNOWN"}
+    assert json.loads(await type_secret.coroutine(runtime=rt, snapshot_id="x", secret_ref="crm_password"))["code"] == "NO_SESSION"
+
+    # Same lease, scope and snapshot checks as computer_type.
+    await tools["computer_session_start"].coroutine(runtime=rt, scope="observe_only")
+    snap = _observe_json(await tools["computer_observe"].coroutine(runtime=rt, tool_call_id="tc1", window_id=5))["snapshot_id"]
+    assert json.loads(await type_secret.coroutine(runtime=rt, snapshot_id=snap, secret_ref="crm_password"))["code"] == "SCOPE_DENIED"
+    await tools["computer_session_start"].coroutine(runtime=rt, scope="full")
+    assert json.loads(await type_secret.coroutine(runtime=rt, snapshot_id="obs_wrong", secret_ref="crm_password"))["code"] == "STALE_SNAPSHOT"
+    assert json.loads(await type_secret.coroutine(runtime=rt, snapshot_id=snap, secret_ref="crm_password", element_index=0))["code"] == "ELEMENTS_UNAVAILABLE"
+
+    # Unset, empty and oversized values fail after the checks and name only the reference.
+    unset = json.loads(await type_secret.coroutine(runtime=rt, snapshot_id=snap, secret_ref="unset_ref"))
+    assert unset["code"] == "SECRET_UNAVAILABLE"
+    assert "'unset_ref'" in unset["error"] and "CRM_UNSET_PASSWORD_TEST" not in unset["error"]
+    monkeypatch.setenv("CRM_UNSET_PASSWORD_TEST", "")
+    assert json.loads(await type_secret.coroutine(runtime=rt, snapshot_id=snap, secret_ref="unset_ref"))["code"] == "SECRET_UNAVAILABLE"
+    monkeypatch.setenv("CRM_UNSET_PASSWORD_TEST", "x" * 2001)
+    oversized = json.loads(await type_secret.coroutine(runtime=rt, snapshot_id=snap, secret_ref="unset_ref"))
+    assert oversized["code"] == "SECRET_UNAVAILABLE"
+    assert "x" * 50 not in oversized["error"]
+    for control_value in ("value-from-file\n", "tab\tinside", "carriage\rreturn"):
+        monkeypatch.setenv("CRM_UNSET_PASSWORD_TEST", control_value)
+        control = json.loads(await type_secret.coroutine(runtime=rt, snapshot_id=snap, secret_ref="unset_ref"))
+        assert control["code"] == "SECRET_UNAVAILABLE"
+        assert "control character" in control["error"] and control_value.strip() not in control["error"]
+    assert _acts() == []
+
+    # Success: the backend receives the resolved value; the result carries none of it.
+    raw_ok = await type_secret.coroutine(runtime=rt, snapshot_id=snap, secret_ref="crm_password")
+    assert json.loads(raw_ok) == {"status": "ok", "effect": "confirmed", "snapshot_id": snap}
+    (act_request,) = _acts()
+    assert act_request.kind == "type" and act_request.text == SECRET_VALUE and act_request.window_id == 5
+    assert SECRET_VALUE not in repr(act_request)
+
+    # A backend failure whose message echoes the value is logged by type only.
+    fake_backend.raise_on_act = RuntimeError(f"upstream rejected {SECRET_VALUE}")
+    failed = json.loads(await type_secret.coroutine(runtime=rt, snapshot_id=snap, secret_ref="crm_password"))
+    assert failed["code"] == "INTERNAL" and failed["outcome_unknown"] is True
+    assert "computer action failed unexpectedly: RuntimeError" in caplog.text
+
+    assert SECRET_VALUE not in caplog.text
+    assert SECRET_ENV not in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_observe_redacts_configured_secret_values_from_accessibility_text(monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setenv(SECRET_ENV, SECRET_VALUE)
+    # A second, shorter secret that the first one contains: longer values must be redacted first.
+    assert "desktop" in SECRET_VALUE
+    monkeypatch.setenv("CRM_UNSET_PASSWORD_TEST", "desktop")
+    fake_backend = FakeComputerBackend(
+        name="remote_cua",
+        target_id="https://desktop.internal:3211",
+        observations=[
+            Observation(
+                kind="window",
+                text=f'[0] textbox "Password" value="{SECRET_VALUE}"\n[1] text "desktop notes"',
+                element_count=2,
+                truncated=False,
+                frame=None,
+                window_id=5,
+                backend_ref="s1",
+            ),
+        ],
+    )
+    monkeypatch.setattr(cua_tools_module, "_create_backend", lambda _c, _cfg, _l: fake_backend)
+    rt = _make_runtime()
+    tools = _by_name(build_computer_tools(_secret_config(), accepts_images=True, groups=None))
+    await tools["computer_session_start"].coroutine(runtime=rt)
+    snap = _observe_json(await tools["computer_observe"].coroutine(runtime=rt, tool_call_id="tc1", window_id=5))["snapshot_id"]
+
+    manager = get_computer_session_manager()
+    view = manager.injection_view(session_key_from_context(rt), {snap: "tc1"})
+    assert view is not None
+    (stored,) = view.texts
+    assert stored.text == '[0] textbox "Password" value="[redacted secret]"\n[1] text "[redacted secret] notes"'
