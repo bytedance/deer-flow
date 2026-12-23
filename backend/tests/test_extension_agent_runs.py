@@ -482,8 +482,9 @@ async def test_wait_covers_scheduled_goal_cleanup(runtime):
     assert (await runs.wait(thread_id=thread, run_id=first.run_id, timeout=5)).status == "success"
 
 
+@pytest.mark.parametrize("settled", ["success", "error"])
 @pytest.mark.asyncio
-async def test_wait_checks_the_row_when_the_worker_exits_without_a_confirmed_commit(runtime, monkeypatch):
+async def test_wait_checks_the_row_when_the_worker_exits_without_a_confirmed_commit(runtime, monkeypatch, settled):
     import asyncio
 
     runs, state, *_ = runtime
@@ -507,9 +508,36 @@ async def test_wait_checks_the_row_when_the_worker_exits_without_a_confirmed_com
     assert (await state.run_store.get(first.run_id))["status"] == "running"
     with pytest.raises(TimeoutError):
         await runs.wait(thread_id=thread, run_id=first.run_id, timeout=0.05)
-    await state.run_store.update_status(first.run_id, "success")
+    # A late write or orphan recovery settles the row, the local record keeps its status.
+    await state.run_store.update_status(first.run_id, settled)
     assert not record.terminal_status_persisted
-    assert (await runs.wait(thread_id=thread, run_id=first.run_id, timeout=5)).status == "success"
+    assert (await runs.get(thread_id=thread, run_id=first.run_id)).status == "success"
+    assert (await runs.wait(thread_id=thread, run_id=first.run_id, timeout=5)).status == settled
+
+
+@pytest.mark.asyncio
+async def test_wait_returns_the_committed_outcome_when_the_acknowledgement_is_lost(runtime, monkeypatch):
+    import asyncio
+
+    from deerflow.config.run_ownership_config import RunOwnershipConfig
+    from deerflow.runtime import RunManager
+
+    runs, state, *_ = runtime
+    state.run_manager = RunManager(store=state.run_store, run_ownership_config=RunOwnershipConfig(heartbeat_enabled=True))
+    commit = state.run_store.finalize_if_not_cancelled
+
+    async def lose_acknowledgement(run_id, **kwargs):
+        await commit(run_id, **{**kwargs, "stop_reason": "stored reason"})
+        raise ConnectionError("connection lost after the commit")
+
+    monkeypatch.setattr(state.run_store, "finalize_if_not_cancelled", lose_acknowledgement)
+    thread = await runs.create_thread(thread_id="wait-lost-acknowledgement")
+    first = await runs.start(thread_id=thread, input={"messages": [{"role": "user", "content": "first"}]})
+    record = await state.run_manager.get(first.run_id)
+    await asyncio.wait({record.task}, timeout=5)
+    assert (await runs.get(thread_id=thread, run_id=first.run_id)).status == "error"
+    outcome = await runs.wait(thread_id=thread, run_id=first.run_id, timeout=5)
+    assert (outcome.status, outcome.stop_reason) == ("success", "stored reason")
 
 
 @pytest.mark.asyncio

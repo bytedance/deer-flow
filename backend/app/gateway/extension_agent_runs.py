@@ -752,15 +752,16 @@ class _BoundAgentRuns:
             delay = 0.25
             while True:
                 run = await self.get(thread_id=thread_id, run_id=run_id)
+                outcome = await self._committed_outcome(run)
+                if outcome is not None:
+                    return outcome
                 if run.status not in ("pending", "running"):
-                    if await self._outcome_committed(run):
-                        return run
                     delay = 0.25
                 await asyncio.sleep(delay)
                 delay = min(delay * 2, 4)
 
-    async def _outcome_committed(self, run: AgentRun) -> bool:
-        """Whether a terminal status is final and its thread accepts another run.
+    async def _committed_outcome(self, run: AgentRun) -> AgentRun | None:
+        """Return the stored outcome of a run once its thread accepts another one.
 
         The worker stages the status before it stores the delivery receipt. Until
         the durable row follows, the outcome can still change and the thread
@@ -768,16 +769,20 @@ class _BoundAgentRuns:
         is done as well.
         """
         state = self._host.app.state
+        terminal = run.status not in ("pending", "running")
         manager = getattr(state, "run_manager", None)
         record = await manager.get(run.run_id, user_id=self._user_id) if manager is not None else None
         if record is None:
-            return True
-        if record.status != run.status or record.finalizing or record.scheduled_goal_cleanup_pending:
-            return False
-        if record.terminal_status_persisted:
-            return True
+            return run if terminal else None
+        if record.finalizing or record.scheduled_goal_cleanup_pending:
+            return None
+        if terminal and record.status == run.status and record.terminal_status_persisted:
+            return run
         if record.task is None or not record.task.done():
-            return False
-        # The worker exited without a confirmed commit, so only the row can tell.
+            return None
+        # The worker exited without a confirmed commit. The write may still have
+        # succeeded, or recovery may have settled the run, so the row decides.
         row = await state.run_store.get(run.run_id, user_id=self._user_id)
-        return row is not None and row["status"] == run.status
+        if row is None or row["thread_id"] != run.thread_id or row["status"] in ("pending", "running"):
+            return None
+        return AgentRun(run.thread_id, run.run_id, row["status"], row.get("assistant_id"), row.get("stop_reason"))
