@@ -685,3 +685,92 @@ def test_overflow_trim_drops_raw_tool_call_and_tool_result_together() -> None:
     trimmed = trim_messages_to_budget([sys_msg, raw_ai, raw_result, latest], target_tokens=3, token_counter=len)
 
     assert trimmed == [sys_msg, latest]
+
+
+def test_fallback_model_uses_its_own_window_and_output_cap() -> None:
+    from deerflow.models.fallbacks import ModelFallback
+
+    primary_model = SimpleNamespace(name="primary")
+    small_model = SimpleNamespace(name="small-backup")
+    unbounded_model = SimpleNamespace(name="unbounded-backup")
+    small_fallback = ModelFallback("small-backup", small_model, context_window=1_200, output_cap=200)
+    unbounded_fallback = ModelFallback("unbounded-backup", unbounded_model, context_window=None, output_cap=None)
+
+    primary_config = SimpleNamespace(context_window=200_000, max_tokens=4_096)
+    middleware = ContextBudgetMiddleware.from_model_config(
+        primary_config,
+        fallback_models=(small_fallback, unbounded_fallback),
+    )
+
+    messages = _history(turns=8)
+    primary_seen: list[list] = []
+    small_seen: list[list] = []
+    unbounded_seen: list[list] = []
+
+    middleware.wrap_model_call(
+        SimpleNamespace(messages=messages, system_message=None, model=primary_model, tools=[]),
+        lambda req: (primary_seen.append(list(req.messages)), AIMessage(content="ok"))[1],
+    )
+    middleware.wrap_model_call(
+        SimpleNamespace(messages=messages, system_message=None, model=small_model, tools=[]),
+        lambda req: (small_seen.append(list(req.messages)), AIMessage(content="ok"))[1],
+    )
+    middleware.wrap_model_call(
+        SimpleNamespace(messages=messages, system_message=None, model=unbounded_model, tools=[]),
+        lambda req: (unbounded_seen.append(list(req.messages)), AIMessage(content="ok"))[1],
+    )
+
+    assert len(primary_seen[0]) == len(messages)
+    assert len(small_seen[0]) < len(messages)
+    assert count_tokens_approximately(small_seen[0]) <= 1_000
+    # A fallback without a declared window does not inherit the primary's window.
+    assert len(unbounded_seen[0]) == len(messages)
+    assert middleware.release_policy_parameters()["fallback_budgets"] == [
+        {"name": "small-backup", "context_window": 1_200, "output_cap": 200},
+        {"name": "unbounded-backup", "context_window": None, "output_cap": None},
+    ]
+
+
+def test_subagent_and_lead_stacks_mount_fallback_aware_context_budget_inner_of_filter_and_coalescing() -> None:
+    from deerflow.agents.lead_agent.agent import build_middlewares
+    from deerflow.agents.middlewares.deferred_tool_filter_middleware import DeferredToolFilterMiddleware
+    from deerflow.agents.middlewares.llm_error_handling_middleware import LLMErrorHandlingMiddleware
+    from deerflow.agents.middlewares.system_message_coalescing_middleware import SystemMessageCoalescingMiddleware
+    from deerflow.agents.middlewares.tool_error_handling_middleware import build_subagent_runtime_middlewares
+    from deerflow.config.app_config import AppConfig
+    from deerflow.config.model_config import ModelConfig
+    from deerflow.config.sandbox_config import SandboxConfig
+    from deerflow.models.fallbacks import ModelFallback
+
+    app_config = AppConfig(
+        models=[
+            ModelConfig(name="primary", use="langchain_openai:ChatOpenAI", model="primary", context_window=200_000, fallbacks=["backup"]),
+            ModelConfig(name="backup", use="langchain_openai:ChatOpenAI", model="backup", context_window=16_000, max_tokens=2_048),
+        ],
+        sandbox=SandboxConfig(use="test"),
+    )
+    fallback = ModelFallback("backup", SimpleNamespace(name="backup"), context_window=16_000, output_cap=2_048)
+    deferred_setup = SimpleNamespace(deferred_names={"mcp_big_tool"}, catalog_hash="hash-1", tool_search_tool=None)
+
+    lead_stack = build_middlewares(
+        config={"configurable": {}},
+        model_name="primary",
+        app_config=app_config,
+        deferred_setup=deferred_setup,
+        model_fallbacks=(fallback,),
+    )
+    subagent_stack = build_subagent_runtime_middlewares(
+        app_config=app_config,
+        model_name="primary",
+        deferred_setup=deferred_setup,
+        model_fallbacks=(fallback,),
+    )
+
+    for stack in (lead_stack, subagent_stack):
+        llm_idx = next(i for i, mw in enumerate(stack) if isinstance(mw, LLMErrorHandlingMiddleware))
+        filter_idx = next(i for i, mw in enumerate(stack) if isinstance(mw, DeferredToolFilterMiddleware))
+        coalesce_idx = next(i for i, mw in enumerate(stack) if isinstance(mw, SystemMessageCoalescingMiddleware))
+        budget_idx = next(i for i, mw in enumerate(stack) if isinstance(mw, ContextBudgetMiddleware))
+        assert llm_idx < filter_idx < coalesce_idx < budget_idx
+        assert stack[llm_idx]._inner_context_budget is True
+        assert stack[budget_idx]._fallback_models == (fallback,)

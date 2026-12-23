@@ -4281,3 +4281,319 @@ def test_graph_async_run_continues_on_the_fallback_model() -> None:
     result = asyncio.run(agent.ainvoke({"messages": [HumanMessage(content="hello")]}))
 
     assert result["messages"][-1].content == "fallback answered"
+
+
+@pytest.mark.parametrize("mode", ["sync", "async"])
+def test_standalone_sticky_fallback_call_2_enforces_fallback_budget(mode: str) -> None:
+    from langchain_core.messages import ToolMessage
+
+    from deerflow.models.fallbacks import ModelFallback
+
+    middleware = _build_middleware(retry_max_attempts=1)
+    middleware.primary_model_name = "primary"
+    small_fb = ModelFallback("backup", _FallbackModel("backup"), context_window=1_200, output_cap=200)
+    middleware.fallback_models = (small_fb,)
+    run_context: dict[str, Any] = {}
+    runtime = SimpleNamespace(context=run_context)
+
+    old_1 = HumanMessage(content="old turn 1 " + "a" * 5_000)
+    old_2 = AIMessage(content="old reply 1 " + "b" * 5_000)
+    turn_2_q = HumanMessage(content="turn 2 question")
+    tool_call = AIMessage(content="", tool_calls=[{"id": "call-1", "name": "lookup", "args": {}}])
+    tool_result = ToolMessage(content="lookup result", tool_call_id="call-1", name="lookup")
+
+    delivered_by_call: list[tuple[str, list[Any]]] = []
+
+    def sync_handler(request: _FallbackRequest) -> AIMessage:
+        if request.model.model_name == "primary":
+            raise FakeError("provider unavailable", status_code=503)
+        delivered_by_call.append((request.model.model_name, list(request.messages)))
+        return AIMessage(content="ok")
+
+    async def async_handler(request: _FallbackRequest) -> AIMessage:
+        return sync_handler(request)
+
+    call_1 = _FallbackRequest(model=_FallbackModel("primary"), messages=[old_1, old_2, turn_2_q], runtime=runtime)
+    call_2 = _FallbackRequest(
+        model=_FallbackModel("primary"),
+        messages=[old_1, old_2, turn_2_q, tool_call, tool_result],
+        runtime=runtime,
+    )
+
+    if mode == "sync":
+        assert middleware.wrap_model_call(call_1, sync_handler).content == "ok"
+        assert middleware.wrap_model_call(call_2, sync_handler).content == "ok"
+    else:
+        assert asyncio.run(middleware.awrap_model_call(call_1, async_handler)).content == "ok"
+        assert asyncio.run(middleware.awrap_model_call(call_2, async_handler)).content == "ok"
+
+    assert [name for name, _ in delivered_by_call] == ["backup", "backup"]
+    # Both Call 1 and sticky Call 2+ enforce the fallback's context window.
+    assert [m.content for m in delivered_by_call[0][1]] == ["turn 2 question"]
+    assert delivered_by_call[1][1] == [turn_2_q, tool_call, tool_result]
+
+
+@pytest.mark.parametrize("mode", ["sync", "async"])
+def test_inner_budget_ignores_unpromoted_deferred_tools_and_enforces_sticky_fallback_calls(mode: str) -> None:
+    from langchain_core.messages import ToolMessage
+    from langchain_core.tools import StructuredTool
+
+    from deerflow.agents.middlewares.context_budget_middleware import ContextBudgetMiddleware
+    from deerflow.agents.middlewares.deferred_tool_filter_middleware import DeferredToolFilterMiddleware
+    from deerflow.agents.middlewares.system_message_coalescing_middleware import SystemMessageCoalescingMiddleware
+    from deerflow.models.fallbacks import ModelFallback
+
+    primary_model = _FallbackModel("primary")
+    small_model = _FallbackModel("small-backup")
+    small_fb = ModelFallback("small-backup", small_model, context_window=1_800, output_cap=200)
+
+    llm_mw = _build_middleware(retry_max_attempts=1)
+    llm_mw.primary_model_name = "primary"
+    llm_mw.fallback_models = (small_fb,)
+    llm_mw._inner_context_budget = True
+
+    # Deferred MCP catalog far exceeds the 1,800-token fallback window; only
+    # inner budgeting (after DeferredToolFilterMiddleware) can exclude it.
+    deferred_tools = [
+        StructuredTool.from_function(
+            func=lambda x: x,
+            name=f"mcp_deferred_{i}",
+            description=f"Huge schema {i}: " + ("schema details " * 80),
+        )
+        for i in range(15)
+    ]
+    visible_tool = StructuredTool.from_function(func=lambda x: x, name="read_file", description="Read a file.")
+    deferred_filter = DeferredToolFilterMiddleware({t.name for t in deferred_tools}, catalog_hash="cat-1")
+    coalescer = SystemMessageCoalescingMiddleware()
+    budget_mw = ContextBudgetMiddleware(200_000, output_reserve_tokens=4_096, fallback_models=(small_fb,))
+
+    run_context: dict[str, Any] = {}
+    runtime = SimpleNamespace(context=run_context)
+    old_q = HumanMessage(content="old question " + "o" * 3_500)
+    old_a = AIMessage(content="old answer " + "r" * 3_500)
+    mid_q = HumanMessage(content="keepable turn")
+    mid_a = AIMessage(content="keepable reply")
+    latest_q = HumanMessage(content="latest question")
+    tool_call = AIMessage(content="", tool_calls=[{"id": "call-1", "name": "read_file", "args": {}}])
+    tool_result = ToolMessage(content="file content", tool_call_id="call-1", name="read_file")
+
+    seen: list[tuple[str, list[Any], list[str], Any]] = []
+
+    def leaf_sync(request: _FallbackRequest) -> AIMessage:
+        if request.model.model_name == "primary":
+            raise FakeError("provider unavailable", status_code=503)
+        seen.append(
+            (
+                request.model.model_name,
+                list(request.messages),
+                [t.name for t in request.tools],
+                request.system_message,
+            )
+        )
+        return AIMessage(content="ok")
+
+    async def leaf_async(request: _FallbackRequest) -> AIMessage:
+        return leaf_sync(request)
+
+    def run_sync(req: _FallbackRequest) -> AIMessage:
+        return llm_mw.wrap_model_call(
+            req,
+            lambda r1: deferred_filter.wrap_model_call(
+                r1,
+                lambda r2: coalescer.wrap_model_call(
+                    r2,
+                    lambda r3: budget_mw.wrap_model_call(r3, leaf_sync),
+                ),
+            ),
+        )
+
+    async def run_async(req: _FallbackRequest) -> AIMessage:
+        return await llm_mw.awrap_model_call(
+            req,
+            lambda r1: deferred_filter.awrap_model_call(
+                r1,
+                lambda r2: coalescer.awrap_model_call(
+                    r2,
+                    lambda r3: budget_mw.awrap_model_call(r3, leaf_async),
+                ),
+            ),
+        )
+
+    all_tools = [visible_tool, *deferred_tools]
+    call_1 = _FallbackRequest(
+        model=primary_model,
+        system_message=SystemMessage(content="base system"),
+        messages=[SystemMessage(content="injected system"), old_q, old_a, mid_q, mid_a, latest_q],
+        tools=all_tools,
+        state={"promoted_deferred_tools": []},
+        runtime=runtime,
+    )
+    call_2 = _FallbackRequest(
+        model=primary_model,
+        system_message=SystemMessage(content="base system"),
+        messages=[SystemMessage(content="injected system"), old_q, old_a, mid_q, mid_a, latest_q, tool_call, tool_result],
+        tools=all_tools,
+        state={"promoted_deferred_tools": []},
+        runtime=runtime,
+    )
+
+    if mode == "sync":
+        assert run_sync(call_1).content == "ok"
+        assert run_sync(call_2).content == "ok"
+    else:
+        assert asyncio.run(run_async(call_1)).content == "ok"
+        assert asyncio.run(run_async(call_2)).content == "ok"
+
+    assert len(seen) == 2
+    for model_name, delivered_msgs, tool_names, sys_msg in seen:
+        assert model_name == "small-backup"
+        assert tool_names == ["read_file"]
+        assert isinstance(sys_msg, SystemMessage)
+        assert "injected system" in str(sys_msg.content)
+        # Old oversized turn was trimmed to fit 1,800 tokens, while valid
+        # history was preserved because unpromoted deferred schemas were excluded.
+        contents = [m.content for m in delivered_msgs]
+        assert old_q.content not in contents
+        assert "keepable turn" in contents
+        assert "latest question" in contents
+
+
+@pytest.mark.parametrize("mode", ["sync", "async"])
+@pytest.mark.parametrize("trigger", ["503", "circuit_open"])
+def test_chained_small_to_larger_fallback_rebinds_from_untrimmed_entry_request(mode: str, trigger: str) -> None:
+    from deerflow.agents.middlewares.llm_error_handling_middleware import _CircuitBreakerState
+    from deerflow.models.fallbacks import ModelFallback
+
+    primary_model = _FallbackModel("primary")
+    small_model = _FallbackModel("small-b")
+    large_model = _FallbackModel("large-c")
+    small_fb = ModelFallback("small-b", small_model, context_window=1_200, output_cap=200)
+    large_fb = ModelFallback("large-c", large_model, context_window=64_000, output_cap=2_000)
+
+    middleware = _build_middleware(retry_max_attempts=1)
+    middleware.primary_model_name = "primary"
+    middleware.fallback_models = (small_fb, large_fb)
+    run_context: dict[str, Any] = {}
+    runtime = SimpleNamespace(context=run_context)
+
+    old_q = HumanMessage(content="preserved history " + "h" * 5_000)
+    old_a = AIMessage(content="preserved answer " + "k" * 5_000)
+    latest_q = HumanMessage(content="latest question")
+    full_messages = [old_q, old_a, latest_q]
+
+    call_count = 0
+    seen: list[tuple[str, list[Any]]] = []
+
+    def sync_handler(request: _FallbackRequest) -> AIMessage:
+        nonlocal call_count
+        call_count += 1
+        if request.model.model_name == "primary":
+            raise FakeError("primary down", status_code=503)
+        if request.model.model_name == "small-b" and call_count > 2:
+            raise FakeError("small-b down", status_code=503)
+        seen.append((request.model.model_name, list(request.messages)))
+        return AIMessage(content="ok")
+
+    async def async_handler(request: _FallbackRequest) -> AIMessage:
+        return sync_handler(request)
+
+    req_1 = _FallbackRequest(model=primary_model, messages=full_messages, runtime=runtime)
+    if mode == "sync":
+        assert middleware.wrap_model_call(req_1, sync_handler).content == "ok"
+    else:
+        assert asyncio.run(middleware.awrap_model_call(req_1, async_handler)).content == "ok"
+    assert seen[0][0] == "small-b"
+    assert [m.content for m in seen[0][1]] == ["latest question"]
+
+    if trigger == "circuit_open":
+        middleware._circuit_breakers["small-b"] = _CircuitBreakerState(
+            state="open",
+            open_until=middleware._circuit_clock() + 60,
+        )
+
+    req_2 = _FallbackRequest(model=primary_model, messages=full_messages, runtime=runtime)
+    if mode == "sync":
+        assert middleware.wrap_model_call(req_2, sync_handler).content == "ok"
+    else:
+        assert asyncio.run(middleware.awrap_model_call(req_2, async_handler)).content == "ok"
+
+    assert seen[-1][0] == "large-c"
+    # Rebinding from the untrimmed entry request preserves history fitting large-c.
+    assert seen[-1][1] == full_messages
+
+
+@pytest.mark.parametrize("mode", ["sync", "async"])
+def test_post_budget_overflow_tightens_relative_to_delivered_request_and_stops_when_untrimmable(mode: str) -> None:
+    from deerflow.agents.middlewares.context_budget_middleware import ContextBudgetMiddleware
+
+    llm_mw = _build_middleware(retry_max_attempts=1)
+    llm_mw._inner_context_budget = True
+    # Inner budget trims the outer 12-turn request down to ~1,000 tokens before
+    # the provider sees it; the provider still reports context_overflow.
+    budget_mw = ContextBudgetMiddleware(1_200, output_reserve_tokens=200)
+
+    messages: list[Any] = [SystemMessage(content="sys")]
+    for idx in range(10):
+        messages.append(HumanMessage(content=f"q{idx} " + "x" * 600))
+        messages.append(AIMessage(content=f"a{idx} " + "y" * 600))
+    messages.append(HumanMessage(content="latest question"))
+
+    delivered_lengths: list[int] = []
+
+    def leaf_sync(request: _FallbackRequest) -> AIMessage:
+        delivered_lengths.append(len(request.messages))
+        if len(delivered_lengths) == 1:
+            # Provider limit (1,200) is above the delivered estimate (~1,000) so
+            # computing against the outer request would not tighten past inner
+            # budgeting; tightening relative to delivered_tokens must shrink it.
+            raise FakeError(
+                "This model's maximum context length is 1200 tokens.",
+                status_code=400,
+                code="context_length_exceeded",
+            )
+        return AIMessage(content="recovered")
+
+    async def leaf_async(request: _FallbackRequest) -> AIMessage:
+        return leaf_sync(request)
+
+    req = _FallbackRequest(model=_FallbackModel("primary"), system_message=None, messages=messages)
+    if mode == "sync":
+        result = llm_mw.wrap_model_call(req, lambda r: budget_mw.wrap_model_call(r, leaf_sync))
+    else:
+        result = asyncio.run(llm_mw.awrap_model_call(req, lambda r: budget_mw.awrap_model_call(r, leaf_async)))
+
+    assert result.content == "recovered"
+    assert len(delivered_lengths) == 2
+    assert delivered_lengths[0] < len(messages)
+    assert delivered_lengths[1] < delivered_lengths[0]
+
+    # When inner budgeting already left only the protected active turn, overflow
+    # recovery must stop cleanly without sending a duplicate retry.
+    tight_budget = ContextBudgetMiddleware(500, output_reserve_tokens=200)
+    untrimmable_calls: list[list[Any]] = []
+
+    def always_overflow_sync(request: _FallbackRequest) -> AIMessage:
+        untrimmable_calls.append(list(request.messages))
+        raise FakeError("maximum context length is 500 tokens", status_code=400, code="context_length_exceeded")
+
+    async def always_overflow_async(request: _FallbackRequest) -> AIMessage:
+        return always_overflow_sync(request)
+
+    req_untrimmable = _FallbackRequest(
+        model=_FallbackModel("primary"),
+        system_message=None,
+        messages=[
+            SystemMessage(content="sys"),
+            HumanMessage(content="old " + "z" * 2_000),
+            AIMessage(content="old reply " + "w" * 2_000),
+            HumanMessage(content="latest protected question"),
+        ],
+    )
+    if mode == "sync":
+        out = llm_mw.wrap_model_call(req_untrimmable, lambda r: tight_budget.wrap_model_call(r, always_overflow_sync))
+    else:
+        out = asyncio.run(llm_mw.awrap_model_call(req_untrimmable, lambda r: tight_budget.awrap_model_call(r, always_overflow_async)))
+
+    assert out.additional_kwargs.get("error_reason") == "context_overflow"
+    assert len(untrimmable_calls) == 1
+    assert [m.content for m in untrimmable_calls[0]] == ["sys", "latest protected question"]
