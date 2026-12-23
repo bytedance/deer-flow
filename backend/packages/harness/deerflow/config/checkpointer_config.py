@@ -4,6 +4,7 @@ from typing import Literal
 
 from pydantic import BaseModel, Field, field_validator
 
+from deerflow.config.database_config import SqliteSynchronous
 from deerflow.config.postgres_schema import POSTGRES_SCHEMA_PATTERN, validate_postgres_schema
 
 CheckpointerType = Literal["memory", "sqlite", "postgres"]
@@ -30,6 +31,10 @@ class CheckpointerConfig(BaseModel):
     postgres_schema: str = Field(
         default="",
         description=(f"PostgreSQL schema for legacy checkpointer/store tables (postgres only). Empty string keeps the server default search_path (usually 'public'). Only plain identifiers are allowed: {POSTGRES_SCHEMA_PATTERN}."),
+    )
+    sqlite_synchronous: SqliteSynchronous | None = Field(
+        default=None,
+        description="Commit durability of the SQLite checkpointer and Store connections (sqlite only). Inherits database.sqlite_synchronous when unset.",
     )
 
     @field_validator("postgres_schema")

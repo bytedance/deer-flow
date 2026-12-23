@@ -580,7 +580,11 @@ class AppConfig(BaseModel):
         load_checkpointer_config_from_dict(config.checkpointer.model_dump() if config.checkpointer is not None else None)
         load_stream_bridge_config_from_dict(config.stream_bridge.model_dump() if config.stream_bridge is not None else None)
 
-        if previous_checkpointer_config != config.checkpointer:
+        def without_durability(checkpointer: CheckpointerConfig | None) -> dict[str, Any] | None:
+            # The level can come from ``database``, which needs a restart (see below).
+            return None if checkpointer is None else checkpointer.model_dump(exclude={"sqlite_synchronous"})
+
+        if without_durability(previous_checkpointer_config) != without_durability(config.checkpointer):
             # These runtime singletons derive their backend from checkpointer config.
             # Keep imports local to avoid cycles: both providers import get_app_config.
             #
@@ -680,6 +684,18 @@ class AppConfig(BaseModel):
         elif isinstance(config, list):
             return [cls.resolve_env_variables(item) for item in config]
         return config
+
+    @model_validator(mode="after")
+    def _inherit_sqlite_synchronous(self) -> "AppConfig":
+        """Let the legacy ``checkpointer`` section follow ``database.sqlite_synchronous``.
+
+        That section can point checkpoints and the Store at another SQLite file.
+        Without this, those writers would skip the configured level silently.
+        """
+        level = self.database.sqlite_synchronous
+        if level is not None and self.checkpointer is not None and self.checkpointer.sqlite_synchronous is None:
+            self.checkpointer = self.checkpointer.model_copy(update={"sqlite_synchronous": level})
+        return self
 
     @model_validator(mode="after")
     def _build_name_indexes(self) -> "AppConfig":

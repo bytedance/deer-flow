@@ -2971,6 +2971,8 @@ skill_evolution:
 #   type: sqlite
 #   # A filesystem path or ':memory:'; SQLite `file:` URIs are rejected.
 #   connection_string: checkpoints.db
+#   # Optional: normal | full. Inherits database.sqlite_synchronous when unset.
+#   sqlite_synchronous: full
 #
 # checkpointer:
 #   type: postgres
@@ -3077,6 +3079,14 @@ skill_evolution:
 database:
   backend: sqlite
   sqlite_dir: .deer-flow/data
+  # Commit durability of every connection that writes deerflow.db. Restart required.
+  #   full:   sync at every commit, so a power loss or OS crash keeps committed data
+  #           if the disk honors sync requests (macOS: OS crash only).
+  #   normal: sync at WAL checkpoints, so such a crash can lose the latest commits.
+  # When unset, application tables use normal, and the checkpointer, Store and
+  # migrations keep the default of the SQLite build (usually full).
+  # See "SQLite commit durability" in backend/docs/CONFIGURATION.md.
+  # sqlite_synchronous: full
 
 # ============================================================================
 # Inbound webhook dedupe storage (cross-pod redelivery dedup — issue #4120)

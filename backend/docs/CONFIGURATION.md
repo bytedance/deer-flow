@@ -1035,6 +1035,35 @@ export DEER_FLOW_CREDENTIALS_KEY=<key>
 - **Deployment tooling:** the Helm chart generates the key into its app Secret and preserves it across upgrades; `make up` (`scripts/deploy.sh`) honors a shell or `.env` value and otherwise generates and persists `$DEER_FLOW_HOME/.credentials_key` — the same file the Gateway would generate, so whichever side created it first wins.
 - The persisted `.jwt_secret` (used when `AUTH_JWT_SECRET` is unset) is created the same exclusive way, so replicas cold-starting on a shared volume no longer keep different session-signing secrets.
 
+### SQLite commit durability (`database.sqlite_synchronous`)
+
+With `database.backend: sqlite`, application tables, checkpoints and the Store share
+one `deerflow.db` in WAL mode. This setting selects when SQLite syncs a commit to disk:
+
+```yaml
+database:
+  backend: sqlite
+  sqlite_synchronous: full   # normal | full, unset by default
+```
+
+| Value | After a power loss or an OS crash | Syncs |
+| --- | --- | --- |
+| unset | Application tables can lose their latest commits. The checkpointer, Store and migrations follow the SQLite build, which is usually `full`. | Mixed |
+| `normal` | All of these, including checkpoints, can lose their latest commits. | At WAL checkpoints |
+| `full` | Committed data is kept if the disk honors sync requests. | At every commit |
+
+A Gateway crash or `SIGKILL` alone loses no committed data at any level. In WAL mode,
+on a disk that honors sync requests, the database also stays consistent after a power
+loss. On macOS, a sync does not flush the drive cache, so `full` does not cover a
+power loss there.
+
+- The level applies to each connection that writes the database: application tables, startup migrations, the checkpointer and the Store. A legacy `checkpointer` section inherits it, also when that section names another SQLite file. Set `checkpointer.sqlite_synchronous` to use a different level there.
+- When the level is set, each connection reads it back, and the Gateway refuses to start if SQLite reports that WAL is not active.
+- Keep the database on a local disk. SQLite does not support WAL over a network filesystem, and the check above cannot detect one.
+- The skill publication journal always uses `full`.
+- Other SQLite files keep their own settings: the DeerMem search index, the task history archive and the sandbox network policy database.
+- Restart the Gateway after a change. Until then, its connections can use different levels.
+
 ### Agent Storage
 
 Custom agent **definitions** (`config.yaml` + `SOUL.md`) are stored per-user on
