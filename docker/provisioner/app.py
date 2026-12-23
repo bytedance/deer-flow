@@ -996,10 +996,17 @@ def _svc_name(sandbox_id: str) -> str:
     return f"sandbox-{sandbox_id}-svc"
 
 
+def _cluster_service_hostname(sandbox_id: str) -> str:
+    hostname = f"{_svc_name(sandbox_id)}.{K8S_NAMESPACE}.svc.{K8S_CLUSTER_DOMAIN}"
+    if len(hostname) > 253:
+        raise ValueError("ClusterIP sandbox Service hostname exceeds the 253-character DNS limit")
+    return hostname
+
+
 def _sandbox_url(sandbox_id: str, node_port: int | None = None) -> str:
     """Build the sandbox access URL for the configured Service mode."""
     if SANDBOX_SERVICE_TYPE == "ClusterIP":
-        return f"http://{_svc_name(sandbox_id)}.{K8S_NAMESPACE}.svc.{K8S_CLUSTER_DOMAIN}:{SANDBOX_CONTAINER_PORT}"
+        return f"http://{_cluster_service_hostname(sandbox_id)}:{SANDBOX_CONTAINER_PORT}"
     if node_port is None:
         raise RuntimeError("node_port is required when SANDBOX_SERVICE_TYPE=NodePort")
     return f"http://{NODE_HOST}:{node_port}"
@@ -2005,6 +2012,11 @@ def create_sandbox(req: CreateSandboxRequest):
     max_bash_sessions = req.max_bash_sessions
     _validate_lark_provisioning_request(provision_lark_cli_runtime, provision_lark_cli_broker)
     required_broker = provision_lark_cli_broker if provision_lark_cli_runtime or provision_lark_cli_broker else None
+    if SANDBOX_SERVICE_TYPE == "ClusterIP":
+        try:
+            _cluster_service_hostname(sandbox_id)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     logger.info(
         "Received request to create sandbox '%s' for thread '%s' user '%s' include_legacy_skills=%s skills_container_path=%s provision_lark_cli_runtime=%s provision_lark_cli_broker=%s max_shell_sessions=%s",
