@@ -281,7 +281,6 @@ async def test_release_dispatch_lease_does_not_revive_a_paused_task(tmp_path):
         await close_engine()
 
 
-
 async def test_claim_due_tasks_does_not_claim_a_task_paused_mid_poll(tmp_path):
     """A pause committing while a poll waits must fence the claim.
 
@@ -318,6 +317,7 @@ async def test_claim_due_tasks_does_not_claim_a_task_paused_mid_poll(tmp_path):
         assert task["lease_owner"] is None
     finally:
         await close_engine()
+
 
 class _ParkingRunRepoSession:
     """AsyncSession proxy that parks the first load of a given run row, so a
