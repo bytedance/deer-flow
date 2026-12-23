@@ -737,7 +737,7 @@ def test_mcp_image_result_reaches_configured_model_as_supported_content(chain, s
         content, artifact = _convert_call_tool_result(CallToolResult(content=[TextContent(type="text", text="Screenshot captured"), ImageContent(type="image", data=image, mimeType="image/png")]))
         sent_image = {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{image}"}}
     else:
-        content, artifact = [{"type": "text", "text": "Screenshot captured"}, {"type": "input_image", "image_url": f"data:image/png;base64,{image}", "detail": "high"}], None
+        content, artifact = ["Screenshot captured", {"type": "input_image", "image_url": f"data:image/png;base64,{image}", "detail": "high"}], None
         sent_image = {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{image}", "detail": "high"}}
 
     def capture():
@@ -755,9 +755,9 @@ def test_mcp_image_result_reaches_configured_model_as_supported_content(chain, s
             message = {"role": "assistant", "content": None, "tool_calls": [{"id": "call_capture", "type": "function", "function": {"name": "capture", "arguments": "{}"}}]}
         else:
             for index, sent in enumerate(payload["messages"]):
-                if sent["role"] == "tool" and isinstance(sent["content"], list) and any(part.get("type") != "text" for part in sent["content"]):
+                if sent["role"] == "tool" and isinstance(sent["content"], list) and any(not isinstance(part, dict) or part.get("type") != "text" for part in sent["content"]):
                     # Chat Completions: "For tool messages, only type `text` is supported."
-                    error = f"Invalid 'messages[{index}]'. Image URLs are only allowed for messages with role 'user', but this message with role 'tool' contains an image URL."
+                    error = f"Invalid 'messages[{index}]'. A tool message accepts only text parts."
                     return httpx.Response(400, json={"error": {"message": error, "type": "invalid_request_error"}})
                 if sent["role"] == "user" and isinstance(sent["content"], list) and any(part.get("type") not in ("text", "image_url", "input_audio", "file") for part in sent["content"]):
                     error = f"Invalid 'messages[{index}].content': a user message accepts text, image_url, input_audio and file parts."
@@ -802,6 +802,20 @@ def _chat_model(kind: str):
         return PatchedChatDeepSeek(model="doubao-seed-1-8", api_key="synthetic-test-key")
     settings = {"chat-completions": {}, "responses": {"use_responses_api": True}, "responses-output-version": {"output_version": "responses/v1"}}[kind]
     return ChatOpenAI(model="gpt-4.1", api_key="synthetic-test-key", **settings)
+
+
+def test_chat_completions_wraps_string_parts_in_tool_results():
+    result = _tool_message(["", {"type": "text", "text": "second"}, "third"])
+    request = _model_request([result], model=_chat_model("chat-completions"))
+    middleware = ModelContentCompatibilityMiddleware()
+
+    prepared = _run_sync(middleware, request)
+
+    assert prepared.messages[0].content == [{"type": "text", "text": text} for text in ("", "second", "third")]
+    assert result.content == ["", {"type": "text", "text": "second"}, "third"]
+    assert _run_sync(middleware, prepared) is prepared
+    responses = request.override(tools=[{"type": "web_search"}])
+    assert _run_sync(middleware, responses) is responses
 
 
 @pytest.mark.parametrize("kind", ["chat-completions", "deepseek-family", "responses", "responses-output-version"])
