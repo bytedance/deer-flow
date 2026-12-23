@@ -112,8 +112,10 @@ The jitter layer covers three stagnation modes on `_JITTER_TRACKED_TOOLS`:
    exact same concrete error signature (e.g. `ModuleNotFoundError`, `HTTP_403`)
    attributed to that specific tool with no intervening file write or success
    triggers the same warn/hard-stop thresholds and resets immediately after any
-   file edit or success. Unclassified `error_type="unknown"` exits stay on
-   Layer 1 exact-call detection rather than merging across unrelated commands.
+   file edit or success. In a batch of parallel calls, one successful call of
+   the tool counts as a success unless it repeats an earlier call with the same
+   result. Unclassified `error_type="unknown"` exits stay on Layer 1 exact-call
+   detection rather than merging across unrelated commands.
 3. **Unconverged cross-edit error churn**: a single error-class change across a
    file edit counts as progress, but repeatedly editing and failing on the same
    target with zero passing runs — either oscillating back to an earlier error
