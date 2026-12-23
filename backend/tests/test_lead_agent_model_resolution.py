@@ -926,10 +926,11 @@ def test_build_middlewares_passes_explicit_app_config_to_shared_factory(monkeypa
 
     provider = object()
 
-    def _fake_build_lead_runtime_middlewares(*, app_config, lazy_init, authorization_provider):
+    def _fake_build_lead_runtime_middlewares(*, app_config, lazy_init, authorization_provider, primary_model_name):
         captured["app_config"] = app_config
         captured["lazy_init"] = lazy_init
         captured["authorization_provider"] = authorization_provider
+        captured["primary_model_name"] = primary_model_name
         return ["base-middleware"]
 
     monkeypatch.setattr(lead_agent_module, "get_app_config", _raise_get_app_config)
@@ -962,6 +963,8 @@ def test_build_middlewares_passes_explicit_app_config_to_shared_factory(monkeypa
         "app_config": app_config,
         "lazy_init": True,
         "authorization_provider": provider,
+        # Passed even when no fallbacks are configured, for response-chain ownership.
+        "primary_model_name": "safe-model",
         "title_app_config": app_config,
         "memory_config": app_config.memory,
     }
@@ -981,7 +984,7 @@ def test_build_middlewares_passes_run_model_name_to_summarization(monkeypatch):
     )
     captured: dict[str, object] = {}
 
-    monkeypatch.setattr(lead_agent_module, "build_lead_runtime_middlewares", lambda *, app_config, lazy_init: ["base-middleware"])
+    monkeypatch.setattr(lead_agent_module, "build_lead_runtime_middlewares", lambda *, app_config, lazy_init, **_kwargs: ["base-middleware"])
     monkeypatch.setattr(
         lead_agent_module,
         "_create_summarization_middleware",
@@ -1005,7 +1008,7 @@ def test_build_middlewares_orders_skill_activation_before_durable_context(monkey
     from deerflow.agents.middlewares.skill_activation_middleware import SkillActivationMiddleware
 
     app_config = _make_app_config([_make_model("safe-model", supports_thinking=False)])
-    monkeypatch.setattr(lead_agent_module, "build_lead_runtime_middlewares", lambda *, app_config, lazy_init=True: [])
+    monkeypatch.setattr(lead_agent_module, "build_lead_runtime_middlewares", lambda *, app_config, lazy_init=True, **_kwargs: [])
     monkeypatch.setattr(lead_agent_module, "_create_summarization_middleware", lambda **_kwargs: None)
     monkeypatch.setattr(lead_agent_module, "_create_todo_list_middleware", lambda is_plan_mode: None)
 
@@ -1031,7 +1034,7 @@ def test_build_middlewares_places_mcp_routing_before_deferred_filter(monkeypatch
     setup = DeferredToolSetup(object(), frozenset({"mcp_thing"}), "hash123")
 
     monkeypatch.setattr(lead_agent_module, "get_app_config", lambda: app_config)
-    monkeypatch.setattr(lead_agent_module, "build_lead_runtime_middlewares", lambda *, app_config, lazy_init=True: [])
+    monkeypatch.setattr(lead_agent_module, "build_lead_runtime_middlewares", lambda *, app_config, lazy_init=True, **_kwargs: [])
     monkeypatch.setattr(lead_agent_module, "_create_summarization_middleware", lambda **_kwargs: None)
     monkeypatch.setattr(lead_agent_module, "_create_todo_list_middleware", lambda is_plan_mode: None)
 
@@ -1064,7 +1067,7 @@ def test_build_middlewares_uses_loop_detection_config(monkeypatch):
     )
 
     monkeypatch.setattr(lead_agent_module, "get_app_config", lambda: app_config)
-    monkeypatch.setattr(lead_agent_module, "build_lead_runtime_middlewares", lambda *, app_config, lazy_init=True: [])
+    monkeypatch.setattr(lead_agent_module, "build_lead_runtime_middlewares", lambda *, app_config, lazy_init=True, **_kwargs: [])
     monkeypatch.setattr(lead_agent_module, "_create_summarization_middleware", lambda **_kwargs: None)
     monkeypatch.setattr(lead_agent_module, "_create_todo_list_middleware", lambda is_plan_mode: None)
 
@@ -1090,7 +1093,7 @@ def test_build_middlewares_omits_loop_detection_when_disabled(monkeypatch):
     )
 
     monkeypatch.setattr(lead_agent_module, "get_app_config", lambda: app_config)
-    monkeypatch.setattr(lead_agent_module, "build_lead_runtime_middlewares", lambda *, app_config, lazy_init=True: [])
+    monkeypatch.setattr(lead_agent_module, "build_lead_runtime_middlewares", lambda *, app_config, lazy_init=True, **_kwargs: [])
     monkeypatch.setattr(lead_agent_module, "_create_summarization_middleware", lambda **_kwargs: None)
     monkeypatch.setattr(lead_agent_module, "_create_todo_list_middleware", lambda is_plan_mode: None)
 
@@ -1117,7 +1120,7 @@ def test_build_middlewares_injects_configured_extension_middlewares(monkeypatch)
     manual_middleware = MagicMock()
 
     monkeypatch.setattr(lead_agent_module, "get_app_config", lambda: app_config)
-    monkeypatch.setattr(lead_agent_module, "build_lead_runtime_middlewares", lambda *, app_config, lazy_init=True: [])
+    monkeypatch.setattr(lead_agent_module, "build_lead_runtime_middlewares", lambda *, app_config, lazy_init=True, **_kwargs: [])
     monkeypatch.setattr(lead_agent_module, "_create_summarization_middleware", lambda **_kwargs: None)
     monkeypatch.setattr(lead_agent_module, "_create_todo_list_middleware", lambda is_plan_mode: None)
 
@@ -1148,7 +1151,7 @@ def test_build_middlewares_passes_subagent_total_limit_from_app_config(monkeypat
     app_config.subagents = SubagentsAppConfig(max_total_per_run=7)
 
     monkeypatch.setattr(lead_agent_module, "get_app_config", lambda: app_config)
-    monkeypatch.setattr(lead_agent_module, "build_lead_runtime_middlewares", lambda *, app_config, lazy_init=True: [])
+    monkeypatch.setattr(lead_agent_module, "build_lead_runtime_middlewares", lambda *, app_config, lazy_init=True, **_kwargs: [])
     monkeypatch.setattr(lead_agent_module, "_create_summarization_middleware", lambda **_kwargs: None)
     monkeypatch.setattr(lead_agent_module, "_create_todo_list_middleware", lambda is_plan_mode: None)
 
@@ -1171,7 +1174,7 @@ def test_build_middlewares_allows_runtime_subagent_total_limit_override(monkeypa
     app_config.subagents = SubagentsAppConfig(max_total_per_run=7)
 
     monkeypatch.setattr(lead_agent_module, "get_app_config", lambda: app_config)
-    monkeypatch.setattr(lead_agent_module, "build_lead_runtime_middlewares", lambda *, app_config, lazy_init=True: [])
+    monkeypatch.setattr(lead_agent_module, "build_lead_runtime_middlewares", lambda *, app_config, lazy_init=True, **_kwargs: [])
     monkeypatch.setattr(lead_agent_module, "_create_summarization_middleware", lambda **_kwargs: None)
     monkeypatch.setattr(lead_agent_module, "_create_todo_list_middleware", lambda is_plan_mode: None)
 
@@ -1202,7 +1205,7 @@ def test_build_middlewares_falls_back_to_app_config_for_null_subagent_total_limi
     app_config.subagents = SubagentsAppConfig(max_total_per_run=7)
 
     monkeypatch.setattr(lead_agent_module, "get_app_config", lambda: app_config)
-    monkeypatch.setattr(lead_agent_module, "build_lead_runtime_middlewares", lambda *, app_config, lazy_init=True: [])
+    monkeypatch.setattr(lead_agent_module, "build_lead_runtime_middlewares", lambda *, app_config, lazy_init=True, **_kwargs: [])
     monkeypatch.setattr(lead_agent_module, "_create_summarization_middleware", lambda **_kwargs: None)
     monkeypatch.setattr(lead_agent_module, "_create_todo_list_middleware", lambda is_plan_mode: None)
 
@@ -1252,7 +1255,7 @@ def test_build_middlewares_rejects_invalid_configured_extension_middleware(monke
     app_config.extensions = ExtensionsConfig(middlewares=[f"{__name__}:_make_model"])
 
     monkeypatch.setattr(lead_agent_module, "get_app_config", lambda: app_config)
-    monkeypatch.setattr(lead_agent_module, "build_lead_runtime_middlewares", lambda *, app_config, lazy_init=True: [])
+    monkeypatch.setattr(lead_agent_module, "build_lead_runtime_middlewares", lambda *, app_config, lazy_init=True, **_kwargs: [])
     monkeypatch.setattr(lead_agent_module, "_create_summarization_middleware", lambda **_kwargs: None)
     monkeypatch.setattr(lead_agent_module, "_create_todo_list_middleware", lambda is_plan_mode: None)
 
@@ -1272,7 +1275,7 @@ def test_build_middlewares_rejects_configured_extension_class_with_wrong_base(mo
     app_config.extensions = ExtensionsConfig(middlewares=[f"{__name__}:ConfiguredNonMiddleware"])
 
     monkeypatch.setattr(lead_agent_module, "get_app_config", lambda: app_config)
-    monkeypatch.setattr(lead_agent_module, "build_lead_runtime_middlewares", lambda *, app_config, lazy_init=True: [])
+    monkeypatch.setattr(lead_agent_module, "build_lead_runtime_middlewares", lambda *, app_config, lazy_init=True, **_kwargs: [])
     monkeypatch.setattr(lead_agent_module, "_create_summarization_middleware", lambda **_kwargs: None)
     monkeypatch.setattr(lead_agent_module, "_create_todo_list_middleware", lambda is_plan_mode: None)
 
@@ -1292,7 +1295,7 @@ def test_build_middlewares_reraises_configured_extension_instantiation_failure(m
     app_config.extensions = ExtensionsConfig(middlewares=[f"{__name__}:ConfiguredInitFailureMiddleware"])
 
     monkeypatch.setattr(lead_agent_module, "get_app_config", lambda: app_config)
-    monkeypatch.setattr(lead_agent_module, "build_lead_runtime_middlewares", lambda *, app_config, lazy_init=True: [])
+    monkeypatch.setattr(lead_agent_module, "build_lead_runtime_middlewares", lambda *, app_config, lazy_init=True, **_kwargs: [])
     monkeypatch.setattr(lead_agent_module, "_create_summarization_middleware", lambda **_kwargs: None)
     monkeypatch.setattr(lead_agent_module, "_create_todo_list_middleware", lambda is_plan_mode: None)
 
@@ -1312,7 +1315,7 @@ def test_build_middlewares_rejects_missing_configured_extension_module(monkeypat
     app_config.extensions = ExtensionsConfig(middlewares=["definitely_missing_pkg.middlewares_typo:GuardMiddleware"])
 
     monkeypatch.setattr(lead_agent_module, "get_app_config", lambda: app_config)
-    monkeypatch.setattr(lead_agent_module, "build_lead_runtime_middlewares", lambda *, app_config, lazy_init=True: [])
+    monkeypatch.setattr(lead_agent_module, "build_lead_runtime_middlewares", lambda *, app_config, lazy_init=True, **_kwargs: [])
     monkeypatch.setattr(lead_agent_module, "_create_summarization_middleware", lambda **_kwargs: None)
     monkeypatch.setattr(lead_agent_module, "_create_todo_list_middleware", lambda is_plan_mode: None)
 
