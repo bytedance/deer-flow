@@ -39,7 +39,7 @@ async def test_same_owner_atomic_replacement_does_not_fence_its_old_run(store, s
 
 
 @pytest.mark.anyio
-async def test_fast_renewal_exception_retains_deadline_fencing():
+async def test_fast_renewal_exception_retains_deadline_fencing(run_lease_clock, monkeypatch):
     from deerflow.runtime.runs.store.memory import MemoryRunStore
 
     store = MemoryRunStore()
@@ -47,22 +47,30 @@ async def test_fast_renewal_exception_retains_deadline_fencing():
     record = await manager.create_or_reject("thread")
     await manager.try_start(record.run_id)
     record.task = asyncio.create_task(asyncio.Event().wait())
-    expiry = datetime.now(UTC) + timedelta(milliseconds=100)
-    record.lease_expires_at = expiry.isoformat()
-    store._runs[record.run_id]["lease_expires_at"] = expiry.isoformat()
+    expiry = datetime.fromisoformat(record.lease_expires_at)
+    run_lease_clock.track_loop()
     store.renew_lease = AsyncMock(side_effect=RuntimeError("unavailable"))
-    expired = asyncio.Event()
-    loop = asyncio.get_running_loop()
-    handle = loop.call_later(0.15, expired.set)
+
+    # Give the failed renewal the full lease. Advancing to expiry also makes
+    # the periodic heartbeat due, so hold its retry until after the assertions.
+    renew_once = manager._renew_leases
+    allow_retry = asyncio.Event()
+
+    async def gated_renewal(*, wait=True):
+        await allow_retry.wait()
+        await renew_once(wait=wait)
+
+    monkeypatch.setattr(manager, "_renew_leases", gated_renewal)
     await manager.start_heartbeat()
     try:
-        await manager._renew_leases()
-        await expired.wait()
-        assert datetime.now(UTC) > expiry
+        await renew_once()
+        assert not record.ownership_lost
+        await run_lease_clock.advance_past(expiry)
+        store.renew_lease.assert_awaited_once()
         assert await store.claim_for_takeover(record.run_id, grace_seconds=0, error="peer recovery")
         assert record.ownership_lost, "the failed lease check exited and left no deadline decision before the next heartbeat tick"
     finally:
-        handle.cancel()
+        allow_retry.set()
         await manager.stop_heartbeat(timeout=1)
         record.task.cancel()
         await asyncio.gather(record.task, return_exceptions=True)
@@ -197,51 +205,35 @@ async def test_atomic_exception_settles_attempt_without_cancelling_old_worker():
 
 
 @pytest.mark.anyio
-async def test_successful_renewal_invalidates_the_earlier_deadline_guard():
+async def test_successful_renewal_invalidates_the_earlier_deadline_guard(run_lease_clock):
     from deerflow.runtime.runs.store.memory import MemoryRunStore
 
     store = MemoryRunStore()
     manager = manager_for(store)
     record = await manager.create_or_reject("thread")
-    initial = (datetime.now(UTC) + timedelta(milliseconds=100)).isoformat()
-    record.lease_expires_at = initial
-    store._runs[record.run_id]["lease_expires_at"] = initial
+    initial = datetime.fromisoformat(record.lease_expires_at)
+    run_lease_clock.track_loop()
+    run_lease_clock.current = initial - timedelta(seconds=1)
     original = store.renew_lease
     store.renew_lease = AsyncMock(side_effect=RuntimeError("unavailable"))
-    await manager._renew_leases()
-    store.renew_lease = original
-    await manager._renew_leases()
-    elapsed = asyncio.Event()
-    asyncio.get_running_loop().call_later(0.15, elapsed.set)
-    await elapsed.wait()
-    assert not record.ownership_lost
-    assert record.lease_expires_at != initial
-    await manager.stop_heartbeat(timeout=0.1)
+    try:
+        await manager._renew_leases()
+        store.renew_lease.assert_awaited_once()
+        store.renew_lease = original
+        await manager._renew_leases()
+        await run_lease_clock.advance_past(initial)
+        assert not record.ownership_lost
+        assert datetime.fromisoformat(record.lease_expires_at) > run_lease_clock.current
+    finally:
+        await manager.stop_heartbeat(timeout=0.1)
 
 
 @pytest.mark.anyio
-async def test_expiry_fences_even_while_atomic_ack_holds_the_manager_lock(monkeypatch):
-    from deerflow.runtime.runs import manager as manager_module
-    from deerflow.runtime.runs.store import memory as memory_store
-    from deerflow.utils import time as time_utils
+async def test_expiry_fences_even_while_atomic_ack_holds_the_manager_lock(run_lease_clock):
+    from deerflow.runtime.runs.store.memory import MemoryRunStore
 
-    wall_start = datetime.now(UTC)
-    elapsed = timedelta()
-    loop = asyncio.get_running_loop()
-    real_loop_time = loop.time
-
-    class LeaseClock(datetime):
-        @classmethod
-        def now(cls, tz=None):
-            instant = wall_start + elapsed
-            return instant.astimezone(tz) if tz is not None else instant.replace(tzinfo=None)
-
-    monkeypatch.setattr(manager_module, "datetime", LeaseClock)
-    monkeypatch.setattr(memory_store, "datetime", LeaseClock)
-    monkeypatch.setattr(time_utils, "datetime", LeaseClock)
-    monkeypatch.setattr(loop, "time", lambda: real_loop_time() + elapsed.total_seconds())
-
-    store = memory_store.MemoryRunStore()
+    run_lease_clock.track_loop()
+    store = MemoryRunStore()
     manager = manager_for(store)
     old = await manager.create_or_reject("thread")
     expiry = datetime.fromisoformat(old.lease_expires_at)
@@ -265,7 +257,7 @@ async def test_expiry_fences_even_while_atomic_ack_holds_the_manager_lock(monkey
     try:
         await asyncio.wait_for(renewing.wait(), 1)
         # The replacement starts with a later lease than the run it interrupts.
-        elapsed = timedelta(seconds=2)
+        run_lease_clock.current += timedelta(seconds=2)
         admission = asyncio.create_task(manager.create_or_reject("thread", multitask_strategy="rollback"))
         await asyncio.wait_for(committed.wait(), 1)
         assert not old.ownership_lost
@@ -273,7 +265,7 @@ async def test_expiry_fences_even_while_atomic_ack_holds_the_manager_lock(monkey
         # Keep the manager lock busy and the committed admission ACK paused.
         await asyncio.wait_for(manager._lock.acquire(), 1)
         try:
-            elapsed = expiry - wall_start + timedelta(seconds=1)
+            run_lease_clock.current = expiry + timedelta(seconds=1)
             allow_renew.set()
             done, _ = await asyncio.wait({renewal}, timeout=1)
             assert renewal in done, "expiry fencing waited behind the manager lock"
@@ -283,7 +275,7 @@ async def test_expiry_fences_even_while_atomic_ack_holds_the_manager_lock(monkey
             manager._lock.release()
         release_ack.set()
         replacement = await asyncio.wait_for(admission, 1)
-        assert datetime.fromisoformat(replacement.lease_expires_at) > LeaseClock.now(UTC)
+        assert datetime.fromisoformat(replacement.lease_expires_at) > run_lease_clock.current
         assert old.ownership_lost
         assert not manager._has_terminal_ack(old)
         assert not manager._terminal_attempts

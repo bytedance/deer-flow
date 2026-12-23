@@ -107,6 +107,14 @@ and subagent tool restrictions on the final instances before creating the graph.
 
 Web chats accept direct model choices such as “ask MODEL to handle this”, “use MODEL for this turn”, and “from now on use MODEL”; Chinese equivalents are supported too. A child choice leaves the main model unchanged, a one-turn choice leaves defaults unchanged, and a conversation choice uses the existing browser-local thread override without changing account preferences. Choices resolve against available configurations and optional `models[].aliases`; ambiguous names or scopes show a selection card before execution, while delegation still requires enabled subagents (Ultra mode).
 
+If you use Steer while sub-agents are running, the original task cards keep showing progress while the run is active, including after reconnecting. The cards stay above your Steer message, even when tasks finish out of order. If a result cannot yet be matched to a task, its title stays visible. **Loading...** appears beside the title only while the chat fetches earlier messages. The cards keep the final status and any reported token usage when you reopen the chat.
+
+When a task starts after approval, its card stays at the original request. The status and expanded steps follow the run that executes the task. If the same message also calls another tool, loading older history keeps that tool’s output with its call.
+
+Each task card uses the dispatching message ID and tool call ID to match live progress and load saved steps from the execution run. You can expand a later task while older messages are still loading, even if both tasks used the same call ID.
+
+For older steps without a dispatch ID, the card waits for the complete history and checks that only one task in the execution run used the call ID. If the steps remain ambiguous, the card shows **Step history unavailable** and keeps the confirmed status, result and token usage.
+
 When a sub-agent ends with `return_direct=True` tools, including tools contributed by extension middleware, their outputs are returned in tool-call order. A failed tool marks the task as failed while preserving the batch outputs.
 
 After its stream closes, a cancelled sub-agent keeps its execution slot until
@@ -180,6 +188,24 @@ Saving a model switch waits until the selected model is available; unrelated
 edits remain saveable without the catalog. Incompatible saved reasoning values
 are shown explicitly so they can be replaced with Inherit or a supported value.
 
+Regular and custom Agent chats first use the model you chose for the
+conversation if it is still available. Next they try your saved account model
+(or your saved browser choice when authentication is disabled). If neither
+is available, a regular chat uses the first available model. A custom Agent
+chat waits for the Agent's configuration and uses its model if available,
+then falls back to the first available model. Automatic choices do not change
+your saved preference or carry over when you switch chats.
+
+In a custom Agent chat, the composer waits for the model catalog before
+starting a run. If the catalog is empty or fails to load, the composer keeps
+your draft and waits for a model before sending a message or starting a new
+goal. In an existing chat you can still use `/goal`, `/goal clear` and
+`/context compact` without attachments.
+
+If a model requires or does not support thinking, the composer adapts the
+mode for that model. Returning to a compatible model restores your preferred
+mode, including when you switch chats from the sidebar.
+
 In web chats, an Agent's thinking and effort settings take precedence over the
 mode preset. A dispatch-only Agent can turn thinking off and still delegate in
 Ultra. If you switch to a model that requires thinking, it runs with thinking
@@ -236,6 +262,12 @@ lead Agent's `skills` to `["data-analysis"]` too. The default unrestricted lead
 leaves its skill view unverified for reuse, even when the installed files happen
 to match.
 
+A `task` resumed from a checkpoint can share the lead's sandbox when the
+provider confirms that it still has the recorded skill projection revision.
+The task pins that revision through execution and sandbox cleanup. If the
+revision is missing or cannot be verified, the sub-agent needs a separate
+skill view.
+
 Durable `batch_task` items follow the same matching-view rule on OpenSandbox,
 although they run after the lead's run has ended. `batch_task` records the
 lead's view and the thread skill projection revision it was published as.
@@ -279,7 +311,15 @@ from the live stream with truncated previews.
 Sub-agent cards keep unrecognized structured task statuses in progress. Accompanying
 result text does not turn an unknown status into success or failure.
 
-Cancelled or timed-out background sub-agent executions retain provider-reported token usage from completed model calls, including responses received before their next progress update. Final usage delivery to the parent run does not count earlier progress snapshots twice.
+With token tracking enabled, the parent run's `llm_call_count` includes each
+completed model call by a `task` sub-agent, even when the provider omits token
+usage. If usage is still missing when the task ends, the parent increments
+`missing_usage_calls` for that model and the run's cost stays unknown.
+An explicit zero counts as a call without marking usage as missing.
+
+The parent retains completed calls even if the sub-agent is cancelled or
+times out before its next progress update. The parent counts each call and
+its tokens once, even if the final report repeats a progress snapshot.
 
 For `tests_passed:go test ./...`, packages marked `[no test files]` or `[no tests to run]` do not veto a passing summary from another package. Runs with only zero-test package summaries remain `UNVERIFIED`; failures still take precedence. Under `-v`, a record whose per-case lines are all `--- SKIP` also remains `UNVERIFIED`: Go exits 0 and prints the same `ok` banner, so nothing ran to pass. Non-verbose output cannot separate an all-skipped package from a passing one and stays trusted as recorded. This checks recorded execution evidence, not claim correctness.
 
@@ -427,6 +467,8 @@ submitted without a follow-up.
 
 Ordinary `task` delegation and explicit durable `batch_task` execution share the startup-scoped `subagent_runtime` process capacity. Batch mode keeps large independent item sets in SQL with separate total, live, and running limits, restart recovery, bounded results, and a thread-scoped Web UI panel. The panel pages through bounded previews on demand and opens a selected item’s stored report and captured evidence for review. Citations open the matching saved excerpt without contacting the provider, and an open result refreshes until the item finishes and when the item list observes a later retry. Closed result dialogs do not fetch full details. Bulk stored results remain available through the owner-scoped JSONL export, while internal execution and authorization context never enters owner-facing responses. If the batch worker is later stopped or disabled, threads with persisted batches retain read-only item inspection and JSONL export; execution controls remain disabled until the worker is running again. See `config.example.yaml` and [the implementation contract](../../docs/plans/2026-08-24-subagent-batch-capacity-implementation.md) for limits and recovery semantics.
 
+When the items of a batch differ only by a number, such as chunk files `chunk-1.csv` to `chunk-M.csv`, the lead passes `item_template` instead of `items`: one `prompt`, an optional `key` (default `item-{n}`) and optional `acceptance_criteria`, each with `{n}` where the item number goes, plus `count` and an optional `first` (default 1). `batch_task` builds the items in code before submission, so the tool call has the same size for any count and the model does not write out a long list, which its output limit would cut short. The built items are submitted, stored and shown exactly like listed ones. Before any item is built, `count` is checked against `max_items_per_batch`; the item with the highest number is built first, and `count` times its size (key, prompt and criteria) must stay within 10,000,000 characters, about 100 characters per item at the 100,000-item ceiling. Longer shared instructions go in a file the prompt names, or the work is split into several batches. `first` is at most 1,000,000,000, and the template's criteria have the same 20 × 500 character bound as `task`, checked again after `{n}` is replaced. The build runs off the event loop. Only the literal `{n}` is replaced, template items carry no `depends_on`, and a call gives either `items` or `item_template` (an empty `items` list counts as absent).
+
 Each model response can create a batch even when the provider reuses a tool-call
 ID. A new batch's submission receipt counts its items as pending.
 Replaying the same call with the same request returns the stored batch ID
@@ -460,9 +502,17 @@ Snapshots preserve whole excerpts, not freshly fetched provider content. They in
 
 Explicitly enabled nested `task` delegation propagates omitted opaque source IDs in its captured artifact. Each outer report filters and deduplicates those IDs, and independently captured evidence can restore an omitted source. The durable snapshot publishes only the final count. Legacy task artifacts without omission IDs cannot reconstruct earlier forwarding losses; unknown prose citations are not treated as captured evidence.
 
+During a graceful shutdown, the worker returns claimed items that have not started to the queue without using a retry, provided it still owns their leases. Items that already started keep their attempts.
+
 If an item's final lease expires after exhausting the retry budget, the batch reaches a terminal state once all items are terminal: `failed` when none succeeded, or `completed` when at least one succeeded. The item remains `failed` in both cases so partial results stay visible.
 
 Paused batches also reconcile expired attempts after a worker exits. Retryable items remain queued without starting new work until you explicitly resume the batch; exhausted attempts become failed and can be retried individually.
+
+When a provider outage or rate limit delays a retry, the item returns to
+`pending` so another ready item can run. After the delay, it still needs a
+free slot in `max_live_items`. An attempt counts toward `max_attempts` if a
+tool ran, even if the tool raised an error after writing data. A call rejected
+before execution leaves the attempt refundable.
 
 Durable batches also pause automatically after three consecutive item attempts
 end with a framework-classified provider-unavailable error (transient, busy, or

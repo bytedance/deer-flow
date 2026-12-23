@@ -222,6 +222,174 @@ async def test_batch_task_conflicts_without_creating_another_batch(batch_service
     assert [(item["item_key"], item["prompt"]) for item in items] == [("job-1", "Do job 1")]
 
 
+def _template_dispatch(args: dict, *, message_id: str = "ai-template") -> AIMessage:
+    return AIMessage(content="", id=message_id, tool_calls=[{"name": "batch_task", "id": "call_0", "args": {"title": "Chunks", "subagent_type": "general-purpose", **args}}])
+
+
+async def _submit_through_graph(service, dispatch: AIMessage, run_id: str = "run-1") -> ToolMessage:
+    graph = create_agent(model=_ScriptedModel(messages=iter([dispatch, AIMessage(content="Done")])), tools=tool_module.bind_batch_tools(service))
+    state = await graph.ainvoke({"messages": [HumanMessage("Process the chunks")]}, {"configurable": {"thread_id": "thread-1"}}, context={"user_id": "user-1", "run_id": run_id})
+    return next(message for message in state["messages"] if isinstance(message, ToolMessage))
+
+
+_CHUNK_TEMPLATE = {
+    "key": "chunk-{n}",
+    "prompt": "Process chunk-{n}.csv; keep {placeholders} as written",
+    "acceptance_criteria": ["file:/mnt/user-data/outputs/result-{n}.csv non-empty"],
+    "count": 3,
+    "first": 2,
+}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("args", "expected"),
+    [
+        (
+            {"item_template": _CHUNK_TEMPLATE},
+            [(f"chunk-{n}", f"Process chunk-{n}.csv; keep {{placeholders}} as written", [f"file:/mnt/user-data/outputs/result-{n}.csv non-empty"]) for n in (2, 3, 4)],
+        ),
+        ({"items": [], "item_template": {"prompt": "Do {n}", "count": 2}}, [("item-1", "Do 1", None), ("item-2", "Do 2", None)]),
+        ({"item_template": {"key": "only", "prompt": "Do it", "count": 1}}, [("only", "Do it", None)]),
+    ],
+    ids=["chunks", "empty-items-list", "single-item-without-placeholder"],
+)
+async def test_item_template_submits_the_built_items(batch_service, args, expected) -> None:
+    service, repository = batch_service
+
+    receipt = await _submit_through_graph(service, _template_dispatch(args))
+
+    assert receipt.status == "success", receipt.content
+    items = await repository.list_items(receipt.additional_kwargs["subagent_batch_id"], user_id="user-1", include_prompt=True)
+    assert [(item["item_key"], item["prompt"], item["acceptance_criteria"]) for item in items] == expected
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("args", "error"),
+    [
+        ({}, "at least one item"),
+        ({"items": [{"key": "a", "prompt": "one"}], "item_template": {"prompt": "Do {n}", "count": 2}}, "not both"),
+        ({"item_template": {"key": "same", "prompt": "Do {n}", "count": 2}}, "{n} in key"),
+        ({"item_template": {"prompt": "Same work", "count": 2}}, "{n} in prompt"),
+        ({"item_template": {"key": "k" * 125 + "{n}", "prompt": "Do {n}", "count": 2, "first": 999}}, "Item 1000 of the template is invalid: key"),
+        ({"item_template": {"prompt": "Do {n}", "count": SubagentBatchesConfig().max_items_per_batch + 1}}, "at most 5000 items per batch"),
+        ({"item_template": {"prompt": "x" * 3_000 + "{n}", "count": 5_000}}, "would expand to more than"),
+        ({"item_template": {"key": "{n}", "prompt": "{n}", "count": 1_001, "first": 999_000_000, "acceptance_criteria": ["{n}" + "x" * 490] * 20}}, "would expand to more than"),
+        ({"item_template": {"prompt": "Do {n}", "count": 2, "first": 1_000_000_001}}, "first"),
+        ({"item_template": {"prompt": "Do {n}", "count": 2, "first": 999_999_000, "acceptance_criteria": ["{n}" * 166]}}, "longer than 500 characters once {n} is replaced"),
+        ({"item_template": {"prompt": "Do {n}", "count": 2, "acceptance_criteria": ["file:a-{n} exists"] * 21}}, "acceptance_criteria"),
+        ({"item_template": {"prompt": "Do {n}", "count": 0}}, "count"),
+        ({"item_template": {"prompt": "Do {n}", "count": "3"}}, "count"),
+        ({"item_template": {"prompt": "Do {n}", "count": 2, "first": -1}}, "first"),
+        ({"item_template": {"prompt": "Do {n}", "count": 2, "depends_on": ["item-1"]}}, "depends_on"),
+    ],
+    ids=[
+        "neither",
+        "both",
+        "constant-key",
+        "constant-prompt",
+        "key-too-long",
+        "over-configured-limit",
+        "too-large",
+        "too-large-by-numbers-and-criteria",
+        "first-too-large",
+        "criterion-too-long-once-built",
+        "too-many-criteria",
+        "zero-count",
+        "string-count",
+        "negative-first",
+        "depends-on",
+    ],
+)
+async def test_batch_task_rejects_unusable_item_input_without_submitting(batch_service, args, error) -> None:
+    service, repository = batch_service
+
+    receipt = await _submit_through_graph(service, _template_dispatch(args))
+
+    assert receipt.status == "error"
+    assert error in receipt.content
+    assert await repository.list_by_thread("thread-1", user_id="user-1") == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("changed", [False, True], ids=["same-template", "changed-count"])
+async def test_item_template_replay_returns_the_batch_or_conflicts(batch_service, changed) -> None:
+    service, repository = batch_service
+    tools = tool_module.bind_batch_tools(service)
+    config = {"configurable": {"thread_id": "thread-1"}}
+
+    async def submit(dispatch, run_id):
+        graph = create_agent(model=_ScriptedModel(messages=iter([dispatch, AIMessage(content="Done")])), tools=tools)
+        state = await graph.ainvoke(
+            {"messages": [HumanMessage("Process the chunks")]},
+            config,
+            context={"user_id": "user-1", "run_id": run_id, THREAD_INCARNATION_CONTEXT_KEY: "incarnation-1"},
+        )
+        return next(message for message in state["messages"] if isinstance(message, ToolMessage))
+
+    first = await submit(_template_dispatch({"item_template": _CHUNK_TEMPLATE}), "run-1")
+    replay = await submit(_template_dispatch({"item_template": {**_CHUNK_TEMPLATE, "count": 4} if changed else _CHUNK_TEMPLATE}), "resumed-run")
+
+    batch_id = first.additional_kwargs["subagent_batch_id"]
+    if changed:
+        assert replay.status == "error" and "submission conflict" in replay.content.lower()
+    else:
+        assert replay.status == "success" and replay.additional_kwargs["subagent_batch_id"] == batch_id
+    assert [batch["id"] for batch in await repository.list_by_thread("thread-1", user_id="user-1")] == [batch_id]
+    assert [item["item_key"] for item in await repository.list_items(batch_id, user_id="user-1")] == ["chunk-2", "chunk-3", "chunk-4"]
+
+
+@pytest.mark.asyncio
+async def test_item_template_checkpoint_replay_survives_a_lowered_limit(batch_service) -> None:
+    service, repository = batch_service
+    receipts = []
+
+    @wrap_tool_call
+    async def lose_first_receipt(request, handler):
+        command = await handler(request)
+        receipts.append(_message(command))
+        if len(receipts) == 1:
+            raise RuntimeError("Lost receipt before checkpoint")
+        return command
+
+    checkpointer = InMemorySaver()
+    config = {"configurable": {"thread_id": "thread-1"}}
+    model = _ScriptedModel(messages=iter([_template_dispatch({"item_template": _CHUNK_TEMPLATE}), AIMessage(content="Done")]))
+
+    def graph(submitter):
+        return create_agent(
+            model=model,
+            tools=tool_module.bind_batch_tools(submitter),
+            checkpointer=checkpointer,
+            middleware=[lose_first_receipt],
+        )
+
+    with pytest.raises(RuntimeError, match="Lost receipt before checkpoint"):
+        await graph(service).ainvoke({"messages": [HumanMessage("Process the chunks")]}, config, context={"user_id": "user-1", "run_id": "run-1"})
+    # The Gateway restarts with a limit below the accepted batch's three items.
+    lowered = SubagentBatchService(repository=repository, config=SubagentBatchesConfig(max_items_per_batch=2), runtime_config=SubagentRuntimeConfig())
+    await graph(lowered).ainvoke(None, config, context={"user_id": "user-1", "run_id": "resumed-run"})
+
+    batch_id = receipts[0].additional_kwargs["subagent_batch_id"]
+    assert [receipt.status for receipt in receipts] == ["success", "success"], receipts[1].content
+    assert receipts[1].additional_kwargs["subagent_batch_id"] == batch_id
+    assert [batch["id"] for batch in await repository.list_by_thread("thread-1", user_id="user-1")] == [batch_id]
+    assert [item["item_key"] for item in await repository.list_items(batch_id, user_id="user-1")] == ["chunk-2", "chunk-3", "chunk-4"]
+
+
+@pytest.mark.asyncio
+async def test_new_over_limit_template_is_rejected_before_building_items(batch_service, monkeypatch) -> None:
+    service, repository = batch_service
+    monkeypatch.setattr(tool_module, "expand_item_template", lambda template: pytest.fail("built items for a rejected template"))
+    lowered = SubagentBatchService(repository=repository, config=SubagentBatchesConfig(max_items_per_batch=2), runtime_config=SubagentRuntimeConfig())
+
+    receipt = await _submit_through_graph(lowered, _template_dispatch({"item_template": _CHUNK_TEMPLATE}))
+
+    assert receipt.status == "error" and "at most 2 items per batch" in receipt.content
+    assert await repository.list_by_thread("thread-1", user_id="user-1") == []
+
+
 def test_batch_schema_advertises_continuation_only_with_run_capability():
     tools = list(tool_module.bind_batch_tools(AsyncMock()))
     limited = tool_module.restrict_batch_continuation(tools, available=False)
@@ -234,6 +402,7 @@ def test_batch_schema_advertises_continuation_only_with_run_capability():
     assert "continuation" in properties(interactive)
     assert properties(limited) == {name: field for name, field in properties(interactive).items() if name != "continuation"}
     assert "continuation" in properties(tools)
+    assert {"items", "item_template"} <= set(properties(limited))
 
 
 @pytest.mark.asyncio

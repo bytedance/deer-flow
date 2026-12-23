@@ -6,10 +6,12 @@ Supports schema inspection, SQL queries, statistical summaries, and result expor
 """
 
 import argparse
+import codecs
 import glob
 import hashlib
 import json
 import logging
+import math
 import os
 import re
 import shutil
@@ -19,6 +21,7 @@ import uuid
 from collections import Counter
 from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
+from decimal import Decimal
 from pathlib import Path
 
 logging.basicConfig(level=logging.INFO, format="%(message)s")
@@ -56,8 +59,8 @@ def compute_files_hash(files: list[str]) -> str:
         hasher.update(name)
         extension = os.path.splitext(file_path)[1].lower()
         if extension == ".csv":
-            # Older generations may contain rows from a glob-matched neighbor.
-            hasher.update(b"literal-csv-path\0")
+            # Older imports could take rows from a glob match or values from Hive paths.
+            hasher.update(b"literal-csv-path-v2\0")
         elif extension == ".xls":
             # Rebuild legacy caches that might have dropped a mixed-type sheet.
             hasher.update(b"legacy-xls-v2\0")
@@ -400,7 +403,7 @@ def _load_csv(
     try:
         with _csv_source(file_path) as source:
             con.execute(
-                f"CREATE TABLE {_quote_identifier(table_name)} AS SELECT * FROM read_csv_auto(?)",
+                f"CREATE TABLE {_quote_identifier(table_name)} AS SELECT * FROM read_csv_auto(?, hive_partitioning = false)",
                 [source],
             )
         table_map[alias] = table_name
@@ -412,7 +415,36 @@ def _load_csv(
         )
     except (duckdb.Error, OSError) as e:
         reason = str(e).strip().split("\n", 1)[0]
+        # DuckDB's wording differs between versions, so decode the bytes instead.
+        if isinstance(e, duckdb.Error) and _is_readable_non_utf8(file_path):
+            reason = (
+                "the file is not valid UTF-8. Convert it to UTF-8 (for example, "
+                'save it as "CSV UTF-8" in Excel) and run the analysis again.'
+            )
         raise ValueError(f"Failed to load CSV '{file_path}': {reason}") from e
+
+
+def _is_readable_non_utf8(file_path: str) -> bool:
+    """Stream the file through a UTF-8 decoder after DuckDB rejected it."""
+    decoder = codecs.getincrementaldecoder("utf-8")()
+    try:
+        with open(file_path, "rb") as handle:
+            while chunk := handle.read(1 << 16):
+                decoder.decode(chunk)
+        decoder.decode(b"", final=True)
+    except UnicodeDecodeError:
+        return True
+    except OSError:
+        # Keep DuckDB's original diagnostic when the file cannot be reread.
+        return False
+    return False
+
+
+_CONSOLE_ESCAPES = str.maketrans({"\r": r"\r", "\n": r"\n"})
+
+
+def _console_text(text: str) -> str:
+    return text.translate(_CONSOLE_ESCAPES)
 
 
 def action_inspect(con: duckdb.DuckDBPyConnection, table_map: dict[str, str]) -> str:
@@ -421,7 +453,9 @@ def action_inspect(con: duckdb.DuckDBPyConnection, table_map: dict[str, str]) ->
 
     for original_name, table_name in table_map.items():
         output_parts.append(f"\n{'=' * 60}")
-        output_parts.append(f'Table: {original_name} (SQL name: "{table_name}")')
+        output_parts.append(
+            f'Table: {_console_text(original_name)} (SQL name: "{_console_text(table_name)}")'
+        )
         output_parts.append(f"{'=' * 60}")
 
         # Get row count
@@ -437,7 +471,7 @@ def action_inspect(con: duckdb.DuckDBPyConnection, table_map: dict[str, str]) ->
         output_parts.append(f"{'-' * 30} {'-' * 15} {'-' * 8}")
         for col in columns:
             col_name, col_type, nullable = col[0], col[1], col[2]
-            output_parts.append(f"{col_name:<30} {col_type:<15} {nullable}")
+            output_parts.append(f"{_console_text(col_name):<30} {col_type:<15} {nullable}")
 
         # Get non-null counts per column
         col_names = [col[0] for col in columns]
@@ -451,7 +485,7 @@ def action_inspect(con: duckdb.DuckDBPyConnection, table_map: dict[str, str]) ->
             non_null_counts = con.execute(non_null_sql).fetchone()
             output_parts.append("\nNon-null counts:")
             for i, c in enumerate(col_names):
-                output_parts.append(f"  {c}: {non_null_counts[i]} / {row_count}")
+                output_parts.append(f"  {_console_text(c)}: {non_null_counts[i]} / {row_count}")
         except Exception:
             pass
 
@@ -466,10 +500,10 @@ def action_inspect(con: duckdb.DuckDBPyConnection, table_map: dict[str, str]) ->
             sample = con.execute(
                 f"SELECT * FROM {_quote_identifier(table_name)} LIMIT 5"
             ).fetchall()
-            header = [col[0] for col in columns]
+            header = [_console_text(col[0]) for col in columns]
             output_parts.append("  " + " | ".join(header))
             for row in sample:
-                output_parts.append("  " + " | ".join(str(v) for v in row))
+                output_parts.append("  " + " | ".join(_console_text(str(v)) for v in row))
 
     result = "\n".join(output_parts)
     print(result)
@@ -496,6 +530,7 @@ def action_query(
                 )
         result = con.execute(sql)
         columns = [desc[0] for desc in result.description]
+        column_types = [desc[1] for desc in result.description]
         rows = result.fetchall()
     except Exception as e:
         error_msg = f"SQL Error: {e}\n\nAvailable tables:\n"
@@ -503,12 +538,17 @@ def action_query(
             cols = con.execute(f"DESCRIBE {_quote_identifier(tbl)}").fetchall()
             col_names = [c[0] for c in cols]
             error_msg += f'  "{tbl}" ({orig}): {", ".join(col_names)}\n'
-        print(error_msg)
-        return error_msg
+        raise ValueError(error_msg.rstrip("\n")) from e
 
     # Format output
     if output_file:
-        return _export_results(columns, rows, output_file, input_files=input_files)
+        return _export_results(
+            columns,
+            rows,
+            output_file,
+            input_files=input_files,
+            column_types=column_types,
+        )
 
     # Print as table
     return _format_table(columns, rows)
@@ -521,11 +561,18 @@ def _format_table(columns: list[str], rows: list[tuple]) -> str:
         print(msg)
         return msg
 
+    # Keep each console row on one line and measure the visible escapes.
+    columns = [_console_text(str(c)) for c in columns]
+    rows = [
+        ["NULL" if v is None else _console_text(_text_cell(v)) for v in row]
+        for row in rows
+    ]
+
     # Calculate column widths
     col_widths = [len(str(c)) for c in columns]
     for row in rows:
         for i, val in enumerate(row):
-            col_widths[i] = max(col_widths[i], len(str(val)))
+            col_widths[i] = max(col_widths[i], len(val))
 
     # Cap column width
     max_width = 40
@@ -539,7 +586,7 @@ def _format_table(columns: list[str], rows: list[tuple]) -> str:
     parts.append(separator)
     for row in rows:
         row_str = " | ".join(
-            str(v)[:max_width].ljust(col_widths[i]) for i, v in enumerate(row)
+            v[:max_width].ljust(col_widths[i]) for i, v in enumerate(row)
         )
         parts.append(row_str)
 
@@ -549,16 +596,142 @@ def _format_table(columns: list[str], rows: list[tuple]) -> str:
     return result
 
 
+# Nested text cells (CSV, Markdown, console) share _json_default for DECIMAL but
+# not _json_value: that one is the lossless JSON export and raises on non-finite
+# floats and colliding MAP keys, while a display cell must always render. It
+# also uses isoformat() where a text cell shows the same str() as a top-level one.
+def _text_value(value: object) -> object:
+    """Convert a nested DuckDB value to JSON-ready data, with text for MAP keys."""
+    if isinstance(value, dict):
+        # Keys that print the same, possible only with UNION keys, keep the
+        # last entry. This is display text; use the JSON export for exact keys.
+        return {
+            key
+            if key is None or isinstance(key, (str, int, float, bool))
+            else str(_text_value(key)): _text_value(item)
+            for key, item in value.items()
+        }
+    if isinstance(value, (list, tuple)):
+        return [_text_value(item) for item in value]
+    if isinstance(value, (bytes, bytearray)):
+        return value.hex()
+    if isinstance(value, Decimal):
+        try:
+            return _json_default(value)
+        except ValueError:
+            return str(value)
+    if isinstance(value, float) and not math.isfinite(value):
+        # Bare NaN/Infinity are not valid JSON, so nested cells carry them as strings.
+        return "NaN" if math.isnan(value) else ("Infinity" if value > 0 else "-Infinity")
+    if value is None or isinstance(value, (str, int, float, bool)):
+        return value
+    # DATE, TIME, TIMESTAMP, INTERVAL, UUID: the text a top-level cell gets.
+    return str(value)
+
+
+def _text_cell(value: object) -> str:
+    """Render one result value for CSV, Markdown or the console without Python reprs."""
+    if value is None:
+        return ""
+    if isinstance(value, (list, tuple, dict)):
+        return json.dumps(_text_value(value), ensure_ascii=False)
+    if isinstance(value, (bytes, bytearray)):
+        return value.hex()
+    return str(value)
+
+
+# Keep table escapes and encode inline markup as text. Character references
+# avoid producing backslash-bracket pairs that the preview treats as LaTeX.
+_MARKDOWN_CELL_ESCAPES = str.maketrans(
+    {
+        **{char: f"&#{ord(char)};" for char in "*_[]`~$@"},
+        "\\": r"\\",
+        "|": r"\|",
+        "&": "&amp;",
+        "<": "&lt;",
+        ">": "&gt;",
+    }
+)
+_MARKDOWN_AUTOLINK_PREFIX = re.compile(r"https?:(?=//)|www\.", re.IGNORECASE)
+
+
 def _markdown_cell(value: object) -> str:
-    """Keep table delimiters and line breaks inside a single Markdown cell."""
-    return (
-        str(value)
-        .replace("\\", "\\\\")
-        .replace("|", "\\|")
-        .replace("\r\n", "\n")
-        .replace("\r", "\n")
-        .replace("\n", "<br>")
+    """Preserve cell text and render only source line breaks as ``<br>``."""
+    escaped = _text_cell(value).translate(_MARKDOWN_CELL_ESCAPES)
+    # GFM can consume entities verbatim inside a bare autolink. Defer link
+    # detection until after entity decoding by escaping the prefix punctuation.
+    escaped = _MARKDOWN_AUTOLINK_PREFIX.sub(
+        lambda match: f"{match[0][:-1]}&#{ord(match[0][-1])};", escaped
     )
+    return escaped.replace("\r\n", "\n").replace("\r", "\n").replace("\n", "<br>")
+
+
+def _json_default(value: object) -> object:
+    """Write DECIMAL results as JSON numbers only when no digits are lost."""
+    if isinstance(value, Decimal):
+        number = float(value)
+        # The shortest float text must still compare equal to the original.
+        if Decimal(repr(number)) == value:
+            return number
+        # Large integers such as -2**63 are exact doubles whose repr is shortened.
+        if value == value.to_integral_value() and Decimal(number) == value:
+            return int(value)
+        raise ValueError(
+            f"DECIMAL value {value} cannot be exported as an exact JSON number. "
+            "CAST it to DOUBLE to accept rounding, or to VARCHAR to keep every digit."
+        )
+    return str(value)
+
+
+def _lossy_map_key_type(column_type: object) -> str | None:
+    """Return a MAP key type, at any depth, whose entries fetchall() can merge."""
+    type_id = getattr(column_type, "id", None)
+    if type_id not in ("map", "list", "array", "struct", "union"):
+        return None
+    children = list(column_type.children)
+    # UNION keys that DuckDB keeps apart (1.50 and 1.5) become one equal Python
+    # key, and so do TIMESTAMP_NS keys within a microsecond.
+    # Python also compares TIMETZ keys like 12:00+01 and 11:00+00 as equal.
+    if type_id == "map" and children[0][1].id in ("union", "timestamp_ns", "time with time zone"):
+        return str(children[0][1])
+    for _, child in children:
+        found = _lossy_map_key_type(child)
+        if found:
+            return found
+    return None
+
+
+def _json_key(key: object, column: str) -> str:
+    """Return the text a JSON object key is written as."""
+    if isinstance(key, str):
+        return key
+    if key is None or isinstance(key, (bool, int, float)):
+        # NaN and Infinity raise ValueError here, as they do for values.
+        return json.dumps(key, allow_nan=False)
+    return str(_json_value(key, column))
+
+
+def _json_value(value: object, column: str) -> object:
+    """Convert a DuckDB value to JSON form at any depth, including MAP keys."""
+    if isinstance(value, dict):
+        converted: dict[str, object] = {}
+        for key, item in value.items():
+            name = _json_key(key, column)
+            if name in converted:
+                raise ValueError(
+                    "JSON export requires MAP keys that stay distinct as JSON text; "
+                    f"column {column!r} has duplicate key {name!r}. "
+                    "CAST the MAP keys to one type, such as VARCHAR, in SQL."
+                )
+            converted[name] = _json_value(item, column)
+        return converted
+    if isinstance(value, (list, tuple)):
+        return [_json_value(item, column) for item in value]
+    if hasattr(value, "isoformat"):
+        return value.isoformat()
+    if isinstance(value, (bytes, bytearray)):
+        return value.hex()
+    return value
 
 
 def _validate_export_target(output_file: str, input_files: Sequence[str]) -> None:
@@ -577,6 +750,7 @@ def _export_results(
     output_file: str,
     *,
     input_files: Sequence[str] = (),
+    column_types: Sequence[object] = (),
 ) -> str:
     """Export query results to a file (CSV, JSON, or Markdown)."""
     os.makedirs(os.path.dirname(output_file) or ".", exist_ok=True)
@@ -590,7 +764,7 @@ def _export_results(
         with open(output_file, "w", newline="", encoding="utf-8") as f:
             writer = csv.writer(f)
             writer.writerow(columns)
-            writer.writerows(rows)
+            writer.writerows([_text_cell(v) for v in row] for row in rows)
 
     elif ext == ".json":
         duplicates = [name for name, count in Counter(columns).items() if count > 1]
@@ -600,22 +774,29 @@ def _export_results(
                 + ", ".join(repr(name) for name in duplicates)
                 + ". Use SQL aliases (AS) to give each result column a distinct name."
             )
-        records = []
-        for row in rows:
-            record = {}
-            for i, col in enumerate(columns):
-                val = row[i]
-                # Handle non-JSON-serializable types
-                if hasattr(val, "isoformat"):
-                    val = val.isoformat()
-                elif isinstance(val, (bytes, bytearray)):
-                    val = val.hex()
-                record[col] = val
-            records.append(record)
+        for col, column_type in zip(columns, column_types):
+            key_type = _lossy_map_key_type(column_type)
+            if key_type:
+                hint = f"map_entries({_quote_identifier(col)})"
+                raise ValueError(
+                    "JSON export requires MAP keys that Python keeps apart; "
+                    f"column {col!r} has keys of type {key_type}, which can merge "
+                    f"and lose entries during fetch. Use {hint} in SQL to export "
+                    "key-value pairs as a list, or CAST the keys to one plain "
+                    "type, such as VARCHAR."
+                )
+        records = [
+            {col: _json_value(val, col) for col, val in zip(columns, row)}
+            for row in rows
+        ]
         # Reject non-JSON numbers, including nested values, before touching the
         # destination so a failed export cannot overwrite an existing result.
         serialized = json.dumps(
-            records, indent=2, ensure_ascii=False, default=str, allow_nan=False
+            records,
+            indent=2,
+            ensure_ascii=False,
+            default=_json_default,
+            allow_nan=False,
         )
         with open(output_file, "w", encoding="utf-8") as f:
             f.write(serialized)
@@ -658,7 +839,7 @@ def action_summary(
     row_count = con.execute(f"SELECT COUNT(*) FROM {resolved}").fetchone()[0]
 
     output_parts = []
-    output_parts.append(f"\nStatistical Summary: {table_name}")
+    output_parts.append(f"\nStatistical Summary: {_console_text(table_name)}")
     output_parts.append(f"Total rows: {row_count}")
     output_parts.append(f"{'=' * 70}")
 
@@ -678,7 +859,7 @@ def action_summary(
     for col in columns:
         col_name, col_type = col[0], col[1].upper()
         quoted_col = _quote_identifier(col_name)
-        output_parts.append(f"\n--- {col_name} ({col[1]}) ---")
+        output_parts.append(f"\n--- {_console_text(col_name)} ({col[1]}) ---")
 
         # Check base type (strip parameterized parts)
         base_type = re.sub(r"\(.*\)", "", col_type).strip()
@@ -728,7 +909,7 @@ def action_summary(
                 """).fetchone()
                 output_parts.append(f"  count   : {stats[0]}")
                 output_parts.append(f"  unique  : {stats[1]}")
-                output_parts.append(f"  top     : {stats[2]}")
+                output_parts.append(f"  top     : {_console_text(str(stats[2]))}")
                 output_parts.append(f"  nulls   : {stats[3]}")
 
                 # Show top 5 values
@@ -744,7 +925,9 @@ def action_summary(
                     output_parts.append("  top values:")
                     for val, freq in top_vals:
                         pct = (freq / row_count * 100) if row_count > 0 else 0
-                        output_parts.append(f"    {val}: {freq} ({pct:.1f}%)")
+                        output_parts.append(
+                            f"    {_console_text(str(val))}: {freq} ({pct:.1f}%)"
+                        )
             except Exception as e:
                 output_parts.append(f"  Error computing stats: {e}")
 
@@ -814,4 +997,8 @@ def main():
 
 
 if __name__ == "__main__":
+    # A Windows pipe may not support a cell value or the path of a completed export.
+    reconfigure = getattr(sys.stdout, "reconfigure", None)
+    if callable(reconfigure):
+        reconfigure(errors="backslashreplace")
     main()

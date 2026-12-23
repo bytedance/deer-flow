@@ -6,7 +6,7 @@ Search-only providers need no knowledge management service, resource store,
 catalog, or scope-filter implementation. Scope admission, the read-only catalog
 and selection UI consume the same operation-level capabilities. LightRAG still
 does not advertise dataset/document filters. The phase 3
-[WeKnora extension](../../examples/deerflow-extension-weknora/README.md) implements
+[WeKnora extension](https://github.com/deer-flow/deerflow-extension-weknora#readme) implements
 all six read-only operations against the v0.8.3 API.
 
 ## Provider registration and optional operations
@@ -117,7 +117,7 @@ in dataset IDs used as path segments. Traversal and encoded URL delimiters
 are rejected before any document-list request, for both browsing and scope
 validation. Other providers retain their own opaque-ID syntax.
 
-See [the packaged synthetic Provider example](../../examples/deerflow-extension-knowledge/README.md)
+See [the packaged synthetic Provider example](https://github.com/deer-flow/deerflow-extension-knowledge#readme)
 for an offline catalog → selected document → retrieval → captured source flow.
 The existing `ModelTool(response_format="content_and_artifact")` and
 `PluginToolResult` channel from #6861 is unchanged. Custom ModelTools can still
@@ -292,11 +292,11 @@ errors, and credential redaction retain their existing behavior.
 LightRAG consumes `/query/data` document chunks, joining missing `file_path`
 through `chunks[].reference_id` and `references[].reference_id`. Entities and
 relationships alone cannot produce document citations. Missing attribution and
-`unknown_source` remain unattributed. LightRAG (v1.4.9.4+) reports an empty retrieval as
-`status: "failure"` with `metadata.failure_reason: "no_results"` and
-`data: {}`; both the built-in tool and the extension return it as no relevant
-content, not an error. The same tag with any other `data` is still an invalid
-response. The response fields were checked against
+`unknown_source` remain unattributed. LightRAG (v1.4.9.4+) reports an empty
+retrieval as `status: "failure"` with `metadata.failure_reason: "no_results"`
+and `data: {}`; `LightRAGClient` and the built-in `knowledge_search` tool return
+it as no relevant content, not an error. The same tag with any other `data` is
+still an invalid response. The response fields were checked against
 LightRAG v1.5.7, commit `28ff1b05f2ac3f3e6fa14dd2cd33656579bd0c9c`, in
 [`convert_to_user_format` and `generate_reference_list_from_chunks`](https://github.com/HKUDS/LightRAG/blob/28ff1b05f2ac3f3e6fa14dd2cd33656579bd0c9c/lightrag/utils.py).
 Neither adapter fabricates page numbers or public document URLs.
@@ -323,7 +323,7 @@ citation against the real returned chunk evidence.
 
 ## WeKnora read-only extension
 
-The independently packaged `examples/deerflow-extension-weknora` registers
+The independently packaged [WeKnora extension](https://github.com/deer-flow/deerflow-extension-weknora#readme) registers
 `weknora` through the existing registry. Its operator configuration binds exact
 host users (and optionally current executor names) to credential environment
 variables, endpoint, tenant and optional base allowlist. No automatic tenant
@@ -344,7 +344,7 @@ See the extension README for immutable API references, installation, limits and
 opt-in real-provider verification. Offline synthetic responses exercise the
 actual registry, Gateway catalog, ToolNode, shared evidence and replay path.
 Live validation needs an indexed instance and is not implied by offline passes.
-The extension's [validation record](../../examples/deerflow-extension-weknora/VALIDATION.md)
+The extension's [validation record](https://github.com/deer-flow/deerflow-extension-weknora/blob/main/VALIDATION.md)
 documents the local v0.8.3 / Ollama bge-m3 run.
 
 ## New Phase 1: three independently configurable retrieval tools
@@ -399,9 +399,9 @@ not infer user authority from labels or treat synthetic tests as a live trace.
 Tests: `test_knowledge_retrieval_tools.py` covers all eight configurations,
 real ToolNode calls, shared sources, replay, delegation and budget pruning;
 provider tests exercise API-shaped synthetic responses, access denial,
-unsupported filters and evidence joins. The opt-in `test_knowledge_phase1_live.py` also passed against real OrbStack
-WeKnora/LightRAG services with bge-m3 and a GLM-5.3 three-tool agent loop.
-See the [live validation record](../../examples/deerflow-extension-lightrag/VALIDATION.md)
+unsupported filters and evidence joins. The [WeKnora](https://github.com/deer-flow/deerflow-extension-weknora) and
+[LightRAG](https://github.com/deer-flow/deerflow-extension-lightrag) repositories own their provider integration tests.
+See the [live validation record](https://github.com/deer-flow/deerflow-extension-lightrag/blob/main/VALIDATION.md)
 for exact coverage, reproduction and limits; this is not browser-chat acceptance.
 
 Configured generic retrieval tools must resolve to a registered provider advertising

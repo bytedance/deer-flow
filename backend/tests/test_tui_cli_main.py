@@ -1,8 +1,11 @@
 """Integration tests for ``main`` dispatch (headless paths), with a fake session."""
 
+import errno
+import io
 import json
 import os
 from contextlib import suppress
+from io import StringIO
 from types import SimpleNamespace
 
 import pytest
@@ -37,6 +40,49 @@ def test_main_print_outputs_final_ai_answer(monkeypatch, capsys):
     rc = cli.main(["--print", "hello"])
     assert rc == 0
     assert capsys.readouterr().out == "hi\n"
+
+
+@pytest.mark.parametrize("mode", ["--print", "--json", "--cli"])
+def test_piped_message_preserves_indentation_and_trims_trailing_whitespace(monkeypatch, tmp_path, mode):
+    from _agent_e2e_helpers import FakeToolCallingModel
+    from _replay_fixture import prepare_hermetic_extras
+    from langchain_core.messages import AIMessage
+    from langgraph.checkpoint.memory import InMemorySaver
+
+    from deerflow.agents.middlewares.input_sanitization_middleware import frame_untrusted_text
+    from deerflow.config import app_config
+
+    prompts = []
+
+    class RecordingModel(FakeToolCallingModel):
+        def _generate(self, messages, *args, **kwargs):
+            prompts.append(messages[-1].content)
+            return super()._generate(messages, *args, **kwargs)
+
+    monkeypatch.setenv("DEER_FLOW_HOME", str(tmp_path))
+    monkeypatch.setenv("DEER_FLOW_EXTENSIONS_CONFIG_PATH", str(prepare_hermetic_extras(tmp_path)))
+    config = app_config.AppConfig(
+        models=[{"name": "offline", "model": "offline", "use": "langchain_openai:ChatOpenAI"}],
+        sandbox={"use": "deerflow.sandbox.local:LocalSandboxProvider"},
+        skills={"path": str(tmp_path / "skills")},
+        memory={"enabled": False, "injection_enabled": False},
+        database={"backend": "memory"},
+    )
+    # The skills loader also reads the config from a background thread.
+    monkeypatch.setattr(app_config, "_app_config", config)
+    monkeypatch.setattr(app_config, "_app_config_is_custom", True)
+    monkeypatch.setattr("deerflow.runtime.checkpointer.provider.get_checkpointer", InMemorySaver)
+    monkeypatch.setattr("deerflow.client.create_chat_model", lambda **kwargs: RecordingModel(responses=[AIMessage(content="ok")]))
+    monkeypatch.setattr(cli.sys, "stdin", StringIO("  - apple\n  - banana\n\n   \n"))
+    assert cli.main([mode]) == 0
+    assert prompts == [frame_untrusted_text("  - apple\n  - banana")]
+
+
+@pytest.mark.parametrize("mode", ["--print", "--json", "--cli"])
+def test_whitespace_only_piped_message_is_rejected(monkeypatch, capsys, mode):
+    monkeypatch.setattr(cli.sys, "stdin", StringIO(" \t\n"))
+    assert cli.main([mode]) == 2
+    assert "No message provided." in capsys.readouterr().err
 
 
 def test_main_print_passes_explicit_recursion_limit(monkeypatch, capsys):
@@ -213,6 +259,31 @@ def test_main_json_broken_pipe_error_record_fails_silently(monkeypatch):
     assert rc == 1
 
 
+class _EinvalStdout(_BrokenStdout):
+    """Windows can report a closed pipe as EINVAL."""
+
+    def write(self, *_args, **_kwargs):
+        raise OSError(errno.EINVAL, "Invalid argument")
+
+
+def test_main_print_einval_is_a_closed_pipe_on_windows(monkeypatch, capsys):
+    monkeypatch.setattr(cli, "_IS_WINDOWS", True)
+    monkeypatch.setattr(cli, "_make_session", _FakeSession)
+    monkeypatch.setattr(cli.sys, "stdout", _EinvalStdout())
+
+    assert cli.main(["--print", "hello"]) == 1
+    assert capsys.readouterr().err == ""
+
+
+def test_main_print_einval_still_raises_elsewhere(monkeypatch):
+    monkeypatch.setattr(cli, "_IS_WINDOWS", False)
+    monkeypatch.setattr(cli, "_make_session", _FakeSession)
+    monkeypatch.setattr(cli.sys, "stdout", _EinvalStdout())
+
+    with pytest.raises(OSError, match="Invalid argument"):
+        cli.main(["--print", "hello"])
+
+
 # --------------------------------------------------------------------------- #
 # Headless exit status: an LLM error fallback is a failed run, not an answer.
 # --------------------------------------------------------------------------- #
@@ -291,6 +362,30 @@ def test_headless_detects_fallback_flag_sent_as_metadata_only_followup(mode, run
 def test_headless_exits_zero_on_normal_answer(mode, run_headless, capsys):
     assert run_headless([mode, "hello"], [_ai("m1", "4")]) == 0
     assert capsys.readouterr().err == ""
+
+
+@pytest.mark.parametrize("mode", ["--print", "--json"])
+def test_headless_output_survives_a_stdout_that_is_not_utf8(mode, run_headless, monkeypatch):
+    # Redirected or piped, stdout on Windows uses the ANSI code page, not UTF-8.
+    raw = io.BytesIO()
+    monkeypatch.setattr(cli.sys, "stdout", io.TextIOWrapper(raw, encoding="cp1252", newline="\n"))
+    assert run_headless([mode, "hello"], [_ai("m1", "✅ 完成")]) == 0
+    cli.sys.stdout.flush()
+    out = raw.getvalue().decode("cp1252")
+    if mode == "--json":
+        assert json.loads(out.splitlines()[0])["data"]["content"] == "✅ 完成"
+    else:
+        assert out == "? ??\n"
+
+
+@pytest.mark.parametrize("encoding", ["utf-8", "utf-8-sig"])
+def test_json_output_keeps_non_ascii_raw_on_a_utf8_stdout(encoding, run_headless, monkeypatch):
+    # json.loads reads escaped and raw text alike, so check the bytes: UTF-8 output is not escaped.
+    raw = io.BytesIO()
+    monkeypatch.setattr(cli.sys, "stdout", io.TextIOWrapper(raw, encoding=encoding, newline="\n"))
+    assert run_headless(["--json", "hello"], [_ai("m1", "✅ 完成")]) == 0
+    cli.sys.stdout.flush()
+    assert "✅ 完成" in raw.getvalue().decode(encoding).splitlines()[0]
 
 
 def test_print_outputs_only_last_ai_message(run_headless, capsys):

@@ -1,0 +1,153 @@
+---
+title: DeerFlow × BytePlus Agent Plan × veFaaS 云沙箱：端到端自主视频生成实战
+description: 拆解 DeerFlow 如何结合 Deep Research、确定性导演 Skill（preflight.py + generate.py + stitch.sh）、BytePlus Agent Plan（Seedream 与 Seedance 2.5）与 veFaaS 云沙箱，从参考图与一句话目标全自主产出 1080p 音画同步成片。
+date: 2026-12-15
+tags:
+  - Agents
+  - Skills
+  - Sandbox
+  - Multimodal
+---
+
+## DeerFlow × BytePlus Agent Plan × veFaaS 云沙箱：端到端自主视频生成实战
+
+大多数 AI 视频演示依然依赖人工写好分镜脚本、再手动粘贴进网页生成器。一旦把任务升级为完整的 Agent 闭环——要求智能体自主调研选题、编写结构化导演脚本、校验镜头时间码与参考图槽位、在隔离云沙箱中调用生成接口并完成剪辑交付——靠自由发挥写 Prompt 往往很快就会失控。
+
+在 DeerFlow 2.0 中，我们将**确定性导演 Skill**（`skills/public/video-generation`）、**BytePlus Agent Plan**（一把 API Key 同时打通推理模型、Seedream 生图与 Seedance 2.5 原生音画同步视频生成）以及 **BytePlus veFaaS 云沙箱**整合在一起，跑通了真正由 Agent 全程规划并落地的自主制片链路：只要给出参考图与目标描述，DeerFlow 就能自己做深度研究、写脚本、过预检门禁、在远端 Serverless 沙箱里完成草稿预览与 1080p 成片渲染。
+
+## 整体系统架构
+
+DeerFlow 没有把繁重的媒体工具链硬编码进 Gateway 宿主，也没有把厂商协议耦合进核心运行时，而是拆成四层清晰的职责边界：
+
+| 分层 | 核心组件 | 职责说明 |
+| --- | --- | --- |
+| **规划与研究层** | DeerFlow 2.0 Lead Agent (`dola-seed-2.1-turbo`) | 拆解里程碑，执行 Deep Research 并输出 `/mnt/user-data/outputs/*.md`，编写 `/mnt/user-data/workspace/*.txt` 导演脚本，验收最终产物 |
+| **导演 Skill 层** | `skills/public/video-generation` | 沉淀商业短片模板（`templates/commercial-short-ad.md`）、确定性脚本预检（`scripts/preflight.py`）、渲染入口（`scripts/generate.py`）与 FFmpeg 混剪拼接（`scripts/stitch.sh`） |
+| **统一多模态 API** | [BytePlus Agent Plan](https://www.byteplus.com/en/activity/agentplan?utm_campaign=deer_flow&utm_content=deer_flow&utm_medium=devrel&utm_source=OWO&utm_term=deer_flow) | 通过统一的 OpenAI 兼容入口（`https://ark.ap-southeast.bytepluses.com/api/plan/v3`）与 `$BYTEPLUS_AGENTPLAN_API_KEY`，同时驱动规划推理模型（`dola-seed-2.1-turbo`）、参考关键帧（`dola-seedream-5.0-pro` / `5.5`）与原生音画视频生成（`dreamina-seedance-2.5` / `dreamina-seedance-2.5-flash`，单段支持 `4`–`30` 秒） |
+| **隔离云端执行层** | [BytePlus veFaaS Sandbox](https://www.byteplus.com/en/product/vefaas?utm_campaign=deer_flow&utm_content=deer_flow&utm_medium=devrel&utm_source=OWO&utm_term=deer_flow) | 在无服务器 `all-in-one-sandbox` 容器内执行 Bash、`preflight.py`、`generate.py` 与 `ffmpeg` 拼接；由 `VeFaaSSandboxProvider` 负责 SigV4 控制面生命周期与 `AioSandbox` HTTP 数据面通信 |
+
+通过这层抽象，`ffmpeg`、Python 脚本与视频下载全部隔离在云端沙箱中运行，Gateway 宿主机保持轻量化，而 Lead Agent 依然沿用统一的 `/mnt/user-data/uploads`、`/mnt/user-data/workspace` 与 `/mnt/user-data/outputs` 目录视图。
+
+## 为什么必须有一道“确定性导演预检门禁”
+
+把大模型的自由文本直接丢给视频生成模型非常容易浪费额度：模型常会混入无法渲染的空洞修饰词（如 `"stunning"`、`"8K"`、`"masterpiece"`）、写错 `@Image N` 引用顺序、漏掉连续镜头时间码，或者在短片段里塞入过多对白与字幕。
+
+`video-generation` Skill 在真正发起付费渲染之前加上了一道硬约束，并在 `skills/public/video-generation/templates/commercial-short-ad.md` 中提供了两条生产轨道：
+
+- **Track A —— 单段 15–30 秒踩点商业广告**：充分发挥 BytePlus Agent Plan Seedance 2.5（支持 `4`–`30` 秒时长、多参考图与原生音画同步）的能力。Agent 必须严格输出包含 **6 个固定分段** 的纯文本导演脚本：
+  1. `CHARACTER DIRECTION`（人物与造型）
+  2. `REFERENCE MAP`（按 `--reference-images` 顺序映射 `@Image 1`、`@Image 2`）
+  3. `ENVIRONMENT`（环境、时段、光源与胶片影调）
+  4. `AUDIO DIRECTION`（明确声明 `SPEECH INVENTORY: ...` 与音乐动态曲线）
+  5. `SHOT LIST`（从 `0s` 到目标时长的连续整数时间码，每个镜头带 `(music: ...)` 提示）
+  6. `CONTINUITY AND PRODUCT CONSISTENCY`（主体与色调一致性约束）
+- **Track B —— 多镜头短片与研究报告科普片**：先按统一视觉圣经规划 3–4 个镜头节拍，调用 `image-generation`（Seedream）产出风格一致的参考关键帧，并发生成片段后交给 `scripts/stitch.sh --mode normalize`，利用 FFmpeg 自动统一分辨率、SAR、帧率与 48kHz 立体声 AAC 音轨。
+
+在调用 API 前，`scripts/preflight.py` 会以阻塞模式检查脚本结构、时间码连续性、参考图数量与台词/字幕字数上限。一旦出错即返回非零退出码，让 Agent 在纯文本阶段零成本自修正。进入渲染阶段时，Skill 推荐采用两段式流水线：先用 `dreamina-seedance-2.5-flash` 出 `480p` 极速草稿确认构图和运动，再切换 `dreamina-seedance-2.5` 渲染 `720p` 或 `1080p` 终版。
+
+## 两次真实端到端实战复盘
+
+我们在不使用人工粘贴脚本的前提下，在真实 veFaaS 云沙箱中验证了两条不同题材的自主制片链路：
+
+### 案例一：15 秒技术科普短片（`2026 AI Agent Harness`）
+
+- **输入起点**：上传 2 张参考图（微距视觉锚点 + 模块化架构微缩模型图）与一句话 Goal，要求 DeerFlow 先对 2026 年 AI Agent Harness 工程演进做深度调研，再产出 15 秒 1080p 视频。
+- **自主闭环**：Lead Agent 在 veFaaS 云沙箱中完成检索并输出深度研究报告 `2026-ai-agent-harness-research.md`，随后自行撰写踩点脚本 `/mnt/user-data/workspace/agent_harness_15s.txt`、通过 `scripts/preflight.py` 预检，并调用 `generate.py` 交付 `/mnt/user-data/outputs/2026-ai-agent-harness-1080p.mp4`。
+
+![2026 AI Agent Harness：上方为 2 张输入参考图，下方为 DeerFlow 自主生成的 15 秒 1080p Seedance 2.5 成片分镜](/images/blog/agent-harness-15s-storyboard.jpg)
+
+### 案例二：30 秒电影感电动车发布广告（`AURA GT-01`）
+
+- **输入起点**：提供 3 张视觉圣经参考帧（外观主视角、座舱细节微距、隧道尾灯视角），要求 DeerFlow 自主规划并制作一支 30 秒电影级新能源车发布广告。
+- **自主闭环**：利用 Seedance 2.5 原生支持 30 秒单段生成的能力，DeerFlow 自主产出了创意策划案 `/mnt/user-data/outputs/2026-ev-cinema-commercial-brief.md`，完成 30 秒分镜脚本预检并一次渲染出带原生同步音效的 `/mnt/user-data/outputs/aura-gt01-cinema-30s-1080p.mp4`。
+
+![AURA GT-01：上方为 3 张视觉圣经参考帧，下方为 DeerFlow 自主生成的 30 秒 1080p Seedance 2.5 广告成片分镜](/images/blog/aura-gt01-30s-storyboard.jpg)
+
+## 真实云沙箱踩坑与工程经验总结
+
+把长时间运行的多模态任务放进真实云沙箱跑，立刻暴露了纯 Mock 单测很难覆盖的控制面边界问题。我们在联调过程中顺手定位并把 3 个 `VeFaaSSandboxProvider` 线上问题修回了主仓（见已合入的 [PR #8984](https://github.com/bytedance/deer-flow/pull/8984)）：
+
+1. **兼容 `Ready` 实例状态**：veFaaS `DescribeSandbox` 在就绪阶段可能返回 `Ready`，状态轮询现在同时识别 `Running` 与 `Ready`，避免健康实例被误判超时。
+2. **清理阶段的 `ResourceNotFound` 幂等处理**：在销毁或状态对账时将 `ResourceNotFound` / NotFound 错误视作实例已安全退出，防止回收循环卡死在已释放的远端实例上。
+3. **规范支持启动命令覆写（`InstanceImageInfo.Command`）**：使用自定义启动命令时强制与 `sandbox.port`（`InstanceImageInfo.Port`）成对下发，符合 veFaaS 控制面校验约束。
+
+在 Skill 工程实践上，这次实战沉淀出三条最实用的经验：
+
+- **把校验门禁前置为本地确定性脚本**：`preflight.py` 不消耗任何模型额度，能让 Agent 在调用 `generate.py` 前先把结构、时间码和 `@Image N` 对齐。
+- **坚持 `480p` 草稿先行再出 `1080p`**：用 `dreamina-seedance-2.5-flash` 快速试错镜头运动，确认无误后再用 `dreamina-seedance-2.5` 出高清成片。
+- **凭证永远通过环境注入**：将 `$BYTEPLUS_AGENTPLAN_API_KEY` 配置在 `sandbox.environment` 中，避免 Agent 把任何明文 Key 写入脚本或产物目录。
+
+## 5 分钟快速复现配置
+
+> **套餐档位提示**：根据 [BytePlus ModelArk 与火山方舟文档](/docs/reference/model-providers/ark)，`dola-seed-2.1-turbo` 与 Seedream 生图模型覆盖全部 Agent Plan 档位；**Seedance 2.5** 视频生成（`dreamina-seedance-2.5` 与 `dreamina-seedance-2.5-flash`）需订阅 **Large**、**Max** 或 **企业版共享包（Shared Package）**。
+
+在 `config.yaml` 中同时接入 **BytePlus Agent Plan** 与 **BytePlus veFaaS 云沙箱**（全部敏感参数均采用环境变量引用）：
+
+```yaml
+models:
+  - name: dola-seed-2.1-turbo-ap
+    display_name: Dola-Seed-2.1-Turbo (BytePlus Agent Plan)
+    use: deerflow.models.patched_deepseek:PatchedChatDeepSeek
+    model: dola-seed-2.1-turbo
+    api_base: https://ark.ap-southeast.bytepluses.com/api/plan/v3
+    api_key: $BYTEPLUS_AGENTPLAN_API_KEY
+    timeout: 600.0
+    max_retries: 2
+    supports_thinking: true
+    supports_vision: true
+    supports_reasoning_effort: true
+    when_thinking_enabled:
+      extra_body:
+        thinking:
+          type: enabled
+    when_thinking_disabled:
+      extra_body:
+        thinking:
+          type: disabled
+
+sandbox:
+  use: deerflow.community.vefaas_sandbox:VeFaaSSandboxProvider
+  vefaas:
+    region: ap-southeast-1
+    endpoint: https://vefaas.ap-southeast-1.byteplusapi.com
+    function_id: $BYTEPLUS_VEFAAS_SANDBOX_APP_ID
+    sandbox_base_url: $BYTEPLUS_VEFAAS_SANDBOX_BASE_URL
+    access_key_env: BYTEPLUS_ACCESS_KEY_ID
+    secret_key_env: BYTEPLUS_SECRET_ACCESS_KEY
+  environment:
+    BYTEPLUS_AGENTPLAN_API_KEY: $BYTEPLUS_AGENTPLAN_API_KEY
+```
+
+沙箱内部由 `video-generation` Skill 按“预检 → Flash 草稿 → Pro 成片”的标准流程执行：
+
+```bash
+# 1. 校验脚本结构、连续时间码与 @Image 引用（零额度消耗）
+python /mnt/skills/public/video-generation/scripts/preflight.py \
+  --prompt-file /mnt/user-data/workspace/commercial_ad_15s.txt \
+  --image-count 2 \
+  --duration 15
+
+# 2. 使用 Flash 模型快速生成 480p 草稿检查构图与动作
+VIDEO_GENERATION_PROVIDER=byteplus_agentplan \
+BYTEPLUS_AGENTPLAN_VIDEO_MODEL=dreamina-seedance-2.5-flash \
+BYTEPLUS_AGENTPLAN_VIDEO_RESOLUTION=480p \
+BYTEPLUS_AGENTPLAN_VIDEO_DURATION=15 \
+  python /mnt/skills/public/video-generation/scripts/generate.py \
+    --prompt-file /mnt/user-data/workspace/commercial_ad_15s.txt \
+    --reference-images /mnt/user-data/uploads/ref_1.jpg /mnt/user-data/uploads/ref_2.jpg \
+    --output-file /mnt/user-data/outputs/commercial_ad_15s_draft_480p.mp4 \
+    --aspect-ratio 16:9
+
+# 3. 使用 Seedance 2.5 生成最终 1080p 音画同步成片
+VIDEO_GENERATION_PROVIDER=byteplus_agentplan \
+BYTEPLUS_AGENTPLAN_VIDEO_MODEL=dreamina-seedance-2.5 \
+BYTEPLUS_AGENTPLAN_VIDEO_RESOLUTION=1080p \
+BYTEPLUS_AGENTPLAN_VIDEO_DURATION=15 \
+  python /mnt/skills/public/video-generation/scripts/generate.py \
+    --prompt-file /mnt/user-data/workspace/commercial_ad_15s.txt \
+    --reference-images /mnt/user-data/uploads/ref_1.jpg /mnt/user-data/uploads/ref_2.jpg \
+    --output-file /mnt/user-data/outputs/commercial_ad_15s_final_1080p.mp4 \
+    --aspect-ratio 16:9
+```
+
+更多模型参数、多镜头拼接用法与 veFaaS 高级配置，请参考 [BytePlus ModelArk 与火山方舟文档](/docs/reference/model-providers/ark)、[Sandbox 沙箱指南](/docs/harness/sandbox) 以及仓库内的 `skills/public/video-generation/templates/commercial-short-ad.md`。

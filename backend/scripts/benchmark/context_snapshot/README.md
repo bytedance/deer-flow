@@ -43,6 +43,42 @@ uv run python -m scripts.benchmark.context_snapshot summarize \
 uv run pytest tests/test_bench_context_snapshot.py -q
 ```
 
+## Corrected memory at handoff
+
+This separate live experiment holds the worker in isolated mode and changes
+only the history the lead sees. It uses the same provider variables as above.
+Run it from a clean checkout. The endpoint receives the first 6,000 characters
+of six tracked DeerFlow subagent modules as previous review context.
+
+```bash
+uv run python -m scripts.benchmark.context_snapshot.handoff --output-dir ../.handoff-run --repetitions 2
+```
+
+Each pair stores a review target in a disposable DeerMem directory, replaces it
+and reads it back with a new manager. Both arms use the same two records and
+the same final request, which never names the target. The full arm keeps the
+history. The compact arm forces one production summarization with only the
+request retained. The run fails if the correction bypasses the summarizer.
+
+The lead calls the production `task` schema. Its prompt goes to a real
+`SubagentExecutor` with a single read-only tool. The prompt must contain only
+the corrected basename, ignoring surrounding whitespace. The worker must read
+that file exactly once, return its byte and line counts as JSON and finish
+normally. This exercises explicit memory edits and a controlled handoff. It
+does not test automatic fact extraction, Gateway scheduling or compaction
+inside the worker.
+Both arms disable the extra receipt message for providers that require
+alternating roles. The worker still receives the tool result. The grader
+checks the actual file and counts reads independently of the worker's report.
+
+The order alternates across files and repetitions. Each pair shares a seed.
+`report.json` includes per-stage token usage, wall time, tool counts, checks,
+source hashes and both arm summaries. Time includes the summary call and worker
+setup and excludes preparing the shared history. Mean token usage includes failed
+attempts, even when summarization stops before dispatch. It is null if any
+attempt made no requests or any request lacks complete usage data.
+Run directories must be new. Exit status 1 indicates a failed check.
+
 ## Scope and scoring
 
 Both arms make a real parent-model call using the production `task` schema.

@@ -1,4 +1,4 @@
-import { expect, test } from "@playwright/test";
+import { expect, test, type Route } from "@playwright/test";
 
 /**
  * Layer 2 (cross-stack contract): reproduces upstream issue #3352 — after the
@@ -100,4 +100,88 @@ test.describe("multi-run thread renders chronologically (replay, no API key)", (
       `chronological order broken: ALPHA(first run) rendered at y=${alphaBox!.y}, OMEGA(second run) at y=${omegaBox!.y} — backend list_by_thread ordering and frontend history rebuild are out of sync (#3352)`,
     ).toBeLessThan(omegaBox!.y);
   });
+});
+
+test("replays reused call IDs before and after loading the earlier dispatch", async ({
+  page,
+  request,
+}, testInfo) => {
+  const threadId = `replay-tasks-${Date.now()}`;
+  const runId = `${threadId}-run`;
+  const task = (id: string, description: string, steps: string[]) => ({
+    role: "task",
+    id,
+    task_id: "call_0",
+    description,
+    steps,
+  });
+  const earlier = task("dispatch-1", "Inspect sources", [
+    "read_file",
+    "list_dir",
+  ]);
+  const later = task("dispatch-2", "Write report", ["write_file"]);
+  const seed = await request.post("/api/test-only/seed-runs", {
+    data: {
+      thread_id: threadId,
+      runs: [
+        {
+          run_id: runId,
+          created_at: new Date().toISOString(),
+          messages: [
+            { role: "human", id: "start", content: "Prepare a report" },
+            earlier,
+            ...Array.from({ length: 53 }, (_, i) => ({
+              role: "ai",
+              id: `note-${i}`,
+              content: `Checked source ${i + 1}.`,
+            })),
+            later,
+            { role: "ai", id: "answer", content: "Report ready" },
+          ],
+        },
+      ],
+    },
+  });
+  expect(seed.ok(), await seed.text()).toBeTruthy();
+
+  // Hold just the older page. Both the messages and the steps come from the Gateway.
+  let olderPage: Route | undefined;
+  await page.route("**/messages/page*before_seq=*", (route) => {
+    olderPage = route;
+  });
+  const reads: (string | null)[] = [];
+  page.on("request", (req) => {
+    const url = new URL(req.url());
+    if (
+      url.pathname.endsWith(`/runs/${runId}/events`) &&
+      url.searchParams.get("task_id") === "call_0"
+    )
+      reads.push(url.searchParams.get("dispatch_message_id"));
+  });
+  const log = page.getByRole("log");
+  const button = (name: string) =>
+    log.getByRole("button", { name: new RegExp(name) });
+  try {
+    await page.goto(`/workspace/chats/${threadId}`);
+    await button(later.description).click();
+    await expect(log.getByText("write_file", { exact: true })).toBeVisible();
+    await expect(button(earlier.description)).toHaveCount(0);
+    await expect(log.getByText("list_dir", { exact: true })).toHaveCount(0);
+    expect(reads).toEqual([later.id]);
+    await page.screenshot({
+      path: testInfo.outputPath("later-dispatch.png"),
+      animations: "disabled",
+    });
+    await log.evaluate((el) => el.scrollTo({ top: 0 }));
+    await expect.poll(() => !!olderPage).toBe(true);
+    await olderPage!.continue();
+    olderPage = undefined;
+    await button(earlier.description).click();
+    await expect(log).toContainText(
+      /Inspect sources.*read_file.*list_dir.*Write report.*write_file/s,
+    );
+    expect(reads).toEqual([later.id, earlier.id]);
+  } finally {
+    await olderPage?.abort();
+  }
 });
