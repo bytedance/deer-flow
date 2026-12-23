@@ -1462,6 +1462,7 @@ def test_vllm_compaction_counts_reasoning_through_bindings(vllm_compaction, nest
     counted = AIMessage(content="Checked." + _REPLAYED_REASONING)
 
     assert middleware.token_counter([message]) == count_tokens_approximately([counted])
+    assert describe_middleware(middleware).policy_parameters["reasoning_count_mode"] == "vllm_reasoning_v1"
 
 
 @pytest.mark.parametrize(
@@ -1528,6 +1529,8 @@ def test_compaction_counts_only_the_reasoning_content_sent_to_chat_completions(m
         middleware = DeerFlowSummarizationMiddleware(model=model, trigger=("tokens", 150), keep=("tokens", 100))
         messages = _messages()
         messages[1].additional_kwargs = {"reasoning": "display only", "reasoning_content": _REPLAYED_REASONING}
+        expected_mode = "reasoning_content_skip_fallback_v1" if model_cls is PatchedChatDeepSeek else "reasoning_content_v1"
+        assert describe_middleware(middleware).policy_parameters["reasoning_count_mode"] == expected_mode
         model.invoke(messages)
         sent = requests[0]["messages"][1]
         assert sent["reasoning_content"] == _REPLAYED_REASONING
@@ -1548,6 +1551,7 @@ def test_compaction_ignores_unsent_reasoning_content(model_cls, responses):
     message = AIMessage(content="Checked.", additional_kwargs={"reasoning_content": _REPLAYED_REASONING})
     assert _REPLAYED_REASONING not in repr(model._get_request_payload([message]))
     middleware = DeerFlowSummarizationMiddleware(model=model)
+    assert "reasoning_count_mode" not in describe_middleware(middleware).policy_parameters
     assert middleware.token_counter([message]) == count_tokens_approximately([message])
 
 
@@ -1562,6 +1566,7 @@ def test_compaction_skips_reasoning_on_discarded_deepseek_fallback():
 def test_compaction_leaves_custom_token_counter_in_charge_of_reasoning():
     model = PatchedChatMiMo(model="test-model", api_key="dummy")
     middleware = DeerFlowSummarizationMiddleware(model=model, token_counter=count_tokens_approximately)
+    assert "reasoning_count_mode" not in describe_middleware(middleware).policy_parameters
     message = AIMessage(content="Checked.", additional_kwargs={"reasoning_content": _REPLAYED_REASONING})
     assert middleware.token_counter([message]) == count_tokens_approximately([message])
 

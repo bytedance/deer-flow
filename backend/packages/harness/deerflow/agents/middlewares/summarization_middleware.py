@@ -189,10 +189,10 @@ def _resolve_agent_name(runtime: Runtime) -> str | None:
     return agent_name
 
 
-def _reasoning_counter(model: Any) -> Callable[..., int] | None:
-    """Match the run model's Chat Completions replay policy, independently of the summary model."""
+def _reasoning_counter(model: Any) -> tuple[str, Callable[..., int]] | None:
+    """Select the run model's replay counter and its release identity together."""
     if isinstance(model, VllmChatModel) and model.replays_reasoning():
-        return count_tokens_with_replayed_reasoning
+        return "vllm_reasoning_v1", count_tokens_with_replayed_reasoning
     if not isinstance(model, (PatchedChatDeepSeek, PatchedChatMiMo, PatchedChatMiniMax, PatchedChatStepFun)):
         return None
     if model._use_responses_api(model._default_params):
@@ -206,7 +206,8 @@ def _reasoning_counter(model: Any) -> Callable[..., int] | None:
             return None
         return fields.get("reasoning_content")
 
-    return partial(count_tokens_with_replayed_reasoning, pick_reasoning=pick_reasoning)
+    mode = "reasoning_content_skip_fallback_v1" if skip_fallback else "reasoning_content_v1"
+    return mode, partial(count_tokens_with_replayed_reasoning, pick_reasoning=pick_reasoning)
 
 
 class DeerFlowSummarizationMiddleware(SummarizationMiddleware):
@@ -231,7 +232,9 @@ class DeerFlowSummarizationMiddleware(SummarizationMiddleware):
         while isinstance(run_model, RunnableBinding) and id(run_model) not in seen_bindings:
             seen_bindings.add(id(run_model))
             run_model = run_model.bound
-        if "token_counter" not in kwargs and (count_replay := _reasoning_counter(run_model)) is not None:
+        self._reasoning_count_mode: str | None = None
+        if "token_counter" not in kwargs and (replay := _reasoning_counter(run_model)) is not None:
+            self._reasoning_count_mode, count_replay = replay
             self.token_counter = partial(count_replay, token_counter=self.token_counter)
             # Preserve LangChain's unscaled suffix estimate.
             self._partial_token_counter = partial(count_replay, token_counter=self._partial_token_counter)
@@ -298,7 +301,7 @@ class DeerFlowSummarizationMiddleware(SummarizationMiddleware):
                 return [plain_size(child) for child in value]
             return value
 
-        return {
+        policy: dict[str, object] = {
             "trigger": plain_size(self.trigger),
             "keep": plain_size(self.keep),
             "trim_tokens_to_summarize": self.trim_tokens_to_summarize,
@@ -317,6 +320,9 @@ class DeerFlowSummarizationMiddleware(SummarizationMiddleware):
             "profile_model": self._anchor_model_name,
             "task_continuity": self._task_continuity_config.model_dump(mode="json") if self._task_continuity_config is not None else None,
         }
+        if self._reasoning_count_mode is not None:
+            policy["reasoning_count_mode"] = self._reasoning_count_mode
+        return policy
 
     def _tag_nostream(self, model: Any) -> Any:
         """Return a copy of ``model`` carrying TAG_NOSTREAM without clobbering tags.
