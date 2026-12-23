@@ -14,10 +14,12 @@ from collections.abc import Callable, Coroutine
 from concurrent.futures import CancelledError as FutureCancelledError
 from concurrent.futures import Future
 from dataclasses import dataclass, field, replace
+from io import BytesIO
+from pathlib import PurePosixPath
 from typing import Any, Literal, TypeVar
 
 from app.channels.base import Channel, ChannelStopTimeout, ChannelUnavailable, abort_connection_transport, shutdown_private_loop
-from app.channels.commands import is_known_channel_command, strip_leading_mentions
+from app.channels.commands import is_feishu_task_command, is_known_channel_command, strip_leading_mentions
 from app.channels.connection_identity import attach_connection_identity, fallback_store_channel, lookup_thread_id
 from app.channels.feishu_card_interaction import (
     ClarificationCardRequest,
@@ -47,6 +49,7 @@ from deerflow.uploads.manager import (
     normalize_filename,
     write_upload_file_no_symlink,
 )
+from deerflow.utils.image_format import IMAGE_MIME_TO_EXTENSION, detect_image_mime, match_image_extension
 
 logger = logging.getLogger(__name__)
 PENDING_CLARIFICATION_TTL_SECONDS = 30 * 60
@@ -163,7 +166,7 @@ _LONE_SURROGATE = re.compile("[\ud800-\udfff]")
 
 # A markdown image marker, rewritten for the card so Feishu never sees one.
 _MARKDOWN_IMAGE = re.compile(r"!\[(?P<alt>[^\]]*)\]\((?P<target>[^)\s]*)[^)]*\)")
-_FENCED_CODE = re.compile(r"(?ms)^[ \t]*(?P<fence>`{3,}|~{3,})[^\n]*\n.*?^[ \t]*(?P=fence)[ \t]*$")
+_FENCED_CODE = re.compile(r"(?ms)^[ \t]*(?P<fence>`{3,}|~{3,})[^\n]*\n.*?^[ \t]*(?P=fence)[ \t]*\r?$")
 # Both delimiters are complete backtick runs of the same length.
 _INLINE_CODE_SPAN = re.compile(r"(?<!`)(?P<ticks>`+)(?!`)[^\n]*?(?<!`)(?P=ticks)(?!`)")
 # A fence a streamed snapshot cut open: what follows its opener is still code.
@@ -301,14 +304,48 @@ def _split_card_text(text: str) -> list[str]:
     return cards
 
 
-def _is_feishu_command(text: str) -> bool:
-    return is_known_channel_command(text)
+def _is_feishu_command(text: str, *, coordination_tasks_enabled: bool = False) -> bool:
+    return is_known_channel_command(text) or (coordination_tasks_enabled and is_feishu_task_command(text))
 
 
 def _append_post_file_placeholders(text: str, count: int) -> str:
     paragraphs = [text] if text else []
     paragraphs.extend(["[file]"] * count)
     return "\n\n".join(paragraphs)
+
+
+def _post_link_text(element: dict) -> str:
+    """Render a post ``a`` element as a Markdown link, keeping its label and URL."""
+    label = element.get("text") if isinstance(element.get("text"), str) else ""
+    href = element.get("href") if isinstance(element.get("href"), str) else ""
+    if not (label and href) or label == href:
+        return href or label
+    # Escape brackets so a "]" in the label cannot end the link text early, and
+    # put a URL with parentheses or spaces in <...>, where it needs no escaping.
+    label = re.sub(r"[\\\[\]]", lambda match: "\\" + match.group(), label)
+    destination = f"<{href}>" if re.search(r"[\s()]", href) else href
+    return f"[{label}]({destination})"
+
+
+def _post_mention_text(element: dict) -> str:
+    """Render a post ``at`` element as the ``@_user_N`` key a text message carries; unlike ``user_name`` it has no whitespace, so a leading mention still strips cleanly."""
+    text = element.get("text")
+    if isinstance(text, str) and text:
+        return text
+    user_id = element.get("user_id")
+    return user_id if isinstance(user_id, str) else ""
+
+
+def _post_code_block_text(element: dict) -> str:
+    """Render a post ``code_block`` element as a fenced block that the code's own backticks cannot close."""
+    code = element.get("text")
+    if not isinstance(code, str) or not code.strip():
+        return ""
+    language = element.get("language")
+    info = language.lower() if isinstance(language, str) and re.fullmatch(r"[\w+#.-]+", language) else ""
+    fence = "`" * max(3, max((len(run) for run in re.findall(r"`+", code)), default=0) + 1)
+    code = code.rstrip("\n")
+    return f"{fence}{info}\n{code}\n{fence}"
 
 
 class FeishuChannel(Channel):
@@ -746,30 +783,39 @@ class FeishuChannel(Channel):
         # Legacy and group bindings do not prove that their chat is private.
         await self.send_notification(target=target, text_markdown=text_markdown)
 
-    async def _send_notification_card(self, *, receive_id: str, receive_id_type: Literal["open_id", "chat_id"], text_markdown: str) -> None:
+    async def send_task_result(self, *, chat_id: str, text_markdown: str, delivery_id: str) -> None:
+        """Push to the original DM after the outbox validates the binding."""
+        await self._send_notification_card(receive_id=chat_id, receive_id_type="chat_id", text_markdown=_clip_card_text(text_markdown), delivery_id=delivery_id)
+
+    async def _send_notification_card(self, *, receive_id: str, receive_id_type: Literal["open_id", "chat_id"], text_markdown: str, delivery_id: str | None = None) -> None:
         """Send once and wait for the SDK ACK.
 
         The notification outbox owns retries. Transport failures park its row;
         a platform rejection remains a counted delivery attempt.
         """
-        if not self.is_running or not self._api_client:
-            raise ChannelUnavailable("Feishu channel is not running")
+        await self._create_notification_message(receive_id, receive_id_type, "interactive", self._build_card_content(text_markdown), delivery_id)
 
+    async def _create_notification_message(self, receive_id: str, receive_id_type: Literal["open_id", "chat_id"], msg_type: str, content: str, delivery_id: str | None) -> None:
+        client = self._api_client
+        if not self.is_running or not client:
+            raise ChannelUnavailable("Feishu channel is not running")
+        body = self._CreateMessageRequestBody.builder().receive_id(receive_id).msg_type(msg_type).content(content)
+        if delivery_id is not None:
+            body.uuid(delivery_id)
+        request = self._CreateMessageRequest.builder().receive_id_type(receive_id_type).request_body(body.build()).build()
+        response = await self._call_notification_sdk(lambda: client.im.v1.message.create(request))
+        if not response.success():
+            raise RuntimeError(f"Feishu notification rejected: code={response.code}")
+
+    @staticmethod
+    async def _call_notification_sdk(call: Callable[[], _T]) -> _T:
         from requests.exceptions import ConnectionError as RequestsConnectionError
         from requests.exceptions import Timeout as RequestsTimeout
 
-        request = (
-            self._CreateMessageRequest.builder()
-            .receive_id_type(receive_id_type)
-            .request_body(self._CreateMessageRequestBody.builder().receive_id(receive_id).msg_type("interactive").content(self._build_card_content(text_markdown)).build())
-            .build()
-        )
         try:
-            response = await asyncio.to_thread(self._api_client.im.v1.message.create, request)
+            return await asyncio.to_thread(call)
         except (RequestsConnectionError, RequestsTimeout, ConnectionError, TimeoutError, OSError) as exc:
             raise ChannelUnavailable("Feishu notification transport is unavailable") from exc
-        if not response.success():
-            raise RuntimeError(f"Feishu notification rejected: code={response.code}")
 
     async def send_group_notification_for_owner(self, *, owner_user_id: str | None, target: str, text_markdown: str) -> None:
         if self._connection_repo is None or not owner_user_id:
@@ -833,14 +879,34 @@ class FeishuChannel(Channel):
         response = await asyncio.to_thread(self._upload_image_sync, path)
         return self._uploaded_key(response, "image")
 
+    async def upload_task_attachment(self, *, path: str, content: bytes) -> str:
+        """Upload the saved artifact as a file so Feishu preserves its name and bytes."""
+        if not self.is_running or not self._api_client:
+            raise ChannelUnavailable("Feishu channel is not running")
+        filename = PurePosixPath(path).name
+
+        def upload():
+            with BytesIO(content) as stream:
+                return self._upload_file_stream(stream, filename, self._file_type(PurePosixPath(filename).suffix.lower()))
+
+        response = await self._call_notification_sdk(upload)
+        if not response.success():
+            raise RuntimeError(f"Feishu attachment upload rejected: code={response.code}")
+        return self._uploaded_key(response, "file")
+
+    async def send_task_attachment(self, *, chat_id: str, file_key: str, delivery_id: str) -> None:
+        await self._create_notification_message(chat_id, "chat_id", "file", json.dumps({"file_key": file_key}), delivery_id)
+
+    def _upload_file_stream(self, stream, filename: str, file_type: str):
+        request = self._CreateFileRequest.builder().request_body(self._CreateFileRequestBody.builder().file_type(file_type).file_name(filename).file(stream).build()).build()
+        return self._api_client.im.v1.file.create(request)
+
     def _upload_file_sync(self, path, filename: str, file_type: str):
         with open(str(path), "rb") as f:
-            request = self._CreateFileRequest.builder().request_body(self._CreateFileRequestBody.builder().file_type(file_type).file_name(filename).file(f).build()).build()
-            return self._api_client.im.v1.file.create(request)
+            return self._upload_file_stream(f, filename, file_type)
 
-    async def _upload_file(self, path, filename: str) -> str:
-        """Upload a file to Feishu and return the file_key."""
-        suffix = path.suffix.lower() if hasattr(path, "suffix") else ""
+    @staticmethod
+    def _file_type(suffix: str) -> str:
         if suffix in (".xls", ".xlsx", ".csv"):
             file_type = "xls"
         elif suffix in (".ppt", ".pptx"):
@@ -852,7 +918,12 @@ class FeishuChannel(Channel):
         else:
             file_type = "stream"
 
-        response = await asyncio.to_thread(self._upload_file_sync, path, filename, file_type)
+        return file_type
+
+    async def _upload_file(self, path, filename: str) -> str:
+        """Upload a file to Feishu and return the file_key."""
+        suffix = path.suffix.lower() if hasattr(path, "suffix") else ""
+        response = await asyncio.to_thread(self._upload_file_sync, path, filename, self._file_type(suffix))
         return self._uploaded_key(response, "file")
 
     @staticmethod
@@ -992,7 +1063,14 @@ class FeishuChannel(Channel):
         effective_user_id = user_id or get_effective_user_id()
         paths = await asyncio.to_thread(get_paths)
 
+        # Feishu reports that a resource is an image but not which format it is,
+        # and ``view_image`` refuses a file whose extension disagrees with its
+        # bytes. Name an image after the format its content declares; a resource
+        # of any other type keeps the name Feishu sent.
         default_ext = "png" if type == "image" else "bin"
+        detected_mime = detect_image_mime(content) if type == "image" else None
+        if detected_mime is not None:
+            default_ext = IMAGE_MIME_TO_EXTENSION[detected_mime][1:]
         key_token = re.sub(r"[^A-Za-z0-9_-]", "", file_key)[-12:] or "attachment"
         fallback_name = f"feishu_{key_token}.{default_ext}"
         raw_filename = getattr(response, "file_name", "") or fallback_name
@@ -1000,6 +1078,12 @@ class FeishuChannel(Channel):
             safe_filename = normalize_filename(raw_filename)
         except (TypeError, ValueError):
             safe_filename = fallback_name
+        if detected_mime is not None:
+            try:
+                # A longest legal name can exceed the limit again once the extension is appended.
+                safe_filename = normalize_filename(match_image_extension(safe_filename, detected_mime))
+            except (TypeError, ValueError):
+                safe_filename = fallback_name
 
         def _persist():
             paths.ensure_thread_dirs(thread_id, user_id=effective_user_id)
@@ -1850,6 +1934,7 @@ class FeishuChannel(Channel):
 
             metadata = {
                 "message_id": parsed.msg_id,
+                "chat_type": parsed.chat_type,
                 "root_id": parsed.root_id,
                 "parent_id": parsed.parent_id,
                 "thread_id": parsed.feishu_thread_id,
@@ -2109,29 +2194,37 @@ class FeishuChannel(Channel):
         if self._connection_repo is None or not code:
             return False
 
-        state = await self._connection_repo.consume_oauth_state(provider="feishu", state=code)
-        if state is None:
-            await self._reply_card(message_id, await self._connect_reply_text("invalid_code"))
-            return True
-
         if not user_id or not chat_id:
-            await self._reply_card(message_id, await self._connect_reply_text("incomplete", owner_user_id=state["owner_user_id"]))
+            await self._reply_card(message_id, await self._connect_reply_text("incomplete"))
             return True
 
-        await self._connection_repo.upsert_connection(
-            owner_user_id=state["owner_user_id"],
+        group = chat_type == "group"
+        workspace_name = None
+        if group:
+            # Keep the optional Feishu lookup outside the write transaction.
+            pending = await self._connection_repo.get_pending_binding_metadata(provider="feishu", state=code)
+            if pending is not None and not notification_group_display_name(pending):
+                workspace_name = await self._get_group_name(chat_id)
+
+        confirmation = await self._connection_repo.confirm_binding(
             provider="feishu",
+            state=code,
             external_account_id=user_id,
             workspace_id=chat_id,
-            workspace_name=(notification_group_display_name(state.get("metadata")) or await self._get_group_name(chat_id)) if chat_type == "group" else None,
+            platform_event_id=message_id or None,
+            workspace_name=workspace_name,
+            workspace_name_from_attempt=notification_group_display_name if group else None,
             metadata={
                 "chat_id": chat_id,
                 "message_id": message_id,
                 "chat_type": chat_type,
             },
-            status="connected",
         )
-        await self._reply_card(message_id, await self._connect_reply_text("connected", owner_user_id=state["owner_user_id"]))
+        if confirmation is None:
+            text = await self._connect_reply_text("invalid_code")
+        else:
+            text = await self._connect_reply_text("already_processed" if confirmation.replayed else "connected", owner_user_id=confirmation.owner_user_id)
+        await self._reply_card(message_id, text)
         return True
 
     def _parse_message_event(self, event) -> _ParsedMessage | None:
@@ -2174,16 +2267,37 @@ class FeishuChannel(Channel):
         elif "content" in content and isinstance(content["content"], list):
             # Handle rich-text messages with a top-level "content" list (e.g., topic groups/posts)
             text_paragraphs: list[str] = []
+            title = content.get("title")
+            if isinstance(title, str):
+                title = title.strip()
+                if title:
+                    text_paragraphs.append(title)
             for paragraph in content["content"]:
                 if isinstance(paragraph, list):
                     paragraph_text_parts: list[str] = []
                     for element in paragraph:
                         if isinstance(element, dict):
-                            # Include both normal text and @ mentions
-                            if element.get("tag") in ("text", "at"):
+                            if element.get("tag") == "text":
                                 text_value = element.get("text", "")
                                 if text_value:
                                     paragraph_text_parts.append(text_value)
+                            elif element.get("tag") == "at":
+                                mention_text = _post_mention_text(element)
+                                if mention_text:
+                                    paragraph_text_parts.append(mention_text)
+                            elif element.get("tag") == "a":
+                                link_text = _post_link_text(element)
+                                if link_text:
+                                    paragraph_text_parts.append(link_text)
+                            elif element.get("tag") == "code_block":
+                                code_block_text = _post_code_block_text(element)
+                                if code_block_text:
+                                    # A fence must start its own line, so the block
+                                    # becomes its own paragraph.
+                                    if paragraph_text_parts:
+                                        text_paragraphs.append(" ".join(paragraph_text_parts))
+                                        paragraph_text_parts.clear()
+                                    text_paragraphs.append(code_block_text)
                             elif element.get("tag") == "img":
                                 image_key = element.get("image_key")
                                 if isinstance(image_key, str) and image_key:
@@ -2289,7 +2403,7 @@ class FeishuChannel(Channel):
             # @mentions intact for the agent; the stripped form also flows into the
             # inbound so ChannelManager._handle_command parses the bare command.
             command_text = strip_leading_mentions(text)
-            if _is_feishu_command(command_text):
+            if _is_feishu_command(command_text, coordination_tasks_enabled=getattr(self.bus, "coordination_tasks_enabled", False) is True):
                 parsed.msg_type = InboundMessageType.COMMAND
                 parsed.text = command_text
             elif parsed.post_file_count:

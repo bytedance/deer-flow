@@ -13,28 +13,35 @@ matching the LangGraph Platform wire format expected by the
 from __future__ import annotations
 
 import asyncio
+import contextvars
 import inspect
 import logging
 import shutil
 import uuid
+from collections.abc import Awaitable, Callable
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack
+from functools import partial
+from itertools import batched
 from pathlib import Path
 from typing import Any
 
-from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Request
-from langgraph.checkpoint.base import empty_checkpoint
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query, Request
 from langgraph.types import Overwrite
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 from sqlalchemy.exc import IntegrityError
 
-from app.gateway.authz import _is_internal_caller, authorize_model_use, require_permission
+from app.gateway.authz import _is_internal_caller, authorize_model_use, require_cancel_permission_if, require_permission
 from app.gateway.checkpoint_lineage import (
     CheckpointLineageError,
+    CheckpointLineageTimeoutError,
     CheckpointParentMissingError,
-    find_checkpoint_before_message,
     find_checkpoint_before_message_chronologically,
+    find_replay_checkpoint_before_message,
     history_parent_index,
     is_duration_only_checkpoint,
     parent_from_history_index,
+    replay_lineage_timeout_http_error,
     resolve_history_versions,
     resolve_stamp_candidate_versions,
 )
@@ -49,6 +56,7 @@ from app.gateway.history_seed import reserve_history_seed, write_history_seed
 from app.gateway.hitl_approval import find_pending_interrupts
 from app.gateway.internal_auth import get_trusted_internal_owner_user_id
 from app.gateway.services import (
+    _THREAD_METADATA_SETUP_TIMEOUT_SECONDS,
     abuild_checkpoint_state_accessor,
     build_checkpoint_state_mutation_accessor,
     build_thread_checkpoint_state_accessor,
@@ -57,16 +65,18 @@ from app.gateway.services import (
     reserve_checkpoint_write,
     strip_server_owned_state_metadata,
 )
-from app.gateway.share_fork import SHARE_IMPORT_COMPLETE_KEY, SHARE_IMPORT_HISTORY_MARKED_KEY
+from app.gateway.share_fork import SHARE_IMPORT_COMPLETE_KEY, SHARE_IMPORT_HISTORY_MARKED_KEY, branch_share_provenance, mark_imported, prepare_share_copy_compaction
 from app.gateway.utils import sanitize_log_param
 from deerflow.agents.human_input import extract_unanswered_human_input_request
 from deerflow.agents.thread_state import THREAD_STATE_REDUCER_FIELDS
 from deerflow.config.app_config import AppConfig
 from deerflow.config.paths import Paths, get_paths
 from deerflow.config.summarization_config import ContextSize
-from deerflow.persistence.thread_meta import PROJECT_FILTER_UNSET, THREAD_ARCHIVED_METADATA_KEY, THREAD_PINNED_METADATA_KEY, THREAD_PROJECT_METADATA_KEY, ThreadOwnershipConflictError
+from deerflow.persistence.coordination.model import TaskStatus
+from deerflow.persistence.thread_meta import PROJECT_FILTER_UNSET, THREAD_ARCHIVED_METADATA_KEY, THREAD_PINNED_METADATA_KEY, THREAD_PROJECT_METADATA_KEY, ThreadMetaStore, ThreadOwnershipConflictError
 from deerflow.runtime import ThreadOperationKind, serialize_channel_values_for_api
-from deerflow.runtime.checkpoint_state import graph_reducer_channels, graph_state_schema, graph_writable_channels, validate_state_mutation_node
+from deerflow.runtime.checkpoint_state import CheckpointStateRead, graph_reducer_channels, graph_state_schema, graph_writable_channels, validate_state_mutation_node
+from deerflow.runtime.checkpointer.seed import delete_thread_checkpoints
 from deerflow.runtime.context_compaction import (
     ContextCompactionDisabled,
     ContextCompactionFailed,
@@ -85,6 +95,7 @@ from deerflow.runtime.goal import (
     goal_thread_lock,
     is_active_goal,
     read_thread_goal,
+    write_initial_thread_checkpoint,
     write_thread_goal,
 )
 from deerflow.runtime.goal_synthesis import (
@@ -95,13 +106,15 @@ from deerflow.runtime.goal_synthesis import (
 )
 from deerflow.runtime.journal import build_branch_history_seed_events
 from deerflow.runtime.run_origin import DEERFLOW_ORIGIN_KEY, admit_origin
-from deerflow.runtime.runs.manager import ConflictError
+from deerflow.runtime.runs.manager import ConflictError, RunRecord
+from deerflow.runtime.runs.schemas import LatestRunStatus, ThreadExecutionStatus
 from deerflow.runtime.runs.worker import RUN_MESSAGE_IDS_METADATA_KEY, valid_duration_entry, valid_run_message_id_entry
 from deerflow.runtime.secret_context import redact_metadata_secrets
 from deerflow.runtime.serialization import serialize_lc_object
 from deerflow.runtime.user_context import get_effective_user_id
 from deerflow.uploads.companions import register_companion, resolve_companion
 from deerflow.utils.file_io import await_drained, run_file_io
+from deerflow.utils.messages import IMPORTED_HISTORY_CHANNEL
 from deerflow.utils.thread_id import ThreadId, resolve_thread_id, validate_thread_id
 from deerflow.utils.time import coerce_iso, now_iso
 
@@ -303,22 +316,18 @@ async def _find_branch_replay_base(
 ) -> Any | None:
     """Resolve a replay base while preserving unlinked legacy histories."""
 
+    thread_id = config.get("configurable", {}).get("thread_id", "")
     try:
-        return await find_checkpoint_before_message(
-            accessor,
-            snapshot,
-            target_human_id,
-            max_depth=_BRANCH_HISTORY_RAW_SCAN_LIMIT,
-        )
+        return await find_replay_checkpoint_before_message(accessor, snapshot, target_human_id)
+    except CheckpointLineageTimeoutError as exc:
+        raise replay_lineage_timeout_http_error(thread_id, exc) from exc
     except CheckpointParentMissingError:
-        thread_id = config.get("configurable", {}).get("thread_id", "")
         logger.debug(
             "Could not resolve parent lineage for branch thread %s; falling back to history scan",
             sanitize_log_param(thread_id),
             exc_info=True,
         )
     except CheckpointLineageError as exc:
-        thread_id = config.get("configurable", {}).get("thread_id", "")
         logger.warning(
             "Rejected unsafe checkpoint lineage for branch thread %s",
             sanitize_log_param(thread_id),
@@ -329,10 +338,8 @@ async def _find_branch_replay_base(
     try:
         history = await accessor.ahistory(config, limit=_BRANCH_HISTORY_RAW_SCAN_LIMIT)
     except _CHECKPOINT_MODE_ERRORS as exc:
-        thread_id = config.get("configurable", {}).get("thread_id", "")
         raise _checkpoint_mode_http_error(exc, thread_id) from exc
     except Exception as exc:
-        thread_id = config.get("configurable", {}).get("thread_id", "")
         logger.exception("Failed to scan replay checkpoint history for thread %s", sanitize_log_param(thread_id))
         raise HTTPException(status_code=500, detail="Failed to inspect checkpoint history") from exc
 
@@ -341,7 +348,7 @@ async def _find_branch_replay_base(
         logger.warning(
             "Could not locate branch user message %s in chronological history for thread %s",
             sanitize_log_param(target_human_id),
-            sanitize_log_param(config.get("configurable", {}).get("thread_id", "")),
+            sanitize_log_param(thread_id),
         )
     return replay_base
 
@@ -489,6 +496,9 @@ class ThreadResponse(_MetadataRedactingResponse):
     metadata: dict[str, Any] = Field(default_factory=dict, description="Thread metadata")
     values: dict[str, Any] = Field(default_factory=dict, description="Current state channel values")
     interrupts: dict[str, Any] = Field(default_factory=dict, description="Pending interrupts")
+    execution_status: ThreadExecutionStatus | None = Field(default=None, description="Latest owned agent run; null when unknown or never run")
+    execution_created_at: str | None = Field(default=None, description="UTC admission time of the same run as execution_status")
+    execution_run_id: str | None = Field(default=None, description="Thread detail only: owned run whose result may be acknowledged")
     unread: bool | None = Field(default=None, description="Thread search only: a server-originated run of the caller changed since the caller last opened the thread; null when unknown")
 
 
@@ -527,7 +537,7 @@ class ThreadSearchRequest(BaseModel):
     metadata: dict[str, Any] = Field(default_factory=dict, description="Metadata filter (exact match)")
     project_id: str | None = Field(default=None, description="Filter by project; explicit null = unassigned threads; omit key for all")
     limit: int = Field(default=100, ge=1, le=1000, description="Maximum results")
-    offset: int = Field(default=0, ge=0, description="Pagination offset")
+    offset: int = Field(default=0, ge=0, le=2**63 - 1, description="Pagination offset")
     status: str | None = Field(default=None, description="Filter by thread status")
 
     @field_validator("metadata")
@@ -701,6 +711,43 @@ class ThreadBranchResponse(BaseModel):
 # ---------------------------------------------------------------------------
 
 
+def _prepare_sandbox_thread_storage_deletion(stack: ExitStack, thread_id: str, *, user_id: str | None, workspace_config: AppConfig | None) -> Callable[[], None] | None:
+    from deerflow.config.app_config import pop_current_app_config, push_current_app_config
+    from deerflow.sandbox.sandbox_provider import get_initialized_sandbox_provider, get_sandbox_provider
+
+    provider = get_initialized_sandbox_provider()
+    if provider is None:
+        if workspace_config is None:
+            return None
+        push_current_app_config(workspace_config)
+        try:
+            provider = get_sandbox_provider()
+        finally:
+            pop_current_app_config()
+    if inspect.getattr_static(provider, "prepare_thread_storage_deletion", None) is None:
+        # Legacy providers expose only the destructive operation.
+        return partial(provider.delete_thread_storage, thread_id, user_id=user_id)
+    return stack.enter_context(provider.prepare_thread_storage_deletion(thread_id, user_id=user_id))
+
+
+async def _run_on_executor[**P, T](executor: ThreadPoolExecutor, func: Callable[P, T], /, *args: P.args, **kwargs: P.kwargs) -> T:
+    loop = asyncio.get_running_loop()
+    ctx = contextvars.copy_context()
+    return await loop.run_in_executor(executor, ctx.run, partial(func, *args, **kwargs))
+
+
+async def _sandbox_deletion_step[**P, T](executor: ThreadPoolExecutor, thread_id: str, step: Callable[P, T], /, *args: P.args, **kwargs: P.kwargs) -> T:
+    from deerflow.sandbox.exceptions import SandboxCapacityExceededError
+
+    try:
+        return await await_drained(_run_on_executor(executor, step, *args, **kwargs))
+    except SandboxCapacityExceededError as exc:
+        raise HTTPException(status_code=503, detail="Sandboxes are busy; delete the thread again shortly.") from exc
+    except Exception as exc:
+        logger.exception("Failed to delete sandbox files for thread %s", sanitize_log_param(thread_id))
+        raise HTTPException(status_code=500, detail="Failed to delete the thread's sandbox files.") from exc
+
+
 def _delete_thread_data(thread_id: str, paths: Paths | None = None, *, user_id: str | None = None) -> ThreadDeleteResponse:
     """Delete local persisted filesystem data for a thread."""
     path_manager = paths or get_paths()
@@ -720,28 +767,19 @@ def _delete_thread_data(thread_id: str, paths: Paths | None = None, *, user_id: 
     return ThreadDeleteResponse(success=True, message=f"Deleted local thread data for {thread_id}")
 
 
-async def _fetch_raw_pending_writes(checkpointer: Any, config: dict[str, Any]) -> list[Any]:
-    """Fetch pending writes attached to a specific checkpoint.
+def _derive_thread_status(read: CheckpointStateRead, *, fallback_status: str = "idle") -> str:
+    """Derive status from state and task writes materialized from one tuple."""
 
-    Snapshot ``tasks`` only reflect writes that were pending while a task was
-    still scheduled; writes attached to the latest checkpoint afterwards
-    (rollback reattachment, worker error fallback) never surface there, so the
-    status derivation needs one raw tuple fetch on the resolved checkpoint.
-    """
-    raw_tuple = await checkpointer.aget_tuple(config)
-    if raw_tuple is None:
-        return []
-    return list(getattr(raw_tuple, "pending_writes", ()) or ())
-
-
-def _derive_thread_status(snapshot: Any, pending_writes: list[Any], *, fallback_status: str = "idle") -> str:
-    """Derive thread status from the materialized snapshot plus the raw
-    pending writes attached to the resolved checkpoint."""
+    snapshot = read.snapshot
     if snapshot is None:
         return "idle"
 
-    for write in pending_writes:
+    for write in read.pending_writes:
         if isinstance(write, (list, tuple)) and len(write) >= 2 and write[1] == "__error__":
+            return "error"
+
+    for status in read.task_statuses.values():
+        if getattr(status, "error", None) is not None:
             return "error"
 
     tasks = getattr(snapshot, "tasks", None) or ()
@@ -749,11 +787,17 @@ def _derive_thread_status(snapshot: Any, pending_writes: list[Any], *, fallback_
         if getattr(task, "error", None) is not None:
             return "error"
 
-    if not getattr(snapshot, "tasks_known", True):
+    if read.pending_writes_known and any(getattr(status, "pending_interrupts", ()) for status in read.task_statuses.values()):
+        return "interrupted"
+
+    if not read.tasks_known:
         return fallback_status
 
     if tasks:
         return "interrupted"
+
+    if not read.pending_writes_known:
+        return fallback_status
 
     return "idle"
 
@@ -802,6 +846,10 @@ async def delete_thread_data(thread_id: str, request: Request) -> ThreadDeleteRe
     and removes the thread_meta row from the configured ThreadMetaStore
     (sqlite or memory).
     """
+    from app.gateway.coordination_workers import managed_task
+
+    if await managed_task(request, thread_id) is not None:
+        raise HTTPException(409, "Managed worker threads cannot be deleted directly")
     run_manager = get_run_manager(request)
     try:
         async with goal_thread_lock(thread_id):
@@ -845,8 +893,45 @@ async def _delete_thread_data_with_reservation(thread_id: str, request: Request)
     # same owner, so they must not resolve their scope independently.
     user_id = get_effective_user_id()
     run_manager = get_run_manager(request)
+    workers = getattr(request.app.state, "coordination_workers", None)
+    allow_cancel = True
+    if workers is not None:
+        auth = getattr(request.state, "auth", None)
+        allow_cancel = auth is None or auth.has_permission("runs", "cancel")
+        if not allow_cancel and await workers.repo.has_active_parent_workers(user_id, thread_id):
+            require_cancel_permission_if(request, True)
     batch_repo = getattr(request.app.state, "subagent_batch_repo", None)
     approval_store = getattr(request.app.state, "approval_store", None)
+    # Hold cleanup capacity across worker shutdown on a private single-thread
+    # executor so purge and release never wait behind shared file-I/O workers.
+    stack = ExitStack()
+    deletion_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="sandbox-delete")
+    try:
+        purge = await _sandbox_deletion_step(
+            deletion_executor,
+            thread_id,
+            _prepare_sandbox_thread_storage_deletion,
+            stack,
+            thread_id,
+            user_id=user_id,
+            workspace_config=getattr(request.app.state, "thread_workspace_config", None),
+        )
+        if workers is not None:
+            from deerflow.persistence.coordination.sql import TaskCancelPermissionRequired
+
+            try:
+                await await_drained(workers.stop_parent_workers(user_id, thread_id, allow_cancel=allow_cancel))
+            except TaskCancelPermissionRequired:
+                require_cancel_permission_if(request, True)
+        if purge is not None:
+            await _sandbox_deletion_step(deletion_executor, thread_id, purge)
+    finally:
+        try:
+            await await_drained(_run_on_executor(deletion_executor, stack.close))
+        except Exception:
+            logger.exception("Failed to release sandbox deletion resources for thread %s", sanitize_log_param(thread_id))
+        finally:
+            deletion_executor.shutdown(wait=False)
     if approval_store is not None:
         await await_drained(approval_store.delete_thread(thread_id, user_id=user_id))
     if batch_repo is not None:
@@ -874,7 +959,7 @@ async def _delete_thread_data_with_reservation(thread_id: str, request: Request)
     checkpointer = getattr(request.app.state, "checkpointer", None)
     if checkpointer is not None:
         try:
-            await checkpointer.adelete_thread(thread_id)
+            await await_drained(delete_thread_checkpoints(checkpointer, thread_id))
         except Exception as exc:
             logger.exception("Failed to delete checkpoints for thread %s", sanitize_log_param(thread_id))
             raise HTTPException(status_code=500, detail="Failed to delete thread checkpoints.") from exc
@@ -922,6 +1007,11 @@ async def _delete_thread_data_with_reservation(thread_id: str, request: Request)
     except Exception:
         logger.debug("Could not delete feedback for thread %s (not critical)", sanitize_log_param(thread_id))
 
+    # Keep the parent link fencing reopens through storage cleanup. Detach while
+    # the parent still exists so a failed detach can be retried.
+    if workers is not None:
+        await await_drained(workers.repo.detach_parent_thread(user_id, thread_id))
+
     # Remove thread_meta row (best-effort) — required for sqlite backend
     # so the deleted thread no longer appears in /threads/search.
     try:
@@ -964,6 +1054,14 @@ async def _delete_thread_data_with_reservation(thread_id: str, request: Request)
         pass  # Playwright is an optional dependency.
     except Exception:
         logger.debug("Could not close browser session for %s (not critical)", sanitize_log_param(thread_id))
+
+    # Tear down any process-local Computer Use session across all incarnations (best-effort).
+    try:
+        from deerflow.computer import get_computer_session_manager
+
+        await get_computer_session_manager().close_thread(user_id=user_id, thread_id=thread_id)
+    except Exception:
+        logger.debug("Could not close computer session for %s (not critical)", sanitize_log_param(thread_id))
 
     # Tear down persistent MCP sessions scoped to this user/thread (best-effort).
     # The same invariant as the browser session above applies, and harder: a
@@ -1034,9 +1132,61 @@ async def _create_thread_locked(body: ThreadCreateRequest, request: Request, thr
 
     checkpointer = get_checkpointer(request)
     thread_store = get_thread_store(request)
-    now = now_iso()
     thread_owner_user_id = get_trusted_internal_owner_user_id(request)
     thread_owner_kwargs = {"user_id": thread_owner_user_id} if thread_owner_user_id else {}
+    record = await _get_or_create_thread_record(body, request, thread_store, thread_id, thread_owner_kwargs)
+    config = {"configurable": {"thread_id": thread_id, "checkpoint_ns": ""}}
+    try:
+        # A retry of a complete thread is read-only, even during a run.
+        if await checkpointer.aget_tuple(config) is not None:
+            return _existing_thread_response(thread_id, record)
+
+        # The caller holds the process-local lifecycle lock. Reserve the writer
+        # across workers too, then recheck both stores under the reservation.
+        run_manager = get_run_manager(request)
+        async with run_manager.reserve_thread_operation(
+            thread_id,
+            kind=ThreadOperationKind.checkpoint_write,
+            user_id=thread_owner_user_id or get_effective_user_id(),
+        ) as reservation:
+            current = await thread_store.get(thread_id, **thread_owner_kwargs)
+            if current is None or current.get("incarnation") != record.get("incarnation"):
+                raise HTTPException(status_code=409, detail="Thread changed during creation. Retry the request.")
+            if await checkpointer.aget_tuple(config) is not None:
+                return _existing_thread_response(thread_id, current)
+            # The SQL store projects the project ID into row metadata. Only
+            # the admitted origin and ordinary client keys belong in a seed.
+            excluded = _CHECKPOINT_OWNED_METADATA_KEYS | (_SERVER_RESERVED_METADATA_KEYS - {DEERFLOW_ORIGIN_KEY})
+            initial_metadata = {key: value for key, value in (current.get("metadata") or {}).items() if key not in excluded}
+
+            async def validate_seed() -> None:
+                latest = await thread_store.get(thread_id, **thread_owner_kwargs)
+                if latest is None or latest.get("incarnation") != current.get("incarnation"):
+                    raise ConflictError(f"Thread {thread_id} changed during creation")
+                owns_admission = await run_manager.owns_active_admission(reservation)
+                if not owns_admission or reservation.ownership_lost or reservation.abort_event.is_set():
+                    raise ConflictError(f"Thread {thread_id} reservation lease was lost")
+
+            await await_drained(write_initial_thread_checkpoint(checkpointer, config, initial_metadata=initial_metadata, created_at=coerce_iso(current.get("created_at")), validate=validate_seed))
+            logger.info("Thread checkpoint ready: %s", sanitize_log_param(thread_id))
+            return _existing_thread_response(thread_id, current)
+    except ConflictError as exc:
+        raise HTTPException(status_code=409, detail="Thread has work in flight. Retry creation after it finishes.") from exc
+    except HTTPException:
+        raise
+    except Exception:
+        logger.exception("Failed to initialize checkpoint for thread %s", sanitize_log_param(thread_id))
+        raise HTTPException(status_code=500, detail="Failed to create thread") from None
+
+
+async def _get_or_create_thread_record(
+    body: ThreadCreateRequest,
+    request: Request,
+    thread_store: ThreadMetaStore,
+    thread_id: str,
+    thread_owner_kwargs: dict[str, str],
+) -> dict:
+    thread_owner_user_id = thread_owner_kwargs.get("user_id")
     # ``body.metadata`` is already stripped of server-reserved keys by
     # ``ThreadCreateRequest._strip_reserved`` — see the model definition.
     # A server-side caller (an extension handle) marks the thread it creates;
@@ -1045,16 +1195,15 @@ async def _create_thread_locked(body: ThreadCreateRequest, request: Request, thr
     if (origin := admit_origin(getattr(request.state, "run_origin", None))) is not None:
         metadata[DEERFLOW_ORIGIN_KEY] = origin
 
-    # Idempotency: return existing record when already present
     existing_record = await _resolve_existing_thread(thread_store, thread_id, thread_owner_user_id, thread_owner_kwargs)
     if existing_record is not None:
-        return _existing_thread_response(thread_id, existing_record)
+        return existing_record
 
     # Write thread_meta so the thread appears in /threads/search immediately
     from deerflow.persistence.projects import ProjectNotAssignableError
 
     try:
-        created_record = await thread_store.create(
+        return await thread_store.create(
             thread_id,
             assistant_id=getattr(body, "assistant_id", None),
             **thread_owner_kwargs,
@@ -1079,7 +1228,7 @@ async def _create_thread_locked(body: ThreadCreateRequest, request: Request, thr
         # historical overwrite behavior for direct callers.
         existing_record = await _resolve_existing_thread(thread_store, thread_id, thread_owner_user_id, thread_owner_kwargs)
         if existing_record is not None:
-            return _existing_thread_response(thread_id, existing_record)
+            return existing_record
         # The same-owner reconciliation above found nothing, yet the insert hit
         # a duplicate primary key — so the surviving row belongs to *another*
         # user. That is the ownership-conflict case, which the route already
@@ -1095,31 +1244,6 @@ async def _create_thread_locked(body: ThreadCreateRequest, request: Request, thr
         # Any non-race failure must surface, not be silently swallowed as a 200.
         logger.exception("Failed to write thread_meta for %s", sanitize_log_param(thread_id))
         raise HTTPException(status_code=500, detail="Failed to create thread")
-
-    # Write an empty checkpoint so state endpoints work immediately
-    config = {"configurable": {"thread_id": thread_id, "checkpoint_ns": ""}}
-    try:
-        # Client metadata cannot supply checkpoint-owned keys; see
-        # ``_CHECKPOINT_OWNED_METADATA_KEYS``.
-        ckpt_metadata = {
-            **{key: value for key, value in metadata.items() if key not in _CHECKPOINT_OWNED_METADATA_KEYS},
-            "step": -1,
-            "source": "input",
-            "writes": None,
-            "parents": {},
-            "created_at": now,
-        }
-        await checkpointer.aput(config, empty_checkpoint(), ckpt_metadata, {})
-    except Exception:
-        logger.exception("Failed to create checkpoint for thread %s", sanitize_log_param(thread_id))
-        raise HTTPException(status_code=500, detail="Failed to create thread")
-
-    logger.info("Thread created: %s", sanitize_log_param(thread_id))
-    # Respond from the persisted record — the store stamps
-    # ``metadata.deerflow_project_id`` from the assigned project_id column, so
-    # echoing ``body.metadata`` here would omit the membership the retry path
-    # (``_existing_thread_response``) reports.
-    return _existing_thread_response(thread_id, created_record)
 
 
 @router.post("/{thread_id}/branches", response_model=ThreadBranchResponse)
@@ -1179,6 +1303,9 @@ async def _branch_thread_with_reservation(
         snapshot,
         target_human_id,
     )
+    # A copy imported before share provenance moved into state has nothing for
+    # the branch to inherit, so the branch gets it from the source's import.
+    branch_provenance = await branch_share_provenance(request, source_metadata, snapshot.values, source_accessor, source_config)
 
     # Workspace files are not checkpointed, so they only reflect the *current* thread
     # state. Cloning them onto a branch from an older turn would leak files created
@@ -1243,10 +1370,14 @@ async def _branch_thread_with_reservation(
         for key, value in source_values.items():
             if key in _BRANCH_EXCLUDED_CHANNELS:
                 continue
+            if key == "messages" and isinstance(value, list) and branch_provenance is not None:
+                value = mark_imported(value, branch_provenance[1])
             if key in branch_reducer_fields:
                 values[key] = Overwrite(list(value) if key == "messages" and isinstance(value, list) else value)
             else:
                 values[key] = value
+        if branch_provenance is not None:
+            values[IMPORTED_HISTORY_CHANNEL] = branch_provenance[0]
         if replaces is not None:
             # The head write lands on the replay base, so goal state the head
             # lacks (write_thread_goal pops goal and goal_outcome) would keep
@@ -1267,26 +1398,6 @@ async def _branch_thread_with_reservation(
         "created_at": now,
     }
     new_config.setdefault("metadata", {}).update(checkpoint_metadata_updates)
-    try:
-        head_config = new_config
-        if replay_base_tuple is not None:
-            head_config = await branch_accessor.aupdate(
-                new_config,
-                branch_values(replay_base_tuple),
-                as_node="branch",
-            )
-            head_config.setdefault("metadata", {}).update(checkpoint_metadata_updates)
-        await branch_accessor.aupdate(
-            head_config,
-            branch_values(snapshot, replaces=replay_base_tuple),
-            as_node="branch",
-        )
-    except _CHECKPOINT_MODE_ERRORS as exc:
-        raise _checkpoint_mode_http_error(exc, new_thread_id) from exc
-    except Exception:
-        logger.exception("Failed to write branch checkpoint for thread %s", sanitize_log_param(new_thread_id))
-        raise HTTPException(status_code=500, detail="Failed to create branch") from None
-
     branch_assistant_id = source_record.get("assistant_id")
     try:
         custom_agent_name(branch_assistant_id)
@@ -1295,9 +1406,14 @@ async def _branch_thread_with_reservation(
         # into a new thread. Preserve every valid spelling as create does.
         branch_assistant_id = None
 
-    async def _write_branch_row(project_id: str | None) -> dict:
+    branch_record = None
+
+    async def _write_branch_row(project_id: str | None) -> None:
+        # Remember a committed insert even if the request is cancelled while
+        # draining it. Cleanup may only remove a row from this branch attempt.
+        nonlocal branch_record
         try:
-            return await thread_store.create(
+            branch_record = await thread_store.create(
                 new_thread_id,
                 assistant_id=branch_assistant_id,
                 display_name=display_name,
@@ -1308,17 +1424,76 @@ async def _branch_thread_with_reservation(
         except ProjectNotAssignableError:
             raise
         except Exception:
-            logger.exception("Failed to write branch thread_meta for %s", sanitize_log_param(new_thread_id))
-            raise HTTPException(status_code=500, detail="Failed to create branch") from None
+            # An insert can commit before the caller receives its acknowledgement.
+            # Only resume if this owner's row describes this exact branch attempt.
+            record = await thread_store.get(new_thread_id, **thread_owner_kwargs)
+            if record is None or not all((record.get("metadata") or {}).get(key) == value for key, value in branch_metadata.items()):
+                raise
+            branch_record = record
 
-    try:
-        branch_record = await _write_branch_row(source_project_id)
-    except ProjectNotAssignableError:
-        # The source project became unassignable (archived, or deleted in a
-        # race that cleared the source row's membership after our read): keep
-        # the branch usable as an unassigned thread — the pre-inheritance
-        # behavior for sources without an active project.
-        branch_record = await _write_branch_row(None)
+    async def _persist_branch(reservation: RunRecord) -> None:
+        run_manager = get_run_manager(request)
+
+        async def write_if_owned[**P, T](operation: Callable[P, Awaitable[T]], /, *args: P.args, **kwargs: P.kwargs) -> T:
+            owned = await run_manager.owns_active_admission(reservation)
+
+            async def write() -> T:
+                # The heartbeat can fence the request between the durable check
+                # and the first event-loop turn of this individual write.
+                if not owned or reservation.ownership_lost:
+                    raise ConflictError(f"Thread {new_thread_id} reservation lease was lost")
+                return await operation(*args, **kwargs)
+
+            return await await_drained(write())
+
+        try:
+            try:
+                await write_if_owned(_write_branch_row, source_project_id)
+            except ProjectNotAssignableError:
+                # The source project was archived or deleted after the source read.
+                await write_if_owned(_write_branch_row, None)
+
+            head_config = new_config
+            if replay_base_tuple is not None:
+                head_config = await write_if_owned(
+                    branch_accessor.aupdate,
+                    new_config,
+                    branch_values(replay_base_tuple),
+                    as_node="branch",
+                )
+                head_config.setdefault("metadata", {}).update(checkpoint_metadata_updates)
+            await write_if_owned(
+                branch_accessor.aupdate,
+                head_config,
+                branch_values(snapshot, replaces=replay_base_tuple),
+                as_node="branch",
+            )
+        except ConflictError:
+            raise
+        except (Exception, asyncio.CancelledError):
+            if branch_record is None:
+                raise
+            try:
+                # A failed head write may already have persisted the replay base.
+                # Keep the owner row if checkpoint removal itself fails.
+                await write_if_owned(delete_thread_checkpoints, get_checkpointer(request), new_thread_id)
+                await write_if_owned(thread_store.delete, new_thread_id, **thread_owner_kwargs)
+            except ConflictError:
+                raise
+            except Exception:
+                logger.exception("Failed to clean up incomplete branch %s", sanitize_log_param(new_thread_id))
+            raise
+
+    async with reserve_checkpoint_write(request, new_thread_id, user_id=thread_owner_user_id or get_effective_user_id()) as child_reservation:
+        try:
+            await _persist_branch(child_reservation)
+        except ConflictError:
+            raise
+        except _CHECKPOINT_MODE_ERRORS as exc:
+            raise _checkpoint_mode_http_error(exc, new_thread_id) from exc
+        except Exception:
+            logger.exception("Failed to persist branch %s", sanitize_log_param(new_thread_id))
+            raise HTTPException(status_code=500, detail="Failed to create branch") from None
 
     # The thread feed (GET /messages, /messages/page) reads the run-event
     # store, not checkpoints, and a fresh branch has no run_events — so the
@@ -1382,12 +1557,15 @@ async def search_threads(body: ThreadSearchRequest, request: Request) -> list[Th
             status=body.status,
             **({"archived": body.archived} if body.archived is not None else {}),
             project_id=project_filter,
+            exclude_managed_workers=True,
             limit=body.limit,
             offset=body.offset,
         )
     except InvalidMetadataFilterError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
-    unread_ids = await _unread_thread_ids(request, [r["thread_id"] for r in rows])
+    thread_ids = [r["thread_id"] for r in rows]
+    unread_ids = await _unread_thread_ids(request, thread_ids)
+    latest = await _latest_run_statuses(request, thread_ids)
     return [
         ThreadResponse(
             thread_id=r["thread_id"],
@@ -1400,10 +1578,26 @@ async def search_threads(body: ThreadSearchRequest, request: Request) -> list[Th
             metadata=r.get("metadata", {}),
             values={"title": r["display_name"]} if r.get("display_name") else {},
             interrupts={},
+            execution_status=run.execution_status() if (run := latest.get(r["thread_id"])) else None,
+            execution_created_at=run.execution_created_at if run else None,
             unread=(r["thread_id"] in unread_ids) if unread_ids is not None else None,
         )
         for r in rows
     ]
+
+
+async def _latest_run_statuses(request: Request, thread_ids: list[str]) -> dict[str, LatestRunStatus]:
+    """Load latest owned runs in one batch when the optional sidebar markers are on."""
+    store = getattr(request.app.state, "run_store", None)
+    if not thread_ids or store is None:
+        return {}
+    try:
+        if not (await asyncio.to_thread(get_config)).sidebar_run_status:
+            return {}
+        return await store.latest_statuses(thread_ids, user_id=str(get_effective_user_id()))
+    except Exception:
+        logger.warning("Could not load thread execution statuses", exc_info=True)
+        return {}
 
 
 async def _unread_thread_ids(request: Request, thread_ids: list[str]) -> set[str] | None:
@@ -1484,8 +1678,11 @@ class ThreadMoveRequest(BaseModel):
 async def move_thread(thread_id: ThreadId, body: ThreadMoveRequest, request: Request) -> ThreadResponse:
     """Move a thread between projects (or out). Organizational only: history,
     run state, and per-thread files are untouched (RFC v2 §6)."""
+    from app.gateway.coordination_workers import managed_task
     from app.gateway.deps import get_thread_store
 
+    if await managed_task(request, thread_id) is not None:
+        raise HTTPException(409, "Managed worker threads cannot be moved directly")
     thread_store = get_thread_store(request)
     moved = await thread_store.set_project(thread_id, body.project_id)
     if not moved:
@@ -1511,7 +1708,6 @@ async def get_thread(thread_id: ThreadId, request: Request) -> ThreadResponse:
     from app.gateway.deps import get_thread_store
 
     thread_store = get_thread_store(request)
-    checkpointer = get_checkpointer(request)
     record: dict | None = await thread_store.get(thread_id)
     try:
         accessor, config = await abuild_checkpoint_state_accessor(
@@ -1522,10 +1718,13 @@ async def get_thread(thread_id: ThreadId, request: Request) -> ThreadResponse:
     except _CHECKPOINT_MODE_ERRORS as exc:
         raise _checkpoint_mode_http_error(exc, thread_id) from exc
 
+    # Read the execution marker before the snapshot so a newly finished run
+    # cannot be acknowledged against a snapshot taken before it finished.
+    run = (await _latest_run_statuses(request, [thread_id])).get(thread_id)
     try:
-        snapshot = await accessor.aget(config)
-        checkpoint_id = (snapshot.config or {}).get("configurable", {}).get("checkpoint_id")
-        pending_writes = await _fetch_raw_pending_writes(checkpointer, snapshot.config) if checkpoint_id else []
+        state_read = await accessor.aget_with_pending_writes(config)
+        snapshot = state_read.snapshot
+        checkpoint_id = state_read.checkpoint_id
     except _CHECKPOINT_MODE_ERRORS as exc:
         raise _checkpoint_mode_http_error(exc, thread_id) from exc
     except Exception:
@@ -1535,7 +1734,7 @@ async def get_thread(thread_id: ThreadId, request: Request) -> ThreadResponse:
     if record is None and not checkpoint_id:
         raise HTTPException(status_code=404, detail=f"Thread {thread_id} not found")
 
-    metadata = snapshot.metadata or {}
+    metadata = (snapshot.metadata or {}) if snapshot is not None else {}
     if record is None:
         record = {
             "thread_id": thread_id,
@@ -1545,7 +1744,7 @@ async def get_thread(thread_id: ThreadId, request: Request) -> ThreadResponse:
             "metadata": {key: value for key, value in metadata.items() if key not in ("created_at", "updated_at", "step", "source", "writes", "parents")},
         }
     stored_status = record.get("status", "idle")
-    status = _derive_thread_status(snapshot, pending_writes, fallback_status=stored_status) if checkpoint_id else stored_status
+    status = _derive_thread_status(state_read, fallback_status=stored_status) if checkpoint_id else stored_status
 
     return ThreadResponse(
         thread_id=thread_id,
@@ -1553,9 +1752,29 @@ async def get_thread(thread_id: ThreadId, request: Request) -> ThreadResponse:
         created_at=coerce_iso(record.get("created_at", "")),
         updated_at=coerce_iso(record.get("updated_at", "")),
         metadata=record.get("metadata", {}),
-        values=serialize_channel_values_for_api(snapshot.values),
-        interrupts={task_id: [serialize_lc_object(interrupt) for interrupt in interrupts] for task_id, interrupts in (await find_pending_interrupts(request, thread_id, accessor=accessor, read_config=config, snapshot=snapshot)).items()},
+        values=serialize_channel_values_for_api(snapshot.values if snapshot is not None else {}),
+        interrupts={task_id: [serialize_lc_object(interrupt) for interrupt in interrupts] for task_id, interrupts in (await find_pending_interrupts(request, thread_id, accessor=accessor, read_config=config, state_read=state_read)).items()},
+        execution_status=run.execution_status() if run else None,
+        execution_created_at=run.execution_created_at if run else None,
+        execution_run_id=run.run_id if run else None,
     )
+
+
+@router.get("/{thread_id}/coordination-tasks")
+@require_permission("runs", "read", owner_check=True)
+async def list_worker_tasks(
+    thread_id: ThreadId,
+    request: Request,
+    status: TaskStatus | None = None,
+    limit: int = Query(50, ge=1, le=100),
+    offset: int = Query(0, ge=0, le=2**63 - 1),
+):
+    """List the owner's coordination tasks started by this conversation."""
+    from app.gateway.coordination_workers import worker_context
+
+    service, owner, _runs = worker_context(request)
+    tasks, total = await service.list_tasks(owner, parent_thread_id=thread_id, status=status, limit=limit, offset=offset)
+    return {"tasks": tasks, "total": total, "limit": limit, "offset": offset}
 
 
 @router.get("/{thread_id}/goal", response_model=ThreadGoalResponse)
@@ -1800,6 +2019,9 @@ async def compact_thread(thread_id: ThreadId, body: ThreadCompactRequest, reques
     keep = body.keep.to_tuple() if body.keep is not None else None
     try:
         async with reserve_checkpoint_write(request, thread_id, user_id=get_effective_user_id()):
+            # Migrate an older share copy under this reservation before its
+            # copied turns can reach the memory flush.
+            memory_flush = await prepare_share_copy_compaction(request, thread_id, accessor, read_config, as_node="manual_compaction", metadata_timeout=_THREAD_METADATA_SETUP_TIMEOUT_SECONDS)
             result = await compact_thread_context(
                 accessor,
                 thread_id,
@@ -1808,6 +2030,7 @@ async def compact_thread(thread_id: ThreadId, body: ThreadCompactRequest, reques
                 user_id=get_effective_user_id(),
                 agent_name=body.agent_name,
                 model_name=body.model_name,
+                memory_flush=memory_flush,
             )
     except ConflictError:
         raise HTTPException(status_code=409, detail="Thread has a run in flight. Compact after the run finishes.") from None
@@ -2064,11 +2287,10 @@ async def _load_run_durations(
         limit=max(100, len(run_ids)),
     )
     known_run_ids = {run.run_id for run in runs}
-    for run_id in sorted(run_ids - known_run_ids):
-        run = await run_manager.get(run_id, user_id=user_id)
-        if run is not None:
-            runs.append(run)
-            known_run_ids.add(run_id)
+    # Bound IN parameters for long histories, including on older SQLite builds.
+    for chunk in batched(sorted(run_ids - known_run_ids), 500):
+        older_runs = await run_manager.get_many_by_thread(thread_id, set(chunk), user_id=user_id)
+        runs.extend(older_runs.values())
 
     computed_durations = compute_run_durations(runs)
     return {run_id: duration for run_id, duration in computed_durations.items() if run_id in run_ids}

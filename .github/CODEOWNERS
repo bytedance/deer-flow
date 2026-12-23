@@ -1,0 +1,11 @@
+# Workflows and the website deploy script can reach the website-production
+# secrets once merged, so a maintainer who owns the deployment approves them.
+# Branch protection on main requires a code-owner review for these paths.
+# GitHub reads only the first CODEOWNERS it finds (root, then .github/, then
+# docs/), so the other two locations are owned too: adding one would replace
+# this file.
+/.github/workflows/        @YukoOshima @WillemJiang @kevinisbest
+/.github/CODEOWNERS        @YukoOshima @WillemJiang @kevinisbest
+/CODEOWNERS                @YukoOshima @WillemJiang @kevinisbest
+/docs/CODEOWNERS           @YukoOshima @WillemJiang @kevinisbest
+/scripts/deploy_website.py @YukoOshima @WillemJiang @kevinisbest

@@ -57,6 +57,8 @@ def _workflow(name: str) -> dict:
         (["scripts/pnpm.py"], {"backend": True, "frontend": True}),
         # A frontend test reads the backend's built-in capability catalog.
         (["backend/packages/harness/deerflow/capabilities/builtin.json"], {"backend": True, "frontend": True}),
+        # A frontend test checks parity with the backend's extension documentation contract.
+        (["backend/packages/harness/deerflow/extensions/documentation.py"], {"backend": True, "frontend": True}),
         # A new top-level directory is unknown to both lists: backend runs (skip-list), frontend does not.
         (["brand-new-dir/tool.py"], {"backend": True, "frontend": False}),
         (["scripts/ci_changed_scopes.py"], {"backend": True, "frontend": True}),
@@ -313,6 +315,17 @@ def test_workflow_cancels_superseded_runs(name: str) -> None:
 
     assert "github.event.pull_request.number || github.ref" in concurrency["group"]
     assert concurrency["cancel-in-progress"] == "true"
+
+
+def test_late_draft_approval_cannot_cancel_ready_checks() -> None:
+    # Workflow concurrency applies before jobs evaluate their draft guards.
+    for path in WORKFLOWS.glob("*.y*ml"):
+        workflow = _workflow(path.name)
+        if "concurrency" not in workflow:
+            continue
+        if any("github.event.pull_request.draft" in job.get("if", "") for job in workflow["jobs"].values()):
+            group = workflow["concurrency"]["group"]
+            assert group.endswith("${{ github.event.pull_request.draft && '-draft' || '' }}"), path.name
 
 
 # --- frontend reads stay inside the frontend scope ---------------------------

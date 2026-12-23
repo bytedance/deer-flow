@@ -96,6 +96,10 @@ class StreamBridge(abc.ABC):
     async def publish_end(self, run_id: str) -> None:
         """Signal that no more events will be produced for *run_id*."""
 
+    def is_replay_cursor(self, event_id: str | None) -> bool:
+        """Return whether *event_id* has this bridge's replay cursor format."""
+        return False
+
     @abc.abstractmethod
     def subscribe(
         self,
@@ -156,7 +160,10 @@ class StreamBridge(abc.ABC):
         return StreamProducerLeaseState.untracked
 
     async def cleanup_expired_producer(self, run_id: str) -> bool:
-        """Delete an expired producer marker without touching an active owner."""
+        """Clear expired tracking only after retained readers can observe END.
+
+        Return False if a producer is active. Never recreate a missing stream.
+        """
         return False
 
     async def close(self) -> None:

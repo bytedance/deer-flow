@@ -60,6 +60,7 @@ from deerflow.agents.middlewares._bounded_dict import BoundedDict
 from deerflow.agents.middlewares.model_response import is_empty_stop_response, last_ai_message
 from deerflow.agents.middlewares.tool_call_metadata import clone_ai_message_with_tool_calls
 from deerflow.config.token_budget_config import TokenBudgetConfig
+from deerflow.utils.messages import BUDGET_WARNING_MESSAGE_NAME
 
 logger = logging.getLogger(__name__)
 
@@ -428,7 +429,7 @@ class TokenBudgetMiddleware(AgentMiddleware[AgentState]):
             return request
 
         merged_text = "\n\n".join(warnings)
-        warning_msg = HumanMessage(content=merged_text, name="budget_warning")
+        warning_msg = HumanMessage(content=merged_text, name=BUDGET_WARNING_MESSAGE_NAME)
 
         messages = getattr(request, "messages", [])
         new_messages = list(messages) + [warning_msg]

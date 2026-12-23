@@ -20,12 +20,15 @@ export interface Subtask {
    * historical runs (#3779). Replaces the old "only latestMessage" behavior.
    */
   steps?: SubtaskStep[];
+  /** Execution run that supplied the cached history for this dispatch. */
+  stepsRunId?: string;
   prompt: string;
   result?: string;
   error?: string;
   /**
    * Why a guardrail cap ended the run early (``token_capped`` / ``turn_capped``
-   * / ``loop_capped`` / ``model_length_capped``), or ``undefined`` for a clean run. The pill status stays
+   * / ``loop_capped`` / ``model_length_capped`` /
+   * ``model_stream_interrupted``), or ``undefined`` for a clean run. The pill status stays
    * normal (``completed``/``failed``); this carries the cap detail so a future
    * badge can show "capped" without parsing result text (#3875 Phase 2).
    */
