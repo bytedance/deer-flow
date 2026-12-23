@@ -21,7 +21,6 @@ import asyncio
 from datetime import UTC, datetime
 
 import pytest
-from sqlalchemy import event
 
 from app.scheduler.service import ScheduledTaskService
 from deerflow.config.database_config import DatabaseConfig
@@ -292,6 +291,8 @@ async def test_claim_due_tasks_does_not_claim_a_task_paused_mid_poll(tmp_path):
     The claim now takes SQLite's writer before reading candidates, so it
     observes the committed pause and claims nothing.
     """
+    from sqlalchemy import event
+
     await init_engine_from_config(DatabaseConfig(backend="sqlite", sqlite_dir=str(tmp_path)))
     try:
         sf = get_session_factory()
