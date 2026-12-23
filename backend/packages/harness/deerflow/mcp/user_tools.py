@@ -56,7 +56,7 @@ def _guard(tool, owner: str, server_name: str):
     return tool.model_copy(update={"coroutine": invoke, "func": make_sync_tool_wrapper(invoke, tool.name)})
 
 
-async def _load(owner: str, config, discovery_status: McpDiscoveryStatus | None):
+async def _load(owner: str, config, discovery_status: McpDiscoveryStatus | None = None):
     from deerflow.mcp.tools import get_mcp_tools
 
     tools = await get_mcp_tools(config, personal_user_id=owner, discovery_status=discovery_status)
