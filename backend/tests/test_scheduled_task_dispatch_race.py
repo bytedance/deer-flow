@@ -21,6 +21,7 @@ import asyncio
 from datetime import UTC, datetime
 
 import pytest
+from sqlalchemy import event
 
 from app.scheduler.service import ScheduledTaskService
 from deerflow.config.database_config import DatabaseConfig
@@ -304,9 +305,32 @@ async def test_claim_due_tasks_does_not_claim_a_task_paused_mid_poll(tmp_path):
         pause = asyncio.create_task(pausing_repo.pause_with_queue_cancellation("task-claim-pause-race", user_id="user-1", error="paused by user", now=now))
         await asyncio.wait_for(holding.wait(), timeout=5)
 
-        claim = asyncio.create_task(task_repo.claim_due_tasks(now=now, lease_owner="scheduler-A", lease_seconds=120, limit=10))
-        await asyncio.sleep(0.2)  # the poll is in flight while the pause holds the writer
-        resume.set()
+        # Synchronize on the claim's first write attempt instead of sleeping:
+        # a fixed sleep does not prove the claim reached SQLite while the
+        # pause held the writer, so a slow runner could pass without ever
+        # exercising the race. The listener is armed only after the pause is
+        # holding, so the first BEGIN IMMEDIATE (fixed code) or UPDATE
+        # (unfixed code) seen afterwards is the claim's.
+        claim_writing = asyncio.Event()
+        loop = asyncio.get_running_loop()
+
+        def _signal_claim_write(conn, cursor, statement, parameters, context, executemany):
+            normalized = statement.lstrip().upper()
+            if normalized.startswith("BEGIN IMMEDIATE") or normalized.startswith("UPDATE"):
+                loop.call_soon_threadsafe(claim_writing.set)
+
+        async with sf() as probe:
+            bind = probe.get_bind()
+            sync_engine = getattr(bind, "sync_engine", bind)
+        event.listen(sync_engine, "before_cursor_execute", _signal_claim_write)
+        try:
+            claim = asyncio.create_task(task_repo.claim_due_tasks(now=now, lease_owner="scheduler-A", lease_seconds=120, limit=10))
+            try:
+                await asyncio.wait_for(claim_writing.wait(), timeout=5)
+            finally:
+                resume.set()
+        finally:
+            event.remove(sync_engine, "before_cursor_execute", _signal_claim_write)
 
         assert await asyncio.wait_for(pause, timeout=10) == "paused"
         assert await asyncio.wait_for(claim, timeout=10) == []
