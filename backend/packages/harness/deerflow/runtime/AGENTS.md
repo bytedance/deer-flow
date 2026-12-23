@@ -20,6 +20,8 @@ make test-blocking-io
 - A replay gap is not run completion: report the gap and reload state.
 - Treat reconnect cursors as untrusted input; reject malformed values.
 - Redis END is one Lua transaction: validate producer token, detect END, append.
+  Seal retained streams before deleting expired tracking so every reader can
+  finish. An untracked producer may still be writing.
   Restart all Gateways together when stream mode changes.
 - Subscribers and caches own copies; one consumer must not mutate another's data.
 - Keep registry locks short; heartbeats share them.
