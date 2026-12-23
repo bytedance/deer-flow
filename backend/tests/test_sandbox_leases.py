@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import threading
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from types import SimpleNamespace
 
@@ -1364,6 +1365,44 @@ async def test_repeated_cancellation_waits_for_async_release_reconciliation() ->
     finally:
         allow_release.set()
         manager.close()
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("operation", ["release_async", "cancel_async"])
+async def test_lease_waiter_leaves_default_executor_available(operation, monkeypatch):
+    """The holder needs the default executor before it can drop the scope lock."""
+    loop = asyncio.get_running_loop()
+    run = loop.run_in_executor
+    manager = SandboxLeaseManager(_LeaseProvider())
+    manager.retain("old", "shared", thread_id="t", user_id="u")
+    waiting = asyncio.Event()
+    checkout = manager._serializer._checkout
+
+    def observe_checkout(key):
+        entry = checkout(key)
+        loop.call_soon_threadsafe(waiting.set)
+        return entry
+
+    waiter = None
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        monkeypatch.setattr(loop, "run_in_executor", lambda executor, fn, *args: run(pool if executor is None else executor, fn, *args))
+        try:
+            async with manager._serializer.hold_async(("u", "t")):
+                monkeypatch.setattr(manager._serializer, "_checkout", observe_checkout)
+                waiter = asyncio.create_task(getattr(manager, operation)("old"))
+                await asyncio.wait_for(waiting.wait(), timeout=3)
+                await asyncio.wait_for(asyncio.to_thread(lambda: None), timeout=3)
+                assert not waiter.done()
+        finally:
+            try:
+                if waiter is not None:
+                    await asyncio.wait_for(waiter, timeout=5)
+                if operation == "cancel_async":
+                    assert manager.binding_for("old") == "shared"
+                    manager.release("old")
+                assert manager.binding_for("old") is None
+            finally:
+                manager.close()
 
 
 def test_new_acquire_waits_until_last_release_transition_finishes() -> None:
