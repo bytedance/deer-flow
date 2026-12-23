@@ -1170,18 +1170,23 @@ async def run_agent(
     """Execute an agent in the background, publishing events to *bridge*."""
 
     # Unpack infrastructure dependencies from RunContext.
-    checkpointer = ctx.checkpointer
+    base_checkpointer = ctx.checkpointer
+    checkpointer = base_checkpointer
     store = ctx.store
     event_store = ctx.event_store
     run_events_config = ctx.run_events_config
     thread_store = ctx.thread_store
-    terminal_status_kwargs = {"persist": False} if event_store is not None else {}
-    # Staged terminal statuses commit only after receipt and duration writes;
-    # keep the still-active durable row's lease renewed until then.
-    record.terminal_commit_pending = event_store is not None
+    stage_terminal = event_store is not None or (checkpointer is not None and run_manager.heartbeat_enabled)
+    terminal_status_kwargs = {"persist": False} if stage_terminal else {}
+    # The active run row must cover the last run-owned checkpoint write.
+    record.terminal_commit_pending = stage_terminal
 
     run_id = record.run_id
     thread_id = record.thread_id
+    if checkpointer is not None and run_manager.heartbeat_enabled:
+        from deerflow.runtime.checkpointer.run_owned_saver import RunOwnedSaver
+
+        checkpointer = RunOwnedSaver(checkpointer, run_manager, record)
 
     from deerflow_extension_api import ExtensionData, TaskInfo
 
@@ -1329,12 +1334,22 @@ async def run_agent(
                     run_id,
                     pre_run_checkpoint_id,
                 )
-            except Exception:
-                logger.warning(
-                    "Run %s cancellation rollback failed",
-                    run_id,
-                    exc_info=True,
-                )
+            except Exception as exc:
+                from deerflow.runtime.checkpointer.run_owned_saver import CheckpointOwnershipLostError
+
+                if isinstance(exc, CheckpointOwnershipLostError):
+                    await run_manager._mark_ownership_lost(
+                        record,
+                        reason="Checkpoint write lost its active run lease.",
+                        require_active=False,
+                    )
+                    logger.warning("Run %s rollback lost checkpoint ownership: %s", run_id, exc)
+                else:
+                    logger.warning(
+                        "Run %s cancellation rollback failed",
+                        run_id,
+                        exc_info=True,
+                    )
         else:
             from deerflow.persistence.coordination.workers import WORKER_SHUTDOWN
 
@@ -1755,7 +1770,7 @@ async def run_agent(
                 # snapshot belongs to its original writer, never this run.
                 scheduled_goal = None
                 record.scheduled_goal_cleanup_pending = False
-                if event_store is None:
+                if not stage_terminal:
                     terminal_status_kwargs.pop("persist", None)
                 raise
 
@@ -2216,6 +2231,22 @@ async def run_agent(
         await _finish_cancellation(record.abort_action)
 
     except Exception as exc:
+        from deerflow.runtime.checkpointer.run_owned_saver import CheckpointOwnershipLostError
+
+        if isinstance(exc, CheckpointOwnershipLostError):
+            await run_manager._mark_ownership_lost(
+                record,
+                reason="Checkpoint write lost its active run lease.",
+                require_active=False,
+            )
+            logger.warning("Run %s lost checkpoint ownership: %s", run_id, exc)
+            try:
+                from deerflow.sandbox.lease import cancel_sandbox_execution_lease_async
+
+                await cancel_sandbox_execution_lease_async(runtime_ctx)
+            except Exception:
+                logger.warning("Failed to stop commands after checkpoint ownership loss", exc_info=True)
+            return
         stop_reason = runtime_ctx.get("stop_reason") if evidence_execution_started and runtime_ctx is not None else None
         hard_stop_reason = stop_reason if stop_reason in GOAL_RUN_HARD_STOP_REASONS else None
         try:
@@ -2473,7 +2504,7 @@ async def run_agent(
                         # is now `error`, so the stream must not end as a success.
                         terminal_error_frame = {"message": _SCHEDULED_GOAL_CLEANUP_FAILED_ERROR, "name": _RUN_ERROR_NAME}
 
-                if not record.ownership_lost and (event_store is not None or scheduled_goal is not None or record.rollback_finalization_pending):
+                if not record.ownership_lost and (stage_terminal or scheduled_goal is not None or record.rollback_finalization_pending):
                     try:
                         # Even after bounded receipt retries are exhausted, persist the
                         # real worker outcome. Leaving a successful row inflight would
@@ -2537,7 +2568,7 @@ async def run_agent(
                                 run_manager=run_manager,
                                 bridge=bridge,
                                 accessor=accessor,
-                                checkpointer=checkpointer,
+                                checkpointer=base_checkpointer,
                             )
                     except Exception:
                         logger.warning("Could not finalize satisfied goal for thread %s", thread_id, exc_info=True)
@@ -2547,9 +2578,17 @@ async def run_agent(
                     try:
                         await run_manager.wait_for_prior_finalizing(thread_id, run_id)
                         if not await run_manager.has_later_started_run(thread_id, run_id):
-                            await _ensure_interrupted_title(checkpointer=checkpointer, thread_id=thread_id, app_config=ctx.app_config, graph_input=graph_input, accessor=accessor, record=record)
+                            if run_manager.heartbeat_enabled:
+                                async with (
+                                    _checkpoint_thread_lock(thread_id),
+                                    run_manager.reserve_thread_operation(thread_id, kind=ThreadOperationKind.checkpoint_write, user_id=record.user_id) as title_operation,
+                                ):
+                                    title_saver = RunOwnedSaver(base_checkpointer, run_manager, title_operation)
+                                    await _ensure_interrupted_title(checkpointer=title_saver, thread_id=thread_id, app_config=ctx.app_config, graph_input=graph_input, accessor=accessor, record=record)
+                            else:
+                                await _ensure_interrupted_title(checkpointer=base_checkpointer, thread_id=thread_id, app_config=ctx.app_config, graph_input=graph_input, accessor=accessor, record=record)
                     except Exception:
-                        logger.debug("Failed to generate interrupted title for thread %s (non-fatal)", thread_id)
+                        logger.debug("Failed to generate interrupted title for thread %s (non-fatal)", thread_id, exc_info=True)
 
                 # Sync title from checkpoint to threads_meta.display_name
                 if started and not record.ownership_lost and checkpointer is not None and thread_store is not None:
@@ -2986,8 +3025,12 @@ async def _clear_completed_goal(
         # admitted a new run wins, even before it has written any checkpoint.
         async with (
             goal_thread_lock(record.thread_id),
-            run_manager.reserve_thread_operation(record.thread_id, kind=ThreadOperationKind.checkpoint_write, user_id=record.user_id),
+            run_manager.reserve_thread_operation(record.thread_id, kind=ThreadOperationKind.checkpoint_write, user_id=record.user_id) as goal_operation,
         ):
+            if run_manager.heartbeat_enabled:
+                from deerflow.runtime.checkpointer.run_owned_saver import RunOwnedSaver
+
+                checkpointer = RunOwnedSaver(checkpointer, run_manager, goal_operation)
             checkpoint_tuple = await _call_checkpointer_method(
                 checkpointer,
                 "aget_tuple",
