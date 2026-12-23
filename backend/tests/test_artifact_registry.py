@@ -1017,3 +1017,37 @@ def test_raw_json_text_preserves_a_quoted_sandbox_path(text_block):
 
     assert [entry["real_ref"] for entry in entries] == [path]
     assert entries[0]["display_name"] == "quarterly report.pdf"
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "render.mp4?token=abc",
+        "clip.mov#t=1",
+        "audio.wav",
+        "photo.WEBP",
+        "diagram.svg",
+        "scan.tiff",
+        "slides.odp",
+        "book.epub",
+        "macro.pptm",
+    ],
+)
+@pytest.mark.parametrize("text_block", [False, True])
+def test_text_remote_media_and_document_urls_are_captured(path, text_block):
+    url = f"https://files.example/{path}"
+    text = f"Generated: {url}"
+    message = ToolMessage(
+        content=[{"type": "text", "text": text}] if text_block else text,
+        tool_call_id="generate-media",
+        name="generate_media",
+    )
+
+    entries = extract_artifacts_from_result(message, thread_id="media-thread")
+
+    assert [entry["real_ref"] for entry in entries] == [url]
+
+
+@pytest.mark.parametrize("path", ["video.mp4x", "video.mp4/download", "download?name=video.mp4"])
+def test_remote_media_extension_requires_the_complete_path(path):
+    assert _detect_refs_in_text(f"Generated: https://files.example/{path}") == []

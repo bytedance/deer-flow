@@ -52,7 +52,17 @@ _REMOTE_URL_PATTERN = re.compile(
     r"|(?<![\w:/\\])//(?=[^/?#])"
     r")[^\s\"'`<>]+"
 )
-_REMOTE_FILE_EXTENSION_PATTERN = re.compile(r"\.(?:png|jpg|jpeg|gif|html|pdf|csv|json|txt|log|md|xlsx?|pptx?|docx?|zip)\Z", re.IGNORECASE)
+_REMOTE_FILE_EXTENSION_PATTERN = re.compile(
+    r"\.(?:"
+    r"png|jpg|jpeg|gif|webp|svg|bmp|tiff?|avif|heic"
+    r"|html|pdf|csv|json|txt|log|md|zip"
+    r"|xlsx?|pptx?|docx?|pptm|docm|xlsm"
+    r"|odt|ods|odp|rtf|epub"
+    r"|mp3|wav|m4a|ogg|flac|aac|opus"
+    r"|mp4|m4v|mov|webm|mkv|avi"
+    r")\Z",
+    re.IGNORECASE,
+)
 
 # Structured-content keys whose string values are treated as concrete
 # references (paths, URLs, remote task ids) rather than opaque payload.
