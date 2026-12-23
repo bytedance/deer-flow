@@ -554,7 +554,6 @@ def build_middlewares(
     runtime_middleware_kwargs = {
         "app_config": resolved_app_config,
         "lazy_init": True,
-        "inner_context_budget": True,
     }
     if available_skills is not None:
         runtime_middleware_kwargs["available_skills"] = available_skills

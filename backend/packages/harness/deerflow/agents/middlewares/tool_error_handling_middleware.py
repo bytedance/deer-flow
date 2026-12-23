@@ -655,7 +655,7 @@ def build_lead_runtime_middlewares(
     skill_storage: SkillStorage | None = None,
     model_fallbacks: Sequence[object] = (),
     primary_model_name: str | None = None,
-    inner_context_budget: bool = False,
+    inner_context_budget: bool = True,
 ) -> list[AgentMiddleware]:
     """Middlewares shared by lead agent runtime before lead-only middlewares."""
     return _build_runtime_middlewares(
