@@ -103,6 +103,26 @@ tool_search:
 
 OAuth 流程对 Lead Agent 是透明的——它只是调用工具，DeerFlow 处理认证。
 
+## 使用 Claude-Mem 实现持久化记忆（可选）
+
+[Claude-Mem](https://github.com/thedotmack/claude-mem) 是一个可选的本地 `stdio` MCP 服务器，提供跨会话持久化记忆工具（`search`、`timeline`、`get_observations`、`save_memory`、`work_state_read`、`work_state_write`）。`extensions_config.example.json` 中已包含默认关闭（`"enabled": false`）的 `"claude-mem"` 示例条目；启用之前不会影响 DeerFlow 内置的 `memory` 后端：
+
+```json
+{
+  "mcpServers": {
+    "claude-mem": {
+      "enabled": true,
+      "type": "stdio",
+      "command": "npx",
+      "args": ["-y", "claude-mem@17.18.1", "mcp"]
+    }
+  }
+}
+```
+
+- **运行依赖：** 需在 `PATH` 中提供 Node.js `20.19+` 或 `22.12+` 以及 `bun`（Claude-Mem worker 需要 `bun`）。
+- **凭证与数据边界：** 对本地 `~/.claude-mem` 执行 SQLite/FTS5 MCP 读写无需任何 API 密钥或外部账号。
+
 ## 管理 MCP 服务器
 
 MCP 服务器可以通过多种方式管理：

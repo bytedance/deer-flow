@@ -38,6 +38,17 @@
       },
       "description": "Official OpenViking tools for explicit memory and resource operations"
     },
+    "claude-mem": {
+      "enabled": false,
+      "type": "stdio",
+      "command": "npx",
+      "args": [
+        "-y",
+        "claude-mem@17.18.1",
+        "mcp"
+      ],
+      "description": "Optional Claude-Mem local stdio MCP server for cross-session persistent memory (requires Node.js 20.19+/22.12+ and bun; zero API key for local SQLite/FTS5 reads)"
+    },
     "postgres": {
       "enabled": false,
       "type": "stdio",

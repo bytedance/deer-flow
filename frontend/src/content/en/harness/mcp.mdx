@@ -228,6 +228,26 @@ conversation:
   polls run after the run ends and fall back to the server's own credentials —
   so the fail-closed guarantee covers the submit, not those polls.
 
+## Persistent memory with Claude-Mem (optional)
+
+[Claude-Mem](https://github.com/thedotmack/claude-mem) is an optional local `stdio` MCP server for persistent cross-session memory (`search`, `timeline`, `get_observations`, `save_memory`, `work_state_read`, `work_state_write`). An opt-in `"claude-mem"` entry is included in `extensions_config.example.json` with `"enabled": false`, leaving DeerFlow's built-in `memory` backend unchanged unless you enable it:
+
+```json
+{
+  "mcpServers": {
+    "claude-mem": {
+      "enabled": true,
+      "type": "stdio",
+      "command": "npx",
+      "args": ["-y", "claude-mem@17.18.1", "mcp"]
+    }
+  }
+}
+```
+
+- **Runtime prerequisites:** Node.js `20.19+` or `22.12+` and `bun` on `PATH` (required by the Claude-Mem worker).
+- **Credentials and data boundary:** Zero API keys or accounts are required for local SQLite/FTS5 MCP reads and writes against `~/.claude-mem`.
+
 ## Managing MCP servers
 
 MCP servers can be managed in several ways:

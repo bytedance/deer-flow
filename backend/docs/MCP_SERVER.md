@@ -278,6 +278,31 @@ access. See the
 [Parallel Search MCP documentation](https://docs.parallel.ai/integrations/mcp/search-mcp)
 for details.
 
+## Claude-Mem (optional)
+
+The `claude-mem` entry in `extensions_config.example.json` is disabled by
+default (`"enabled": false`). To opt in to cross-session persistent memory via
+[Claude-Mem](https://github.com/thedotmack/claude-mem), copy that entry into
+`mcpServers` in your root `extensions_config.json`, set `"enabled": true`, and
+restart DeerFlow:
+
+```json
+{
+  "mcpServers": {
+    "claude-mem": {
+      "enabled": true,
+      "type": "stdio",
+      "command": "npx",
+      "args": ["-y", "claude-mem@17.18.1", "mcp"]
+    }
+  }
+}
+```
+
+- **Runtime prerequisites:** Node.js `20.19+` or `22.12+` and `bun` on `PATH` (required by the Claude-Mem worker).
+- **Zero-key local boundary:** Local SQLite/FTS5 MCP reads and writes (`search`, `timeline`, `get_observations`, `save_memory`, `work_state_read`, `work_state_write` against `~/.claude-mem`) require no API keys or accounts.
+- **Built-in memory unchanged:** Enabling `claude-mem` adds explicit MCP tools without changing DeerFlow's `config.yaml -> memory` backend.
+
 ## Routing Hints
 
 Use `routing` when an MCP server should be preferred for specific requests, such
