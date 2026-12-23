@@ -52,15 +52,16 @@ from datetime import datetime, tzinfo
 from typing import TYPE_CHECKING, override
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from deerflow_extension_api import ContentKind, provenance_kwargs
+from deerflow_extension_api import ContentKind, provenance_kwargs, read_provenance
 from langchain.agents.middleware import AgentMiddleware
 from langchain.agents.middleware.types import ModelCallResult, ModelRequest, ModelResponse
-from langchain_core.messages import HumanMessage, RemoveMessage, SystemMessage
+from langchain_core.messages import AIMessage, HumanMessage, RemoveMessage, SystemMessage
 from langgraph.runtime import Runtime
 
 from deerflow.agents.language import UI_LANGUAGES, ui_locale
 from deerflow.agents.middlewares.message_utils import insert_after_leading_system_messages
 from deerflow.agents.middlewares.pii_redaction_middleware import redact_text
+from deerflow.agents.middlewares.tool_call_args import without_response_chain_id
 from deerflow.coordination_references import MAX_WORKER_REFERENCES, WorkerReferenceCache, assemble_worker_references_request
 from deerflow.projects.context import build_project_context_message, is_project_context_message, pinned_project_snapshot, project_context_insertion_index, render_documents_block, render_project_block
 from deerflow.runtime.client_context import client_context_limits, render_client_context_for_prompt
@@ -92,6 +93,57 @@ _DYNAMIC_CONTEXT_REMINDER_KEY = "dynamic_context_reminder"
 # so it is never exposed to user-influenceable memory content.
 _REMINDER_DATE_KEY = "reminder_date"
 _SUMMARY_MESSAGE_NAME = "summary"
+
+# Request-only context this middleware assembles on every model call. Unlike
+# the persisted date/memory reminder, these messages never enter state, so a
+# Responses continuation would silently drop them whenever they sit before the
+# last ``resp_`` assistant message.
+_REQUEST_ONLY_CONTEXT_PRODUCERS = frozenset(
+    {
+        "dynamic_context_client",
+        "dynamic_context_language",
+        "dynamic_context_project",
+        "dynamic_context_worker_references",
+    }
+)
+
+
+def _response_chain_index(messages: list) -> int | None:
+    """Index of the last AIMessage whose ``resp_`` id a Responses continuation resumes from."""
+    for index in range(len(messages) - 1, -1, -1):
+        message = messages[index]
+        if not isinstance(message, AIMessage):
+            continue
+        metadata = message.response_metadata
+        response_id = metadata.get("id") if isinstance(metadata, Mapping) else None
+        if isinstance(response_id, str) and response_id.startswith("resp_"):
+            return index
+    return None
+
+
+def _is_request_only_context_message(message: object) -> bool:
+    provenance = read_provenance(message)
+    return provenance is not None and provenance.content_kind == ContentKind.MIDDLEWARE_INJECTION and provenance.producer_kind in _REQUEST_ONLY_CONTEXT_PRODUCERS
+
+
+def _replay_request_if_context_precedes_chain(request: ModelRequest) -> ModelRequest:
+    """Make request-only context visible to a Responses continuation.
+
+    The OpenAI adapter sends only the messages after the last ``resp_``
+    AIMessage and rebuilds the rest from the provider's stored copy, which
+    holds the earlier request-only injections instead of this call's. Clearing
+    the response chain ids replays the full history so the current injection
+    reaches the model. Only the request copy is touched; stored responses and
+    checkpoint metadata keep their ids.
+    """
+    messages = list(request.messages)
+    chain_index = _response_chain_index(messages)
+    if chain_index is None:
+        return request
+    if not any(_is_request_only_context_message(message) for message in messages[:chain_index]):
+        return request
+    return request.override(messages=[without_response_chain_id(message) for message in messages])
+
 
 # ``INJECTED_USER_MESSAGE_ID_SUFFIX`` / ``strip_injected_user_message_id_suffix``
 # are defined in ``deerflow.utils.messages`` and re-exported here, where the
@@ -848,6 +900,7 @@ class DynamicContextMiddleware(AgentMiddleware):
         request, project_block, documents_block = self._assemble_project_request(request)
         request = self._assemble_client_request(request)
         request = self._assemble_language_request(request)
+        request = _replay_request_if_context_precedes_chain(request)
         # Worker references require the async Gateway runtime to read task snapshots.
         response = handler(request)
         # Record only after the call succeeded: a failed assembly must not
@@ -861,6 +914,7 @@ class DynamicContextMiddleware(AgentMiddleware):
         request = self._assemble_client_request(request)
         request = self._assemble_language_request(request)
         request = await assemble_worker_references_request(request, pii_redaction_config=self._pii_redaction_config(), cache=self._worker_reference_cache)
+        request = _replay_request_if_context_precedes_chain(request)
         response = await handler(request)
         self._record_context_event(request.messages, getattr(request, "runtime", None), project_block, documents_block)
         return response

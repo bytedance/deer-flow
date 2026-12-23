@@ -378,6 +378,47 @@ def test_wrap_places_block_after_leading_system_messages_when_no_current_user_an
     assert assembled.index(project_messages[0]) == 1  # after the leading SystemMessage
 
 
+def test_fallback_project_block_before_the_response_chain_replays_history():
+    """Resumed runs place the block after leading SystemMessages; a Responses
+    continuation would drop it, so the request replays the full history."""
+    mw = DynamicContextMiddleware(memory_enabled=False)
+    ai = AIMessage(content="old reply", id="a-1", response_metadata={"id": "resp_1"})
+    messages = [
+        SystemMessage(content="system", id="sys"),
+        HumanMessage(content="old turn", id="u-1"),
+        ai,
+    ]
+    runtime = _runtime(pre_existing_message_ids={"sys", "u-1", "a-1"})
+
+    _, assembled = _wrap(mw, messages, runtime)
+
+    project = _project_messages(assembled)[0]
+    assert assembled.index(project) == 1
+    delivered_ai = next(message for message in assembled if isinstance(message, AIMessage))
+    assert delivered_ai.id == "a-1"
+    assert delivered_ai.response_metadata == {}
+    assert ai.response_metadata == {"id": "resp_1"}
+
+
+def test_current_turn_project_block_after_the_response_chain_keeps_continuation():
+    mw = DynamicContextMiddleware(memory_enabled=False)
+    ai = AIMessage(content="old reply", id="a-1", response_metadata={"id": "resp_1"})
+    messages = [
+        SystemMessage(content="system", id="sys"),
+        HumanMessage(content="old turn", id="u-1"),
+        ai,
+        HumanMessage(content="current turn", id="u-2"),
+    ]
+    runtime = _runtime(pre_existing_message_ids={"sys", "u-1", "a-1"})
+
+    _, assembled = _wrap(mw, messages, runtime)
+
+    project = _project_messages(assembled)[0]
+    assert assembled.index(project) == 3
+    assert next(message for message in assembled if isinstance(message, AIMessage)) is ai
+    assert ai.response_metadata == {"id": "resp_1"}
+
+
 # ---------------------------------------------------------------------------
 # Latest-only semantics — the next run renders the next pinned snapshot only
 # ---------------------------------------------------------------------------

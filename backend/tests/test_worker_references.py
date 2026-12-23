@@ -178,6 +178,32 @@ async def test_middleware_reuses_redacted_worker_snapshot_across_tool_steps(monk
     assert service.background_view.await_count == 2
 
 
+@pytest.mark.asyncio
+async def test_worker_references_before_a_response_chain_replay_history(monkeypatch):
+    monkeypatch.setattr(coordination_runtime, "_runtime", SimpleNamespace(background_view=AsyncMock(return_value=_worker_view("task"))))
+    middleware = DynamicContextMiddleware(memory_enabled=False)
+    received = []
+
+    async def handler(request):
+        received.append(list(request.messages))
+        return ModelResponse(result=[AIMessage(content="done")])
+
+    user = _human("task")
+    tool_call = AIMessage(content="Checking", tool_calls=[{"name": "check", "args": {}, "id": "call-1"}], response_metadata={"id": "resp_1"})
+    request = _request([user, tool_call, ToolMessage(content="ok", tool_call_id="call-1")])
+
+    await middleware.awrap_model_call(request, handler)
+
+    delivered = received[0]
+    worker = next(message for message in delivered if read_provenance(message) and read_provenance(message).producer_kind == "dynamic_context_worker_references")
+    delivered_ai = next(message for message in delivered if isinstance(message, AIMessage))
+    assert delivered.index(worker) < delivered.index(delivered_ai)
+    assert delivered_ai.id == tool_call.id
+    assert "id" not in delivered_ai.response_metadata
+    assert tool_call.response_metadata == {"id": "resp_1"}
+    assert all(message.response_metadata.get("id") != "resp_1" for message in delivered if isinstance(message, AIMessage))
+
+
 @pytest.mark.parametrize("reason", ["subagent", "worker-thread", "no-thread", "coordination_wakeup", "schedule", "history", "no-reference", "hidden"])
 @pytest.mark.asyncio
 async def test_skipped_requests_do_not_resolve_workers(reason, monkeypatch):

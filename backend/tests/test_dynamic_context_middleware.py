@@ -72,6 +72,126 @@ def _drive_first_model_call(mw: DynamicContextMiddleware, messages, runtime):
     return captured["messages"]
 
 
+@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
+def test_request_only_context_before_the_response_chain_replays_history(asynchronous):
+    mw = DynamicContextMiddleware(memory_enabled=False)
+    ai = AIMessage(content="old reply", id="a-1", response_metadata={"id": "resp_1"})
+    messages = [
+        SystemMessage(content="system", id="sys"),
+        HumanMessage(content="old turn", id="u-1"),
+        ai,
+        HumanMessage(content="next turn", id="u-2"),
+    ]
+    runtime = SimpleNamespace(context={"locale": "zh-CN"})
+    captured = []
+
+    def capture(request):
+        captured.append(list(request.messages))
+        return "response"
+
+    async def acapture(request):
+        return capture(request)
+
+    if asynchronous:
+        asyncio.run(mw.awrap_model_call(_FakeRequest(messages, runtime), acapture))
+    else:
+        mw.wrap_model_call(_FakeRequest(messages, runtime), capture)
+
+    delivered = captured[0]
+    assert any("response_language_preference" in str(message.content) for message in delivered)
+    delivered_ai = next(message for message in delivered if isinstance(message, AIMessage))
+    assert delivered_ai.id == ai.id
+    assert "id" not in delivered_ai.response_metadata
+    assert ai.response_metadata == {"id": "resp_1"}
+
+
+def test_current_turn_project_context_after_the_response_chain_keeps_continuation():
+    from deerflow.projects.context import is_project_context_message
+    from deerflow.runtime.context_keys import PROJECT_CONTEXT_KEY
+
+    mw = DynamicContextMiddleware(memory_enabled=False)
+    ai = AIMessage(content="old reply", id="a-1", response_metadata={"id": "resp_1"})
+    messages = [
+        SystemMessage(content="system", id="sys"),
+        HumanMessage(content="old turn", id="u-1"),
+        ai,
+        HumanMessage(content="current turn", id="u-2"),
+    ]
+    runtime = SimpleNamespace(
+        context={
+            PROJECT_CONTEXT_KEY: {"project_id": "p-1", "name": "Roadmap", "instructions": "Prefer boring solutions."},
+            CURRENT_RUN_PRE_EXISTING_MESSAGE_IDS_KEY: frozenset({"sys", "u-1", "a-1"}),
+        }
+    )
+    captured = []
+
+    def capture(request):
+        captured.append(list(request.messages))
+        return "response"
+
+    mw.wrap_model_call(_FakeRequest(messages, runtime), capture)
+
+    delivered = captured[0]
+    project_index = next(index for index, message in enumerate(delivered) if is_project_context_message(message))
+    assert project_index == 3
+    assert next(message for message in delivered if isinstance(message, AIMessage)) is ai
+    assert ai.response_metadata == {"id": "resp_1"}
+
+
+def test_tool_loop_replays_project_context_before_each_response_chain_step():
+    import json
+
+    import httpx
+    from langchain.agents import create_agent
+    from langchain_core.tools import tool
+    from langchain_openai import ChatOpenAI
+    from langgraph.checkpoint.memory import InMemorySaver
+
+    from deerflow.agents.middlewares.input_sanitization_middleware import InputSanitizationMiddleware
+    from deerflow.runtime.context_keys import PROJECT_CONTEXT_KEY
+
+    @tool
+    def lookup(value: str) -> str:
+        """Return a value."""
+        return f"found {value}"
+
+    payloads = []
+
+    def respond(request):
+        assert request.url.path == "/v1/responses"
+        payloads.append(json.loads(request.content))
+        step = len(payloads)
+        if step == 1:
+            output = [{"type": "function_call", "id": "fc_1", "call_id": "call-1", "name": "lookup", "arguments": json.dumps({"value": "x"}), "status": "completed"}]
+        else:
+            output = [{"type": "message", "id": f"msg_{step}", "role": "assistant", "status": "completed", "content": [{"type": "output_text", "text": "Done", "annotations": []}]}]
+        return httpx.Response(200, json={"id": f"resp_{step}", "object": "response", "model": "gpt-4.1", "created_at": 0, "status": "completed", "output": output})
+
+    config = {"configurable": {"thread_id": "project-tool-loop-replay"}}
+    snapshot = {"project_id": "p-1", "name": "Roadmap", "instructions": "Prefer boring solutions."}
+    with httpx.Client(transport=httpx.MockTransport(respond)) as client:
+        model = ChatOpenAI(model="gpt-4.1", api_key="test-key", http_client=client, use_responses_api=True, use_previous_response_id=True)
+        graph = create_agent(
+            model,
+            tools=[lookup],
+            system_prompt="Server-owned instructions",
+            middleware=[InputSanitizationMiddleware(), DynamicContextMiddleware(memory_enabled=False)],
+            checkpointer=InMemorySaver(),
+        )
+        graph.invoke({"messages": [{"role": "user", "content": "run"}]}, config, context={PROJECT_CONTEXT_KEY: snapshot})
+        stored = graph.get_state(config).values["messages"]
+
+    first, second = payloads
+    assert "previous_response_id" not in first
+    assert "Prefer boring solutions." in json.dumps(first["input"])
+    assert "previous_response_id" not in second
+    second_input = json.dumps(second["input"])
+    assert "Prefer boring solutions." in second_input
+    assert any(item.get("type") == "function_call" for item in second["input"])
+    assert any(item.get("type") == "function_call_output" for item in second["input"])
+    assert [message.response_metadata.get("id") for message in stored if isinstance(message, AIMessage)] == ["resp_1", "resp_2"]
+
+
 def _date_reminder_msg(date_str: str, msg_id: str) -> SystemMessage:
     """Build a persisted date reminder in the current production shape.
 

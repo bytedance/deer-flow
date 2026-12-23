@@ -92,6 +92,58 @@ def test_model_requests_follow_locale_switch_without_changing_history(asynchrono
     assert messages_to_dict(messages) == before
 
 
+def test_responses_continuation_replays_request_when_locale_changes():
+    import httpx
+    from langchain.agents import create_agent
+    from langchain_openai import ChatOpenAI
+    from langgraph.checkpoint.memory import InMemorySaver
+
+    from deerflow.agents.middlewares.input_sanitization_middleware import InputSanitizationMiddleware
+    from deerflow.agents.middlewares.system_message_coalescing_middleware import SystemMessageCoalescingMiddleware
+
+    payloads = []
+
+    def respond(request):
+        assert request.url.path == "/v1/responses"
+        payloads.append(json.loads(request.content))
+        turn = len(payloads)
+        return httpx.Response(
+            200,
+            json={
+                "id": f"resp_{turn}",
+                "object": "response",
+                "model": "gpt-4.1",
+                "created_at": 0,
+                "status": "completed",
+                "output": [{"type": "message", "id": f"msg_{turn}", "role": "assistant", "status": "completed", "content": [{"type": "output_text", "text": "Done", "annotations": []}]}],
+            },
+        )
+
+    config = {"configurable": {"thread_id": "locale-responses-replay"}}
+    with httpx.Client(transport=httpx.MockTransport(respond)) as client:
+        model = ChatOpenAI(model="gpt-4.1", api_key="test-key", http_client=client, use_responses_api=True, use_previous_response_id=True)
+        graph = create_agent(
+            model,
+            system_prompt="Server-owned instructions",
+            middleware=[InputSanitizationMiddleware(), DynamicContextMiddleware(memory_enabled=False), SystemMessageCoalescingMiddleware()],
+            checkpointer=InMemorySaver(),
+        )
+        for locale in ("en-US", "zh-CN"):
+            graph.invoke({"messages": [{"role": "user", "content": f"locale {locale}"}]}, config, context={"locale": locale})
+        stored = graph.get_state(config).values["messages"]
+
+    first, second = payloads
+    assert "previous_response_id" not in first
+    assert "English (en-US)" in json.dumps(first["input"])
+    assert "previous_response_id" not in second
+    second_input = json.dumps(second["input"])
+    assert "Chinese (zh-CN)" in second_input
+    assert "locale en-US" in second_input
+    assert "locale zh-CN" in second_input
+    assert "English (en-US)" not in second_input
+    assert [message.response_metadata.get("id") for message in stored if isinstance(message, AIMessage)] == ["resp_1", "resp_2"]
+
+
 def _capture_memory(monkeypatch, entry, messages, locale):
     recorded = []
     manager = MagicMock()

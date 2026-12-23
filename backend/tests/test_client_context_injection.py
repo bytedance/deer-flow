@@ -238,6 +238,55 @@ async def test_compiled_graph_delivers_client_context_request_only_and_latest_on
     assert all("client_context" not in str(m.content) for m in state.values["messages"])
 
 
+def test_responses_continuation_replays_request_when_client_context_changes():
+    import json
+
+    import httpx
+    from langchain_openai import ChatOpenAI
+
+    payloads = []
+
+    def respond(request):
+        assert request.url.path == "/v1/responses"
+        payloads.append(json.loads(request.content))
+        turn = len(payloads)
+        return httpx.Response(
+            200,
+            json={
+                "id": f"resp_{turn}",
+                "object": "response",
+                "model": "gpt-4.1",
+                "created_at": 0,
+                "status": "completed",
+                "output": [{"type": "message", "id": f"msg_{turn}", "role": "assistant", "status": "completed", "content": [{"type": "output_text", "text": "Done", "annotations": []}]}],
+            },
+        )
+
+    config = {"configurable": {"thread_id": "client-responses-replay"}}
+    clients = [{"name": "client-a", "capabilities": {"charts": True}}, {"name": "client-b", "capabilities": {"charts": False}}]
+    with httpx.Client(transport=httpx.MockTransport(respond)) as client:
+        model = ChatOpenAI(model="gpt-4.1", api_key="test-key", http_client=client, use_responses_api=True, use_previous_response_id=True)
+        graph = create_agent(
+            model,
+            system_prompt="Server-owned instructions",
+            middleware=[InputSanitizationMiddleware(), DynamicContextMiddleware(memory_enabled=False), SystemMessageCoalescingMiddleware()],
+            checkpointer=InMemorySaver(),
+        )
+        for turn, context_client in enumerate(clients):
+            graph.invoke({"messages": [{"role": "user", "content": f"turn {turn}"}]}, config, context={"run_id": f"run-{turn}", "client": context_client})
+        stored = graph.get_state(config).values["messages"]
+
+    first, second = payloads
+    assert "previous_response_id" not in first
+    assert "client-a" in json.dumps(first["input"])
+    assert "previous_response_id" not in second
+    second_input = json.dumps(second["input"])
+    assert "client-b" in second_input
+    assert "client-a" not in second_input
+    assert "turn 0" in second_input
+    assert all("client-a" not in str(message.content) and "client-b" not in str(message.content) for message in stored)
+
+
 def _pii_app_config(*, enabled: bool):
     from deerflow.config.app_config import AppConfig
     from deerflow.config.model_config import ModelConfig
