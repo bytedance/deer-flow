@@ -653,7 +653,7 @@ HTTP 400 INVALID_ARGUMENT: function call `<tool>` in the N. content block is
 missing a `thought_signature`.
 ```
 
-Standard `langchain_openai:ChatOpenAI` silently drops `thought_signature` when serialising messages.  Use `deerflow.models.patched_openai:PatchedChatOpenAI` instead — it re-injects the tool-call signatures (sourced from `AIMessage.additional_kwargs["tool_calls"]`) into every outgoing payload:
+Standard `langchain_openai:ChatOpenAI` silently drops `thought_signature` when parsing responses and serialising messages.  Use `deerflow.models.patched_openai:PatchedChatOpenAI` instead — it captures tool-call signatures from both non-streaming and streaming responses (`extra_content.google.thought_signature` on Google's official endpoints as well as top-level `thought_signature` / `thoughtSignature` on third-party proxies) and re-injects them into every outgoing payload:
 
 ```yaml
 models:

@@ -8,9 +8,12 @@ fallback, camelCase keys, and several edge-cases.
 
 from __future__ import annotations
 
-from langchain_core.messages import AIMessage
+from langchain_core.messages import AIMessage, AIMessageChunk, ChatMessage, HumanMessage, ToolMessage
+from langgraph.checkpoint.serde.jsonplus import JsonPlusSerializer
+from openai.types.chat import ChatCompletion, ChatCompletionChunk
 
-from deerflow.models.patched_openai import _restore_tool_call_signatures
+from deerflow.agents.middlewares.tool_call_metadata import clone_ai_message_with_tool_calls
+from deerflow.models.patched_openai import PatchedChatOpenAI, _restore_tool_call_signatures
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -172,5 +175,288 @@ def test_tool_call_multiple_sequential_signatures():
     assert payload_tc_b["thought_signature"] == "SIG_STEP2=="
 
 
-# Integration behavior for PatchedChatOpenAI is validated indirectly via
-# _restore_tool_call_signatures unit coverage above.
+# ---------------------------------------------------------------------------
+# End-to-end PatchedChatOpenAI capture, streaming merge, checkpoint & replay
+# ---------------------------------------------------------------------------
+
+
+def _make_model(**kwargs) -> PatchedChatOpenAI:
+    return PatchedChatOpenAI(
+        model="gemini-2.5-pro",
+        api_key="fake-key",
+        base_url="https://generativelanguage.googleapis.com/v1beta/openai/",
+        **kwargs,
+    )
+
+
+def _roundtrip_checkpoint(msg: AIMessage) -> AIMessage:
+    serde = JsonPlusSerializer()
+    return serde.loads_typed(serde.dumps_typed(msg))
+
+
+def test_non_streaming_capture_and_replay_across_wire_formats():
+    """Typed ChatCompletion and dict responses preserve nested Google and top-level signatures."""
+    model = _make_model()
+    raw_response = {
+        "id": "chatcmpl-1",
+        "object": "chat.completion",
+        "created": 1,
+        "model": "gemini-2.5-pro",
+        "choices": [
+            {
+                "index": 0,
+                "finish_reason": "tool_calls",
+                "message": {
+                    "role": "assistant",
+                    "content": None,
+                    "tool_calls": [
+                        {
+                            "id": "call_google",
+                            "type": "function",
+                            "function": {"name": "get_weather", "arguments": '{"city":"Tokyo"}'},
+                            "extra_content": {"google": {"thought_signature": "SIG_GOOGLE==", "tag": "keep"}},
+                        },
+                        {
+                            "id": "call_unsigned",
+                            "type": "function",
+                            "function": {"name": "get_time", "arguments": '{"city":"Tokyo"}'},
+                        },
+                        {
+                            "id": "call_camel",
+                            "type": "function",
+                            "function": {"name": "lookup", "arguments": "{}"},
+                            "thoughtSignature": "SIG_CAMEL==",
+                        },
+                    ],
+                },
+            }
+        ],
+    }
+
+    for source in (raw_response, ChatCompletion.model_validate(raw_response)):
+        ai_msg = _roundtrip_checkpoint(model._create_chat_result(source).generations[0].message)
+        payload = model._get_request_payload(
+            [
+                HumanMessage(content="Check Tokyo"),
+                ai_msg,
+                ToolMessage(content="Sunny", tool_call_id="call_google"),
+                ToolMessage(content="12:00", tool_call_id="call_unsigned"),
+                ToolMessage(content="OK", tool_call_id="call_camel"),
+            ]
+        )
+        tcs = payload["messages"][1]["tool_calls"]
+        assert tcs[0]["extra_content"] == {"google": {"thought_signature": "SIG_GOOGLE==", "tag": "keep"}}
+        assert "thought_signature" not in tcs[0]
+        assert "extra_content" not in tcs[1] and "thought_signature" not in tcs[1]
+        assert tcs[2]["thought_signature"] == "SIG_CAMEL=="
+
+
+def test_streaming_chunks_merge_split_duplicated_and_metadata_only_signatures():
+    """Streamed signature deltas survive chunk addition without string concatenation or phantom calls."""
+    model = _make_model()
+    raw_chunks = [
+        {
+            "id": "chatcmpl-s1",
+            "object": "chat.completion.chunk",
+            "created": 1,
+            "model": "gemini-2.5-pro",
+            "choices": [
+                {
+                    "index": 0,
+                    "delta": {
+                        "role": "assistant",
+                        "tool_calls": [
+                            {"index": 0, "id": "call_a", "type": "function", "function": {"name": "search", "arguments": '{"q":'}},
+                            {"index": 1, "id": "call_b", "type": "function", "function": {"name": "fetch", "arguments": ""}},
+                        ],
+                    },
+                    "finish_reason": None,
+                }
+            ],
+        },
+        # Nested beta-stream wrapper carrying repeated signature + metadata-only delta without "function"
+        {
+            "chunk": {
+                "id": "chatcmpl-s1",
+                "choices": [
+                    {
+                        "index": 0,
+                        "delta": {
+                            "tool_calls": [
+                                {"index": 0, "extra_content": {"google": {"thought_signature": "SIG_STREAM=="}}},
+                                {"index": 1, "function": {"arguments": '{"url":"https://example.com"}'}},
+                            ]
+                        },
+                        "finish_reason": None,
+                    }
+                ],
+            }
+        },
+        ChatCompletionChunk.model_validate(
+            {
+                "id": "chatcmpl-s1",
+                "object": "chat.completion.chunk",
+                "created": 1,
+                "model": "gemini-2.5-pro",
+                "choices": [
+                    {
+                        "index": 0,
+                        "delta": {
+                            "tool_calls": [
+                                {
+                                    "index": 0,
+                                    "function": {"arguments": '"gemini"}'},
+                                    "extra_content": {"google": {"thought_signature": "SIG_STREAM=="}},
+                                },
+                                {"index": 1, "function": None, "thought_signature": "SIG_TOP=="},
+                            ]
+                        },
+                        "finish_reason": "tool_calls",
+                    }
+                ],
+            }
+        ).model_dump(),
+    ]
+
+    merged: AIMessageChunk | None = None
+    for raw in raw_chunks:
+        gen = model._convert_chunk_to_generation_chunk(raw, AIMessageChunk, None)
+        assert gen is not None
+        merged = gen.message if merged is None else merged + gen.message
+
+    assert merged is not None
+    assert len(merged.tool_calls) == 2
+    persisted = _roundtrip_checkpoint(AIMessage(content=merged.content, tool_calls=merged.tool_calls, additional_kwargs=merged.additional_kwargs))
+    payload = model._get_request_payload(
+        [
+            HumanMessage(content="Run tools"),
+            persisted,
+            ToolMessage(content="r1", tool_call_id="call_a"),
+            ToolMessage(content="r2", tool_call_id="call_b"),
+        ]
+    )
+    tcs = payload["messages"][1]["tool_calls"]
+    assert tcs[0]["extra_content"] == {"google": {"thought_signature": "SIG_STREAM=="}}
+    assert tcs[1]["thought_signature"] == "SIG_TOP=="
+
+
+def test_duplicate_call_ids_within_and_across_turns_and_dropped_calls():
+    """Repeated call_0 IDs do not overwrite sibling signatures, shift across ChatMessage, or revive dropped calls."""
+    model = _make_model()
+    turn1 = (
+        model._create_chat_result(
+            {
+                "choices": [
+                    {
+                        "index": 0,
+                        "message": {
+                            "role": "assistant",
+                            "content": None,
+                            "tool_calls": [
+                                {
+                                    "id": "call_0",
+                                    "type": "function",
+                                    "function": {"name": "bash", "arguments": '{"cmd":"pwd"}'},
+                                    "extra_content": {"google": {"thought_signature": "SIG_T1_A=="}},
+                                },
+                                {
+                                    "id": "call_0",
+                                    "type": "function",
+                                    "function": {"name": "ls", "arguments": "{}"},
+                                    "extra_content": {"google": {"thought_signature": "SIG_T1_B=="}},
+                                },
+                            ],
+                        },
+                    }
+                ]
+            }
+        )
+        .generations[0]
+        .message
+    )
+    turn2 = (
+        model._create_chat_result(
+            {
+                "choices": [
+                    {
+                        "index": 0,
+                        "message": {
+                            "role": "assistant",
+                            "content": None,
+                            "tool_calls": [
+                                {
+                                    "id": "call_0",
+                                    "type": "function",
+                                    "function": {"name": "bash", "arguments": '{"cmd":"whoami"}'},
+                                    "extra_content": {"google": {"thought_signature": "SIG_T2=="}},
+                                }
+                            ],
+                        },
+                    }
+                ]
+            }
+        )
+        .generations[0]
+        .message
+    )
+
+    payload = model._get_request_payload(
+        [
+            ChatMessage(role="assistant", content="Prior note"),
+            HumanMessage(content="Step 1"),
+            turn1,
+            ToolMessage(content="/workspace", tool_call_id="call_0"),
+            ToolMessage(content="a.txt", tool_call_id="call_0"),
+            HumanMessage(content="Step 2"),
+            turn2,
+            ToolMessage(content="root", tool_call_id="call_0"),
+        ]
+    )
+    assistant_msgs = [m for m in payload["messages"] if m["role"] == "assistant"]
+    assert [tc["extra_content"]["google"]["thought_signature"] for tc in assistant_msgs[1]["tool_calls"]] == [
+        "SIG_T1_A==",
+        "SIG_T1_B==",
+    ]
+    assert [tc["extra_content"]["google"]["thought_signature"] for tc in assistant_msgs[2]["tool_calls"]] == ["SIG_T2=="]
+
+    # When a signed call is removed (e.g. truncated call stripped), its signature does not leak onto a different ID
+    distinct_turn = (
+        model._create_chat_result(
+            {
+                "choices": [
+                    {
+                        "index": 0,
+                        "message": {
+                            "role": "assistant",
+                            "content": None,
+                            "tool_calls": [
+                                {
+                                    "id": "call_dropped",
+                                    "type": "function",
+                                    "function": {"name": "write_file", "arguments": "{}"},
+                                    "extra_content": {"google": {"thought_signature": "SIG_DROPPED=="}},
+                                },
+                                {
+                                    "id": "call_kept",
+                                    "type": "function",
+                                    "function": {"name": "read_file", "arguments": "{}"},
+                                },
+                            ],
+                        },
+                    }
+                ]
+            }
+        )
+        .generations[0]
+        .message
+    )
+    trimmed = clone_ai_message_with_tool_calls(distinct_turn, [distinct_turn.tool_calls[1]])
+    trimmed_payload = model._get_request_payload([HumanMessage(content="Read"), trimmed, ToolMessage(content="ok", tool_call_id="call_kept")])
+    kept_tcs = trimmed_payload["messages"][1]["tool_calls"]
+    assert len(kept_tcs) == 1 and kept_tcs[0]["id"] == "call_kept"
+    assert "extra_content" not in kept_tcs[0] and "thought_signature" not in kept_tcs[0]
+
+    # Responses API mode stays a clean no-op
+    responses_model = _make_model(use_responses_api=True)
+    resp_payload = responses_model._get_request_payload([HumanMessage(content="Hi"), turn2, ToolMessage(content="root", tool_call_id="call_0")])
+    assert "input" in resp_payload
