@@ -7,9 +7,11 @@ proves nothing about the writer.
 
 from __future__ import annotations
 
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
-from deerflow.config.database_config import SqliteSynchronous
+if TYPE_CHECKING:
+    # ``deerflow.config`` imports the extension loader, which imports this package.
+    from deerflow.config.database_config import SqliteSynchronous
 
 _SYNCHRONOUS_VALUES: dict[SqliteSynchronous, int] = {"normal": 1, "full": 2}
 

@@ -91,7 +91,7 @@ import logging
 import weakref
 from contextlib import asynccontextmanager
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from alembic import command as alembic_command
 from alembic.config import Config as AlembicConfig
@@ -101,8 +101,11 @@ from sqlalchemy import inspect as sa_inspect
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine
 
-from deerflow.config.database_config import SqliteSynchronous
 from deerflow.utils.file_io import await_drained
+
+if TYPE_CHECKING:
+    # ``deerflow.config`` imports the extension loader, which imports this package.
+    from deerflow.config.database_config import SqliteSynchronous
 
 logger = logging.getLogger(__name__)
 

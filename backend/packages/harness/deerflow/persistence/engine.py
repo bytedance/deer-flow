@@ -12,13 +12,17 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from typing import TYPE_CHECKING
 
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker, create_async_engine
 
-from deerflow.config.database_config import SqliteSynchronous
 from deerflow.persistence.json_compat import dumps_json_safe
 from deerflow.persistence.sqlite_durability import configure_app_connection
 from deerflow.utils.file_io import await_drained
+
+if TYPE_CHECKING:
+    # ``deerflow.config`` imports the extension loader, which imports this package.
+    from deerflow.config.database_config import SqliteSynchronous
 
 # Recycle pooled Postgres connections before stale idle sockets can hang
 # pool_pre_ping. The command timeout bounds stalled ORM queries independently.
