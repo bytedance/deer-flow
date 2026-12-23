@@ -281,6 +281,44 @@ async def test_release_dispatch_lease_does_not_revive_a_paused_task(tmp_path):
         await close_engine()
 
 
+
+async def test_claim_due_tasks_does_not_claim_a_task_paused_mid_poll(tmp_path):
+    """A pause committing while a poll waits must fence the claim.
+
+    ``claim_due_tasks`` selected candidates with ``FOR UPDATE SKIP LOCKED``,
+    which SQLite ignores: the candidate read could run against a pre-pause
+    snapshot while the pause held the writer, and the poll then claimed the
+    stale row (writing it back to ``running``) once the pause committed.
+    The claim now takes SQLite's writer before reading candidates, so it
+    observes the committed pause and claims nothing.
+    """
+    await init_engine_from_config(DatabaseConfig(backend="sqlite", sqlite_dir=str(tmp_path)))
+    try:
+        sf = get_session_factory()
+        assert sf is not None
+        holding, resume = asyncio.Event(), asyncio.Event()
+        pausing_repo = _PausingTaskRepo(sf, holding=holding, resume=resume)
+        task_repo = ScheduledTaskRepository(sf)
+        now = datetime.now(UTC)
+        await _seed_task(task_repo, "task-claim-pause-race", next_run_at=now)
+
+        pause = asyncio.create_task(pausing_repo.pause_with_queue_cancellation("task-claim-pause-race", user_id="user-1", error="paused by user", now=now))
+        await asyncio.wait_for(holding.wait(), timeout=5)
+
+        claim = asyncio.create_task(task_repo.claim_due_tasks(now=now, lease_owner="scheduler-A", lease_seconds=120, limit=10))
+        await asyncio.sleep(0.2)  # the poll is in flight while the pause holds the writer
+        resume.set()
+
+        assert await asyncio.wait_for(pause, timeout=10) == "paused"
+        assert await asyncio.wait_for(claim, timeout=10) == []
+
+        task = await task_repo.get("task-claim-pause-race", user_id="user-1")
+        assert task is not None
+        assert task["status"] == "paused", "the user's pause must not be claimed over"
+        assert task["lease_owner"] is None
+    finally:
+        await close_engine()
+
 class _ParkingRunRepoSession:
     """AsyncSession proxy that parks the first load of a given run row, so a
     second writer can commit inside the reader's WAL snapshot window — the
