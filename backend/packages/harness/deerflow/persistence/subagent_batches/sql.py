@@ -775,6 +775,10 @@ class SubagentBatchRepository:
                 # Propagate expired failures even when the batch is paused.
                 blocked = await self._fail_blocked_dependencies(session, batch, now=now)
                 if terminalized_expired or blocked:
+                    # SQLite does not lock the initial batch read. A worker may
+                    # have paused the batch for an outage before our item write.
+                    if session.get_bind().dialect.name == "sqlite":
+                        await session.refresh(batch)
                     await self._refresh_batch_status(session, batch, now=now)
 
                 # Pausing blocks new work, not recovery of an abandoned attempt.
