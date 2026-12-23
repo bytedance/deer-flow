@@ -515,7 +515,10 @@ def extract_artifacts_from_result(
     result gets its own handle via a sequential ordinal; the same ``real_ref``
     surfaced by several sources (e.g. a ``resource_links`` entry and the
     placeholder text the conversion layer wrote for the same link) is kept
-    only from the first source, so one resource never gets two handles.
+    only from the first source, so one resource never gets two handles. A
+    typed ``file``/``image`` block that repeats a URL the free-text scan
+    already found enriches that earlier entry with its type and MIME metadata
+    in place, keeping its handle and position.
     """
     if result.status == "error":
         return []
@@ -525,17 +528,29 @@ def extract_artifacts_from_result(
     tool_call_id = result.tool_call_id or ""
     sink = _EntrySink(thread_id=thread_id, tool_call_id=tool_call_id, call_index=call_index, created_at=now, tool_name=tool_name, occurrence_id=result.id)
     entries: list[ArtifactEntry] = []
-    seen_refs: set[str] = set()
+    entries_by_ref: dict[str, ArtifactEntry] = {}
 
-    def _add_unique(**fields: Any) -> None:
+    def _add_unique(*, from_text: bool = False, **fields: Any) -> None:
         # Several sources can surface the same ref for one result — e.g. the
         # conversion layer's ``resource_links`` channel plus the placeholder
         # text it wrote into a content block. Keep the first entry per ref so
         # one resource never gets two handles; earlier (typed) sources win.
-        if fields["real_ref"] in seen_refs:
+        ref = fields["real_ref"]
+        existing = entries_by_ref.get(ref)
+        if existing is not None:
+            # A typed block can follow the free-text scan for the same URL: the
+            # text matched its suffix before the block supplied its MIME type.
+            # Enrich the earlier entry in place so its handle and position stay.
+            if not from_text:
+                if existing["artifact_type"] == "file" and fields["artifact_type"] == "image":
+                    existing["artifact_type"] = "image"
+                mime = fields.get("mime_type")
+                if mime and not existing.get("mime_type"):
+                    existing["mime_type"] = mime
             return
-        seen_refs.add(fields["real_ref"])
-        entries.append(sink.add(**fields))
+        entry = sink.add(**fields)
+        entries.append(entry)
+        entries_by_ref[ref] = entry
 
     artifact = result.artifact
     if artifact is not None and isinstance(artifact, dict):
@@ -574,7 +589,7 @@ def extract_artifacts_from_result(
     if isinstance(content, str):
         if detect_refs_in_text and content:
             for ref in _detect_refs_in_text(content):
-                _add_unique(artifact_type=ref["type"], display_name=ref["display"], real_ref=ref["ref"])
+                _add_unique(artifact_type=ref["type"], display_name=ref["display"], real_ref=ref["ref"], from_text=True)
         return entries
     if not isinstance(content, list):
         return entries
@@ -608,7 +623,7 @@ def extract_artifacts_from_result(
             if not isinstance(text, str):
                 continue
             for ref in _detect_refs_in_text(text):
-                _add_unique(artifact_type=ref["type"], display_name=ref["display"], real_ref=ref["ref"])
+                _add_unique(artifact_type=ref["type"], display_name=ref["display"], real_ref=ref["ref"], from_text=True)
     return entries
 
 

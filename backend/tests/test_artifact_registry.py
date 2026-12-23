@@ -1109,3 +1109,64 @@ def test_text_remote_media_and_document_urls_are_captured(path, text_block):
 @pytest.mark.parametrize("path", ["video.mp4x", "video.mp4/download", "download?name=video.mp4"])
 def test_remote_media_extension_requires_the_complete_path(path):
     assert _detect_refs_in_text(f"Generated: https://files.example/{path}") == []
+
+
+def test_text_url_before_image_block_keeps_structured_type_and_mime():
+    url = "https://files.example/show.webp"
+    message = ToolMessage(
+        content=[
+            {"type": "text", "text": f"Generated {url}"},
+            create_image_block(url=url, mime_type="image/webp"),
+        ],
+        tool_call_id="show-image",
+        name="generate_image",
+    )
+
+    entries = extract_artifacts_from_result(message, thread_id="media-thread")
+
+    assert [entry["real_ref"] for entry in entries] == [url]
+    assert entries[0]["artifact_type"] == "image"
+    assert entries[0]["mime_type"] == "image/webp"
+
+
+def test_text_url_before_file_block_keeps_structured_mime():
+    url = "https://files.example/clip.mp4"
+    message = ToolMessage(
+        content=[
+            {"type": "text", "text": f"Video: {url}"},
+            create_file_block(url=url, mime_type="video/mp4"),
+        ],
+        tool_call_id="show-video",
+        name="generate_video",
+    )
+
+    entries = extract_artifacts_from_result(message, thread_id="media-thread")
+
+    assert [entry["real_ref"] for entry in entries] == [url]
+    assert entries[0]["artifact_type"] == "file"
+    assert entries[0]["mime_type"] == "video/mp4"
+
+
+def test_text_url_before_structured_block_keeps_handle_and_order():
+    image_url = "https://files.example/first.webp"
+    other_url = "https://files.example/second.mp4"
+    text = f"Generated {image_url} and {other_url}"
+    message = ToolMessage(
+        content=[
+            {"type": "text", "text": text},
+            create_image_block(url=image_url, mime_type="image/webp"),
+        ],
+        tool_call_id="two-media",
+        name="generate_image",
+    )
+
+    entries = extract_artifacts_from_result(message, thread_id="media-thread")
+    text_only = extract_artifacts_from_result(
+        ToolMessage(content=[{"type": "text", "text": text}], tool_call_id="two-media", name="generate_image"),
+        thread_id="media-thread",
+    )
+
+    assert [entry["real_ref"] for entry in entries] == [image_url, other_url]
+    assert [entry["handle"] for entry in entries] == [entry["handle"] for entry in text_only]
+    assert (entries[0]["artifact_type"], entries[0]["mime_type"]) == ("image", "image/webp")
+    assert "mime_type" not in entries[1]
