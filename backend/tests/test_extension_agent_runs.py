@@ -8,6 +8,7 @@ import pytest
 import pytest_asyncio
 from deerflow_extension_api.agent_runs import AgentRunError, require_agent_runs, resolve_agent_runs
 from fastapi import FastAPI, Request
+from test_remote_artifact_snapshots import remote as remote
 
 from app.gateway.auth.models import User
 from app.gateway.authz import AuthContext
@@ -338,6 +339,152 @@ async def test_team_artifact_import_rechecks_permission_owner_and_payload(runtim
     with pytest.raises(AgentRunError) as denied:
         await runs.import_artifact(thread_id=thread, filename="report.txt", content=b"x")
     assert denied.value.status_code == 403
+
+
+@pytest.fixture
+def remote_lease(remote, monkeypatch):
+    lease = SimpleNamespace(denied=False, sandbox=remote, release=AsyncMock())
+    monkeypatch.setattr("app.gateway.extension_artifacts.get_sandbox_provider", lambda: SimpleNamespace(uses_thread_data_mounts=False))
+    monkeypatch.setattr("app.gateway.extension_artifacts.try_acquire_sandbox_for_request", AsyncMock(return_value=lease))
+    return lease
+
+
+@pytest.mark.skipif(os.name != "posix", reason="Artifact snapshots require POSIX")
+@pytest.mark.asyncio
+async def test_plain_admission_cannot_impersonate_plugin_with_the_same_key(runtime):
+    import asyncio
+
+    from app.gateway.routers.thread_runs import create_run
+    from app.gateway.run_models import RunCreateRequest
+
+    runs, _, request, entered, _ = runtime
+    thread = await runs.create_thread(thread_id="plain-artifact-source")
+    response = await create_run(thread, RunCreateRequest(input={"messages": [{"role": "user", "content": "wait"}]}), request, idempotency_key="extension:artifact-fixture:task")
+    await asyncio.wait_for(entered.wait(), 5)
+    with pytest.raises(AgentRunError, match="executing"):
+        await runs.for_plugin("artifact-fixture").validate_artifact_source(thread_id=thread, run_id=response.run_id, idempotency_key="task")
+
+
+@pytest.mark.skipif(os.name != "posix", reason="Artifact snapshots require POSIX")
+@pytest.mark.asyncio
+async def test_admission_rejects_remote_edits_without_overwriting_them(runtime, remote_lease):
+    from pathlib import Path
+
+    runs, _, _, _, handles = runtime
+    runs = runs.for_plugin("artifact-fixture")
+    thread = await runs.create_thread(thread_id="remote-recipient")
+    receipt = await runs.import_artifact(thread_id=thread, filename="report.txt", content=b"original")
+    target = Path(remote_lease.sandbox.artifact_root) / "uploads" / receipt["filename"]
+    target.write_bytes(b"remote recipient edit")
+    admitted = await runs.start(thread_id=thread, input={"messages": [{"role": "user", "content": "first"}]}, artifact_imports=[receipt])
+    final = await runs.wait(thread_id=thread, run_id=admitted.run_id, timeout=5)
+    assert final.status == "error" and final.stop_reason == "artifact_conflict"
+    assert not handles
+    assert target.read_bytes() == b"remote recipient edit"
+
+
+@pytest.mark.skipif(os.name != "posix", reason="Artifact snapshots require POSIX")
+@pytest.mark.asyncio
+async def test_remote_snapshot_lease_survives_into_agent_execution(runtime, remote_lease):
+    import asyncio
+
+    runs, state, request, entered, _ = runtime
+    runs = runs.for_plugin("artifact-fixture")
+    thread = await runs.create_thread(thread_id="remote-recipient-lifetime")
+    receipt = await runs.import_artifact(thread_id=thread, filename="report.txt", content=b"original")
+    remote_lease.release.reset_mock()
+    admitted = await runs.start(thread_id=thread, input={"messages": [{"role": "user", "content": "wait"}]}, artifact_imports=[receipt])
+    try:
+        await asyncio.wait_for(entered.wait(), 5)
+        assert remote_lease.release.await_count == 0
+    finally:
+        await runs.cancel(thread_id=thread, run_id=admitted.run_id)
+        record = await state.run_manager.get(admitted.run_id, user_id=str(request.state.user.id))
+        await record.task
+    assert remote_lease.release.await_count == 1
+
+
+@pytest.mark.skipif(os.name != "posix", reason="Artifact snapshots require POSIX")
+@pytest.mark.asyncio
+async def test_admission_checks_files_before_agent_and_reconciles_completed_key_first(runtime):
+    from deerflow.config.paths import get_paths
+
+    runs, _, request, _, handles = runtime
+    runs = runs.for_plugin("artifact-fixture")
+    thread = await runs.create_thread(thread_id="artifact-admission")
+    receipt = await runs.import_artifact(thread_id=thread, filename="report.txt", content=b"original")
+    target = get_paths().sandbox_uploads_dir(thread, user_id=str(request.state.user.id)) / receipt["filename"]
+    inputs = {"messages": [{"role": "user", "content": "first"}]}
+    admitted = await runs.start(thread_id=thread, input=inputs, idempotency_key="first", artifact_imports=[receipt])
+    assert (await runs.wait(thread_id=thread, run_id=admitted.run_id, timeout=5)).status == "success"
+    # A retry after the run edited its own copy must reconcile admission first.
+    target.write_bytes(b"edited during execution")
+    retried = await runs.start(thread_id=thread, input=inputs, idempotency_key="first", artifact_imports=[receipt])
+    assert retried.run_id == admitted.run_id
+    called = len(handles)
+    rejected = await runs.start(thread_id=thread, input=inputs, idempotency_key="second", artifact_imports=[receipt])
+    final = await runs.wait(thread_id=thread, run_id=rejected.run_id, timeout=5)
+    assert final.status == "error" and final.stop_reason == "artifact_conflict"
+    assert len(handles) == called  # Rejection occurs before graph construction/execution.
+    assert target.read_bytes() == b"edited during execution"
+
+
+@pytest.mark.skipif(os.name != "posix", reason="Artifact snapshots require POSIX")
+@pytest.mark.asyncio
+async def test_import_verification_holds_durable_run_admission(runtime, monkeypatch):
+    import asyncio
+
+    from app.gateway.extension_artifacts import verify_imports
+
+    runs, *_ = runtime
+    runs = runs.for_plugin("artifact-fixture")
+    thread = await runs.create_thread(thread_id="artifact-admission-lock")
+    receipt = await runs.import_artifact(thread_id=thread, filename="report.txt", content=b"original")
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    async def gated(*args, **kwargs):
+        entered.set()
+        await release.wait()
+        return await verify_imports(*args, **kwargs)
+
+    monkeypatch.setattr("app.gateway.extension_artifacts.verify_imports", gated)
+    admitted = await runs.start(thread_id=thread, input={"messages": [{"role": "user", "content": "first"}]}, idempotency_key="first", artifact_imports=[receipt])
+    try:
+        await asyncio.wait_for(entered.wait(), 5)
+        with pytest.raises(AgentRunError) as conflict:
+            await runs.start(thread_id=thread, input={"messages": [{"role": "user", "content": "ordinary"}]})
+        assert conflict.value.status_code == 409
+    finally:
+        release.set()
+    assert (await runs.wait(thread_id=thread, run_id=admitted.run_id, timeout=5)).status == "success"
+
+
+@pytest.mark.skipif(os.name != "posix", reason="Artifact snapshots require POSIX")
+@pytest.mark.asyncio
+async def test_nonmounted_capture_reads_remote_bytes_and_registration_checks_support(runtime, remote_lease, tmp_path):
+    import asyncio
+    from pathlib import Path
+
+    runs, state, request, entered, _ = runtime
+    runs = runs.for_plugin("artifact-fixture")
+    thread = await runs.create_thread(thread_id="remote-source")
+    run = await runs.start(thread_id=thread, input={"messages": [{"role": "user", "content": "wait"}]}, idempotency_key="source")
+    await asyncio.wait_for(entered.wait(), 5)
+    await runs.validate_artifact_source(thread_id=thread, run_id=run.run_id, idempotency_key="source")
+    remote_lease.sandbox.artifact_root = None
+    with pytest.raises(AgentRunError) as unsupported:
+        await runs.validate_artifact_source(thread_id=thread, run_id=run.run_id, idempotency_key="source")
+    assert unsupported.value.status_code == 422
+    remote_lease.sandbox.artifact_root = str(tmp_path / "remote")
+    output = Path(remote_lease.sandbox.artifact_root) / "outputs/report.bin"
+    output.parent.mkdir(parents=True)
+    output.write_bytes(b"remote\x00\xff")
+    await runs.cancel(thread_id=thread, run_id=run.run_id)
+    await runs.wait(thread_id=thread, run_id=run.run_id, timeout=5)
+    record = await state.run_manager.get(run.run_id, user_id=str(request.state.user.id))
+    await record.task
+    assert await runs.read_artifact(thread_id=thread, path="/mnt/user-data/outputs/report.bin") == b"remote\x00\xff"
+    assert remote_lease.release.await_count == 3
 
 
 @pytest.mark.asyncio
