@@ -261,6 +261,9 @@ def test_redact_egress_text_scrubs_seeded_secret():
         ('{"api_key": "unterminated', '{"api_key": "[redacted]"'),
         ("ACCESS_TOKEN=1234", "ACCESS_TOKEN=[redacted]"),
         ("access_total_tokens=1234", "access_total_tokens=[redacted]"),
+        ("password=example,example", "password=[redacted]"),
+        ("password=alpha,beta;gamma", "password=[redacted]"),
+        ("total_tokens=1234,example", "total_tokens=[redacted]"),
     ],
 )
 def test_redact_egress_text_scrubs_quoted_and_separator_credential_bindings(text: str, expected: str):
@@ -278,10 +281,41 @@ def test_redact_egress_text_scrubs_quoted_and_separator_credential_bindings(text
         "input_tokens=500",
         '{"total_tokens": 1234}',
         "tokens=1234",
+        "Usage: total_tokens=1234.",
+        "Usage (input_tokens=500, output_tokens=100).",
     ],
 )
 def test_redact_egress_text_keeps_non_credential_bindings(text: str):
     assert redact_egress_text(text) == text
+
+
+@pytest.mark.parametrize(
+    ("summary", "expected"),
+    [
+        ("password=example,example", "password=[redacted]"),
+        (
+            '{access_token:null,password:"hunter2"}',
+            '{access_token:[redacted],password:"[redacted]"}',
+        ),
+    ],
+)
+def test_notice_renderer_redacts_ambiguous_unquoted_values_and_keeps_adjacent_bindings(summary: str, expected: str):
+    text = render_notification_text(notice("run_completed", run_status="success", result_summary=summary))
+
+    assert text.splitlines()[2] == f"Result: {expected}"
+
+
+@pytest.mark.parametrize(
+    "summary",
+    [
+        "Usage: total_tokens=1234.",
+        "Usage (input_tokens=500, output_tokens=100).",
+    ],
+)
+def test_notice_renderer_preserves_token_usage_measurements(summary: str):
+    text = render_notification_text(notice("run_completed", run_status="success", result_summary=summary))
+
+    assert text.splitlines()[2] == f"Result: {summary}"
 
 
 def test_redact_egress_text_scrubs_entire_pem_block():

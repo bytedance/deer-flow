@@ -65,10 +65,12 @@ _EGRESS_SECRET_PATTERNS: tuple[re.Pattern[str], ...] = (
 # prefix such as `ACCESS_` in place; quoted keys and values keep their quotes.
 # A value on the next indented line is matched only when that line contains
 # just the value, so an empty binding cannot swallow a following assignment.
+_CREDENTIAL_KEY_PATTERN = r"(?:token|password|passwd|api[_-]?key|secret|credential|signature)s?"
+_NEXT_CREDENTIAL_BINDING = rf"(?![ \t]*[\"']?[A-Za-z0-9_.-]*{_CREDENTIAL_KEY_PATTERN}[\"']?[ \t]*[:=])"
 _EGRESS_CREDENTIAL_ASSIGNMENT_RE = re.compile(
-    r"""
+    rf"""
     (?<![A-Za-z0-9])
-    (?P<key>(?:token|password|passwd|api[_-]?key|secret|credential|signature)s?)
+    (?P<key>{_CREDENTIAL_KEY_PATTERN})
     (?P<between>["']?[ \t]*[:=][ \t]*)
     (?:
         "(?P<double>(?:\\.|[^"\\\r\n])*)"?
@@ -80,10 +82,10 @@ _EGRESS_CREDENTIAL_ASSIGNMENT_RE = re.compile(
             |
             '(?P<block_single>(?:\\.|[^'\\\r\n])*)'
             |
-            (?P<block_bare>[^\s"',;}\]]+)
+            (?P<block_bare>[^\s"']+)
         )(?P<block_tail>[ \t]*(?:[#][^\r\n]*)?)(?=\r?$)
         |
-        (?P<bare>[^\s"',;}\]]+)
+        (?P<bare>[^\s"',;}}\]]+(?:[,;]{_NEXT_CREDENTIAL_BINDING}[^\s"',;}}\]]+)*)
     )
     """,
     re.IGNORECASE | re.MULTILINE | re.VERBOSE,
@@ -168,7 +170,7 @@ def _is_token_usage_measurement(match: re.Match[str]) -> bool:
         return False
     if match.group("double") is not None or match.group("single") is not None:
         return False
-    return re.fullmatch(r"[0-9]+(?:\.[0-9]+)?", match.group("bare") or "") is not None
+    return re.fullmatch(r"[0-9]+(?:\.[0-9]+)?[.,;:!?)]*", match.group("bare") or "") is not None
 
 
 def redact_egress_text(text: str) -> str:
