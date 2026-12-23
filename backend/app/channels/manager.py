@@ -1233,7 +1233,13 @@ def _record_presentation_result(rejections: dict[str, list[bool]], msg: Mapping[
     rejections.setdefault(_presentation_id(msg.get("tool_call_id")), []).append(rejected)
 
 
-def _presentation_paths(calls: list[dict], rejections: dict[str, list[bool]], *, require_result: bool) -> Iterator[str]:
+def _presentation_paths(
+    calls: list[dict],
+    rejections: dict[str, list[bool]],
+    *,
+    require_result: bool,
+    streamed_results: dict[str, list[bool]] | None = None,
+) -> Iterator[str]:
     """Match results within one assistant message, even if a retry reuses an ID."""
     presentations = [(_presentation_id(tc.get("id")), tc.get("args")) for tc in calls if isinstance(tc, dict) and tc.get("name") == "present_files"]
     counts = Counter(key for key, _ in presentations)
@@ -1242,8 +1248,10 @@ def _presentation_paths(calls: list[dict], rejections: dict[str, list[bool]], *,
         index = positions[key]
         positions[key] += 1
         outcomes = rejections.get(key, [])
-        # LangGraph ToolNode returns parallel results in call order. With
-        # duplicate IDs, a partial group cannot identify the surviving calls.
+        # Snapshots preserve call order. Tool frames arrive in completion
+        # order, so they can only fill in a result for a unique call ID.
+        if not outcomes and counts[key] == 1 and streamed_results:
+            outcomes = streamed_results.get(key, [])
         if outcomes:
             if len(outcomes) != counts[key] or outcomes[index]:
                 continue
@@ -1275,12 +1283,8 @@ def _extract_artifacts(
         elif calls and msg.get("type") == "tool":
             _record_presentation_result(rejections, msg)
 
-    # A tool frame may arrive just before a disconnect. It can answer a
-    # pending call in the last snapshot, never replace an existing result.
     if calls:
-        for key, outcomes in (streamed_results or {}).items():
-            rejections.setdefault(key, outcomes)
-        artifacts.extend(_presentation_paths(calls, rejections, require_result=require_result))
+        artifacts.extend(_presentation_paths(calls, rejections, require_result=require_result, streamed_results=streamed_results))
     return list(dict.fromkeys(artifacts))
 
 

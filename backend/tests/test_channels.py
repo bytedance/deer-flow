@@ -7825,6 +7825,32 @@ class TestFormatArtifactText:
 
 class TestHandleChatWithArtifacts:
     @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "first_id, second_id, snapshot, expect_accepted",
+        [("dup", "dup", False, False), (None, "", False, False), ("a", "b", False, True), ("dup", "dup", True, True)],
+    )
+    async def test_parallel_presentations_finish_in_reverse_order(self, tmp_path, monkeypatch, first_id, second_id, snapshot, expect_accepted):
+        from app.gateway.services import format_sse
+
+        def call(call_id, *files):
+            return {"id": call_id, "name": "present_files", "args": {"filepaths": [f"/mnt/user-data/{path}" for path in files]}}
+
+        calls = [call(first_id, "outputs/rejected.md", "uploads/original.zip"), call(second_id, "outputs/accepted.md"), call("other", "outputs/other.md")]
+        messages = [{"type": "ai", "tool_calls": calls}]
+        results = [{"type": "tool", "name": "present_files", "tool_call_id": tc["id"], "content": "Error: invalid batch" if i == 0 else "Successfully presented files"} for i, tc in enumerate(calls)]
+        frames = [format_sse("values", {"messages": messages})]
+        frames.extend(format_sse("messages-tuple", [result, {"langgraph_node": "tools"}]) for result in reversed(results))
+        if snapshot:
+            frames.append(format_sse("values", {"messages": [*messages, *results]}))
+
+        outbound = await _replay_channel_sse(tmp_path, monkeypatch, frames, finish="eof")
+        text = outbound[-1][0]
+        assert "rejected.md" not in text
+        assert "original.zip" not in text
+        assert ("accepted.md" in text) == expect_accepted
+        assert "other.md" in text
+
+    @pytest.mark.asyncio
     @pytest.mark.parametrize("event", ["messages", "messages-tuple"])
     @pytest.mark.parametrize("tail", ["rejected", "pending", "accepted", "retry", "step-limit"])
     async def test_presentation_after_last_stream_snapshot(self, tmp_path, monkeypatch, event, tail):
