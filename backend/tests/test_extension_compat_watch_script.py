@@ -1,0 +1,345 @@
+"""Offline checks of the extension compat watch script.
+
+``scripts/validate_extension_compat.py`` consumes the registry's compatibility
+report. These tests exercise the real script's report validation, entry
+classification and issue reconciliation with a stubbed GitHub client and a
+controlled clock; no network and no GitHub API calls.
+"""
+
+from __future__ import annotations
+
+import datetime as dt
+import importlib.util
+import json
+import sys
+from pathlib import Path
+
+import pytest
+
+SCRIPT = Path(__file__).resolve().parents[2] / "scripts" / "validate_extension_compat.py"
+spec = importlib.util.spec_from_file_location("extension_compat_watch_script", SCRIPT)
+assert spec is not None and spec.loader is not None
+watcher = importlib.util.module_from_spec(spec)
+# dataclasses resolves string annotations through sys.modules by module name.
+sys.modules["extension_compat_watch_script"] = watcher
+spec.loader.exec_module(watcher)
+
+NOW = dt.datetime(2026, 12, 23, 12, 0, tzinfo=dt.UTC)
+
+
+def report(results, *, generated_at="2026-12-23T07:49:40.962Z", full_run=True, schema_version=1, run_id=51279016633):
+    return json.dumps(
+        {
+            "full_run": full_run,
+            "schema_version": schema_version,
+            "generated_at": generated_at,
+            "run_id": run_id,
+            "results": results,
+        }
+    ).encode("utf-8")
+
+
+def entry(package="deerflow-extension-anysearch", status="passed", required=True, **overrides):
+    raw = {
+        "package": package,
+        "version": "0.1.0",
+        "host_version": "2.2.0",
+        "host_ref": "58fc5bd",
+        "required": required,
+        "status": status,
+        "ci_url": "https://github.com/deer-flow/deer-flow-registry/actions/runs/1/job/1",
+    }
+    raw.update(overrides)
+    return raw
+
+
+class StubGitHub:
+    """Records issue mutations; feeds back a canned listing and comments."""
+
+    def __init__(self, *, issues=(), comments=None):
+        self.issues = [dict(issue) for issue in issues]
+        self.comments = comments if comments is not None else {issue["number"]: [] for issue in self.issues}
+        self.calls = []
+
+    def ensure_label(self, name):
+        self.calls.append(("ensure_label", name))
+
+    def list_open_issues(self, label):
+        self.calls.append(("list", label))
+        return self.issues
+
+    def create_issue(self, title, body, label):
+        self.calls.append(("create", title))
+        number = 100 + len(self.calls)
+        self.issues.append({"number": number, "title": title})
+        self.comments[number] = []
+        return number
+
+    def last_comment(self, number):
+        self.comments.setdefault(number, [])
+        return self.comments[number][-1] if self.comments[number] else None
+
+    def add_comment(self, number, body):
+        self.calls.append(("comment", number))
+        self.comments.setdefault(number, []).append(body)
+
+    def close_issue(self, number, comment):
+        self.calls.append(("close", number))
+        self.calls.append(("comment", number))
+        self.comments.setdefault(number, []).append(comment)
+        self.issues = [issue for issue in self.issues if issue["number"] != number]
+
+
+def validate(data, *, now=NOW, max_age_hours=48.0):
+    return watcher.validate_report(data, now=now, max_age_hours=max_age_hours)
+
+
+# ── Report validation: the report must be trusted before it is consumed ──────
+
+
+def test_valid_report_with_regressions_is_accepted():
+    parsed, entries = validate(report([entry(), entry(status="failed", host_version="2.3.0-dev")]))
+    assert parsed["run_id"] == 51279016633
+    assert [e.status for e in entries] == ["passed", "failed"]
+
+
+@pytest.mark.parametrize(
+    "data",
+    [
+        b"not json",
+        b"\xff\xfe",
+        json.dumps([1, 2]).encode(),
+    ],
+)
+def test_malformed_report_is_rejected(data):
+    with pytest.raises(watcher.ReportError):
+        validate(data)
+
+
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        {"schema_version": 2},
+        {"full_run": False},
+        {"run_id": None},
+    ],
+)
+def test_partial_or_unknown_schema_report_is_rejected(kwargs):
+    with pytest.raises(watcher.ReportError):
+        validate(report([entry()], **kwargs))
+
+
+def test_stale_report_is_rejected():
+    with pytest.raises(watcher.ReportError, match="stale"):
+        validate(report([entry()], generated_at="2026-12-20T00:00:00Z"))
+
+
+def test_freshness_budget_is_configurable():
+    stale = report([entry()], generated_at="2026-12-22T11:00:00Z")
+    with pytest.raises(watcher.ReportError):
+        validate(stale, max_age_hours=24.0)
+    validate(stale, max_age_hours=72.0)
+
+
+def test_exactly_at_budget_is_not_stale():
+    boundary = report([entry()], generated_at="2026-12-21T12:00:00Z")  # exactly 48h before NOW
+    validate(boundary)
+    with pytest.raises(watcher.ReportError):
+        validate(boundary, max_age_hours=47.5)
+
+
+def test_generated_at_without_timezone_is_rejected():
+    with pytest.raises(watcher.ReportError, match="timezone"):
+        validate(report([entry()], generated_at="2026-12-23T07:49:40"))
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        "a string",
+        {},
+        {**entry(), "status": None},
+        {**entry(), "required": "yes"},
+        {**entry(), "status": "exploded"},
+        {**entry(), "ci_url": ""},
+    ],
+)
+def test_invalid_entries_are_rejected(raw):
+    with pytest.raises(watcher.ReportError):
+        validate(report([raw]))
+
+
+def test_entry_without_optional_fields_uses_defaults():
+    raw = entry()
+    del raw["version"]
+    del raw["host_ref"]
+    _, entries = validate(report([raw]))
+    assert entries[0].version == "unknown"
+    assert entries[0].host_ref == "unknown"
+
+
+def test_fetch_failure_is_a_report_error(monkeypatch):
+    def boom(url, timeout=None):
+        raise OSError("connection refused")
+
+    monkeypatch.setattr(watcher.urllib.request, "urlopen", boom)
+    with pytest.raises(watcher.ReportError, match="Cannot fetch"):
+        watcher.fetch_report("https://example.invalid/report.json")
+
+
+# ── Classification: regressions vs infrastructure signals ──────────────────
+
+
+def test_only_required_failures_are_regressions():
+    _, entries = validate(
+        report(
+            [
+                entry(status="failed"),  # required + failed -> regression
+                entry(package="p2", status="failed", required=False),  # not declared
+                entry(package="p3", status="setup_failed"),  # infrastructure
+                entry(package="p4", status="missing"),  # infrastructure
+                entry(package="p5", status="passed"),
+            ]
+        )
+    )
+    regressions, warnings = watcher.classify(entries)
+    assert [e.package for e in regressions] == ["deerflow-extension-anysearch"]
+    assert {e.package for e in warnings} == {"p3", "p4"}
+
+
+def test_issue_title_separates_host_lines():
+    _, entries = validate(report([entry(status="failed"), entry(status="failed", host_version="2.3.0-dev")]))
+    regressions, _ = watcher.classify(entries)
+    assert {e.title for e in regressions} == {
+        "[compat] deerflow-extension-anysearch @ 2.2.0",
+        "[compat] deerflow-extension-anysearch @ 2.3.0-dev",
+    }
+
+
+def test_issue_body_names_the_declared_host_line_and_run():
+    parsed, entries = validate(report([entry(status="failed", version="0.3.0")]))
+    regressions, _ = watcher.classify(entries)
+    body = watcher.issue_body(regressions[0], parsed, "extension-compat-regression")
+    assert "`0.3.0`" in body
+    assert "`2.2.0`" in body
+    assert "`failed`" in body
+    assert "runs/51279016633" in body
+    assert "deerflow-extension-anysearch" in body
+    assert "extension-compat-regression" in body
+
+
+# ── Reconciliation: one issue per regression, closed on recovery ─────────────
+
+
+def test_regression_opens_one_labelled_issue_and_repeat_run_updates_it():
+    parsed, entries = validate(report([entry(status="failed")]))
+    regressions, _ = watcher.classify(entries)
+    github = StubGitHub()
+
+    first = watcher.reconcile(github, parsed, regressions, entries, label="extension-compat-regression", dry_run=False)
+    assert first["opened"] == ["[compat] deerflow-extension-anysearch @ 2.2.0"]
+    assert ("create", "[compat] deerflow-extension-anysearch @ 2.2.0") in github.calls
+
+    # Second run over the same report: the issue exists with the identical
+    # comment already posted, so nothing new is written.
+    body = watcher.update_comment(regressions[0], parsed)
+    github2 = StubGitHub(
+        issues=[{"number": 7, "title": "[compat] deerflow-extension-anysearch @ 2.2.0"}],
+        comments={7: [body]},
+    )
+    parsed2, entries2 = validate(report([entry(status="failed")]))
+    regressions2, _ = watcher.classify(entries2)
+    second = watcher.reconcile(github2, parsed2, regressions2, entries2, label="extension-compat-regression", dry_run=False)
+    assert second["opened"] == [] and second["updated"] == []
+    assert github2.calls == [("list", "extension-compat-regression")]
+
+
+def test_identical_comment_is_not_reposted_on_manual_rerun():
+    parsed, entries = validate(report([entry(status="failed")]))
+    regressions, _ = watcher.classify(entries)
+    body = watcher.update_comment(regressions[0], parsed)
+    github = StubGitHub(
+        issues=[{"number": 7, "title": "[compat] deerflow-extension-anysearch @ 2.2.0"}],
+        comments={7: [body]},
+    )
+    actions = watcher.reconcile(github, parsed, regressions, entries, label="extension-compat-regression", dry_run=False)
+    assert actions["unchanged"] == ["[compat] deerflow-extension-anysearch @ 2.2.0"]
+    assert ("comment", 7) not in github.calls
+
+
+def test_new_failure_status_adds_an_update_comment():
+    parsed, entries = validate(report([entry(status="failed")]))
+    regressions, _ = watcher.classify(entries)
+    github = StubGitHub(issues=[{"number": 7, "title": "[compat] deerflow-extension-anysearch @ 2.2.0"}])
+    actions = watcher.reconcile(github, parsed, regressions, entries, label="extension-compat-regression", dry_run=False)
+    assert actions["updated"] == ["[compat] deerflow-extension-anysearch @ 2.2.0"]
+    assert ("comment", 7) in github.calls
+
+
+def test_recovered_regression_is_closed_with_recovery_comment():
+    # An open tracking issue exists for a pair that now reports passed.
+    recovered, recovered_entries = validate(report([entry(status="passed")]))
+    github2 = StubGitHub(issues=[{"number": 7, "title": "[compat] deerflow-extension-anysearch @ 2.2.0"}])
+    actions = watcher.reconcile(github2, recovered, [], recovered_entries, label="extension-compat-regression", dry_run=False)
+    assert actions["closed"] == ["[compat] deerflow-extension-anysearch @ 2.2.0"]
+    assert ("close", 7) in github2.calls
+    assert any("`passed`" in comment for comment in github2.comments[7])
+
+
+def test_package_absent_from_report_is_closed_with_absence_comment():
+    parsed, entries = validate(report([]))
+    github = StubGitHub(issues=[{"number": 7, "title": "[compat] deerflow-extension-anysearch @ 2.2.0"}])
+    actions = watcher.reconcile(github, parsed, [], entries, label="extension-compat-regression", dry_run=False)
+    assert actions["closed"] == ["[compat] deerflow-extension-anysearch @ 2.2.0"]
+    assert any("no longer contains an entry" in comment for comment in github.comments[7])
+
+
+def test_infrastructure_warnings_never_open_issues():
+    parsed, entries = validate(report([entry(status="setup_failed"), entry(package="p4", status="missing")]))
+    regressions, warnings = watcher.classify(entries)
+    assert regressions == []
+    github = StubGitHub()
+    actions = watcher.reconcile(github, parsed, regressions, entries, label="extension-compat-regression", dry_run=False)
+    assert actions["opened"] == []
+    assert not [call for call in github.calls if call[0] == "create"]
+    assert warnings  # they reach the summary instead, asserted below
+
+
+def test_summary_lists_regressions_and_warnings(tmp_path, monkeypatch):
+    parsed, entries = validate(report([entry(status="failed"), entry(package="p3", status="setup_failed")]))
+    regressions, warnings = watcher.classify(entries)
+    summary_path = tmp_path / "summary.md"
+    monkeypatch.setenv("GITHUB_STEP_SUMMARY", str(summary_path))
+    summary = watcher.write_summary(parsed, regressions, warnings, {"opened": ["a"], "updated": [], "closed": [], "unchanged": []})
+    assert "`failed`" in summary and "setup_failed" in summary
+    written = summary_path.read_text(encoding="utf-8")
+    assert "Extension compatibility report" in written
+    assert "51279016633" in written
+
+
+def test_dry_run_performs_no_mutation():
+    parsed, entries = validate(report([entry(status="failed")]))
+    regressions, _ = watcher.classify(entries)
+    github = StubGitHub()
+    actions = watcher.reconcile(github, parsed, regressions, entries, label="extension-compat-regression", dry_run=True)
+    assert actions["opened"] == ["[compat] deerflow-extension-anysearch @ 2.2.0"]
+    assert github.calls == []  # not even the listing happens on a dry run
+
+
+def test_stream_encoding_is_guarded(monkeypatch):
+    class Narrow:
+        kwargs = None
+
+        def reconfigure(self, **kwargs):
+            self.kwargs = kwargs
+
+        def write(self, text):
+            return len(text)
+
+    stdout, stderr = Narrow(), Narrow()
+    monkeypatch.setattr(watcher.sys, "stdout", stdout)
+    monkeypatch.setattr(watcher.sys, "stderr", stderr)
+    monkeypatch.setattr(watcher, "fetch_report", lambda url, timeout=30.0: report([entry()]))
+    monkeypatch.setattr(watcher.sys, "argv", ["prog", "--dry-run"])
+    assert watcher.main() == 0
+    assert stdout.kwargs["encoding"] == "utf-8"

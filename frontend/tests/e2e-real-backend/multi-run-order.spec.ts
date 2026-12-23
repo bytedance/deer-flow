@@ -185,3 +185,64 @@ test("replays reused call IDs before and after loading the earlier dispatch", as
     await olderPage?.abort();
   }
 });
+
+test("a direct message link supports paging, reload and return to latest history", async ({
+  page,
+  request,
+}) => {
+  const threadId = `history-${Date.now()}`;
+  const created = await request.post("/api/threads", {
+    data: { thread_id: threadId },
+  });
+  expect(created.ok(), await created.text()).toBeTruthy();
+
+  const needle = "Historical report";
+  const messages = Array.from({ length: 140 }, (_, i) => ({
+    id: `${threadId}-message-${i}`,
+    role: i % 2 ? "ai" : "human",
+    content: i === 5 ? needle : `History entry ${i}`,
+  }));
+  const seeded = await request.post("/api/test-only/seed-runs", {
+    data: {
+      thread_id: threadId,
+      runs: [
+        {
+          run_id: `${threadId}-run`,
+          created_at: "2026-10-25T08:00:00Z",
+          messages,
+        },
+      ],
+    },
+  });
+  expect(seeded.ok(), await seeded.text()).toBeTruthy();
+  await page.goto(
+    `/workspace/chats/${threadId}?message=${threadId}-message-5&message_seq=6`,
+  );
+  const window = page.getByTestId("search-message-window");
+  const target = window.locator('[data-search-target="true"]');
+  await expect(target).toContainText(needle);
+  await expect(target).toBeInViewport();
+  await expect(window.locator("article")).toHaveCount(26);
+  await window.getByRole("button", { name: "Later messages" }).click();
+  await expect(target).toHaveAttribute(
+    "data-message-id",
+    `${threadId}-message-25`,
+  );
+  await window.getByRole("button", { name: "Earlier messages" }).click();
+  await expect(target).toHaveAttribute(
+    "data-message-id",
+    `${threadId}-message-5`,
+  );
+  await page.reload();
+  await expect(target).toContainText(needle);
+  await window
+    .getByRole("button", { name: "Return to latest messages" })
+    .click();
+  await expect(page).not.toHaveURL(/[?&]message(_seq)?=/);
+  await expect(window).toBeHidden();
+  await expect(
+    page.getByText("History entry 139", {
+      exact: true,
+    }),
+  ).toBeVisible();
+});

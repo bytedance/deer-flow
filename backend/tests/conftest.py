@@ -295,6 +295,28 @@ def load_document_converter():
     reset_loaded_extensions()
 
 
+@pytest.fixture
+def remote(tmp_path):
+    """A POSIX file transport standing in for a remote snapshot sandbox.
+
+    Shared by the snapshot protocol suite and the extension agent-run suite,
+    so it lives here instead of either module importing the other's fixtures
+    (which breaks collection under --import-mode=importlib).
+    """
+    import subprocess
+
+    root = tmp_path / "remote"
+    root.mkdir()
+
+    def command(script, **kwargs):
+        # The transport is replaced, not the script executed in the sandbox.
+        result = subprocess.run(script.replace("python3 ", sys.executable + " ", 1), shell=True, capture_output=True, text=True, timeout=10)
+        assert result.returncode == 0, result.stderr
+        return result.stdout
+
+    return SimpleNamespace(artifact_root=str(root), execute_command=command)
+
+
 @pytest.fixture(scope="session")
 def ci_pytest_markers() -> dict[str, str]:
     """Check the expanded selectors, including targets that share Make variables."""
