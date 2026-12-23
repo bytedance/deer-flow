@@ -397,8 +397,10 @@ Two limits follow the model that is actually active:
   stale `previous_response_id`. This covers fallback switches, switching back to
   the primary on a later turn, explicit `model_selection_requested` runs, and
   switching back after an explicit selection. Stored checkpoint messages keep
-  their original IDs, and subsequent calls to the same target model resume
-  normal chaining using the new IDs it produces.
+  their original IDs. If an intermediate call to the new target (such as a tool
+  call) returns a non-`resp_` ID, DeerFlow keeps stripping inherited `resp_` IDs
+  on follow-up calls until that target returns a `resp_` ID it owns, at which
+  point normal chaining resumes.
 
 The configured model and the model descriptor still name the primary. The
 ordered chain appears in the middleware release policy (name, provider, model, a
