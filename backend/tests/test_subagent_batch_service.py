@@ -372,17 +372,21 @@ async def test_batch_rejects_inconsistent_anonymous_submission_before_writing(ca
 @pytest.mark.asyncio
 @pytest.mark.parametrize("owner", ["user-1", "default", None])
 @pytest.mark.parametrize(
-    ("ambient", "poll_config"),
+    ("ambient", "poll_config", "poll_context"),
     [
-        pytest.param(None, {}, id="None"),
-        pytest.param("host", {}, id="host"),
-        pytest.param(None, {"langgraph_auth_user_id": "host"}, id="server-id"),
-        pytest.param(None, {"langgraph_auth_user_id": "user-1"}, id="matching"),
-        pytest.param("host", {"langgraph_auth_user": {"identity": "user-1"}}, id="competing"),
-        pytest.param("host", {"langgraph_auth_user": {"identity": "host"}}, id="server-user"),
+        pytest.param(None, {}, None, id="None"),
+        pytest.param("host", {}, None, id="host"),
+        pytest.param(None, {"langgraph_auth_user_id": "host"}, None, id="server-id"),
+        pytest.param(None, {"langgraph_auth_user_id": "user-1"}, None, id="matching"),
+        pytest.param("host", {"langgraph_auth_user": {"identity": "user-1"}}, None, id="competing"),
+        pytest.param("host", {"langgraph_auth_user": {"identity": "host"}}, None, id="server-user"),
+        pytest.param(None, {}, {"user_id": "user-1"}, id="context"),
+        pytest.param(None, {}, {"user_id": "host"}, id="foreign-context"),
+        pytest.param(None, {"langgraph_auth_user_id": "host"}, {"user_id": "user-1"}, id="foreign-server"),
+        pytest.param(None, {"langgraph_auth_user_id": "user-1"}, {"user_id": "host"}, id="matching-server"),
     ],
 )
-async def test_batch_keeps_legacy_personal_discovery_separate_from_stdio(owner_catalog, discovery_session, real_subagents, child_scope_tool, batch_repository, monkeypatch, owner, ambient, poll_config):
+async def test_batch_keeps_legacy_personal_discovery_separate_from_stdio(owner_catalog, discovery_session, real_subagents, child_scope_tool, batch_repository, monkeypatch, owner, ambient, poll_config, poll_context):
     from _agent_e2e_helpers import FakeToolCallingModel, build_single_tool_call_model
     from langchain_core.messages import AIMessage
     from langchain_core.runnables import RunnableLambda
@@ -392,7 +396,7 @@ async def test_batch_keeps_legacy_personal_discovery_separate_from_stdio(owner_c
     from deerflow.tools.builtins.batch_task_tool import bind_batch_tools
 
     storage = owner or "default"
-    selector = poll_config.get("langgraph_auth_user_id") or poll_config.get("langgraph_auth_user", {}).get("identity")
+    selector = poll_config.get("langgraph_auth_user_id") or poll_config.get("langgraph_auth_user", {}).get("identity") or (poll_context or {}).get("user_id")
     matching = owner is not None and owner == selector
     personal_owner = owner if matching else ambient or "default"
     use_personal = owner == personal_owner
@@ -436,8 +440,13 @@ async def test_batch_keeps_legacy_personal_discovery_separate_from_stdio(owner_c
     async def poll(_):
         await worker.run_once(now=datetime.now(UTC))
         await asyncio.wait_for(asyncio.gather(*list(worker._executions.values())), timeout=30)
-        if poll_config:
+        if poll_context is not None:
+            from langgraph.runtime import get_runtime
+
+            assert resolve_runtime_owner(get_runtime()) == selector
+        elif poll_config:
             assert resolve_runtime_owner(None) == selector
+        return {}
 
     set_app_config(app)
     token = set_current_user(SimpleNamespace(id=ambient) if ambient else None)
@@ -452,7 +461,14 @@ async def test_batch_keeps_legacy_personal_discovery_separate_from_stdio(owner_c
         )
         batch_id = result["messages"][-1].additional_kwargs["subagent_batch_id"]
         with bind_embedded_user(get_current_user(), ambient or "worker", None), bind_authenticated_user(ambient or storage):
-            if poll_config:
+            if poll_context is not None:
+                from langgraph.graph import START, StateGraph
+
+                polling = StateGraph(dict, context_schema=dict)
+                polling.add_node("poll", poll)
+                polling.add_edge(START, "poll")
+                await polling.compile().ainvoke({}, config={"configurable": poll_config}, context=poll_context)
+            elif poll_config:
                 await RunnableLambda(poll).ainvoke(None, config={"configurable": poll_config})
             else:
                 await poll(None)

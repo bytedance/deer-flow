@@ -13,6 +13,7 @@ from datetime import UTC, datetime
 from typing import Any
 
 from langchain_core.runnables.config import var_child_runnable_config
+from langgraph.runtime import get_runtime
 
 from deerflow.authz.provider import Principal
 from deerflow.community.ragflow.sources import durable_source_artifact
@@ -589,7 +590,12 @@ class SubagentBatchService:
 
     async def run_once(self, *, now: datetime) -> None:
         # Only the catalog selector may follow a matching named item.
-        catalog_owner = resolve_runtime_owner(None)
+        try:
+            runtime = get_runtime()
+        except (RuntimeError, KeyError):
+            # Standalone workers and plain runnables may have no graph runtime.
+            runtime = None
+        catalog_owner = resolve_runtime_owner(runtime)
         # A host may poll from inside an unrelated graph. Detach its server
         # identity, callbacks and checkpoint before any child task is created.
         token = var_child_runnable_config.set({})
