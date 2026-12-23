@@ -12,6 +12,7 @@
 # and never deletes labels that are not listed.
 #
 # Color = 6-digit hex without the leading '#'.
+# GitHub allows up to 100 characters per label description.
 
 labels:
   # ── Type ─────────────────────────────────────────────────────────────────
@@ -123,7 +124,7 @@ labels:
     description: Linked open PR updated within 30 days; exempt from stale cleanup
   - name: extension-compat-regression
     color: b60205
-    description: Released extension fails a host line it declares support for (auto-managed by the compat watch workflow)
+    description: Released extension fails a declared host line (auto-managed)
 
   # ── Contributor ───────────────────────────────────────────────────────────
   - name: first-time-contributor
