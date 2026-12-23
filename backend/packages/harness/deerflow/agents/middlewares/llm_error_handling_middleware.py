@@ -26,6 +26,7 @@ from langgraph.errors import GraphBubbleUp
 
 from deerflow.agents.middlewares.context_window import CONTEXT_TRIM_POLICY, overflow_target_tokens, replace_request_messages, trim_messages_to_budget
 from deerflow.agents.middlewares.model_response import append_visible_text, is_empty_stop_response, last_ai_message
+from deerflow.agents.middlewares.tool_call_args import without_response_chain_id
 from deerflow.config.app_config import AppConfig
 from deerflow.models.request_admission import AdmissionError, RequestAdmission
 from deerflow.models.response_errors import EmptyModelResponseError
@@ -69,6 +70,18 @@ class _ModelFallbackState:
 
     active: Any | None = None
     tried: set[str] = field(default_factory=set)
+    selection_replay_cleared: bool = False
+
+
+def _strip_response_chain_ids(request: ModelRequest) -> ModelRequest:
+    """Clear OpenAI ``resp_`` chain IDs on the outbound request copy only."""
+    messages = getattr(request, "messages", None)
+    if not isinstance(messages, Sequence) or isinstance(messages, (str, bytes)):
+        return request
+    stripped = [without_response_chain_id(message) for message in messages]
+    if not any(after is not before for after, before in zip(stripped, messages, strict=True)):
+        return request
+    return replace_request_messages(request, stripped) or request
 
 
 def _raise_for_empty_response(response: ModelCallResult) -> None:
@@ -1025,9 +1038,24 @@ class LLMErrorHandlingMiddleware(AgentMiddleware[AgentState]):
             return request
         return request.override(model=state.active.model)
 
+    @staticmethod
+    def _has_explicit_model_selection(request: ModelRequest) -> bool:
+        runtime = getattr(request, "runtime", None)
+        context = getattr(runtime, "context", None)
+        return isinstance(context, Mapping) and bool(context.get("model_selection_requested"))
+
+    def _clear_chain_for_explicit_selection(self, request: ModelRequest, state: _ModelFallbackState) -> ModelRequest:
+        """Clear inherited ``resp_`` IDs once on the first call of an explicitly selected run."""
+        if state.active is not None or state.selection_replay_cleared:
+            return request
+        if not self._has_explicit_model_selection(request):
+            return request
+        state.selection_replay_cleared = True
+        return _strip_response_chain_ids(request)
+
     def _prepare_fallback_request(self, request: ModelRequest, fallback: Any) -> ModelRequest:
-        """Rebind to ``fallback`` and apply the fallback's own context budget."""
-        rebound = request.override(model=fallback.model)
+        """Rebind to ``fallback``, clear prior response chain IDs, and apply its context budget."""
+        rebound = _strip_response_chain_ids(request.override(model=fallback.model))
         window = getattr(fallback, "context_window", None)
         if isinstance(window, int) and window > 0:
             # The request guard is anchored to the primary's window (it is
@@ -1151,6 +1179,7 @@ class LLMErrorHandlingMiddleware(AgentMiddleware[AgentState]):
     ) -> ModelCallResult:
         state = self._fallback_state(request)
         request = self._bind_active_fallback(request, state)
+        request = self._clear_chain_for_explicit_selection(request, state)
         circuit_key = self._circuit_key(state)
         admission = _CircuitAdmission()
         # Each model has its own breaker, so an open circuit means *this* model
@@ -1279,6 +1308,7 @@ class LLMErrorHandlingMiddleware(AgentMiddleware[AgentState]):
     ) -> ModelCallResult:
         state = self._fallback_state(request)
         request = self._bind_active_fallback(request, state)
+        request = self._clear_chain_for_explicit_selection(request, state)
         circuit_key = self._circuit_key(state)
         admission = _CircuitAdmission()
         # See the sync path: each model has its own breaker, so an open circuit

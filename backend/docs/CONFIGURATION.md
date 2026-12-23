@@ -387,6 +387,13 @@ Two limits follow the model that is actually active:
   the fallback's provider rather than fast-failing the run on the primary's
   outage. If the fallback also trips it, the next call fails fast with the
   circuit message.
+- On the first request after a fallback switch (and on the first model call of a
+  run carrying `model_selection_requested`), DeerFlow strips OpenAI Responses
+  `resp_` chain IDs from the outbound request copy so the target model replays
+  the full conversation history instead of sending a foreign
+  `previous_response_id`. Stored checkpoint messages keep their original IDs,
+  and subsequent calls to the same target model within the run resume normal
+  chaining using the new IDs it produces.
 
 The configured model and the model descriptor still name the primary. The
 ordered chain appears in the middleware release policy (name, provider, model, a
