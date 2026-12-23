@@ -65,6 +65,17 @@ with a reason when the binary is missing.
   `support/` or `conftest.py`.
 - **Circular imports are solved in `conftest.py`** with a `sys.modules` stub; see
   the existing entry for `deerflow.subagents.executor`.
+- **A shared fixture directory under `tests/` carries `__init__.py`.** Without
+  it the directory is a namespace package, and Python resolves the name to the
+  first regular package found anywhere on `sys.path`. The backend itself ships
+  `extension_test_fixtures` as a regular package, so a same-named directory
+  copied into an extension repository's `tests/` is silently shadowed whenever
+  the backend is importable (the Registry compatibility workflow sets
+  `PYTHONPATH` to it, and `pythonpath` ini entries do the same in extension
+  CI), and collection fails with `ModuleNotFoundError` although the fixture
+  file is present. Extension repositories must therefore keep their copied
+  fixture directories regular packages; see
+  deer-flow/deerflow-extension-agent-teams#6 for the concrete failure and fix.
 
 ## Bundled extension behavior
 
