@@ -101,6 +101,18 @@ export function needsDingTalkPrivateBinding(
   );
 }
 
+/** What the user must do before DingTalk notices can reach them, if anything. */
+export function dingTalkPrivateChatHint(
+  provider: Parameters<typeof needsDingTalkPrivateBinding>[0] &
+    Pick<ChannelProvider, "private_notification_restricted">,
+  t: Pick<Translations, "channels">,
+): string | undefined {
+  if (!needsDingTalkPrivateBinding(provider)) return;
+  return provider.private_notification_restricted === true
+    ? t.channels.scheduledUpdates.dingtalkRestricted
+    : t.channels.scheduledUpdates.dingtalkPrivateBinding;
+}
+
 export function providerCanConnect(
   provider: ChannelProvider,
   bindingStatus?: ChannelBindingStatus,

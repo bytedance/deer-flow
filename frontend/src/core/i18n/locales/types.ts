@@ -1853,6 +1853,7 @@ export interface Translations {
     /** Whether scheduled-task updates reach this app (one muted line on the provider card). */
     scheduledUpdates: {
       dingtalkPrivateBinding: string;
+      dingtalkRestricted: string;
       supported: string;
       supportedAfterConnect: string;
       unsupported: string;

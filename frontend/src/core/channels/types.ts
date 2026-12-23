@@ -31,6 +31,8 @@ export interface ChannelProvider {
   proactive_group_notifications?: boolean;
   /** A connected bot or group alone does not establish a private DingTalk destination. */
   private_notification_ready?: boolean | null;
+  /** A private chat is linked, but the robot's `allowed_users` blocks notices to it. */
+  private_notification_restricted?: boolean | null;
 }
 
 export interface ChannelProvidersResponse {

@@ -15,7 +15,10 @@ import {
   updateChannelNotificationPreference,
   type NotificationPreferenceKey,
 } from "@/core/channels/notification-preferences";
-import { needsDingTalkPrivateBinding } from "@/core/channels/provider-state";
+import {
+  dingTalkPrivateChatHint,
+  needsDingTalkPrivateBinding,
+} from "@/core/channels/provider-state";
 import { useI18n } from "@/core/i18n/hooks";
 import { isStaticWebsiteOnly } from "@/core/static-mode";
 
@@ -129,7 +132,8 @@ function UserChannelNotifications({ userId }: { userId: string }) {
           provider.connection_status === "connected",
       )
     : [];
-  const needsPrivateChat = connected.some(needsDingTalkPrivateBinding);
+  const dingtalk = connected.find(needsDingTalkPrivateBinding);
+  const privateChatHint = dingtalk && dingTalkPrivateChatHint(dingtalk, t);
   const providers = notificationProviderIds.filter((id) =>
     connected.some(
       (provider) =>
@@ -138,12 +142,10 @@ function UserChannelNotifications({ userId }: { userId: string }) {
   );
   return (
     <div className="space-y-3">
-      {needsPrivateChat && (
-        <p className="text-muted-foreground text-sm">
-          {t.channels.scheduledUpdates.dingtalkPrivateBinding}
-        </p>
+      {privateChatHint && (
+        <p className="text-muted-foreground text-sm">{privateChatHint}</p>
       )}
-      {providers.length === 0 && !needsPrivateChat && (
+      {providers.length === 0 && !privateChatHint && (
         <p className="text-muted-foreground text-sm">{text.empty}</p>
       )}
       {providers.map((provider) => (

@@ -65,7 +65,7 @@ class FakeChannel:
     async def send_group_notification_for_owner(self, *, owner_user_id, target, text_markdown):
         self.group_sent.append((owner_user_id, target, text_markdown))
 
-    async def send_notification_for_owner(self, *, owner_user_id, target, text_markdown):
+    async def send_notification_for_owner(self, *, owner_user_id, target, text_markdown, binding=None):
         self.owners.append(owner_user_id)
         await self.send_notification(target=target, text_markdown=text_markdown)
 

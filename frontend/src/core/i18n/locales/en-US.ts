@@ -2201,6 +2201,8 @@ export const enUS: Translations = {
     scheduledUpdates: {
       dingtalkPrivateBinding:
         "To enable DingTalk notifications, get the /connect command in Settings → Channels and send it privately to the bot.",
+      dingtalkRestricted:
+        "The administrator limits who this DingTalk bot can message, and your linked account isn't on the list. Ask to be added, or link another private chat.",
       supported:
         "Scheduled task updates: supported; manage in Notification settings",
       supportedAfterConnect:

@@ -455,3 +455,38 @@ async def test_runtime_event_preferences_default_off_and_cancel_only_matching_ru
         assert sched.status == "pending"
         assert (rt_done.status, rt_done.last_error) == ("failed", "disabled_by_owner")
         assert rt_input.status == "pending"
+
+
+@pytest.mark.anyio
+async def test_dingtalk_notice_binding_survives_storage_and_changes_on_reconnect(repositories):
+    """The queued copy comes from the ORM row and the sender's from the repository; both must agree on each database."""
+    from sqlalchemy import select
+
+    from app.scheduler.service import _binding_payload
+    from deerflow.persistence.channel_connections import ChannelConnectionRepository
+    from deerflow.persistence.channel_connections.model import ChannelConnectionRow
+
+    preferences, _ = repositories
+    connections = ChannelConnectionRepository(preferences.sessions)
+
+    async def bind():
+        return await connections.upsert_connection(owner_user_id="alice", provider="dingtalk", external_account_id="staff", metadata={"conversation_type": "1", "robot_code": "robot"})
+
+    async def queued():
+        async with preferences.sessions() as session:
+            return _binding_payload((await session.scalars(select(ChannelConnectionRow))).one())["binding"]
+
+    async def live():
+        row = await connections.find_connection_by_external_identity(provider="dingtalk", external_account_id="staff")
+        return {"id": row["id"], "updated_at": row["updated_at"], "robot_code": row["metadata"]["robot_code"]}
+
+    first = await bind()
+    before = await queued()
+    assert before == await live()
+    await bind()
+    assert await live() == before
+    assert await connections.disconnect_connection(connection_id=first["id"], owner_user_id="alice")
+    await bind()
+    after = await queued()
+    assert after == await live()
+    assert after["id"] == before["id"] and after != before

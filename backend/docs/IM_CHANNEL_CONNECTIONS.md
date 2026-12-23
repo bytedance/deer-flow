@@ -915,10 +915,14 @@ DingTalk starts with push off. In **Settings → Channels**, request a binding c
 and send `/connect <code>` in a private chat with the current robot. Use a new
 code for an older binding or after switching robots. Then enable DingTalk in
 **Settings → Notifications**. A running local bot or a group chat alone cannot
-receive these updates. The robot's `allowed_users` filter still applies.
+receive these updates. The robot's `allowed_users` filter still applies. An
+account can complete `/connect` without being on that list; Settings then says
+the administrator restricts it and offers no notification switch.
 Ordinary task and goal notices also require the corresponding event switch.
 DeerFlow rechecks the owner's private binding and robot immediately before
-posting each notice. A revoked or mismatched binding ends delivery. If the
+posting each notice. Every notice records the binding and robot it was queued
+for. Disconnecting or switching robots ends delivery of the notices already
+waiting, even if the same account is linked again. If the
 lookup is unavailable, delivery waits without consuming a send attempt.
 Once DingTalk responds, a client cleanup error cannot change the result.
 If the robot accepts a message but its acknowledgement is lost, the outbox

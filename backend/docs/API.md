@@ -2580,6 +2580,8 @@ providers reset to on. Ordinary tasks and goals also require the matching
 event preference (`run_completed`, `run_failed` or `human_input_requested`),
 which defaults to off. For DingTalk, `GET /api/channels/providers` reports
 `private_notification_ready` separately from runtime connection status.
+`private_notification_restricted` is `true` when a private chat is linked but
+the robot's `allowed_users` excludes it.
 Browser notification preferences and chat connection state remain independent.
 
 Opt-out and cancellation of that owner's pending/sending outbox rows for the

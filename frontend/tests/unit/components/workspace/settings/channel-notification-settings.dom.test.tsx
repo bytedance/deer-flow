@@ -137,6 +137,32 @@ test.each([undefined, false, "true"])(
   },
 );
 
+test("a DingTalk account outside the allowlist sees why there is no switch", async () => {
+  const original = rs.mocked(fetcher).getMockImplementation()!;
+  rs.mocked(fetcher).mockImplementation((url, init) =>
+    (typeof url === "string" ? url : url.url).endsWith("/providers")
+      ? Promise.resolve(
+          json({
+            enabled: true,
+            providers: [
+              {
+                ...provider("dingtalk"),
+                private_notification_ready: false,
+                private_notification_restricted: true,
+              },
+            ],
+          }),
+        )
+      : original(url, init),
+  );
+  mount();
+  expect(
+    await screen.findByText(enUS.channels.scheduledUpdates.dingtalkRestricted),
+  ).toBeTruthy();
+  expect(screen.queryByRole("switch", { name: /DingTalk/ })).toBeNull();
+  expect(screen.queryByText(/send it privately to the bot/)).toBeNull();
+});
+
 test("DingTalk opts in to private notifications without enabling runtime events", async () => {
   const original = rs.mocked(fetcher).getMockImplementation()!;
   rs.mocked(fetcher).mockImplementation((url, init) =>

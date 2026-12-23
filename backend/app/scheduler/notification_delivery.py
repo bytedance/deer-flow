@@ -427,10 +427,12 @@ class NotificationDeliveryWorker:
                     return
             else:
                 send = channel.send_group_notification_for_owner if target_type == "group" else channel.send_notification_for_owner
+                extra = {"binding": (delivery.get("payload") or {}).get("binding")} if provider == "dingtalk" else {}
                 await send(
                     owner_user_id=delivery.get("owner_user_id") or "",
                     target=delivery.get("target") or "",
                     text_markdown=render_notification_text(enriched, default_locale=self._default_locale),
+                    **extra,
                 )
         except InvalidNotificationTarget as exc:
             await self._delivery_repo.mark_failed(delivery_id, claim_token=delivery.get("claim_token"), error=str(exc), terminal=True)

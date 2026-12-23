@@ -257,6 +257,47 @@ async def test_dingtalk_runtime_notifications_need_both_preferences_and_a_privat
 
 
 @pytest.mark.anyio
+@pytest.mark.parametrize("reconnect", [False, True])
+async def test_dingtalk_runtime_notice_ends_when_its_binding_is_replaced(env, monkeypatch, reconnect):
+    from unittest.mock import AsyncMock
+
+    from app.channels.dingtalk import DingTalkChannel
+    from app.channels.message_bus import MessageBus
+    from deerflow.persistence.channel_connections import ChannelConnectionRepository
+
+    sessions, preferences, deliveries, service = env
+    connections = ChannelConnectionRepository(sessions)
+
+    async def bind():
+        return await connections.upsert_connection(owner_user_id="alice", provider="dingtalk", external_account_id="staff", metadata={"conversation_type": "1", "robot_code": "robot"})
+
+    binding = await bind()
+    await preferences.patch("alice", {"dingtalk": True, "run_completed": True})
+    await service.handle_run_completion(_make_run())
+    if reconnect:
+        assert await connections.disconnect_connection(connection_id=binding["id"], owner_user_id="alice")
+        assert (await bind())["id"] == binding["id"]
+
+    channel = DingTalkChannel(MessageBus(), {"connection_repo": connections})
+    channel._running = True
+    channel._client_id = "robot"
+    send = AsyncMock()
+    monkeypatch.setattr(channel, "_send_p2p_message", send)
+    worker = NotificationDeliveryWorker(
+        delivery_repo=deliveries,
+        resolve_channel=lambda _: channel,
+        resolve_connections=connections.list_connections,
+        resolve_notification_preferences=preferences.get,
+        resolve_notification_event_preferences=preferences.get_event_preferences,
+    )
+    await worker.run_once(now=datetime.now(UTC))
+    async with sessions() as session:
+        row = (await session.scalars(select(NotificationDeliveryRow).where(NotificationDeliveryRow.provider == "dingtalk"))).one()
+    assert send.await_count == (0 if reconnect else 1)
+    assert (row.status, row.attempts) == ("failed" if reconnect else "sent", 0)
+
+
+@pytest.mark.anyio
 async def test_ordinary_run_completed_and_explicit_group_target_selection(env):
     sessions, preferences, _, service = env
     await preferences.patch("alice", {"run_completed": True})
