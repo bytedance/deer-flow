@@ -136,7 +136,7 @@ export const zhCN: Translations = {
     noResults: "没有匹配的扩展。",
     catalogEntry: "可选扩展",
     catalogHint:
-      "此条目来自仓库扩展目录；实际安装和启用状态请由部署管理员确认。",
+      "目录收录不代表已安装。请联系部署管理员确认此扩展是否已安装并启用。",
     installationGuide: "查看安装说明",
     detail: {
       guide: "阅读使用说明",
@@ -153,6 +153,8 @@ export const zhCN: Translations = {
       noPageHint:
         "此扩展没有独立工作页面。请查看使用说明，了解它在对话或任务中的使用方式。",
       guideHint: "通过使用说明，了解此扩展提供的功能和使用方式。",
+      registryMatch: "同一命名空间的 Registry 条目",
+      registryMatchHint: "此条目可能与当前安装的扩展包不同。",
       technicalDetails: "技术信息",
       category: "所属分类",
       package: "安装包",
@@ -170,7 +172,8 @@ export const zhCN: Translations = {
         "当前部署暂未安装任何扩展插件。可浏览下方目录了解可用扩展，或联系管理员按需配置。",
       installedFilteredEmpty: "当前筛选条件下没有已安装的扩展。",
       catalogTitle: "可选扩展目录",
-      catalogHint: "按使用场景整理的仓库扩展，可联系部署管理员按需安装启用。",
+      catalogHint:
+        "按使用场景浏览本地示例和 Registry 收录的扩展，可联系部署管理员按需安装启用。",
       examplesTitle: "开发与演示示例",
       examplesHint: "面向开发者的接口参考与虚构数据演示，不连接真实业务数据。",
       openAction: "打开",
@@ -190,43 +193,10 @@ export const zhCN: Translations = {
         other: "未声明分类的扩展",
       },
     },
+    registryUnavailable:
+      "暂时无法连接社区目录，仍可查看本地示例和已发现的扩展。",
     catalog: {
-      officePreview: bundledCopy("deerflow-extension-office-preview", "zh-CN"),
-      workspaceSearch: bundledCopy(
-        "deerflow-extension-workspace-search",
-        "zh-CN",
-      ),
-      agentTeams: bundledCopy("deerflow-extension-agent-teams", "zh-CN"),
       bookmarks: bundledCopy("deerflow-extension-bookmarks", "zh-CN"),
-      context: bundledCopy("deerflow-extension-jev-context", "zh-CN"),
-      classify: bundledCopy("deerflow-extension-jev-classify", "zh-CN"),
-      screening: bundledCopy("deerflow-extension-jev-screening", "zh-CN"),
-      workflows: bundledCopy("deerflow-extension-workflows", "zh-CN"),
-      reportSections: bundledCopy(
-        "deerflow-extension-report-sections",
-        "zh-CN",
-      ),
-      retrieval: bundledCopy("deerflow-extension-retrieval", "zh-CN"),
-      knowledge: bundledCopy("deerflow-extension-knowledge", "zh-CN"),
-      knowledgeManagement: bundledCopy(
-        "deerflow-extension-knowledge-management",
-        "zh-CN",
-      ),
-      knowledgePlatform: bundledCopy(
-        "deerflow-extension-knowledge-platform",
-        "zh-CN",
-      ),
-      knowledgeCenter: bundledCopy(
-        "deerflow-extension-knowledge-center",
-        "zh-CN",
-      ),
-      skillEvolution: bundledCopy(
-        "deerflow-extension-skill-evolution",
-        "zh-CN",
-      ),
-      lightrag: bundledCopy("deerflow-extension-lightrag", "zh-CN"),
-      runPostmortem: bundledCopy("deerflow-extension-run-postmortem", "zh-CN"),
-      weknora: bundledCopy("deerflow-extension-weknora", "zh-CN"),
       example: bundledCopy("deerflow-extension-example", "zh-CN"),
     },
     pageUnavailable: "扩展页面不可用",
@@ -395,6 +365,93 @@ export const zhCN: Translations = {
       "实时浏览器连接超时。请检查网络或代理设置，然后关闭并重新开启 Live 以重试。",
     connectionFailed:
       "实时浏览器连接失败或已关闭。请检查网络连接和访问权限，然后关闭并重新开启 Live 以重试。",
+  },
+
+  computerUse: {
+    panel: {
+      title: "桌面",
+      controller: {
+        idle: "空闲",
+        agent: "Agent 正在操作",
+        you: "你正在控制",
+        human: "有人正在控制",
+        unknown: "状态未知",
+      },
+      leaseRemaining: (time: string) => `租约剩余 ${time}`,
+      takeOver: "接管",
+      takingOver: "正在接管…",
+      release: "交还控制",
+      endSession: "结束会话",
+      ending: "正在结束…",
+      sessionEndedToast: "桌面会话已结束",
+      endFailed: "无法结束桌面会话，请重试。",
+      expand: "显示实时桌面",
+      collapse: "隐藏实时桌面",
+      connecting: "正在连接桌面…",
+      waitingForFrame: "正在等待第一帧画面…",
+      reconnect: "重新连接",
+      retrying: "正在重试…",
+      handshakeTimeout:
+        "实时桌面连接超时。请检查网络或代理设置，然后重新连接。",
+      connectionFailed:
+        "实时桌面连接失败或已关闭。同一时间只能有一个查看者观看桌面；请关闭其他正在显示它的标签页，然后重新连接。",
+      sessionEnded: "桌面会话已结束。",
+      unavailableTitle: "实时画面不可用",
+      unavailableLocal:
+        "此桌面运行在 DeerFlow 主机上。请直接在那台机器上观看和接管。",
+      unavailableStream: "此会话未启用实时桌面流。Agent 仍可以使用桌面。",
+      viewOnly: "此桌面仅供观看，不支持接管。",
+      takeOverHint: "接管后即可用你的鼠标和键盘操作桌面。",
+      controlHint:
+        "你的鼠标和键盘输入会发送到桌面。按 Shift+Esc 可将焦点移出，完成后请交还控制。",
+      stageLabel: "远程桌面",
+      frameAlt: "实时桌面",
+      pasteTooLong: (max: number) =>
+        `每次最多粘贴 ${max.toLocaleString()} 个字符。`,
+      dismiss: "关闭",
+      rejected: {
+        CONTROLLER_BUSY: "桌面正忙，Agent 可能正在操作，请稍后重试。",
+        NOT_CONTROLLER: "你已不再控制桌面。",
+        NO_FRAME: "请等第一帧画面出现后再使用鼠标。",
+        INVALID: "该输入无法发送到桌面。",
+        BACKEND_ERROR: "桌面未能接受该输入。",
+        UNSUPPORTED: "此桌面不支持接管或输入。",
+      },
+    },
+    takeover: {
+      title: "请求接管桌面",
+      instructions: "请接管桌面完成该步骤，交还控制后选择“完成”。",
+      instructionsUnavailable:
+        "此桌面没有实时画面。请直接在 DeerFlow 主机上完成该步骤，然后选择“完成”。",
+      instructionsStreamDisabled:
+        "此桌面未启用实时桌面流，无法在浏览器中接管。请选择“取消”，或请管理员启用桌面流。",
+      sessionInactive: "桌面会话已不再活跃。请选择“完成”或“取消”告知 Agent。",
+      youHaveControl: "你正在控制桌面。",
+      releaseFailed: "无法确认桌面控制权已释放，请检查桌面后重试。",
+      takeOver: "接管",
+      release: "交还控制",
+      done: "完成",
+      cancel: "取消",
+      answeredDone: "已标记为完成",
+      answeredCancel: "已取消",
+    },
+    tools: {
+      setupStatus: "检查桌面配置",
+      sessionStart: "启动桌面会话",
+      install: "安装桌面驱动",
+      observe: "查看桌面",
+      click: "在桌面上点击",
+      type: "在桌面上输入文字",
+      typeSecret: "在桌面上输入已保存的密钥",
+      key: (key: string) => `在桌面上按下 ${key}`,
+      keyGeneric: "在桌面上按键",
+      scroll: "在桌面上滚动",
+      drag: "在桌面上拖动",
+      requestTakeover: "请你接管桌面",
+      sessionClose: "结束桌面会话",
+      generic: "使用桌面",
+      showLiveDesktop: "显示实时桌面",
+    },
   },
 
   skillUsage: {
@@ -2130,6 +2187,7 @@ export const zhCN: Translations = {
 
   subtasks: {
     subtask: "子任务",
+    stepsUnavailable: "步骤记录暂不可用",
     executing: (count: number) =>
       `${count > 1 ? "并行" : ""}执行 ${count} 个子任务`,
     in_progress: "子任务运行中",

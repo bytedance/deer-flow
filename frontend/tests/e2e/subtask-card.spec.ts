@@ -269,12 +269,28 @@ test.describe("Subtask card", () => {
     await page.route("**/api/models", (route) =>
       route.fulfill({ json: { models: [], token_usage: { enabled: true } } }),
     );
-    const stepRequests: string[] = [];
-    page.on("request", (request) => {
-      if (request.url().includes("event_types=subagent.step"))
-        stepRequests.push(request.url());
+    const stepRequests: (string | null)[] = [];
+    // An older server can ignore the new filter and return unowned steps.
+    await page.route(`**/runs/${MOCK_RUN_ID}/events*`, (route) => {
+      const query = new URL(route.request().url()).searchParams;
+      stepRequests.push(query.get("dispatch_message_id"));
+      return route.fulfill({
+        json: [
+          {
+            event_type: "subagent.step",
+            content: {
+              task_id: "call_0",
+              kind: "tool",
+              message_index: 1,
+              tool_name: "unowned_step",
+              text: "",
+            },
+          },
+        ],
+      });
     });
     const checkCards = async () => {
+      stepRequests.length = 0;
       const first = page.getByRole("button", { name: /First task/ });
       const second = page.getByRole("button", { name: /Second task/ });
       await expect(first).toContainText("Subtask completed");
@@ -285,7 +301,12 @@ test.describe("Subtask card", () => {
       await expect(page.getByText("First answer")).toBeVisible();
       await second.click();
       await expect(page.getByText("Second error")).toBeVisible();
-      expect(stepRequests).toEqual([]);
+      await expect(page.getByText("Step history unavailable")).toHaveCount(2);
+      await expect(page.getByText("unowned_step")).toHaveCount(0);
+      expect(stepRequests).toEqual([
+        "dispatch-First task",
+        "dispatch-Second task",
+      ]);
     };
     const url = `/workspace/chats/${MOCK_THREAD_ID}`;
     try {

@@ -60,7 +60,7 @@ async def list_batch_items(
     thread_id: ThreadId,
     batch_id: str,
     request: Request,
-    offset: int = Query(0, ge=0),
+    offset: int = Query(0, ge=0, le=2**63 - 1),
     limit: int = Query(100, ge=1, le=500),
     status: str | None = Query(None),
 ) -> list[dict]:
@@ -133,20 +133,22 @@ async def export_batch_results(thread_id: ThreadId, batch_id: str, request: Requ
     repo, user_id, _batch = await _owned_batch(request, thread_id, batch_id)
 
     async def lines() -> AsyncIterator[bytes]:
-        offset = 0
+        after_position = None
         while True:
-            page = await repo.list_items(
+            page = await repo.list_export_page(
                 batch_id,
                 user_id=user_id,
-                offset=offset,
+                thread_id=thread_id,
+                after_position=after_position,
                 limit=_RESULTS_EXPORT_PAGE_SIZE,
-                include_result=True,
             )
             if not page:
                 break
             for item in page:
                 yield (json.dumps(item, ensure_ascii=False, default=str) + "\n").encode()
-            offset += len(page)
+            if len(page) < _RESULTS_EXPORT_PAGE_SIZE:
+                break
+            after_position = page[-1]["position"]
 
     return StreamingResponse(
         lines(),

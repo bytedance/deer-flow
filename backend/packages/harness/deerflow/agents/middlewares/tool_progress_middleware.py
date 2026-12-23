@@ -213,6 +213,10 @@ def _parse_tool_meta(meta_dict: object) -> ToolResultMeta | None:
 
 
 def _format_hint(meta: ToolResultMeta) -> str:
+    error_type = meta.error_type
+    if error_type is not None and type(error_type) is not str:
+        error_type = "unknown"
+
     action_map = {
         "rewrite_query": "Try rephrasing your search query with different keywords or approach.",
         "try_alternative": "Consider using a different tool or strategy.",
@@ -233,10 +237,10 @@ def _format_hint(meta: ToolResultMeta) -> str:
         # Jaccard near-duplicate success: the tool is returning the same content repeatedly.
         "success": "[PROGRESS HINT] The tool is returning duplicate results.",
     }.get(
-        meta.error_type or meta.status,
+        error_type or _audit_status(meta.status),
         "[PROGRESS HINT] The tool is not producing new information.",
     )
-    suffix = action_map.get(meta.recommended_next_action, "")
+    suffix = action_map.get(_audit_next_action(meta.recommended_next_action), "")
     return f"{base} {suffix}".strip()
 
 
@@ -250,7 +254,7 @@ def _block_reason(meta: ToolResultMeta) -> str:
         "config": "Tool is not configured — this tool cannot be used.",
         "internal": "Repeated internal errors — this tool is unavailable.",
     }.get(
-        meta.error_type or "",
+        _audit_error_type(meta.error_type) or "",
         "Tool has not produced new information after multiple attempts — summarize and move on.",
     )
 

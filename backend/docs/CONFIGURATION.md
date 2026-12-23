@@ -903,6 +903,7 @@ Notes:
 - **Upgrade note:** in multi-instance mode, `max_concurrent_runs` is cluster-wide rather than per Pod and counts `launching`/`running` occurrences. Waiting `queued` rows remain outside the execution cap; capacity does not multiply with the replica count.
 - **Upgrade note:** `scheduler.multi_instance` and its related scheduler, ownership, and run-event settings are startup-only. Restart all Gateway Pods together after changing them; a ConfigMap update without a coordinated restart leaves the running service on its previous mode.
 - Multi-worker deployments (`GATEWAY_WORKERS > 1`) and declared multi-instance deployments (`deployment.multi_instance: true` / `DEER_FLOW_MULTI_INSTANCE=1`, see [Deployment topology](#deployment-topology-multi-instance)) must use the Postgres database backend, enable run ownership heartbeats, set `run_events.backend: db`, and use the Redis stream bridge. SQLite silently ignores row-level locks, while memory and JSONL run-event stores are process-local and cannot enforce singleton delivery receipts across workers; startup rejects these combinations. The process-local agentic browser tool group is incompatible with multiple Gateway workers; keep the Gateway to one worker process while `browser_navigate` is enabled — `GATEWAY_WORKERS=1`, plus `WEB_CONCURRENCY` unset or `1` on launches that pass uvicorn no worker count (`backend/Dockerfile`, `scripts/serve.sh`), where uvicorn takes the process count from it. Browser control also requires the backend `browser` extra (`cd backend && uv sync --extra browser && uv run playwright install chromium`); startup detects enabled browser config and fails fast when Playwright is missing, and `/api/features` reports `browser_control.enabled=false` until the runtime is available.
+- Run heartbeats also require a PostgreSQL checkpointer. The Gateway rejects memory and SQLite savers when heartbeats are enabled. A legacy checkpointer override must use the run database and schema. The URL check accepts an omitted default port and reordered query parameters. It still compares host, credentials, database, and connection options.
 - The MVP supports thread reuse and fresh-thread-per-run execution modes.
 - Create/update accept optional `assistant_id` (`lead_agent` by default, or an existing custom agent for the task owner).
 - Create/update accept `once`, `cron`, and `interval`. Interval uses `schedule_spec.every_seconds` (UTC `now + N`, no missed-beat catch-up). N is at least `min_once_delay_seconds` (default 60) and at most 30 days.
@@ -940,6 +941,7 @@ Notes:
 
 - `GATEWAY_WORKERS` / `WEB_CONCURRENCY` only count the uvicorn workers of one process tree. A Kubernetes Deployment with `replicas > 1` runs one worker per Pod, so every Pod reports a single worker and the multi-worker startup gate stays inert — while each Pod's startup orphan reconciliation still writes the other Pods' lease-less runs off as crashed on every rolling update.
 - Set `multi_instance: true` (or export `DEER_FLOW_MULTI_INSTANCE=1`, which lets deploy tooling such as a Helm chart set it from its replica count) on every instance that shares one database. Startup then enforces the same prerequisites as `GATEWAY_WORKERS > 1`: `database.backend: postgres`, `run_events.backend: db`, `run_ownership.heartbeat_enabled: true`, and a Redis stream bridge (`stream_bridge.type: redis` or `DEER_FLOW_STREAM_BRIDGE_REDIS_URL`). It refuses an explicit `sandbox.ownership.type: memory`, process-local browser tools, and `scheduler.enabled: true` without `scheduler.multi_instance: true`.
+- With PostgreSQL run heartbeats, use the unified `database` settings for checkpoints. A legacy `checkpointer` override must use the same PostgreSQL URL and schema. The Gateway checks this before it opens the database.
 - `DEER_FLOW_MULTI_INSTANCE` treats blank, `0`, `false`, `no` and `off` as "not declared"; any other value declares a multi-instance deployment, so a typo fails closed.
 - `GET /health/ready` pings the Redis stream bridge on every probe and answers 503 (`stream_bridge: unreachable`) while Redis is down, so the orchestrator drains that instance instead of routing it runs it cannot publish or stream; the memory bridge reports `not_configured`. When `sandbox.provisioner_url` is set, the body also carries the provisioner's `/health` verdict (`provisioner: ok|unreachable`), which never changes the status code because every instance shares one provisioner. That probe follows the sandbox clients' proxy policy: loopback, private, link-local and cluster-local provisioner addresses bypass `HTTP_PROXY`, external hosts keep the environment's proxy settings.
 - `stream_bridge.legacy_end_scan_enabled` defaults to `true` for Redis: when the tail is not END, END publication scans all retained entries, including a normal run's first END. Cost grows with the retained entry count and total payload bytes inside atomic Lua, blocking other Redis clients; `queue_maxsize` bounds entries, not bytes. Stop every old writer and expire or remove every legacy replay buffer before setting this to `false` on all Gateways and restarting them. With `stream_ttl_seconds: 0`, remove those buffers explicitly. Disabled mode detects END only at the tail, so both data and END checks have constant cost relative to retained history; it cannot deduplicate an old mid-stream END. No performance ceiling is implied by the default entry cap.
@@ -979,7 +981,11 @@ scripts/dev_multi_instance.sh down
 - a public skill toggled with `PUT /api/skills/{name}` on A shows the new state on B within 30 s (the toggle is reverted afterwards);
 - nginx reaches both Gateways;
 - a run created on A can be joined on B and resumed on A from a `Last-Event-ID`. With no model configured the run fails before any LLM call. A provider model requires `check --with-llm`. Each stream read has a time budget that heartbeats do not extend.
-- with `up --smoke-model`, the local fixture model confirms the two URLs reach different Gateway processes and blocks a run on A. The check sends an interrupt to B, verifies `interrupted` on both Gateways and a terminal marker in Redis, then compares the SSE replay from B with the stream from A. Smoke mode sets the test run lease to 30 seconds so the owner checks for cancellation every 10 seconds. The checks explicitly select the fixture model without provider fallback. If the harness has a managed model catalog, the deterministic check skips. Run `scripts/dev_multi_instance.sh check` after startup.
+
+Run `scripts/dev_multi_instance.sh up --smoke-model` followed by `scripts/dev_multi_instance.sh check` for two additional checks. Each verifies that A and B reach distinct Gateway processes and explicitly selects the local fixture model. Both skip if the harness has a managed model catalog or cannot confirm the fixture is the only model.
+
+- **Cancellation.** The model blocks a run on A. The check sends an interrupt to B, verifies `interrupted` on both Gateways and a terminal marker in Redis, then compares the SSE replay from B with the stream from A. Smoke mode sets the test run lease to 30 seconds so the owner checks for cancellation every 10 seconds.
+- **Agent artifact.** Smoke mode keeps the sandbox provider from the base config. To avoid remote writes, this check runs only when `sandbox.use` explicitly selects the built-in `LocalSandboxProvider` (`local` or a registered class path). In a fresh thread on A, the model calls `write_file` and then `present_files` for a unique text file under `/mnt/user-data/outputs`. After the run succeeds, B reads the run's `run.delivery` receipt and downloads the verified path through the artifacts API. The bytes must match exactly. This check is independent of the upload check and skips with `check --with-llm`.
 
 These still need a manual pass:
 
@@ -1470,6 +1476,42 @@ The request stays unchanged and DeerFlow makes no extra requests to replace
 discarded results. With either filter enabled, the tool returns `[]` when
 You.com finds no results or filtering removes every result. Without filters,
 an empty response keeps the existing `No results found` error.
+
+#### Serply source filters
+
+Set `SERPLY_API_KEY` and configure the `web_search` entry in `config.yaml`.
+The same filters apply to the `search`, `news` and `scholar` verticals.
+
+```yaml
+tools:
+  - name: web_search
+    group: web
+    use: deerflow.community.serply.tools:web_search_tool
+    vertical: news
+    max_results: 2
+    include_domains: [example.com]
+    exclude_domains: [ads.example.com]
+```
+
+Each optional list accepts up to 10 domains before deduplication and follows
+the [DuckDuckGo domain rules](#duckduckgo-source-filters). Omit a list or use
+`[]` to leave it unrestricted. Explicit `null`, other non-list values and
+invalid domains cause a configuration error before any request.
+
+DeerFlow checks the original result URLs locally. Each domain matches the
+exact host and its subdomains, and exclusion takes precedence. DeerFlow keeps
+the original order and applies `max_results` after filtering. The query and
+requested count stay unchanged. Filtering can leave fewer matches than
+requested because DeerFlow makes no extra requests.
+
+For Scholar, the article link determines whether to keep the row. DeerFlow
+checks the PDF link separately and sets `pdf_url` to `""` if the link falls
+outside the filters or fails the usual URL safety checks.
+
+With either list active, the tool returns `results: []` and `total_results: 0`
+if Serply finds no results or every row is filtered out. With both filters
+disabled, an empty search still returns `No results found`. HTTP and response
+format errors remain errors.
 
 #### Serper source filters
 
@@ -2224,6 +2266,26 @@ The local provider serves workspace file operations. To run shell commands, set
 `sandbox.use` to an isolated provider such as `AioSandboxProvider`. Existing
 configurations can still contain the deprecated `allow_host_bash` setting. The
 local provider ignores it and logs migration guidance when it is set to `true`.
+The Python provider loader resolves both canonical `pkg.mod:Class` paths and the
+8 built-in short IDs (`local`, `aio`, `vefaas`, `opensandbox`, `e2b`, `boxlite`,
+`boxd`, `tenki`), though the standard Docker Compose launcher
+(`make docker-start` / `scripts/sandbox-mode.sh`), helper scripts (such as
+`scripts/doctor.py` and `scripts/setup_wizard.py`), `lark-cli`
+runtime detection, and provisioner startup checks still require full
+`pkg.mod:Class` paths during Phase 1 (the short `aio` ID works in the Python
+catalog, but is not supported by `make docker-start` yet). Sandbox prewarm
+resolves the same catalog descriptors, so the `aio` and `vefaas` short IDs opt
+into speculation exactly like their full class paths; unregistered custom
+providers keep the legacy `:AioSandboxProvider` / `:VeFaaSSandboxProvider`
+class-name opt-in. Blank, unknown, or malformed `sandbox.use` values — and any
+class path inside the `deerflow.sandbox.local` namespace — fail closed for Bash
+gating;
+unregistered external `pkg.mod:Class` providers should set `supports_isolated_bash`
+(`True` or `False`) on their `SandboxProvider` subclass (capability checks never
+import modules on the event loop, so the declaration takes effect once the
+module is loaded or the provider is initialized; before first load or when
+undeclared, external providers log a transitional warning once per `sandbox.use`
+value).
 
 When `LocalSandboxProvider` runs under `make up`, it runs inside the `deer-flow-gateway` container. In that mode, `sandbox.mounts[].host_path` is resolved from the gateway container's filesystem, not from your Docker host. If you need a local-sandbox custom mount in production Docker, bind the host directory into the gateway service first, then use the in-container path in `config.yaml`:
 
@@ -2980,7 +3042,8 @@ sandbox restrictions and tool-account authorization still run afterward.
 
 Optional, per-thread desktop automation sidecar. Disabled by default and hot-reloadable.
 Requires `hitl_approval.enabled: true`, `computer_session_start` in `hitl_approval.always_ask_tools`
-(plus `computer_install` when `local_driver.allow_agent_install: true`), and a single Gateway process.
+(plus `computer_install` when `local_driver.allow_agent_install: true` and `computer_type_secret` when
+`secrets` is not empty), and a single Gateway process.
 See [Computer Use](../../docs/guide/computer-use.md) for setup, backends, takeover flow, and licences.
 
 | Field | Default | Constraints |
@@ -3003,6 +3066,7 @@ See [Computer Use](../../docs/guide/computer-use.md) for setup, backends, takeov
 | `computer_use.remote.allow_insecure_http` | `false` | Boolean; allow non-loopback plain HTTP only on trusted private networks |
 | `computer_use.local_driver.allow_agent_install` | `false` | Boolean; exposes approval-gated `computer_install` only in single-user local mode |
 | `computer_use.local_driver.apps` | `[]` | List of `{bundle_id}` or `{executable}` (exactly one non-empty; `executable` must be an absolute path) |
+| `computer_use.secrets` | `{}` | Up to 32 entries mapping a reference name (letters, digits, `_`, `.`, `-`; 1–64 characters) to a bare environment variable name, never `$NAME`; exposes approval-gated `computer_type_secret` when not empty |
 
 
 ## Best Practices

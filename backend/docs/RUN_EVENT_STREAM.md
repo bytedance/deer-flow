@@ -331,6 +331,12 @@ to persisted events. The worker batches them through `put_batch()`:
 Terminal subagent status is one of `completed`, `failed`, `cancelled`, or
 `timed_out`.
 
+The live `task_*` chunks carry `dispatch_message_id` when the issuing assistant
+message has an ID. Its value is copied to the persisted event's content and
+metadata. Together with `task_id` it identifies the dispatch even when a model
+reuses a tool-call ID in a later message. The event row's `run_id` identifies
+the run that executed the task, including when execution resumes after approval.
+
 Malformed lifecycle chunks are not persisted. Every chunk requires a non-empty
 string `task_id`; `task_running` additionally requires a non-negative integer
 `message_index` and a message object.
@@ -349,10 +355,18 @@ Schema. It is the authoritative field-level reference.
 | --- | --- |
 | Frontend thread history | `GET /api/threads/{thread_id}/messages/page` scans `list_messages()`, removes middleware rows, subagent AI responses, and superseded regenerate runs, then applies frontend message visibility rules. |
 | Per-run message clients | Thread-scoped and stateless run message endpoints call `list_messages_by_run()`. |
-| Run debug/audit | `GET /api/threads/{thread_id}/runs/{run_id}/events` calls `list_events()` and supports `event_types`, `task_id`, `limit`, and `after_seq`. |
-| Historical subtask cards | Fetch `subagent.step` through the run-events endpoint, filtered and paginated by `task_id`. |
+| Run debug/audit | `GET /api/threads/{thread_id}/runs/{run_id}/events` calls `list_events()` and supports `event_types`, `task_id`, `dispatch_message_id`, `limit`, and `after_seq`. |
+| Historical subtask cards | Fetch `subagent.step` through the run-events endpoint, filtered and paginated by `task_id`. A dispatch-specific client can also supply `dispatch_message_id`. |
 | Memory audit | Filters run events to `context:memory` and compares `content_sha256`; full memory text is not duplicated into the event store. |
 | Workspace review | `GET /api/threads/{thread_id}/runs/{run_id}/workspace-changes` projects the latest `workspace_changes` payload. |
+
+The run-events endpoint combines all provided filters before applying the
+page limit. Older rows without a dispatch ID are only eligible when the
+`dispatch_message_id` filter is omitted.
+
+Extension-provided stores opt in by declaring the `dispatch_message_id` keyword
+parameter in `list_events()` and applying it before pagination. The endpoint
+returns HTTP 501 for a dispatch query on an older store.
 
 Token and cost summaries are not reconstructed by reading event rows.
 `RunJournal` accumulates usage while callbacks fire, and the worker writes the

@@ -318,6 +318,11 @@ apply.
 On an ordinary Web thread, if the current turn or a queued follow-up asks the user a question, remaining
 queued inputs stay available as `not_applied`. Answer the question, then retry
 or remove those inputs. Their text and staged attachments are retained.
+The same recovery applies if the thread is busy, an approval is pending,
+the selected tool approval mode is unavailable or the model is no longer
+configured. The input returns to `not_applied` only after every dispatch
+attempt is known to have failed before admission. An uncertain attempt
+stays `dispatching` so a retry can reconcile the original run.
 
 Managed worker threads use a task inbox for queued text. While the worker is
 waiting for clarification, those entries remain pending. Answer in the worker
@@ -495,6 +500,19 @@ normally. A run with work remaining at the limit ends with status `error` and
 error envelope use the name
 `GraphRecursionError`, and the message lists up to five outputs the run created
 but did not present.
+
+Clients polling `GET /api/threads/{thread_id}/runs/{run_id}`, the run list or
+its paginated form receive an `error` string when `status` is `error`. For
+`recursion_capped`, it explains the step limit, includes the effective limit
+when available and suggests continuing the conversation. Use `stop_reason`
+for programmatic handling. Other failures return a generic summary to keep
+exception details private. Non-error runs omit the field. The run messages
+endpoint returns conversation messages and does not carry stream error frames.
+
+`POST .../runs/wait` and `POST /api/runs/wait` also always return a non-empty
+`error` string when `status` is `error`: the recorded message when present, the
+step-limit explanation for `recursion_capped` records without one, or
+`"Run failed."` otherwise. `__error__.message` matches that `error` string.
 
 **Configurable Options:**
 - `model_name` (string): Override the default model
