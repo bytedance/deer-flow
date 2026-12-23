@@ -22,6 +22,11 @@ detect_framework() {
     fi
 
     local raw="" build_script="" parsed py_bin="" nl=$'\n'
+    local vite_build_re='(^|[[:space:];&|])vite[[:space:]]+build([[:space:];&|]|$)'
+    local rr_build_re='(^|[[:space:];&|])react-router[[:space:]]+build([[:space:];&|]|$)'
+    local sanity_build_re='(^|[[:space:];&|])sanity[[:space:]]+build([[:space:];&|]|$)'
+    local sb_build_re='(^|[[:space:];&|])(storybook[[:space:]]+build|build-storybook)([[:space:];&|]|$)'
+
     if command -v python3 >/dev/null 2>&1; then
         py_bin="python3"
     elif command -v python >/dev/null 2>&1; then
@@ -34,6 +39,7 @@ try:
     with open(sys.argv[1], encoding="utf-8-sig") as f:
         d = json.load(f)
 except Exception:
+    print("B:")
     sys.exit(0)
 if isinstance(d, dict):
     s = d.get("scripts")
@@ -45,30 +51,91 @@ if isinstance(d, dict):
             for p in sec:
                 if isinstance(p, str) and "\n" not in p and "\r" not in p:
                     print("D:" + p)
+else:
+    print("B:")
 ' "$pkg_json" 2>/dev/null || true)"
     fi
-    if [ -z "$raw" ] && command -v node >/dev/null 2>&1; then
-        raw="$(node -e '
-const fs = require("fs");
-try {
-  const d = JSON.parse(fs.readFileSync(process.argv[1], "utf8").replace(/^\uFEFF/, ""));
-  if (d && typeof d === "object" && !Array.isArray(d)) {
-    const s = d.scripts;
-    const b = s && typeof s === "object" && !Array.isArray(s) && typeof s.build === "string" ? s.build.replace(/[\r\n]/g, " ").toLowerCase() : "";
-    console.log("B:" + b);
-    for (const k of ["dependencies", "devDependencies"]) {
-      if (d[k] && typeof d[k] === "object" && !Array.isArray(d[k])) {
-        for (const p of Object.keys(d[k])) if (!/[\r\n]/.test(p)) console.log("D:" + p);
-      }
-    }
-  }
-} catch (_) {}
-' -- "$pkg_json" 2>/dev/null || true)"
+    if [[ "$raw" != B:* ]] && command -v awk >/dev/null 2>&1; then
+        raw="$(LC_ALL=C awk '
+        function hex4(s,    j, k, c, v) {
+            if (length(s) < 4) return -1
+            v = 0
+            for (j = 1; j <= 4; j++) {
+                c = tolower(substr(s, j, 1))
+                k = index("0123456789abcdef", c)
+                if (k == 0) return -1
+                v = v * 16 + k - 1
+            }
+            return v
+        }
+        function uchr(v) {
+            if (v <= 0 || v == 10 || v == 13) return " "
+            if (v < 128) return sprintf("%c", v)
+            if (v < 2048) return sprintf("%c%c", 192 + int(v / 64), 128 + (v % 64))
+            return sprintf("%c%c%c", 224 + int(v / 4096), 128 + (int(v / 64) % 64), 128 + (v % 64))
+        }
+        {
+            line = $0
+            if (NR == 1 && substr(line, 1, 3) == sprintf("%c%c%c", 239, 187, 191)) line = substr(line, 4)
+            n = length(line)
+            for (i = 1; i <= n; i++) {
+                c = substr(line, i, 1)
+                if (in_str) {
+                    if (esc) {
+                        esc = 0
+                        if (c == "u") {
+                            v = hex4(substr(line, i + 1, 4))
+                            if (v >= 0) { tok = tok uchr(v); i += 4; continue }
+                        }
+                        if (c == "n" || c == "r" || c == "t") tok = tok " "
+                        else if (c == "b" || c == "f") continue
+                        else tok = tok c
+                    } else if (c == "\\") {
+                        esc = 1
+                    } else if (c == "\"") {
+                        in_str = 0
+                        if (want_build) { build = tolower(tok); want_build = 0; have_str = 0 }
+                        else have_str = 1
+                    } else {
+                        tok = tok c
+                    }
+                    continue
+                }
+                if (c == " " || c == "\t" || c == "\r") continue
+                if (c == "\"") {
+                    in_str = 1; tok = ""; have_str = 0
+                } else if (c == ":") {
+                    want_build = 0
+                    if (have_str && arr == 0) {
+                        if (depth == 1) section = tok
+                        else if (depth == 2 && (section == "dependencies" || section == "devDependencies")) deps[++nd] = tok
+                        else if (depth == 2 && section == "scripts" && tok == "build") want_build = 1
+                    }
+                    have_str = 0
+                } else {
+                    want_build = 0
+                    if (c == "{") depth++
+                    else if (c == "}") {
+                        if (depth == 2 && arr == 0) section = ""
+                        if (depth > 0) depth--
+                    } else if (c == "[") arr++
+                    else if (c == "]" && arr > 0) arr--
+                    have_str = 0
+                }
+            }
+        }
+        END {
+            print "B:" build
+            for (j = 1; j <= nd; j++) print "D:" deps[j]
+        }
+        ' "$pkg_json" 2>/dev/null || true)"
     fi
-    if [[ "$raw" == B:* ]]; then
-        build_script="${raw%%"$nl"*}"
-        build_script="${build_script#B:}"
+    if [[ "$raw" != B:* ]]; then
+        echo "Error: cannot parse $pkg_json because python3 and awk are unavailable." >&2
+        return 1
     fi
+    build_script="${raw%%"$nl"*}"
+    build_script="${build_script#B:}"
     parsed="${nl}${raw}${nl}"
 
     # Helper to check if any listed package exists in dependencies or devDependencies.
@@ -108,7 +175,7 @@ try {
     # React Router (v7 framework mode)
     if has_dep "@react-router/dev" "@react-router/serve" "@react-router/node" \
         "@react-router/cloudflare" "@react-router/architect" "@react-router/express" \
-        || [[ "$build_script" == *"react-router build"* ]]; then
+        || [[ "$build_script" =~ $rr_build_re ]]; then
         echo "react-router"
         return
     fi
@@ -191,13 +258,16 @@ try {
 
     # Sanity
     if has_dep "sanity"; then echo "sanity-v3"; return; fi
-    if has_dep "@sanity/core" "@sanity/cli" || [[ "$build_script" == *"sanity build"* ]]; then
+    if [[ "$build_script" =~ $sanity_build_re ]] \
+        || { ! [[ "$build_script" =~ $vite_build_re ]] && has_dep "@sanity/core" "@sanity/cli"; }; then
         echo "sanity"
         return
     fi
 
     # Storybook
-    if [[ -z "$build_script" || "$build_script" == *storybook* ]] && has_dep \
+    if ! [[ "$build_script" =~ $vite_build_re ]] \
+        && [[ -z "$build_script" || "$build_script" =~ $sb_build_re ]] \
+        && has_dep \
         "storybook" "@storybook/cli" "@storybook/react" "@storybook/react-vite" \
         "@storybook/react-webpack5" "@storybook/vue3" "@storybook/vue3-vite" \
         "@storybook/angular" "@storybook/svelte" "@storybook/svelte-vite" \
@@ -288,7 +358,9 @@ elif [ -d "$INPUT_PATH" ]; then
     PROJECT_PATH=$(cd "$INPUT_PATH" && pwd)
 
     # Detect framework from package.json
-    FRAMEWORK=$(detect_framework "$PROJECT_PATH/package.json")
+    if ! FRAMEWORK=$(detect_framework "$PROJECT_PATH/package.json"); then
+        exit 1
+    fi
 
     # Stage a copy so the rename below never changes the user's project. An
     # intermediate archive instead of a pipe keeps a failed read fatal under
