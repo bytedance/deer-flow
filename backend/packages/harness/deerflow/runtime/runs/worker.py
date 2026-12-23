@@ -1717,6 +1717,40 @@ async def run_agent(
                     pre_run_checkpoint_id = rollback_point.config.get("configurable", {}).get("checkpoint_id")
                     pre_existing_message_ids = _collect_pre_existing_message_ids({"messages": list(rollback_point.messages)})
 
+                # Full-mode replay selects an older checkpoint directly in the
+                # graph config instead of rewriting through the delta path, so
+                # the head snapshot above is not the state those runs start
+                # from. Use the selected checkpoint's messages as the current-
+                # run boundary; otherwise a replayed user message that reuses
+                # its client-provided ID would look pre-existing and be skipped
+                # by current-run consumers such as dynamic-context injection.
+                if mode == "full":
+                    selected_configurable = config.get("configurable")
+                    selected_checkpoint_id = selected_configurable.get("checkpoint_id") if isinstance(selected_configurable, dict) else None
+                    if isinstance(selected_checkpoint_id, str) and selected_checkpoint_id and not selected_configurable.get("checkpoint_ns") and selected_checkpoint_id != pre_run_checkpoint_id:
+                        try:
+                            selected_snapshot = await accessor.aget(
+                                {
+                                    "configurable": {
+                                        "thread_id": thread_id,
+                                        "checkpoint_ns": "",
+                                        "checkpoint_id": selected_checkpoint_id,
+                                    }
+                                }
+                            )
+                        except Exception:
+                            logger.warning(
+                                "Could not materialize selected checkpoint %s for run %s",
+                                selected_checkpoint_id,
+                                run_id,
+                                exc_info=True,
+                            )
+                        else:
+                            selected_values = getattr(selected_snapshot, "values", None) or {}
+                            selected_messages = selected_values.get("messages") if isinstance(selected_values, dict) else None
+                            if isinstance(selected_messages, list):
+                                pre_existing_message_ids = _collect_pre_existing_message_ids({"messages": selected_messages})
+
                 # Resuming from an older checkpoint is a fork, and a delta fork
                 # materializes the abandoned sibling's writes back into state
                 # (#4458). Rewrite it as a linear head write *after* the rollback

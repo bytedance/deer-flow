@@ -277,6 +277,33 @@ def _is_user_injection_target(message: object) -> bool:
     return True
 
 
+def _pre_existing_message_ids(runtime: Runtime | None) -> frozenset[str] | None:
+    """Return server-pinned pre-run message IDs, or None when no boundary is pinned.
+
+    None (embedded callers, unit tests) keeps the historical scan across the
+    whole history. A present set restricts targets to messages introduced by
+    the current run; an empty set means a first run.
+    """
+    context = getattr(runtime, "context", None)
+    if not isinstance(context, dict) or CURRENT_RUN_PRE_EXISTING_MESSAGE_IDS_KEY not in context:
+        return None
+    raw = context.get(CURRENT_RUN_PRE_EXISTING_MESSAGE_IDS_KEY)
+    if not isinstance(raw, (frozenset, set, list, tuple)):
+        return None
+    return frozenset(str(message_id) for message_id in raw if message_id)
+
+
+def _find_user_injection_target(messages: list, pre_existing_ids: frozenset[str] | None) -> int | None:
+    """Return the latest current-run message eligible for reminder injection."""
+    for index in range(len(messages) - 1, -1, -1):
+        message = messages[index]
+        if pre_existing_ids is not None and str(getattr(message, "id", "") or "") in pre_existing_ids:
+            continue
+        if _is_user_injection_target(message):
+            return index
+    return None
+
+
 class SubagentDateContextMiddleware(AgentMiddleware):
     """Inject hidden current-date context once per built-in subagent execution.
 
@@ -586,19 +613,23 @@ class DynamicContextMiddleware(AgentMiddleware):
             current_date,
         )
 
+        pre_existing_ids = _pre_existing_message_ids(runtime)
+
         if last_date is None:
             # ── First turn: inject full reminder as a SystemMessage ─────
             #
-            # Scan from the end so the reminder attaches to the LAST user
-            # injection target.  Normally that is also the only message.  But
-            # when an earlier turn ended without any reminder — e.g. the async
-            # ``abefore_agent`` degraded path skipped injection on a timeout —
-            # history already holds multiple turns and the ID-swap's
+            # Scan from the end so the reminder attaches to the LAST current-run
+            # user injection target.  Normally that is also the only message.
+            # But when an earlier turn ended without any reminder — e.g. the
+            # async ``abefore_agent`` degraded path skipped injection on a
+            # timeout — history already holds multiple turns and the ID-swap's
             # ``{id}__user`` copy is APPENDED by ``add_messages``; choosing an
             # earlier message here would move the old first user prompt to the
             # tail, ahead of the latest question, and the model would answer
-            # the stale first message as if it were the current turn.
-            target_idx = next((i for i in reversed(range(len(messages))) if _is_user_injection_target(messages[i])), None)
+            # the stale first message as if it were the current turn. The
+            # pre-existing ID boundary also keeps a hidden-only turn (such as a
+            # worker completion) from replaying an already-answered user turn.
+            target_idx = _find_user_injection_target(messages, pre_existing_ids)
             if target_idx is None:
                 return {"messages": memory_removals} if memory_removals else None
             date_reminder, memory_block = self._build_full_reminder(runtime, query=_derive_injection_query(messages[target_idx]))
@@ -615,7 +646,7 @@ class DynamicContextMiddleware(AgentMiddleware):
             return {"messages": memory_removals} if memory_removals else None
 
         # ── Midnight crossed: inject date-update reminder as a SystemMessage ──
-        last_human_idx = next((i for i in reversed(range(len(messages))) if _is_user_injection_target(messages[i])), None)
+        last_human_idx = _find_user_injection_target(messages, pre_existing_ids)
         if last_human_idx is None:
             return {"messages": memory_removals} if memory_removals else None
 
