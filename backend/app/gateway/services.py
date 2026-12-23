@@ -2652,8 +2652,9 @@ class RunStart:
     and it is never cleared.
 
     A managed coordination worker's run is admitted by the task driver, so a
-    request on that thread is never the creator. Its ``reused`` still comes
-    from the record, as the wait route's response shape did before.
+    request on that thread is never the creator. Its ``reused`` reports
+    whether managed chat had already accepted this input (same message ID or
+    resume key), rather than run admission reuse.
     """
 
     record: RunRecord
@@ -2828,8 +2829,8 @@ async def start_run_reporting_reuse(
 
     if thread_id.startswith(THREAD_PREFIX) and not getattr(request.state, "coordination_execution_id", None):
         if task_id := await managed_task(request, thread_id):
-            record = await direct_worker_run(request, task_id, body, idempotency_key)
-            return RunStart(record, created=False, reused=bool(record.idempotency_reused))
+            record, reused = await direct_worker_run(request, task_id, body, idempotency_key)
+            return RunStart(record, created=False, reused=reused)
 
     owner_context_token = set_current_user(SimpleNamespace(id=owner_user_id)) if owner_user_id else None
     try:
