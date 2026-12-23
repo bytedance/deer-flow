@@ -34,7 +34,7 @@ from langchain_core.tools import tool
 from langgraph.types import Command
 from pydantic import BaseModel, BeforeValidator
 
-from deerflow.config.agents_config import load_agent_config, preserve_non_managed_fields, validate_agent_name
+from deerflow.config.agents_config import load_agent_config, preserve_non_managed_fields, shared_agent_owner, validate_agent_name
 from deerflow.config.app_config import get_app_config
 from deerflow.config.paths import get_paths
 from deerflow.persistence.agents import get_agent_store
@@ -164,6 +164,9 @@ def update_agent(
     # and the user sees confusing repeated warnings on every later turn.
     if model is not None and get_app_config().get_model_config(model) is None:
         return _err(f"Unknown model '{model}'. Pass a model name that exists in config.yaml's models section.")
+
+    if shared_agent_owner(agent_name, user_id=user_id) is not None:
+        return _err(f"Agent '{agent_name}' is shared with the current user by an administrator and can only be changed by its owner.")
 
     # SQL definitions are already owner-scoped; the importer leaves their
     # file-backed sources in place for rollback (#6743).

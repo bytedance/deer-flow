@@ -4000,6 +4000,7 @@ authorization:
 #         # allowed_email_domains:          # Restrict to specific email domains
 #         #   - example.com
 #         admin_emails: []                 # Auto-grant admin role to these emails
+#         # groups_claim: groups          # Claim that lists the user's groups, read at every login; lets admins share agents with groups
 #
 #         # Security features (enabled by default):
 #         pkce_enabled: true               # PKCE (S256) for authorization code flow

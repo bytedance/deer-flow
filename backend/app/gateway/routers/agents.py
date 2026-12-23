@@ -10,7 +10,7 @@ from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from pydantic import BaseModel, ConfigDict, Field
 
 from app.gateway.authz import require_permission
-from app.gateway.deps import get_config
+from app.gateway.deps import get_config, require_admin_user
 from app.gateway.persistent_writes import run_drained_write
 from deerflow.agents.memory.manager import get_memory_manager
 from deerflow.config.agents_api_config import get_agents_api_config
@@ -22,11 +22,19 @@ from deerflow.config.agents_config import (
     load_agent_config,
     load_agent_soul,
     preserve_non_managed_fields,
+    shared_agent_owner,
 )
 from deerflow.config.app_config import AppConfig, get_app_config
 from deerflow.config.paths import get_paths
 from deerflow.knowledge_scope import KnowledgeScope, canonicalize_knowledge_scope
-from deerflow.persistence.agents import AgentDeleteOutcome, AgentExistsError, get_agent_store
+from deerflow.persistence.agents import (
+    AgentDeleteOutcome,
+    AgentExistsError,
+    AgentShare,
+    AgentShareConflictError,
+    AgentSharingUnsupportedError,
+    get_agent_store,
+)
 from deerflow.persistence.agents.file import FileAgentStore
 from deerflow.runtime.user_context import get_effective_user_id
 from deerflow.utils.host_paths import windows_incompatible_segment
@@ -61,6 +69,24 @@ class AgentResponse(BaseModel):
     thinking_enabled: bool | None = Field(default=None, description="Per-agent thinking-mode default (None = runtime default)")
     reasoning_effort: ReasoningEffort | None = Field(default=None, description="Per-agent reasoning-effort default (None = runtime default)")
     soul: str | None = Field(default=None, description="SOUL.md content")
+    shared: bool = Field(default=False, description="Whether an administrator shares this agent with one of the caller's groups; the caller cannot change it")
+
+
+class AgentShareEntry(BaseModel):
+    """One group an agent is shared with."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    provider: str = Field(..., min_length=1, max_length=32, description="OIDC provider ID from auth.oidc.providers")
+    group: str = Field(..., min_length=1, max_length=255, description="Group exactly as the provider's groups claim lists it")
+
+
+class AgentShares(BaseModel):
+    """The groups whose members may use an agent."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    shares: list[AgentShareEntry]
 
 
 class AgentsListResponse(BaseModel):
@@ -241,7 +267,7 @@ def _apply_model_behavior(config_data: dict, source: BaseModel, existing: AgentC
         config_data[field] = value.model_dump(exclude_none=True) if isinstance(value, BaseModel) else value
 
 
-def _agent_config_to_response(agent_cfg: AgentConfig, include_soul: bool = False, *, user_id: str | None = None) -> AgentResponse:
+def _agent_config_to_response(agent_cfg: AgentConfig, include_soul: bool = False, *, user_id: str | None = None, shared: bool = False) -> AgentResponse:
     """Convert AgentConfig to AgentResponse."""
     soul: str | None = None
     if include_soul:
@@ -261,6 +287,7 @@ def _agent_config_to_response(agent_cfg: AgentConfig, include_soul: bool = False
         thinking_enabled=agent_cfg.thinking_enabled,
         reasoning_effort=agent_cfg.reasoning_effort,
         soul=soul,
+        shared=shared,
     )
 
 
@@ -290,6 +317,12 @@ def _build_agent_config(body: AgentCreateRequest, normalized_name: str, *, memor
 def _configured_tool_group_names(config: AppConfig) -> list[str]:
     """Project configured group names without exposing tool definitions."""
     return list(dict.fromkeys(group.name for group in config.tool_groups))
+
+
+async def _reject_shared_agent(name: str, user_id: str) -> None:
+    """Refuse a change to an agent the caller only has through a group."""
+    if await asyncio.to_thread(shared_agent_owner, name, user_id=user_id) is not None:
+        raise HTTPException(status_code=403, detail=f"Agent '{name}' is shared with you by an administrator and can only be changed by its owner")
 
 
 async def _persist_new_agent(body: AgentCreateRequest, normalized_name: str, user_id: str, *, memory_enabled: bool = True) -> AgentResponse:
@@ -328,7 +361,8 @@ async def list_agents(request: Request) -> AgentsListResponse:
         # _agent_config_to_response are filesystem IO (file backend) or DB round
         # trips (db backend) and must stay off the event loop.
         agents = list_custom_agents(user_id=user_id)
-        return AgentsListResponse(agents=[_agent_config_to_response(a, include_soul=True, user_id=user_id) for a in agents])
+        shared = {a.name for a in get_agent_store().list_shared(user_id=user_id)}
+        return AgentsListResponse(agents=[_agent_config_to_response(a, include_soul=True, user_id=user_id, shared=a.name in shared) for a in agents])
 
     try:
         return await asyncio.to_thread(_list)
@@ -495,7 +529,8 @@ async def get_agent(name: str, request: Request) -> AgentResponse:
     def _get() -> AgentResponse:
         # Worker thread: config read + SOUL read must stay off the event loop.
         agent_cfg = load_agent_config(name, user_id=user_id)
-        return _agent_config_to_response(agent_cfg, include_soul=True, user_id=user_id)
+        shared = shared_agent_owner(name, user_id=user_id) is not None
+        return _agent_config_to_response(agent_cfg, include_soul=True, user_id=user_id, shared=shared)
 
     try:
         return await asyncio.to_thread(_get)
@@ -567,6 +602,8 @@ async def update_agent(name: str, body: AgentUpdateRequest, request: Request) ->
     _validate_agent_name(name)
     name = _normalize_agent_name(name)
     user_id = get_effective_user_id()
+
+    await _reject_shared_agent(name, user_id)
 
     try:
         agent_cfg = await asyncio.to_thread(load_agent_config, name, user_id=user_id)
@@ -685,6 +722,71 @@ async def update_agent(name: str, body: AgentUpdateRequest, request: Request) ->
         raise HTTPException(status_code=500, detail="Failed to update agent")
 
 
+_SHARES_ADMIN_REQUIRED = "Admin privileges are required to share agents."
+_SHARES_NEED_DB = "Sharing agents requires agent_storage.backend: db"
+
+
+@router.get(
+    "/agents/{name}/shares",
+    response_model=AgentShares,
+    summary="List Agent Shares",
+    description="List the groups whose members may use one of the caller's own agents. Administrators only.",
+)
+@require_permission("agents", "read")
+async def get_agent_shares(name: str, request: Request) -> AgentShares:
+    """Return the groups the caller's agent is shared with."""
+    await require_admin_user(request, detail=_SHARES_ADMIN_REQUIRED)
+    _require_agents_api_enabled()
+    _validate_agent_name(name)
+    name = _normalize_agent_name(name)
+    user_id = get_effective_user_id()
+
+    try:
+        shares = await asyncio.to_thread(lambda: get_agent_store().get_shares(name, user_id=user_id))
+    except FileNotFoundError:
+        raise HTTPException(status_code=404, detail=f"Agent '{name}' not found")
+    except AgentSharingUnsupportedError:
+        raise HTTPException(status_code=409, detail=_SHARES_NEED_DB)
+    return AgentShares(shares=[AgentShareEntry(provider=share.provider, group=share.group) for share in shares])
+
+
+@router.put(
+    "/agents/{name}/shares",
+    response_model=AgentShares,
+    summary="Share Agent With Groups",
+    description="Replace the groups whose members may use, but not change, one of the caller's own agents. Administrators only.",
+)
+@require_permission("agents", "write")
+async def set_agent_shares(name: str, body: AgentShares, request: Request, config: AppConfig = Depends(get_config)) -> AgentShares:
+    """Share the caller's agent with exactly the given groups; an empty list stops sharing."""
+    await require_admin_user(request, detail=_SHARES_ADMIN_REQUIRED)
+    _require_agents_api_enabled()
+    _validate_agent_name(name)
+    name = _normalize_agent_name(name)
+    user_id = get_effective_user_id()
+
+    for share in body.shares:
+        provider = config.auth.oidc.providers.get(share.provider)
+        if provider is None or provider.groups_claim is None:
+            raise HTTPException(status_code=422, detail=f"OIDC provider '{share.provider}' is not configured with a groups_claim")
+
+    wanted = sorted({AgentShare(share.provider, share.group) for share in body.shares})
+    try:
+        await run_drained_write(
+            "Share agent",
+            lambda: get_agent_store().set_shares(name, wanted, user_id=user_id),
+            (FileNotFoundError, AgentShareConflictError, AgentSharingUnsupportedError),
+        )
+    except FileNotFoundError:
+        raise HTTPException(status_code=404, detail=f"Agent '{name}' not found")
+    except AgentShareConflictError as e:
+        raise HTTPException(status_code=409, detail=str(e))
+    except AgentSharingUnsupportedError:
+        raise HTTPException(status_code=409, detail=_SHARES_NEED_DB)
+    logger.info("Admin %s shares agent '%s' with %d group(s)", user_id, name, len(wanted))
+    return AgentShares(shares=[AgentShareEntry(provider=share.provider, group=share.group) for share in wanted])
+
+
 class UserProfileResponse(BaseModel):
     """Response model for the user-scoped profile (USER.md)."""
 
@@ -798,6 +900,8 @@ async def delete_agent(name: str, request: Request) -> None:
     _validate_agent_name(name)
     name = _normalize_agent_name(name)
     user_id = get_effective_user_id()
+
+    await _reject_shared_agent(name, user_id)
 
     try:
         # Off the event loop: resolve store + cancel → delete → cancel-on-success

@@ -16,13 +16,13 @@ import hashlib
 from datetime import UTC
 from uuid import UUID
 
-from sqlalchemy import func, select, text
+from sqlalchemy import delete, func, select, text
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.gateway.auth.models import User
 from app.gateway.auth.repositories.base import LastActiveAdminError, LastAdminRemainsError, UserNotFoundError, UserRepository
-from deerflow.persistence.user.model import OAUTH_IDENTITY_INDEX_NAME, UserRow
+from deerflow.persistence.user.model import OAUTH_IDENTITY_INDEX_NAME, UserGroupRow, UserRow
 
 # ``email`` is ``mapped_column(unique=True, index=True)``, which SQLAlchemy
 # (and 0001_baseline) realise as a single UNIQUE INDEX -- not a named UNIQUE
@@ -446,3 +446,23 @@ class SQLiteUserRepository(UserRepository):
             result = await session.execute(stmt)
             row = result.scalar_one_or_none()
             return self._row_to_user(row) if row is not None else None
+
+    async def replace_groups(self, user_id: str, provider: str, groups: frozenset[str]) -> None:
+        wanted = {(provider, group) for group in groups}
+        for attempt in range(2):
+            async with self._sf() as session:
+                rows = (await session.execute(select(UserGroupRow).where(UserGroupRow.user_id == user_id))).scalars().all()
+                stored = {(row.provider, row.group_name) for row in rows}
+                if stored == wanted:
+                    return
+                for row_provider, group in stored - wanted:
+                    await session.execute(delete(UserGroupRow).where(UserGroupRow.user_id == user_id, UserGroupRow.provider == row_provider, UserGroupRow.group_name == group))
+                session.add_all(UserGroupRow(user_id=user_id, provider=row_provider, group_name=group) for row_provider, group in wanted - stored)
+                try:
+                    await session.commit()
+                    return
+                except IntegrityError:
+                    # A second login of the same user stored the group first.
+                    await session.rollback()
+                    if attempt:
+                        raise

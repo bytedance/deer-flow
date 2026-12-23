@@ -15,7 +15,7 @@ from __future__ import annotations
 
 from datetime import UTC, datetime
 
-from sqlalchemy import JSON, DateTime, String, Text, UniqueConstraint
+from sqlalchemy import JSON, DateTime, ForeignKey, Index, String, Text, UniqueConstraint
 from sqlalchemy.orm import Mapped, mapped_column
 
 from deerflow.persistence.base import Base
@@ -40,3 +40,18 @@ class AgentRow(Base):
         default=lambda: datetime.now(UTC),
         onupdate=lambda: datetime.now(UTC),
     )
+
+
+class AgentShareRow(Base):
+    """A group whose members may use, but not change, the agent.
+
+    ``provider`` is the OIDC provider ID that asserts the group, so two identity
+    providers with an equally named group stay separate.
+    """
+
+    __tablename__ = "agent_shares"
+    __table_args__ = (Index("ix_agent_shares_group", "provider", "group_name"),)
+
+    agent_id: Mapped[str] = mapped_column(String(64), ForeignKey("agents.id", ondelete="CASCADE"), primary_key=True)
+    provider: Mapped[str] = mapped_column(String(32), primary_key=True)
+    group_name: Mapped[str] = mapped_column(String(255), primary_key=True)

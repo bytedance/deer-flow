@@ -8,19 +8,21 @@ signature the GitHub registry keys its cache off.
 
 from __future__ import annotations
 
+import os
 import uuid
 from datetime import UTC, datetime
 from unittest import mock
 
 import pytest
-from sqlalchemy import create_engine
+from sqlalchemy import create_engine, func, select, text
 
 import deerflow.persistence.agents.model as agent_model
-from deerflow.config.agents_config import AgentConfig
-from deerflow.persistence.agents.base import AgentExistsError
-from deerflow.persistence.agents.model import AgentRow
+from deerflow.config.agents_config import AgentConfig, list_custom_agents, load_agent_config, load_agent_soul, shared_agent_owner
+from deerflow.persistence.agents.base import AgentExistsError, AgentShare, AgentShareConflictError
+from deerflow.persistence.agents.model import AgentRow, AgentShareRow
 from deerflow.persistence.agents.sql import SqlAgentStore
 from deerflow.persistence.base import Base
+from deerflow.persistence.user.model import UserGroupRow, UserRow
 
 
 @pytest.fixture()
@@ -329,3 +331,120 @@ def test_sql_store_keeps_an_existing_reserved_name_editable(store):
     assert store.get("nul", user_id="u1").description == "edited"
     assert store.get_soul("nul", user_id="u1") == "new soul"
     assert store.delete("nul", user_id="u1") == "deleted"
+
+
+# --- Agents shared with groups ----------------------------------------------
+
+_TEAM = AgentShare("keycloak", "/team")
+
+
+@pytest.fixture(params=["sqlite", "postgres"])
+def sharing(tmp_path, request, monkeypatch):
+    """A store where admin ``owner`` holds ``reviewer`` and ``member`` belongs to ``/team``."""
+    schema = None
+    if request.param == "sqlite":
+        url = f"sqlite:///{tmp_path}/sharing.db"
+    else:
+        base = os.environ.get("TEST_POSTGRES_URI")
+        if not base:
+            pytest.skip("requires TEST_POSTGRES_URI")
+        schema = "agent_shares_" + uuid.uuid4().hex
+        url = f"postgresql+psycopg://{base.split('://', 1)[1]}"
+        with create_engine(url).begin() as conn:
+            conn.execute(text(f'CREATE SCHEMA "{schema}"'))
+        url += f"?options=-csearch_path%3D{schema}"
+    engine = create_engine(url)
+    Base.metadata.create_all(engine, tables=[UserRow.__table__, UserGroupRow.__table__, AgentRow.__table__, AgentShareRow.__table__])
+    engine.dispose()
+    store = SqlAgentStore(url)
+    with store._Session.begin() as session:
+        session.add_all(UserRow(id=name, email=f"{name}@example.com", system_role=role) for name, role in (("owner", "admin"), ("owner2", "admin"), ("member", "user"), ("outsider", "user")))
+        session.flush()
+        session.add_all([UserGroupRow(user_id="member", provider="keycloak", group_name="/team"), UserGroupRow(user_id="outsider", provider="other-idp", group_name="/team")])
+    store.create("reviewer", {"description": "shared"}, "Shared soul", user_id="owner")
+    monkeypatch.setattr("deerflow.persistence.agents.get_agent_store", lambda: store)
+    yield store
+    if schema:
+        store._Session.kw["bind"].dispose()
+        with create_engine(url).begin() as conn:
+            conn.execute(text(f'DROP SCHEMA "{schema}" CASCADE'))
+
+
+def _names(user_id):
+    return [agent.name for agent in list_custom_agents(user_id=user_id)]
+
+
+def test_shared_agent_loads_for_group_members_only(sharing):
+    assert _names("member") == []
+    with pytest.raises(FileNotFoundError):
+        load_agent_config("reviewer", user_id="member")
+
+    sharing.create("a-own", {}, "", user_id="member")
+    sharing.create("z-own", {}, "", user_id="member")
+    sharing.set_shares("reviewer", [_TEAM], user_id="owner")
+
+    assert _names("member") == ["a-own", "reviewer", "z-own"]
+    assert load_agent_config("Reviewer", user_id="member").description == "shared"
+    assert load_agent_soul("reviewer", user_id="member") == "Shared soul"
+    assert shared_agent_owner("reviewer", user_id="member") == "owner"
+    # Later edits by the owner reach members without another step.
+    sharing.update("reviewer", {"description": "v2"}, "Soul v2", user_id="owner")
+    assert load_agent_config("reviewer", user_id="member").description == "v2"
+    assert load_agent_soul("reviewer", user_id="member") == "Soul v2"
+    # The same group name from another identity provider is another group.
+    assert _names("outsider") == []
+    assert load_agent_soul("reviewer", user_id="outsider") is None
+    assert shared_agent_owner("reviewer", user_id="owner") is None
+
+    sharing.set_shares("reviewer", [], user_id="owner")
+    assert _names("member") == ["a-own", "z-own"]
+
+
+def test_own_agent_hides_a_shared_one_even_without_a_soul(sharing):
+    sharing.set_shares("reviewer", [_TEAM], user_id="owner")
+    sharing.create("reviewer", {"description": "mine"}, "", user_id="member")
+
+    assert load_agent_config("reviewer", user_id="member").description == "mine"
+    assert load_agent_soul("reviewer", user_id="member") is None
+    assert shared_agent_owner("reviewer", user_id="member") is None
+    assert [agent.description for agent in list_custom_agents(user_id="member")] == ["mine"]
+
+
+@pytest.mark.parametrize("change", [{"system_role": "user"}, {"disabled": True}])
+def test_share_needs_an_enabled_admin_owner(sharing, change):
+    sharing.set_shares("reviewer", [_TEAM], user_id="owner")
+    with sharing._Session.begin() as session:
+        for column, value in change.items():
+            setattr(session.get(UserRow, "owner"), column, value)
+
+    assert _names("member") == []
+    assert shared_agent_owner("reviewer", user_id="member") is None
+
+
+def test_one_group_gets_one_agent_per_name(sharing):
+    sharing.set_shares("reviewer", [_TEAM], user_id="owner")
+    sharing.create("reviewer", {"description": "second"}, "", user_id="owner2")
+    with pytest.raises(AgentShareConflictError):
+        sharing.set_shares("reviewer", [_TEAM], user_id="owner2")
+
+    # Through two groups a user can still reach both: the older agent wins.
+    with sharing._Session.begin() as session:
+        session.add(UserGroupRow(user_id="member", provider="keycloak", group_name="/all"))
+    sharing.set_shares("reviewer", [AgentShare("keycloak", "/all")], user_id="owner2")
+    assert shared_agent_owner("reviewer", user_id="member") == "owner"
+    assert [agent.description for agent in list_custom_agents(user_id="member")] == ["shared"]
+
+
+def test_shares_are_replaced_and_end_with_the_agent(sharing):
+    other = AgentShare("keycloak", "/other")
+    sharing.set_shares("reviewer", [_TEAM, other, _TEAM], user_id="owner")
+    assert sharing.get_shares("reviewer", user_id="owner") == [other, _TEAM]
+    sharing.set_shares("reviewer", [_TEAM], user_id="owner")
+    assert sharing.get_shares("reviewer", user_id="owner") == [_TEAM]
+    for call in (lambda: sharing.get_shares("reviewer", user_id="member"), lambda: sharing.set_shares("reviewer", [], user_id="member")):
+        with pytest.raises(FileNotFoundError):
+            call()
+
+    sharing.delete("reviewer", user_id="owner")
+    with sharing._Session() as session:
+        assert session.scalar(select(func.count()).select_from(AgentShareRow)) == 0

@@ -27,8 +27,8 @@ from __future__ import annotations
 
 import abc
 import logging
-from collections.abc import Hashable
-from typing import Any, Literal
+from collections.abc import Hashable, Iterable
+from typing import Any, Literal, NamedTuple
 
 from pydantic import ValidationError
 
@@ -79,7 +79,30 @@ class AgentExistsError(Exception):
     """Raised by :meth:`AgentStore.create` when ``(user_id, name)`` already exists."""
 
 
+class AgentShareConflictError(Exception):
+    """Raised by :meth:`AgentStore.set_shares` when a group already gets another owner's agent of that name."""
+
+
+class AgentSharingUnsupportedError(Exception):
+    """Raised by the share methods of a backend that cannot share agents."""
+
+
+class AgentShare(NamedTuple):
+    """One group an agent is shared with, as asserted by one OIDC provider."""
+
+    provider: str
+    group: str
+
+
 class AgentStore(abc.ABC):
+    """Agent definitions by ``(user_id, name)``.
+
+    Every method except :meth:`shared_owner` and :meth:`list_shared` sees only
+    the agents ``user_id`` owns, so a write can never reach a shared agent
+    through a member. The loaders in ``config/agents_config.py`` add the shared
+    agents to the read path.
+    """
+
     @abc.abstractmethod
     def get(self, name: str, *, user_id: str | None = None) -> AgentConfig:
         """Return the agent's config.
@@ -148,3 +171,28 @@ class AgentStore(abc.ABC):
         backends (mtime triples for ``file``; a deterministic digest of stored
         agent contents for ``db``).
         """
+
+    def shared_owner(self, name: str, *, user_id: str | None = None) -> str | None:
+        """Return the owner of the agent ``name`` that a group share gives ``user_id``.
+
+        ``None`` when nothing is shared under that name, and when ``user_id``
+        owns an agent of that name: the own agent wins.
+        """
+        return None
+
+    def list_shared(self, *, user_id: str | None = None) -> list[AgentConfig]:
+        """Return the agents :meth:`shared_owner` resolves for ``user_id``, sorted by name."""
+        return []
+
+    def get_shares(self, name: str, *, user_id: str | None = None) -> list[AgentShare]:
+        """Return the groups the agent is shared with. Raises :class:`FileNotFoundError`."""
+        raise AgentSharingUnsupportedError
+
+    def set_shares(self, name: str, shares: Iterable[AgentShare], *, user_id: str | None = None) -> None:
+        """Replace the groups the agent is shared with.
+
+        Raises :class:`FileNotFoundError` for an unknown agent and
+        :class:`AgentShareConflictError` when one of the groups already gets an
+        agent of this name from another owner.
+        """
+        raise AgentSharingUnsupportedError

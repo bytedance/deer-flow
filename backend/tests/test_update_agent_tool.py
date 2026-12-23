@@ -573,6 +573,19 @@ def test_update_agent_refuses_on_webhook_channel(tmp_path, patched_paths):
     assert (seeded / "SOUL.md").read_text() == "seeded soul"
 
 
+def test_update_agent_refuses_a_shared_agent(tmp_path, patched_paths, stub_app_config):
+    """A member's run must neither change the shared agent nor fork a private copy."""
+    with (
+        patch("deerflow.tools.builtins.update_agent_tool.shared_agent_owner", return_value="owner"),
+        patch("deerflow.tools.builtins.update_agent_tool.get_agent_store") as get_store,
+    ):
+        result = update_agent.func(runtime=_runtime(), soul="mine")
+
+    assert result.update["messages"][0].status == "error"
+    assert "only be changed by its owner" in result.update["messages"][0].content
+    get_store.assert_not_called()
+
+
 def test_update_agent_proceeds_on_non_webhook_channel(tmp_path, patched_paths, stub_app_config):
     """Sanity: a non-webhook channel (or no channel at all) still allows updates.
 

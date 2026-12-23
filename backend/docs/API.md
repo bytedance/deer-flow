@@ -852,6 +852,34 @@ the existing Agent. Import is create-only and never restores runtime state.
 }
 ```
 
+### Sharing Custom Agents with groups
+
+`PUT /api/agents/{name}/shares` shares one of the caller's own Custom Agents with
+identity-provider groups. `GET` on the same path returns the current list.
+
+```json
+{"shares": [{"provider": "keycloak", "group": "/team"}]}
+```
+
+Both need an administrator's browser session (not a PAT), `agent_storage.backend: db`,
+and a provider with [`groups_claim`](SSO.md#groups). `PUT` replaces the whole
+list, and an empty list ends sharing.
+
+- Group members see the agent in `GET /api/agents` with `"shared": true` and can
+  read, export, chat with and schedule it. Their runs, threads and agent memory
+  are their own. An edit by the owner applies to the next run of every member.
+- Members get `403` when they update or delete it, and `update_agent` refuses in
+  chat. A member's own agent of the same name takes precedence.
+- A share counts only while its owner is an enabled administrator.
+- A group can get only one agent per name; a second owner receives `409`. If two
+  groups of one user bring different agents of the same name, the older one is
+  used.
+- An unknown provider, or one without `groups_claim`, returns `422`. An agent the
+  caller does not own returns `404`, and the file backend returns `409`.
+
+Sharing a definition grants no credentials: [MCP agent grants](MCP_SERVER.md#runtime-grants)
+still list each user as an owner.
+
 ### Custom Agent errors
 
 **Error behavior:**
