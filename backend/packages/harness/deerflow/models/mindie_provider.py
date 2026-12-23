@@ -311,6 +311,15 @@ class _EscapedNewlineStreamDecoder:
         return pending
 
 
+class _CompletedToolGeneration(ChatGenerationChunk):
+    def __add__(self, other):
+        # generate_from_stream adds even an empty list of remaining chunks. Rebuilding
+        # the message would reparse a complete but invalid call as partial JSON.
+        if isinstance(other, list) and not other:
+            return self
+        return super().__add__(other)
+
+
 class MindIEChatModel(GuardedChatOpenAI):
     """Chat model adapter for MindIE engine.
 
@@ -413,12 +422,13 @@ class MindIEChatModel(GuardedChatOpenAI):
             msg = gen.message
             content = msg.content
             standard_tool_calls = getattr(msg, "tool_calls", [])
+            invalid_tool_calls = getattr(msg, "invalid_tool_calls", [])
             # Attach the full response's terminal usage to the *last* simulated
             # chunk (OpenAI terminal-frame style) so add_usage() counts it once.
             usage_metadata = getattr(msg, "usage_metadata", None)
 
             # Yield text in chunks to allow downstream UI/Markdown parsers to render smoothly
-            if isinstance(content, str) and content:
+            if isinstance(content, str) and content and not invalid_tool_calls:
                 chunk_size = 15
                 for i in range(0, len(content), chunk_size):
                     chunk_text = content[i : i + chunk_size]
@@ -434,7 +444,18 @@ class MindIEChatModel(GuardedChatOpenAI):
 
                 if standard_tool_calls:
                     # Tool-call chunk terminates the stream: carry the usage here.
-                    yield ChatGenerationChunk(message=AIMessageChunk(content="", id=msg.id, tool_calls=standard_tool_calls, invalid_tool_calls=getattr(msg, "invalid_tool_calls", []), usage_metadata=usage_metadata))
+                    yield ChatGenerationChunk(message=AIMessageChunk(content="", id=msg.id, tool_calls=standard_tool_calls, usage_metadata=usage_metadata))
             else:
-                chunk_msg = AIMessageChunk(content=content, id=msg.id, tool_calls=standard_tool_calls, invalid_tool_calls=getattr(msg, "invalid_tool_calls", []), usage_metadata=usage_metadata)
-                yield ChatGenerationChunk(message=chunk_msg, generation_info=gen.generation_info)
+                # Keep invalid calls in a single final chunk. Merging chunks makes LangChain
+                # reparse truncated arguments as partial JSON, which can turn them into valid calls.
+                chunk_msg = AIMessageChunk(
+                    content=content,
+                    id=msg.id,
+                    tool_calls=standard_tool_calls,
+                    invalid_tool_calls=invalid_tool_calls,
+                    response_metadata=msg.response_metadata if invalid_tool_calls else {},
+                    usage_metadata=usage_metadata,
+                    chunk_position="last" if invalid_tool_calls else None,
+                )
+                chunk_type = _CompletedToolGeneration if invalid_tool_calls else ChatGenerationChunk
+                yield chunk_type(message=chunk_msg, generation_info=gen.generation_info)
