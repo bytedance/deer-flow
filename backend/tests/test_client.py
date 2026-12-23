@@ -1495,7 +1495,7 @@ class TestClientMcpSelection:
         personal.write_text(json.dumps({"mcpServers": {"mine": {"type": "sse", "url": "https://mcp.example", "personal_public_network": True}}}), encoding="utf-8", newline="\n")
 
     @pytest.mark.no_auto_user
-    @pytest.mark.parametrize("change", ["replace", "recover", "role"])
+    @pytest.mark.parametrize("change", ["replace", "recover", "role", "legacy", "empty", "mixed", "partial", "privileged-empty"])
     def test_personal_catalog_tracks_same_owner_edits(self, offline_client, discovery_session, monkeypatch, change):
         from _agent_e2e_helpers import FakeToolCallingModel
         from langchain_core.outputs import ChatGeneration, ChatResult
@@ -1523,8 +1523,13 @@ class TestClientMcpSelection:
         monkeypatch.setattr("deerflow.client.create_chat_model", lambda **kwargs: CatalogModel(responses=[]))
 
         def save(url):
-            server = {"type": "sse", "url": url, "personal_public_network": change != "role"}
-            path.write_text(json.dumps({"mcpServers": {"mine": server}}), encoding="utf-8", newline="\n")
+            server = {"type": "sse", "url": url}
+            if change != "legacy":
+                server["personal_public_network"] = change not in {"role", "privileged-empty"}
+            servers = {"mine": server}
+            if change in {"mixed", "partial"}:
+                servers["empty"] = {"type": "sse", "url": "https://empty.example", "personal_public_network": True}
+            path.write_text(json.dumps({"mcpServers": servers}), encoding="utf-8", newline="\n")
             return personal_server_name("alice", "mine", server) + "_search", url
 
         def turn(expected=None):
@@ -1536,6 +1541,15 @@ class TestClientMcpSelection:
             assert discovery_session.sse_calls == ([("search", url)] if url else [])
             return client._agent
 
+        def stable(expected, listed):
+            discovery_session.listed.clear()
+            graph = turn(expected)
+            assert sorted(discovery_session.listed) == sorted(listed)
+            discovery_session.listed.clear()
+            second = turn(expected)
+            assert discovery_session.listed == []
+            assert graph is not None and second is graph
+
         first = save("https://one.example")
         if change == "recover":
             with patch("langchain_mcp_adapters.sessions.sse_client", side_effect=OSError("offline")) as unavailable:
@@ -1543,17 +1557,47 @@ class TestClientMcpSelection:
                 unavailable.assert_called_once()
             turn(first)
             return
-        if change == "role":
+        if change == "partial":
+            from langchain_mcp_adapters import sessions
+
+            connect = sessions.sse_client
+            failures = []
+
+            def partial(url, *args, **kwargs):
+                if url == "https://empty.example":
+                    failures.append(url)
+                    raise OSError("offline")
+                return connect(url, *args, **kwargs)
+
+            with patch.object(sessions, "sse_client", partial):
+                assert turn(first) is None
+                assert failures == ["https://empty.example"]
+            discovery_session.empty_urls.add("https://empty.example")
+            stable(first, [first[1], "https://empty.example"])
+            return
+        if change in {"empty", "privileged-empty", "mixed"}:
+            discovery_session.empty_urls.add("https://empty.example" if change == "mixed" else first[1])
+        if change in {"empty", "mixed"}:
+            stable(first if change == "mixed" else None, list(discovery_session.empty_urls | {first[1]}))
+            return
+        if change in {"role", "legacy", "privileged-empty"}:
             checker = AsyncMock(return_value=True)
             monkeypatch.setattr("deerflow.mcp.personal_access._admin_checker", checker)
-            turn(first)
+            visible = None if change == "privileged-empty" else first
+            stable(visible, [first[1]])
             checker.return_value = False
-            turn()
+            checker.reset_mock()
+            stable(None, [])
+            assert checker.await_count >= 2
             checker.return_value = True
-            turn(first)
+            stable(visible, [first[1]])
+            checker.side_effect = OSError("unavailable")
+            turn()
+            checker.side_effect = None
+            turn(visible)
             return
-        graph = turn(first)
-        assert graph is not None and turn(first) is graph
+        stable(first, [first[1]])
+        graph = client._agent
         stamp = path.stat().st_mtime_ns
         second = save("https://two.example")
         os.utime(path, ns=(stamp, stamp))

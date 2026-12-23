@@ -229,7 +229,11 @@ async def test_stale_personal_task_server_name_is_a_permanent_connection_error()
     ("transport", "user_auth_enabled"),
     [("stdio", None), ("stdio", False), ("stdio", True), ("http", None), ("http", False), ("sse", None), ("sse", False)],
 )
-async def test_task_without_applicable_user_auth_preserves_interceptor_context(transport: str, user_auth_enabled: bool | None, has_ambient_user: bool) -> None:
+async def test_background_interceptors_see_only_the_saved_owner(transport: str, user_auth_enabled: bool | None, has_ambient_user: bool) -> None:
+    from langchain_core.runnables.config import var_child_runnable_config
+
+    from deerflow.runtime.user_context import bind_authenticated_user, get_authenticated_user_id, get_effective_user_id, resolve_runtime_owner
+
     config = _config() if transport == "stdio" else _remote_config(transport)
     if user_auth_enabled is not None:
         config.mcp_servers["reports"].user_auth = McpUserScopedAuthConfig(enabled=user_auth_enabled, users={"user-1": "Bearer task-owner"})
@@ -238,8 +242,9 @@ async def test_task_without_applicable_user_auth_preserves_interceptor_context(t
     observed_users = []
 
     async def inspect_context(request, handler):
-        observed_users.append(get_current_user())
-        assert get_current_user() is ambient_user
+        observed_users.append((request.name, resolve_runtime_owner(None), get_effective_user_id(), get_authenticated_user_id()))
+        assert not var_child_runnable_config.get()
+        assert get_current_user() is not ambient_user or ambient_user is None
         return await handler(request)
 
     caller._interceptors.append(inspect_context)
@@ -252,15 +257,25 @@ async def test_task_without_applicable_user_auth_preserves_interceptor_context(t
             patch("deerflow.mcp.task_tool_caller._prepare_stdio_connection", side_effect=lambda connection, **_kwargs: connection),
             patch("langchain_mcp_adapters.sessions.create_session", return_value=_SessionContext(session)),
         ):
-            result = await caller.call_tool(
-                server_name="reports",
-                tool_name="status_report",
-                arguments={"task_id": "remote-1"},
-                user_id="user-1",
-                thread_id="thread-1",
-            )
-        assert result == "result"
-        assert observed_users == [ambient_user]
+
+            async def control(name, owner):
+                result = await caller.call_tool(server_name="reports", tool_name=name, arguments={"task_id": "remote-1"}, user_id=owner, thread_id="thread-1")
+                assert result == "result"
+                assert get_current_user() is ambient_user
+                assert get_authenticated_user_id() == "poller"
+
+            with bind_authenticated_user("poller"):
+                for config_value in (None, {}, {"configurable": {"langgraph_auth_user_id": "poller"}}):
+                    token = var_child_runnable_config.set(config_value)
+                    try:
+                        for name in ("status_report", "cancel_report"):
+                            for owner in ["user-1"] if user_auth_enabled else ["user-1", None]:
+                                await asyncio.create_task(control(name, owner))
+                                assert observed_users.pop() == (name, owner, owner or "default", None)
+                                assert var_child_runnable_config.get() is config_value
+                    finally:
+                        var_child_runnable_config.reset(token)
+        assert session.call_tool.await_count == (6 if user_auth_enabled else 12)
         assert get_current_user() is ambient_user
     finally:
         await pool.close_all()
@@ -809,17 +824,20 @@ async def test_task_user_auth_passthrough_keeps_server_credential(transport: str
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("transport", ["http", "sse"])
-async def test_task_submit_preserves_the_foreground_user_context(transport: str) -> None:
+@pytest.mark.parametrize("standalone", [False, True])
+async def test_task_submit_preserves_the_foreground_user_context(transport: str, standalone: bool) -> None:
     from langchain_core.runnables import RunnableLambda
     from langgraph.config import get_config
 
     config = _remote_config(transport)
-    config.mcp_servers["reports"].user_auth = McpUserScopedAuthConfig(users={"user-1": "Bearer user-token"})
+    if not standalone:
+        config.mcp_servers["reports"].user_auth = McpUserScopedAuthConfig(users={"user-1": "Bearer user-token"})
     foreground_user = SimpleNamespace(id="user-1", system_role="member")
 
     async def initialize():
         assert get_current_user() is foreground_user
-        assert get_config()["configurable"]["thread_id"] == "thread-1"
+        if not standalone:
+            assert get_config()["configurable"]["thread_id"] == "thread-1"
 
     async def submit(_):
         return await McpTaskToolCaller(config).call_tool(
@@ -835,7 +853,7 @@ async def test_task_submit_preserves_the_foreground_user_context(transport: str)
     token = set_current_user(foreground_user)
     try:
         with patch("langchain_mcp_adapters.sessions.create_session", return_value=_SessionContext(session)):
-            result = await RunnableLambda(submit).ainvoke(None, config={"configurable": {"thread_id": "thread-1"}})
+            result = await submit(None) if standalone else await RunnableLambda(submit).ainvoke(None, config={"configurable": {"thread_id": "thread-1"}})
         assert result == "submitted"
         assert get_current_user() is foreground_user
     finally:

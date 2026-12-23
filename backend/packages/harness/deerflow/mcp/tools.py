@@ -1790,6 +1790,7 @@ async def get_mcp_tools(
     personal_user_id: str | None = None,
     stdio_user_id: str | None = None,
     session_pool: MCPSessionPool | None = None,
+    discovery_status: McpDiscoveryStatus | None = None,
 ) -> list[BaseTool]:
     """Get all tools from enabled MCP servers.
 
@@ -1805,6 +1806,7 @@ async def get_mcp_tools(
             (the cache initializer) pass the exact instance they snapshotted.
         personal_user_id: When set, that user's authorized personal MCP
             configuration is discovered instead of the deployment one.
+        discovery_status: Record the complete authorized personal catalog, if known.
         session_pool: Optional session pool pinned by the caller. Cache
             initializers pass the exact pool their initialization generation
             owns, so a superseded claim cannot install bindings into a
@@ -1820,6 +1822,10 @@ async def get_mcp_tools(
         return []
 
     extensions_config = await _resolve_discovery_config(extensions_config, personal_user_id)
+    enabled = extensions_config.get_enabled_mcp_servers()
+    if personal_user_id is not None and discovery_status is not None and not enabled:
+        # Authorization deliberately omitted every enabled connection.
+        discovery_status["personal_servers"] = ()
     prepared = _prepare_server_discovery(
         extensions_config,
         server_names=None,
@@ -1832,7 +1838,11 @@ async def get_mcp_tools(
 
     try:
         groups = await _discover_and_wrap_prepared(adapter_symbols, prepared)
-        return _flatten_server_tool_groups(extensions_config.get_enabled_mcp_servers(), groups)
+        tools = _flatten_server_tool_groups(enabled, groups)
+        # A successful tools/list can be empty. Missing groups are failures.
+        if personal_user_id is not None and discovery_status is not None and groups.keys() == enabled.keys():
+            discovery_status["personal_servers"] = tuple(enabled)
+        return tools
     except (McpTaskConfigurationError, StaleMCPBindingError):
         raise
     except Exception as e:

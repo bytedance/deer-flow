@@ -196,7 +196,13 @@ class _CachedAgent:
         try:
             # Runtime names include the owner and a digest of the literal
             # connection definition, even across equal-size, same-mtime edits.
-            return self.personal_servers == tuple(load_user_mcp_config(owner).get_enabled_mcp_servers())
+            from deerflow.mcp.personal_access import authorized_personal_config, requires_admin
+            from deerflow.tools.sync import make_sync_tool_wrapper
+
+            config = load_user_mcp_config(owner)
+            if any(requires_admin(server) for server in config.get_enabled_mcp_servers().values()):
+                config = make_sync_tool_wrapper(authorized_personal_config, "personal MCP access")(owner, config)
+            return self.personal_servers == tuple(config.get_enabled_mcp_servers())
         except Exception:
             # Let normal discovery handle an unreadable or invalid file.
             return False

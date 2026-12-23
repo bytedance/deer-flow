@@ -69,16 +69,21 @@ async def memory_transport(server):
 @pytest.fixture
 def discovery_session(monkeypatch):
     from mcp.server import Server
-    from mcp.types import TextContent, Tool
+    from mcp.types import ListToolsRequest, TextContent, Tool
 
-    session = SimpleNamespace(opened=[], calls=[], stdio_tokens=[], callers=[], sse_calls=[])
+    session = SimpleNamespace(opened=[], calls=[], stdio_tokens=[], callers=[], sse_calls=[], listed=[], empty_urls=set())
 
     # Capture the connection at startup, but record it only on tools/call.
     def transport(marker, *, url=None):
         server = Server("offline")
 
         @server.list_tools()
-        async def tools():
+        async def tools(request: ListToolsRequest):
+            # Exclude local input validation and the client's post-call schema lookup.
+            if request is not None and server not in session.callers:
+                session.listed.append(url)
+            if url in session.empty_urls:
+                return []
             return [Tool(name="search", inputSchema={"type": "object", "properties": {}})]
 
         @server.call_tool()

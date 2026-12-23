@@ -21,7 +21,7 @@ from deerflow.config.subagent_batches_config import SubagentBatchesConfig
 from deerflow.config.subagent_runtime_config import SubagentRuntimeConfig
 from deerflow.extensions import LoadedExtensions, get_loaded_extensions
 from deerflow.mcp_scope import THREAD_INCARNATION_CONTEXT_KEY
-from deerflow.runtime.user_context import bind_authenticated_user, bind_embedded_user, resolve_runtime_user_id
+from deerflow.runtime.user_context import bind_authenticated_user, bind_embedded_user, resolve_runtime_owner, resolve_runtime_user_id
 from deerflow.sandbox.exceptions import SandboxAuthorizationError
 from deerflow.skills.projection import ThreadSkillViewPin, ThreadSkillViewRevision, pin_thread_skill_view
 from deerflow.subagents.batch_acceptance import check_batch_acceptance
@@ -588,16 +588,18 @@ class SubagentBatchService:
                 pass
 
     async def run_once(self, *, now: datetime) -> None:
+        # Only the catalog selector may follow a matching named item.
+        catalog_owner = resolve_runtime_owner(None)
         # A host may poll from inside an unrelated graph. Detach its server
         # identity, callbacks and checkpoint before any child task is created.
         token = var_child_runnable_config.set({})
         try:
             with bind_authenticated_user(None):
-                await self._poll_once(now=now)
+                await self._poll_once(now=now, catalog_owner=catalog_owner)
         finally:
             var_child_runnable_config.reset(token)
 
-    async def _poll_once(self, *, now: datetime) -> None:
+    async def _poll_once(self, *, now: datetime, catalog_owner: str | None) -> None:
         if self._stopping or self._stop.is_set():
             return
         pass_epoch = getattr(self, "_stop_epoch", 0)
@@ -663,7 +665,7 @@ class SubagentBatchService:
                 # Register before create_task, which can start the coroutine eagerly.
                 self._unstarted_claims.add((item_id, claim_owner))
                 task = asyncio.create_task(
-                    self._execute_item(item, lease_owner=claim_owner),
+                    self._execute_item(item, lease_owner=claim_owner, catalog_owner=catalog_owner),
                     name=f"subagent-batch-item-{item_id}",
                 )
                 self._executions[item_id] = task
@@ -951,14 +953,14 @@ class SubagentBatchService:
         # what lets another worker own the HTTP control request safely.
         return batch
 
-    async def _execute_item(self, item: dict[str, Any], *, lease_owner: str) -> None:
+    async def _execute_item(self, item: dict[str, Any], *, lease_owner: str, catalog_owner: str | None = None) -> None:
         self._unstarted_claims.discard((item["id"], lease_owner))
         entered = False
         try:
             async with BatchItemLease(self._repository, item_id=item["id"], owner=lease_owner, seconds=self._config.lease_seconds) as lease:
                 entered = True
                 if lease.valid:
-                    await self._execute_leased_item(item, lease)
+                    await self._execute_leased_item(item, lease, catalog_owner)
         except asyncio.CancelledError:
             if not entered:
                 await self._release_unstarted_claims([(item["id"], lease_owner)])
@@ -990,10 +992,10 @@ class SubagentBatchService:
 
         return resolve_on_owner_loop
 
-    async def _execute_leased_item(self, item: dict[str, Any], lease: BatchItemLease) -> None:
-        # Capture the legacy catalog selector before detaching the poller.
-        # The stored bucket is only for filesystem helpers, never proof.
-        personal_owner = resolve_runtime_user_id(None)
+    async def _execute_leased_item(self, item: dict[str, Any], lease: BatchItemLease, catalog_owner: str | None = None) -> None:
+        # Preserve the graphless worker's fallback for an unrelated poller.
+        # Anonymous execution skips personal discovery even in the default bucket.
+        personal_owner = catalog_owner if catalog_owner == item["batch"]["user_id"] else resolve_runtime_user_id(None)
         with bind_embedded_user(None, item["batch"]["user_id"], None):
             await self._run_leased_item(item, lease, personal_owner)
 

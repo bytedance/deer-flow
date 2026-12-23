@@ -377,6 +377,8 @@ async def test_batch_rejects_inconsistent_anonymous_submission_before_writing(ca
         pytest.param(None, {}, id="None"),
         pytest.param("host", {}, id="host"),
         pytest.param(None, {"langgraph_auth_user_id": "host"}, id="server-id"),
+        pytest.param(None, {"langgraph_auth_user_id": "user-1"}, id="matching"),
+        pytest.param("host", {"langgraph_auth_user": {"identity": "user-1"}}, id="competing"),
         pytest.param("host", {"langgraph_auth_user": {"identity": "host"}}, id="server-user"),
     ],
 )
@@ -390,7 +392,11 @@ async def test_batch_keeps_legacy_personal_discovery_separate_from_stdio(owner_c
     from deerflow.tools.builtins.batch_task_tool import bind_batch_tools
 
     storage = owner or "default"
-    owner_catalog(storage, ambient or "default", other_owners=("host", "user-1", "default"), shared={"type": "stdio", "command": "fixture"})
+    selector = poll_config.get("langgraph_auth_user_id") or poll_config.get("langgraph_auth_user", {}).get("identity")
+    matching = owner is not None and owner == selector
+    personal_owner = owner if matching else ambient or "default"
+    use_personal = owner == personal_owner
+    owner_catalog(storage, personal_owner, other_owners=("host", "user-1", "default"), shared={"type": "stdio", "command": "fixture"})
     app = AppConfig.model_validate(
         {
             "models": [{"name": "model-a", "model": "offline", "use": "langchain_openai:ChatOpenAI"}],
@@ -415,6 +421,11 @@ async def test_batch_keeps_legacy_personal_discovery_separate_from_stdio(owner_c
     def model(**kwargs):
         name = "mapped_search" if owner else "shared_search"
         responses = build_single_tool_call_model(tool_name=name, tool_args={}).responses
+        if use_personal:
+            from deerflow.mcp.user_config import load_user_mcp_config
+
+            (personal,) = load_user_mcp_config(owner).mcp_servers
+            responses[0].tool_calls.append({"name": f"{personal}_search", "args": {}, "id": "personal", "type": "tool_call"})
         responses[0].tool_calls.append({"name": tool.name, "args": {}, "id": "scope", "type": "tool_call"})
         return ChildModel(responses=responses)
 
@@ -426,7 +437,7 @@ async def test_batch_keeps_legacy_personal_discovery_separate_from_stdio(owner_c
         await worker.run_once(now=datetime.now(UTC))
         await asyncio.wait_for(asyncio.gather(*list(worker._executions.values())), timeout=30)
         if poll_config:
-            assert resolve_runtime_owner(None) == "host"
+            assert resolve_runtime_owner(None) == selector
 
     set_app_config(app)
     token = set_current_user(SimpleNamespace(id=ambient) if ambient else None)
@@ -458,7 +469,9 @@ async def test_batch_keeps_legacy_personal_discovery_separate_from_stdio(owner_c
             assert discovery_session.calls == [("search", None)]
         else:
             assert any("mapped_search" in names and any(name.startswith("personal_") for name in names) for names in catalogs)
-            assert discovery_session.calls == [("search", f"fixture-{owner}")]
+            assert ("search", f"fixture-{owner}") in discovery_session.calls
+            assert len(discovery_session.calls) == 1 + int(use_personal)
+            assert discovery_session.sse_calls == ([("search", "https://mcp.example")] if use_personal else [])
     finally:
         await worker.stop()
         await service.stop()
@@ -2441,7 +2454,7 @@ async def test_start_stop_after_commit_requeues_unstarted_sqlite_claims_preservi
         runtime_config=SubagentRuntimeConfig(max_running=1),
     )
 
-    async def fake_execute(item, *, lease_owner):
+    async def fake_execute(item, *, lease_owner, catalog_owner):
         spawned.append(item["id"])
 
     monkeypatch.setattr(service, "_execute_item", fake_execute)
@@ -2527,7 +2540,7 @@ async def test_stop_drains_direct_run_once_claim_and_fences_stale_pass_across_re
         runtime_config=SubagentRuntimeConfig(max_running=1),
     )
 
-    async def fake_execute(item, *, lease_owner):
+    async def fake_execute(item, *, lease_owner, catalog_owner):
         spawned.append(item["id"])
 
     monkeypatch.setattr(service, "_execute_item", fake_execute)

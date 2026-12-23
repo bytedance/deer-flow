@@ -128,7 +128,10 @@ thread history and storage when serving unrelated callers.
 Durable `batch_task` workers also keep anonymous execution separate from
 the storage bucket. Anonymous items can use shared tools, skip personal
 and user-mapped stdio discovery, and retain an anonymous caller for file
-checks. Named batches keep the worker's existing personal catalog policy.
+checks. A named batch can use the polling graph's personal catalog when
+the graph identity matches the execution owner. Otherwise the worker
+uses its usual graphless catalog selection. The graph's callbacks and
+authentication proof never accompany the selector.
 A retry cannot switch between anonymous and named `default`. Automatic
 follow-up and workers that require account verification need a named owner.
 Older batches retain their recorded owner. Drain pending work and upgrade
@@ -159,8 +162,10 @@ an anonymous turn shares the same storage bucket.
 Before reusing a graph, the embedded client compares the caller's enabled
 personal connections with those used for discovery. Editing, enabling or
 removing a connection takes effect on the next turn. The client retries
-incomplete personal discovery and rebuilds catalogs that depend on a live
-administrator check, even if the file has not changed.
+incomplete personal discovery on the next turn. A successful empty tool
+list and a connection omitted by policy both allow reuse. For privileged
+connections the client checks current access before reuse and rebuilds
+when the authorized catalog changes. Tool calls still check access.
 
 For standalone graphs, pass the caller in the run context. The legacy
 `configurable.user_id` field alone selects storage during graph assembly

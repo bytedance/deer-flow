@@ -12,8 +12,6 @@ from datetime import timedelta
 from functools import partial
 from typing import Any, Literal
 
-from langchain_core.runnables.config import var_child_runnable_config
-
 from deerflow.config.extensions_config import ExtensionsConfig
 from deerflow.config.paths import get_paths
 from deerflow.constants import MCP_TMP_SUBDIR
@@ -31,12 +29,12 @@ from deerflow.mcp.session_pool import (
     get_session_pool,
     normalized_connection_fingerprint,
 )
-from deerflow.mcp.tasks.ordinary import McpTaskConnectionUnavailableError, TaskOwner, task_control_context
+from deerflow.mcp.tasks.ordinary import McpTaskConnectionUnavailableError, task_control_context
 from deerflow.mcp.tasks.runtime import get_mcp_task_oauth_token_manager
 from deerflow.mcp.user_config import PersonalMcpConfigSnapshot, load_user_mcp_config_if_changed
 from deerflow.mcp.user_scoped_auth import build_user_scoped_auth_interceptor, get_http_user_auth
 from deerflow.mcp_scope import mcp_session_scope_key
-from deerflow.runtime.user_context import DEFAULT_USER_ID, bind_embedded_user, bind_execution_proof, get_authenticated_user_id, reset_current_user, set_current_user
+from deerflow.runtime.user_context import DEFAULT_USER_ID, bind_embedded_user, bind_execution_proof, get_authenticated_user_id
 
 logger = logging.getLogger(__name__)
 # Cached callers retain personal credentials and OAuth state in memory.
@@ -123,11 +121,10 @@ class McpTaskToolCaller:
         run after that run ended. ``connection_scope`` is captured in the task
         binding, so an equal deployment server name cannot change its owner.
         """
-        # Direct callers may bypass the driver. Detach any polling graph
-        # before custom interceptors can fall back to get_runtime(). Preserve
-        # standalone interceptor context for unprotected named calls.
+        # A host task can inherit a request user independently of a graph.
+        # Direct status and cancel calls have the same scope as the driver.
         scope: AbstractContextManager = nullcontext()
-        if not request_scoped_headers and var_child_runnable_config.get():
+        if not request_scoped_headers:
             scope = task_control_context(user_id)
         elif user_id is None:
             scope = bind_embedded_user(None, None, None)
@@ -266,7 +263,6 @@ class McpTaskToolCaller:
                 server_name=server_name,
                 tool_name=tool_name,
                 arguments=arguments,
-                background_user_id=None,
                 timeout_seconds=server_config.tool_call_timeout,
                 session_init_timeout_seconds=None,
                 persistent_session=True,
@@ -293,7 +289,6 @@ class McpTaskToolCaller:
             server_name=server_name,
             tool_name=tool_name,
             arguments=arguments,
-            background_user_id=user_id if is_background_call and (server_config.agent_auth or user_auth is not None) else None,
             timeout_seconds=server_config.tool_call_timeout,
             session_init_timeout_seconds=server_config.session_init_timeout,
             persistent_session=False,
@@ -312,7 +307,6 @@ class McpTaskToolCaller:
         server_name: str,
         tool_name: str,
         arguments: dict[str, Any],
-        background_user_id: str | None,
         timeout_seconds: float | None,
         session_init_timeout_seconds: float | None,
         persistent_session: bool,
@@ -402,18 +396,11 @@ class McpTaskToolCaller:
 
             handler = wrapped
 
-        # Custom interceptors also see the persisted owner for protected
-        # background calls. Keep the live submit context untouched.
-        user_context_token = set_current_user(TaskOwner(id=background_user_id)) if background_user_id is not None else None
-        try:
-            return await handler(
-                MCPToolCallRequest(
-                    name=tool_name,
-                    args=arguments,
-                    server_name=server_name,
-                    runtime=submit_runtime,
-                )
+        return await handler(
+            MCPToolCallRequest(
+                name=tool_name,
+                args=arguments,
+                server_name=server_name,
+                runtime=submit_runtime,
             )
-        finally:
-            if user_context_token is not None:
-                reset_current_user(user_context_token)
+        )
