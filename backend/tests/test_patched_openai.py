@@ -460,3 +460,227 @@ def test_duplicate_call_ids_within_and_across_turns_and_dropped_calls():
     responses_model = _make_model(use_responses_api=True)
     resp_payload = responses_model._get_request_payload([HumanMessage(content="Hi"), turn2, ToolMessage(content="root", tool_call_id="call_0")])
     assert "input" in resp_payload
+
+
+def test_streaming_split_function_name_with_signature_on_second_fragment():
+    """Streamed name fragments assemble to match LangChain's tool_call_chunks when the signature arrives later."""
+    model = _make_model()
+    chunks = [
+        {
+            "id": "chatcmpl-split-name",
+            "object": "chat.completion.chunk",
+            "created": 1,
+            "model": "gemini-2.5-pro",
+            "choices": [
+                {
+                    "index": 0,
+                    "delta": {
+                        "role": "assistant",
+                        "tool_calls": [
+                            {
+                                "index": 0,
+                                "id": "call_a",
+                                "type": "function",
+                                "function": {"name": "get_", "arguments": '{"city":'},
+                            }
+                        ],
+                    },
+                    "finish_reason": None,
+                }
+            ],
+        },
+        {
+            "id": "chatcmpl-split-name",
+            "object": "chat.completion.chunk",
+            "created": 1,
+            "model": "gemini-2.5-pro",
+            "choices": [
+                {
+                    "index": 0,
+                    "delta": {
+                        "tool_calls": [
+                            {
+                                "index": 0,
+                                "function": {"name": "weather", "arguments": '"Tokyo"}'},
+                                "extra_content": {"google": {"thought_signature": "SIG_SPLIT_NAME=="}},
+                            }
+                        ]
+                    },
+                    "finish_reason": "tool_calls",
+                }
+            ],
+        },
+    ]
+
+    merged: AIMessageChunk | None = None
+    for raw in chunks:
+        gen = model._convert_chunk_to_generation_chunk(raw, AIMessageChunk, None)
+        assert gen is not None
+        merged = gen.message if merged is None else merged + gen.message
+
+    assert merged is not None
+    assert merged.tool_calls[0]["name"] == "get_weather"
+    persisted = _roundtrip_checkpoint(AIMessage(content=merged.content, tool_calls=merged.tool_calls, additional_kwargs=merged.additional_kwargs))
+    payload = model._get_request_payload(
+        [
+            HumanMessage(content="Weather in Tokyo?"),
+            persisted,
+            ToolMessage(content="Sunny", tool_call_id="call_a"),
+        ]
+    )
+    replayed_tc = payload["messages"][1]["tool_calls"][0]
+    assert replayed_tc["function"]["name"] == "get_weather"
+    assert replayed_tc["extra_content"] == {"google": {"thought_signature": "SIG_SPLIT_NAME=="}}
+
+
+def test_retaining_second_duplicate_id_and_name_call_preserves_its_own_signature():
+    """Filtering two identical-(id, name) calls down to the second call keeps the second signature across checkpoints."""
+    model = _make_model()
+    msg = (
+        model._create_chat_result(
+            {
+                "choices": [
+                    {
+                        "index": 0,
+                        "message": {
+                            "role": "assistant",
+                            "content": None,
+                            "tool_calls": [
+                                {
+                                    "id": "a",
+                                    "type": "function",
+                                    "function": {"name": "search", "arguments": '{"q": 12}'},
+                                    "extra_content": {"google": {"thought_signature": "abc"}},
+                                },
+                                {
+                                    "id": "a",
+                                    "type": "function",
+                                    "function": {"name": "search", "arguments": '{"q": 34}'},
+                                    "extra_content": {"google": {"thought_signature": "def"}},
+                                },
+                            ],
+                        },
+                    }
+                ]
+            }
+        )
+        .generations[0]
+        .message
+    )
+
+    # Round-trip before and after clone_ai_message_with_tool_calls (as well as copied dict filtering)
+    checkpointed_before = _roundtrip_checkpoint(msg)
+    for filtered in (
+        _roundtrip_checkpoint(clone_ai_message_with_tool_calls(msg, [msg.tool_calls[1]])),
+        _roundtrip_checkpoint(clone_ai_message_with_tool_calls(checkpointed_before, [checkpointed_before.tool_calls[1]])),
+        _roundtrip_checkpoint(clone_ai_message_with_tool_calls(checkpointed_before, [dict(checkpointed_before.tool_calls[1])])),
+    ):
+        payload = model._get_request_payload(
+            [
+                HumanMessage(content="Search"),
+                filtered,
+                ToolMessage(content="result-34", tool_call_id="a"),
+            ]
+        )
+        replayed_tcs = payload["messages"][1]["tool_calls"]
+        assert len(replayed_tcs) == 1
+        assert replayed_tcs[0]["id"] == "a"
+        assert replayed_tcs[0]["function"]["name"] == "search"
+        assert "34" in replayed_tcs[0]["function"]["arguments"]
+        assert replayed_tcs[0]["extra_content"] == {"google": {"thought_signature": "def"}}
+
+    # Also covers identical (id, name, args) when retaining msg.tool_calls[1] by occurrence
+    same_args_msg = (
+        model._create_chat_result(
+            {
+                "choices": [
+                    {
+                        "index": 0,
+                        "message": {
+                            "role": "assistant",
+                            "content": None,
+                            "tool_calls": [
+                                {
+                                    "id": "a",
+                                    "type": "function",
+                                    "function": {"name": "search", "arguments": '{"q": 12}'},
+                                    "thought_signature": "abc",
+                                },
+                                {
+                                    "id": "a",
+                                    "type": "function",
+                                    "function": {"name": "search", "arguments": '{"q": 12}'},
+                                    "thought_signature": "def",
+                                },
+                            ],
+                        },
+                    }
+                ]
+            }
+        )
+        .generations[0]
+        .message
+    )
+    kept_second_same_args = _roundtrip_checkpoint(clone_ai_message_with_tool_calls(same_args_msg, [same_args_msg.tool_calls[1]]))
+    same_args_payload = model._get_request_payload(
+        [
+            HumanMessage(content="Search"),
+            kept_second_same_args,
+            ToolMessage(content="result", tool_call_id="a"),
+        ]
+    )
+    assert same_args_payload["messages"][1]["tool_calls"][0]["thought_signature"] == "def"
+
+    # Also covers streamed duplicate-(id, name) calls filtered to the second call
+    stream_chunks = [
+        {
+            "choices": [
+                {
+                    "index": 0,
+                    "delta": {
+                        "role": "assistant",
+                        "tool_calls": [
+                            {"index": 0, "id": "a", "type": "function", "function": {"name": "sea", "arguments": '{"q":'}},
+                            {"index": 1, "id": "a", "type": "function", "function": {"name": "sea", "arguments": '{"q":'}},
+                        ],
+                    },
+                }
+            ]
+        },
+        {
+            "choices": [
+                {
+                    "index": 0,
+                    "delta": {
+                        "tool_calls": [
+                            {"index": 0, "function": {"name": "rch", "arguments": "12}"}, "thought_signature": "abc"},
+                            {"index": 1, "function": {"name": "rch", "arguments": "34}"}, "thought_signature": "def"},
+                        ]
+                    },
+                    "finish_reason": "tool_calls",
+                }
+            ]
+        },
+    ]
+    merged_stream: AIMessageChunk | None = None
+    for raw_chunk in stream_chunks:
+        gen_chunk = model._convert_chunk_to_generation_chunk(raw_chunk, AIMessageChunk, None)
+        assert gen_chunk is not None
+        merged_stream = gen_chunk.message if merged_stream is None else merged_stream + gen_chunk.message
+    assert merged_stream is not None
+    stream_ai = AIMessage(
+        content=merged_stream.content,
+        tool_calls=merged_stream.tool_calls,
+        additional_kwargs=merged_stream.additional_kwargs,
+    )
+    kept_stream_second = _roundtrip_checkpoint(clone_ai_message_with_tool_calls(stream_ai, [stream_ai.tool_calls[1]]))
+    stream_payload = model._get_request_payload(
+        [
+            HumanMessage(content="Search"),
+            kept_stream_second,
+            ToolMessage(content="result-34", tool_call_id="a"),
+        ]
+    )
+    assert stream_payload["messages"][1]["tool_calls"][0]["function"]["name"] == "search"
+    assert "34" in stream_payload["messages"][1]["tool_calls"][0]["function"]["arguments"]
+    assert stream_payload["messages"][1]["tool_calls"][0]["thought_signature"] == "def"
