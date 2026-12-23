@@ -68,26 +68,49 @@ provider-reported usage estimates, not a measurement of money saved by DeerFlow.
 
 ## Model request admission
 
-For request-per-minute limits, opt into pacing on each relevant `models[]`
-entry. For example, add this alongside its `name`, `use`, and `model` fields:
+To pace requests per minute (RPM) and optionally limit estimated tokens per
+minute (TPM), add this block alongside `name`, `use`, and `model` on each
+relevant `models[]` entry.
 
 ```yaml
 request_admission:
   requests_per_minute: 60
+  tokens_per_minute: 100000
+  output_reserve_tokens: 0
   group: shared-provider-account
   max_wait_seconds: 300
   max_queue_size: 256
 ```
 
-Like every other field, these accept `$VAR` environment references; an integer
-field such as `requests_per_minute: $RPM` validates when the variable holds a
-decimal integer.
+`requests_per_minute` is required. Omit `tokens_per_minute` for RPM alone.
+Both limits take positive integers. All fields accept `$VAR` environment
+references, including decimal integer strings such as `tokens_per_minute: $TPM`.
 
 Calls wait in a bounded FIFO before dispatch. At 60 RPM, admissions are spaced
 at least one second apart, even after idle periods. The first call can proceed
 immediately. Async waiting is cancellable; a cancelled or expired waiter spends
 no admission. Queue overflow and wait expiry fail locally before dispatch.
 The deadline covers admission waiting only, not the provider's response time.
+
+With TPM enabled, each attempt reserves its estimated input plus
+`output_reserve_tokens` (a non-negative integer, default 0), with a minimum
+charge of one token. The head of the queue must fit both budgets. Each
+reservation expires 60 seconds after admission, even for failed attempts.
+For example, at 1,000 TPM, the second of two 604-token calls must wait until
+60 seconds after the first admission. A single estimate over the limit raises
+a local `AdmissionError` before queueing. Cache hits spend nothing.
+Middleware retries use the new attempt's messages and tools. There is no
+adjustment for actual usage.
+
+The factory uses LangChain's offline `count_tokens_approximately` on chat
+messages (including system prompts), `tools` and legacy `functions` schemas.
+The factory snapshots message content and schemas before estimating each
+attempt. Queued requests and lazy streams send the same snapshot.
+The estimate uses roughly four characters per token and a fixed cost for
+images, with a text-length fallback for unsupported schemas. Provider
+formatting, media, language and generated output can change actual usage.
+Leave headroom and set the output reserve to match the calls you expect.
+The reserve does not cap generation.
 
 An explicit `group` shares the budget across model profiles using the same
 provider quota. Omit it for a separate budget per configured model name.
@@ -114,15 +137,17 @@ warning when reducing a larger value. Agent middleware retries still work,
 including HTTP 529 overloads and Anthropic `overloaded_error`, `api_error` and
 `rate_limit_error` events sent after an HTTP 200 stream started, and each new attempt is paced. Calls outside that
 middleware no longer get SDK or Claude/Codex wrapper retries.
-Custom providers that bypass BaseChatModel admission hooks or perform hidden
-retries need their own integration. A caller-supplied `rate_limiter` cannot be
-combined with `request_admission`.
 
-This is **process-local RPM pacing**, not TPM accounting or a distributed quota
-service. Divide the provider allowance among Gateway workers/replicas and allow
-headroom for other applications. Provider token limits, external consumption,
-billing failures and permanent errors can still fail a task. Existing
-`llm_call.max_concurrent_calls` remains independent: when enabled, its slot is
+TPM covers standard sync and async `BaseChatModel` invocation, generation
+(per prompt), streaming and LangChain's beta v3 event streams. Custom providers
+that bypass these hooks, add payloads after estimation or perform hidden
+retries need their own integration. A caller-supplied `rate_limiter` cannot
+be combined with `request_admission`.
+
+Budgets are **process-local**. Divide the provider allowance among Gateway
+workers/replicas and allow headroom for other applications. Provider token
+limits, external consumption, billing failures and permanent errors can still
+fail a task. When `llm_call.max_concurrent_calls` is enabled, its slot is
 held while the underlying model waits for admission, so use shared groups and
 concurrency settings deliberately. Waiting contributes to model-call latency
 and remains subject to the enclosing run's timeout. This option is off by
