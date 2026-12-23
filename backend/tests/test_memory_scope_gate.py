@@ -2,6 +2,8 @@ import copy
 import logging
 from unittest.mock import MagicMock
 
+import pytest
+
 from deerflow.agents.memory.backends.deermem.deermem.config import DeerMemConfig
 from deerflow.agents.memory.backends.deermem.deermem.core.storage import MemoryStorage
 from deerflow.agents.memory.backends.deermem.deermem.core.updater import MemoryUpdater, _extract_text, _normalize_memory_update_data
@@ -270,6 +272,97 @@ def test_paired_removal_is_skipped_when_replacement_is_trimmed() -> None:
     result = updater._apply_updates(current, update)
 
     assert [fact["content"] for fact in result["facts"]] == ["User prefers Vim"]
+
+
+@pytest.mark.parametrize("policy", ["confidence", "hybrid-v1"])
+def test_correction_at_capacity_keeps_an_unrelated_fact(policy: str) -> None:
+    updater = _updater(fact_confidence_threshold=0.7, max_facts=2, fact_eviction_policy=policy)
+    unrelated = {**_stored_fact("fact_zone", "User works in the UTC+9 time zone"), "category": "context", "confidence": 0.8}
+    current = _memory([_stored_fact("fact_editor", "User prefers Vim"), unrelated])
+    update = {
+        "user": {},
+        "history": {},
+        "newFacts": [_fact("User now prefers VS Code")],
+        "factsToRemove": [
+            {
+                "id": "fact_editor",
+                "scope": "user",
+                "reason": "User changed their durable editor preference",
+                "replacementFactIndex": 0,
+            }
+        ],
+    }
+    metrics: dict[str, object] = {}
+    capacity_decisions: list[object] = []
+
+    result = updater._apply_updates(current, update, metrics=metrics, capacity_decisions=capacity_decisions)
+
+    # The correction frees its target's seat, so nothing has to be evicted.
+    assert {fact["content"] for fact in result["facts"]} == {"User works in the UTC+9 time zone", "User now prefers VS Code"}
+    assert capacity_decisions == []
+    assert metrics["mutations_accepted"] == 2
+
+
+def test_correction_at_capacity_does_not_readmit_a_trimmed_replacement() -> None:
+    updater = _updater(fact_confidence_threshold=0.7, max_facts=3)
+    current = _memory([_stored_fact("fact_editor", "User prefers Vim"), _stored_fact("fact_shell", "User uses bash")])
+    update = {
+        "user": {},
+        "history": {},
+        "newFacts": [_fact("User writes Rust", confidence=0.95), _fact("User now prefers VS Code", confidence=0.75)],
+        "factsToRemove": [
+            {"id": "fact_shell", "scope": "user", "reason": "User no longer uses bash"},
+            {
+                "id": "fact_editor",
+                "scope": "user",
+                "reason": "User changed their durable editor preference",
+                "replacementFactIndex": 1,
+            },
+        ],
+    }
+
+    result = updater._apply_updates(current, update)
+
+    # The trim evicts the replacement, so the editor correction is rejected.
+    # The seat the bash removal frees must not store VS Code beside Vim.
+    assert {fact["content"] for fact in result["facts"]} == {"User prefers Vim", "User writes Rust"}
+
+
+def test_correction_at_capacity_keeps_the_first_trim_when_a_refit_drops_a_kept_fact(monkeypatch: pytest.MonkeyPatch) -> None:
+    updater = _updater(fact_confidence_threshold=0.7, max_facts=2)
+    unrelated = {**_stored_fact("fact_zone", "User works in the UTC+9 time zone"), "confidence": 0.8}
+    current = _memory([_stored_fact("fact_editor", "User prefers Vim"), unrelated])
+    update = {
+        "user": {},
+        "history": {},
+        "newFacts": [_fact("User now prefers VS Code")],
+        "factsToRemove": [
+            {
+                "id": "fact_editor",
+                "scope": "user",
+                "reason": "User changed their durable editor preference",
+                "replacementFactIndex": 0,
+            }
+        ],
+    }
+    select = updater._select_for_capacity
+    calls: list[int] = []
+
+    def select_with_shifted_usage(facts, *, agent_name, user_id):
+        # Usage is read again for the second selection; a concurrent recall
+        # can change the ranking between the two reads.
+        calls.append(len(facts))
+        kept, decision, shadow = select(facts, agent_name=agent_name, user_id=user_id)
+        if len(calls) == 2:
+            kept = [fact for fact in facts if fact["content"] != "User now prefers VS Code"]
+        return kept, decision, shadow
+
+    monkeypatch.setattr(updater, "_select_for_capacity", select_with_shifted_usage)
+
+    result = updater._apply_updates(current, update)
+
+    assert calls == [3, 2]
+    assert [fact["content"] for fact in result["facts"]] == ["User now prefers VS Code"]
 
 
 def test_missing_classification_rejects_one_fact_without_aborting_other_updates() -> None:

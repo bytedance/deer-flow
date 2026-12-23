@@ -2482,13 +2482,12 @@ class MemoryUpdater:
         # Enforce one capacity policy across automatic, manual, and import
         # writes. Usage comes from a separate sidecar, so scoring never rewrites
         # canonical fact timestamps merely because a query recalled them.
+        untrimmed_facts = current_memory["facts"]
         current_memory["facts"], capacity_decision, shadow_decision = self._select_for_capacity(
-            current_memory["facts"],
+            untrimmed_facts,
             agent_name=agent_name,
             user_id=user_id,
         )
-        if capacity_decision is not None and capacity_decisions is not None:
-            capacity_decisions.append((capacity_decision, shadow_decision))
 
         # Remove contradicted facts only after replacements have passed both
         # gates and survived deduplication/trimming. Task-local contradictions
@@ -2527,6 +2526,29 @@ class MemoryUpdater:
             if landed_removals:
                 current_memory["facts"] = [fact for fact in current_memory.get("facts", []) if fact.get("id") not in landed_removals]
                 mutations_accepted += len(landed_removals)
+            if capacity_decision is not None:
+                # The trim above ran before the removals freed their seats, so
+                # it could evict an unrelated fact that fits once a correction
+                # replaces its target. Which removals land is already decided
+                # by that trim; apply the capacity policy again without them.
+                # A proposed replacement the first trim evicted stays out: its
+                # correction was rejected for that reason, so readmitting it
+                # would store it beside the fact it contradicts. Use the result
+                # only when it keeps every fact the first trim kept, so each
+                # replacement that justified a removal still exists.
+                kept_ids = {id(fact) for fact in current_memory["facts"]}
+                replacement_keys = {replacement_fact_keys[index] for index in replacement_indices if index in replacement_fact_keys}
+                refit_facts, refit_decision, refit_shadow = self._select_for_capacity(
+                    [fact for fact in untrimmed_facts if fact.get("id") not in fact_ids_to_remove and (id(fact) in kept_ids or _fact_content_key(fact.get("content")) not in replacement_keys)],
+                    agent_name=agent_name,
+                    user_id=user_id,
+                )
+                if kept_ids <= {id(fact) for fact in refit_facts}:
+                    current_memory["facts"] = refit_facts
+                    capacity_decision, shadow_decision = refit_decision, refit_shadow
+
+        if capacity_decision is not None and capacity_decisions is not None:
+            capacity_decisions.append((capacity_decision, shadow_decision))
 
         # ── Memory consolidation ──
         # Runs after the max_facts trim so source facts that were just evicted
