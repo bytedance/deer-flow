@@ -1,9 +1,6 @@
 """Execute the remote snapshot protocol against real POSIX files, offline."""
 
 import os
-import subprocess
-import sys
-from types import SimpleNamespace
 
 import pytest
 from deerflow_extension_api import AgentRunError
@@ -11,20 +8,6 @@ from deerflow_extension_api import AgentRunError
 from app.gateway.extension_artifacts import MAX_BYTES
 
 pytestmark = pytest.mark.skipif(os.name != "posix", reason="Descriptor-confined snapshots require POSIX")
-
-
-@pytest.fixture
-def remote(tmp_path):
-    root = tmp_path / "remote"
-    root.mkdir()
-
-    def command(script, **kwargs):
-        # The transport is replaced, not the script executed in the sandbox.
-        result = subprocess.run(script.replace("python3 ", sys.executable + " ", 1), shell=True, capture_output=True, text=True, timeout=10)
-        assert result.returncode == 0, result.stderr
-        return result.stdout
-
-    return SimpleNamespace(artifact_root=str(root), execute_command=command)
 
 
 @pytest.mark.parametrize("replacement", ["edit", "symlink", "directory", "hardlink"])
@@ -109,3 +92,13 @@ def test_remote_capture_rejects_replacement_between_chunks(remote, tmp_path):
     remote.execute_command = command
     with pytest.raises(AgentRunError):
         read_snapshot(remote, "report.txt")
+
+
+def test_shared_outputs_keep_larger_bytes_and_nested_paths(remote):
+    from deerflow.sandbox.artifact_snapshot import publish_snapshot, read_snapshot
+
+    content = b"x" * (MAX_BYTES + 1)
+    publish_snapshot(remote, "charts/report.bin", content, area="outputs", max_bytes=3 * 1024 * 1024)
+    assert read_snapshot(remote, "charts/report.bin", max_bytes=3 * 1024 * 1024) == content
+    with pytest.raises(AgentRunError):
+        read_snapshot(remote, "charts/report.bin")

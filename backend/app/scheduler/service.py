@@ -29,9 +29,11 @@ from deerflow.persistence.user.model import UserPreferenceRow
 from deerflow.runtime import ConflictError, RunRecord
 from deerflow.runtime.run_origin import origin_kind_of
 from deerflow.scheduler.host_notes import RUN_ERROR_DELETED_WHILE_QUEUED, RUN_ERROR_INTERRUPTED, RUN_ERROR_LEASE_LOST, RUN_ERROR_PAUSED_WHILE_QUEUED, RUN_ERROR_QUEUE_TIMEOUT, RUN_ERROR_RESTARTED
-from deerflow.scheduler.schedules import pauses_unschedulable, should_advance_schedule_cursor, stored_next_run_at
+from deerflow.scheduler.runtime import ScheduledLaunchClaim
+from deerflow.scheduler.schedules import pauses_unschedulable, should_advance_schedule_cursor, stored_next_run_at, validate_timezone
 from deerflow.scheduler.stop_rule import launch_prompt
 from deerflow.trace_context import ensure_trace_context
+from deerflow.utils.file_io import await_drained
 from deerflow.utils.thread_id import validate_thread_id
 
 logger = logging.getLogger(__name__)
@@ -251,6 +253,10 @@ class ScheduledTaskService:
         self._lease_owner = f"{socket.gethostname()}:{uuid.uuid4().hex}"
         self._task: asyncio.Task | None = None
         self._stop = asyncio.Event()
+        self._shutdown_generation = 0
+        self._start_lock = asyncio.Lock()
+        self._cancelled_tasks: set[asyncio.Task] = set()
+        self._poller_drain_timeout_seconds = 5.0
         self._skip_next_lease_reconciliation = False
         self._install_finalization_observers()
 
@@ -468,29 +474,93 @@ class ScheduledTaskService:
                 # failure (e.g. the candidate query) must not skip admission or
                 # queue draining for this poll.
                 logger.exception("Failed to reconcile terminal scheduled runs")
-        await self._expire_waiting_runs(now=now)
+            # A startup repair that failed once keeps its exact identity for a
+            # targeted retry. No later single-instance poll revisits an orphaned
+            # ``running`` occurrence, or a ``running`` once parent, otherwise.
+            try:
+                retried = await self._task_run_repo.retry_pending_startup_recovery(
+                    error=_RESTART_RECOVERY_ERROR,
+                    now=now,
+                )
+                if retried:
+                    logger.warning("Reconciled %d scheduled occurrence(s) on startup recovery retry", retried)
+            except Exception:
+                logger.exception("Failed to retry startup scheduled occurrence recovery")
+            try:
+                retried = await self._task_repo.retry_pending_startup_once_tasks(
+                    error=_RESTART_RECOVERY_ERROR,
+                    now=now,
+                )
+                if retried:
+                    logger.warning("Reconciled %d stuck once task(s) on startup recovery retry", retried)
+            except Exception:
+                logger.exception("Failed to retry startup once task reconciliation")
+        try:
+            await self._expire_waiting_runs(now=now)
+        except Exception:
+            # A failed timeout sweep must not skip queue draining or this
+            # poll's due-task admission. Individual rows are also isolated by
+            # expire_queued_runs; this guard covers the candidate query/session.
+            logger.exception("Failed to expire queued scheduled runs")
+        if self._stop.is_set():
+            return
         await self._drain_queue(now=now)
+        if self._stop.is_set():
+            return
         # Admission and execution capacity are separate. Due occurrences are
         # persisted even when all execution slots are busy; claim_queued_run()
         # applies the global launch budget under the database lock.
-        claimed = await self._task_repo.claim_due_tasks(
-            now=now,
-            lease_owner=self._lease_owner,
-            lease_seconds=self._lease_seconds,
-            limit=self._max_concurrent_runs,
+        claim_task = asyncio.ensure_future(
+            self._task_repo.claim_due_tasks(
+                now=now,
+                lease_owner=self._lease_owner,
+                lease_seconds=self._lease_seconds,
+                limit=self._max_concurrent_runs,
+            )
         )
-        for task in claimed:
-            try:
-                await self.dispatch_task(task, now=now, trigger="scheduled")
-            except Exception:
-                # A per-record failure inside one task's dispatch must not abort
-                # the rest of this poll's claimed batch: every claimed task
-                # already holds a lease, and the next tick would skip them the
-                # same way. Claim-level store failures stay loud above the loop.
-                logger.exception(
-                    "Scheduled task %s: dispatch failed; continuing with the claimed batch",
-                    task.get("id"),
-                )
+        try:
+            claimed = await asyncio.shield(claim_task)
+        except asyncio.CancelledError:
+            # Drain an in-flight claim so a transaction that already committed
+            # is not abandoned mid-flight and its leases are released immediately.
+            while not claim_task.done():
+                try:
+                    await asyncio.wait({claim_task})
+                except asyncio.CancelledError:
+                    continue
+            if not claim_task.cancelled() and claim_task.exception() is None:
+                committed = claim_task.result()
+                if committed:
+                    await await_drained(self._release_unstarted_leases(committed))
+            raise
+        if not claimed:
+            return
+        remaining_index = 0
+        try:
+            for idx, task in enumerate(claimed):
+                if self._stop.is_set():
+                    break
+                remaining_index = idx + 1
+                try:
+                    await self.dispatch_task(task, now=now, trigger="scheduled")
+                except asyncio.CancelledError:
+                    # dispatch_task may have been cancelled before queuing its
+                    # occurrence and releasing the parent lease; include this
+                    # task in owner-checked cleanup (no-op if already released).
+                    remaining_index = idx
+                    raise
+                except Exception:
+                    # A per-record failure inside one task's dispatch must not abort
+                    # the rest of this poll's claimed batch: every claimed task
+                    # already holds a lease, and the next tick would skip them the
+                    # same way. Claim-level store failures stay loud above the loop.
+                    logger.exception(
+                        "Scheduled task %s: dispatch failed; continuing with the claimed batch",
+                        task.get("id"),
+                    )
+        finally:
+            if remaining_index < len(claimed):
+                await await_drained(self._release_unstarted_leases(claimed[remaining_index:]))
 
     @staticmethod
     def _is_overlap_conflict(exc: Exception) -> bool:
@@ -698,12 +768,23 @@ class ScheduledTaskService:
             status=status,
         )
 
+    async def _release_unstarted_leases(self, tasks: list[dict[str, Any]]) -> None:
+        for task in tasks:
+            try:
+                await self._release_admission_lease(task, trigger="scheduled")
+            except Exception:
+                logger.exception(
+                    "Scheduled task %s: failed to release unstarted dispatch lease during shutdown",
+                    task.get("id"),
+                )
+
     async def _attempt_queued_run(
         self,
         task: dict[str, Any],
         queued: dict[str, Any],
         *,
         now: datetime,
+        created_after: datetime | None = None,
     ) -> dict[str, Any]:
         """Turn one queued occurrence into a live run under its own trace scope.
 
@@ -712,9 +793,17 @@ class ScheduledTaskService:
         sharing one id across a whole poll cycle. A manual trigger arrives
         inside a Gateway request and keeps that request's trace instead, so
         the launched run stays correlated with the call that asked for it.
+
+        ``created_after`` applies the queue-age cutoff when retrying a row
+        from the waiting queue. A freshly admitted row has not waited.
         """
         with ensure_trace_context():
-            return await self._launch_queued_occurrence(task, queued, now=now)
+            return await self._launch_queued_occurrence(
+                task,
+                queued,
+                now=now,
+                created_after=created_after,
+            )
 
     async def _launch_queued_occurrence(
         self,
@@ -722,6 +811,7 @@ class ScheduledTaskService:
         queued: dict[str, Any],
         *,
         now: datetime,
+        created_after: datetime | None = None,
     ) -> dict[str, Any]:
         task_run_id = queued["id"]
         execution_thread_id = queued["thread_id"]
@@ -733,9 +823,16 @@ class ScheduledTaskService:
             lease_seconds=self._lease_seconds,
             global_max_concurrent_runs=self._max_concurrent_runs,
             per_user_max_concurrent_runs=self._max_concurrent_runs_per_user,
+            created_after=created_after,
         )
         if claimed is None:
             return self._queued_result(task_run_id, execution_thread_id)
+
+        # Every claim increments attempt_count. Late bookkeeping from this
+        # attempt must carry that generation: after lease expiry the same
+        # process can reclaim the occurrence, so the lease owner alone cannot
+        # distinguish the two attempts.
+        claim_attempt = int(claimed["attempt_count"]) if claimed.get("attempt_count") is not None else None
 
         # Track whether _launch_run has produced a live run. A bookkeeping
         # failure after launch must retain the non-terminal slot so a later
@@ -765,11 +862,13 @@ class ScheduledTaskService:
             result = await self._launch_run(
                 thread_id=execution_thread_id,
                 assistant_id=task.get("assistant_id"),
+                subagent_enabled=task.get("subagent_enabled", False),
                 prompt=prompt,
                 owner_user_id=task.get("user_id"),
                 metadata=metadata,
                 origin=origin,
                 title=title,
+                **({"scheduled_launch_claim": ScheduledLaunchClaim(task_run_id, self._lease_owner, claim_attempt)} if claim_attempt is not None else {}),
             )
             launch_succeeded = True
             launched_run_id = result["run_id"]
@@ -810,11 +909,24 @@ class ScheduledTaskService:
             }
         except Exception as exc:
             if not launch_succeeded and self._is_overlap_conflict(exc):
-                await self._task_run_repo.requeue_claimed_run(
+                requeue_kwargs = {
+                    "lease_owner": self._lease_owner,
+                    "error": str(exc),
+                }
+                # Omit the generation keyword entirely for legacy/custom repos:
+                # passing None would break implementations that predate the
+                # optional fence and do not accept the argument.
+                if claim_attempt is not None:
+                    requeue_kwargs["expected_attempt_count"] = claim_attempt
+                requeued = await self._task_run_repo.requeue_claimed_run(
                     task_run_id,
-                    lease_owner=self._lease_owner,
-                    error=str(exc),
+                    **requeue_kwargs,
                 )
+                if not requeued:
+                    logger.warning(
+                        "Scheduled task-run %s lost its launch claim before requeue bookkeeping; leaving recovery-owned state unchanged",
+                        task_run_id,
+                    )
                 return self._queued_result(task_run_id, execution_thread_id, error=str(exc))
 
             if launch_succeeded:
@@ -884,12 +996,17 @@ class ScheduledTaskService:
 
             # _launch_run itself failed (or a step before it did): no live run
             # was created, so it is safe to release the active slot.
+            fail_kwargs = {
+                "task_id": task["id"],
+                "lease_owner": self._lease_owner,
+                "error": str(exc),
+                "now": now,
+            }
+            if claim_attempt is not None:
+                fail_kwargs["expected_attempt_count"] = claim_attempt
             finalized = await self._task_run_repo.fail_launching_run(
                 task_run_id,
-                task_id=task["id"],
-                lease_owner=self._lease_owner,
-                error=str(exc),
-                now=now,
+                **fail_kwargs,
             )
             if not finalized:
                 logger.warning(
@@ -942,7 +1059,8 @@ class ScheduledTaskService:
         if task.get("context_mode") == "fresh_thread_per_run":
             title = origin["task_title"][:80]
             if not _zone_is_placeholder(task):
-                title = f"{title} · {scheduled_for.astimezone(ZoneInfo(task['timezone'])):%m-%d %H:%M}"
+                zone = ZoneInfo(validate_timezone(task["timezone"]))
+                title = f"{title} · {scheduled_for.astimezone(zone):%m-%d %H:%M}"
             elif run_number is not None:
                 # No zone the reader would recognise: name the run, not a UTC time.
                 title = f"{title} · #{run_number}"
@@ -1026,31 +1144,54 @@ class ScheduledTaskService:
         queued_rows = await self._task_run_repo.list_queued_runs(
             limit=max(16, self._max_concurrent_runs * 4),
             per_user_max_concurrent_runs=self._max_concurrent_runs_per_user,
+            created_after=now - timedelta(seconds=self._queue_timeout_seconds),
         )
         for queued in queued_rows:
-            await self._task_repo.release_queued_admission_lease(queued["task_id"])
-            task = await self._task_repo.get_internal(queued["task_id"])
-            if task is None:
-                await self._task_run_repo.update_status(
-                    queued["id"],
-                    status="interrupted",
-                    error=RUN_ERROR_DELETED_WHILE_QUEUED,
-                    finished_at=now,
+            if self._stop.is_set():
+                return
+            try:
+                await self._drain_queued_run(queued, now=now)
+            except Exception:
+                # A storage failure on one occurrence must not leave every
+                # later queued row and this poll's due tasks undispatched. The
+                # failed row keeps its queue/lease state for the next recovery
+                # pass, and queue_timeout still bounds how long it can wait.
+                logger.exception(
+                    "Failed to drain scheduled occurrence %s; continuing with the remaining queue",
+                    queued.get("id"),
                 )
-                continue
-            # Pausing suppresses automatic occurrences, but a manual trigger is
-            # an explicit request and has always been allowed to run without
-            # resuming the schedule. A later pause still cancels an already
-            # queued manual row atomically in pause_with_queue_cancellation().
-            if task.get("status") == "paused" and queued["trigger"] != "manual":
-                await self._task_run_repo.update_status(
-                    queued["id"],
-                    status="interrupted",
-                    error=RUN_ERROR_PAUSED_WHILE_QUEUED,
-                    finished_at=now,
-                )
-                continue
-            await self._attempt_queued_run(task, queued, now=now)
+
+    async def _drain_queued_run(self, queued: dict[str, Any], *, now: datetime) -> None:
+        await self._task_repo.release_queued_admission_lease(queued["task_id"])
+        task = await self._task_repo.get_internal(queued["task_id"])
+        if task is None:
+            await self._task_run_repo.update_status(
+                queued["id"],
+                status="interrupted",
+                error=RUN_ERROR_DELETED_WHILE_QUEUED,
+                finished_at=now,
+            )
+            return
+        # Pausing suppresses automatic occurrences, but a manual trigger is
+        # an explicit request and has always been allowed to run without
+        # resuming the schedule. A later pause still cancels an already
+        # queued manual row atomically in pause_with_queue_cancellation().
+        if task.get("status") == "paused" and queued["trigger"] != "manual":
+            await self._task_run_repo.update_status(
+                queued["id"],
+                status="interrupted",
+                error=RUN_ERROR_PAUSED_WHILE_QUEUED,
+                finished_at=now,
+            )
+            return
+        # The timeout sweep may have failed for this row. Enforce the same
+        # cutoff in the atomic claim so cleanup retries cannot start it.
+        await self._attempt_queued_run(
+            task,
+            queued,
+            now=now,
+            created_after=now - timedelta(seconds=self._queue_timeout_seconds),
+        )
 
     async def _expire_waiting_runs(self, *, now: datetime) -> None:
         await self._task_run_repo.expire_queued_runs(
@@ -1289,37 +1430,71 @@ class ScheduledTaskService:
                 )
 
     async def start(self) -> None:
-        if self._task is not None:
+        if self._task is not None and not self._task.done() and not self._stop.is_set():
             return
-        restart_error = _RESTART_RECOVERY_ERROR
-        if self._multi_instance:
-            await self._reconcile_active_state(now=datetime.now(UTC))
-            self._skip_next_lease_reconciliation = True
-        else:
-            # This destructive sweep is safe only while Gateway lifespan awaits
-            # start(): no request or poll admission can create a run owned by
-            # this process yet. Complete occurrence -> parent recovery before
-            # returning; moving either pass into run_once() can interrupt live
-            # work or race manual admission.
-            try:
-                stale = await self._task_run_repo.mark_stale_active_runs(error=restart_error)
-                if stale:
-                    logger.warning("Marked %d stale scheduled task run(s) as interrupted after restart", stale)
-            except Exception:
-                logger.exception("Failed to sweep stale scheduled task runs at startup")
-                raise
-            try:
-                # The run rows above are only half the story: a launched `once`
-                # task is parked in "running" until the (now dead) completion hook
-                # would have finalized it.
-                stuck = await self._task_repo.cancel_stuck_once_tasks(error=restart_error)
-                if stuck:
-                    logger.warning("Reconciled %d stuck once task(s) after restart", stuck)
-            except Exception:
-                logger.exception("Failed to reconcile stuck once tasks at startup")
-                raise
-        self._stop.clear()
-        self._task = asyncio.create_task(self._run_loop())
+        generation = self._shutdown_generation
+        async with self._start_lock:
+            if generation != self._shutdown_generation:
+                return
+            if self._task is not None:
+                if self._task.done():
+                    self._task = None
+                elif self._stop.is_set():
+                    # Bound the wait for a previous poller still unwinding after a
+                    # timed-out stop() so a wedged poller cannot hang lifespan
+                    # startup indefinitely while still upholding the no-two-pollers
+                    # invariant.
+                    prev_task = self._task
+                    done, _ = await asyncio.wait({prev_task}, timeout=self._poller_drain_timeout_seconds)
+                    if prev_task not in done:
+                        logger.error(
+                            "Cannot start ScheduledTaskService: previous poller did not finish stopping within %.2fs",
+                            self._poller_drain_timeout_seconds,
+                        )
+                        raise RuntimeError("cannot start ScheduledTaskService while previous poller is still stopping")
+                    if self._task is prev_task and prev_task.done():
+                        self._task = None
+                    if generation != self._shutdown_generation:
+                        return
+                else:
+                    return
+            restart_error = _RESTART_RECOVERY_ERROR
+            if self._multi_instance:
+                await self._reconcile_active_state(now=datetime.now(UTC))
+                if generation != self._shutdown_generation:
+                    return
+                self._skip_next_lease_reconciliation = True
+            else:
+                # This destructive sweep is safe only while Gateway lifespan awaits
+                # start(): no request or poll admission can create a run owned by
+                # this process yet. Complete occurrence -> parent recovery before
+                # returning; moving either pass into run_once() can interrupt live
+                # work or race manual admission.
+                try:
+                    stale = await self._task_run_repo.mark_stale_active_runs(error=restart_error)
+                    if stale:
+                        logger.warning("Marked %d stale scheduled task run(s) as interrupted after restart", stale)
+                except Exception:
+                    logger.exception("Failed to sweep stale scheduled task runs at startup")
+                    raise
+                if generation != self._shutdown_generation:
+                    return
+                try:
+                    # The run rows above are only half the story: a launched `once`
+                    # task is parked in "running" until the (now dead) completion hook
+                    # would have finalized it.
+                    stuck = await self._task_repo.cancel_stuck_once_tasks(error=restart_error)
+                    if stuck:
+                        logger.warning("Reconciled %d stuck once task(s) after restart", stuck)
+                except Exception:
+                    logger.exception("Failed to reconcile stuck once tasks at startup")
+                    raise
+                if generation != self._shutdown_generation:
+                    return
+            self._stop.clear()
+            task = asyncio.create_task(self._run_loop())
+            self._task = task
+            task.add_done_callback(self._on_poller_done)
 
     async def _reconcile_active_state(self, *, now: datetime) -> None:
         error = _LEASE_RECOVERY_ERROR
@@ -1345,11 +1520,31 @@ class ScheduledTaskService:
             logger.exception("Failed to reconcile once tasks with leases")
 
     async def stop(self) -> None:
-        if self._task is None:
-            return
+        self._shutdown_generation += 1
         self._stop.set()
-        await self._task
-        self._task = None
+        task = self._task
+        if task is None:
+            return
+        try:
+            if not task.done():
+                await asyncio.wait({task})
+        except asyncio.CancelledError:
+            if not task.done() and task not in self._cancelled_tasks:
+                self._cancelled_tasks.add(task)
+                task.cancel()
+            raise
+        finally:
+            if self._task is task and task.done():
+                self._task = None
+
+    def _on_poller_done(self, task: asyncio.Task) -> None:
+        self._cancelled_tasks.discard(task)
+        if self._task is task:
+            self._task = None
+        if not task.cancelled():
+            exc = task.exception()
+            if exc is not None:
+                logger.error("Scheduled task poller exited unexpectedly", exc_info=exc)
 
     async def _run_loop(self) -> None:
         while not self._stop.is_set():

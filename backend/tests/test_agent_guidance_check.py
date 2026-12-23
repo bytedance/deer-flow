@@ -35,6 +35,8 @@ EXPECTED_GUIDANCE_PATHS = {
     "backend/packages/harness/deerflow/community/boxlite/AGENTS.md",
     "backend/packages/harness/deerflow/community/browser_automation/AGENTS.md",
     "backend/packages/harness/deerflow/community/opensandbox/AGENTS.md",
+    "backend/packages/harness/deerflow/community/boxd_sandbox/AGENTS.md",
+    "backend/packages/harness/deerflow/community/vefaas_sandbox/AGENTS.md",
     "backend/packages/harness/deerflow/config/AGENTS.md",
     "backend/packages/harness/deerflow/extensions/AGENTS.md",
     "backend/packages/harness/deerflow/runtime/AGENTS.md",
@@ -62,13 +64,6 @@ EXPECTED_GUIDANCE_PATHS = {
     "frontend/src/core/models/AGENTS.md",
     "frontend/tests/e2e/AGENTS.md",
     "scripts/AGENTS.md",
-    "examples/deerflow-extension-agent-teams/AGENTS.md",
-    "examples/deerflow-extension-workflows/AGENTS.md",
-    "examples/deerflow-extension-weknora/AGENTS.md",
-    "examples/deerflow-extension-knowledge-management/AGENTS.md",
-    "examples/deerflow-extension-knowledge-platform/AGENTS.md",
-    "examples/deerflow-extension-knowledge-center/AGENTS.md",
-    "examples/deerflow-extension-lightrag/AGENTS.md",
 }
 
 

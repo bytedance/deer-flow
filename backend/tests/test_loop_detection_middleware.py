@@ -1,6 +1,8 @@
 """Tests for LoopDetectionMiddleware."""
 
+import asyncio
 import copy
+import json
 from collections import OrderedDict
 from pathlib import Path
 from types import SimpleNamespace
@@ -11,6 +13,7 @@ import pytest
 from langchain.agents import create_agent
 from langchain_core.language_models.fake_chat_models import FakeMessagesListChatModel
 from langchain_core.messages import AIMessage, HumanMessage, SystemMessage, ToolMessage
+from langchain_core.outputs import ChatGeneration, ChatResult
 from langchain_core.runnables import Runnable
 from langchain_core.tools import tool as as_tool
 from pydantic import PrivateAttr
@@ -63,7 +66,7 @@ def _capture_handler():
 
     def handler(req):
         captured.append(req)
-        return MagicMock()
+        return AIMessage(content="answer")
 
     return captured, handler
 
@@ -260,6 +263,30 @@ class TestReadFileRangeKey:
             assert mw._apply(_make_state(tool_calls=call), runtime) is None
         hard_stop = mw._apply(_make_state(tool_calls=call), runtime)
 
+        assert hard_stop is not None
+        assert hard_stop["messages"][0].tool_calls == []
+        assert mw.consume_stop_reason("test-run") == "loop_capped"
+
+    def test_six_column_pages_on_one_line_are_distinct(self) -> None:
+        mw = LoopDetectionMiddleware(warn_threshold=3, hard_limit=5)
+        runtime = _make_runtime()
+
+        for column in (1, 50_000, 100_000, 150_000, 200_000, 250_000):
+            call = self._read_call(start_line=12, end_line=12, start_column=column)
+            assert mw._apply(_make_state(tool_calls=[call]), runtime) is None
+        assert mw.consume_stop_reason("test-run") is None
+
+    @pytest.mark.parametrize("column", [1, 50_000])
+    def test_repeating_a_column_page_still_hard_stops(self, column: int) -> None:
+        mw = LoopDetectionMiddleware(warn_threshold=3, hard_limit=5)
+        runtime = _make_runtime()
+        first = self._read_call(start_line=12, end_line=12, **({} if column == 1 else {"start_column": column}))
+        explicit = self._read_call(start_line=12, end_line=12, start_column=column)
+        assert mw._apply(_make_state(tool_calls=[first]), runtime) is None
+        for _ in range(3):
+            assert mw._apply(_make_state(tool_calls=[explicit]), runtime) is None
+
+        hard_stop = mw._apply(_make_state(tool_calls=[explicit]), runtime)
         assert hard_stop is not None
         assert hard_stop["messages"][0].tool_calls == []
         assert mw.consume_stop_reason("test-run") == "loop_capped"
@@ -717,20 +744,6 @@ class TestLoopDetection:
 
         assert mw.consume_stop_reason("test-run") is None
 
-    def test_tool_frequency_hard_stop_stamps_loop_capped(self):
-        """The per-tool frequency hard-stop also stamps ``loop_capped`` — it is
-        the same hard-stop path, just a different detector catching the same
-        tool *type* called many times with varying arguments."""
-        mw = LoopDetectionMiddleware(tool_freq_warn=2, tool_freq_hard_limit=3)
-        runtime = _make_runtime()
-        # Same tool type, varying args -> frequency detector, not hash detector.
-        for i in range(3):
-            result = mw._apply(_make_state(tool_calls=[_bash_call(f"cmd_{i}")]), runtime)
-            if i < 2:
-                assert result is None, f"unexpected hard stop at call {i}"
-
-        assert mw.consume_stop_reason("test-run") == "loop_capped"
-
     def test_hard_stop_stamps_loop_capped_with_explicit_none_run_id(self):
         """Regression: a subagent whose ``run_id`` is genuinely ``None`` must
         still round-trip its ``loop_capped`` stop reason.
@@ -871,7 +884,7 @@ class TestLoopDetection:
             mw._apply(_make_state(tool_calls=call), runtime)
 
         assert len(mw._history[_scope_key()]) <= 4
-        assert set(mw._warned[_scope_key()]).issubset(set(mw._history[_scope_key()]))
+        assert set(mw._warned[_scope_key()]).issubset({entry.key for entry in mw._history[_scope_key()]})
         assert len(mw._warned[_scope_key()]) <= 4
 
     def test_pending_warning_keys_are_capped(self):
@@ -1003,24 +1016,6 @@ class TestRunScopedTracking:
         assert len(mw._warned[_scope_key("shared-thread", "run-1")]) == 1
         assert len(mw._warned[_scope_key("shared-thread", "run-2")]) == 1
 
-    def test_tool_frequency_warning_suppression_is_run_scoped(self):
-        mw = LoopDetectionMiddleware(
-            warn_threshold=100,
-            hard_limit=200,
-            tool_freq_warn=2,
-            tool_freq_hard_limit=100,
-        )
-
-        for run_id in ("run-1", "run-2"):
-            runtime = _make_runtime("shared-thread", run_id)
-            for suffix in ("first", "second"):
-                assert mw._apply(_make_state(tool_calls=[_bash_call(f"{run_id}-{suffix}")]), runtime) is None
-            assert mw._pending_warnings.get(_pending_key("shared-thread", run_id))
-            mw.after_agent({"messages": []}, runtime)
-
-        assert mw._tool_freq_warned[_scope_key("shared-thread", "run-1")] == {"bash"}
-        assert mw._tool_freq_warned[_scope_key("shared-thread", "run-2")] == {"bash"}
-
     def test_reset_thread_clears_every_run_scope_and_preserves_other_threads(self):
         mw = LoopDetectionMiddleware(
             warn_threshold=2,
@@ -1046,7 +1041,7 @@ class TestRunScopedTracking:
             mw._warned,
             mw._tool_name_history,
             mw._tool_name_counter,
-            mw._tool_freq_warned,
+            mw._tool_freq_reported,
             mw._pending_warnings,
             mw._pending_warning_touch_order,
         ):
@@ -1226,75 +1221,6 @@ class TestLoopDetectionRunEvents:
             "threshold": 3,
         }
 
-    def test_tool_frequency_warning_records_once(self):
-        journal = MagicMock()
-        runtime = self._runtime_with_journal(journal)
-        mw = LoopDetectionMiddleware(
-            warn_threshold=100,
-            hard_limit=200,
-            tool_freq_warn=2,
-            tool_freq_hard_limit=10,
-        )
-
-        # Vary the arguments so the identical-call detector cannot fire.
-        for index in range(3):
-            result = mw._apply(
-                _make_state(tool_calls=[_bash_call(f"command-{index}")]),
-                runtime,
-            )
-            assert result is None
-
-        journal.record_middleware.assert_called_once()
-        recorded = journal.record_middleware.call_args
-
-        assert recorded.kwargs["action"] == "warn"
-        assert recorded.kwargs["changes"] == {
-            "is_subagent": False,
-            "agent_id": None,
-            "detection_layer": "tool_frequency",
-            "tool_names": ["bash"],
-            "count": 2,
-            "threshold": 2,
-        }
-
-    def test_tool_frequency_hard_stop_records_event(self):
-        journal = MagicMock()
-        runtime = self._runtime_with_journal(journal)
-        mw = LoopDetectionMiddleware(
-            warn_threshold=100,
-            hard_limit=200,
-            tool_freq_warn=2,
-            tool_freq_hard_limit=3,
-        )
-
-        for index in range(2):
-            assert (
-                mw._apply(
-                    _make_state(tool_calls=[_bash_call(f"command-{index}")]),
-                    runtime,
-                )
-                is None
-            )
-
-        result = mw._apply(
-            _make_state(tool_calls=[_bash_call("command-2")]),
-            runtime,
-        )
-
-        assert result is not None
-        assert journal.record_middleware.call_count == 2
-
-        recorded = journal.record_middleware.call_args_list[-1]
-        assert recorded.kwargs["action"] == "hard_stop"
-        assert recorded.kwargs["changes"] == {
-            "is_subagent": False,
-            "agent_id": None,
-            "detection_layer": "tool_frequency",
-            "tool_names": ["bash"],
-            "count": 3,
-            "threshold": 3,
-        }
-
     def test_journal_failure_warns_without_breaking_detection(self, caplog):
         journal = MagicMock()
         journal.record_middleware.side_effect = RuntimeError("db down")
@@ -1424,8 +1350,10 @@ class TestLoopDetectionAgentGraphIntegration:
             _scope_key("cached-thread", "run-2"),
         }
 
-    def test_loop_warning_survives_a_retried_model_call_in_real_agent_graph(self):
-        """LLMErrorHandlingMiddleware retries a failed call by running the inner wraps again; the retry must still carry the warning."""
+    @pytest.mark.parametrize("invoke_async", [False, True], ids=["sync", "async"])
+    @pytest.mark.parametrize("failure", ["provider-error", "empty-response"])
+    def test_loop_warning_survives_a_retried_model_call_in_real_agent_graph(self, failure, invoke_async):
+        """LLMErrorHandlingMiddleware retries a failed call or an empty stop response by running the inner wraps again; the retry must still carry the warning."""
         from deerflow.agents.middlewares.llm_error_handling_middleware import LLMErrorHandlingMiddleware
         from deerflow.config.app_config import AppConfig, LlmCallConfig
         from deerflow.config.sandbox_config import SandboxConfig
@@ -1443,6 +1371,8 @@ class TestLoopDetectionAgentGraphIntegration:
                 if not self._failed and any(isinstance(message, HumanMessage) and message.name == "loop_warning" for message in messages):
                     self._failed = True
                     self._seen_messages.append(list(messages))
+                    if failure == "empty-response":
+                        return ChatResult(generations=[ChatGeneration(message=AIMessage(content="", response_metadata={"finish_reason": "stop"}))])
                     raise ProviderUnavailable()
                 return super()._generate(messages, stop=stop, run_manager=run_manager, **kwargs)
 
@@ -1470,11 +1400,9 @@ class TestLoopDetectionAgentGraphIntegration:
             middleware=[LLMErrorHandlingMiddleware(app_config=app_config), LoopDetectionMiddleware(warn_threshold=3, hard_limit=10)],
         )
 
-        result = graph.invoke(
-            {"messages": [("user", "inspect the directory")]},
-            context={"thread_id": "retry-thread", "run_id": "retry-run"},
-            config={"recursion_limit": 20},
-        )
+        invoke_args = ({"messages": [("user", "inspect the directory")]},)
+        invoke_kwargs = {"context": {"thread_id": "retry-thread", "run_id": "retry-run"}, "config": {"recursion_limit": 20}}
+        result = asyncio.run(graph.ainvoke(*invoke_args, **invoke_kwargs)) if invoke_async else graph.invoke(*invoke_args, **invoke_kwargs)
 
         # Three tool-calling requests, then the failed attempt and its retry.
         assert len(model.seen_messages) == 5
@@ -1743,319 +1671,110 @@ class TestHardStopWithListContent:
 
 
 class TestToolFrequencyDetection:
-    """Tests for per-tool-type frequency detection (Layer 2).
-
-    This catches the case where an agent calls the same tool type many times
-    with *different* arguments (e.g. read_file on 40 different files), which
-    bypasses hash-based detection.
-    """
+    """Tool-name frequency is an observability metric, never a loop decision."""
 
     def _read_call(self, path):
         return {"name": "read_file", "id": f"call_read_{path}", "args": {"path": path}}
 
-    def test_below_freq_warn_returns_none(self):
-        mw = LoopDetectionMiddleware(tool_freq_warn=5, tool_freq_hard_limit=10)
+    def test_thresholds_are_observed_without_warning_or_stop(self, caplog):
+        mw = LoopDetectionMiddleware(tool_freq_warn=3, tool_freq_hard_limit=5)
         runtime = _make_runtime()
 
-        for i in range(4):
-            result = mw._apply(_make_state(tool_calls=[self._read_call(f"/file_{i}.py")]), runtime)
-            assert result is None
+        with caplog.at_level("INFO"):
+            for i in range(6):
+                result = mw._apply(
+                    _make_state(tool_calls=[self._read_call(f"/file_{i}.py")]),
+                    runtime,
+                )
+                assert result is None
 
-    def test_freq_warn_at_threshold(self):
-        mw = LoopDetectionMiddleware(tool_freq_warn=5, tool_freq_hard_limit=10)
+        assert not mw._pending_warnings
+        assert not mw._stop_reason
+        assert mw._tool_name_counter[_scope_key()]["read_file"] == 6
+        records = [record for record in caplog.records if record.message == "Tool frequency metric reached"]
+        assert [(record.metric, record.threshold, record.action) for record in records] == [
+            ("warn", 3, "observe_only"),
+            ("hard_limit", 5, "observe_only"),
+        ]
+
+    def test_window_decay_rearms_each_metric(self, caplog):
+        mw = LoopDetectionMiddleware(
+            tool_freq_warn=2,
+            tool_freq_hard_limit=3,
+            window_size=4,
+        )
         runtime = _make_runtime()
 
-        for i in range(4):
-            mw._apply(_make_state(tool_calls=[self._read_call(f"/file_{i}.py")]), runtime)
+        with caplog.at_level("INFO"):
+            sequence = [
+                ("read_file", 0),
+                ("read_file", 1),
+                ("read_file", 2),
+                ("bash", 0),
+                ("bash", 1),
+                ("bash", 2),
+                ("bash", 3),
+                ("read_file", 3),
+                ("read_file", 4),
+                ("read_file", 5),
+            ]
+            for name, value in sequence:
+                call = self._read_call(f"/{value}.py") if name == "read_file" else _bash_call(str(value))
+                assert mw._apply(_make_state(tool_calls=[call]), runtime) is None
 
-        # 5th call queues a per-tool-type frequency warning; state untouched.
-        result = mw._apply(_make_state(tool_calls=[self._read_call("/file_4.py")]), runtime)
-        assert result is None
-        queued = mw._pending_warnings.get(_pending_key(), [])
-        assert queued
-        assert "read_file" in queued[0]
-        assert "LOOP DETECTED" in queued[0]
+        records = [record for record in caplog.records if record.message == "Tool frequency metric reached"]
+        assert [(record.tool_name, record.metric) for record in records] == [
+            ("read_file", "warn"),
+            ("read_file", "hard_limit"),
+            ("bash", "warn"),
+            ("bash", "hard_limit"),
+            ("read_file", "warn"),
+            ("read_file", "hard_limit"),
+        ]
 
-    def test_freq_warn_only_queued_once(self):
-        mw = LoopDetectionMiddleware(tool_freq_warn=3, tool_freq_hard_limit=10)
-        runtime = _make_runtime()
+    def test_different_tools_and_runs_are_isolated(self):
+        mw = LoopDetectionMiddleware(tool_freq_warn=3, tool_freq_hard_limit=5)
+        runtime_a = _make_runtime("thread-A", "run-A")
+        runtime_b = _make_runtime("thread-B", "run-B")
 
         for i in range(2):
-            mw._apply(_make_state(tool_calls=[self._read_call(f"/file_{i}.py")]), runtime)
+            assert mw._apply(_make_state(tool_calls=[self._read_call(f"/a_{i}.py")]), runtime_a) is None
+            assert mw._apply(_make_state(tool_calls=[_bash_call(f"b_{i}")]), runtime_b) is None
 
-        # 3rd queues a frequency warning.
-        mw._apply(_make_state(tool_calls=[self._read_call("/file_2.py")]), runtime)
-        assert len(mw._pending_warnings[_pending_key()]) == 1
+        assert mw._tool_name_counter[_scope_key("thread-A", "run-A")]["read_file"] == 2
+        assert mw._tool_name_counter[_scope_key("thread-B", "run-B")]["bash"] == 2
+        assert _scope_key("thread-B", "run-B") not in mw._tool_name_counter or "read_file" not in mw._tool_name_counter[_scope_key("thread-B", "run-B")]
 
-        # 4th: same tool name, no additional enqueue.
-        result = mw._apply(_make_state(tool_calls=[self._read_call("/file_3.py")]), runtime)
-        assert result is None
-        assert len(mw._pending_warnings[_pending_key()]) == 1
-
-    def test_freq_hard_stop_at_limit(self):
-        mw = LoopDetectionMiddleware(tool_freq_warn=3, tool_freq_hard_limit=6)
-        runtime = _make_runtime()
-
-        for i in range(5):
-            mw._apply(_make_state(tool_calls=[self._read_call(f"/file_{i}.py")]), runtime)
-
-        # 6th call triggers hard stop
-        result = mw._apply(_make_state(tool_calls=[self._read_call("/file_5.py")]), runtime)
-        assert result is not None
-        msg = result["messages"][0]
-        assert isinstance(msg, AIMessage)
-        assert msg.tool_calls == []
-        assert "FORCED STOP" in msg.content
-        assert "read_file" in msg.content
-
-    def test_windowed_frequency_decay_avoids_hard_stop_when_interleaved(self):
-        """More than ``window_size`` total calls to one tool type must NOT hard-stop
-        as long as they are spread out.
-
-        Interleaving read_file with another tool keeps the per-window count under
-        the hard limit, so the windowed counter decays instead of accumulating
-        monotonically. The old monotonic counter would hard-stop on the 4th
-        read_file regardless of spacing.
-        """
-        mw = LoopDetectionMiddleware(tool_freq_warn=100, tool_freq_hard_limit=4, window_size=5)
-        runtime = _make_runtime()
-
-        # Alternate read_file with bash. In any window of 5 consecutive calls the
-        # read_file count peaks at 3 (< hard_limit=4), so no hard stop fires even
-        # though total read_file calls (8) exceeds window_size (5). Distinct args
-        # keep the Layer-1 hash detector from firing, isolating Layer 2.
-        read_count = 0
-        for i in range(8):
-            result = mw._apply(_make_state(tool_calls=[self._read_call(f"/file_{i}.py")]), runtime)
-            assert result is None, f"read call {i} unexpectedly hard-stopped"
-            read_count += 1
-            result = mw._apply(_make_state(tool_calls=[_bash_call(f"cmd_{i}")]), runtime)
-            assert result is None, f"bash call {i} unexpectedly hard-stopped"
-
-        assert read_count == 8  # more than window_size total read_file calls, no hard stop
-
-    def test_rapid_identical_tool_type_in_one_window_still_hard_stops(self):
-        """The decay must not weaken the guard: ``window_size``+ rapid calls to the
-        same tool type within one window still trip the frequency hard-stop."""
-        mw = LoopDetectionMiddleware(tool_freq_warn=100, tool_freq_hard_limit=4, window_size=5)
-        runtime = _make_runtime()
-
-        # Distinct args each call -> the hash-based (Layer 1) detector never fires,
-        # isolating the per-tool-type frequency layer.
-        for i in range(3):
-            assert mw._apply(_make_state(tool_calls=[self._read_call(f"/f_{i}.py")]), runtime) is None
-
-        result = mw._apply(_make_state(tool_calls=[self._read_call("/f_3.py")]), runtime)
-        assert result is not None
-        msg = result["messages"][0]
-        assert isinstance(msg, AIMessage)
-        assert msg.tool_calls == []
-        assert "FORCED STOP" in msg.content
-        assert "read_file" in msg.content
-
-    def test_different_tools_tracked_independently(self):
-        """read_file and bash should have independent frequency counters."""
-        mw = LoopDetectionMiddleware(tool_freq_warn=3, tool_freq_hard_limit=10)
-        runtime = _make_runtime()
-
-        # 2 read_file calls
-        for i in range(2):
-            mw._apply(_make_state(tool_calls=[self._read_call(f"/file_{i}.py")]), runtime)
-
-        # 2 bash calls — should not trigger (bash count = 2, read_file count = 2)
-        for i in range(2):
-            result = mw._apply(_make_state(tool_calls=[_bash_call(f"cmd_{i}")]), runtime)
-            assert result is None
-
-        # 3rd read_file triggers — warning is queued (state unchanged).
-        result = mw._apply(_make_state(tool_calls=[self._read_call("/file_2.py")]), runtime)
-        assert result is None
-        assert "read_file" in mw._pending_warnings[_pending_key()][0]
-
-    def test_freq_reset_clears_state(self):
-        mw = LoopDetectionMiddleware(tool_freq_warn=3, tool_freq_hard_limit=10)
-        runtime = _make_runtime()
-
-        for i in range(2):
-            mw._apply(_make_state(tool_calls=[self._read_call(f"/file_{i}.py")]), runtime)
-
-        mw.reset()
-
-        # After reset, count restarts — should not trigger
-        result = mw._apply(_make_state(tool_calls=[self._read_call("/file_new.py")]), runtime)
-        assert result is None
-
-    def test_freq_reset_per_thread_clears_only_target(self):
-        """reset(thread_id=...) should clear frequency state for that thread only."""
-        mw = LoopDetectionMiddleware(tool_freq_warn=3, tool_freq_hard_limit=10)
-        runtime_a = _make_runtime("thread-A")
-        runtime_b = _make_runtime("thread-B")
-
-        # 2 calls on each thread
-        for i in range(2):
-            mw._apply(_make_state(tool_calls=[self._read_call(f"/a_{i}.py")]), runtime_a)
-            mw._apply(_make_state(tool_calls=[self._read_call(f"/b_{i}.py")]), runtime_b)
-
-        # Reset only thread-A
-        mw.reset(thread_id="thread-A")
-
-        assert _scope_key("thread-A") not in mw._tool_name_history
-
-        # thread-B state should still be intact — 3rd call queues a warn.
-        result = mw._apply(_make_state(tool_calls=[self._read_call("/b_2.py")]), runtime_b)
-        assert result is None
-        assert "LOOP DETECTED" in mw._pending_warnings[_pending_key("thread-B")][0]
-
-        # thread-A restarted from 0 — should not trigger
-        result = mw._apply(_make_state(tool_calls=[self._read_call("/a_new.py")]), runtime_a)
-        assert result is None
-
-    def test_freq_per_thread_isolation(self):
-        """Frequency counts should be independent per thread."""
-        mw = LoopDetectionMiddleware(tool_freq_warn=3, tool_freq_hard_limit=10)
-        runtime_a = _make_runtime("thread-A")
-        runtime_b = _make_runtime("thread-B")
-
-        # 2 calls on thread A
-        for i in range(2):
-            mw._apply(_make_state(tool_calls=[self._read_call(f"/file_{i}.py")]), runtime_a)
-
-        # 2 calls on thread B — should NOT push thread A over threshold
-        for i in range(2):
-            mw._apply(_make_state(tool_calls=[self._read_call(f"/other_{i}.py")]), runtime_b)
-
-        # 3rd call on thread A — queues a warning (count=3 for thread A only).
-        result = mw._apply(_make_state(tool_calls=[self._read_call("/file_2.py")]), runtime_a)
-        assert result is None
-        assert "LOOP DETECTED" in mw._pending_warnings[_pending_key("thread-A")][0]
-        assert not mw._pending_warnings.get(_pending_key("thread-B"))
-
-    def test_freq_counter_cleared_on_eviction(self):
-        """LRU eviction must drop the per-tool frequency counter along with the
-        window deque. Otherwise a reused thread id resumes from a stale count
-        and its first fresh tool call is force-stopped as if the evicted calls
-        never rotated out.
-        """
+    def test_reset_and_lru_eviction_clear_metric_state(self):
         mw = LoopDetectionMiddleware(tool_freq_warn=2, tool_freq_hard_limit=3, max_tracked_threads=2)
-        evicted = _make_runtime("thread-evicted")
-
-        # Build the thread's frequency counter up toward the hard limit.
+        evicted = _make_runtime("evicted", "run")
         for i in range(2):
-            mw._apply(_make_state(tool_calls=[self._read_call(f"/file_{i}.py")]), evicted)
+            mw._apply(_make_state(tool_calls=[self._read_call(f"/old_{i}.py")]), evicted)
+        mw._apply(_make_state(tool_calls=[_bash_call("a")]), _make_runtime("a", "run"))
+        mw._apply(_make_state(tool_calls=[_bash_call("b")]), _make_runtime("b", "run"))
+        assert _scope_key("evicted", "run") not in mw._tool_freq_reported
 
-        # Two other threads push it out of the LRU window (max_tracked_threads=2).
-        mw._apply(_make_state(tool_calls=[_bash_call("ls")]), _make_runtime("thread-a"))
-        mw._apply(_make_state(tool_calls=[_bash_call("ls")]), _make_runtime("thread-b"))
-        assert _scope_key("thread-evicted") not in mw._tool_name_history
-        assert _scope_key("thread-evicted") not in mw._tool_name_counter
+        mw.reset(thread_id="a")
+        assert _scope_key("a", "run") not in mw._tool_freq_reported
+        mw.reset()
+        assert not mw._tool_freq_reported
 
-        # Thread id reused: its first fresh read_file must not force-stop.
-        result = mw._apply(_make_state(tool_calls=[self._read_call("/fresh.py")]), evicted)
-        assert result is None
-
-    def test_freq_counter_cleared_on_reset(self):
-        """reset() must clear the per-tool frequency counter, not just the
-        window deque, so a restarted thread counts from zero.
-        """
-        # Per-thread reset.
-        mw = LoopDetectionMiddleware(tool_freq_warn=2, tool_freq_hard_limit=3)
-        runtime = _make_runtime("thread-A")
-        for i in range(2):
-            mw._apply(_make_state(tool_calls=[self._read_call(f"/file_{i}.py")]), runtime)
-        mw.reset(thread_id="thread-A")
-        assert _scope_key("thread-A") not in mw._tool_name_counter
-        result = mw._apply(_make_state(tool_calls=[self._read_call("/fresh.py")]), runtime)
-        assert result is None
-
-        # Full reset.
-        mw2 = LoopDetectionMiddleware(tool_freq_warn=2, tool_freq_hard_limit=3)
-        runtime2 = _make_runtime("thread-B")
-        for i in range(2):
-            mw2._apply(_make_state(tool_calls=[self._read_call(f"/f_{i}.py")]), runtime2)
-        mw2.reset()
-        assert not mw2._tool_name_counter
-        result = mw2._apply(_make_state(tool_calls=[self._read_call("/fresh.py")]), runtime2)
-        assert result is None
-
-    def test_multi_tool_single_response_counted(self):
-        """When a single response has multiple tool calls, each is counted."""
-        mw = LoopDetectionMiddleware(tool_freq_warn=5, tool_freq_hard_limit=10)
-        runtime = _make_runtime()
-
-        # Response 1: 2 read_file calls → count = 2
-        call = [self._read_call("/a.py"), self._read_call("/b.py")]
-        result = mw._apply(_make_state(tool_calls=call), runtime)
-        assert result is None
-
-        # Response 2: 2 more → count = 4
-        call = [self._read_call("/c.py"), self._read_call("/d.py")]
-        result = mw._apply(_make_state(tool_calls=call), runtime)
-        assert result is None
-
-        # Response 3: 1 more → count = 5 → queues warn.
-        result = mw._apply(_make_state(tool_calls=[self._read_call("/e.py")]), runtime)
-        assert result is None
-        assert "read_file" in mw._pending_warnings[_pending_key()][0]
-
-    def test_override_tool_uses_override_thresholds(self):
-        """A tool in tool_freq_overrides uses its own thresholds, not the global ones."""
+    def test_overrides_only_change_observation_thresholds(self, caplog):
         mw = LoopDetectionMiddleware(
-            tool_freq_warn=5,
-            tool_freq_hard_limit=10,
-            tool_freq_overrides={"bash": (50, 100)},
+            tool_freq_warn=2,
+            tool_freq_hard_limit=3,
+            tool_freq_overrides={"bash": (4, 6)},
         )
         runtime = _make_runtime()
-
-        # 10 bash calls — would hit global hard_limit=10, but bash override is 100
-        for i in range(10):
-            result = mw._apply(_make_state(tool_calls=[_bash_call(f"cmd_{i}")]), runtime)
-            assert result is None, f"unexpected trigger on call {i + 1}"
-
-    def test_non_override_tool_falls_back_to_global(self):
-        """A tool NOT in tool_freq_overrides uses the global warn/hard_limit."""
-        mw = LoopDetectionMiddleware(
-            tool_freq_warn=3,
-            tool_freq_hard_limit=6,
-            tool_freq_overrides={"bash": (50, 100)},
-        )
-        runtime = _make_runtime()
-
-        for i in range(2):
-            mw._apply(_make_state(tool_calls=[self._read_call(f"/file_{i}.py")]), runtime)
-
-        # 3rd read_file call hits global warn=3 (read_file has no override).
-        # Warning delivery is deferred to wrap_model_call so the just-emitted
-        # AIMessage(tool_calls=...) is not mutated before ToolMessages exist.
-        result = mw._apply(_make_state(tool_calls=[self._read_call("/file_2.py")]), runtime)
-        assert result is None
-        queued = mw._pending_warnings.get(_pending_key(), [])
-        assert queued
-        assert "read_file" in queued[0]
-
-    def test_hash_detection_takes_priority(self):
-        """Hash-based hard stop fires before frequency check for identical calls."""
-        mw = LoopDetectionMiddleware(
-            warn_threshold=2,
-            hard_limit=3,
-            tool_freq_warn=100,
-            tool_freq_hard_limit=200,
-        )
-        runtime = _make_runtime()
-        call = [self._read_call("/same_file.py")]
-
-        for _ in range(2):
-            mw._apply(_make_state(tool_calls=call), runtime)
-
-        # 3rd identical call → hash hard_limit=3 fires (not freq)
-        result = mw._apply(_make_state(tool_calls=call), runtime)
-        assert result is not None
-        msg = result["messages"][0]
-        assert isinstance(msg, AIMessage)
-        assert _HARD_STOP_MSG in msg.content
+        with caplog.at_level("INFO"):
+            for i in range(6):
+                assert mw._apply(_make_state(tool_calls=[_bash_call(f"cmd-{i}")]), runtime) is None
+        records = [r for r in caplog.records if r.message == "Tool frequency metric reached"]
+        assert [(r.metric, r.threshold) for r in records] == [("warn", 4), ("hard_limit", 6)]
 
 
 class TestToolCallBatchDecisions:
-    """A soft warning must not skip accounting or mask a hard stop in a batch."""
+    """Frequency accounting must not mask identical-call detection."""
 
     @staticmethod
     def _call(name, value):
@@ -2067,179 +1786,48 @@ class TestToolCallBatchDecisions:
             args = {"value": value}
         return {"name": name, "id": f"call_{name}_{value}", "args": args}
 
-    def test_single_batch_crossing_both_thresholds_hard_stops(self):
+    def test_batch_counts_all_tool_names_without_creating_decision(self, caplog):
         mw = LoopDetectionMiddleware(tool_freq_warn=2, tool_freq_hard_limit=3)
-        runtime = _make_runtime()
-        journal = MagicMock()
-        runtime.context["__run_journal"] = journal
-        calls = [self._call("read_file", i) for i in range(3)]
-
-        result = mw.after_model(_make_state(tool_calls=calls), runtime)
-
-        assert result is not None
-        assert result["messages"][0].tool_calls == []
-        assert mw.consume_stop_reason("test-run") == "loop_capped"
-        assert not mw._pending_warnings
-        assert not mw._tool_freq_warned.get(_scope_key())
-        journal.record_middleware.assert_called_once()
-        recorded = journal.record_middleware.call_args.kwargs
-        assert recorded["action"] == "hard_stop"
-        assert recorded["changes"]["detection_layer"] == "tool_frequency"
-        assert recorded["changes"]["count"] == 3
-
-    @pytest.mark.parametrize("hard_stop_first", [False, True])
-    def test_one_tools_warning_cannot_mask_another_tools_hard_stop(self, hard_stop_first):
-        mw = LoopDetectionMiddleware(tool_freq_warn=2, tool_freq_hard_limit=3)
-        runtime = _make_runtime()
-        mw._apply(_make_state(tool_calls=[self._call("bash", 0)]), runtime)
-        mw._apply(_make_state(tool_calls=[self._call("read_file", 0), self._call("bash", 1)]), runtime)
-        calls = [self._call("read_file", 1), self._call("bash", 2)]
-        if hard_stop_first:
-            calls.reverse()
-
-        decision = mw._track_and_check(_make_state(tool_calls=calls), runtime)
-
-        assert decision is not None and decision.hard_stop
-        assert decision.tool_names == ("bash",)
-        assert decision.count == 3
-        assert "read_file" not in mw._tool_freq_warned[_scope_key()]
-
-    def test_identical_call_warning_cannot_mask_frequency_hard_stop(self):
-        mw = LoopDetectionMiddleware(warn_threshold=2, hard_limit=5, tool_freq_warn=2, tool_freq_hard_limit=3)
-        runtime = _make_runtime()
-        calls = [self._call("read_file", 0), self._call("read_file", 1)]
-        mw._apply(_make_state(tool_calls=calls), runtime)
-
-        decision = mw._track_and_check(_make_state(tool_calls=calls), runtime)
-
-        assert decision is not None and decision.hard_stop
-        assert decision.detection_layer == "tool_frequency"
-        assert decision.count == 3
-        assert not mw._warned.get(_scope_key())
-
-    def test_warning_batch_counts_all_calls_and_only_marks_selected_warning(self):
-        mw = LoopDetectionMiddleware(tool_freq_warn=2, tool_freq_hard_limit=10)
         runtime = _make_runtime()
         calls = [self._call("read_file", i) for i in range(3)] + [self._call("bash", i) for i in range(2)]
 
-        first = mw._track_and_check(_make_state(tool_calls=calls), runtime)
+        with caplog.at_level("INFO"):
+            decision = mw._track_and_check(_make_state(tool_calls=calls), runtime)
 
-        assert first is not None and first.action == "warn"
-        assert first.tool_names == ("read_file",)
+        assert decision is None
         assert list(mw._tool_name_history[_scope_key()]) == ["read_file"] * 3 + ["bash"] * 2
         assert dict(mw._tool_name_counter[_scope_key()]) == {"read_file": 3, "bash": 2}
-        assert mw._tool_freq_warned[_scope_key()] == {"read_file"}
+        assert not mw._pending_warnings
+        assert {record.tool_name for record in caplog.records if record.message == "Tool frequency metric reached"} == {"read_file", "bash"}
 
-        second = mw._track_and_check(_make_state(tool_calls=[self._call("bash", 2)]), runtime)
-        assert second is not None and second.action == "warn"
-        assert second.tool_names == ("bash",)
-        assert second.count == 3
+    def test_identical_call_detection_still_hard_stops(self):
+        mw = LoopDetectionMiddleware(warn_threshold=2, hard_limit=3, tool_freq_warn=1, tool_freq_hard_limit=2)
+        runtime = _make_runtime()
+        calls = [self._call("read_file", 0)]
+        mw._apply(_make_state(tool_calls=calls), runtime)
+        mw._apply(_make_state(tool_calls=calls), runtime)
 
-    def test_hash_warning_preserves_frequency_accounting_and_pending_warning(self):
+        result = mw._apply(_make_state(tool_calls=calls), runtime)
+
+        assert result is not None
+        assert mw.consume_stop_reason("test-run") == "loop_capped"
+
+    def test_hash_warning_preserves_frequency_metrics(self, caplog):
         mw = LoopDetectionMiddleware(warn_threshold=2, hard_limit=10, tool_freq_warn=2, tool_freq_hard_limit=5)
         runtime = _make_runtime()
         calls = [self._call("read_file", 0)]
         assert mw._track_and_check(_make_state(tool_calls=calls), runtime) is None
 
-        hash_warning = mw._track_and_check(_make_state(tool_calls=calls), runtime)
+        with caplog.at_level("INFO"):
+            warning = mw._track_and_check(_make_state(tool_calls=calls), runtime)
 
-        assert hash_warning is not None and hash_warning.detection_layer == "identical_call_set"
+        assert warning is not None and warning.detection_layer == "identical_call_set"
         assert mw._tool_name_counter[_scope_key()]["read_file"] == 2
-        assert not mw._tool_freq_warned.get(_scope_key())
-
-        freq_warning = mw._track_and_check(_make_state(tool_calls=[self._call("read_file", 1)]), runtime)
-        assert freq_warning is not None and freq_warning.detection_layer == "tool_frequency"
-        assert freq_warning.count == 3
-
-    def test_warning_that_decays_within_batch_can_warn_on_next_burst(self):
-        mw = LoopDetectionMiddleware(window_size=4, tool_freq_warn=2, tool_freq_hard_limit=3)
-        runtime = _make_runtime()
-        calls = [self._call(name, i) for i, name in enumerate(["a", "b", "a", "c", "d"])]
-
-        first = mw._track_and_check(_make_state(tool_calls=calls), runtime)
-
-        assert first is not None and first.tool_names == ("a",)
-        assert mw._tool_name_counter[_scope_key()]["a"] == 1
-        assert "a" not in mw._tool_freq_warned[_scope_key()]
-        second = mw._track_and_check(_make_state(tool_calls=[self._call("a", 5)]), runtime)
-        assert second is not None and second.action == "warn"
-        assert second.tool_names == ("a",)
-
-    def test_other_tool_eviction_rearms_frequency_warning(self):
-        mw = LoopDetectionMiddleware(window_size=3, tool_freq_warn=2, tool_freq_hard_limit=3)
-        runtime = _make_runtime()
-
-        first = mw._track_and_check(
-            _make_state(tool_calls=[self._call(name, i) for i, name in enumerate(["a", "b", "a"])]),
-            runtime,
-        )
-        assert first is not None and first.tool_names == ("a",)
-
-        second = mw._track_and_check(_make_state(tool_calls=[self._call("b", 3)]), runtime)
-        assert second is not None and second.tool_names == ("b",)
-        assert mw._tool_name_counter[_scope_key()]["a"] == 1
-        assert "a" not in mw._tool_freq_warned[_scope_key()]
-
-        third = mw._track_and_check(_make_state(tool_calls=[self._call("a", 4)]), runtime)
-        assert third is not None and third.tool_names == ("a",)
-
-    def test_cross_tool_eviction_rearms_at_evicted_tools_override_threshold(self):
-        mw = LoopDetectionMiddleware(
-            window_size=3,
-            tool_freq_warn=2,
-            tool_freq_hard_limit=5,
-            tool_freq_overrides={"bash": (3, 4)},
-        )
-        runtime = _make_runtime()
-
-        first = mw._track_and_check(
-            _make_state(tool_calls=[self._call("bash", i) for i in range(3)]),
-            runtime,
-        )
-        assert first is not None and first.tool_names == ("bash",)
-        assert mw._tool_freq_warned[_scope_key()] == {"bash"}
-
-        second = mw._track_and_check(
-            _make_state(tool_calls=[self._call("read_file", i) for i in range(3)]),
-            runtime,
-        )
-        assert second is not None and second.tool_names == ("read_file",)
-        assert mw._tool_name_counter[_scope_key()]["bash"] == 2
-        assert "bash" not in mw._tool_freq_warned[_scope_key()]
-
-        third = mw._track_and_check(
-            _make_state(tool_calls=[self._call("bash", i) for i in range(3, 6)]),
-            runtime,
-        )
-        assert third is not None and third.tool_names == ("bash",)
-        assert third.count == 3
-
-    @pytest.mark.asyncio
-    @pytest.mark.parametrize("use_async", [False, True])
-    async def test_batch_hard_stop_prevents_tool_execution_in_real_agent_graph(self, use_async):
-        executed = []
-
-        @as_tool
-        def read_file(path: str) -> str:
-            """Read a fake file without touching the filesystem."""
-            executed.append(path)
-            return path
-
-        calls = [{"name": "read_file", "id": f"read_{i}", "args": {"path": f"/{i}.py"}} for i in range(3)]
-        mw = LoopDetectionMiddleware(tool_freq_warn=2, tool_freq_hard_limit=3)
-        model = _CapturingFakeMessagesListChatModel(responses=[AIMessage(content="", tool_calls=calls), AIMessage(content="done")])
-        graph = create_agent(model=model, tools=[read_file], middleware=[mw])
-        inputs = {"messages": [("user", "inspect these files")]}
-        kwargs = {"context": {"thread_id": "batch-thread", "run_id": "batch-run"}, "config": {"recursion_limit": 10}}
-
-        result = await graph.ainvoke(inputs, **kwargs) if use_async else graph.invoke(inputs, **kwargs)
-
-        assert executed == []
-        assert len(model.seen_messages) == 1
-        assert result["messages"][-1].tool_calls == []
-        assert "FORCED STOP" in result["messages"][-1].content
-        assert mw.consume_stop_reason("batch-run") == "loop_capped"
-        assert not mw._pending_warnings
+        assert ("read_file", "warn") in mw._tool_freq_reported[_scope_key()]
+        metric_records = [record for record in caplog.records if record.message == "Tool frequency metric reached"]
+        assert [(record.tool_name, record.metric, record.threshold) for record in metric_records] == [
+            ("read_file", "warn", 2),
+        ]
 
 
 class TestFromConfig:
@@ -2301,31 +1889,30 @@ class TestFromConfig:
         mw = LoopDetectionMiddleware.from_config(self._config(tool_freq_overrides={"bash": {"warn": 60, "hard_limit": 120}}))
         assert mw._tool_freq_window >= 120
 
-    def test_tight_burst_hard_stops_under_default_config(self):
-        """Under the real default config, one tool type called many times with
-        *distinct* args (which Layer 1's name+args hash never catches) must still
-        be hard-stopped by Layer 2. This fails if the freq window is capped at
-        ``window_size`` (20) below the hard limit (50)."""
+    def test_tight_burst_records_metric_under_default_config(self, caplog):
+        """The default frequency threshold is observable and never stops work."""
         mw = LoopDetectionMiddleware.from_config(self._config())
         runtime = _make_runtime()
         hard = mw.tool_freq_hard_limit  # 50 by default
 
         # Distinct args every call -> unique hashes -> Layer 1 (hash) never trips.
-        # Only Layer 2 (per-tool-type frequency) can catch this tight burst.
-        for i in range(hard - 1):
-            result = mw._apply(_make_state(tool_calls=[_bash_call(f"cmd_{i}")]), runtime)
-            assert result is None, f"unexpected hard stop before the limit at call {i}"
+        with caplog.at_level("INFO"):
+            for i in range(hard):
+                result = mw._apply(_make_state(tool_calls=[_bash_call(f"cmd_{i}")]), runtime)
+                assert result is None, f"frequency metric unexpectedly changed control flow at call {i}"
 
-        # The call that pushes freq_count to the hard limit fires the stop.
-        result = mw._apply(_make_state(tool_calls=[_bash_call(f"cmd_{hard}")]), runtime)
-        assert result is not None
-        assert mw.consume_stop_reason("test-run") == "loop_capped"
+        records = [record for record in caplog.records if record.message == "Tool frequency metric reached"]
+        assert [(record.metric, record.threshold, record.action) for record in records] == [
+            ("warn", mw.tool_freq_warn, "observe_only"),
+            ("hard_limit", hard, "observe_only"),
+        ]
+        assert mw.consume_stop_reason("test-run") is None
 
 
 class TestWarningLetsAgentSaveResultsFirst:
     """F67: a warn-level loop message must not make a subagent drop the
     file it was asked to write. The warning asks for one last save through a
-    file-writing tool before the final answer; the hard stop is unchanged."""
+    file-writing tool before the final answer."""
 
     @staticmethod
     def _write_call(path="/mnt/user-data/workspace/out.md"):
@@ -2346,44 +1933,31 @@ class TestWarningLetsAgentSaveResultsFirst:
         assert "write_file" in warning
         assert warning.index("write what you have collected") < warning.index("produce your final answer")
 
-    def test_freq_warning_names_the_looping_tool_and_allows_saving(self):
-        mw = LoopDetectionMiddleware(tool_freq_warn=3, tool_freq_hard_limit=10)
+    def test_save_call_after_hash_warning_is_not_stripped(self):
+        mw = LoopDetectionMiddleware(warn_threshold=3, hard_limit=10)
         runtime = _make_runtime()
-        for i in range(3):
-            mw._apply(_make_state(tool_calls=[self._read_call(f"/f_{i}")]), runtime)
-        warning = mw._pending_warnings[_pending_key()][0]
-        assert "Stop calling read_file" in warning
-        assert "Stop calling tools and produce your final answer now" not in warning
-        assert "write_file" in warning
-
-    def test_save_call_after_warning_is_not_stripped(self):
-        mw = LoopDetectionMiddleware(tool_freq_warn=3, tool_freq_hard_limit=10)
-        runtime = _make_runtime()
-        for i in range(3):
-            mw._apply(_make_state(tool_calls=[self._read_call(f"/f_{i}")]), runtime)
+        for _ in range(3):
+            mw._apply(_make_state(tool_calls=[_bash_call("ls")]), runtime)
         assert mw._pending_warnings[_pending_key()]
-        # The follow-up write is a different tool and a different call set:
-        # neither detection layer acts on it, so the write reaches the tools node.
+        # The follow-up write is a different tool and call set, so it reaches the tools node.
         assert mw._apply(_make_state(tool_calls=[self._write_call()]), runtime) is None
 
-    @pytest.mark.parametrize("layer", ["hash", "frequency"])
-    def test_warning_allows_a_bounded_read_before_write_recovery(self, layer):
-        mw = LoopDetectionMiddleware(warn_threshold=3 if layer == "hash" else 10, hard_limit=20, tool_freq_warn=3 if layer == "frequency" else 10, tool_freq_hard_limit=20)
+    def test_warning_allows_a_bounded_read_before_write_recovery(self):
+        mw = LoopDetectionMiddleware(warn_threshold=3, hard_limit=20)
         runtime = _make_runtime()
         for i in range(3):
-            mw._apply(_make_state(tool_calls=[_bash_call("ls" if layer == "hash" else f"cmd_{i}")]), runtime)
+            mw._apply(_make_state(tool_calls=[_bash_call("ls")]), runtime)
         warning = mw._pending_warnings[_pending_key()][0]
         assert "read-before-write" in warning
         assert "read the target file" in warning
         assert "retry the save once" in warning
         assert warning.index("retry the save once") < warning.index("produce your final answer")
 
-    @pytest.mark.parametrize("layer", ["hash", "frequency"])
-    def test_looping_writer_requires_an_alternative_or_an_unsaved_result(self, layer):
-        mw = LoopDetectionMiddleware(warn_threshold=3 if layer == "hash" else 10, hard_limit=20, tool_freq_warn=3 if layer == "frequency" else 10, tool_freq_hard_limit=20)
+    def test_looping_writer_requires_an_alternative_or_an_unsaved_result(self):
+        mw = LoopDetectionMiddleware(warn_threshold=3, hard_limit=20)
         runtime = _make_runtime()
         for i in range(3):
-            mw._apply(_make_state(tool_calls=[self._write_call("/out.md" if layer == "hash" else f"/out_{i}.md")]), runtime)
+            mw._apply(_make_state(tool_calls=[self._write_call("/out.md")]), runtime)
         warning = mw._pending_warnings[_pending_key()][0]
         assert "unless it is the looping tool" in warning
         assert "different available file-writing tool" in warning
@@ -2391,14 +1965,13 @@ class TestWarningLetsAgentSaveResultsFirst:
         assert "include the collected results in your final answer" in warning
         assert "file was not saved" in warning
 
-    @pytest.mark.parametrize("layer", ["hash", "frequency"])
-    def test_warning_asks_to_present_created_outputs_before_answering(self, layer):
+    def test_warning_asks_to_present_created_outputs_before_answering(self):
         # Told only to stop calling tools, agents skipped present_files for
         # outputs they had already created, so the run failed its delivery check.
-        mw = LoopDetectionMiddleware(warn_threshold=3 if layer == "hash" else 10, hard_limit=20, tool_freq_warn=3 if layer == "frequency" else 10, tool_freq_hard_limit=20)
+        mw = LoopDetectionMiddleware(warn_threshold=3, hard_limit=20)
         runtime = _make_runtime()
         for i in range(3):
-            mw._apply(_make_state(tool_calls=[_bash_call("ls" if layer == "hash" else f"cmd_{i}")]), runtime)
+            mw._apply(_make_state(tool_calls=[_bash_call("ls")]), runtime)
         warning = mw._pending_warnings[_pending_key()][0]
         assert "If present_files is available" in warning
         assert "already created in /mnt/user-data/outputs" in warning
@@ -2466,8 +2039,8 @@ class TestWarningLetsAgentSaveResultsFirst:
             presented.extend(filepaths)
             return "presented"
 
-        loop = LoopDetectionMiddleware(warn_threshold=10, hard_limit=20, tool_freq_warn=3, tool_freq_hard_limit=10)
-        calls = [dict(_bash_call(f"python build_{i}.py"), id=f"build_{i}") for i in range(3)]
+        loop = LoopDetectionMiddleware(warn_threshold=3, hard_limit=20, tool_freq_warn=10, tool_freq_hard_limit=20)
+        calls = [dict(_bash_call("python build.py"), id=f"build_{i}") for i in range(3)]
         calls.append({"name": "present_files", "id": "present", "args": {"filepaths": ["/mnt/user-data/outputs/report.docx"]}})
         model = _CapturingFakeMessagesListChatModel(responses=[*[AIMessage(content="", tool_calls=[call]) for call in calls], AIMessage(content="The report is ready.")])
         graph = create_agent(model=model, tools=[bash, present_files], middleware=[loop])
@@ -2483,10 +2056,826 @@ class TestWarningLetsAgentSaveResultsFirst:
         "name,expected",
         [
             ("_HARD_STOP_MSG", "[FORCED STOP] Repeated tool calls exceeded the safety limit. Producing final answer with results collected so far."),
-            ("_TOOL_FREQ_HARD_STOP_MSG", "[FORCED STOP] Tool {tool_name} called {count} times — exceeded the per-tool safety limit. Producing final answer with results collected so far."),
         ],
     )
     def test_hard_stop_message_unchanged(self, name, expected):
         message = getattr(loop_detection_module, name)
         assert message == expected
         assert loop_detection_module._WRAP_UP_INSTRUCTIONS not in message
+
+
+class TestStagnationCycleAndJitterDetection:
+    """Module B2 tests: period-k ping-pong cycles, argument-jitter stagnation, and edit-boundary error progress."""
+
+    def test_pingpong_edit_test_same_error_warns_and_hard_stops_early(self):
+        from deerflow.agents.middlewares.tool_error_handling_middleware import ToolErrorHandlingMiddleware
+
+        @as_tool
+        def str_replace(path: str, old_str: str, new_str: str) -> str:
+            """Apply edit."""
+            return f"Updated {path}"
+
+        @as_tool
+        def bash(command: str) -> str:
+            """Run tests."""
+            raise RuntimeError("TypeError: unsupported operand\nExit Code: 1")
+
+        responses = [
+            AIMessage(content="", tool_calls=[{"id": f"e{i}", "name": "str_replace", "args": {"path": "/w/app.py", "old_str": "1" if i % 2 == 0 else "2", "new_str": "2" if i % 2 == 0 else "1"}}])
+            if i % 2 == 0
+            else AIMessage(content="", tool_calls=[{"id": f"b{i}", "name": "bash", "args": {"command": "pytest"}}])
+            for i in range(10)
+        ] + [AIMessage(content="Done.")]
+        model = _CapturingFakeMessagesListChatModel(responses=responses)
+        mw = LoopDetectionMiddleware(warn_threshold=3, hard_limit=5)
+        graph = create_agent(model=model, tools=[str_replace, bash], middleware=[ToolErrorHandlingMiddleware(), mw])
+        graph.invoke({"messages": [("user", "Fix app.py")]}, context={"thread_id": "pp-t", "run_id": "pp-r"})
+
+        assert mw.consume_stop_reason("pp-r") == "loop_capped"
+        warnings = [m.content for msgs in model.seen_messages for m in msgs if isinstance(m, HumanMessage) and m.name == "loop_warning"]
+        assert any("alternating cycle" in str(w) and "TypeError" in str(w) for w in warnings)
+        assert len(model.seen_messages) <= 7
+
+    def test_jitter_bash_same_error_warns_and_hard_stops(self):
+        from deerflow.agents.middlewares.tool_error_handling_middleware import ToolErrorHandlingMiddleware
+
+        @as_tool
+        def bash(command: str) -> str:
+            """Run tests."""
+            raise RuntimeError("ModuleNotFoundError: No module named 'missing_pkg'\nExit Code: 2")
+
+        cmds = [
+            "pytest tests/test_a.py",
+            "pytest tests/test_a.py -q",
+            "pytest tests/test_a.py -v",
+            "pytest tests/test_a.py -vv",
+            "pytest tests/test_a.py -s",
+            "pytest tests/test_a.py -x",
+        ]
+        responses = [AIMessage(content="", tool_calls=[{"id": f"c{i}", "name": "bash", "args": {"command": cmd}}]) for i, cmd in enumerate(cmds)] + [AIMessage(content="Done.")]
+        model = _CapturingFakeMessagesListChatModel(responses=responses)
+        mw = LoopDetectionMiddleware()
+        graph = create_agent(model=model, tools=[bash], middleware=[ToolErrorHandlingMiddleware(), mw])
+        graph.invoke({"messages": [("user", "Run pytest")]}, context={"thread_id": "jit-t", "run_id": "jit-r"})
+
+        assert mw.consume_stop_reason("jit-r") == "loop_capped"
+        warnings = [m.content for msgs in model.seen_messages for m in msgs if isinstance(m, HumanMessage) and m.name == "loop_warning"]
+        assert any("argument-jitter" in str(w) and "ModuleNotFoundError" in str(w) for w in warnings)
+
+    def test_iterative_debug_with_changing_error_class_across_edits_has_zero_false_positives(self):
+        from deerflow.agents.middlewares.tool_error_handling_middleware import ToolErrorHandlingMiddleware
+
+        step = {"n": 0}
+
+        @as_tool
+        def bash(command: str) -> str:
+            """Run tests."""
+            step["n"] += 1
+            if step["n"] == 1:
+                raise RuntimeError("ImportError: cannot import Router\nExit Code: 1")
+            if step["n"] == 2:
+                raise RuntimeError("AssertionError: 404 != 200\nExit Code: 1")
+            return "5 passed\nExit Code: 0"
+
+        @as_tool
+        def str_replace(path: str, old_str: str, new_str: str) -> str:
+            """Edit code."""
+            return f"Updated {path}"
+
+        responses = [
+            AIMessage(content="", tool_calls=[{"id": "b1", "name": "bash", "args": {"command": "pytest"}}]),
+            AIMessage(content="", tool_calls=[{"id": "e1", "name": "str_replace", "args": {"path": "/w/api.py", "old_str": "a", "new_str": "b"}}]),
+            AIMessage(content="", tool_calls=[{"id": "b2", "name": "bash", "args": {"command": "pytest"}}]),
+            AIMessage(content="", tool_calls=[{"id": "e2", "name": "str_replace", "args": {"path": "/w/api.py", "old_str": "c", "new_str": "d"}}]),
+            AIMessage(content="", tool_calls=[{"id": "b3", "name": "bash", "args": {"command": "pytest"}}]),
+            AIMessage(content="All tests pass."),
+        ]
+        model = _CapturingFakeMessagesListChatModel(responses=responses)
+        mw = LoopDetectionMiddleware()
+        graph = create_agent(model=model, tools=[bash, str_replace], middleware=[ToolErrorHandlingMiddleware(), mw])
+        result = graph.invoke({"messages": [("user", "Fix api.py")]}, context={"thread_id": "dbg-t", "run_id": "dbg-r"})
+
+        assert result["messages"][-1].content == "All tests pass."
+        assert mw.consume_stop_reason("dbg-r") is None
+        warnings = [m for msgs in model.seen_messages for m in msgs if isinstance(m, HumanMessage) and m.name == "loop_warning"]
+        assert warnings == []
+
+    def test_error_stagnation_catches_divergent_failing_commands_and_resets_after_write(self):
+        from deerflow.agents.middlewares.tool_error_handling_middleware import ToolErrorHandlingMiddleware
+
+        @as_tool
+        def str_replace(path: str, old_str: str, new_str: str) -> str:
+            """Apply edit."""
+            return f"Updated {path}"
+
+        @as_tool
+        def bash(command: str) -> str:
+            """Run shell command."""
+            raise RuntimeError("ModuleNotFoundError: No module named 'missing_corp_sdk'\nExit Code: 2")
+
+        # 1. Unbroken syntactically disjoint commands (Jaccard = 0.0) hitting identical concrete error signature.
+        cmds = ["ls -la", "env", "pip list", "which python", "python test_auth.py", "cat test_auth.py"]
+        responses = [AIMessage(content="", tool_calls=[{"id": f"d{i}", "name": "bash", "args": {"command": cmd}}]) for i, cmd in enumerate(cmds)] + [AIMessage(content="Done.")]
+        model = _CapturingFakeMessagesListChatModel(responses=responses)
+        mw = LoopDetectionMiddleware(jitter_warn_threshold=3, jitter_hard_limit=4)
+        graph = create_agent(model=model, tools=[bash], middleware=[ToolErrorHandlingMiddleware(), mw])
+        graph.invoke({"messages": [("user", "Investigate test failure")]}, context={"thread_id": "errstag-t", "run_id": "errstag-r"})
+
+        assert mw.consume_stop_reason("errstag-r") == "loop_capped"
+        warnings = [m.content for msgs in model.seen_messages for m in msgs if isinstance(m, HumanMessage) and m.name == "loop_warning"]
+        assert any("ModuleNotFoundError" in str(w) for w in warnings)
+        assert len(model.seen_messages) <= 5
+
+        # 2. An intervening file write resets the mode-1 streak so 2 fails -> str_replace -> 2 fails emits no warning.
+        reset_responses = [
+            AIMessage(content="", tool_calls=[{"id": "rw0", "name": "bash", "args": {"command": "ls -la"}}]),
+            AIMessage(content="", tool_calls=[{"id": "rw1", "name": "bash", "args": {"command": "env"}}]),
+            AIMessage(content="", tool_calls=[{"id": "rw_edit", "name": "str_replace", "args": {"path": "/w/fix.py", "old_str": "a", "new_str": "b"}}]),
+            AIMessage(content="", tool_calls=[{"id": "rw2", "name": "bash", "args": {"command": "pip list"}}]),
+            AIMessage(content="", tool_calls=[{"id": "rw3", "name": "bash", "args": {"command": "which python"}}]),
+            AIMessage(content="Done."),
+        ]
+        reset_model = _CapturingFakeMessagesListChatModel(responses=reset_responses)
+        reset_mw = LoopDetectionMiddleware(jitter_warn_threshold=3, jitter_hard_limit=4)
+        reset_graph = create_agent(model=reset_model, tools=[str_replace, bash], middleware=[ToolErrorHandlingMiddleware(), reset_mw])
+        reset_graph.invoke({"messages": [("user", "Investigate and fix")]}, context={"thread_id": "errstag-reset-t", "run_id": "errstag-reset-r"})
+
+        assert reset_mw.consume_stop_reason("errstag-reset-r") is None
+        reset_warnings = [m for msgs in reset_model.seen_messages for m in msgs if isinstance(m, HumanMessage) and m.name == "loop_warning"]
+        assert reset_warnings == []
+
+    @pytest.mark.parametrize(
+        "queries",
+        [
+            pytest.param([f"deerflow prompt cache guide{suffix}" for suffix in ("", " tips", " docs", " overview", " reference")], id="ascii"),
+            pytest.param([f"deerflow prompt cache guide 中文{suffix}" for suffix in ("", " tips", " docs", " overview", " reference")], id="mixed"),
+            pytest.param([f"deerflow prompt cache guide 中文文档{suffix}" for suffix in ("", " tips", " docs", " overview", " reference")], id="long-cjk"),
+            pytest.param([f"Windows 11 installation guide 中文{suffix}" for suffix in ("", " tips", " docs", " overview", " reference")], id="integer-version"),
+            pytest.param([f"Windows 11.0 installation guide 中文{suffix}" for suffix in ("", " tips", " docs", " overview", " reference")], id="dotted-version"),
+            pytest.param([f"deerflow prompt cache guide 中文 2026{suffix}" for suffix in ("", " tips", " docs", " overview", " reference")], id="trailing-year"),
+            pytest.param([f"Windows installation guide 中文 11.0{suffix}" for suffix in ("", " tips", " docs", " overview", " reference")], id="trailing-dotted-version"),
+            pytest.param([f"prompt cache 中文{suffix}" for suffix in ("", " tips", " docs", " overview", " reference")], id="short-english"),
+            pytest.param([f"{prefix}北京今日天气预报 2026" for prefix in ("", "查询", "最新", "实时", "详情")], id="joined-with-year"),
+            pytest.param([f"2026 北京今日天气预报{suffix}" for suffix in ("", "查询", "最新", "实时", "详情")], id="year-with-joined-suffix"),
+            pytest.param([f"deerflow prompt cache guide 中文 {s}" for s in ("tips", "docs", "overview", "reference", "examples")], id="no-base"),
+            pytest.param([f"developer's prompt cache guide 中文 {s}" for s in ("docs", "overview", "examples", "tutorial", "reference")], id="possessive"),
+            pytest.param([f"developer’s prompt cache guide 中文 {s}" for s in ("docs", "overview", "examples", "tutorial", "reference")], id="curly-possessive"),
+            pytest.param([f"{name} prompt cache guide 中文" for name in ("deerflow", "Deerflow", "DeerFlow", "DEERFLOW", "DEERflow")], id="case-only"),
+            pytest.param([f"DeerFlow prompt cache guide{suffix} 中文" for suffix in ("", " tips", " docs", " overview", " reference")], id="infix"),
+            pytest.param([f"deerflow prompt cache guide 中文{suffix}" for suffix in ("", " TIPS", " DOCS", " OVERVIEW", " REFERENCE")], id="uppercase"),
+            pytest.param(["deerflow prompt cache guide 中文" + s for s in ("", " tips", " docs", " overview")] + ["DeerFlow prompt cache guide 中文 reference"], id="case-at-stop"),
+        ],
+    )
+    def test_jitter_unchanged_non_error_result_warns_and_hard_stops(self, queries):
+        ran: list[str] = []
+
+        @as_tool
+        def web_search(query: str) -> str:
+            """Search web."""
+            ran.append(query)
+            return "Cached snippet: no additional details found."
+
+        responses = [AIMessage(content="", tool_calls=[{"id": f"q{i}", "name": "web_search", "args": {"query": q}}]) for i, q in enumerate(queries)] + [AIMessage(content="Done.")]
+        model = _CapturingFakeMessagesListChatModel(responses=responses)
+        mw = LoopDetectionMiddleware(jitter_warn_threshold=3, jitter_hard_limit=5)
+        graph = create_agent(model=model, tools=[web_search], middleware=[mw])
+        graph.invoke({"messages": [("user", "Search prompt cache")]}, context={"thread_id": "jres-t", "run_id": "jres-r"})
+
+        assert ran == queries[:4]
+        assert mw.consume_stop_reason("jres-r") == "loop_capped"
+        assert [i for i, msgs in enumerate(model.seen_messages) if any(isinstance(m, HumanMessage) and m.name == "loop_warning" for m in msgs)] == [3]
+        warnings = [m.content for msgs in model.seen_messages for m in msgs if isinstance(m, HumanMessage) and m.name == "loop_warning"]
+        assert len(warnings) == 1
+        assert "argument-jitter" in str(warnings[0])
+        assert "identical stagnant results" in str(warnings[0])
+
+        # Reworded queries returning distinct content must not trigger a warning.
+        idx = {"n": 0}
+
+        @as_tool
+        def web_search_distinct(query: str) -> str:
+            """Search web."""
+            idx["n"] += 1
+            return f"Unique page #{idx['n']} for {query}"
+
+        ok_responses = [AIMessage(content="", tool_calls=[{"id": f"dq{i}", "name": "web_search", "args": {"query": q}}]) for i, q in enumerate(queries[:3])] + [AIMessage(content="Done.")]
+        web_search_distinct.name = "web_search"
+        ok_model = _CapturingFakeMessagesListChatModel(responses=ok_responses)
+        ok_mw = LoopDetectionMiddleware(jitter_warn_threshold=3, jitter_hard_limit=5)
+        ok_graph = create_agent(model=ok_model, tools=[web_search_distinct], middleware=[ok_mw])
+        ok_graph.invoke({"messages": [("user", "Search prompt cache")]}, context={"thread_id": "jres-ok-t", "run_id": "jres-ok-r"})
+
+        assert ok_mw.consume_stop_reason("jres-ok-r") is None
+        assert [m for msgs in ok_model.seen_messages for m in msgs if isinstance(m, HumanMessage) and m.name == "loop_warning"] == []
+
+    def test_rotating_error_classes_across_edits_warns_and_hard_stops(self):
+        from deerflow.agents.middlewares.tool_error_handling_middleware import ToolErrorHandlingMiddleware
+
+        step = {"n": 0}
+
+        @as_tool
+        def str_replace(path: str, old_str: str, new_str: str) -> str:
+            """Apply edit."""
+            return f"Updated {path}"
+
+        @as_tool
+        def bash(command: str) -> str:
+            """Run tests."""
+            step["n"] += 1
+            err = "TypeError: bad operand" if step["n"] % 2 == 1 else "KeyError: 'id'"
+            raise RuntimeError(f"{err}\nExit Code: 1")
+
+        responses = []
+        for i in range(6):
+            responses.append(AIMessage(content="", tool_calls=[{"id": f"e{i}", "name": "str_replace", "args": {"path": "/w/app.py", "old_str": f"v{i}", "new_str": f"v{i + 1}"}}]))
+            responses.append(AIMessage(content="", tool_calls=[{"id": f"b{i}", "name": "bash", "args": {"command": "pytest"}}]))
+        responses.append(AIMessage(content="Done."))
+
+        model = _CapturingFakeMessagesListChatModel(responses=responses)
+        mw = LoopDetectionMiddleware()
+        graph = create_agent(model=model, tools=[str_replace, bash], middleware=[ToolErrorHandlingMiddleware(), mw])
+        graph.invoke({"messages": [("user", "Fix app.py")]}, context={"thread_id": "rot-t", "run_id": "rot-r"})
+
+        assert mw.consume_stop_reason("rot-r") == "loop_capped"
+        warnings = [m.content for msgs in model.seen_messages for m in msgs if isinstance(m, HumanMessage) and m.name == "loop_warning"]
+        assert len(warnings) == 1
+        assert "Unconverged error churn" in str(warnings[0])
+        assert "TypeError" in str(warnings[0]) and "KeyError" in str(warnings[0])
+
+    def test_distinct_unconverged_error_classes_across_edits_eventually_stops(self):
+        from deerflow.agents.middlewares.tool_error_handling_middleware import ToolErrorHandlingMiddleware
+
+        errors = ["TypeError", "KeyError", "ValueError", "NameError", "IndexError", "ZeroDivisionError", "AttributeError"]
+        step = {"n": 0}
+
+        @as_tool
+        def str_replace(path: str, old_str: str, new_str: str) -> str:
+            """Apply edit."""
+            return f"Updated {path}"
+
+        @as_tool
+        def bash(command: str) -> str:
+            """Run tests."""
+            err = errors[min(step["n"], len(errors) - 1)]
+            step["n"] += 1
+            raise RuntimeError(f"{err}: failure #{step['n']}\nExit Code: 1")
+
+        responses = []
+        for i in range(len(errors)):
+            responses.append(AIMessage(content="", tool_calls=[{"id": f"de{i}", "name": "str_replace", "args": {"path": "/w/app.py", "old_str": f"a{i}", "new_str": f"b{i}"}}]))
+            responses.append(AIMessage(content="", tool_calls=[{"id": f"db{i}", "name": "bash", "args": {"command": "pytest"}}]))
+        responses.append(AIMessage(content="Done."))
+
+        model = _CapturingFakeMessagesListChatModel(responses=responses)
+        mw = LoopDetectionMiddleware()
+        graph = create_agent(model=model, tools=[str_replace, bash], middleware=[ToolErrorHandlingMiddleware(), mw])
+        graph.invoke({"messages": [("user", "Fix app.py")]}, context={"thread_id": "drot-t", "run_id": "drot-r"})
+
+        assert mw.consume_stop_reason("drot-r") == "loop_capped"
+        warnings = [m.content for msgs in model.seen_messages for m in msgs if isinstance(m, HumanMessage) and m.name == "loop_warning"]
+        assert len(warnings) == 1
+        assert "Unconverged error churn" in str(warnings[0])
+
+    def test_extract_error_signature_ignores_trailing_warning_noise(self):
+        content = "\n".join(
+            [
+                "Error: Tool 'bash' failed with RuntimeError: AssertionError: 404 != 200",
+                "warnings summary:",
+                "  DeprecationWarning: pkg_resources is deprecated",
+                "  PytestUnraisableExceptionWarning: unclosed resource",
+            ]
+        )
+        msg = ToolMessage(content=content, tool_call_id="c1", name="bash", status="error")
+        assert loop_detection_module._extract_error_signature(msg) == "AssertionError"
+
+    def test_period_3_pingpong_cycle_warns_then_hard_stops(self):
+        from deerflow.agents.middlewares.tool_error_handling_middleware import ToolErrorHandlingMiddleware
+
+        @as_tool
+        def read_file(path: str) -> str:
+            """Read file."""
+            return "content"
+
+        @as_tool
+        def str_replace(path: str, old_str: str, new_str: str) -> str:
+            """Apply edit."""
+            return f"Updated {path}"
+
+        @as_tool
+        def bash(command: str) -> str:
+            """Run tests."""
+            raise RuntimeError("ValueError: invalid schema\nExit Code: 1")
+
+        responses = []
+        for i in range(4):
+            responses.append(AIMessage(content="", tool_calls=[{"id": f"r{i}", "name": "read_file", "args": {"path": "/w/app.py"}}]))
+            responses.append(AIMessage(content="", tool_calls=[{"id": f"e{i}", "name": "str_replace", "args": {"path": "/w/app.py", "old_str": f"x{i}", "new_str": f"y{i}"}}]))
+            responses.append(AIMessage(content="", tool_calls=[{"id": f"b{i}", "name": "bash", "args": {"command": "pytest"}}]))
+        responses.append(AIMessage(content="Done."))
+
+        model = _CapturingFakeMessagesListChatModel(responses=responses)
+        mw = LoopDetectionMiddleware(warn_threshold=5, hard_limit=8, pingpong_warn_cycles=2, pingpong_hard_cycles=3)
+        graph = create_agent(model=model, tools=[read_file, str_replace, bash], middleware=[ToolErrorHandlingMiddleware(), mw])
+        graph.invoke({"messages": [("user", "Fix app.py")]}, context={"thread_id": "p3-t", "run_id": "p3-r"})
+
+        assert mw.consume_stop_reason("p3-r") == "loop_capped"
+        warnings = [m.content for msgs in model.seen_messages for m in msgs if isinstance(m, HumanMessage) and m.name == "loop_warning"]
+        assert len(warnings) == 1
+        assert "read_file -> str_replace -> bash" in str(warnings[0])
+        assert "ValueError" in str(warnings[0])
+
+    def test_stagnation_detection_disabled_keeps_all_new_detectors_inert(self):
+        from deerflow.agents.middlewares.tool_error_handling_middleware import ToolErrorHandlingMiddleware
+
+        @as_tool
+        def str_replace(path: str, old_str: str, new_str: str) -> str:
+            """Apply edit."""
+            return f"Updated {path}"
+
+        @as_tool
+        def bash(command: str) -> str:
+            """Run command."""
+            raise RuntimeError("ModuleNotFoundError: missing_pkg\nExit Code: 2")
+
+        # 1. Ping-pong edit/bash stays inert when disabled (Layer 1 thresholds raised high).
+        pp_responses = [
+            AIMessage(content="", tool_calls=[{"id": f"pe{i}", "name": "str_replace", "args": {"path": "/w/a.py", "old_str": f"a{i}", "new_str": f"b{i}"}}])
+            if i % 2 == 0
+            else AIMessage(content="", tool_calls=[{"id": f"pb{i}", "name": "bash", "args": {"command": "pytest"}}])
+            for i in range(6)
+        ] + [AIMessage(content="Done.")]
+        mw_pp = LoopDetectionMiddleware(warn_threshold=10, hard_limit=15, stagnation_detection_enabled=False)
+        model_pp = _CapturingFakeMessagesListChatModel(responses=pp_responses)
+        graph_pp = create_agent(model=model_pp, tools=[str_replace, bash], middleware=[ToolErrorHandlingMiddleware(), mw_pp])
+        graph_pp.invoke({"messages": [("user", "Fix")]}, context={"thread_id": "off-pp", "run_id": "off-pp-r"})
+        assert mw_pp.consume_stop_reason("off-pp-r") is None
+        assert [m for msgs in model_pp.seen_messages for m in msgs if isinstance(m, HumanMessage) and m.name == "loop_warning"] == []
+
+        # 2. Jitter + divergent-command error stagnation stay inert when disabled.
+        cmds = ["pytest a.py", "pytest a.py -q", "pytest a.py -v", "ls -la", "env", "pip list"]
+        jit_responses = [AIMessage(content="", tool_calls=[{"id": f"jc{i}", "name": "bash", "args": {"command": cmd}}]) for i, cmd in enumerate(cmds)] + [AIMessage(content="Done.")]
+        mw_jit = LoopDetectionMiddleware(warn_threshold=10, hard_limit=15, stagnation_detection_enabled=False)
+        model_jit = _CapturingFakeMessagesListChatModel(responses=jit_responses)
+        graph_jit = create_agent(model=model_jit, tools=[bash], middleware=[ToolErrorHandlingMiddleware(), mw_jit])
+        graph_jit.invoke({"messages": [("user", "Check")]}, context={"thread_id": "off-jit", "run_id": "off-jit-r"})
+        assert mw_jit.consume_stop_reason("off-jit-r") is None
+        assert [m for msgs in model_jit.seen_messages for m in msgs if isinstance(m, HumanMessage) and m.name == "loop_warning"] == []
+
+    def test_stagnation_warn_once_dedup_before_hard_stop(self):
+        from deerflow.agents.middlewares.tool_error_handling_middleware import ToolErrorHandlingMiddleware
+
+        @as_tool
+        def bash(command: str) -> str:
+            """Run tests."""
+            raise RuntimeError("ModuleNotFoundError: No module named 'missing_pkg'\nExit Code: 2")
+
+        cmds = ["pytest a.py", "pytest a.py -q", "pytest a.py -v", "pytest a.py -vv", "pytest a.py -s", "pytest a.py -x"]
+        responses = [AIMessage(content="", tool_calls=[{"id": f"w{i}", "name": "bash", "args": {"command": cmd}}]) for i, cmd in enumerate(cmds)] + [AIMessage(content="Done.")]
+        model = _CapturingFakeMessagesListChatModel(responses=responses)
+        mw = LoopDetectionMiddleware(jitter_warn_threshold=3, jitter_hard_limit=6)
+        graph = create_agent(model=model, tools=[bash], middleware=[ToolErrorHandlingMiddleware(), mw])
+        graph.invoke({"messages": [("user", "Run pytest")]}, context={"thread_id": "dedup-t", "run_id": "dedup-r"})
+
+        assert mw.consume_stop_reason("dedup-r") == "loop_capped"
+        warnings = [m.content for msgs in model.seen_messages for m in msgs if isinstance(m, HumanMessage) and m.name == "loop_warning"]
+        assert len(warnings) == 1
+        assert "argument-jitter" in str(warnings[0])
+
+    def test_layer1_precedence_over_stagnation_warning_when_both_qualify(self):
+        mw = LoopDetectionMiddleware(warn_threshold=2, hard_limit=5, jitter_warn_threshold=3, jitter_hard_limit=5)
+        runtime = _make_runtime("prec-t", "prec-r")
+
+        ai1 = AIMessage(id="ai1", content="", tool_calls=[{"id": "c1", "name": "bash", "args": {"command": "pytest tests/a.py"}}])
+        tm1 = ToolMessage(content="ModuleNotFoundError: missing", tool_call_id="c1", name="bash", status="error")
+        ai2 = AIMessage(id="ai2", content="", tool_calls=[{"id": "c2", "name": "bash", "args": {"command": "pytest tests/a.py -q"}}])
+        tm2 = ToolMessage(content="ModuleNotFoundError: missing", tool_call_id="c2", name="bash", status="error")
+        ai3 = AIMessage(id="ai3", content="", tool_calls=[{"id": "c3", "name": "bash", "args": {"command": "pytest tests/a.py"}}])
+
+        assert mw._track_and_check({"messages": [ai1]}, runtime) is None
+        assert mw._track_and_check({"messages": [ai1, tm1, ai2]}, runtime) is None
+        decision = mw._track_and_check({"messages": [ai1, tm1, ai2, tm2, ai3]}, runtime)
+
+        assert decision is not None
+        assert decision.action == "warn"
+        assert decision.detection_layer == "identical_call_set"
+        assert not mw._stagnation_warned.get(_scope_key("prec-t", "prec-r"))
+
+    def test_mixed_batch_sibling_error_does_not_penalize_succeeding_bash(self):
+        from deerflow.agents.middlewares.tool_error_handling_middleware import ToolErrorHandlingMiddleware
+
+        ran: list[str] = []
+
+        @as_tool
+        def bash(command: str) -> str:
+            """Run shell command."""
+            ran.append(command)
+            return f"ok: {command}"
+
+        @as_tool
+        def read_file(path: str) -> str:
+            """Read file."""
+            raise FileNotFoundError(f"No such file: {path}")
+
+        responses = [
+            AIMessage(
+                content="",
+                tool_calls=[
+                    {"id": f"b{i}", "name": "bash", "args": {"command": f"echo step-{i}"}},
+                    {"id": f"r{i}", "name": "read_file", "args": {"path": f"/missing_{i}.txt"}},
+                ],
+            )
+            for i in range(4)
+        ] + [
+            AIMessage(content="", tool_calls=[{"id": "zip1", "name": "bash", "args": {"command": "zip -r outputs.zip ."}}]),
+            AIMessage(content="Packaged outputs."),
+        ]
+        model = _CapturingFakeMessagesListChatModel(responses=responses)
+        mw = LoopDetectionMiddleware()
+        graph = create_agent(model=model, tools=[bash, read_file], middleware=[ToolErrorHandlingMiddleware(), mw])
+        result = graph.invoke({"messages": [("user", "Prepare outputs")]}, context={"thread_id": "mix-t", "run_id": "mix-r"})
+
+        assert result["messages"][-1].content == "Packaged outputs."
+        assert "zip -r outputs.zip ." in ran
+        assert mw.consume_stop_reason("mix-r") is None
+        assert [m for msgs in model.seen_messages for m in msgs if isinstance(m, HumanMessage) and m.name == "loop_warning"] == []
+
+    def test_successful_batch_commands_on_distinct_files_are_not_stopped(self):
+        ran: list[str] = []
+
+        @as_tool
+        def bash(command: str) -> str:
+            """Render CSV."""
+            ran.append(command)
+            return "done"
+
+        cmds = [f"python render.py --output-dir reports --theme dark city{n}.csv" for n in range(1, 6)]
+        responses = [AIMessage(content="", tool_calls=[{"id": f"csv{i}", "name": "bash", "args": {"command": cmd}}]) for i, cmd in enumerate(cmds)] + [AIMessage(content="All 5 rendered.")]
+        model = _CapturingFakeMessagesListChatModel(responses=responses)
+        mw = LoopDetectionMiddleware()
+        graph = create_agent(model=model, tools=[bash], middleware=[mw])
+        result = graph.invoke({"messages": [("user", "Render reports")]}, context={"thread_id": "csv-t", "run_id": "csv-r"})
+
+        assert result["messages"][-1].content == "All 5 rendered."
+        assert ran == cmds
+        assert mw.consume_stop_reason("csv-r") is None
+        assert [m for msgs in model.seen_messages for m in msgs if isinstance(m, HumanMessage) and m.name == "loop_warning"] == []
+
+    @pytest.mark.parametrize("enabled", [True, False])
+    def test_malformed_web_fetch_url_does_not_crash_after_model(self, enabled):
+        from deerflow.agents.middlewares.tool_error_handling_middleware import ToolErrorHandlingMiddleware
+
+        @as_tool
+        def web_fetch(url: str) -> str:
+            """Fetch URL."""
+            raise ValueError(f"Invalid URL: {url}")
+
+        responses = [
+            AIMessage(content="", tool_calls=[{"id": "bad_url", "name": "web_fetch", "args": {"url": "https://[::1"}}]),
+            AIMessage(content="Handled invalid URL."),
+        ]
+        model = _CapturingFakeMessagesListChatModel(responses=responses)
+        mw = LoopDetectionMiddleware(stagnation_detection_enabled=enabled)
+        graph = create_agent(model=model, tools=[web_fetch], middleware=[ToolErrorHandlingMiddleware(), mw])
+        result = graph.invoke({"messages": [("user", "Fetch page")]}, context={"thread_id": f"url-{enabled}", "run_id": f"url-r-{enabled}"})
+
+        assert result["messages"][-1].content == "Handled invalid URL."
+        assert mw.consume_stop_reason(f"url-r-{enabled}") is None
+
+    def test_unclassified_bash_unknown_errors_do_not_merge_across_unrelated_commands(self):
+        from types import SimpleNamespace
+
+        from deerflow.sandbox.sandbox import CommandOutput
+        from deerflow.sandbox.tools import _bash_command_result
+
+        mw = LoopDetectionMiddleware()
+        runtime = _make_runtime("unk-t", "unk-r")
+        steps = [
+            ("c1", "git diff --exit-code", CommandOutput(output="diff --git a/x b/x", exit_code=1), "diff --git a/x b/x\nExit Code: 1"),
+            ("c2", "ls /missing", CommandOutput(output="ls: cannot access '/missing'", exit_code=2), "ls: cannot access '/missing'\nExit Code: 2"),
+            ("c3", "jq . broken.json", CommandOutput(output="parse error: Invalid numeric literal", exit_code=4), "parse error: Invalid numeric literal\nExit Code: 4"),
+            ("c4", "gzip -t bad.gz", CommandOutput(output="gzip: bad.gz: invalid compressed data", exit_code=1), "gzip: bad.gz: invalid compressed data\nExit Code: 1"),
+        ]
+        messages = []
+        for idx, (cid, cmd, out, text) in enumerate(steps, start=1):
+            ai = AIMessage(id=f"ai-{idx}", content="", tool_calls=[{"id": cid, "name": "bash", "args": {"command": cmd}}])
+            messages.append(ai)
+            assert mw._track_and_check({"messages": list(messages)}, runtime) is None
+            tm = _bash_command_result(SimpleNamespace(tool_call_id=cid), out, text)
+            assert isinstance(tm, ToolMessage)
+            messages.append(tm)
+
+        pwd_ai = AIMessage(id="ai-5", content="", tool_calls=[{"id": "c5", "name": "bash", "args": {"command": "pwd"}}])
+        messages.append(pwd_ai)
+        assert mw._track_and_check({"messages": list(messages)}, runtime) is None
+        assert mw.consume_stop_reason("unk-r") is None
+
+    def test_distinct_cjk_web_searches_sharing_ascii_token_are_not_stopped(self):
+        ran: list[str] = []
+
+        @as_tool
+        def web_search(query: str) -> str:
+            """Search the web."""
+            ran.append(query)
+            return "No results found."
+
+        queries = [
+            "2026年 比亚迪 财报",
+            "2026年 宁德时代 营收",
+            "2026年 蔚来 销量",
+            "2026年 小鹏 交付量",
+            "2026年 理想 利润",
+        ]
+        responses = [AIMessage(content="", tool_calls=[{"id": f"cn{i}", "name": "web_search", "args": {"query": q}}]) for i, q in enumerate(queries)] + [AIMessage(content="Finished all 5 queries.")]
+        model = _CapturingFakeMessagesListChatModel(responses=responses)
+        mw = LoopDetectionMiddleware()
+        graph = create_agent(model=model, tools=[web_search], middleware=[mw])
+        result = graph.invoke({"messages": [("user", "调研2026年五家新能源车企财报")]}, context={"thread_id": "cjk-fp-t", "run_id": "cjk-fp-r"})
+
+        assert result["messages"][-1].content == "Finished all 5 queries."
+        assert ran == queries
+        assert mw.consume_stop_reason("cjk-fp-r") is None
+        assert [m for msgs in model.seen_messages for m in msgs if isinstance(m, HumanMessage) and m.name == "loop_warning"] == []
+
+    @pytest.mark.parametrize("template", ["{base} {word}", "{base}{word}", "{word} {base}", "{word}{base}", "{word}：{base}"])
+    def test_pure_cjk_web_search_jitter_loop_warns_and_hard_stops(self, template):
+        ran: list[str] = []
+
+        @as_tool
+        def web_search(query: str) -> str:
+            """Search the web."""
+            ran.append(query)
+            return "No results found."
+
+        base = "北京今日天气预报"
+        queries = [base, *(template.format(base=base, word=word) for word in ("查询", "最新", "实时", "详情"))]
+        responses = [AIMessage(content="", tool_calls=[{"id": f"jcn{i}", "name": "web_search", "args": {"query": q}}]) for i, q in enumerate(queries)] + [AIMessage(content="Should not reach.")]
+        model = _CapturingFakeMessagesListChatModel(responses=responses)
+        mw = LoopDetectionMiddleware()
+        graph = create_agent(model=model, tools=[web_search], middleware=[mw])
+        result = graph.invoke({"messages": [("user", "查北京天气")]}, context={"thread_id": "cjk-fn-t", "run_id": "cjk-fn-r"})
+
+        warnings = [m for msgs in model.seen_messages for m in msgs if isinstance(m, HumanMessage) and m.name == "loop_warning"]
+        assert len(warnings) == 1
+        assert "jitter" in str(warnings[0].content).lower()
+        assert len(ran) == 4
+        assert mw.consume_stop_reason("cjk-fn-r") == "loop_capped"
+        assert "[FORCED STOP]" in str(result["messages"][-1].content)
+
+    @pytest.mark.parametrize(
+        ("raw", "expected_present", "expected_absent"),
+        [
+            ("src/app.py --output-dir=reports https://example.com/a/b", {"src/app.py", "--output-dir", "report", "https://example.com/a/b"}, {"a"}),
+            ("running tests boxes class x 1", {"runn", "test", "box", "class"}, {"x", "1"}),
+            ("F 股价 第1章", {"f", "股价", "第", "1", "章"}, set()),
+            ("café über москва 한국어 테스트", {"café", "über", "москва", "한국어", "테스트"}, {"caf"}),
+            ("東京タワー テスト", {"東京", "京タ", "タワ", "ワー", "テス", "スト"}, set()),
+        ],
+    )
+    def test_jitter_tokenizer_preserves_ascii_parity_and_multilingual_tokens(self, raw, expected_present, expected_absent):
+        from deerflow.agents.middlewares.loop_detection_middleware import _extract_jitter_feature
+
+        feat = _extract_jitter_feature([{"name": "web_search", "args": {"query": raw}}])
+        assert feat is not None
+        _, tokens = feat
+        assert expected_present <= tokens
+        assert tokens.isdisjoint(expected_absent)
+
+    def test_distinct_cjk_grep_patterns_in_same_dir_do_not_trigger_jitter(self):
+        from deerflow.agents.middlewares.loop_detection_middleware import (
+            _CallObservation,
+            _extract_jitter_feature,
+            _extract_target_signature,
+            _jaccard_similarity,
+        )
+
+        patterns = ["用户认证流程", "订单支付结算", "权限角色校验"]
+        calls = [[{"name": "grep", "args": {"path": "docs", "pattern": pat}}] for pat in patterns]
+        feats = [_extract_jitter_feature(c) for c in calls]
+        assert all(f is not None for f in feats)
+        assert _jaccard_similarity(feats[0][1], feats[1][1]) < 0.55
+        assert _jaccard_similarity(feats[0][1], feats[2][1]) < 0.55
+
+        mw = LoopDetectionMiddleware()
+        history = [
+            _CallObservation(
+                call_hash=f"h{i}",
+                message_id=f"m{i}",
+                result_hash="err",
+                raw_result_hash="err",
+                tool_names=("grep",),
+                jitter_feature=feats[i],
+                target_signature=_extract_target_signature(calls[i]),
+                is_error=True,
+                error_signature="EmptyOrNotFound",
+                settled=(i < 2),
+            )
+            for i in range(3)
+        ]
+        decision, warn_key = mw._check_jitter_stagnation(history, history[-1], ("grep-t", "grep-r"))
+        assert decision is None and warn_key is None
+
+    @pytest.mark.parametrize(
+        ("query", "next_query", "expect_pingpong"),
+        [
+            ("比亚迪财务数据", "比亚迪财务数据", True),
+            ("比亚迪财务数据", "宁德时代产能规划", False),
+            ("DeerFlow 中文文档", "deerflow 中文文档", True),
+            ("DeerFlow 中文文档", "deerflow 中文文档 tips", False),
+        ],
+    )
+    def test_cjk_target_signatures_are_distinct_and_control_pingpong_breakout(self, query, next_query, expect_pingpong):
+        from deerflow.agents.middlewares.loop_detection_middleware import _extract_target_signature
+
+        sig_a = _extract_target_signature([{"name": "web_search", "args": {"query": query}}])
+        sig_b = _extract_target_signature([{"name": "web_search", "args": {"query": next_query}}])
+        assert sig_a is not None and sig_b is not None
+        assert (sig_a == sig_b) is expect_pingpong
+
+        mw = LoopDetectionMiddleware(warn_threshold=5, jitter_warn_threshold=5)
+        runtime = _make_runtime(f"cjk-pp-t-{expect_pingpong}", f"cjk-pp-r-{expect_pingpong}")
+        messages = []
+        # Establish 2 cycles of web_search(error on query A) <-> read_file(same content)
+        for cycle in range(2):
+            ws_id = f"ws-{cycle}"
+            rf_id = f"rf-{cycle}"
+            messages.append(AIMessage(id=f"ai-ws-{cycle}", content="", tool_calls=[{"id": ws_id, "name": "web_search", "args": {"query": query if cycle == 0 else query.lower()}}]))
+            mw._track_and_check({"messages": list(messages)}, runtime)
+            messages.append(ToolMessage(content="TimeoutError: search timed out", tool_call_id=ws_id, name="web_search", status="error"))
+            messages.append(AIMessage(id=f"ai-rf-{cycle}", content="", tool_calls=[{"id": rf_id, "name": "read_file", "args": {"path": "/notes.md"}}]))
+            mw._track_and_check({"messages": list(messages)}, runtime)
+            messages.append(ToolMessage(content="notes content", tool_call_id=rf_id, name="read_file", status="success"))
+
+        messages.append(AIMessage(id="ai-next", content="", tool_calls=[{"id": "ws-next", "name": "web_search", "args": {"query": next_query}}]))
+        decision = mw._track_and_check({"messages": list(messages)}, runtime)
+        if expect_pingpong:
+            assert decision is not None
+            assert decision.detection_layer == "pingpong_cycle"
+            assert decision.action == "warn"
+        else:
+            assert decision is None
+
+    @pytest.mark.parametrize(
+        ("case_id", "queries"),
+        [
+            ("tickers", [f"{ticker} 年度财务报告" for ticker in ("AAPL", "MSFT", "GOOG", "NVDA", "TSLA")]),
+            ("years", [f"比亚迪 {year} 年度报告" for year in range(2019, 2024)]),
+            ("tickers-shared-year", [f"{ticker} 2026 年度财务报告" for ticker in ("AAPL", "MSFT", "GOOG", "NVDA", "TSLA")]),
+            ("cities", [f"{city} 年度统计公报" for city in ("北京", "上海", "深圳", "杭州", "广州")]),
+            ("unspaced", [f"{city}年度统计公报" for city in ("北京", "上海", "深圳", "杭州", "广州")]),
+            ("suffix", [f"2026 年度统计公报 {city}" for city in ("北京", "上海", "深圳", "杭州", "广州")]),
+            ("letters", [f"{ticker} 股价" for ticker in "FTVCD"]),
+            ("chapters", [f"第{i}章" for i in range(1, 6)]),
+            ("comparison", [f"{ticker} 2026 年度财务报告" for ticker in ("AAPL", "MSFT", "GOOG", "NVDA", "AAPL MSFT GOOG NVDA")]),
+            ("symbols", ["年度财务报告", *(f"年度财务报告 {ticker}" for ticker in ("AAPL", "MSFT", "GOOG", "NVDA"))]),
+            ("lowercase-symbols", ["年度财务报告", *(f"年度财务报告 {ticker}" for ticker in ("aapl", "msft", "goog", "nvda"))]),
+            ("city-expansion", ["年度统计公报", *(f"年度统计公报 {city}" for city in ("北京", "上海", "深圳", "杭州"))]),
+            ("city-summary", ["年度统计公报" + s for s in ("", " 北京 海淀 朝阳", " 上海 浦东 黄浦", " 杭州 西湖 余杭", " 北京 上海 杭州")]),
+            ("stock-summary", ["年度财务报告" + s for s in ("", " aapl apple iphone", " msft microsoft azure", " goog google android", " aapl msft goog")]),
+            ("ambiguous-symbols", [f"{symbol} 年度财务报告" for symbol in ("TIPS", "DOCS", "PDF", "SUMMARY", "LATEST")]),
+            ("ambiguous-symbols-year", [f"{symbol} 2026 年度财务报告" for symbol in ("TIPS", "DOCS", "PDF", "SUMMARY", "LATEST")]),
+            ("symbols-region", [f"US {symbol} 2026 年度财务报告" for symbol in ("TIPS", "DOCS", "PDF", "SUMMARY", "LATEST")]),
+            ("exchange-symbols", [f"US NYSE {symbol} 2026 年度财务报告" for symbol in ("TIPS", "DOCS", "PDF", "SUMMARY", "LATEST")]),
+            ("symbols-without-year", [f"US NYSE 年度财务报告 {symbol}" for symbol in ("TIPS", "DOCS", "PDF", "SUMMARY", "LATEST")]),
+            ("symbols-without-year-after-base", ["US NYSE 年度财务报告" + s for s in ("", " TIPS", " DOCS", " PDF", " SUMMARY")]),
+            ("symbols-at-end", [f"US NYSE 2026 年度财务报告 {symbol}" for symbol in ("TIPS", "DOCS", "PDF", "SUMMARY", "LATEST")]),
+            ("symbols-after-base", ["US NYSE 2026 年度财务报告" + s for s in ("", " TIPS", " DOCS", " PDF", " SUMMARY")]),
+            ("symbols-after-title", ["年度财务报告" + s for s in ("", " tips", " docs", " pdf", " summary")]),
+            ("page-after-base", ["页面加载性能分析 deerflow route" + s for s in ("", " docs", " overview", " examples", " tutorial")]),
+            ("symbols-after-year", [f"年度财务报告 US NYSE 2026 {symbol}" for symbol in ("tips", "docs", "pdf", "summary", "latest")]),
+            ("spaced-label", [f"deerflow web api endpoint : {word} 中文" for word in ("docs", "overview", "examples", "tutorial", "reference")]),
+            ("other-names", [f"deerflow web api component {word} 中文" for word in ("docs", "overview", "examples", "tutorial", "reference")]),
+            ("marked-names", [f"deerflow web api endpoint: {word} 中文" for word in ("docs", "overview", "examples", "tutorial", "reference")]),
+            ("supplementary", [f"{name} market analysis annual report statistics" for name in "𠮷𠀀𠮟𠀋𠜎"]),
+            ("route-names", [f"deerflow route {word} 页面加载性能分析" for word in ("docs", "overview", "examples", "tutorial", "reference")]),
+            ("english-route-names", [f"deerflow web route {word} 中文" for word in ("docs", "overview", "examples", "tutorial", "reference")]),
+            ("english-route-after-base", [f"deerflow web route{suffix} 中文" for suffix in ("", " docs", " overview", " examples", " tutorial")]),
+            ("route-after-base", ["deerflow route 页面加载性能分析", *(f"deerflow route {word} 页面加载性能分析" for word in ("docs", "overview", "examples", "tutorial"))]),
+            ("route-at-end", [f"页面加载性能分析 deerflow route {word}" for word in ("docs", "overview", "examples", "tutorial", "reference")]),
+            ("module-names", [f"project api module {word} 使用说明" for word in ("docs", "overview", "examples", "tutorial", "reference")]),
+            ("quoted-phrases", [f'软件技术文档 "deerflow {word} guide"' for word in ("tips", "docs", "pdf", "summary", "latest")]),
+            ("single-quotes", [f"developer's 'prompt {word} cache guide' 中文" for word in ("docs", "overview", "examples", "tutorial", "reference")]),
+            ("curly-quotes", [f"deerflow ‘prompt {word} cache guide’ 中文" for word in ("docs", "overview", "examples", "tutorial", "reference")]),
+            ("compounds", [f"{word}引擎 使用性能分析报告" for word in ("查询", "搜索", "最新", "实时", "详细")]),
+            ("hangul", [f"{city} 한국 경제 연간 연구 통계 보고서" for city in ("서울", "부산", "대구", "인천", "대전")]),
+            ("numbered", ["年度统计公报", *(f"年度统计公报 {year}" for year in range(2020, 2024))]),
+            ("ordered", [f"{route} 高铁时刻表" for route in ("北京 上海 广州", "上海 北京 广州", "广州 北京 上海", "北京 广州 上海", "上海 广州 北京")]),
+        ],
+    )
+    def test_distinct_identifiers_with_shared_cjk_phrase_are_not_stopped(self, case_id, queries):
+        ran: list[str] = []
+
+        @as_tool
+        def web_search(query: str) -> str:
+            """Search the web."""
+            ran.append(query)
+            return "No results found."
+
+        responses = [AIMessage(content="", tool_calls=[{"id": f"id-{case_id}-{i}", "name": "web_search", "args": {"query": q}}]) for i, q in enumerate(queries)] + [AIMessage(content="Completed all 5 queries.")]
+        model = _CapturingFakeMessagesListChatModel(responses=responses)
+        mw = LoopDetectionMiddleware()
+        graph = create_agent(model=model, tools=[web_search], middleware=[mw])
+        result = graph.invoke({"messages": [("user", "Search reports")]}, context={"thread_id": f"cjk-id-t-{case_id}", "run_id": f"cjk-id-r-{case_id}"})
+
+        signatures = {loop_detection_module._extract_target_signature([{"name": "web_search", "args": {"query": q}}]) for q in queries}
+        assert None not in signatures and len(signatures) == len(queries)
+        assert result["messages"][-1].content == "Completed all 5 queries."
+        assert ran == queries
+        assert mw.consume_stop_reason(f"cjk-id-r-{case_id}") is None
+        assert [m for msgs in model.seen_messages for m in msgs if isinstance(m, HumanMessage) and m.name == "loop_warning"] == []
+
+    def test_cjk_jitter_warns_once_per_target_with_the_same_empty_result(self):
+        ran = []
+
+        @as_tool
+        def web_search(query: str) -> str:
+            """Search the web."""
+            ran.append(query)
+            return "No results found."
+
+        queries = [f"{city}今日天气预报{suffix}" for city in ("北京", "上海") for suffix in ("", " 最新", " 实时", " 详情")]
+        responses = [AIMessage(content="", tool_calls=[{"id": f"city-{i}", "name": "web_search", "args": {"query": q}}]) for i, q in enumerate(queries)]
+        model = _CapturingFakeMessagesListChatModel(responses=[*responses, AIMessage(content="Done.")])
+        mw = LoopDetectionMiddleware()
+        graph = create_agent(model=model, tools=[web_search], middleware=[mw])
+        graph.invoke({"messages": [("user", "Check both cities")]}, context={"thread_id": "cities-t", "run_id": "cities-r"})
+
+        assert ran == queries
+        assert [i for i, msgs in enumerate(model.seen_messages) if any(isinstance(m, HumanMessage) and m.name == "loop_warning" for m in msgs)] == [3, 7]
+        assert mw.consume_stop_reason("cities-r") is None
+
+    @pytest.mark.parametrize("query", ["北京天气预报", "Beijing weather forecast"])
+    def test_search_time_ranges_are_distinct_targets(self, query):
+        ran = []
+
+        @as_tool
+        def web_search(query: str, time_range: str | None = None) -> str:
+            """Search the web."""
+            ran.append(time_range)
+            return "No results found."
+
+        ranges = [None, "day", "week", "month", "year"]
+        calls = [{"id": f"range-{i}", "name": "web_search", "args": {"query": query, "time_range": period}} for i, period in enumerate(ranges)]
+        model = _CapturingFakeMessagesListChatModel(responses=[AIMessage(content="", tool_calls=[call]) for call in calls] + [AIMessage(content="Done.")])
+        mw = LoopDetectionMiddleware()
+        graph = create_agent(model=model, tools=[web_search], middleware=[mw])
+        graph.invoke({"messages": [("user", "Check the weather")]}, context={"thread_id": "range-t", "run_id": "range-r"})
+
+        assert ran == ranges
+        assert len({loop_detection_module._extract_target_signature([call]) for call in calls}) == len(ranges)
+        assert mw.consume_stop_reason("range-r") is None
+        assert not any(isinstance(m, HumanMessage) and m.name == "loop_warning" for msgs in model.seen_messages for m in msgs)
+
+    @pytest.mark.parametrize("configured_limit", [5, None])
+    def test_search_limit_retries_only_stop_when_results_stagnate(self, monkeypatch, configured_limit):
+        from ddgs.ddgs import DDGS
+        from ddgs.results import TextResult
+
+        from deerflow.community.ddg_search.tools import web_search_tool
+        from deerflow.config.app_config import AppConfig, pop_current_app_config, push_current_app_config
+        from deerflow.config.tool_config import ToolConfig
+
+        options = {"max_results": configured_limit} if configured_limit is not None else {}
+        tool = ToolConfig(name="web_search", group="web", use="deerflow.community.ddg_search.tools:web_search_tool", **options)
+        rows = [TextResult(title=f"Result {i}", href=f"https://example.com/{i}", body="Weather") for i in range(6)]
+        engine = SimpleNamespace(provider="offline", name="offline", search=MagicMock(return_value=rows))
+        monkeypatch.setattr(DDGS, "_get_network_client", lambda self: None)
+        monkeypatch.setattr(DDGS, "_get_engines", lambda self, category, backend: [engine])
+
+        calls = [{"id": f"limit-{i}", "name": "web_search", "args": {"query": "Beijing weather forecast", "time_range": "week", "max_results": i}} for i in range(1, 7)]
+        model = _CapturingFakeMessagesListChatModel(responses=[AIMessage(content="", tool_calls=[call]) for call in calls] + [AIMessage(content="Done.")])
+        mw = LoopDetectionMiddleware()
+        graph = create_agent(model=model, tools=[web_search_tool], middleware=[mw])
+        push_current_app_config(AppConfig(sandbox={"use": "test"}, tools=[tool]))
+        try:
+            result = graph.invoke({"messages": [("user", "Check the weather")]}, context={"thread_id": "limit-t", "run_id": "limit-r"})
+        finally:
+            pop_current_app_config()
+
+        counts = [json.loads(m.content)["total_results"] for m in result["messages"] if isinstance(m, ToolMessage)]
+        assert counts == ([5] * 4 if configured_limit else [1, 2, 3, 4, 5, 6])
+        assert mw.consume_stop_reason("limit-r") == ("loop_capped" if configured_limit else None)
+
+    @pytest.mark.parametrize("base", ["比亚迪 2026 财报", "AAPL 2026 财报", "AAPL 财报 2026"])
+    def test_mixed_cjk_additive_jitter_still_warns_and_hard_stops(self, base):
+        ran: list[str] = []
+
+        @as_tool
+        def web_search(query: str) -> str:
+            """Search the web."""
+            ran.append(query)
+            return "No results found."
+
+        queries = [base + suffix for suffix in ("", " pdf", " 详情", " 最新", " 汇总")]
+        responses = [AIMessage(content="", tool_calls=[{"id": f"add-{i}", "name": "web_search", "args": {"query": q}}]) for i, q in enumerate(queries)] + [AIMessage(content="Should not reach.")]
+        model = _CapturingFakeMessagesListChatModel(responses=responses)
+        mw = LoopDetectionMiddleware()
+        graph = create_agent(model=model, tools=[web_search], middleware=[mw])
+        result = graph.invoke({"messages": [("user", f"查{base}")]}, context={"thread_id": "cjk-add-t", "run_id": "cjk-add-r"})
+
+        warnings = [m for msgs in model.seen_messages for m in msgs if isinstance(m, HumanMessage) and m.name == "loop_warning"]
+        assert len(warnings) == 1
+        assert "jitter" in str(warnings[0].content).lower()
+        assert ran == queries[:4]
+        assert [i for i, msgs in enumerate(model.seen_messages) if any(isinstance(m, HumanMessage) and m.name == "loop_warning" for m in msgs)] == [3]
+        assert mw.consume_stop_reason("cjk-add-r") == "loop_capped"
+        assert "[FORCED STOP]" in str(result["messages"][-1].content)

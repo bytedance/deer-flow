@@ -20,6 +20,7 @@ from urllib.parse import quote
 
 from deerflow.config.paths import VIRTUAL_PATH_PREFIX, get_paths
 from deerflow.runtime.user_context import get_effective_user_id
+from deerflow.utils.file_lock import exclusive_file_lock
 from deerflow.utils.host_paths import windows_incompatible_segment
 from deerflow.utils.thread_id import validate_thread_id
 
@@ -94,6 +95,18 @@ def ensure_uploads_dir(thread_id: str, *, user_id: str | None = None) -> Path:
     return base
 
 
+@contextmanager
+def upload_copy_lock(uploads_dir: Path) -> Iterator[None]:
+    """Order remote upload copies with upload deletion for one thread.
+
+    Every writer of a remote upload copy (Gateway publication, channel
+    transfers) and the upload DELETE hold it, so a deletion never removes a
+    same-name replacement. The sidecar stays out of upload listings.
+    """
+    with exclusive_file_lock(uploads_dir.with_name(".upload-copy.lock")):
+        yield
+
+
 def normalize_filename(filename: str) -> str:
     """Sanitize a filename by extracting its basename.
 
@@ -119,6 +132,15 @@ def normalize_filename(filename: str) -> str:
     # but they indicate a Windows-style path that should be stripped or rejected.
     if "\\" in safe:
         raise ValueError(f"Filename contains backslash: {filename!r}")
+    # Reject colons left in the basename. A drive-absolute spelling such as
+    # "C:/reports/report.txt" is stripped on every platform. Windows also strips
+    # drive-relative "C:report.txt", while POSIX keeps that colon in the basename
+    # and rejects it here. A colon that survives normalization addresses an NTFS
+    # Alternate Data Stream on Windows ("notes.txt:hidden" writes an invisible
+    # stream on notes.txt instead of a new file), matching
+    # skills.installer.is_unsafe_zip_member.
+    if ":" in safe:
+        raise ValueError(f"Filename contains colon: {filename!r}")
     if len(safe.encode("utf-8")) > _MAX_FILENAME_BYTES:
         raise ValueError(f"Filename too long: {len(safe)} chars")
     if is_reserved_upload_filename(safe):
@@ -526,7 +548,7 @@ def _open_upload_copy_source(base_dir: Path, filename: str, src: Path, *, snapsh
         yield captured, src_stat
 
 
-def copy_upload_file_no_symlink(base_dir: Path, filename: str, src: Path, *, snapshot_path: Path | None = None) -> Path:
+def copy_upload_file_no_symlink(base_dir: Path, filename: str, src: Path, *, snapshot_path: Path | None = None, reservation: tuple[str, set[str]] | None = None) -> Path:
     """Copy *src* into an upload destination without following a destination symlink.
 
     Matches ``shutil.copy2`` for content, permission bits and timestamps, but
@@ -543,6 +565,9 @@ def copy_upload_file_no_symlink(base_dir: Path, filename: str, src: Path, *, sna
     ``_N`` suffix claimed by :func:`claim_unique_filename`, and the
     returned path is the name the bytes actually landed under (issue #3750).
 
+    A batch can pass its reserved name and shared set of claims as ``reservation``.
+    Still validate the requested filename before publishing the reserved name.
+
     With ``snapshot_path``, first capture the opened source there and publish
     those captured bytes. The caller owns this path in a private directory
     outside the sandbox tree and can convert it without reopening ``src``.
@@ -552,8 +577,11 @@ def copy_upload_file_no_symlink(base_dir: Path, filename: str, src: Path, *, sna
         validate_upload_destination(base_dir, safe_name)
         # Skip known collisions before staging; the atomic link still decides
         # whether this candidate is free when concurrent writers publish.
-        seen = _existing_dir_names(base_dir)
-        candidate = claim_unique_filename(safe_name, seen)
+        if reservation is None:
+            seen = _existing_dir_names(base_dir)
+            candidate = claim_unique_filename(safe_name, seen)
+        else:
+            candidate, seen = reservation
         while True:
             try:
                 captured.seek(0)
@@ -632,6 +660,9 @@ def publish_upload_copy(base_dir: Path, filename: str, src: Path, *, claim_seed:
     claim_seed = normalize_filename(claim_seed)
     seen_names.add(filename)
     with _open_upload_copy_source(base_dir, filename, src, snapshot_path=snapshot_path) as (source, src_stat):
+        # A reserved suffix must not bypass an unsafe requested path, including a Markdown companion.
+        if filename != claim_seed:
+            validate_upload_destination(base_dir, claim_seed, exclusive=True)
         while True:
             try:
                 source.seek(0)

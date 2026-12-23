@@ -14,6 +14,7 @@ import {
   createHtmlPreviewScrollKey,
   HTML_PREVIEW_SCROLL_MESSAGE_SOURCE,
 } from "@/core/artifacts/preview";
+import { rehypeArtifactSourceRanges } from "@/core/artifacts/selection-dom";
 import {
   type ArtifactImageContext,
   resolveArtifactImageURL,
@@ -118,24 +119,64 @@ const ArtifactTablePreview = dynamic(() =>
   ),
 );
 
+function SvgArtifactImage({
+  src,
+  filename,
+}: {
+  src?: string;
+  filename: string;
+}) {
+  const { t } = useI18n();
+  // Image mode disables SVG scripts. A data URL also gives the image an opaque
+  // origin if the user opens it separately through the browser's image menu.
+  const [failedSrc, setFailedSrc] = useState<string>();
+  if (!src || failedSrc === src) {
+    return (
+      <p className="text-muted-foreground p-6 text-sm" role="status">
+        {t.artifactPreview.previewFailed}
+      </p>
+    );
+  }
+  return (
+    <img
+      alt={filename}
+      className="size-full object-contain"
+      src={src}
+      onError={() => setFailedSrc(src)}
+    />
+  );
+}
+
 export function ArtifactFilePreview({
   content,
+  svgImageUrl,
   language,
   scrollKey,
   url,
   artifact,
   truncated = false,
   active = true,
+  onTextSelection,
 }: {
   content: string;
+  svgImageUrl?: string;
   language: string;
   scrollKey: string;
   url?: string;
   artifact?: ArtifactImageContext;
   truncated?: boolean;
   active?: boolean;
+  onTextSelection?: (container: HTMLElement) => void;
 }) {
   const { t } = useI18n();
+  const selectionPlugins = useMemo(
+    () =>
+      [
+        ...(artifactMarkdownPlugins.rehypePlugins ?? []),
+        [rehypeArtifactSourceRanges, { source: content }],
+      ] as typeof artifactMarkdownPlugins.rehypePlugins,
+    [content],
+  );
   const { filepath, threadId, isMock } = artifact ?? {};
   const transformUrl = useCallback<UrlTransform>(
     (src, key, node) =>
@@ -220,37 +261,53 @@ export function ArtifactFilePreview({
       return;
     }
     const controller = new AbortController();
-    let objectUrl: string | undefined;
-    void prepareHtmlPreview(content ?? "", url, controller.signal).then(
+    const reader = new FileReader();
+    const showError = () => {
+      if (!controller.signal.aborted)
+        setHtmlPreview({ identity: previewIdentity, error: true });
+    };
+    reader.onerror = showError;
+    void prepareHtmlPreview(content, url, controller.signal).then(
       (prepared) => {
         if (controller.signal.aborted) {
           return;
         }
-        const previewContent = appendHtmlPreviewScrollRestoration(
+        const html = appendHtmlPreviewScrollRestoration(
           prepared.content,
           scrollKey,
         );
-        objectUrl = URL.createObjectURL(
-          new Blob([previewContent], { type: "text/html;charset=utf-8" }),
+        // A data document has an opaque origin and honors the artifact's doctype,
+        // including quirks mode for HTML fragments. srcdoc forces standards mode.
+        reader.onload = () => {
+          if (!controller.signal.aborted && typeof reader.result === "string") {
+            setHtmlPreview({
+              identity: previewIdentity,
+              url: reader.result,
+              failedResources: prepared.failedResources,
+            });
+          }
+        };
+        reader.readAsDataURL(
+          new Blob([html], { type: "text/html;charset=utf-8" }),
         );
-        setHtmlPreview({
-          identity: previewIdentity,
-          url: objectUrl,
-          failedResources: prepared.failedResources,
-        });
       },
-      () => {
-        if (!controller.signal.aborted)
-          setHtmlPreview({ identity: previewIdentity, error: true });
-      },
+      showError,
     );
 
     return () => {
       controller.abort();
-      if (objectUrl) URL.revokeObjectURL(objectUrl);
+      reader.abort();
     };
   }, [content, language, scrollKey, url, previewIdentity]);
 
+  if (language === "svg" && !truncated) {
+    return (
+      <SvgArtifactImage
+        src={svgImageUrl}
+        filename={filepath ? getFileName(filepath) : t.common.preview}
+      />
+    );
+  }
   const delimiter = getTabularDelimiter(language);
   if (delimiter !== null) {
     return (
@@ -265,12 +322,24 @@ export function ArtifactFilePreview({
   }
   if (language === "markdown") {
     return (
-      <div className="size-full overflow-auto px-4 py-3">
+      <div
+        className="size-full overflow-auto px-4 py-3"
+        onMouseUp={(event) => onTextSelection?.(event.currentTarget)}
+        onKeyUp={(event) => onTextSelection?.(event.currentTarget)}
+        onTouchEnd={(event) => onTextSelection?.(event.currentTarget)}
+        data-testid="artifact-markdown-preview"
+      >
         <SafeStreamdown
           // Streamdown memoizes blocks by content, not the image URL resolver.
           key={JSON.stringify([scrollKey, filepath, threadId, Boolean(isMock)])}
           className="min-w-0"
           {...artifactMarkdownPlugins}
+          mode={onTextSelection ? "static" : undefined}
+          rehypePlugins={
+            onTextSelection
+              ? selectionPlugins
+              : artifactMarkdownPlugins.rehypePlugins
+          }
           urlTransform={transformUrl}
           components={toStreamdownComponents({ a: ArtifactLink })}
         >

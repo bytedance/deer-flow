@@ -14,8 +14,11 @@ which persists no run history to report on.
 import asyncio
 import logging
 import math
+import re
 from datetime import UTC, datetime, time, timedelta
-from typing import NamedTuple
+from datetime import timezone as fixed_timezone
+from typing import Annotated, NamedTuple
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from fastapi import APIRouter, HTTPException, Query, Request
 from pydantic import BaseModel, Field
@@ -27,6 +30,7 @@ from deerflow.config import get_app_config
 from deerflow.config.agents_config import list_custom_agents
 from deerflow.persistence.engine import get_session_factory
 from deerflow.persistence.run.model import RunRow
+from deerflow.persistence.subagent_batches import SubagentBatchRepository
 from deerflow.persistence.thread_meta.model import ThreadMetaRow
 
 logger = logging.getLogger(__name__)
@@ -90,6 +94,7 @@ class ConsoleUsageDay(BaseModel):
     input_tokens: int = 0
     output_tokens: int = 0
     runs: int = 0
+    batch_items: int = Field(default=0, description="Subagent batch items with an attempt whose usage was written this day; those tokens are included above")
     cost: float | None = Field(default=0.0, description="Estimated spend for the day across priced runs; null when any call explicitly lacks usage")
 
 
@@ -110,6 +115,7 @@ class ConsoleUsageResponse(BaseModel):
     by_model: dict[str, ConsoleUsageModelBreakdown]
     total_tokens: int
     total_runs: int
+    total_batch_items: int = Field(default=0, description="Subagent batch items in the window; they are not runs, but their tokens are included in the totals and by_model")
     total_cost: float | None = Field(default=None, description="Estimated spend for the window; null when pricing is unavailable or any call explicitly lacks usage")
     currency: str | None = Field(default=None, description="Display currency taken from the first configured pricing entry")
 
@@ -160,6 +166,8 @@ def _build_pricing_map() -> dict[str, _ModelPricing]:
     schema change. Entries are keyed by both the config ``name`` and the
     provider ``model`` id (plus lowercase variants), because
     ``token_usage_by_model`` buckets carry the provider-reported model name.
+    It reads the live config, so async routes call it through
+    ``asyncio.to_thread``.
     """
     try:
         models = get_app_config().models
@@ -218,10 +226,25 @@ def _pricing_currency(pricing: dict[str, _ModelPricing]) -> str | None:
     return next(iter(pricing.values())).currency if pricing else None
 
 
+# Dated snapshot suffix providers append when they resolve an alias, e.g.
+# ``gpt-4o`` -> ``gpt-4o-2024-08-06``, ``claude-sonnet-4-5`` -> ``claude-sonnet-4-5-20250929``.
+_SNAPSHOT_SUFFIX = re.compile(r"-(?:\d{4}-\d{2}-\d{2}|\d{8})$")
+
+
 def _lookup_pricing(pricing: dict[str, _ModelPricing], model: str | None) -> _ModelPricing | None:
+    """Price for a provider-reported model id.
+
+    Usage buckets carry the id the provider reported, which for an alias is
+    often a dated snapshot. An exact match wins, so a snapshot priced on its
+    own keeps that price; otherwise the snapshot falls back to its alias.
+    """
     if not model:
         return None
-    return pricing.get(model) or pricing.get(model.lower())
+    price = pricing.get(model) or pricing.get(model.lower())
+    if price is None:
+        base = _SNAPSHOT_SUFFIX.sub("", model)
+        price = pricing.get(base) or pricing.get(base.lower())
+    return price
 
 
 def _token_cost(input_tokens: int, output_tokens: int, price: _ModelPricing, cache_read_tokens: int = 0) -> float:
@@ -339,7 +362,7 @@ async def console_stats(request: Request) -> ConsoleStatsResponse:
         run_where += (RunRow.user_id == user_id,)
     thread_where = (ThreadMetaRow.user_id == user_id,) if user_id else ()
 
-    pricing = _build_pricing_map()
+    pricing = await asyncio.to_thread(_build_pricing_map)
 
     async with sf() as session:
         total_runs = await session.scalar(select(func.count()).select_from(RunRow).where(*run_where)) or 0
@@ -376,6 +399,18 @@ async def console_stats(request: Request) -> ConsoleStatsResponse:
                     cost_sum += cost
             total_cost = round(cost_sum, 6) if cost_sum is not None else None
 
+    # Subagent batch items are not runs; their tokens and spend still count.
+    # Each entry is one model's tokens of one item attempt, priced at that
+    # model's rate with its cache hits.
+    for item in await SubagentBatchRepository(sf).list_item_token_usage(user_id=user_id or None, include_missing=True):
+        if _usage_is_missing(item):
+            total_cost = None
+            continue
+        total_tokens += item["total_tokens"]
+        price = _lookup_pricing(pricing, item["model_name"])
+        if total_cost is not None and price is not None:
+            total_cost = round(total_cost + _token_cost(item["input_tokens"], item["output_tokens"], price, item["cache_read_tokens"]), 6)
+
     try:
         # Filesystem scan; resolves the effective user internally (AuthMiddleware
         # sets the context for real requests, "default" in no-auth mode).
@@ -407,7 +442,7 @@ async def console_stats(request: Request) -> ConsoleStatsResponse:
 async def console_runs(
     request: Request,
     limit: int = Query(default=20, ge=1, le=100),
-    offset: int = Query(default=0, ge=0),
+    offset: int = Query(default=0, ge=0, le=2**63 - 1),
     status: str | None = Query(default=None, description="Filter by run status (e.g. running, success, error)"),
 ) -> ConsoleRunsResponse:
     """Return a page of the user's runs across all threads."""
@@ -430,7 +465,7 @@ async def console_runs(
     async with sf() as session:
         rows = (await session.execute(stmt)).all()
 
-    pricing = _build_pricing_map()
+    pricing = await asyncio.to_thread(_build_pricing_map)
     has_more = len(rows) > limit
     now = datetime.now(UTC)
     items: list[ConsoleRunItem] = []
@@ -478,16 +513,24 @@ async def console_runs(
 async def console_usage(
     request: Request,
     days: int = Query(default=14, ge=1, le=90),
-    tz_offset_minutes: int = Query(default=0, ge=-840, le=840, description="Local-time offset from UTC for day bucketing"),
+    tz_offset_minutes: int = Query(default=0, ge=-840, le=840, description="UTC offset in minutes for day bucketing when timezone is omitted"),
+    timezone: Annotated[str | None, Query(max_length=128, description="IANA time zone that overrides tz_offset_minutes for day bucketing")] = None,
 ) -> ConsoleUsageResponse:
     """Aggregate token usage by local day and by model."""
     sf = _session_factory_or_503()
     user_id = await get_current_user(request)
 
-    tz_delta = timedelta(minutes=tz_offset_minutes)
-    today_local = (datetime.now(UTC) + tz_delta).date()
+    if timezone is None:
+        tz = fixed_timezone(timedelta(minutes=tz_offset_minutes))
+    else:
+        try:
+            tz = await asyncio.to_thread(ZoneInfo, timezone)
+        except (ZoneInfoNotFoundError, ValueError, OSError) as exc:
+            raise HTTPException(status_code=422, detail="Invalid time zone") from exc
+
+    today_local = datetime.now(tz).date()
     start_local = today_local - timedelta(days=days - 1)
-    window_start_utc = datetime.combine(start_local, time.min, tzinfo=UTC) - tz_delta
+    window_start_utc = datetime.combine(start_local, time.min, tzinfo=tz).astimezone(UTC)
 
     stmt = select(RunRow).where(RunRow.operation_kind == "run", RunRow.created_at >= window_start_utc)
     if user_id:
@@ -501,18 +544,26 @@ async def console_usage(
         d = (start_local + timedelta(days=i)).isoformat()
         day_buckets[d] = ConsoleUsageDay(date=d)
 
-    pricing = _build_pricing_map()
+    pricing = await asyncio.to_thread(_build_pricing_map)
     by_model: dict[str, ConsoleUsageModelBreakdown] = {}
     total_tokens = 0
     total_runs = 0
     total_cost = 0.0 if pricing else None
     missing_models: set[str] = set()
     missing_model_prices: set[int] = set()
+
+    def mark_missing_model(model: str, price: _ModelPricing | None) -> None:
+        missing_models.add(model.lower())
+        if price is not None:
+            # Configured name/provider-ID aliases share this entry. Equal
+            # rates on an unrelated model are not aliases.
+            missing_model_prices.add(id(price))
+
     for row in rows:
         created = _as_utc(row.created_at)
         if created is None:
             continue
-        local_date = ((created + tz_delta).date()).isoformat()
+        local_date = created.astimezone(tz).date().isoformat()
         bucket = day_buckets.get(local_date)
         if bucket is None:
             # Row sits just outside the local window (UTC-window over-fetch); skip.
@@ -553,11 +604,7 @@ async def console_usage(
                 entry.cache_read_tokens += _token_count(usage.get("cache_read_tokens"))
                 price = _lookup_pricing(pricing, model)
                 if _usage_is_missing(usage):
-                    missing_models.add(model.lower())
-                    if price is not None:
-                        # Configured name/provider-ID aliases share this entry;
-                        # equal rates on an unrelated model are not aliases.
-                        missing_model_prices.add(id(price))
+                    mark_missing_model(model, price)
                 if price is not None:
                     model_cost = _token_cost(_token_count(usage.get("input_tokens")), _token_count(usage.get("output_tokens")), price, _token_count(usage.get("cache_read_tokens")))
                     entry.cost = round((entry.cost or 0.0) + model_cost, 6)
@@ -569,6 +616,45 @@ async def console_usage(
             entry.runs += 1
             if run_cost is not None:
                 entry.cost = round((entry.cost or 0.0) + run_cost, 6)
+
+    # Subagent batch items run outside any run. Each entry is one model's
+    # tokens of one item attempt, dated by when that attempt's usage was
+    # written and priced at that model's rate with its cache hits.
+    batch_items = await SubagentBatchRepository(sf).list_item_token_usage(user_id=user_id or None, updated_since=window_start_utc, include_missing=True)
+    window_items: set[str] = set()
+    day_items: dict[str, set[str]] = {}
+    for item in batch_items:
+        at = _as_utc(item["at"])
+        day = at.astimezone(tz).date().isoformat() if at is not None else None
+        bucket = day_buckets.get(day) if day is not None else None
+        if bucket is None:
+            continue
+        model = item["model_name"] or "unknown"
+        price = _lookup_pricing(pricing, item["model_name"])
+        if _usage_is_missing(item):
+            mark_missing_model(model, price)
+            bucket.cost = None
+            total_cost = None
+            continue
+        bucket.total_tokens += item["total_tokens"]
+        bucket.input_tokens += item["input_tokens"]
+        bucket.output_tokens += item["output_tokens"]
+        day_items.setdefault(day, set()).add(item["item_id"])
+        bucket.batch_items = len(day_items[day])
+        total_tokens += item["total_tokens"]
+        window_items.add(item["item_id"])
+        entry = by_model.setdefault(model, ConsoleUsageModelBreakdown())
+        entry.tokens += item["total_tokens"]
+        entry.input_tokens += item["input_tokens"]
+        entry.cache_read_tokens += item["cache_read_tokens"]
+        if price is not None:
+            item_cost = _token_cost(item["input_tokens"], item["output_tokens"], price, item["cache_read_tokens"])
+            entry.cost = round((entry.cost or 0.0) + item_cost, 6)
+            if bucket.cost is not None:
+                bucket.cost = round(bucket.cost + item_cost, 6)
+            if total_cost is not None:
+                total_cost = round(total_cost + item_cost, 6)
+    total_batch_items = len(window_items)
 
     # Missing usage stays unknown even if a later known bucket or legacy row
     # shares this model. Do not restore its quote by treating None as zero.
@@ -582,6 +668,7 @@ async def console_usage(
         by_model=by_model,
         total_tokens=total_tokens,
         total_runs=total_runs,
+        total_batch_items=total_batch_items,
         total_cost=total_cost,
         currency=_pricing_currency(pricing),
     )

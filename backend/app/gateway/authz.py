@@ -37,11 +37,10 @@ import asyncio
 import functools
 import inspect
 import logging
-import uuid
 from collections.abc import Callable
 from dataclasses import dataclass
 from types import SimpleNamespace
-from typing import TYPE_CHECKING, Any, ParamSpec, TypeVar
+from typing import TYPE_CHECKING, Any, NamedTuple, ParamSpec, TypeVar
 
 from fastapi import HTTPException, Request
 
@@ -53,6 +52,8 @@ from deerflow.config.authorization_config import AuthorizationConfig
 if TYPE_CHECKING:
     from app.gateway.auth.models import User
     from deerflow.config.app_config import AppConfig
+    from deerflow.sandbox.sandbox import Sandbox
+    from deerflow.sandbox.sandbox_provider import SandboxProvider
 
 P = ParamSpec("P")
 T = TypeVar("T")
@@ -191,7 +192,10 @@ def _get_route_authorization_config() -> AuthorizationConfig:
     environments without a config.yaml), preserving legacy all-permissions behavior.
     ``get_app_config()`` stats and hashes ``config.yaml`` and
     ``extensions_config.json`` on every call, so async request paths use
-    :func:`_route_authorization_config_async`.
+    :func:`_route_authorization_config_async`, and call the synchronous
+    helpers that read it (``resolve_model_authorization``,
+    ``resolve_skill_authorization``, ``authorize_model_use``,
+    ``authorize_sandbox_for_request``) through ``asyncio.to_thread``.
     """
     from deerflow.config.app_config import get_app_config
 
@@ -207,11 +211,22 @@ async def _route_authorization_config_async() -> AuthorizationConfig:
 
 
 # --- Provider cache (W1/F1) ---
-# Keyed by config object identity (id) so the expensive model_dump() signature
-# is only recomputed when get_app_config() returns a new object (hot-reload).
-_route_provider_cache: dict[str, AuthorizationProvider] = {}
-_route_provider_config_id: int | None = None
-_route_provider_config_sig: str | None = None
+# Keyed by config object identity so the expensive model_dump() signature is
+# only recomputed when get_app_config() returns a new object (hot-reload). The
+# entry holds the config object itself: a bare id() could be reused by a newer
+# config once the old object is freed, and would then serve the old provider.
+# The event loop and worker threads (asyncio.to_thread callers) share the
+# cache, so one immutable entry is read once and published with one
+# assignment; a reader never combines fields from two revisions.
+
+
+class _RouteProviderEntry(NamedTuple):
+    config: AuthorizationConfig
+    signature: str
+    provider: AuthorizationProvider
+
+
+_route_provider_entry: _RouteProviderEntry | None = None
 
 
 def assignable_role_names() -> set[str]:
@@ -245,37 +260,35 @@ def _get_cached_route_provider(config: AuthorizationConfig) -> AuthorizationProv
     The provider is cached per config object identity. When ``get_app_config()``
     returns a new object (hot-reload), the signature is recomputed and compared;
     only an actual content change triggers re-resolution. This avoids calling
-    ``model_dump()`` on every request — the fast path is a single ``id()`` check.
+    ``model_dump()`` on every request — the fast path is a single ``is`` check
+    against the cached config, which the cache keeps alive. Comparing ``id()``
+    values instead goes stale after two reloads between requests: the second
+    reloaded config can be allocated at the freed address of the cached one.
     """
-    global _route_provider_config_id, _route_provider_config_sig, _route_provider_cache
+    global _route_provider_entry
 
-    config_id = id(config)
+    entry = _route_provider_entry
 
     # Fast path: same config object as last time → return cached provider.
-    if config_id == _route_provider_config_id and _route_provider_cache:
-        return _route_provider_cache.get("provider")
+    if entry is not None and config is entry.config:
+        return entry.provider
 
     # Config object changed (hot-reload): compute signature to check if
     # content actually changed or just the wrapper object identity.
     sig = repr(sorted(config.model_dump().items()))
-    if sig == _route_provider_config_sig and _route_provider_cache:
-        # Same content, different object — update id, reuse provider.
-        _route_provider_config_id = config_id
-        return _route_provider_cache.get("provider")
+    if entry is not None and sig == entry.signature:
+        # Same content, different object — track it, reuse provider.
+        _route_provider_entry = entry._replace(config=config)
+        return entry.provider
 
-    # Content changed (or first call): re-resolve into a local first,
-    # then publish id + sig + provider together to avoid a race window.
-    _route_provider_cache.clear()
-
+    # Content changed (or first call): resolve into a local, then publish
+    # config, signature and provider as one entry.
     provider = resolve_authorization_provider(config)
-    if provider is not None:
-        _route_provider_cache["provider"] = provider
-    _route_provider_config_id = config_id
-    _route_provider_config_sig = sig
+    _route_provider_entry = None if provider is None else _RouteProviderEntry(config, sig, provider)
     return provider
 
 
-async def resolve_route_permissions(user: User, *, is_internal: bool) -> list[str]:
+async def resolve_route_permissions(user: User | SimpleNamespace, *, is_internal: bool) -> list[str]:
     """Return the route permissions granted to an authenticated user.
 
     Disabled authorization preserves the legacy all-permissions behavior.
@@ -768,21 +781,26 @@ def _plugin_action_denied() -> HTTPException:
 class SandboxRequestLease:
     """One Gateway request's process-local use of a sandbox client."""
 
-    sandbox: object | None
+    sandbox: Sandbox | None
     sandbox_id: str | None
     denied: bool
     owner_id: str | None
-    provider: object | None
+    provider: SandboxProvider | None
 
     async def release(self) -> None:
         """Drop the request holder without bypassing concurrent executions."""
         if self.owner_id is None or self.provider is None:
             return
         from deerflow.sandbox.lease import get_sandbox_lease_manager
+        from deerflow.sandbox.recovery import SandboxInstanceRef, supports_instance_recovery
 
         owner_id = self.owner_id
+        manager = get_sandbox_lease_manager(self.provider)
+        if supports_instance_recovery(self.provider) and self.sandbox is not None and self.sandbox_id is not None:
+            await manager.release_async(owner_id, expected_ref=SandboxInstanceRef(self.sandbox_id, self.sandbox))
+        else:
+            await manager.release_async(owner_id)
         self.owner_id = None
-        await get_sandbox_lease_manager(self.provider).release_async(owner_id)
 
 
 async def try_acquire_sandbox_for_request(
@@ -820,7 +838,7 @@ async def try_acquire_sandbox_for_request(
 
         user = await get_optional_user_from_request(request) if request is not None else None
         if user is not None:
-            authorize_sandbox_for_request(user, is_internal=_is_internal_caller(request, user), app_config=app_config)
+            await asyncio.to_thread(authorize_sandbox_for_request, user, is_internal=_is_internal_caller(request, user), app_config=app_config)
     except SandboxAuthorizationError:
         logger.info("Sandbox sync skipped: sandbox execution not permitted for this caller (thread_id=%s)", thread_id)
         return SandboxRequestLease(
@@ -831,16 +849,19 @@ async def try_acquire_sandbox_for_request(
             provider=None,
         )
 
-    from deerflow.sandbox.lease import SandboxClientUnavailableError, get_sandbox_lease_manager
+    from deerflow.sandbox.exceptions import SandboxRecoveryDeferredError
+    from deerflow.sandbox.lease import SandboxClientUnavailableError, acquire_sandbox_client_lease
 
-    owner_id = f"{owner_prefix}:{uuid.uuid4()}"
     try:
-        sandbox_id = await get_sandbox_lease_manager(sandbox_provider).acquire_async(
-            owner_id,
+        lease = await acquire_sandbox_client_lease(
+            sandbox_provider,
             thread_id,
             user_id=user_id,
+            owner_prefix=owner_prefix,
             release_on_last=release_on_last,
         )
+    except SandboxRecoveryDeferredError as error:
+        raise HTTPException(status_code=503, detail=error.message) from error
     except SandboxClientUnavailableError as error:
         # The manager already reconciled this acquire without binding our
         # holder. Preserve the callers' missing-client error path and avoid
@@ -853,10 +874,10 @@ async def try_acquire_sandbox_for_request(
             provider=sandbox_provider,
         )
     return SandboxRequestLease(
-        sandbox=sandbox_provider.get(sandbox_id),
-        sandbox_id=sandbox_id,
+        sandbox=lease.sandbox,
+        sandbox_id=lease.sandbox_id,
         denied=False,
-        owner_id=owner_id,
+        owner_id=lease.owner_id,
         provider=sandbox_provider,
     )
 

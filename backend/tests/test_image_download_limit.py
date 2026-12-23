@@ -9,7 +9,7 @@ import subprocess
 import threading
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 import pytest
 
@@ -50,10 +50,9 @@ def provider(kind, stream):
     if kind == "e2b":
         return E2BSandbox("remote", SimpleNamespace(files=SimpleNamespace(read=Mock(return_value=stream))))
     if kind == "aio":
-        box = object.__new__(AioSandbox)
-        box._lock = threading.Lock()
-        box._client = SimpleNamespace(file=SimpleNamespace(download_file=Mock(return_value=stream)))
-        return box
+        sdk = SimpleNamespace(file=SimpleNamespace(download_file=Mock(return_value=stream)))
+        with patch("deerflow.community.aio_sandbox.aio_sandbox.AioSandboxClient", return_value=sdk):
+            return AioSandbox("remote", "https://sandbox.example")
     if kind == "opensandbox":
         box = object.__new__(OpenSandboxSandbox)
         files = SimpleNamespace(read_bytes_stream=Mock(return_value=stream))

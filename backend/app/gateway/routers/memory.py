@@ -200,11 +200,11 @@ def _management_agent_name_or_501(
     if for_creation:
         # Reuse the canonical Windows-name check that agent directories,
         # thread IDs, uploads, sandbox writes and skill support files use.
-        # Sibling PR #7939 applies the same rule inside the shared
-        # ``validate_agent_name()`` (``deerflow.config.agents_config``); this
-        # router inlines ``AGENT_NAME_PATTERN`` and preserves caller spelling for
-        # case-sensitive backends rather than delegating to it, so keep the two
-        # copies in sync if the reserved set ever changes.
+        # Custom-agent creation applies the same rule inside
+        # ``validate_agent_name(..., for_creation=True)``. This router inlines
+        # ``AGENT_NAME_PATTERN`` and preserves caller spelling for case-sensitive
+        # backends rather than delegating to it, so keep the two copies in sync
+        # if the reserved set ever changes.
         reason = windows_incompatible_segment(agent_name)
         if reason is not None:
             raise HTTPException(
@@ -645,7 +645,7 @@ async def get_memory_config_endpoint(request: Request) -> MemoryConfigResponse:
         }
         ```
     """
-    config = get_memory_config()
+    config = await asyncio.to_thread(get_memory_config)
     return MemoryConfigResponse(
         enabled=config.enabled,
         mode=config.mode,
@@ -670,7 +670,7 @@ async def get_memory_status(request: Request, agent_name: str | None = None) -> 
     Returns:
         Combined memory configuration and current data.
     """
-    config = get_memory_config()
+    config = await asyncio.to_thread(get_memory_config)
     manager = await asyncio.to_thread(get_memory_manager)
     selected_agent = _management_agent_name_or_501(manager, agent_name)
     memory_data = await _get_memory_or_501(

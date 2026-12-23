@@ -7,7 +7,7 @@ DeerFlow 后端提供了完整的文件上传功能，支持多文件上传，�
 ## 功能特性
 
 - ✅ 支持多文件同时上传
-- ✅ 可选地转换文档为 Markdown（PDF、PPT、Excel、Word）
+- ✅ 可选地转换文档为 Markdown（PDF、PPTX、Excel、DOCX）
 - ✅ 文件存储在线程隔离的目录中
 - ✅ Agent 自动感知当前消息中附带的文件
 - ✅ 支持文件列表查询和删除
@@ -32,6 +32,25 @@ POST /api/threads/{thread_id}/uploads
 文件名匹配 `.upload-*.part`（例如 `.upload-notes.part`）时，网关会返回 `400 Bad Request`，提示改名后重新上传。这是系统保留的临时文件命名规则；文件名按去掉目录后的 basename 判断，HTTP 检查在 Linux 上也同时识别 `/` 和 `\` 两种路径分隔符，例如 `folder\.upload-notes.part`。网关会先检查整批文件，再开始写入聊天的上传目录或获取沙箱，因此保留名称排在批次末尾也不会留下部分上传。聊天界面收到该错误后会提示用户，并停止本次消息发送。`.upload-notes.txt`、`notes.part` 和 `.env` 仍可上传。
 
 检查也会拒绝 Windows 去掉末尾点号或空格、忽略大小写后会变成保留名称的别名，例如 `.upload-notes.part.`、`.upload-notes.part `、`.UPLOAD-NOTES.PART` 和 `.Upload-NoTeS.Part .`。这项检查在所有主机上生效，HTTP 上传会在整批文件写入前返回 `400`，提示改名。
+
+规范化后的文件名只要仍含冒号也会被拒绝，避免 Windows 把 `notes.txt:hidden` 当成 `notes.txt` 的 NTFS Alternate Data Stream 而不是新文件。盘符绝对路径会先去掉目录部分，例如 `C:/reports/report.txt` 在 Linux、macOS 和 Windows 上都得到 `report.txt`；盘符相对写法 `C:report.txt` 在 Windows 上去掉盘符后得到 `report.txt`，在 Linux 和 macOS 上则因 basename 仍含冒号而被拒绝。这里拒绝的是会写入宿主或沙箱文件的名称；POSIX 文件系统上的普通文件即使允许冒号，也不应把该名称用于跨平台上传。
+
+其他不安全文件名按文件跳过，不会让单文件上传整批返回 `400`。如果批次里只有不安全文件，HTTP 响应仍为 `200`，但 `success` 为 `false`、`files` 为空，原始名称会列入 `skipped_files`。混合批次只要至少有一个文件成功，`success` 就是 `true`；客户端仍必须检查 `skipped_files` 和 `files`，不能只看 `success`。例如同时上传 `readme.txt` 和 `10:30.txt` 时，响应可以是：
+
+```json
+{
+  "success": true,
+  "files": [
+    {
+      "filename": "readme.txt",
+      "size": 12,
+      "path": ".deer-flow/threads/{thread_id}/user-data/uploads/readme.txt"
+    }
+  ],
+  "message": "Successfully uploaded 1 file(s); skipped 1 unsafe file(s)",
+  "skipped_files": ["10:30.txt"]
+}
+```
 
 嵌入式 `DeerFlowClient.upload_files` 同样在复制前检查整批文件名，保留名称会抛出 `ValueError`。项目资料库上传和从聊天加入资料库时的重命名也遵循这项限制，包括沿用来源文件名和手动指定新名称两种情况；旧资料库中使用保留名称的文件仍可下载，但直接附加到聊天会返回 `400`。请先下载、改名，再上传到聊天。本修复不会迁移或恢复旧聊天目录中已经匹配该临时文件规则的文件。
 
@@ -117,9 +136,13 @@ DELETE /api/threads/{thread_id}/uploads/{filename}
 
 以下格式在显式启用 `uploads.auto_convert_documents: true` 时会自动转换为 Markdown：
 - PDF (`.pdf`)
-- PowerPoint (`.ppt`, `.pptx`)
+- PowerPoint (`.pptx`)
 - Excel (`.xls`, `.xlsx`)
-- Word (`.doc`, `.docx`)
+- Word (`.docx`)
+
+旧版二进制 `.doc` / `.ppt` 仍可上传并作为原文件保存，但不会生成 Markdown；请先转换为 `.docx` / `.pptx`，或使用文档转换扩展。
+
+扩展可以通过 `DocumentConverterRegistry` 为其他后缀注册转换器。这些后缀同样只在启用 `uploads.auto_convert_documents: true` 时转换；内置格式始终由 DeerFlow 自身转换。
 
 所有大小的文档都在线程池中解析，避免压缩后较小的 Office 文件长时间占用网关事件循环。取消上传时，会等待转换线程退出后再清理其临时原文件。
 

@@ -58,6 +58,26 @@ pnpm catalog:sync   # after a change to the capability catalog
 - **`pluginPages` lists enabled runtime entries.** A catalog entry does not imply
   activation.
 
+## Sidebar menu
+
+- **`nav-registry.ts` is the one list of core entries.** Add an item with a
+  stable `key`, `order`, label and gate; renaming a shipped key drops its saved
+  position.
+- **Pick the treatment by what the destination can still do.** `isEnabled:
+false` hides an entry users cannot access; `isDisabled: true` greys a page
+  that cannot work and needs a `disabledReason`; a degraded page stays a normal
+  link with an in-page notice.
+- **`NavGateContext` carries one boolean per real switch.** Reuse the feature's
+  own cache hook in `nav-gate.ts`; do not call feature hooks from the sidebar or
+  dialog.
+- **`nav-layout.ts` owns the stored shape.** Pinned entries never enter it;
+  disabled entries stay in it. `mergeNavLayout` reattaches each hidden key to its
+  visible neighbor, so another account keeps that position.
+- **A cross-group drag keeps both `SortableContext` lists fixed.** Moving the
+  active row remounts refs and React loops ("Maximum update depth exceeded").
+  Show a `dropTarget` line and commit on drop.
+- **Plugin pages stay in `PluginNavigation`** and are not customizable yet.
+
 ## Composer references
 
 - **A label grants no read authority.** The backend checks every referenced skill
@@ -71,6 +91,15 @@ pnpm catalog:sync   # after a change to the capability catalog
   `@`. Typed slash text is still submitted as a normal message, which the backend
   and the IM channels rely on.
 
+## Artifact selection
+
+- **Artifact rewrite state outlives its panel.** Opening side chat unmounts the
+  file detail. Keep the source range and revision in the sidecar provider, apply
+  through the shared draft store, and preserve the revision-checked Save path.
+- **Verify the source span before rewriting Markdown.** Use positions from the
+  complete static parse with unchanged preprocessing and literal rendered text.
+  For other rendered selections, offer quotation and direct rewrites to View source.
+
 ## Delimited preview
 
 - **CSV parsing runs in the worker only**, with bounded input, cancellation of
@@ -78,3 +107,8 @@ pnpm catalog:sync   # after a change to the capability catalog
   a large file.
 - **The parser is told the record separator explicitly.** Auto-detection is
   corrupted by a newline inside an incomplete quoted field of a truncated sample.
+
+## Conversation search
+
+Keep historical message windows separate from live stream history. After
+the composer accepts a new turn, return to the live conversation.

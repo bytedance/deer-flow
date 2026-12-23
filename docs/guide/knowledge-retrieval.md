@@ -7,6 +7,9 @@ RAGFlow supplies them. These are retrieval-time snapshots retained with the
 conversation, including sources forwarded by ordinary `task` subagents; they
 remain inspectable after reloading the conversation. An excerpt is not a live
 copy of the full document: changes in RAGFlow do not rewrite past evidence.
+When a chunk is blank or only its citation header and a truncation marker
+would fit, `knowledge_search` skips it and tries the next result. A shorter
+document title can leave room for the excerpt.
 Missing source records are shown as unavailable rather than turned into guessed
 links. Source snapshots do not add a knowledge-management page or expose the
 RAGFlow API key. Durable batch exports and standalone Markdown files do not
@@ -90,7 +93,7 @@ delete datasets and documents directly in RAGFlow.
 
 Each message can still select up to 1000 documents. When more than 100 documents are selected from a single dataset, DeerFlow validates them in batches of at most 100 while preserving the complete selection. If any batch contains an inaccessible or non-searchable document, retrieval is rejected.
 
-Advanced deployments can enable pluggable authorization with `authorization.enabled` in `config.yaml`. A configured `AuthorizationProvider` filters denied tools before they reach the model or deferred-tool catalog, then the same provider is checked again before every business-tool execution through the existing guardrail middleware. Gateway `threads:*` and `runs:*` route permissions are derived from the same provider, while existing owner checks and admin-only management gates remain in force. Every HTTP route that starts or enables a future Agent run requires `runs:create`: this includes the stateless `POST /api/runs/stream` and `POST /api/runs/wait` endpoints plus scheduled-task create, update, resume, and manual-trigger mutations. Scheduled-task mutations retain their existing `threads:write` requirement, and the stateless routes separately enforce ownership when the optional thread ID is supplied in the request body. A generated `tool_search` may bypass the second tool check only when it fronts the current build's already-filtered deferred catalog. Model access follows the same provider: the Gateway `models` list is filtered per principal, `model:use` is enforced on model detail requests and again when the runtime resolves the agent's model, and a denied default model falls back to the first remaining candidate that also passes `model:use`. The built-in RBAC provider supports per-role `tools`, `routes`, `models`, `skills`, and `sandbox` allow/deny policies and validates that `default_role` names a configured role; authorization is disabled by default. Custom roles declared in the provider's `roles` mapping become reachable by assigning them to a user through the admin API (`GET /api/v1/admin/users`, `PATCH /api/v1/admin/users/{id}`; admin-only, last-admin demotion protected) — a declared role nobody holds grants nothing. See `config.example.yaml` and the [authorization RFC](../../docs/plans/2026-07-10-pluggable-authorization-rfc.md).
+Advanced deployments can enable pluggable authorization with `authorization.enabled` in `config.yaml`. A configured `AuthorizationProvider` filters denied tools before they reach the model or deferred-tool catalog, then the same provider is checked again before every business-tool execution through the existing guardrail middleware. Gateway `threads:*` and `runs:*` route permissions are derived from the same provider, while existing owner checks and admin-only management gates remain in force. Every HTTP route that starts or enables a future Agent run requires `runs:create`: this includes the stateless `POST /api/runs/stream` and `POST /api/runs/wait` endpoints plus scheduled-task create, update, resume, and manual-trigger mutations. Scheduled-task mutations retain their existing `threads:write` requirement, and the stateless routes separately enforce ownership when the optional thread ID is supplied in the request body. A generated `tool_search` may bypass the second tool check only when it fronts the current build's already-filtered deferred catalog. Model access follows the same provider: the Gateway `models` list is filtered per principal, `model:use` is enforced on model detail requests and again when the runtime resolves the agent's model, and a denied default model falls back to the first remaining candidate that also passes `model:use`. The built-in RBAC provider supports per-role `tools`, `routes`, `models`, `skills`, and `sandbox` allow/deny policies and validates that `default_role` names a configured role; authorization is disabled by default. Custom roles declared in the provider's `roles` mapping become reachable by assigning them to a user through the admin API (`GET /api/v1/admin/users`, `PATCH /api/v1/admin/users/{id}`; admin-only, last-admin demotion protected) — a declared role nobody holds grants nothing. Edits to the `authorization` section apply to Gateway route permissions and the assignable role list on the next request after the Gateway reloads `config.yaml`, without a restart, however many reloads happen in between. See `config.example.yaml` and the [authorization RFC](../../docs/plans/2026-07-10-pluggable-authorization-rfc.md).
 
 Administrators can revoke a disabled account's admin role while keeping it disabled,
 or assign a non-admin role and re-enable it in the same account update. The last
@@ -104,6 +107,8 @@ Each model request includes at most four recently viewed images and 28 MiB of ba
 Advanced deployments can also extend the agent runtime itself by declaring `AgentMiddleware` classes under `extensions.middlewares` in `config.yaml` or `extensions_config.json`. Each entry is a `module.path:ClassName` string (zero-argument constructor) or an object `{class, kwargs, apply_to}` whose `kwargs` are passed to the constructor. Optional `apply_to` selects `both` (default), `lead`, or `subagent`; legacy strings still apply to both chains. `kwargs` values must be JSON types (object, array, string, number, boolean, or null); YAML dates and timestamps are coerced to ISO strings so they match JSON. DeerFlow loads the selected configured entries into the lead-agent and subagent pipelines after their built-in runtime middlewares and loop/token guards, but before the terminal-response/safety/clarification tail, so enterprise forks can add domain guardrails, tool-call governance, or observability hooks without patching the built-in middleware builders. Missing packages, invalid classes, broken modules, and constructor errors fail loudly at agent creation. Treat `config.yaml` and `extensions_config.json` as trusted operator-controlled files: middleware paths are code execution, just like custom tool, model, sandbox, guardrail, MCP server, and MCP interceptor declarations. Gateway skill/MCP toggle endpoints preserve this field but do not expose an API write path for `extensions.middlewares`. Entries excluded from a chain are not imported or constructed there. Invalid scope values fail configuration validation, and selected entries retain their relative order. Packaged extensions continue to use their existing `AgentScope` contract.
 
 For packaged and configurable runtime integrations, use DeerFlow's extension manager.
+See the [published extension directory](../../examples/README.md#published-extensions)
+for package names, repositories and compatible versions.
 It accepts a Python package requirement, a public HTTPS Git URL, or a local directory, installs the
 package into the backend's dedicated `extensions` dependency group, updates
 `backend/uv.lock`, and adds an enabled entry to the startup-only top-level `plugins:` list
@@ -111,7 +116,7 @@ in `config.yaml`:
 
 ```bash
 # PyPI — pin a version for a reproducible deployment
-make extension-install SOURCE="deerflow-extension-acme==1.2.3"
+make extension-install SOURCE="deerflow-extension-retrieval==0.1.0"
 
 # Public HTTPS Git — pin an immutable commit
 make extension-install \
@@ -174,7 +179,7 @@ libraries they import.
 Cancelled subagents report `aborted` to task-lifecycle hooks after stream cleanup;
 synchronous timeouts remain failures, and background hard timeouts retain their
 failure outcome.
-The [fetched-content screening example](../../examples/deerflow-extension-jev-screening/README.md)
+The [fetched-content screening example](https://github.com/deer-flow/deerflow-extension-jev-screening#readme)
 contributes one such middleware at the visible tool position. After operator opt-in it
 classifies the sanitized text a remote tool result shows the model, PII-redacted when
 `pii_redaction` is enabled, and adds an advisory warning through a lifecycle state
@@ -207,16 +212,22 @@ Model tools can opt into separate structured artifacts with
 `response_format="content_and_artifact"` and `PluginToolResult` (extension-api
 0.2.6). Artifact object keys must be strings at every depth. Existing tools keep
 their JSON text output. The
-[local retrieval example](../../examples/deerflow-extension-retrieval/README.md)
+[local retrieval example](https://github.com/deer-flow/deerflow-extension-retrieval#readme)
 demonstrates bounded, read-only results and checkpoint replay without an external
-knowledge service; artifacts do not automatically enable citations. It also appears
-in the extension catalog with localized installation-guide metadata.
+knowledge service; artifacts do not automatically enable citations.
+
+To find the example's localized installation guide, open **Capability Center →
+Extensions → All extensions**. Expand **Developer & demo examples** at the
+bottom to browse uninstalled examples, or search for `example.retrieval`.
+The **Installed** tab lists this deployment's installed extensions and their
+status.
+
 Reopening a bookmark resolves the conversation's current agent through the host, so
 custom-agent conversations retain their original chat entry point, including older bookmarks.
-In **Capabilities → Extensions**, an enabled extension’s detail page links directly to its registered workspace pages. The page also includes usage guidance and keeps package details under **Technical details**.
+An enabled extension’s detail page links directly to its registered workspace pages. The page also includes usage guidance and keeps package details under **Technical details**.
 Extension packages can provide localized purpose and usage steps in `deerflow-extension.json`, including optional prerequisites. The same detail page supports background extensions without a browser module. All bundled examples include this description; see the [authoring contract](../../examples/README.md#describe-the-extension).
 
-The independent [Agent teams example](../../examples/deerflow-extension-agent-teams/README.md)
+The independent [Agent teams example](https://github.com/deer-flow/deerflow-extension-agent-teams#readme)
 lets full Custom Agents collaborate through native `@` mentions, shared messages and
 asynchronous peer requests, with a separate team page and persistent member conversations.
 Capability Center lists the example with localized installation information even before it is installed.
@@ -331,11 +342,15 @@ Rebuild with `make up` after changing the managed extension set. See
 
 Gateway-generated follow-up suggestions now normalize both plain-string model output and block/list-style rich content before parsing the JSON array response, so provider-specific content wrappers do not silently drop suggestions. Follow-up suggestions and input polishing skip content blocks with non-string types, preserving the surrounding text instead of failing the request
 
+The follow-up suggestions prompt uses only the 20 most recent conversation messages and clips each to its first 1,000 characters, marking the cut with `…`, so a long report is not resent in full after every turn and the prompt stays bounded however much history a client sends.
+
 Visible-content detection (`has_visible_content`, shared by the empty-response, terminal-response and model-length middlewares) and the subagent dispatch snapshot (`ParentContextSnapshot.from_state`) probe content-block types by equality rather than set membership, so a provider-emitted block with an unhashable type such as `type: []` degrades to a skipped block — keeping the surrounding history — instead of raising TypeError out of the middleware chain
 
 Backend response cleanup preserves unrelated tag names such as `<think-tank>` and `<think:note>` in follow-up suggestions and polished drafts; only the exact `<think>` name (optionally followed by attributes) starts a reasoning block. Self-closing `<think/>` and `<think />` tags are empty reasoning blocks and leave the following answer intact. Delimiters inside quoted attributes, such as `<think note=">"/>`, also leave the following answer intact.
 
-The Web UI composer can polish draft input before sending. The rewrite runs as a short Gateway LLM request using the `input_polish` model configuration, keeps slash skill prefixes such as `/data-analysis`, and only replaces the local draft after the user clicks the polish button; it does not create a thread run or persist a message.
+The Web UI composer can polish draft input before sending. The rewrite runs as a short Gateway LLM request using the `input_polish` model configuration, keeps slash skill prefixes such as `/data-analysis`, and only replaces the local draft after the user clicks the polish button; it does not create a thread run or persist a message. When model authorization is enabled, the caller must have `model:use` permission for `input_polish.model_name`—or for the deployment's default model (the first configured entry in `models`) when `input_polish.model_name` is unset—otherwise `/api/input-polish` returns HTTP `403`, so operators should configure a polishing model that the intended roles are allowed to use.
+
+Removing a code-fence wrapper from a polished draft preserves Unicode separators inside the draft, including JSON string values.
 
 Input polishing, follow-up suggestions, background project-file summaries, the
 LLM skill scanner, thread title generation, the `/goal` evaluator, and manual
@@ -345,19 +360,48 @@ requests.
 
 When the agent asks for clarification, the Web UI shows the structured response card but keeps the normal composer available. Users can complete the card or send a free-form chat message to bypass it; that message closes the latest pending clarification and becomes the agent's next input. Accompanying answer text stays outside the execution steps panel, and answering the request keeps previously completed text in the conversation while the agent continues.
 
-Unsent Web UI composer drafts survive page reloads and switching between conversations within the same browser tab. Drafts are isolated by user, agent, and conversation, include the selected skill and explicit conversation references, and are cleared once a send is accepted. Project documents already attached to the thread also survive reloads; browser-local uploads and quoted message excerpts are not persisted.
+Unsent Web UI composer drafts survive page reloads and switching between conversations within the same browser tab. Drafts are isolated by user, agent, and conversation, include the selected skill, conversation references, and worker references, and are cleared once a send is accepted. Project documents already attached to the thread also survive reloads; browser-local uploads and quoted message excerpts are not persisted.
 
-The composer's paperclip button opens the local file chooser directly; the `@` button opens the reference picker for skills, project files, conversations, and plugins.
+The composer's paperclip button opens the local file chooser directly; the `@` button opens the reference picker for background workers, skills, project files, conversations, and plugins.
 
 If an attachment upload reports `success: false`, the Web UI stops the send even when the HTTP response is 200. The upload error is shown and the composer keeps its draft and attachments for correction or retry. Files already accepted by a partially successful upload remain on the server; this does not roll them back.
 
 Document conversion reads the live PDF-converter setting and parses documents in a background worker, keeping configuration-file checks off the Gateway event loop.
 
-The Web UI composer supports `@` references at the cursor or through the `@` button. Search enabled skills, documents in the current project, and other conversations in a grouped picker; selected references appear inline alongside the draft text and can be removed with normal editing. Multiple skills can be selected in one message (up to 16 unique skills); selecting a checked skill again removes it, with each selection checked against the current user registry and agent allowlist. Project files are attached only after ingestion succeeds; conversation references require the `read_conversation` capability and retain its per-run limit. If capability discovery fails, saved conversation references remain intact and sending waits for a successful retry. Polishing preserves complete reference labels when instructions are reordered. The file group also offers local uploads. `/goal`, `/compact`, and legacy `/skill-name` input remain supported.
+The Web UI composer supports `@` references at the cursor or through the `@` button. Search enabled skills, documents in the current project, and other conversations in a grouped picker; selected references appear inline alongside the draft text and can be removed with normal editing. Side chats are not offered as conversations, including while a side chat is replying. Multiple skills can be selected in one message (up to 16 unique skills); selecting a checked skill again removes it, with each selection checked against the current user registry and agent allowlist. Project files are attached only after ingestion succeeds; conversation references require the `read_conversation` capability and retain its per-run limit. If capability discovery fails, saved conversation references remain intact and sending waits for a successful retry. Polishing preserves complete reference labels when instructions are reordered. The file group also offers local uploads. `/goal`, `/compact`, and legacy `/skill-name` input remain supported.
+
+In the main conversation, search background workers by title or status and select up to eight per message. Workers with the same title also show a searchable objective snippet or task ID. **Reference in main chat** in the worker panel or Session Relations inserts the reference at the last cursor position, including the start of the draft. If you haven't placed the cursor, it appends the reference. Send drafts with worker references after the current run finishes. Click a worker chip on a sent message to reopen the worker panel.
+
+The Lead Agent receives the worker's current status and available results after the server verifies that the worker belongs to the conversation. Only the selected occurrence of a label refers to that worker. When you edit and rerun the latest message, removing a worker mention or its chip removes that worker's result from the request. If the same label appears more than once and the edit makes the selection ambiguous, choose the intended worker and mention number or keep the mentions as plain text.
+
+Input Polish keeps selected workers attached to their clauses when it reorders a draft that also contains identical plain text. When you rewrite a sent message, a selected worker stays attached if its mention has one unambiguous match in the new text. If you choose to keep an ambiguous mention as plain text, that choice still applies when you undo later text edits.
 
 After picking an inline reference, typing continues immediately after it. Moving the cursor keeps the position you chose, including when editing text beside a reference.
 
-The Web UI composer also supports browser-based voice dictation when the browser exposes the Web Speech API. The microphone button transcribes speech into the local draft only; DeerFlow receives only the transcribed text, while audio handling is delegated to the browser or operating system speech-recognition service according to that environment's policy. Users can review or edit the text before sending. Dictation keeps words separated when browsers trim transcript segments, preserves Chinese and Japanese joins, and attaches leading punctuation and percent signs without adding spaces.
+The Web UI composer supports optional voice input. The microphone appears beside Send only when the operator configures `voice_input` in `config.yaml`. Omitting the section or setting it to `null` hides the microphone and disables its shortcut. It is independent of chat models and does not need a built-in speech model or a browser speech-recognition service.
+
+```yaml
+voice_input:
+  base_url: https://speech.example.com/v1
+  model: your-transcription-model
+  api_key: $VOICE_INPUT_API_KEY # Omit for an endpoint without authentication.
+  # language: zh              # Optional ISO-639-1 hint; otherwise auto-detect.
+  max_audio_bytes: 10485760
+  max_duration_seconds: 120
+  timeout_seconds: 60
+```
+
+The service must support an OpenAI-compatible multipart `POST /audio/transcriptions` with `model`, `file`, and `response_format=json`, returning `{ "text": "..." }`. Choose a model that accepts the browser's format: WebM/Opus, MP4, or Ogg/Opus. `base_url` is the API prefix, not the full transcription URL. Credentials are resolved on the server using the same `$ENV_VAR` configuration mechanism as other model services. The feature response contains only availability and recording limits. The authenticated Gateway forwards audio to this service; it does not persist the recording or create a conversation message. Audio handling at the configured service follows that service's policy.
+
+Use HTTPS (or localhost), allow microphone access, then click the microphone or press `Ctrl+M` while the composer has focus. Click again, press `Ctrl+M`, or press `Enter` in the editor to finish. Recording also ends at the configured duration. The audio is uploaded when recording finishes; the completed transcript is appended to the draft for review, editing, or **Polish input** before sending. Sending and polishing wait during recording and transcription. Cancel (`Esc` or the status bar's cancel button) keeps the existing draft. Typing or switching conversations cancels pending recording/transcription, releases the microphone, and ignores late results. Cancelling after upload cannot recall audio already received by the service. Errors preserve the draft and allow retry.
+
+The configured microphone appears beside Send; recording adds a status bar with a cancel action:
+
+![Configured voice input beside Send](assets/voice-input/entry.png)
+
+![Recording status and cancel action](assets/voice-input/recording.png)
+
+The Gateway requires `runs:create`, accepts only supported audio MIME types, enforces `max_audio_bytes` even without `Content-Length`, and bounds upload/provider request time. The transcription service must return uncompressed JSON of at most 1 MiB. `max_duration_seconds` limits browser recording; the server enforces bytes rather than decoding audio duration. Set limits to match the chosen service. Removing the configuration disables new transcription requests immediately; refreshed feature discovery hides the UI.
 
 The Web UI displays a localized AI-generated-content disclaimer below the composer in both standard and custom-agent conversations, reminding users to verify important
 information.
