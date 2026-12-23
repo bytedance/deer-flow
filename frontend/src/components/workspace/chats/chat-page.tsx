@@ -118,7 +118,7 @@ import { useThreadChat } from "./use-thread-chat";
 
 export default function ChatPage() {
   const { t, locale } = useI18n();
-  const { user } = useAuth();
+  const { user, refreshUser } = useAuth();
   const canStopStreaming = hasPermission(user, PERMISSIONS.RUNS_CANCEL);
   const router = useRouter();
   const searchParams = useSearchParams();
@@ -311,6 +311,9 @@ export default function ChatPage() {
     // onSend only animates the UI; do NOT flip `isNewThread` here — the
     // LangGraph SDK eagerly fetches /history the moment it receives a
     // thread id and assumes the thread exists on the backend (issue #2746).
+    onPermissionDenied: () => {
+      void refreshUser();
+    },
     onSend: () => {
       setIsWelcomeMode(false);
     },
