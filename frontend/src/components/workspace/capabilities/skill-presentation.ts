@@ -76,19 +76,22 @@ export const builtinSkillPresentation: Readonly<
     description: "系统检索和整理研究文献，梳理主题、证据与尚待解决的问题。",
     icon: FileSearchIcon,
   },
-  "bootstrap": {
+  bootstrap: {
     title: "伙伴初始化",
-    description: "通过对话了解你的偏好，生成专属的 SOUL.md，定义 AI 伙伴的身份与个性。",
+    description:
+      "通过对话了解你的偏好，生成专属的 SOUL.md，定义 AI 伙伴的身份与个性。",
     icon: BotIcon,
   },
   "chart-visualization": {
     title: "图表可视化",
-    description: "从多种图表类型中选择最合适的一种，把数据转化为清晰直观的图表。",
+    description:
+      "从多种图表类型中选择最合适的一种，把数据转化为清晰直观的图表。",
     icon: ChartNoAxesCombinedIcon,
   },
   "claude-to-deerflow": {
     title: "连接 DeerFlow",
-    description: "通过 API 与 DeerFlow 对话、委派研究任务，并管理模型、技能与记忆。",
+    description:
+      "通过 API 与 DeerFlow 对话、委派研究任务，并管理模型、技能与记忆。",
     icon: BotIcon,
   },
   "code-documentation": {
