@@ -68,7 +68,8 @@ async def _run_at_limit(tmp_path: Path, *, with_goal: bool, checkpoint_mode: Che
     bridge = SimpleNamespace(publish=publish, publish_end=lambda run_id: asyncio.sleep(0), cleanup=lambda run_id, delay=0: asyncio.sleep(0))
     saver = InMemorySaver()
     events = MemoryRunEventStore()
-    manager = RunManager(store=MemoryRunStore())
+    store = MemoryRunStore()
+    manager = RunManager(store=store)
     paths = Paths(base_dir=tmp_path)
     token = set_current_user(SimpleNamespace(id="recursion-cap-user", role="admin"))
     try:
@@ -118,10 +119,14 @@ async def _run_at_limit(tmp_path: Path, *, with_goal: bool, checkpoint_mode: Che
             recorded = await events.list_events(record.thread_id, record.run_id)
     finally:
         reset_current_user(token)
+    run_end = [event for event in recorded if event["event_type"] == "run.end"]
     return {
         "record": record,
+        "store": store,
+        "manager": manager,
         "exit_calls": exit_calls,
         "graph_outcomes": [event["event_type"] for event in recorded if event["event_type"] in {"run.end", "run.error"}],
+        "run_end_status": run_end[0]["metadata"]["status"] if run_end else None,
         "goal": goal,
         "error_frames": [data for event, data in published if event == "error"],
         "deliveries": [event["content"] for event in recorded if event["event_type"] == "run.delivery"],
@@ -164,6 +169,31 @@ async def test_recursion_cap_reports_a_plain_stop_with_unpresented_outputs(tmp_p
 
 
 @pytest.mark.asyncio
+async def test_polling_reports_step_limit_before_and_after_manager_restart(tmp_path):
+    import httpx
+    from _router_auth_helpers import make_authed_test_app
+
+    from app.gateway.routers import thread_runs
+
+    result = await _run_at_limit(tmp_path, with_goal=False)
+    record = result["record"]
+    app = make_authed_test_app(user_factory=lambda: SimpleNamespace(id=record.user_id, system_role="user"))
+    app.include_router(thread_runs.router)
+    url = f"/api/threads/{record.thread_id}/runs"
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+        for manager in (result["manager"], RunManager(store=result["store"])):
+            app.state.run_manager = manager
+            detail = (await client.get(f"{url}/{record.run_id}")).raise_for_status().json()
+            (listed,) = (await client.get(url)).raise_for_status().json()
+            (paged,) = (await client.get(f"{url}/page")).raise_for_status().json()["data"]
+            for run in (detail, listed, paged):
+                assert (run["status"], run["stop_reason"]) == ("error", "recursion_capped")
+                assert "step limit" in run["error"]
+                assert "recursion_limit=6" in run["error"]
+                assert "/mnt/" not in run["error"]
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("checkpoint_mode", ["full", "delta"])
 @pytest.mark.parametrize("limit", [5, 6])
 async def test_final_answer_at_the_step_limit_waits_for_cleanup(tmp_path, checkpoint_mode, limit):
@@ -171,11 +201,13 @@ async def test_final_answer_at_the_step_limit_waits_for_cleanup(tmp_path, checkp
     record = result["record"]
     assert result["model_calls"] == 3
     if limit == 5:
-        assert result["graph_outcomes"] == ["run.error"]
+        assert result["graph_outcomes"] == ["run.error", "run.end"]
+        assert result["run_end_status"] == "error"
         assert result["exit_calls"] == []
         assert record.status == RunStatus.error and record.stop_reason == "recursion_capped"
     else:
         assert result["graph_outcomes"] == ["run.end"]
+        assert result["run_end_status"] == "success"
         assert result["exit_calls"] == [True]
         assert record.status == RunStatus.success and record.stop_reason is None
         assert result["error_frames"] == []

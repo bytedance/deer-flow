@@ -111,7 +111,8 @@ When enabled, exposed SDK `max_retries` settings are set to zero: SDK retries
 would bypass the admission hook. Claude and Codex also set their provider-internal
 `retry_max_attempts` to one, regardless of config or caller overrides, and log a
 warning when reducing a larger value. Agent middleware retries still work,
-including HTTP 529 overloads, and each new attempt is paced. Calls outside that
+including HTTP 529 overloads and Anthropic `overloaded_error`, `api_error` and
+`rate_limit_error` events sent after an HTTP 200 stream started, and each new attempt is paced. Calls outside that
 middleware no longer get SDK or Claude/Codex wrapper retries.
 Custom providers that bypass BaseChatModel admission hooks or perform hidden
 retries need their own integration. A caller-supplied `rate_limiter` cannot be
@@ -227,6 +228,7 @@ models:
 **Auth behavior for CLI-backed providers**:
 - `CodexChatModel` loads Codex CLI auth from `~/.codex/auth.json`
 - The Codex Responses endpoint currently rejects `max_tokens` and `max_output_tokens`, so `CodexChatModel` does not expose a request-level token cap
+- Completed Codex refusals are returned as visible assistant text and retained in `additional_kwargs["refusal"]`; a nonblank refusal completes the turn instead of entering empty-response retry and carries `finish_reason: refusal`. The default safety middleware treats it as a refusal termination and suppresses tool calls returned in the same frame. Mixed text and refusal parts keep their order, while blank or malformed refusal parts are ignored. Deployments that set an explicit `safety_finish_reason.detectors` list replace the built-in set, so they need to include `CodexRefusalDetector` to keep this protection
 - `ClaudeChatModel` accepts a standard API key (`api_key` or `ANTHROPIC_API_KEY`, sent as `x-api-key`) and `CLAUDE_CODE_OAUTH_TOKEN`, `ANTHROPIC_AUTH_TOKEN`, `CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR`, `CLAUDE_CODE_CREDENTIALS_PATH`, or plaintext `~/.claude/.credentials.json`
 - A `CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR` handoff is drained on first use and the token is kept for the life of the process, so every `ClaudeChatModel` instance reuses it
 - On macOS, DeerFlow does not probe Keychain automatically. Use `scripts/export_claude_code_oauth.py` to export Claude Code auth explicitly when needed
@@ -332,6 +334,66 @@ models:
           type: enabled
 ```
 
+#### Provider fallbacks
+
+A model profile may name an ordered list of other configured models to switch
+to when its provider stays unavailable:
+
+```yaml
+models:
+  - name: primary-model
+    use: langchain_openai:ChatOpenAI
+    model: gpt-4o
+    fallbacks: [backup-model]
+
+  - name: backup-model
+    use: langchain_openai:ChatOpenAI
+    model: gpt-4o-mini
+    base_url: https://another-provider.example/v1
+```
+
+The chain is resolved once per agent assembly, before the run starts:
+
+- Each entry must name a model in the same `models:` list. Unknown names, the
+  model itself and duplicates are rejected or skipped with a warning.
+- With `authorization.enabled`, every entry is checked against the caller's
+  `model:use` policy. An unauthorized entry is never used as a bypass.
+- Each fallback model is built with the run's resolved thinking and
+  reasoning-effort request (its own contract normalizes what it cannot honor).
+  The primary profile's per-agent sampling overrides are **not** copied: they
+  were authored for the primary model and may be invalid on another provider.
+
+At runtime the switch happens only for provider-availability failures: a
+transient error that exhausts its retry budget, a burst-rate limit, an empty
+response, or an open circuit breaker. Context-overflow, authentication, quota
+and generic (often request-shape) errors are deterministic for that request and
+never switch models.
+
+A switch is sticky for the rest of the run: once the agent moves to a fallback
+it stays there, even if the primary recovers, so a long task does not flap
+between providers. The progress is kept in the run's context, not on the
+middleware, so two runs that share a cached compiled graph do not inherit each
+other's fallback. Each switch emits an `llm_model_fallback` custom stream event
+with the model that failed, the selected fallback name and the failure reason;
+the run metadata records the resolved chain.
+
+Two limits follow the model that is actually active:
+
+- A fallback that declares a smaller `context_window` re-applies the budget at
+  the switch. The outbound request is trimmed to the fallback's window (with its
+  `max_tokens` as the output reserve) before the first call to it, instead of
+  inheriting the primary's larger allowance.
+- Activating a fallback resets the circuit breaker, so the breaker then guards
+  the fallback's provider rather than fast-failing the run on the primary's
+  outage. If the fallback also trips it, the next call fails fast with the
+  circuit message.
+
+The configured model and the model descriptor still name the primary. The
+ordered chain appears in the middleware release policy (name, provider, model, a
+hash of the provider settings, window and output cap — never a credential
+value), so an assembly fingerprint changes when a backup's provider, model or
+settings change even without a rename.
+
 #### Models registered through the Web
 
 An administrator can open **Settings → Models → Add model**, select a provider,
@@ -378,6 +440,8 @@ are:
 | `zai` | Z.AI, international ordinary API | `https://api.z.ai/api/paas/v4` | Chat Completions / Bearer |
 | `minimax` | MiniMax, international API | `https://api.minimax.io/v1` | Chat Completions / Bearer |
 | `minimax-cn` | MiniMax, China API | `https://api.minimaxi.com/v1` | Chat Completions / Bearer |
+| `minimax-token-plan` | MiniMax Token Plan, international, separate key/plan | `https://api.minimax.io/v1` | Chat Completions / Bearer |
+| `minimax-cn-token-plan` | MiniMax Token Plan, China, separate key/plan | `https://api.minimax.cn/v1` | Chat Completions / Bearer |
 | `stepfun` | StepFun, ordinary API | `https://api.stepfun.com/v1` | Chat Completions / Bearer |
 | `openai-compatible` | Custom OpenAI-compatible, including unauthenticated local endpoints | Administrator-supplied HTTP(S) base URL | Chat Completions / optional key |
 
@@ -915,7 +979,11 @@ scripts/dev_multi_instance.sh down
 - a public skill toggled with `PUT /api/skills/{name}` on A shows the new state on B within 30 s (the toggle is reverted afterwards);
 - nginx reaches both Gateways;
 - a run created on A can be joined on B and resumed on A from a `Last-Event-ID`. With no model configured the run fails before any LLM call. A provider model requires `check --with-llm`. Each stream read has a time budget that heartbeats do not extend.
-- with `up --smoke-model`, the local fixture model confirms the two URLs reach different Gateway processes and blocks a run on A. The check sends an interrupt to B, verifies `interrupted` on both Gateways and a terminal marker in Redis, then compares the SSE replay from B with the stream from A. Smoke mode sets the test run lease to 30 seconds so the owner checks for cancellation every 10 seconds. The checks explicitly select the fixture model without provider fallback. If the harness has a managed model catalog, the deterministic check skips. Run `scripts/dev_multi_instance.sh check` after startup.
+
+Run `scripts/dev_multi_instance.sh up --smoke-model` followed by `scripts/dev_multi_instance.sh check` for two additional checks. Each verifies that A and B reach distinct Gateway processes and explicitly selects the local fixture model. Both skip if the harness has a managed model catalog or cannot confirm the fixture is the only model.
+
+- **Cancellation.** The model blocks a run on A. The check sends an interrupt to B, verifies `interrupted` on both Gateways and a terminal marker in Redis, then compares the SSE replay from B with the stream from A. Smoke mode sets the test run lease to 30 seconds so the owner checks for cancellation every 10 seconds.
+- **Agent artifact.** Smoke mode keeps the sandbox provider from the base config. To avoid remote writes, this check runs only when `sandbox.use` explicitly selects the built-in `LocalSandboxProvider` (`local` or a registered class path). In a fresh thread on A, the model calls `write_file` and then `present_files` for a unique text file under `/mnt/user-data/outputs`. After the run succeeds, B reads the run's `run.delivery` receipt and downloads the verified path through the artifacts API. The bytes must match exactly. This check is independent of the upload check and skips with `check --with-llm`.
 
 These still need a manual pass:
 
@@ -1406,6 +1474,42 @@ The request stays unchanged and DeerFlow makes no extra requests to replace
 discarded results. With either filter enabled, the tool returns `[]` when
 You.com finds no results or filtering removes every result. Without filters,
 an empty response keeps the existing `No results found` error.
+
+#### Serply source filters
+
+Set `SERPLY_API_KEY` and configure the `web_search` entry in `config.yaml`.
+The same filters apply to the `search`, `news` and `scholar` verticals.
+
+```yaml
+tools:
+  - name: web_search
+    group: web
+    use: deerflow.community.serply.tools:web_search_tool
+    vertical: news
+    max_results: 2
+    include_domains: [example.com]
+    exclude_domains: [ads.example.com]
+```
+
+Each optional list accepts up to 10 domains before deduplication and follows
+the [DuckDuckGo domain rules](#duckduckgo-source-filters). Omit a list or use
+`[]` to leave it unrestricted. Explicit `null`, other non-list values and
+invalid domains cause a configuration error before any request.
+
+DeerFlow checks the original result URLs locally. Each domain matches the
+exact host and its subdomains, and exclusion takes precedence. DeerFlow keeps
+the original order and applies `max_results` after filtering. The query and
+requested count stay unchanged. Filtering can leave fewer matches than
+requested because DeerFlow makes no extra requests.
+
+For Scholar, the article link determines whether to keep the row. DeerFlow
+checks the PDF link separately and sets `pdf_url` to `""` if the link falls
+outside the filters or fails the usual URL safety checks.
+
+With either list active, the tool returns `results: []` and `total_results: 0`
+if Serply finds no results or every row is filtered out. With both filters
+disabled, an empty search still returns `No results found`. HTTP and response
+format errors remain errors.
 
 #### Serper source filters
 
@@ -2116,6 +2220,26 @@ The local provider serves workspace file operations. To run shell commands, set
 `sandbox.use` to an isolated provider such as `AioSandboxProvider`. Existing
 configurations can still contain the deprecated `allow_host_bash` setting. The
 local provider ignores it and logs migration guidance when it is set to `true`.
+The Python provider loader resolves both canonical `pkg.mod:Class` paths and the
+8 built-in short IDs (`local`, `aio`, `vefaas`, `opensandbox`, `e2b`, `boxlite`,
+`boxd`, `tenki`), though the standard Docker Compose launcher
+(`make docker-start` / `scripts/sandbox-mode.sh`), helper scripts (such as
+`scripts/doctor.py` and `scripts/setup_wizard.py`), `lark-cli`
+runtime detection, and provisioner startup checks still require full
+`pkg.mod:Class` paths during Phase 1 (the short `aio` ID works in the Python
+catalog, but is not supported by `make docker-start` yet). Sandbox prewarm
+resolves the same catalog descriptors, so the `aio` and `vefaas` short IDs opt
+into speculation exactly like their full class paths; unregistered custom
+providers keep the legacy `:AioSandboxProvider` / `:VeFaaSSandboxProvider`
+class-name opt-in. Blank, unknown, or malformed `sandbox.use` values — and any
+class path inside the `deerflow.sandbox.local` namespace — fail closed for Bash
+gating;
+unregistered external `pkg.mod:Class` providers should set `supports_isolated_bash`
+(`True` or `False`) on their `SandboxProvider` subclass (capability checks never
+import modules on the event loop, so the declaration takes effect once the
+module is loaded or the provider is initialized; before first load or when
+undeclared, external providers log a transitional warning once per `sandbox.use`
+value).
 
 When `LocalSandboxProvider` runs under `make up`, it runs inside the `deer-flow-gateway` container. In that mode, `sandbox.mounts[].host_path` is resolved from the gateway container's filesystem, not from your Docker host. If you need a local-sandbox custom mount in production Docker, bind the host directory into the gateway service first, then use the in-container path in `config.yaml`:
 
@@ -2286,7 +2410,7 @@ A custom image that is already fully initialized as a non-root user and needs no
 
 These hardening flags are Docker-only; Apple Container (`container` runtime) keeps its previous, unhardened invocation and therefore supports only `network.mode: open`. On macOS, an `open` Gateway normally prefers Apple Container, but it keeps using Docker while the configured sandbox prefix has managed Docker sandboxes so startup reconciliation can safely replace resources left by a restricted-mode deployment before the runtime changes.
 
-Kubernetes sandbox Pods created by the provisioner are hardened separately: they set `automountServiceAccountToken: false` and `enableServiceLinks: false`, so sandboxed code receives neither a ServiceAccount token nor same-namespace Service environment variables. DNS resolution is unchanged, and the API server's `KUBERNETES_*` link variables (including `KUBERNETES_SERVICE_HOST` and `KUBERNETES_SERVICE_PORT`) are still injected. A sandbox that needs a cluster endpoint must receive it explicitly through `sandbox.environment`. This hardening applies only to Pods created after the change: existing sandbox Pods keep their original spec until they are recreated, and a provisioner that predates the change does not apply it.
+Kubernetes sandbox Pods created by the provisioner are hardened separately. The Pod sets `automountServiceAccountToken: false` and `enableServiceLinks: false`, so sandboxed code receives neither a ServiceAccount token nor same-namespace Service environment variables. DNS resolution is unchanged, and the API server's `KUBERNETES_*` link variables (including `KUBERNETES_SERVICE_HOST` and `KUBERNETES_SERVICE_PORT`) are still injected. A sandbox that needs a cluster endpoint must receive it explicitly through `sandbox.environment`. The sandbox container also sets `allowPrivilegeEscalation: false` and drops all Linux capabilities except the same five-capability compatibility allowlist used by the local Docker backend by default: `CHOWN`, `SETUID`, and `SETGID` support the root entrypoint's runtime-user handoff, `FOWNER` covers the AIO 1.11.x startup `chmod /run/user/1000`, and `DAC_OVERRIDE` lets the root nginx master write gem-owned logs. It still starts as root because the AIO image's entrypoint creates its runtime user, and the retained capabilities stay available for the container's lifetime, including the existing-capability risk noted for local Docker. The provisioner has no equivalent of `DEER_FLOW_SANDBOX_IMAGE_STARTUP_CAPS` or `DEER_FLOW_SANDBOX_CONTAINER_USER`: the Pod spec still requests this compatibility set for a custom non-root image, and an image that needs another capability requires a provisioner change; `allowPrivilegeEscalation: false` also makes the kernel ignore file capabilities, so a binary that relies on one (for example `cap_net_raw+ep`) cannot be restored through that allowlist. Because the container drops `NET_BIND_SERVICE`, a configured sandbox port below 1024 needs the Pod's unprivileged port floor at or below that port; the provisioner then sets the safe `net.ipv4.ip_unprivileged_port_start=0` sysctl on the Pod, so the server can bind it without the capability, matching Docker's default. A cluster that does not allow that safe sysctl rejects the Pod; it is in the kubelet's safe list since Kubernetes 1.22 and needs a kernel that provides it (Linux 4.11+ or a vendor backport). Ports at or above 1024 add no sysctl, so a secondary low port may fail if it falls below the runtime's effective `ip_unprivileged_port_start`: containerd 2.0 defaults that floor to 0 for CRI Pods, while older or differently configured runtimes may leave it at 1024. These Pods set no `seccompProfile`. When neither the Pod nor the container specifies a profile, the kubelet requests `Unconfined`; with `seccompDefault` enabled, it requests `RuntimeDefault`. `RuntimeDefault` may prevent the AIO Chromium browser from starting. Pod Security Admission does not choose a profile, but a `restricted` namespace rejects this Pod because it starts as root, adds capabilities, and sets no `seccompProfile`. This hardening applies only to Pods created after the change: existing sandbox Pods keep their original spec until they are recreated, and a provisioner that predates the change does not apply it.
 
 Sandbox control-plane HTTP calls to loopback/private IPs, single-label cluster
 hosts, and Docker/Podman internal hostnames bypass `HTTP_PROXY`/`HTTPS_PROXY`
@@ -2646,6 +2770,18 @@ DeerFlow searches for configuration in this order:
 3. `config.yaml` under `DEER_FLOW_PROJECT_ROOT`, or under the current working directory when `DEER_FLOW_PROJECT_ROOT` is unset
 4. Legacy backend/repository-root locations for monorepo compatibility
 
+### Verify the local configuration
+
+After installing the backend dependencies and any extras required by your
+configuration, run this command from the repository root:
+
+```bash
+uv run --no-sync --project backend python -c "from deerflow.config import get_app_config; get_app_config(); print('Configuration loaded')"
+```
+
+`--project backend` selects the installed backend environment while preserving
+the working directory for relative paths. `--no-sync` retains installed extras.
+
 ## Security Notes
 ### Sandbox Isolation and the Docker Socket (DooD)
 
@@ -2860,7 +2996,8 @@ sandbox restrictions and tool-account authorization still run afterward.
 
 Optional, per-thread desktop automation sidecar. Disabled by default and hot-reloadable.
 Requires `hitl_approval.enabled: true`, `computer_session_start` in `hitl_approval.always_ask_tools`
-(plus `computer_install` when `local_driver.allow_agent_install: true`), and a single Gateway process.
+(plus `computer_install` when `local_driver.allow_agent_install: true` and `computer_type_secret` when
+`secrets` is not empty), and a single Gateway process.
 See [Computer Use](../../docs/guide/computer-use.md) for setup, backends, takeover flow, and licences.
 
 | Field | Default | Constraints |
@@ -2883,6 +3020,7 @@ See [Computer Use](../../docs/guide/computer-use.md) for setup, backends, takeov
 | `computer_use.remote.allow_insecure_http` | `false` | Boolean; allow non-loopback plain HTTP only on trusted private networks |
 | `computer_use.local_driver.allow_agent_install` | `false` | Boolean; exposes approval-gated `computer_install` only in single-user local mode |
 | `computer_use.local_driver.apps` | `[]` | List of `{bundle_id}` or `{executable}` (exactly one non-empty; `executable` must be an absolute path) |
+| `computer_use.secrets` | `{}` | Up to 32 entries mapping a reference name (letters, digits, `_`, `.`, `-`; 1–64 characters) to a bare environment variable name, never `$NAME`; exposes approval-gated `computer_type_secret` when not empty |
 
 
 ## Best Practices
@@ -2897,9 +3035,20 @@ See [Computer Use](../../docs/guide/computer-use.md) for setup, backends, takeov
 ## Troubleshooting
 
 ### "Config file not found"
+
+Check `DEER_FLOW_CONFIG_PATH` first. If it points to a missing file, DeerFlow
+raises `FileNotFoundError` even when the project root contains `config.yaml`.
+Correct the path or unset the variable to restore automatic discovery.
+
+From the repository root, print the absolute path of the selected file:
+
+```bash
+uv run --no-sync --project backend python -c "from deerflow.config.app_config import AppConfig; print(AppConfig.resolve_config_path().resolve())"
+```
+
 - Ensure `config.yaml` exists in the **project root** directory (`deer-flow/config.yaml`)
 - If the runtime starts outside the project root, set `DEER_FLOW_PROJECT_ROOT`
-- Alternatively, set `DEER_FLOW_CONFIG_PATH` environment variable to custom location
+- After correcting the path, [verify the local configuration](#verify-the-local-configuration).
 
 ### "Invalid API key"
 - Verify environment variables are set correctly

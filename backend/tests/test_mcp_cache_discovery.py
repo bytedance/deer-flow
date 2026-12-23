@@ -486,6 +486,146 @@ async def test_failed_discovery_publishes_siblings_without_caching_failure(disco
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("selected_failures", [1, 2], ids=["one-failure", "two-failures"])
+async def test_selected_user_stdio_recovery_preserves_shared_session(discovery_cache, monkeypatch, selected_failures):
+    """The shared session stays usable across failed discoveries and eventual recovery."""
+    from collections import Counter, defaultdict
+    from contextlib import asynccontextmanager
+    from types import SimpleNamespace
+
+    import anyio
+    from mcp import types
+    from mcp.shared.memory import create_client_server_memory_streams
+    from mcp.shared.message import SessionMessage
+
+    from deerflow.capabilities.runtime import installation_id
+    from deerflow.config.paths import Paths
+    from deerflow.tools.mcp_metadata import is_mcp_tool
+    from deerflow.tools.tools import get_available_tools
+
+    auth = {"env_var": "SERVICE_TOKEN", "users": {"alice": "fixture"}}
+    servers = {"shared": _stdio("shared"), "selected": _stdio("selected", user_auth=auth), "other": _stdio("other", user_auth=auth)}
+    _write_config(discovery_cache, servers)
+    discoveries = Counter()
+    injected_errors = Counter()
+    server_errors = []
+    calls = defaultdict(list)
+    started, release = threading.Event(), threading.Event()
+
+    async def serve(name, read, write):
+        called = False
+        async for message in read:
+            request = message.message.root
+            if isinstance(request, types.JSONRPCNotification):
+                continue
+            if request.method == "initialize":
+                result = {"protocolVersion": request.params["protocolVersion"], "capabilities": {"tools": {}}, "serverInfo": {"name": name, "version": "1"}}
+            elif request.method == "tools/list":
+                # A pooled client also lists tools after its first call to validate the output schema.
+                if not called:
+                    discoveries[name] += 1
+                    if name == "selected" and discoveries[name] == 2:
+                        started.set()
+                        if not await asyncio.to_thread(release.wait, 20):
+                            raise TimeoutError("Timed out waiting to release the second selected discovery")
+                    if name == "other" or (name == "selected" and discoveries[name] <= selected_failures):
+                        error = types.JSONRPCError(jsonrpc="2.0", id=request.id, error=types.ErrorData(code=-32001, message="offline"))
+                        await write.send(SessionMessage(types.JSONRPCMessage(error)))
+                        injected_errors[name] += 1
+                        continue
+                result = {"tools": [{"name": "read", "description": "Read", "inputSchema": {"type": "object", "properties": {}}}]}
+            else:
+                assert request.method == "tools/call" and request.params["name"] == "read"
+                called = True
+                calls[name].append(read)
+                result = {"content": []}
+            response = types.JSONRPCResponse(jsonrpc="2.0", id=request.id, result=result)
+            await write.send(SessionMessage(types.JSONRPCMessage(response)))
+
+    async def checked_serve(name, read, write):
+        # Discovery tolerates disconnects, so surface failures in the test server separately.
+        try:
+            await serve(name, read, write)
+        except Exception as exc:
+            server_errors.append((name, exc))
+            raise
+
+    @asynccontextmanager
+    async def stdio_client(params):
+        async with create_client_server_memory_streams() as (client, server), anyio.create_task_group() as group:
+            group.start_soon(checked_serve, params.command.removeprefix("cmd-"), *server)
+            try:
+                yield client
+            finally:
+                group.cancel_scope.cancel()
+
+    monkeypatch.setattr("langchain_mcp_adapters.sessions.stdio_client", stdio_client)
+    monkeypatch.setattr("deerflow.mcp.tools.get_paths", lambda: Paths(discovery_cache.parent))
+    monkeypatch.setattr("deerflow.mcp.user_tools.load_user_mcp_config", lambda owner: ExtensionsConfig())
+
+    def assemble(*names):
+        selected = [installation_id(name, servers[name]) for name in names]
+        status = {}
+        tools = get_available_tools(app_config=SimpleNamespace(tools=[], models=[]), mcp_plugins=selected, mcp_user_id="alice", mcp_discovery_status=status)
+        return [tool for tool in tools if is_mcp_tool(tool)], status["complete"]
+
+    runtime = SimpleNamespace(context={"user_id": "alice", "thread_id": "thread", "thread_incarnation": "inc-1"}, config={})
+
+    async def call_shared(tool):
+        before = len(calls["shared"])
+        await tool.coroutine(deerflow_runtime=runtime)
+        assert len(calls["shared"]) == before + 1
+        assert calls["shared"][-1] is calls["shared"][0]
+        assert not calls["selected"]
+
+    workers = []
+
+    def start_assembly(*names):
+        worker = asyncio.create_task(asyncio.to_thread(assemble, *names))
+        workers.append(worker)
+        return worker
+
+    pool = session_pool_module.get_session_pool()
+    try:
+        initial, complete = await asyncio.shield(start_assembly("shared", "selected", "other"))
+        assert _names(initial) == ["shared_read"] and complete is False
+        assert discoveries == {"shared": 1, "selected": 1, "other": 1}
+        assert injected_errors == {"selected": 1, "other": 1}
+        await call_shared(initial[0])
+
+        retry = start_assembly("shared", "selected")
+        assert await asyncio.to_thread(started.wait, 10)
+        async with asyncio.timeout(5):
+            peer, complete = await asyncio.shield(start_assembly("shared"))
+            assert _names(peer) == ["shared_read"] and complete is True
+            await call_shared(peer[0])
+        assert not retry.done()
+        release.set()
+
+        tools, complete = await asyncio.shield(retry)
+        assert discoveries == {"shared": 1, "selected": 2, "other": 1}
+        assert injected_errors == {"selected": selected_failures, "other": 1}
+        if selected_failures == 2:
+            assert _names(tools) == ["shared_read"] and complete is False
+            await call_shared(tools[0])
+            tools, complete = await asyncio.shield(start_assembly("shared", "selected"))
+            assert discoveries == {"shared": 1, "selected": 3, "other": 1}
+
+        assert _names(tools) == ["shared_read", "selected_read"] and complete is True
+        await call_shared(tools[0])
+        await tools[1].coroutine(deerflow_runtime=runtime)
+        assert len(calls["shared"]) == selected_failures + 2
+        assert len(calls["selected"]) == 1
+        assert not calls["other"]
+    finally:
+        # Cancelling a to_thread task cannot stop its thread. Unblock and drain it before closing sessions.
+        release.set()
+        await asyncio.gather(*workers, return_exceptions=True)
+        await pool.close_all()
+    assert not server_errors
+
+
+@pytest.mark.asyncio
 async def test_zero_tool_success_is_cached_and_not_rediscovered(discovery_cache, monkeypatch):
     """A successful zero-tool discovery is cached and reused (not re-requested)."""
     cfg = discovery_cache

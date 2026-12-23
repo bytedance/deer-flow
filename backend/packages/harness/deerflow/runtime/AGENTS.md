@@ -20,6 +20,8 @@ make test-blocking-io
 - A replay gap is not run completion: report the gap and reload state.
 - Treat reconnect cursors as untrusted input; reject malformed values.
 - Redis END is one Lua transaction: validate producer token, detect END, append.
+  Seal retained streams before deleting expired tracking so every reader can
+  finish. An untracked producer may still be writing.
   Restart all Gateways together when stream mode changes.
 - Subscribers and caches own copies; one consumer must not mutate another's data.
 - Keep registry locks short; heartbeats share them.
@@ -57,6 +59,10 @@ make test-blocking-io
 
 - **`RunJournal` is changed on its owning event loop only.** A recorder failure
   fails open, and a slow recorder must not delay tool state.
+- **`run.end` is published by the owning worker, not by a graph callback.** The Journal
+  keeps only the latest root output; the worker writes the single `run.end` after the
+  terminal commit and Journal drain, mirroring the acknowledged status. A paused run
+  publishes nothing until it resumes and settles.
 - **Retry a sub-agent event batch only on `RunEventStoreNotCommittedError`.**
   Drain writes before propagating caller cancellation. Signal retry only for
   transient failures that committed no events. An uncertain outcome stops

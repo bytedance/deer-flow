@@ -203,6 +203,7 @@ export function SidecarPanel({ className }: { className?: string }) {
     restInterrupts: threadMetadata.data?.interrupts,
     restInterruptsLoading: threadMetadata.isLoading,
     restInterruptsError: threadMetadata.isError,
+    restInterruptsUpdatedAt: threadMetadata.dataUpdatedAt,
   });
 
   const referenceCountLabel = useMemo(() => {

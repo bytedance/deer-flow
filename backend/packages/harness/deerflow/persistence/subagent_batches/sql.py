@@ -2,7 +2,9 @@ from __future__ import annotations
 
 import uuid
 from collections import Counter
+from collections.abc import Iterator
 from datetime import UTC, datetime, timedelta
+from itertools import batched
 from typing import Any
 
 from sqlalchemy import func, or_, select, update
@@ -65,6 +67,7 @@ _ITEM_PUBLIC_FIELDS = (
     "created_at",
     "updated_at",
 )
+_MISSING_USAGE = "_missing_usage"
 _ITEM_TIMESTAMP_FIELDS = ("started_at", "completed_at", "created_at", "updated_at")
 
 # A provider outage is a property of the shared endpoint, not of the item that
@@ -108,6 +111,9 @@ _USAGE_COUNTERS = ("input_tokens", "output_tokens", "total_tokens", "cache_read_
 # many: each chunk is one awaited statement, so other streams and timers run
 # between chunks instead of waiting for the whole batch.
 _ITEM_INSERT_CHUNK = 1000
+# Direct repository pages can exceed SQLite's bind limit. Keep the entire
+# HTTP page (at most 100 batches) in one count query.
+_BATCH_COUNT_CHUNK = 500
 
 
 def _item_insert_values(batch_id: str, items: list[BatchItemInput], now: datetime) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
@@ -148,6 +154,7 @@ def _accumulate_token_usage(
     *,
     at: datetime | None = None,
     model_name: str | None = None,
+    missing_usage: dict[str, int] | None = None,
 ) -> dict[str, Any] | None:
     """Add one attempt's token counts to the item's stored total.
 
@@ -161,6 +168,12 @@ def _accumulate_token_usage(
     the usage views can price every model at its own rate and date the tokens
     by the attempt that spent them, not by later item activity.
     """
+    # A missing report affects pricing on the attempt's date, but must
+    # never create a token summary or count as a measured attempt.
+    if missing_usage and at is not None:
+        stored = dict(stored or {})
+        previous = stored.get(_MISSING_USAGE)
+        stored[_MISSING_USAGE] = [*(previous if isinstance(previous, list) else []), {"at": coerce_iso(at), "by_model": missing_usage}]
     if not attempt:
         return stored
     attempt = dict(attempt)
@@ -180,15 +193,7 @@ def _accumulate_token_usage(
     return total
 
 
-def _item_usage_entries(model_name: str | None, token_usage: dict[str, Any], fallback_at: datetime | None) -> list[dict[str, Any]]:
-    """Split one item's stored usage into (time, model) entries for the usage views.
-
-    Attempts recorded with their time and models come first. Whatever the
-    top-level totals hold beyond them (usage stored before attempts were
-    recorded) is one entry at the item's model and ``fallback_at``.
-    """
-    entries: list[dict[str, Any]] = []
-    attempts = token_usage.get("attempts")
+def _attempt_models(attempts: Any, fallback_at: datetime | None) -> Iterator[tuple[datetime | None, dict[str, Any]]]:
     for attempt in attempts if isinstance(attempts, list) else []:
         if not isinstance(attempt, dict) or not isinstance(attempt.get("by_model"), dict):
             continue
@@ -198,12 +203,29 @@ def _item_usage_entries(model_name: str | None, token_usage: dict[str, Any], fal
             at = fallback_at
         if at is not None and at.tzinfo is None:
             at = at.replace(tzinfo=UTC)
-        for model, usage in attempt["by_model"].items():
+        yield at, attempt["by_model"]
+
+
+def _item_usage_entries(model_name: str | None, token_usage: dict[str, Any], fallback_at: datetime | None, *, include_missing: bool = False) -> list[dict[str, Any]]:
+    """Split one item's stored usage into (time, model) entries for the usage views.
+
+    Attempts recorded with their time and models come first. Whatever the
+    top-level totals hold beyond them (usage stored before attempts were
+    recorded) is one entry at the item's model and ``fallback_at``.
+    """
+    entries: list[dict[str, Any]] = []
+    for at, by_model in _attempt_models(token_usage.get("attempts"), fallback_at):
+        for model, usage in by_model.items():
             if isinstance(usage, dict):
                 entries.append({"model_name": model or model_name, "at": at, **{key: _usage_count(usage.get(key)) for key in _USAGE_COUNTERS}})
     rest = {key: _usage_count(token_usage.get(key)) - sum(entry[key] for entry in entries) for key in _USAGE_COUNTERS}
     if any(rest[key] > 0 for key in ("input_tokens", "output_tokens", "total_tokens")):
         entries.append({"model_name": model_name, "at": fallback_at, **{key: max(value, 0) for key, value in rest.items()}})
+    if include_missing:
+        for at, by_model in _attempt_models(token_usage.get(_MISSING_USAGE), fallback_at):
+            for model, value in by_model.items():
+                if count := _usage_count(value):
+                    entries.append({"model_name": model or model_name, "at": at, "missing_usage_calls": count})
     return entries
 
 
@@ -214,9 +236,10 @@ class SubagentBatchRepository:
         self._sf = session_factory
 
     @staticmethod
-    def _batch_dict(row: SubagentBatchRow) -> dict[str, Any]:
+    def _batch_dict(row: SubagentBatchRow, counts: Counter[str]) -> dict[str, Any]:
         """Return the stable owner-facing projection, never execution context."""
         data = {key: getattr(row, key) for key in _BATCH_PUBLIC_FIELDS}
+        data["counts"] = {status: counts.get(status, 0) for status in ("pending", "queued", "leased", "running", "succeeded", "failed", "cancelled")}
         for key in _BATCH_TIMESTAMP_FIELDS:
             if data.get(key) is not None:
                 data[key] = coerce_iso(data[key])
@@ -242,6 +265,9 @@ class SubagentBatchRepository:
     @staticmethod
     def _item_dict(row: SubagentBatchItemRow, *, include_result: bool = False) -> dict[str, Any]:
         data = {key: getattr(row, key) for key in _ITEM_PUBLIC_FIELDS}
+        usage = row.token_usage
+        if isinstance(usage, dict) and _MISSING_USAGE in usage:
+            data["token_usage"] = {k: v for k, v in usage.items() if k != _MISSING_USAGE} or None
         data["acceptance_verdict"] = validate_acceptance_verdict(row.acceptance_verdict)
         if include_result:
             data["result"] = row.result
@@ -352,9 +378,7 @@ class SubagentBatchRepository:
 
     async def _with_counts(self, session: AsyncSession, batch: SubagentBatchRow) -> dict[str, Any]:
         counts = await self._counts(session, batch.id)
-        data = self._batch_dict(batch)
-        data["counts"] = {status: counts.get(status, 0) for status in ("pending", "queued", "leased", "running", "succeeded", "failed", "cancelled")}
-        return data
+        return self._batch_dict(batch, counts)
 
     async def get_batch(self, batch_id: str, *, user_id: str) -> dict[str, Any] | None:
         async with self._sf() as session:
@@ -378,7 +402,17 @@ class SubagentBatchRepository:
                     )
                 ).scalars()
             )
-            return [await self._with_counts(session, row) for row in rows]
+            if not rows:
+                return []
+
+            # Aggregate only the owner-scoped page and preserve its order.
+            counts = {row.id: Counter() for row in rows}
+            item = SubagentBatchItemRow
+            for ids in batched(counts, _BATCH_COUNT_CHUNK):
+                grouped = await session.execute(select(item.batch_id, item.status, func.count()).where(item.batch_id.in_(ids)).group_by(item.batch_id, item.status))
+                for batch_id, status, count in grouped:
+                    counts[batch_id][status] = count
+            return [self._batch_dict(row, counts[row.id]) for row in rows]
 
     async def list_items(
         self,
@@ -414,14 +448,41 @@ class SubagentBatchRepository:
                 values.append(value)
             return values
 
+    async def list_export_page(
+        self,
+        batch_id: str,
+        *,
+        user_id: str,
+        thread_id: str,
+        after_position: int | None,
+        limit: int,
+    ) -> list[dict[str, Any]]:
+        """Recheck ownership on each page without holding a connection while streaming."""
+        stmt = (
+            select(SubagentBatchItemRow)
+            .join(SubagentBatchRow)
+            .where(SubagentBatchItemRow.batch_id == batch_id, SubagentBatchRow.user_id == user_id, SubagentBatchRow.thread_id == thread_id)
+            .options(defer(SubagentBatchItemRow.prompt, raiseload=True))
+            .order_by(SubagentBatchItemRow.position)
+            .limit(limit)
+        )
+        if after_position is not None:
+            stmt = stmt.where(SubagentBatchItemRow.position > after_position)
+        async with self._sf() as session:
+            return [self._item_dict(row, include_result=True) for row in (await session.scalars(stmt))]
+
     async def list_item_token_usage(
         self,
         *,
         user_id: str | None,
         thread_id: str | None = None,
         updated_since: datetime | None = None,
+        include_missing: bool = False,
     ) -> list[dict[str, Any]]:
         """Token usage stored on batch items, for the usage views.
+
+        With include_missing, pricing also receives separate attempt/model
+        entries with missing_usage_calls instead of token counters.
 
         Batch items are not runs, so the run-based usage views miss them. Each
         entry is one model's tokens of one item attempt: ``item_id``, the model,
@@ -461,7 +522,7 @@ class SubagentBatchRepository:
             fallback_at = completed_at or updated_at
             if fallback_at is not None and fallback_at.tzinfo is None:
                 fallback_at = fallback_at.replace(tzinfo=UTC)
-            for entry in _item_usage_entries(model_name, token_usage, fallback_at):
+            for entry in _item_usage_entries(model_name, token_usage, fallback_at, include_missing=include_missing):
                 if since is not None and (entry["at"] is None or entry["at"] < since):
                     continue
                 usage.append({"item_id": item_id, **entry})
@@ -727,44 +788,43 @@ class SubagentBatchRepository:
                 live = sum(counts[status] for status in ITEM_ACTIVE_STATUSES)
                 promote_count = max(0, batch.max_live_items - live)
                 if promote_count:
-                    pending = list(
-                        (
-                            await session.execute(
-                                select(SubagentBatchItemRow)
-                                .where(
-                                    SubagentBatchItemRow.batch_id == batch.id,
-                                    SubagentBatchItemRow.status == "pending",
-                                    _due(now),
-                                    self._dependencies_ready(),
-                                )
-                                .order_by(SubagentBatchItemRow.position)
-                                .limit(promote_count)
-                                .with_for_update(skip_locked=True)
-                            )
-                        ).scalars()
+                    pending = (
+                        select(SubagentBatchItemRow)
+                        .where(
+                            SubagentBatchItemRow.batch_id == batch.id,
+                            SubagentBatchItemRow.status == "pending",
+                            _due(now),
+                            self._dependencies_ready(),
+                        )
+                        .order_by(SubagentBatchItemRow.position)
+                        .limit(promote_count)
+                        .with_for_update(skip_locked=True)
                     )
-                    promotable_batch = runnable_batch
+                    promote = (
+                        update(SubagentBatchItemRow)
+                        .where(
+                            SubagentBatchItemRow.status == "pending",
+                            _due(now),
+                            self._dependencies_ready(),
+                            SubagentBatchItemRow.cancel_requested_at.is_(None),
+                        )
+                        .values(status="queued", not_before=None, updated_at=now)
+                        .execution_options(synchronize_session=False)
+                    )
                     if session.get_bind().dialect.name == "sqlite":
-                        # SQLite leaves the batch read unlocked. A peer may
-                        # have taken the last slot since we counted live items.
+                        # SQLite leaves the parent unlocked. Recheck the live
+                        # cap at each write in case a peer took a slot.
                         live_count = select(func.count()).where(SubagentBatchItemRow.batch_id == batch.id, SubagentBatchItemRow.status.in_(ITEM_ACTIVE_STATUSES))
                         promotable_batch = runnable_batch.where(live_count.scalar_subquery() < batch.max_live_items)
-                    for item in pending:
-                        promoted = await session.execute(
-                            update(SubagentBatchItemRow)
-                            .where(
-                                SubagentBatchItemRow.id == item.id,
-                                SubagentBatchItemRow.status == "pending",
-                                _due(now),
-                                self._dependencies_ready(),
-                                SubagentBatchItemRow.cancel_requested_at.is_(None),
-                                SubagentBatchItemRow.batch_id.in_(promotable_batch),
-                            )
-                            .values(status="queued", not_before=None, updated_at=now)
-                            .execution_options(synchronize_session=False)
-                        )
-                        if promoted.rowcount == 1:
-                            await session.refresh(item)
+                        for item in (await session.execute(pending)).scalars():
+                            promoted = await session.execute(promote.where(SubagentBatchItemRow.id == item.id, SubagentBatchItemRow.batch_id.in_(promotable_batch)))
+                            if promoted.rowcount == 1:
+                                await session.refresh(item)
+                    else:
+                        # PostgreSQL holds the parent lock. Freeze the locked IDs
+                        # once so a rescan cannot promote beyond the live window.
+                        pending_ids = pending.with_only_columns(SubagentBatchItemRow.id).cte("pending_items")
+                        await session.execute(promote.where(SubagentBatchItemRow.id == pending_ids.c.id, SubagentBatchItemRow.batch_id.in_(runnable_batch)))
 
                 counts = await self._counts(session, batch.id)
                 batch_available = max(0, batch.max_running_items - counts["leased"] - counts["running"])
@@ -790,6 +850,15 @@ class SubagentBatchRepository:
                     ).scalars()
                 )
                 expires_at = now + timedelta(seconds=lease_seconds)
+                leasable_batch = runnable_batch
+                if session.get_bind().dialect.name == "sqlite":
+                    # SQLite leaves the batch read unlocked. A peer may have
+                    # taken a running slot since the count above.
+                    running_count = select(func.count()).where(
+                        SubagentBatchItemRow.batch_id == batch.id,
+                        SubagentBatchItemRow.status.in_(("leased", "running")),
+                    )
+                    leasable_batch = runnable_batch.where(running_count.scalar_subquery() < batch.max_running_items)
                 batch_claimed = False
                 for item in runnable:
                     # SQLite's SELECT FOR UPDATE is unlocked: only a successful
@@ -801,7 +870,7 @@ class SubagentBatchRepository:
                             SubagentBatchItemRow.status == "queued",
                             self._dependencies_ready(),
                             SubagentBatchItemRow.cancel_requested_at.is_(None),
-                            SubagentBatchItemRow.batch_id.in_(runnable_batch),
+                            SubagentBatchItemRow.batch_id.in_(leasable_batch),
                             _due(now),
                         )
                         .values(status="leased", attempt=SubagentBatchItemRow.attempt + 1, lease_owner=lease_owner, lease_expires_at=expires_at, started_at=now, updated_at=now, error=None, not_before=None)
@@ -897,6 +966,7 @@ class SubagentBatchRepository:
         token_usage: dict[str, Any] | None,
         model_name: str | None,
         completed_at: datetime,
+        missing_usage: dict[str, int] | None = None,
         acceptance_verdict: AcceptanceVerdict | None = None,
         result_artifact: dict[str, Any] | None = None,
         provider_unavailable: bool = False,
@@ -911,7 +981,7 @@ class SubagentBatchRepository:
                 "lease_expires_at": None,
                 "model_name": model_name,
                 "stop_reason": stop_reason,
-                "token_usage": _accumulate_token_usage(item.token_usage, token_usage, at=completed_at, model_name=model_name),
+                "token_usage": _accumulate_token_usage(item.token_usage, token_usage, at=completed_at, model_name=model_name, missing_usage=missing_usage),
                 "updated_at": completed_at,
                 "acceptance_verdict": None,
                 "result_artifact": None,
@@ -946,8 +1016,9 @@ class SubagentBatchRepository:
                 if not cancelled:
                     self._record_provider_unavailability(batch, provider_unavailable=provider_unavailable, succeeded=succeeded)
                 await session.flush()
-                # A manual retry can reset a failed prerequisite before the next poll.
-                if values["status"] == "failed":
+                # A retry can erase a failure before the next poll. A paused batch
+                # with a capped result and no expired leases may never get that poll.
+                if values["status"] == "failed" or (values["status"] == "succeeded" and stop_reason is not None):
                     await self._fail_blocked_dependencies(session, batch, now=completed_at)
                 await self._refresh_batch_status(session, batch, now=completed_at)
             await session.commit()
@@ -1014,6 +1085,7 @@ class SubagentBatchRepository:
         error: str | None,
         now: datetime,
         token_usage: dict[str, Any] | None = None,
+        missing_usage: dict[str, int] | None = None,
         model_name: str | None = None,
         pauses_batch: bool = True,
         refund_attempt: bool = True,
@@ -1059,8 +1131,8 @@ class SubagentBatchRepository:
                 return False
             cancelled = item.cancel_requested_at is not None or batch is None or batch.status == "cancelled"
             values: dict[str, Any] = {"lease_owner": None, "lease_expires_at": None, "updated_at": now}
-            if token_usage:
-                values["token_usage"] = _accumulate_token_usage(item.token_usage, token_usage, at=now, model_name=model_name)
+            if token_usage or missing_usage:
+                values["token_usage"] = _accumulate_token_usage(item.token_usage, token_usage, at=now, model_name=model_name, missing_usage=missing_usage)
             if cancelled:
                 values.update(status="cancelled", error="Cancelled by user", completed_at=now, not_before=None, provider_retries=0)
             else:
