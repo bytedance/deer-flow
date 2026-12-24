@@ -365,6 +365,10 @@ def test_get_suggestions_config(enabled):
     [
         ('[" A ", "B"]', ["A"]),
         ('{"answer":"  再讲讲归并排序  "}', ["再讲讲归并排序"]),
+        ('{"answer":"[Draft] Explain [1]"}', ["[Draft] Explain [1]"]),
+        ('{"answer":"[ ]"}', []),
+        (r'{"answer":"[\"Compare examples\"]"}', ["Compare examples"]),
+        (r'{"answer":"[null, \"/goal\", \"@[x](ref:skill:x)\", \"  Next  \", \"More\"]"}', ["Next"]),
         ('{"type":"array","items":["Show the partition step", "More"]}', ["Show the partition step"]),
         ('{"answer":"/goal finish"}', []),
         ('{"type":"array","items":["@[agent](ref:worker:1)"]}', []),

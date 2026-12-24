@@ -782,7 +782,7 @@ export function InputBox({
   const [candidate, setCandidate] = useState<string>();
   const suggestionTurn = useRef<{
     id: string;
-    request?: AbortController;
+    request?: { controller: AbortController; modelName: string | undefined };
   } | null>(null);
   const generatedTurns = useRef(new Set<string>());
   const wasStreamingRef = useRef(false);
@@ -2908,7 +2908,7 @@ export function InputBox({
     canSuggest && draftReady && suggestionsEnabled ? candidate : undefined;
 
   const dismissInlineSuggestion = useCallback(() => {
-    suggestionTurn.current?.request?.abort();
+    suggestionTurn.current?.request?.controller.abort();
     suggestionTurn.current = null;
     setCandidate(undefined);
   }, []);
@@ -3220,7 +3220,7 @@ export function InputBox({
     stoppedByUserRef.current = false;
     generatedTurns.current.clear();
     dismissInlineSuggestion();
-    return () => suggestionTurn.current?.request?.abort();
+    return () => suggestionTurn.current?.request?.controller.abort();
   }, [dismissInlineSuggestion, threadId, user?.id]);
 
   useLayoutEffect(() => {
@@ -3259,10 +3259,17 @@ export function InputBox({
       suggestionTurn.current = { id: answerId };
     }
     const turn = suggestionTurn.current;
-    if (!turn || turn.request || !suggestionsEnabled || !draftReady) return;
+    if (!turn) return;
+    const modelName =
+      typeof context.model_name === "string" ? context.model_name : undefined;
+    if (turn.request) {
+      if (turn.request.modelName !== modelName) dismissInlineSuggestion();
+      return;
+    }
+    if (!suggestionsEnabled || !draftReady) return;
     generatedTurns.current.add(answerId);
     const controller = new AbortController();
-    turn.request = controller;
+    turn.request = { controller, modelName };
     const recent = thread.messages
       .filter((m) => m.type === "human" || m.type === "ai")
       .filter((m) => !isHiddenFromUIMessage(m))
@@ -3273,12 +3280,7 @@ export function InputBox({
       .filter((m) => m.content.trim().length > 0)
       .slice(-6);
 
-    void requestSuggestion(
-      threadId,
-      recent,
-      typeof context.model_name === "string" ? context.model_name : undefined,
-      controller.signal,
-    )
+    void requestSuggestion(threadId, recent, modelName, controller.signal)
       .then((suggestion) => {
         if (
           !controller.signal.aborted &&

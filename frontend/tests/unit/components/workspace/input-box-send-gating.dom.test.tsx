@@ -89,6 +89,7 @@ function renderComposer({
   const tree = (
     status: "ready" | "streaming" | "error",
     threadId = "thread-1",
+    modelName?: string,
   ): ReactNode => (
     <I18nProvider initialLocale={locale}>
       <QueryClientProvider client={queryClient}>
@@ -108,7 +109,7 @@ function renderComposer({
               <InputBox
                 threadId={threadId}
                 status={status}
-                context={{ mode: "flash" } as never}
+                context={{ mode: "flash", model_name: modelName }}
                 onSubmit={onSubmit}
                 canCreateRuns={canCreateRuns}
                 onPrepareThread={onPrepareThread}
@@ -436,6 +437,43 @@ describe("InputBox follow-up suggestions", () => {
       if (state === "pending")
         await act(async () => pending.resolve("What next?"));
       expect(input.placeholder).not.toBe("What next?");
+      expect(requests).toHaveLength(1);
+    },
+  );
+
+  it.each(["pending", "visible"])(
+    "discards a %s suggestion when switching models",
+    async (state) => {
+      const reply = deferred<string>();
+      const requests: string[] = [];
+      const fetchMock = mockCommandRequests(requests, reply.promise);
+      const { showThread } = renderComposer({
+        onSubmit: rs.fn(),
+        latestReply: "Answer",
+      });
+      showThread("ready", "thread-1", "model-a");
+      await waitFor(() => expect(requests).toHaveLength(1));
+      const request = fetchMock.mock.calls.find(
+        ([url]) => url === requests[0],
+      )?.[1];
+      expect(JSON.parse(request?.body as string)).toMatchObject({
+        model_name: "model-a",
+      });
+      if (state === "visible") {
+        reply.resolve("From A");
+        await screen.findByPlaceholderText("From A");
+      }
+
+      showThread("ready", "thread-1", "model-b");
+      if (state === "pending") {
+        expect(request?.signal?.aborted).toBe(true);
+        await act(async () => reply.resolve("From A"));
+      }
+      const input = screen.getByRole<HTMLTextAreaElement>("textbox");
+      expect(input.placeholder).not.toBe("From A");
+      expect(screen.queryByRole("button", { name: "Accept" })).toBeNull();
+      fireEvent.keyDown(input, { key: "Tab" });
+      expect(input.value).toBe("");
       expect(requests).toHaveLength(1);
     },
   );

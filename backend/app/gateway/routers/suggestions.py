@@ -1,4 +1,5 @@
 import asyncio
+import json
 import logging
 import re
 
@@ -48,7 +49,13 @@ def _parse_json_string_list(text: str) -> list[str] | None:
     # array. Only unwrap known shapes so unrelated nested text stays hidden.
     if isinstance(data, dict):
         if data.keys() == {"answer"} and isinstance(data["answer"], str):
-            data = [data["answer"]]
+            answer = data["answer"].strip()
+            data = [answer]
+            if answer.startswith("[") and answer.endswith("]"):
+                try:
+                    data = json.loads(answer)
+                except json.JSONDecodeError:
+                    pass  # Bracketed plain text is still a valid suggestion.
         elif data.keys() == {"type", "items"} and data["type"] == "array":
             data = data["items"]
     if not isinstance(data, list):
