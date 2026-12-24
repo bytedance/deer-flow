@@ -1,6 +1,7 @@
 """Unit tests for the Brave Search community web search tool."""
 
 import json
+from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import httpx
@@ -754,40 +755,45 @@ _BRAVE_TOOLS = [
 ]
 
 
-def _json_response(payload: object) -> MagicMock:
-    mock_resp = MagicMock()
-    mock_resp.json.return_value = payload
-    mock_resp.raise_for_status = MagicMock()
-    return mock_resp
+def _call_tool(monkeypatch, tool_name: str, call_id: str, respond) -> tuple[ToolMessage, list[httpx.Request]]:
+    """Run a full tool call through a real ``httpx.Client`` over a mock transport.
 
-
-def _call_tool(tool_name: str, call_id: str, **get_attrs) -> ToolMessage:
-    """Run a full tool call with ``httpx.Client.get`` patched, and return its ToolMessage."""
+    Only the Brave module's ``httpx`` reference is replaced, as in
+    ``test_brave_response_shapes.py``. ``respond`` receives each request and
+    returns the provider's response, or raises a transport error. The outgoing
+    requests are returned for path and count checks.
+    """
     from deerflow.community.brave import tools
 
+    requests = []
+
+    def transport(request):
+        requests.append(request)
+        return respond(request)
+
+    real_client = httpx.Client
+    monkeypatch.setattr(
+        tools,
+        "httpx",
+        SimpleNamespace(Client=lambda **kwargs: real_client(transport=httpx.MockTransport(transport), **kwargs), HTTPStatusError=httpx.HTTPStatusError),
+    )
     call = ToolCall(type="tool_call", name=tool_name, id=f"brave-{call_id}", args={"query": "test"})
-    with patch("deerflow.community.brave.tools.httpx.Client") as mock_client_cls:
-        for attr, value in get_attrs.items():
-            setattr(mock_client_cls.return_value.__enter__.return_value.get, attr, value)
-        message = getattr(tools, f"{tool_name}_tool").invoke(call)
+    message = getattr(tools, f"{tool_name}_tool").invoke(call)
     assert isinstance(message, ToolMessage)
     assert message.tool_call_id == call["id"]
-    return message
+    return message, requests
 
 
 @pytest.mark.parametrize(("status_code", "category"), [(401, "auth"), (403, "auth"), (429, "rate_limited"), (500, "internal"), (503, "transient")])
 @pytest.mark.parametrize(("tool_name", "service_name", "endpoint", "_payload"), _BRAVE_TOOLS)
-def test_http_errors_report_status_in_artifact_and_classify(mock_config_with_key, tool_name, service_name, endpoint, _payload, status_code, category):
+def test_http_errors_report_status_in_artifact_and_classify(mock_config_with_key, monkeypatch, tool_name, service_name, endpoint, _payload, status_code, category):
     from deerflow.agents.middlewares.tool_result_meta import TOOL_META_KEY, normalize_tool_message
     from deerflow.community.brave import tools
 
-    request = httpx.Request("GET", getattr(tools, endpoint))
-    response = httpx.Response(status_code, text="private provider body", request=request)
-    mock_resp = MagicMock()
-    mock_resp.raise_for_status.side_effect = httpx.HTTPStatusError("error", request=request, response=response)
+    # The transport answers with the real status, so the provider's own raise_for_status() raises.
+    message, requests = _call_tool(monkeypatch, tool_name, "denied", lambda request: httpx.Response(status_code, text="private provider body"))
 
-    message = _call_tool(tool_name, "denied", return_value=mock_resp)
-
+    assert [(request.method, request.url.path) for request in requests] == [("GET", httpx.URL(getattr(tools, endpoint)).path)]
     assert message.content == json.dumps({"error": f"{service_name} API error: HTTP {status_code}", "query": "test"})
     assert message.artifact == {"deerflow_http_response": {"status_code": status_code}}
     assert "private provider body" not in message.content
@@ -795,28 +801,38 @@ def test_http_errors_report_status_in_artifact_and_classify(mock_config_with_key
     assert (meta["status"], meta["error_type"]) == ("error", category)
 
 
-@pytest.mark.parametrize(("tool_name", "_service_name", "_endpoint", "payload"), _BRAVE_TOOLS)
-def test_successful_calls_have_no_status_artifact(mock_config_with_key, tool_name, _service_name, _endpoint, payload):
-    message = _call_tool(tool_name, "ok", return_value=_json_response(payload))
+@pytest.mark.parametrize(("tool_name", "_service_name", "endpoint", "payload"), _BRAVE_TOOLS)
+def test_successful_calls_have_no_status_artifact(mock_config_with_key, monkeypatch, tool_name, _service_name, endpoint, payload):
+    from deerflow.community.brave import tools
 
+    message, requests = _call_tool(monkeypatch, tool_name, "ok", lambda request: httpx.Response(200, json=payload))
+
+    assert [(request.method, request.url.path) for request in requests] == [("GET", httpx.URL(getattr(tools, endpoint)).path)]
     assert message.artifact is None
     assert json.loads(message.content)["total_results"] == 1
 
 
 @pytest.mark.parametrize(("tool_name", "service_name", "_endpoint", "_payload"), _BRAVE_TOOLS)
-def test_non_http_failures_have_no_status_artifact(mock_config_with_key, tool_name, service_name, _endpoint, _payload):
-    malformed = _call_tool(tool_name, "malformed", return_value=_json_response("invalid"))
+def test_non_http_failures_have_no_status_artifact(mock_config_with_key, monkeypatch, tool_name, service_name, _endpoint, _payload):
+    # Valid JSON that is not an object is a malformed 2xx payload for both tools.
+    malformed, requests = _call_tool(monkeypatch, tool_name, "malformed", lambda request: httpx.Response(200, json=["not", "an object"]))
+    assert len(requests) == 1
     assert malformed.artifact is None
     assert json.loads(malformed.content)["error"] == f"{service_name} returned an unexpected response format"
 
-    network = _call_tool(tool_name, "network", side_effect=httpx.ConnectError("boom"))
+    def refuse(request):
+        raise httpx.ConnectError("boom")
+
+    network, requests = _call_tool(monkeypatch, tool_name, "network", refuse)
+    assert len(requests) == 1
     assert network.artifact is None
     assert json.loads(network.content)["error"] == "boom"
 
 
 @pytest.mark.parametrize(("tool_name", "_service_name", "_endpoint", "_payload"), _BRAVE_TOOLS)
-def test_missing_key_has_no_status_artifact(mock_config_no_key, tool_name, _service_name, _endpoint, _payload):
+def test_missing_key_has_no_status_artifact(mock_config_no_key, monkeypatch, tool_name, _service_name, _endpoint, _payload):
     with patch.dict("os.environ", {}, clear=True):
-        message = _call_tool(tool_name, "key")
+        message, requests = _call_tool(monkeypatch, tool_name, "key", lambda request: pytest.fail("a missing key must not send a request"))
+    assert requests == []
     assert message.artifact is None
     assert "BRAVE_SEARCH_API_KEY" in json.loads(message.content)["error"]
