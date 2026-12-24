@@ -14,6 +14,7 @@ import { selectHeaderTokenUsage } from "@/core/messages/usage";
 import { DEFAULT_LOCAL_SETTINGS } from "@/core/settings/local";
 import { useSubagentBatches } from "@/core/subagent-batches/hooks";
 import {
+  STOP_THREAD_FINALIZATION_REFETCH_DELAY_MS,
   useActiveThreadTokenUsage,
   useThreadStream,
   useThreadTokenUsage,
@@ -202,9 +203,9 @@ test("disabled run tracking preserves visible usage while a tracked zero replace
   }
 });
 
-test("active usage follows visibility and ignores late responses after switching or restarting", async () => {
-  const client = new QueryClient();
+function mockUsageRequests() {
   const requests: {
+    active: boolean;
     signal: AbortSignal;
     reply: (total: number | null, status?: number) => void;
   }[] = [];
@@ -217,6 +218,7 @@ test("active usage follows visibility and ignores late responses after switching
       new Promise<Response>((resolve) => {
         const threadId = url.split("/").at(-2);
         requests.push({
+          active: url.endsWith("?include_active=true"),
           signal: signal!,
           reply: (total, status = 200) =>
             resolve(
@@ -238,6 +240,57 @@ test("active usage follows visibility and ignores late responses after switching
       await rs.advanceTimersByTimeAsync(ms);
     });
   };
+  return { requests, tick };
+}
+
+test("stream end refreshes a pending first settled read without cached usage", async () => {
+  const client = new QueryClient();
+  const { requests, tick } = mockUsageRequests();
+  const { result, rerender, unmount } = renderHook(
+    (live: boolean) => {
+      const settled = useThreadTokenUsage("A");
+      const active = useActiveThreadTokenUsage("A", live);
+      return active?.totalTokens ?? settled.data?.total_tokens;
+    },
+    {
+      initialProps: true,
+      wrapper: ({ children }) =>
+        createElement(QueryClientProvider, { client }, children),
+    },
+  );
+  try {
+    const first = requests.find((request) => !request.active)!;
+    requests.find((request) => request.active)!.reply(33);
+    await tick();
+    expect(result.current).toBe(33);
+
+    rerender(false);
+    await tick(STOP_THREAD_FINALIZATION_REFETCH_DELAY_MS - 1);
+    expect(requests).toHaveLength(2);
+    expect(first.signal.aborted).toBe(false);
+
+    // With no cached data, a plain refetch would reuse the old promise.
+    await tick();
+    expect(requests).toHaveLength(3);
+    expect(first.signal.aborted).toBe(true);
+    expect(requests[2]!.active).toBe(false);
+    requests[2]!.reply(48);
+    await tick();
+    expect(result.current).toBe(48);
+    first.reply(17);
+    await tick();
+    expect(result.current).toBe(48);
+  } finally {
+    unmount();
+    client.clear();
+    rs.unstubAllGlobals();
+    rs.useRealTimers();
+  }
+});
+
+test("active usage follows visibility and ignores late responses after switching or restarting", async () => {
+  const client = new QueryClient();
+  const { requests, tick } = mockUsageRequests();
   const { result, rerender, unmount } = renderHook(
     ({ id, live }) => {
       const activeUsage = useActiveThreadTokenUsage(id, live);
