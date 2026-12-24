@@ -63,11 +63,9 @@ Read the matching contract before you change an area:
   a write that landed during the model call rejects the stale objective
   instead of clobbering the newer state, and the model call itself passes the
   same `authorize_model_use` admission as the suggestions route.
-- **Several workers.** In-memory run records exist only on the worker that owns the
-  run. Cancel, takeover and orphan recovery are compare-and-set operations on the
-  run store; use the store's claim and cancel primitives so that a lease renewal
-  between your read and your write is not overwritten. Multi-worker deployments
-  need `run_events.backend: db`.
+- **Several workers** require `run_events.backend: db`. Only the owning worker
+  has the live run. Use the store's compare-and-set claim and cancel primitives
+  for cancellation, takeover and orphan recovery to preserve lease renewals.
 - **Checkpoint lease storage.** Run heartbeats require PostgreSQL runs and
   checkpoints. A legacy `checkpointer` must use the same URL and schema.
   Startup rejects other storage before it opens the engine.
@@ -75,6 +73,8 @@ Read the matching contract before you change an area:
   before it reaches `RunManager`; the manager's index is process-wide.
 - **`/wait` on a reused run** returns the durable run status and error. The latest
   thread checkpoint can belong to a different run.
+- **`AgentRuns.wait()` polls the owner-scoped store.** The worker can report
+  a pause before the store releases the thread slot.
 - **Stream gaps.** A client that asks for events outside its buffer receives
   a `gap` event. The run continues.
 - **`Content-Location` must stay CORS-exposed.** Run-creating routes return the run

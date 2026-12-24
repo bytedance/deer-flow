@@ -598,16 +598,53 @@ async def test_plugin_scoping_preserves_key_validation_and_authorization(host):
 
 
 @pytest.mark.asyncio
-async def test_wait_uses_capped_backoff_and_returns_terminal_status(host, monkeypatch):
+async def test_wait_uses_capped_backoff_and_returns_committed_status(runtime, monkeypatch):
+    import asyncio
+
     from deerflow_extension_api.agent_runs import AgentRun
 
-    control, request, _ = host
-    runs = control.bind(request)
-    runs.get = AsyncMock(side_effect=[AgentRun("thread", "run", "running")] * 6 + [AgentRun("thread", "run", "interrupted")])
-    sleep = AsyncMock()
-    monkeypatch.setattr("app.gateway.extension_agent_runs.asyncio.sleep", sleep)
-    assert (await runs.wait(thread_id="thread", run_id="run")).status == "interrupted"
-    assert [call.args[0] for call in sleep.await_args_list] == [0.25, 0.5, 1, 2, 4, 4]
+    from deerflow.runtime.runs.schemas import RunStatus
+
+    runs, state, request, _, _ = runtime
+    thread = await runs.create_thread(thread_id="wait-for-commit")
+    record = await state.run_manager.create_or_reject(thread, assistant_id="lead_agent", user_id=str(request.state.user.id))
+    await state.run_manager.set_status_if_not_cancelled(record.run_id, RunStatus.success, persist=False)
+    assert (await runs.get(thread_id=thread, run_id=record.run_id)).status == "success"
+    delays = []
+
+    async def advance(delay):
+        delays.append(delay)
+        assert len(delays) <= 6
+        if len(delays) == 6:
+            # Finalization can replace the staged success with a different outcome.
+            await state.run_manager.set_status_if_not_cancelled(record.run_id, RunStatus.error, stop_reason="delivery_failed")
+
+    monkeypatch.setattr("app.gateway.extension_agent_runs.asyncio", SimpleNamespace(timeout=asyncio.timeout, sleep=advance))
+    result = await runs.wait(thread_id=thread, run_id=record.run_id)
+    assert result == AgentRun(thread, record.run_id, "error", "lead_agent", "delivery_failed")
+    assert delays == [0.25, 0.5, 1, 2, 4, 4]
+
+
+@pytest.mark.asyncio
+async def test_wait_only_exposes_runs_for_the_requested_thread_and_owner(runtime):
+    from deerflow.runtime.runs.schemas import RunStatus, ThreadOperationKind
+
+    runs, state, request, _, _ = runtime
+    owner = str(request.state.user.id)
+    thread = await runs.create_thread(thread_id="wait-scope")
+    other = await runs.create_thread(thread_id="other-thread")
+
+    async def assert_hidden(run_id):
+        with pytest.raises(AgentRunError) as hidden:
+            await runs.wait(thread_id=thread, run_id=run_id, timeout=1)
+        assert hidden.value.status_code == 404
+
+    async with state.run_manager.reserve_thread_operation(thread, kind=ThreadOperationKind.checkpoint_write, user_id=owner) as operation:
+        await assert_hidden(operation.run_id)
+    for thread_id, user_id in [(other, owner), (thread, "other-owner")]:
+        record = await state.run_manager.create_or_reject(thread_id, user_id=user_id)
+        await state.run_manager.set_status(record.run_id, RunStatus.success)
+        await assert_hidden(record.run_id)
 
 
 @pytest.mark.asyncio
@@ -670,6 +707,7 @@ async def test_foreign_thread_and_forged_privileged_input_are_rejected(runtime):
     for operation in (
         runs.start(thread_id="foreign", input={"messages": []}),
         runs.get(thread_id="foreign", run_id="any"),
+        runs.wait(thread_id="foreign", run_id="any"),
         runs.get_state(thread_id="foreign"),
         runs.cancel(thread_id="foreign", run_id="any"),
     ):
