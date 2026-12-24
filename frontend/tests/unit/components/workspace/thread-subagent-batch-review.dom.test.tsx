@@ -35,11 +35,21 @@ import { subagentBatchItemsKey } from "@/core/subagent-batches/hooks";
 
 const translations = { "en-US": enUS, "zh-CN": zhCN };
 const BATCH_URL = "/api/threads/thread-1/subagent-batches";
-const DETAIL_URL = `${BATCH_URL}/batch-1/items/0`;
+const ITEMS_URL = `${BATCH_URL}/batch-1/items`;
+const DETAIL_URL = `${ITEMS_URL}/0`;
+const itemsKey = subagentBatchItemsKey("thread-1", "batch-1");
+const fetchItemPage =
+  rs.fn<
+    (
+      offset: string | null,
+      limit: string | null,
+    ) => Response | Promise<Response>
+  >();
 const SOURCE_ID = "0123456789abcdef0123456789abcdef-1";
 const SECOND_SOURCE_ID = "0123456789abcdef0123456789abcdef-2";
 const clients: QueryClient[] = [];
 const noLocaleChange = () => undefined;
+let listedBatch: SubagentBatch;
 let detail: SubagentBatchItemDetail;
 let compactItem: SubagentBatchItem;
 
@@ -86,6 +96,7 @@ const item: SubagentBatchItem = {
 
 beforeEach(() => {
   mocks.workerRunning = false;
+  listedBatch = batch;
   compactItem = { ...item };
   detail = {
     ...item,
@@ -113,21 +124,22 @@ beforeEach(() => {
       ],
     },
   };
-  mocks.fetch.mockImplementation(async (input: string) => {
-    const path = new URL(input, "http://test").pathname;
-    const value =
-      path === BATCH_URL
-        ? [batch]
-        : path === `${BATCH_URL}/batch-1/items`
-          ? [compactItem]
-          : path === DETAIL_URL
-            ? detail
-            : undefined;
-    if (value === undefined)
-      throw new Error(`Unexpected HTTP request: ${input}`);
-    return new Response(JSON.stringify(value), {
-      headers: { "Content-Type": "application/json" },
-    });
+  fetchItemPage.mockReset();
+  fetchItemPage.mockImplementation(() => Response.json([compactItem]));
+  mocks.fetch.mockImplementation(async (input: string, init?: RequestInit) => {
+    const { pathname: path, searchParams } = new URL(input, "http://test");
+    if (path === ITEMS_URL)
+      return fetchItemPage(
+        searchParams.get("offset"),
+        searchParams.get("limit"),
+      );
+    if (path === `${BATCH_URL}/${batch.id}/pause` && init?.method === "POST") {
+      listedBatch = { ...listedBatch, status: "paused" };
+      return Response.json(listedBatch);
+    }
+    if (path === BATCH_URL) return Response.json([listedBatch]);
+    if (path === DETAIL_URL) return Response.json(detail);
+    throw new Error(`Unexpected HTTP request: ${input}`);
   });
 });
 afterEach(() => {
@@ -136,7 +148,7 @@ afterEach(() => {
   mocks.fetch.mockReset();
 });
 
-async function openReview(locale: keyof typeof translations = "en-US") {
+async function openItems(locale: keyof typeof translations = "en-US") {
   const client = new QueryClient({
     defaultOptions: { queries: { retry: false, gcTime: Infinity } },
   });
@@ -153,10 +165,19 @@ async function openReview(locale: keyof typeof translations = "en-US") {
   const t = translations[locale].subagentBatches;
   fireEvent.click(await screen.findByRole("button", { name: t.label }));
   fireEvent.click(await screen.findByRole("button", { name: t.viewItems }));
+  return t;
+}
+async function openReview(locale: keyof typeof translations = "en-US") {
+  const t = await openItems(locale);
   expect(detailRequests()).toBe(0);
   fireEvent.click(await screen.findByRole("button", { name: t.viewResult }));
   await waitFor(() => expect(detailRequests()).toBe(1));
   return t;
+}
+function refreshItems() {
+  return act(() =>
+    clients[0]!.refetchQueries({ queryKey: itemsKey, exact: true }),
+  );
 }
 function detailRequests() {
   return mocks.fetch.mock.calls.filter(
@@ -177,7 +198,6 @@ describe("stored batch result review", () => {
     };
     const t = await openReview();
     expect(await screen.findByText("Previous attempt")).toBeDefined();
-    const client = clients[0]!;
 
     compactItem = {
       ...compactItem,
@@ -187,12 +207,7 @@ describe("stored batch result review", () => {
       error: null,
     };
     detail = { ...detail, ...compactItem, report: null, evidence: null };
-    await act(async () => {
-      await client.refetchQueries({
-        queryKey: subagentBatchItemsKey("thread-1", "batch-1"),
-        exact: true,
-      });
-    });
+    await refreshItems();
     expect(await screen.findByText(t.noReport)).toBeDefined();
     expect(screen.queryByText("Previous attempt")).toBeNull();
 
@@ -203,12 +218,7 @@ describe("stored batch result review", () => {
       result_preview: "Retried report",
     };
     detail = { ...detail, ...compactItem, report: "**Retried report**" };
-    await act(async () => {
-      await client.refetchQueries({
-        queryKey: subagentBatchItemsKey("thread-1", "batch-1"),
-        exact: true,
-      });
-    });
+    await refreshItems();
     expect(
       await within(
         screen.getByRole("dialog", { name: t.resultTitle }),
@@ -252,12 +262,7 @@ describe("stored batch result review", () => {
       attempt: 2,
       updated_at: "2026-10-17T00:02:00Z",
     };
-    await act(async () => {
-      await clients[0]!.refetchQueries({
-        queryKey: subagentBatchItemsKey("thread-1", "batch-1"),
-        exact: true,
-      });
-    });
+    await refreshItems();
     await act(async () => {
       await new Promise((resolve) => setTimeout(resolve, 2200));
     });
@@ -310,4 +315,206 @@ describe("stored batch result review", () => {
       expect(await screen.findByText(`${t.pagesLabel}: 2`)).toBeDefined();
     });
   }
+});
+
+describe("cached batch items", () => {
+  function unavailable(detail: string) {
+    return Response.json({ detail }, { status: 503 });
+  }
+
+  function clickTwiceBeforeRender(button: HTMLElement) {
+    act(() => {
+      button.click();
+      button.click();
+    });
+  }
+
+  const rows = Object.freeze(
+    Array.from({ length: 101 }, (_, position) =>
+      Object.freeze({
+        ...item,
+        id: "item-" + position,
+        item_key: "record-" + position,
+        position,
+        status: "succeeded",
+        completed_at: batch.updated_at,
+      }),
+    ),
+  );
+
+  function pendingPage() {
+    let resolve!: (response: Response) => void;
+    const promise = new Promise<Response>((done) => {
+      resolve = done;
+    });
+    return { promise, resolve };
+  }
+
+  it("coalesces rapid clicks and retries a failed page without losing rows", async () => {
+    listedBatch = {
+      ...batch,
+      status: "completed",
+      total_items: rows.length,
+      completed_at: batch.updated_at,
+      counts: { ...batch.counts, running: 0, succeeded: rows.length },
+    };
+    const failed = pendingPage();
+    const retried = pendingPage();
+    fetchItemPage
+      .mockReturnValueOnce(Response.json(rows.slice(0, 100)))
+      .mockReturnValueOnce(failed.promise)
+      .mockReturnValueOnce(retried.promise);
+    await openItems();
+    const more = await screen.findByRole("button", {
+      name: enUS.common.loadMore,
+    });
+    clickTwiceBeforeRender(more);
+    await waitFor(() => expect(more).toHaveProperty("disabled", true));
+    fireEvent.click(more);
+    expect(fetchItemPage).toHaveBeenCalledTimes(2);
+
+    failed.resolve(unavailable("Page unavailable"));
+    expect((await screen.findByRole("alert")).textContent).toContain(
+      enUS.subagentBatches.moreItemsFailed + ": Page unavailable",
+    );
+    expect(screen.getByText("record-0")).toBeDefined();
+    const retry = screen.getByRole("button", { name: enUS.common.loadMore });
+    clickTwiceBeforeRender(retry);
+    await waitFor(() => expect(retry).toHaveProperty("disabled", true));
+    fireEvent.click(retry);
+    retried.resolve(Response.json(rows.slice(100)));
+    await screen.findByText("record-100");
+    expect(fetchItemPage.mock.calls).toEqual([
+      ["0", "100"],
+      ["100", "100"],
+      ["100", "100"],
+    ]);
+    expect(screen.getAllByTitle(/^record-\d+$/).map((el) => el.title)).toEqual(
+      rows.map((row) => row.item_key),
+    );
+    expect(screen.queryByRole("alert")).toBeNull();
+    expect(
+      screen.queryByRole("button", { name: enUS.common.loadMore }),
+    ).toBeNull();
+  });
+
+  it("does not relabel a previous failure while switching request direction", async () => {
+    const refresh = pendingPage();
+    const next = pendingPage();
+    fetchItemPage
+      .mockReturnValueOnce(Response.json(rows.slice(0, 100)))
+      .mockReturnValueOnce(unavailable("Page unavailable"))
+      .mockReturnValueOnce(refresh.promise)
+      .mockReturnValueOnce(next.promise);
+    const t = await openItems();
+    const more = await screen.findByRole("button", {
+      name: enUS.common.loadMore,
+    });
+    fireEvent.click(more);
+    await screen.findByText(t.moreItemsFailed + ": Page unavailable");
+
+    act(() => {
+      void clients[0]!.refetchQueries({ queryKey: itemsKey, exact: true });
+    });
+    await waitFor(() => expect(screen.queryByRole("alert")).toBeNull());
+    refresh.resolve(unavailable("Refresh unavailable"));
+    await screen.findByText(t.refreshFailed + ": Refresh unavailable");
+
+    fireEvent.click(more);
+    await waitFor(() => expect(more).toHaveProperty("disabled", true));
+    await waitFor(() => expect(screen.queryByRole("alert")).toBeNull());
+    next.resolve(Response.json(rows.slice(100)));
+    await screen.findByText("record-100");
+    expect(screen.getByText("record-0")).toBeDefined();
+  });
+
+  it("keeps Load more disabled during a pause refresh that interrupts pagination", async () => {
+    mocks.workerRunning = true;
+    const firstPage = rows.slice(0, 100);
+    const lastPage = [{ ...rows[100]!, status: "running", completed_at: null }];
+    listedBatch = {
+      ...batch,
+      total_items: rows.length,
+      counts: { ...batch.counts, succeeded: firstPage.length },
+    };
+    const pending = pendingPage();
+    const refresh = pendingPage();
+    fetchItemPage
+      .mockReturnValueOnce(Response.json(firstPage))
+      .mockReturnValueOnce(pending.promise)
+      .mockReturnValueOnce(refresh.promise)
+      .mockReturnValueOnce(Response.json(lastPage));
+    const t = await openItems();
+    const more = await screen.findByRole("button", {
+      name: enUS.common.loadMore,
+    });
+
+    fireEvent.click(more);
+    await waitFor(() => expect(more).toHaveProperty("disabled", true));
+    fireEvent.click(screen.getByRole("button", { name: t.pause }));
+    await screen.findByRole("button", { name: t.resume });
+    await waitFor(() => expect(fetchItemPage).toHaveBeenCalledTimes(3));
+    expect(more).toHaveProperty("disabled", true);
+
+    pending.resolve(Response.json(lastPage));
+    refresh.resolve(Response.json(firstPage));
+    await waitFor(() => expect(more).toHaveProperty("disabled", false));
+    expect(screen.queryByText("record-100")).toBeNull();
+    fireEvent.click(more);
+    await screen.findByText("record-100");
+    expect(fetchItemPage.mock.calls.map(([offset]) => offset)).toEqual([
+      "0",
+      "100",
+      "0",
+      "100",
+    ]);
+  });
+
+  it("retains the open terminal-page report and its evidence after a refresh error", async () => {
+    const t = await openReview();
+    const dialog = screen.getByRole("dialog", { name: t.resultTitle });
+    await within(dialog).findByText("Stored report");
+    fetchItemPage.mockReturnValueOnce(unavailable("Refresh failed"));
+    await refreshItems();
+    await screen.findByText(/Refresh failed/);
+    expect(screen.getByRole("dialog", { name: t.resultTitle })).toBe(dialog);
+    expect(within(dialog).getByText("Stored report")).toBeDefined();
+    expect(within(dialog).getByText("First captured excerpt")).toBeDefined();
+    fireEvent.click(within(dialog).getByRole("button", { name: "Close" }));
+    expect((await screen.findByRole("alert")).textContent).toContain(
+      t.refreshFailed + ": Refresh failed",
+    );
+    expect(screen.getByText(compactItem.item_key)).toBeDefined();
+    expect(
+      screen.queryByRole("button", { name: enUS.common.loadMore }),
+    ).toBeNull();
+  });
+
+  it("shows a refresh error alongside an empty cached page", async () => {
+    fetchItemPage.mockReturnValueOnce(Response.json([]));
+    await openItems();
+    await waitFor(() =>
+      expect(clients[0]!.getQueryState(itemsKey)?.status).toBe("success"),
+    );
+    fetchItemPage.mockReturnValueOnce(unavailable("Empty page refresh failed"));
+    await refreshItems();
+    expect((await screen.findByRole("alert")).textContent).toContain(
+      enUS.subagentBatches.refreshFailed + ": Empty page refresh failed",
+    );
+    expect(
+      screen.queryByRole("button", { name: enUS.common.loadMore }),
+    ).toBeNull();
+  });
+
+  it("shows the full error when the first page fails", async () => {
+    fetchItemPage.mockReturnValueOnce(unavailable("First page unavailable"));
+    const t = await openItems();
+    expect((await screen.findByRole("alert")).textContent).toContain(
+      t.itemsFailed + ": First page unavailable",
+    );
+    expect(screen.queryByRole("button", { name: t.viewResult })).toBeNull();
+    expect(
+      screen.queryByRole("button", { name: enUS.common.loadMore }),
+    ).toBeNull();
+  });
 });

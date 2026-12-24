@@ -1089,6 +1089,8 @@ export interface Translations {
     viewItems: string;
     hideItems: string;
     itemsFailed: string;
+    moreItemsFailed: string;
+    refreshFailed: string;
     progress: (completed: number, total: number) => string;
     limits: (live: number, running: number) => string;
     status: {
