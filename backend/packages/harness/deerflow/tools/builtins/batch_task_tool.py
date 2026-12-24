@@ -49,7 +49,11 @@ from deerflow.utils.assembly_io import run_assembly
 class BatchTaskItem(BaseModel):
     key: str = Field(min_length=1, max_length=128)
     prompt: str = Field(min_length=1, max_length=100_000)
-    acceptance_criteria: list[str] | None = Field(default=None, description="Optional completion requirements checked separately from execution status, using the same bounded checklist as task.")
+    acceptance_criteria: list[Annotated[str, Field(max_length=MAX_CRITERION_CHARS)]] | None = Field(
+        default=None,
+        max_length=MAX_ACCEPTANCE_CRITERIA,
+        description="Optional completion requirements checked separately from execution status, using the same bounded checklist as task.",
+    )
     depends_on: list[str] = Field(default_factory=list, description="Keys of prerequisite items in this batch. Supply the required result paths in this item's prompt; no result text is copied automatically.")
 
 

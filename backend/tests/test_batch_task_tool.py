@@ -14,6 +14,7 @@ from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 from langchain_core.utils.function_calling import convert_to_openai_tool
 from langgraph.checkpoint.memory import InMemorySaver
 from langgraph.types import Command
+from pydantic import ValidationError
 from sqlalchemy.schema import DropSchema
 
 from deerflow.agents.factory import create_deerflow_agent
@@ -31,6 +32,7 @@ from deerflow.persistence.subagent_batches import SubagentBatchRepository
 from deerflow.subagents.batch_runtime import BatchSubmitRequest
 from deerflow.subagents.batch_service import SubagentBatchService
 from deerflow.subagents.config import SubagentConfig
+from deerflow.subagents.report_contract import MAX_ACCEPTANCE_CRITERIA, MAX_CRITERION_CHARS
 from deerflow.subagents.runtime import SubagentRuntime
 from deerflow.tools.builtins.batch_task_tool import BatchTaskItem
 
@@ -388,6 +390,36 @@ async def test_new_over_limit_template_is_rejected_before_building_items(batch_s
 
     assert receipt.status == "error" and "at most 2 items per batch" in receipt.content
     assert await repository.list_by_thread("thread-1", user_id="user-1") == []
+
+
+def test_batch_item_rejects_more_acceptance_criteria_than_the_bound():
+    """A listed item's checklist must be bounded like the template path.
+
+    ``normalize_acceptance_criteria`` drops the entries past
+    ``MAX_ACCEPTANCE_CRITERIA`` without a signal, so the item model has to
+    refuse them and let the model shorten or split the list.
+    """
+    with pytest.raises(ValidationError) as excinfo:
+        BatchTaskItem(key="k", prompt="p", acceptance_criteria=["c"] * (MAX_ACCEPTANCE_CRITERIA + 1))
+
+    assert "at most 20 items" in str(excinfo.value)
+
+
+def test_batch_item_rejects_an_acceptance_criterion_longer_than_the_bound():
+    with pytest.raises(ValidationError) as excinfo:
+        BatchTaskItem(key="k", prompt="p", acceptance_criteria=["x" * (MAX_CRITERION_CHARS + 1)])
+
+    assert "at most 500 characters" in str(excinfo.value)
+
+
+def test_batch_item_accepts_the_exact_acceptance_criteria_bound():
+    item = BatchTaskItem(
+        key="k",
+        prompt="p",
+        acceptance_criteria=["x" * MAX_CRITERION_CHARS] * MAX_ACCEPTANCE_CRITERIA,
+    )
+
+    assert len(item.acceptance_criteria or ()) == MAX_ACCEPTANCE_CRITERIA
 
 
 def test_batch_schema_advertises_continuation_only_with_run_capability():
