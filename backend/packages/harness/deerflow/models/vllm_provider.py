@@ -126,10 +126,14 @@ def count_tokens_with_replayed_reasoning(
         if isinstance(message, AIMessage):
             reasoning = pick_reasoning(message.additional_kwargs)
             text = _reasoning_to_text(reasoning) if reasoning is not None else ""
-            if text:
-                content = message.content + text if isinstance(message.content, str) else [*message.content, text]
+            if isinstance(message.content, list):
+                # Chat Completions strips v1 reasoning blocks before replay.
+                content = [block for block in message.content if not (isinstance(block, dict) and block.get("type") == "reasoning")]
+                if text:
+                    content.append(text)
                 message = message.model_copy(update={"content": content})
-                # Count replayed reasoning on a copy.
+            elif text:
+                message = message.model_copy(update={"content": message.content + text})
         counted.append(message)
     return token_counter(counted)
 
@@ -226,8 +230,8 @@ class VllmChatModel(GuardedChatOpenAI):
     def _llm_type(self) -> str:
         return "vllm-openai-compatible"
 
-    def replays_reasoning(self) -> bool:
-        return not self._use_responses_api(self._default_params)  # Chat Completions only.
+    def replays_reasoning(self, **kwargs: Any) -> bool:
+        return not self._use_responses_api({**self._default_params, **kwargs})  # Chat Completions only.
 
     def _usage_delta(self, completion_id: str, usage: UsageMetadata, *, terminal: bool) -> UsageMetadata:
         """Convert a completion's cumulative usage snapshot into a delta."""

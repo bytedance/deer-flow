@@ -191,11 +191,21 @@ def _resolve_agent_name(runtime: Runtime) -> str | None:
 
 def _reasoning_counter(model: Any) -> tuple[str, Callable[..., int]] | None:
     """Select the run model's replay counter and its release identity together."""
-    if isinstance(model, VllmChatModel) and model.replays_reasoning():
-        return "vllm_reasoning_v1", count_tokens_with_replayed_reasoning
+    bound_kwargs: dict[str, Any] = {}
+    seen_bindings: set[int] = set()
+    while isinstance(model, RunnableBinding) and id(model) not in seen_bindings:
+        seen_bindings.add(id(model))
+        # Outer bindings pass their options as invocation kwargs to inner ones.
+        bound_kwargs = {**model.kwargs, **bound_kwargs}
+        model = model.bound
+
+    if isinstance(model, VllmChatModel):
+        if not model.replays_reasoning(**bound_kwargs):
+            return None
+        return "vllm_reasoning_v2", count_tokens_with_replayed_reasoning
     if not isinstance(model, (PatchedChatDeepSeek, PatchedChatMiMo, PatchedChatMiniMax, PatchedChatStepFun)):
         return None
-    if model._use_responses_api(model._default_params):
+    if model._use_responses_api({**model._default_params, **bound_kwargs}):
         return None
 
     # These adapters send only reasoning_content, even if a vLLM reasoning alias is present.
@@ -206,7 +216,7 @@ def _reasoning_counter(model: Any) -> tuple[str, Callable[..., int]] | None:
             return None
         return fields.get("reasoning_content")
 
-    mode = "reasoning_content_skip_fallback_v1" if skip_fallback else "reasoning_content_v1"
+    mode = "reasoning_content_skip_fallback_v2" if skip_fallback else "reasoning_content_v2"
     return mode, partial(count_tokens_with_replayed_reasoning, pick_reasoning=pick_reasoning)
 
 
@@ -227,13 +237,8 @@ class DeerFlowSummarizationMiddleware(SummarizationMiddleware):
         **kwargs,
     ) -> None:
         super().__init__(*args, **kwargs)
-        run_model = self.model
-        seen_bindings: set[int] = set()
-        while isinstance(run_model, RunnableBinding) and id(run_model) not in seen_bindings:
-            seen_bindings.add(id(run_model))
-            run_model = run_model.bound
         self._reasoning_count_mode: str | None = None
-        if "token_counter" not in kwargs and (replay := _reasoning_counter(run_model)) is not None:
+        if "token_counter" not in kwargs and (replay := _reasoning_counter(self.model)) is not None:
             self._reasoning_count_mode, count_replay = replay
             self.token_counter = partial(count_replay, token_counter=self.token_counter)
             # Preserve LangChain's unscaled suffix estimate.

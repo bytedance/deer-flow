@@ -300,8 +300,10 @@ The built-in DeerFlow prompt extends LangChain's prompt and asks the model to:
   reasoning in the history and token-based retention estimates. The DeepSeek,
   MiMo, MiniMax and StepFun patched adapters replay only `reasoning_content`.
   With `VllmChatModel`, a non-null `reasoning` takes precedence over
-  `reasoning_content`, even when empty. The summary prompt and its trimming
-  budget stay unchanged.
+  `reasoning_content`, even when empty. A LangChain v1 reasoning block is
+  excluded from the estimate because Chat Completions drops it before replay.
+  If bound model options select the Responses API, no Chat Completions replay
+  cost is added. The summary prompt and its trimming budget stay unchanged.
 - Can be customized with a custom `token_counter` function
 
 ### Message Preservation

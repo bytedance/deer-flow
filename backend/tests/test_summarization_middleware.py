@@ -1462,7 +1462,7 @@ def test_vllm_compaction_counts_reasoning_through_bindings(vllm_compaction, nest
     counted = AIMessage(content="Checked." + _REPLAYED_REASONING)
 
     assert middleware.token_counter([message]) == count_tokens_approximately([counted])
-    assert describe_middleware(middleware).policy_parameters["reasoning_count_mode"] == "vllm_reasoning_v1"
+    assert describe_middleware(middleware).policy_parameters["reasoning_count_mode"] == "vllm_reasoning_v2"
 
 
 @pytest.mark.parametrize(
@@ -1529,7 +1529,7 @@ def test_compaction_counts_only_the_reasoning_content_sent_to_chat_completions(m
         middleware = DeerFlowSummarizationMiddleware(model=model, trigger=("tokens", 150), keep=("tokens", 100))
         messages = _messages()
         messages[1].additional_kwargs = {"reasoning": "display only", "reasoning_content": _REPLAYED_REASONING}
-        expected_mode = "reasoning_content_skip_fallback_v1" if model_cls is PatchedChatDeepSeek else "reasoning_content_v1"
+        expected_mode = "reasoning_content_skip_fallback_v2" if model_cls is PatchedChatDeepSeek else "reasoning_content_v2"
         assert describe_middleware(middleware).policy_parameters["reasoning_count_mode"] == expected_mode
         model.invoke(messages)
         sent = requests[0]["messages"][1]
@@ -1543,6 +1543,71 @@ def test_compaction_counts_only_the_reasoning_content_sent_to_chat_completions(m
         assert list(result.preserved_messages) == messages[2:]
         assert _REPLAYED_REASONING not in json.dumps(requests[1]["messages"])
         assert messages[1].content == "assistant-1"
+
+
+@pytest.mark.parametrize("model_cls", [PatchedChatDeepSeek, PatchedChatMiMo, PatchedChatStepFun, PatchedChatMiniMax])
+def test_compaction_counts_v1_reasoning_once(model_cls):
+    reasoning = "x" * 2500
+    requests = []
+
+    def respond(request):
+        requests.append(json.loads(request.content))
+        return httpx.Response(200, json={"choices": [{"index": 0, "message": {"role": "assistant", "content": "ok", "reasoning_content": reasoning}, "finish_reason": "stop"}]})
+
+    with httpx.Client(transport=httpx.MockTransport(respond), trust_env=False) as client:
+        model = model_cls(model="test-model", api_key="dummy", http_client=client, output_version="v1")
+        messages = _messages()
+        reply = model.invoke(messages[:1])
+        messages[1] = reply
+        original = reply.model_copy(deep=True)
+        assert any(isinstance(block, dict) and block.get("type") == "reasoning" for block in reply.content)
+        model.invoke(messages)
+        sent = requests[1]["messages"][1]
+        assert sent["reasoning_content"] == reasoning
+        assert sent["content"] == ("ok" if model_cls is PatchedChatDeepSeek else [{"type": "text", "text": "ok"}])
+
+        middleware = DeerFlowSummarizationMiddleware(model=model, trigger=("tokens", 1000), keep=("tokens", 900))
+        (visible,) = [block for block in reply.content if isinstance(block, dict) and block.get("type") == "text"]
+        counted = reply.model_copy(update={"content": [visible, reasoning]})
+        assert middleware.token_counter(messages) == count_tokens_approximately([messages[0], counted, *messages[2:]])
+        assert reply == original
+        for force in (False, True):
+            assert middleware.compact_state({"messages": messages}, _runtime(), force=force) is None
+        assert len(requests) == 2
+
+
+@pytest.mark.parametrize("model_cls", [PatchedChatMiMo, PatchedChatStepFun, PatchedChatMiniMax, VllmChatModel])
+def test_compaction_uses_bound_responses_options(model_cls):
+    requests = []
+
+    def respond(request):
+        requests.append(request)
+        return httpx.Response(200, json={"id": "resp_test", "model": "test-model", "object": "response", "created_at": 1, "status": "completed", "output": [], "parallel_tool_calls": False, "tool_choice": "auto", "tools": []})
+
+    with httpx.Client(transport=httpx.MockTransport(respond), trust_env=False) as client:
+        model = model_cls(model="test-model", api_key="dummy", http_client=client)
+        bound = model.bind(reasoning={"effort": "low"})
+        messages = _messages()
+        messages[1].additional_kwargs["reasoning_content"] = _REPLAYED_REASONING
+        bound.invoke(messages)
+        assert requests[0].url.path.endswith("/responses")
+        assert _REPLAYED_REASONING.encode() not in requests[0].content
+
+        middleware = DeerFlowSummarizationMiddleware(model=bound, trigger=("tokens", 150), keep=("tokens", 100))
+        explicit = DeerFlowSummarizationMiddleware(model=model_cls(model="test-model", api_key="dummy", use_responses_api=True), trigger=("tokens", 150), keep=("tokens", 100))
+        assert middleware.token_counter(messages) == explicit.token_counter(messages)
+        assert describe_middleware(middleware).policy_parameters == describe_middleware(explicit).policy_parameters
+        for force in (False, True):
+            assert middleware.compact_state({"messages": messages}, _runtime(), force=force) is None
+        assert len(requests) == 1
+
+
+def test_outer_binding_overrides_inner_tool_routing_for_compaction():
+    model = PatchedChatMiMo(model="test-model", api_key="dummy")
+    inner = model.bind(tools=[{"type": "web_search_preview"}])
+    outer = RunnableBinding(bound=inner, kwargs={"tools": []})
+    assert "reasoning_count_mode" not in DeerFlowSummarizationMiddleware(model=inner).release_policy_parameters()
+    assert DeerFlowSummarizationMiddleware(model=outer).release_policy_parameters() == DeerFlowSummarizationMiddleware(model=model).release_policy_parameters()
 
 
 @pytest.mark.parametrize("model_cls, responses", [(GuardedChatOpenAI, False), (PatchedChatMiMo, True)])
