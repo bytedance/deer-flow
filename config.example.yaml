@@ -1872,6 +1872,10 @@ uploads:
 # Serves workspace file operations
 sandbox:
   use: deerflow.sandbox.local:LocalSandboxProvider
+  # Startup-only namespace for new, external, or migrated sandbox providers
+  # (default: {}). Built-in providers keep their existing top-level fields;
+  # provider-specific option key checks currently run via resolve_and_validate_sandbox_config().
+  # options: {}
   # For AioSandboxProvider and VeFaaSSandboxProvider only: overlap likely
   # sandbox work with the first model call. Disabled by default; ignored by
   # other providers.
