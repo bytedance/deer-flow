@@ -596,6 +596,7 @@ def test_empty_response_error_uses_one_retry_budget() -> None:
         "empty_response_retry_limit": 1,
         "empty_response_retry_scope": "run",
         "error_classification": "structured_evidence_v1",
+        "overflow_fixed_request_tokens": "system_prompt_and_sent_tools_v1",
         "overflow_retry_budget": "provider_scaled_v1",
         "fallback_chain": [],
     }
@@ -3692,6 +3693,206 @@ def test_overflow_retry_counts_the_static_system_prompt() -> None:
     system_tokens = count_tokens_approximately([system_message])
     delivered = count_tokens_approximately(seen[1]) + system_tokens
     assert delivered <= 540
+
+
+def _wide_tool(name: str, description_chars: int) -> StructuredTool:
+    def run(query: str) -> str:
+        return query
+
+    return StructuredTool.from_function(run, name=name, description="d" * description_chars)
+
+
+@pytest.mark.parametrize("uncountable", [[], [object()]], ids=["countable", "with-uncountable-schema"])
+def test_overflow_retry_counts_bound_tool_schemas(uncountable: list[Any]) -> None:
+    # Bound tool schemas share the window with the messages and cannot be
+    # trimmed. Without reserving them the target sits above the message
+    # estimate, the trim finds nothing to drop and the 400 surfaces unretried.
+    # A schema the estimator cannot convert is skipped, not the whole catalog.
+    middleware = _build_middleware(retry_max_attempts=3, retry_base_delay_ms=10, retry_cap_delay_ms=10)
+    messages = [HumanMessage(content="old-" + "x" * 300) for _ in range(5)]
+    messages.append(HumanMessage(content="latest question"))
+    tools = [_wide_tool(f"tool_{index}", 600) for index in range(2)]
+    tool_tokens = count_tokens_approximately([], tools=tools)
+    assert count_tokens_approximately(messages) < 540 < count_tokens_approximately(messages) + tool_tokens
+    seen: list[list[Any]] = []
+    attempts = 0
+
+    async def handler(request) -> AIMessage:
+        nonlocal attempts
+        attempts += 1
+        seen.append(list(request.messages))
+        if attempts == 1:
+            raise FakeError(
+                "Error code: 400 - This model's maximum context length is 600 tokens. However, your messages resulted in 900 tokens.",
+                status_code=400,
+                code="context_length_exceeded",
+            )
+        return AIMessage(content="recovered")
+
+    request = SimpleNamespace(messages=messages, system_message=None, tools=tools + uncountable)
+    result = asyncio.run(middleware.awrap_model_call(request, handler))
+
+    assert isinstance(result, AIMessage)
+    assert result.content == "recovered"
+    assert attempts == 2
+    assert count_tokens_approximately(seen[1]) + tool_tokens <= 540
+
+
+@pytest.mark.parametrize(
+    ("error_text", "tool_chars", "latest_chars"),
+    [
+        # The tool reserve alone exceeds the stated limit.
+        ("Error code: 400 - This model's maximum context length is 300 tokens.", 1200, 10),
+        # No stated limit: the 60% fallback must not be sized from the tool count.
+        ("Error code: 400 - prompt is too long for this model", 1200, 10),
+        # The tool reserve leaves a positive target smaller than the current turn.
+        ("Error code: 400 - This model's maximum context length is 600 tokens.", 500, 800),
+        # Messages fit 90% of the limit, so the tool-free retry keeps 60%; the
+        # tool reserve would keep more and leave no room for unseen framing.
+        ("Error code: 400 - This model's maximum context length is 750 tokens.", 200, 10),
+    ],
+    ids=["tools-exceed-limit", "no-stated-limit", "reserve-below-current-turn", "reserve-above-tool-free-target"],
+)
+def test_overflow_retry_falls_back_to_the_tool_free_retry(error_text: str, tool_chars: int, latest_chars: int) -> None:
+    # Without a sent-tools mark, request.tools may hold schemas the provider
+    # never receives. When reserving them leaves nothing to trim toward, or
+    # would keep more history than the tool-free retry, the retry sends exactly
+    # what it would send with no tools bound.
+    messages = [HumanMessage(content="old-" + "x" * 300) for _ in range(5)]
+    messages.append(HumanMessage(content="latest " + "y" * latest_chars))
+    tools = [_wide_tool(f"deferred_{index}", tool_chars) for index in range(3)]
+
+    def retried(request_tools: list[Any] | None) -> list[list[Any]]:
+        middleware = _build_middleware(retry_max_attempts=3, retry_base_delay_ms=10, retry_cap_delay_ms=10)
+        seen: list[list[Any]] = []
+
+        async def handler(request) -> AIMessage:
+            seen.append(list(request.messages))
+            if len(seen) == 1:
+                raise FakeError(error_text, status_code=400, code="context_length_exceeded")
+            return AIMessage(content="recovered")
+
+        request = SimpleNamespace(messages=messages, system_message=None, tools=request_tools)
+        assert asyncio.run(middleware.awrap_model_call(request, handler)).content == "recovered"
+        return seen
+
+    without_tools = retried(None)
+    with_tools = retried(tools)
+
+    assert len(without_tools) == len(with_tools) == 2
+    assert len(without_tools[1]) < len(messages)
+    assert with_tools[1] == without_tools[1]
+
+
+@pytest.mark.parametrize(("max_tokens", "budget"), [(None, 720), (250, 550)], ids=["margin", "declared-output-cap"])
+def test_overflow_retry_reserves_system_prompt_tools_and_output_cap(max_tokens: int | None, budget: int) -> None:
+    middleware = _build_middleware(retry_max_attempts=1)
+    system_message = SystemMessage(content="s" * 800)
+    messages = [HumanMessage(content="old-" + "x" * 300) for _ in range(8)]
+    messages.append(HumanMessage(content="latest"))
+    tools = [_wide_tool(f"tool_{index}", 400) for index in range(2)]
+    fixed = count_tokens_approximately([system_message]) + count_tokens_approximately([], tools=tools)
+    seen: list[list[Any]] = []
+
+    async def handler(request) -> AIMessage:
+        seen.append(list(request.messages))
+        if len(seen) == 1:
+            raise FakeError("Error code: 400 - This model's maximum context length is 800 tokens.", status_code=400, code="context_length_exceeded")
+        return AIMessage(content="recovered")
+
+    model_settings = {} if max_tokens is None else {"max_tokens": max_tokens}
+    request = SimpleNamespace(messages=messages, system_message=system_message, tools=tools, model_settings=model_settings)
+    assert asyncio.run(middleware.awrap_model_call(request, handler)).content == "recovered"
+    assert len(seen) == 2
+    assert count_tokens_approximately(seen[1]) + fixed <= budget
+
+
+class _OverflowOnceGraphModel(BaseChatModel):
+    """Real graph model that rejects its first call as over a 600-token window."""
+
+    completion: int | None = None
+    bound: list[list[Any]] = []
+    calls: list[list[Any]] = []
+
+    @property
+    def _llm_type(self) -> str:
+        return "overflow-once"
+
+    def bind_tools(self, tools, **kwargs):  # noqa: ANN001
+        self.bound.append(list(tools))
+        return self
+
+    def _generate(self, messages, stop=None, run_manager=None, **kwargs):  # noqa: ANN001
+        self.calls.append(list(messages))
+        if len(self.calls) == 1:
+            detail = "This model's maximum context length is 600 tokens."
+            if self.completion is not None:
+                prompt = count_tokens_approximately(list(messages), tools=self.bound[-1])
+                detail += f" However, you requested {prompt + self.completion} tokens ({prompt} in the messages, {self.completion} in the completion)."
+            raise FakeError(f"Error code: 400 - {detail}", status_code=400, code="context_length_exceeded")
+        return ChatResult(generations=[ChatGeneration(message=AIMessage(content="recovered"))])
+
+    async def _agenerate(self, messages, stop=None, run_manager=None, **kwargs):  # noqa: ANN001
+        return self._generate(messages, stop=stop, run_manager=run_manager, **kwargs)
+
+
+@pytest.mark.parametrize("use_async", [False, True], ids=["sync", "async"])
+@pytest.mark.parametrize(("completion", "budget"), [(None, 540), (100, 500)], ids=["limit-only", "vllm-split"])
+@pytest.mark.parametrize(
+    ("deferred_count", "deferred_chars", "promoted", "unmarked_falls_back"),
+    [
+        # Reserving the withheld schemas still leaves a positive target, but
+        # drops history the provider had room for.
+        (1, 1000, [], False),
+        # The withheld schemas alone exceed the window, so reserving them falls
+        # back to the tool-free retry, which overflows again.
+        (40, 600, [], True),
+        # A schema promoted for this turn is sent, so it is reserved too.
+        (40, 600, ["mcp_0"], True),
+    ],
+    ids=["few-deferred", "many-deferred", "promoted"],
+)
+def test_overflow_retry_reserves_only_the_tool_schemas_sent(
+    monkeypatch: pytest.MonkeyPatch, use_async: bool, completion: int | None, budget: int, deferred_count: int, deferred_chars: int, promoted: list[str], unmarked_falls_back: bool
+) -> None:
+    # Production order: the overflow retry wraps the deferred-tool filter, so
+    # request.tools at the retry still holds the MCP schemas the filter
+    # withheld. The reserve must match the tools the provider received.
+    from deerflow.agents.middlewares import llm_error_handling_middleware
+    from deerflow.agents.middlewares.deferred_tool_filter_middleware import DeferredToolFilterMiddleware
+    from deerflow.agents.thread_state import ThreadState
+
+    active = _wide_tool("active", 600)
+    deferred = [_wide_tool(f"mcp_{index}", deferred_chars) for index in range(deferred_count)]
+    sent = [active, *(tool for tool in deferred if tool.name in promoted)]
+    sent_tokens = count_tokens_approximately([], tools=sent)
+    messages = [HumanMessage(content="old-" + "x" * 300) for _ in range(8)]
+    messages.append(HumanMessage(content="latest question", id="turn-1"))
+    assert count_tokens_approximately(messages) > budget
+
+    def retried_tokens() -> int:
+        middleware = _build_middleware(retry_max_attempts=1)
+        deferred_filter = DeferredToolFilterMiddleware(frozenset(tool.name for tool in deferred), "catalog")
+        model = _OverflowOnceGraphModel(completion=completion, bound=[], calls=[])
+        agent = create_agent(model=model, tools=[active, *deferred], middleware=[middleware, deferred_filter], state_schema=ThreadState)
+        payload = {"messages": messages, "promoted": {"catalog_hash": "catalog", "names": promoted, "turn_id": "turn-1"}}
+        result = asyncio.run(agent.ainvoke(payload)) if use_async else agent.invoke(payload)
+        assert result["messages"][-1].content == "recovered"
+        assert len(model.calls) == 2
+        assert all([tool.name for tool in tools] == [tool.name for tool in sent] for tools in model.bound)
+        return count_tokens_approximately(model.calls[1])
+
+    retried = retried_tokens()
+    assert retried + sent_tokens <= budget
+
+    # Without the filter's mark every schema in request.tools is reserved: that
+    # either drops history the provider had room for or falls back and overflows.
+    monkeypatch.setattr(llm_error_handling_middleware, "sent_tools", lambda exc: None)
+    unmarked = retried_tokens()
+    if unmarked_falls_back:
+        assert unmarked + sent_tokens > budget
+    else:
+        assert retried > unmarked
 
 
 def test_overflow_trim_retry_runs_with_retry_max_attempts_one() -> None:

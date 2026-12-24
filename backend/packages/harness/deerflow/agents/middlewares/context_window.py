@@ -72,6 +72,42 @@ def parse_provider_usage(exc: BaseException, detail: str) -> tuple[int | None, i
     return None, None
 
 
+def tool_schema_tokens(tools: Any) -> int:
+    """Approximate the tool schemas a provider counts against the window.
+
+    Counted per tool, so a schema that cannot be serialized is skipped instead of failing the estimate.
+    """
+    if not isinstance(tools, list) or not tools:
+        return 0
+    total = 0
+    for tool in tools:
+        try:
+            total += count_tokens_approximately([], tools=[tool])
+        except Exception:
+            continue
+    return total
+
+
+_SENT_TOOLS_ATTR = "_deerflow_sent_tools"
+
+
+def record_sent_tools(exc: BaseException, tools: Any) -> None:
+    """Mark a failed model call's exception with the tools the request actually carried.
+
+    The mark rides on the exception, so it belongs to that one attempt and is never shared between runs.
+    """
+    try:
+        setattr(exc, _SENT_TOOLS_ATTR, list(tools or []))
+    except Exception:
+        pass  # A failing setattr must not replace the provider error.
+
+
+def sent_tools(exc: BaseException) -> list[Any] | None:
+    """Return the tools ``record_sent_tools`` noted on ``exc``, or None if unrecorded."""
+    tools = getattr(exc, _SENT_TOOLS_ATTR, None)
+    return tools if isinstance(tools, list) else None
+
+
 def overflow_target_tokens(exc: BaseException, detail: str, current_tokens: int, *, output_reserve_tokens: int | None = None) -> int:
     """Estimate the input budget to trim toward after a provider overflow.
 
