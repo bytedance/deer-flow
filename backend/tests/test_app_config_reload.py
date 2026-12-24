@@ -593,6 +593,34 @@ def test_get_app_config_reloads_when_config_path_changes(tmp_path, monkeypatch):
         reset_app_config()
 
 
+def test_live_sqlite_level_edit_keeps_a_held_legacy_checkpointer_open(tmp_path, monkeypatch):
+    # The legacy ``checkpointer`` section inherits ``database.sqlite_synchronous``,
+    # which needs a restart. A reload that reset only the checkpointer singletons
+    # would close the connection that a TUI session still holds.
+    config_path = tmp_path / "config.yaml"
+    extensions_path = tmp_path / "extensions_config.json"
+    _write_extensions_config(extensions_path)
+    sections = {
+        "database": {"backend": "sqlite", "sqlite_dir": str(tmp_path / "db")},
+        "checkpointer": {"type": "sqlite", "connection_string": str(tmp_path / "legacy.db")},
+    }
+    _write_config_with_sections(config_path, sections)
+    monkeypatch.setenv("DEER_FLOW_EXTENSIONS_CONFIG_PATH", str(extensions_path))
+    monkeypatch.setenv("DEER_FLOW_CONFIG_PATH", str(config_path))
+    _reset_config_singletons()
+
+    try:
+        held = get_checkpointer()
+        sections["database"]["sqlite_synchronous"] = "full"
+        _write_config_with_sections(config_path, sections)
+
+        assert get_app_config().checkpointer.sqlite_synchronous == "full"
+        assert get_checkpointer() is held
+        assert held.conn.execute("SELECT 1").fetchone() == (1,)
+    finally:
+        _reset_config_singletons()
+
+
 def test_get_app_config_resets_agents_api_config_when_section_removed(tmp_path, monkeypatch):
     config_path = tmp_path / "config.yaml"
     extensions_path = tmp_path / "extensions_config.json"

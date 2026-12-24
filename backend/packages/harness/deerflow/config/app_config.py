@@ -18,7 +18,7 @@ from deerflow.config.auth_config import AuthAppConfig
 from deerflow.config.authorization_config import AuthorizationConfig, load_authorization_config_from_dict
 from deerflow.config.blob_storage_config import BlobStorageConfig, load_blob_storage_config_from_dict
 from deerflow.config.channel_connections_config import ChannelConnectionsConfig
-from deerflow.config.checkpointer_config import CheckpointerConfig, load_checkpointer_config_from_dict
+from deerflow.config.checkpointer_config import CheckpointerConfig, inherit_sqlite_synchronous, load_checkpointer_config_from_dict
 from deerflow.config.computer_use_config import ComputerUseConfig
 from deerflow.config.database_config import DatabaseConfig
 from deerflow.config.dedupe_storage_config import DedupeStorageConfig
@@ -580,7 +580,11 @@ class AppConfig(BaseModel):
         load_checkpointer_config_from_dict(config.checkpointer.model_dump() if config.checkpointer is not None else None)
         load_stream_bridge_config_from_dict(config.stream_bridge.model_dump() if config.stream_bridge is not None else None)
 
-        if previous_checkpointer_config != config.checkpointer:
+        def without_durability(checkpointer: CheckpointerConfig | None) -> dict[str, Any] | None:
+            # The level can come from ``database``, which needs a restart (see below).
+            return None if checkpointer is None else checkpointer.model_dump(exclude={"sqlite_synchronous"})
+
+        if without_durability(previous_checkpointer_config) != without_durability(config.checkpointer):
             # These runtime singletons derive their backend from checkpointer config.
             # Keep imports local to avoid cycles: both providers import get_app_config.
             #
@@ -680,6 +684,13 @@ class AppConfig(BaseModel):
         elif isinstance(config, list):
             return [cls.resolve_env_variables(item) for item in config]
         return config
+
+    @model_validator(mode="after")
+    def _inherit_sqlite_synchronous(self) -> "AppConfig":
+        """Let the legacy ``checkpointer`` section follow ``database.sqlite_synchronous``."""
+        if self.checkpointer is not None:
+            self.checkpointer = inherit_sqlite_synchronous(self.checkpointer, self)
+        return self
 
     @model_validator(mode="after")
     def _build_name_indexes(self) -> "AppConfig":

@@ -38,8 +38,9 @@ change to a query, a lock or a JSON predicate is verified on both dialects.
 - **A create-or-update by unique key must survive two first writers.** Both can
   miss the SELECT. Use the dialect's `on_conflict_do_update`, or roll back and
   retry the select-then-write.
-- **Every engine uses the same `search_path`** when `database.postgres_schema` is
-  set, including the synchronous engines for agents and skills.
+- **Every engine, sync or async, applies `database.postgres_schema` (as
+  `search_path`) and `database.sqlite_synchronous`.** An omission is silent. The
+  skill journal stays `FULL`.
 - **URL normalization never drops an authentication or TLS requirement.** A
   conflicting or unsupported option is an error.
 - **Create the database only on SQLSTATE `3D000`.** A missing relation, column or
