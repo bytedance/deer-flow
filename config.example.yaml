@@ -3148,22 +3148,21 @@ database:
 # ============================================================================
 # Run Events Configuration
 # ============================================================================
-# Storage backend for run events (messages + execution traces).
+# The chat history and execution traces use this store. Checkpoints can
+# contain only the latest messages after context compaction.
 #
-# backend: memory  -- No persistence, data lost on restart (default)
-# backend: db      -- SQL database via ORM, full query capability (production)
+# backend: db      -- Use the configured SQLite or PostgreSQL database (default).
+#                     With database.backend: memory, events stay in memory.
+# backend: memory  -- Lose history on Gateway restart, even with a persistent database.
 # backend: jsonl   -- Append-only JSONL files (lightweight single-node persistence)
 # backend: <name>  -- A store registered by an enabled extension; Gateway startup
 #                     stops if no loaded extension provides that name
 #
-# run_events:
-#   backend: memory
-#   max_trace_content: 10240    # Truncation threshold for trace content (db backend, bytes)
-#   track_token_usage: true     # Accumulate token counts to RunRow
+# Export any chats held in memory before restarting the Gateway to change stores.
 run_events:
-  backend: memory
-  max_trace_content: 10240
-  track_token_usage: true
+  backend: db
+  max_trace_content: 10240    # Truncation threshold for trace content (db backend, bytes)
+  track_token_usage: true     # Accumulate token counts to RunRow
   # With a fencing-capable SQL RunStore and DB event store:
   # off: host-authorized writes still check Run incarnation, epoch and state;
   #      stale Journal flushes after takeover or deletion may be rejected.

@@ -944,6 +944,29 @@ Notes:
   - **Language:** the owner's web UI language (the `locale` user preference, which the web app keeps in sync), else `channel_connections.notification_locale` (`en-US` or `zh-CN`, default `en-US`; startup-scoped). Auth-disabled installs always use the config value.
   - **Delivery:** channel/transport outages park rows without consuming the retry budget, for up to about a day; platform rejections exhaust ~15 minutes of counted retries then settle `failed`. The worker re-checks the binding right before sending: a target the owner has disconnected since enqueue is dropped as `failed`, never pushed.
 
+### Chat history across Gateway restarts
+
+The Gateway stores chat messages and execution traces in the configured
+SQLite or PostgreSQL database by default (`run_events.backend: db`). Allow
+for these records when planning database storage and backups. Checkpoints
+save the agent's working context, which can omit older messages after
+compaction.
+
+An explicit `run_events.backend: memory` keeps events in the Gateway process
+even with SQLite or PostgreSQL. The same applies when `run_events.backend: db`
+uses `database.backend: memory`. The Gateway logs a startup warning in both
+cases because a restart discards the events.
+
+If your existing configuration uses memory, export the chats you want to
+keep **before restarting**. Set `run_events.backend: db` with
+`database.backend: sqlite` or `postgres`, then restart the Gateway.
+
+The Gateway writes new events to the selected store without migrating old
+events. If a thread has no messages in the new store, starting a run or
+searching the workspace can copy messages from the thread's latest
+checkpoint. This cannot recover messages removed by compaction or past
+execution traces.
+
 ### Run event timestamps
 
 With `run_events.backend: db`, caller-supplied ISO 8601 event timestamps are
