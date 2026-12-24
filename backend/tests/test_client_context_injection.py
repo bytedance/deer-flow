@@ -287,6 +287,63 @@ def test_responses_continuation_replays_request_when_client_context_changes():
     assert all("client-a" not in str(message.content) and "client-b" not in str(message.content) for message in stored)
 
 
+@pytest.mark.parametrize("state_mode", ["full", "delta"])
+def test_responses_continuation_replays_request_when_client_context_is_removed(state_mode):
+    import json
+
+    import httpx
+    from langchain_openai import ChatOpenAI
+
+    from deerflow.agents.thread_state import get_thread_state_schema
+
+    payloads = []
+
+    def respond(request):
+        assert request.url.path == "/v1/responses"
+        payloads.append(json.loads(request.content))
+        turn = len(payloads)
+        return httpx.Response(
+            200,
+            json={
+                "id": f"resp_{turn}",
+                "object": "response",
+                "model": "gpt-4.1",
+                "created_at": 0,
+                "status": "completed",
+                "output": [{"type": "message", "id": f"msg_{turn}", "role": "assistant", "status": "completed", "content": [{"type": "output_text", "text": "Done", "annotations": []}]}],
+            },
+        )
+
+    config = {"configurable": {"thread_id": f"client-responses-removal-{state_mode}"}}
+    clients = [None, {"name": "client-a", "capabilities": {"charts": True}}, None]
+    with httpx.Client(transport=httpx.MockTransport(respond)) as client:
+        model = ChatOpenAI(model="gpt-4.1", api_key="test-key", http_client=client, use_responses_api=True, use_previous_response_id=True)
+        graph = create_agent(
+            model,
+            system_prompt="Server-owned instructions",
+            middleware=[InputSanitizationMiddleware(), DynamicContextMiddleware(memory_enabled=False), SystemMessageCoalescingMiddleware()],
+            state_schema=get_thread_state_schema(state_mode),
+            checkpointer=InMemorySaver(),
+        )
+        for turn, context_client in enumerate(clients):
+            context = {"run_id": f"run-{turn}"}
+            if context_client is not None:
+                context["client"] = context_client
+            graph.invoke({"messages": [{"role": "user", "content": f"turn {turn}"}]}, config, context=context)
+        stored = graph.get_state(config).values["messages"]
+
+    first, second, third = payloads
+    assert "previous_response_id" not in first
+    assert "client-a" not in json.dumps(first["input"])
+    assert "previous_response_id" not in second
+    assert "client-a" in json.dumps(second["input"])
+    assert "previous_response_id" not in third
+    third_input = json.dumps(third["input"])
+    assert "client-a" not in third_input
+    assert all(f"turn {turn}" in third_input for turn in range(3))
+    assert all("client-a" not in str(message.content) for message in stored)
+
+
 def _pii_app_config(*, enabled: bool):
     from deerflow.config.app_config import AppConfig
     from deerflow.config.model_config import ModelConfig

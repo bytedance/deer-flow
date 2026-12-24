@@ -47,15 +47,16 @@ def _runtime(*, snapshot=_SNAPSHOT, journal=None, pre_existing_message_ids=None,
 class _FakeRequest:
     """Minimal ModelRequest stand-in: .messages + .runtime + .override()."""
 
-    def __init__(self, messages, runtime):
+    def __init__(self, messages, runtime, *, state=None):
         self.messages = list(messages)
         self.runtime = runtime
+        self.state = state
 
     def override(self, **kwargs):
-        return _FakeRequest(kwargs.get("messages", self.messages), self.runtime)
+        return _FakeRequest(kwargs.get("messages", self.messages), self.runtime, state=kwargs.get("state", self.state))
 
 
-def _wrap(mw: DynamicContextMiddleware, messages, runtime, *, handler=None):
+def _wrap(mw: DynamicContextMiddleware, messages, runtime, *, handler=None, state=None):
     """Drive the sync wrap hook and capture the assembled request."""
 
     captured: dict = {}
@@ -64,7 +65,7 @@ def _wrap(mw: DynamicContextMiddleware, messages, runtime, *, handler=None):
         captured["messages"] = list(request.messages)
         return "response"
 
-    result = mw.wrap_model_call(_FakeRequest(messages, runtime), handler or _capture)
+    result = mw.wrap_model_call(_FakeRequest(messages, runtime, state=state), handler or _capture)
     return result, captured.get("messages", [])
 
 
@@ -411,12 +412,152 @@ def test_current_turn_project_block_after_the_response_chain_keeps_continuation(
     ]
     runtime = _runtime(pre_existing_message_ids={"sys", "u-1", "a-1"})
 
-    _, assembled = _wrap(mw, messages, runtime)
+    from deerflow.agents.middlewares.dynamic_context_middleware import (
+        DYNAMIC_CONTEXT_RESPONSE_FINGERPRINTS_KEY,
+        _request_only_context_fingerprint,
+    )
+
+    _, probe = _wrap(mw, messages, runtime)
+    state = {DYNAMIC_CONTEXT_RESPONSE_FINGERPRINTS_KEY: {"resp_1": _request_only_context_fingerprint(probe)}}
+    _, assembled = _wrap(mw, messages, runtime, state=state)
 
     project = _project_messages(assembled)[0]
     assert assembled.index(project) == 3
     assert next(message for message in assembled if isinstance(message, AIMessage)) is ai
     assert ai.response_metadata == {"id": "resp_1"}
+
+
+@pytest.mark.parametrize("state_mode", ["full", "delta"])
+def test_responses_continuation_replays_request_when_project_context_changes_or_clears(state_mode):
+    import json
+
+    import httpx
+    from langchain.agents import create_agent
+    from langchain_openai import ChatOpenAI
+    from langgraph.checkpoint.memory import InMemorySaver
+
+    from deerflow.agents.middlewares.input_sanitization_middleware import InputSanitizationMiddleware
+    from deerflow.agents.middlewares.system_message_coalescing_middleware import SystemMessageCoalescingMiddleware
+    from deerflow.agents.thread_state import get_thread_state_schema
+
+    payloads = []
+
+    def respond(request):
+        assert request.url.path == "/v1/responses"
+        payloads.append(json.loads(request.content))
+        turn = len(payloads)
+        return httpx.Response(
+            200,
+            json={
+                "id": f"resp_{turn}",
+                "object": "response",
+                "model": "gpt-4.1",
+                "created_at": 0,
+                "status": "completed",
+                "output": [{"type": "message", "id": f"msg_{turn}", "role": "assistant", "status": "completed", "content": [{"type": "output_text", "text": "Done", "annotations": []}]}],
+            },
+        )
+
+    config = {"configurable": {"thread_id": f"project-responses-change-{state_mode}"}}
+    snapshots = [
+        {**_SNAPSHOT, "instructions": "Old instructions."},
+        {**_SNAPSHOT, "instructions": "New instructions."},
+        None,
+    ]
+    with httpx.Client(transport=httpx.MockTransport(respond)) as client:
+        model = ChatOpenAI(model="gpt-4.1", api_key="test-key", http_client=client, use_responses_api=True, use_previous_response_id=True)
+        graph = create_agent(
+            model,
+            system_prompt="Server-owned instructions",
+            middleware=[InputSanitizationMiddleware(), DynamicContextMiddleware(memory_enabled=False), SystemMessageCoalescingMiddleware()],
+            state_schema=get_thread_state_schema(state_mode),
+            checkpointer=InMemorySaver(),
+        )
+        for turn, snapshot in enumerate(snapshots):
+            context = {"run_id": f"run-{turn}"}
+            if snapshot is not None:
+                context[PROJECT_CONTEXT_KEY] = snapshot
+            graph.invoke({"messages": [{"role": "user", "content": f"project turn {turn}"}]}, config, context=context)
+        stored = graph.get_state(config).values["messages"]
+
+    first, second, third = payloads
+    assert "previous_response_id" not in first
+    assert "Old instructions." in json.dumps(first["input"])
+    assert "previous_response_id" not in second
+    second_input = json.dumps(second["input"])
+    assert "New instructions." in second_input
+    assert "Old instructions." not in second_input
+    assert "previous_response_id" not in third
+    third_input = json.dumps(third["input"])
+    assert "Old instructions." not in third_input
+    assert "New instructions." not in third_input
+    assert all(f"project turn {turn}" in third_input for turn in range(3))
+    assert all("instructions." not in str(message.content) for message in stored)
+
+
+@pytest.mark.parametrize("state_mode", ["full", "delta"])
+def test_responses_continuation_keeps_project_context_when_unchanged(state_mode):
+    import json
+
+    import httpx
+    from langchain.agents import create_agent
+    from langchain_openai import ChatOpenAI
+    from langgraph.checkpoint.memory import InMemorySaver
+
+    from deerflow.agents.middlewares.input_sanitization_middleware import InputSanitizationMiddleware
+    from deerflow.agents.middlewares.system_message_coalescing_middleware import SystemMessageCoalescingMiddleware
+    from deerflow.agents.thread_state import get_thread_state_schema
+
+    payloads = []
+
+    def respond(request):
+        assert request.url.path == "/v1/responses"
+        payloads.append(json.loads(request.content))
+        turn = len(payloads)
+        return httpx.Response(
+            200,
+            json={
+                "id": f"resp_{turn}",
+                "object": "response",
+                "model": "gpt-4.1",
+                "created_at": 0,
+                "status": "completed",
+                "output": [{"type": "message", "id": f"msg_{turn}", "role": "assistant", "status": "completed", "content": [{"type": "output_text", "text": "Done", "annotations": []}]}],
+            },
+        )
+
+    config = {"configurable": {"thread_id": f"project-responses-unchanged-{state_mode}"}}
+    with httpx.Client(transport=httpx.MockTransport(respond)) as client:
+        model = ChatOpenAI(model="gpt-4.1", api_key="test-key", http_client=client, use_responses_api=True, use_previous_response_id=True)
+        graph = create_agent(
+            model,
+            system_prompt="Server-owned instructions",
+            middleware=[InputSanitizationMiddleware(), DynamicContextMiddleware(memory_enabled=False), SystemMessageCoalescingMiddleware()],
+            state_schema=get_thread_state_schema(state_mode),
+            checkpointer=InMemorySaver(),
+        )
+        for turn in range(3):
+            graph.invoke(
+                {"messages": [{"role": "user", "content": f"project turn {turn}"}]},
+                config,
+                context={"run_id": f"run-{turn}", PROJECT_CONTEXT_KEY: dict(_SNAPSHOT)},
+            )
+        values = graph.get_state(config).values
+        stored = values["messages"]
+        fingerprints = values["dynamic_context_response_fingerprints"]
+
+    first, second, third = payloads
+    assert "previous_response_id" not in first
+    assert "Prefer boring solutions." in json.dumps(first["input"])
+    assert second["previous_response_id"] == "resp_1"
+    assert "Prefer boring solutions." in json.dumps(second["input"])
+    assert json.dumps(second["input"]).count("Prefer boring solutions.") == 1
+    assert third["previous_response_id"] == "resp_2"
+    assert "Prefer boring solutions." in json.dumps(third["input"])
+    assert json.dumps(third["input"]).count("Prefer boring solutions.") == 1
+    assert set(fingerprints) == {"resp_1", "resp_2", "resp_3"}
+    assert len(set(fingerprints.values())) == 1
+    assert all("instructions." not in str(message.content) for message in stored)
 
 
 # ---------------------------------------------------------------------------
