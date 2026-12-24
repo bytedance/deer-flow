@@ -12,10 +12,13 @@ import { I18nContext } from "@/core/i18n/context";
 import { enUS } from "@/core/i18n/locales/en-US";
 import { selectHeaderTokenUsage } from "@/core/messages/usage";
 import { DEFAULT_LOCAL_SETTINGS } from "@/core/settings/local";
+import { useSubagentBatches } from "@/core/subagent-batches/hooks";
 import {
   useActiveThreadTokenUsage,
   useThreadStream,
+  useThreadTokenUsage,
 } from "@/core/threads/hooks";
+import { threadTokenUsageToTokenUsage } from "@/core/threads/token-usage";
 import type { AgentThreadState, GoalState } from "@/core/threads/types";
 
 type StreamOptions = {
@@ -51,6 +54,153 @@ const streamMockState = rs.hoisted(() => {
 });
 
 const existingMessage = streamMockState.existingMessage;
+
+test("slow header and settled reads advance while batch counts keep changing", async () => {
+  const client = new QueryClient();
+  let batchReads = 0;
+  let activeReads = 0;
+  const aborted: string[] = [];
+  rs.useFakeTimers({
+    toFake: ["setTimeout", "clearTimeout", "setInterval", "clearInterval"],
+  });
+  rs.stubGlobal("fetch", async (url: string, { signal }: RequestInit) => {
+    if (url.includes("/subagent-batches")) {
+      const succeeded = batchReads++;
+      return Response.json([
+        {
+          id: "batch",
+          status: succeeded < 10 ? "running" : "completed",
+          counts: { succeeded, running: 10 - succeeded },
+        },
+      ]);
+    }
+    const active = url.endsWith("?include_active=true");
+    const completed = Math.max(0, batchReads - 1);
+    if (active) activeReads++;
+    const total = active ? (activeReads === 1 ? 137 : 160) : 100 + completed;
+    if (completed > 0) {
+      signal?.addEventListener("abort", () => aborted.push(url));
+      await new Promise((resolve) => setTimeout(resolve, 2600));
+    }
+    return Response.json({
+      thread_id: "A",
+      total_tokens: total,
+      total_input_tokens: total - 7,
+      total_output_tokens: 7,
+    });
+  });
+  const { result, unmount } = renderHook(
+    () => {
+      const settled = useThreadTokenUsage("A");
+      const batches = useSubagentBatches("A");
+      const activeUsage = useActiveThreadTokenUsage("A", true);
+      return {
+        count: batches.data?.[0]?.counts.succeeded,
+        settled: settled.data?.total_tokens,
+        header: selectHeaderTokenUsage({
+          activeUsage,
+          backendUsage: threadTokenUsageToTokenUsage(settled.data),
+          messages: [],
+        })?.totalTokens,
+      };
+    },
+    {
+      wrapper: ({ children }) =>
+        createElement(QueryClientProvider, { client }, children),
+    },
+  );
+  const tick = async (ms: number) => {
+    await act(async () => {
+      await rs.advanceTimersByTimeAsync(ms);
+    });
+  };
+  try {
+    await tick(10);
+    expect(result.current).toEqual({ count: 0, settled: 100, header: 137 });
+    // Flush each batch effect before the next poll. A single clock jump
+    // would collapse the invalidations into one React commit.
+    for (let i = 0; i < 8; i++) await tick(2000);
+    expect(result.current.count).toBe(8);
+    expect(result.current.header).toBe(160);
+    expect(activeReads).toBe(3);
+    expect(result.current.settled).toBeGreaterThan(100);
+    expect(aborted).toEqual([]);
+    await tick(2000);
+    await tick(2000);
+    expect(result.current.count).toBe(10);
+    // The final item finished during a read. No further counts will change.
+    await tick(3000);
+    await tick(3000);
+    expect(result.current.settled).toBe(110);
+    expect(aborted).toEqual([]);
+  } finally {
+    unmount();
+    client.clear();
+    rs.unstubAllGlobals();
+    rs.useRealTimers();
+  }
+});
+
+test("disabled run tracking preserves visible usage while a tracked zero replaces it", async () => {
+  const client = new QueryClient();
+  const messages = [
+    {
+      type: "ai",
+      content: "Previous reply",
+      usage_metadata: { input_tokens: 57, output_tokens: 11, total_tokens: 68 },
+    },
+  ] as Message[];
+  let tracked = true;
+  let total = 0;
+  rs.useFakeTimers({
+    toFake: ["setTimeout", "clearTimeout", "setInterval", "clearInterval"],
+  });
+  rs.stubGlobal("fetch", async () =>
+    Response.json({
+      thread_id: "A",
+      active_usage_tracked: tracked,
+      total_tokens: total,
+      total_input_tokens: total,
+      total_output_tokens: 0,
+    }),
+  );
+  const { result, unmount } = renderHook(
+    () =>
+      selectHeaderTokenUsage({
+        activeUsage: useActiveThreadTokenUsage("A", true),
+        backendUsage: { inputTokens: 0, outputTokens: 0, totalTokens: 0 },
+        messages,
+      })?.totalTokens,
+    {
+      wrapper: ({ children }) =>
+        createElement(QueryClientProvider, { client }, children),
+    },
+  );
+  try {
+    const tick = async (ms: number) => {
+      await act(async () => {
+        await rs.advanceTimersByTimeAsync(ms);
+      });
+    };
+    await tick(10);
+    expect(result.current).toBe(0);
+    tracked = false;
+    await tick(5000);
+    expect(result.current).toBe(68);
+    // A thread can still have usage recorded before tracking was disabled.
+    total = 42;
+    await tick(5000);
+    expect(result.current).toBe(68);
+    tracked = true;
+    await tick(5000);
+    expect(result.current).toBe(42);
+  } finally {
+    unmount();
+    client.clear();
+    rs.unstubAllGlobals();
+    rs.useRealTimers();
+  }
+});
 
 test("active usage follows visibility and ignores late responses after switching or restarting", async () => {
   const client = new QueryClient();

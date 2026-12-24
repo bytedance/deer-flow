@@ -448,6 +448,11 @@ class ThreadContextUsage(BaseModel):
 
 class ThreadTokenUsageResponse(BaseModel):
     thread_id: str
+    active_usage_tracked: bool | None = Field(
+        default=None,
+        exclude_if=lambda value: value is None,
+        description="For include_active requests, whether the run journal records token usage.",
+    )
     total_tokens: int = 0
     total_input_tokens: int = 0
     total_output_tokens: int = 0
@@ -2358,10 +2363,13 @@ async def thread_token_usage(
     """Thread-level token usage aggregation."""
     run_store = get_run_store(request)
     scope_user_id = await _run_scope_user_id(request, thread_id)
+    active_usage_tracked = None
     if include_active:
+        run_events = getattr(request.app.state, "run_events_config", None)
+        active_usage_tracked = getattr(run_events, "track_token_usage", True)
         agg = await run_store.aggregate_tokens_by_thread(thread_id, include_active=True, user_id=scope_user_id)
     else:
         agg = await run_store.aggregate_tokens_by_thread(thread_id, user_id=scope_user_id)
     agg = await _add_batch_item_usage(request, agg, thread_id, scope_user_id)
     context_usage = await build_context_usage(request, thread_id, run_store, user_id=scope_user_id)
-    return ThreadTokenUsageResponse(thread_id=thread_id, context_usage=context_usage, **agg)
+    return ThreadTokenUsageResponse(thread_id=thread_id, context_usage=context_usage, active_usage_tracked=active_usage_tracked, **agg)

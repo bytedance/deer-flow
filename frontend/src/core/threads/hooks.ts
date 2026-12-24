@@ -4881,7 +4881,8 @@ export function useActiveThreadTokenUsage(
   const queryClient = useQueryClient();
   const activeId = streaming ? threadId : undefined;
   const active = useQuery({
-    queryKey: [...threadTokenUsageQueryKey(activeId), "active"],
+    // Settled invalidations (including batch progress) must not restart a slow poll.
+    queryKey: ["active-thread-token-usage", activeId],
     enabled: Boolean(activeId),
     queryFn: async ({ signal }) => {
       if (!activeId) return null;
@@ -4889,7 +4890,9 @@ export function useActiveThreadTokenUsage(
         includeActive: true,
         signal,
       });
-      if (usage?.thread_id !== activeId) return null;
+      // With run tracking off, even a nonzero total can be entirely historical.
+      if (usage?.thread_id !== activeId || usage.active_usage_tracked === false)
+        return null;
       return (
         normalizeTokenUsage({
           input_tokens: usage.total_input_tokens,
