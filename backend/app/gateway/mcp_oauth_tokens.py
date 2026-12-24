@@ -26,7 +26,7 @@ def build_mcp_oauth_token_store(app_config: AppConfig) -> McpOAuthTokenStore | N
     from deerflow.persistence.agents.sql import get_sync_sessionmaker
     from deerflow.persistence.mcp_oauth_tokens import SqlMcpOAuthTokenRepository
 
-    return McpOAuthTokenStore(SqlMcpOAuthTokenRepository(get_sync_sessionmaker(database.app_sync_sqlalchemy_url)))
+    return McpOAuthTokenStore(SqlMcpOAuthTokenRepository(get_sync_sessionmaker(database.app_sync_sqlalchemy_url, sqlite_synchronous=database.sqlite_synchronous)))
 
 
 @asynccontextmanager

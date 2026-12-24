@@ -26,6 +26,7 @@ from langgraph.store.base import BaseStore
 
 from deerflow.config.app_config import AppConfig, get_app_config
 from deerflow.persistence.postgres_schema import dsn_with_search_path, ensure_postgres_schema_async
+from deerflow.persistence.sqlite_durability import apply_sqlite_synchronous_async
 from deerflow.runtime.cancellation import drained_async_context
 from deerflow.runtime.store.provider import (
     POSTGRES_CONN_REQUIRED,
@@ -73,6 +74,7 @@ async def _async_store(config) -> AsyncIterator[BaseStore]:
         await asyncio.to_thread(ensure_sqlite_parent_dir, conn_str)
 
         async with drained_async_context(AsyncSqliteStore.from_conn_string(conn_str)) as store:
+            await apply_sqlite_synchronous_async(store.conn, config.sqlite_synchronous)
             await store.setup()
             logger.info("Store: using AsyncSqliteStore (%s)", conn_str)
             yield store

@@ -1,9 +1,10 @@
 # MCP (`deerflow/mcp/`)
 
-This package exposes MCP tools to agents through `langchain-mcp-adapters`. It
-manages OAuth, per-user credentials and server configs, pooled stdio sessions
-and durable tasks in `mcp/tasks/`. See the [operator guide](../../../../docs/MCP_SERVER.md)
-and [task control leases](../../../../docs/mcp-control-leases.md).
+DeerFlow exposes MCP tools through `langchain-mcp-adapters`. This package owns
+stdio sessions, personal server configs, OAuth, per-user credentials and durable
+tasks in `mcp/tasks/`.
+See the [MCP guide](../../../../docs/MCP_SERVER.md) and
+[task control leases](../../../../docs/mcp-control-leases.md).
 
 ## Verify
 
@@ -15,22 +16,23 @@ make test-blocking-io
 
 ## Sessions and cache
 
-- Key stdio sessions by server, scope, event loop and domain (`deployment` or
-  `personal`) to isolate same-named servers. Each sync call creates a loop,
-  so parallel calls use separate subprocesses.
-- Drain session owners before `loop.close()` so teardown runs. `asyncio.run()`
-  drains them automatically.
-- On thread deletion, use `close_thread_scope` to close every incarnation of the
+- **Pool stdio sessions by server, scope, event loop and domain** (`deployment`
+  or `personal`). Sync wrappers use a fresh loop per call, so parallel calls
+  have separate subprocesses.
+- **Drain session owners before `loop.close()`** so teardown runs.
+  `asyncio.run()` handles this for you.
+- **On thread deletion, call `close_thread_scope`** for all incarnations of the
   user/thread pair. Reserve `close_scope` for one exact scope key.
-- Compare the resolved config path and content signature. Coarse timestamps
-  can hide changes across workers.
-- In `get_cached_mcp_tools()`, fall back to `asyncio.run()` only for a missing
-  or closed loop. Retrying discovery on error can respawn every stdio server.
-- The submitter installed at startup controls task tool availability. Restart
-  after changing `mcp_tasks`.
-- On disconnect, wait at most `SESSION_CLOSE_TIMEOUT` for cleanup and return
-  the original transport error. Keep strong references to unfinished teardown
-  tasks in `_teardown_tasks`.
+- **Check the content signature of the resolved config path.** Coarse clocks
+  can hide changes from workers that rely on mtime alone.
+- **Use the `asyncio.run()` fallback in `get_cached_mcp_tools()` only for a
+  missing or closed loop.** Retrying discovery would respawn stdio servers
+  and fetch OAuth tokens again.
+- **Read `mcp_tasks` at startup.** The installed submitter controls which
+  task tools are exposed until restart.
+- **Bound disconnect cleanup by `SESSION_CLOSE_TIMEOUT`.** Return the
+  original transport error and keep a strong reference to unfinished cleanup
+  in `_teardown_tasks` until it completes.
 
 ## Credentials
 
@@ -46,6 +48,12 @@ make test-blocking-io
   deployment credential.
 - **The OAuth store keeps refresh tokens only**, encrypted and keyed by scope,
   owner and server. Personal managers pass `owner_user_id`.
+- **OAuth refresh coordination** keeps the cached token and a loop-independent
+  completion signal in shared `_OAuthState`. The thread lock protects short state
+  transitions. Waiters suspend on their own event loops, keeping executor threads
+  available for the refresh owner's DNS and token-store work. Cancelling a waiter
+  leaves the shared signal intact. Owner failure or cancellation wakes waiters to
+  retry.
 - **Background task calls have no request.** `McpTaskToolCaller` binds the task
   owner's identity for the call and restores the previous value afterwards.
 - **Agent grants are live policy, not run snapshots.** Every protected call

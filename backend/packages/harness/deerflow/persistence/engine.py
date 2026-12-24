@@ -12,11 +12,17 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from typing import TYPE_CHECKING
 
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker, create_async_engine
 
 from deerflow.persistence.json_compat import dumps_json_safe
+from deerflow.persistence.sqlite_durability import configure_app_connection
 from deerflow.utils.file_io import await_drained
+
+if TYPE_CHECKING:
+    # ``deerflow.config`` imports the extension loader, which imports this package.
+    from deerflow.config.database_config import SqliteSynchronous
 
 # Recycle pooled Postgres connections before stale idle sockets can hang
 # pool_pre_ping. The command timeout bounds stalled ORM queries independently.
@@ -158,6 +164,7 @@ async def init_engine(
     pool_recycle: int = POSTGRES_POOL_RECYCLE_SECONDS,
     command_timeout: float | None = POSTGRES_COMMAND_TIMEOUT_SECONDS,
     sqlite_dir: str = "",
+    sqlite_synchronous: SqliteSynchronous | None = None,
     postgres_schema: str = "",
 ) -> None:
     """Create the async engine and session factory, then auto-create tables.
@@ -170,6 +177,8 @@ async def init_engine(
         pool_recycle: Seconds before Postgres connections are recycled.
         command_timeout: Timeout in seconds for app ORM Postgres commands, or None to disable.
         sqlite_dir: Directory to create for SQLite (ensured to exist).
+        sqlite_synchronous: Commit durability for the ORM and migration connections.
+            None keeps the defaults. Ignored for non-sqlite.
         postgres_schema: Target PostgreSQL schema. When set, the engine
             pins the connection ``search_path`` to it via asyncpg
             ``server_settings`` and the schema is created (if missing)
@@ -208,31 +217,12 @@ async def init_engine(
         await asyncio.to_thread(os.makedirs, sqlite_dir or ".", exist_ok=True)
         _engine = create_async_engine(url, echo=echo, json_serializer=_json_serializer)
 
-        # Enable WAL on every new connection. SQLite PRAGMA settings are
-        # per-connection, so we wire the listener instead of running PRAGMA
-        # once at startup. WAL gives concurrent reads + writers without
-        # blocking and is the standard recommendation for any production
-        # SQLite deployment (TC-UPG-06 in AUTH_TEST_PLAN.md). The companion
-        # ``synchronous=NORMAL`` is the safe-and-fast pairing — fsync only
-        # at WAL checkpoint boundaries instead of every commit.
-        # We also widen ``busy_timeout`` to 30s here. Python's sqlite3 driver
-        # defaults to 5s, which is fine for transient row contention but too
-        # tight for cross-process bootstrap: the second-N-th Gateway process
-        # may need to wait while the first runs ``ALTER TABLE`` /
-        # ``CREATE TABLE`` for a fresh schema. The same widened timeout is
-        # mirrored on the alembic-spawned engine in
-        # ``migrations/env.py::run_migrations_online`` so its connections
-        # behave identically.
+        # PRAGMA settings are per connection, so a listener applies them to every
+        # new one. ``migrations/env.py::run_migrations_online`` sets the same
+        # ``busy_timeout`` and durability on the engine that alembic creates.
         @event.listens_for(_engine.sync_engine, "connect")
-        def _enable_sqlite_wal(dbapi_conn, _record):  # noqa: ARG001 — SQLAlchemy contract
-            cursor = dbapi_conn.cursor()
-            try:
-                cursor.execute("PRAGMA journal_mode=WAL;")
-                cursor.execute("PRAGMA synchronous=NORMAL;")
-                cursor.execute("PRAGMA foreign_keys=ON;")
-                cursor.execute("PRAGMA busy_timeout=30000;")
-            finally:
-                cursor.close()
+        def _configure_sqlite(dbapi_conn, _record):  # noqa: ARG001 — SQLAlchemy contract
+            configure_app_connection(dbapi_conn, sqlite_synchronous)
     elif backend == "postgres":
         from deerflow.persistence.postgres_schema import build_asyncpg_connect_args
 
@@ -277,7 +267,7 @@ async def init_engine(
 
     try:
         await _ensure_postgres_schema()
-        await bootstrap_schema(_engine, backend=backend, postgres_schema=postgres_schema)
+        await bootstrap_schema(_engine, backend=backend, postgres_schema=postgres_schema, sqlite_synchronous=sqlite_synchronous)
     except Exception as exc:
         if backend == "postgres" and _is_missing_database_error(exc):
             # Database not yet created -- attempt to auto-create it, then retry.
@@ -321,6 +311,7 @@ async def init_engine_from_config(config) -> None:
         pool_recycle=config.pool_recycle,
         command_timeout=config.command_timeout,
         sqlite_dir=config.sqlite_dir if config.backend == "sqlite" else "",
+        sqlite_synchronous=config.sqlite_synchronous if config.backend == "sqlite" else None,
         postgres_schema=config.postgres_schema if config.backend == "postgres" else "",
     )
 
