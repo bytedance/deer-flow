@@ -1019,7 +1019,6 @@ class SubagentExecutor:
         loop_detection_recorder: Any | None = None,
         tool_promotion_recorder: Any | None = None,
         tool_progress_recorder: Any | None = None,
-        guardrail_recorder: Any | None = None,
         approval_runtime: Any | None = None,
         context_snapshot: ParentContextSnapshot | None = None,
         thread_incarnation: str | None | object = _THREAD_INCARNATION_UNSET,
@@ -1027,6 +1026,8 @@ class SubagentExecutor:
         agent_mcp_authority: Any | None = None,
         principal_resolver: Callable[[], Awaitable[Principal]] | None = None,
         parent_sandbox_skills: tuple[str, ...] | None = None,
+        *,
+        guardrail_recorder: Any | None = None,
     ):
         """Initialize the executor.
 
