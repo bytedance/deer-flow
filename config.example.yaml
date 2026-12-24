@@ -32,11 +32,13 @@ config_version: 70
 # Optional per-model request pacing (inside a models[] entry):
 # request_admission:
 #   requests_per_minute: 60
+#   tokens_per_minute: 100000       # optional, estimated tokens in a rolling 60s window
+#   output_reserve_tokens: 0        # extra tokens per attempt when TPM is enabled
 #   group: shared-provider-account  # optional; defaults to the model config name
 #   max_wait_seconds: 300
 #   max_queue_size: 256
-# Off unless configured. Shared groups require identical settings; restart after
-# changes. Process-local RPM only, not TPM or a cluster-wide quota. See the
+# Off unless configured. Budgets apply per process. Shared groups require
+# identical settings. Restart after changes. See the
 # "Model request admission" section in backend/docs/CONFIGURATION.md.
 
 # ============================================================================
