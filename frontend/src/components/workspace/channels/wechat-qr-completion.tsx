@@ -23,20 +23,33 @@ export function WechatQRCompletion({
   onDone,
   onRestart,
   bindingToResume,
+  fromRuntimeSetup = false,
 }: {
   provider: ChannelProvider;
   onDone: () => void;
   onRestart: (binding: PendingWechatBinding | null) => void;
   bindingToResume?: PendingWechatBinding | null;
+  fromRuntimeSetup?: boolean;
 }) {
   const { t } = useI18n();
   const text = t.channels.wechatQr;
+  // Older setup responses know when the runtime needs no user binding.
+  // A provider-list response may instead describe an existing personal account.
+  const personalBindingEnabled =
+    provider.personal_binding_enabled ??
+    !(fromRuntimeSetup && provider.connection_status === "connected");
+  const localRuntimeReady =
+    !personalBindingEnabled &&
+    provider.enabled &&
+    provider.configured &&
+    provider.connectable !== false &&
+    !provider.unavailable_reason;
   // Rescanning hands back the command already copied to the phone, so the
   // user is not sent through another copy/switch-app loop.
   const { stage, binding, command, copied, copyFailed, reportCopy, retry } =
     useBindingCode({
       provider: "wechat",
-      alreadyConnected: provider.connection_status === "connected",
+      bindingRequired: !localRuntimeReady,
       bindingToResume,
     });
 
@@ -94,8 +107,14 @@ export function WechatQRCompletion({
               <p className="text-destructive text-xs">{text.copyFailed}</p>
             )}
             <p className="text-muted-foreground flex items-center justify-center gap-2 text-xs">
-              <LoaderCircleIcon className="size-3 animate-spin" />
-              {text.bindWaiting}
+              {binding?.attemptId ? (
+                <>
+                  <LoaderCircleIcon className="size-3 animate-spin" />
+                  {text.bindWaiting}
+                </>
+              ) : (
+                t.channels.bindingCode.checkConnections
+              )}
             </p>
           </>
         ) : stage === "loading" ? (

@@ -13,11 +13,14 @@ with the original link preserved in the artifact under ``resource_links``.
 """
 
 import os
+import stat
+import subprocess
 from pathlib import Path
 from unittest.mock import patch
 
 import pytest
 from mcp.types import CallToolResult, ResourceLink, TextContent
+from support.symlinks import symlink_or_skip
 
 from deerflow.config.paths import VIRTUAL_PATH_PREFIX, Paths
 from deerflow.constants import MCP_TMP_SUBDIR
@@ -981,6 +984,98 @@ class TestPrepareStdioWorkspace:
         assert tmp_dir == source_base_dir / MCP_TMP_SUBDIR
         assert tmp_dir.is_dir()
         assert before == {existing: (existing.stat().st_mtime_ns, existing.stat().st_size)}
+        if os.name == "posix":
+            assert stat.S_IMODE(tmp_dir.stat().st_mode) == 0o700
+
+    def test_refuses_symlinked_mcp_dir(self, paths: Paths, tmp_path: Path):
+        workspace = paths.sandbox_work_dir("t1", user_id="u1")
+        paths.ensure_thread_dirs("t1", user_id="u1")
+        host_dir = tmp_path / "host-dir"
+        host_dir.mkdir()
+        host_dir.chmod(0o755)
+        symlink_or_skip(workspace / ".mcp", host_dir, target_is_directory=True)
+
+        with pytest.raises(OSError):
+            mcp_tools._prepare_stdio_workspace(paths, thread_id="t1", user_id="u1")
+
+        assert list(host_dir.iterdir()) == []
+        if os.name == "posix":
+            assert stat.S_IMODE(host_dir.stat().st_mode) == 0o755
+
+    def test_refuses_symlinked_tmp_dir(self, paths: Paths, tmp_path: Path):
+        workspace = paths.sandbox_work_dir("t1", user_id="u1")
+        paths.ensure_thread_dirs("t1", user_id="u1")
+        host_dir = tmp_path / "host-dir"
+        host_dir.mkdir()
+        host_dir.chmod(0o755)
+        (workspace / ".mcp").mkdir()
+        symlink_or_skip(workspace / ".mcp" / "tmp", host_dir, target_is_directory=True)
+
+        with pytest.raises(OSError):
+            mcp_tools._prepare_stdio_workspace(paths, thread_id="t1", user_id="u1")
+
+        assert list(host_dir.iterdir()) == []
+        if os.name == "posix":
+            assert stat.S_IMODE(host_dir.stat().st_mode) == 0o755
+
+    def test_refuses_symlinked_tmp_dir_pointing_inside_workspace(self, paths: Paths):
+        workspace = paths.sandbox_work_dir("t1", user_id="u1")
+        paths.ensure_thread_dirs("t1", user_id="u1")
+        inside = workspace / "other-dir"
+        inside.mkdir()
+        (workspace / ".mcp").mkdir()
+        symlink_or_skip(workspace / ".mcp" / "tmp", inside, target_is_directory=True)
+
+        with pytest.raises(OSError):
+            mcp_tools._prepare_stdio_workspace(paths, thread_id="t1", user_id="u1")
+
+    def test_refuses_file_at_mcp_dir(self, paths: Paths):
+        workspace = paths.sandbox_work_dir("t1", user_id="u1")
+        paths.ensure_thread_dirs("t1", user_id="u1")
+        (workspace / ".mcp").write_text("not a directory", encoding="utf-8")
+
+        with pytest.raises(OSError):
+            mcp_tools._prepare_stdio_workspace(paths, thread_id="t1", user_id="u1")
+
+    @pytest.mark.parametrize("tmp_exists", [False, True], ids=["creates-tmp", "existing-tmp"])
+    @pytest.mark.skipif(
+        os.name != "posix" or os.geteuid() == 0,
+        reason="search-without-read permissions need POSIX and a non-root euid",
+    )
+    def test_accepts_unreadable_mcp_dir_with_search_permission(self, paths: Paths, tmp_exists: bool):
+        workspace = paths.sandbox_work_dir("t1", user_id="u1")
+        paths.ensure_thread_dirs("t1", user_id="u1")
+        mcp_dir = workspace / ".mcp"
+        mcp_dir.mkdir(mode=0o700)
+        if tmp_exists:
+            (mcp_dir / "tmp").mkdir(mode=0o700)
+        mcp_dir.chmod(0o300)
+        try:
+            _, tmp_dir, _ = mcp_tools._prepare_stdio_workspace(paths, thread_id="t1", user_id="u1")
+
+            assert tmp_dir == workspace / MCP_TMP_SUBDIR
+            assert tmp_dir.is_dir()
+            assert stat.S_IMODE(tmp_dir.stat().st_mode) == 0o700
+        finally:
+            mcp_dir.chmod(0o700)
+
+    @pytest.mark.skipif(os.name != "nt", reason="requires a real NTFS junction")
+    def test_refuses_junction_at_tmp_dir(self, paths: Paths, tmp_path: Path):
+        workspace = paths.sandbox_work_dir("t1", user_id="u1")
+        paths.ensure_thread_dirs("t1", user_id="u1")
+        host_dir = tmp_path / "host-dir"
+        host_dir.mkdir()
+        (workspace / ".mcp").mkdir()
+        junction = workspace / ".mcp" / "tmp"
+        subprocess.run(["cmd", "/c", "mklink", "/J", str(junction), str(host_dir)], check=True, capture_output=True)
+        try:
+            with pytest.raises(OSError):
+                mcp_tools._prepare_stdio_workspace(paths, thread_id="t1", user_id="u1")
+
+            assert list(host_dir.iterdir()) == []
+        finally:
+            if junction.exists():
+                os.rmdir(junction)
 
 
 class TestResultHasTextContent:

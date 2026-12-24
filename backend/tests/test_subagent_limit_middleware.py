@@ -3,6 +3,7 @@
 import logging
 from unittest.mock import MagicMock
 
+import pytest
 from langchain_core.messages import AIMessage, HumanMessage
 
 from deerflow.agents.middlewares.subagent_limit_middleware import (
@@ -338,3 +339,148 @@ class TestAfterModel:
         assert result is not None
         task_calls = [tc for tc in result["messages"][0].tool_calls if tc["name"] == "task"]
         assert len(task_calls) == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("placement", ["standard", "tool_visible"])
+async def test_late_steer_releases_delegation_quota_after_extension_before_dispatch(tmp_path, monkeypatch, placement):
+    import asyncio
+    from typing import Annotated
+
+    from deerflow_extension_api import MiddlewarePlacement, Placement
+    from langchain.agents import create_agent
+    from langchain.agents.middleware import AgentMiddleware
+    from langchain_core.language_models.chat_models import BaseChatModel
+    from langchain_core.messages import ToolMessage
+    from langchain_core.outputs import ChatGeneration, ChatResult
+    from langchain_core.tools import InjectedToolCallId, tool
+    from langgraph.checkpoint.memory import InMemorySaver
+    from langgraph.types import Command
+    from pydantic import ConfigDict
+
+    from deerflow.agents.lead_agent.agent import build_middlewares
+    from deerflow.agents.thread_state import ThreadState
+    from deerflow.config.app_config import AppConfig
+    from deerflow.config.paths import Paths
+    from deerflow.config.sandbox_config import SandboxConfig
+    from deerflow.extensions.registry import ExtensionRegistry
+    from deerflow.runtime.runs.input_control import RunInputControl
+    from deerflow.runtime.runs.inputs import INPUT_CONTEXT_KEY, RunInputs
+    from deerflow.runtime.runs.store import MemoryRunStore
+    from deerflow.subagents.status_contract import make_subagent_additional_kwargs
+    from deerflow.utils.messages import message_content_to_text
+
+    monkeypatch.setenv("DEER_FLOW_HOME", str(tmp_path))
+    monkeypatch.setattr("deerflow.config.paths._paths", Paths(str(tmp_path)))
+
+    store = MemoryRunStore()
+    await store.put("run", thread_id="thread", user_id="owner", status="running", owner_worker_id="worker")
+    inputs = RunInputs(store, "run", "owner", "worker")
+    saver = InMemorySaver()
+    control = RunInputControl(inputs, agent_runs=None, thread_id="thread", checkpointer=saver)
+    entered, release = asyncio.Event(), asyncio.Event()
+    executed: list[str] = []
+
+    class PauseBeforeDispatch(AgentMiddleware):
+        async def aafter_model(self, state, runtime):
+            last = state["messages"][-1]
+            if isinstance(last, AIMessage) and any(tc.get("id") == "old-task" for tc in (last.tool_calls or ())):
+                entered.set()
+                await release.wait()
+
+    class Contributor:
+        def contribute_middlewares(self, app_store, ctx):
+            return [MiddlewarePlacement(PauseBeforeDispatch(), Placement(placement))]
+
+    @tool
+    async def task(tool_call_id: Annotated[str, InjectedToolCallId], description: str, prompt: str = "", subagent_type: str = "general-purpose"):
+        """Execute a delegated task."""
+        executed.append(description)
+        return Command(
+            update={
+                "messages": [
+                    ToolMessage(
+                        content=f"done:{description}",
+                        tool_call_id=tool_call_id,
+                        name="task",
+                        additional_kwargs=make_subagent_additional_kwargs("completed", result=f"done:{description}"),
+                    )
+                ]
+            }
+        )
+
+    class LateSteerTaskModel(BaseChatModel):
+        model_config = ConfigDict(arbitrary_types_allowed=True)
+        observed: list
+
+        @property
+        def _llm_type(self):
+            return "late-steer-task-model"
+
+        def bind_tools(self, tools, **kwargs):
+            return self
+
+        def _generate(self, messages, stop=None, run_manager=None, **kwargs):
+            self.observed.append(list(messages))
+            if any(isinstance(msg, ToolMessage) and msg.tool_call_id == "new-task" for msg in messages):
+                output = AIMessage(id="ai-final", content="Revised task done")
+            elif any(msg.additional_kwargs.get("run_input_id") == "update" for msg in messages):
+                output = AIMessage(
+                    id="ai-revised",
+                    content="",
+                    tool_calls=[{"name": "task", "args": {"description": "revised task", "prompt": "p2", "subagent_type": "general-purpose"}, "id": "new-task"}],
+                )
+            else:
+                output = AIMessage(
+                    id="ai-obsolete",
+                    content="",
+                    tool_calls=[{"name": "task", "args": {"description": "obsolete task", "prompt": "p1", "subagent_type": "general-purpose"}, "id": "old-task"}],
+                )
+            return ChatResult(generations=[ChatGeneration(message=output)])
+
+    registry = ExtensionRegistry()
+    with registry.attributed_to("test:steer-delegation"):
+        registry.middlewares(Contributor())
+    app_config = AppConfig(sandbox=SandboxConfig(use="deerflow.sandbox.local:LocalSandboxProvider"))
+    app_config.title.enabled = False
+    app_config.memory.enabled = False
+    app_config.summarization.enabled = False
+    context = {INPUT_CONTEXT_KEY: control, "thread_id": "thread", "run_id": "run"}
+    stack = build_middlewares(
+        config={"configurable": {"subagent_enabled": True, "max_total_subagents": 1}, "context": context},
+        model_name="offline",
+        app_config=app_config,
+        extensions=registry.build(),
+        memory_enabled=False,
+        owns_agent_skill_projection=False,
+    )
+    model = LateSteerTaskModel(observed=[])
+    graph = create_agent(model, tools=[task], middleware=stack, state_schema=ThreadState, context_schema=dict, checkpointer=saver)
+    run = asyncio.create_task(
+        graph.ainvoke(
+            {"messages": [HumanMessage(id="h1", content="Delegate original task", additional_kwargs={"run_id": "run"})]},
+            {"configurable": {"thread_id": "thread"}},
+            context=context,
+        )
+    )
+    try:
+        await asyncio.wait_for(entered.wait(), 5)
+        await inputs.submit("update", "Delegate revised task instead", "steer")
+        release.set()
+        result = await asyncio.wait_for(run, 10)
+        assert executed == ["revised task"]
+        assert context.get("stop_reason") is None
+        assert [(d.get("id"), d.get("description"), d.get("status")) for d in (result.get("delegations") or [])] == [
+            ("new-task", "revised task", "completed"),
+        ]
+        turn2_text = "\n".join(message_content_to_text(m.content) for m in model.observed[1])
+        assert "already delegated" not in turn2_text
+        assert "obsolete task" not in turn2_text
+        assert result["messages"][-1].content == "Revised task done"
+        assert (await inputs.read())["items"][0]["status"] == "applied"
+    finally:
+        release.set()
+        if not run.done():
+            run.cancel()
+        await asyncio.gather(run, return_exceptions=True)
+        await control.close()

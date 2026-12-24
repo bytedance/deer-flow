@@ -246,7 +246,11 @@ class DeerFlowTUI(App):
         )
 
     def on_mount(self) -> None:
-        self._load_session_info()
+        try:
+            self._load_session_info()
+        except ValueError as exc:
+            self.exit(return_code=1, message=Text(f"Error: {exc}"))
+            return
         self._refresh_all()
         self.set_interval(0.1, self._tick_spinner)
         self.set_interval(0.06, self._flush_transcript)  # coalesce streaming re-renders
@@ -657,9 +661,12 @@ class DeerFlowTUI(App):
         except Exception:  # noqa: BLE001
             self._dispatch(SystemMessage("Could not read memory.", tone="error"))
             return
-        facts = data.get("facts", []) if isinstance(data, dict) else []
-        top = (data.get("topOfMind") if isinstance(data, dict) else "") or "—"
-        self._dispatch(SystemMessage(f"Memory: {len(facts)} facts · top of mind: {top}"))
+        data = data if isinstance(data, dict) else {}
+        facts = data.get("facts", [])
+        user = data.get("user")
+        focus = user.get("topOfMind") if isinstance(user, dict) else None
+        summary = focus.get("summary") if isinstance(focus, dict) else None
+        self._dispatch(SystemMessage(f"Memory: {len(facts)} facts · top of mind: {summary or '—'}"))
 
     def _show_usage(self) -> None:
         usage = self.state.usage or {}
@@ -924,11 +931,11 @@ def run_tui(plan) -> int:
     from .session import open_session
 
     session = open_session()
-    app = DeerFlowTUI(session, plan)
     try:
+        app = DeerFlowTUI(session, plan)
         app.run()
+        return app.return_code or 0
     finally:
         # Stop the background DB loop + dispose the engine so repeated run_tui
         # calls in one process don't leak loops / connection pools.
         session.close()
-    return 0

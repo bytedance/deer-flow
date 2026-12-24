@@ -1,5 +1,7 @@
 import type { AIMessage, Message } from "@langchain/langgraph-sdk";
 
+import type { BackgroundTaskReceipt } from "@/core/coordination/types";
+import { getToolCalls, readToolCallList } from "@/core/messages/tool-calls";
 import {
   parseScheduleToolResult,
   SCHEDULE_TASK_TOOL_NAME,
@@ -49,6 +51,10 @@ interface AssistantScheduledTaskGroup extends GenericMessageGroup<"assistant:sch
   scheduleResult: ScheduleToolResult;
 }
 
+interface AssistantBackgroundTaskGroup extends GenericMessageGroup<"assistant:background-task"> {
+  receipts: BackgroundTaskReceipt[];
+}
+
 export type MessageGroup =
   | HumanMessageGroup
   | AssistantProcessingGroup
@@ -56,7 +62,8 @@ export type MessageGroup =
   | AssistantPresentFilesGroup
   | AssistantClarificationGroup
   | AssistantSubagentGroup
-  | AssistantScheduledTaskGroup;
+  | AssistantScheduledTaskGroup
+  | AssistantBackgroundTaskGroup;
 
 /**
  * `additional_kwargs` key of a scheduled launch's human message. Pinned as
@@ -117,6 +124,62 @@ export function scheduleCardResultOf(
   return parseScheduleToolResult(message.content);
 }
 
+export function backgroundTaskReceiptOf(
+  message: Message,
+): BackgroundTaskReceipt | null {
+  if (message.type !== "tool") return null;
+  const metadata = message.additional_kwargs;
+  const taskId = metadata?.background_task_id;
+  const title = metadata?.background_task_title;
+  const status = metadata?.background_task_status;
+  if (typeof taskId !== "string" || !taskId || typeof title !== "string")
+    return null;
+  switch (status) {
+    case "queued":
+    case "running":
+    case "succeeded":
+    case "failed":
+    case "cancelling":
+    case "cancelled":
+      return { taskId, title, status };
+    default:
+      return null;
+  }
+}
+
+/**
+ * Whether an `assistant:processing` group has visible steps after
+ * background-task receipt calls are promoted to their own card group.
+ */
+export function hasVisibleProcessingSteps(messages: Message[]): boolean {
+  const resultsByOwner = indexToolResults(messages);
+  for (const [messageIndex, message] of messages.entries()) {
+    if (message.type !== "ai") continue;
+    if (extractReasoningContentFromMessage(message)) return true;
+    if (extractContentFromMessage(message)) return true;
+    const ownerResults = resultsByOwner.get(messageIndex);
+    for (const toolCall of getToolCalls(message)) {
+      if (toolCall.name === "task") continue;
+      let result: Message | undefined;
+      if (toolCall.id && ownerResults) {
+        for (const item of ownerResults) {
+          if (item.type !== "tool" || item.tool_call_id !== toolCall.id) {
+            continue;
+          }
+          result ??= item;
+          if (extractTextFromMessage(item)) {
+            result = item;
+            break;
+          }
+        }
+      }
+      if (result && backgroundTaskReceiptOf(result)) continue;
+      return true;
+    }
+  }
+  return false;
+}
+
 const HIDDEN_CONTROL_MESSAGE_NAMES = new Set([
   "summary",
   "loop_warning",
@@ -143,7 +206,10 @@ export function getMessageGroups(
   // of the same AI message may still arrive, so look past it.
   function lastOpenGroup() {
     let index = groups.length - 1;
-    while (groups[index]?.type === "assistant:scheduled-task") {
+    while (
+      groups[index]?.type === "assistant:scheduled-task" ||
+      groups[index]?.type === "assistant:background-task"
+    ) {
       index -= 1;
     }
     const last = groups[index];
@@ -180,7 +246,22 @@ export function getMessageGroups(
 
     if (message.type === "tool") {
       const scheduleResult = scheduleCardResultOf(message);
-      if (isClarificationToolMessage(message)) {
+      const receipt = backgroundTaskReceiptOf(message);
+      if (receipt) {
+        lastOpenGroup()?.messages.push(message);
+        const tail = groups[groups.length - 1];
+        if (tail?.type === "assistant:background-task") {
+          tail.messages.push(message);
+          tail.receipts.push(receipt);
+        } else {
+          groups.push({
+            id: message.id,
+            type: "assistant:background-task",
+            messages: [message],
+            receipts: [receipt],
+          });
+        }
+      } else if (isClarificationToolMessage(message)) {
         // Add to the preceding processing group to preserve tool-call association,
         // then also open a standalone clarification group for prominent display.
         lastOpenGroup()?.messages.push(message);
@@ -675,6 +756,54 @@ export function getAssistantTurnCopyData(
   return copyData;
 }
 
+function promptBlockText(block: string | { type?: string; text?: unknown }) {
+  if (typeof block === "string") return block;
+  if (
+    block.type == null ||
+    block.type === "text" ||
+    block.type === "input_text"
+  ) {
+    return typeof block.text === "string" ? block.text : "";
+  }
+  return "";
+}
+
+export function getMessageEditText(message: Message): string {
+  const displayText = modelControlDisplayText(message);
+  if (displayText !== null) return displayText;
+
+  const content = message.content;
+  const original = message.additional_kwargs?.original_user_content;
+  if (!Array.isArray(content)) {
+    return typeof original === "string" ? original : (content ?? "");
+  }
+
+  // Mirror the Gateway for checkpoint copies that still carry upload metadata.
+  // Journal history already contains the restored blocks and has no marker.
+  const preamble = /^<(current_uploads|uploaded_files)>[\s\S]*?<\/\1>\s*/;
+  const first = content[0] === undefined ? "" : promptBlockText(content[0]);
+  const prompt = content.map(promptBlockText).filter(Boolean).join("\n");
+  if (typeof original !== "string") return prompt;
+
+  const allText = (blocks: typeof content) =>
+    blocks
+      .map((block) =>
+        typeof block === "string"
+          ? block
+          : "text" in block
+            ? block.text
+            : undefined,
+      )
+      .filter((text): text is string => typeof text === "string" && text !== "")
+      .join("\n");
+  if (preamble.exec(first)?.[0] === first && first !== "") {
+    const remaining = content.slice(1);
+    const caption = remaining.map(promptBlockText).filter(Boolean).join("\n");
+    if (original === caption || original === allText(remaining)) return caption;
+  }
+  return original === allText(content) ? prompt : original;
+}
+
 export function getMessageCopyData(message: Message) {
   const content = extractContentFromMessage(message);
   if (message.type === "human") {
@@ -1055,15 +1184,17 @@ export function hasReasoning(message: Message) {
 }
 
 export function hasToolCalls(message: Message) {
+  // Only a confirmed empty list lets narration end a turn. Steps may hide
+  // malformed calls, but that does not make the message a final answer.
   return (
-    message.type === "ai" && message.tool_calls && message.tool_calls.length > 0
+    message.type === "ai" && readToolCallList(message.tool_calls)?.length !== 0
   );
 }
 
 export function hasPresentFiles(message: Message) {
   return (
     message.type === "ai" &&
-    message.tool_calls?.some((toolCall) => toolCall.name === "present_files")
+    getToolCalls(message).some((toolCall) => toolCall.name === "present_files")
   );
 }
 
@@ -1107,7 +1238,7 @@ export function extractPresentFilesFromMessage(
     return [];
   }
   const files: string[] = [];
-  for (const toolCall of message.tool_calls ?? []) {
+  for (const toolCall of getToolCalls(message)) {
     if (
       toolCall.name !== "present_files" ||
       isRejectedToolCall(toolCall.id, results)
@@ -1151,7 +1282,7 @@ function isRejectedToolCall(
 }
 
 export function hasSubagent(message: AIMessage) {
-  for (const toolCall of message.tool_calls ?? []) {
+  for (const toolCall of getToolCalls(message)) {
     if (toolCall.name === "task") {
       return true;
     }

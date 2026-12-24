@@ -27,6 +27,7 @@ import { MESSAGE_LIST_DEFAULT_PADDING_BOTTOM } from "@/components/workspace/mess
 import { ThreadContext } from "@/components/workspace/messages/context";
 import { HumanInputCard } from "@/components/workspace/messages/human-input-card";
 import { SearchableMessageList as MessageList } from "@/components/workspace/search-message-window";
+import { useMarkOpenSidebarResult } from "@/components/workspace/sidebar-schedule-status";
 import {
   SidecarProvider,
   SidecarTrigger,
@@ -45,6 +46,7 @@ import { WorkspaceSidebarTrigger } from "@/components/workspace/workspace-sideba
 import { useAgent } from "@/core/agents";
 import { useAuth } from "@/core/auth/AuthProvider";
 import { hasPermission, PERMISSIONS } from "@/core/auth/permissions";
+import { type WorkerReferencePayload } from "@/core/coordination/references";
 import {
   useBrowserControlEnabled,
   useKnowledgeBaseEnabled,
@@ -79,6 +81,7 @@ import {
 } from "@/core/threads/hooks";
 import {
   selectContextUsage,
+  selectContextUsageBreakdown,
   threadTokenUsageToTokenUsage,
 } from "@/core/threads/token-usage";
 import { projectIdOfThread, textOfMessage } from "@/core/threads/utils";
@@ -135,6 +138,9 @@ export default function AgentChatPage() {
   });
   const backendTokenUsage = threadTokenUsageToTokenUsage(threadTokenUsage.data);
   const contextUsage = selectContextUsage(threadTokenUsage.data);
+  const contextUsageBreakdown = selectContextUsageBreakdown(
+    threadTokenUsage.data,
+  );
 
   const { showNotification } = useNotification();
   const selectorVisible =
@@ -241,7 +247,16 @@ export default function AgentChatPage() {
     restInterrupts: threadMetadata.data?.interrupts,
     restInterruptsLoading: threadMetadata.isLoading,
     restInterruptsError: threadMetadata.isError,
+    restInterruptsUpdatedAt: threadMetadata.dataUpdatedAt,
   });
+
+  useMarkOpenSidebarResult(
+    isNewThread || isMock ? null : threadId,
+    threadMetadata.data,
+    !isHistoryLoading && !thread.isLoading,
+    thread.messages,
+    scheduledTaskEvents.data,
+  );
 
   const hasThreadMessages = thread.messages.length > 0;
 
@@ -299,7 +314,10 @@ export default function AgentChatPage() {
       }
       if (choice?.model_name) {
         if (choice.scope === "task") {
-          if (settings.context.mode !== "ultra") {
+          if (
+            (options?.resolvedSelection?.mode ?? settings.context.mode) !==
+            "ultra"
+          ) {
             toast.error(
               locale.startsWith("zh")
                 ? "当前未启用子任务，请先启用 Ultra 模式。"
@@ -454,7 +472,11 @@ export default function AgentChatPage() {
     [regenerateMessage, threadId],
   );
   const handleEditAndRegenerate = useCallback(
-    (messageId: string, replacementText: string) =>
+    (
+      messageId: string,
+      replacementText: string,
+      workerReferences?: WorkerReferencePayload[],
+    ) =>
       editAndRegenerateMessage(
         threadId,
         messageId,
@@ -462,6 +484,7 @@ export default function AgentChatPage() {
         currentKnowledgeScopeSnapshot
           ? { [KNOWLEDGE_SCOPE_KEY]: currentKnowledgeScopeSnapshot }
           : undefined,
+        workerReferences,
       ),
     [currentKnowledgeScopeSnapshot, editAndRegenerateMessage, threadId],
   );
@@ -770,6 +793,11 @@ export default function AgentChatPage() {
                       hasPendingApproval
                     }
                     inputLocked={hasPendingApproval}
+                    contextUsageBreakdown={contextUsageBreakdown}
+                    contextUsageEnabled={tokenUsageEnabled}
+                    onContextUsageOpen={() => {
+                      void threadTokenUsage.refetch();
+                    }}
                     onContextChange={(context, options) => {
                       if (options?.automatic)
                         resolveThreadContext(threadId, context);

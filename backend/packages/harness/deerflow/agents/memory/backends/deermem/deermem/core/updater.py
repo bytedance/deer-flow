@@ -30,6 +30,7 @@ from .prompt import (
     load_prompt_messages,
 )
 from .storage import (
+    MemoryFactRevisionConflict,
     MemoryManifestRevisionConflict,
     MemoryStorage,
     create_empty_memory,
@@ -550,17 +551,25 @@ def _find_dedup_merge_target(
     return best_target
 
 
-def _raise_if_duplicate_fact_content(memory_data: dict[str, Any], content_key: str | None) -> None:
+def _manual_fact_content_key(content: Any) -> str | None:
+    # Markdown reads reconstruct the body with LF, even for CRLF input.
+    key = _fact_content_key(content)
+    return "\n".join(key.splitlines()) if key else None
+
+
+def _raise_if_duplicate_fact_content(memory_data: dict[str, Any], content_key: str | None, *, exclude_id: str | None = None) -> None:
     """Reject a candidate fact whose normalized content already exists.
 
     Callers must invoke this against the freshest snapshot available inside
     their read-check-write critical section (i.e. on every revision-conflict
-    retry), so two concurrent creators of the same content cannot both pass
+    retry), so two concurrent writers of the same content cannot both pass
     the check and store duplicate facts."""
     if content_key is None:
         return
     for fact in memory_data.get("facts", []):
-        if isinstance(fact, dict) and _fact_content_key(fact.get("content")) == content_key:
+        if not isinstance(fact, dict) or (exclude_id is not None and fact.get("id") == exclude_id):
+            continue
+        if _manual_fact_content_key(fact.get("content")) == content_key:
             raise ValueError("Duplicate fact")
 
 
@@ -577,10 +586,11 @@ def _parse_fact_datetime(raw: str) -> datetime | None:
     try:
         result = datetime.fromisoformat(raw)
         # Naive datetimes (no tzinfo) would cause TypeError when compared
-        # with the timezone-aware cutoff.  Assume UTC for safety.
+        # with the timezone-aware cutoff.  Normalize all parsed datetimes to UTC
+        # so downstream isoformat()/Z serialization never emits "+08:00Z".
         if result.tzinfo is None:
-            result = result.replace(tzinfo=UTC)
-        return result
+            return result.replace(tzinfo=UTC)
+        return result.astimezone(UTC)
     except (ValueError, TypeError):
         return None
 
@@ -1187,7 +1197,7 @@ class MemoryUpdater:
             raise ValueError("content")
         normalized_category = category.strip() or "context"
         validated_confidence = _validate_confidence(confidence)
-        candidate_key = _fact_content_key(normalized_content)
+        candidate_key = _manual_fact_content_key(normalized_content)
         now = utc_now_iso_z()
         fact_id = f"fact_{uuid.uuid4().hex[:8]}"
         candidate = {
@@ -1312,64 +1322,59 @@ class MemoryUpdater:
         """Update an existing fact and persist the updated memory data."""
         if agent_name is None:
             raise ValueError("agent_name")
-        if getattr(type(self._storage), "apply_changes", None) is not MemoryStorage.apply_changes and hasattr(self._storage, "get_fact"):
-            updated_fact = self._storage.get_fact(fact_id, agent_name=agent_name, user_id=user_id)
-            if updated_fact is None:
-                raise KeyError(fact_id)
-            if content is not None:
-                normalized_content = content.strip()
-                if not normalized_content:
-                    raise ValueError("content")
-                updated_fact["content"] = normalized_content
-            if category is not None:
-                updated_fact["category"] = category.strip() or "context"
-            if confidence is not None:
-                updated_fact["confidence"] = _validate_confidence(confidence)
-            global_memory = self.get_memory_data(user_id=user_id)
-            self._storage.apply_changes(
-                {"upserts": [updated_fact], "upsertRevisions": {fact_id: int(updated_fact.get("revision") or 1)}},
-                agent_name=agent_name,
-                user_id=user_id,
-                expected_manifest_revision=int(global_memory.get("revision") or 0),
-                allow_manifest_rebase=True,
-            )
-            return self.get_memory_data(agent_name, user_id=user_id)
-        memory_data = self.get_memory_data(agent_name, user_id=user_id)
-        updated_memory = dict(memory_data)
-        updated_facts: list[dict[str, Any]] = []
-        found = False
-        for fact in memory_data.get("facts", []):
-            if fact.get("id") == fact_id:
-                found = True
-                updated_fact = dict(fact)
-                if content is not None:
-                    normalized_content = content.strip()
-                    if not normalized_content:
-                        raise ValueError("content")
-                    updated_fact["content"] = normalized_content
-                if category is not None:
-                    updated_fact["category"] = category.strip() or "context"
-                if confidence is not None:
-                    updated_fact["confidence"] = _validate_confidence(confidence)
-                updated_facts.append(updated_fact)
-            else:
-                updated_facts.append(fact)
-        if not found:
+        incremental = getattr(type(self._storage), "apply_changes", None) is not MemoryStorage.apply_changes
+        if content is None and incremental and hasattr(self._storage, "get_fact"):
+            original = self._storage.get_fact(fact_id, agent_name=agent_name, user_id=user_id)
+            memory_data = self.get_memory_data(user_id=user_id)
+        else:
+            memory_data = self.get_memory_data(agent_name, user_id=user_id)
+            original = next((fact for fact in memory_data.get("facts", []) if fact.get("id") == fact_id), None)
+        if original is None:
             raise KeyError(fact_id)
-        if getattr(type(self._storage), "apply_changes", None) is not MemoryStorage.apply_changes:
-            changed = next(fact for fact in updated_facts if fact.get("id") == fact_id)
-            self._storage.apply_changes(
-                {"upserts": [changed], "upsertRevisions": {fact_id: int(changed.get("revision") or 1)}},
-                agent_name=agent_name,
-                user_id=user_id,
-                expected_manifest_revision=int(memory_data.get("revision") or 0),
-                allow_manifest_rebase=True,
-            )
-            return self.get_memory_data(agent_name, user_id=user_id)
-        updated_memory["facts"] = updated_facts
-        if not self._save_memory_to_file(updated_memory, agent_name, user_id=user_id, expected_revision=int(memory_data.get("revision") or 0)):
-            raise OSError(f"Failed to save memory data after updating fact '{fact_id}'")
-        return updated_memory
+
+        updated_fact = dict(original)
+        if content is not None:
+            normalized_content = content.strip()
+            if not normalized_content:
+                raise ValueError("content")
+            updated_fact["content"] = normalized_content
+        if category is not None:
+            updated_fact["category"] = category.strip() or "context"
+        if confidence is not None:
+            updated_fact["confidence"] = _validate_confidence(confidence)
+
+        # Only the manifest may advance on retry. Keep the original fact revision pinned.
+        candidate_key = _manual_fact_content_key(content)
+        for attempt in range(3):
+            _raise_if_duplicate_fact_content(memory_data, candidate_key, exclude_id=fact_id)
+            revision = int(memory_data.get("revision") or 0)
+            if not incremental:
+                updated_memory = dict(memory_data)
+                updated_memory["facts"] = [updated_fact if fact.get("id") == fact_id else fact for fact in memory_data["facts"]]
+                if self._save_memory_to_file(updated_memory, agent_name, user_id=user_id, expected_revision=revision):
+                    return updated_memory
+                if content is None or attempt == 2:
+                    raise OSError(f"Failed to save memory data after updating fact '{fact_id}'")
+            else:
+                try:
+                    self._storage.apply_changes(
+                        {"upserts": [updated_fact], "upsertRevisions": {fact_id: int(original.get("revision") or 1)}},
+                        agent_name=agent_name,
+                        user_id=user_id,
+                        expected_manifest_revision=revision,
+                        allow_manifest_rebase=content is None,
+                    )
+                except MemoryManifestRevisionConflict:
+                    if content is None or attempt == 2:
+                        raise
+                else:
+                    return self.get_memory_data(agent_name, user_id=user_id)
+
+            memory_data = self.reload_memory_data(agent_name, user_id=user_id)
+            current = next((fact for fact in memory_data.get("facts", []) if fact.get("id") == fact_id), None)
+            if current != original:
+                raise MemoryFactRevisionConflict(f"Fact {fact_id!r} changed during update")
+        raise AssertionError("bounded fact update retry did not return or raise")
 
     def _build_signal_hints(self, signals: frozenset[str]) -> str:
         """Remind extraction that lexical matches cannot establish intent."""
@@ -2325,13 +2330,11 @@ class MemoryUpdater:
                             if isinstance(extend_by, (int, float)) and not isinstance(extend_by, bool):
                                 extend_by_int = int(extend_by)  # coerce before guard
                                 if extend_by_int > 0:
-                                    created = _parse_fact_datetime(fact.get("createdAt", ""))
-                                    if created is None:
-                                        # Unreachable: _select_stale_candidates already
-                                        # excludes facts with unparseable createdAt.
+                                    review_reference = _parse_fact_datetime(fact.get("lastConfirmedAt", "")) or _parse_fact_datetime(fact.get("createdAt", ""))
+                                    if review_reference is None:
                                         updated_facts.append(fact)
                                         continue
-                                    days_since = int((now_utc - created).total_seconds() // 86400)
+                                    days_since = int((now_utc - review_reference).total_seconds() // 86400)
                                     new_evd = min(days_since + extend_by_int, max_ext)
                                     fact = {**fact, "expected_valid_days": new_evd}
                                     logger.info(

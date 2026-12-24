@@ -19,7 +19,7 @@ from langgraph.config import get_config
 
 from deerflow.config.extensions_config import ExtensionsConfig, McpServerConfig, resolve_effective_mcp_routing
 from deerflow.config.paths import VIRTUAL_PATH_PREFIX, Paths, get_paths
-from deerflow.constants import DEFAULT_MCP_SESSION_INIT_TIMEOUT, MCP_TMP_SUBDIR
+from deerflow.constants import DEFAULT_MCP_SESSION_INIT_TIMEOUT
 from deerflow.mcp.client import build_server_params, build_servers_config, stdio_binding_fingerprint, without_env_var
 from deerflow.mcp.headers import apply_header_overrides
 from deerflow.mcp.interceptors import build_mcp_tool_interceptors, compose_tool_interceptors
@@ -32,6 +32,7 @@ from deerflow.mcp.session_pool import (
     call_pooled_session_tool,
     get_session_pool,
 )
+from deerflow.mcp.stdio_workspace import ensure_stdio_tmp_dir
 from deerflow.mcp.tasks import ORDINARY_MCP_TASK_DRIVER, TaskSubmitRequest
 from deerflow.mcp.tasks.runtime import (
     McpTaskConfigurationError,
@@ -220,16 +221,14 @@ def _prepare_stdio_workspace(paths: Paths, *, thread_id: str, user_id: str) -> t
     Bundles all the synchronous filesystem work (dir creation, temp-dir prep,
     and the pre-call snapshot) into one helper so the caller can run it off the
     event loop via :func:`asyncio.to_thread`. Returns the workspace cwd, the
-    pinned temp dir, and the pre-call file snapshot.
+    pinned temp dir, and the pre-call file snapshot. Raises ``OSError`` when
+    the temp dir cannot be prepared without following a link.
     """
     paths.ensure_thread_dirs(thread_id, user_id=user_id)
     source_base_dir = paths.sandbox_work_dir(thread_id, user_id=user_id)
-    tmp_dir = source_base_dir / MCP_TMP_SUBDIR
-    try:
-        tmp_dir.mkdir(parents=True, exist_ok=True)
-        tmp_dir.chmod(0o700)
-    except OSError:
-        logger.warning("Failed to prepare MCP temp dir: %s", tmp_dir, exc_info=True)
+    # A sandbox can replace .mcp/.mcp/tmp with a symlink, so this refuses links
+    # and raises instead of exporting a host path as the subprocess TMPDIR.
+    tmp_dir = ensure_stdio_tmp_dir(source_base_dir)
     before_files = _snapshot_workspace_files(source_base_dir)
     return source_base_dir, tmp_dir, before_files
 
@@ -687,10 +686,11 @@ def _convert_call_tool_result(
     if call_tool_result.structuredContent is not None:
         structured_content = call_tool_result.structuredContent
         artifact = {"structured_content": structured_content}
-        # Generated notices must not suppress the structured-only result.
-        if len(lc_content) == empty_resource_notice_count:
+        # Generated notices and blank text must not suppress the JSON result.
+        empty_text_count = sum(block.get("type") == "text" and not block["text"].strip() for block in lc_content)
+        if len(lc_content) == empty_resource_notice_count + empty_text_count:
             projected = _resolve_structured_paths(structured_content) if thread_id is not None and user_id is not None else structured_content
-            lc_content.append(create_text_block(text=json.dumps(projected, ensure_ascii=False)))
+            lc_content.insert(0, create_text_block(text=json.dumps(projected, ensure_ascii=False)))
     if resource_links:
         if artifact is None:
             artifact = {}
@@ -704,17 +704,23 @@ async def _structured_only_text_interceptor(request: Any, handler: Callable[[Any
 
     HTTP and SSE tools use the adapter's conversion, which keeps
     ``structuredContent`` only in the artifact, so a successful result with an
-    empty ``content`` list would reach the model as an empty tool result. This
-    gives it the same JSON text block that ``_convert_call_tool_result`` adds
+    empty or whitespace-only ``content`` list (including blank embedded text
+    resources) would reach the model without its structured data. This gives it
+    the same JSON text block that ``_convert_call_tool_result`` adds
     for stdio. The block is part of the stored ``ToolMessage``, so the tool
     output budget applies to it as it does to any other result.
     """
-    from mcp.types import CallToolResult, TextContent
+    from mcp.types import CallToolResult, EmbeddedResource, TextContent, TextResourceContents
 
     result = await handler(request)
-    if isinstance(result, CallToolResult) and not result.isError and not result.content and result.structuredContent is not None:
+    if (
+        isinstance(result, CallToolResult)
+        and not result.isError
+        and result.structuredContent is not None
+        and all((isinstance(item, TextContent) and not item.text.strip()) or (isinstance(item, EmbeddedResource) and isinstance(item.resource, TextResourceContents) and not item.resource.text.strip()) for item in result.content)
+    ):
         text = json.dumps(result.structuredContent, ensure_ascii=False)
-        return result.model_copy(update={"content": [TextContent(type="text", text=text)]})
+        return result.model_copy(update={"content": [TextContent(type="text", text=text), *result.content]})
     return result
 
 

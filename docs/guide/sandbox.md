@@ -58,7 +58,25 @@ error even when the referenced sandbox is cached.
 Local workspaces use the dedicated file tools. Switch to an isolated sandbox
 provider for workflows that need Bash. A config that opts into host Bash with
 `allow_host_bash: true` still loads with the local provider and logs a migration
-warning.
+warning. The Python sandbox catalog also recognizes the 8 built-in short IDs
+(`local`, `aio`, `vefaas`, `opensandbox`, `e2b`, `boxlite`, `boxd`, `tenki`)
+alongside canonical `pkg.mod:Class` paths; however, the standard Docker Compose
+launcher (`make docker-start` / `scripts/sandbox-mode.sh`), helper scripts
+(such as `scripts/doctor.py` and `scripts/setup_wizard.py`), sandbox prewarm,
+`lark-cli` sandbox detection, and provisioner startup checks still require full
+`pkg.mod:Class` paths during Phase 1 (the short `aio` ID works in the Python
+catalog, but is not supported by `make docker-start` yet), so keep full
+`pkg.mod:Class` values in `config.yaml` when using those features. Blank, unknown, or malformed
+`sandbox.use` values — as well as any class path inside the
+`deerflow.sandbox.local` namespace — fail closed and keep Bash disabled. Unregistered external `pkg.mod:Class` providers
+can set a boolean `supports_isolated_bash` class attribute on their
+`SandboxProvider` subclass to declare whether Bash is isolated; because
+capability checks do not import modules on the event loop, this declaration
+takes effect once the provider's module is loaded or the provider is
+initialized (before first load, or without an explicit declaration, unregistered
+providers log a one-time transitional warning and remain temporarily allowed).
+Changing `sandbox.use` requires restarting the Gateway so the active provider
+instance and capability checks remain consistent.
 
 Local `read_file` and `download_file` accept only regular files. They reject
 named pipes without waiting for a writer. `write_file(append=True)` can append
@@ -73,7 +91,18 @@ socket overlay is enabled. This grants the gateway host root-equivalent Docker
 access; see the [sandbox security notes](../../backend/docs/CONFIGURATION.md#sandbox-isolation-and-the-docker-socket-dood).
 A nonempty URL selects provisioner mode without that overlay. Quoted `"null"`
 and `"~"` are nonempty strings, not YAML nulls; mode detection does not validate
-URLs. The default local provider never enables the socket overlay.
+URLs. The default local provider never enables the socket overlay. If
+`sandbox.provisioner_api_key` is set to a non-blank value while
+`sandbox.provisioner_url` is empty, `AioSandboxProvider` logs a warning when the
+provider is first built and uses local container sandboxes. Local sandboxes need
+a Docker or Apple Container runtime, so a Kubernetes gateway without one fails
+when the provider is built in a restricted network mode, or on the first sandbox
+request in open mode. The provider is built lazily on the first sandbox-backed
+path (or during startup when Redis-cluster ownership is configured), once per
+gateway process, and the readiness target is captured at startup. Remove
+`sandbox.provisioner_api_key` if local mode is intended; otherwise check the
+spelling of `provisioner_url`, then restart the Gateway after correcting it. For
+Docker Compose, rerun the launcher as well so it applies provisioner mode.
 
 Local AIO sandbox port allocation stops at TCP port 65535. If the remaining
 ports from the configured starting port are occupied, allocation reports
@@ -112,6 +141,21 @@ the runtime identity and its endpoint. A healthy runtime can serve the thread
 again. A confirmed exit or disappearance allows AIO to reclaim or create a
 sandbox. A late release from the old client affects only that instance, even
 when the replacement has the same sandbox ID.
+
+When invoking an agent graph directly, pass a mutable context with the thread
+ID to enable eager acquisition. With a missing or read-only context, the first
+tool that uses AIO acquires the client for that graph invocation. It stays
+available while the model decides which tool to call next, even when another
+thread requests a sandbox. Tools can use files under `/tmp` across calls, and
+the model can view images stored only in the remote sandbox. When thread data
+is unmounted, oversized tool output is saved in the thread's sandbox so that
+`read_file` can open the advertised path.
+
+Each tool keeps its own lease through output processing. Cancelling a tool
+signals its own managed shell commands and waits for any synchronous worker
+using the sandbox to exit. When the graph finishes or its stream is closed,
+the last owner returns the client to the warm pool. A run that only restores a
+sandbox ID from a checkpoint leaves the active client alone.
 
 On Apple Container, `--name` also sets the runtime ID. DeerFlow writes a fresh
 `deerflow.generation` label on each launch. After a connection failure, it checks
@@ -233,6 +277,48 @@ The provisioner checks at startup that each value is a nonnegative Kubernetes
 quantity and each request is at most its limit. The separate Helm value
 `provisioner.resources` sizes the provisioner container itself.
 
+Provisioner-created sandbox Pods also set `automountServiceAccountToken: false`
+and `enableServiceLinks: false`. They receive no ServiceAccount token and no
+same-namespace Service environment variables, except that the `kubernetes` master
+Service in the `default` namespace is always linked, so `KUBERNETES_SERVICE_HOST`
+and `KUBERNETES_SERVICE_PORT` remain. DNS resolution and network reachability are
+unchanged. The sandbox container further sets `allowPrivilegeEscalation: false`
+and drops all Linux capabilities except `CHOWN`, `FOWNER`, `SETUID`, `SETGID`,
+and `DAC_OVERRIDE` — the same compatibility set the local Docker backend uses by
+default: `CHOWN`, `SETUID`, and `SETGID` for the AIO image's root entrypoint and
+runtime-user handoff, `FOWNER` for the AIO 1.11.x startup `chmod /run/user/1000`,
+and `DAC_OVERRIDE` for the root nginx master's gem-owned log writes. The
+container still starts as root, and the provisioner has no capability or
+container-user opt-out equivalent to `DEER_FLOW_SANDBOX_IMAGE_STARTUP_CAPS` or
+`DEER_FLOW_SANDBOX_CONTAINER_USER`. Because `NET_BIND_SERVICE` is dropped, a
+sandbox port below 1024 needs the Pod's unprivileged port floor at or below that
+port; when the configured port is below 1024 the provisioner sets the safe
+`net.ipv4.ip_unprivileged_port_start=0` sysctl on the Pod, so the server can bind
+it without the capability, matching Docker's default. A cluster that does not
+allow that safe sysctl rejects the Pod; it is in the kubelet's safe list since
+Kubernetes 1.22 and needs a kernel that provides it (Linux 4.11+ or a vendor
+backport). Ports at or above 1024 add no sysctl, so a secondary low port may fail
+if it falls below the runtime's effective `ip_unprivileged_port_start`:
+containerd 2.0 defaults that floor to 0 for CRI Pods, while older or differently
+configured runtimes may leave it at 1024. These Pods set no `seccompProfile`.
+When neither the Pod nor the container specifies a profile, the kubelet requests
+`Unconfined`; with `seccompDefault` enabled, it requests `RuntimeDefault`.
+`RuntimeDefault` may prevent the AIO Chromium browser from starting. Pod Security
+Admission does not choose a profile, but a `restricted` namespace rejects this Pod
+because it starts as root, adds capabilities, and sets no `seccompProfile`.
+This applies to newly created Pods only, and only after the provisioner is
+upgraded, so upgrade the provisioner and recreate an existing sandbox to pick up
+the change.
+
+In provisioner-created Pods and the hardened Docker backend, sandboxed code also
+cannot open raw sockets or capture packets (`tcpdump` and other
+`AF_PACKET`/`SOCK_RAW` code) in the sandbox's network namespace, create device
+nodes in its existing mount namespace, or gain privileges through setuid helpers
+such as `sudo`. Where unprivileged user namespaces are enabled, a nested user
+namespace can still grant namespace-local capabilities: `unshare -Urn` enables
+raw sockets in the new network namespace, and `unshare -Ur -m` lets the new mount
+namespace call `chroot`.
+
 ## Redis Cluster for shared sandbox ownership
 
 Gateways sharing AIO containers or E2B VMs can store ownership leases in Redis
@@ -290,7 +376,8 @@ successful empty or partial searches. Binary files and files that disappear
 during scanning remain excluded.
 
 AIO sandboxes recycle after an uncertain implicit-shell outcome or session
-creation; a confirmed `hard_timeout` remains eligible for warm reuse. The Gateway
+creation, or when a Bash command's termination and session closure are both
+unconfirmed. Confirmed terminal commands remain eligible for warm reuse. The Gateway
 waits for all execution and upload holders to finish, including command-session
 cleanup. An in-flight session creation alone does not trigger recycling or
 interrupt a concurrent run. Before recycling, the Gateway records the container ID or Pod UID under
@@ -327,9 +414,22 @@ On sandboxes without an attested broker mode, lark-cli
 commands fail with an explicit unverified-mode error instead of running
 against an unauthenticated profile.
 
-Host-externalized tool outputs use the Gateway's normal file-creation permissions.
-Restoring those outputs from shared blob storage applies the recovering Gateway's
-creation policy too, including its umask and any inherited default ACL.
+On POSIX, the Gateway requests owner-only permissions (`0600`) when it saves
+tool outputs on the host or restores them from shared blob storage. A stricter
+umask can remove owner permissions. Existing files reused without a rewrite
+keep their current permissions. Windows uses the filesystem ACL.
+
+On Linux shared storage that enforces POSIX permissions, the AIO file API
+needs to see files owned by its effective UID. The recommended AIO 1.11.0
+image runs that API as UID 1000. If your deployment previously relied on group
+access, configure the Gateway that publishes the output and every Gateway
+that can restore it to write under the same UID as the reader on the mount.
+Prepare existing thread storage for that identity, including directory
+traversal and write access. For Docker-outside-of-Docker deployments, preserve
+the Gateway's access to its runtime configuration and the Docker socket when
+changing its service UID. Verify the mapping by reading a newly externalized
+output with the sandbox's `read_file` tool, then repeat after a blob restore.
+
 Host and sandbox outputs use deterministic filenames hashed from the raw tool
 call ID and output content. Missing, colliding, or oversized IDs cannot overwrite
 different output or make the filename too long; identical output can reuse its path.
@@ -345,11 +445,15 @@ Superseded `write_file` payload elision is opt-in because enabling it rewrites
 earlier model-request prefixes when later file actions supersede a write.
 MindIE renders JSON tool results as escaped text, with configured tool exemptions
 preserved. Enabled PII redaction scans nested JSON keys and values before rendering.
-Mounted sandboxes running under another UID need read access through the shared
-storage permissions. An unclean shutdown can leave `.tool-output-*.tmp` files in
+An unclean shutdown can leave `.tool-output-*.tmp` files in
 `tool_output.storage_subdir` (default `.tool-results`) under thread outputs.
 Remove leftovers during thread-data maintenance with all Gateway writers stopped,
 or when deleting the corresponding inactive thread's data.
+When the Gateway writes, restores or removes these files directly in thread
+outputs (local containers, or `thread_data_mounts: true`), it does not follow a
+symlink at `outputs` or at `tool_output.storage_subdir`, because the sandbox can
+create one pointing anywhere on the Gateway host. That output then uses the
+inline fallback, and recovery skips it.
 
 Workspace change summaries scan up to 2,000 files by default, in sorted order:
 the workspace root first, then outputs. A workspace that alone reaches the limit
@@ -381,6 +485,13 @@ multi-process quota: use it only when one Gateway process owns the provider and
 `E2BSandboxProvider` uses `wait` as its default overflow policy. It waits for
 `acquire_timeout`, then fails the agent turn. DeerFlow does not retry the turn
 automatically. Clients can use the structured error to schedule a retry.
+
+Within one Gateway process, overlapping asynchronous lease requests for the
+same user and thread that need a provider acquisition share capacity exhaustion,
+capacity service unavailability, and capacity service initialization failures.
+Shutdown, unrecognized capacity errors, and failures whose diagnostic details
+cannot be copied are handled per request. A request made after a shared
+failure can start a fresh acquisition.
 
 Use `burst` with `burst_limit` to permit bounded extra VMs. The `wait` and
 `reject` policies use only `replicas`. The `reject` policy can remove one warm
@@ -457,6 +568,26 @@ The read-before-write gate ties each read mark to that `read_file` call's result
 
 `write_file` and `str_replace` reject a standalone elision placeholder as new content. The read-before-write gate rejects a placeholder in `str_replace`'s `new_str` before opening the target file. To remove a placeholder already saved in a file, read the file and use the stored text as `str_replace`'s `old_str`.
 
+Use one `str_replace` call with `edits` to make several changes to an existing file.
+
+```json
+{
+  "path": "/mnt/user-data/workspace/settings.py",
+  "edits": [
+    {"old_str": "timeout = 10", "new_str": "timeout = 30"},
+    {"old_str": "retries = 1", "new_str": "retries = 3"}
+  ]
+}
+```
+
+Each anchor must occur exactly once in the original file. Adjacent anchors are allowed. Missing, repeated or overlapping anchors reject the whole batch, and the tool identifies the affected edits by their one-based positions. An empty `new_str` deletes its anchor. Omit top-level `old_str`, `new_str` and `replace_all` when using `edits`.
+
+When read-before-write is enabled, first use `read_file` to inspect the anchors. The tool checks the read mark against the file it opens for editing. Re-read and rebuild the batch if the file changes, including while approval is pending. Approval covers the whole batch. With HarnessGuard syntax blocking enabled, the guard checks the combined result for Python and JSON files whose original syntax is valid. Invalid arguments, a failed read or version check, rejected approval, and failed anchor or syntax checks all stop before writing. A successful batch makes one provider write and follows the provider's existing guarantees for I/O failures and concurrent external writers.
+
+An enabled batch check must match the tool call before it can write. A mismatch stops the batch and is logged. With read-before-write enabled, a decoding error or a provider read error that reports denied access, an I/O failure, or the read size limit produces the same blocked result for single and batch edits.
+
+An invalid parameter edit keeps the approval pending so you can correct it in the same card. To delete text, use an empty string for `new_str`. With syntax blocking enabled, a batch that would empty a valid JSON document is blocked. A single replacement can still empty the file.
+
 Deeply nested JSON returned by tools, including `read_file`, keeps its original content when result analysis reaches the JSON parser's depth limit. Explicit tool failures remain errors with an unknown category when depth prevents analysis.
 Tool-call arguments and clarification options nested past the JSON parser's recursion limit are treated as unusable opaque values instead of aborting the run.
 
@@ -466,9 +597,15 @@ Loop warnings let agents save collected results before their final answer. If th
 
 Ranged `read_file` calls count lines the same way on every sandbox provider: a line ends only at a newline. On AIO, E2B, BoxLite, Tenki, and OpenSandbox, a file with bare carriage returns (such as a saved progress log), form feeds, or Unicode line separators therefore returns the same lines as on the local sandbox, and the `start_line` a truncated read suggests points at the next unread line.
 
+When one line exceeds `read_file_output_max_chars`, the truncation notice gives a call with `start_line=N, end_line=N, start_column=C`. Use both line bounds and follow the returned column until the final page. Columns count Unicode code points from 1 in the single-line range, after the provider removes the line ending. Column 1 behaves like an ordinary single-line read. Later columns return the remaining text without a source line label. A column beyond the line is an error, and an empty line accepts column 1.
+
+If the original notice gives a next `start_line`, use it after finishing the line. If that line is within the original range, keep the original `end_line` when one was specified. To read past the range, omit `end_line` or set a new one. Each page, including its marker, fits the output limit. At small limits, the notice can give just the continuation coordinates or suggest a smaller `start_line`/`end_line` range for ordinary text. If the limit is too small for these instructions, the tool returns a truncation notice. Set the limit to `0` to get all remaining text in one call. Each call reads the file as it exists at that time, so keep the file stable while combining pages.
+
 A full `read_file` returns line endings as stored, and `str_replace` changes only the text it matches: every other byte, line endings included, stays as stored. A file without CRLF, including an LF-only or CR-only file, is matched literally and `new_str` is written as given. In a file that contains CRLF, a CRLF counts as one line break. An `old_str` without `\r\n`, such as one copied from a ranged read (whose lines are joined with `\n`) or typed with `\n`, matches wherever its lines end in CRLF, LF or a mix of both. An `old_str` with `\r\n`, such as one copied from a full read, matches as written or with every line break spelled CRLF, and a leading `\n` may also be the end of a CRLF line. A snippet that mixes `\r\n` and `\n` therefore does not match lines whose endings mix in another way; accepting any mix would make the search quadratic, while every search is linear in the size of the file and of `old_str`. Matches are taken in file order: without `replace_all` only the first one changes, and with it every one does. Each line break in `new_str` is written in the ending of the corresponding line break in the matched text, so an edit that keeps the number of lines keeps every line's ending; extra lines take the ending of the last matched line break, and a match without one takes the ending of its line. A match never splits a CRLF. A line that ends in more than one `\r` before its `\n` matches only as stored, because a ranged read drops all of those `\r`.
 
 On AIO and boxd, `read_file` and `str_replace` read the stored bytes and fail on a file larger than 100 MB, leaving it unchanged. Because such a file can never be read back, the read-before-write check also blocks `write_file` over it. Read or change it with `bash` (`head`, `tail` or `sed -n`).
+
+Local, E2B, boxd, BoxLite and Tenki `read_file` calls decode strictly as UTF-8. A file that is not valid UTF-8 raises instead of returning replacement characters: `read_file` reports the binary-file hint, and `str_replace` refuses the edit without writing, so the original bytes survive. AIO and OpenSandbox report an unreadable-file error string for the same file. AIO, E2B, boxd, OpenSandbox and Tenki report a failed read as a marked result or a raised error, and the local and BoxLite providers raise; `read_file` returns a marked failure as an error result, and `str_replace` stops without writing in every case, so the message cannot overwrite the file or create one. Successful content stays plain text, so a file whose content starts with `Error:` is still edited normally. A remote provider that returns an unmarked `Error: ...` string keeps the older conservative refusal, and `read_file` reports that string as an error result too. A non-append `write_file` accepts up to 80 KiB (81,920 UTF-8 bytes) by default and replaces the target on that first write, so change a larger file in place with `bash` (`sed -i`) or save a copy before rewriting it instead of rebuilding it in chunks.
 
 The local provider enforces the same 100 MB limit on full and ranged reads, including when a file grows during a read. The read-before-write check blocks writes over files that exceed the limit. Use `bash` to read or change such a file.
 
@@ -476,6 +613,8 @@ Concurrent reads and writes to the same file share a gate across synchronous and
 
 The built-in `grep` tool searches either one text file or all matching text files below a directory, so an agent can search an uploaded document directly without first broadening the request to the entire uploads directory.
 On the local sandbox, `grep(literal=True)` also searches long lines in minified text or single-line JSON, within the existing file-size limit. Case-insensitive literal matching avoids repeated-prefix rescans while preserving Unicode case behavior. Regex searches retain their long-line safety guard. Matched lines show `/mnt/...` virtual paths where `write_file` stored host paths in a code file, spelled as stored and before the line is shortened; the pattern still matches the stored text.
+
+Local regex searches in uploads and workspaces report skipped lines over 2,000 characters, even when shorter lines match. Narrow truncated searches first. For a plain keyword, retry with `literal=True` in the same turn, keeping the path, file filter and case setting. If the retry includes long lines and finishes without truncation or skipped files, it confirms coverage for that search only. Zero matches also show the file and line counts. For a regex, search for a fixed term and verify the original condition on the candidate lines.
 
 Across sandbox providers, returned previews show only the beginning of each matched line (200 characters by default), so a match later in a long line may not appear in the preview. Use the reported path and line number to inspect the source. The `truncated` flag concerns match-count limits, not preview length.
 E2B's `glob` filter preserves spaces, quotes, and dollar signs in filename patterns, while wildcard matching and root-relative directory scoping remain unchanged.

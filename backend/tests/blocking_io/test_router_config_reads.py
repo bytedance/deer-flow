@@ -35,7 +35,7 @@ import deerflow.community.browser_automation  # noqa: F401  (imported lazily by 
 import deerflow.config as deerflow_config
 from app.gateway import stream_auth
 from app.gateway.authz import Permissions
-from app.gateway.routers import agents, artifacts, browser, channel_connections, console, memory, projects, scheduled_tasks
+from app.gateway.routers import agents, artifacts, browser, channel_connections, computer, console, memory, projects, scheduled_tasks
 from deerflow.config.agents_api_config import load_agents_api_config_from_dict
 from deerflow.config.channel_connections_config import ChannelConnectionsConfig
 from deerflow.config.memory_config import MemoryConfig
@@ -200,6 +200,17 @@ async def test_browser_stream_reads_the_session_config_off_the_loop(browser_acce
     with pytest.raises(_Stop):
         await browser.browser_stream(_websocket(), "thread-1")
 
+    assert reads.on_loop == [False]
+
+
+async def test_computer_stream_reads_the_stream_config_off_the_loop(browser_access, monkeypatch: pytest.MonkeyPatch) -> None:
+    reads = _ConfigRead(None)
+    monkeypatch.setattr(computer, "_computer_stream_config", reads)
+    websocket = _websocket()
+
+    await computer.computer_stream(websocket, "thread-1")
+
+    websocket.close.assert_awaited_once_with(code=4404)
     assert reads.on_loop == [False]
 
 

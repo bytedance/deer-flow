@@ -2,13 +2,105 @@
 
 from __future__ import annotations
 
+import json
 import re
+from collections.abc import Iterator
 
 # A word boundary also accepts punctuation in unrelated XML/HTML tag names.
 # Keep the exact unfinished prefix for leading-summary cleanup.
 # Accept the self-closing delimiter without treating <think/other> as reasoning.
 _THINK_OPEN_PREFIX_RE = re.compile(r"<think(?=[\s>]|/>|$)", re.IGNORECASE)
 _THINK_CLOSE_PREFIX_RE = re.compile(r"</think", re.IGNORECASE)
+
+
+# A bare link destination ends at whitespace. Task markers need a list prefix.
+_JSON_PROSE_TOKEN_RE = re.compile(
+    r"^[ \t]*(?:[-+*]|[0-9]{1,9}[.)])[ \t]+\[[ xX]\](?=[ \t]|\r?$)"
+    r"|\[(?:[^\[\]\r\n]|\[[^\[\]\r\n]*\])*\]\([ \t]*+"
+    r"(?:<[^<>\r\n]*>|(?:[^()<>\s]|\([^()<>\s]*\))*+)"
+    r"""(?:[ \t]++(?:"[^"\r\n]*"|'[^'\r\n]*'|\([^()\r\n]*\)))?[ \t]*+\)"""
+    r"|(?P<container>[\[{])",
+    re.MULTILINE,
+)
+_JSON_CONTAINER_START_RE = re.compile(r'\{[ \t\r\n]*(?=["}])|\[[ \t\r\n]*(?=[\[\]{"0-9tfnNI-])')
+_MAX_EXTRA_JSON_CANDIDATE_CHECKS = 32
+_NUMERIC_CITATION_RE = re.compile(r"\[[0-9]+(?:[ \t]*,[ \t]*[0-9]+)*\]")
+_BACKTICK_FENCE_LINE_RE = re.compile(r"^[ \t]*(?P<delimiter>`{3,})(?P<info>[^`\r\n]*)\r?$", re.MULTILINE)
+_JSON_FENCE_BODY_RE = re.compile(r"\s*(?=[\[{])")
+
+
+def _split_json_fence(text: str) -> tuple[str, tuple[str, str]] | None:
+    """Split out the first complete JSON fence in one pass over delimiter lines."""
+    opening: re.Match[str] | None = None
+    body_start: int | None = None
+    for line in _BACKTICK_FENCE_LINE_RE.finditer(text):
+        info = line["info"].strip()
+        if opening is not None:
+            closing_width = line.end("delimiter") - line.start("delimiter")
+            if info or closing_width < opening.end("delimiter") - opening.start("delimiter"):
+                continue
+            if body_start is not None:
+                return text[body_start : line.start()], (text[: opening.start()], text[line.end() :])
+            opening = None
+            continue
+
+        opening = line
+        if info.casefold() in ("", "json") and line.end() < len(text):
+            body = _JSON_FENCE_BODY_RE.match(text, line.end() + 1)
+            if body is not None:
+                body_start = body.end()
+    return None
+
+
+def _json_container_offsets(text: str) -> Iterator[int]:
+    """Find container openers outside Markdown links and task markers."""
+    for token in _JSON_PROSE_TOKEN_RE.finditer(text):
+        if token["container"]:
+            yield token.start()
+
+
+def decode_json_payload(text: str) -> object:
+    """Decode a single outer container, allowing prose, citations and links.
+
+    Reject ambiguous prose if checking the remaining container candidates
+    requires too many decodes.
+    """
+    text = strip_think_blocks_outside_json_strings(text)
+    fence = _split_json_fence(text)
+    if fence is not None:
+        candidate, surrounding = fence
+    else:
+        for start in _json_container_offsets(text):
+            # A numeric bracket after prose can be a citation. A container
+            # at the start of the reply still goes through caller validation.
+            if start > 0 and _NUMERIC_CITATION_RE.match(text, start):
+                continue
+            candidate = text[start:]
+            break
+        else:
+            raise ValueError("JSON payload was not found.")
+        surrounding = ()
+
+    decoder = json.JSONDecoder()
+    value, end = decoder.raw_decode(candidate)
+    remaining_checks = _MAX_EXTRA_JSON_CANDIDATE_CHECKS
+    # Keep the closing delimiter so an inline suffix stays on the JSON line.
+    for prose in (*surrounding, candidate[end - 1 :]):
+        for start in _json_container_offsets(prose):
+            if _NUMERIC_CITATION_RE.match(prose, start) or not _JSON_CONTAINER_START_RE.match(prose, start):
+                continue
+            # A failed decode may scan the full text to build its error. Cap
+            # attempts across the response so ambiguous prose cannot repeat
+            # that work without bound. Callers can retry a rejected payload.
+            if remaining_checks == 0:
+                raise ValueError("Too many ambiguous JSON payload candidates.")
+            remaining_checks -= 1
+            try:
+                decoder.raw_decode(prose, idx=start)
+            except json.JSONDecodeError:
+                continue
+            raise ValueError("More than one JSON payload was found.")
+    return value
 
 
 def _find_tag_end(text: str, start: int) -> int:
@@ -155,58 +247,17 @@ def extract_response_text(content: object) -> str:
     return str(content)
 
 
-def _json_payload_start(text: str) -> int:
-    """Index of the first ``{``/``[`` outside a reasoning block, or -1.
-
-    A JSON example inside a reasoning block must not become the payload, so the
-    scan steps over whole think blocks. An unclosed block before the payload is
-    a truncated response: there is no structured answer to find.
-    """
-    index = 0
-    while index < len(text):
-        char = text[index]
-        if char == "<":
-            opening = _THINK_OPEN_PREFIX_RE.match(text, index)
-            if opening is not None:
-                end = _find_tag_end(text, opening.end())
-                if end >= 0:
-                    if _is_self_closing_think_tag(text, index, end + 1):
-                        index = end + 1
-                        continue
-                    closing = _find_think_close(text, end + 1)
-                    if closing is not None:
-                        index = closing[1]
-                        continue
-                    return -1
-        if char in "{[":
-            return index
-        index += 1
-    return -1
-
-
 def strip_think_blocks_outside_json_strings(text: str) -> str:
-    """Strip reasoning around a JSON response but keep tags inside string values.
+    """Remove reasoning while preserving tags inside JSON string values.
 
-    Structured parsers used to run :func:`strip_think_blocks` over the whole
-    response before ``json.loads``. That deleted a literal ``<think>`` inside a
-    JSON string value; an unclosed one cut the document mid-string and failed
-    parsing. Tags inside string values are data and are preserved verbatim.
-
-    Everything outside the payload keeps :func:`strip_think_blocks` semantics:
-    the prose before it is stripped (so a JSON example inside a reasoning block
-    is never mistaken for the answer), a block between the payload's own tokens
-    is removed, and an unclosed block truncates the remainder as a truncated
-    model response. After the top-level payload closes, trailing prose goes
-    through the same strip/truncate rules.
+    A response can contain citation brackets before the payload or multiple
+    containers, so preserve quoted data in each container. An unclosed
+    reasoning tag outside a string truncates the response.
     """
-    start = _json_payload_start(text)
-    if start < 0:
-        return strip_think_blocks(text)
-
-    out = [strip_think_blocks(text[:start])]
-    quote = ""
+    out: list[str] = []
+    quote = False
     depth = 0
-    index = start
+    index = 0
     while index < len(text):
         char = text[index]
         if quote:
@@ -215,12 +266,12 @@ def strip_think_blocks_outside_json_strings(text: str) -> str:
                 out.append(text[index + 1])
                 index += 2
                 continue
-            if char == quote:
-                quote = ""
+            if char == '"':
+                quote = False
             index += 1
             continue
-        if char == '"':
-            quote = char
+        if char == '"' and depth:
+            quote = True
             out.append(char)
             index += 1
             continue
@@ -229,16 +280,8 @@ def strip_think_blocks_outside_json_strings(text: str) -> str:
             out.append(char)
             index += 1
             continue
-        if char in "}]":
+        if char in "}]" and depth:
             depth -= 1
-            out.append(char)
-            index += 1
-            if depth <= 0:
-                # The top-level payload is closed: trailing prose is not JSON,
-                # so it keeps the old strip (and truncate) behavior.
-                out.append(strip_think_blocks(text[index:]))
-                break
-            continue
         if char == "<":
             opening = _THINK_OPEN_PREFIX_RE.match(text, index)
             if opening is not None:

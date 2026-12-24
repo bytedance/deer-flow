@@ -435,6 +435,26 @@ class TestCheckLLMAuth:
         results = doctor.check_llm_auth(cfg)
         assert any(result.status == "ok" and "Claude auth available" in result.label for result in results)
 
+    def test_claude_explicit_api_key_passes_without_cli_credentials(self, tmp_path, monkeypatch):
+        monkeypatch.setenv("HOME", str(tmp_path))
+        monkeypatch.setenv("USERPROFILE", str(tmp_path))
+        monkeypatch.setenv("CLAUDE_CODE_CREDENTIALS_PATH", str(tmp_path / "missing.json"))
+        for name in ("ANTHROPIC_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN", "ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR"):
+            monkeypatch.delenv(name, raising=False)
+        monkeypatch.setenv("TEAM_ANTHROPIC_KEY", "sk-ant-api03-inert")
+        head = "config_version: 5\nmodels:\n  - name: claude\n    use: deerflow.models.claude_provider:ClaudeChatModel\n    model: claude-sonnet-4-6\n"
+
+        for key_line, expected in (
+            ("    api_key: sk-ant-api03-inert\n", "ok"),
+            ("    api_key: $TEAM_ANTHROPIC_KEY\n", "ok"),
+            ("    api_key: $UNSET_TEAM_KEY\n", "fail"),
+            ("    api_key: your-anthropic-api-key\n", "fail"),
+        ):
+            cfg = tmp_path / "config.yaml"
+            cfg.write_text(head + key_line)
+            results = doctor.check_llm_auth(cfg)
+            assert any(result.status == expected and "Claude auth available" in result.label for result in results), key_line
+
     def test_claude_credentials_file_without_token_fails(self, tmp_path, monkeypatch):
         cfg = tmp_path / "config.yaml"
         cfg.write_text("config_version: 5\nmodels:\n  - name: claude\n    use: deerflow.models.claude_provider:ClaudeChatModel\n    model: claude-sonnet-4-6\n")
@@ -1569,6 +1589,12 @@ class TestMainConfigResolution:
         # serve.sh's `source .env` expands an unquoted leading `~` (bash tilde
         # expansion in an assignment) and keeps a quoted one literal.
         repo_root = _fake_checkout(tmp_path, runtime_path_env)
+        # An empty HOME can make Corepack download pnpm. Keep the real doctor
+        # subprocess but resolve the version locally, as in TestCheckPnpm.
+        runner = repo_root / "scripts" / "pnpm.py"
+        runner.write_text("import sys\nassert sys.argv[1:] == ['-v']\nprint('10.26.2')\n", encoding="utf-8")
+        runtime_path_env.setattr(doctor, "PNPM_SCRIPT_PATH", runner)
+        runtime_path_env.setattr(doctor, "FRONTEND_DIR", repo_root)
         for home_var in ("HOME", "USERPROFILE"):
             runtime_path_env.setenv(home_var, str(tmp_path))
         (tmp_path / "cfg.yaml").write_text("config_version: 5\nmodels:\n  - name: home-model\n")

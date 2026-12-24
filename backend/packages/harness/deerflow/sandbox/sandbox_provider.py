@@ -2,12 +2,14 @@ import asyncio
 import signal
 import threading
 from abc import ABC, abstractmethod
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
+from functools import partial
 from typing import TYPE_CHECKING
 
 from deerflow.config import get_app_config
 from deerflow.reflection import resolve_class
+from deerflow.sandbox.catalog import resolve_sandbox_factory_path
 from deerflow.sandbox.exceptions import SandboxRuntimeError
 from deerflow.sandbox.lease import run_sync_lifecycle_operation
 from deerflow.sandbox.recovery import SandboxFailureEvidence, SandboxInstanceRef
@@ -23,6 +25,9 @@ class SandboxProvider(ABC):
     uses_thread_data_mounts: bool = False
     supports_instance_recovery: bool = False
     needs_upload_permission_adjustment: bool = True
+    # Optional isolation declaration for unregistered external providers during
+    # transition. Registered providers use their catalog descriptor instead.
+    supports_isolated_bash: bool | None = None
     # Capability for enforcing a lead Agent's physical skill view across the
     # provider's current Agent-accessible tool surface. Host-backed providers
     # must return False whenever shell access can bypass managed path mappings.
@@ -30,6 +35,9 @@ class SandboxProvider(ABC):
     # Opt in only when acquire/reuse itself exposes the prepared thread view,
     # without a separate sync_agent_skills upload before tools can access it.
     supports_lazy_agent_skill_isolation: bool = False
+    # Opt in only with can_preserve_skill_view: durable batch items may then
+    # pin a thread view to share the sandbox of the lead that submitted them.
+    supports_skill_view_pinning: bool = False
 
     _signal_handlers_deferred = False
 
@@ -44,6 +52,22 @@ class SandboxProvider(ABC):
                 "For a task with a live lead using the default shared skill catalog, configure an explicit matching skills list on the lead to reuse its sandbox. "
                 "For request-scoped skill storage or separate skill views, use a provider with shared thread storage."
             )
+
+    def can_preserve_skill_view(self, thread_id: str, *, user_id: str, view_signature: str) -> bool:
+        """Whether this scope's sandbox shows that thread view revision.
+
+        Asked under the thread's projection lock, only when
+        ``supports_skill_view_pinning`` is set, before a durable batch item
+        pins the host view (``view_signature`` from its manifest) to share the
+        lead's sandbox. True vouches that the view the provider installed in
+        the sandbox is that revision, and that it installs nothing else while
+        the host view stays pinned. Code running in the sandbox with write
+        access to the view can still change it, as it can for the lead. The
+        default keeps such items on their own skill view; providers with live
+        thread mounts can give them one. This lookup reads only in-memory
+        state.
+        """
+        return False
 
     def requires_eager_agent_skill_sync(self, thread_id: str, *, user_id: str | None) -> bool:
         """Whether this scope needs eager synchronization on a lazy provider.
@@ -191,6 +215,15 @@ class SandboxProvider(ABC):
         """
         del thread_id, user_id
 
+    @contextmanager
+    def prepare_thread_storage_deletion(self, thread_id: str, *, user_id: str | None) -> Iterator[Callable[[], None]]:
+        """Reserve cleanup resources without deleting files. Release even if the purge is skipped.
+
+        Providers that need capacity should acquire it before yielding. The
+        Gateway calls the yielded purge only after worker shutdown.
+        """
+        yield partial(self.delete_thread_storage, thread_id, user_id=user_id)
+
     @abstractmethod
     def release(self, sandbox_id: str) -> None:
         """Release a sandbox environment.
@@ -254,7 +287,9 @@ class SandboxProvider(ABC):
 
 
 _default_sandbox_provider: SandboxProvider | None = None
-# Guards every read and write of `_default_sandbox_provider`. The singleton is
+_default_sandbox_factory_path: str | None = None
+# Guards every read and write of `(_default_sandbox_provider, _default_sandbox_factory_path)`
+# as a single atomic pair. The singleton is
 # reachable from more than one OS thread (e.g. the main event loop and the Feishu
 # channel thread, which runs its own loop), so a bare check-then-create can double
 # initialize the provider, and an unsynchronized reset/shutdown racing a get can
@@ -308,6 +343,12 @@ def get_initialized_sandbox_provider() -> SandboxProvider | None:
         return _default_sandbox_provider
 
 
+def get_initialized_sandbox_provider_with_factory() -> tuple[SandboxProvider | None, str | None]:
+    """Return the initialized provider together with the factory path that constructed it."""
+    with _provider_lock:
+        return _default_sandbox_provider, _default_sandbox_factory_path
+
+
 def get_sandbox_provider(**kwargs) -> SandboxProvider:
     """Get the sandbox provider singleton.
 
@@ -317,7 +358,7 @@ def get_sandbox_provider(**kwargs) -> SandboxProvider:
     Returns:
         A sandbox provider instance.
     """
-    global _default_sandbox_provider
+    global _default_sandbox_provider, _default_sandbox_factory_path
     # Fast path: a single locked read so a concurrent reset/shutdown can't null
     # the global between the check and the return.
     with _provider_lock:
@@ -328,12 +369,14 @@ def get_sandbox_provider(**kwargs) -> SandboxProvider:
     # provider constructor are plugin code and must not run under a non-reentrant
     # lock. The construction may race another caller; we reconcile under the lock.
     config = get_app_config()
-    cls = resolve_class(config.sandbox.use, SandboxProvider)
+    factory_path = resolve_sandbox_factory_path(config.sandbox.use)
+    cls = resolve_class(factory_path, SandboxProvider)
     provider = cls(**kwargs)
 
     with _provider_lock:
         if _default_sandbox_provider is None:
             _default_sandbox_provider = provider
+            _default_sandbox_factory_path = factory_path
             return provider
         # We lost the install race: another thread got there first. `winner` is
         # read under the same lock, so it is always a live instance, never None.
@@ -364,12 +407,13 @@ def reset_sandbox_provider() -> None:
     Do not reuse the detached provider after reset.
     Use `shutdown_sandbox_provider()` for proper cleanup.
     """
-    global _default_sandbox_provider
+    global _default_sandbox_provider, _default_sandbox_factory_path
     # Detach the reference under the lock, then run the provider's `reset()`
     # callback outside it (see the `_provider_lock` note).
     with _provider_lock:
         provider = _default_sandbox_provider
         _default_sandbox_provider = None
+        _default_sandbox_factory_path = None
     if provider is not None:
         from deerflow.sandbox.lease import discard_sandbox_lease_manager
 
@@ -384,12 +428,14 @@ def shutdown_sandbox_provider() -> None:
     Provider callbacks run outside the registry lock; discard execution leases
     only after successful shutdown.
     """
-    global _default_sandbox_provider
+    global _default_sandbox_provider, _default_sandbox_factory_path
     # Detach the reference under the lock, then run the (potentially slow)
     # `shutdown()` callback outside it (see the `_provider_lock` note).
     with _provider_lock:
         provider = _default_sandbox_provider
+        factory_path = _default_sandbox_factory_path
         _default_sandbox_provider = None
+        _default_sandbox_factory_path = None
     if provider is not None and hasattr(provider, "shutdown"):
         from deerflow.sandbox.lease import discard_sandbox_lease_manager
 
@@ -401,12 +447,13 @@ def shutdown_sandbox_provider() -> None:
             with _provider_lock:
                 if _default_sandbox_provider is None:
                     _default_sandbox_provider = provider
+                    _default_sandbox_factory_path = factory_path
             raise
         else:
             discard_sandbox_lease_manager(provider)
 
 
-def set_sandbox_provider(provider: SandboxProvider) -> None:
+def set_sandbox_provider(provider: SandboxProvider, *, factory_path: str | None = None) -> None:
     """Set a custom sandbox provider instance.
 
     This allows injecting a custom or mock provider for testing purposes.
@@ -416,11 +463,19 @@ def set_sandbox_provider(provider: SandboxProvider) -> None:
 
     Args:
         provider: The SandboxProvider instance to use.
+        factory_path: Optional ``pkg.mod:Class`` path associated with ``provider``.
     """
-    global _default_sandbox_provider
+    global _default_sandbox_provider, _default_sandbox_factory_path
+    normalized_factory_path = factory_path
+    if isinstance(factory_path, str) and factory_path.strip():
+        try:
+            normalized_factory_path = resolve_sandbox_factory_path(factory_path)
+        except ValueError:
+            normalized_factory_path = factory_path.strip()
     with _provider_lock:
         previous = _default_sandbox_provider
         _default_sandbox_provider = provider
+        _default_sandbox_factory_path = normalized_factory_path
     if previous is not None and previous is not provider:
         from deerflow.sandbox.lease import discard_sandbox_lease_manager
 

@@ -1,0 +1,11 @@
+# deploy.sh starts this overlay with up --no-build.
+services:
+  frontend:
+    image: ghcr.io/bytedance/deer-flow-frontend:${DEER_FLOW_NIGHTLY_TAG:-nightly}
+    platform: linux/amd64
+  gateway:
+    image: ghcr.io/bytedance/deer-flow-backend:${DEER_FLOW_NIGHTLY_TAG:-nightly}
+    platform: linux/amd64
+  provisioner:
+    image: ghcr.io/bytedance/deer-flow-provisioner:${DEER_FLOW_NIGHTLY_TAG:-nightly}
+    platform: linux/amd64

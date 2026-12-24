@@ -5,6 +5,7 @@ import { getBackendBaseURL } from "@/core/config";
 import type {
   WechatQRLoginSession,
   ChannelConnectResponse,
+  ChannelConnectStatus,
   ChannelConnection,
   ChannelConnectionsResponse,
   ChannelProviderId,
@@ -47,17 +48,18 @@ export async function listChannelConnections(): Promise<ChannelConnection[]> {
 
 export async function connectChannelProvider(
   provider: ChannelProviderId,
-  options?: { groupName?: string },
+  options?: { groupName?: string; signal?: AbortSignal },
 ): Promise<ChannelConnectResponse> {
   const response = await fetch(
     channelsUrl(`/${encodeURIComponent(provider)}/connect`),
-    options?.groupName
-      ? {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ group_name: options.groupName }),
-        }
-      : { method: "POST" },
+    {
+      method: "POST",
+      ...(options?.signal && { signal: options.signal }),
+      ...(options?.groupName && {
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ group_name: options.groupName }),
+      }),
+    },
   );
   if (!response.ok) {
     await throwGatewayApiError(
@@ -66,6 +68,26 @@ export async function connectChannelProvider(
     );
   }
   return response.json() as Promise<ChannelConnectResponse>;
+}
+
+export async function getChannelConnectStatus(
+  provider: ChannelProviderId,
+  attemptId: string,
+  signal: AbortSignal,
+): Promise<ChannelConnectStatus> {
+  const response = await fetch(
+    channelsUrl(
+      `/${encodeURIComponent(provider)}/connect/${encodeURIComponent(attemptId)}`,
+    ),
+    { signal, cache: "no-store" },
+  );
+  if (!response.ok) {
+    await throwGatewayApiError(
+      response,
+      `Failed to check ${provider} connection: ${response.statusText}`,
+    );
+  }
+  return response.json() as Promise<ChannelConnectStatus>;
 }
 
 export async function configureChannelProvider(
