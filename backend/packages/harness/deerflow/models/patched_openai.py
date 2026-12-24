@@ -92,6 +92,10 @@ def _as_non_empty_str(value: Any) -> str | None:
     return value if isinstance(value, str) and value else None
 
 
+def _as_call_id(value: Any) -> str | None:
+    return value if isinstance(value, str) and value.strip() else None
+
+
 def _as_slot_index(value: Any) -> int | None:
     if isinstance(value, int) and not isinstance(value, bool) and value >= 0:
         return value
@@ -130,7 +134,7 @@ def _extract_single_tool_signature_event(
     if not streaming and slot is None:
         slot = _as_slot_index(tc_map.get("index"))
 
-    call_id = _as_non_empty_str(tc_map.get("id"))
+    call_id = _as_call_id(tc_map.get("id"))
     raw_func = tc_map.get("function")
     func_name = _as_non_empty_str(raw_func.get("name")) if isinstance(raw_func, Mapping) else None
     raw_arg_val = raw_func.get("arguments") if isinstance(raw_func, Mapping) else None
@@ -214,7 +218,7 @@ def _merge_extra_content(target: _CoalescedToolSignature, incoming: Mapping[str,
 
 def _merge_event_into_record(record: _CoalescedToolSignature, event: Mapping[str, Any]) -> None:
     is_stream = event.get("stream") is True
-    call_id = _as_non_empty_str(event.get("id"))
+    call_id = _as_call_id(event.get("id"))
     if record.call_id is None and call_id is not None:
         record.call_id = call_id
 
@@ -253,26 +257,37 @@ def _coalesce_tool_signature_events(events: Sequence[Mapping[str, Any]]) -> list
         if not isinstance(event, Mapping):
             continue
         slot = _as_slot_index(event.get("slot"))
-        call_id = _as_non_empty_str(event.get("id"))
+        call_id = _as_call_id(event.get("id"))
 
         if slot is not None:
             existing = next(
                 (rec for rec in records if rec.slot == slot and (rec.call_id is None or call_id is None or rec.call_id == call_id)),
                 None,
             )
+            if existing is None and call_id is not None:
+                id_matches = [rec for rec in records if rec.call_id == call_id]
+                if len(id_matches) == 1 and id_matches[0].slot is None and id_matches[0].name is None and id_matches[0].args_text is None:
+                    existing = id_matches[0]
+                    existing.slot = slot
             if existing is None:
                 existing = _CoalescedToolSignature(slot=slot)
                 records.append(existing)
             _merge_event_into_record(existing, event)
             continue
 
-        # Unindexed event (malformed stream chunk without index): only join an
-        # existing record when call_id matches uniquely; never guess by position.
+        # Unindexed event: merge by unique call_id only when at least one side is
+        # metadata-only. Complete unindexed function calls survive as distinct
+        # calls in LangChain even when they reuse the same ID, so each needs its
+        # own record.
+        ev_has_payload = _as_non_empty_str(event.get("name")) is not None or (isinstance(event.get("args"), str) and bool(event.get("args")))
         if call_id is not None:
             id_matches = [rec for rec in records if rec.call_id == call_id]
             if len(id_matches) == 1:
-                _merge_event_into_record(id_matches[0], event)
-                continue
+                target = id_matches[0]
+                target_has_payload = target.name is not None or target.args_text is not None
+                if not ev_has_payload or not target_has_payload:
+                    _merge_event_into_record(target, event)
+                    continue
 
         unslotted = _CoalescedToolSignature(slot=None)
         _merge_event_into_record(unslotted, event)
@@ -331,15 +346,20 @@ def _sanitize_chunk_for_super(chunk: dict[str, Any]) -> dict[str, Any]:
                 sanitized_tcs.append(raw_tc)
                 continue
             raw_index = tc_map.get("index")
-            has_valid_or_null_index = "index" in tc_map and (_as_slot_index(raw_index) is not None or raw_index is None)
+            slot_index = _as_slot_index(raw_index)
+            has_index = slot_index is not None
+            has_valid_or_null_index = "index" in tc_map and (has_index or raw_index is None)
             raw_func = tc_map.get("function")
             has_func_dict = isinstance(raw_func, Mapping)
-            has_func_payload = has_func_dict and (raw_func.get("name") is not None or raw_func.get("arguments") is not None)
-            has_id = _as_non_empty_str(tc_map.get("id")) is not None
+            has_indexed_func_payload = has_func_dict and (raw_func.get("name") is not None or raw_func.get("arguments") is not None)
+            has_unindexed_func_payload = has_func_dict and (_as_non_empty_str(raw_func.get("name")) is not None or _as_non_empty_str(raw_func.get("arguments")) is not None)
+            has_id = _as_call_id(tc_map.get("id")) is not None
 
-            if not (has_id or has_func_payload):
-                # Pure signature/metadata-only delta without id or function payload:
-                # omit from super() so LangChain does not fabricate an empty tool call.
+            should_forward = (has_id or has_indexed_func_payload) if has_index else has_unindexed_func_payload
+            if not should_forward:
+                # Pure signature/metadata-only delta (including unindexed
+                # id+signature updates with no function payload): omit from
+                # super() so LangChain does not fabricate an extra tool call.
                 tc_changed = True
                 continue
 
@@ -349,7 +369,7 @@ def _sanitize_chunk_for_super(chunk: dict[str, Any]) -> dict[str, Any]:
 
             tc_changed = True
             fixed_tc = dict(tc_map)
-            fixed_tc["index"] = _as_slot_index(raw_index)
+            fixed_tc["index"] = slot_index
             fixed_tc["function"] = dict(raw_func) if has_func_dict else {"name": None, "arguments": None}
             sanitized_tcs.append(fixed_tc)
 
@@ -565,11 +585,16 @@ def sync_openai_tool_signature_metadata(
         return
 
     def _compatible(rec: _CoalescedToolSignature, tc: Mapping[str, Any]) -> bool:
-        tc_id = _as_non_empty_str(tc.get("id"))
+        tc_id = _as_call_id(tc.get("id"))
         tc_name = _as_non_empty_str(tc.get("name"))
         id_ok = rec.call_id is None or tc_id is None or rec.call_id == tc_id
         name_ok = rec.name is None or tc_name is None or rec.name == tc_name
         return id_ok and name_ok
+
+    def _exact_id_compatible(rec: _CoalescedToolSignature, tc: Mapping[str, Any]) -> bool:
+        tc_id = _as_call_id(tc.get("id"))
+        tc_name = _as_non_empty_str(tc.get("name"))
+        return rec.call_id == tc_id and (rec.name is None or tc_name is None or rec.name == tc_name)
 
     def _args_match(rec: _CoalescedToolSignature, tc: Mapping[str, Any]) -> bool:
         if rec.args_text is None or "args" not in tc:
@@ -593,9 +618,24 @@ def sync_openai_tool_signature_metadata(
     else:
         for o_idx, o_tc in enumerate(orig_tool_calls):
             found = next(
-                (r_idx for r_idx, rec in enumerate(records) if r_idx not in used_rec_for_orig and _compatible(rec, o_tc) and _args_match(rec, o_tc)),
+                (r_idx for r_idx, rec in enumerate(records) if r_idx not in used_rec_for_orig and _exact_id_compatible(rec, o_tc) and _args_match(rec, o_tc)),
                 None,
             )
+            if found is None:
+                found = next(
+                    (r_idx for r_idx, rec in enumerate(records) if r_idx not in used_rec_for_orig and _compatible(rec, o_tc) and _args_match(rec, o_tc)),
+                    None,
+                )
+            if found is None:
+                found = next(
+                    (r_idx for r_idx, rec in enumerate(records) if r_idx not in used_rec_for_orig and rec.slot == o_idx and _exact_id_compatible(rec, o_tc) and _is_valid_json_object_args(rec.args_text)),
+                    None,
+                )
+            if found is None:
+                found = next(
+                    (r_idx for r_idx, rec in enumerate(records) if r_idx not in used_rec_for_orig and _exact_id_compatible(rec, o_tc) and _is_valid_json_object_args(rec.args_text)),
+                    None,
+                )
             if found is None:
                 found = next(
                     (r_idx for r_idx, rec in enumerate(records) if r_idx not in used_rec_for_orig and rec.slot == o_idx and _compatible(rec, o_tc) and _is_valid_json_object_args(rec.args_text)),
@@ -638,7 +678,7 @@ def sync_openai_tool_signature_metadata(
             used_records.add(rec_idx)
 
         event: dict[str, Any] = {"slot": new_slot}
-        call_id = _as_non_empty_str(r_tc.get("id")) or (rec.call_id if rec is not None else None)
+        call_id = _as_call_id(r_tc.get("id")) or (rec.call_id if rec is not None else None)
         name = _as_non_empty_str(r_tc.get("name")) or (rec.name if rec is not None else None)
         if call_id is not None:
             event["id"] = call_id
@@ -677,7 +717,7 @@ def sync_openai_tool_signature_metadata(
             continue
         inv_slot = len(synced_events)
         inv_event: dict[str, Any] = {"slot": inv_slot}
-        call_id = _as_non_empty_str(inv_tc.get("id")) or rec.call_id
+        call_id = _as_call_id(inv_tc.get("id")) or rec.call_id
         name = _as_non_empty_str(inv_tc.get("name")) or rec.name
         if call_id is not None:
             inv_event["id"] = call_id
@@ -717,43 +757,74 @@ def _restore_tool_call_signatures(payload_msg: dict, orig_msg: AIMessage) -> Non
     if not records or not any(rec.has_signature for rec in records):
         return
 
+    assigned: dict[int, int] = {}
     used_indices: set[int] = set()
+
+    # Pass 1: Reserve records that match an explicit (non-synthetic) payload call ID.
     for payload_idx, payload_tc in enumerate(payload_tool_calls):
         if not isinstance(payload_tc, dict):
             continue
-        p_id = _as_non_empty_str(payload_tc.get("id"))
+        p_id = _as_call_id(payload_tc.get("id"))
+        if p_id is None or _is_synthetic_dangling_id(p_id):
+            continue
         raw_func = payload_tc.get("function")
         p_name = _as_non_empty_str(raw_func.get("name")) if isinstance(raw_func, Mapping) else None
         p_args = _canonical_args(raw_func.get("arguments")) if isinstance(raw_func, Mapping) else _UNPARSED_ARGS
 
+        id_candidates = [idx for idx, rec in enumerate(records) if idx not in used_indices and rec.call_id == p_id]
+        name_filtered = [idx for idx in id_candidates if records[idx].name is None or p_name is None or records[idx].name == p_name]
         matched_idx: int | None = None
+        if len(name_filtered) == 1:
+            matched_idx = name_filtered[0]
+        elif len(name_filtered) > 1:
+            if p_args is not _UNPARSED_ARGS:
+                args_filtered = [idx for idx in name_filtered if records[idx].args_text is not None and _safe_equal(_canonical_args(records[idx].args_text), p_args)]
+                if args_filtered:
+                    matched_idx = args_filtered[0]
+            if matched_idx is None:
+                matched_idx = name_filtered[0]
 
-        if p_id is not None and not _is_synthetic_dangling_id(p_id):
-            id_candidates = [idx for idx, rec in enumerate(records) if idx not in used_indices and rec.call_id == p_id]
-            if len(id_candidates) == 1:
-                rec = records[id_candidates[0]]
-                if rec.name is None or p_name is None or rec.name == p_name:
-                    matched_idx = id_candidates[0]
-            elif len(id_candidates) > 1:
-                name_filtered = [idx for idx in id_candidates if records[idx].name is None or p_name is None or records[idx].name == p_name]
-                if len(name_filtered) > 1 and p_args is not _UNPARSED_ARGS:
-                    args_filtered = [idx for idx in name_filtered if records[idx].args_text is not None and _safe_equal(_canonical_args(records[idx].args_text), p_args)]
-                    if args_filtered:
-                        matched_idx = args_filtered[0]
-                if matched_idx is None and name_filtered:
-                    matched_idx = name_filtered[0]
+        if matched_idx is not None:
+            assigned[payload_idx] = matched_idx
+            used_indices.add(matched_idx)
 
-        if matched_idx is None and payload_idx < len(records) and payload_idx not in used_indices:
-            candidate = records[payload_idx]
-            ids_compatible = candidate.call_id is None or p_id is None or _is_synthetic_dangling_id(p_id)
-            names_compatible = candidate.name is None or p_name is None or candidate.name == p_name
-            if (candidate.slot is not None or candidate.name is not None) and ids_compatible and names_compatible:
-                matched_idx = payload_idx
+    # Pass 2: Match remaining ID-less / synthetic-ID (or unmatched) calls against
+    # unreserved records by name and arguments first, then positional fallback.
+    for payload_idx, payload_tc in enumerate(payload_tool_calls):
+        if payload_idx in assigned or not isinstance(payload_tc, dict):
+            continue
+        p_id = _as_call_id(payload_tc.get("id"))
+        is_synthetic = _is_synthetic_dangling_id(p_id)
+        raw_func = payload_tc.get("function")
+        p_name = _as_non_empty_str(raw_func.get("name")) if isinstance(raw_func, Mapping) else None
+        p_args = _canonical_args(raw_func.get("arguments")) if isinstance(raw_func, Mapping) else _UNPARSED_ARGS
 
-        if matched_idx is None:
+        eligible: list[int] = []
+        for idx, rec in enumerate(records):
+            if idx in used_indices:
+                continue
+            if rec.slot is None and rec.name is None:
+                continue
+            ids_compatible = rec.call_id is None if is_synthetic else (rec.call_id is None or p_id is None)
+            names_compatible = rec.name is None or p_name is None or rec.name == p_name
+            if ids_compatible and names_compatible:
+                eligible.append(idx)
+
+        if not eligible:
             continue
 
+        matched_idx = None
+        if p_args is not _UNPARSED_ARGS:
+            args_matches = [idx for idx in eligible if records[idx].args_text is not None and _safe_equal(_canonical_args(records[idx].args_text), p_args)]
+            if args_matches:
+                matched_idx = args_matches[0]
+        if matched_idx is None:
+            matched_idx = payload_idx if payload_idx in eligible else eligible[0]
+
+        assigned[payload_idx] = matched_idx
         used_indices.add(matched_idx)
+
+    for payload_idx, matched_idx in assigned.items():
         matched_record = records[matched_idx]
         if matched_record.has_signature:
-            _apply_record_to_payload_tool_call(payload_tc, matched_record)
+            _apply_record_to_payload_tool_call(payload_tool_calls[payload_idx], matched_record)
