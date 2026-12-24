@@ -7,9 +7,10 @@ from typing import Any, override
 from langchain.agents import AgentState
 from langchain.agents.middleware import AgentMiddleware, hook_config
 from langchain.agents.middleware.types import ModelCallResult, ModelRequest, ModelResponse
-from langchain_core.messages import HumanMessage
+from langchain_core.messages import AIMessage, HumanMessage
 from langgraph.runtime import Runtime
 
+from deerflow.agents.middlewares.tool_call_args import without_response_chain_id
 from deerflow.agents.middlewares.tool_call_metadata import clone_ai_message_with_tool_calls
 from deerflow.config.subagents_config import (
     DEFAULT_MAX_TOTAL_SUBAGENTS_PER_RUN,
@@ -38,10 +39,13 @@ _TOTAL_LIMIT_STOP_MSG = (
 )
 
 
-# ``runtime.context`` key holding the id of the AIMessage that earned the run its
-# one wrap-up call. Kept there and not in the history, so compaction cannot
-# remove it and let the run get a second one.
+# ``runtime.context`` key holding the state of the run's one wrap-up call. It is
+# kept out of the history, where compaction could remove it, and does not refer
+# to message ids, which a provider can reuse for the wrap-up reply.
 _WRAP_UP_CONTEXT_KEY = "subagent_limit_wrap_up"
+_WRAP_UP_PENDING = "pending"  # a response lost all its calls
+_WRAP_UP_GRANTED = "granted"  # the jump back to the model was used
+_WRAP_UP_ANSWERED = "answered"  # the model replied; the run gets no other one
 _WRAP_UP_PROMPT = (
     "[SUBAGENT LIMIT REACHED] Your last `task` calls were not run: this run has no subagent delegations left. "
     "Do not call `task` again. Finish any simple remaining work yourself, then give the user the final answer "
@@ -115,13 +119,9 @@ def _count_prior_delegations(delegations: object, *, run_id: str | None) -> int:
     return len(ids)
 
 
-def _wrap_up_due(state: AgentState, runtime: Runtime | None) -> bool:
-    """Whether the latest message is the one that earned the wrap-up call."""
+def _wrap_up_state(runtime: Runtime | None) -> str | None:
     context = getattr(runtime, "context", None)
-    messages = state.get("messages")
-    if not messages or not isinstance(context, dict) or _WRAP_UP_CONTEXT_KEY not in context:
-        return False
-    return messages[-1].id == context[_WRAP_UP_CONTEXT_KEY]
+    return context.get(_WRAP_UP_CONTEXT_KEY) if isinstance(context, dict) else None
 
 
 class SubagentLimitMiddleware(AgentMiddleware[AgentState]):
@@ -208,31 +208,45 @@ class SubagentLimitMiddleware(AgentMiddleware[AgentState]):
         content = _append_text(last_msg.content, _TOTAL_LIMIT_STOP_MSG) if remaining_total == 0 else None
         updated_msg = clone_ai_message_with_tool_calls(last_msg, truncated_tool_calls, content=content)
         if not truncated_tool_calls and isinstance(getattr(runtime, "context", None), dict):
-            runtime.context.setdefault(_WRAP_UP_CONTEXT_KEY, updated_msg.id)
+            runtime.context.setdefault(_WRAP_UP_CONTEXT_KEY, _WRAP_UP_PENDING)
         return {"messages": [updated_msg]}
 
-    def _with_wrap_up_prompt(self, request: ModelRequest) -> ModelRequest:
-        """Tell the model why it is called again. Request-only, never persisted."""
-        if not _wrap_up_due(request.state, request.runtime):
+    def _prepare_wrap_up(self, request: ModelRequest) -> ModelRequest:
+        """Tell the model why it is called again. Request-only, never persisted.
+
+        The state changes only once a reply arrives, so a retried request is
+        prepared the same way.
+        """
+        if _wrap_up_state(request.runtime) not in (_WRAP_UP_PENDING, _WRAP_UP_GRANTED):
             return request
-        notice = HumanMessage(content=_WRAP_UP_PROMPT, name="subagent_limit_notice", additional_kwargs={"hide_from_ui": True})
-        return request.override(messages=[*request.messages, notice])
+        # The provider's stored response still has the calls dropped here, and
+        # nothing will answer them. Send the edited history instead.
+        messages = [without_response_chain_id(message) for message in request.messages]
+        # Input that arrived in the meantime is what the model should act on.
+        if isinstance(request.state["messages"][-1], AIMessage):
+            messages.append(HumanMessage(content=_WRAP_UP_PROMPT, name="subagent_limit_notice", additional_kwargs={"hide_from_ui": True}))
+        return request.override(messages=messages)
+
+    def _handle_response(self, state: AgentState, runtime: Runtime) -> dict | None:
+        if _wrap_up_state(runtime) is not None:
+            runtime.context[_WRAP_UP_CONTEXT_KEY] = _WRAP_UP_ANSWERED
+        return self._truncate_task_calls(state, runtime)
 
     @override
     def wrap_model_call(self, request: ModelRequest, handler: Callable[[ModelRequest], ModelResponse]) -> ModelCallResult:
-        return handler(self._with_wrap_up_prompt(request))
+        return handler(self._prepare_wrap_up(request))
 
     @override
     async def awrap_model_call(self, request: ModelRequest, handler: Callable[[ModelRequest], Awaitable[ModelResponse]]) -> ModelCallResult:
-        return await handler(self._with_wrap_up_prompt(request))
+        return await handler(self._prepare_wrap_up(request))
 
     @override
     def after_model(self, state: AgentState, runtime: Runtime) -> dict | None:
-        return self._truncate_task_calls(state, runtime)
+        return self._handle_response(state, runtime)
 
     @override
     async def aafter_model(self, state: AgentState, runtime: Runtime) -> dict | None:
-        return self._truncate_task_calls(state, runtime)
+        return self._handle_response(state, runtime)
 
 
 class SubagentLimitWrapUpMiddleware(AgentMiddleware[AgentState]):
@@ -247,7 +261,10 @@ class SubagentLimitWrapUpMiddleware(AgentMiddleware[AgentState]):
     @hook_config(can_jump_to=["model"])
     @override
     def after_agent(self, state: AgentState, runtime: Runtime) -> dict | None:
-        return {"jump_to": "model"} if _wrap_up_due(state, runtime) else None
+        if _wrap_up_state(runtime) != _WRAP_UP_PENDING:
+            return None
+        runtime.context[_WRAP_UP_CONTEXT_KEY] = _WRAP_UP_GRANTED
+        return {"jump_to": "model"}
 
     @hook_config(can_jump_to=["model"])
     @override

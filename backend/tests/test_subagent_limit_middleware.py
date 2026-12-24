@@ -5,9 +5,11 @@ from unittest.mock import MagicMock
 
 import pytest
 from langchain.agents import create_agent
+from langchain.agents.middleware import ModelRetryMiddleware
 from langchain_core.language_models.chat_models import BaseChatModel
-from langchain_core.messages import AIMessage, HumanMessage
+from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 from langchain_core.outputs import ChatGeneration, ChatResult
+from langchain_openai import ChatOpenAI
 
 from deerflow.agents.middlewares.subagent_limit_middleware import (
     DEFAULT_MAX_TOTAL_SUBAGENTS,
@@ -18,7 +20,9 @@ from deerflow.agents.middlewares.subagent_limit_middleware import (
     SubagentLimitWrapUpMiddleware,
     _clamp_subagent_limit,
 )
+from deerflow.agents.middlewares.token_budget_middleware import TokenBudgetMiddleware
 from deerflow.agents.thread_state import DelegationEntry, ThreadState
+from deerflow.config.token_budget_config import TokenBudgetConfig
 
 
 def _make_runtime(run_id: str = "run-1"):
@@ -298,6 +302,95 @@ class TestTruncateTaskCalls:
         assert result["messages"][-1].tool_calls == []
         assert ("subagent delegation limit" in result["messages"][-1].content) is stubborn
         assert (result["messages"][-1].content == "final report") is not stubborn
+
+    @pytest.mark.parametrize("budget", [False, True], ids=["no-budget", "over-token-budget"])
+    def test_wrap_up_ends_after_one_reply_when_the_provider_reuses_message_ids(self, budget):
+        usage = {"input_tokens": 1_100, "output_tokens": 0, "total_tokens": 1_100}
+        replies = [
+            AIMessage(content="", id="msg_1", tool_calls=[_task_call("t1")]),
+            AIMessage(content="final report", id="msg_1", usage_metadata=usage if budget else None),
+        ]
+        requests = []
+
+        class ReusedIdModel(BaseChatModel):
+            @property
+            def _llm_type(self):
+                return "reused-id"
+
+            def bind_tools(self, tools, **kwargs):
+                return self
+
+            def _generate(self, messages, stop=None, run_manager=None, **kwargs):
+                requests.append(messages)
+                return ChatResult(generations=[ChatGeneration(message=replies[min(len(requests), 2) - 1].model_copy())])
+
+        middleware = [SubagentLimitMiddleware(max_total=1), SubagentLimitWrapUpMiddleware()]
+        if budget:
+            middleware.insert(1, TokenBudgetMiddleware.from_config(TokenBudgetConfig(enabled=True, max_tokens=1_000)))
+        agent = create_agent(ReusedIdModel(), tools=[], middleware=middleware, state_schema=ThreadState, context_schema=dict)
+        context = {"run_id": "run-2"}
+
+        result = agent.invoke(
+            {"messages": [HumanMessage("go")], "delegations": [_delegation("t0", run_id="run-2")]},
+            {"recursion_limit": 30},
+            context=context,
+        )
+
+        assert len(requests) == 2
+        assert result["messages"][-1].content.startswith("final report")
+        assert context["stop_reason"] == ("token_capped" if budget else "subagent_limit_capped")
+
+    def test_wrap_up_request_and_its_retry_do_not_continue_the_stored_response(self):
+        """The provider's stored response still holds the dropped call, which has no output."""
+        requests = []
+
+        class ResponsesModel(BaseChatModel):
+            @property
+            def _llm_type(self):
+                return "responses"
+
+            def bind_tools(self, tools, **kwargs):
+                return self
+
+            def _generate(self, messages, stop=None, run_manager=None, **kwargs):
+                requests.append(messages)
+                if len(requests) == 1:
+                    message = AIMessage(content="", tool_calls=[_task_call("dropped")], response_metadata={"id": "resp_1"})
+                elif len(requests) == 2:
+                    raise ConnectionError("try again")
+                else:
+                    message = AIMessage(content="final report", response_metadata={"id": "resp_2"})
+                return ChatResult(generations=[ChatGeneration(message=message)])
+
+        agent = create_agent(
+            ResponsesModel(),
+            tools=[],
+            middleware=[ModelRetryMiddleware(max_retries=1, initial_delay=0, jitter=False), SubagentLimitMiddleware(max_total=1), SubagentLimitWrapUpMiddleware()],
+            state_schema=ThreadState,
+            context_schema=dict,
+        )
+        result = agent.invoke(
+            {
+                "messages": [
+                    HumanMessage("go"),
+                    AIMessage(content="", tool_calls=[_task_call("t0")], response_metadata={"id": "resp_0"}),
+                    ToolMessage("finding", tool_call_id="t0"),
+                ],
+                "delegations": [_delegation("t0", run_id="run-2")],
+            },
+            context={"run_id": "run-2"},
+        )
+
+        assert len(requests) == 3
+        adapter = ChatOpenAI(model="gpt-4.1", api_key="test-key", use_responses_api=True, use_previous_response_id=True)
+        for request in requests[1:]:
+            assert request[-1].name == "subagent_limit_notice"
+            payload = adapter._get_request_payload(request)
+            assert "previous_response_id" not in payload
+            assert [item["call_id"] for item in payload["input"] if item["type"] == "function_call"] == ["t0"]
+            assert [item["call_id"] for item in payload["input"] if item["type"] == "function_call_output"] == ["t0"]
+        # Only the request copies change; the saved history keeps the provider ids.
+        assert [message.response_metadata["id"] for message in result["messages"] if message.type == "ai"] == ["resp_0", "resp_1", "resp_2"]
 
     def test_wrap_up_call_is_granted_once_even_if_history_is_compacted(self):
         limit, wrap_up = SubagentLimitMiddleware(max_total=1), SubagentLimitWrapUpMiddleware()
