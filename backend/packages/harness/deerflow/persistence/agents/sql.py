@@ -26,6 +26,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, sessionmaker
 
 from deerflow.config.agents_config import AgentConfig, validate_agent_name
+from deerflow.config.database_config import SqliteSynchronous
 from deerflow.config.paths import get_paths
 from deerflow.persistence.agents.base import (
     AgentDeleteOutcome,
@@ -35,58 +36,51 @@ from deerflow.persistence.agents.base import (
 )
 from deerflow.persistence.agents.model import AgentRow
 from deerflow.persistence.json_compat import dumps_json_safe
+from deerflow.persistence.sqlite_durability import configure_app_connection
 from deerflow.runtime.user_context import get_effective_user_id
 
 logger = logging.getLogger(__name__)
 
-# Cache sync engines by URL: the store is constructed on demand in multiple
-# places (gateway routes, the graph factory) and each process should reuse one
-# engine/pool rather than opening a connection per call. The lock keeps two
-# threads first-touching the same URL from building — and registering connect
-# listeners on — duplicate engines.
-_engines: dict[str, Engine] = {}
+# Cache sync engines: the store is constructed on demand in multiple places
+# (gateway routes, the graph factory) and each process should reuse one
+# engine/pool rather than opening a connection per call. The key includes the
+# SQLite durability, so a caller never gets an engine with another level. The
+# lock keeps two threads first-touching the same key from building — and
+# registering connect listeners on — duplicate engines.
+_engines: dict[tuple[str, SqliteSynchronous | None], Engine] = {}
 _engines_lock = threading.Lock()
 
 
-def _build_engine(url: str) -> Engine:
+def _build_engine(url: str, sqlite_synchronous: SqliteSynchronous | None = None) -> Engine:
     connect_args = {"check_same_thread": False} if url.startswith("sqlite") else {}
     # Keep JSON columns consistent with the async engine on both backends.
     engine = create_engine(url, future=True, pool_pre_ping=True, connect_args=connect_args, json_serializer=dumps_json_safe)
     if url.startswith("sqlite"):
-        # Mirror the async engine's per-connection PRAGMAs (persistence/engine.py).
-        # journal_mode=WAL is persistent on the DB file (the async bootstrap sets
-        # it), but synchronous and busy_timeout are per-connection: without this
-        # these sync connections run synchronous=FULL and pysqlite's default 5s
-        # busy_timeout rather than the async engine's NORMAL + 30s. Match them so
-        # both engines behave identically against the shared DB and a concurrent
-        # writer waits up to 30s instead of failing early on lock contention.
+        # The async engine (persistence/engine.py) uses the same function, so both
+        # engines behave identically against the shared database file.
         @event.listens_for(engine, "connect")
-        def _enable_sqlite_pragmas(dbapi_conn, _record):  # noqa: ARG001 — SQLAlchemy contract
-            cursor = dbapi_conn.cursor()
-            try:
-                cursor.execute("PRAGMA journal_mode=WAL;")
-                cursor.execute("PRAGMA synchronous=NORMAL;")
-                cursor.execute("PRAGMA foreign_keys=ON;")
-                cursor.execute("PRAGMA busy_timeout=30000;")
-            finally:
-                cursor.close()
+        def _configure_sqlite(dbapi_conn, _record):  # noqa: ARG001 — SQLAlchemy contract
+            configure_app_connection(dbapi_conn, sqlite_synchronous)
 
     return engine
 
 
-def get_sync_sessionmaker(url: str) -> sessionmaker[Session]:
+def get_sync_sessionmaker(url: str, *, sqlite_synchronous: SqliteSynchronous | None = None) -> sessionmaker[Session]:
     """Return the process-wide synchronous session factory for ``url``.
 
     Managed subagents use the same SQL engine because both stores are read by
     synchronous graph construction code as well as Gateway worker threads.
+    Pass ``database.sqlite_synchronous`` with the URL: SQLite durability is set
+    per connection, and the URL does not carry it.
     """
-    engine = _engines.get(url)
+    key = (url, sqlite_synchronous)
+    engine = _engines.get(key)
     if engine is None:
         with _engines_lock:
-            engine = _engines.get(url)
+            engine = _engines.get(key)
             if engine is None:
-                engine = _build_engine(url)
-                _engines[url] = engine
+                engine = _build_engine(url, sqlite_synchronous)
+                _engines[key] = engine
     return sessionmaker(engine, expire_on_commit=False)
 
 
@@ -101,8 +95,8 @@ def _config_document(config: dict) -> dict:
 
 
 class SqlAgentStore(AgentStore):
-    def __init__(self, url: str) -> None:
-        self._Session = get_sync_sessionmaker(url)
+    def __init__(self, url: str, *, sqlite_synchronous: SqliteSynchronous | None = None) -> None:
+        self._Session = get_sync_sessionmaker(url, sqlite_synchronous=sqlite_synchronous)
 
     def _row(self, session: Session, name: str, user_id: str) -> AgentRow | None:
         stmt = select(AgentRow).where(AgentRow.user_id == user_id, AgentRow.name == name.lower())

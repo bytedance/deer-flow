@@ -187,8 +187,8 @@ async def _close_prepared_client(preparation: asyncio.Task) -> None:
         logger.error("DeepSeek search initialization cleanup failed (%s)", type(exc).__name__)
 
 
-@tool("web_search", parse_docstring=True)
-async def web_search_tool(query: str, max_results: int = _DEFAULT_MAX_RESULTS) -> str:
+@tool("web_search", parse_docstring=True, response_format="content_and_artifact")
+async def web_search_tool(query: str, max_results: int = _DEFAULT_MAX_RESULTS) -> tuple[str, dict | None]:
     """Search the web using DeepSeek and return an answer with source links.
 
     Returns JSON with an answer and results containing title, url, and snippet.
@@ -202,10 +202,7 @@ async def web_search_tool(query: str, max_results: int = _DEFAULT_MAX_RESULTS) -
     """
     query = query.strip()
     if not query:
-        return json.dumps(
-            {"error": "Search query must not be empty", "query": query},
-            ensure_ascii=False,
-        )
+        return json.dumps({"error": "Search query must not be empty", "query": query}, ensure_ascii=False), None
     preparation = asyncio.create_task(asyncio.to_thread(_prepare))
     try:
         extras, client, error, pii_config = await asyncio.shield(preparation)
@@ -220,19 +217,16 @@ async def web_search_tool(query: str, max_results: int = _DEFAULT_MAX_RESULTS) -
         raise
     except Exception as exc:
         logger.error("DeepSeek search initialization failed (%s)", type(exc).__name__)
-        return json.dumps({"error": "DeepSeek search initialization failed", "query": query}, ensure_ascii=False)
+        return json.dumps({"error": "DeepSeek search initialization failed", "query": query}, ensure_ascii=False), None
     if error:
-        return json.dumps({"error": error, "query": query}, ensure_ascii=False)
+        return json.dumps({"error": error, "query": query}, ensure_ascii=False), None
     assert client is not None
     async with drained_async_context(client):
         try:
             options = _Options.model_validate(extras)
         except ValidationError:
             logger.error("Invalid DeepSeek search tool configuration")
-            return json.dumps(
-                {"error": "Invalid DeepSeek search tool configuration", "query": query},
-                ensure_ascii=False,
-            )
+            return json.dumps({"error": "Invalid DeepSeek search tool configuration", "query": query}, ensure_ascii=False), None
         max_results = min(
             coerce_max_results(
                 extras.get("max_results", max_results),
@@ -255,17 +249,17 @@ async def web_search_tool(query: str, max_results: int = _DEFAULT_MAX_RESULTS) -
             "max_tokens": options.max_tokens,
             "stream": False,
         }
+        artifact = None
         try:
             async with asyncio.timeout(options.timeout_seconds):
                 response = await client.post(_ENDPOINT, json=payload, timeout=options.timeout_seconds)
                 response.raise_for_status()
                 result = _normalize(response.json(), query, max_results, pii_config)
         except httpx.HTTPStatusError as exc:
-            logger.error("DeepSeek search returned HTTP %s", exc.response.status_code)
-            result = {
-                "error": f"DeepSeek search API error: HTTP {exc.response.status_code}",
-                "query": query,
-            }
+            status_code = exc.response.status_code
+            logger.error("DeepSeek search returned HTTP %s", status_code)
+            artifact = {"deerflow_http_response": {"status_code": status_code}}
+            result = {"error": f"DeepSeek search API error: HTTP {status_code}", "query": query}
         except (httpx.TimeoutException, TimeoutError):
             result = {"error": "DeepSeek search timed out", "query": query}
         except httpx.HTTPError as exc:
@@ -277,4 +271,4 @@ async def web_search_tool(query: str, max_results: int = _DEFAULT_MAX_RESULTS) -
                 "error": "DeepSeek returned an unexpected response format",
                 "query": query,
             }
-    return json.dumps(result, ensure_ascii=False)
+    return json.dumps(result, ensure_ascii=False), artifact

@@ -53,7 +53,7 @@ def make_agent_store(config: AppConfig) -> AgentStore:
             )
         from deerflow.persistence.agents.sql import SqlAgentStore
 
-        return SqlAgentStore(config.database.app_sync_sqlalchemy_url)
+        return SqlAgentStore(config.database.app_sync_sqlalchemy_url, sqlite_synchronous=config.database.sqlite_synchronous)
 
     return _file_store()
 
