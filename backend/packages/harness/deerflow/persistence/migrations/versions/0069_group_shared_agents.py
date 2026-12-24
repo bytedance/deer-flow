@@ -26,8 +26,9 @@ def upgrade() -> None:
             sa.Column("agent_id", sa.String(64), sa.ForeignKey("agents.id", ondelete="CASCADE"), primary_key=True),
             sa.Column("provider", sa.String(32), primary_key=True),
             sa.Column("group_name", sa.String(255), primary_key=True),
+            sa.Column("agent_name", sa.String(128), nullable=False),
+            sa.UniqueConstraint("provider", "group_name", "agent_name", name="uq_agent_shares_group_agent"),
         )
-        op.create_index("ix_agent_shares_group", _SHARES, ["provider", "group_name"])
 
 
 def downgrade() -> None:

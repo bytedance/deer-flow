@@ -1,6 +1,8 @@
 import asyncio
+import os
 import re
 import time
+import uuid
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 from urllib.parse import parse_qs, quote, urlsplit
@@ -1058,9 +1060,65 @@ async def test_login_replaces_the_stored_groups(monkeypatch, tmp_path):
         assert await stored() == {("keycloak", "/all"), ("keycloak", "/new")}
         await login({})
         assert await stored() == set()
-
-        # Two parallel logins of one user both see no groups and both insert.
-        await asyncio.gather(login({"groups": ["/team"]}), login({"groups": ["/team"]}))
-        assert await stored() == {("keycloak", "/team")}
     finally:
         await close_engine()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("backend", ["sqlite", "postgres"])
+async def test_overlapping_logins_store_one_complete_set_of_groups(tmp_path, backend):
+    from sqlalchemy import event, select, text
+    from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+    from support.postgres import asyncpg_test_url
+
+    from app.gateway.auth.repositories.sqlite import SQLiteUserRepository
+    from deerflow.persistence.base import Base
+    from deerflow.persistence.postgres_schema import build_asyncpg_connect_args
+    from deerflow.persistence.user.model import UserGroupRow, UserRow
+
+    schema = None
+    if backend == "sqlite":
+        engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path}/users.db")
+    else:
+        uri = os.environ.get("TEST_POSTGRES_URI")
+        if not uri:
+            pytest.skip("requires TEST_POSTGRES_URI")
+        schema = "group_logins_" + uuid.uuid4().hex
+        engine = create_async_engine(asyncpg_test_url(uri), connect_args=build_asyncpg_connect_args(schema))
+    try:
+        async with engine.begin() as conn:
+            if schema:
+                await conn.execute(text(f'CREATE SCHEMA "{schema}"'))
+            await conn.run_sync(lambda sync: Base.metadata.create_all(sync, tables=[UserRow.__table__, UserGroupRow.__table__]))
+        sessions = async_sessionmaker(engine, expire_on_commit=False)
+        async with sessions.begin() as session:
+            session.add(UserRow(id="u1", email="u1@example.com"))
+
+        # The first login stops before its commit until the second one waits for
+        # the lock or, without one, has read the stored groups.
+        first_ready, second_started = asyncio.Event(), asyncio.Event()
+
+        class PausedSession(sessions.class_):
+            async def commit(self):
+                await self.flush()
+                first_ready.set()
+                await asyncio.wait_for(second_started.wait(), 10)
+                await super().commit()
+
+        first = asyncio.create_task(SQLiteUserRepository(async_sessionmaker(engine, class_=PausedSession)).replace_groups("u1", "keycloak", frozenset({"/east"})))
+        await asyncio.wait_for(first_ready.wait(), 10)
+
+        def is_locking(statement):
+            return statement.startswith("BEGIN IMMEDIATE") or statement.endswith("FOR UPDATE")
+
+        event.listen(engine.sync_engine, "before_cursor_execute", lambda _conn, _cursor, statement, *_: is_locking(statement) and second_started.set())
+        event.listen(engine.sync_engine, "after_cursor_execute", lambda *_: second_started.set())
+        await asyncio.gather(first, SQLiteUserRepository(sessions).replace_groups("u1", "keycloak", frozenset({"/west"})))
+
+        async with sessions() as session:
+            assert {row.group_name for row in (await session.execute(select(UserGroupRow))).scalars()} == {"/west"}
+    finally:
+        if schema:
+            async with engine.begin() as conn:
+                await conn.execute(text(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE'))
+        await engine.dispose()

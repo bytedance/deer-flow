@@ -416,10 +416,10 @@ def load_agent_config(name: str | None, *, user_id: str | None = None) -> AgentC
     try:
         return store.get(name, user_id=user_id)
     except FileNotFoundError:
-        owner = store.shared_owner(name, user_id=user_id)
-        if owner is None:
+        shared = store.get_shared(name, user_id=user_id)
+        if shared is None:
             raise
-    return store.get(name, user_id=owner)
+    return shared.config
 
 
 def load_agent_soul(agent_name: str | None, *, user_id: str | None = None) -> str | None:
@@ -453,10 +453,10 @@ def load_agent_soul(agent_name: str | None, *, user_id: str | None = None) -> st
 
     store = get_agent_store()
     soul = store.get_soul(agent_name, user_id=user_id)
-    # ``None`` is also an own agent without a SOUL. ``shared_owner`` then returns
+    # ``None`` is also an own agent without a SOUL. ``get_shared`` then returns
     # None, so that agent never picks up the SOUL of a shared one.
-    if soul is None and (owner := store.shared_owner(agent_name, user_id=user_id)) is not None:
-        return store.get_soul(agent_name, user_id=owner)
+    if soul is None and (shared := store.get_shared(agent_name, user_id=user_id)) is not None:
+        return shared.soul
     return soul
 
 

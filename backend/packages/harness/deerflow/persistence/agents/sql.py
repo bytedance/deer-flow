@@ -21,7 +21,7 @@ import uuid
 from collections.abc import Hashable, Iterable
 from datetime import UTC, datetime
 
-from sqlalchemy import Engine, Select, create_engine, delete, event, exists, select, tuple_
+from sqlalchemy import Engine, Select, create_engine, delete, event, exists, select, text, tuple_
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, sessionmaker
 
@@ -34,6 +34,7 @@ from deerflow.persistence.agents.base import (
     AgentShare,
     AgentShareConflictError,
     AgentStore,
+    SharedAgent,
     parse_agent_config,
 )
 from deerflow.persistence.agents.model import AgentRow, AgentShareRow
@@ -243,13 +244,20 @@ class SqlAgentStore(AgentStore):
             return "not-custom-agent"
         return "missing"
 
-    def shared_owner(self, name: str, *, user_id: str | None = None) -> str | None:
+    def _shared_row(self, name: str, user_id: str | None) -> AgentRow | None:
         effective_user = user_id or get_effective_user_id()
         with self._Session() as session:
             if self._row(session, name, effective_user) is not None:
                 return None
-            row = session.execute(_shared_with(effective_user).where(AgentRow.name == name.lower()).limit(1)).scalar_one_or_none()
+            return session.execute(_shared_with(effective_user).where(AgentRow.name == name.lower()).limit(1)).scalar_one_or_none()
+
+    def shared_owner(self, name: str, *, user_id: str | None = None) -> str | None:
+        row = self._shared_row(name, user_id)
         return row.user_id if row is not None else None
+
+    def get_shared(self, name: str, *, user_id: str | None = None) -> SharedAgent | None:
+        row = self._shared_row(name, user_id)
+        return SharedAgent(parse_agent_config(row.config or {}, row.name), row.soul or None) if row is not None else None
 
     def list_shared(self, *, user_id: str | None = None) -> list[AgentConfig]:
         effective_user = user_id or get_effective_user_id()
@@ -276,7 +284,10 @@ class SqlAgentStore(AgentStore):
         effective_user = user_id or get_effective_user_id()
         wanted = sorted(set(shares))
         with self._Session() as session:
-            # The row lock orders two replacements of the same agent's shares.
+            # Order two replacements of the same agent's shares. SQLite ignores
+            # FOR UPDATE, so it takes the writer instead.
+            if session.get_bind().dialect.name == "sqlite":
+                session.execute(text("BEGIN IMMEDIATE"))
             stmt = select(AgentRow).where(AgentRow.user_id == effective_user, AgentRow.name == name.lower()).with_for_update()
             row = session.execute(stmt).scalar_one_or_none()
             if row is None:
@@ -291,8 +302,13 @@ class SqlAgentStore(AgentStore):
                 if taken is not None:
                     raise AgentShareConflictError(f"Group '{taken.group_name}' already gets an agent named '{row.name}' from another owner")
             session.execute(delete(AgentShareRow).where(AgentShareRow.agent_id == row.id))
-            session.add_all(AgentShareRow(agent_id=row.id, provider=share.provider, group_name=share.group) for share in wanted)
-            session.commit()
+            session.add_all(AgentShareRow(agent_id=row.id, provider=share.provider, group_name=share.group, agent_name=row.name) for share in wanted)
+            try:
+                session.commit()
+            except IntegrityError as e:
+                # The row lock covers one owner's agent only. Another owner's share
+                # that committed after the check above is caught by the unique key.
+                raise AgentShareConflictError(f"One of the groups already gets an agent named '{name.lower()}' from another owner") from e
 
     def signature(self) -> Hashable:
         # The GitHub registry uses this token to decide whether cached agent

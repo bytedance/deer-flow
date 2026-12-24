@@ -9,12 +9,14 @@ signature the GitHub registry keys its cache off.
 from __future__ import annotations
 
 import os
+import threading
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime
 from unittest import mock
 
 import pytest
-from sqlalchemy import create_engine, func, make_url, select, text
+from sqlalchemy import create_engine, event, func, make_url, select, text
 
 import deerflow.persistence.agents.model as agent_model
 from deerflow.config.agents_config import AgentConfig, list_custom_agents, load_agent_config, load_agent_soul, shared_agent_owner
@@ -433,6 +435,59 @@ def test_one_group_gets_one_agent_per_name(sharing):
     sharing.set_shares("reviewer", [AgentShare("keycloak", "/all")], user_id="owner2")
     assert shared_agent_owner("reviewer", user_id="member") == "owner"
     assert [agent.description for agent in list_custom_agents(user_id="member")] == ["shared"]
+
+
+def test_parallel_shares_of_two_owners_give_a_group_one_agent_per_name(sharing):
+    sharing.create("reviewer", {"description": "second"}, "", user_id="owner2")
+    engine = sharing._Session.kw["bind"]
+    first_ready, second_started = threading.Event(), threading.Event()
+    first_thread = threading.get_ident()
+
+    # The first owner stops before the commit until the second one is about to
+    # wait: for the writer on SQLite, for the unique key on PostgreSQL.
+    def pause_first(_session):
+        if threading.get_ident() == first_thread:
+            _session.flush()
+            first_ready.set()
+            second_started.wait(5)
+
+    def watch_second(_conn, _cursor, statement, *_):
+        if threading.get_ident() != first_thread and statement.startswith(("BEGIN IMMEDIATE", "INSERT INTO agent_shares")):
+            second_started.set()
+
+    def share_second():
+        assert first_ready.wait(10)
+        sharing.set_shares("reviewer", [_TEAM], user_id="owner2")
+
+    event.listen(sharing._Session, "before_commit", pause_first)
+    event.listen(engine, "before_cursor_execute", watch_second)
+    with ThreadPoolExecutor(1) as pool:
+        second = pool.submit(share_second)
+        sharing.set_shares("reviewer", [_TEAM], user_id="owner")
+        with pytest.raises(AgentShareConflictError):
+            second.result(timeout=20)
+
+    assert sharing.get_shares("reviewer", user_id="owner") == [_TEAM]
+    assert sharing.get_shares("reviewer", user_id="owner2") == []
+
+
+@pytest.mark.parametrize("load", [lambda: load_agent_config("reviewer", user_id="member").description, lambda: load_agent_soul("reviewer", user_id="member")])
+def test_loaders_never_return_a_revision_that_was_not_shared(sharing, load):
+    sharing.set_shares("reviewer", [_TEAM], user_id="owner")
+    shared = load()
+    pending = [True]
+
+    # Right after the share query ran, the owner stops sharing and edits.
+    def unshare_and_edit(_conn, _cursor, statement, *_):
+        if pending and "agent_shares" in statement:
+            pending.clear()
+            sharing.set_shares("reviewer", [], user_id="owner")
+            sharing.update("reviewer", {"description": "private"}, "Private soul", user_id="owner")
+
+    event.listen(sharing._Session.kw["bind"], "after_cursor_execute", unshare_and_edit)
+    assert load() == shared
+    assert not pending
+    assert sharing.get("reviewer", user_id="owner").description == "private"
 
 
 def test_shares_are_replaced_and_end_with_the_agent(sharing):

@@ -449,20 +449,17 @@ class SQLiteUserRepository(UserRepository):
 
     async def replace_groups(self, user_id: str, provider: str, groups: frozenset[str]) -> None:
         wanted = {(provider, group) for group in groups}
-        for attempt in range(2):
-            async with self._sf() as session:
-                rows = (await session.execute(select(UserGroupRow).where(UserGroupRow.user_id == user_id))).scalars().all()
-                stored = {(row.provider, row.group_name) for row in rows}
-                if stored == wanted:
-                    return
-                for row_provider, group in stored - wanted:
-                    await session.execute(delete(UserGroupRow).where(UserGroupRow.user_id == user_id, UserGroupRow.provider == row_provider, UserGroupRow.group_name == group))
-                session.add_all(UserGroupRow(user_id=user_id, provider=row_provider, group_name=group) for row_provider, group in wanted - stored)
-                try:
-                    await session.commit()
-                    return
-                except IntegrityError:
-                    # A second login of the same user stored the group first.
-                    await session.rollback()
-                    if attempt:
-                        raise
+        async with self._sf() as session:
+            # Overlapping logins of one user replace the groups one after the
+            # other. Without the lock both read the same stored groups, and their
+            # inserts add up to a set that neither login supplied.
+            if session.get_bind().dialect.name == "sqlite":
+                await session.execute(text("BEGIN IMMEDIATE"))
+            else:
+                await session.execute(select(UserRow.id).where(UserRow.id == user_id).with_for_update())
+            rows = (await session.execute(select(UserGroupRow).where(UserGroupRow.user_id == user_id))).scalars().all()
+            stored = {(row.provider, row.group_name) for row in rows}
+            for row_provider, group in stored - wanted:
+                await session.execute(delete(UserGroupRow).where(UserGroupRow.user_id == user_id, UserGroupRow.provider == row_provider, UserGroupRow.group_name == group))
+            session.add_all(UserGroupRow(user_id=user_id, provider=row_provider, group_name=group) for row_provider, group in wanted - stored)
+            await session.commit()

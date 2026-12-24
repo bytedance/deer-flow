@@ -94,12 +94,23 @@ class AgentShare(NamedTuple):
     group: str
 
 
+class SharedAgent(NamedTuple):
+    """An agent a user has through a group share.
+
+    Both parts come from the row the membership and share query selected, so a
+    concurrent unshare and edit can never surface a revision that was not shared.
+    """
+
+    config: AgentConfig
+    soul: str | None
+
+
 class AgentStore(abc.ABC):
     """Agent definitions by ``(user_id, name)``.
 
-    Every method except :meth:`shared_owner` and :meth:`list_shared` sees only
-    the agents ``user_id`` owns, so a write can never reach a shared agent
-    through a member. The loaders in ``config/agents_config.py`` add the shared
+    Every method except :meth:`shared_owner`, :meth:`get_shared` and
+    :meth:`list_shared` sees only the agents ``user_id`` owns, so a write can
+    never reach a shared agent through a member. The loaders in ``config/agents_config.py`` add the shared
     agents to the read path.
     """
 
@@ -178,6 +189,10 @@ class AgentStore(abc.ABC):
         ``None`` when nothing is shared under that name, and when ``user_id``
         owns an agent of that name: the own agent wins.
         """
+        return None
+
+    def get_shared(self, name: str, *, user_id: str | None = None) -> SharedAgent | None:
+        """Return the agent :meth:`shared_owner` resolves for ``user_id``, read together with the share."""
         return None
 
     def list_shared(self, *, user_id: str | None = None) -> list[AgentConfig]:
