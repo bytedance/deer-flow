@@ -324,7 +324,7 @@ def web_search_tool(query: str, max_results: int = 5, time_range: SearchTimeRang
 
     Returns:
         JSON containing query, total_results and results, or an error.
-        The artifact contains the provider HTTP status code for non-2xx responses and is otherwise None.
+        The artifact contains the provider HTTP status code for 4xx or 5xx responses and is otherwise None.
     """
     config = get_app_config().get_tool_config("web_search")
     if config is not None and "max_results" in config.model_extra:
@@ -393,7 +393,7 @@ def image_search_tool(query: str, max_results: int = 5) -> tuple[str, dict | Non
 
     Returns:
         JSON containing query, total_results, results and a usage hint, or an error.
-        The artifact contains the provider HTTP status code for non-2xx responses and is otherwise None.
+        The artifact contains the provider HTTP status code for 4xx or 5xx responses and is otherwise None.
     """
     config = get_app_config().get_tool_config("image_search")
     if config is not None and "max_results" in config.model_extra:
