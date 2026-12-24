@@ -26,6 +26,7 @@ All URLs are configurable via environment variables. **Read these env vars befor
 | `DEERFLOW_URL`          | `http://localhost:2026`                  | Unified proxy base URL             |
 | `DEERFLOW_GATEWAY_URL`  | `${DEERFLOW_URL}`                        | Gateway API base (models, skills, memory, uploads) |
 | `DEERFLOW_LANGGRAPH_URL`| `${DEERFLOW_URL}/api/langgraph`          | LangGraph API base (threads, runs) |
+| `DEERFLOW_TOKEN`        | (unset)                                  | Personal access token (`dfp_...`) for deployments with authentication |
 
 When making curl calls, always resolve the URL like this:
 
@@ -35,6 +36,21 @@ DEERFLOW_URL="${DEERFLOW_URL:-http://localhost:2026}"
 DEERFLOW_GATEWAY_URL="${DEERFLOW_GATEWAY_URL:-$DEERFLOW_URL}"
 DEERFLOW_LANGGRAPH_URL="${DEERFLOW_LANGGRAPH_URL:-$DEERFLOW_URL/api/langgraph}"
 ```
+
+### Authentication
+
+DeerFlow requires login by default, so API calls without a credential fail
+with 401, or 403 "CSRF token missing" for POST requests. When
+`DEERFLOW_TOKEN` is set, add `-H "Authorization: Bearer $DEERFLOW_TOKEN"` to
+every curl call below except the health check; the helper scripts do this
+automatically. Create the token while logged in with
+`POST /api/v1/auth/pats` and the scopes `threads:read`, `threads:write`,
+`runs:create` and `runs:read` (see "Personal Access Tokens" in
+`backend/docs/API.md`). A token works for thread and run operations (sending
+messages, listing threads, history) and, with the `agents:read` scope, for
+listing agents. Models, skills, memory and upload routes do not
+accept tokens; they need a browser session or a local instance started with
+`DEER_FLOW_AUTH_DISABLED=1`.
 
 ## Available Operations
 
