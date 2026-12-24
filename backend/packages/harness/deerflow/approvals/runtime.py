@@ -75,12 +75,27 @@ class ApprovalRuntime:
                         return current["response"]
                     await asyncio.sleep(0.25)
         except (TimeoutError, ApprovalConflict):
-            return {"responses": [{"request_id": plan["request_id"], "tool_call_id": plan["tool_call_id"], "option_id": "reject"}]}
+            return await self._rejected_response(plan)
         except asyncio.CancelledError:
             from deerflow.utils.file_io import await_drained
 
             await await_drained(self.store.cancel_request(plan["request_id"], scope=self.scope))
             raise
+
+    async def _rejected_response(self, plan):
+        """Reject an approval nobody answered, unless an answer landed first.
+
+        The deadline can pass while a human answer is being written, so the
+        store is read again before a reject is synthesized. A recorded answer
+        is returned instead, because it is the decision the human made.
+        """
+        try:
+            current = await self.store.get(plan["request_id"], scope=self.scope)
+        except Exception:
+            current = None
+        if current is not None and current["status"] == "decided" and current["response"]:
+            return current["response"]
+        return {"responses": [{"request_id": plan["request_id"], "tool_call_id": plan["tool_call_id"], "option_id": "reject"}]}
 
     async def record_decision(self, plan, decision, *, arguments=None):
         self._check_active()

@@ -116,22 +116,64 @@ class ApprovalStore:
         if row is None or row["fingerprint"] != fingerprint or row["status"] not in ("decided", "consumed") or row["response"] != response:
             raise ApprovalConflict("Approval expired, was cancelled, or already has a different answer")
 
+    @staticmethod
+    def _terminal_values(row, *, decision, response):
+        """The terminal values for an observed row, or None when it is already terminal.
+
+        A recorded human answer is authoritative, so a decided row may only be
+        consumed with the answer that was recorded for it. A consumed row is
+        terminal: the same decision is idempotent, a different one is refused.
+        """
+        if row["status"] == "consumed":
+            if row["decision"] != decision or (response is not None and row["response"] != response):
+                raise ApprovalConflict("Approval already settled with a different decision")
+            return None
+        if row["status"] == "decided":
+            recorded = (row["response"] or {}).get("responses") or []
+            options = {item.get("option_id") for item in recorded if isinstance(item, dict)}
+            if options and decision not in options:
+                raise ApprovalConflict("Approval already has a different answer")
+            if response is not None and row["response"] is not None and row["response"] != response:
+                raise ApprovalConflict("Approval already has a different answer")
+        values = {"status": "consumed", "decision": decision}
+        if response is not None:
+            values["response"] = copy.deepcopy(response)
+        return values
+
     async def finish(self, request_id, *, scope, decision, response=None) -> None:
+        """Compare-and-set the terminal state of an approval.
+
+        A pending request may be consumed, and a decided request may be
+        consumed with the answer that was recorded for it. A terminal write
+        never replaces a recorded answer with a different decision, and it
+        never changes an already-effective decision.
+        """
         if self.sf is None:
             async with self.lock:
                 row = self.rows.get(request_id)
                 if row is None or not self._matches(row, scope) or row["status"] not in ("pending", "decided", "consumed"):
                     raise ApprovalConflict("Approval is no longer active")
-                row.update(status="consumed", decision=decision, response=copy.deepcopy(response) if response is not None else row["response"])
+                values = self._terminal_values(row, decision=decision, response=response)
+                if values is None:
+                    return
+                row.update(**values)
             return
-        values = {"status": "consumed", "decision": decision}
-        if response is not None:
-            values["response"] = copy.deepcopy(response)
-        async with self.sf() as session:
-            result = await session.execute(update(ToolApprovalRow).where(*self._scope(scope), ToolApprovalRow.request_id == request_id, ToolApprovalRow.status.in_(("pending", "decided", "consumed"))).values(**values))
-            await session.commit()
-            if result.rowcount != 1:
+        for _ in range(3):
+            row = await self.get(request_id, scope=scope)
+            if row is None or row["status"] not in ("pending", "decided", "consumed"):
                 raise ApprovalConflict("Approval is no longer active")
+            values = self._terminal_values(row, decision=decision, response=response)
+            if values is None:
+                return
+            # The status is part of the comparison, so a write that raced with
+            # a decision or another terminal write matches nothing and is
+            # re-evaluated against the state that actually landed.
+            async with self.sf() as session:
+                result = await session.execute(update(ToolApprovalRow).where(*self._scope(scope), ToolApprovalRow.request_id == request_id, ToolApprovalRow.status == row["status"]).values(**values))
+                await session.commit()
+                if result.rowcount == 1:
+                    return
+        raise ApprovalConflict("Approval was settled by another writer")
 
     async def cancel_run(self, run_id, *, scope):
         if self.sf is None:

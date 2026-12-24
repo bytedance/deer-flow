@@ -293,6 +293,57 @@ async def test_child_approval_deadline_rejects_without_a_human_answer():
     await bridge.close()
 
 
+class _DeadlineStore(ApprovalStore):
+    """An approval store that hides a recorded answer until the deadline passes.
+
+    The runtime polls the store every 0.25s. This store keeps reporting the
+    request as pending until the deadline passes, so a recorded answer is
+    only visible to the read that follows the deadline. That read is the one
+    the runtime has to make before it rejects an approval nobody answered.
+    """
+
+    def __init__(self, deadline):
+        super().__init__()
+        self.deadline = deadline
+        self.gets = 0
+        self.polled = asyncio.Event()
+
+    async def get(self, request_id, *, scope):
+        self.gets += 1
+        self.polled.set()
+        if time.monotonic() < self.deadline - 0.05:
+            return {"request_id": request_id, "status": "pending", "response": None}
+        return await super().get(request_id, scope=scope)
+
+
+@pytest.mark.asyncio
+async def test_child_approval_deadline_keeps_an_answer_that_landed_first():
+    """An answer recorded before the deadline is the answer, not a synthesized reject.
+
+    The answer lands while the poll loop still sees the request as pending,
+    so the deadline passes without the loop observing it. The runtime has to
+    read the store again before it rejects an approval nobody answered.
+    """
+    scope = ("owner", "thread", "incarnation")
+    timeout = 1.0
+    store = _DeadlineStore(time.monotonic() + timeout)
+    bridge = ApprovalRuntime(store, scope=scope, run_id="run", mode="ask", timeout=timeout, record=SimpleNamespace(ownership_lost=False, abort_event=threading.Event()))
+    plan = {"request_id": "request", "tool_call_id": "call", "fingerprint": "operation"}
+    answer = {"responses": [{"request_id": "request", "tool_call_id": "call", "option_id": "approve"}]}
+
+    async def answer_after_the_first_poll():
+        await store.polled.wait()
+        await store.decide("request", answer, scope=scope, fingerprint="operation")
+
+    answering = asyncio.create_task(answer_after_the_first_poll())
+    try:
+        result = await bridge.wait_for_decision(plan, {"version": 2})
+    finally:
+        await answering
+        await bridge.close()
+    assert result["responses"][0]["option_id"] == "approve"
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("oversized", [False, True])
 async def test_reviewer_timeout_and_input_limit_require_human_review(monkeypatch, oversized):
@@ -1238,3 +1289,38 @@ def test_edit_notice_survives_guard_and_keeps_result_name(name):
     projected = tool_result_for_model(_record_edit(blocked, "a", {"changes": [], "omitted": True}))
     assert "reviewer_edit" in json.loads(projected.content)
     assert blocked.name == name and blocked.content == "Denied" and projected.status == "error"
+
+
+@pytest.mark.asyncio
+async def test_a_recorded_answer_is_not_replaced_by_a_later_terminal_write(store):
+    """A human answer that the store already holds stays the answer."""
+    answer = {"responses": [{"request_id": "request", "tool_call_id": "call", "option_id": "approve"}]}
+    await store.create(pending())
+    await store.decide("request", answer, scope=SCOPE, fingerprint="fingerprint")
+    with pytest.raises(ApprovalConflict):
+        await store.finish("request", scope=SCOPE, decision="reject")
+    row = await store.get("request", scope=SCOPE)
+    assert row["response"] == answer
+    assert row["decision"] != "reject"
+
+
+@pytest.mark.asyncio
+async def test_an_effective_thread_grant_survives_a_repeated_terminal_write(store):
+    """A second terminal write cannot destroy a grant that is already in effect."""
+    await store.create(pending())
+    await store.finish("request", scope=SCOPE, decision="approve_thread")
+    assert await store.has_grant("fingerprint", scope=SCOPE)
+    with pytest.raises(ApprovalConflict):
+        await store.finish("request", scope=SCOPE, decision="reject")
+    assert await store.has_grant("fingerprint", scope=SCOPE)
+
+
+@pytest.mark.asyncio
+async def test_repeating_the_same_terminal_write_is_idempotent(store):
+    """The same decision written twice settles once and stays settled."""
+    await store.create(pending())
+    await store.finish("request", scope=SCOPE, decision="approve")
+    await store.finish("request", scope=SCOPE, decision="approve")
+    row = await store.get("request", scope=SCOPE)
+    assert row["status"] == "consumed"
+    assert row["decision"] == "approve"
