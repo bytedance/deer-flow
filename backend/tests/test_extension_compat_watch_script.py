@@ -162,6 +162,10 @@ def test_generated_at_without_timezone_is_rejected():
         {**entry(), "required": "yes"},
         {**entry(), "status": "exploded"},
         {**entry(), "ci_url": ""},
+        entry(status="failed", ci_url=None),
+        entry(status="setup_failed", ci_url=None),
+        entry(status="missing", ci_url=""),
+        {key: value for key, value in entry(status="missing").items() if key != "ci_url"},
     ],
 )
 def test_invalid_entries_are_rejected(raw):
@@ -267,13 +271,31 @@ def test_identical_comment_is_not_reposted_on_manual_rerun():
     assert ("comment", 7) not in github.calls
 
 
-def test_new_failure_status_adds_an_update_comment():
-    parsed, entries = validate(report([entry(status="failed")]))
-    regressions, _ = watcher.classify(entries)
-    github = StubGitHub(issues=[{"number": 7, "title": "[compat] deerflow-extension-anysearch @ 2.2.0"}])
-    actions = watcher.reconcile(github, parsed, regressions, entries, label="extension-compat-regression", dry_run=False)
-    assert actions["updated"] == ["[compat] deerflow-extension-anysearch @ 2.2.0"]
-    assert ("comment", 7) in github.calls
+@pytest.mark.parametrize(
+    "intermediate",
+    [
+        pytest.param([entry(status="setup_failed")], id="setup_failed"),
+        pytest.param([entry(status="missing", ci_url=None)], id="missing"),
+        pytest.param([entry(status="failed", required=False)], id="non_required_failure"),
+        pytest.param([entry(status="setup_failed", host_ref="main"), entry(status="passed", host_ref="v2.2.0")], id="same_version_different_refs"),
+    ],
+)
+def test_unconfirmed_recovery_keeps_original_issue_for_next_failure(intermediate):
+    github = StubGitHub()
+    title = "[compat] deerflow-extension-anysearch @ 2.2.0"
+
+    def run(run_id, results):
+        parsed, entries = validate(report(results, run_id=run_id))
+        regressions, _ = watcher.classify(entries)
+        return watcher.reconcile(github, parsed, regressions, entries, label=watcher.DEFAULT_LABEL, dry_run=False)
+
+    assert run(1, [entry(status="failed")])["opened"] == [title]
+    number = github.issues[0]["number"]
+    assert run(2, intermediate)["unchanged"] == [title]
+    assert github.comments[number] == []
+    assert run(3, [entry(status="failed")])["updated"] == [title]
+    assert github.issues == [{"number": number, "title": title}]
+    assert ("comment", number) in github.calls
 
 
 def test_recovered_regression_is_closed_with_recovery_comment():
