@@ -36,9 +36,11 @@ from langchain_core.messages import AIMessage, AIMessageChunk, HumanMessage, Sys
 from langchain_core.runnables import RunnableConfig
 from langgraph.graph.state import CompiledStateGraph
 
+from deerflow.agents.interaction_policy import RunInteractionMode, resolve_run_interaction_policy
 from deerflow.agents.lead_agent.agent import _authorize_model_name, _resolve_model_name, build_middlewares
 from deerflow.agents.lead_agent.prompt import apply_prompt_template, get_enabled_skills_for_config, has_bash_tool
 from deerflow.agents.middlewares.tool_declarations import layer_one_outcome, narrow_declared_tools, verify_declared_tool_view
+from deerflow.agents.middlewares.tool_result_meta import TOOL_META_KEY
 from deerflow.agents.thread_state import get_thread_state_schema, normalize_middleware_state_schemas
 from deerflow.authz.principal import build_principal_from_context
 from deerflow.config.agents_config import AGENT_NAME_PATTERN, AgentConfig, load_agent_config
@@ -93,6 +95,25 @@ from deerflow.uploads.manager import (
 from deerflow.utils.thread_id import resolve_thread_id, validate_thread_id
 
 logger = logging.getLogger(__name__)
+
+_DEFAULT_RECURSION_LIMIT = 100
+
+
+def _normalize_interaction_mode(mode: RunInteractionMode | str) -> RunInteractionMode:
+    """Validate and coerce an explicit run interaction mode."""
+    try:
+        return RunInteractionMode(str(mode))
+    except ValueError as exc:
+        valid_modes = ", ".join(item.value for item in RunInteractionMode)
+        raise ValueError(f"Invalid interaction_mode {mode!r}; expected one of: {valid_modes}") from exc
+
+
+def _valid_exit_code(value: Any) -> int | None:
+    """Return ``value`` as an int exit code, rejecting booleans and non-ints."""
+    if isinstance(value, int) and not isinstance(value, bool):
+        return value
+    return None
+
 
 _EMBEDDED_AUTHORIZATION_CONTEXT_KEYS = frozenset(
     {
@@ -232,6 +253,9 @@ class DeerFlowClient:
         available_skills: set[str] | None = None,
         middlewares: Sequence[AgentMiddleware] | None = None,
         environment: str | None = None,
+        system_prompt: str | None = None,
+        interaction_mode: RunInteractionMode | str | None = None,
+        raise_on_llm_error: bool = False,
     ):
         """Initialize the client.
 
@@ -255,6 +279,21 @@ class DeerFlowClient:
                 ``DEER_FLOW_ENV`` or ``ENVIRONMENT`` env vars. Pass an
                 explicit value for programmatic callers that do not want
                 env-var coupling.
+            system_prompt: Optional literal system prompt that bypasses
+                ``apply_prompt_template()`` when provided.
+            interaction_mode: Optional run interaction mode (e.g.
+                ``"autonomous"``, ``"scheduled"``, ``"webhook"``, or
+                ``"interactive"``). Non-interactive modes suppress
+                ``ask_clarification`` and clarification interrupts, matching
+                ``make_lead_agent``.
+            raise_on_llm_error: When ``True``, re-raise provider errors after
+                retries/recovery are exhausted (and raise
+                ``LLMCircuitBreakerOpenError`` when the circuit breaker is
+                open) instead of returning a synthetic fallback ``AIMessage``.
+                Applies to the lead agent's middleware chain only
+                (``build_middlewares`` -> ``build_lead_runtime_middlewares``);
+                delegated subagents (``build_subagent_runtime_middlewares``)
+                keep the default fallback behavior.
         """
         if config_path is not None:
             reload_app_config(config_path)
@@ -281,6 +320,9 @@ class DeerFlowClient:
         self._available_skills = set(available_skills) if available_skills is not None else None
         self._middlewares = list(middlewares) if middlewares else []
         self._environment = environment
+        self._system_prompt = system_prompt
+        self._interaction_mode: RunInteractionMode | None = _normalize_interaction_mode(interaction_mode) if interaction_mode is not None else None
+        self._raise_on_llm_error = bool(raise_on_llm_error)
         self._thread_incarnations: dict[str, str] = {}
 
         # Lazy agent — created on first call, recreated when config changes.
@@ -325,6 +367,31 @@ class DeerFlowClient:
         cls._atomic_write_json(config_path, config_data)
         reload_extensions_config()
 
+    def _resolve_recursion_limit(self, override: Any = None) -> int:
+        """Resolve effective ``recursion_limit`` from overrides and ``AppConfig``.
+
+        Explicit positive integer overrides from trusted in-process CLI and
+        embedded callers are passed through unclamped; ``max_recursion_limit``
+        caps the configured ``AppConfig.recursion_limit`` default when no
+        explicit budget is supplied.
+        """
+        if isinstance(override, int) and not isinstance(override, bool) and override > 0:
+            return override
+
+        raw_default = getattr(self._app_config, "recursion_limit", None)
+        default_limit = raw_default if isinstance(raw_default, int) and not isinstance(raw_default, bool) and raw_default > 0 else _DEFAULT_RECURSION_LIMIT
+        raw_max = getattr(self._app_config, "max_recursion_limit", None)
+        max_limit = raw_max if isinstance(raw_max, int) and not isinstance(raw_max, bool) and raw_max > 0 else None
+        if max_limit is not None and default_limit > max_limit:
+            logger.warning(
+                "recursion_limit %d exceeds max_recursion_limit %d; clamped to %d",
+                default_limit,
+                max_limit,
+                max_limit,
+            )
+            default_limit = max_limit
+        return default_limit
+
     def _get_runnable_config(self, thread_id: str, **overrides) -> RunnableConfig:
         """Build a RunnableConfig for agent invocation."""
         configurable = {
@@ -336,9 +403,12 @@ class DeerFlowClient:
         }
         if "reasoning_effort" in overrides:
             configurable["reasoning_effort"] = overrides["reasoning_effort"]
+        interaction_mode = overrides.get("interaction_mode", getattr(self, "_interaction_mode", None))
+        if interaction_mode is not None:
+            configurable["interaction_mode"] = _normalize_interaction_mode(interaction_mode).value
         return RunnableConfig(
             configurable=configurable,
-            recursion_limit=overrides.get("recursion_limit", 100),
+            recursion_limit=self._resolve_recursion_limit(overrides.get("recursion_limit")),
         )
 
     def _ensure_agent(self, config: RunnableConfig, *, context: Mapping[str, Any] | None = None) -> tuple[CompiledStateGraph, str | None]:
@@ -395,6 +465,9 @@ class DeerFlowClient:
                 principal.is_internal,
                 copy.deepcopy(principal.attributes),
             )
+        custom_system_prompt = getattr(self, "_system_prompt", None)
+        raise_on_llm_error = bool(getattr(self, "_raise_on_llm_error", False))
+        interaction_policy = resolve_run_interaction_policy({"configurable": config.get("configurable"), "context": context})
         key = (
             cfg.get("model_name"),
             cfg.get("thinking_enabled"),
@@ -414,6 +487,9 @@ class DeerFlowClient:
             mcp_catalog_revision,
             authorization_identity,
             is_host_bash_allowed(self._app_config),
+            custom_system_prompt,
+            interaction_policy.mode,
+            raise_on_llm_error,
         )
 
         # Snapshot the key and graph together; another turn may replace the
@@ -524,6 +600,8 @@ class DeerFlowClient:
             mcp_user_id=effective_user_id,
             mcp_discovery_status=mcp_discovery_status,
         )
+        if interaction_policy.disabled_tool_names:
+            tools = [tool for tool in tools if tool.name not in interaction_policy.disabled_tool_names]
 
         # Add framework-provided tools before authorization so Layer 1 sees
         # every capability that can become model-visible.
@@ -582,6 +660,7 @@ class DeerFlowClient:
                 skill_authorization=skill_authorization,
                 subagent_execution_capacity=subagent_execution_capacity,
                 model_fallbacks=model_fallbacks,
+                **({"raise_on_llm_error": True} if raise_on_llm_error else {}),
             ),
             outcome=layer_one,
             context=cfg,
@@ -595,11 +674,10 @@ class DeerFlowClient:
         )
         verify_declared_tool_view(bound_middlewares, authorized_names=declared_authorized)
 
-        kwargs: dict[str, Any] = {
-            "model": chat_model,
-            "tools": final_tools,
-            "middleware": bound_middlewares,
-            "system_prompt": apply_prompt_template(
+        system_prompt = (
+            custom_system_prompt
+            if custom_system_prompt is not None
+            else apply_prompt_template(
                 subagent_enabled=subagent_enabled,
                 max_concurrent_subagents=max_concurrent_subagents,
                 max_total_subagents=max_total_subagents,
@@ -611,9 +689,16 @@ class DeerFlowClient:
                 user_id=effective_user_id,
                 skill_names=skill_setup.skill_names or None,
                 subagent_execution_capacity=subagent_execution_capacity,
+                interaction_policy=interaction_policy,
                 memory_enabled=memory_enabled,
                 bash_available=has_bash_tool(authorized_tools),
-            ),
+            )
+        )
+        kwargs: dict[str, Any] = {
+            "model": chat_model,
+            "tools": final_tools,
+            "middleware": bound_middlewares,
+            "system_prompt": system_prompt,
             "state_schema": get_thread_state_schema(self._checkpoint_channel_mode, self._checkpoint_snapshot_frequency),
         }
         checkpointer = self._checkpointer
@@ -707,7 +792,26 @@ class DeerFlowClient:
             "tool_call_id": msg.tool_call_id,
             "id": msg.id,
         }
-        if (artifact := getattr(msg, "artifact", None)) is not None:
+        additional_kwargs = getattr(msg, "additional_kwargs", None)
+        tool_meta = additional_kwargs.get(TOOL_META_KEY) if isinstance(additional_kwargs, Mapping) else None
+        meta_status = tool_meta.get("status") if isinstance(tool_meta, Mapping) else None
+        msg_status = getattr(msg, "status", None)
+
+        status: str | None = meta_status if isinstance(meta_status, str) and meta_status else None
+        if msg_status == "error" or status is None:
+            if isinstance(msg_status, str) and msg_status:
+                status = msg_status
+        if status is not None:
+            data["status"] = status
+
+        artifact = getattr(msg, "artifact", None)
+        exit_code = _valid_exit_code(tool_meta.get("exit_code")) if isinstance(tool_meta, Mapping) else None
+        if exit_code is None and isinstance(artifact, Mapping):
+            exit_code = _valid_exit_code(artifact.get("exit_code"))
+        if exit_code is not None:
+            data["exit_code"] = exit_code
+
+        if artifact is not None:
             data["artifact"] = artifact
         return StreamEvent(type="messages-tuple", data=data)
 
@@ -1096,8 +1200,8 @@ class DeerFlowClient:
             - type="messages-tuple"  data={"type": "ai", "content": <delta>, "id": str, "usage_metadata": {...}}
             - type="messages-tuple"  data={"type": "ai", "content": "", "id": str, "tool_calls": [...]}
             - type="messages-tuple"  data={"type": "ai", "content": "", "id": str, "additional_kwargs": {...}}
-            - type="messages-tuple"  data={"type": "tool", "content": str, "name": str, "tool_call_id": str, "id": str}
-              Tool results also include ``"artifact"`` when the source ToolMessage has a non-None artifact.
+            - type="messages-tuple"  data={"type": "tool", "content": str, "name": str, "tool_call_id": str, "id": str, "status": str}
+              Tool results also include ``"exit_code"`` (when present as an integer) and ``"artifact"`` (when non-None).
             - type="end"             data={"usage": {"input_tokens": int, "output_tokens": int, "total_tokens": int}}
         """
         thread_id = resolve_thread_id(thread_id)
@@ -1154,6 +1258,8 @@ class DeerFlowClient:
         # survives worker/isolated-loop boundaries and matches the identity
         # used by prompt assembly and the agent cache.
         context["user_id"] = effective_user_id
+        if (interaction_mode := (config.get("configurable") or {}).get("interaction_mode")) is not None:
+            context["interaction_mode"] = interaction_mode
         agent, effective_model_name = self._ensure_agent(config, context=context)
         configurable = config.get("configurable") or {}
         inject_langfuse_metadata(

@@ -439,6 +439,7 @@ def _build_runtime_middlewares(
     skill_authorization=None,
     user_id: str | None = None,
     skill_storage: SkillStorage | None = None,
+    raise_on_llm_error: bool = False,
     model_fallbacks: Sequence[object] = (),
     primary_model_name: str | None = None,
 ) -> list[AgentMiddleware]:
@@ -501,13 +502,14 @@ def _build_runtime_middlewares(
         from deerflow.agents.middlewares.dangling_tool_call_middleware import DanglingToolCallMiddleware
 
         tail.append(DanglingToolCallMiddleware())
-    tail.append(
-        LLMErrorHandlingMiddleware(
-            app_config=app_config,
-            primary_model_name=primary_model_name,
-            fallback_models=model_fallbacks,
-        )
-    )
+    llm_error_kwargs: dict[str, object] = {
+        "app_config": app_config,
+        "primary_model_name": primary_model_name,
+        "fallback_models": model_fallbacks,
+    }
+    if raise_on_llm_error:
+        llm_error_kwargs["raise_on_error"] = True
+    tail.append(LLMErrorHandlingMiddleware(**llm_error_kwargs))
 
     # ToolReceiptMiddleware is the outermost wrap_tool_call layer: Guardrail,
     # SandboxAudit, ReadBeforeWrite, and ToolProgress can all short-circuit a
@@ -651,6 +653,7 @@ def build_lead_runtime_middlewares(
     skill_authorization=None,
     user_id: str | None = None,
     skill_storage: SkillStorage | None = None,
+    raise_on_llm_error: bool = False,
     model_fallbacks: Sequence[object] = (),
     primary_model_name: str | None = None,
 ) -> list[AgentMiddleware]:
@@ -670,6 +673,7 @@ def build_lead_runtime_middlewares(
         skill_authorization=skill_authorization,
         user_id=user_id,
         skill_storage=skill_storage,
+        raise_on_llm_error=raise_on_llm_error,
         model_fallbacks=model_fallbacks,
         primary_model_name=primary_model_name,
     )

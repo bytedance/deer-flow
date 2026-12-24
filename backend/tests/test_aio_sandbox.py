@@ -3304,6 +3304,72 @@ class TestDownloadFile:
 
         assert result == b"single-chunk"
 
+    def test_allows_configured_custom_mount_download_including_dood_missing_host_path(self, sandbox, monkeypatch):
+        """download_file should permit configured custom mounts even when host_path does not exist on the Gateway."""
+        from deerflow.config.sandbox_config import SandboxConfig, VolumeMountConfig
+
+        mounts = [VolumeMountConfig(host_path="/remote-daemon-only/media", container_path="/mnt/superagent-media", read_only=True)]
+        monkeypatch.setattr("deerflow.sandbox.tools._get_custom_mounts", lambda: [])
+        monkeypatch.setattr(
+            "deerflow.config.get_app_config",
+            lambda: SimpleNamespace(sandbox=SandboxConfig(use="deerflow.community.aio_sandbox:AioSandboxProvider", mounts=mounts)),
+        )
+        sandbox._client.file.download_file = MagicMock(return_value=[b"png-", b"bytes"])
+
+        result = sandbox.download_file("/mnt/superagent-media/photo.png")
+
+        assert result == b"png-bytes"
+        sandbox._client.file.download_file.assert_called_once_with(path="/mnt/superagent-media/photo.png")
+
+    @pytest.mark.parametrize(
+        "disallowed_path",
+        [
+            "/mnt/other-media/secret.png",
+            "/mnt/superagent-media-evil/secret.png",
+            "/mnt/skills/custom/secret.png",
+            "/mnt/acp-workspace/secret.png",
+        ],
+    )
+    def test_rejects_unconfigured_and_reserved_mount_paths(self, sandbox, monkeypatch, caplog, disallowed_path):
+        """download_file must continue rejecting unconfigured mount-like paths and reserved roots."""
+        from deerflow.config.sandbox_config import SandboxConfig, VolumeMountConfig
+
+        mounts = [
+            VolumeMountConfig(host_path="/remote-daemon-only/media", container_path="/mnt/superagent-media", read_only=True),
+            # Even if misconfigured on a reserved root, reserved prefixes stay blocked.
+            VolumeMountConfig(host_path="/remote-daemon-only/skills", container_path="/mnt/skills/custom", read_only=True),
+        ]
+        monkeypatch.setattr("deerflow.sandbox.tools._get_custom_mounts", lambda: [])
+        monkeypatch.setattr(
+            "deerflow.config.get_app_config",
+            lambda: SimpleNamespace(sandbox=SandboxConfig(use="deerflow.community.aio_sandbox:AioSandboxProvider", mounts=mounts)),
+        )
+        sandbox._client.file.download_file = MagicMock()
+
+        with caplog.at_level("ERROR"):
+            with pytest.raises(PermissionError, match="must be under"):
+                sandbox.download_file(disallowed_path)
+
+        assert "outside allowed directory" in caplog.text
+        sandbox._client.file.download_file.assert_not_called()
+
+    def test_rejects_traversal_inside_configured_custom_mount(self, sandbox, monkeypatch):
+        """download_file must reject '..' traversal even when prefixed by a configured custom mount."""
+        from deerflow.config.sandbox_config import SandboxConfig, VolumeMountConfig
+
+        mounts = [VolumeMountConfig(host_path="/remote-daemon-only/media", container_path="/mnt/superagent-media", read_only=True)]
+        monkeypatch.setattr("deerflow.sandbox.tools._get_custom_mounts", lambda: [])
+        monkeypatch.setattr(
+            "deerflow.config.get_app_config",
+            lambda: SimpleNamespace(sandbox=SandboxConfig(use="deerflow.community.aio_sandbox:AioSandboxProvider", mounts=mounts)),
+        )
+        sandbox._client.file.download_file = MagicMock()
+
+        with pytest.raises(PermissionError, match="path traversal"):
+            sandbox.download_file("/mnt/superagent-media/../etc/passwd")
+
+        sandbox._client.file.download_file.assert_not_called()
+
 
 class TestClose:
     """Verify AioSandbox.close() tears down the host-side HTTP client (#2872)."""
