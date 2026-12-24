@@ -28,9 +28,10 @@ from collections.abc import Iterator
 
 from langgraph.store.base import BaseStore
 
-from deerflow.config.app_config import AppConfig, get_app_config
-from deerflow.config.checkpointer_config import CheckpointerConfig, ensure_config_loaded, get_checkpointer_config
+from deerflow.config.app_config import AppConfig, get_app_config, peek_loaded_app_config
+from deerflow.config.checkpointer_config import CheckpointerConfig, ensure_config_loaded, get_checkpointer_config, inherit_sqlite_synchronous
 from deerflow.persistence.postgres_schema import dsn_with_search_path, ensure_postgres_schema
+from deerflow.persistence.sqlite_durability import apply_sqlite_synchronous
 from deerflow.runtime.store._sqlite_utils import ensure_sqlite_parent_dir, resolve_sqlite_conn_str
 
 logger = logging.getLogger(__name__)
@@ -67,7 +68,7 @@ def _resolve_store_config(app_config: AppConfig) -> CheckpointerConfig:
     if database is None or database.backend == "memory":
         return CheckpointerConfig(type="memory")
     if database.backend == "sqlite":
-        return CheckpointerConfig(type="sqlite", connection_string=database.checkpointer_sqlite_path)
+        return CheckpointerConfig(type="sqlite", connection_string=database.checkpointer_sqlite_path, sqlite_synchronous=database.sqlite_synchronous)
     if database.backend == "postgres":
         if not database.postgres_url:
             raise ValueError("database.postgres_url is required for the postgres backend")
@@ -82,7 +83,9 @@ def _get_store_config() -> CheckpointerConfig:
     # Preserve callers that initialise the legacy config singleton directly.
     legacy_config = get_checkpointer_config()
     if legacy_config is not None:
-        return legacy_config
+        # An embedded host can set it without ``AppConfig``, whose validator applies the
+        # level otherwise. Do not load the config here: that replaces the legacy config.
+        return inherit_sqlite_synchronous(legacy_config, peek_loaded_app_config())
     try:
         app_config = get_app_config()
     except FileNotFoundError:
@@ -120,6 +123,7 @@ def _sync_store_cm(config) -> Iterator[BaseStore]:
         ensure_sqlite_parent_dir(conn_str)
 
         with SqliteStore.from_conn_string(conn_str) as store:
+            apply_sqlite_synchronous(store.conn, config.sqlite_synchronous)
             store.setup()
             logger.info("Store: using SqliteStore (%s)", conn_str)
             yield store
@@ -172,6 +176,14 @@ def get_store() -> BaseStore:
     # Config loading can reset both persistence singletons. Resolve the full
     # config outside this provider lock to avoid lock-order inversion.
     config = _get_store_config()
+
+    # A directly set legacy section skips the load in ``_get_store_config()``, so
+    # this can be the first one in this process. The section read above stays in use.
+    try:
+        app_config = get_app_config()
+    except FileNotFoundError:
+        app_config = None
+    config = inherit_sqlite_synchronous(config, app_config)
 
     with _store_lock:
         if _store is not None:

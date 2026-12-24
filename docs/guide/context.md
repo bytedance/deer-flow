@@ -197,6 +197,8 @@ When Webz returns a non-2xx response, `web_search` records only the HTTP status 
 
 When Sofya returns a non-2xx response, `web_search` and `web_fetch` record only the HTTP status code in the tool artifact. The agent uses this code to distinguish authentication failures (401/403), rate limits (429) and temporary outages (503). A 2xx response with an empty result list is reported as an error (`No results found`), and a malformed 2xx payload keeps its existing format-error result; neither includes a status artifact.
 
+DeepSeek `web_search` records only the HTTP status code in the tool artifact when the API returns a non-2xx response. A generation error in an HTTP 200 response carries no status artifact, even if the error message mentions HTTP 429.
+
 When Brave Search returns a non-2xx response, `web_search` and `image_search` record only the HTTP status code in the tool artifact. The agent uses this code to distinguish authentication failures (401/403), rate limits (429) and temporary outages (503). A 2xx response with an empty result list is reported as an error (`No results found` or `No images found`), and a malformed 2xx payload keeps its existing format-error result; neither includes a status artifact.
 
 File reads report actual failures and truncation at the producer; producer-stamped successful reads preserve document examples, including text beginning with `Error:`.
