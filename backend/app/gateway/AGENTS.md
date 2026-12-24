@@ -1,10 +1,8 @@
 # Gateway API (`app/gateway/`)
 
-The FastAPI application on port 8001. It serves the REST API, embeds the
-LangGraph-compatible agent runtime, and owns auth, CSRF, run admission and thread
-lifecycle. Route-level rules are in [routers/AGENTS.md](routers/AGENTS.md). The
-endpoint list is the OpenAPI schema at `/docs`; [API.md](../../docs/API.md)
-describes it for humans.
+The FastAPI app serves the API and agent runtime on port 8001. It owns
+auth, CSRF, run admission and thread lifecycle. See [route rules](routers/AGENTS.md),
+the `/docs` schema and [API.md](../../docs/API.md).
 
 ## Verify
 
@@ -14,11 +12,11 @@ python -m pytest tests -q -k "gateway or router or auth or run_manager"
 make test-blocking-io     # request handlers share one event loop
 ```
 
-Read these contracts before you change the matching area:
-[thread lifecycle](../../docs/THREAD_LIFECYCLE.md) (branch, regenerate, edit
-replay, archive), [run event stream](../../docs/RUN_EVENT_STREAM.md),
+Read the matching contract before you change an area:
+[thread lifecycle](../../docs/THREAD_LIFECYCLE.md),
+[run event stream](../../docs/RUN_EVENT_STREAM.md),
 [run interaction policy](../../docs/RUN_INTERACTION_POLICY.md),
-[auth design](../../docs/AUTH_DESIGN.md), [knowledge](../../docs/KNOWLEDGE.md).
+[auth design](../../docs/AUTH_DESIGN.md), or [knowledge](../../docs/KNOWLEDGE.md).
 
 ## Trust boundary
 
@@ -70,12 +68,15 @@ replay, archive), [run event stream](../../docs/RUN_EVENT_STREAM.md),
   run store; use the store's claim and cancel primitives so that a lease renewal
   between your read and your write is not overwritten. Multi-worker deployments
   need `run_events.backend: db`.
+- **Checkpoint lease storage.** Run heartbeats require PostgreSQL runs and
+  checkpoints. A legacy `checkpointer` must use the same URL and schema.
+  Startup rejects other storage before it opens the engine.
 - **Idempotency keys.** Scope an external `Idempotency-Key` to its owner and thread
   before it reaches `RunManager`; the manager's index is process-wide.
 - **`/wait` on a reused run** returns the durable run status and error. The latest
   thread checkpoint can belong to a different run.
-- **Stream gaps.** Stream bridges keep a bounded buffer. A client that asks for
-  events older than the buffer receives a `gap` event and the run continues.
+- **Stream gaps.** A client that asks for events outside its buffer receives
+  a `gap` event. The run continues.
 - **`Content-Location` must stay CORS-exposed.** Run-creating routes return the run
   ID in that header and the LangGraph SDK reads it from there only.
 - **Run event contract.** Producer code, `deerflow/constants.py`, the event

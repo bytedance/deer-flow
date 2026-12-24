@@ -32,11 +32,13 @@ config_version: 70
 # Optional per-model request pacing (inside a models[] entry):
 # request_admission:
 #   requests_per_minute: 60
+#   tokens_per_minute: 100000       # optional, estimated tokens in a rolling 60s window
+#   output_reserve_tokens: 0        # extra tokens per attempt when TPM is enabled
 #   group: shared-provider-account  # optional; defaults to the model config name
 #   max_wait_seconds: 300
 #   max_queue_size: 256
-# Off unless configured. Shared groups require identical settings; restart after
-# changes. Process-local RPM only, not TPM or a cluster-wide quota. See the
+# Off unless configured. Budgets apply per process. Shared groups require
+# identical settings. Restart after changes. See the
 # "Model request admission" section in backend/docs/CONFIGURATION.md.
 
 # ============================================================================
@@ -2971,6 +2973,8 @@ skill_evolution:
 #   type: sqlite
 #   # A filesystem path or ':memory:'; SQLite `file:` URIs are rejected.
 #   connection_string: checkpoints.db
+#   # Optional: normal | full. Inherits database.sqlite_synchronous when unset.
+#   sqlite_synchronous: full
 #
 # checkpointer:
 #   type: postgres
@@ -3077,6 +3081,14 @@ skill_evolution:
 database:
   backend: sqlite
   sqlite_dir: .deer-flow/data
+  # Commit durability of every connection that writes deerflow.db. Restart required.
+  #   full:   sync at every commit, so a power loss or OS crash keeps committed data
+  #           if the disk honors sync requests (macOS: OS crash only).
+  #   normal: sync at WAL checkpoints, so such a crash can lose the latest commits.
+  # When unset, application tables use normal, and the checkpointer, Store and
+  # migrations keep the default of the SQLite build (usually full).
+  # See "SQLite commit durability" in backend/docs/CONFIGURATION.md.
+  # sqlite_synchronous: full
 
 # ============================================================================
 # Inbound webhook dedupe storage (cross-pod redelivery dedup — issue #4120)
@@ -3136,22 +3148,21 @@ database:
 # ============================================================================
 # Run Events Configuration
 # ============================================================================
-# Storage backend for run events (messages + execution traces).
+# The chat history and execution traces use this store. Checkpoints can
+# contain only the latest messages after context compaction.
 #
-# backend: memory  -- No persistence, data lost on restart (default)
-# backend: db      -- SQL database via ORM, full query capability (production)
+# backend: db      -- Use the configured SQLite or PostgreSQL database (default).
+#                     With database.backend: memory, events stay in memory.
+# backend: memory  -- Lose history on Gateway restart, even with a persistent database.
 # backend: jsonl   -- Append-only JSONL files (lightweight single-node persistence)
 # backend: <name>  -- A store registered by an enabled extension; Gateway startup
 #                     stops if no loaded extension provides that name
 #
-# run_events:
-#   backend: memory
-#   max_trace_content: 10240    # Truncation threshold for trace content (db backend, bytes)
-#   track_token_usage: true     # Accumulate token counts to RunRow
+# Export any chats held in memory before restarting the Gateway to change stores.
 run_events:
-  backend: memory
-  max_trace_content: 10240
-  track_token_usage: true
+  backend: db
+  max_trace_content: 10240    # Truncation threshold for trace content (db backend, bytes)
+  track_token_usage: true     # Accumulate token counts to RunRow
   # With a fencing-capable SQL RunStore and DB event store:
   # off: host-authorized writes still check Run incarnation, epoch and state;
   #      stale Journal flushes after takeover or deletion may be rejected.
