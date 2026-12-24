@@ -1,12 +1,21 @@
 import type { Message } from "@langchain/langgraph-sdk";
 import { expect, rs, test } from "@rstest/core";
-import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import {
+  focusManager,
+  QueryClient,
+  QueryClientProvider,
+} from "@tanstack/react-query";
 import { act, renderHook } from "@testing-library/react";
 import { createElement, type ReactNode } from "react";
 
 import { I18nContext } from "@/core/i18n/context";
 import { enUS } from "@/core/i18n/locales/en-US";
+import { selectHeaderTokenUsage } from "@/core/messages/usage";
 import { DEFAULT_LOCAL_SETTINGS } from "@/core/settings/local";
+import {
+  useActiveThreadTokenUsage,
+  useThreadStream,
+} from "@/core/threads/hooks";
 import type { AgentThreadState, GoalState } from "@/core/threads/types";
 
 type StreamOptions = {
@@ -43,6 +52,113 @@ const streamMockState = rs.hoisted(() => {
 
 const existingMessage = streamMockState.existingMessage;
 
+test("active usage follows visibility and ignores late responses after switching or restarting", async () => {
+  const client = new QueryClient();
+  const requests: {
+    signal: AbortSignal;
+    reply: (total: number | null, status?: number) => void;
+  }[] = [];
+  rs.useFakeTimers({
+    toFake: ["setTimeout", "clearTimeout", "setInterval", "clearInterval"],
+  });
+  rs.stubGlobal(
+    "fetch",
+    (url: string, { signal }: RequestInit) =>
+      new Promise<Response>((resolve) => {
+        const threadId = url.split("/").at(-2);
+        requests.push({
+          signal: signal!,
+          reply: (total, status = 200) =>
+            resolve(
+              Response.json(
+                {
+                  thread_id: threadId,
+                  total_tokens: total,
+                  total_input_tokens: total,
+                  total_output_tokens: 0,
+                },
+                { status },
+              ),
+            ),
+        });
+      }),
+  );
+  const tick = async (ms = 1) => {
+    await act(async () => {
+      await rs.advanceTimersByTimeAsync(ms);
+    });
+  };
+  const { result, rerender, unmount } = renderHook(
+    ({ id, live }) => {
+      const activeUsage = useActiveThreadTokenUsage(id, live);
+      return selectHeaderTokenUsage({
+        activeUsage,
+        backendUsage: { inputTokens: 80, outputTokens: 20, totalTokens: 100 },
+        messages: [],
+      });
+    },
+    {
+      initialProps: { id: "A", live: false },
+      wrapper: ({ children }) =>
+        createElement(QueryClientProvider, { client }, children),
+    },
+  );
+  try {
+    await tick(5000);
+    expect(requests).toHaveLength(0);
+    rerender({ id: "A", live: true });
+    requests[0]!.reply(160);
+    await tick();
+    expect(result.current?.totalTokens).toBe(160);
+    focusManager.setFocused(false);
+    await tick(10000);
+    expect(requests).toHaveLength(1);
+    focusManager.setFocused(true);
+    await tick();
+    expect(requests).toHaveLength(2);
+    rerender({ id: "B", live: true });
+    expect(requests[1]!.signal.aborted).toBe(true);
+    expect(result.current?.totalTokens).toBe(100);
+    requests[2]!.reply(230);
+    await tick();
+    expect(result.current?.totalTokens).toBe(230);
+    requests[1]!.reply(999);
+    await tick();
+    expect(result.current?.totalTokens).toBe(230);
+    await tick(5000);
+    rerender({ id: "B", live: false });
+    rerender({ id: "B", live: true });
+    expect(result.current?.totalTokens).toBe(100);
+    requests[4]!.reply(310);
+    await tick();
+    requests[3]!.reply(888);
+    await tick();
+    expect(result.current?.totalTokens).toBe(310);
+    for (const [total, status] of [
+      [null, 500],
+      [null, 200],
+      [0, 200],
+      [320, 200],
+    ] as const) {
+      await tick(5000);
+      requests.at(-1)!.reply(total, status);
+      await tick();
+      expect(result.current?.totalTokens).toBe(total ?? 100);
+    }
+    rerender({ id: "B", live: false });
+    const count = requests.length;
+    await tick(10000);
+    expect(requests).toHaveLength(count);
+    expect(result.current?.totalTokens).toBe(100);
+  } finally {
+    unmount();
+    client.clear();
+    focusManager.setFocused(undefined);
+    rs.unstubAllGlobals();
+    rs.useRealTimers();
+  }
+});
+
 rs.mock("@langchain/langgraph-sdk/react", () => ({
   useStream: (options: StreamOptions) => {
     streamMockState.options = options;
@@ -57,7 +173,6 @@ rs.mock("@langchain/langgraph-sdk/react", () => ({
 }));
 
 test("updates rendered thread state without receiving a values frame", async () => {
-  const { useThreadStream } = await import("@/core/threads/hooks");
   const queryClient = new QueryClient({
     defaultOptions: { queries: { retry: false } },
   });
