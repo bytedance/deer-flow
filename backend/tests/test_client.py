@@ -30,7 +30,7 @@ from app.gateway.routers.uploads import UploadResponse
 from deerflow.agents.middlewares.view_image_middleware import ViewImageMiddleware
 from deerflow.agents.thread_state import DeltaThreadState, ThreadState
 from deerflow.client import DeerFlowClient, StreamEvent, _CachedAgent
-from deerflow.config.agents_config import AgentConfig
+from deerflow.config.agents_config import AgentConfig, AgentDefinition
 from deerflow.config.authorization_config import AuthorizationConfig, AuthorizationProviderConfig
 from deerflow.config.database_config import DatabaseConfig
 from deerflow.config.extensions_config import ExtensionsConfig, McpServerConfig
@@ -1452,7 +1452,7 @@ class TestClientMcpSelection:
             patch("deerflow.client.build_middlewares", return_value=[]),
             patch("deerflow.client.apply_prompt_template", return_value="prompt"),
             patch("deerflow.client.get_enabled_skills_for_config", return_value=[]),
-            patch("deerflow.client.load_agent_config") as load_config,
+            patch("deerflow.client.load_agent_definition") as load_config,
             patch.object(ExtensionsConfig, "from_file", return_value=extensions),
             patch("deerflow.mcp.cache.get_cached_mcp_tools", return_value=cached_tools),
             patch("deerflow.runtime.checkpointer.get_checkpointer", return_value=None),
@@ -1466,7 +1466,7 @@ class TestClientMcpSelection:
     def test_selects_mcp_tools_without_changing_shared_cache(self, mcp_client, selection, expected_names):
         from deerflow.tools.mcp_metadata import is_mcp_tool
 
-        mcp_client.load_config.return_value = AgentConfig(name="researcher", mcp_plugins=selection)
+        mcp_client.load_config.return_value = AgentDefinition(AgentConfig(name="researcher", mcp_plugins=selection))
         config = mcp_client.client._get_runnable_config("t1")
         mcp_client.client._ensure_agent(config)
 
@@ -1476,7 +1476,7 @@ class TestClientMcpSelection:
 
     @pytest.mark.parametrize("selection", [None, [], ["installation-A"]])
     def test_each_stream_carries_mcp_selection_for_delegation_on_cache_hit(self, mcp_client, selection):
-        mcp_client.load_config.return_value = AgentConfig(name="researcher", mcp_plugins=selection)
+        mcp_client.load_config.return_value = AgentDefinition(AgentConfig(name="researcher", mcp_plugins=selection))
         for _ in range(2):
             list(mcp_client.client.stream("hello", thread_id="t1"))
 
@@ -1489,7 +1489,7 @@ class TestClientMcpSelection:
 
     def test_reuses_graph_when_mcp_selection_order_changes(self, mcp_client):
         agent_config = AgentConfig(name="researcher", mcp_plugins=["installation-A", "installation-B"])
-        mcp_client.load_config.return_value = agent_config
+        mcp_client.load_config.return_value = AgentDefinition(agent_config)
         client = mcp_client.client
         client._ensure_agent(client._get_runnable_config("t1"))
 
@@ -1504,7 +1504,7 @@ class TestClientMcpSelection:
         client = mcp_client.client
         keys = []
         for selection in [None, [], ["installation-A"]]:
-            mcp_client.load_config.return_value = AgentConfig(name="researcher", mcp_plugins=selection)
+            mcp_client.load_config.return_value = AgentDefinition(AgentConfig(name="researcher", mcp_plugins=selection))
             client.reset_agent()
             config = client._get_runnable_config("t1")
             config["metadata"] = {"existing": "preserved", "mcp_plugins": ["installation-B"]}
@@ -1513,7 +1513,7 @@ class TestClientMcpSelection:
             assert config["metadata"] == {"existing": "preserved", "mcp_plugins": selection, "tool_groups": None}
 
             # Changing the saved config takes effect only after reset_agent().
-            mcp_client.load_config.return_value = AgentConfig(name="researcher", mcp_plugins=["installation-B"])
+            mcp_client.load_config.return_value = AgentDefinition(AgentConfig(name="researcher", mcp_plugins=["installation-B"]))
             cached_config = client._get_runnable_config("t2")
             client._ensure_agent(cached_config)
             assert cached_config["metadata"]["mcp_plugins"] == selection
@@ -1787,7 +1787,7 @@ class TestEnsureAgent:
             patch("deerflow.client.create_agent", return_value=MagicMock()),
             patch("deerflow.client.build_middlewares", return_value=[]) as mock_build_middlewares,
             patch("deerflow.client.apply_prompt_template", return_value="prompt") as mock_apply_prompt,
-            patch("deerflow.client.load_agent_config", return_value=agent_config) as mock_load_agent_config,
+            patch("deerflow.client.load_agent_definition", return_value=AgentDefinition(agent_config)) as mock_load_agent_config,
             patch("deerflow.client.get_enabled_skills_for_config", return_value=[]),
             patch.object(client, "_get_tools", return_value=[]),
             patch("deerflow.runtime.checkpointer.get_checkpointer", return_value=None),
@@ -1830,8 +1830,8 @@ class TestEnsureAgent:
             patch("deerflow.client.build_middlewares", return_value=[]),
             patch("deerflow.client.apply_prompt_template", return_value="prompt"),
             patch(
-                "deerflow.client.load_agent_config",
-                return_value=AgentConfig(name="stateful-agent"),
+                "deerflow.client.load_agent_definition",
+                return_value=AgentDefinition(AgentConfig(name="stateful-agent")),
             ) as mock_load_agent_config,
             patch("deerflow.client.get_enabled_skills_for_config", return_value=[]),
             patch.object(client, "_get_tools", return_value=[]),
@@ -1853,10 +1853,10 @@ class TestEnsureAgent:
             patch("deerflow.client.build_middlewares", return_value=[]),
             patch("deerflow.client.apply_prompt_template", return_value="prompt"),
             patch(
-                "deerflow.client.load_agent_config",
+                "deerflow.client.load_agent_definition",
                 side_effect=[
-                    AgentConfig(name="custom-agent", memory_enabled=False),
-                    AgentConfig(name="custom-agent", memory_enabled=True),
+                    AgentDefinition(AgentConfig(name="custom-agent", memory_enabled=False)),
+                    AgentDefinition(AgentConfig(name="custom-agent", memory_enabled=True)),
                 ],
             ) as mock_load_agent_config,
             patch("deerflow.client.get_enabled_skills_for_config", return_value=[]),
@@ -1891,7 +1891,7 @@ class TestEnsureAgent:
             patch("deerflow.client.create_agent", return_value=MagicMock()),
             patch("deerflow.client.build_middlewares", return_value=[]) as mock_build_middlewares,
             patch("deerflow.client.apply_prompt_template", return_value="prompt"),
-            patch("deerflow.client.load_agent_config", side_effect=config_error) as mock_load_agent_config,
+            patch("deerflow.client.load_agent_definition", side_effect=config_error) as mock_load_agent_config,
             patch("deerflow.client.get_enabled_skills_for_config", return_value=[]),
             patch.object(client, "_get_tools", return_value=[]),
             patch("deerflow.runtime.checkpointer.get_checkpointer", return_value=None),
@@ -2074,7 +2074,7 @@ class TestEnsureAgent:
             patch("deerflow.client.create_agent", return_value=mock_agent) as mock_create_agent,
             patch("deerflow.client.build_middlewares", return_value=[]) as mock_build_middlewares,
             patch("deerflow.client.apply_prompt_template", return_value="prompt") as mock_apply_prompt,
-            patch("deerflow.client.load_agent_config", return_value=AgentConfig(name="custom-agent")),
+            patch("deerflow.client.load_agent_definition", return_value=AgentDefinition(AgentConfig(name="custom-agent"))),
             patch("deerflow.client.get_enabled_skills_for_config", return_value=[]),
             patch.object(client, "_get_tools", return_value=[]),
             patch("deerflow.runtime.checkpointer.get_checkpointer", return_value=MagicMock()),

@@ -18,14 +18,15 @@ import logging
 import shutil
 import threading
 import uuid
-from collections.abc import Hashable, Iterable
+from collections.abc import Hashable, Iterable, Sequence
 from datetime import UTC, datetime
 
 from sqlalchemy import Engine, Select, create_engine, delete, event, exists, select, text, tuple_
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, sessionmaker
+from sqlalchemy.orm.exc import StaleDataError
 
-from deerflow.config.agents_config import AgentConfig, validate_agent_name
+from deerflow.config.agents_config import AgentConfig, AgentDefinition, validate_agent_name
 from deerflow.config.database_config import SqliteSynchronous
 from deerflow.config.paths import get_paths
 from deerflow.persistence.agents.base import (
@@ -34,7 +35,6 @@ from deerflow.persistence.agents.base import (
     AgentShare,
     AgentShareConflictError,
     AgentStore,
-    SharedAgent,
     parse_agent_config,
 )
 from deerflow.persistence.agents.model import AgentRow, AgentShareRow
@@ -98,6 +98,10 @@ def _config_document(config: dict) -> dict:
     return {k: v for k, v in config.items() if k != "name"}
 
 
+def _definition(row: AgentRow, *, shared: bool = False) -> AgentDefinition:
+    return AgentDefinition(parse_agent_config(row.config or {}, row.name), row.soul or None, shared)
+
+
 def _shared_with(user_id: str) -> Select[tuple[AgentRow]]:
     """Agents another user shares with one of ``user_id``'s groups, oldest first.
 
@@ -126,12 +130,15 @@ class SqlAgentStore(AgentStore):
         return session.execute(stmt).scalar_one_or_none()
 
     def get(self, name: str, *, user_id: str | None = None) -> AgentConfig:
+        return self.get_definition(name, user_id=user_id).config
+
+    def get_definition(self, name: str, *, user_id: str | None = None) -> AgentDefinition:
         effective_user = user_id or get_effective_user_id()
         with self._Session() as session:
             row = self._row(session, name, effective_user)
         if row is None:
             raise FileNotFoundError(f"Agent config not found: {name} (user {effective_user})")
-        return parse_agent_config(row.config or {}, row.name)
+        return _definition(row)
 
     def exists(self, name: str, *, user_id: str | None = None) -> bool:
         effective_user = user_id or get_effective_user_id()
@@ -147,11 +154,14 @@ class SqlAgentStore(AgentStore):
         return row.soul or None
 
     def list(self, *, user_id: str | None = None) -> list[AgentConfig]:
+        return [agent.config for agent in self.list_definitions(user_id=user_id)]
+
+    def list_definitions(self, *, user_id: str | None = None) -> Sequence[AgentDefinition]:
         effective_user = user_id or get_effective_user_id()
         stmt = select(AgentRow).where(AgentRow.user_id == effective_user).order_by(AgentRow.name.asc())
         with self._Session() as session:
             rows = list(session.execute(stmt).scalars())
-        return [parse_agent_config(r.config or {}, r.name) for r in rows]
+        return [_definition(row) for row in rows]
 
     def list_all(self) -> list[tuple[str, AgentConfig]]:
         stmt = select(AgentRow).order_by(AgentRow.user_id.asc(), AgentRow.name.asc())
@@ -180,7 +190,7 @@ class SqlAgentStore(AgentStore):
             # UNIQUE(user_id, name) turns the check-then-write race into a clean conflict.
             raise AgentExistsError(f"Agent '{name}' already exists for user '{effective_user}'") from e
 
-    def update(self, name: str, config: dict | None, soul: str | None, *, user_id: str | None = None) -> None:
+    def update(self, name: str, config: dict | None, soul: str | None, *, user_id: str | None = None, must_exist: bool = False) -> None:
         # Loose check first so a legacy reserved-name row stays editable. The
         # strict rule runs only on the insert path below, after the lookup.
         name = validate_agent_name(name)
@@ -189,8 +199,13 @@ class SqlAgentStore(AgentStore):
             row = self._row(session, name, effective_user)
             if row is not None:
                 self._apply_update(row, config, soul)
-                session.commit()
+                try:
+                    session.commit()
+                except StaleDataError as e:
+                    raise FileNotFoundError(f"Agent was deleted during the update: {name} (user {effective_user})") from e
                 return
+            if must_exist:
+                raise FileNotFoundError(f"Agent config not found: {name} (user {effective_user})")
             name = validate_agent_name(name, for_creation=True)
             # Upsert: setup_agent and any first-time write land here. Two
             # concurrent first-time updates (e.g. two setup_agent handshakes) can
@@ -255,20 +270,20 @@ class SqlAgentStore(AgentStore):
         row = self._shared_row(name, user_id)
         return row.user_id if row is not None else None
 
-    def get_shared(self, name: str, *, user_id: str | None = None) -> SharedAgent | None:
+    def get_shared(self, name: str, *, user_id: str | None = None) -> AgentDefinition | None:
         row = self._shared_row(name, user_id)
-        return SharedAgent(parse_agent_config(row.config or {}, row.name), row.soul or None) if row is not None else None
+        return _definition(row, shared=True) if row is not None else None
 
-    def list_shared(self, *, user_id: str | None = None) -> list[AgentConfig]:
+    def list_shared(self, *, user_id: str | None = None) -> Sequence[AgentDefinition]:
         effective_user = user_id or get_effective_user_id()
         with self._Session() as session:
             seen = set(session.execute(select(AgentRow.name).where(AgentRow.user_id == effective_user)).scalars())
             rows = session.execute(_shared_with(effective_user)).scalars().all()
-        shared: list[AgentConfig] = []
+        shared: list[AgentDefinition] = []
         for row in rows:
             if row.name not in seen:
                 seen.add(row.name)
-                shared.append(parse_agent_config(row.config or {}, row.name))
+                shared.append(_definition(row, shared=True))
         return shared
 
     def get_shares(self, name: str, *, user_id: str | None = None) -> list[AgentShare]:
@@ -293,14 +308,7 @@ class SqlAgentStore(AgentStore):
             if row is None:
                 raise FileNotFoundError(f"Agent config not found: {name} (user {effective_user})")
             if wanted:
-                taken = session.execute(
-                    select(AgentShareRow.provider, AgentShareRow.group_name)
-                    .join(AgentRow, AgentRow.id == AgentShareRow.agent_id)
-                    .where(AgentRow.name == row.name, AgentRow.id != row.id, tuple_(AgentShareRow.provider, AgentShareRow.group_name).in_(wanted))
-                    .limit(1)
-                ).first()
-                if taken is not None:
-                    raise AgentShareConflictError(f"Group '{taken.group_name}' already gets an agent named '{row.name}' from another owner")
+                self._release_inactive_shares(session, row, wanted)
             session.execute(delete(AgentShareRow).where(AgentShareRow.agent_id == row.id))
             session.add_all(AgentShareRow(agent_id=row.id, provider=share.provider, group_name=share.group, agent_name=row.name) for share in wanted)
             try:
@@ -309,6 +317,28 @@ class SqlAgentStore(AgentStore):
                 # The row lock covers one owner's agent only. Another owner's share
                 # that committed after the check above is caught by the unique key.
                 raise AgentShareConflictError(f"One of the groups already gets an agent named '{name.lower()}' from another owner") from e
+
+    @staticmethod
+    def _release_inactive_shares(session: Session, row: AgentRow, wanted: list[AgentShare]) -> None:
+        """Free the names that ``wanted`` needs from owners whose shares no longer count.
+
+        A demoted or disabled owner cannot remove their share anymore, and the
+        unique key would reserve the name forever. Raises
+        :class:`AgentShareConflictError` if an enabled admin holds one of them.
+        """
+        same_target = tuple_(AgentShareRow.provider, AgentShareRow.group_name).in_(wanted)
+        taken = session.execute(
+            select(AgentShareRow.agent_id, AgentShareRow.group_name, AgentRow.user_id).join(AgentRow, AgentRow.id == AgentShareRow.agent_id).where(AgentShareRow.agent_name == row.name, AgentShareRow.agent_id != row.id, same_target)
+        ).all()
+        if not taken:
+            return
+        # The lock keeps an owner from regaining admin access between this check and the commit.
+        owners = session.execute(select(UserRow).where(UserRow.id.in_({share.user_id for share in taken})).order_by(UserRow.id).with_for_update(read=True)).scalars()
+        active = {owner.id for owner in owners if owner.system_role == "admin" and not owner.disabled}
+        for share in taken:
+            if share.user_id in active:
+                raise AgentShareConflictError(f"Group '{share.group_name}' already gets an agent named '{row.name}' from another owner")
+        session.execute(delete(AgentShareRow).where(AgentShareRow.agent_id.in_({share.agent_id for share in taken}), same_target))
 
     def signature(self) -> Hashable:
         # The GitHub registry uses this token to decide whether cached agent

@@ -870,11 +870,14 @@ list, and an empty list ends sharing.
   are their own. An edit by the owner applies to the next run of every member.
 - Members get `403` when they update or delete it, and `update_agent` refuses in
   chat. A member's own agent of the same name takes precedence.
-- A share counts only while its owner is an enabled administrator.
+- A share counts only while its owner is an enabled administrator. After that,
+  another administrator can share an agent of the same name with the group. This
+  replaces the old share, which does not return if its owner is reinstated.
 - A group can get only one agent per name; a second owner receives `409`. If two
   groups of one user bring different agents of the same name, the older one is
   used.
-- An unknown provider, or one without `groups_claim`, returns `422`. An agent the
+- An unknown provider, one without `groups_claim`, or a group name that no login
+  can carry (blank, or with a NUL character) returns `422`. An agent the
   caller does not own returns `404`, and the file backend returns `409`.
 
 Sharing a definition grants no credentials: [MCP agent grants](MCP_SERVER.md#runtime-grants)

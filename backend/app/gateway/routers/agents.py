@@ -4,11 +4,12 @@ import asyncio
 import logging
 import re
 from pathlib import Path
-from typing import Literal
+from typing import Literal, NoReturn
 
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
+from app.gateway.auth.user_provisioning import is_usable_group_name
 from app.gateway.authz import require_permission
 from app.gateway.deps import get_config, require_admin_user
 from app.gateway.persistent_writes import run_drained_write
@@ -16,11 +17,11 @@ from deerflow.agents.memory.manager import get_memory_manager
 from deerflow.config.agents_api_config import get_agents_api_config
 from deerflow.config.agents_config import (
     AgentConfig,
+    AgentDefinition,
     AgentDisplayName,
     AgentModelSettings,
-    list_custom_agents,
-    load_agent_config,
-    load_agent_soul,
+    list_agent_definitions,
+    load_agent_definition,
     preserve_non_managed_fields,
     shared_agent_owner,
 )
@@ -79,6 +80,13 @@ class AgentShareEntry(BaseModel):
 
     provider: str = Field(..., min_length=1, max_length=32, description="OIDC provider ID from auth.oidc.providers")
     group: str = Field(..., min_length=1, max_length=255, description="Group exactly as the provider's groups claim lists it")
+
+    @field_validator("group")
+    @classmethod
+    def _usable_group(cls, group: str) -> str:
+        if not is_usable_group_name(group):
+            raise ValueError("no login can belong to a group of this name")
+        return group
 
 
 class AgentShares(BaseModel):
@@ -267,12 +275,9 @@ def _apply_model_behavior(config_data: dict, source: BaseModel, existing: AgentC
         config_data[field] = value.model_dump(exclude_none=True) if isinstance(value, BaseModel) else value
 
 
-def _agent_config_to_response(agent_cfg: AgentConfig, include_soul: bool = False, *, user_id: str | None = None, shared: bool = False) -> AgentResponse:
-    """Convert AgentConfig to AgentResponse."""
-    soul: str | None = None
-    if include_soul:
-        soul = load_agent_soul(agent_cfg.name, user_id=user_id) or ""
-
+def _agent_to_response(agent: AgentDefinition) -> AgentResponse:
+    """Convert a resolved agent to AgentResponse."""
+    agent_cfg = agent.config
     return AgentResponse(
         name=agent_cfg.name,
         display_name=agent_cfg.display_name,
@@ -286,8 +291,8 @@ def _agent_config_to_response(agent_cfg: AgentConfig, include_soul: bool = False
         model_settings=agent_cfg.model_settings,
         thinking_enabled=agent_cfg.thinking_enabled,
         reasoning_effort=agent_cfg.reasoning_effort,
-        soul=soul,
-        shared=shared,
+        soul=agent.soul or "",
+        shared=agent.shared,
     )
 
 
@@ -325,6 +330,12 @@ async def _reject_shared_agent(name: str, user_id: str) -> None:
         raise HTTPException(status_code=403, detail=f"Agent '{name}' is shared with you by an administrator and can only be changed by its owner")
 
 
+async def _raise_not_owned(name: str, user_id: str) -> NoReturn:
+    """Say why an edit found no agent of the caller: it is shared with them, or there is none."""
+    await _reject_shared_agent(name, user_id)
+    raise HTTPException(status_code=404, detail=f"Agent '{name}' not found")
+
+
 async def _persist_new_agent(body: AgentCreateRequest, normalized_name: str, user_id: str, *, memory_enabled: bool = True) -> AgentResponse:
     """Atomically create and reload one user-scoped agent."""
     config_data = _build_agent_config(body, normalized_name, memory_enabled=memory_enabled)
@@ -333,8 +344,7 @@ async def _persist_new_agent(body: AgentCreateRequest, normalized_name: str, use
         store = get_agent_store()
         store.create(normalized_name, config_data, body.soul, user_id=user_id)
         logger.info("Created agent '%s'", normalized_name)
-        agent_cfg = load_agent_config(normalized_name, user_id=user_id)
-        return _agent_config_to_response(agent_cfg, include_soul=True, user_id=user_id)
+        return _agent_to_response(store.get_definition(normalized_name, user_id=user_id))
 
     return await run_drained_write("Create agent", _create_agent, (AgentExistsError,))
 
@@ -357,12 +367,9 @@ async def list_agents(request: Request) -> AgentsListResponse:
     user_id = get_effective_user_id()
 
     def _list() -> AgentsListResponse:
-        # Worker thread: the store read plus the per-agent SOUL read inside
-        # _agent_config_to_response are filesystem IO (file backend) or DB round
-        # trips (db backend) and must stay off the event loop.
-        agents = list_custom_agents(user_id=user_id)
-        shared = {a.name for a in get_agent_store().list_shared(user_id=user_id)}
-        return AgentsListResponse(agents=[_agent_config_to_response(a, include_soul=True, user_id=user_id, shared=a.name in shared) for a in agents])
+        # Worker thread: the store reads are filesystem IO (file backend) or DB
+        # round trips (db backend) and must stay off the event loop.
+        return AgentsListResponse(agents=[_agent_to_response(agent) for agent in list_agent_definitions(user_id=user_id)])
 
     try:
         return await asyncio.to_thread(_list)
@@ -467,8 +474,8 @@ async def export_agent_package(name: str, request: Request, response: Response) 
     user_id = get_effective_user_id()
 
     def _export() -> AgentPackage:
-        agent_cfg = load_agent_config(normalized_name, user_id=user_id)
-        soul = load_agent_soul(normalized_name, user_id=user_id) or ""
+        agent = load_agent_definition(normalized_name, user_id=user_id)
+        agent_cfg = agent.config
         return AgentPackage(
             format="deerflow.custom-agent",
             version=1,
@@ -486,7 +493,7 @@ async def export_agent_package(name: str, request: Request, response: Response) 
                 thinking_enabled=agent_cfg.thinking_enabled,
                 reasoning_effort=agent_cfg.reasoning_effort,
                 memory_enabled=agent_cfg.memory_enabled,
-                soul=soul,
+                soul=agent.soul or "",
             ),
         )
 
@@ -528,9 +535,7 @@ async def get_agent(name: str, request: Request) -> AgentResponse:
 
     def _get() -> AgentResponse:
         # Worker thread: config read + SOUL read must stay off the event loop.
-        agent_cfg = load_agent_config(name, user_id=user_id)
-        shared = shared_agent_owner(name, user_id=user_id) is not None
-        return _agent_config_to_response(agent_cfg, include_soul=True, user_id=user_id, shared=shared)
+        return _agent_to_response(load_agent_definition(name, user_id=user_id))
 
     try:
         return await asyncio.to_thread(_get)
@@ -603,12 +608,11 @@ async def update_agent(name: str, body: AgentUpdateRequest, request: Request) ->
     name = _normalize_agent_name(name)
     user_id = get_effective_user_id()
 
-    await _reject_shared_agent(name, user_id)
-
     try:
-        agent_cfg = await asyncio.to_thread(load_agent_config, name, user_id=user_id)
+        # Only the caller's own agent: the loaders would also return a shared one.
+        agent_cfg = await asyncio.to_thread(lambda: get_agent_store().get(name, user_id=user_id))
     except FileNotFoundError:
-        raise HTTPException(status_code=404, detail=f"Agent '{name}' not found")
+        await _raise_not_owned(name, user_id)
     except Exception as e:
         logger.error(f"Failed to update agent '{name}': {e}", exc_info=True)
         raise HTTPException(status_code=500, detail="Failed to update agent")
@@ -702,21 +706,23 @@ async def update_agent(name: str, body: AgentUpdateRequest, request: Request) ->
         if updated is not None or body.soul is not None:
 
             def _update_agent() -> None:
-                get_agent_store().update(name, updated, body.soul, user_id=user_id)
+                get_agent_store().update(name, updated, body.soul, user_id=user_id, must_exist=True)
 
-            await run_drained_write("Update agent", _update_agent)
+            await run_drained_write("Update agent", _update_agent, (FileNotFoundError,))
 
         logger.info(f"Updated agent '{name}'")
 
         def _refresh() -> AgentResponse:
             # Worker thread: re-read config + SOUL off the event loop.
-            refreshed_cfg = load_agent_config(name, user_id=user_id)
-            return _agent_config_to_response(refreshed_cfg, include_soul=True, user_id=user_id)
+            return _agent_to_response(get_agent_store().get_definition(name, user_id=user_id))
 
         return await asyncio.to_thread(_refresh)
 
     except HTTPException:
         raise
+    except FileNotFoundError:
+        # Deleted since the read above.
+        await _raise_not_owned(name, user_id)
     except Exception as e:
         logger.error(f"Failed to update agent '{name}': {e}", exc_info=True)
         raise HTTPException(status_code=500, detail="Failed to update agent")

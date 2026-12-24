@@ -18,6 +18,7 @@ import yaml
 from langchain.tools import ToolRuntime
 
 from deerflow.config.agents_config import AgentConfig
+from deerflow.persistence.agents.file import FileAgentStore
 from deerflow.tools.builtins.update_agent_tool import update_agent
 
 DEFAULT_USER = "test-user-autouse"  # matches the autouse fixture in tests/conftest.py
@@ -502,11 +503,11 @@ def test_update_agent_only_writes_under_current_user(tmp_path, patched_paths):
 
 
 def test_update_agent_round_trips_known_fields(tmp_path, patched_paths):
-    """update_agent reads through load_agent_config so all fields the loader
+    """update_agent reads through the store so all fields the loader
     knows about (name, description, model, tool_groups, skills) round-trip
     on a partial update.
 
-    Note: ``load_agent_config`` strips unknown fields before constructing
+    Note: The store strips unknown fields before constructing
     AgentConfig, so legacy/extra YAML keys are NOT preserved across
     updates — by design.
     """
@@ -522,7 +523,7 @@ def test_update_agent_round_trips_known_fields(tmp_path, patched_paths):
     )
     fake_app_config = MagicMock()
     fake_app_config.get_model_config.return_value = object()
-    with patch("deerflow.tools.builtins.update_agent_tool.load_agent_config", return_value=fake_cfg):
+    with patch.object(FileAgentStore, "get", return_value=fake_cfg):
         with patch("deerflow.tools.builtins.update_agent_tool.get_app_config", return_value=fake_app_config):
             update_agent.func(runtime=_runtime(), description="bumped")
 
@@ -573,19 +574,6 @@ def test_update_agent_refuses_on_webhook_channel(tmp_path, patched_paths):
     assert (seeded / "SOUL.md").read_text() == "seeded soul"
 
 
-def test_update_agent_refuses_a_shared_agent(tmp_path, patched_paths, stub_app_config):
-    """A member's run must neither change the shared agent nor fork a private copy."""
-    with (
-        patch("deerflow.tools.builtins.update_agent_tool.shared_agent_owner", return_value="owner"),
-        patch("deerflow.tools.builtins.update_agent_tool.get_agent_store") as get_store,
-    ):
-        result = update_agent.func(runtime=_runtime(), soul="mine")
-
-    assert result.update["messages"][0].status == "error"
-    assert "only be changed by its owner" in result.update["messages"][0].content
-    get_store.assert_not_called()
-
-
 def test_update_agent_proceeds_on_non_webhook_channel(tmp_path, patched_paths, stub_app_config):
     """Sanity: a non-webhook channel (or no channel at all) still allows updates.
 
@@ -599,7 +587,7 @@ def test_update_agent_proceeds_on_non_webhook_channel(tmp_path, patched_paths, s
         context={"agent_name": "test-agent", "channel_name": "telegram"},
         tool_call_id="call_tg",
     )
-    with patch("deerflow.tools.builtins.update_agent_tool.load_agent_config", return_value=fake_cfg):
+    with patch.object(FileAgentStore, "get", return_value=fake_cfg):
         update_agent.func(runtime=runtime, description="bumped")
 
     cfg = yaml.safe_load((seeded / "config.yaml").read_text())

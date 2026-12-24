@@ -19,7 +19,7 @@ import pytest
 from sqlalchemy import create_engine, event, func, make_url, select, text
 
 import deerflow.persistence.agents.model as agent_model
-from deerflow.config.agents_config import AgentConfig, list_custom_agents, load_agent_config, load_agent_soul, shared_agent_owner
+from deerflow.config.agents_config import AgentConfig, list_agent_definitions, list_custom_agents, load_agent_config, load_agent_definition, load_agent_soul, shared_agent_owner
 from deerflow.persistence.agents.base import AgentExistsError, AgentShare, AgentShareConflictError
 from deerflow.persistence.agents.model import AgentRow, AgentShareRow
 from deerflow.persistence.agents.sql import SqlAgentStore
@@ -422,6 +422,15 @@ def test_share_needs_an_enabled_admin_owner(sharing, change):
     assert _names("member") == []
     assert shared_agent_owner("reviewer", user_id="member") is None
 
+    # The share no longer counts, so another admin can take the name over for good.
+    sharing.create("reviewer", {"description": "second"}, "", user_id="owner2")
+    sharing.set_shares("reviewer", [_TEAM], user_id="owner2")
+    with sharing._Session.begin() as session:
+        owner = session.get(UserRow, "owner")
+        owner.system_role, owner.disabled = "admin", False
+    assert shared_agent_owner("reviewer", user_id="member") == "owner2"
+    assert sharing.get_shares("reviewer", user_id="owner") == []
+
 
 def test_one_group_gets_one_agent_per_name(sharing):
     sharing.set_shares("reviewer", [_TEAM], user_id="owner")
@@ -437,14 +446,18 @@ def test_one_group_gets_one_agent_per_name(sharing):
     assert [agent.description for agent in list_custom_agents(user_id="member")] == ["shared"]
 
 
-def test_parallel_shares_of_two_owners_give_a_group_one_agent_per_name(sharing):
+@pytest.mark.parametrize("held_by_former_admin", [False, True])
+def test_parallel_shares_of_two_owners_give_a_group_one_agent_per_name(sharing, held_by_former_admin):
     sharing.create("reviewer", {"description": "second"}, "", user_id="owner2")
+    if held_by_former_admin:
+        sharing.create("reviewer", {}, "", user_id="outsider")
+        sharing.set_shares("reviewer", [_TEAM], user_id="outsider")
     engine = sharing._Session.kw["bind"]
     first_ready, second_started = threading.Event(), threading.Event()
     first_thread = threading.get_ident()
 
     # The first owner stops before the commit until the second one is about to
-    # wait: for the writer on SQLite, for the unique key on PostgreSQL.
+    # wait: for the writer on SQLite, for a row or the unique key on PostgreSQL.
     def pause_first(_session):
         if threading.get_ident() == first_thread:
             _session.flush()
@@ -452,7 +465,7 @@ def test_parallel_shares_of_two_owners_give_a_group_one_agent_per_name(sharing):
             second_started.wait(5)
 
     def watch_second(_conn, _cursor, statement, *_):
-        if threading.get_ident() != first_thread and statement.startswith(("BEGIN IMMEDIATE", "INSERT INTO agent_shares")):
+        if threading.get_ident() != first_thread and statement.startswith(("BEGIN IMMEDIATE", "DELETE FROM agent_shares")):
             second_started.set()
 
     def share_second():
@@ -471,9 +484,26 @@ def test_parallel_shares_of_two_owners_give_a_group_one_agent_per_name(sharing):
     assert sharing.get_shares("reviewer", user_id="owner2") == []
 
 
-@pytest.mark.parametrize("load", [lambda: load_agent_config("reviewer", user_id="member").description, lambda: load_agent_soul("reviewer", user_id="member")])
+def _share_a_second_reviewer(sharing):
+    """``member`` also gets ``owner2``'s ``reviewer``, which takes over once ``owner`` stops sharing."""
+    sharing.create("reviewer", {"description": "second", "tool_groups": ["second-tools"]}, "Second soul", user_id="owner2")
+    with sharing._Session.begin() as session:
+        session.add(UserGroupRow(user_id="member", provider="keycloak", group_name="/all"))
+    sharing.set_shares("reviewer", [AgentShare("keycloak", "/all")], user_id="owner2")
+
+
+@pytest.mark.parametrize(
+    "load",
+    [
+        lambda: load_agent_config("reviewer", user_id="member").description,
+        lambda: load_agent_soul("reviewer", user_id="member"),
+        lambda: load_agent_definition("reviewer", user_id="member"),
+        lambda: list_agent_definitions(user_id="member"),
+    ],
+)
 def test_loaders_never_return_a_revision_that_was_not_shared(sharing, load):
     sharing.set_shares("reviewer", [_TEAM], user_id="owner")
+    _share_a_second_reviewer(sharing)
     shared = load()
     pending = [True]
 
@@ -488,6 +518,33 @@ def test_loaders_never_return_a_revision_that_was_not_shared(sharing, load):
     assert load() == shared
     assert not pending
     assert sharing.get("reviewer", user_id="owner").description == "private"
+
+
+def test_a_run_takes_tools_and_soul_from_the_same_shared_agent(sharing, monkeypatch):
+    import deerflow.tools
+    from deerflow.agents.lead_agent import agent as lead_agent_module
+    from deerflow.config.app_config import AppConfig
+
+    sharing.update("reviewer", {"description": "shared", "tool_groups": ["shared-tools"]}, None, user_id="owner")
+    sharing.set_shares("reviewer", [_TEAM], user_id="owner")
+    _share_a_second_reviewer(sharing)
+    app_config = AppConfig.model_validate({"models": [{"name": "m", "use": "langchain_openai:ChatOpenAI", "model": "m"}], "sandbox": {"use": "deerflow.sandbox.local:LocalSandboxProvider"}})
+    seen = []
+
+    def select_tools(**kwargs):
+        seen.append(kwargs["groups"])
+        sharing.set_shares("reviewer", [], user_id="owner")  # the owner stops sharing before the prompt is rendered
+        return []
+
+    monkeypatch.setattr(deerflow.tools, "get_available_tools", select_tools)
+    monkeypatch.setattr(lead_agent_module, "create_chat_model", lambda **kwargs: object())
+    monkeypatch.setattr(lead_agent_module, "build_middlewares", lambda *args, **kwargs: [])
+    monkeypatch.setattr(lead_agent_module, "create_agent", lambda **kwargs: seen.append(kwargs["system_prompt"]))
+
+    for tools, soul in (["shared-tools"], "Shared soul"), (["second-tools"], "Second soul"):
+        lead_agent_module._make_lead_agent({"configurable": {"agent_name": "reviewer", "user_id": "member"}}, app_config=app_config)
+        assert seen[-2] == tools
+        assert f"<soul>\n{soul}\n</soul>" in seen[-1]
 
 
 def test_shares_are_replaced_and_end_with_the_agent(sharing):

@@ -11,7 +11,7 @@ import logging
 import re
 import unicodedata
 from pathlib import Path
-from typing import Annotated, Literal
+from typing import Annotated, Literal, NamedTuple
 
 from pydantic import BaseModel, BeforeValidator, ConfigDict, Field, StringConstraints, field_validator, model_validator
 
@@ -386,6 +386,34 @@ def resolve_agent_dir(name: str, *, user_id: str | None = None) -> Path:
     return user_path
 
 
+class AgentDefinition(NamedTuple):
+    """An agent's config and SOUL, resolved together.
+
+    Resolving a name again can reach another owner's agent once a share changes.
+    A caller that needs more than one part takes them from one definition.
+    """
+
+    config: AgentConfig
+    soul: str | None = None
+    shared: bool = False  # the user has it through a group share
+
+
+def load_agent_definition(name: str | None, *, user_id: str | None = None) -> AgentDefinition | None:
+    """Load an agent like :func:`load_agent_config`, with the SOUL of the same agent."""
+    if name is None:
+        return None
+    from deerflow.persistence.agents import get_agent_store
+
+    store = get_agent_store()
+    try:
+        return store.get_definition(name, user_id=user_id)
+    except FileNotFoundError:
+        shared = store.get_shared(name, user_id=user_id)
+        if shared is None:
+            raise
+        return shared
+
+
 def load_agent_config(name: str | None, *, user_id: str | None = None) -> AgentConfig | None:
     """Load the custom or default agent's config.
 
@@ -463,9 +491,8 @@ def load_agent_soul(agent_name: str | None, *, user_id: str | None = None) -> st
 def shared_agent_owner(name: str, *, user_id: str | None = None) -> str | None:
     """Return who shares ``name`` with the user, or ``None`` if it is not a shared agent.
 
-    Every surface that changes an agent checks this first: the stores create a
-    missing agent on update, so a member's edit would otherwise fork a private
-    copy that hides the shared agent.
+    Surfaces that change an agent use it to explain why the user cannot. What
+    keeps an edit from creating a private copy is ``must_exist`` on the store.
     """
     from deerflow.persistence.agents import get_agent_store
 
@@ -490,4 +517,16 @@ def list_custom_agents(*, user_id: str | None = None) -> list[AgentConfig]:
     from deerflow.persistence.agents import get_agent_store
 
     store = get_agent_store()
-    return sorted([*store.list(user_id=user_id), *store.list_shared(user_id=user_id)], key=lambda agent: agent.name)
+    own = store.list(user_id=user_id)
+    names = {config.name for config in own}
+    return sorted([*own, *(agent.config for agent in store.list_shared(user_id=user_id) if agent.config.name not in names)], key=lambda config: config.name)
+
+
+def list_agent_definitions(*, user_id: str | None = None) -> list[AgentDefinition]:
+    """Return the agents of :func:`list_custom_agents`, each with its own SOUL."""
+    from deerflow.persistence.agents import get_agent_store
+
+    store = get_agent_store()
+    own = store.list_definitions(user_id=user_id)
+    names = {agent.config.name for agent in own}
+    return sorted([*own, *(agent for agent in store.list_shared(user_id=user_id) if agent.config.name not in names)], key=lambda agent: agent.config.name)
