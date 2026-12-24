@@ -216,6 +216,34 @@ def _parse_url(value: str) -> ParseResult | None:
     return parsed
 
 
+def _parse_http_url(url: str) -> ParseResult:
+    parsed = _parse_url(url)
+    if parsed is None:
+        raise ValueError("Error: URL could not be parsed")
+    if parsed.scheme not in {"http", "https"} or not parsed.netloc:
+        raise ValueError("Error: Only http:// and https:// URLs are supported")
+    return parsed
+
+
+def resolve_public_http_addresses(
+    url: str,
+    *,
+    action: str = "connect to",
+    resolver: Callable[[str], list[ipaddress._BaseAddress]] | None = None,
+) -> list[ipaddress._BaseAddress]:
+    """Validate an http(s) URL and return the vetted public addresses to use.
+
+    Applies the same URL checks as :func:`validate_public_http_url` and returns
+    the normalized addresses from :func:`resolve_public_addresses` directly.
+    Blocking like :func:`resolve_public_addresses`.
+    """
+    parsed = _parse_http_url(url)
+    hostname = parsed.hostname
+    if not hostname:
+        raise ValueError("Error: URL host could not be parsed")
+    return resolve_public_addresses(hostname, action=action, resolver=resolver)
+
+
 def validate_public_http_url(
     url: str,
     *,
@@ -241,11 +269,10 @@ def validate_public_http_url(
     crawl4ai, fastcrw, firecrawl) resolve on their own side and cannot be pinned
     from here.
     """
-    parsed = _parse_url(url)
-    if parsed is None:
-        return "Error: URL could not be parsed"
-    if parsed.scheme not in {"http", "https"} or not parsed.netloc:
-        return "Error: Only http:// and https:// URLs are supported"
+    try:
+        parsed = _parse_http_url(url)
+    except ValueError as exc:
+        return str(exc)
 
     if allow_private_addresses:
         return None
