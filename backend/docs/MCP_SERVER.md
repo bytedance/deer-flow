@@ -165,10 +165,12 @@ connections. An empty list skips personal discovery. Explicit installation IDs
 must be unique across deployment and personal entries, including disabled ones.
 A deployment server takes precedence over a personal server with the same runtime name.
 
-Before reusing a graph, the client checks the effective selection again.
-Editing an excluded connection leaves the graph reusable unless the change
-affects selection. Changes to selected connections and retries after incomplete
-discovery take effect on the next turn. A successful empty tool
+Before reusing a graph, the client rechecks explicit installation IDs even
+for anonymous callers. During personal discovery, it checks the selection
+again against the latest personal configuration. Editing an excluded
+connection leaves discovery and reuse unaffected unless it changes the
+selection. Changes to selected personal connections and retries after
+incomplete discovery take effect on the next turn. A successful empty tool
 list and a connection omitted by policy both allow reuse. For privileged
 connections the client checks current access before reuse and rebuilds
 when the authorized catalog changes. Tool calls still check access.

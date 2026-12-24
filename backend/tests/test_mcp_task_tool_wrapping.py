@@ -347,7 +347,8 @@ async def test_durable_submit_requires_owner_only_for_user_scoped_http(transport
 @pytest.mark.no_auto_user
 @pytest.mark.asyncio
 @pytest.mark.parametrize("transport", ["http", "sse"])
-async def test_durable_submit_uses_only_the_explicit_runs_headers(transport, tmp_path, monkeypatch, reconciler, agent_mcp_transport):
+@pytest.mark.parametrize("scenario", ["competing", "solo", "lost"])
+async def test_durable_submit_uses_only_the_explicit_runs_headers(scenario, transport, tmp_path, monkeypatch, reconciler, agent_mcp_transport):
     from app.mcp_tasks import McpTaskService
     from deerflow.config.database_config import DatabaseConfig
     from deerflow.mcp.task_tool_caller import McpTaskToolCaller
@@ -378,7 +379,20 @@ async def test_durable_submit_uses_only_the_explicit_runs_headers(transport, tmp
         thread = await ThreadMetaRepository(sf).create("direct", user_id="alice")
         context = {"user_id": "alice", "thread_id": "direct", "thread_incarnation": thread["incarnation"]}
         drivers = McpTaskDriverRegistry()
-        drivers.register(ORDINARY_MCP_TASK_DRIVER, OrdinaryMcpTaskDriver(McpTaskToolCaller(config)))
+        caller = McpTaskToolCaller(config)
+        if scenario == "lost":
+            # Lose the first acknowledgement after the real protocol endpoint
+            # has accepted the submission, before the driver gets a handle.
+            send = caller.call_tool
+
+            async def lose_first_ack(*, submit_runtime=None, **kwargs):
+                result = await send(submit_runtime=submit_runtime, **kwargs)
+                if len(agent_mcp_transport.calls) == 1:
+                    raise TypeError("lost submit acknowledgement")
+                return result
+
+            monkeypatch.setattr(caller, "call_tool", lose_first_ack)
+        drivers.register(ORDINARY_MCP_TASK_DRIVER, OrdinaryMcpTaskDriver(caller))
         service = McpTaskService(repository=repo, drivers=drivers, poll_interval_seconds=1, lease_seconds=120, max_concurrent_polls=2)
         monkeypatch.setattr("deerflow.mcp.tasks.runtime._submitter", service)
         submit = next(tool for tool in await get_mcp_tools(config) if tool.name == "tickets_submit_job")
@@ -395,16 +409,25 @@ async def test_durable_submit_uses_only_the_explicit_runs_headers(transport, tmp
         graph = builder.compile()
         # Both runs belong to Alice. Only the request headers distinguish them.
         host = {"user_id": "alice", "secrets": {"job_key": host_header}}
+        if scenario == "solo":
+            host = {"user_id": "alice"}
+        attempts = 1
+        if scenario == "lost":
+            with pytest.raises(TypeError, match="lost submit acknowledgement"):
+                await graph.ainvoke({"present": True}, context=host)
+            assert agent_mcp_transport.calls == [("submit_job", run_header)]
+            attempts += 1
+
         handle = await graph.ainvoke({"present": True}, context=host)
-        assert agent_mcp_transport.calls == [("submit_job", run_header)]
+        assert agent_mcp_transport.calls == [("submit_job", run_header)] * attempts
         saved = await repo.get(handle["task_id"], **context)
-        assert saved["remote_task_id"] == "remote-1"
+        assert saved["remote_task_id"] == f"remote-{attempts}"
         assert run_header not in json.dumps(saved["driver_data"])
         with pytest.raises(ToolException, match="job_key"):
             await graph.ainvoke({"present": False}, context=host)
-        assert agent_mcp_transport.calls == [("submit_job", run_header)]
+        assert agent_mcp_transport.calls == [("submit_job", run_header)] * attempts
         await service.run_once(now=datetime.now(UTC) + timedelta(seconds=5))
-        assert agent_mcp_transport.polls == [("remote-1", owner_header)]
+        assert agent_mcp_transport.polls == [(saved["remote_task_id"], owner_header)]
     finally:
         await close_engine()
 

@@ -6,13 +6,12 @@ import asyncio
 import functools
 import inspect
 import threading
-from dataclasses import dataclass
 
 from langchain_core.tools import ToolException
 
 from deerflow.config.extensions_config import ExtensionsConfig
 from deerflow.mcp.personal_access import require_personal_mcp_access
-from deerflow.mcp.user_config import McpDiscoveryStatus, PersonalMcpConfigSnapshot, load_user_mcp_config, load_user_mcp_config_if_changed
+from deerflow.mcp.user_config import McpDiscoveryStatus, McpSelection, PersonalMcpConfigSnapshot, load_user_mcp_config, load_user_mcp_config_if_changed
 from deerflow.runtime.user_context import AUTO, _AutoSentinel, resolve_runtime_owner
 from deerflow.tools.mcp_metadata import get_mcp_source
 from deerflow.tools.sync import make_sync_tool_wrapper
@@ -58,34 +57,15 @@ def _guard(tool, owner: str, server_name: str):
     return tool.model_copy(update={"coroutine": invoke, "func": make_sync_tool_wrapper(invoke, tool.name)})
 
 
-@dataclass(frozen=True)
-class McpSelection:
-    personal: ExtensionsConfig
-    personal_names: frozenset[str]
-    deployment_names: frozenset[str] | None
-
-
 def resolve_mcp_selection(owner: str | None, deployment: ExtensionsConfig, plugins: list[str] | None) -> McpSelection:
-    """Resolve installation IDs before discovery, including disabled duplicates.
-
-    Deployment runtime names take precedence. Keep the literal personal snapshot
-    intact for the second read that checks for edits during discovery.
-    """
-    from deerflow.capabilities.runtime import selected_mcp_server_names
-
     personal = load_user_mcp_config(owner) if owner and plugins != [] else ExtensionsConfig()
-    names = personal.get_enabled_mcp_servers().keys() - deployment.mcp_servers.keys()
-    if plugins is None:
-        return McpSelection(personal, frozenset(names), None)
-    combined = deployment.model_copy(update={"mcp_servers": {**personal.mcp_servers, **deployment.mcp_servers}})
-    selected = selected_mcp_server_names(plugins, combined)
-    return McpSelection(personal, frozenset(names & selected), frozenset(deployment.mcp_servers.keys() & selected))
+    return McpSelection(deployment, personal, plugins)
 
 
-async def _load(owner: str, config, discovery_status: McpDiscoveryStatus | None = None, server_names: frozenset[str] | None = None):
+async def _load(owner: str, config, discovery_status: McpDiscoveryStatus | None = None, selection: McpSelection | None = None):
     from deerflow.mcp.tools import get_mcp_tools
 
-    tools = await get_mcp_tools(config, personal_user_id=owner, personal_server_names=server_names, discovery_status=discovery_status)
+    tools = await get_mcp_tools(config, personal_user_id=owner, personal_selection=selection, discovery_status=discovery_status)
     return [_guard(tool, owner, source["server_name"]) for tool in tools if (source := get_mcp_source(tool))]
 
 
@@ -99,9 +79,9 @@ def get_user_mcp_tools(owner: str | None | _AutoSentinel = AUTO, *, selection: M
         owner = resolve_runtime_owner(None)
     if selection is None:
         selection = resolve_mcp_selection(owner, ExtensionsConfig(), None)
-    if not selection.personal_names:
+    if not selection.selected_personal.mcp_servers:
         if discovery_status is not None:
             discovery_status["personal_servers"] = ()
         return [], selection.personal
-    tools = make_sync_tool_wrapper(_load, "personal MCP discovery")(owner, selection.personal, discovery_status, selection.personal_names)
+    tools = make_sync_tool_wrapper(_load, "personal MCP discovery")(owner, selection.personal, discovery_status, selection)
     return tools, selection.personal

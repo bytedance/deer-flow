@@ -39,7 +39,7 @@ from deerflow.mcp.tasks.runtime import (
     get_mcp_task_submitter,
     validate_mcp_task_config_snapshot,
 )
-from deerflow.mcp.user_config import McpDiscoveryStatus
+from deerflow.mcp.user_config import McpDiscoveryStatus, McpSelection
 from deerflow.mcp.user_scoped_auth import get_http_user_auth, resolve_stdio_user_connection
 from deerflow.mcp_scope import mcp_session_scope_key, runtime_thread_incarnation
 from deerflow.reflection import resolve_variable
@@ -1437,7 +1437,7 @@ def _wrap_discovered_server_tools(
 async def _resolve_discovery_config(
     extensions_config: ExtensionsConfig | None,
     personal_user_id: str | None,
-    personal_server_names: Collection[str] | None = None,
+    personal_selection: McpSelection | None = None,
 ) -> ExtensionsConfig:
     """Resolve and authorize config outside the public discovery error handler."""
     if extensions_config is None:
@@ -1454,13 +1454,15 @@ async def _resolve_discovery_config(
 
     from deerflow.mcp.personal_access import authorized_personal_config
     from deerflow.mcp.tasks.runtime import is_mcp_task_runtime_available
-    from deerflow.mcp.user_config import load_user_mcp_config, selected_personal_config
+    from deerflow.mcp.user_config import load_user_mcp_config
 
     current = await asyncio.to_thread(load_user_mcp_config, personal_user_id)
-    if current != extensions_config:
+    if personal_selection is not None:
+        current = personal_selection.recheck(current)
+    elif current != extensions_config:
+        current = None
+    if current is None:
         raise McpTaskConfigurationError("Personal MCP configuration changed during discovery; retry the run")
-    if personal_server_names is not None:
-        current = selected_personal_config(current, personal_server_names)
     current = await authorized_personal_config(personal_user_id, current)
     if any(server.task_toolsets for server in current.mcp_servers.values()) and not is_mcp_task_runtime_available():
         raise McpTaskConfigurationError("Personal MCP task toolsets require the platform's durable task runtime")
@@ -1791,7 +1793,7 @@ async def get_mcp_tools(
     extensions_config: ExtensionsConfig | None = None,
     *,
     personal_user_id: str | None = None,
-    personal_server_names: Collection[str] | None = None,
+    personal_selection: McpSelection | None = None,
     stdio_user_id: str | None = None,
     session_pool: MCPSessionPool | None = None,
     discovery_status: McpDiscoveryStatus | None = None,
@@ -1810,7 +1812,7 @@ async def get_mcp_tools(
             (the cache initializer) pass the exact instance they snapshotted.
         personal_user_id: When set, that user's authorized personal MCP
             configuration is discovered instead of the deployment one.
-        personal_server_names: Limit personal authorization and discovery to these runtime names.
+        personal_selection: Recheck the installation selection before authorizing personal discovery.
         discovery_status: Record the complete authorized personal selection, if known.
         session_pool: Optional session pool pinned by the caller. Cache
             initializers pass the exact pool their initialization generation
@@ -1826,7 +1828,7 @@ async def get_mcp_tools(
     if adapter_symbols is None:
         return []
 
-    extensions_config = await _resolve_discovery_config(extensions_config, personal_user_id, personal_server_names)
+    extensions_config = await _resolve_discovery_config(extensions_config, personal_user_id, personal_selection)
     enabled = extensions_config.get_enabled_mcp_servers()
     if personal_user_id is not None and discovery_status is not None and not enabled:
         # Authorization deliberately omitted every enabled connection.

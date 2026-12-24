@@ -57,7 +57,7 @@ from deerflow.config.extensions_config import (
 from deerflow.config.paths import get_paths
 from deerflow.config.subagent_runtime_config import SubagentRuntimeConfig
 from deerflow.mcp.lifecycle import LIFECYCLE_KEY, plan_mcp_lifecycle
-from deerflow.mcp.user_config import McpDiscoveryStatus, selected_personal_config
+from deerflow.mcp.user_config import McpDiscoveryStatus
 from deerflow.mcp_scope import THREAD_INCARNATION_CONTEXT_KEY
 from deerflow.models import create_chat_model
 from deerflow.models.reasoning import reasoning_capabilities_payload, resolve_reasoning_contract
@@ -192,7 +192,7 @@ class _CachedAgent:
     def matches_personal_catalog(self, owner: str | None, plugins: list[str] | None) -> bool:
         if self.personal_servers is None:
             return True
-        if not owner or plugins == []:
+        if plugins == [] or (not owner and plugins is None):
             return not self.personal_servers
         try:
             # Runtime names include the owner and a digest of the literal
@@ -204,7 +204,7 @@ class _CachedAgent:
             selection = resolve_mcp_selection(owner, ExtensionsConfig.from_file(), plugins)
             if selection.deployment_names != self.selected_deployment:
                 return False
-            config = selected_personal_config(selection.personal, selection.personal_names)
+            config = selection.selected_personal
             if any(requires_admin(server) for server in config.get_enabled_mcp_servers().values()):
                 config = make_sync_tool_wrapper(authorized_personal_config, "personal MCP access")(owner, config)
             return self.personal_servers == tuple(config.get_enabled_mcp_servers())

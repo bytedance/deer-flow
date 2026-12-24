@@ -388,10 +388,11 @@ async def test_batch_rejects_inconsistent_anonymous_submission_before_writing(ca
 )
 async def test_batch_keeps_legacy_personal_discovery_separate_from_stdio(owner_catalog, discovery_session, real_subagents, child_scope_tool, batch_repository, monkeypatch, owner, ambient, poll_config, poll_context):
     from _agent_e2e_helpers import FakeToolCallingModel, build_single_tool_call_model
-    from langchain_core.messages import AIMessage
+    from langchain_core.messages import AIMessage, ToolMessage
     from langchain_core.runnables import RunnableLambda
 
     from deerflow.config.app_config import AppConfig, reset_app_config, set_app_config
+    from deerflow.mcp.user_config import load_user_mcp_config
     from deerflow.runtime.user_context import bind_authenticated_user, bind_embedded_user, get_authenticated_user_id, get_current_user, get_effective_user_id, reset_current_user, resolve_runtime_owner, set_current_user
     from deerflow.tools.builtins.batch_task_tool import bind_batch_tools
 
@@ -401,6 +402,7 @@ async def test_batch_keeps_legacy_personal_discovery_separate_from_stdio(owner_c
     personal_owner = owner if matching else ambient or "default"
     use_personal = owner == personal_owner
     owner_catalog(storage, personal_owner, other_owners=("host", "user-1", "default"), shared={"type": "stdio", "command": "fixture"})
+    (personal,) = load_user_mcp_config(personal_owner).mcp_servers
     app = AppConfig.model_validate(
         {
             "models": [{"name": "model-a", "model": "offline", "use": "langchain_openai:ChatOpenAI"}],
@@ -412,8 +414,13 @@ async def test_batch_keeps_legacy_personal_discovery_separate_from_stdio(owner_c
     app.tools.append(tool)
     catalogs = []
     callers = []
+    personal_results = []
 
     class ChildModel(FakeToolCallingModel):
+        def _generate(self, messages, *args, **kwargs):
+            personal_results.extend(m.status for m in messages if isinstance(m, ToolMessage) and m.tool_call_id == "personal")
+            return super()._generate(messages, *args, **kwargs)
+
         def bind_tools(self, tools, **kwargs):
             from langgraph.runtime import get_runtime
 
@@ -425,10 +432,7 @@ async def test_batch_keeps_legacy_personal_discovery_separate_from_stdio(owner_c
     def model(**kwargs):
         name = "mapped_search" if owner else "shared_search"
         responses = build_single_tool_call_model(tool_name=name, tool_args={}).responses
-        if use_personal:
-            from deerflow.mcp.user_config import load_user_mcp_config
-
-            (personal,) = load_user_mcp_config(owner).mcp_servers
+        if owner is not None:
             responses[0].tool_calls.append({"name": f"{personal}_search", "args": {}, "id": "personal", "type": "tool_call"})
         responses[0].tool_calls.append({"name": tool.name, "args": {}, "id": "scope", "type": "tool_call"})
         return ChildModel(responses=responses)
@@ -484,7 +488,9 @@ async def test_batch_keeps_legacy_personal_discovery_separate_from_stdio(owner_c
             assert set(discovery_session.stdio_tokens) == {None}
             assert discovery_session.calls == [("search", None)]
         else:
-            assert any("mapped_search" in names and any(name.startswith("personal_") for name in names) for names in catalogs)
+            assert any({"mapped_search", f"{personal}_search"} <= names for names in catalogs)
+            # A foreign catalog can be visible without granting the item its owner's tools.
+            assert personal_results == ["success" if use_personal else "error"]
             assert ("search", f"fixture-{owner}") in discovery_session.calls
             assert len(discovery_session.calls) == 1 + int(use_personal)
             assert discovery_session.sse_calls == ([("search", "https://mcp.example")] if use_personal else [])

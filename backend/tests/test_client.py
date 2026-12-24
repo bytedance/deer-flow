@@ -1521,11 +1521,11 @@ class TestClientMcpSelection:
 
         monkeypatch.setattr("deerflow.client.create_chat_model", lambda **kwargs: CatalogModel(responses=[]))
 
-        def turn(expected=None):
+        def turn(expected=None, *, owner="alice"):
             expected_name, url = expected or (None, None)
             catalogs.clear()
             discovery_session.sse_calls.clear()
-            client.chat("catalog", user_id="alice", thread_id="same-thread")
+            client.chat("catalog", user_id=owner, thread_id="same-thread")
             assert catalogs and all(names == ({expected_name} if expected_name else set()) for names in catalogs)
             assert discovery_session.sse_calls == ([("search", url)] if url else [])
             return client._agent
@@ -1593,7 +1593,52 @@ class TestClientMcpSelection:
         assert turn(save()) is not graph
 
     @pytest.mark.no_auto_user
-    @pytest.mark.parametrize("origin", ["personal", "deployment"])
+    @pytest.mark.parametrize("edit", ["excluded", "selected", "ambiguous"])
+    def test_personal_discovery_rechecks_only_effective_inputs(self, offline_client, catalog_turn, discovery_session, monkeypatch, edit):
+        from deerflow.mcp import user_tools
+        from deerflow.mcp.user_config import personal_server_name
+
+        client, _ = offline_client
+        client._agent_name = "researcher"
+        monkeypatch.setattr("deerflow.client.load_agent_config", lambda *args, **kwargs: AgentConfig(name="researcher", mcp_plugins=["main"]))
+        turn, path = catalog_turn
+        servers = {name: {"type": "sse", "url": f"https://{name}.example", "personal_public_network": True, "capability": {"id": name}} for name in ("main", "extra")}
+
+        def save():
+            path.write_text(json.dumps({"mcpServers": servers}), encoding="utf-8", newline="\n")
+
+        def expected():
+            return personal_server_name("alice", "main", servers["main"]) + "_search", servers["main"]["url"]
+
+        save()
+        load = user_tools.load_user_mcp_config
+
+        def edit_after_read(owner):
+            snapshot = load(owner)
+            if edit == "ambiguous":
+                servers["extra"].update(enabled=False, capability={"id": "main"})
+            else:
+                servers["main" if edit == "selected" else "extra"]["url"] = "https://edited.example"
+            save()
+            return snapshot
+
+        with patch.object(user_tools, "load_user_mcp_config", side_effect=edit_after_read) as read:
+            first = turn(expected() if edit == "excluded" else None)
+            read.assert_called_once_with("alice")
+        if edit == "excluded":
+            assert first is not None
+        else:
+            assert first is None and not discovery_session.listed
+            if edit == "ambiguous":
+                del servers["extra"]
+                save()
+        graph = turn(expected())
+        assert graph is not None and (first is None or first is graph)
+        assert turn(expected()) is graph
+        assert discovery_session.listed == [servers["main"]["url"]]
+
+    @pytest.mark.no_auto_user
+    @pytest.mark.parametrize("origin", ["personal", "deployment", "anonymous", "named"])
     def test_personal_installation_ambiguity_invalidates_the_cached_selection(self, offline_client, catalog_turn, discovery_session, monkeypatch, origin):
         from deerflow.mcp.user_config import personal_server_name
 
@@ -1604,15 +1649,19 @@ class TestClientMcpSelection:
         server = {"type": "sse", "url": "https://chosen.example", "personal_public_network": True, "capability": {"id": "chosen"}, "tool_name_prefix": True}
         name = personal_server_name("alice", "mine", server)
         servers = {}
-        if origin == "deployment":
+        if origin != "personal":
             deployment.write_text(json.dumps({"mcpServers": {name: server}}), encoding="utf-8", newline="\n")
         else:
             servers["mine"] = server
 
+        if origin in ("anonymous", "named"):
+            path = deployment
+            servers[name] = server
+
         def save_and_turn(expected=None):
             path.write_text(json.dumps({"mcpServers": servers}), encoding="utf-8", newline="\n")
             discovery_session.listed.clear()
-            graph = turn(expected)
+            graph = turn(expected, owner=None if origin == "anonymous" else "alice")
             assert graph is not None
             return graph
 

@@ -4,8 +4,8 @@ from __future__ import annotations
 
 import hashlib
 import json
-from collections.abc import Collection
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
+from functools import cached_property
 from pathlib import Path
 from typing import Any, TypedDict
 
@@ -75,9 +75,45 @@ def load_user_mcp_config(user_id: str) -> ExtensionsConfig:
     return config
 
 
-def selected_personal_config(config: ExtensionsConfig, names: Collection[str]) -> ExtensionsConfig:
-    """Keep declaration order in both discovery and the cached catalog comparison."""
-    return config.model_copy(update={"mcp_servers": {name: server for name, server in config.mcp_servers.items() if name in names}})
+@dataclass(frozen=True)
+class McpSelection:
+    """Resolve installation IDs across both namespaces before filtering enabled servers."""
+
+    deployment: ExtensionsConfig
+    personal: ExtensionsConfig
+    plugins: list[str] | None
+
+    @cached_property
+    def _selected_names(self) -> set[str] | None:
+        if self.plugins is None:
+            return None
+        from deerflow.capabilities.runtime import selected_mcp_server_names
+
+        # Deployment names take precedence. Disabled duplicates still make an ID ambiguous.
+        combined = self.deployment.model_copy(update={"mcp_servers": {**self.personal.mcp_servers, **self.deployment.mcp_servers}})
+        return selected_mcp_server_names(self.plugins, combined)
+
+    @property
+    def deployment_names(self) -> frozenset[str] | None:
+        if self._selected_names is None:
+            return None
+        return frozenset(self.deployment.mcp_servers.keys() & self._selected_names)
+
+    @cached_property
+    def selected_personal(self) -> ExtensionsConfig:
+        selected = self._selected_names
+        servers = {name: server for name, server in self.personal.get_enabled_mcp_servers().items() if name not in self.deployment.mcp_servers and (selected is None or name in selected)}
+        return self.personal.model_copy(update={"mcp_servers": servers})
+
+    def recheck(self, current: ExtensionsConfig) -> ExtensionsConfig | None:
+        if current == self.personal:
+            return self.selected_personal
+        # Re-resolve IDs so a previously excluded entry can create ambiguity.
+        # Runtime names include a digest of the complete connection definition.
+        updated = replace(self, personal=current)
+        if self.deployment_names != updated.deployment_names or tuple(self.selected_personal.mcp_servers) != tuple(updated.selected_personal.mcp_servers):
+            return None
+        return updated.selected_personal
 
 
 def _file_signature(path: Path) -> _FileSignature:
