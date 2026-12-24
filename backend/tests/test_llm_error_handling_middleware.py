@@ -10,6 +10,7 @@ from datetime import UTC, datetime, timedelta
 from email.utils import format_datetime
 from types import SimpleNamespace
 from typing import Any
+from unittest.mock import patch
 
 import anthropic
 import httpx
@@ -4282,14 +4283,62 @@ def test_open_fallback_can_still_be_probed_after_recovery_in_same_run() -> None:
         seen.append(request.model.model_name)
         return AIMessage(content="ok")
 
-    first = middleware.wrap_model_call(_FallbackRequest(model=_FallbackModel("primary"), runtime=runtime), handler)
-    assert first.additional_kwargs["error_type"] == "CircuitBreakerOpen"
+    with patch.object(middleware, "_prepare_fallback_request", wraps=middleware._prepare_fallback_request) as prepare:
+        first = middleware.wrap_model_call(_FallbackRequest(model=_FallbackModel("primary"), runtime=runtime), handler)
+        assert first.additional_kwargs["error_type"] == "CircuitBreakerOpen"
+        prepare.assert_not_called()
 
-    now = 115.0
-    second = middleware.wrap_model_call(_FallbackRequest(model=_FallbackModel("primary"), runtime=runtime), handler)
-    assert second.content == "ok"
-    assert seen == ["backup"]
-    assert middleware._circuit_breakers["backup"].state == "closed"
+        now = 115.0
+        second = middleware.wrap_model_call(_FallbackRequest(model=_FallbackModel("primary"), runtime=runtime), handler)
+        assert second.content == "ok"
+        assert prepare.call_count == 1
+        assert seen == ["backup"]
+        assert middleware._circuit_breakers["backup"].state == "closed"
+
+
+@pytest.mark.parametrize("use_async", [False, True])
+def test_earlier_fallback_recovered_mid_call_is_selected_before_later_fallback(use_async: bool) -> None:
+    from deerflow.agents.middlewares.llm_error_handling_middleware import _CircuitBreakerState
+
+    middleware = _fallback_middleware("backup-a", "backup-b", "backup-c")
+    now = 100.0
+    middleware._circuit_clock = lambda: now
+    middleware._circuit_breakers["primary"] = _CircuitBreakerState(state="open", failure_count=1, open_until=now + 120)
+    middleware._circuit_breakers["backup-a"] = _CircuitBreakerState(state="open", failure_count=1, open_until=now + 10)
+    runtime = SimpleNamespace(context={})
+    seen: list[str] = []
+
+    def handler(request: _FallbackRequest) -> AIMessage:
+        nonlocal now
+        name = request.model.model_name
+        seen.append(name)
+        if name == "backup-b":
+            now = 115.0
+            raise FakeError("provider unavailable", status_code=503)
+        return AIMessage(content=f"ok from {name}")
+
+    async def ahandler(request: _FallbackRequest) -> AIMessage:
+        return handler(request)
+
+    if use_async:
+
+        async def run() -> tuple[Any, Any, list[str]]:
+            first = await middleware.awrap_model_call(_FallbackRequest(model=_FallbackModel("primary"), runtime=runtime), ahandler)
+            first_seen = list(seen)
+            second = await middleware.awrap_model_call(_FallbackRequest(model=_FallbackModel("primary"), runtime=runtime), ahandler)
+            return first, second, first_seen
+
+        first, second, first_seen = asyncio.run(run())
+    else:
+        first = middleware.wrap_model_call(_FallbackRequest(model=_FallbackModel("primary"), runtime=runtime), handler)
+        first_seen = list(seen)
+        second = middleware.wrap_model_call(_FallbackRequest(model=_FallbackModel("primary"), runtime=runtime), handler)
+
+    assert first.content == "ok from backup-a"
+    assert first_seen == ["backup-b", "backup-a"]
+    assert second.content == "ok from backup-a"
+    assert seen == ["backup-b", "backup-a", "backup-a"]
+    assert middleware._circuit_breakers["backup-a"].state == "closed"
 
 
 def test_prepare_fallback_error_releases_half_open_probe() -> None:
