@@ -299,3 +299,32 @@ def test_resolve_public_addresses_allows_domains_merely_containing_localhost(hos
 )
 def test_embedded_ipv4_in_ipv6_is_blocked(address):
     assert is_blocked_address(ipaddress.ip_address(address))
+
+
+@pytest.mark.parametrize(
+    "hostname",
+    [
+        "134_744_072",
+        "8.8.8_8",
+        "0x08_08_08_08",
+        "0x_08080808",
+        "0_10.8.8.8",
+        "+134744072",
+        "8.+8.8.8",
+        "\uff11\uff13\uff14\uff17\uff14\uff14\uff10\uff17\uff12",
+        "0x",
+        "8..8.8",
+    ],
+)
+def test_malformed_numeric_hostnames_are_not_decoded_as_ipv4_literals(hostname):
+    looked_up = []
+    resolved = [ipaddress.ip_address("93.184.216.34")]
+
+    def resolver(host):
+        looked_up.append(host)
+        return resolved
+
+    assert resolve_public_addresses(hostname, resolver=resolver) == resolved
+    assert looked_up == [hostname]
+    with pytest.raises(ValueError, match="URL host could not be resolved"):
+        resolve_public_addresses(hostname, resolver=lambda _host: [])

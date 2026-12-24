@@ -209,3 +209,26 @@ async def test_personal_transport_rejects_invalid_or_blocked_urls_without_dns(mo
     async with personal_httpx_client_factory() as client:
         with pytest.raises(ValueError, match="public HTTP"):
             await client.get(url)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("raw_host", ["134_744_072", "0x08_08_08_08", "0_10.8.8.8"])
+async def test_personal_transport_does_not_treat_underscored_numeric_hosts_as_ipv4_literals(monkeypatch, raw_host):
+    looked_up = []
+    attempts = []
+
+    def resolve_dns(host):
+        looked_up.append(host)
+        return [ipaddress.ip_address("93.184.216.34")]
+
+    async def connect(self, host, port, **kwargs):
+        attempts.append(host)
+        return RecordingStream()
+
+    monkeypatch.setattr("deerflow.mcp.personal_network.resolve_host_addresses", resolve_dns)
+    monkeypatch.setattr(AnyIOBackend, "connect_tcp", connect)
+    async with personal_httpx_client_factory() as client:
+        response = await client.get(f"http://{raw_host}/mcp")
+        assert response.status_code == 200
+    assert looked_up == [raw_host]
+    assert attempts == ["93.184.216.34"]

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ipaddress
 import socket
+import string
 from collections.abc import Callable
 from urllib.parse import ParseResult, urlparse
 
@@ -11,6 +12,11 @@ from pydantic import AnyHttpUrl, TypeAdapter, ValidationError
 
 _BLOCKED_HOSTNAMES = {"localhost", "metadata.google.internal"}
 _IDNA_DOT_TRANSLATION = str.maketrans("\u3002\uff0e\uff61", "...")
+_IPV4_BASE_DIGITS = {
+    8: frozenset(string.octdigits),
+    10: frozenset(string.digits),
+    16: frozenset(string.hexdigits),
+}
 _NAT64_WELL_KNOWN_PREFIX = ipaddress.ip_network("64:ff9b::/96")
 _HTTP_URL = TypeAdapter(AnyHttpUrl)
 
@@ -98,11 +104,15 @@ def _decode_result_ipv4(host: str) -> ipaddress.IPv4Address | None:
         return None
     values: list[int] = []
     for part in parts:
-        try:
-            base = 16 if part.startswith(("0x", "0X")) else 8 if part.startswith("0") and len(part) > 1 else 10
-            values.append(int(part, base))
-        except ValueError:
+        if part.startswith(("0x", "0X")):
+            base, digits = 16, part[2:]
+        elif part.startswith("0") and len(part) > 1:
+            base, digits = 8, part[1:]
+        else:
+            base, digits = 10, part
+        if not digits or any(ch not in _IPV4_BASE_DIGITS[base] for ch in digits):
             return None
+        values.append(int(digits, base))
     *leading, last = values
     if any(not 0 <= value <= 255 for value in leading):
         return None
