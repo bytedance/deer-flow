@@ -1043,3 +1043,132 @@ async def test_redis_bridge_rechecks_close_after_initial_cursor_lookup():
 
     with pytest.raises(RuntimeError, match="closing"):
         await asyncio.wait_for(pending, timeout=1)
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    "last_event_id,expected_prefix",
+    [(None, "event: end\n"), ("1-0", "event: gap\n")],
+)
+async def test_former_owner_observer_finishes_after_peer_recovery_and_stream_cleanup(
+    last_event_id, expected_prefix
+):
+    """A former Gateway owner must finish waiting after peer orphan recovery.
+
+    The former owner keeps a local record with an unconfirmed terminal status
+    while a peer reconciles the orphan and deletes the Redis stream. Observers
+    routed back to the former owner should use the matching durable outcome:
+    a replay gap for a cursor and end for a fresh subscription (#9690).
+    """
+    from app.gateway.services import sse_consumer
+    from deerflow.runtime.runs.store.memory import MemoryRunStore
+
+    store = MemoryRunStore()
+    manager = RunManager(store=store)
+    local = await manager.create_or_reject("cleanup-thread")
+    await manager.try_start(local.run_id)
+    await manager.set_status(local.run_id, RunStatus.error, persist=False)
+    assert local.store_only is False
+    assert local.terminal_status_persisted is False
+
+    # Peer Gateway reconciles the orphan and cleans up its Redis stream.
+    updated = await store.update_status(
+        local.run_id, "error", stop_reason=ORPHAN_RECOVERY_STOP_REASON
+    )
+    assert updated is True
+    assert await manager.get(local.run_id, user_id=local.user_id) is local
+    durable = await manager.get_store_record(local.run_id, user_id=local.user_id)
+    assert durable is not None and durable.stop_reason == ORPHAN_RECOVERY_STOP_REASON
+
+    class _FormerOwnerCleanupBridge:
+        producer_lease_recovery_enabled = True
+
+        def is_replay_cursor(self, cursor):
+            return bool(cursor)
+
+        async def stream_exists(self, run_id):
+            return False
+
+        async def producer_lease_state(self, run_id):
+            return "expired"
+
+        async def cleanup_expired_producer(self, run_id):
+            return True
+
+        async def subscribe(self, run_id, *, last_event_id=None):
+            yield HEARTBEAT_SENTINEL
+            await asyncio.Event().wait()
+
+    request = _ConnectedRequest()
+    if last_event_id is not None:
+        request.headers = {"Last-Event-ID": last_event_id}
+    stream = sse_consumer(
+        _FormerOwnerCleanupBridge(),
+        local,
+        request,
+        manager,
+        apply_on_disconnect=False,
+    )
+    try:
+        with anyio.fail_after(0.5):
+            frame = await anext(stream)
+        assert frame.startswith(expected_prefix), frame
+        if last_event_id is not None:
+            assert '"code": "stream_replay_gap"' in frame
+    finally:
+        await stream.aclose()
+        await manager.shutdown(timeout=0)
+
+
+@pytest.mark.anyio
+async def test_former_owner_wait_finishes_after_peer_recovery_and_stream_cleanup():
+    """The /runs/wait path must also finish after a peer's orphan recovery."""
+    from app.gateway.services import wait_for_run_completion
+    from deerflow.runtime.runs.store.memory import MemoryRunStore
+
+    store = MemoryRunStore()
+    manager = RunManager(store=store)
+    local = await manager.create_or_reject("cleanup-thread")
+    await manager.try_start(local.run_id)
+    await manager.set_status(local.run_id, RunStatus.error, persist=False)
+    assert local.store_only is False
+    assert local.terminal_status_persisted is False
+    await store.update_status(local.run_id, "error", stop_reason=ORPHAN_RECOVERY_STOP_REASON)
+
+    class _FormerOwnerGapBridge:
+        producer_lease_recovery_enabled = True
+
+        def __init__(self):
+            self.exists_calls = 0
+            self.subscriptions = 0
+
+        async def stream_exists(self, run_id):
+            self.exists_calls += 1
+            return self.exists_calls == 1
+
+        async def producer_lease_state(self, run_id):
+            return "expired"
+
+        async def cleanup_expired_producer(self, run_id):
+            return True
+
+        async def subscribe(self, run_id, *, last_event_id=None):
+            self.subscriptions += 1
+            if self.subscriptions > 2:
+                raise RuntimeError("former owner kept waiting after peer cleanup")
+            yield StreamGap(None, None, None)
+
+    try:
+        with anyio.fail_after(0.5):
+            assert (
+                await wait_for_run_completion(
+                    _FormerOwnerGapBridge(),
+                    local,
+                    _ConnectedRequest(),
+                    manager,
+                    apply_on_disconnect=False,
+                )
+                is True
+            )
+    finally:
+        await manager.shutdown(timeout=0)
