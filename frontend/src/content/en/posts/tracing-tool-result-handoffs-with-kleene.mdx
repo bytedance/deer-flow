@@ -1,0 +1,157 @@
+---
+title: "Tracing tool result handoffs with Kleene"
+description: "Replay a DeerFlow subagent that completed successfully but returned the wrong message. Compare two more cases in Deep Agents and LangGraph, then verify a fresh capture."
+date: 2026-12-24
+tags:
+  - Extensions
+  - Debugging
+  - Agents
+authors:
+  - name: LingYi-Liang
+    url: https://github.com/LingYi-Liang
+---
+
+## Tracing tool result handoffs with Kleene
+
+This is the line I’d look at first in the replay of [DeerFlow #6083](https://github.com/bytedance/deer-flow/pull/6083).
+
+```text
+Child child-1 (writer) · completed · internal PASS · output FAIL · CHILD_RESULT_DRIFT
+```
+
+If I stopped at `completed`, I might start debugging how the lead agent used the results. In this case the lead agent never got either of them. It got one word, `preparing`.
+
+I maintain [Kleene](https://github.com/LingYi-Liang/kleene/tree/v0.2.0), an open-source verifier for tool result handoffs. When I investigate a run, I want to know what the tool returned and what the next step actually received. Kleene compares the raw tool output, the visible result after middleware processing and the messages passed to the model interface. It can also check a child task’s terminal output against the result its parent received.
+
+## Where the two results went
+
+DeerFlow fixed this in [PR #6083](https://github.com/bytedance/deer-flow/pull/6083). The [replay script](https://github.com/deer-flow/deerflow-extension-kleene/blob/v0.2.0/tests/record_direct.py) runs the old and fixed result extractors on the same controlled input. The messages below come from the script. No customer data or live model is involved.
+
+| Step | What happens in the child task |
+| --- | --- |
+| 1 | An assistant message says `preparing` and calls `summarize` twice, with IDs `item-A` and `item-B` in that order. |
+| 2 | The script returns `artifact-B` for `item-B` first. |
+| 3 | It returns `artifact-A` for `item-A` second. |
+| 4 | Both calls have succeeded. The child task ends. |
+
+The detail that matters is `return_direct=True`. Once this complete batch of direct-return tools finishes, there’s no further assistant turn in the child task. The old selector went looking for the last assistant message and found the preamble from step 1.
+
+The fixed selector matches the complete batch by call ID and joins the results in invocation order. Even with B finishing first, the parent gets the two outputs separated by a blank line.
+
+```text
+artifact-A
+
+artifact-B
+```
+
+That explains the two verdicts. The tool results checked out inside the child. The first place I’d look for the discrepancy is the code that chooses what to send back to the parent.
+
+## Replay the handoff
+
+Start in a clean Python 3.12 virtual environment. The checkout supplies the seven recorded examples. Cloning and installing may require network access. After that, the replays work offline without a model, API key or DeerFlow installation.
+
+```bash
+git clone --depth 1 --branch v0.2.0 https://github.com/LingYi-Liang/kleene.git
+cd kleene
+python -m pip install kleene==0.2.0
+```
+
+Run these commands individually from the cloned `kleene` directory. The first one intentionally checks a failing trace and exits with code 1. A shell configured to stop on errors will stop there.
+
+```bash
+kleene diagnose tests/regressions/tasks/df-6083-old.jsonl --lang en
+kleene diagnose tests/regressions/tasks/df-6083-fixed.jsonl --lang en
+kleene diff tests/regressions/tasks/df-6083-old.jsonl tests/regressions/tasks/df-6083-fixed.jsonl --lang en
+```
+
+Here’s an excerpt from the old trace.
+
+```text
+First confirmed discrepancy · CHILD_RESULT_DRIFT
+  child child-1 · execution #1 · ID task-1
+  The task return differs from the observed child output.
+  Expected and observed digests · d03faff04eaa / d932d92a2579
+```
+
+The ID `task-1` belongs to the parent’s delegation call. The replay gives us two candidate strings. We can check their digests in Python.
+
+```python
+from hashlib import sha256
+
+for text in ("artifact-A\n\nartifact-B", "preparing"):
+    print(sha256(text.encode("utf-8")).hexdigest()[:12])
+```
+
+The first line prints `d03faff04eaa`. The second prints `d932d92a2579`. We can identify `preparing` here because we know the inputs. The digest alone can’t recover arbitrary original text. Tool names, IDs and other metadata may still be sensitive, so inspect a trace before sharing it.
+
+The fixed trace now shows both checks passing.
+
+```text
+Child child-1 (writer) · completed · internal PASS · output PASS
+```
+
+The host reported `completed` both times. The first line of `kleene diff` captures what changed.
+
+```text
+FAIL → PASS · NO_LONGER_OBSERVED · The earlier failure was not observed in this run.
+```
+
+The traces locate the mismatch. It takes the historical selector code and the controlled inputs to explain why the old version picked that particular message.
+
+## Two cases that change how I read a trace
+
+**An earlier reply can be ambiguous.** In the [controlled comparison](https://github.com/LingYi-Liang/kleene/blob/v0.2.0/tests/regressions/record_deepagents.py) for [Deep Agents #8328](https://github.com/langchain-ai/deepagents/issues/8328), a tool retrieves `42 rows`. The final assistant message is empty. The selector walks back to `Looking up the record count.`
+
+If the caller requires the final message verbatim, an empty string is still a known value. Forwarding the preamble violates that contract and the verdict is `FAIL`. Without independent evidence of the expected output, Kleene returns `UNKNOWN`. The control with a final answer of `42 rows` passes.
+
+**An extra result is a different problem.** The [LangGraph #7989](https://github.com/langchain-ai/langgraph/issues/7989) examples use a real `ToolNode` with controlled tools. The normal fixture contains two calls, `a` and `b`, and two results. In the other fixture one tool emits an extra result for its sibling. The model input contains results for `a, b, b`, which triggers `DUPLICATE_TOOL_RESULT`. In the DeerFlow example B finished before A, but each call still had exactly one result.
+
+These five checks return `FAIL`, `UNKNOWN`, `PASS`, `PASS` and `FAIL`, respectively. They describe recorded behavior on specific versions, without making claims about the current state of either upstream project.
+
+```bash
+kleene diagnose tests/regressions/tasks/deepagents-8328-strict.jsonl --lang en
+kleene diagnose tests/regressions/tasks/deepagents-8328-unspecified.jsonl --lang en
+kleene diagnose tests/regressions/tasks/deepagents-8328-normal.jsonl --lang en
+kleene diagnose tests/regressions/langgraph-7989-normal.jsonl --lang en
+kleene diagnose tests/regressions/langgraph-7989-extra.jsonl --lang en
+```
+
+For `kleene diagnose`, exit code 0 means the observed checks passed, 1 means a confirmed discrepancy, and 2 means insufficient evidence. Missing evidence elsewhere can’t erase a proven discrepancy.
+
+## Check a fresh capture in DeerFlow
+
+The offline replays use the core package. To capture a new run, install the [read-only DeerFlow extension](https://github.com/deer-flow/deerflow-extension-kleene/tree/v0.2.0). I checked the setup on [DeerFlow v2.2.0](https://github.com/bytedance/deer-flow/commit/58fc5bd5b8e6ea46538e9481ba06ca2a46e14e2a) with its pinned `deerflow-extension-api==0.2.9` and version 0.2.0 of both Kleene packages.
+
+Extensions run with Gateway privileges. An administrator should review the package and its source before running the following commands from an initialized DeerFlow project root.
+
+```bash
+uv run --project backend --no-sync deerflow extensions install "deerflow-extension-kleene==0.2.0" --yes
+uv run --project backend --no-sync deerflow extensions list --json
+```
+
+If the list shows `enabled` but you can’t find a report, check the output settings first. Kleene collects in memory by default. In `config.yaml`, find the existing `deerflow_extension_kleene:install` entry and replace its `config: {}` with this block, preserving the surrounding indentation and other fields. Relative paths resolve against the worker’s working directory. This example assumes it starts in `backend`.
+
+```yaml
+config:
+  trace_path: ./kleene-traces/
+  report_language: en
+```
+
+```bash
+uv run --directory backend --no-sync python -m deerflow_extension_kleene doctor --config ../config.yaml --lang en
+```
+
+`READY` confirms the local settings. To check that the running system actually collected evidence, restart the Gateway and use an enabled read-only tool in a fresh conversation. For example, if the workspace has a README and allows file access, try “Use the file reader to open README.md and return its first line.” Check the conversation for an actual tool call. A live model request may incur charges.
+
+Once the task finishes, inspect the latest trace from the same project root. Replace the path in the second command with the JSONL file for your run. When several people share a deployment, check the run identity before relying on the latest file.
+
+```bash
+uv run --directory backend --no-sync kleene diagnose ./kleene-traces --latest --lang en
+uv run --directory backend --no-sync kleene doctor /absolute/path/to/run.jsonl --require tools
+```
+
+In an isolated setup with a scripted model and one read-only tool, the report recorded **one tool execution and two model requests**. The coverage check showed `tools` as observed. Your counts may differ. A plain `DeerFlowClient` does not automatically load Gateway plugins. For standalone runs, use the [explicit Python or CLI entry points](https://github.com/deer-flow/deerflow-extension-kleene/blob/v0.2.0/README.md#embedded-client-and-terminal).
+
+When an answer looks wrong, first check what you observed. A tool can return stale data and still earn a handoff `PASS` if that data travels unchanged. In that case I’d look at the data source. If the child output and parent receipt already disagree, I’d start at that boundary. Default capture ends at the model interface and cannot establish receipt by a remote service.
+
+[Fixture sources and recording versions](https://github.com/LingYi-Liang/kleene/blob/v0.2.0/tests/regressions/README.md) · [Extension setup and configuration](https://github.com/deer-flow/deerflow-extension-kleene/blob/v0.2.0/README.md)

@@ -1,0 +1,151 @@
+---
+title: "用 Kleene 追踪工具结果在 Agent 之间的传递"
+description: "子任务已经完成，主 Agent 为什么只收到了开场白？用 Kleene 回放 DeerFlow 的一次历史故障，对照 Deep Agents 和 LangGraph 的样本，再核验一次新的工具调用。"
+date: 2026-12-24
+tags:
+  - Extensions
+  - Debugging
+  - Agents
+authors:
+  - name: LingYi-Liang
+    url: https://github.com/LingYi-Liang
+---
+
+## 用 Kleene 追踪工具结果在 Agent 之间的传递
+
+回放 [DeerFlow #6083](https://github.com/bytedance/deer-flow/pull/6083) 时，我会先看这一行。
+
+```text
+子任务 child-1 (writer) · 已完成 · 内部 PASS · 结果交接 FAIL · CHILD_RESULT_DRIFT
+```
+
+如果只看到“已完成”，很容易就去查主 Agent 为什么没用好结果。可在这个例子里，主 Agent 根本没拿到那两份结果。它收到的是一个词，`preparing`。
+
+我是 [Kleene](https://github.com/LingYi-Liang/kleene/tree/v0.2.0) 的维护者。排查这类问题，我通常先把两个问题分开看。工具返回了什么？下一步实际拿到了什么？Kleene 是一个独立的开源核验工具，它可以沿着工具原始返回、中间件处理后的结果和模型接口收到的消息做比对。对子任务，还能把完成时的输出和父任务收到的内容单独核对。
+
+## 两份结果都在，取错的是哪一条
+
+DeerFlow 已经在 [#6083](https://github.com/bytedance/deer-flow/pull/6083) 修复了这个问题。为了看清差别，[回放脚本](https://github.com/deer-flow/deerflow-extension-kleene/blob/v0.2.0/tests/record_direct.py) 给修复前后的结果提取函数喂了同一组受控输入。这里的消息和结果来自脚本，不是从用户日志里还原的。
+
+| 顺序 | 子任务里发生的事 |
+| --- | --- |
+| 1 | 助手发出 `preparing`，同时调用两次 `summarize`，调用 ID 依次为 `item-A` 和 `item-B`。 |
+| 2 | 脚本先送回 `item-B` 的结果 `artifact-B`。 |
+| 3 | 接着送回 `item-A` 的结果 `artifact-A`。 |
+| 4 | 两次调用都成功，子任务到此结束。 |
+
+关键是 `return_direct=True`。在这个完整的直接返回批次里，工具完成后，子任务不会再请模型写一条总结。旧逻辑回头找最后一条助手消息，恰好就找到了步骤 1 的 `preparing`。
+
+修复后的选择器核对整批调用 ID，按发起顺序拼接结果。即使 B 先回来，父任务拿到的依然是下面这两段，中间有一个空行。
+
+```text
+artifact-A
+
+artifact-B
+```
+
+这解释了开头的两项判定。子任务内部的两份工具结果都对得上，问题出在选取交给父任务的那段文字。排查时，第一处值得看的代码就是子任务结束后选择返回值的地方。
+
+## 用三条命令复核
+
+准备一个干净的 Python 3.12 虚拟环境。克隆仓库是为了拿到固定版本的七份样本。安装和克隆可能需要联网，此后回放不需要启动 DeerFlow、调用模型或配置 API 密钥。
+
+```bash
+git clone --depth 1 --branch v0.2.0 https://github.com/LingYi-Liang/kleene.git
+cd kleene
+python -m pip install kleene==0.2.0
+```
+
+在刚克隆的 `kleene` 目录里逐条运行。第一条故意检查有问题的轨迹，退出码为 1。如果终端设置了遇错即停，请分开执行。
+
+```bash
+kleene diagnose tests/regressions/tasks/df-6083-old.jsonl --lang zh
+kleene diagnose tests/regressions/tasks/df-6083-fixed.jsonl --lang zh
+kleene diff tests/regressions/tasks/df-6083-old.jsonl tests/regressions/tasks/df-6083-fixed.jsonl --lang zh
+```
+
+旧轨迹的报告里有这样几行。
+
+```text
+首次确认的偏差 · CHILD_RESULT_DRIFT
+  子任务 child-1 · 执行 #1 · ID task-1
+  父任务收到的结果与子任务最终输出不一致。
+  预期与实际摘要 · d03faff04eaa / d932d92a2579
+```
+
+这里的 `task-1` 是父任务的委派调用。要确认这两个摘要分别对应什么，可以把脚本里已知的两种候选文本代进去算一遍。下面的 Python 代码会打印它们的摘要前 12 位。
+
+```python
+from hashlib import sha256
+
+for text in ("artifact-A\n\nartifact-B", "preparing"):
+    print(sha256(text.encode("utf-8")).hexdigest()[:12])
+```
+
+第一行是 `d03faff04eaa`，第二行是 `d932d92a2579`。我们能从这两个候选里认出 `preparing`，是因为事先知道输入。仅凭摘要无法还原任意原文。轨迹中仍有工具名、标识等元数据，分享前要检查。
+
+修复后的同一行变成了 `内部 PASS · 结果交接 PASS`。两次运行的宿主状态始终是“已完成”。`diff` 的第一行说明了这次对比能确认的变化。
+
+```text
+FAIL → PASS · NO_LONGER_OBSERVED · 后一次运行未再观察到前一次的错误。
+```
+
+范围很具体。两份轨迹告诉我们哪次交接不一致。为什么会选中那句话，要结合当时的选择器代码和输入来解释。
+
+## 另外两个容易看错的地方
+
+**同一句开场白，为什么有时只能判为 UNKNOWN？** 在 [Deep Agents #8328](https://github.com/langchain-ai/deepagents/issues/8328) 的[受控对照](https://github.com/LingYi-Liang/kleene/blob/v0.2.0/tests/regressions/record_deepagents.py)中，工具查到了 `42 rows`，但最后一条助手消息为空。选择器往前找，取到了 `Looking up the record count.`。
+
+如果调用方要求原样转交最后一条消息，空字符串也是一个已知值，转交开场白就违反了约定，判为 `FAIL`。如果我们没有独立依据说明应该转交什么，Kleene 会保留 `UNKNOWN`。正常收到最后的 `42 rows` 时，对照样本通过。
+
+**结果多了一条。** [LangGraph #7989](https://github.com/langchain-ai/langgraph/issues/7989) 的样本用真实的 `ToolNode` 和受控工具录制。正常样本的两个调用 ID 是 `a, b`，对应两条结果。异常样本里，一个工具还替另一个调用多交了一条结果，模型输入里出现了 `a, b, b`，触发 `DUPLICATE_TOOL_RESULT`。这和前面先完成 B、再完成 A 的情况不同。
+
+下面五条命令依次得到 `FAIL`、`UNKNOWN`、`PASS`、`PASS`、`FAIL`。这两组样本用于比较行为，不代表上游当前版本的修复状态。
+
+```bash
+kleene diagnose tests/regressions/tasks/deepagents-8328-strict.jsonl --lang zh
+kleene diagnose tests/regressions/tasks/deepagents-8328-unspecified.jsonl --lang zh
+kleene diagnose tests/regressions/tasks/deepagents-8328-normal.jsonl --lang zh
+kleene diagnose tests/regressions/langgraph-7989-normal.jsonl --lang zh
+kleene diagnose tests/regressions/langgraph-7989-extra.jsonl --lang zh
+```
+
+`kleene diagnose` 的退出码分别为 0（通过）、1（已证实偏差）、2（证据不足）。如果其他地方已有确证的偏差，缺少一部分证据也不会把它掩盖掉。
+
+## 在自己的 DeerFlow 里确认一次采集
+
+离线回放用的是核心库。要记录新任务，再安装 [DeerFlow 扩展 0.2.0](https://github.com/deer-flow/deerflow-extension-kleene/tree/v0.2.0)。以下步骤在 [DeerFlow v2.2.0](https://github.com/bytedance/deer-flow/commit/58fc5bd5b8e6ea46538e9481ba06ca2a46e14e2a) 上核对过，宿主的 `deerflow-extension-api` 保持 0.2.9，本次使用的核心库是 0.2.0。
+
+扩展以 Gateway 的权限运行。请管理员先检查包和来源，再从已初始化的 DeerFlow 项目根目录执行以下两条命令。
+
+```bash
+uv run --project backend --no-sync deerflow extensions install "deerflow-extension-kleene==0.2.0" --yes
+uv run --project backend --no-sync deerflow extensions list --json
+```
+
+列表里看到 `enabled` 后，先别急着找报告。Kleene 默认只在内存中记录。打开 `config.yaml`，找到安装器为 `deerflow_extension_kleene:install` 创建的记录，把其中的 `config: {}` 改成下面的内容，保留原来的缩进和其他字段。相对路径从工作进程的当前目录计算，这里假设它从 `backend` 启动。
+
+```yaml
+config:
+  trace_path: ./kleene-traces/
+  report_language: zh
+```
+
+```bash
+uv run --directory backend --no-sync python -m deerflow_extension_kleene doctor --config ../config.yaml --lang zh
+```
+
+`READY` 表示这份本地配置通过了检查。要确认运行时真的采到了数据，重启 Gateway，在新会话中选一个已经启用的只读工具做一次小任务。例如，工作区里有 README 且允许读文件时，可以请它“用文件读取工具打开 README.md，返回第一行”。确认会话中确实出现了工具调用。真实模型请求可能产生费用。
+
+任务结束后，从同一项目根目录查看最新报告。把第二条命令里的路径换成本次任务的 JSONL 文件。多人同时运行时，先核对任务身份，最新一份可能属于别的会话。
+
+```bash
+uv run --directory backend --no-sync kleene diagnose ./kleene-traces --latest --lang zh
+uv run --directory backend --no-sync kleene doctor /absolute/path/to/run.jsonl --require tools
+```
+
+我在隔离环境里用脚本模型调用了一个只读工具，报告记录了 **1 次工具执行、2 次模型请求**，自检里 `tools` 显示“已观测”。你自己的任务可能有不同的请求次数。若使用普通的 `DeerFlowClient`，它不会自动沿用 Gateway 的插件加载流程，可改用[显式客户端或终端入口](https://github.com/deer-flow/deerflow-extension-kleene/blob/v0.2.0/README.md#embedded-client-and-terminal)。
+
+下次遇到不对劲的回答，可以先查这次运行实际观察到了什么。假如工具本来就返回了一条过期记录，原样传递依然可能得到 `PASS`。这时该回去查数据源。假如子任务的输出和父任务收到的结果已经不同，就从第一次不一致的位置查起。默认采集到模型接口为止，不能据此证明远端服务收到了请求。
+
+[样本来源与录制版本](https://github.com/LingYi-Liang/kleene/blob/v0.2.0/tests/regressions/README.md) · [扩展安装和配置](https://github.com/deer-flow/deerflow-extension-kleene/blob/v0.2.0/README.md)
