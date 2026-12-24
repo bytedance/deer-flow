@@ -23,6 +23,8 @@ from deerflow.runtime.events.store.db import DbRunEventStore
 from deerflow.runtime.secret_context import redact_metadata_secrets
 from deerflow.utils.time import coerce_iso
 
+_PREVIEW_BYTES = 128
+
 
 def _json(value) -> str:
     return json.dumps(value, ensure_ascii=False, separators=(",", ":"))
@@ -283,10 +285,11 @@ class HostCompletedRunEvidenceReader:
             ).all()
             items = []
             next_cursor = cursor
-            for row in rows[: limits.max_events]:
-                remaining = limits.max_bytes - _size(CompletedRunEventPage(tuple(items), next_cursor, True))
-                oversized = (row.body_size or 0) + (row.meta_size or 0) > max(0, remaining - 700) // 2
-                body_limit = 128 if oversized else limits.max_bytes
+            for index, row in enumerate(rows[: limits.max_events]):
+                # Bound each SQL projection independently of earlier events. Only
+                # the serialized page tells us whether a full result still fits.
+                oversized = max(row.body_size or 0, row.meta_size or 0) > limits.max_bytes
+                body_limit = _PREVIEW_BYTES if oversized else limits.max_bytes
                 raw_bytes, raw_meta = (await session.execute(select(func.substr(self._content_bytes(session), 1, body_limit), func.substr(metadata_text, 1, 2 if oversized else limits.max_bytes)).where(RunEventRow.id == row.id))).one()
                 raw = (raw_bytes or b"").decode("utf-8", errors="ignore" if oversized else "strict")
                 metadata = {} if oversized else json.loads(raw_meta or "{}")
@@ -309,13 +312,18 @@ class HostCompletedRunEvidenceReader:
                     truncated=oversized,
                 )
                 candidate_cursor = self._cursor("events", row.seq, snapshot_ref)
-                candidate = CompletedRunEventPage(tuple([*items, item]), candidate_cursor, True)
+                has_more = index + 1 < len(rows)
+                candidate = CompletedRunEventPage(tuple([*items, item]), candidate_cursor, has_more)
                 if _size(candidate) > limits.max_bytes:
                     if items:
                         break
-                    item = replace(item, content_json='""', metadata_json="{}", truncated=True)
-                    candidate = CompletedRunEventPage((item,), candidate_cursor, True)
-                    if _size(candidate) > limits.max_bytes:
+                    # Even a bounded body can expand when embedded in JSON.
+                    preview = (raw_bytes or b"")[:_PREVIEW_BYTES].decode("utf-8", errors="ignore")
+                    for text_preview in (preview, ""):
+                        item = replace(item, content_json=_json(text_preview), metadata_json="{}", truncated=True)
+                        if _size(CompletedRunEventPage((item,), candidate_cursor, has_more)) <= limits.max_bytes:
+                            break
+                    else:
                         raise HostCapabilityError("LIMIT_EXCEEDED", "event identity envelope exceeds byte budget")
                 items.append(item)
                 next_cursor = candidate_cursor
