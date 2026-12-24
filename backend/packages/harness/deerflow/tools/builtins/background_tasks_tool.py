@@ -7,6 +7,7 @@ from typing import Annotated, Any
 from langchain.tools import tool
 
 from deerflow.agents.middlewares.input_sanitization_middleware import neutralize_untrusted_tags
+from deerflow.constants import LIST_BACKGROUND_TASKS_TOOL_NAME
 from deerflow.mcp.tasks.models import TaskStatus
 from deerflow.mcp.tasks.runtime import get_mcp_task_submitter
 from deerflow.mcp_scope import runtime_thread_incarnation
@@ -48,7 +49,7 @@ async def _list_background_tasks_impl(
     return {"tasks": tasks, "count": len(tasks)}
 
 
-@tool
+@tool(LIST_BACKGROUND_TASKS_TOOL_NAME)
 async def list_background_tasks(
     runtime: Runtime,
     active_only: Annotated[bool, "Return only tasks that are still active."] = False,

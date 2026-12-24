@@ -1147,8 +1147,10 @@ def test_subagent_runtime_middlewares_attach_durable_context_before_summarizatio
     """
     from deerflow.agents.middlewares import summarization_middleware as sm
     from deerflow.agents.middlewares.durable_context_middleware import DurableContextMiddleware
+    from deerflow.agents.middlewares.loop_detection_middleware import LoopDetectionMiddleware
 
-    sentinel = object()
+    hooks = []
+    sentinel = SimpleNamespace(add_before_summarization_hook=hooks.append)
     captured: dict[str, object] = {}
 
     def fake_create_summarization_middleware(
@@ -1198,6 +1200,8 @@ def test_subagent_runtime_middlewares_attach_durable_context_before_summarizatio
     assert durable[0]._skills_root == posixpath.normpath(app_config.skills.container_path)
     assert durable[0]._skill_read_tool_names == frozenset(app_config.summarization.skill_file_read_tool_names)
     assert middlewares.index(durable[0]) < middlewares.index(sentinel)
+    loop = next(m for m in middlewares if isinstance(m, LoopDetectionMiddleware))
+    assert hooks == [loop.before_summarization]
 
 
 def test_subagent_compaction_injects_summary_before_assistant_tool_tail(monkeypatch):

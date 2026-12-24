@@ -1,8 +1,10 @@
 """Result changes distinguish useful repeated calls from stalled tool loops."""
 
+import json
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
+from unittest.mock import MagicMock
 
 import pytest
 from langchain.agents import create_agent
@@ -17,6 +19,7 @@ from deerflow.agents.middlewares.read_before_write_middleware import READ_MARK_K
 from deerflow.agents.middlewares.subagent_limit_middleware import SubagentLimitMiddleware
 from deerflow.agents.middlewares.tool_output_budget_middleware import ToolOutputBudgetMiddleware
 from deerflow.agents.thread_state import ThreadState
+from deerflow.tools.builtins.background_tasks_tool import list_background_tasks
 
 
 class _ScriptedModel(FakeMessagesListChatModel):
@@ -99,7 +102,7 @@ async def test_read_modify_reread_keeps_making_progress(tmp_path, async_mode, ra
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("async_mode", [False, True])
-@pytest.mark.parametrize("edit_result", ["same_file", "other_file", "failed"])
+@pytest.mark.parametrize("edit_result", ["same_file", "after_noop", "other_file", "failed"])
 async def test_reread_near_limit_after_file_edit(tmp_path, async_mode, edit_result):
     report = tmp_path / "report.md"
     other = tmp_path / "other.md"
@@ -114,23 +117,24 @@ async def test_reread_near_limit_after_file_edit(tmp_path, async_mode, edit_resu
         return content
 
     @tool
-    def str_replace(path: str) -> ToolMessage:
+    def str_replace(path: str, content: str) -> ToolMessage:
         """Apply a test edit."""
         if edit_result == "failed":
             return ToolMessage(content="Edit failed", status="error", tool_call_id="call_0")
-        Path(path).write_text("v2", encoding="utf-8")
+        Path(path).write_text(content, encoding="utf-8")
         return ToolMessage(content="Edited", tool_call_id="call_0")
 
     read = _call("read_file", {"path": str(report)})
-    edit = _call("str_replace", {"path": str(other if edit_result == "other_file" else report)})
-    responses = [AIMessage(content="", tool_calls=[call]) for call in [read, read, read, read, edit, read]]
+    edit = _call("str_replace", {"path": str(other if edit_result == "other_file" else report), "content": "v2"})
+    noop = [_call("str_replace", {"path": str(report), "content": "v1"}), read] if edit_result == "after_noop" else []
+    responses = [AIMessage(content="", tool_calls=[call]) for call in [read, read, read, read, *noop, edit, read]]
     model = _ScriptedModel(responses=[*responses, AIMessage(content="Done.")])
     graph = create_agent(model=model, tools=[read_file, str_replace], middleware=[LoopDetectionMiddleware()])
     context = {"thread_id": "edit-at-limit", "run_id": "edit-at-limit"}
     result = await _invoke(graph, async_mode, context)
 
-    if edit_result == "same_file":
-        assert reads == ["v1"] * 4 + ["v2"]
+    if edit_result in {"same_file", "after_noop"}:
+        assert reads == ["v1"] * (5 if noop else 4) + ["v2"]
         assert result["messages"][-1].content == "Done."
         assert context.get("stop_reason") is None
     else:
@@ -315,6 +319,73 @@ async def test_externalized_results_compare_the_output_not_the_preview(tmp_path,
         assert context["stop_reason"] == "loop_capped"
 
 
+def test_direct_return_does_not_warn_the_next_graph_entry():
+    @tool(return_direct=True)
+    def check_status() -> str:
+        """End this graph entry with the tool result."""
+        return "waiting"
+
+    model = _ScriptedModel(responses=[AIMessage(content="", tool_calls=[_call("check_status", {})]) for _ in range(4)])
+    graph = create_agent(model=model, tools=[check_status], middleware=[LoopDetectionMiddleware()])
+    context = {"thread_id": "jobs", "run_id": "continue"}
+    messages = []
+    for _ in range(4):
+        messages = graph.invoke({"messages": [*messages, ("user", "Continue.")]}, context=context)["messages"]
+    assert len(model._requests) == 4
+    assert not _warnings(model)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("async_mode", [False, True])
+async def test_warn_only_on_confirmed_stagnation(async_mode):
+    # After each pair of equal results the next call makes progress. A later visit
+    # to the original result must still warn, even with reused tool-call IDs.
+    steps = iter([0, 0, 1, 1, 2, 2, 0])
+
+    @tool
+    def inspect_job() -> str:
+        """Poll a job that progresses intermittently before returning to step zero."""
+        return str(next(steps))
+
+    calls = [AIMessage(content="", tool_calls=[_call("inspect_job", {})]) for _ in range(7)]
+    model = _ScriptedModel(responses=[*calls, AIMessage(content="Done.")])
+    graph = create_agent(model=model, tools=[inspect_job], middleware=[LoopDetectionMiddleware()])
+    journal = MagicMock()
+    await _invoke(graph, async_mode, {"thread_id": "jobs", "run_id": "poll", "__run_journal": journal})
+    journal.record_middleware.assert_called_once()
+    assert journal.record_middleware.call_args.kwargs["hook"] == ("awrap_model_call" if async_mode else "wrap_model_call")
+    assert [i for i, messages in enumerate(model._requests) if messages[-1].name == "loop_warning"] == [7]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("externalized", [False, True])
+async def test_background_task_poll_time_is_not_progress(tmp_path, monkeypatch, externalized):
+    polls = []
+
+    async def list_tasks(**kwargs):
+        polls.append(len(polls) + 1)
+        return [{"id": "job", "task_name": "report" * (4000 if externalized else 1), "status": "working" if len(polls) < 3 else "completed", "updated_at": f"tick-{len(polls)}"}]
+
+    manager = SimpleNamespace(list_tasks=list_tasks)
+    monkeypatch.setattr("deerflow.tools.builtins.background_tasks_tool.get_mcp_task_submitter", lambda: manager)
+    calls = [AIMessage(content="", tool_calls=[_call("list_background_tasks", {}, f"poll-{i}")]) for i in range(9)]
+    model = _ScriptedModel(responses=[*calls, AIMessage(content="Done.")])
+    graph = create_agent(model=model, tools=[list_background_tasks], middleware=[ToolOutputBudgetMiddleware(), LoopDetectionMiddleware()], state_schema=ThreadState)
+    context = {"thread_id": "jobs", "run_id": "background", "user_id": "user", "thread_incarnation": "inc"}
+    result = await _invoke(graph, True, context, thread_data={"outputs_path": str(tmp_path)})
+
+    outputs = [m.content for m in result["messages"] if isinstance(m, ToolMessage)]
+    assert len(outputs) == 6
+    if externalized:
+        assert all("output saved to" in output for output in outputs)
+    else:
+        tasks = [json.loads(output)["tasks"][0] for output in outputs]
+        assert [t["status"] for t in tasks] == ["working"] * 2 + ["completed"] * 4
+        assert [t["updated_at"] for t in tasks] == [f"tick-{n}" for n in range(1, 7)]
+    assert len(_warnings(model)) == 1
+    assert context["stop_reason"] == "loop_capped"
+
+
 @pytest.mark.asyncio
 async def test_repeated_result_cycle_still_stops():
     executions = []
@@ -392,6 +463,44 @@ async def test_noop_writes_still_hit_the_loop_limit(tmp_path):
     assert len(reads) == 5
     assert len(writes) == 4
     assert report.read_text(encoding="utf-8") == "unchanged"
+    assert context["stop_reason"] == "loop_capped"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("alternating", [False, True])
+async def test_repeated_batches_cannot_hide_unchanged_reads_behind_writes(alternating):
+    writes = []
+
+    @tool
+    def read_file(path: str) -> str:
+        """Read an unchanged file."""
+        return "unchanged"
+
+    @tool
+    def write_file(path: str, content: str) -> str:
+        """Save the same contents."""
+        writes.append(path)
+        return "Saved."
+
+    def read(path):
+        return _call("read_file", {"path": path}, path)
+
+    paths = ("/tmp/a", "/tmp/b") if alternating else ("/tmp/a",)
+    calls = [AIMessage(content="", tool_calls=[read(p) for p in paths])]
+    for i in range(12):
+        source, target = paths[i % len(paths)], paths[(i + 1) % len(paths)]
+        write = _call("write_file", {"path": target, "content": "unchanged"}, "write")
+        calls.append(AIMessage(content="", tool_calls=[read(source), write]))
+
+    model = _ScriptedModel(responses=[*calls, AIMessage(content="Done.")])
+    gate = ReadBeforeWriteMiddleware(content_reader=lambda _runtime, path: "unchanged")
+    graph = create_agent(model=model, tools=[read_file, write_file], middleware=[gate, LoopDetectionMiddleware()])
+    context = {"thread_id": "noop", "run_id": "batched"}
+    result = await _invoke(graph, True, context)
+
+    assert all(m.status == "success" for m in result["messages"] if isinstance(m, ToolMessage))
+    assert len(writes) == 5 * len(paths)
+    assert len(_warnings(model)) == len(paths)
     assert context["stop_reason"] == "loop_capped"
 
 

@@ -15,6 +15,8 @@ from typing import Any
 
 from langchain_core.messages.content import KNOWN_BLOCK_TYPES
 
+from deerflow.constants import LIST_BACKGROUND_TASKS_TOOL_NAME
+
 TOOL_TRANSFORMS_KEY = "deerflow_tool_transforms"
 _SHA256_HEX_LENGTH = 64
 _HEX_DIGITS = frozenset("0123456789abcdef")
@@ -54,8 +56,22 @@ def tool_result_source_digest(message: object) -> str | None:
     return None
 
 
-def tool_content_fingerprint(content: Any) -> str:
-    """sha256 of ToolMessage content without per-call block identity.
+def _task_list_content(content: str) -> object:
+    """Compare the built-in task list without its per-poll bookkeeping timestamp."""
+    try:
+        payload = json.loads(content)
+    except (ValueError, RecursionError):
+        return content
+    if not isinstance(payload, dict) or not isinstance(payload.get("tasks"), list):
+        return content
+    for task in payload["tasks"]:
+        if isinstance(task, dict) and "task_id" in task and "status" in task:
+            task.pop("updated_at", None)
+    return payload
+
+
+def tool_content_fingerprint(content: Any, *, tool_name: str | None = None) -> str:
+    """Hash tool data without per-call block IDs or background task poll times.
 
     langchain-core's ``create_*_block`` helpers (used by every MCP result
     conversion) stamp a fresh ``lc_<uuid>`` id on each content block, so two
@@ -63,6 +79,8 @@ def tool_content_fingerprint(content: Any) -> str:
     Only standard content blocks lose their ``id``: in any other dict it can be
     the data that changed.
     """
+    if tool_name == LIST_BACKGROUND_TASKS_TOOL_NAME and isinstance(content, str):
+        content = _task_list_content(content)
     if isinstance(content, list):
         content = [_without_block_id(block) for block in content]
     return hashlib.sha256(json.dumps(content, sort_keys=True, allow_nan=False).encode()).hexdigest()

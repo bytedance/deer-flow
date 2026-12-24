@@ -900,7 +900,7 @@ class TestBeforeModelCapture:
 class TestMiddlewareRegistration:
     def test_registered_before_summarization(self, monkeypatch):
         app_config = _make_app_config()
-        summary_sentinel = object()
+        summary_sentinel = lead_agent_module.DeerFlowSummarizationMiddleware(model=FakeToolCallingModel(responses=[]))
 
         monkeypatch.setattr(lead_agent_module, "build_lead_runtime_middlewares", lambda *, app_config, lazy_init=True: [])
         monkeypatch.setattr(lead_agent_module, "_create_summarization_middleware", lambda **_kwargs: summary_sentinel)

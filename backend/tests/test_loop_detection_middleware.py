@@ -2659,7 +2659,7 @@ class TestStagnationCycleAndJitterDetection:
         history = [
             _CallObservation(
                 call_hash=f"h{i}",
-                message_id=f"m{i}",
+                pending_message_id=None if i < 2 else f"m{i}",
                 result_hash="err",
                 raw_result_hash="err",
                 tool_names=("grep",),

@@ -14,6 +14,7 @@ subagent tools retain their application-compatible process-global fallback.
 from __future__ import annotations
 
 import logging
+from copy import copy
 from typing import TYPE_CHECKING
 
 from langchain.agents import create_agent
@@ -296,12 +297,29 @@ def _assemble_from_features(
     # (vLLM, SGLang, Qwen, Anthropic) reject that, so merge them into one leading message.
     chain.append(SystemMessageCoalescingMiddleware())
 
+    # Resolve the loop guard here so it sees results removed by [6]. Its
+    # position in the chain stays at [12] for after_model ordering.
+    from deerflow.agents.middlewares.loop_detection_middleware import LoopDetectionMiddleware
+
+    loop_detection = feat.loop_detection
+    if loop_detection is True:
+        from deerflow.config.loop_detection_config import LoopDetectionConfig
+
+        loop_detection = LoopDetectionMiddleware.from_config(LoopDetectionConfig())
+
     # --- [6] Summarization ---
-    if feat.summarization is not False:
-        if isinstance(feat.summarization, AgentMiddleware):
-            chain.append(feat.summarization)
-        else:
+    summarization = feat.summarization
+    if summarization is not False:
+        if not isinstance(summarization, AgentMiddleware):
             raise ValueError("summarization=True requires a custom AgentMiddleware instance (SummarizationMiddleware needs a model argument)")
+
+        from deerflow.agents.middlewares.summarization_middleware import DeerFlowSummarizationMiddleware
+
+        if isinstance(summarization, DeerFlowSummarizationMiddleware) and isinstance(loop_detection, LoopDetectionMiddleware):
+            # SDK callers can reuse the same summarizer across agents.
+            summarization = copy(summarization)
+            summarization.add_before_summarization_hook(loop_detection.before_summarization)
+        chain.append(summarization)
 
     # --- [7] TodoMiddleware (plan_mode) ---
     if plan_mode:
@@ -423,14 +441,8 @@ def _assemble_from_features(
                 extra_tools.extend((batch_task, batch_status, cancel_batch, read_batch_result))
 
     # --- [12] LoopDetection ---
-    if feat.loop_detection is not False:
-        if isinstance(feat.loop_detection, AgentMiddleware):
-            chain.append(feat.loop_detection)
-        else:
-            from deerflow.agents.middlewares.loop_detection_middleware import LoopDetectionMiddleware
-            from deerflow.config.loop_detection_config import LoopDetectionConfig
-
-            chain.append(LoopDetectionMiddleware.from_config(LoopDetectionConfig()))
+    if loop_detection is not False:
+        chain.append(loop_detection)
 
     # --- [13] TokenBudget ---
     if feat.token_budget is not False:
