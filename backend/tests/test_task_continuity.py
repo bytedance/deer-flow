@@ -1300,6 +1300,23 @@ def test_single_cjk_keyword_matches_after_compaction(scoped, query, archived):
     assert query in row["excerpt"]
 
 
+@pytest.mark.parametrize("query", ["𠮷", "〇"])
+@pytest.mark.parametrize("archived", [False, True])
+def test_single_han_outside_basic_range_matches_after_compaction(scoped, query, archived):
+    # Supplementary ideographs and 〇 only occur inside the indexed bigrams,
+    # so an exact token lookup misses them after archival.
+    message = HumanMessage(content="𠮷野家 二〇二六年预算", id="han-outside-basic")
+    state = {"messages": [message]}
+    if archived:
+        state = {"task_history": archive.capture({}, scoped, [message], TaskContinuityConfig(enabled=True))}
+    result = archive.lookup(state, scoped, query=query, excerpts=True)
+    assert len(result["results"]) == 1
+    row = result["results"][0]
+    assert row["message_id"] == "han-outside-basic"
+    assert row["excerpt_match"] is True
+    assert query in row["excerpt"]
+
+
 def test_single_cjk_archived_lookup_respects_batches_role_and_order(scoped):
     config = TaskContinuityConfig(enabled=True, max_batches=10)
     orphan = HumanMessage(content="预算未引用", id="orphan")

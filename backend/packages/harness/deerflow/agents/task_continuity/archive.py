@@ -83,6 +83,14 @@ def records(messages, cap: int = 16000) -> list[dict]:
     return result
 
 
+# Han characters can occur inside indexed bigrams beyond the basic block:
+# compatibility ideographs, supplementary ideographs and 〇 (U+3007).
+_SINGLE_HAN_CHAR = re.compile(
+    r"[\u3007\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff"
+    r"\U00020000-\U0002ee5f\U0002f800-\U0002fa1f\U00030000-\U000323af]"
+)
+
+
 def _token_spans(folded: str):
     """Preserve indexed token positions in casefolded text without changing tokenization."""
     for match in re.finditer(r"[^\W_]+", folded):
@@ -211,7 +219,7 @@ def lookup(state: dict, runtime, *, query: str | None = None, source_id: str | N
     keywords = terms(query or "")
     if query is not None and not keywords:
         return {"results": [], "status": "empty_query"}
-    single_han = len(keywords) == 1 and len(keywords[0]) == 1 and "\u3400" <= keywords[0] <= "\u9fff"
+    single_han = len(keywords) == 1 and len(keywords[0]) == 1 and bool(_SINGLE_HAN_CHAR.fullmatch(keywords[0]))
     found = {}
     history = normalize_task_history(state.get("task_history"))
     status = "unavailable" if history.get("status") == "unavailable" else "available"
