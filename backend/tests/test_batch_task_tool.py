@@ -805,17 +805,21 @@ def _revision():
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("shared_view", "with_revision", "expected_skills"),
+    ("shared_view", "with_revision", "checkpoint", "expected_skills"),
     [
-        (("my-skill",), True, ["my-skill"]),
-        ((), True, []),
-        (("my-skill",), False, _MISSING),
-        (None, True, _MISSING),
-        (["my-skill"], True, _MISSING),
+        (("my-skill",), True, None, ["my-skill"]),
+        ((), True, (["my-skill"], True), []),
+        (("my-skill",), False, (["my-skill"], True), _MISSING),
+        (None, True, (["my-skill"], True), _MISSING),
+        (["my-skill"], True, None, _MISSING),
+        (None, False, (["my-skill"], True), ["my-skill"]),
+        (None, False, ([], True), []),
+        (None, False, (["my-skill"], False), _MISSING),
+        (None, False, ([123], True), _MISSING),
     ],
 )
-async def test_batch_task_records_the_lead_shared_skill_view(monkeypatch, shared_view, with_revision, expected_skills) -> None:
-    from deerflow.sandbox.skill_view import SHARED_THREAD_SKILL_VIEW_KEY, SHARED_THREAD_SKILL_VIEW_REVISION_KEY
+async def test_batch_task_records_the_lead_shared_skill_view(monkeypatch, shared_view, with_revision, checkpoint, expected_skills) -> None:
+    from deerflow.sandbox.skill_view import SHARED_THREAD_SKILL_VIEW_KEY, SHARED_THREAD_SKILL_VIEW_REVISION_KEY, SHARED_THREAD_SKILL_VIEW_REVISION_STATE_KEY, SHARED_THREAD_SKILL_VIEW_STATE_KEY
 
     submitter = AsyncMock()
     submitter.submit.return_value = {"id": "subagent-batch-1", "status": "queued", "total_items": 1}
@@ -832,6 +836,11 @@ async def test_batch_task_records_the_lead_shared_skill_view(monkeypatch, shared
         runtime.context[SHARED_THREAD_SKILL_VIEW_KEY] = shared_view
     if with_revision:
         runtime.context[SHARED_THREAD_SKILL_VIEW_REVISION_KEY] = _revision()
+    if checkpoint is not None:
+        view, has_revision = checkpoint
+        runtime.state[SHARED_THREAD_SKILL_VIEW_STATE_KEY] = view
+        if has_revision:
+            runtime.state[SHARED_THREAD_SKILL_VIEW_REVISION_STATE_KEY] = _revision().to_json()
 
     command = await tool_module.batch_task.coroutine(
         runtime=runtime,

@@ -29,7 +29,7 @@ from deerflow.mcp_scope import (
     runtime_thread_incarnation,
 )
 from deerflow.runtime.user_context import resolve_runtime_user_id
-from deerflow.sandbox.skill_view import SHARED_THREAD_SKILL_VIEW_KEY, SHARED_THREAD_SKILL_VIEW_REVISION_KEY
+from deerflow.sandbox.skill_view import SHARED_THREAD_SKILL_VIEW_KEY, SHARED_THREAD_SKILL_VIEW_REVISION_KEY, resolve_shared_thread_skill_view_snapshot
 from deerflow.skills.projection import ThreadSkillViewRevision
 from deerflow.subagents.batch_runtime import (
     BATCH_SUBMISSION_KEY_PREFIX,
@@ -397,6 +397,12 @@ async def batch_task(
     # worker verifies and pins that revision; without one, items stay isolated.
     shared_skill_view = context.get(SHARED_THREAD_SKILL_VIEW_KEY)
     shared_view_revision = context.get(SHARED_THREAD_SKILL_VIEW_REVISION_KEY)
+    # A resume at the tools node skips before_agent. Only restore a complete
+    # checkpoint pair when neither live field is present.
+    if SHARED_THREAD_SKILL_VIEW_KEY not in context and SHARED_THREAD_SKILL_VIEW_REVISION_KEY not in context:
+        snapshot = resolve_shared_thread_skill_view_snapshot(context, state)
+        if snapshot is not None:
+            shared_skill_view, shared_view_revision = snapshot.skills, snapshot.revision
     if isinstance(shared_skill_view, tuple) and isinstance(shared_view_revision, ThreadSkillViewRevision):
         execution_spec["parent_sandbox_skill_view"] = {"skills": sorted(shared_skill_view), "revision": shared_view_revision.to_json()}
     if KNOWLEDGE_SCOPE_RUNTIME_KEY in context:
