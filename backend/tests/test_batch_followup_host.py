@@ -343,8 +343,35 @@ async def test_resumed_native_batch_preserves_admitted_scope_in_followup(batch_h
 
     monkeypatch.setattr(services, "resolve_agent_factory", lambda _: graph_factory(factory, answer))
     thread = await runs.create_thread(thread_id="scoped-resume")
-    first = await runs.start(thread_id=thread, input={"messages": [{"role": "user", "content": "scoped work", "additional_kwargs": {KNOWLEDGE_SCOPE_KEY: scope}}]})
-    assert (await runs.wait(thread_id=thread, run_id=first.run_id, timeout=5)).status == "waiting_for_input"
+    # Hold the pause write until wait() has observed the still-active database row.
+    paused, release = asyncio.Event(), asyncio.Event()
+    update_status = state.run_store.update_status
+    get_run = state.run_store.get
+
+    async def hold_pause(run_id, status, **kwargs):
+        if status == "waiting_for_input":
+            paused.set()
+            await release.wait()
+        return await update_status(run_id, status, **kwargs)
+
+    async def observe_poll(run_id, **kwargs):
+        row = await get_run(run_id, **kwargs)
+        if run_id == first.run_id and row["status"] == "running":
+            release.set()
+        return row
+
+    with monkeypatch.context() as staged:
+        staged.setattr(state.run_store, "update_status", hold_pause)
+        try:
+            first = await runs.start(thread_id=thread, input={"messages": [{"role": "user", "content": "scoped work", "additional_kwargs": {KNOWLEDGE_SCOPE_KEY: scope}}]})
+            await asyncio.wait_for(paused.wait(), 5)
+            assert (await runs.get(thread_id=thread, run_id=first.run_id)).status == "waiting_for_input"
+            staged.setattr(state.run_store, "get", observe_poll)
+            assert (await runs.wait(thread_id=thread, run_id=first.run_id, timeout=5)).status == "waiting_for_input"
+            assert release.is_set()
+            assert (await get_run(first.run_id, user_id=str(request.state.user.id)))["status"] == "waiting_for_input"
+        finally:
+            release.set()
     resumed = await runs.resume(thread_id=thread, resume="yes")
     assert (await runs.wait(thread_id=thread, run_id=resumed.run_id, timeout=5)).status == "success"
     assert observed == [scope]
