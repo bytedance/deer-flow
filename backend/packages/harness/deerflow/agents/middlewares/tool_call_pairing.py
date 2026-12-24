@@ -629,28 +629,30 @@ def _assign_result_owners(
 
     owners: list[int | None] = [None] * len(results)
     claimed: set[int] = set()
-    pending: list[int] = []
 
-    for position, (result_index, result) in enumerate(results):
-        if not _valid_tool_name(result.name):
-            pending.append(position)
-            continue
-        wanted = result.name.strip()
-        matches = [
-            declaration_position
-            for declaration_position, (declaration_index, call_name) in enumerate(declarations)
-            if declaration_index < result_index and declaration_position not in claimed and _valid_tool_name(call_name) and call_name.strip() == wanted
-        ]
-        if len(matches) == 1:
+    def lock_unique_names() -> bool:
+        """Lock every result whose name now selects exactly one unclaimed declaration."""
+        locked = False
+        for position, (result_index, result) in enumerate(results):
+            if owners[position] is not None or not _valid_tool_name(result.name):
+                continue
+            wanted = result.name.strip()
+            matches = [
+                declaration_position
+                for declaration_position, (declaration_index, call_name) in enumerate(declarations)
+                if declaration_index < result_index and declaration_position not in claimed and _valid_tool_name(call_name) and call_name.strip() == wanted
+            ]
+            if len(matches) != 1:
+                continue
             owners[position] = declarations[matches[0]][0]
             claimed.add(matches[0])
-        else:
-            pending.append(position)
+            locked = True
+        return locked
 
-    remaining = [(declaration_position, declaration_index, call_name) for declaration_position, (declaration_index, call_name) in enumerate(declarations) if declaration_position not in claimed]
-    pending_results = [(position, results[position][0], results[position][1]) for position in pending]
-    while pending_results:
-        closed = 0
+    def close_completed_prefix() -> bool:
+        """Pair the earliest complete prefix of unclaimed declarations in storage order."""
+        remaining = [(declaration_position, declaration_index, call_name) for declaration_position, (declaration_index, call_name) in enumerate(declarations) if declaration_position not in claimed]
+        pending_results = [(position, results[position][0], results[position][1]) for position in range(len(results)) if owners[position] is None]
         for length in range(1, len(remaining) + 1):
             boundary = remaining[length][1] if length < len(remaining) else None
             stored = sum(1 for _, result_index, _ in pending_results if boundary is None or result_index < boundary)
@@ -662,17 +664,18 @@ def _assign_result_owners(
             for (declaration_position, declaration_index, _), (position, _, _) in pairs:
                 owners[position] = declaration_index
                 claimed.add(declaration_position)
-            closed = length
-            break
-        if not closed:
-            break
-        remaining = remaining[closed:]
-        pending_results = pending_results[closed:]
+            return True
+        return False
 
-    for position in pending:
+    # A closed prefix can leave a later same-name result with only one remaining
+    # candidate, so the lock and close passes must repeat until neither claims
+    # anything. The fallback runs only on what is still ambiguous.
+    while lock_unique_names() or close_completed_prefix():
+        pass
+
+    for position, (result_index, result) in enumerate(results):
         if owners[position] is not None:
             continue
-        result_index, result = results[position]
         eligible = [(declaration_position, declaration) for declaration_position, declaration in enumerate(declarations) if declaration_position not in claimed and declaration[0] < result_index]
         owner = _latest_compatible_issuer([declaration for _, declaration in eligible], result.name)
         if owner is None:

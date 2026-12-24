@@ -1423,6 +1423,48 @@ def test_compaction_keeps_completed_pairs_after_a_later_successful_turn() -> Non
     assert prompt.index("delta") < prompt.index("OUT_D")
 
 
+@pytest.mark.parametrize("first_name", [None, "read_file"])
+def test_compaction_reopens_unique_name_matching_after_a_prefix_closes(first_name: str | None) -> None:
+    """Closing a prefix must let a later name become unique again.
+
+    Four turns reuse ``call_0``: read, search, read, read. Results answer the
+    first, the second read, an unnamed middle call, and the last read. When the
+    first result is unnamed nothing locks before the first prefix closes; closing
+    it used to hand the unnamed middle result the last read declaration through
+    the latest-compatible fallback and drop the final result. The lock and close
+    passes now repeat until neither claims anything, so every result stays under
+    its own call with no interruption marker.
+    """
+    middleware = _middleware(trigger=("messages", 4), keep=("messages", 2))
+    messages = [
+        HumanMessage(content="first request", id="first"),
+        AIMessage(content="reading alpha", id="plan-a", tool_calls=[{"id": "call_0", "name": "read_file", "args": {"path": "alpha"}}]),
+        ToolMessage(content="OUT_A", tool_call_id="call_0", name=first_name, id="result-a"),
+        AIMessage(content="searching definitions", id="plan-b", tool_calls=[{"id": "call_0", "name": "search_files", "args": {"term": "beta"}}]),
+        AIMessage(content="reading gamma", id="plan-c", tool_calls=[{"id": "call_0", "name": "read_file", "args": {"path": "gamma"}}]),
+        ToolMessage(content="OUT_B", tool_call_id="call_0", name="read_file", id="result-b"),
+        AIMessage(content="reading delta", id="plan-d", tool_calls=[{"id": "call_0", "name": "read_file", "args": {"path": "delta"}}]),
+        ToolMessage(content="OUT_C", tool_call_id="call_0", name=None, id="result-c"),
+        ToolMessage(content="OUT_D", tool_call_id="call_0", name="read_file", id="result-d"),
+        HumanMessage(content="current request", id="current"),
+        AIMessage(content="current answer", id="current-answer"),
+    ]
+
+    middleware.before_model({"messages": messages}, _runtime())
+
+    prompt = _summary_prompt(middleware)
+    note = "[Tool call was interrupted and did not return a result.]"
+    assert prompt.count("OUT_A") == 1
+    assert prompt.count("OUT_B") == 1
+    assert prompt.count("OUT_C") == 1
+    assert prompt.count("OUT_D") == 1
+    assert note not in prompt
+    assert prompt.index("alpha") < prompt.index("OUT_A") < prompt.index("searching")
+    assert prompt.index("searching") < prompt.index("OUT_C") < prompt.index("gamma")
+    assert prompt.index("gamma") < prompt.index("OUT_B") < prompt.index("delta")
+    assert prompt.index("delta") < prompt.index("OUT_D")
+
+
 def test_compaction_keeps_late_outputs_with_distinct_owners() -> None:
     """Two late outputs must not both claim the latest reused turn.
 
