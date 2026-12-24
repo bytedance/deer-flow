@@ -19,7 +19,7 @@ from langgraph.config import get_config
 
 from deerflow.config.extensions_config import ExtensionsConfig, McpServerConfig, resolve_effective_mcp_routing
 from deerflow.config.paths import VIRTUAL_PATH_PREFIX, Paths, get_paths
-from deerflow.constants import DEFAULT_MCP_SESSION_INIT_TIMEOUT, MCP_TMP_SUBDIR
+from deerflow.constants import DEFAULT_MCP_SESSION_INIT_TIMEOUT
 from deerflow.mcp.client import build_server_params, build_servers_config, stdio_binding_fingerprint, without_env_var
 from deerflow.mcp.headers import apply_header_overrides
 from deerflow.mcp.interceptors import build_mcp_tool_interceptors, compose_tool_interceptors
@@ -32,6 +32,7 @@ from deerflow.mcp.session_pool import (
     call_pooled_session_tool,
     get_session_pool,
 )
+from deerflow.mcp.stdio_workspace import ensure_stdio_tmp_dir
 from deerflow.mcp.tasks import ORDINARY_MCP_TASK_DRIVER, TaskSubmitRequest
 from deerflow.mcp.tasks.runtime import (
     McpTaskConfigurationError,
@@ -221,16 +222,14 @@ def _prepare_stdio_workspace(paths: Paths, *, thread_id: str, user_id: str) -> t
     Bundles all the synchronous filesystem work (dir creation, temp-dir prep,
     and the pre-call snapshot) into one helper so the caller can run it off the
     event loop via :func:`asyncio.to_thread`. Returns the workspace cwd, the
-    pinned temp dir, and the pre-call file snapshot.
+    pinned temp dir, and the pre-call file snapshot. Raises ``OSError`` when
+    the temp dir cannot be prepared without following a link.
     """
     paths.ensure_thread_dirs(thread_id, user_id=user_id)
     source_base_dir = paths.sandbox_work_dir(thread_id, user_id=user_id)
-    tmp_dir = source_base_dir / MCP_TMP_SUBDIR
-    try:
-        tmp_dir.mkdir(parents=True, exist_ok=True)
-        tmp_dir.chmod(0o700)
-    except OSError:
-        logger.warning("Failed to prepare MCP temp dir: %s", tmp_dir, exc_info=True)
+    # A sandbox can replace .mcp/.mcp/tmp with a symlink, so this refuses links
+    # and raises instead of exporting a host path as the subprocess TMPDIR.
+    tmp_dir = ensure_stdio_tmp_dir(source_base_dir)
     before_files = _snapshot_workspace_files(source_base_dir)
     return source_base_dir, tmp_dir, before_files
 

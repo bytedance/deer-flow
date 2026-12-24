@@ -448,7 +448,7 @@ def resolve_runtime_config_store(app_config: Any, *, cipher: CredentialsCipher |
             from deerflow.persistence.agents.sql import get_sync_sessionmaker
             from deerflow.persistence.channel_runtime_configs import SqlChannelRuntimeConfigRepository
 
-            repo = SqlChannelRuntimeConfigRepository(get_sync_sessionmaker(database.app_sync_sqlalchemy_url))
+            repo = SqlChannelRuntimeConfigRepository(get_sync_sessionmaker(database.app_sync_sqlalchemy_url, sqlite_synchronous=database.sqlite_synchronous))
             return SqlChannelRuntimeConfigStore(repo, cipher=cipher, legacy_path=store_path)
         logger.warning("database.backend=%s but no persistence engine is initialised; IM channel runtime config falls back to %s for this process", backend, store_path)
     return ChannelRuntimeConfigStore(store_path)
