@@ -1,10 +1,13 @@
 """Middleware to enforce subagent tool-call limits."""
 
 import logging
+from collections.abc import Awaitable, Callable
 from typing import Any, override
 
 from langchain.agents import AgentState
-from langchain.agents.middleware import AgentMiddleware
+from langchain.agents.middleware import AgentMiddleware, hook_config
+from langchain.agents.middleware.types import ModelCallResult, ModelRequest, ModelResponse
+from langchain_core.messages import HumanMessage
 from langgraph.runtime import Runtime
 
 from deerflow.agents.middlewares.tool_call_metadata import clone_ai_message_with_tool_calls
@@ -32,6 +35,17 @@ _TOTAL_LIMIT_STOP_MSG = (
     "[SUBAGENT LIMIT REACHED] The subagent delegation limit for this run has been reached. "
     "Continue using the subagent results already collected, execute remaining simple work "
     "directly, or summarize the remaining work instead of launching more subagents."
+)
+
+
+# ``runtime.context`` key holding the id of the AIMessage that earned the run its
+# one wrap-up call. Kept there and not in the history, so compaction cannot
+# remove it and let the run get a second one.
+_WRAP_UP_CONTEXT_KEY = "subagent_limit_wrap_up"
+_WRAP_UP_PROMPT = (
+    "[SUBAGENT LIMIT REACHED] Your last `task` calls were not run: this run has no subagent delegations left. "
+    "Do not call `task` again. Finish any simple remaining work yourself, then give the user the final answer "
+    "from the results already collected, and say what was not covered."
 )
 
 
@@ -101,6 +115,15 @@ def _count_prior_delegations(delegations: object, *, run_id: str | None) -> int:
     return len(ids)
 
 
+def _wrap_up_due(state: AgentState, runtime: Runtime | None) -> bool:
+    """Whether the latest message is the one that earned the wrap-up call."""
+    context = getattr(runtime, "context", None)
+    messages = state.get("messages")
+    if not messages or not isinstance(context, dict) or _WRAP_UP_CONTEXT_KEY not in context:
+        return False
+    return messages[-1].id == context[_WRAP_UP_CONTEXT_KEY]
+
+
 class SubagentLimitMiddleware(AgentMiddleware[AgentState]):
     """Truncates excess 'task' tool calls from a single model response/run.
 
@@ -110,6 +133,11 @@ class SubagentLimitMiddleware(AgentMiddleware[AgentState]):
     the durable delegation ledger tagged with the current run_id, so repeated
     planning checkpoints in one run cannot keep launching more legal-sized
     batches indefinitely. This is more reliable than prompt-based limits.
+
+    A response left without any tool call would end the run with only the limit
+    notice as its answer. The first one in a run is recorded in
+    ``runtime.context``, so that SubagentLimitWrapUpMiddleware calls the model
+    once more to answer from the results it already has.
 
     Args:
         max_concurrent: Maximum number of concurrent subagent calls allowed.
@@ -179,7 +207,24 @@ class SubagentLimitMiddleware(AgentMiddleware[AgentState]):
         # Replace the AIMessage with truncated tool_calls (same id triggers replacement)
         content = _append_text(last_msg.content, _TOTAL_LIMIT_STOP_MSG) if remaining_total == 0 else None
         updated_msg = clone_ai_message_with_tool_calls(last_msg, truncated_tool_calls, content=content)
+        if not truncated_tool_calls and isinstance(getattr(runtime, "context", None), dict):
+            runtime.context.setdefault(_WRAP_UP_CONTEXT_KEY, updated_msg.id)
         return {"messages": [updated_msg]}
+
+    def _with_wrap_up_prompt(self, request: ModelRequest) -> ModelRequest:
+        """Tell the model why it is called again. Request-only, never persisted."""
+        if not _wrap_up_due(request.state, request.runtime):
+            return request
+        notice = HumanMessage(content=_WRAP_UP_PROMPT, name="subagent_limit_notice", additional_kwargs={"hide_from_ui": True})
+        return request.override(messages=[*request.messages, notice])
+
+    @override
+    def wrap_model_call(self, request: ModelRequest, handler: Callable[[ModelRequest], ModelResponse]) -> ModelCallResult:
+        return handler(self._with_wrap_up_prompt(request))
+
+    @override
+    async def awrap_model_call(self, request: ModelRequest, handler: Callable[[ModelRequest], Awaitable[ModelResponse]]) -> ModelCallResult:
+        return await handler(self._with_wrap_up_prompt(request))
 
     @override
     def after_model(self, state: AgentState, runtime: Runtime) -> dict | None:
@@ -188,3 +233,23 @@ class SubagentLimitMiddleware(AgentMiddleware[AgentState]):
     @override
     async def aafter_model(self, state: AgentState, runtime: Runtime) -> dict | None:
         return self._truncate_task_calls(state, runtime)
+
+
+class SubagentLimitWrapUpMiddleware(AgentMiddleware[AgentState]):
+    """Continue a run whose last response lost all its calls to the total limit.
+
+    The jump happens in ``after_agent`` because one in ``after_model`` would skip
+    the outer accounting hooks, such as the subagent token usage backfill.
+    ``after_agent`` runs in reverse order, so register this after the middlewares
+    that drop their per-run state there.
+    """
+
+    @hook_config(can_jump_to=["model"])
+    @override
+    def after_agent(self, state: AgentState, runtime: Runtime) -> dict | None:
+        return {"jump_to": "model"} if _wrap_up_due(state, runtime) else None
+
+    @hook_config(can_jump_to=["model"])
+    @override
+    async def aafter_agent(self, state: AgentState, runtime: Runtime) -> dict | None:
+        return self.after_agent(state, runtime)

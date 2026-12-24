@@ -236,6 +236,7 @@ def _assemble_from_features(
       12.  LoopDetectionMiddleware (loop_detection feature)
       13.  TokenBudgetMiddleware (token_budget feature)
       13a. ModelContentCompatibilityMiddleware (always)
+      13b. SubagentLimitWrapUpMiddleware (subagent feature)
       14.  ClarificationMiddleware (always last)
 
     Two-phase ordering:
@@ -458,6 +459,13 @@ def _assemble_from_features(
     # sends images to the model in a user message, so it declares a model that
     # accepts them; without it the capability is unknown.
     chain.append(ModelContentCompatibilityMiddleware(supports_vision=True if feat.vision is not False else None))
+
+    # --- [13b] SubagentLimitWrapUp ---
+    # after_agent runs in reverse order: continue before cleanup hooks execute.
+    if feat.subagent is not False and not isinstance(feat.subagent, AgentMiddleware):
+        from deerflow.agents.middlewares.subagent_limit_middleware import SubagentLimitWrapUpMiddleware
+
+        chain.append(SubagentLimitWrapUpMiddleware())
 
     # --- [14] Clarification (always last among built-ins) ---
     chain.append(ClarificationMiddleware())

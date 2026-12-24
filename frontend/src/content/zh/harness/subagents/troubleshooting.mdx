@@ -63,7 +63,7 @@ import { Callout } from "nextra/components";
 
 ### 助手消息末尾出现 `[SUBAGENT LIMIT REACHED]`
 
-本次 run 的委派总量（`subagents.max_total_per_run`，默认 6）用尽（[#4115](https://github.com/bytedance/deer-flow/pull/4115)）。这是有意的兜底，防止 Lead Agent 在每个规划检查点都发起新的一批合法大小的委派。只统计当前 run，历史线程不消耗额度。需要更多时调大该值（上限 50）。
+本次 run 的委派总量（`subagents.max_total_per_run`，默认 6）用尽（[#4115](https://github.com/bytedance/deer-flow/pull/4115)）。这是有意的兜底，防止 Lead Agent 在每个规划检查点都发起新的一批合法大小的委派。只统计当前 run，历史线程不消耗额度。Lead Agent 还会得到一次模型调用，用已有结果作答；如果最后一条消息仍是这段提示，说明它又请求了委派。需要更多时调大该值（上限 50）。
 
 ### 想只允许一个子 Agent 同时运行，但实际有两个
 

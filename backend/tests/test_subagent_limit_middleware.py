@@ -4,7 +4,10 @@ import logging
 from unittest.mock import MagicMock
 
 import pytest
+from langchain.agents import create_agent
+from langchain_core.language_models.chat_models import BaseChatModel
 from langchain_core.messages import AIMessage, HumanMessage
+from langchain_core.outputs import ChatGeneration, ChatResult
 
 from deerflow.agents.middlewares.subagent_limit_middleware import (
     DEFAULT_MAX_TOTAL_SUBAGENTS,
@@ -12,9 +15,10 @@ from deerflow.agents.middlewares.subagent_limit_middleware import (
     MAX_SUBAGENT_LIMIT,
     MIN_SUBAGENT_LIMIT,
     SubagentLimitMiddleware,
+    SubagentLimitWrapUpMiddleware,
     _clamp_subagent_limit,
 )
-from deerflow.agents.thread_state import DelegationEntry
+from deerflow.agents.thread_state import DelegationEntry, ThreadState
 
 
 def _make_runtime(run_id: str = "run-1"):
@@ -258,6 +262,55 @@ class TestTruncateTaskCalls:
         assert updated_msg.response_metadata["finish_reason"] == "stop"
         assert "subagent delegation limit" in updated_msg.content
 
+    @pytest.mark.parametrize("stubborn", [False, True], ids=["wraps-up", "keeps-delegating"])
+    def test_exhausted_total_limit_leaves_one_call_for_the_final_answer(self, stubborn):
+        requests = []
+
+        class ScriptedModel(BaseChatModel):
+            @property
+            def _llm_type(self):
+                return "scripted"
+
+            def bind_tools(self, tools, **kwargs):
+                return self
+
+            def _generate(self, messages, stop=None, run_manager=None, **kwargs):
+                requests.append(messages)
+                if len(requests) == 1 or stubborn:
+                    message = AIMessage(content="", tool_calls=[_task_call(f"t{len(requests)}")])
+                else:
+                    message = AIMessage(content="final report")
+                return ChatResult(generations=[ChatGeneration(message=message)])
+
+        agent = create_agent(ScriptedModel(), tools=[], middleware=[SubagentLimitMiddleware(max_total=1), SubagentLimitWrapUpMiddleware()], state_schema=ThreadState, context_schema=dict)
+        context = {"run_id": "run-2"}
+
+        result = agent.invoke(
+            {"messages": [HumanMessage("go")], "delegations": [_delegation("t0", run_id="run-2")]},
+            context=context,
+        )
+
+        assert len(requests) == 2
+        assert [message.name for message in requests[0]] == [None]
+        assert requests[1][-1].name == "subagent_limit_notice"
+        assert not any(message.name == "subagent_limit_notice" for message in result["messages"])
+        assert context["stop_reason"] == "subagent_limit_capped"
+        assert result["messages"][-1].tool_calls == []
+        assert ("subagent delegation limit" in result["messages"][-1].content) is stubborn
+        assert (result["messages"][-1].content == "final report") is not stubborn
+
+    def test_wrap_up_call_is_granted_once_even_if_history_is_compacted(self):
+        limit, wrap_up = SubagentLimitMiddleware(max_total=1), SubagentLimitWrapUpMiddleware()
+        runtime = _make_runtime()
+        jumps = []
+        for index in range(2):
+            # Each response is the only message left, as after compaction.
+            response = AIMessage(content="", id=f"m{index}", tool_calls=[_task_call(f"t{index}")])
+            update = limit.after_model({"messages": [response], "delegations": [_delegation("t", run_id="run-1")]}, runtime)
+            jumps.append(wrap_up.after_agent(update, runtime))
+
+        assert jumps == [{"jump_to": "model"}, None]
+
     def test_total_limit_ignores_previous_thread_delegations_for_new_run(self):
         mw = SubagentLimitMiddleware(max_concurrent=3, max_total=3)
         msg = AIMessage(
@@ -484,3 +537,73 @@ async def test_late_steer_releases_delegation_quota_after_extension_before_dispa
             run.cancel()
         await asyncio.gather(run, return_exceptions=True)
         await control.close()
+
+
+@pytest.mark.asyncio
+async def test_run_still_accepts_steer_during_the_wrap_up_call(tmp_path, monkeypatch):
+    """The lead chain asks for the wrap-up call before it stops accepting input."""
+    from langgraph.checkpoint.memory import InMemorySaver
+
+    from deerflow.agents.lead_agent.agent import build_middlewares
+    from deerflow.config.app_config import AppConfig
+    from deerflow.config.paths import Paths
+    from deerflow.config.sandbox_config import SandboxConfig
+    from deerflow.runtime.runs.input_control import RunInputControl
+    from deerflow.runtime.runs.inputs import INPUT_CONTEXT_KEY, RunInputs
+    from deerflow.runtime.runs.store import MemoryRunStore
+
+    monkeypatch.setenv("DEER_FLOW_HOME", str(tmp_path))
+    monkeypatch.setattr("deerflow.config.paths._paths", Paths(str(tmp_path)))
+    store = MemoryRunStore()
+    await store.put("run", thread_id="thread", user_id="owner", status="running", owner_worker_id="worker")
+    inputs = RunInputs(store, "run", "owner", "worker")
+    saver = InMemorySaver()
+    control = RunInputControl(inputs, agent_runs=None, thread_id="thread", checkpointer=saver)
+    last_messages = []
+
+    class SteeredModel(BaseChatModel):
+        @property
+        def _llm_type(self):
+            return "steered"
+
+        def bind_tools(self, tools, **kwargs):
+            return self
+
+        def _generate(self, messages, stop=None, run_manager=None, **kwargs):
+            raise NotImplementedError
+
+        async def _agenerate(self, messages, stop=None, run_manager=None, **kwargs):
+            last_messages.append(messages[-1])
+            if len(last_messages) == 1:
+                message = AIMessage(content="", tool_calls=[_task_call("t1")])
+            else:
+                if len(last_messages) == 2:
+                    await inputs.submit("update", "Keep it short", "steer")
+                message = AIMessage(content=f"report {len(last_messages) - 1}")
+            return ChatResult(generations=[ChatGeneration(message=message)])
+
+    app_config = AppConfig(sandbox=SandboxConfig(use="deerflow.sandbox.local:LocalSandboxProvider"))
+    app_config.title.enabled = False
+    app_config.memory.enabled = False
+    app_config.summarization.enabled = False
+    context = {INPUT_CONTEXT_KEY: control, "thread_id": "thread", "run_id": "run"}
+    stack = build_middlewares(
+        config={"configurable": {"subagent_enabled": True, "max_total_subagents": 1}, "context": context},
+        model_name="offline",
+        app_config=app_config,
+        memory_enabled=False,
+        owns_agent_skill_projection=False,
+    )
+    graph = create_agent(SteeredModel(), tools=[], middleware=stack, state_schema=ThreadState, context_schema=dict, checkpointer=saver)
+    try:
+        result = await graph.ainvoke(
+            {"messages": [HumanMessage("go")], "delegations": [_delegation("t0", run_id="run")]},
+            {"configurable": {"thread_id": "thread"}},
+            context=context,
+        )
+    finally:
+        await control.close()
+
+    assert last_messages[1].name == "subagent_limit_notice"
+    assert "Keep it short" in last_messages[2].content
+    assert result["messages"][-1].content == "report 2"

@@ -992,6 +992,7 @@ def test_full_chain_order(mock_create_agent):
         "SubagentLimitMiddleware",
         "LoopDetectionMiddleware",
         "ModelContentCompatibilityMiddleware",
+        "SubagentLimitWrapUpMiddleware",
         "ClarificationMiddleware",
     ]
     assert mw_types == expected_order
