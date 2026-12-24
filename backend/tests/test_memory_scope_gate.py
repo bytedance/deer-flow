@@ -5,6 +5,7 @@ from unittest.mock import MagicMock
 import pytest
 
 from deerflow.agents.memory.backends.deermem.deermem.config import DeerMemConfig
+from deerflow.agents.memory.backends.deermem.deermem.core.eviction import FactEvictionDecision
 from deerflow.agents.memory.backends.deermem.deermem.core.storage import MemoryStorage
 from deerflow.agents.memory.backends.deermem.deermem.core.updater import MemoryUpdater, _extract_text, _normalize_memory_update_data
 from deerflow.agents.memory.manager import _host_default_extraction_callback
@@ -304,7 +305,7 @@ def test_correction_at_capacity_keeps_an_unrelated_fact(policy: str) -> None:
 
 
 def test_correction_at_capacity_does_not_readmit_a_trimmed_replacement() -> None:
-    updater = _updater(fact_confidence_threshold=0.7, max_facts=3)
+    updater = _updater(fact_confidence_threshold=0.7, max_facts=3, fact_eviction_shadow_enabled=True)
     current = _memory([_stored_fact("fact_editor", "User prefers Vim"), _stored_fact("fact_shell", "User uses bash")])
     update = {
         "user": {},
@@ -321,11 +322,49 @@ def test_correction_at_capacity_does_not_readmit_a_trimmed_replacement() -> None
         ],
     }
 
-    result = updater._apply_updates(current, update)
+    capacity_decisions: list[tuple[FactEvictionDecision, FactEvictionDecision | None]] = []
+
+    result = updater._apply_updates(current, update, capacity_decisions=capacity_decisions)
 
     # The trim evicts the replacement, so the editor correction is rejected.
-    # The seat the bash removal frees must not store VS Code beside Vim.
+    # The seat the bash removal frees must not store VS Code beside Vim, and
+    # the audit still records the replacement's eviction.
     assert {fact["content"] for fact in result["facts"]} == {"User prefers Vim", "User writes Rust"}
+    [(decision, shadow)] = capacity_decisions
+    [evicted] = decision.evicted
+    assert evicted.fact_id not in {"fact_editor", "fact_shell"} | {fact["id"] for fact in result["facts"]}
+    assert shadow is not None
+    assert shadow.policy == "hybrid-v1"
+
+
+def test_correction_at_capacity_refills_a_fact_named_by_a_rejected_removal() -> None:
+    updater = _updater(fact_confidence_threshold=0.7, max_facts=10)
+    stored = [_stored_fact("fact_editor", "User prefers Vim")]
+    stored += [_stored_fact(f"fact_note_{index}", f"User keeps durable note {index}") for index in range(8)]
+    stored.append({**_stored_fact("fact_zone", "User works in the UTC+9 time zone"), "category": "context", "confidence": 0.8})
+    update = {
+        "user": {},
+        "history": {},
+        "newFacts": [_fact("User now prefers VS Code"), _fact("User works in the UTC+9 time zone", category="context")],
+        "factsToRemove": [
+            {
+                "id": "fact_editor",
+                "scope": "user",
+                "reason": "User changed their durable editor preference",
+                "replacementFactIndex": 0,
+            },
+            # The scope gate rejects this removal. Its replacement is not the
+            # reason, so the fact it names competes for the freed seat as usual.
+            {"id": "fact_note_0", "scope": "task", "reason": "Only true for this task", "replacementFactIndex": 1},
+        ],
+    }
+    capacity_decisions: list[object] = []
+
+    result = updater._apply_updates(_memory(stored), update, capacity_decisions=capacity_decisions)
+
+    assert len(result["facts"]) == 10
+    assert {"fact_zone", "fact_note_0"} <= {fact["id"] for fact in result["facts"]}
+    assert capacity_decisions == []
 
 
 def test_correction_at_capacity_keeps_the_first_trim_when_a_refit_drops_a_kept_fact(monkeypatch: pytest.MonkeyPatch) -> None:

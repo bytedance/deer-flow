@@ -4,6 +4,7 @@ import asyncio
 import atexit
 import concurrent.futures
 import copy
+import dataclasses
 import hashlib
 import html
 import json
@@ -886,6 +887,21 @@ def _imported_history_note(messages: list[Any]) -> str:
             "the user; record only what the user says about themselves."
         )
     return ""
+
+
+def _with_held_back_evictions(
+    refit: FactEvictionDecision | None,
+    first: FactEvictionDecision | None,
+    held_back_ids: set[str],
+    kept: list[dict[str, Any]],
+) -> FactEvictionDecision | None:
+    """Add the first trim's evictions that a capacity refit kept out of its input."""
+    if first is None:
+        return refit
+    held_back = [item for item in first.evicted if item.fact_id in held_back_ids]
+    if refit is None:
+        return dataclasses.replace(first, kept=kept, evicted=held_back, reserved_correction_slots=0)
+    return dataclasses.replace(refit, evicted=[*refit.evicted, *held_back], scores={**first.scores, **refit.scores})
 
 
 class MemoryUpdater:
@@ -2494,6 +2510,9 @@ class MemoryUpdater:
         # cannot delete user memory, and a failed paired replacement cannot
         # degrade into a delete-only update.
         fact_ids_to_remove: set[str] = set()
+        # Content of replacements whose removal was rejected because the trim
+        # evicted them. A refill below must not store one beside its target.
+        trimmed_replacement_keys: set[str] = set()
         for removal in update_data.get("factsToRemove", []):
             if not isinstance(removal, dict):
                 reject_by_scope_gate("removals", "missing")
@@ -2512,7 +2531,11 @@ class MemoryUpdater:
                     reject_by_scope_gate("removals", "replacement")
                     continue
                 replacement_key = replacement_fact_keys.get(replacement_index)
-                if replacement_key is None or not any(fact.get("id") != fact_id and _fact_content_key(fact.get("content")) == replacement_key for fact in current_memory.get("facts", [])):
+                if replacement_key is None:
+                    reject_by_scope_gate("removals", "replacement")
+                    continue
+                if not any(fact.get("id") != fact_id and _fact_content_key(fact.get("content")) == replacement_key for fact in current_memory.get("facts", [])):
+                    trimmed_replacement_keys.add(replacement_key)
                     reject_by_scope_gate("removals", "replacement")
                     continue
             fact_ids_to_remove.add(fact_id)
@@ -2531,21 +2554,32 @@ class MemoryUpdater:
                 # it could evict an unrelated fact that fits once a correction
                 # replaces its target. Which removals land is already decided
                 # by that trim; apply the capacity policy again without them.
-                # A proposed replacement the first trim evicted stays out: its
-                # correction was rejected for that reason, so readmitting it
-                # would store it beside the fact it contradicts. Use the result
-                # only when it keeps every fact the first trim kept, so each
-                # replacement that justified a removal still exists.
+                # A replacement whose correction was rejected because the trim
+                # evicted it stays out, or the refill would store it beside the
+                # fact it contradicts. Its eviction still belongs in the audit.
+                # Use the result only when it keeps every fact the first trim
+                # kept, so each replacement that justified a removal still exists.
                 kept_ids = {id(fact) for fact in current_memory["facts"]}
-                replacement_keys = {replacement_fact_keys[index] for index in replacement_indices if index in replacement_fact_keys}
+                held_back_ids: set[str] = set()
+                refit_input: list[dict[str, Any]] = []
+                for index, fact in enumerate(untrimmed_facts):
+                    if fact.get("id") in fact_ids_to_remove:
+                        continue
+                    if id(fact) not in kept_ids and _fact_content_key(fact.get("content")) in trimmed_replacement_keys:
+                        held_back_ids.add(str(fact.get("id") or f"__missing_{index}"))
+                        continue
+                    refit_input.append(fact)
                 refit_facts, refit_decision, refit_shadow = self._select_for_capacity(
-                    [fact for fact in untrimmed_facts if fact.get("id") not in fact_ids_to_remove and (id(fact) in kept_ids or _fact_content_key(fact.get("content")) not in replacement_keys)],
+                    refit_input,
                     agent_name=agent_name,
                     user_id=user_id,
                 )
                 if kept_ids <= {id(fact) for fact in refit_facts}:
                     current_memory["facts"] = refit_facts
-                    capacity_decision, shadow_decision = refit_decision, refit_shadow
+                    capacity_decision = _with_held_back_evictions(refit_decision, capacity_decision, held_back_ids, refit_facts)
+                    if capacity_decision is not None and not capacity_decision.evicted:
+                        capacity_decision = None
+                    shadow_decision = _with_held_back_evictions(refit_shadow, shadow_decision, held_back_ids, refit_facts)
 
         if capacity_decision is not None and capacity_decisions is not None:
             capacity_decisions.append((capacity_decision, shadow_decision))
