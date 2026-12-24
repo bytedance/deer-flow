@@ -11,7 +11,7 @@ system-model observer, service, and router. It depends on the public
 It does not register an agent-assembly observer, a context-compaction observer,
 a knowledge provider, or a full-stack plugin. The observers are covered in the
 [Lifecycle and Observers](../../frontend/src/content/en/harness/extensions/observers.mdx)
-guide, [`deerflow-extension-knowledge`](../deerflow-extension-knowledge/) shows
+guide, [`deerflow-extension-knowledge`](https://github.com/deer-flow/deerflow-extension-knowledge#readme) shows
 a knowledge provider, and [`deerflow-extension-bookmarks`](../deerflow-extension-bookmarks/)
 shows a plugin.
 

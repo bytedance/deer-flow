@@ -68,14 +68,45 @@ re-entered a state it already left, which is what the cycle check counts.
 
 ## Jitter stagnation
 
-The jitter layer covers two stagnation modes on `_JITTER_TRACKED_TOOLS`:
+The jitter layer covers three stagnation modes on `_JITTER_TRACKED_TOOLS`:
 
 1. **Argument-jitter similarity**: extracts a normalized token set per call and
-   compares consecutive calls with Jaccard similarity; at or above
+   compares calls in the sliding window with Jaccard similarity; at or above
    `jitter_similarity_threshold` (0.55) calls count as the same attempt when the
    outcome adds nothing (same concrete error signature, or unchanged non-error
    result for `web_search` rewordings or matching normalized targets on
-   command/file/URL tools).
+   command/file/URL tools). Tokenization preserves Unicode words
+   (including accented Latin, Cyrillic, and Korean) and splits Han/Kana
+   runs into character bigrams (with single-character fallback). In CJK text
+   single letters and digits also count, so `F 股价` and `T 股价` remain distinct.
+   ASCII-only tokenization is unchanged.
+
+   Successful searches containing Han, Kana or Hangul also have to agree on
+   one ordered target, including filters such as `time_range`. A final comparison
+   cannot combine earlier searches just because it overlaps with each of them.
+   Warnings for the same empty result are deduplicated per target.
+
+   The comparison ignores case and a small set of common qualifiers, such as
+   `最新` before or after a weather query and `tips` in an English phrase.
+   A separate year stays in the target when a qualifier is joined to a
+   single CJK phrase. For example, `最新北京今日天气预报 2026` matches
+   `北京今日天气预报 2026` but not the same search for another year.
+   Short rewrites can still fall below the similarity threshold.
+
+   An English word embedded in the query can be a name. Dropping it
+   requires a matching successful search without that word in the current
+   window and enough English context. A separate suffix after a CJK
+   title or version can vary when the base contains at least two distinct
+   English words and more English letters than other letters. Years and
+   versions stay in the target but do not count toward either language.
+   Otherwise a suffix can extend a known query without replacing a previous
+   identifier. Paired quotes preserve the query after whitespace normalization.
+   Apostrophes inside English words do not count as quotes.
+
+   This heuristic can miss rewordings, especially when the first search
+   already contains an ambiguous name. The jitter comparison never edits
+   tool arguments. Cycle detection ignores case and retains the ordered words
+   and filters, including modifiers.
 2. **Consecutive identical-error stagnation**: even when a model varies shell
    commands or queries widely (Jaccard below threshold), repeatedly hitting the
    exact same concrete error signature (e.g. `ModuleNotFoundError`, `HTTP_403`)

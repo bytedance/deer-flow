@@ -8,10 +8,12 @@ import os
 import re
 import shutil
 import subprocess
+import time
 import tomllib
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from threading import Thread
+from unittest.mock import call, patch
 from urllib.parse import unquote, urlsplit
 
 import pytest
@@ -454,6 +456,88 @@ def _docker(*args: str, check: bool = True) -> subprocess.CompletedProcess[str]:
     return result
 
 
+_TRANSIENT_PULL_ERROR = re.compile(
+    r"(?:^|:\s+|\b(?:http|status(?: code)?)\s+)(?:500|502|503|504)\b"
+    r"|\b(?:connection reset|connection timed out|i/o timeout|TLS handshake timeout|context deadline exceeded|Client\.Timeout exceeded)\b",
+    re.IGNORECASE | re.MULTILINE,
+)
+
+
+def _ensure_docker_image(image: str) -> None:
+    cached = _docker("image", "inspect", image, check=False)
+    if cached.returncode == 0:
+        return
+    assert "No such image" in cached.stdout or "No such object" in cached.stdout, cached.stdout
+
+    # Retry only the download, before creating a volume or starting PostgreSQL.
+    for delay in (5, 10, None):
+        try:
+            pull = _docker("pull", image, check=False)
+        except subprocess.TimeoutExpired:
+            if delay is None:
+                raise
+        else:
+            if pull.returncode == 0:
+                return
+            if delay is None or not _TRANSIENT_PULL_ERROR.search(pull.stdout):
+                raise AssertionError(pull.stdout)
+        time.sleep(delay)
+
+
+def test_cached_postgres_image_needs_no_pull() -> None:
+    with patch.object(subprocess, "run", return_value=subprocess.CompletedProcess([], 0)) as run:
+        _ensure_docker_image("postgres:16")
+    assert [c.args[0] for c in run.call_args_list] == [["docker", "image", "inspect", "postgres:16"]]
+
+
+@pytest.mark.parametrize(
+    ("errors", "delays", "failure"),
+    [
+        pytest.param([], [], None, id="first-pull-succeeds"),
+        pytest.param(["failed to fetch oauth token: 502 Bad Gateway"], [5], None, id="token-endpoint"),
+        pytest.param(["unexpected status from HEAD request: 503 Service Unavailable", "connection reset by peer"], [5, 10], None, id="manifest-and-reset"),
+        pytest.param(["net/http: TLS handshake timeout"], [5], None, id="network-timeout"),
+        pytest.param(["500 Internal Server Error", "504 Gateway Timeout", "blob download: 502 Bad Gateway"], [5, 10], "blob download", id="retries-exhausted"),
+        pytest.param(["manifest for postgres:502 not found: manifest unknown"], [], "manifest unknown", id="invalid-tag"),
+        pytest.param(["unauthorized: authentication required"], [], "unauthorized", id="unauthorized"),
+        pytest.param(["pull access denied"], [], "access denied", id="permission-denied"),
+    ],
+)
+def test_postgres_image_pull_retries(errors: list[str], delays: list[int], failure: str | None) -> None:
+    image = "mirror.example.com/library/postgres:16"
+    results = [subprocess.CompletedProcess([], 1, f"No such image: {image}")]
+    results.extend(subprocess.CompletedProcess([], 1, error) for error in errors)
+    if not failure:
+        results.append(subprocess.CompletedProcess([], 0, ""))
+    with patch.object(subprocess, "run", side_effect=results) as run, patch("time.sleep") as sleep:
+        if failure:
+            with pytest.raises(AssertionError, match=failure):
+                _ensure_docker_image(image)
+        else:
+            _ensure_docker_image(image)
+    assert [c.args[0] for c in run.call_args_list] == [["docker", "image", "inspect", image]] + [["docker", "pull", image]] * (1 + len(delays))
+    assert sleep.call_args_list == [call(delay) for delay in delays]
+
+
+def test_postgres_image_pull_timeout_is_bounded() -> None:
+    missing = subprocess.CompletedProcess([], 1, "No such image: postgres:16")
+    timeout = subprocess.TimeoutExpired(["docker", "pull", "postgres:16"], 120)
+    with patch.object(subprocess, "run", side_effect=[missing, timeout, timeout, timeout]) as run, patch("time.sleep") as sleep:
+        with pytest.raises(subprocess.TimeoutExpired):
+            _ensure_docker_image("postgres:16")
+    assert run.call_count == 4
+    assert sleep.call_args_list == [call(5), call(10)]
+
+
+def test_postgres_start_failure_is_not_retried() -> None:
+    postgres = {"image": "postgres:16", "volumeMounts": [{"name": "data", "mountPath": PG_VOLUME_ROOT}], "env": []}
+    with patch.object(subprocess, "run", return_value=subprocess.CompletedProcess([], 125, "connection reset by peer")) as run:
+        with pytest.raises(AssertionError, match="connection reset"):
+            _query_postgres_volume(postgres, "volume", "SELECT 1")
+    run.assert_called_once()
+    assert "--pull=never" in run.call_args.args[0]
+
+
 def _query_postgres_volume(postgres: dict, data: str, sql: str, *, legacy_entrypoint: bool = False) -> list[str]:
     mount = _named(postgres["volumeMounts"], "data")["mountPath"]
     options = ["--network=none", "--user", "999:999", "--cap-drop=ALL", "--security-opt=no-new-privileges", "--mount", f"type=volume,src={data},dst={mount},volume-nocopy"]
@@ -463,7 +547,7 @@ def _query_postgres_volume(postgres: dict, data: str, sql: str, *, legacy_entryp
     command = [] if legacy_entrypoint else postgres.get("command", [])
     if command:
         options.extend(["--entrypoint", command[0]])
-    server = _docker("run", "-d", *options, "--env", "POSTGRES_PASSWORD=volume-test", postgres["image"], *command[1:]).stdout.strip()
+    server = _docker("run", "--pull=never", "-d", *options, "--env", "POSTGRES_PASSWORD=volume-test", postgres["image"], *command[1:]).stdout.strip()
     try:
         # TCP becomes available only after the temporary bootstrap server has stopped.
         query = """
@@ -486,11 +570,12 @@ def test_postgres_reopens_the_same_database_on_its_volume(legacy_root: bool) -> 
     security = pod["securityContext"]
     assert (security["runAsUser"], security["runAsGroup"], security["fsGroup"]) == (999, 999, 999)
     postgres = _named(pod["containers"], "postgres")
+    _ensure_docker_image(postgres["image"])
     owner, mode = ("999:999", "0700") if legacy_root else ("0:0", "0777")
     directory = PG_VOLUME_ROOT if legacy_root else f"{PG_VOLUME_ROOT}/pgdata"
     data = _docker("volume", "create").stdout.strip()
     try:
-        _docker("run", "--rm", "--network=none", "-v", f"{data}:/volume", "--entrypoint", "sh", postgres["image"], "-ec", 'chown "$1" /volume && chmod "$2" /volume', "sh", owner, mode)
+        _docker("run", "--pull=never", "--rm", "--network=none", "-v", f"{data}:/volume", "--entrypoint", "sh", postgres["image"], "-ec", 'chown "$1" /volume && chmod "$2" /volume', "sh", owner, mode)
         create = "CREATE TABLE helm_marker (v text); INSERT INTO helm_marker VALUES ('preserved'); SELECT system_identifier FROM pg_control_system()"
         path, system_id = _query_postgres_volume(postgres, data, create, legacy_entrypoint=legacy_root)
         assert path == directory

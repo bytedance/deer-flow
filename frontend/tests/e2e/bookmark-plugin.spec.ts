@@ -6,10 +6,15 @@ import path from "node:path";
 
 import { expect, test, type Locator, type Page } from "@playwright/test";
 
+import { E2E_EXTENSION_REGISTRY_URL } from "../../playwright.config";
 import { extensionCatalog } from "../../src/core/extensions/catalog";
 import { bundledMetadata } from "../../src/core/extensions/documentation";
 
 import { mockLangGraphAPI, MOCK_THREAD_ID } from "./utils/mock-api";
+
+test.beforeEach(async ({ page }) => {
+  await page.route(E2E_EXTENSION_REGISTRY_URL, (route) => route.abort());
+});
 
 // Found by computed style, so renaming the scroller's classes cannot break it.
 function capabilityCenterScroller(page: Page) {
@@ -484,215 +489,6 @@ for (const locale of ["en-US", "zh-CN"]) {
     await expect(page.getByRole("article")).toHaveCount(
       extensionCatalog.length,
     );
-    const management = page.getByRole("article").filter({
-      hasText: zh ? "知识入库与处理" : "Knowledge ingestion and processing",
-    });
-    await expect(management).toHaveCount(1);
-    await expect(management).toContainText(
-      zh
-        ? "导入文件、网址和文本，并查询、管理文档处理任务。"
-        : "Import files, URLs and text, then inspect and manage document processing.",
-    );
-    const lightrag = page.getByRole("article").filter({ hasText: "LightRAG" });
-    await expect(lightrag).toHaveCount(1);
-    await expect(lightrag).toContainText(
-      zh
-        ? "从 LightRAG 检索文档与实体关系，并使用统一的来源引用。"
-        : "Retrieve documents and entity relations from LightRAG with shared source citations.",
-    );
-    const weknoraTitle = zh
-      ? "WeKnora 知识检索"
-      : "WeKnora knowledge retrieval";
-    const weknora = page.getByRole("article").filter({ hasText: weknoraTitle });
-    await expect(weknora).toHaveCount(1);
-    await expect(weknora).toContainText(
-      zh
-        ? "检索 WeKnora 知识库和所选文档，并展示来源引用。"
-        : "Search WeKnora knowledge bases and selected documents with source citations.",
-    );
-    await weknora
-      .getByRole("button", {
-        name: zh ? `查看 ${weknoraTitle}` : `View ${weknoraTitle}`,
-        exact: true,
-      })
-      .click();
-    await expect(
-      page.getByRole("link", {
-        name: zh ? "阅读使用说明" : "Read the guide",
-      }),
-    ).toHaveAttribute("href", /deerflow-extension-weknora#readme$/);
-    await expect(
-      page.getByRole("heading", {
-        name: zh ? "使用前准备" : "Before you start",
-      }),
-    ).toBeVisible();
-    await expect(page.getByRole("article")).toContainText(
-      zh ? "管理员已配置连接" : "administrator-configured connection",
-    );
-    await page
-      .getByRole("button", {
-        name: zh ? "全部扩展" : "All extensions",
-        exact: true,
-      })
-      .click();
-    const knowledgeTitle = zh ? "知识范围选择示例" : "Knowledge scope example";
-    const knowledge = page
-      .getByRole("article")
-      .filter({ hasText: knowledgeTitle });
-    await expect(knowledge).toHaveCount(1);
-    await expect(knowledge).toContainText(
-      zh
-        ? "用示例文档演示知识库和文件范围选择、检索及来源引用。"
-        : "Search sample documents within selected knowledge bases or files and inspect source citations.",
-    );
-    await knowledge
-      .getByRole("button", {
-        name: zh ? `查看 ${knowledgeTitle}` : `View ${knowledgeTitle}`,
-        exact: true,
-      })
-      .click();
-    await expect(
-      page.getByRole("heading", { name: knowledgeTitle, exact: true }),
-    ).toBeVisible();
-    await expect(
-      page.getByRole("link", {
-        name: zh ? "阅读使用说明" : "Read the guide",
-      }),
-    ).toHaveAttribute("href", /deerflow-extension-knowledge#readme$/);
-    await page
-      .getByRole("button", {
-        name: zh ? "全部扩展" : "All extensions",
-        exact: true,
-      })
-      .click();
-    const workflow = page.getByRole("article").filter({
-      hasText: zh ? "脚本工作流" : "Script workflows",
-    });
-    await expect(workflow).toHaveCount(1);
-    await expect(workflow).toContainText(
-      zh ? "按保留版本确认成果" : "review retained output versions",
-    );
-    await workflow
-      .getByRole("button", {
-        name: zh ? "查看 脚本工作流" : "View Script workflows",
-        exact: true,
-      })
-      .click();
-    await expect(
-      page.getByRole("link", {
-        name: zh ? "阅读使用说明" : "Read the guide",
-      }),
-    ).toHaveAttribute("href", /deerflow-extension-workflows#readme$/);
-    await page
-      .getByRole("button", {
-        name: zh ? "全部扩展" : "All extensions",
-        exact: true,
-      })
-      .click();
-    await expect(
-      page.getByRole("button", {
-        name: zh ? "查看 会话书签" : "View Bookmarks",
-        exact: true,
-      }),
-    ).toBeVisible();
-    await page
-      .getByRole("button", {
-        name: zh ? "查看 Agent 团队" : "View Agent teams",
-        exact: true,
-      })
-      .click();
-    await expect(
-      page.getByRole("heading", {
-        name: zh ? "Agent 团队" : "Agent teams",
-        exact: true,
-      }),
-    ).toBeVisible();
-    await expect(
-      page.getByText(
-        zh
-          ? "此条目来自仓库扩展目录；实际安装和启用状态请由部署管理员确认。"
-          : "This entry comes from the repository extension catalog. Ask your deployment administrator to confirm its installation and activation status.",
-        { exact: true },
-      ),
-    ).toBeVisible();
-    await expect(
-      page.getByText("deerflow-extension-agent-teams", { exact: true }),
-    ).not.toBeVisible();
-    await page
-      .getByText(zh ? "技术信息" : "Technical details", { exact: true })
-      .click();
-    await expect(
-      page.getByText("deerflow-extension-agent-teams", { exact: true }),
-    ).toBeVisible();
-    // The search only filters the directory, so the detail view drops it.
-    await expect(
-      page.getByPlaceholder(
-        zh ? "按名称或用途搜索扩展" : "Search extensions by name or purpose",
-      ),
-    ).toHaveCount(0);
-    await expect(
-      page.getByRole("link", {
-        name: zh ? "阅读使用说明" : "Read the guide",
-      }),
-    ).toHaveAttribute("href", /deerflow-extension-agent-teams#readme$/);
-    await page
-      .getByRole("button", {
-        name: zh ? "全部扩展" : "All extensions",
-        exact: true,
-      })
-      .click();
-    await page
-      .getByPlaceholder(
-        zh ? "按名称或用途搜索扩展" : "Search extensions by name or purpose",
-      )
-      .fill("deerflow-extension-retrieval");
-    await expect(page.getByRole("article")).toHaveCount(1);
-    await page
-      .getByRole("button", {
-        name: zh ? "查看 本地检索示例" : "View Local retrieval example",
-        exact: true,
-      })
-      .click();
-    await expect(
-      page.getByRole("heading", {
-        name: zh ? "本地检索示例" : "Local retrieval example",
-        exact: true,
-      }),
-    ).toBeVisible();
-    await expect(
-      page.getByRole("link", {
-        name: zh ? "阅读使用说明" : "Read the guide",
-      }),
-    ).toHaveAttribute("href", /deerflow-extension-retrieval#readme$/);
-    await page
-      .getByRole("button", {
-        name: zh ? "全部扩展" : "All extensions",
-        exact: true,
-      })
-      .click();
-    await page
-      .getByPlaceholder(
-        zh ? "按名称或用途搜索扩展" : "Search extensions by name or purpose",
-      )
-      .fill("jev-screening");
-    await expect(page.getByRole("article")).toHaveCount(1);
-    await page
-      .getByRole("button", {
-        name: zh ? "查看 内容风险提示" : "View Content risk warnings",
-        exact: true,
-      })
-      .click();
-    await expect(
-      page.getByRole("link", {
-        name: zh ? "阅读使用说明" : "Read the guide",
-      }),
-    ).toHaveAttribute("href", /deerflow-extension-jev-screening#readme$/);
-    await page
-      .getByRole("button", {
-        name: zh ? "全部扩展" : "All extensions",
-        exact: true,
-      })
-      .click();
     await page
       .getByPlaceholder(
         zh ? "按名称或用途搜索扩展" : "Search extensions by name or purpose",
@@ -721,10 +517,10 @@ test("extension detail fits a narrow viewport with its tab in view", async ({
   mockLangGraphAPI(page);
   await page.setViewportSize({ width: 375, height: 812 });
   await page.goto(
-    "/workspace/capabilities?tab=extensions&extension=community.agent-teams",
+    "/workspace/capabilities?tab=extensions&extension=community.bookmarks",
   );
   await expect(
-    page.getByRole("heading", { name: "Agent teams", exact: true }),
+    page.getByRole("heading", { name: "Bookmarks", exact: true }),
   ).toBeVisible();
   await expect(
     page.getByRole("tab", { name: "Extensions", exact: true }),
@@ -743,7 +539,7 @@ test("extension detail fits a narrow viewport with its tab in view", async ({
   const noteBox = await note.boundingBox();
   const textBox = await note
     .getByText(
-      "This entry comes from the repository extension catalog. Ask your deployment administrator to confirm its installation and activation status.",
+      "A catalog listing alone does not confirm installation. Ask your administrator whether this extension is installed and enabled.",
       { exact: true },
     )
     .boundingBox();
@@ -851,23 +647,10 @@ test("catalog remains discoverable when runtime discovery fails", async ({
   await expect(page.getByRole("article")).toHaveCount(productionCatalogCount);
   await page.getByRole("button", { name: /Developer & demo examples/ }).click();
   await expect(page.getByRole("article")).toHaveCount(extensionCatalog.length);
-  await expect(
-    page.getByRole("article").filter({ hasText: "Script workflows" }),
-  ).toHaveCount(1);
-  const knowledge = page
-    .getByRole("article")
-    .filter({ hasText: "Knowledge scope example" });
-  await expect(knowledge).toHaveCount(1);
-  await expect(knowledge).toContainText(
-    "Search sample documents within selected knowledge bases or files and inspect source citations.",
-  );
-  await knowledge
-    .getByRole("button", { name: "View Knowledge scope example", exact: true })
+  await page
+    .getByRole("button", { name: "View Bookmarks", exact: true })
     .click();
   await expect(
-    page.getByRole("heading", { name: "Knowledge scope example", exact: true }),
-  ).toBeVisible();
-  await expect(
     page.getByRole("link", { name: "Read the guide", exact: true }),
-  ).toHaveAttribute("href", /deerflow-extension-knowledge#readme$/);
+  ).toHaveAttribute("href", /deerflow-extension-bookmarks#readme$/);
 });

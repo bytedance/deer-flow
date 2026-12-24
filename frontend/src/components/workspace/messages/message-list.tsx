@@ -1832,7 +1832,13 @@ function MessageListContent({
                   }
                   for (const [
                     taskId,
-                    { task: fallbackTask, resultMessage, awaitingHistory },
+                    {
+                      task: fallbackTask,
+                      resultMessage,
+                      awaitingHistory,
+                      dispatchMessageId,
+                      executionRunId,
+                    },
                   ] of tasks ?? []) {
                     if (awaitingHistory) {
                       results.push(
@@ -1860,11 +1866,19 @@ function MessageListContent({
                         <SubtaskCard
                           taskId={taskId}
                           threadId={threadId}
-                          runId={renderedSubtasks.backfillRunId(
-                            groupIndex,
-                            taskId,
-                          )}
-                          allowLive={renderedSubtasks.canUseLive(taskId)}
+                          runId={executionRunId}
+                          dispatchMessageId={dispatchMessageId}
+                          allowLegacyLive={
+                            !isHistoryLoading &&
+                            renderedSubtasks.canUseLegacyLive(taskId)
+                          }
+                          allowLegacySteps={
+                            !isHistoryLoading &&
+                            renderedSubtasks.canUseLegacyHistory(
+                              executionRunId,
+                              taskId,
+                            )
+                          }
                           isLoading={groupIsLoading}
                           fallbackTask={fallbackTask}
                           resultMessage={resultMessage}

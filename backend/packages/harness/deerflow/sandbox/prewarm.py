@@ -15,6 +15,7 @@ from deerflow.authz.sandbox_authz import authorize_sandbox_execution_async, safe
 from deerflow.config import get_app_config
 from deerflow.runtime.user_context import resolve_runtime_user_id
 from deerflow.sandbox.acquire_serialization import AcquireSerializerClosed
+from deerflow.sandbox.catalog import resolve_sandbox_descriptor
 from deerflow.sandbox.exceptions import SandboxAuthorizationError
 from deerflow.sandbox.lease import (
     SANDBOX_PREWARM_CONTEXT_KEY,
@@ -36,6 +37,11 @@ _PREWARM_PROVIDER_SUFFIXES = (
 
 
 def _supports_prewarm_provider(sandbox_use: object) -> bool:
+    # Registered providers (including catalog short IDs) use their descriptor;
+    # unregistered custom classes keep the legacy class-name opt-in.
+    descriptor = resolve_sandbox_descriptor(sandbox_use) if isinstance(sandbox_use, str) else None
+    if descriptor is not None:
+        return descriptor.resolve_capabilities({"use": sandbox_use}).supports_prewarm
     return isinstance(sandbox_use, str) and sandbox_use.endswith(_PREWARM_PROVIDER_SUFFIXES)
 
 

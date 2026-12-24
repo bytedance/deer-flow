@@ -140,6 +140,9 @@ def update_agent(
         return _err("soul content is empty; refusing to update agent with an empty SOUL.md. Omit the soul field if you do not want to change it.")
 
     try:
+        # update_agent only edits the agent already bound to this chat. Keep
+        # the name check permissive so a legacy reserved name stays editable;
+        # the store rejects a reserved name only when the upsert would create.
         agent_name = validate_agent_name(agent_name_raw)
     except ValueError as e:
         return _err(str(e))

@@ -141,7 +141,7 @@ export const enUS: Translations = {
     noResults: "No matching extensions.",
     catalogEntry: "Catalog extension",
     catalogHint:
-      "This entry comes from the repository extension catalog. Ask your deployment administrator to confirm its installation and activation status.",
+      "A catalog listing alone does not confirm installation. Ask your administrator whether this extension is installed and enabled.",
     installationGuide: "Installation guide",
     detail: {
       guide: "Read the guide",
@@ -163,6 +163,9 @@ export const enUS: Translations = {
         "This extension has no standalone page. Check the guide for how to use it in conversations or tasks.",
       guideHint:
         "Read the guide to explore what this extension adds to DeerFlow and how to use it.",
+      registryMatch: "Registry listing with the same namespace",
+      registryMatchHint:
+        "This listing may describe a different package from the one installed.",
       technicalDetails: "Technical details",
       category: "Category",
       package: "Package",
@@ -182,7 +185,7 @@ export const enUS: Translations = {
       installedFilteredEmpty: "No installed extensions match this filter.",
       catalogTitle: "Available catalog",
       catalogHint:
-        "Repository extensions grouped by scenario. Ask your administrator to install and enable them.",
+        "Local examples and Registry listings grouped by use case. Ask your administrator to install and enable extensions.",
       examplesTitle: "Developer & demo examples",
       examplesHint:
         "Reference packages and synthetic demos for extension authors, not connected to production data.",
@@ -205,43 +208,10 @@ export const enUS: Translations = {
         other: "Extensions without a declared category",
       },
     },
+    registryUnavailable:
+      "The community catalog is unavailable. Local examples and installed extensions are still listed when available.",
     catalog: {
-      officePreview: bundledCopy("deerflow-extension-office-preview", "en-US"),
-      workspaceSearch: bundledCopy(
-        "deerflow-extension-workspace-search",
-        "en-US",
-      ),
-      agentTeams: bundledCopy("deerflow-extension-agent-teams", "en-US"),
       bookmarks: bundledCopy("deerflow-extension-bookmarks", "en-US"),
-      context: bundledCopy("deerflow-extension-jev-context", "en-US"),
-      classify: bundledCopy("deerflow-extension-jev-classify", "en-US"),
-      screening: bundledCopy("deerflow-extension-jev-screening", "en-US"),
-      workflows: bundledCopy("deerflow-extension-workflows", "en-US"),
-      reportSections: bundledCopy(
-        "deerflow-extension-report-sections",
-        "en-US",
-      ),
-      retrieval: bundledCopy("deerflow-extension-retrieval", "en-US"),
-      knowledge: bundledCopy("deerflow-extension-knowledge", "en-US"),
-      knowledgeManagement: bundledCopy(
-        "deerflow-extension-knowledge-management",
-        "en-US",
-      ),
-      knowledgePlatform: bundledCopy(
-        "deerflow-extension-knowledge-platform",
-        "en-US",
-      ),
-      knowledgeCenter: bundledCopy(
-        "deerflow-extension-knowledge-center",
-        "en-US",
-      ),
-      skillEvolution: bundledCopy(
-        "deerflow-extension-skill-evolution",
-        "en-US",
-      ),
-      lightrag: bundledCopy("deerflow-extension-lightrag", "en-US"),
-      runPostmortem: bundledCopy("deerflow-extension-run-postmortem", "en-US"),
-      weknora: bundledCopy("deerflow-extension-weknora", "en-US"),
       example: bundledCopy("deerflow-extension-example", "en-US"),
     },
     pageUnavailable: "Extension page unavailable",
@@ -2359,6 +2329,7 @@ export const enUS: Translations = {
 
   subtasks: {
     subtask: "Subtask",
+    stepsUnavailable: "Step history unavailable",
     executing: (count: number) =>
       `Executing ${count === 1 ? "" : count + " "}subtask${count === 1 ? "" : "s in parallel"}`,
     in_progress: "Running subtask",
