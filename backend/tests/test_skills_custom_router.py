@@ -108,7 +108,7 @@ def test_install_skill_archive_runs_security_scan(monkeypatch, tmp_path):
     scan_calls = []
     refresh_calls = []
 
-    async def _scan(content, *, executable, location, app_config=None, static_findings=None):
+    async def _scan(content, *, executable, location, app_config=None, static_findings=None, model_review_deadline=None):
         from deerflow.skills.security_scanner import ScanResult
 
         scan_calls.append({"content": content, "executable": executable, "location": location})
@@ -1993,7 +1993,7 @@ async def test_install_skill_archive_drains_install_and_cache_refresh_across_can
     monkeypatch.setattr(skills_router, "_get_user_skill_storage", lambda cfg: storage)
     monkeypatch.setattr(skills_router, "get_effective_user_id", lambda: "default")
 
-    async def _scan(content, *, executable, location, app_config=None, static_findings=None):
+    async def _scan(content, *, executable, location, app_config=None, static_findings=None, model_review_deadline=None):
         from deerflow.skills.security_scanner import ScanResult
 
         return ScanResult(decision="allow", reason="ok")

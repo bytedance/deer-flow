@@ -109,6 +109,20 @@ def _capturing_class(base_cls: type, captured: dict) -> type:
 # ---------------------------------------------------------------------------
 
 
+def test_request_timeout_limit_uses_the_google_provider_alias():
+    model = ModelConfig(
+        name="review",
+        model="gemini-2.5-flash",
+        use="langchain_google_genai:ChatGoogleGenerativeAI",
+        google_api_key="offline-test-key",
+        request_timeout=200,
+    )
+
+    client = factory_module.create_chat_model(app_config=_make_app_config([model]), attach_tracing=False, request_timeout_limit=40)
+
+    assert client.timeout == 40
+
+
 def test_uses_first_model_when_name_is_none(monkeypatch):
     cfg = _make_app_config([_make_model("alpha"), _make_model("beta")])
     _patch_factory(monkeypatch, cfg)
