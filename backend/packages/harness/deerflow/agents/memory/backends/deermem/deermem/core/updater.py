@@ -2381,6 +2381,10 @@ class MemoryUpdater:
         # persisted-fact count.
         passed_threshold = 0
         replacement_fact_keys: dict[int, str] = {}
+        # Content of replacements whose removal is rejected because the capacity
+        # trim evicted them. The refill after removals must not store one beside
+        # its target.
+        trimmed_replacement_keys: set[str] = set()
         # Fact IDs appended by this pass. They count as accepted mutations only
         # if they survive to the final fact set (see the metrics block): capacity
         # enforcement can evict one immediately, and a later consolidation can
@@ -2510,9 +2514,6 @@ class MemoryUpdater:
         # cannot delete user memory, and a failed paired replacement cannot
         # degrade into a delete-only update.
         fact_ids_to_remove: set[str] = set()
-        # Content of replacements whose removal was rejected because the trim
-        # evicted them. A refill below must not store one beside its target.
-        trimmed_replacement_keys: set[str] = set()
         for removal in update_data.get("factsToRemove", []):
             if not isinstance(removal, dict):
                 reject_by_scope_gate("removals", "missing")
@@ -2565,6 +2566,8 @@ class MemoryUpdater:
                 for index, fact in enumerate(untrimmed_facts):
                     if fact.get("id") in fact_ids_to_remove:
                         continue
+                    # The target of such a correction can name itself as the
+                    # replacement; the first trim kept it, so it stays.
                     if id(fact) not in kept_ids and _fact_content_key(fact.get("content")) in trimmed_replacement_keys:
                         held_back_ids.add(str(fact.get("id") or f"__missing_{index}"))
                         continue

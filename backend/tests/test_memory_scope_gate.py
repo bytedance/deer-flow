@@ -367,6 +367,32 @@ def test_correction_at_capacity_refills_a_fact_named_by_a_rejected_removal() -> 
     assert capacity_decisions == []
 
 
+def test_correction_at_capacity_refills_beside_a_self_named_replacement() -> None:
+    updater = _updater(fact_confidence_threshold=0.7, max_facts=3)
+    unrelated = {**_stored_fact("fact_zone", "User works in the UTC+9 time zone"), "confidence": 0.8}
+    current = _memory([_stored_fact("fact_editor", "User prefers Vim"), unrelated, _stored_fact("fact_tea", "User drinks tea")])
+    update = {
+        "user": {},
+        "history": {},
+        "newFacts": [_fact("User now prefers VS Code"), _fact("User drinks tea")],
+        "factsToRemove": [
+            {
+                "id": "fact_editor",
+                "scope": "user",
+                "reason": "User changed their durable editor preference",
+                "replacementFactIndex": 0,
+            },
+            # Only the target holds its own replacement's content, so this
+            # removal is rejected and the target is kept.
+            {"id": "fact_tea", "scope": "user", "reason": "Restated", "replacementFactIndex": 1},
+        ],
+    }
+
+    result = updater._apply_updates(current, update)
+
+    assert {fact["content"] for fact in result["facts"]} == {"User works in the UTC+9 time zone", "User drinks tea", "User now prefers VS Code"}
+
+
 def test_correction_at_capacity_keeps_the_first_trim_when_a_refit_drops_a_kept_fact(monkeypatch: pytest.MonkeyPatch) -> None:
     updater = _updater(fact_confidence_threshold=0.7, max_facts=2)
     unrelated = {**_stored_fact("fact_zone", "User works in the UTC+9 time zone"), "confidence": 0.8}
