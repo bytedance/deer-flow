@@ -1859,7 +1859,8 @@ async def run_agent(
                 if isinstance(value, dict) and value.get("kind") == "hitl_approval":
                     payloads.append(value)
             if payloads:
-                record.metadata["hitl_approval"] = combine_approval_payloads(payloads)
+                # The memory store can still hold the original metadata mapping.
+                record.metadata = {**record.metadata, "hitl_approval": combine_approval_payloads(payloads)}
 
         async def detect_pending_pause() -> None:
             nonlocal pending_pause
@@ -2525,11 +2526,6 @@ async def run_agent(
                                 await run_manager.persist_current_status(run_id)
                     except Exception:
                         logger.warning("Failed to persist terminal status for run %s after delivery receipt attempts", run_id, exc_info=True)
-                if record.status == RunStatus.waiting_for_input and not record.ownership_lost:
-                    # A full metadata snapshot also carries the status. Write it
-                    # only after the explicit terminal transition above, otherwise
-                    # the same-status row short-circuits terminal event attribution.
-                    await run_manager.persist_metadata(run_id)
                 # Only a confirmed terminal write or ownership loss releases the
                 # renewal barrier in multi-worker mode. A returned/aborted call is
                 # not evidence that this worker committed its terminal outcome.
