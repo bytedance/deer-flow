@@ -965,10 +965,15 @@ def openai_transport():
         if request.url.path == "/v1/chat/completions":
             for index, sent in enumerate(payload["messages"]):
                 allowed = ("text",) if sent["role"] == "tool" else ("text", "image_url", "input_audio", "file")
-                if isinstance(sent.get("content"), list) and any(part.get("type") not in allowed for part in sent["content"]):
+                if isinstance(sent.get("content"), list) and any(not isinstance(part, dict) or part.get("type") not in allowed for part in sent["content"]):
                     return httpx.Response(400, json={"error": {"message": f"Invalid 'messages[{index}].content': unsupported content part.", "type": "invalid_request_error"}})
             message = {"role": "assistant", "content": "Chat Completions answer"}
-            return httpx.Response(200, json={"id": "chatcmpl-test", "object": "chat.completion", "created": 0, "model": "gpt-4.1", "choices": [{"index": 0, "message": message, "finish_reason": "stop"}]})
+            if "response_format" in payload:
+                message["content"] = '{"text":"ok"}'
+            elif payload.get("tool_choice") == "required":
+                message = {"role": "assistant", "tool_calls": [{"id": "call_answer", "type": "function", "function": {"name": "Answer", "arguments": '{"text":"ok"}'}}]}
+            finish = "tool_calls" if "tool_calls" in message else "stop"
+            return httpx.Response(200, json={"id": "chatcmpl-test", "object": "chat.completion", "created": 0, "model": "gpt-4.1", "choices": [{"index": 0, "message": message, "finish_reason": finish}]})
         output = [{"type": "message", "id": "msg_answer", "role": "assistant", "status": "completed", "content": [{"type": "output_text", "text": "Responses answer", "annotations": []}]}]
         return httpx.Response(200, json={"id": "resp_answer", "object": "response", "model": "gpt-4.1", "created_at": 0, "status": "completed", "output": output})
 
@@ -1015,6 +1020,35 @@ def test_tool_result_follows_bound_openai_tools(binding, openai_transport):
         payload = payloads["/v1/chat/completions"]
         assert [t["type"] for t in payload["tools"]] == ["function"]
         assert payload["messages"][-1]["content"] == [{"type": "text", "text": "caption"}]
+
+
+@pytest.mark.parametrize("strategy", ["provider", "tool"])
+def test_structured_output_replaces_default_tools_for_image_replay(strategy, openai_transport):
+    import httpx
+    from langchain.agents import create_agent
+    from langchain.agents.structured_output import ProviderStrategy, ToolStrategy
+    from langchain_openai import ChatOpenAI
+    from pydantic import BaseModel
+
+    class Answer(BaseModel):
+        text: str
+
+    response_format = ProviderStrategy(Answer) if strategy == "provider" else ToolStrategy(Answer)
+    url = "https://example.com/shot.png"
+    result = _tool_message(["caption", {"type": "input_image", "image_url": url}])
+    call = AIMessage(content="", tool_calls=[{"name": "some_tool", "args": {}, "id": result.tool_call_id}])
+    transport, payloads = openai_transport
+    with httpx.Client(transport=transport) as client:
+        model = ChatOpenAI(model="gpt-4.1", api_key="test-key", http_client=client, max_retries=0, model_kwargs={"tools": [{"type": "web_search"}]})
+        graph = create_agent(model, response_format=response_format, middleware=[ModelContentCompatibilityMiddleware(supports_vision=True)])
+        state = graph.invoke({"messages": [HumanMessage(content="Describe the screenshot"), call, result]})
+
+    assert state["structured_response"] == Answer(text="ok")
+    payload = payloads["/v1/chat/completions"]
+    assert [tool["type"] for tool in payload["tools"]] == ([] if strategy == "provider" else ["function"])
+    tool, user = payload["messages"][-2:]
+    assert tool["role"] == "tool" and tool["content"][0] == {"type": "text", "text": "caption"}
+    assert user["role"] == "user" and {"type": "image_url", "image_url": {"url": url}} in user["content"]
 
 
 def test_sdk_middleware_that_adds_a_built_in_tool_keeps_a_file_id_image():

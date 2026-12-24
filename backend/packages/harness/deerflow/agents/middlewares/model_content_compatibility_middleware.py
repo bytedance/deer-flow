@@ -265,7 +265,9 @@ def _sends_text_only_tool_results(request: ModelRequest) -> bool:
     if not isinstance(model, BaseChatOpenAI):
         return False
     params = {**model._default_params, **request.model_settings}
-    if request.tools:
+    # Structured output also calls bind_tools, replacing defaults even with
+    # no explicit tools. Any added schema tools are ordinary functions.
+    if request.tools or request.response_format is not None:
         params["tools"] = [convert_to_openai_tool(tool) for tool in request.tools]
     return not model._use_responses_api(params)
 
