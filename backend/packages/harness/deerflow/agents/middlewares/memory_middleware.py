@@ -18,7 +18,13 @@ from deerflow.config.memory_config import get_memory_config
 from deerflow.config.pii_redaction_config import PiiRedactionConfig
 from deerflow.runtime.user_context import resolve_runtime_user_id
 from deerflow.trace_context import DEERFLOW_TRACE_METADATA_KEY, resolve_trace_id
-from deerflow.utils.messages import IMPORTED_HISTORY_CHANNEL, ORIGINAL_USER_CONTENT_KEY, own_messages_for_memory
+from deerflow.utils.messages import (
+    IMPORTED_HISTORY_CHANNEL,
+    ORIGINAL_USER_CONTENT_KEY,
+    REPLAY_ONLY_ADDITIONAL_KWARGS_KEYS,
+    own_messages_for_memory,
+    strip_replay_only_metadata,
+)
 
 if TYPE_CHECKING:
     from deerflow.config.memory_config import MemoryConfig
@@ -44,7 +50,7 @@ def redact_queued_messages(messages: list, pii_redaction_config: PiiRedactionCon
     backend.
     """
     if pii_redaction_config is None or not pii_redaction_config.enabled:
-        return list(messages)
+        return [strip_replay_only_metadata(message) for message in messages]
 
     redactor = _make_redactor(pii_redaction_config)
 
@@ -68,6 +74,8 @@ def redact_queued_messages(messages: list, pii_redaction_config: PiiRedactionCon
         additional_kwargs = getattr(message, "additional_kwargs", None)
         if isinstance(additional_kwargs, dict):
             new_additional_kwargs = additional_kwargs
+            if any(key in new_additional_kwargs for key in REPLAY_ONLY_ADDITIONAL_KWARGS_KEYS):
+                new_additional_kwargs = {k: v for k, v in new_additional_kwargs.items() if k not in REPLAY_ONLY_ADDITIONAL_KWARGS_KEYS}
             for field in ("tool_calls", "function_call"):
                 if additional_kwargs.get(field):
                     rewritten, arguments_changed = _redact_strings(additional_kwargs[field], redactor)

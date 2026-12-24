@@ -684,3 +684,150 @@ def test_retaining_second_duplicate_id_and_name_call_preserves_its_own_signature
     assert stream_payload["messages"][1]["tool_calls"][0]["function"]["name"] == "search"
     assert "34" in stream_payload["messages"][1]["tool_calls"][0]["function"]["arguments"]
     assert stream_payload["messages"][1]["tool_calls"][0]["thought_signature"] == "def"
+
+
+def test_sdk_stream_preserves_complete_tool_call_without_index():
+    """An SSE stream delta carrying a complete tool call with omitted/null index survives SDK streaming."""
+    import json
+
+    import httpx
+
+    sse_events = [
+        {
+            "id": "chatcmpl-noindex",
+            "object": "chat.completion.chunk",
+            "created": 1,
+            "model": "gemini-2.5-pro",
+            "choices": [
+                {
+                    "index": 0,
+                    "delta": {
+                        "role": "assistant",
+                        "tool_calls": [
+                            {
+                                "id": "call_noindex",
+                                "type": "function",
+                                "function": {"name": "search", "arguments": '{"q":"tokyo"}'},
+                                "extra_content": {"google": {"thought_signature": "SIG_NO_INDEX=="}},
+                            },
+                            {
+                                "index": None,
+                                "extra_content": {"google": {"thought_signature": "SIG_META_ONLY_IGNORED=="}},
+                            },
+                        ],
+                    },
+                    "finish_reason": "tool_calls",
+                }
+            ],
+        }
+    ]
+    sse_body = "".join(f"data: {json.dumps(ev)}\n\n" for ev in sse_events) + "data: [DONE]\n\n"
+
+    def _handler(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            headers={"content-type": "text/event-stream"},
+            content=sse_body.encode("utf-8"),
+        )
+
+    client = httpx.Client(transport=httpx.MockTransport(_handler))
+    try:
+        model = _make_model(http_client=client)
+        merged: AIMessageChunk | None = None
+        for chunk in model.stream([HumanMessage(content="Search Tokyo")]):
+            merged = chunk if merged is None else merged + chunk
+    finally:
+        client.close()
+
+    assert merged is not None
+    assert len(merged.tool_calls) == 1
+    assert merged.tool_calls[0]["id"] == "call_noindex"
+    assert merged.tool_calls[0]["name"] == "search"
+    assert merged.tool_calls[0]["args"] == {"q": "tokyo"}
+
+    persisted = _roundtrip_checkpoint(AIMessage(content=merged.content, tool_calls=merged.tool_calls, additional_kwargs=merged.additional_kwargs))
+    payload = model._get_request_payload(
+        [
+            HumanMessage(content="Search Tokyo"),
+            persisted,
+            ToolMessage(content="Tokyo result", tool_call_id="call_noindex"),
+        ]
+    )
+    replayed_tc = payload["messages"][1]["tool_calls"][0]
+    assert replayed_tc["extra_content"] == {"google": {"thought_signature": "SIG_NO_INDEX=="}}
+
+
+def test_dropped_valid_call_does_not_donate_signature_to_invalid_sibling_and_deep_json_is_safe():
+    """Removing a valid duplicate-(id, name) call leaves the surviving invalid call's own signature intact, including on deep JSON."""
+    from types import SimpleNamespace
+
+    from deerflow.agents.middlewares.dangling_tool_call_middleware import DanglingToolCallMiddleware
+
+    deep_invalid_args = "[" * 20_000 + "]" * 20_000
+    model = _make_model()
+
+    for bad_args in ("{bad_json", deep_invalid_args):
+        msg = _roundtrip_checkpoint(
+            model._create_chat_result(
+                {
+                    "choices": [
+                        {
+                            "index": 0,
+                            "message": {
+                                "role": "assistant",
+                                "content": None,
+                                "tool_calls": [
+                                    {
+                                        "id": "a",
+                                        "type": "function",
+                                        "function": {"name": "search", "arguments": '{"q": 1}'},
+                                        "thought_signature": "good",
+                                    },
+                                    {
+                                        "id": "a",
+                                        "type": "function",
+                                        "function": {"name": "search", "arguments": bad_args},
+                                        "thought_signature": "bad",
+                                    },
+                                ],
+                            },
+                        }
+                    ]
+                }
+            )
+            .generations[0]
+            .message
+        )
+        assert len(msg.tool_calls) == 1
+        assert len(msg.invalid_tool_calls) == 1
+
+        # 1) Both valid and invalid present through DanglingToolCallMiddleware + replay (covers RecursionError on deep JSON)
+        dangling = DanglingToolCallMiddleware()
+        captured_both: list[list] = []
+        dangling.wrap_model_call(
+            SimpleNamespace(
+                messages=[HumanMessage(content="Search"), msg, ToolMessage(content="ok", tool_call_id="a")],
+                override=lambda **kw: SimpleNamespace(**kw),
+            ),
+            lambda req: (captured_both.append(req.messages), AIMessage(content="done"))[1],
+        )
+        both_payload = model._get_request_payload(captured_both[0])
+        assert [tc["thought_signature"] for tc in both_payload["messages"][1]["tool_calls"]] == ["good", "bad"]
+
+        # 2) Valid call dropped via clone_ai_message_with_tool_calls(msg, []), leaving only the invalid call
+        only_invalid = _roundtrip_checkpoint(clone_ai_message_with_tool_calls(msg, []))
+        assert only_invalid.tool_calls == []
+        assert len(only_invalid.invalid_tool_calls) == 1
+
+        captured_repaired: list[list] = []
+        dangling.wrap_model_call(
+            SimpleNamespace(
+                messages=[HumanMessage(content="Search"), only_invalid],
+                override=lambda **kw: SimpleNamespace(**kw),
+            ),
+            lambda req: (captured_repaired.append(req.messages), AIMessage(content="done"))[1],
+        )
+        repaired_payload = model._get_request_payload(captured_repaired[0])
+        repaired_tcs = repaired_payload["messages"][1]["tool_calls"]
+        assert len(repaired_tcs) == 1
+        assert repaired_tcs[0]["thought_signature"] == "bad"

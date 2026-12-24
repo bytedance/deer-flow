@@ -88,6 +88,13 @@ def _sync_content_tool_call_blocks(content: Any, retained_calls: list[dict[str, 
     return content if len(synced) == len(content) else synced
 
 
+def _safe_equal(left: Any, right: Any) -> bool:
+    try:
+        return bool(left == right)
+    except RecursionError:
+        return left is right
+
+
 def _match_retained_tool_call_indices(
     orig_tool_calls: Sequence[Mapping[str, Any]],
     retained_tool_calls: Sequence[Mapping[str, Any]],
@@ -107,7 +114,7 @@ def _match_retained_tool_call_indices(
         if matched[r_idx] is not None:
             continue
         for o_idx, o_tc in enumerate(orig_tool_calls):
-            if o_idx not in used_orig and o_tc.get("id") == r_tc.get("id") and o_tc.get("name") == r_tc.get("name") and o_tc.get("args") == r_tc.get("args"):
+            if o_idx not in used_orig and o_tc.get("id") == r_tc.get("id") and o_tc.get("name") == r_tc.get("name") and _safe_equal(o_tc.get("args"), r_tc.get("args")):
                 matched[r_idx] = o_idx
                 used_orig.add(o_idx)
                 break
@@ -168,41 +175,112 @@ def _sync_raw_additional_tool_calls(
         func = raw_tc.get("function") if isinstance(raw_tc, Mapping) else None
         raw_arg_str = func.get("arguments") if isinstance(func, Mapping) else None
         if isinstance(raw_arg_str, str):
+            stripped = raw_arg_str.strip()
+            if not stripped:
+                return {}
             try:
-                return json.loads(raw_arg_str)
-            except ValueError:
+                return json.loads(stripped)
+            except (ValueError, RecursionError):
                 return raw_arg_str
         return None
 
-    used_raw = set()
-    selected_indices: set[int] = set()
-    for r_tc in retained_tool_calls:
-        r_id = r_tc.get("id")
-        if not (isinstance(r_id, str) and r_id):
+    def _raw_arg_str(raw_tc: Any) -> str | None:
+        func = raw_tc.get("function") if isinstance(raw_tc, Mapping) else None
+        raw_arg = func.get("arguments") if isinstance(func, Mapping) else None
+        return raw_arg if isinstance(raw_arg, str) else None
+
+    orig_to_raw: dict[int, int] = {}
+    used_raw_for_orig: set[int] = set()
+    for o_idx, o_tc in enumerate(orig_tool_calls):
+        o_id = o_tc.get("id")
+        if not (isinstance(o_id, str) and o_id):
             continue
-        r_name = r_tc.get("name")
-        r_args = r_tc.get("args")
-        found = next(
+        o_name = o_tc.get("name")
+        o_args = o_tc.get("args")
+        found_orig = next(
             (
                 idx
                 for idx, raw_tc in enumerate(raw_tool_calls)
-                if idx not in used_raw and _raw_tool_call_id(raw_tc) == r_id and isinstance(raw_tc, Mapping) and isinstance(raw_tc.get("function"), Mapping) and raw_tc["function"].get("name") == r_name and _raw_args(raw_tc) == r_args
+                if idx not in used_raw_for_orig
+                and _raw_tool_call_id(raw_tc) == o_id
+                and isinstance(raw_tc, Mapping)
+                and isinstance(raw_tc.get("function"), Mapping)
+                and raw_tc["function"].get("name") == o_name
+                and _safe_equal(_raw_args(raw_tc), o_args)
             ),
             None,
         )
-        if found is None:
-            found = next(
-                (idx for idx, raw_tc in enumerate(raw_tool_calls) if idx not in used_raw and _raw_tool_call_id(raw_tc) == r_id),
+        if found_orig is None:
+            found_orig = next(
+                (idx for idx, raw_tc in enumerate(raw_tool_calls) if idx not in used_raw_for_orig and _raw_tool_call_id(raw_tc) == o_id),
                 None,
             )
+        if found_orig is not None:
+            orig_to_raw[o_idx] = found_orig
+            used_raw_for_orig.add(found_orig)
+
+    used_raw: set[int] = set()
+    selected_indices: set[int] = set()
+    for r_idx, r_tc in enumerate(retained_tool_calls):
+        o_idx = matched_orig_indices[r_idx] if r_idx < len(matched_orig_indices) else None
+        found = orig_to_raw.get(o_idx) if o_idx is not None else None
+        if found is not None and found in used_raw:
+            found = None
+        r_id = r_tc.get("id")
+        if found is None and isinstance(r_id, str) and r_id:
+            r_name = r_tc.get("name")
+            r_args = r_tc.get("args")
+            found = next(
+                (
+                    idx
+                    for idx, raw_tc in enumerate(raw_tool_calls)
+                    if idx not in used_raw
+                    and _raw_tool_call_id(raw_tc) == r_id
+                    and isinstance(raw_tc, Mapping)
+                    and isinstance(raw_tc.get("function"), Mapping)
+                    and raw_tc["function"].get("name") == r_name
+                    and _safe_equal(_raw_args(raw_tc), r_args)
+                ),
+                None,
+            )
+            if found is None:
+                found = next(
+                    (idx for idx, raw_tc in enumerate(raw_tool_calls) if idx not in used_raw and _raw_tool_call_id(raw_tc) == r_id),
+                    None,
+                )
         if found is not None:
             used_raw.add(found)
             selected_indices.add(found)
 
-    invalid_ids = {tc["id"] for tc in orig_invalid_tool_calls if isinstance(tc.get("id"), str) and tc["id"]}
-    for idx, raw_tc in enumerate(raw_tool_calls):
-        if idx not in used_raw and _raw_tool_call_id(raw_tc) in invalid_ids:
-            selected_indices.add(idx)
+    reserved_raw = used_raw | used_raw_for_orig
+    for inv_tc in orig_invalid_tool_calls:
+        inv_id = inv_tc.get("id")
+        if not (isinstance(inv_id, str) and inv_id):
+            continue
+        inv_name = inv_tc.get("name")
+        inv_args = inv_tc.get("args")
+        found_inv = next(
+            (
+                idx
+                for idx, raw_tc in enumerate(raw_tool_calls)
+                if idx not in reserved_raw
+                and _raw_tool_call_id(raw_tc) == inv_id
+                and isinstance(raw_tc, Mapping)
+                and isinstance(raw_tc.get("function"), Mapping)
+                and (inv_name is None or raw_tc["function"].get("name") == inv_name)
+                and isinstance(inv_args, str)
+                and _raw_arg_str(raw_tc) == inv_args
+            ),
+            None,
+        )
+        if found_inv is None:
+            found_inv = next(
+                (idx for idx, raw_tc in enumerate(raw_tool_calls) if idx not in reserved_raw and _raw_tool_call_id(raw_tc) == inv_id),
+                None,
+            )
+        if found_inv is not None:
+            reserved_raw.add(found_inv)
+            selected_indices.add(found_inv)
 
     return [raw_tc for idx, raw_tc in enumerate(raw_tool_calls) if idx in selected_indices]
 
