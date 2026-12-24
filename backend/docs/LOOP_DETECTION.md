@@ -112,14 +112,21 @@ The jitter layer covers three stagnation modes on `_JITTER_TRACKED_TOOLS`:
    exact same concrete error signature (e.g. `ModuleNotFoundError`, `HTTP_403`)
    attributed to that specific tool with no intervening file write or success
    triggers the same warn/hard-stop thresholds and resets immediately after any
-   file edit or success. Unclassified `error_type="unknown"` exits stay on
+   file edit or success. In a batch of parallel calls, one successful call of
+   the tool counts as a success unless it repeats an earlier call with the same
+   result. That is decided once, when the batch finishes, against the calls
+   still in the window. A success whose output differs every time, such as a
+   passing test run that prints its duration, therefore always counts as new and
+   keeps resetting the streak. Unclassified `error_type="unknown"` exits stay on
    Layer 1 exact-call detection rather than merging across unrelated commands.
 3. **Unconverged cross-edit error churn**: a single error-class change across a
    file edit counts as progress, but repeatedly editing and failing on the same
    target with zero passing runs — either oscillating back to an earlier error
    class (e.g. `TypeError -> KeyError -> TypeError`) or churning through
    unbounded distinct failure classes — still escalates to a warning and hard
-   stop until a passing run resets the streak.
+   stop until a passing run resets the streak. A parallel success of the same
+   tool resets it too, under the same rule as in item 2: `git diff` next to a
+   failing test run resets the streak whenever its output is new.
 
 `read_file` is deliberately outside `_JITTER_TRACKED_TOOLS`. Sequential pages of
 one file are near-identical arguments by construction, and `_normalized_read_range`
