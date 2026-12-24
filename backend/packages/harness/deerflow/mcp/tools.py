@@ -1437,6 +1437,7 @@ async def _resolve_discovery_config(
     extensions_config: ExtensionsConfig | None,
     personal_user_id: str | None,
     personal_selection: McpSelection | None = None,
+    discovery_status: McpDiscoveryStatus | None = None,
 ) -> ExtensionsConfig:
     """Resolve and authorize config outside the public discovery error handler."""
     if extensions_config is None:
@@ -1457,7 +1458,7 @@ async def _resolve_discovery_config(
 
     current = await asyncio.to_thread(load_user_mcp_config, personal_user_id)
     if personal_selection is not None:
-        current = personal_selection.recheck(current)
+        current = personal_selection.recheck(current, discovery_status)
     elif current != extensions_config:
         current = None
     if current is None:
@@ -1827,7 +1828,7 @@ async def get_mcp_tools(
     if adapter_symbols is None:
         return []
 
-    extensions_config = await _resolve_discovery_config(extensions_config, personal_user_id, personal_selection)
+    extensions_config = await _resolve_discovery_config(extensions_config, personal_user_id, personal_selection, discovery_status)
     enabled = extensions_config.get_enabled_mcp_servers()
     if personal_user_id is not None and discovery_status is not None and not enabled:
         # Authorization deliberately omitted every enabled connection.

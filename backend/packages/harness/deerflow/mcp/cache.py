@@ -1,6 +1,7 @@
 """Cache for MCP tools to avoid repeated loading."""
 
 import asyncio
+import hashlib
 import json
 import logging
 import threading
@@ -25,6 +26,7 @@ from deerflow.mcp.lifecycle import (
 from deerflow.mcp.tools import ServerDiscoveryResult
 
 if TYPE_CHECKING:
+    from deerflow.config.extensions_config import ExtensionsConfig
     from deerflow.mcp.session_pool import MCPSessionPool
 
 logger = logging.getLogger(__name__)
@@ -112,6 +114,17 @@ class _ServerToolCacheEntry:
     snapshot: str = field(repr=False)
     interceptors: str = field(repr=False)
     result: ServerDiscoveryResult = field(repr=False)
+
+
+class _PublishedTools(list[BaseTool]):
+    """Keep the source revision with the list even after cache replacement."""
+
+    def __init__(self, tools: list[BaseTool], snapshot: str) -> None:
+        super().__init__(tools)
+        self._revision = hashlib.sha256(snapshot.encode()).digest()
+
+    def matches(self, config: "ExtensionsConfig") -> bool:
+        return self._revision == hashlib.sha256(_effective_mcp_config_snapshot(config).encode()).digest()
 
 
 _mcp_tools_cache: list[BaseTool] | None = None
@@ -922,7 +935,7 @@ async def initialize_mcp_tools() -> list[BaseTool]:
         with _init_condition:
             if _cache_initialized:
                 logger.info("MCP tools already initialized")
-                return _mcp_tools_cache or []
+                return _mcp_tools_cache if _mcp_tools_cache is not None else []
 
             if _initializing_generation is None:
                 claim_generation = _cache_generation
@@ -1181,7 +1194,7 @@ async def initialize_mcp_tools() -> list[BaseTool]:
                     retired_pool = _apply_mcp_reconciliation_locked(plan)
             else:
                 _server_tool_cache = pending_entries
-                _mcp_tools_cache = loaded_tools
+                _mcp_tools_cache = _PublishedTools(loaded_tools, loaded_snapshot)
                 _cache_initialized = True
                 _config_path, _config_signature = post_path, post_sig
                 _mcp_config_snapshot = post_snapshot
@@ -1227,7 +1240,7 @@ def get_cached_mcp_tools() -> list[BaseTool]:
             # Applying a plan always clears the published cache, so this return
             # cannot skip a retirement produced above.
             if _cache_initialized:
-                return _mcp_tools_cache or []
+                return _mcp_tools_cache if _mcp_tools_cache is not None else []
 
             if _initializing_generation is not None:
                 waiting_generation = _initializing_generation
@@ -1276,7 +1289,24 @@ def get_cached_mcp_tools() -> list[BaseTool]:
 
         with _init_lock:
             if _cache_initialized:
-                return _mcp_tools_cache or []
+                return _mcp_tools_cache if _mcp_tools_cache is not None else []
+
+
+def get_deployment_catalog(config: "ExtensionsConfig", *, explicit: bool) -> tuple["ExtensionsConfig", list[BaseTool]]:
+    """Resolve installation IDs from the same deployment that supplied the tools."""
+    from deerflow.config.extensions_config import ExtensionsConfig
+
+    tools = get_cached_mcp_tools()
+    if isinstance(tools, _PublishedTools) and (explicit or not tools.matches(config)):
+        # Disabled duplicates affect installation IDs but not the enabled
+        # discovery snapshot. Read the selection input after cache refresh.
+        try:
+            config = ExtensionsConfig.from_file()
+        except Exception:
+            raise RuntimeError("Could not verify MCP deployment during assembly") from None
+        if not tools.matches(config):
+            raise RuntimeError("MCP deployment changed during tool assembly")
+    return config, list(tools)
 
 
 def refresh_mcp_cache_if_active() -> bool:

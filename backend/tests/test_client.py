@@ -1638,6 +1638,78 @@ class TestClientMcpSelection:
         assert discovery_session.listed == [servers["main"]["url"]]
 
     @pytest.mark.no_auto_user
+    @pytest.mark.parametrize("edit", ["collision", "unrelated", "reinstall", "move", "excluded", "during", "disabled"])
+    def test_mixed_selection_uses_current_installations(self, offline_client, catalog_turn, discovery_session, monkeypatch, edit):
+        from deerflow.mcp import cache, user_tools
+
+        client, deployment = offline_client
+        client._agent_name = "researcher"
+        monkeypatch.setattr("deerflow.client.load_agent_config", lambda *args, **kwargs: AgentConfig(name="researcher", mcp_plugins=["shared", "mine"]))
+        turn, path = catalog_turn
+        shared = {"type": "sse", "url": "https://shared.example", "tool_name_prefix": True, "capability": {"id": "shared"}}
+        mine = {"type": "sse", "url": "https://empty.example", "personal_public_network": True, "capability": {"id": "mine"}}
+        discovery_session.empty_urls.add(mine["url"])
+
+        def save(**others):
+            deployment.write_text(json.dumps({"mcpServers": {"personal_shared": shared, **others}}), encoding="utf-8", newline="\n")
+
+        def personal(**others):
+            path.write_text(json.dumps({"mcpServers": {"mine": mine, **others}}), encoding="utf-8", newline="\n")
+
+        save()
+        personal()
+        chosen = ("personal_shared_search", shared["url"])
+        if edit in {"collision", "unrelated"}:
+            load = user_tools.load_user_mcp_config
+
+            def edit_after_read(owner):
+                snapshot = load(owner)
+                personal(extra={**mine, "enabled": False, "capability": {"id": "shared" if edit == "collision" else "other"}})
+                return snapshot
+
+            with patch.object(user_tools, "load_user_mcp_config", side_effect=edit_after_read):
+                first = turn(chosen if edit == "unrelated" else None)
+        elif edit == "excluded":
+            first = turn(chosen)
+            extra = {**shared, "url": "https://extra.example", "capability": {"id": "other"}}
+            save(extra=extra)
+            discovery_session.listed.clear()
+            assert turn(chosen) is first
+            assert not discovery_session.listed
+        elif edit in {"reinstall", "during", "disabled"}:
+            discover = cache.get_cached_mcp_tools
+
+            def replace_before_discovery(*args, **kwargs):
+                if edit == "reinstall":
+                    shared.update(url="https://other.example", capability={"id": "other"})
+                    save()
+                elif edit == "disabled":
+                    save(extra={**shared, "enabled": False})
+                else:
+                    extra = {**shared, "url": "https://extra.example", "capability": {"id": "other"}}
+                    save(extra=extra)
+                return discover(*args, **kwargs)
+
+            with patch.object(cache, "get_cached_mcp_tools", side_effect=replace_before_discovery):
+                first = turn(chosen if edit == "during" else None)
+        else:
+            first = turn(chosen)
+            shared.update(url="https://edited.example")
+            save()
+            chosen = ("personal_shared_search", shared["url"])
+            assert turn(chosen) is not first
+
+        if edit in {"collision", "reinstall", "disabled"}:
+            turn()
+            shared.update(url=chosen[1], capability={"id": "shared"})
+            save()
+            personal()
+        recovered = turn(chosen)
+        assert recovered is not None and turn(chosen) is recovered
+        if edit in {"unrelated", "during"}:
+            assert first is recovered
+
+    @pytest.mark.no_auto_user
     @pytest.mark.parametrize("origin", ["personal", "deployment", "anonymous", "named"])
     def test_personal_installation_ambiguity_invalidates_the_cached_selection(self, offline_client, catalog_turn, discovery_session, monkeypatch, origin):
         from deerflow.mcp.user_config import personal_server_name

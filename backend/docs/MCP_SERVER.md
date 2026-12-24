@@ -169,7 +169,11 @@ Before reusing a graph, the client rechecks explicit installation IDs even
 for anonymous callers. During personal discovery, it checks the selection
 again against the latest personal configuration. Editing an excluded
 connection leaves discovery and reuse unaffected unless it changes the
-selection. Changes to selected personal connections and retries after
+selection. A duplicate discovered on the second read also removes an
+ambiguous deployment tool from that turn. The client pairs deployment
+tools with their published configuration and refreshes a cached graph when
+a selected deployment endpoint changes, even under the same name.
+Changes to selected personal connections and retries after
 incomplete discovery take effect on the next turn. A successful empty tool
 list and a connection omitted by policy both allow reuse. For privileged
 connections the client checks current access before reuse and rebuilds

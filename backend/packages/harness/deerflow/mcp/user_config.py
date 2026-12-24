@@ -22,6 +22,7 @@ class McpDiscoveryStatus(TypedDict, total=False):
     complete: bool
     personal_servers: tuple[str, ...]
     selected_deployment: frozenset[str]
+    deployment_revision: str
 
 
 @dataclass(frozen=True)
@@ -105,13 +106,15 @@ class McpSelection:
         servers = {name: server for name, server in self.personal.get_enabled_mcp_servers().items() if name not in self.deployment.mcp_servers and (selected is None or name in selected)}
         return self.personal.model_copy(update={"mcp_servers": servers})
 
-    def recheck(self, current: ExtensionsConfig) -> ExtensionsConfig | None:
+    def recheck(self, current: ExtensionsConfig, status: McpDiscoveryStatus | None) -> ExtensionsConfig | None:
         if current == self.personal:
             return self.selected_personal
         # Re-resolve IDs so a previously excluded entry can create ambiguity.
         # Runtime names include a digest of the complete connection definition.
         updated = replace(self, personal=current)
-        if self.deployment_names != updated.deployment_names or tuple(self.selected_personal.mcp_servers) != tuple(updated.selected_personal.mcp_servers):
+        if status is not None and updated.deployment_names is not None:
+            status["selected_deployment"] = updated.deployment_names
+        if tuple(self.selected_personal.mcp_servers) != tuple(updated.selected_personal.mcp_servers):
             return None
         return updated.selected_personal
 

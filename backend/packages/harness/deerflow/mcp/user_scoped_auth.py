@@ -57,6 +57,23 @@ def _credential_generation(server_name: str, user_id: str, env_var: str, credent
     return hmac.new(_CREDENTIAL_SCOPE_KEY, material, "sha256").hexdigest()
 
 
+def deployment_catalog_revision(config: ExtensionsConfig, user_id: str | None, selected: frozenset[str] | None) -> str:
+    """Bind a reusable graph to the selected servers, including their runtime names."""
+    from deerflow.mcp.config_normalization import normalize_mcp_interceptor_paths, normalize_mcp_server_config
+
+    entries = []
+    for name, server in config.get_enabled_mcp_servers().items():
+        if selected is not None and name not in selected:
+            continue
+        snapshot = normalize_mcp_server_config(server)
+        if server.user_auth:
+            snapshot["user_auth"]["users"] = {user_id: server.user_auth.users.get(user_id, "")} if user_id else {}
+        entries.append((name, snapshot))
+    interceptors = normalize_mcp_interceptor_paths((config.model_extra or {}).get("mcpInterceptors")) if entries else []
+    material = json.dumps([entries, interceptors], sort_keys=True, separators=(",", ":")).encode()
+    return hmac.new(_CREDENTIAL_SCOPE_KEY, material, "sha256").hexdigest()
+
+
 def user_scoped_stdio_catalog_revision(user_id: str | None, mcp_plugins: list[str] | None = None) -> str | None:
     """Track selected stdio credentials and HTTP/SSE mappings captured by the graph."""
     if mcp_plugins == []:
