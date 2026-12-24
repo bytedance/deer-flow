@@ -61,11 +61,11 @@ def _reset_singletons() -> None:
     reset_app_config()
 
 
-def _write_config(path: Path, *, model_name: str, model: str = "gpt-test", supports_vision: bool = False, **sections) -> None:
+def _write_config(path: Path, *, model_name: str, model: str = "gpt-test", supports_vision: bool = False, sandbox: dict | None = None, **sections) -> None:
     path.write_text(
         yaml.safe_dump(
             {
-                "sandbox": {"use": "deerflow.sandbox.local:LocalSandboxProvider"},
+                "sandbox": sandbox if sandbox is not None else {"use": "deerflow.sandbox.local:LocalSandboxProvider"},
                 "models": [
                     {
                         "name": model_name,
@@ -341,3 +341,704 @@ def test_explicit_reload_publishes_cache_and_pin_atomically(isolated_project: Pa
     if operation != "reset":
         assert _model_names(app_config_module._app_config) == [expected_model]
     assert _model_names(get_app_config()) == [expected_model]
+
+
+def test_client_incompatible_sandbox_before_provider_init_preserves_state(isolated_project: Path) -> None:
+    from deerflow.config.memory_config import get_memory_config
+    from deerflow.config.title_config import get_title_config
+    from deerflow.sandbox.local import LocalSandboxProvider
+    from deerflow.sandbox.sandbox_provider import (
+        SandboxConfigBindingError,
+        get_active_sandbox_binding,
+        get_initialized_sandbox_provider,
+        get_sandbox_provider,
+    )
+
+    config_a = isolated_project / "a.yaml"
+    config_b = isolated_project / "b.yaml"
+    _write_config(config_a, model_name="model-a", sandbox={"use": "local"}, title={"enabled": False}, memory={"enabled": False})
+    _write_config(config_b, model_name="model-b", sandbox={"use": "aio"}, title={"enabled": True}, memory={"enabled": True})
+
+    client_a = DeerFlowClient(config_path=str(config_a))
+    assert get_active_sandbox_binding() is not None
+    assert get_active_sandbox_binding().provider_id == "local"
+    assert get_initialized_sandbox_provider() is None
+
+    with pytest.raises(SandboxConfigBindingError, match="local"):
+        DeerFlowClient(config_path=str(config_b))
+
+    assert _model_names(client_a._app_config) == ["model-a"]
+    assert _model_names(app_config_module._app_config) == ["model-a"]
+    assert app_config_module._app_config_source == str(config_a)
+    assert get_title_config().enabled is False
+    assert get_memory_config().enabled is False
+    assert get_active_sandbox_binding().provider_id == "local"
+    assert isinstance(get_sandbox_provider(), LocalSandboxProvider)
+
+
+def test_client_incompatible_sandbox_after_provider_init_preserves_provider_and_config(isolated_project: Path) -> None:
+    from deerflow.config.title_config import get_title_config
+    from deerflow.sandbox.sandbox_provider import (
+        SandboxConfigBindingError,
+        get_active_sandbox_binding,
+        get_initialized_sandbox_provider,
+        get_sandbox_provider,
+    )
+
+    config_a = isolated_project / "a.yaml"
+    config_b = isolated_project / "b.yaml"
+    _write_config(config_a, model_name="model-a", sandbox={"use": "local"}, title={"enabled": False})
+    _write_config(config_b, model_name="model-b", sandbox={"use": "aio"}, title={"enabled": True})
+
+    DeerFlowClient(config_path=str(config_a))
+    provider_a = get_sandbox_provider()
+
+    with pytest.raises(SandboxConfigBindingError):
+        DeerFlowClient(config_path=str(config_b))
+
+    assert get_initialized_sandbox_provider() is provider_a
+    assert _model_names(app_config_module._app_config) == ["model-a"]
+    assert app_config_module._app_config_source == str(config_a)
+    assert get_title_config().enabled is False
+    assert get_active_sandbox_binding().provider_id == "local"
+
+
+def test_client_ambient_reload_incompatible_sandbox_preserves_cache_and_singletons(isolated_project: Path) -> None:
+    import deerflow.config.memory_config as memory_config_module
+    from deerflow.config.checkpointer_config import get_checkpointer_config
+    from deerflow.config.title_config import get_title_config
+    from deerflow.sandbox.sandbox_provider import SandboxConfigBindingError, get_active_sandbox_binding
+
+    ambient = isolated_project / "config.yaml"
+    _write_config(
+        ambient,
+        model_name="model-a",
+        sandbox={"use": "local"},
+        title={"enabled": False},
+        memory={"enabled": False},
+        checkpointer={"type": "memory"},
+    )
+
+    DeerFlowClient()
+    assert get_active_sandbox_binding().provider_id == "local"
+
+    # Edit on-disk config.yaml to incompatible sandbox B and different singletons.
+    _write_config(
+        ambient,
+        model_name="model-b",
+        sandbox={"use": "aio"},
+        title={"enabled": True},
+        memory={"enabled": True},
+        checkpointer={"type": "sqlite", "connection_string": str(isolated_project / "b.db")},
+    )
+
+    with pytest.raises(SandboxConfigBindingError):
+        DeerFlowClient()
+
+    assert _model_names(app_config_module._app_config) == ["model-a"]
+    assert get_title_config().enabled is False
+    # Inspect the memory singleton directly without triggering a normal hot-reload via get_memory_config().
+    assert memory_config_module._memory_config.enabled is False
+    assert get_checkpointer_config().type == "memory"
+    assert get_active_sandbox_binding().provider_id == "local"
+
+
+def test_client_reuses_equivalent_sandbox_spelling_lazily_and_switches_after_reset(isolated_project: Path) -> None:
+    from deerflow.sandbox.sandbox_provider import (
+        get_active_sandbox_binding,
+        get_initialized_sandbox_provider,
+        reset_sandbox_provider,
+    )
+
+    config_short = isolated_project / "aio_short.yaml"
+    config_full = isolated_project / "aio_full.yaml"
+    config_local = isolated_project / "local.yaml"
+    _write_config(config_short, model_name="model-a", sandbox={"use": "aio"})
+    _write_config(config_full, model_name="model-b", sandbox={"use": "deerflow.community.aio_sandbox:AioSandboxProvider"})
+    _write_config(config_local, model_name="model-c", sandbox={"use": "local"})
+
+    DeerFlowClient(config_path=str(config_short))
+    first_binding = get_active_sandbox_binding()
+    assert first_binding is not None and first_binding.provider_id == "aio"
+    assert get_initialized_sandbox_provider() is None
+
+    DeerFlowClient(config_path=str(config_full))
+    assert get_active_sandbox_binding() is first_binding
+    assert get_initialized_sandbox_provider() is None
+
+    reset_sandbox_provider()
+    DeerFlowClient(config_path=str(config_local))
+    assert get_active_sandbox_binding().provider_id == "local"
+
+
+def test_client_concurrent_incompatible_configs_serialize_without_corruption(isolated_project: Path) -> None:
+    from deerflow.sandbox.sandbox_provider import (
+        SandboxConfigBindingError,
+        get_active_sandbox_binding,
+        get_initialized_sandbox_provider,
+    )
+
+    config_a = isolated_project / "a.yaml"
+    config_b = isolated_project / "b.yaml"
+    _write_config(config_a, model_name="model-a", sandbox={"use": "local"})
+    _write_config(config_b, model_name="model-b", sandbox={"use": "aio"})
+
+    barrier = threading.Barrier(2)
+
+    def build(path: Path) -> tuple[str, object]:
+        barrier.wait(timeout=5)
+        try:
+            client = DeerFlowClient(config_path=str(path))
+            return "ok", client
+        except SandboxConfigBindingError as exc:
+            return "conflict", exc
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        f_a = pool.submit(build, config_a)
+        f_b = pool.submit(build, config_b)
+        res_a = f_a.result(timeout=10)
+        res_b = f_b.result(timeout=10)
+
+    outcomes = [res_a[0], res_b[0]]
+    assert sorted(outcomes) == ["conflict", "ok"]
+    expected_provider, expected_model, expected_source = ("local", "model-a", str(config_a)) if res_a[0] == "ok" else ("aio", "model-b", str(config_b))
+    assert get_active_sandbox_binding().provider_id == expected_provider
+    assert _model_names(app_config_module._app_config) == [expected_model]
+    assert app_config_module._app_config_source == expected_source
+    assert get_initialized_sandbox_provider() is None
+
+
+def test_client_rolls_back_new_sandbox_binding_when_singleton_apply_fails(isolated_project: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from deerflow.sandbox.sandbox_provider import get_active_sandbox_binding
+
+    config_a = isolated_project / "a.yaml"
+    _write_config(config_a, model_name="model-a", sandbox={"use": "local"})
+
+    def fail_singletons(_cfg: AppConfig) -> None:
+        raise RuntimeError("singleton boom")
+
+    monkeypatch.setattr(AppConfig, "_apply_singleton_configs", classmethod(lambda cls, cfg: fail_singletons(cfg)))
+    with pytest.raises(RuntimeError, match="singleton boom"):
+        DeerFlowClient(config_path=str(config_a))
+
+    assert get_active_sandbox_binding() is None
+    assert app_config_module._app_config is None
+    assert app_config_module._app_config_source is None
+
+
+def test_client_rollback_preserves_live_provider_built_concurrently_before_singleton_failure(isolated_project: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture) -> None:
+    """When a concurrent caller already obtained a live provider, rollback must not tear it down underneath active callers."""
+    from deerflow.sandbox import sandbox_provider as sandbox_provider_module
+
+    config_a = isolated_project / "a.yaml"
+    _write_config(config_a, model_name="model-a", sandbox={"use": "local"})
+
+    created: list[object] = []
+
+    class _FakeProvider(sandbox_provider_module.SandboxProvider):
+        def __init__(self) -> None:
+            self.shutdown_calls = 0
+            created.append(self)
+
+        def acquire(self, thread_id: str | None = None, *, user_id: str | None = None) -> str:
+            return "id"
+
+        def get(self, sandbox_id: str):
+            return None
+
+        def release(self, sandbox_id: str) -> None:
+            pass
+
+        def shutdown(self) -> None:
+            self.shutdown_calls += 1
+
+    monkeypatch.setattr(sandbox_provider_module, "resolve_class", lambda *args: _FakeProvider)
+
+    def race_provider_then_fail(_cfg: AppConfig) -> None:
+        # Simulate another thread obtaining and holding a live provider in the window
+        # after the binding was installed and before _apply_singleton_configs failed.
+        provider_ready = threading.Event()
+        errors: list[BaseException] = []
+
+        def build_from_peer() -> None:
+            try:
+                sandbox_provider_module.get_sandbox_provider()
+            except BaseException as exc:  # noqa: BLE001
+                errors.append(exc)
+            finally:
+                provider_ready.set()
+
+        peer = threading.Thread(target=build_from_peer)
+        peer.start()
+        assert provider_ready.wait(5.0)
+        peer.join(timeout=5.0)
+        assert not errors
+        raise RuntimeError("singleton boom after concurrent provider build")
+
+    monkeypatch.setattr(AppConfig, "_apply_singleton_configs", classmethod(lambda cls, cfg: race_provider_then_fail(cfg)))
+    with caplog.at_level("WARNING", logger="deerflow.sandbox.sandbox_provider"):
+        with pytest.raises(RuntimeError, match="singleton boom after concurrent provider build"):
+            DeerFlowClient(config_path=str(config_a))
+
+    assert len(created) == 1
+    assert created[0].shutdown_calls == 0
+    assert sandbox_provider_module.get_initialized_sandbox_provider() is created[0]
+    assert sandbox_provider_module.get_active_sandbox_binding() is not None
+    assert "Skipping rollback of sandbox binding" in caplog.text
+    assert app_config_module._app_config is None
+    assert app_config_module._app_config_source is None
+
+
+def test_client_rollback_preserves_preexisting_injected_sandbox_provider(isolated_project: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from deerflow.sandbox import sandbox_provider as sandbox_provider_module
+
+    config_a = isolated_project / "a.yaml"
+    _write_config(config_a, model_name="model-a", sandbox={"use": "local"})
+
+    class _InjectedProvider(sandbox_provider_module.SandboxProvider):
+        def __init__(self) -> None:
+            self.shutdown_calls = 0
+
+        def acquire(self, thread_id: str | None = None, *, user_id: str | None = None) -> str:
+            return "injected"
+
+        def get(self, sandbox_id: str):
+            return None
+
+        def release(self, sandbox_id: str) -> None:
+            pass
+
+        def shutdown(self) -> None:
+            self.shutdown_calls += 1
+
+    injected = _InjectedProvider()
+    sandbox_provider_module.set_sandbox_provider(injected, factory_path="acme.mod:InjectedProvider")
+    assert sandbox_provider_module.get_active_sandbox_binding() is None
+
+    monkeypatch.setattr(AppConfig, "_apply_singleton_configs", classmethod(lambda cls, cfg: (_ for _ in ()).throw(RuntimeError("singleton boom"))))
+    with pytest.raises(RuntimeError, match="singleton boom"):
+        DeerFlowClient(config_path=str(config_a))
+
+    # The uncommitted binding is rolled back, while the pre-existing injected test provider stays intact.
+    assert sandbox_provider_module.get_active_sandbox_binding() is None
+    assert sandbox_provider_module.get_initialized_sandbox_provider() is injected
+    assert injected.shutdown_calls == 0
+
+
+def test_client_rollback_prevents_inflight_cold_start_from_reinstalling_rolled_back_binding(isolated_project: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """An in-flight ``get_sandbox_provider()`` that read an uncommitted binding must not re-install it after rollback."""
+    from deerflow.sandbox import sandbox_provider as sandbox_provider_module
+
+    config_a = isolated_project / "a.yaml"
+    config_b = isolated_project / "b.yaml"
+    _write_config(config_a, model_name="model-a", sandbox={"use": "local"})
+    _write_config(config_b, model_name="model-b", sandbox={"use": "aio"})
+
+    entered_ctor = threading.Event()
+    release_ctor = threading.Event()
+    created: list[object] = []
+
+    class _ParkedProvider(sandbox_provider_module.SandboxProvider):
+        def __init__(self) -> None:
+            self.shutdown_calls = 0
+            created.append(self)
+            entered_ctor.set()
+            assert release_ctor.wait(5.0)
+
+        def acquire(self, thread_id: str | None = None, *, user_id: str | None = None) -> str:
+            return "id"
+
+        def get(self, sandbox_id: str):
+            return None
+
+        def release(self, sandbox_id: str) -> None:
+            pass
+
+        def shutdown(self) -> None:
+            self.shutdown_calls += 1
+
+    monkeypatch.setattr(sandbox_provider_module, "resolve_class", lambda *args: _ParkedProvider)
+
+    peer_outcome: dict[str, object] = {}
+
+    def start_peer_and_fail(_cfg: AppConfig) -> None:
+        def build_from_peer() -> None:
+            try:
+                peer_outcome["provider"] = sandbox_provider_module.get_sandbox_provider()
+            except BaseException as exc:  # noqa: BLE001
+                peer_outcome["error"] = exc
+
+        peer = threading.Thread(target=build_from_peer)
+        peer.start()
+        peer_outcome["thread"] = peer
+        # Wait until peer has read the uncommitted binding and parked in __init__ (before reconcile).
+        assert entered_ctor.wait(5.0)
+        raise RuntimeError("singleton boom while peer in-flight")
+
+    original_apply = AppConfig._apply_singleton_configs
+    monkeypatch.setattr(AppConfig, "_apply_singleton_configs", classmethod(lambda cls, cfg: start_peer_and_fail(cfg)))
+    try:
+        with pytest.raises(RuntimeError, match="singleton boom while peer in-flight"):
+            DeerFlowClient(config_path=str(config_a))
+        # Main thread rolled back binding while peer was still parked in constructor.
+        assert sandbox_provider_module.get_active_sandbox_binding() is None
+        release_ctor.set()
+        peer = peer_outcome["thread"]
+        assert isinstance(peer, threading.Thread)
+        peer.join(timeout=5.0)
+        assert not peer.is_alive()
+
+        assert isinstance(peer_outcome.get("error"), sandbox_provider_module.SandboxConfigBindingError)
+        assert len(created) == 1
+        assert created[0].shutdown_calls == 1
+        assert sandbox_provider_module.get_active_sandbox_binding() is None
+        assert sandbox_provider_module.get_initialized_sandbox_provider() is None
+
+        # A subsequent client with an incompatible config B now succeeds cleanly.
+        monkeypatch.setattr(AppConfig, "_apply_singleton_configs", original_apply)
+        DeerFlowClient(config_path=str(config_b))
+        assert sandbox_provider_module.get_active_sandbox_binding().provider_id == "aio"
+    finally:
+        release_ctor.set()
+        peer = peer_outcome.get("thread")
+        if isinstance(peer, threading.Thread):
+            peer.join(timeout=5.0)
+
+
+def test_client_invalid_agent_name_and_cache_hit_init_failure_do_not_leak_sandbox_binding(isolated_project: Path) -> None:
+    from deerflow.runtime import checkpoint_mode
+    from deerflow.sandbox.sandbox_provider import get_active_sandbox_binding
+
+    config_a = isolated_project / "a.yaml"
+    config_b = isolated_project / "b.yaml"
+    _write_config(config_a, model_name="model-a", sandbox={"use": "local"})
+    _write_config(config_b, model_name="model-b", sandbox={"use": "aio"})
+
+    # Pure parameter validations run before loading config or binding sandbox (both config_path and cache-hit).
+    with pytest.raises(ValueError, match="Invalid agent name"):
+        DeerFlowClient(config_path=str(config_a), agent_name="bad agent name!")
+    assert get_active_sandbox_binding() is None
+    assert app_config_module._app_config is None
+
+    with pytest.raises(TypeError):
+        DeerFlowClient(config_path=str(config_a), available_skills=123)  # type: ignore[arg-type]
+    assert get_active_sandbox_binding() is None
+    assert app_config_module._app_config is None
+
+    with pytest.raises(TypeError):
+        DeerFlowClient(config_path=str(config_a), middlewares=123)  # type: ignore[arg-type]
+    assert get_active_sandbox_binding() is None
+    assert app_config_module._app_config is None
+
+    # Commit-path failure on restart-required checkpoint mode fails BEFORE mutating _app_config or binding sandbox.
+    checkpoint_mode.freeze_checkpoint_channel_mode("delta")
+    with pytest.raises(checkpoint_mode.CheckpointModeReconfigurationError):
+        DeerFlowClient(config_path=str(config_a))
+    assert get_active_sandbox_binding() is None
+    assert app_config_module._app_config is None
+
+    # Cache-hit fallback binding is symmetrically rejected before binding sandbox.
+    reload_app_config(str(config_a))
+    assert get_active_sandbox_binding() is None
+    with pytest.raises(checkpoint_mode.CheckpointModeReconfigurationError):
+        DeerFlowClient()
+    assert get_active_sandbox_binding() is None
+
+    # Re-entrant get_app_config() inside commit validation returns the candidate AppConfig without recursing or committing early.
+    checkpoint_mode._frozen_checkpoint_channel_mode = None
+    reset_app_config()
+    seen_during_validation: list[AppConfig] = []
+
+    def observe_and_abort(candidate: AppConfig) -> None:
+        seen_during_validation.append(get_app_config())
+        assert seen_during_validation[-1] is candidate
+        assert app_config_module._app_config is None
+        raise RuntimeError("abort before commit")
+
+    with app_config_module.validate_app_config_before_commit(observe_and_abort):
+        with pytest.raises(RuntimeError, match="abort before commit"):
+            reload_app_config(str(config_a))
+    assert len(seen_during_validation) == 1
+    assert app_config_module._app_config is None
+
+    # Subsequent client with an incompatible sandbox config B succeeds cleanly.
+    DeerFlowClient(config_path=str(config_b))
+    assert get_active_sandbox_binding().provider_id == "aio"
+
+
+def test_client_post_commit_merge_error_keeps_committed_binding_paired_with_app_config(isolated_project: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Once ``_load_and_cache_app_config`` publishes ``_app_config``, a later error in ``merge_managed_models`` must not revoke the committed binding."""
+    from deerflow.sandbox.sandbox_provider import get_active_sandbox_binding
+
+    config_a = isolated_project / "a.yaml"
+    _write_config(config_a, model_name="model-a", sandbox={"use": "local"})
+
+    monkeypatch.setattr("deerflow.config.managed_models.merge_managed_models", lambda _cfg: (_ for _ in ()).throw(RuntimeError("managed models unavailable")))
+    with pytest.raises(RuntimeError, match="managed models unavailable"):
+        DeerFlowClient(config_path=str(config_a))
+
+    assert _model_names(app_config_module._app_config) == ["model-a"]
+    assert get_active_sandbox_binding() is not None
+    assert get_active_sandbox_binding().provider_id == "local"
+
+
+def test_client_fallback_rollback_preserves_binding_adopted_by_second_client(
+    isolated_project: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Once a second client adopts an active binding, rollback of the first client must not clear it."""
+    import asyncio
+
+    import deerflow.client as client_module
+    from deerflow.config.app_config import pop_current_app_config, push_current_app_config
+    from deerflow.sandbox import sandbox_provider as sandbox_provider_module
+    from deerflow.sandbox.sandbox_provider import SandboxConfigBindingError
+    from deerflow.subagents import capacity as capacity_module
+
+    config_aio_first = isolated_project / "aio-first.yaml"
+    config_local = isolated_project / "local.yaml"
+    _write_config(
+        config_aio_first,
+        model_name="model-aio-1",
+        sandbox={"use": "aio"},
+        subagent_runtime={"max_running": 5},
+    )
+    _write_config(
+        config_local,
+        model_name="model-local",
+        sandbox={"use": "local"},
+        subagent_runtime={"max_running": 3},
+    )
+
+    # Pre-populate the cache without binding sandbox so Client 1 enters the cache-hit fallback path.
+    reload_app_config(str(config_aio_first))
+    assert sandbox_provider_module.get_active_sandbox_binding() is None
+
+    saved_capacity_state = (capacity_module._config, capacity_module._controller, capacity_module._controller_loop)
+    with capacity_module._state_lock:
+        capacity_module._config = capacity_module.SubagentRuntimeConfig(max_running=3)
+        capacity_module._controller = None
+        capacity_module._controller_loop = None
+
+    original_configure = client_module.configure_subagent_execution_capacity
+    client1_reached_capacity = threading.Event()
+    release_client1 = threading.Event()
+    client1_errors: list[BaseException] = []
+    client1_thread_id: list[int] = []
+
+    def gated_configure(runtime_config) -> None:
+        if client1_thread_id and threading.get_ident() == client1_thread_id[0]:
+            client1_reached_capacity.set()
+            assert release_client1.wait(5.0)
+        original_configure(runtime_config)
+
+    monkeypatch.setattr(client_module, "configure_subagent_execution_capacity", gated_configure)
+
+    def run_client1() -> None:
+        client1_thread_id.append(threading.get_ident())
+        try:
+            DeerFlowClient()
+        except BaseException as exc:  # noqa: BLE001
+            client1_errors.append(exc)
+
+    async def scenario() -> None:
+        peer = threading.Thread(target=run_client1)
+        peer.start()
+        try:
+            assert await asyncio.to_thread(client1_reached_capacity.wait, 5.0)
+            installed_binding = sandbox_provider_module.get_active_sandbox_binding()
+            assert installed_binding is not None
+            assert installed_binding.provider_id == "aio"
+
+            # Client 2 adopts the same AIO binding with max_running=3, succeeds, and holds an active slot.
+            aio_second_override = AppConfig(
+                sandbox={"use": "aio"},
+                subagent_runtime={"max_running": 3},
+                models=[{"name": "model-aio-2", "use": "langchain_openai:ChatOpenAI", "model": "gpt-test"}],
+            )
+            push_current_app_config(aio_second_override)
+            try:
+                client2 = DeerFlowClient()
+            finally:
+                pop_current_app_config()
+            assert client2._subagent_execution_capacity == 3
+            assert sandbox_provider_module.get_active_sandbox_binding() is installed_binding
+
+            async with capacity_module.get_subagent_execution_capacity().slot():
+                release_client1.set()
+                await asyncio.to_thread(peer.join, 5.0)
+                assert not peer.is_alive()
+        finally:
+            release_client1.set()
+            await asyncio.to_thread(peer.join, 5.0)
+
+    try:
+        with caplog.at_level("WARNING", logger="deerflow.sandbox.sandbox_provider"):
+            asyncio.run(scenario())
+
+        # Client 1 failed to reconfigure capacity while Client 2 held a slot,
+        # yet Client 2's adopted AIO binding must remain active.
+        assert len(client1_errors) == 1
+        assert isinstance(client1_errors[0], RuntimeError)
+        assert "Cannot reconfigure subagent capacity" in str(client1_errors[0])
+        assert "another caller has already adopted the binding" in caplog.text
+
+        active = sandbox_provider_module.get_active_sandbox_binding()
+        assert active is not None
+        assert active.provider_id == "aio"
+
+        # A third client attempting to bind local must be rejected, and the active binding stays AIO.
+        with pytest.raises(SandboxConfigBindingError, match="Sandbox configuration conflict"):
+            DeerFlowClient(config_path=str(config_local))
+        assert sandbox_provider_module.get_active_sandbox_binding() is active
+    finally:
+        with capacity_module._state_lock:
+            capacity_module._config, capacity_module._controller, capacity_module._controller_loop = saved_capacity_state
+
+
+@pytest.mark.parametrize("fail_order", ["adopter_fails_first", "creator_fails_first"])
+def test_client_provisional_adoption_releases_binding_when_both_clients_fail(
+    isolated_project: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    fail_order: str,
+) -> None:
+    """When an adopting client also fails, provisional adoption must not leave a stale binding."""
+    import deerflow.client as client_module
+    from deerflow.sandbox import sandbox_provider as sandbox_provider_module
+
+    config_aio = isolated_project / "aio.yaml"
+    config_local = isolated_project / "local.yaml"
+    _write_config(config_aio, model_name="model-aio", sandbox={"use": "aio"})
+    _write_config(config_local, model_name="model-local", sandbox={"use": "local"})
+
+    # Populate cache without binding sandbox so both clients use the cache-hit fallback path.
+    reload_app_config(str(config_aio))
+    assert sandbox_provider_module.get_active_sandbox_binding() is None
+
+    c1_reached = threading.Event()
+    c2_reached = threading.Event()
+    release_c1 = threading.Event()
+    release_c2 = threading.Event()
+    c1_tid: list[int] = []
+    c2_tid: list[int] = []
+    c1_errors: list[BaseException] = []
+    c2_errors: list[BaseException] = []
+
+    def failing_configure(_runtime_config) -> None:
+        tid = threading.get_ident()
+        if c1_tid and tid == c1_tid[0]:
+            c1_reached.set()
+            assert release_c1.wait(5.0)
+            raise RuntimeError("client1 capacity failure")
+        if c2_tid and tid == c2_tid[0]:
+            c2_reached.set()
+            assert release_c2.wait(5.0)
+            raise RuntimeError("client2 capacity failure")
+        raise AssertionError("unexpected thread in failing_configure")
+
+    original_configure = client_module.configure_subagent_execution_capacity
+    monkeypatch.setattr(client_module, "configure_subagent_execution_capacity", failing_configure)
+
+    def run_c1() -> None:
+        c1_tid.append(threading.get_ident())
+        try:
+            DeerFlowClient()
+        except BaseException as exc:  # noqa: BLE001
+            c1_errors.append(exc)
+
+    def run_c2() -> None:
+        c2_tid.append(threading.get_ident())
+        try:
+            DeerFlowClient()
+        except BaseException as exc:  # noqa: BLE001
+            c2_errors.append(exc)
+
+    t1 = threading.Thread(target=run_c1)
+    t2 = threading.Thread(target=run_c2)
+    t1.start()
+    try:
+        assert c1_reached.wait(5.0)
+        installed = sandbox_provider_module.get_active_sandbox_binding()
+        assert installed is not None
+        assert installed.provider_id == "aio"
+
+        t2.start()
+        assert c2_reached.wait(5.0)
+        assert sandbox_provider_module.get_active_sandbox_binding() is installed
+
+        if fail_order == "adopter_fails_first":
+            release_c2.set()
+            t2.join(timeout=5.0)
+            assert not t2.is_alive()
+            # Creator is still running, so binding remains active until creator also fails.
+            assert sandbox_provider_module.get_active_sandbox_binding() is installed
+            release_c1.set()
+            t1.join(timeout=5.0)
+            assert not t1.is_alive()
+        else:
+            release_c1.set()
+            t1.join(timeout=5.0)
+            assert not t1.is_alive()
+            # Pending adopter is still in flight, so binding stays alive until adopter also fails.
+            assert sandbox_provider_module.get_active_sandbox_binding() is installed
+            release_c2.set()
+            t2.join(timeout=5.0)
+            assert not t2.is_alive()
+    finally:
+        release_c1.set()
+        release_c2.set()
+        if t1.is_alive():
+            t1.join(timeout=5.0)
+        if t2.is_alive():
+            t2.join(timeout=5.0)
+
+    assert len(c1_errors) == 1 and "client1 capacity failure" in str(c1_errors[0])
+    assert len(c2_errors) == 1 and "client2 capacity failure" in str(c2_errors[0])
+    assert sandbox_provider_module.get_active_sandbox_binding() is None
+
+    # Restore real capacity config and confirm a subsequent local client succeeds cleanly.
+    monkeypatch.setattr(client_module, "configure_subagent_execution_capacity", original_configure)
+    DeerFlowClient(config_path=str(config_local))
+    active = sandbox_provider_module.get_active_sandbox_binding()
+    assert active is not None
+    assert active.provider_id == "local"
+
+
+def test_client_explicit_config_path_uses_reloaded_config_despite_runtime_override(isolated_project: Path) -> None:
+    """Explicit ``config_path`` must bind and store the reloaded file config, not an active runtime override."""
+    from deerflow.config.app_config import pop_current_app_config, push_current_app_config
+    from deerflow.sandbox import sandbox_provider as sandbox_provider_module
+    from deerflow.sandbox.local import LocalSandboxProvider
+
+    local_cfg = isolated_project / "local.yaml"
+    _write_config(local_cfg, model_name="local-model", sandbox={"use": "local"})
+
+    aio_override = AppConfig(
+        sandbox={"use": "aio"},
+        models=[{"name": "aio-override-model", "use": "langchain_openai:ChatOpenAI", "model": "gpt-test"}],
+    )
+
+    push_current_app_config(aio_override)
+    try:
+        client = DeerFlowClient(config_path=str(local_cfg))
+        assert client._app_config.sandbox.use == "local"
+        assert _model_names(client._app_config) == ["local-model"]
+        binding = sandbox_provider_module.get_active_sandbox_binding()
+        assert binding is not None
+        assert binding.provider_id == "local"
+        assert isinstance(sandbox_provider_module.get_sandbox_provider(), LocalSandboxProvider)
+    finally:
+        pop_current_app_config()
+
+    # Ambient path (config_path=None) still honors push_current_app_config() and binds it consistently.
+    sandbox_provider_module.reset_sandbox_provider()
+    push_current_app_config(aio_override)
+    try:
+        ambient_client = DeerFlowClient()
+        assert ambient_client._app_config is aio_override
+        ambient_binding = sandbox_provider_module.get_active_sandbox_binding()
+        assert ambient_binding is not None
+        assert ambient_binding.provider_id == "aio"
+    finally:
+        pop_current_app_config()

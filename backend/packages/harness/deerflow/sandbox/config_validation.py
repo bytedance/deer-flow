@@ -63,6 +63,33 @@ class SandboxConfigValidationError(ValueError):
     """
 
 
+def _is_mock_object(obj: Any) -> bool:
+    """Return True if *obj* is a ``unittest.mock`` double without importing ``unittest.mock``."""
+    return any(isinstance(cls.__module__, str) and (cls.__module__ == "unittest.mock" or cls.__module__.startswith("unittest.mock.")) for cls in type(obj).__mro__)
+
+
+def _extract_object_attrs(obj: Any, *, declared_fields: set[str]) -> dict[str, Any]:
+    """Collect declared ``SandboxConfig`` class attributes overlaid with instance ``__dict__``.
+
+    Scoping class-attribute fallback to *declared_fields* preserves compatibility
+    with class-attribute test doubles (``class _Sb: use = ...`` and
+    ``_ClassOnlyDouble``) without pulling unrelated class constants such as
+    ``logger`` into ``raw_extras`` or the config fingerprint.
+    """
+    attrs: dict[str, Any] = {}
+    for cls in reversed(type(obj).__mro__):
+        if cls is object:
+            continue
+        for key, val in cls.__dict__.items():
+            if key not in declared_fields:
+                continue
+            if callable(val) or isinstance(val, (classmethod, staticmethod, property)) or hasattr(val, "__get__"):
+                continue
+            attrs[key] = val
+    attrs.update(vars(obj))
+    return attrs
+
+
 def _is_valid_utf8(text: str) -> bool:
     try:
         text.encode("utf-8")
@@ -572,7 +599,7 @@ def _extract_config_inputs(
         return explicit_declared, explicit_declared_values, effective_declared_values, raw_extras, raw_options
 
     is_mapping = isinstance(sandbox_config, Mapping)
-    raw_data = dict(sandbox_config) if is_mapping else dict(vars(sandbox_config))
+    raw_data = dict(sandbox_config) if is_mapping else _extract_object_attrs(sandbox_config, declared_fields=all_declared_fields)
     _require_valid_top_level_keys(raw_data)
     raw_options = _validate_raw_options(raw_data.get("options"))
     explicit_declared = set(raw_data.keys()) & comparable_declared_fields
@@ -782,15 +809,18 @@ def resolve_and_validate_sandbox_config(
     """
     if sandbox_config is None:
         raise SandboxConfigValidationError("Sandbox configuration must not be None.")
+    if _is_mock_object(sandbox_config):
+        raise SandboxConfigValidationError("Sandbox configuration must be a SandboxConfig, mapping, or namespace object.")
 
     from deerflow.config.sandbox_config import SandboxConfig
 
+    all_declared_fields = set(SandboxConfig.model_fields)
     if isinstance(sandbox_config, Mapping):
         raw_use = sandbox_config.get("use")
     elif isinstance(sandbox_config, BaseModel):
         raw_use = getattr(sandbox_config, "use", None)
     elif not isinstance(sandbox_config, type) and hasattr(sandbox_config, "__dict__"):
-        raw_use = vars(sandbox_config).get("use")
+        raw_use = _extract_object_attrs(sandbox_config, declared_fields=all_declared_fields).get("use")
     else:
         raise SandboxConfigValidationError("Sandbox configuration must be a SandboxConfig, mapping, or namespace object.")
 
@@ -802,7 +832,6 @@ def resolve_and_validate_sandbox_config(
 
     descriptor, factory_path = _resolve_descriptor_and_factory(normalized_use, descriptor)
 
-    all_declared_fields = set(SandboxConfig.model_fields)
     comparable_declared_fields = all_declared_fields - {"use", "options"}
     (
         explicit_declared,

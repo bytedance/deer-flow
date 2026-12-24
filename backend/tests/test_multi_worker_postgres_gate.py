@@ -1241,3 +1241,80 @@ def test_multi_process_refuses_enabled_computer_use(monkeypatch):
     with pytest.raises(SystemExit) as exc_info:
         _enforce_postgres_for_multi_worker(config)
     assert "computer_use" in str(exc_info.value)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("sandbox_dict", "expect_workspace"),
+    [
+        ({"use": "local"}, False),
+        ({"use": "opensandbox", "thread_workspace": {"enabled": True}}, True),
+        ({"use": "acme.custom:CustomProvider", "options": {"thread_workspace": {"enabled": True}}}, True),
+    ],
+    ids=["no-workspace", "top-level-thread-workspace", "effective-options-thread-workspace"],
+)
+async def test_langgraph_runtime_sets_thread_workspace_config_from_top_level_and_effective_options(monkeypatch, sandbox_dict, expect_workspace):
+    from deerflow.config.app_config import AppConfig
+    from deerflow.sandbox import sandbox_provider
+
+    for name in ("GATEWAY_WORKERS", "WEB_CONCURRENCY", "DEER_FLOW_MULTI_INSTANCE"):
+        monkeypatch.delenv(name, raising=False)
+
+    config = AppConfig(sandbox=sandbox_dict, database={"backend": "memory"})
+    app = FastAPI()
+
+    class _StopAfterWorkspace(Exception):
+        pass
+
+    def stop_at_stream_bridge(_cfg):
+        raise _StopAfterWorkspace
+
+    with patch("deerflow.runtime.make_stream_bridge", side_effect=stop_at_stream_bridge):
+        with pytest.raises(_StopAfterWorkspace):
+            async with langgraph_runtime(app, config):
+                pass
+
+    if expect_workspace:
+        assert app.state.thread_workspace_config is config
+    else:
+        assert app.state.thread_workspace_config is None
+    # Direct langgraph_runtime caller rolled back its startup binding on early failure.
+    assert sandbox_provider.get_active_sandbox_binding() is None
+    assert app.state.sandbox_binding is None
+
+
+@pytest.mark.asyncio
+async def test_langgraph_runtime_skips_duplicate_validation_when_outer_lifespan_already_bound(monkeypatch):
+    from deerflow.config.app_config import AppConfig
+    from deerflow.sandbox import sandbox_provider
+
+    for name in ("GATEWAY_WORKERS", "WEB_CONCURRENCY", "DEER_FLOW_MULTI_INSTANCE"):
+        monkeypatch.delenv(name, raising=False)
+
+    config = AppConfig(sandbox={"use": "local"}, database={"backend": "memory"})
+    app = FastAPI()
+    outer_binding = sandbox_provider.bind_sandbox_config(config.sandbox)
+    app.state.sandbox_binding = outer_binding
+
+    class _StopAfterCheck(Exception):
+        pass
+
+    monkeypatch.setattr("deerflow.sandbox.sandbox_provider.resolve_and_validate_sandbox_config", lambda *args, **kwargs: pytest.fail("must not re-validate when outer lifespan already bound"))
+    monkeypatch.setattr("app.gateway.deps._validate_login_throttle_storage", lambda _cfg: (_ for _ in ()).throw(_StopAfterCheck()))
+    with pytest.raises(_StopAfterCheck):
+        async with langgraph_runtime(app, config):
+            pass
+
+    # Outer lifespan retains ownership of the binding.
+    assert sandbox_provider.get_active_sandbox_binding() is outer_binding
+    assert app.state.sandbox_binding is outer_binding
+
+
+def test_provisioner_environment_validates_aio_short_id_and_skips_custom_aio_suffix():
+    """Built-in short ID ``aio`` is validated; unregistered custom ``:AioSandboxProvider`` classes are not."""
+    too_many = {f"OPERATOR_{index}": "true" for index in range(33)}
+    with pytest.raises(SystemExit, match="sandbox.environment carries 33 entries"):
+        _validate_provisioner_environment(_provisioner_config(too_many, use="aio"))
+
+    # Unregistered external class whose name happens to end with :AioSandboxProvider must not trigger AIO validation.
+    _validate_provisioner_environment(_provisioner_config(too_many, use="acme.custom:AioSandboxProvider"))

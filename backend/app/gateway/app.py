@@ -20,7 +20,14 @@ from app.gateway.browser_capability import ensure_browser_runtime_available
 from app.gateway.computer_capability import warn_if_computer_use_unavailable, warn_raw_cua_driver_mcp
 from app.gateway.config import get_gateway_config
 from app.gateway.csrf_middleware import CORS_EXPOSED_HEADERS, CSRFMiddleware, get_configured_cors_origins
-from app.gateway.deps import langgraph_runtime, multi_process_deployment
+from app.gateway.deps import (
+    _bind_gateway_sandbox_config,
+    _GatewaySandboxBindState,
+    _load_and_bind_gateway_startup_config,
+    _rollback_gateway_sandbox_bind,
+    langgraph_runtime,
+    multi_process_deployment,
+)
 from app.gateway.health import READINESS_CHECKPOINTER_CONFIG_ATTR, READINESS_PROVISIONER_URL_ATTR, readiness_payload
 from app.gateway.routers import (
     agents,
@@ -644,10 +651,36 @@ async def _close_computer_sessions() -> None:
 
 
 @asynccontextmanager
-async def _runtime_with_mcp_pool_shutdown(app: FastAPI, startup_config: AppConfig) -> AsyncGenerator[Callable[[], Awaitable[None]] | None, None]:
-    """Close MCP transports and initialized sandboxes after runtime shutdown."""
+async def _runtime_with_mcp_pool_shutdown(
+    app: FastAPI,
+    startup_config: AppConfig,
+    *,
+    bind_state: _GatewaySandboxBindState | None = None,
+) -> AsyncGenerator[Callable[[], Awaitable[None]] | None, None]:
+    """Bind startup sandbox config, then close MCP transports and initialized sandboxes on shutdown."""
     signal_handlers = ExitStack()
+    if bind_state is None:
+        bind_state = _GatewaySandboxBindState()
+    bind_state.runtime_entered = True
+    if bind_state.adopted_here and bind_state.binding is not None:
+        from deerflow.sandbox.sandbox_provider import _confirm_sandbox_binding_adoption
+
+        _confirm_sandbox_binding_adoption(bind_state.binding)
+        bind_state.adopted_here = False
     try:
+        if bind_state.completed:
+            sandbox_binding = bind_state.binding
+        else:
+            sandbox_binding, _installed = await _bind_gateway_sandbox_config(app, startup_config, state=bind_state)
+        if sandbox_binding is not None:
+            logger.info(
+                "Bound sandbox provider=%s factory=%s capabilities=(isolated_bash=%s, prewarm=%s, lark_cli=%s)",
+                sandbox_binding.provider_id or "custom",
+                sandbox_binding.factory_path,
+                sandbox_binding.capabilities.supports_isolated_bash,
+                sandbox_binding.capabilities.supports_prewarm,
+                sandbox_binding.capabilities.lark_cli_runtime_mode,
+            )
         ownership = getattr(getattr(startup_config, "sandbox", None), "ownership", None)
         if ownership is not None and ownership.redis_mode == "cluster":
             # Discover Redis slots before async request handlers can cold-start the provider.
@@ -656,46 +689,65 @@ async def _runtime_with_mcp_pool_shutdown(app: FastAPI, startup_config: AppConfi
         async with langgraph_runtime(app, startup_config) as drain_runs:
             yield drain_runs
     finally:
+        # Once startup binding succeeds (or runs with a lightweight test stub),
+        # this lifespan owns process-wide session and sandbox teardown via
+        # ``hold_sandbox_shutdown_ownership()``. When startup binding itself is
+        # rejected, skip shared session pools and provider shutdown so a
+        # pre-existing active host is neither disconnected nor clobbered.
+        should_shutdown = bind_state.completed or bind_state.installed_here
         try:
-            # RunManager drains active graph tasks by the time langgraph_runtime exits.
-            # Those tasks can still acquire new MCP sessions during earlier
-            # shutdown hooks, so closing the pool inside the runtime leaves fresh
-            # owner tasks and transports alive after the only close pass.
-            try:
-                from deerflow.mcp.session_pool import get_session_pool
+            if should_shutdown:
+                # RunManager drains active graph tasks by the time langgraph_runtime exits.
+                # Those tasks can still acquire new MCP sessions during earlier
+                # shutdown hooks, so closing the pool inside the runtime leaves fresh
+                # owner tasks and transports alive after the only close pass.
+                try:
+                    from deerflow.mcp.session_pool import get_session_pool
 
-                async def _close_mcp_sessions() -> None:
-                    try:
-                        await get_session_pool().close_all()
-                    except Exception:
-                        logger.error("Failed to close MCP sessions", exc_info=True)
+                    async def _close_mcp_sessions() -> None:
+                        try:
+                            await get_session_pool().close_all()
+                        except Exception:
+                            logger.error("Failed to close MCP sessions", exc_info=True)
 
-                await asyncio.wait_for(
-                    asyncio.gather(
-                        _close_mcp_sessions(),
-                        _close_computer_sessions(),
-                        return_exceptions=True,
-                    ),
-                    timeout=_SHUTDOWN_HOOK_TIMEOUT_SECONDS,
-                )
-            except TimeoutError:
-                logger.warning(
-                    "MCP and computer session shutdown exceeded %.1fs; proceeding with worker exit.",
-                    _SHUTDOWN_HOOK_TIMEOUT_SECONDS,
-                )
-            except Exception:
-                logger.exception("Failed to close MCP sessions")
+                    await asyncio.wait_for(
+                        asyncio.gather(
+                            _close_mcp_sessions(),
+                            _close_computer_sessions(),
+                            return_exceptions=True,
+                        ),
+                        timeout=_SHUTDOWN_HOOK_TIMEOUT_SECONDS,
+                    )
+                except TimeoutError:
+                    logger.warning(
+                        "MCP and computer session shutdown exceeded %.1fs; proceeding with worker exit.",
+                        _SHUTDOWN_HOOK_TIMEOUT_SECONDS,
+                    )
+                except Exception:
+                    logger.exception("Failed to close MCP sessions")
         finally:
             # Lazy tool initialization may run off the main thread, where a
-            # provider cannot install signal handlers. Close only the existing
-            # provider after runtime shutdown and MCP teardown, without allocating.
+            # provider cannot install signal handlers. Sync
+            # ``app.state.sandbox_binding`` in ``finally`` so cancellation after
+            # ``await_drained`` completes never leaves a stale state reference
+            # while preserving retry state on shutdown failure.
             try:
-                from deerflow.sandbox.sandbox_provider import shutdown_sandbox_provider
+                if should_shutdown:
+                    from deerflow.sandbox.sandbox_provider import shutdown_sandbox_provider
 
-                await await_drained(asyncio.to_thread(shutdown_sandbox_provider))
+                    await await_drained(asyncio.to_thread(shutdown_sandbox_provider))
             except Exception:
                 logger.exception("Failed to shut down sandbox provider")
             finally:
+                if should_shutdown:
+                    from deerflow.sandbox.sandbox_provider import get_active_sandbox_binding
+
+                    active = get_active_sandbox_binding()
+                    if active is not bind_state.binding:
+                        app.state.sandbox_binding = None
+                        app.state._sandbox_binding_source = None
+                    elif bind_state.binding is not None:
+                        app.state.sandbox_binding = bind_state.binding
                 signal_handlers.close()
 
 
@@ -706,14 +758,27 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
     # provider built on the event-loop thread would otherwise install SIGTERM/
     # SIGINT handlers that destroy every sandbox before uvicorn starts the run
     # drain. `_runtime_with_mcp_pool_shutdown` closes the provider afterwards.
+    bind_state = _GatewaySandboxBindState()
     with hold_sandbox_shutdown_ownership():
-        async with _gateway_lifespan(app):
-            yield
+        try:
+            async with _gateway_lifespan(app, bind_state=bind_state):
+                yield
+        finally:
+            if not bind_state.runtime_entered:
+                await _rollback_gateway_sandbox_bind(app, bind_state)
 
 
 @asynccontextmanager
-async def _gateway_lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
-    # Load config and check necessary environment variables at startup.
+async def _gateway_lifespan(
+    app: FastAPI,
+    *,
+    bind_state: _GatewaySandboxBindState | None = None,
+) -> AsyncGenerator[None, None]:
+    if bind_state is None:
+        bind_state = _GatewaySandboxBindState()
+    # Load config, bind startup sandbox config before committing singletons or
+    # mutating process-wide capacity, and check necessary environment variables
+    # at startup.
     # `startup_config` is a local snapshot used only for one-shot bootstrap
     # work (logging level, langgraph_runtime engines, channels). Request-time
     # config resolution always routes through `get_app_config()` in
@@ -721,7 +786,11 @@ async def _gateway_lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
     # visible without a process restart. We deliberately do NOT cache this
     # snapshot on `app.state` to keep that contract enforceable.
     try:
-        startup_config = get_app_config()
+        startup_config = await _load_and_bind_gateway_startup_config(
+            app,
+            load_config=get_app_config,
+            state=bind_state,
+        )
         from deerflow.config.subagent_batches_config import SubagentBatchesConfig
         from deerflow.config.subagent_runtime_config import SubagentRuntimeConfig
         from deerflow.subagents.capacity import configure_subagent_execution_capacity
@@ -829,7 +898,7 @@ async def _gateway_lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
     async with (
         personal_mcp_authority(),
         mcp_oauth_token_persistence(startup_config),
-        _runtime_with_mcp_pool_shutdown(app, startup_config) as drain_runs,
+        _runtime_with_mcp_pool_shutdown(app, startup_config, bind_state=bind_state) as drain_runs,
     ):
         logger.info("LangGraph runtime initialised")
 

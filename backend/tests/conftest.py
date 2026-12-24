@@ -10,7 +10,7 @@ import importlib.util
 import sys
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, NonCallableMock
 
 import pytest
 
@@ -154,6 +154,46 @@ def isolated_extensions_config(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
 # contextvar is unset. The fixture sets a default test user on every
 # test; tests that explicitly want to verify behaviour *without* a user
 # context should mark themselves ``@pytest.mark.no_auto_user``.
+
+
+@pytest.fixture(autouse=True)
+def _reset_sandbox_binding_state():
+    """Clear any leaked process-wide sandbox binding or provider singleton after each test.
+
+    Runs after function-scoped ``monkeypatch`` teardown so tests that patch
+    ``_default_sandbox_provider`` restore their patch first, then any leftover
+    binding or real provider singleton is cleared cleanly.
+    """
+    try:
+        from deerflow.sandbox import sandbox_provider
+    except ImportError:
+        yield
+        return
+
+    try:
+        yield
+    finally:
+        with sandbox_provider._provider_lock:
+            provider = sandbox_provider._default_sandbox_provider
+            if sandbox_provider._active_binding_token is not None:
+                sandbox_provider._active_binding_token.rolled_back = True
+            sandbox_provider._default_sandbox_provider = None
+            sandbox_provider._default_sandbox_factory_path = None
+            sandbox_provider._default_sandbox_provider_binding = None
+            sandbox_provider._active_sandbox_binding = None
+            sandbox_provider._active_binding_token = None
+            sandbox_provider._lifecycle_generation += 1
+            sandbox_provider._state_generation += 1
+        if provider is not None:
+            from deerflow.sandbox.lease import discard_sandbox_lease_manager
+
+            discard_sandbox_lease_manager(provider)
+            reset_fn = getattr(provider, "reset", None)
+            if callable(reset_fn) and isinstance(provider, sandbox_provider.SandboxProvider) and not isinstance(provider, NonCallableMock) and type(provider).__module__.startswith("deerflow.sandbox.local"):
+                try:
+                    reset_fn()
+                except Exception:
+                    pass
 
 
 @pytest.fixture(autouse=True)

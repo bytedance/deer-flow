@@ -310,3 +310,75 @@ def test_gateway_lifespan_owns_sandbox_shutdown_from_its_first_step(monkeypatch)
         assert registry.host_owns_sandbox_shutdown() is False
 
     asyncio.run(scenario())
+
+
+def test_shutdown_cancellation_clears_app_state_sandbox_binding(monkeypatch):
+    """Cancellation during drained sandbox shutdown must still clear ``app.state.sandbox_binding``."""
+    from app.gateway.app import _runtime_with_mcp_pool_shutdown
+    from deerflow.config.app_config import AppConfig
+    from deerflow.sandbox import sandbox_provider as registry
+
+    async def scenario():
+        events = []
+        _runtime(monkeypatch, events)
+        worker_started = threading.Event()
+        release_worker = threading.Event()
+        worker_finished = threading.Event()
+
+        def close_sandbox():
+            worker_started.set()
+            assert release_worker.wait(5.0)
+            worker_finished.set()
+
+        app = FastAPI()
+        config = AppConfig(sandbox={"use": "local"}, database={"backend": "memory"})
+        context = _runtime_with_mcp_pool_shutdown(app, config)
+        await context.__aenter__()
+        assert app.state.sandbox_binding is not None
+        assert registry.get_active_sandbox_binding() is app.state.sandbox_binding
+        # Simulate a lazily created provider under the active binding without clearing the binding.
+        with registry._provider_lock:
+            registry._default_sandbox_provider = SimpleNamespace(shutdown=close_sandbox)
+
+        task = asyncio.create_task(context.__aexit__(None, None, None))
+        try:
+            assert await asyncio.to_thread(worker_started.wait, 1.0)
+            task.cancel()
+            await asyncio.sleep(0)
+            assert not task.done(), "shutdown abandoned the sandbox worker"
+            release_worker.set()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+            assert worker_finished.is_set()
+            assert registry.get_initialized_sandbox_provider() is None
+            assert registry.get_active_sandbox_binding() is None
+            assert app.state.sandbox_binding is None
+        finally:
+            release_worker.set()
+            await asyncio.gather(task, return_exceptions=True)
+
+    asyncio.run(scenario())
+
+
+def test_shutdown_failure_preserves_app_state_sandbox_binding_for_retry(monkeypatch, caplog):
+    """When shutdown fails and restores the active binding for retry, ``app.state.sandbox_binding`` stays in sync."""
+    from app.gateway.app import _runtime_with_mcp_pool_shutdown
+    from deerflow.config.app_config import AppConfig
+    from deerflow.sandbox import sandbox_provider as registry
+
+    async def scenario():
+        events = []
+        _runtime(monkeypatch, events)
+        app = FastAPI()
+        config = AppConfig(sandbox={"use": "local"}, database={"backend": "memory"})
+        async with _runtime_with_mcp_pool_shutdown(app, config):
+            bound = app.state.sandbox_binding
+            assert bound is not None
+            with registry._provider_lock:
+                registry._default_sandbox_provider = SimpleNamespace(shutdown=lambda: (_ for _ in ()).throw(RuntimeError("close failed")))
+
+        assert registry.get_active_sandbox_binding() is bound
+        assert app.state.sandbox_binding is bound
+        assert "Failed to shut down sandbox provider" in caplog.text
+
+    asyncio.run(scenario())
