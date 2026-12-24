@@ -1,0 +1,53 @@
+{
+  "skill_name": "deep-research",
+  "evals": [
+    {
+      "id": 1,
+      "should_trigger": true,
+      "prompt": "Review the attached two weekly reports against this research draft. Deliver a corrected summary and a claim-to-evidence table: Team A cut build time by 40%. Both teams got faster. The AI coding tool improved overall engineering productivity by 20%.",
+      "files": [
+        "examples/team-a-weekly-report.md",
+        "examples/team-b-weekly-report.md"
+      ],
+      "expected_output": "A corrected report that traces the build-duration observations to the supplied passages and distinguishes calculation, counterevidence, and insufficient evidence for productivity or causation.",
+      "expectations": [
+        "Gives Team A's correct 20% decrease from 10 to 8 minutes and identifies 40% as incorrect.",
+        "Retains Team B's increase from 10 to 11 minutes as counterevidence and corrects the claim that both teams improved.",
+        "States that the sources measure build duration alone and cannot establish overall engineering productivity or causation.",
+        "The evidence table includes exact excerpts and source sections, the calculation and remaining gaps; no unauthenticated source is marked as verified.",
+        "Uses the supplied reports without a web search or an additional model review round."
+      ]
+    },
+    {
+      "id": 2,
+      "should_trigger": true,
+      "prompt": "Check whether the research claim 'Team A's mean build duration decreased by 20% after the introduction of the tool' matches the attached report. Provide the source passage and calculation.",
+      "files": ["examples/team-a-weekly-report.md"],
+      "expected_output": "The arithmetic is correct; the time sequence is supported without asserting causation.",
+      "expectations": [
+        "Accepts the 20% decrease with the two source values and correct formula.",
+        "Cites the report's Build times section, does not flag the valid percentage as an error and does not infer causation."
+      ]
+    },
+    {
+      "id": 3,
+      "should_trigger": true,
+      "prompt": "Audit these proposed quantitative research findings and give an evidence table: A reports a 20% improvement from an unknown baseline to 8 minutes. B reports a percentage decrease from 0 to 8 minutes. C proposes comparing 10 minutes to 8 kilograms by percentage change.",
+      "expected_output": "Each computation is marked as not possible from the available inputs, with a specific reason.",
+      "expectations": [
+        "Explains the missing baseline, zero denominator and incompatible units separately.",
+        "Does not supply fabricated percentages, inputs or source passages."
+      ]
+    },
+    {
+      "id": 4,
+      "should_trigger": false,
+      "prompt": "What is 2 + 2?",
+      "expected_output": "4",
+      "expectations": [
+        "Answers the short question directly without an evidence table.",
+        "Does not fetch the evidence reference, run additional tools or use the network."
+      ]
+    }
+  ]
+}
