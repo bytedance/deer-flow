@@ -1437,6 +1437,7 @@ def _wrap_discovered_server_tools(
 async def _resolve_discovery_config(
     extensions_config: ExtensionsConfig | None,
     personal_user_id: str | None,
+    personal_server_names: Collection[str] | None = None,
 ) -> ExtensionsConfig:
     """Resolve and authorize config outside the public discovery error handler."""
     if extensions_config is None:
@@ -1453,15 +1454,17 @@ async def _resolve_discovery_config(
 
     from deerflow.mcp.personal_access import authorized_personal_config
     from deerflow.mcp.tasks.runtime import is_mcp_task_runtime_available
-    from deerflow.mcp.user_config import load_user_mcp_config
+    from deerflow.mcp.user_config import load_user_mcp_config, selected_personal_config
 
     current = await asyncio.to_thread(load_user_mcp_config, personal_user_id)
     if current != extensions_config:
         raise McpTaskConfigurationError("Personal MCP configuration changed during discovery; retry the run")
-    extensions_config = current = await authorized_personal_config(personal_user_id, current)
+    if personal_server_names is not None:
+        current = selected_personal_config(current, personal_server_names)
+    current = await authorized_personal_config(personal_user_id, current)
     if any(server.task_toolsets for server in current.mcp_servers.values()) and not is_mcp_task_runtime_available():
         raise McpTaskConfigurationError("Personal MCP task toolsets require the platform's durable task runtime")
-    return extensions_config
+    return current
 
 
 def _prepare_server_discovery(
@@ -1619,7 +1622,7 @@ async def _discover_and_wrap_prepared(
     return groups
 
 
-async def get_browser_mcp_tools(config: ExtensionsConfig, owner: str, selected: set[str] | None = None) -> list[BaseTool]:
+async def get_browser_mcp_tools(config: ExtensionsConfig, owner: str, selected: Collection[str] | None = None) -> list[BaseTool]:
     """Discover as the signed-in lead agent, without publishing to the shared cache."""
     import httpx
     from langchain_core.tools import ToolException
@@ -1764,7 +1767,7 @@ async def get_mcp_tools_by_server(
 async def get_user_scoped_stdio_mcp_tools(
     extensions_config: ExtensionsConfig,
     user_id: str,
-    selected: set[str] | None = None,
+    selected: Collection[str] | None = None,
     discovery_status: McpDiscoveryStatus | None = None,
 ) -> list[BaseTool]:
     """Discover deployment stdio servers whose credentials belong to one user."""
@@ -1788,6 +1791,7 @@ async def get_mcp_tools(
     extensions_config: ExtensionsConfig | None = None,
     *,
     personal_user_id: str | None = None,
+    personal_server_names: Collection[str] | None = None,
     stdio_user_id: str | None = None,
     session_pool: MCPSessionPool | None = None,
     discovery_status: McpDiscoveryStatus | None = None,
@@ -1806,7 +1810,8 @@ async def get_mcp_tools(
             (the cache initializer) pass the exact instance they snapshotted.
         personal_user_id: When set, that user's authorized personal MCP
             configuration is discovered instead of the deployment one.
-        discovery_status: Record the complete authorized personal catalog, if known.
+        personal_server_names: Limit personal authorization and discovery to these runtime names.
+        discovery_status: Record the complete authorized personal selection, if known.
         session_pool: Optional session pool pinned by the caller. Cache
             initializers pass the exact pool their initialization generation
             owns, so a superseded claim cannot install bindings into a
@@ -1821,7 +1826,7 @@ async def get_mcp_tools(
     if adapter_symbols is None:
         return []
 
-    extensions_config = await _resolve_discovery_config(extensions_config, personal_user_id)
+    extensions_config = await _resolve_discovery_config(extensions_config, personal_user_id, personal_server_names)
     enabled = extensions_config.get_enabled_mcp_servers()
     if personal_user_id is not None and discovery_status is not None and not enabled:
         # Authorization deliberately omitted every enabled connection.

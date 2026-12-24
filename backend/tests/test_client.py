@@ -1494,13 +1494,12 @@ class TestClientMcpSelection:
         personal.parent.mkdir(parents=True)
         personal.write_text(json.dumps({"mcpServers": {"mine": {"type": "sse", "url": "https://mcp.example", "personal_public_network": True}}}), encoding="utf-8", newline="\n")
 
-    @pytest.mark.no_auto_user
-    @pytest.mark.parametrize("change", ["replace", "recover", "role", "legacy", "empty", "mixed", "partial", "privileged-empty"])
-    def test_personal_catalog_tracks_same_owner_edits(self, offline_client, discovery_session, monkeypatch, change):
+    @pytest.fixture
+    def catalog_turn(self, offline_client, discovery_session, monkeypatch):
         from _agent_e2e_helpers import FakeToolCallingModel
         from langchain_core.outputs import ChatGeneration, ChatResult
 
-        from deerflow.mcp.user_config import personal_server_name, user_mcp_config_path
+        from deerflow.mcp.user_config import user_mcp_config_path
 
         client, deployment = offline_client
         deployment.write_text("{}", encoding="utf-8", newline="\n")
@@ -1522,6 +1521,118 @@ class TestClientMcpSelection:
 
         monkeypatch.setattr("deerflow.client.create_chat_model", lambda **kwargs: CatalogModel(responses=[]))
 
+        def turn(expected=None):
+            expected_name, url = expected or (None, None)
+            catalogs.clear()
+            discovery_session.sse_calls.clear()
+            client.chat("catalog", user_id="alice", thread_id="same-thread")
+            assert catalogs and all(names == ({expected_name} if expected_name else set()) for names in catalogs)
+            assert discovery_session.sse_calls == ([("search", url)] if url else [])
+            return client._agent
+
+        return turn, path
+
+    @pytest.mark.no_auto_user
+    @pytest.mark.parametrize("selection", [[], ["main"], ["extra"]], ids=["empty", "subset", "active"])
+    def test_personal_discovery_follows_installation_selection(self, offline_client, catalog_turn, discovery_session, monkeypatch, selection):
+        from langchain_mcp_adapters import sessions
+
+        from deerflow.mcp.user_config import personal_server_name
+
+        client, _ = offline_client
+        client._agent_name = "researcher"
+        monkeypatch.setattr("deerflow.client.load_agent_config", lambda *args, **kwargs: AgentConfig(name="researcher", mcp_plugins=selection))
+        turn, path = catalog_turn
+        servers = {key: {"type": "sse", "url": f"https://{key}.example", "personal_public_network": True, "capability": {"id": key}} for key in ("main", "extra")}
+
+        def save():
+            path.write_text(json.dumps({"mcpServers": servers}), encoding="utf-8", newline="\n")
+            if selection:
+                key = selection[0]
+                return personal_server_name("alice", key, servers[key]) + "_search", servers[key]["url"]
+            return None
+
+        expected = save()
+        connect = sessions.sse_client
+        failures = []
+
+        def unavailable(url, *args, **kwargs):
+            if url == servers["extra"]["url"]:
+                failures.append(url)
+                raise OSError("offline")
+            return connect(url, *args, **kwargs)
+
+        with patch.object(sessions, "sse_client", unavailable):
+            if selection == ["extra"]:
+                assert turn() is None
+                assert failures == [servers["extra"]["url"]]
+            else:
+                graph = turn(expected)
+                assert not failures
+                assert discovery_session.listed == ([expected[1]] if expected else [])
+                discovery_session.listed.clear()
+                assert graph is not None and turn(expected) is graph
+                servers["extra"]["url"] = "https://edited.example"
+                assert turn(save()) is graph
+                assert not failures and not discovery_session.listed
+                # Even a privileged excluded connection should not require a role lookup.
+                checker = AsyncMock(return_value=True)
+                monkeypatch.setattr("deerflow.mcp.personal_access._admin_checker", checker)
+                servers["extra"].pop("personal_public_network")
+                assert turn(save()) is graph
+                checker.assert_not_awaited()
+                assert not failures and not discovery_session.listed
+                return
+
+        graph = turn(expected)
+        assert discovery_session.listed == [expected[1]]
+        discovery_session.listed.clear()
+        assert graph is not None and turn(expected) is graph
+        assert not discovery_session.listed
+        servers["extra"]["url"] = "https://edited.example"
+        assert turn(save()) is not graph
+
+    @pytest.mark.no_auto_user
+    @pytest.mark.parametrize("origin", ["personal", "deployment"])
+    def test_personal_installation_ambiguity_invalidates_the_cached_selection(self, offline_client, catalog_turn, discovery_session, monkeypatch, origin):
+        from deerflow.mcp.user_config import personal_server_name
+
+        client, deployment = offline_client
+        client._agent_name = "researcher"
+        monkeypatch.setattr("deerflow.client.load_agent_config", lambda *args, **kwargs: AgentConfig(name="researcher", mcp_plugins=["chosen"]))
+        turn, path = catalog_turn
+        server = {"type": "sse", "url": "https://chosen.example", "personal_public_network": True, "capability": {"id": "chosen"}, "tool_name_prefix": True}
+        name = personal_server_name("alice", "mine", server)
+        servers = {}
+        if origin == "deployment":
+            deployment.write_text(json.dumps({"mcpServers": {name: server}}), encoding="utf-8", newline="\n")
+        else:
+            servers["mine"] = server
+
+        def save_and_turn(expected=None):
+            path.write_text(json.dumps({"mcpServers": servers}), encoding="utf-8", newline="\n")
+            discovery_session.listed.clear()
+            graph = turn(expected)
+            assert graph is not None
+            return graph
+
+        chosen = (name + "_search", server["url"])
+        first = save_and_turn(chosen)
+        servers["other"] = {**server, "enabled": False}
+        hidden = save_and_turn()
+        assert hidden is not first and not discovery_session.listed
+        assert save_and_turn() is hidden
+        del servers["other"]
+        assert save_and_turn(chosen) is not hidden
+
+    @pytest.mark.no_auto_user
+    @pytest.mark.parametrize("change", ["replace", "recover", "role", "legacy", "empty", "mixed", "partial", "privileged-empty"])
+    def test_personal_catalog_tracks_same_owner_edits(self, offline_client, catalog_turn, discovery_session, monkeypatch, change):
+        from deerflow.mcp.user_config import personal_server_name
+
+        client, _ = offline_client
+        turn, path = catalog_turn
+
         def save(url):
             server = {"type": "sse", "url": url}
             if change != "legacy":
@@ -1531,15 +1642,6 @@ class TestClientMcpSelection:
                 servers["empty"] = {"type": "sse", "url": "https://empty.example", "personal_public_network": True}
             path.write_text(json.dumps({"mcpServers": servers}), encoding="utf-8", newline="\n")
             return personal_server_name("alice", "mine", server) + "_search", url
-
-        def turn(expected=None):
-            expected_name, url = expected or (None, None)
-            catalogs.clear()
-            discovery_session.sse_calls.clear()
-            client.chat("catalog", user_id="alice", thread_id="same-thread")
-            assert catalogs and all(names == ({expected_name} if expected_name else set()) for names in catalogs)
-            assert discovery_session.sse_calls == ([("search", url)] if url else [])
-            return client._agent
 
         def stable(expected, listed):
             discovery_session.listed.clear()

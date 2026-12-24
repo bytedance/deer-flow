@@ -30,7 +30,7 @@ from deerflow.tools.builtins import (
     task_tool,
     view_image_tool,
 )
-from deerflow.tools.mcp_metadata import get_mcp_source, tag_mcp_tool
+from deerflow.tools.mcp_metadata import tag_mcp_tool
 from deerflow.tools.sync import make_sync_tool_wrapper
 
 logger = logging.getLogger(__name__)
@@ -303,6 +303,7 @@ def get_available_tools(
         try:
             from deerflow.config.extensions_config import ExtensionsConfig
             from deerflow.mcp.cache import get_cached_mcp_tools, refresh_mcp_cache_if_active
+            from deerflow.mcp.user_tools import get_user_mcp_tools, resolve_mcp_selection
 
             try:
                 extensions_config = ExtensionsConfig.from_file()
@@ -316,11 +317,23 @@ def get_available_tools(
             else:
                 owner = resolve_runtime_owner(None) if isinstance(mcp_user_id, _AutoSentinel) else mcp_user_id
                 personal_owner = owner if isinstance(personal_mcp_user_id, _AutoSentinel) else personal_mcp_user_id
+
+                personal_tools = []
+                personal_status: McpDiscoveryStatus = {}
+                try:
+                    selection = resolve_mcp_selection(personal_owner, extensions_config, mcp_plugins)
+                except Exception as exc:
+                    logger.warning("Could not load personal MCP config (%s)", type(exc).__name__)
+                    selection = resolve_mcp_selection(None, extensions_config, mcp_plugins)
+                else:
+                    try:
+                        personal_tools, _ = get_user_mcp_tools(personal_owner, selection=selection, discovery_status=personal_status)
+                    except Exception as exc:
+                        logger.warning("Could not load personal MCP tools (%s)", type(exc).__name__)
+                        personal_status.clear()
+                selected = selection.deployment_names
                 if extensions_config.get_discoverable_mcp_servers():
                     if owner and mcp_discovery_status is not None:
-                        from deerflow.capabilities.runtime import selected_mcp_server_names
-
-                        selected = None if mcp_plugins is None else selected_mcp_server_names(mcp_plugins, extensions_config)
                         expected_user_servers = [
                             name for name, server in extensions_config.get_discoverable_mcp_servers().items() if server.uses_user_scoped_stdio_auth and (selected is None or name in selected) and server.user_auth.users.get(owner, "")
                         ]
@@ -344,22 +357,9 @@ def get_available_tools(
                     # MCP pays no config-hashing or discovery cost, while one that
                     # did still checks the existing cache for staleness.
                     refresh_mcp_cache_if_active()
-                from deerflow.mcp.user_tools import get_user_mcp_tools
-
-                personal_status: McpDiscoveryStatus = {}
-                try:
-                    personal_tools, personal_config = get_user_mcp_tools(personal_owner, discovery_status=personal_status)
-                except Exception as exc:
-                    # Invalid personal credentials must neither be logged nor
-                    # bypass explicit selection of the platform tools.
-                    logger.warning("Could not load personal MCP tools (%s)", type(exc).__name__)
-                    personal_status.clear()
-                    personal_tools, personal_config = [], ExtensionsConfig()
                 if owner and any(server.uses_user_scoped_stdio_auth for server in extensions_config.get_discoverable_mcp_servers().values()):
-                    from deerflow.capabilities.runtime import selected_mcp_server_names
                     from deerflow.mcp.tools import get_user_scoped_stdio_mcp_tools
 
-                    selected = None if mcp_plugins is None else selected_mcp_server_names(mcp_plugins, extensions_config)
                     if mcp_discovery_status is not None:
                         mcp_discovery_status["complete"] = False
                     try:
@@ -382,26 +382,17 @@ def get_available_tools(
                         mcp_discovery_status["personal_servers"] = personal_status["personal_servers"]
                     else:
                         mcp_discovery_status["complete"] = False
-                colliding_names = extensions_config.mcp_servers.keys() & personal_config.mcp_servers.keys()
-                if colliding_names:
-                    # A deployment name can match a generated personal runtime
-                    # name. Keep only the deployment tool and its routing metadata.
-                    logger.warning("Skipping personal MCP tools with deployment name collisions: %s", sorted(colliding_names))
-                    personal_tools = [tool for tool in personal_tools if (source := get_mcp_source(tool)) and source["server_name"] not in colliding_names]
-                    available_servers = {name: server for name, server in personal_config.mcp_servers.items() if name not in colliding_names}
-                    personal_config = personal_config.model_copy(update={"mcp_servers": available_servers})
-                mcp_tools = [*mcp_tools, *personal_tools]
+                    if selected is not None:
+                        mcp_discovery_status["selected_deployment"] = selected
+                if selected is not None:
+                    from deerflow.capabilities.runtime import filter_mcp_server_names
+
+                    mcp_tools = filter_mcp_server_names(mcp_tools, selected)
+                mcp_tools.extend(personal_tools)
                 if mcp_browser_user and any(server.uses_browser_oauth for server in extensions_config.get_enabled_mcp_servers().values()):
-                    from deerflow.capabilities.runtime import selected_mcp_server_names
                     from deerflow.mcp.tools import get_browser_mcp_tools
 
-                    selected = None if mcp_plugins is None else selected_mcp_server_names(mcp_plugins, extensions_config)
                     mcp_tools.extend(make_sync_tool_wrapper(get_browser_mcp_tools, "browser MCP discovery")(extensions_config, mcp_browser_user, selected))
-                extensions_config = extensions_config.model_copy(update={"mcp_servers": {**extensions_config.mcp_servers, **personal_config.mcp_servers}})
-                if mcp_plugins is not None:
-                    from deerflow.capabilities.runtime import filter_mcp_plugins
-
-                    mcp_tools = filter_mcp_plugins(mcp_tools, mcp_plugins, extensions_config)
         except ImportError:
             if mcp_discovery_status is not None:
                 mcp_discovery_status["complete"] = False

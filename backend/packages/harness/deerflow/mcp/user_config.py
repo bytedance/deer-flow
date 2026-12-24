@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+from collections.abc import Collection
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, TypedDict
@@ -20,6 +21,7 @@ class McpDiscoveryStatus(TypedDict, total=False):
 
     complete: bool
     personal_servers: tuple[str, ...]
+    selected_deployment: frozenset[str]
 
 
 @dataclass(frozen=True)
@@ -71,6 +73,11 @@ def load_user_mcp_config(user_id: str) -> ExtensionsConfig:
     if any(server.agent_auth or server.uses_browser_oauth for server in config.mcp_servers.values()):
         raise ValueError("agent_auth and user_oauth are available only for deployment MCP servers")
     return config
+
+
+def selected_personal_config(config: ExtensionsConfig, names: Collection[str]) -> ExtensionsConfig:
+    """Keep declaration order in both discovery and the cached catalog comparison."""
+    return config.model_copy(update={"mcp_servers": {name: server for name, server in config.mcp_servers.items() if name in names}})
 
 
 def _file_signature(path: Path) -> _FileSignature:

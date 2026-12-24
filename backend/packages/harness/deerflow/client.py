@@ -57,7 +57,7 @@ from deerflow.config.extensions_config import (
 from deerflow.config.paths import get_paths
 from deerflow.config.subagent_runtime_config import SubagentRuntimeConfig
 from deerflow.mcp.lifecycle import LIFECYCLE_KEY, plan_mcp_lifecycle
-from deerflow.mcp.user_config import McpDiscoveryStatus, load_user_mcp_config
+from deerflow.mcp.user_config import McpDiscoveryStatus, selected_personal_config
 from deerflow.mcp_scope import THREAD_INCARNATION_CONTEXT_KEY
 from deerflow.models import create_chat_model
 from deerflow.models.reasoning import reasoning_capabilities_payload, resolve_reasoning_contract
@@ -187,19 +187,24 @@ class _CachedAgent:
     # A host can supply tools without reading the personal catalog. An empty
     # tuple means discovery ran and must still detect the first addition.
     personal_servers: tuple[str, ...] | None = None
+    selected_deployment: frozenset[str] | None = None
 
-    def matches_personal_catalog(self, owner: str | None) -> bool:
+    def matches_personal_catalog(self, owner: str | None, plugins: list[str] | None) -> bool:
         if self.personal_servers is None:
             return True
-        if not owner:
+        if not owner or plugins == []:
             return not self.personal_servers
         try:
             # Runtime names include the owner and a digest of the literal
             # connection definition, even across equal-size, same-mtime edits.
             from deerflow.mcp.personal_access import authorized_personal_config, requires_admin
+            from deerflow.mcp.user_tools import resolve_mcp_selection
             from deerflow.tools.sync import make_sync_tool_wrapper
 
-            config = load_user_mcp_config(owner)
+            selection = resolve_mcp_selection(owner, ExtensionsConfig.from_file(), plugins)
+            if selection.deployment_names != self.selected_deployment:
+                return False
+            config = selected_personal_config(selection.personal, selection.personal_names)
             if any(requires_admin(server) for server in config.get_enabled_mcp_servers().values()):
                 config = make_sync_tool_wrapper(authorized_personal_config, "personal MCP access")(owner, config)
             return self.personal_servers == tuple(config.get_enabled_mcp_servers())
@@ -439,7 +444,7 @@ class DeerFlowClient:
         # Snapshot the key and graph together; another turn may replace the
         # cache entry without affecting the graph this turn has selected.
         cached = self._agent_cache
-        if cached is not None and cached.key == key and cached.matches_personal_catalog(owner):
+        if cached is not None and cached.key == key and cached.matches_personal_catalog(owner, mcp_plugins):
             return cached.graph, cached.model_name
 
         thinking_enabled = cfg.get("thinking_enabled", True)
@@ -638,7 +643,7 @@ class DeerFlowClient:
 
         graph = create_agent(**kwargs)
         if mcp_discovery_status["complete"]:
-            self._agent_cache = _CachedAgent(key, graph, model_name, mcp_discovery_status.get("personal_servers"))
+            self._agent_cache = _CachedAgent(key, graph, model_name, mcp_discovery_status.get("personal_servers"), mcp_discovery_status.get("selected_deployment"))
         else:
             # A partial per-user catalog must not become sticky. Leave the
             # graph available for this invocation, then retry discovery on the
