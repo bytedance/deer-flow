@@ -20,10 +20,11 @@ dependency-free style.
 from __future__ import annotations
 
 import math
-import re
 from collections.abc import Iterator
 from itertools import islice
 from typing import Any
+
+from .word_runs import iter_word_runs
 
 try:
     import jieba
@@ -32,10 +33,6 @@ try:
 except ImportError:  # pragma: no cover - exercised via the tokenizer fallback
     _jieba_available = False
 
-# CJK runs, or any other run of Unicode word characters (Cyrillic, Hangul,
-# Arabic, accented Latin, ...); matching only ASCII words made every other
-# script tokenize to nothing.
-_WORD_RE = re.compile(r"[\u3400-\u4dbf\u4e00-\u9fff]+|(?:(?![\u3400-\u4dbf\u4e00-\u9fff])\w)+")
 
 #: A token pair overlaps when the tokens are equal or one is a prefix of the
 #: other (minimum 4 characters so short words do not over-match).
@@ -64,13 +61,17 @@ def cjk_token(part: str) -> list[str]:
 
 
 def iter_fallback_tokens(text: str) -> Iterator[str]:
-    """Split text into words and CJK bigrams without jieba."""
-    for match in _WORD_RE.finditer(text):
-        part = match.group()
-        if "\u3400" <= part[0] <= "\u9fff":
-            yield from cjk_token(part)
+    """Split text into words and CJK bigrams without jieba.
+
+    Words of any script stay whole (accented Latin, Cyrillic, Hangul, Devanagari
+    with its vowel marks, ...); a change of script ends a word, so a Latin
+    identifier next to kana or Hangul is still its own token.
+    """
+    for is_cjk, run in iter_word_runs(text):
+        if is_cjk:
+            yield from cjk_token(run)
         else:
-            yield part
+            yield run
 
 
 def tokenize(text: str) -> list[str]:

@@ -117,6 +117,41 @@ class TestLexicalRelevance:
         # CJK runs still become bigrams next to non-ASCII words.
         assert tokenize("café 数据库") == ["café", "数据", "据库"]
 
+    def test_combining_marks_stay_with_their_word_without_jieba(self, monkeypatch):
+        import unicodedata
+
+        from deerflow.agents.memory.backends.deermem.deermem.core import relevance
+
+        monkeypatch.setattr(relevance, "_jieba_available", False)
+        assert tokenize("मुझे लाल पसंद है") == ["मुझे", "लाल", "पसंद", "है"]
+        assert tokenize("كَتَبَ الوَلَدُ") == ["كَتَبَ", "الوَلَدُ"]
+        decomposed = unicodedata.normalize("NFD", "café")
+        assert decomposed != "café"
+        assert tokenize(decomposed) == [decomposed]
+
+    def test_latin_identifiers_are_separate_tokens_next_to_other_scripts(self, monkeypatch):
+        from deerflow.agents.memory.backends.deermem.deermem.core import relevance
+
+        monkeypatch.setattr(relevance, "_jieba_available", False)
+        assert tokenize("ユーザーはPythonを使用") == ["ユーザーは", "python", "を", "使用"]
+        assert tokenize("사용자는 SQL을 좋아한다") == ["사용자는", "sql", "을", "좋아한다"]
+        assert tokenize("Münchenで働く") == ["münchen", "で", "働", "く"]
+
+    @pytest.mark.parametrize(
+        ("query", "matching", "unrelated"),
+        [
+            ("Python 設定", "ユーザーはPythonを使用", "ユーザーはGoを使用"),
+            ("SQL 사용법", "사용자는 SQL을 좋아한다", "사용자는 Go를 좋아한다"),
+        ],
+    )
+    def test_mixed_script_query_ranks_the_matching_fact_first(self, monkeypatch, query, matching, unrelated):
+        from deerflow.agents.memory.backends.deermem.deermem.core import relevance
+
+        monkeypatch.setattr(relevance, "_jieba_available", False)
+        # The unrelated fact has the higher stored confidence, so only lexical relevance can put the match first.
+        facts = [_make_fact(unrelated, confidence=0.9), _make_fact(matching, confidence=0.7)]
+        assert rank_facts(facts, query)[0]["content"] == matching
+
     def test_relevance_ranks_non_latin_facts_without_jieba(self, monkeypatch):
         from deerflow.agents.memory.backends.deermem.deermem.core import relevance
 

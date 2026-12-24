@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import copy
 import logging
+import unicodedata
 
 import pytest
 
@@ -315,6 +316,9 @@ def test_tokenizer_combines_words_and_cjk_bigrams():
         ("사용자는 Python을 좋아한다", "사용자는 Python을 싫어한다"),
         # Arabic: "likes Python" vs "dislikes Python".
         ("المستخدم يحب Python", "المستخدم يكره Python"),
+        # Devanagari: "I like red" vs "I like blue". The vowel signs are combining marks that \w does not match,
+        # so splitting on them left fragments that scored 6/7 and merged the two facts.
+        ("मुझे लाल पसंद है", "मुझे नीला पसंद है"),
     ],
 )
 def test_contradicting_facts_in_non_latin_scripts_are_not_merged(old, new):
@@ -330,6 +334,30 @@ def test_tokenizer_keeps_non_ascii_words_whole():
     assert _fact_content_tokens("Prefers café, 用户在北京") == ["prefers", "café", "用户", "户在", "在北", "北京"]
     # Accented facts that differ by one city stay distinct instead of scoring on the split pieces.
     assert _fact_content_similarity("Der Nutzer wohnt in München", "Der Nutzer wohnt in Zürich") == pytest.approx(4 / 6)
+
+
+def test_tokenizer_keeps_combining_marks_with_their_word():
+    # Devanagari vowel signs and anusvara are combining marks (Mn/Mc), not word characters.
+    assert _fact_content_tokens("मुझे लाल पसंद है") == ["मुझे", "लाल", "पसंद", "है"]
+    # Arabic diacritics and zero-width non-joiners inside Persian words.
+    assert _fact_content_tokens("كَتَبَ الوَلَدُ") == ["كَتَبَ", "الوَلَدُ"]
+    assert _fact_content_tokens("می\u200cخواهم") == ["می\u200cخواهم"]
+    # A decomposed accent (e + U+0301) stays attached to its letter.
+    decomposed = unicodedata.normalize("NFD", "café")
+    assert decomposed != "café"
+    assert _fact_content_tokens(f"Prefers {decomposed}") == ["prefers", decomposed]
+    # A mark with nothing to attach to is dropped instead of becoming a token.
+    assert _fact_content_tokens("\u0301 word") == ["word"]
+
+
+def test_tokenizer_splits_latin_identifiers_from_adjacent_scripts():
+    # Particles glued to a Latin identifier must not hide it from matching.
+    assert _fact_content_tokens("ユーザーはPythonを使用") == ["ユーザーは", "python", "を", "使用"]
+    assert _fact_content_tokens("사용자는 SQL을 좋아한다") == ["사용자는", "sql", "을", "좋아한다"]
+    assert _fact_content_tokens("Привет,Python3и") == ["привет", "python3", "и"]
+    # Accented Latin letters are Latin: the word stays whole next to Latin text and ends at another script.
+    assert _fact_content_tokens("Prefers café au lait") == ["prefers", "café", "au", "lait"]
+    assert _fact_content_tokens("Münchenで働く") == ["münchen", "で", "働", "く"]
 
 
 @pytest.mark.parametrize("override", [{"scope": "thread"}, {"confidence": 0.1}])
