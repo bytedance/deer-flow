@@ -128,7 +128,7 @@ labels:
     description: Extension-related proposal or issue (classification only)
   - name: "extension:provision-approved"
     color: 0e8a16
-    description: Maintainer-approved request for organization repository provisioning draft
+    description: Approved by a maintainer for repository provisioning
   - name: extension-compat-regression
     color: b60205
     description: Released extension fails a declared host line (auto-managed)
