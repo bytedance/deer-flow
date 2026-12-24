@@ -95,7 +95,7 @@ def _stub_specstream(module, url):
 
 def _stub_serply(module, url):
     data = {"results": [{"title": "t", "link": url, "description": "c"}]}
-    return [patch.object(module, "_get_api_key", return_value="k"), patch.object(module, "_serply_get", return_value=(data, None))], _sync(module.web_search_tool)
+    return [patch.object(module, "_get_api_key", return_value="k"), patch.object(module, "_serply_get", return_value=(data, None, None))], _sync(module.web_search_tool)
 
 
 def _stub_groundroute(module, url):

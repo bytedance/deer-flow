@@ -123,12 +123,14 @@ def _response_rows(data: dict, rows_key: str, query: str) -> tuple[list[dict], s
     return usable, None
 
 
-def _serply_get(path: str, api_key: str, query: str, params: dict[str, object]) -> tuple[dict | None, str | None]:
+def _serply_get(path: str, api_key: str, query: str, params: dict[str, object]) -> tuple[dict | None, str | None, int | None]:
     """Send a GET request to a Serply endpoint.
 
-    Returns a ``(data, error_json)`` tuple: on success ``data`` is the parsed
-    JSON response and ``error_json`` is ``None``; on failure ``data`` is ``None``
-    and ``error_json`` is a serialized structured error ready to return.
+    Returns a ``(data, error_json, status_code)`` tuple: on success ``data`` is
+    the parsed JSON response and the other two are ``None``; on failure ``data``
+    is ``None`` and ``error_json`` is a serialized structured error ready to
+    return. ``status_code`` is set only when Serply answered with a non-2xx
+    response.
     """
     headers = {
         "X-Api-Key": api_key,
@@ -142,15 +144,16 @@ def _serply_get(path: str, api_key: str, query: str, params: dict[str, object]) 
         data = response.json()
         if not isinstance(data, dict):
             logger.error("Serply returned an unexpected payload type: %s", type(data).__name__)
-            return None, _unexpected_format_error(query)
-        return data, None
+            return None, _unexpected_format_error(query), None
+        return data, None, None
     except httpx.HTTPStatusError as e:
+        status_code = e.response.status_code
         resp_text = (e.response.text or "")[:500]
-        logger.error("Serply API returned HTTP %s: %s", e.response.status_code, resp_text)
-        return None, json.dumps({"error": f"Serply API error: HTTP {e.response.status_code}", "query": query}, ensure_ascii=False)
+        logger.error("Serply API returned HTTP %s: %s", status_code, resp_text)
+        return None, json.dumps({"error": f"Serply API error: HTTP {status_code}", "query": query}, ensure_ascii=False), status_code
     except Exception as e:
         logger.error("Serply request failed: %s: %s", type(e).__name__, str(e)[:500])
-        return None, json.dumps({"error": str(e)[:500], "query": query}, ensure_ascii=False)
+        return None, json.dumps({"error": str(e)[:500], "query": query}, ensure_ascii=False), None
 
 
 def _normalize_row(vertical: str, row: dict, *, domain_scope: tuple[list[str], list[str]] | None = None) -> dict:
@@ -182,8 +185,8 @@ def _normalize_row(vertical: str, row: dict, *, domain_scope: tuple[list[str], l
     return result
 
 
-@tool("web_search", parse_docstring=True)
-def web_search_tool(query: str, max_results: int = 5) -> str:
+@tool("web_search", parse_docstring=True, response_format="content_and_artifact")
+def web_search_tool(query: str, max_results: int = 5) -> tuple[str, dict | None]:
     """Search the web for information using Google Search via Serply.
 
     Args:
@@ -203,11 +206,11 @@ def web_search_tool(query: str, max_results: int = 5) -> str:
         exclude = domain_list(extra, "exclude_domains")
     except ValueError as exc:
         logger.error("Invalid Serply domain filters: %s", exc)
-        return json.dumps({"error": str(exc), "query": query}, ensure_ascii=False)
+        return json.dumps({"error": str(exc), "query": query}, ensure_ascii=False), None
 
     api_key = _get_api_key("web_search")
     if not api_key:
-        return _missing_key_error(query, "web_search")
+        return _missing_key_error(query, "web_search"), None
 
     path, rows_key = _VERTICALS[vertical]
     params: dict[str, object] = {"q": query, "num": max_results}
@@ -215,20 +218,21 @@ def web_search_tool(query: str, max_results: int = 5) -> str:
         if key in extra:
             params[key] = extra[key]
 
-    data, error_json = _serply_get(path, api_key, query, params)
+    data, error_json, status_code = _serply_get(path, api_key, query, params)
     if error_json is not None:
-        return error_json
+        artifact = {"deerflow_http_response": {"status_code": status_code}} if status_code is not None else None
+        return error_json, artifact
 
     rows, error_json = _response_rows(data, rows_key, query)
     if error_json is not None:
-        return error_json
+        return error_json, None
 
     # Match raw links before safe_public_result_url strips surrounding whitespace.
     domain_scope = (include, exclude) if include or exclude else None
     if domain_scope is not None:
         rows = [row for row in rows if matches_domain_scope(row.get("link"), *domain_scope)]
     elif not rows:
-        return json.dumps({"error": "No results found", "query": query}, ensure_ascii=False)
+        return json.dumps({"error": "No results found", "query": query}, ensure_ascii=False), None
 
     # The news feed ignores ``num`` server-side, so the cap is also applied here.
     normalized_results = [_normalize_row(vertical, row, domain_scope=domain_scope) for row in rows[:max_results]]
@@ -238,4 +242,4 @@ def web_search_tool(query: str, max_results: int = 5) -> str:
         "total_results": len(normalized_results),
         "results": normalized_results,
     }
-    return json.dumps(output, indent=2, ensure_ascii=False)
+    return json.dumps(output, indent=2, ensure_ascii=False), None

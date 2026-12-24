@@ -8,6 +8,9 @@ from unittest.mock import MagicMock, patch
 
 import httpx
 import pytest
+from langchain_core.messages import ToolCall, ToolMessage
+
+from deerflow.agents.middlewares.tool_result_meta import TOOL_META_KEY, normalize_tool_message
 
 
 @pytest.fixture(autouse=True)
@@ -64,7 +67,16 @@ def _run(query: str = "test query", max_results: int = 5) -> dict:
     return json.loads(web_search_tool.invoke({"query": query, "max_results": max_results}))
 
 
-def _search_offline(monkeypatch: pytest.MonkeyPatch, payload: dict, *, status: int = 200, api_key: str | None = "test-serply-key", **settings: object) -> tuple[dict, list[httpx.Request]]:
+def _run_tool_call(query: str = "test query") -> ToolMessage:
+    """Invoke the tool as an agent does, then classify the message as the harness does."""
+    from deerflow.community.serply.tools import web_search_tool
+
+    message = web_search_tool.invoke(ToolCall(type="tool_call", name="web_search", id="search-1", args={"query": query}))
+    assert isinstance(message, ToolMessage)
+    return normalize_tool_message(message)
+
+
+def _serve_offline(monkeypatch: pytest.MonkeyPatch, payload: object, *, status: int = 200, api_key: str | None = "test-serply-key", **settings: object) -> list[httpx.Request]:
     from deerflow.community.serply import tools
     from deerflow.config.tool_config import ToolConfig
 
@@ -79,6 +91,11 @@ def _search_offline(monkeypatch: pytest.MonkeyPatch, payload: dict, *, status: i
 
     client = partial(httpx.Client, transport=httpx.MockTransport(respond))
     monkeypatch.setattr(tools, "httpx", SimpleNamespace(Client=client, HTTPStatusError=httpx.HTTPStatusError))
+    return requests
+
+
+def _search_offline(monkeypatch: pytest.MonkeyPatch, payload: dict, **options: object) -> tuple[dict, list[httpx.Request]]:
+    requests = _serve_offline(monkeypatch, payload, **options)
     return _run("  test query  "), requests
 
 
@@ -431,18 +448,66 @@ class TestWebSearchTool:
         assert len(warnings) == 1
         assert "SERPLY_API_KEY" in warnings[0].getMessage()
 
-    @pytest.mark.parametrize("settings", [{}, {"exclude_domains": ["example.com"]}], ids=["omitted", "filtered"])
-    def test_http_error_returns_structured_error(self, monkeypatch: pytest.MonkeyPatch, settings: dict) -> None:
-        result, requests = _search_offline(monkeypatch, {}, status=403, **settings)
+    @pytest.mark.parametrize(
+        ("status", "category", "settings"),
+        [
+            (302, "unknown", {}),
+            (401, "auth", {}),
+            (403, "auth", {"exclude_domains": ["example.com"]}),
+            (404, "not_found", {}),
+            (408, "transient", {}),
+            (429, "rate_limited", {}),
+            (500, "internal", {}),
+            (503, "transient", {}),
+        ],
+    )
+    def test_http_error_reports_only_provider_status(self, monkeypatch: pytest.MonkeyPatch, status: int, category: str, settings: dict) -> None:
+        requests = _serve_offline(monkeypatch, {"detail": "provider-private-detail"}, status=status, **settings)
+        message = _run_tool_call()
+
         assert len(requests) == 1
-        assert result == {"error": "Serply API error: HTTP 403", "query": "test query"}
+        assert json.loads(message.content) == {"error": f"Serply API error: HTTP {status}", "query": "test query"}
+        assert message.artifact == {"deerflow_http_response": {"status_code": status}}
+        meta = message.additional_kwargs[TOOL_META_KEY]
+        assert (meta["status"], meta["error_type"]) == ("error", category)
+        assert "provider-private-detail" not in repr(message)
+        assert _run() == json.loads(message.content)
+
+    @pytest.mark.parametrize(
+        ("payload", "settings"),
+        [
+            ({"results": []}, {}),
+            ({"results": ["HTTP 429"]}, {}),
+            (["HTTP 429"], {}),
+            ({}, {"api_key": None}),
+            ({}, {"include_domains": None}),
+        ],
+        ids=["no-results", "malformed-rows", "malformed-payload", "missing-key", "invalid-filter"],
+    )
+    def test_errors_without_a_failed_response_carry_no_http_status(self, monkeypatch: pytest.MonkeyPatch, payload: object, settings: dict) -> None:
+        _serve_offline(monkeypatch, payload, **settings)
+        message = _run_tool_call()
+
+        assert "error" in json.loads(message.content)
+        assert message.artifact is None
+        meta = message.additional_kwargs[TOOL_META_KEY]
+        assert (meta["status"], meta["error_type"]) == ("error", "unknown")
+
+    def test_result_quoting_an_http_error_is_successful(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        _serve_offline(monkeypatch, {"results": [{"title": "HTTP 429", "link": "https://example.com/"}]})
+        message = _run_tool_call()
+
+        assert json.loads(message.content)["results"][0]["title"] == "HTTP 429"
+        assert message.artifact is None
+        assert message.additional_kwargs[TOOL_META_KEY]["status"] == "success"
 
     def test_network_exception_returns_error_json(self, mock_config_with_key):
         with patch("deerflow.community.serply.tools.httpx.Client") as mock_client:
             mock_client.return_value.__enter__.return_value.get.side_effect = httpx.ConnectError("boom")
-            result = _run("q")
+            message = _run_tool_call("q")
 
-        assert result == {"error": "boom", "query": "q"}
+        assert json.loads(message.content) == {"error": "boom", "query": "q"}
+        assert message.artifact is None
 
     def test_long_query_is_truncated(self, mock_config_with_key):
         with patch("deerflow.community.serply.tools.httpx.Client") as mock_client:
