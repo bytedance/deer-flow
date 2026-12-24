@@ -89,9 +89,8 @@ with best-effort cleanup, preserving the original publication outcome.
 
 ## Scheduled tasks and MCP tasks
 
-- **One method owns reactivation**: `ScheduledTaskRepository.update`. A new path
-  that enables a task goes through it, so the end-condition check cannot be
-  skipped.
+- **Reactivate tasks only through `ScheduledTaskRepository.update`** so every
+  path checks the end condition.
 - **At most one active occurrence exists per task**, enforced by a unique index.
   The queue survives a restart, and only a lease-fenced launch calls the Gateway.
 - **Recovery never takes over a live run.** It finalizes an occurrence whose
